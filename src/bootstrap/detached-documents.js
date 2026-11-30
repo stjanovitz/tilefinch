@@ -27,6 +27,10 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     HTMLBodyElement,
     HTMLFrameSetElement,
     SVGElement,
+    SVGSVGElement,
+    CDATASection,
+    Comment,
+    ProcessingInstruction,
     ShadowRoot,
     domShared,
     secondaryDocumentPrototype,
@@ -44,6 +48,49 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     detach,
     adoptOwner,
   }) {
+    const dataDescriptors = Object.getOwnPropertyDescriptors(textPrototype),
+      elementDescriptors = new Map(),
+      byTag = (node, name) => name === "*" || (node.namespaceURI === htmlNamespace &&
+        node.ownerDocument.contentType === "text/html"
+          ? node.localName === asciiLower(name)
+          : node.tagName === name),
+      below = (root, match, first = false) => {
+        const frames = [{ children: root.__detachedChildren, index: 0 }],
+          results = [];
+        let visited = 0;
+        while (frames.length) {
+          const top = frames[frames.length - 1];
+          if (top.index >= top.children.length) {
+            frames.length--;
+            continue;
+          }
+          if (++visited > 32768)
+            throw new DOMException("Detached query exceeds node limit", "QuotaExceededError");
+          const child = top.children[top.index++];
+          if (child.nodeType !== Node.ELEMENT_NODE) continue;
+          if (match(child)) {
+            if (first) return child;
+            results[results.length] = child;
+          }
+          const children = child.__detachedChildren;
+          if (children?.length) frames[frames.length] = { children, index: 0 };
+        }
+        return first ? null : results;
+      },
+      select = (root, input, first) => {
+        const selector = String(input),
+          match = selector[0] === "#" ? (node) => node.getAttribute("id") === selector.slice(1)
+            : selector[0] === "." ? (node) => node.classList.contains(selector.slice(1))
+            : (node) => byTag(node, selector);
+        return below(root, match, first);
+      },
+      byTagCollection = (root, input) => {
+        const name = String(input);
+        return __tilefinchLiveHTMLCollection(() => below(root, (node) => byTag(node, name)));
+      },
+      queryDescriptor = (value) => ({ value, configurable: true, writable: true });
+    delete dataDescriptors.nodeType;
+    delete dataDescriptors.nodeName;
     const detachedDocument = (
       title,
       xml = false,
@@ -51,7 +98,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       namespace = null,
       qualifiedName = "",
       initialize = true,
-      compatMode = "CSS1Compat",
+      contentType = undefined,
     ) => {
       const doc = Object.create(
           secondaryDocumentPrototype(
@@ -74,9 +121,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
                     ? HTMLFrameSetElement.prototype
                     : HTMLElement.prototype
                 : normalizedNamespace === "http://www.w3.org/2000/svg"
-                  ? SVGElement.prototype
+                  ? (tag === "svg" || tag.endsWith(":svg")
+                      ? SVGSVGElement.prototype : SVGElement.prototype)
                   : Element.prototype,
-            detachedPrototype = elementPrototype(base),
             /*
              * Detached documents have no browsing context and therefore do
              * not own a second set of interface prototypes. Keep the
@@ -84,10 +131,22 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
              * standard interface prototype directly, as the DOM requires.
              */
             node = Object.create(base);
-          const detachedDescriptors =
-            Object.getOwnPropertyDescriptors(detachedPrototype);
-          for (const descriptor of Object.values(detachedDescriptors))
-            descriptor.configurable = true;
+          let detachedDescriptors = elementDescriptors.get(base);
+          if (!detachedDescriptors) {
+            detachedDescriptors = Object.getOwnPropertyDescriptors(elementPrototype(base));
+            for (const descriptor of Object.values(detachedDescriptors))
+              descriptor.configurable = true;
+            detachedDescriptors.querySelector = queryDescriptor(function querySelector(selector) {
+              return select(this, selector, true);
+            });
+            detachedDescriptors.querySelectorAll = queryDescriptor(function querySelectorAll(selector) {
+              return select(this, selector, false);
+            });
+            detachedDescriptors.getElementsByTagName = queryDescriptor(function getElementsByTagName(tag) {
+              return byTagCollection(this, tag);
+            });
+            elementDescriptors.set(base, detachedDescriptors);
+          }
           Object.defineProperties(node, detachedDescriptors);
           Object.defineProperties(node, {
             __detachedOwner: { value: doc, writable: true },
@@ -99,13 +158,15 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             },
             __detachedChildren: { value: [], writable: true },
             __detachedParent: { value: null, writable: true },
-            __detachedAttributes: { value: new Map() },
             __detachedAttributeNodes: { value: [], writable: true },
           });
           return node;
         },
         makeData = (value, type, name) => {
-          const node = Object.create(textPrototype);
+          const base = type === Node.COMMENT_NODE ? Comment
+            : type === Node.CDATA_SECTION_NODE ? CDATASection : ProcessingInstruction;
+          const node = Object.create(base.prototype);
+          Object.defineProperties(node, dataDescriptors);
           Object.defineProperties(node, {
             __detachedOwner: { value: doc, writable: true },
             __detachedParent: { value: null, writable: true },
@@ -113,24 +174,10 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             nodeType: { value: type },
             nodeName: { value: name },
           });
+          if (type === Node.PROCESSING_INSTRUCTION_NODE)
+            Object.defineProperty(node, "target", { value: name });
           node.cloneNode = () => makeData(node.data, type, name);
           return node;
-        },
-        walk = (root, selector, output) => {
-          const children =
-            listCopy(root.__detachedChildren || root.childNodes || []);
-          for (let at = 0; at < children.length; at++) {
-            const child = children[at];
-            if (child.nodeType !== Node.ELEMENT_NODE) continue;
-            const match =
-              selector[0] === "#"
-                ? child.getAttribute("id") === selector.slice(1)
-                : child.namespaceURI === htmlNamespace && !xml
-                  ? child.localName === selector.toLowerCase()
-                  : child.tagName === selector;
-            if (match) output[output.length] = child;
-            walk(child, selector, output);
-          }
         };
       Object.defineProperty(doc, "__detachedChildren", {
         value: [],
@@ -158,12 +205,12 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         nodeName: { value: "#document" },
         ownerDocument: { value: null },
         contentType: {
-          value: !xml ? "text/html"
+          value: contentType ?? (!xml ? "text/html"
             : namespace === htmlNamespace ? "application/xhtml+xml"
             : namespace === "http://www.w3.org/2000/svg" ? "image/svg+xml"
-            : "application/xml",
+            : "application/xml"),
         },
-        compatMode: { value: compatMode },
+        compatMode: { value: "CSS1Compat" },
         defaultView: { value: null, configurable: true },
         documentElement: { get: rootElement },
         doctype: {
@@ -371,19 +418,10 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         for (const child of [...doc.__detachedChildren]) doc.removeChild(child);
         for (const item of items) doc.insertBefore(item, null);
       };
-      doc.querySelector = (selector) => {
-        const output = [];
-        walk(doc, String(selector), output);
-        return output[0] || null;
-      };
-      doc.querySelectorAll = (selector) => {
-        const output = [];
-        walk(doc, String(selector), output);
-        return output;
-      };
+      doc.querySelector = (selector) => select(doc, selector, true);
+      doc.querySelectorAll = (selector) => select(doc, selector, false);
       doc.getElementById = (id) => doc.querySelector("#" + String(id));
-      doc.getElementsByTagName = (tag) =>
-        __tilefinchLiveHTMLCollection(() => doc.querySelectorAll(String(tag)));
+      doc.getElementsByTagName = (tag) => byTagCollection(doc, tag);
       doc.adoptNode = (node) => {
         if (node instanceof Document)
           throw new DOMException("Documents cannot be adopted", "NotSupportedError");
@@ -402,6 +440,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           null,
           "",
           false,
+          doc.contentType,
         );
         Object.setPrototypeOf(clone, Object.getPrototypeOf(doc));
         if (deep)

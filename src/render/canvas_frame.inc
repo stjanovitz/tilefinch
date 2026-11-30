@@ -1215,6 +1215,9 @@ static void rasterize_opaque_canvas_fast(
         canvas_setup_render(
             target, command, image, source_pixels, source_stride, metrics))
         return;
+    /* An empty command paints nothing, and its size is the steppers'
+       divisor. */
+    if (command->width <= 0 || command->height <= 0) return;
     int x0, y0, x1, y1;
     raster_command_bounds(target, command, &x0, &y0, &x1, &y1);
     ScaleStepper source_y = scale_stepper(

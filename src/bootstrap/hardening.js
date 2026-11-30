@@ -6,9 +6,11 @@
     getDescriptor = Object.getOwnPropertyDescriptor,
     defineProperty = Object.defineProperty,
     freeze = Object.freeze;
+  //#if TEST_PROBES
   /* Set by the host for host and validation realms only; the probes it
      enabled are published by now. */
   deleteProperty(globalThis, "__tilefinchTestProbes");
+  //#endif
   /* The ensure natives of the lazy modules whose eager consumer loads
      them itself (all but traversal hand it a factory on the global): every
      consumer captured its own while the bootstrap ran. A page that could

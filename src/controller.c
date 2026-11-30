@@ -1414,6 +1414,9 @@ static bool controller_build_implicit_form_action(
         controller, form, NULL, true, initial_outcome, action);
 }
 
+static bool controller_close_native_dialog(BrowserController *controller,
+                                           lxb_dom_node_t *form);
+
 static bool controller_prepare_form_action(
     BrowserController *controller, lxb_dom_node_t *form,
     lxb_dom_node_t *submitter, bool dispatch_submit_event,
@@ -1494,11 +1497,20 @@ static bool controller_prepare_form_action(
         action->type = CONTROLLER_ACTION_NONE;
         return true;
     }
+    lxb_dom_node_t *override = native_basic_form ? NULL : submitter;
+    lxb_dom_node_t *method_node = override != NULL
+        && has_attribute(override, "formmethod") ? override : form;
+    const char *method_attribute = method_node == override ? "formmethod" : "method";
+    if (attribute_is(method_node, method_attribute, "dialog")) {
+        /* A live realm handles the default (including returnValue) itself.
+           Without a realm, closing a dialog is still a native HTML action. */
+        return navigation->page.runtime != NULL
+            || controller_close_native_dialog(controller, form);
+    }
     const NavigationEntry *current = navigation_current(navigation);
     if (current == NULL) return false;
     /* A submit button overrides the form's action and method, except on a
        projected Basic form, whose admission rests on the form's own GET. */
-    lxb_dom_node_t *override = native_basic_form ? NULL : submitter;
     size_t action_length = 0;
     const char *target = override == NULL ? NULL
         : document_attribute(override, "formaction", &action_length);
@@ -1524,10 +1536,6 @@ static bool controller_prepare_form_action(
     if (!tilefinch_csp_allows_form_action(
             &navigation->page.document.content_security_policy,
             action->url)) return false;
-    lxb_dom_node_t *method_node = override != NULL
-        && has_attribute(override, "formmethod") ? override : form;
-    const char *method_attribute = method_node == override ? "formmethod" : "method";
-    if (attribute_is(method_node, method_attribute, "dialog")) return false;
     bool post = attribute_is(method_node, method_attribute, "post");
     lxb_dom_node_t *type_node = override != NULL
         && has_attribute(override, "formenctype") ? override : form;
@@ -2695,6 +2703,19 @@ static bool controller_region_hit(const LayoutDocument *layout,
     return true;
 }
 
+static unsigned controller_pointer_order(const LayoutDocument *layout,
+                                         const LayoutNodeBox *box)
+{
+    unsigned order = layout_box_pointer_order(box);
+    const lxb_dom_node_t *node = box->node->parent;
+    for (unsigned depth = 0; order == 0 && node != NULL && depth < 64;
+         depth++, node = node->parent) {
+        const LayoutNodeBox *parent = layout_box_for_node(layout, node);
+        if (parent != NULL) order = layout_box_pointer_order(parent);
+    }
+    return order;
+}
+
 static bool controller_hit_test(BrowserController *controller,
                                 int device_x, int device_y,
                                 ControllerHit *hit)
@@ -2767,25 +2788,46 @@ static bool controller_hit_test(BrowserController *controller,
         hit->height = region->height;
         return true;
     }
-    /* The earliest retained containing box is the deepest painted element. */
+    /* The earliest retained containing box is normally the deepest element.
+       When a visible layer is pointer-transparent, another stacking context
+       may be painted above the first eligible box (e.g. a marker above an
+       SVG overlay and map tiles). Compare the retained paint order only at
+       those points to preserve the ordinary pointer fast path. */
+    bool through_layer = false;
+    const bool have_order = layout->node_index != NULL
+        && layout->node_index_count == layout->node_box_count;
+    unsigned best_order = 0;
     for (size_t at = 0; at < layout->node_box_count; at++) {
         const LayoutNodeBox *box = &layout->node_boxes[at];
         if (box->node == NULL || box->width <= 0 || box->height <= 0)
             continue;
         int box_x = box->x, box_y = box->y;
+        int dx = 0, dy = 0;
         if (!controller_region_hit(layout, &scrolls, reach, box->node,
                                    &box_x, &box_y, box->width, box->height,
                                    0, scroll_y, controller->viewport_height, x, y,
-                                   &hit->scroll_dx, &hit->scroll_dy))
+                                   &dx, &dy))
             continue;
+        if (box->pointer_events_none) {
+            through_layer = true;
+            continue;
+        }
+        if (through_layer) {
+            unsigned order = controller_pointer_order(layout, box);
+            if (hit->node != NULL && order <= best_order) continue;
+            best_order = order;
+        }
         hit->kind = CONTROLLER_FOCUS_POINTER;
         hit->node = box->node;
         hit->x = box_x;
         hit->y = box_y;
         hit->width = box->width;
         hit->height = box->height;
-        return true;
+        hit->scroll_dx = dx;
+        hit->scroll_dy = dy;
+        if (!through_layer || !have_order) return true;
     }
+    if (hit->node != NULL) return true;
     hit->scroll_dx = hit->scroll_dy = 0;
     return false;
 }
@@ -2815,7 +2857,12 @@ static bool controller_select_hit(BrowserController *controller,
         }
     }
     controller->focus_moves++;
-    if (synchronize && hit->kind != CONTROLLER_FOCUS_POINTER
+    /* A physical pointer already hit a visible point. Revealing its whole
+       box here scrolls clipped maps and oversized targets underneath the
+       cursor before their mousedown handler receives the input. The
+       directional handoff (focus_at) still reveals its keyboard target. */
+    if (!synchronize) return true;
+    if (hit->kind != CONTROLLER_FOCUS_POINTER
         && !synchronize_dom_focus(controller, hit->node)) return false;
     return controller_reveal_focus(controller);
 }
@@ -3172,6 +3219,24 @@ static bool controller_attribute_remove(lxb_dom_node_t *node,
         && lxb_dom_element_remove_attribute(
                lxb_dom_interface_element(node),
                (const lxb_char_t *) name, strlen(name)) == LXB_STATUS_OK;
+}
+
+static bool controller_close_native_dialog(BrowserController *controller,
+                                           lxb_dom_node_t *form)
+{
+    lxb_dom_node_t *at = form->parent;
+    for (unsigned depth = 0; at != NULL && depth < 256;
+         depth++, at = at->parent) {
+        if (document_node_is_shadow_carrier(at)) break;
+        if (!document_element_name_is(at, "dialog")) continue;
+        if (!has_attribute(at, "open")) return true;
+        if (!controller_attribute_remove(at, "open")) return false;
+        if (controller_native_default_refresh_changed(controller, at)) return true;
+        (void) controller_attribute_set(at, "open", "");
+        (void) controller_native_default_refresh_changed(controller, at);
+        return false;
+    }
+    return true;
 }
 
 static bool controller_same_radio_group(lxb_dom_node_t *left,
@@ -3551,6 +3616,7 @@ static ControllerNativeDefaultResult controller_advance_range(
     if (controller_native_default_refresh(controller)) {
         document_control_value_commit(
             &controller->navigation->page.document, &state_snapshot);
+        document_control_mark_user_edit(node);
         return CONTROLLER_NATIVE_DEFAULT_CHANGED;
     }
     (void) document_control_value_restore(
@@ -4431,6 +4497,26 @@ static bool controller_activate_press(BrowserController *controller,
             return controller_build_media_action(
                 controller, node, action);
         } else {
+            /* A painted descendant of a control without a ControlRegion
+               still activates that control. The click above targets the
+               descendant; only its uncancelled default walks to the button. */
+            lxb_dom_node_t *at = node;
+            for (unsigned depth = 0; at != NULL && depth < 256;
+                 depth++, at = at->parent) {
+                if (node_is_submit_button(at)) {
+                    lxb_dom_node_t *form = node_effectively_disabled(at)
+                        ? NULL : form_owner(at);
+                    if (form != NULL) {
+                        return controller_build_form_action_with_outcome(
+                            controller, form, at, true,
+                            action->activation_outcome, action);
+                    }
+                    break;
+                }
+                if (document_element_name_is(at, "button")
+                    || document_element_name_is(at, "form")
+                    || document_node_is_shadow_carrier(at)) break;
+            }
             (void) controller_try_structured_audio_fallback(
                 controller, node, handlers_before, action);
             controller_note_stopped_scripts(
@@ -4541,6 +4627,7 @@ static bool set_control_value(BrowserController *controller,
     if (retained_value) {
         document_control_value_commit(
             &navigation->page.document, &value_snapshot);
+        document_control_mark_user_edit(control.node);
     }
     controller->text_edits++;
     if (navigation->page.runtime != NULL && !native_basic) {

@@ -1669,7 +1669,9 @@ static bool style_property_pointer_events(const StylePropertyParse *parse)
                              sizeof(resolved), 0)) {
         return true;
     }
-    parse->style->pointer_events_none = strcmp(resolved, "none") == 0;
+    parse->style->pointer_events_none = strcasecmp(resolved, "none") == 0;
+    parse->style->pointer_events_inherit = strcasecmp(resolved, "inherit") == 0
+        || strcasecmp(resolved, "unset") == 0;
     *parse->mask_high |= S2_POINTER_EVENTS;
     return true;
 }

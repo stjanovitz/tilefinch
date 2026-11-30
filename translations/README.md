@@ -37,35 +37,38 @@ page's bottom bar, the Collections, Themes and Experimental screens, Settings
 descriptions, HOME, tabs, the YouTube login question, the player's titles and
 language names, and a few settings values), and v20's Basic-by-default and
 frame offer rows in every language, have not been reviewed by native
-speakers. The same applies to v21's form draft prompt and storage warnings.
+speakers. The same applies to v21's form draft prompt and storage warnings
+and v22's boot notices.
 
 ## Editing and publishing
 
-The newest catalog version is **v21**, which holds every language, Hebrew
-last, and adds the form draft prompt and warnings for history deletion
-and session-restore failures. v20 (pinned by 0.1.53) added the
+The newest catalog version is **v22**, which holds every language, Hebrew
+last, and adds the boot notices for a saved YouTube login that could not be
+removed and for settings or last tabs that could not be read. v21 (pinned by
+0.1.54) added the form draft prompt and warnings for history deletion and
+session-restore failures; v20 (pinned by 0.1.53) added the
 Basic-by-default, **Try full page** and frame offer rows; v19 (pinned by
 0.1.51) added the sign-in refusal notices. Hebrew joined in v18.
-Published downloads remain unchanged for released browsers; v21 must be
+Published downloads remain unchanged for released browsers; v22 must be
 published before distributing a browser that pins it.
 `src/generated/ui_languages.inc` pins each language's file name, SHA-256
 and the signed glyph-pack revision its shaped labels need (Devanagari
 revision 9 for Hindi, Bengali–Assamese revision 5 for Bengali and
 Assamese).
 
-v17 through v20 are immutable. The next change to any row after v21 is
-published makes v22: copy v21's source into
-`translations/ui/v22/source.tsv`, add
-`CATALOGS.append((22, list(latest_languages.values())))` to the generator,
+v17 through v21 are immutable. The next change to any row after v22 is
+published makes v23: copy v22's source into
+`translations/ui/v23/source.tsv`, add
+`CATALOGS.append((23, list(latest_languages.values())))` to the generator,
 then run `python3 tools/generate_ui_translations.py`. A new version keeps
 every key of the one before it, except keys listed under its number in the
 generator's `RETIRED_KEYS` (for a label the browser no longer draws, or one
 whose English text changed).
 
-A browser that pins v21 can install a language only once its
-`translations/ui/v21/<code>.tful` is published to tilefinch-models, so all
-fourteen v21 files are published together. They need no new glyph-pack
-revision: v21's Hindi, Bengali and Assamese labels stay within the
+A browser that pins v22 can install a language only once its
+`translations/ui/v22/<code>.tful` is published to tilefinch-models, so all
+fourteen v22 files are published together. They need no new glyph-pack
+revision: v22's Hindi, Bengali and Assamese labels stay within the
 sequences their current packs were built from, and both published Hebrew
 pack revisions cover every Hebrew label.
 Commit the authored sources, generated Hindi and Bengali–Assamese sequences

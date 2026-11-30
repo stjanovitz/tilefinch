@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.54 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.55 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -48,7 +48,7 @@ if(NOT TILEFINCH_ALLOW_BUILD_DIR
     endif()
 endif()
 
-set(TILEFINCH_RELEASE_SEQUENCE "57" CACHE STRING
+set(TILEFINCH_RELEASE_SEQUENCE "58" CACHE STRING
     "Monotonic signed release sequence compiled into this build")
 set(TILEFINCH_UPDATE_ROOT_V1 "" CACHE FILEPATH
     "Public binary Tilefinch root-v1 metadata embedded into updater builds")
@@ -131,6 +131,18 @@ include(cmake/TilefinchUiResources.cmake)
 include(cmake/TilefinchTargets.cmake)
 include(cmake/PspSwdec.cmake)
 include(cmake/TilefinchTests.cmake)
+
+option(TILEFINCH_BUILD_CORE_EMBEDDER
+    "Build the experimental headless core embedding example" OFF)
+if(TILEFINCH_BUILD_CORE_EMBEDDER AND NOT PSP)
+    add_subdirectory(examples/core-embedder)
+endif()
+
+option(TILEFINCH_BUILD_SDL_FRONTEND
+    "Build the experimental SDL3 desktop frontend" OFF)
+if(TILEFINCH_BUILD_SDL_FRONTEND AND NOT PSP)
+    add_subdirectory(examples/sdl-desktop)
+endif()
 
 option(TILEFINCH_BUILD_FUZZERS
     "Build the libFuzzer parser targets in tests/fuzz (clang only)" OFF)

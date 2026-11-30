@@ -95,8 +95,10 @@ const __tilefinchObject = (() => {
     scriptAsyncAssigned = __tilefinchRealmGlobal.__tilefinchScriptAsyncAssigned,
     elementNonce = __tilefinchRealmGlobal.__tilefinchElementNonce,
     prepareDynamicSubtree = __tilefinchRealmGlobal.__tilefinchPrepareDynamicSubtree,
+    //#if TEST_PROBES
     /* Host and validation realms only (see hardening.js). */
     testProbes = !!__tilefinchRealmGlobal.__tilefinchTestProbes,
+    //#endif
     ancestorApply = Reflect.apply,
     /* The native-layer prototypes (nativeLayer below): a node under one
        registers listeners with that layer's own methods. */
@@ -448,7 +450,9 @@ const __tilefinchObject = (() => {
   let uncaughtReportCount = 0;
   __tilefinchRealmGlobal.__tilefinchUncaughtErrors = uncaughtErrors;
   __tilefinchRealmGlobal.__tilefinchUncaughtErrorCount = 0;
+  //#if TEST_PROBES
   if (testProbes) __tilefinchRealmGlobal.__tilefinchLastUncaughtTask = "";
+  //#endif
   /* Captured before author code: the host log is not page-replaceable and
      never page-visible (only a TILEFINCH_TRACE_CONSOLE run prints it). */
   const hostConsoleLog = __tilefinchRealmGlobal.__tilefinchConsoleLog;
@@ -477,6 +481,7 @@ const __tilefinchObject = (() => {
           stack && stack.indexOf(message) < 0
             ? message + "\n" + stack
             : stack || message;
+      //#if TEST_PROBES
       if (testProbes && !script)
         __tilefinchRealmGlobal.__tilefinchLastUncaughtTask =
           "realm=" +
@@ -487,6 +492,7 @@ const __tilefinchObject = (() => {
           String(activeTaskSequence) +
           " context=" +
           String(context).slice(0, 64);
+      //#endif
       if (!script) {
         if (uncaughtErrors.length >= 16) uncaughtErrors.shift();
         uncaughtErrors.push(String(context) + ": " + detail);
@@ -1422,10 +1428,14 @@ const __tilefinchObject = (() => {
   /* The attribute behind a property name, or null for a name no data-*
      attribute can produce (a symbol, or "-" before a lower-case letter).
      Only ASCII upper case maps to "-" plus lower case. */
+  //#if TEST_PROBES
   /* Name mappings computed, for the test census. */
   let datasetNameMappings = 0;
+  //#endif
   const datasetAttributeOf = (key) => {
+      //#if TEST_PROBES
       datasetNameMappings++;
+      //#endif
       if (/-[a-z]/.test(key)) return null;
       if (!/[A-Z]/.test(key)) return "data-" + key;
       let name = "data-";
@@ -1896,13 +1906,20 @@ const __tilefinchObject = (() => {
       },
     },
   });
-  /* The bounded profile shares the SVG element wrapper while exposing the
-     standard constructor names.  This avoids three per-realm prototype
-     objects on PSP; instanceof and the graphics API remain available. */
+  /* Share the graphics interfaces that have no additional wrapper methods
+     in the bounded profile. Geometry factories belong to SVG roots only. */
   const SVGGraphicsElement = SVGElement,
     SVGGeometryElement = SVGElement,
-    SVGTextContentElement = SVGElement,
-    SVGSVGElement = SVGElement;
+    SVGTextContentElement = SVGElement;
+  class SVGSVGElement extends SVGElement {
+    createSVGRect() {
+      if (!(this instanceof SVGSVGElement) ||
+          !(this.__handle > 0 || this.__detachedOwner) ||
+          this.localName !== "svg" || this.namespaceURI !== "http://www.w3.org/2000/svg")
+        throw new TypeError("SVG root required");
+      return new DOMRect();
+    }
+  }
   class HTMLDivElement extends HTMLElement {}
   class HTMLBodyElement extends HTMLElement {}
   class HTMLFrameSetElement extends HTMLElement {}
@@ -1931,18 +1948,37 @@ const __tilefinchObject = (() => {
     return type;
   };
   domShared.validateFormSubmitter = validateFormSubmitter;
+  domShared.submitDialog = (form, submitter) => {
+    if (!form.isConnected) return;
+    for (let at = form.parentElement, depth = 0; at && depth < ancestorLimit;
+         at = at.parentElement, depth++) {
+      if (!(at instanceof HTMLDialogElement)) continue;
+      /* The input image entry list currently uses (0,0), including for a
+         script submission. A missing value must not replace returnValue. */
+      domShared.closeDialog(at, submitButtonType(submitter) === "image"
+        ? "0,0" : submitter?.getAttribute("value") ?? undefined);
+      break;
+    }
+  };
+  const submitForm = (form, submitter) => {
+    const body = __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(form, submitter);
+    if (body === null) return; // Dialog default already ran.
+    if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission?.(
+        form, submitter, body)) return;
+    __tilefinchRealmGlobal.__tilefinchSubmittedBody = body ?? false;
+    __tilefinchRealmGlobal.__tilefinchSubmitted = true;
+    const submitterHandle = submitter?.__handle || 0;
+    __tilefinchKeepNodeHandle(form.__handle);
+    __tilefinchKeepNodeHandle(submitterHandle);
+    __tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = form.__handle;
+    __tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = submitterHandle;
+  };
   let submittingForms;
   const weakSetDelete = Function.call.bind(WeakSet.prototype.delete),
     TrustedWeakSet = WeakSet;
   class HTMLFormElement extends HTMLElement {
     submit() {
-      if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission?.(this, null)) return;
-      __tilefinchRealmGlobal.__tilefinchSubmittedBody =
-        __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(this, null) ?? false;
-      __tilefinchRealmGlobal.__tilefinchSubmitted = true;
-      __tilefinchKeepNodeHandle(this.__handle);
-      __tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = this.__handle;
-      __tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = 0;
+      submitForm(this, null);
     }
     requestSubmit(submitter = null) {
       validateFormSubmitter(this, submitter);
@@ -1955,17 +1991,7 @@ const __tilefinchObject = (() => {
         const event = trustedEvent(newEvent("submit", {
           bubbles: true, cancelable: true, submitter,
         }, "SubmitEvent"));
-        if (dispatchNodeEvent(this, event)) {
-          if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission?.(this, submitter))
-            return;
-          __tilefinchRealmGlobal.__tilefinchSubmittedBody =
-            __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(this, submitter) ?? false;
-          __tilefinchRealmGlobal.__tilefinchSubmitted = true;
-          __tilefinchKeepNodeHandle(this.__handle);
-          __tilefinchKeepNodeHandle(submitter?.__handle || 0);
-          __tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = this.__handle;
-          __tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = submitter?.__handle || 0;
-        }
+        if (dispatchNodeEvent(this, event)) submitForm(this, submitter);
       } finally { weakSetDelete(submittingForms, this); }
     }
   }
@@ -2692,9 +2718,12 @@ const __tilefinchObject = (() => {
       child = next;
     }
   };
+  /* Never dispatch back through a page override, including on a
+     script-side parent. */
   Node.prototype.appendChild = function appendChild(child) {
-    __tilefinchRealmGlobal.__tilefinchValidatePreInsert?.(this, child, null);
-    throw new DOMException("Node cannot have children", "HierarchyRequestError");
+    if (this instanceof Node && this.__handle > 0)
+      return nativeNodeReceiverDescriptors.appendChild.value.call(this, child);
+    return domShared.insertUnbackedNode(this, child, null);
   };
   const nativeRootNode = __tilefinchRealmGlobal.__tilefinchRootNode;
   Node.prototype.getRootNode = function getRootNode(options = {}) {
@@ -4249,10 +4278,6 @@ const __tilefinchObject = (() => {
   /* The animation an effect belongs to supplies its local time; chatgpt.com's
      streaming renderer reads effect.getComputedTiming().endTime to pace its
      word reveal. */
-  const effectClocks = new WeakMap();
-  __tilefinchRealmGlobal.__tilefinchBindEffectClock = (effect, clock) => {
-    effectClocks.set(effect, clock);
-  };
   const timingNumber = (value, fallback) => {
     const number = Number(value);
     return Number.isFinite(number) && number >= 0 ? number : fallback;
@@ -4261,6 +4286,14 @@ const __tilefinchObject = (() => {
     #target;
     #keyframes;
     #timing;
+    /* The clock reaches its animation and so this effect: kept here, not in
+       a WeakMap whose value would reach its key. */
+    #clock;
+    static {
+      __tilefinchRealmGlobal.__tilefinchBindEffectClock = (effect, clock) => {
+        if (#clock in Object(effect)) effect.#clock = clock;
+      };
+    }
     constructor(target, keyframes, options) {
       this.#target = target ?? null;
       this.#keyframes = __tilefinchArrayIsArray(keyframes)
@@ -4316,7 +4349,7 @@ const __tilefinchObject = (() => {
           0,
           timing.delay + activeDuration + timing.endDelay,
         ),
-        clock = effectClocks.get(this),
+        clock = this.#clock,
         localTime = clock ? clock() : null;
       let progress = null,
         currentIteration = null;
@@ -4373,7 +4406,8 @@ const __tilefinchObject = (() => {
     if (nodeType === Node.DOCUMENT_FRAGMENT_NODE)
       return DocumentFragment.prototype;
     if (namespaceURI === "http://www.w3.org/2000/svg")
-      return SVGElement.prototype;
+      return tag === "svg" || tag.endsWith(":svg")
+        ? SVGSVGElement.prototype : SVGElement.prototype;
     if (
       nodeType === Node.ELEMENT_NODE &&
       namespaceURI !== undefined &&
@@ -5332,7 +5366,8 @@ const __tilefinchObject = (() => {
       return __tilefinchChildren(this.__handle).length;
     },
     get src() {
-      return this.getAttribute("src") || "";
+      const value = this.getAttribute("src");
+      return value === null ? "" : domShared.reflectSourceURL(this, value);
     },
     set src(value) {
       this.setAttribute("src", value);
@@ -5503,12 +5538,16 @@ const __tilefinchObject = (() => {
     },
     get clientWidth() {
       if (this === document.documentElement) return innerWidth;
+      if (!this.isConnected) return 0;
       const geometry = this.__tilefinchGeometryValue();
       /* The retained client box already includes padding and excludes
          borders. Used CSS widths may be border-box sizes; adding padding
          to them again changes overflow decisions. */
       if (geometry.retained) return geometry.clientWidth;
-      const style = getComputedStyle(this), width = parseFloat(style.width),
+      const style = getComputedStyle(this);
+      if (typeof style.width === "string" && style.width.endsWith("%"))
+        return layoutlessGeometry()(this, geometry, style, "width");
+      const width = parseFloat(style.width),
         left = parseFloat(style.getPropertyValue("padding-left")) || parseFloat(style.padding) || 0,
         right = parseFloat(style.getPropertyValue("padding-right")) || parseFloat(style.padding) || 0;
       if (Number.isFinite(width) && width > 0)
@@ -5517,9 +5556,13 @@ const __tilefinchObject = (() => {
     },
     get clientHeight() {
       if (this === document.documentElement) return innerHeight;
+      if (!this.isConnected) return 0;
       const geometry = this.__tilefinchGeometryValue();
       if (geometry.retained) return geometry.clientHeight;
-      const style = getComputedStyle(this), height = parseFloat(style.height),
+      const style = getComputedStyle(this);
+      if (typeof style.height === "string" && style.height.endsWith("%"))
+        return layoutlessGeometry()(this, geometry, style, "height");
+      const height = parseFloat(style.height),
         top = parseFloat(style.getPropertyValue("padding-top")) || parseFloat(style.padding) || 0,
         bottom = parseFloat(style.getPropertyValue("padding-bottom")) || parseFloat(style.padding) || 0;
       if (Number.isFinite(height) && height > 0) return Math.round(height + top + bottom);
@@ -6714,7 +6757,7 @@ const __tilefinchObject = (() => {
         const match = this.attributes.getNamedItem(name);
         if (!match) return false;
         nativeNodeReceiverDescriptors.removeAttributeNS.value.call(this,
-          match.namespaceURI, match.localName, true);
+          match.namespaceURI, match.localName);
         return true;
       }
       const state = attributeState(this), cachedAttributes = state?.objects,
@@ -6776,7 +6819,7 @@ const __tilefinchObject = (() => {
       }
       return result;
     },
-    removeAttributeNS(namespace, name, byName = false) {
+    removeAttributeNS(namespace, name) {
       namespace = normalizeNamespace(namespace);
       name = String(name);
       const values = namespaceAttributes(this), attributes = [...this.attributes],
@@ -6804,10 +6847,9 @@ const __tilefinchObject = (() => {
           if (at >= 0) state.order.splice(at, 1);
           state.memo = null;
         }
-        if (namespace === null)
+        if (namespace === null) {
           __tilefinchRealmGlobal.__tilefinchCanvasAttributeChanged?.(
             this, removed.localName);
-        if (namespace === null && byName) {
           if (name === "style" && this.__detachedOwner)
             __tilefinchRealmGlobal.__tilefinchInvalidateDetachedStyle(this);
           invalidateInlineEventHandler(this, name);
@@ -7035,7 +7077,8 @@ const __tilefinchObject = (() => {
         dynamicPreparationSuppressed++;
         connectionReactionsDeferred++;
         try {
-          for (const node of nodes) this.appendChild(node);
+          for (const node of nodes)
+            nativeNodeReceiverDescriptors.appendChild.value.call(this, node);
         } finally {
           connectionReactionsDeferred--;
           dynamicPreparationSuppressed--;
@@ -7237,7 +7280,7 @@ const __tilefinchObject = (() => {
                 item.ownerDocument !== owner ||
                 !__tilefinchInsertBefore(
                   nativeReceiver.__handle, item.__handle, child.__handle)) {
-              this.insertBefore(item, child);
+              nativeNodeReceiverDescriptors.insertBefore.value.call(this, item, child);
               continue;
             }
             if (item instanceof HTMLDetailsElement)
@@ -7275,7 +7318,7 @@ const __tilefinchObject = (() => {
         if (!connectionReactionsDeferred) connectInserted(nodes);
         return node;
       }
-      if (!child) return this.appendChild(node);
+      if (!child) return nativeNodeReceiverDescriptors.appendChild.value.call(this, node);
       const previousSibling = child.previousSibling;
       if (!__tilefinchInsertBefore(nativeReceiver.__handle, node.__handle, child.__handle))
         throw new Error("insertBefore failed");
@@ -7356,6 +7399,8 @@ const __tilefinchObject = (() => {
       return undefined;
     },
   });
+  /* compat.js's Node.prototype.insertBefore calls it for nodes it backs. */
+  domShared.nativeInsertBefore = nativeNodeReceiverDescriptors.insertBefore.value;
   const internalNodeEvent = {},
     nodeDispatch = nativeNodeReceiverDescriptors.dispatchEvent.value,
     /* The browser's own events on nodes: never a page's dispatchEvent. */
@@ -7912,7 +7957,11 @@ const __tilefinchObject = (() => {
       let shared = false;
       for (let at = 0; at < sharedLayerPrototypes.length; at++)
         if (sharedLayerPrototypes[at] === base) shared = true;
-      if (shared) {
+      if (base === SVGSVGElement.prototype) {
+        /* The root adds just one method, not another native member table. */
+        setPrototypeOf(base, nativeLayer(SVGElement.prototype));
+        prototype = base;
+      } else if (shared) {
         /* A member-less interface: its prototype itself sits above
            HTMLElement's layer, so its wrappers inherit the same native
            members without another copy of the layer. */
@@ -7987,7 +8036,10 @@ const __tilefinchObject = (() => {
   });
   const nodeIdentity = ["", 0, null, 0, false],
     makeWrapper = __tilefinchMakeWrapper;
+  //#if TEST_PROBES
+  /* The lab's capability trace (__tilefinchSetWrapperTrace, below). */
   let wrapperTrace = null;
+  //#endif
   function wrap(handle) {
     if (!handle) return null;
     const cached = cachedNode(handle);
@@ -8020,7 +8072,10 @@ const __tilefinchObject = (() => {
       mayBeCustom = nodeIdentity[4];
     /* An ordinary node, in one call; the same shape as below. */
     if (!ownNamespace && nodeType !== 9 && !heldIn && !wrapperEpochs &&
-        wrapperTrace === null && weakNodeCache) {
+        //#if TEST_PROBES
+        wrapperTrace === null &&
+        //#endif
+        weakNodeCache) {
       const made = makeWrapper(prototype, handle, "__handle", classListValue,
         wrapperListeners, listeners);
       if (mayBeCustom)
@@ -8039,13 +8094,14 @@ const __tilefinchObject = (() => {
       value: listeners,
       writable: true,
     });
-    const exposed =
-      wrapperTrace !== null
-        ? wrapperTrace(
-            node,
-            "element." + String(node.tagName || "unknown").toLowerCase(),
-          )
-        : node;
+    let exposed = node;
+    //#if TEST_PROBES
+    if (wrapperTrace !== null)
+      exposed = wrapperTrace(
+        node,
+        "element." + String(node.tagName || "unknown").toLowerCase(),
+      );
+    //#endif
     /* A wrapper of a held tree joins its holder before it becomes the
        node's live wrapper: were the stamp refused after, the tree could
        outlive the wrappers keeping its holder. */
@@ -8059,6 +8115,7 @@ const __tilefinchObject = (() => {
     return exposed;
   }
   __tilefinchRealmGlobal.__tilefinchWrap = wrap;
+  //#if TEST_PROBES
   /* The lab's capability trace wraps new node wrappers. Only test-probe
      realms can install it, through a fixed setter; the shipping realm has no
      such hook, and a page-defined global never substitutes wrappers. */
@@ -8087,6 +8144,7 @@ const __tilefinchObject = (() => {
       wrapperEpoch++;
     };
   }
+  //#endif
   Document.prototype.elementsFromPoint = function elementsFromPoint(x, y) {
     if (arguments.length < 2) throw new TypeError("Two coordinates required");
     return pointHits(this, x, y);
@@ -9121,8 +9179,11 @@ const __tilefinchObject = (() => {
   let motionInlineHintGeneration = 1,
     styleSheetGeneration = 1,
     motionInlineHintCheckedGeneration = 0,
-    motionInlineHintCached = false,
-    motionInlineHintScans = 0;
+    motionInlineHintCached = false;
+  //#if TEST_PROBES
+  /* Inline-hint scans, for the test census. */
+  let motionInlineHintScans = 0;
+  //#endif
   Object.defineProperty(__tilefinchRealmGlobal, "__tilefinchStyleSheetGeneration", {
     configurable: false,
     enumerable: false,
@@ -9267,7 +9328,9 @@ const __tilefinchObject = (() => {
     motionInlineHint = () => {
       if (motionInlineHintCheckedGeneration !== motionInlineHintGeneration) {
         motionInlineHintCached = false;
+        //#if TEST_PROBES
         motionInlineHintScans++;
+        //#endif
         motionInlineHintCached = motionInlineScan();
         motionInlineHintCheckedGeneration = motionInlineHintGeneration;
       }
@@ -9813,6 +9876,7 @@ const __tilefinchObject = (() => {
       null,
     );
   };
+  //#if TEST_PROBES
   /* Test-only counters, read by host tests and the lab's telemetry. Later
      modules add theirs when the census exists. */
   if (testProbes) {
@@ -9832,4 +9896,5 @@ const __tilefinchObject = (() => {
     });
     __tilefinchRealmGlobal.__tilefinchRootCensus = census;
   }
+  //#endif
 })();

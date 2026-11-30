@@ -45,6 +45,30 @@ void JS_SetPropertyFaultTraceLimit(JSRuntime *runtime, uint32_t limit);
 #define JS_RT_TEST_INSTRUMENTS 1
 #endif
 
+/* Which copy of the embedded bootstrap the generated files compile
+   (src/bootstrap/README.md): host and validation builds the authored
+   program, the shipping PSP build the one the generator stripped of its
+   test-probe regions. A host test defines TILEFINCH_BOOTSTRAP_SHIPPING_COPY
+   to compile the generated files as the shipping build does, and so does
+   the host build's shipping-copy twin (js_bootstrap_shipping_twin.c). A
+   PSP build must not: a validation EBOOT would then run the shipping copy
+   while its natives still publish __tilefinchTestProbes, which only the
+   full copy's hardening.js deletes. */
+#if defined(TILEFINCH_BOOTSTRAP_SHIPPING_COPY) && defined(__PSP__)
+#error "TILEFINCH_BOOTSTRAP_SHIPPING_COPY is for host tests; a PSP build selects its copy itself"
+#endif
+#if defined(JS_RT_TEST_INSTRUMENTS) \
+    && !defined(TILEFINCH_BOOTSTRAP_SHIPPING_COPY)
+#define TILEFINCH_BOOTSTRAP_TEST_PROBES 1
+#endif
+
+/* The name a generated bootstrap file gives each symbol it defines. The
+   host build's shipping-copy twin compiles the generated files a second
+   time under other names (js_bootstrap_shipping_twin.c). */
+#ifndef TILEFINCH_BOOTSTRAP_SYMBOL
+#define TILEFINCH_BOOTSTRAP_SYMBOL(name) name
+#endif
+
 /* The private-session XHR history (script_runtime_xhr_diagnostics) is host
    lab instrumentation; no PSP build has a reader for it. */
 #if !defined(__PSP__)
@@ -97,6 +121,18 @@ extern const uint32_t browser_bootstrap_atom_count;
 #include "bootstrap/sources.def"
 #undef BOOTSTRAP_DIAGNOSTIC
 #undef BOOTSTRAP_SOURCE
+
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+/* The shipping copy's module for one of the full copy's: `bytecode` (or,
+   for a module without bytecode, `source`) names the full copy's, and all
+   three are replaced by the shipping copy's. Unknown modules are left as
+   they are and the call returns false. */
+bool js_rt_bootstrap_shipping_twin(const char **source, size_t *length,
+                                   const BrowserBootstrapBytecode **bytecode);
+/* The shipping copy's atom table, which a realm restoring that copy pins in
+   place of browser_bootstrap_atom_table. */
+const unsigned char *js_rt_bootstrap_shipping_twin_atoms(size_t *length);
+#endif
 
 /*
  * Release PSP builds do not retain a second, authored copy of every
@@ -1160,6 +1196,7 @@ typedef struct DomBridge {
        scripts running now. document.write() with no insertion point is
        ignored while it is not zero. */
     uint16_t destructive_writes_ignored;
+    Canvas2DLimits canvas_2d;
     /* Canvas elements that have drawn pixels which are not origin-clean,
        each with its native pixel store, and the stores of ImageBitmaps that
        are not origin-clean. Natives that hand a canvas's pixels to script
@@ -1545,6 +1582,13 @@ struct ScriptRuntime {
     /* The bootstrap, eager and lazy, publishes its test-only probes. Off
        only when a host test asks for the shipping realm surface. */
     bool test_probes;
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+    /* The realm runs the shipping copy of the bootstrap
+       (ScriptRuntimeOptions.shipping_bootstrap_copy); the modules it
+       restored or compiled from that copy. */
+    bool shipping_bootstrap;
+    size_t shipping_bootstrap_modules;
+#endif
     /* Frame realm setups still to refuse (__tilefinchRefuseFrameSetups). */
     unsigned refused_frame_setups;
     /* A test's Web Crypto slice length in ns; 0 is SCRIPT_CRYPTO_SLICE_NS. */
@@ -2460,6 +2504,8 @@ void js_rt_bridge_note_canvas_mutation(DomBridge *bridge,
 JSValue js_canvas_commit_surface(JSContext *context,
                                  JSValueConst this_value,
                                  int argc, JSValueConst *argv);
+JSValue js_canvas_configured_limit(JSContext *context, JSValueConst this_value,
+                                   int argc, JSValueConst *argv);
 JSValue js_canvas_image_source(JSContext *context,
                                JSValueConst this_value,
                                int argc, JSValueConst *argv);

@@ -542,6 +542,17 @@ static NavigationParserCheckpointOutcome navigation_load_process_staged_body(
                 load->staged_body_offset = 0;
             }
         }
+    } else if (load->document_stream != NULL
+               && load->document_stream->preview_resting
+               && load->document_stream->style_prepare.phase
+                      == NAVIGATION_STYLE_PREPARE_IDLE) {
+        /* Nothing to feed: the parser is where the last feed left it, and
+           the reader may be waiting for a rest that has now ended. Not
+           while a stylesheet is being prepared across pumps (each such
+           pump feeds nothing): the sheet is not current until it is done,
+           and an attempt then would rebuild it whole in this pump,
+           cancelling the preparation. Feeds resume, and attempt, after. */
+        navigation_stream_try_pre_eof_preview(load->document_stream);
     }
     if (ok && load->staged_body_length == 0 && load->staged_stall) {
         ok = navigation_stream_stall(load->document_stream);
@@ -621,9 +632,10 @@ static bool navigation_load_initialize_document_stream(
              load->session->page.referrer_policy);
     /* Until the head's metadata resolves the page's own viewport, assume
        it follows the device width at the user's zoom. */
+    int device_height = load->session->device_viewport_height;
     if (!viewport_context_init(
-            &stream->viewport, load->viewport_width, 272,
-            load->viewport_width, 272)
+            &stream->viewport, load->viewport_width, device_height,
+            load->viewport_width, device_height)
         || !viewport_apply_page_zoom(
             &stream->viewport, navigation_page_zoom(load->session)))
         return false;

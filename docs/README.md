@@ -27,6 +27,8 @@ and maintainers. Tilefinch's documentation has three layers:
 - [Development](DEVELOPMENT.md): fast edit loop, presets, focused tests,
   generated-source workflow, source/target boundaries, and dependency
   acquisition.
+- [Core embedding example](../examples/core-embedder/README.md): an opt-in
+  non-PSP C consumer with a local HTML/CSS/JavaScript rendering smoke test.
 - [Security model](SECURITY_MODEL.md): canonical URLs, request context,
   redirects, cookies, cache identity, trace handling, and explicit
   omissions.

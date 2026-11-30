@@ -74,6 +74,20 @@
  *   cipher_setup's default stays PKCS#7.
  * None of these appears in the ClientHello, the verification path or the
  * serialized-session header. */
+/* MD5 and the sub-128-bit curves are likewise dispatch-kept:
+ * - MD5 is in no TLS 1.2/1.3 cipher suite, PRF, transcript hash or offered
+ *   signature algorithm, and the X.509 profile curl installs
+ *   (mbedtls_x509_crt_profile_next) accepts SHA-256 and above only. Nothing
+ *   in Tilefinch, Web Crypto included, asks for it; curl's own MD5 serves
+ *   Digest and NTLM, both compiled out (cmake/PspOwnedTransport.cmake).
+ * - The 192- and 224-bit curves are in neither the offered TLS group list
+ *   nor the X.509 profile. Keep secp256k1: it is not offered, but that
+ *   profile permits it for certificate-chain verification. */
+#undef MBEDTLS_MD5_C
+#undef MBEDTLS_ECP_DP_SECP192R1_ENABLED
+#undef MBEDTLS_ECP_DP_SECP224R1_ENABLED
+#undef MBEDTLS_ECP_DP_SECP192K1_ENABLED
+#undef MBEDTLS_ECP_DP_SECP224K1_ENABLED
 #undef MBEDTLS_GENPRIME
 #undef MBEDTLS_ECDSA_DETERMINISTIC
 #undef MBEDTLS_CMAC_C

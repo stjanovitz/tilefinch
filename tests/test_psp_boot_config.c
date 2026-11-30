@@ -110,6 +110,15 @@ static int test_game_audio_reference_selector(void)
     CHECK(!psp_boot_config_validate(&config, &invalid));
     CHECK(strcmp(invalid, "validation_swdec_present") == 0);
     config.validation_swdec_present = 0;
+    /* 1 pages down once at the first preview; 2 is the journeys' reader. */
+    config.validation_preview_scroll = 2;
+    CHECK(psp_boot_config_validate(&config, &invalid));
+    config.validation_preview_scroll = 3;
+    CHECK(!psp_boot_config_validate(&config, &invalid));
+    CHECK(strcmp(invalid, "validation_preview_scroll") == 0);
+    config.validation_preview_scroll = -1;
+    CHECK(!psp_boot_config_validate(&config, &invalid));
+    config.validation_preview_scroll = 0;
 
     /* Automation is any automation key away from its reset value: an input
        script counts as much as a trace replay (the missing-catalog offer
@@ -377,6 +386,38 @@ static int test_final_line_without_newline(void)
                            "validation_game_audio_reference=2\n") == 0);
     CHECK(!psp_boot_config_load(&config, path, capture_warning, &warning));
     CHECK(!psp_boot_config_validation_preconnect_disabled());
+    /* And the style rule index's tree-group A/B switch. */
+    warning = (WarningCapture) {0};
+    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
+    CHECK(write_text(path, "validation_rule_tree_groups=0\n") == 0);
+    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(psp_boot_config_validation_rule_tree_groups_disabled()
+          && warning.calls == 0);
+    CHECK(write_text(path, "network_profile=1\n") == 0);
+    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(psp_boot_config_validation_rule_tree_groups_disabled());
+    psp_boot_config_disable_automation(&config);
+    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
+    CHECK(write_text(path, "validation_rule_tree_groups=0\n"
+                           "validation_game_audio_reference=2\n") == 0);
+    CHECK(!psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
+    /* And the navigation slice's parser-progress A/B switch. */
+    warning = (WarningCapture) {0};
+    CHECK(!psp_boot_config_validation_slice_parser_progress_disabled());
+    CHECK(write_text(path, "validation_slice_parser_progress=0\n") == 0);
+    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(psp_boot_config_validation_slice_parser_progress_disabled()
+          && warning.calls == 0);
+    CHECK(write_text(path, "network_profile=1\n") == 0);
+    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(psp_boot_config_validation_slice_parser_progress_disabled());
+    psp_boot_config_disable_automation(&config);
+    CHECK(!psp_boot_config_validation_slice_parser_progress_disabled());
+    CHECK(write_text(path, "validation_slice_parser_progress=0\n"
+                           "validation_game_audio_reference=2\n") == 0);
+    CHECK(!psp_boot_config_load(&config, path, capture_warning, &warning));
+    CHECK(!psp_boot_config_validation_slice_parser_progress_disabled());
     warning = (WarningCapture) {0};
     psp_boot_config_defaults(&config);
 
@@ -731,6 +772,12 @@ int main(int argc, char **argv)
     config.validation_raster_fixture_auto = 1;
     CHECK(psp_boot_config_automation_requires_engine_first(&config));
     config.validation_raster_fixture_auto = 0;
+    config.validation_preview_scroll = 1;
+    CHECK(psp_boot_config_automation_requires_engine_first(&config));
+    /* The journeys' reader follows only loads under the input script. */
+    config.validation_preview_scroll = 2;
+    CHECK(!psp_boot_config_automation_requires_engine_first(&config));
+    config.validation_preview_scroll = 0;
     config.input_script[0] = '\0';
     config.interactive_validation_ticks = 0;
     config.validation_power_test_auto = 0;

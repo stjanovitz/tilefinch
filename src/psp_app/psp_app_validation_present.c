@@ -1507,6 +1507,47 @@ void psp_load_scroll_note_moved(void)
     psp_load_scroll_moved(&psp_load_scroll, now);
 }
 
+/* The perf journeys' reader during a load (validation_preview_scroll=2).
+   Timed presses race the preview policy: whether a press lands just before
+   or just after a body chunk's policy check decides how deep the next
+   extension goes, so one vsync moved a whole journey between modes. This
+   reader moves only at owner checkpoints, to the end of whatever preview is
+   painted, so where it stands at each policy check follows from the page's
+   own work order. The initial load is left alone: the script arms after
+   it. Each page moved counts as a load-scroll press that moved. */
+void psp_validation_follow_preview(BrowserEngine *engine)
+{
+    if (engine == NULL || !psp_input_script_running()) return;
+    BrowserProvisionalViewport viewport = {0};
+    unsigned moved = 0;
+    while (moved < 64u
+           && browser_engine_provisional_viewport(engine, &viewport)
+           && viewport.scroll_y < viewport.maximum_scroll_y) {
+        psp_load_scroll_note_press();
+        if (!browser_engine_scroll_provisional_page(engine, 1)) break;
+        psp_load_scroll_note_moved();
+        moved++;
+    }
+    if (moved == 0) return;
+    (void) browser_engine_provisional_viewport(engine, &viewport);
+    printf("tilefinch-preview-validation: follow pages=%u y=%d/%d "
+           "content-end=%d\n", moved, viewport.scroll_y,
+           viewport.maximum_scroll_y, viewport.content_end_y);
+}
+
+/* The same journeys' deferred images (validation_preview_scroll=2). An
+   image job admits a batch's requests one at a time, and a queued press
+   ends the batch at the next request: a press landing between the two
+   requests of a pair left the second image for a later job, ranked after
+   the press had scrolled, so one press-to-pump race moved the journey
+   between one relayout and two. Here admission does not yield to queued
+   input, so a batch is what the page ranked and the scheduler can take.
+   The press is served when the admitting pump returns. */
+bool psp_validation_paces_image_admission(void)
+{
+    return psp_validation_preview_scroll == 2 && psp_input_script_running();
+}
+
 /* A load-relative time in ms, or "never" for 0. */
 static const char *psp_load_ms_text(char *text, size_t size, uint64_t us)
 {

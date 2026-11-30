@@ -19,6 +19,7 @@
 
 #include "tilefinch/platform.h"
 #include "tilefinch/url.h"
+#include "diagnostic_trace.h"
 
 #define STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES 256u
 /* The getComputedStyle lease is retained for the page's lifetime, unlike
@@ -405,9 +406,23 @@ static int compare_rules(const void *left, const void *right)
     return 0;
 }
 
+/* Frees Stylesheet.shadow_carriers once neither index numbers groups by
+   it: a rebuilt table could rank the carriers differently. */
+static void stylesheet_release_shadow_carriers(Stylesheet *sheet)
+{
+    if (sheet->rule_index_groups != NULL || sheet->custom_rule_index_ready)
+        return;
+    budget_free(sheet->budget, (void *) sheet->shadow_carriers);
+    sheet->shadow_carriers = NULL;
+    sheet->shadow_carrier_count = 0;
+    sheet->shadow_carrier_bytes = 0;
+}
+
 void stylesheet_drop_rule_index(Stylesheet *sheet)
 {
     if (sheet == NULL || sheet->budget == NULL) return;
+    budget_free(sheet->budget, sheet->rule_index_groups);
+    sheet->rule_index_groups = NULL;
     budget_free(sheet->budget, sheet->rule_index_buckets);
     budget_free(sheet->budget, sheet->rule_index_slots);
     budget_free(sheet->budget, sheet->rule_index_entries);
@@ -433,6 +448,7 @@ void stylesheet_drop_rule_index(Stylesheet *sheet)
     sheet->rule_index_attempted = false;
     sheet->rule_ancestor_filter_active = false;
     sheet->rule_index_scoped_split = false;
+    stylesheet_release_shadow_carriers(sheet);
 }
 
 static StyleTokenBloom style_selector_compound_bloom(
@@ -2014,14 +2030,12 @@ void stylesheet_drop_custom_rule_index(Stylesheet *sheet)
     sheet->custom_rule_index = NULL;
     sheet->custom_rule_index_count = 0;
     sheet->custom_rule_index_bytes = 0;
-    budget_free(sheet->budget, (void *) sheet->custom_rule_index_carriers);
-    sheet->custom_rule_index_carriers = NULL;
-    sheet->custom_rule_index_carrier_count = 0;
     budget_free(sheet->budget, sheet->retained_gate);
     sheet->retained_gate = NULL;
     sheet->retained_gate_keyless = 0;
     sheet->custom_rule_index_ready = false;
     sheet->custom_rule_index_attempted = false;
+    stylesheet_release_shadow_carriers(sheet);
 }
 
 static void stylesheet_suffix_state_begin(Stylesheet *sheet)
@@ -2265,34 +2279,35 @@ void style_retained_gate_end(const Stylesheet *sheet,
         sheet->resolve_scratch->retained_gate = previous;
 }
 
-static int compare_custom_rule_carriers(const void *left, const void *right)
+static int compare_shadow_carriers(const void *left, const void *right)
 {
     uintptr_t a = (uintptr_t) *(const lxb_dom_node_t *const *) left;
     uintptr_t b = (uintptr_t) *(const lxb_dom_node_t *const *) right;
     return a == b ? 0 : a < b ? -1 : 1;
 }
 
-/* Builds Stylesheet.custom_rule_index_carriers from the shadow-tree
-   <style> scopes. Without it (no scope, or a refused allocation) every
-   rule keeps group 0 and lookups scan them all, as before the groups. */
-static void stylesheet_prepare_custom_rule_carriers(Stylesheet *sheet)
+/* Builds Stylesheet.shadow_carriers from the shadow-tree <style> scopes,
+   unless an index already did. Without it (no scope, or a refused
+   allocation) every rule keeps group 0 and lookups scan them all, as
+   before the groups. */
+static void stylesheet_prepare_shadow_carriers(Stylesheet *sheet)
 {
     size_t scopes = sheet->scopes.shadow_scope_count;
-    if (scopes == 0) return;
+    if (scopes == 0 || sheet->shadow_carriers != NULL) return;
     const lxb_dom_node_t **carriers = budget_malloc(
         sheet->budget, scopes * sizeof(*carriers));
     if (carriers == NULL) return;
     for (size_t i = 0; i < scopes; i++)
         carriers[i] = sheet->scopes.shadow_scopes[i].carrier;
-    qsort(carriers, scopes, sizeof(*carriers), compare_custom_rule_carriers);
+    qsort(carriers, scopes, sizeof(*carriers), compare_shadow_carriers);
     size_t distinct = 0;
     for (size_t i = 0; i < scopes; i++) {
         if (distinct == 0 || carriers[distinct - 1u] != carriers[i])
             carriers[distinct++] = carriers[i];
     }
-    sheet->custom_rule_index_carriers = carriers;
-    sheet->custom_rule_index_carrier_count = distinct;
-    sheet->custom_rule_index_bytes += scopes * sizeof(*carriers);
+    sheet->shadow_carriers = carriers;
+    sheet->shadow_carrier_count = distinct;
+    sheet->shadow_carrier_bytes = scopes * sizeof(*carriers);
 }
 
 static void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
@@ -2316,7 +2331,7 @@ static void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
     uint64_t shadow_only = sheet->scopes.adopted_scopes_failed
         ? 0 : sheet->scopes.adopted_shadow_only_mask;
     sheet->custom_rule_index_bytes = 0;
-    stylesheet_prepare_custom_rule_carriers(sheet);
+    stylesheet_prepare_shadow_carriers(sheet);
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
         const StyleCustomRule *rule = &sheet->custom_rules[i];
         /* Retained rules pack declaration order in the low eight bits. */
@@ -2338,7 +2353,7 @@ static void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
         }
         /* A rule of a sheet only shadow roots adopt is admitted by its
            adopting roots, not a <style>'s tree; it stays in group 0. */
-        uint32_t group = scoped ? 0 : custom_rule_carrier_group(
+        uint32_t group = scoped ? 0 : style_shadow_carrier_group(
             sheet, style_shadow_scope_carrier(sheet, rule->order >> 8));
         entries[i] = (StyleCustomRuleIndexEntry) {
             .key = (hash & ~STYLE_CUSTOM_KEY_GROUP_MASK) | group,
@@ -2715,7 +2730,8 @@ static void stylesheet_compact_storage(Stylesheet *sheet)
 typedef struct {
     Stylesheet *sheet;
     uint32_t rule;
-    bool scoped;
+    /* Filed in the bucket's tail (StyleRuleIndexBucket.unscoped). */
+    bool tail;
     bool failed;
     size_t limit;
     size_t used;
@@ -2751,7 +2767,7 @@ static bool style_rule_option_count(void *context, SelectorType type,
         if (bucket->representative == STYLE_RULE_INDEX_EMPTY)
             bucket->representative = file->rule;
         bucket->count++;
-        if (!file->scoped) bucket->unscoped++;
+        if (!file->tail) bucket->unscoped++;
     }
     return file->failed;
 }
@@ -2767,6 +2783,93 @@ static bool style_rule_option_fill(void *context, SelectorType type,
         else file->sheet->rule_index_entries[bucket->first++] = file->rule;
     }
     return file->failed;
+}
+
+/* Same-binary A/B switch for host and PSP validation builds:
+   TILEFINCH_RULE_INDEX_TREE_GROUPS=0 files every shadow-tree <style> rule
+   with the document's rules, as before the tree groups. A shipping build
+   always groups. */
+static bool stylesheet_rule_tree_groups_enabled(void)
+{
+#if TILEFINCH_LAB_ENVIRONMENT
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value =
+            tilefinch_lab_getenv("TILEFINCH_RULE_INDEX_TREE_GROUPS");
+        enabled = value == NULL || strcmp(value, "0") != 0;
+    }
+    return enabled != 0;
+#else
+    return true;
+#endif
+}
+
+/* Builds Stylesheet.rule_index_groups for a sheet with a shadow tree's
+   <style>. Without it (none, too many rules, or a refused allocation)
+   every rule keeps group 0, as before the groups. */
+static void stylesheet_prepare_rule_groups(Stylesheet *sheet)
+{
+    _Static_assert(STYLE_SHADOW_SCOPE_LIMIT <= UINT16_MAX
+                   && STYLE_SHADOW_SCOPE_LIMIT
+                      < (UINT32_C(1) << (32u - STYLE_RULE_TREE_GROUP_INDEX_BITS)),
+                   "every tree group fits its uint16_t and the packed sort key");
+    if (sheet->scopes.shadow_scope_count == 0
+        || sheet->count >= STYLE_RULE_TREE_GROUP_RULE_LIMIT
+        || !stylesheet_rule_tree_groups_enabled()) return;
+    stylesheet_prepare_shadow_carriers(sheet);
+    if (sheet->shadow_carrier_count == 0) return;
+    uint16_t *groups = budget_calloc(sheet->budget, sheet->count,
+                                     sizeof(*groups));
+    if (groups == NULL) {
+        stylesheet_release_shadow_carriers(sheet);
+        return;
+    }
+    uint64_t shadow_only = sheet->scopes.adopted_scopes_failed
+        ? 0 : sheet->scopes.adopted_shadow_only_mask;
+    bool grouped = false;
+    for (size_t i = 0; i < sheet->count; i++) {
+        const StyleRule *rule = &sheet->rules[i];
+        /* A rule of a sheet only shadow roots adopt is admitted by its
+           adopting roots, not a <style>'s tree; it stays in group 0. */
+        if (shadow_only != 0
+            && (style_adopted_source_bit(sheet, rule->order) & shadow_only)
+                != 0) continue;
+        groups[i] = (uint16_t) style_shadow_carrier_group(
+            sheet, style_shadow_scope_carrier(sheet, rule->order));
+        if (groups[i] != 0) grouped = true;
+    }
+    if (!grouped) {
+        budget_free(sheet->budget, groups);
+        stylesheet_release_shadow_carriers(sheet);
+        return;
+    }
+    sheet->rule_index_groups = groups;
+}
+
+static int compare_rule_tail_keys(const void *left, const void *right)
+{
+    uint32_t a = *(const uint32_t *) left, b = *(const uint32_t *) right;
+    return a == b ? 0 : a < b ? -1 : 1;
+}
+
+/* Sorts the entries [begin, end), ascending by rule index, by (tree group,
+   rule index): group 0 (adopted-scoped rules) stays first. */
+static void stylesheet_sort_rule_tail(Stylesheet *sheet, uint32_t begin,
+                                      uint32_t end)
+{
+    uint32_t *entries = sheet->rule_index_entries;
+    const uint16_t *groups = sheet->rule_index_groups;
+    bool grouped = false;
+    for (uint32_t i = begin; !grouped && i < end; i++)
+        grouped = groups[entries[i]] != 0;
+    if (!grouped || end - begin < 2u) return;
+    for (uint32_t i = begin; i < end; i++)
+        entries[i] |= (uint32_t) groups[entries[i]]
+            << STYLE_RULE_TREE_GROUP_INDEX_BITS;
+    qsort(entries + begin, end - begin, sizeof(*entries),
+          compare_rule_tail_keys);
+    for (uint32_t i = begin; i < end; i++)
+        entries[i] &= STYLE_RULE_TREE_GROUP_RULE_LIMIT - 1u;
 }
 
 size_t stylesheet_rules_tested_per_element(Stylesheet *sheet)
@@ -2833,6 +2936,10 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     uint64_t shadow_only = sheet->scopes.adopted_scopes_failed
         ? 0 : sheet->scopes.adopted_shadow_only_mask;
     sheet->rule_index_scoped_split = false;
+    /* Rules of shadow trees' <style>s go there too, and are then sorted
+       by tree (stylesheet_sort_rule_tail). */
+    stylesheet_prepare_rule_groups(sheet);
+    const uint16_t *groups = sheet->rule_index_groups;
     _Static_assert(PSEUDO_NONE == 0 && PSEUDO_BEFORE == 1 && PSEUDO_AFTER == 2
                    && PSEUDO_PLACEHOLDER == 3 && PSEUDO_COUNT == 4,
                    "rule-index partitions must cover every pseudo element");
@@ -2847,13 +2954,14 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             && (style_adopted_source_bit(sheet, rule->order)
                 & shadow_only) != 0;
         if (scoped) sheet->rule_index_scoped_split = true;
+        bool tail = scoped || (groups != NULL && groups[i] != 0);
         SelectorType key_type = SELECTOR_TAG;
         size_t length = 0;
         const char *fast_key = style_rule_index_key(
             rule, key_scratch, &key_type, &length);
         if (fast_key == NULL && !rule->has_fast_key) {
             StyleRuleOptionFile file = {
-                .sheet = sheet, .rule = (uint32_t) i, .scoped = scoped
+                .sheet = sheet, .rule = (uint32_t) i, .tail = tail
             };
             if (style_rule_index_option_keys(rule, NULL, NULL) != 0) {
                 (void) style_rule_index_option_keys(
@@ -2868,7 +2976,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             }
             universal_count++;
             universal_counts[rule->pseudo]++;
-            if (scoped) universal_scoped[rule->pseudo]++;
+            if (tail) universal_scoped[rule->pseudo]++;
             continue;
         }
         if (fast_key == NULL) {
@@ -2889,7 +2997,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             bucket->representative = (uint32_t) i;
         }
         bucket->count++;
-        if (!scoped) bucket->unscoped++;
+        if (!tail) bucket->unscoped++;
     }
     size_t entry_count = sheet->count + option_entries;
     if (option_entries != 0) {
@@ -2927,23 +3035,25 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             sheet->rule_index_universal_ends[i] - universal_scoped[i];
         universal_scoped_at[i] = sheet->rule_index_universal_unscoped_ends[i];
     }
-    /* Unscoped rules first, then scoped ones, each pass ascending. A
-       bucket's `first` serves as its cursor and is moved back after. */
+    /* Unscoped rules first, then the tail (scoped and grouped ones), each
+       pass ascending. A bucket's `first` serves as its cursor and is moved
+       back after. */
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < sheet->count; i++) {
             const StyleRule *rule = &sheet->rules[i];
-            bool scoped = sheet->rule_index_scoped_split
-                && (style_adopted_source_bit(sheet, rule->order)
-                    & shadow_only) != 0;
+            bool tail = (sheet->rule_index_scoped_split
+                         && (style_adopted_source_bit(sheet, rule->order)
+                             & shadow_only) != 0)
+                || (groups != NULL && groups[i] != 0);
             SelectorType key_type = SELECTOR_TAG;
             size_t key_length = 0;
             const char *fast_key = style_rule_index_key(
                 rule, key_scratch, &key_type, &key_length);
             if (fast_key == NULL && !rule->has_fast_key
                 && style_rule_index_option_keys(rule, NULL, NULL) != 0) {
-                if (scoped != (pass == 1)) continue;
+                if (tail != (pass == 1)) continue;
                 StyleRuleOptionFile file = {
-                    .sheet = sheet, .rule = (uint32_t) i, .scoped = scoped,
+                    .sheet = sheet, .rule = (uint32_t) i, .tail = tail,
                     .limit = entry_count
                 };
                 (void) style_rule_index_option_keys(
@@ -2957,12 +3067,12 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             }
             if (fast_key == NULL && !rule->has_fast_key) {
                 if (pass == 0)
-                    entries[scoped ? universal_scoped_at[rule->pseudo]++
-                                   : universal_at[rule->pseudo]++] =
+                    entries[tail ? universal_scoped_at[rule->pseudo]++
+                                 : universal_at[rule->pseudo]++] =
                         (uint32_t) i;
                 continue;
             }
-            if (scoped != (pass == 1)) continue;
+            if (tail != (pass == 1)) continue;
             StyleRuleIndexBucket *bucket = fast_key == NULL ? NULL
                 : style_rule_find_bucket(
                       sheet, key_type, fast_key, key_length, false,
@@ -2978,11 +3088,24 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     for (size_t i = 0; i < sheet->rule_index_payload_count; i++) {
         sheet->rule_index_buckets[i].first -= sheet->rule_index_buckets[i].count;
     }
+    if (groups != NULL) {
+        for (size_t i = 0; i < sheet->rule_index_payload_count; i++) {
+            const StyleRuleIndexBucket *bucket = &sheet->rule_index_buckets[i];
+            stylesheet_sort_rule_tail(sheet, bucket->first + bucket->unscoped,
+                                      bucket->first + bucket->count);
+        }
+        for (size_t i = 0; i < PSEUDO_COUNT; i++)
+            stylesheet_sort_rule_tail(
+                sheet, sheet->rule_index_universal_unscoped_ends[i],
+                sheet->rule_index_universal_ends[i]);
+    }
     sheet->rule_index_universal_count = universal_count;
     sheet->rule_index_bytes = bucket_count * sizeof(*slots)
                               + sheet->rule_index_payload_capacity
                                 * sizeof(*sheet->rule_index_buckets)
-                              + entry_count * sizeof(*entries);
+                              + entry_count * sizeof(*entries)
+                              + (groups == NULL ? 0
+                                 : sheet->count * sizeof(*groups));
     stylesheet_prepare_rule_filters(sheet);
     sheet->rule_index_ready = true;
 }
@@ -6356,8 +6479,7 @@ void stylesheet_destroy(Stylesheet *sheet)
         budget_free(sheet->budget, sheet->grid_areas);
         budget_free(sheet->budget, sheet->border_color_sets);
         budget_free(sheet->budget, sheet->custom_rule_index);
-        budget_free(sheet->budget,
-                    (void *) sheet->custom_rule_index_carriers);
+        budget_free(sheet->budget, (void *) sheet->shadow_carriers);
         budget_free(sheet->budget, sheet->retained_gate);
         budget_free(sheet->budget, sheet->svg_raster_tokens);
         stylesheet_identity_tests_free(sheet);
@@ -6371,6 +6493,7 @@ void stylesheet_destroy(Stylesheet *sheet)
         budget_free(sheet->budget, sheet->rule_index_buckets);
         budget_free(sheet->budget, sheet->rule_index_slots);
         budget_free(sheet->budget, sheet->rule_index_entries);
+        budget_free(sheet->budget, sheet->rule_index_groups);
         budget_free(sheet->budget, sheet->rule_filters);
         budget_free(sheet->budget, sheet->rule_relational_tokens);
         budget_free(sheet->budget, sheet->rule_ancestor_tokens);

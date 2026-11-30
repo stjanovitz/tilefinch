@@ -162,13 +162,35 @@ tails move a few percent with emulated-thread interleaving, so they get
 10-15%, with a small absolute floor.
 
 A few scroll tails repeat exactly for one build but move by whole frames
-whenever unrelated code shifts the emulated threads' interleaving: every
-`scroll.*` row of `article-scroll-during-load` and `www-reddit-load`, and
-`press-during-preview`'s `scroll.complete_p95_ms`. Those rows keep their
-value and carry a wider tolerance instead: the largest value measured on any
-build from 0.1.53 to the re-baseline, less the baseline, plus one 60 Hz frame
-(16.7 ms). A rise inside that band is the known spread; one past it is a
-regression like any other.
+whenever unrelated code shifts the emulated threads' interleaving or the
+heap's placement: every `scroll.*` row of `www-reddit-load`, and the
+post-load scroll tails of the two follow-load journeys
+(`article-scroll-during-load`'s first-visible and complete percentiles and
+maxima, `press-during-preview`'s maxima and its one-sample
+`preview_first_visible` rows). Those rows keep their value and
+carry a wider tolerance instead: the largest value measured on any build
+from 0.1.53 to the re-baseline, less the baseline, plus one 60 Hz frame
+(16.7 ms). For the follow-load journeys, which were re-defined later, that
+maximum is over two builds and clocks of 109-113 MHz. A rise inside that
+band is the known spread; one past it is a regression like any other.
+
+The heap starts after the binary, so a change in binary size moves it. The
+same work then takes a fraction of a percent more or less emulated time.
+The press scripts wait by counting loop frames (`wait-live` in
+`tests/input-scripts/scroll-follow-load-live.txt`), so a press can land on
+the other side of a pause that only trace replay has, while it parses
+replay metadata. The next press can then supersede it, and the first is
+measured as a replacement. Some rows move this way and keep their recorded
+tolerance: `article-scroll-during-load`'s `scroll.preview_first_visible_*`
+rows, which flip between two values more than that tolerance apart, and
+`www-reddit-load`'s `ui.compose_max_us`. A rise past the limit on these rows
+is judged with the pad check. Add an unused, uninitialized 256-byte array at
+file scope in one source file, so it lands in `.bss`, and change no code.
+Keep it with `-Wl,--undefined=<name>` in the link flags, since the PSP link
+drops unreferenced sections. That moves the heap by 0x100. Rebuild the
+validation EBOOT and run the journey with `--runs 2`. If the pad alone moves
+the row by about as much as the rise, the rise is heap placement, not a
+regression.
 
 The journeys run offline (see
 [the PPSSPP runner](INPUT_SCRIPT_REFERENCE.md#ppsspp)): every run records
@@ -298,8 +320,40 @@ the URL finds none.
 22:00. `www-reddit-load`'s initial load is the site's challenge page; the
 page itself is the `follow` load. `ia-search` runs the page's scripts at
 111 MHz and pins its whole-sheet rebuilds (`sheets.p3.full_relayouts`).
-`press-during-preview` is `scroll-during-load-live` on the PSP capture:
-R presses every 0.6 s through a reload, drawn first on the load preview.
+`article-scroll-during-load` and `press-during-preview` run
+`scroll-follow-load-live` with `validation_preview_scroll=2`, on the
+search-URL capture and the PSP capture. Square reloads the article. During
+the reload a validation-only reader pages each painted preview down to its
+end at the next owner checkpoint (`tilefinch-preview-validation: follow`
+lines; each page counts as a load-scroll press that moved). R presses every
+0.6 s then start on the first frame after the reload commits
+(`@page-committed`) and run to the step limit.
+
+The traces were captured with `scroll-during-load-live`, whose R presses
+every 0.6 s also run through the load. Those made the follow load bimodal:
+whether a press reached the owner just before or just after a body chunk's
+preview-policy check decided how deep the next extension went, and every
+later extension followed from that. One vsync, a clock change of 1 MHz or
+an unrelated code change moved a run between modes. The owner reader is
+where it is at every policy check because of the page's own work order, not
+the build's timing. It stands at the end of each preview, so the policy
+extends as soon as each extension's rest has passed
+(`PREVIEW_POLICY_EXTENSION_REST` in `include/tilefinch/preview_policy.h`);
+that cost is part of these journeys' load times. The rest is measured on
+the clock, so a change in what one layout costs can move where the
+extensions fall. Screens the capture's reader never reached can ask for images
+the trace does not hold; they fail the same way on every run.
+
+The R presses after the commit raced the deferred images the same way. An
+image job admits its requests one at a time, and a queued press ends the
+batch at the next request. A press landing between the two requests of a
+pair left the second image to a later job, ranked after the press had
+scrolled, and that later image's arrival cost a second full relayout. On
+the article journey 96 inert bytes of `.text` or 2 MHz moved a run between
+one relayout and two. Under `validation_preview_scroll=2` image admission
+does not yield to queued input (`psp_validation_paces_image_admission`), so
+each batch is what the page ranked and the scheduler could take; the press
+is served when the admitting pump returns.
 
 The `youtube-bbb` trace is a PSP capture of the `youtube-bbb` scenario. It has
 19 records:

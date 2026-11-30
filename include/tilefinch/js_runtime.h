@@ -7,6 +7,7 @@
 
 #include "tilefinch/page_dialog.h"
 #include "tilefinch/budget.h"
+#include "tilefinch/canvas_limits.h"
 #include "tilefinch/document.h"
 #include "tilefinch/gamepad.h"
 #include "tilefinch/session.h"
@@ -1340,6 +1341,7 @@ typedef struct {
     const Stylesheet *stylesheet;
     ViewportContext viewport;
     ScriptExecutionPolicy execution_policy;
+    Canvas2DLimits canvas_2d;
     /* Zero selects the bounded standalone defaults. Navigation supplies the
        same limits used by its parser-oriented document script pipeline. */
     size_t maximum_scripts;
@@ -1356,6 +1358,11 @@ typedef struct {
     /* Host-test seam: build the realm without the bootstrap's test-only
        probes, as the shipping PSP build always does. Ignored there. */
     bool omit_test_probes;
+    /* Host-test seam: build the realm from the shipping PSP build's copy of
+       the bootstrap, without its test-probe regions (src/bootstrap/
+       README.md), and without the probes, as omit_test_probes. Only host
+       builds with the test suite enabled carry this copy. */
+    bool shipping_bootstrap_copy;
     /* Build the realm without the interface snapshot: the browser's own
        script then reads the built-ins as the page left them. Host tests
        that inject a fault by replacing a built-in set it; the PSP app's
@@ -1433,6 +1440,9 @@ bool script_runtime_private_outcome_classifier(
     ScriptRuntime *runtime, const char *source, size_t length);
 /* Explicit local diagnostic sampling only: bounded 13-bit stage masks. */
 unsigned script_runtime_private_probe(ScriptRuntime *runtime, bool failures);
+/* The bootstrap modules a realm built with shipping_bootstrap_copy took
+   from the shipping copy; 0 for any other realm. */
+size_t script_runtime_shipping_bootstrap_modules(const ScriptRuntime *runtime);
 #endif
 
 typedef struct {
@@ -1490,6 +1500,13 @@ typedef enum {
 size_t script_runtime_collect_and_trim_phase(
     ScriptRuntime *runtime, ScriptRuntimeCollectPhase phase);
 size_t script_runtime_collect_and_trim(ScriptRuntime *runtime);
+/* For a boundary that collects only in case garbage is waiting: collect and
+   trim once the realm has allocated an amortized step since its last
+   collection, so a second boundary soon after the first does not mark the
+   same graph again. When no collection is due it still returns the pool's
+   cached free blocks to the page Budget. Returns the bytes collect-and-trim
+   or the pool trim released. */
+size_t script_runtime_collect_and_trim_when_due(ScriptRuntime *runtime);
 /* An idle realm gives its garbage back to the page Budget for another realm
    of the page: once its heap has grown an amortized step since its last
    collection, one collection and then its cached pool blocks. Returns the

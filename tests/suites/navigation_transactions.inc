@@ -1558,13 +1558,19 @@ static bool test_hidden_frame_snapshot_drawn_when_shown(void)
         " src='https://frame-hidden.test/child.html'></iframe></body>";
     static const char child[] =
         "<!doctype html><body style='margin:0;background:#0000ff'>"
-        "<p>Child</p><script>window.seen=innerWidth+':'+innerHeight"
-        "</script></body>";
+        "<p>Child</p><img id=eager src='data:image/svg+xml,"
+        "%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%222%22 "
+        "height=%222%22/%3E'>"
+        "<script>window.seen=innerWidth+':'+innerHeight</script></body>";
     Budget budget;
     bool lexbor_installed = false;
     NavigationSession navigation = {0};
     bool ready = frame_oom_session_init(&budget, &navigation,
                                         &lexbor_installed);
+    if (ready)
+        navigation_enable_external_resources(&navigation,
+            4, 64 * 1024, 16 * 1024, 8, 256 * 1024, 64 * 1024, 128 * 1024,
+            1000);
     uint64_t generation = ready ? navigation_begin(&navigation) : 0;
     bool committed = ready && navigation_commit_html(
         &navigation, generation, "https://frame-hidden.test/", html,
@@ -1596,7 +1602,12 @@ static bool test_hidden_frame_snapshot_drawn_when_shown(void)
         && navigation_test_frame_presentation(frame, NULL, NULL,
                                               &drawn_hidden)
         && drawn_hidden && images_find_node(&navigation.page.images, frame->element) == NULL;
-    bool shown_script = still_hidden && script_runtime_evaluate_diagnostic(
+    bool eager = still_hidden && script_runtime_evaluate_diagnostic(
+        frame->runtime,
+        "globalThis.pocSummary=String(document.getElementById('eager').naturalWidth)",
+        "frame-hidden-eager-image", &probe)
+        && strcmp(probe.summary, "2") == 0;
+    bool shown_script = eager && script_runtime_evaluate_diagnostic(
         navigation.page.runtime,
         "document.getElementById('f').style.display='block'",
         "frame-hidden-show", &probe);
@@ -1623,9 +1634,9 @@ static bool test_hidden_frame_snapshot_drawn_when_shown(void)
         && strcmp(probe.summary, "200:100") == 0;
     if (!resized)
         fprintf(stderr, "hidden frame: committed=%d completed=%d hidden=%d "
-                "viewport=%d still=%d shown=%d drawn=%d painted=%d "
+                "viewport=%d still=%d eager=%d shown=%d drawn=%d painted=%d "
                 "resized=%d summary=%s\n", committed, completed, hidden,
-                viewport, still_hidden, shown_script, drawn, painted,
+                viewport, still_hidden, eager, shown_script, drawn, painted,
                 resized, probe.summary);
     bool clean = frame_oom_session_clean(&budget, &navigation, ready,
                                          lexbor_installed);

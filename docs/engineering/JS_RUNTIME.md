@@ -46,7 +46,9 @@ realm, so `instanceof` and brand checks hold there. IndexedDB is the
 owner's implementation behind an `IDBFactory` of the worker's own, which
 builds every value and key its connections read (cursor keys, `getKey`,
 `getAllKeys`, the key `add` and `put` return) with the worker's
-constructors. Only the Worker module makes such a factory, from the
+constructors. In the worker, the owner's IndexedDB objects are instances
+of the worker's `IDBRequest`, `IDBDatabase` and the other IndexedDB
+interfaces. Only the Worker module makes such a factory, from the
 constructors it captured when it made the realm, through the bootstrap's
 private share (platform.js passes on the maker the IndexedDB module hands
 it); `new IDBFactory()` takes no constructors, and the Worker module never
@@ -132,10 +134,17 @@ delayed import retries check that the worker is still active.
 *Timers* (`setTimeout` and `setInterval`, in pages and workers alike) run the
 HTML timer algorithm, with a nesting level inherited from the scheduling
 timer and the 4 ms clamp beyond the fifth level, for intervals and mixed
-chains too. *Platform tasks* (IndexedDB steps, promise-returning platform
-operations, performance-observer delivery, worker and `MessagePort` messages)
-share the bounded queue and quota but never enter the timer algorithm, so a
-page's timer chain can neither delay browser bookkeeping nor be reset by it.
+chains too. *Platform tasks* (promise-returning platform operations,
+performance-observer delivery, worker and `MessagePort` messages) share the
+bounded queue and quota but never enter the timer algorithm, so a page's
+timer chain can neither delay browser bookkeeping nor be reset by it.
+IndexedDB keeps its steps in a FIFO of its own, each still its own task,
+and holds one timer from a slot reserved above the page's 128, so neither
+the number of requests in flight nor a page that fills the table refuses a
+request. When neither that timer nor a checkpoint continuation can be
+armed, the queued steps run at once, in order, and a new request is
+refused with `QuotaExceededError`, so no accepted request waits for a turn
+that never comes.
 
 Each runtime advance moves the timer and animation-frame clock by the real
 time since the previous advance, at most one 16 ms tick, so a faster loop
@@ -705,17 +714,53 @@ bootstrap.
 
 ### WeakMap cycles and namespace mirrors
 
-WeakMap values must not retain their own keys, because this collector cannot
-reclaim that ephemeron cycle. Attr and NamedNodeMap caches and generic
-EventTarget listener tables therefore live in a private field on their owning
-node or target, so dropping the whole graph permits ordinary cycle
-collection. Namespace mirrors are the exception. `setAttributeNS`, and
-`setAttribute` on a non-HTML element, record the attribute's namespace,
-prefix and qualified name as written in a WeakMap keyed by the element,
-because the native attribute is written through by qualified name alone and
-keeps no namespace or prefix. Each record names its element, so an element
-with a nonempty mirror keeps its wrapper until the realm ends; storing that
-data natively would remove the cycle.
+A WeakMap entry is an ephemeron: the collector keeps its value only while
+both the map and the key are reachable without it (the
+`weak-map-ephemerons` engine layer). A value that refers back to its key,
+directly or through another WeakMap, therefore no longer keeps the key alive.
+Collection scans a live map's values whose keys it has not yet reached last,
+after everything else, and repeats until no further key becomes live; a value
+whose key stays unreached is let go, and its entry is deleted at the next
+collection. A chain whose keys are reached only through earlier values (a
+linked list kept in WeakMap values and built by prepending) would make one
+key live per repeat, each revisiting every deferred value. After eight
+repeats, the collector indexes deferred records across all maps by key
+address. It walks a fixed-width address path for each newly live key,
+plus any entries sharing that key; it does not probe each map per key.
+The index borrows deferred records' hash and backward links, uses no
+allocation, and restores those links before finalization. The short
+rounds avoid building it for ordinary collections. Host tests count key
+walks and restoration work, including many maps and duplicate keys.
+
+Bootstrap state that refers back to its owner still lives in a private field
+on the owner where the owner is a bootstrap class: Event and its subclasses
+(the target and path, an ErrorEvent's error, a MessageEvent's data, a
+PopStateEvent's state), Attr and NamedNodeMap caches, generic EventTarget
+listener tables, IDBRequest, a KeyframeEffect's clock and an `Intl` polyfill
+formatter's bound `format`. A field costs one property slot and is freed by
+ordinary cycle collection as soon as the group is unreachable, where an
+entry costs a map record and a weak reference and its key's structure is
+released only at the collection after. Namespace mirrors use a WeakMap:
+`setAttributeNS`, and `setAttribute` on a non-HTML element, record the
+attribute's namespace, prefix and qualified name as written in a WeakMap
+keyed by the element, because the native attribute is written through by
+qualified name alone and keeps no namespace or prefix. Each record names its
+element; the record and the element are freed together once nothing else
+reaches the element.
+
+## XML in scripts
+
+`DOMParser` accepts bounded XML 1.0 in `text/xml`, `application/xml`, and
+`application/xhtml+xml`. The detached document keeps element and attribute case,
+namespace bindings, and text, comment, CDATA, and processing-instruction nodes.
+An external doctype ID is recorded as metadata only. No DTD is fetched, and
+internal subsets and custom entities are unsupported.
+
+Malformed or structurally oversized XML returns a `parsererror` document. The
+source is limited to 256 Ki UTF-16 code units, with at most 256 nested elements,
+4,096 nodes, 128 top-level nodes, 128 attributes on one element, and 8,192
+attributes in total. An oversized source throws before parsing. The separate
+native SVG path still uses the rendering DOM.
 
 ## DOM handle table
 

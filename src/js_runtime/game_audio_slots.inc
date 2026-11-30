@@ -2741,8 +2741,12 @@ static bool audio_slots_initialize(ScriptRuntime *host)
         okay = JS_DefinePropertyValueStr(ctx, cap, methods[i].name, function, 0) >= 0;
     }
     if (okay) {
-        JSValue code = JS_ReadObject(ctx, browser_bootstrap_game_audio_slots_bytecode.data,
-                                     browser_bootstrap_game_audio_slots_bytecode.bytecode_length,
+        const BrowserBootstrapBytecode *slots = &browser_bootstrap_game_audio_slots_bytecode;
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+        if (host->shipping_bootstrap && js_rt_bootstrap_shipping_twin(NULL, NULL, &slots))
+            host->shipping_bootstrap_modules++;
+#endif
+        JSValue code = JS_ReadObject(ctx, slots->data, slots->bytecode_length,
                                      JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA |
                                          JS_READ_OBJ_PLATFORM_METHODS);
         factory = JS_IsException(code) ? code : JS_EvalFunction(ctx, code);

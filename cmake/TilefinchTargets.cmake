@@ -1257,3 +1257,28 @@ if(APPLE AND PSP_BROWSER_BUILD_JSC_SPIKE)
         target_compile_options(psp-browser-jsc-spike PRIVATE -Wall -Wextra)
     endif()
 endif()
+
+# MIPS GCC guards every integer divide with a divisor test and a `break 7`
+# trap (8 bytes per site). Tilefinch's own code never relies on that trap:
+# a zero divisor from page or file input is rejected before the divide, and
+# a trap would only crash the device. Drop the guard from the code this
+# project compiles into the PSP executables. QuickJS keeps its flags (they
+# key the PGO profile), and the separately configured third-party libraries
+# (FreeType, lexbor, libwebp, Brotli, Mbed TLS, curl, nghttp2) and the
+# prebuilt SDK libraries keep theirs.
+if(PSP)
+    foreach(_tilefinch_divide_target IN ITEMS
+            tilefinch_core tilefinch_psp_ui tilefinch_psp_app_support
+            tilefinch_boot_handoff tilefinch_psp_display
+            tilefinch_psp_media_scale tilefinch_psp_media_present
+            tilefinch_voice_frontend tilefinch_diagnostic_qr
+            tilefinch_sheenbidi tilefinch_psp_entropy
+            tilefinch_psp_entropy_mbedtls
+            psp-browser-fixture psp-browser-script psp-browser-script-dev-prx)
+        if(TARGET ${_tilefinch_divide_target})
+            target_compile_options(${_tilefinch_divide_target} PRIVATE
+                -mno-check-zero-division)
+        endif()
+    endforeach()
+    unset(_tilefinch_divide_target)
+endif()

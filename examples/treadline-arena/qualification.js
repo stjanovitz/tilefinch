@@ -123,7 +123,8 @@
     function startProfile() {
       profileStarted = true;
       const bridge = globalThis.__tilefinchWebGLDiagnostics;
-      if (!bridge) return;
+      // Release builds carry only the read-only shader counts.
+      if (!bridge || !("profileDrawPhases" in bridge)) return;
       for (const key of BRIDGE_COUNTERS) bridge[key] = 0;
       bridge.profileDrawPhases = bridgeProfile;
     }
@@ -221,7 +222,8 @@
       console.log(report);
       // Kept apart too: a later game event may overwrite pocSummary.
       globalThis.pocSummary = globalThis.__treadlinePhaseReport = report;
-      if (bridge) bridge.profileDrawPhases = false;
+      if (bridge && "profileDrawPhases" in bridge)
+        bridge.profileDrawPhases = false;
     }
 
     // ----------------------------------------------------- frame hooks --
@@ -638,7 +640,8 @@
         // JS phase clocks for a matched, uninstrumented gameplay comparison.
         G.validationInputProfile = false;
         const bridge = globalThis.__tilefinchWebGLDiagnostics;
-        if (bridge) bridge.profileDrawPhases = false;
+        if (bridge && "profileDrawPhases" in bridge)
+          bridge.profileDrawPhases = false;
       },
       setAudioCurveMode(mode) { sounds.curveMode=(mode|0)&1; },
       routeInternals: botDebug.routeInternals,

@@ -370,6 +370,20 @@ static bool curl_global_acquire(Budget *budget)
                      "curl transport is unavailable in this build");
             return false;
         }
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_OWNED_TRANSPORT)
+        /* TLS seeds from the platform's secure random source (on the PSP,
+           the credited entropy pool). Ask it first: curl 8.22 keeps a
+           failed TLS init as done, so a refused draw must stop here, where
+           the next first user gathers again (the pool keeps its credit).
+           The hermetic replay stub and the legacy SDK transport do not seed
+           from this source. */
+        unsigned char random_probe;
+        if (!tilefinch_platform_secure_random(&random_probe, 1u)) {
+            snprintf(curl_global_error, sizeof(curl_global_error), "%s",
+                     "secure random source is not ready");
+            return false;
+        }
+#endif
         if (!budget_concurrent_pool_init(
                 &curl_concurrent_pool, budget, BUDGET_CATEGORY_RESOURCE,
                 FETCH_CURL_CONCURRENT_POOL_BYTES)) {

@@ -1,3 +1,4 @@
+globalThis.caseBudgets = {manyRequestsInOneTaskSucceed: 6400};
 const request = r => new Promise((resolve, reject) => {
   r.onsuccess = () => resolve(r.result);
   r.onerror = () => reject(r.error);
@@ -669,6 +670,168 @@ const cases = {
       await request(indexedDB.deleteDatabase('worker-reader'));
       await request(indexedDB.deleteDatabase('page-reader'));
     }
+  },
+  /* Requests queue on IndexedDB's own task queue, not one page timer slot
+     each: a bulk write well past the timer table's 128 entries commits,
+     even while the page's own timers fill that table. */
+  async manyRequestsInOneTaskSucceed() {
+    return await withDatabase(async db => {
+      const ids = [];
+      let id;
+      while ((id = setTimeout(() => {}, 1e9))) ids.push(id);
+      try {
+        const tx = db.transaction('out', 'readwrite'), done = finishedTransaction(tx),
+          store = tx.objectStore('out');
+        for (let key = 10; key < 310; key++) store.put(key, key);
+        await done;
+        const read = db.transaction('out').objectStore('out'), gets = [];
+        for (let key = 10; key < 210; key++) gets.push(request(read.get(key)));
+        const values = await Promise.all(gets);
+        return ids.length > 100 && values.length === 200
+          && values.every((value, at) => value === at + 10);
+      } finally {
+        for (const timer of ids) clearTimeout(timer);
+      }
+    });
+  },
+  /* Storage accepts the nesting structured clone accepts (64 levels). */
+  async deepValuesAreStored() {
+    return await withDatabase(async db => {
+      let object = 1, array = [1];
+      for (let level = 0; level < 40; level++) {
+        object = {next: object};
+        array = [array];
+      }
+      const tx = db.transaction('out', 'readwrite'), done = finishedTransaction(tx),
+        store = tx.objectStore('out');
+      store.put(object, 'object');
+      store.put({coords: array}, 'array');
+      store.put('sibling', 'sibling');
+      /* The deepest array structured clone accepts is stored too. */
+      let deepest = [1], levels = 1;
+      for (; levels < 200; levels++) {
+        try { structuredClone([deepest]); } catch (_) { break; }
+        deepest = [deepest];
+      }
+      store.put(deepest, 'deepest');
+      await done;
+      const read = db.transaction('out').objectStore('out');
+      let [gotObject, gotArray, sibling, gotDeepest] = await Promise.all(
+        ['object', 'array', 'sibling', 'deepest'].map(key => request(read.get(key))));
+      let deepestLevels = 0;
+      while (Array.isArray(gotDeepest)) { gotDeepest = gotDeepest[0]; deepestLevels++; }
+      let depth = 0;
+      while (gotObject && typeof gotObject === 'object') { gotObject = gotObject.next; depth++; }
+      gotArray = gotArray.coords;
+      let arrayDepth = 0;
+      while (Array.isArray(gotArray)) { gotArray = gotArray[0]; arrayDepth++; }
+      return depth === 40 && gotObject === 1 && arrayDepth === 41
+        && gotArray === 1 && sibling === 'sibling' && levels > 60 && levels < 200
+        && deepestLevels === levels;
+    });
+  },
+  /* A worker's IndexedDB objects are instances of its own interfaces. */
+  async workerIDBObjectsAreInstances() {
+    const source = "const q=r=>new Promise((y,n)=>{r.onsuccess=()=>y(r.result);" +
+      "r.onerror=()=>n(r.error)});(async()=>{const o=indexedDB.open('worker-brands',1);" +
+      "o.onupgradeneeded=()=>o.result.createObjectStore('s').createIndex('i','i');" +
+      "const opening=o instanceof IDBOpenDBRequest&&o instanceof IDBRequest," +
+      "db=await q(o),tx=db.transaction('s','readwrite'),store=tx.objectStore('s')," +
+      "put=store.put({i:1},1),cursor=await q(store.openCursor());" +
+      "postMessage([opening,indexedDB instanceof IDBFactory,db instanceof IDBDatabase," +
+      "tx instanceof IDBTransaction,store instanceof IDBObjectStore," +
+      "store.index('i')instanceof IDBIndex,put instanceof IDBRequest," +
+      "cursor instanceof IDBCursorWithValue&&cursor instanceof IDBCursor," +
+      "IDBKeyRange.only(1)instanceof IDBKeyRange,!({}instanceof IDBRequest)," +
+      "(()=>{class Sub extends IDBKeyRange{}return new Sub instanceof IDBKeyRange&&" +
+      "!(IDBKeyRange.only(1)instanceof Sub)})()].join());db.close()" +
+      "})().catch(e=>postMessage(e.name+':'+e.message))";
+    const url = URL.createObjectURL(new Blob([source])), worker = new Worker(url);
+    try {
+      const heard = await new Promise(resolve => {
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = () => resolve('worker error');
+      });
+      return heard === Array(11).fill(true).join();
+    } finally {
+      worker.terminate(); URL.revokeObjectURL(url);
+      await request(indexedDB.deleteDatabase('worker-brands'));
+    }
+  },
+  /* A page listener that stops the upgrade transaction's complete or abort
+     event on the database cannot keep the open request from settling or
+     the next open of that name from running. */
+  async capturingDatabaseListenerCannotStallOpen() {
+    const stop = event => event.stopPropagation(), order = [];
+    try {
+      const first = indexedDB.open('capture-stall', 1);
+      first.onupgradeneeded = () => {
+        first.result.createObjectStore('s');
+        first.result.addEventListener('complete', stop, true);
+        first.transaction.oncomplete = () => order.push('complete');
+      };
+      const db = await request(first);
+      order.push('success');
+      db.close();
+      const second = indexedDB.open('capture-stall', 2);
+      second.onupgradeneeded = () => {
+        second.result.addEventListener('abort', stop, true);
+        second.transaction.abort();
+      };
+      const aborted = (await failure(request(second)))?.name;
+      const third = await request(indexedDB.open('capture-stall'));
+      const version = third.version;
+      third.close();
+      return order.join() === 'success' && aborted === 'AbortError'
+        && version === 1;
+    } finally {
+      await request(indexedDB.deleteDatabase('capture-stall'));
+    }
+  },
+  /* A page's connection exposes no database state: nothing on it leads to
+     the other connections, a worker's among them. */
+  async pageCannotReachOtherConnections() {
+    const source = "const r=indexedDB.open('shared-state',1);r.onupgradeneeded=()=>" +
+      "r.result.createObjectStore('s');r.onsuccess=()=>{self.db=r.result;postMessage('open')};" +
+      "r.onerror=()=>postMessage('error')";
+    const url = URL.createObjectURL(new Blob([source])), worker = new Worker(url);
+    try {
+      const heard = await new Promise(resolve => {
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = () => resolve('worker error');
+      });
+      const db = await request(indexedDB.open('shared-state', 1)),
+        reached = [];
+      for (const key of Reflect.ownKeys(db)) {
+        const value = db[key];
+        if (value && typeof value === 'object' && 'connections' in value)
+          reached.push(String(key));
+      }
+      db.close();
+      return heard === 'open' && db._state === undefined && reached.length === 0;
+    } finally {
+      worker.terminate(); URL.revokeObjectURL(url);
+      await request(indexedDB.deleteDatabase('shared-state'));
+    }
+  },
+  /* A missing or invalid key throws DataError from put() and add() before
+     a request exists, so the transaction and its other writes go on. */
+  async keyErrorsThrowBeforeTheRequest() {
+    return await withDatabase(async (db, acquire) => {
+      db = await acquire(2, next =>
+        next.createObjectStore('generated', {keyPath: 'a.id', autoIncrement: true}));
+      const tx = db.transaction(['inline', 'out', 'generated'], 'readwrite'),
+        done = finishedTransaction(tx), inline = tx.objectStore('inline'),
+        out = tx.objectStore('out'), generated = tx.objectStore('generated');
+      const thrown = [() => inline.put({}), () => inline.put({id: null}),
+        () => inline.add('string'), () => out.put('no key'),
+        () => generated.add('string'), () => generated.put({a: 1})]
+        .every(run => expectThrow(run, 'DataError'));
+      const kept = request(inline.put({id: 9, color: 'c'})),
+        made = request(generated.put({}));
+      await done;
+      return thrown && await kept === 9 && await made === 1;
+    });
   },
   datalistAssociationTracksLiveIds() {
     const box = item('<div><input list=x><datalist id=x></datalist></div>'),

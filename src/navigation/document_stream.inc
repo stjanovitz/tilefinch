@@ -939,7 +939,7 @@ static bool navigation_stream_scan_metadata(NavigationDocumentStream *stream)
             stream, lxb_dom_interface_node(stream->parser->document.html))
         || !navigation_resolve_page_viewport(
             stream->session, &stream->parser->document,
-            stream->viewport_width, 272,
+            stream->viewport_width, stream->session->device_viewport_height,
             navigation_page_zoom(stream->session),
             &stream->session->viewport)) {
         if (stream->session->last_error[0] == '\0') {

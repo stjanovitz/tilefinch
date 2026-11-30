@@ -633,6 +633,7 @@ static void navigation_stream_try_pre_eof_preview(
     base_limit = lookahead > INT_MAX - base_limit
         ? INT_MAX : base_limit + lookahead;
     PreviewPolicyInput policy_input = {
+        .now_us = navigation_now_us(),
         .parsed_bytes = stream->parsed_body_bytes,
         .closed_content_elements = stream->closed_content_count,
         .reader_y = stream->session->provisional_reader_y,
@@ -646,6 +647,7 @@ static void navigation_stream_try_pre_eof_preview(
     preview_policy_observe(&stream->preview_policy, &policy_input);
     PreviewDecision decision =
         preview_policy_decide(&stream->preview_policy, &policy_input);
+    stream->preview_resting = decision.resting;
     if (decision.action == PREVIEW_ACTION_NONE)
         NAVIGATION_PREVIEW_SKIP(stream, decision.reason);
     int previous_content_end = live == NULL ? 0 : live->content_end_y;
@@ -809,10 +811,11 @@ static void navigation_stream_try_pre_eof_preview(
             stream->preview_layout_reuse = NULL;
         }
     }
-    preview_policy_attempt_started(
-        &stream->preview_policy, &decision, stream->parsed_body_bytes);
-    session->performance.streaming_preview_attempts++;
     uint64_t attempt_now = navigation_now_us();
+    preview_policy_attempt_started(
+        &stream->preview_policy, &decision, stream->parsed_body_bytes,
+        attempt_now);
+    session->performance.streaming_preview_attempts++;
     uint64_t attempt_relative =
         session->navigation_started_us != 0
         && attempt_now >= session->navigation_started_us
@@ -875,7 +878,7 @@ static void navigation_stream_try_pre_eof_preview(
         session, &reuse_before, &reuse_after);
     if (!built) {
         session->performance.progressive_layout_failures++;
-        preview_policy_failed(&stream->preview_policy);
+        preview_policy_failed(&stream->preview_policy, navigation_now_us());
         layout_destroy(&preview);
         return;
     }
@@ -969,7 +972,7 @@ static void navigation_stream_try_pre_eof_preview(
            more rendering elements (preview_policy.h). */
         preview_policy_empty(&stream->preview_policy, &decision,
                              policy_input.closed_content_elements,
-                             truncated);
+                             truncated, navigation_now_us());
         layout_destroy(&preview);
         return;
     }
@@ -1040,7 +1043,7 @@ static void navigation_stream_try_pre_eof_preview(
                 painted_layout, stream->viewport.css_height)
         };
         preview_policy_painted(&stream->preview_policy, &decision, &result,
-                               previous_content_end);
+                               previous_content_end, navigation_now_us());
         session->performance.streaming_preview_paints++;
         session->performance.partial_paints++;
         if (partial_stylesheets) {
@@ -1061,14 +1064,14 @@ static void navigation_stream_try_pre_eof_preview(
            as for an empty preview. */
         preview_policy_empty(&stream->preview_policy, &decision,
                              policy_input.closed_content_elements,
-                             truncated);
+                             truncated, navigation_now_us());
     } else {
         /* The compositor can decline a structurally valid preview when its
            current viewport is still visually empty. Keep the immutable
            stylesheet checkpoint, but allow a later response prefix to make
            one more bounded layout/raster attempt; the policy's check cap
            bounds the retries. */
-        preview_policy_failed(&stream->preview_policy);
+        preview_policy_failed(&stream->preview_policy, navigation_now_us());
     }
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     {

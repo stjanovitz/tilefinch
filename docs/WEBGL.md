@@ -199,8 +199,8 @@ cannot branch per pixel` or
 `WARNING: fragment shader line 2: '0.5' is not applied to gl_FragColor on the
 PSP`. Each program also logs this text once with `console.warn`, and
 `__tilefinchWebGLDiagnostics.shaderRefusals` and `.shaderWarnings` count
-refused links and links with warnings. The check runs only at link time, so it
-costs nothing per draw.
+refused links and links with warnings; a page can read them but not set them.
+The check runs only at link time, so it costs nothing per draw.
 
 The split is deliberate. A per-pixel branch or a second texture has no
 fixed-function meaning: the GE would draw one input's colour everywhere, so

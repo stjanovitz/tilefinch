@@ -15,6 +15,7 @@
 #include "tilefinch/fetch.h"
 #include "tilefinch/file_download.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,13 +107,32 @@ static int make_app(int argc, char **argv)
        (for example a second Saved row); --web-app requires a new one. */
     bool append = strcmp(argv[1], "--web-app-append") == 0;
     struct stat existing;
-    bool okay = (append
-                     ? stat(directory, &existing) == 0
-                           && S_ISDIR(existing.st_mode)
-                     : mkdir(directory, 0700) == 0)
+    bool okay;
+    if (append) {
+        okay = stat(directory, &existing) == 0 && S_ISDIR(existing.st_mode);
+        if (!okay)
+            snprintf(error, sizeof(error),
+                     "%s is not a directory; --web-app-append adds to the "
+                     "library a --web-app run made", directory);
+    } else {
+        okay = mkdir(directory, 0700) == 0;
+        if (!okay && errno == EEXIST)
+            snprintf(error, sizeof(error),
+                     "%s already exists; --web-app makes a new library "
+                     "(--web-app-append adds to one)", directory);
+        else if (!okay)
+            snprintf(error, sizeof(error), "cannot create %s: %s",
+                     directory, strerror(errno));
+    }
+    okay = okay
         && browser_session_init(&session, &budget, 8u * 1024u * 1024u)
-        && offline_library_load(&library)
-        && (append ? library.count != 0 : library.count == 0);
+        && offline_library_load(&library);
+    if (okay && append && library.count == 0) {
+        snprintf(error, sizeof(error),
+                 "%s holds no library to add to; make it with --web-app",
+                 directory);
+        okay = false;
+    }
     if (okay) {
         html = read_app_file(&budget, source, "index.html", &html_length);
         json = read_app_file(

@@ -962,6 +962,12 @@ bool document_node_is_inert(lxb_dom_node_t *node);
 const char *document_control_value(lxb_dom_node_t *node, size_t *length);
 /* True only when a live text value differs from its captured default. */
 bool document_control_value_changed(lxb_dom_node_t *node);
+/* Text entry, a native control default the user pressed and a restored
+   history draft mark the value as the user's; a page script's assignment,
+   or Back restoring one, does not. A user draft is a marked value that
+   differs from its default: what leaving the page would lose. */
+void document_control_mark_user_edit(lxb_dom_node_t *node);
+bool document_control_user_draft(lxb_dom_node_t *node);
 bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
                                 const char *value, size_t length);
 bool document_control_value_snapshot(

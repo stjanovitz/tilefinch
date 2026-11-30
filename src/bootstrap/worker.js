@@ -187,6 +187,7 @@ globalThis.__tilefinchInstallWorker = (
     delete globalThis.__tilefinchWorkerEventInterfaces;
     const {TypeError,RangeError,DOMException,Promise}=globalThis;
     const root=globalThis,proto=Object.getPrototypeOf(root),
+      hasInstance=Function.prototype[Symbol.hasInstance],
       names=['AnimationEvent','XMLHttpRequest','XMLHttpRequestEventTarget',
         'XMLHttpRequestUpload','FileReader','File','FileList','CustomEvent',
         'ProgressEvent','CloseEvent','DOMRect','IDBFactory','IDBDatabase',
@@ -233,6 +234,13 @@ globalThis.__tilefinchInstallWorker = (
           }):inherited;
           Object.defineProperty(local.prototype,'constructor',{
             value:local,writable:true,configurable:true});
+          /* IndexedDB hands out the owner's objects: they are instances
+             of the local interface too (a subclass keeps its own test). */
+          if(name.startsWith('IDB'))Object.defineProperty(local,
+            Symbol.hasInstance,{configurable:true,value:{[Symbol.hasInstance](
+              value){return Reflect.apply(hasInstance,this,[value])||
+                this===local&&Reflect.apply(hasInstance,original,[value])}
+            }[Symbol.hasInstance]});
         }else local=localMethod(original,name);
         try{Object.defineProperty(local,'name',{value:name,configurable:true})}
         catch(_){}
@@ -1144,6 +1152,7 @@ globalThis.__tilefinchInstallWorker = (
       terminations: 0, lastId: 0, lastTerminationReason: 0,
       lastTaskMs: 0,
     };
+  //#if TEST_PROBES
   /* Host-test counters (test-probe realms only). */
   if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus) {
     const workerProgressProperties = {
@@ -1180,6 +1189,7 @@ globalThis.__tilefinchInstallWorker = (
         get: workerProgressProperties[key],
       });
   }
+  //#endif
   globalThis.Worker = class Worker extends EventTarget {
     constructor(url, options = undefined) {
       super();

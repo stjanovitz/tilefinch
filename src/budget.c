@@ -1599,7 +1599,12 @@ static const size_t quickjs_pool_class_sizes[QUICKJS_POOL_CLASS_COUNT] = {
 typedef union QuickJSPoolHeader QuickJSPoolHeader;
 union QuickJSPoolHeader {
     struct {
-        QuickJSPoolHeader *next;
+        /* A cached block's free-list link; a live block's collection
+           epoch (quickjs_pool_note_new). */
+        union {
+            QuickJSPoolHeader *next;
+            uintptr_t epoch;
+        };
         uint32_t requested;
         uint16_t class_index;
         uint16_t magic;
@@ -1626,6 +1631,15 @@ struct BudgetQuickJSPool {
        boot window must actually cover. */
     size_t js_malloc_peak;
     size_t js_malloc_current;
+    /* Requested bytes of the live blocks allocated since the last
+       collection (budget_quickjs_pool_note_collection): a block is new
+       while its epoch is the pool's. Any cyclic garbage a collection can
+       find among them is at most this, however much older data refcount
+       frees returned meanwhile (which hides it from net heap growth). */
+    uintptr_t collection_epoch;
+    size_t new_live;
+    size_t new_allocations;
+    size_t old_freed;
     BudgetQuickJSLimitGrowth limit_growth;
     void *limit_growth_opaque;
     size_t rejection_count;
@@ -1685,6 +1699,46 @@ static bool quickjs_pool_injected_wall(const BudgetQuickJSPool *pool,
         && pool->reserved + sizeof(QuickJSPoolHeader) + growth
                > (size_t) fail_over_kb * 1024u;
 #endif
+}
+
+/* Tags a live block as allocated since the last collection. */
+static void quickjs_pool_note_new(BudgetQuickJSPool *pool,
+                                  QuickJSPoolHeader *header, size_t size)
+{
+    header->data.epoch = pool->collection_epoch;
+    pool->new_live = size > SIZE_MAX - pool->new_live
+        ? SIZE_MAX : pool->new_live + size;
+    if (pool->new_allocations != SIZE_MAX) pool->new_allocations++;
+}
+
+static void quickjs_pool_note_old_freed(BudgetQuickJSPool *pool, size_t size)
+{
+    pool->old_freed = size > SIZE_MAX - pool->old_freed
+        ? SIZE_MAX : pool->old_freed + size;
+}
+
+/* A new block's `size` requested bytes leave (free, or a resize). */
+static void quickjs_pool_note_gone(BudgetQuickJSPool *pool,
+                                   const QuickJSPoolHeader *header,
+                                   size_t size)
+{
+    if (header->data.epoch != pool->collection_epoch) return;
+    pool->new_live = size < pool->new_live ? pool->new_live - size : 0;
+}
+
+static void quickjs_pool_note_resize(BudgetQuickJSPool *pool,
+                                     QuickJSPoolHeader *header,
+                                     size_t old_size, size_t size)
+{
+    if (size <= old_size && header->data.epoch != pool->collection_epoch) {
+        /* The surviving bytes are still old, even if realloc moved the
+           block. Only the old bytes actually released mask new growth. */
+        quickjs_pool_note_old_freed(pool, old_size - size);
+        if (pool->new_allocations != SIZE_MAX) pool->new_allocations++;
+        return;
+    }
+    quickjs_pool_note_gone(pool, header, old_size);
+    quickjs_pool_note_new(pool, header, size);
 }
 
 static void *quickjs_pool_malloc(void *opaque, size_t size)
@@ -1759,6 +1813,7 @@ static void *quickjs_pool_malloc(void *opaque, size_t size)
     header->data.requested = (uint32_t) size;
     header->data.class_index = class_index;
     header->data.magic = QUICKJS_POOL_MAGIC;
+    quickjs_pool_note_new(pool, header, size);
     {
         size_t slot = class_index == QUICKJS_POOL_DIRECT_CLASS
             ? QUICKJS_POOL_CLASS_COUNT : class_index;
@@ -1780,6 +1835,9 @@ static void quickjs_pool_free(void *opaque, void *ptr)
     QuickJSPoolHeader *header = (QuickJSPoolHeader *) ptr - 1;
     if (pool == NULL || header->data.magic != QUICKJS_POOL_MAGIC) return;
     uint16_t class_index = header->data.class_index;
+    if (header->data.epoch != pool->collection_epoch)
+        quickjs_pool_note_old_freed(pool, header->data.requested);
+    quickjs_pool_note_gone(pool, header, header->data.requested);
     {
         size_t slot = class_index == QUICKJS_POOL_DIRECT_CLASS
             ? QUICKJS_POOL_CLASS_COUNT : class_index;
@@ -1836,6 +1894,7 @@ static void *quickjs_pool_realloc(void *opaque, void *ptr, size_t size)
         pool->live_requested[old_class] += size;
         pool->live_requested[old_class] -= old_size;
         header->data.requested = (uint32_t) size;
+        quickjs_pool_note_resize(pool, header, old_size, size);
         return ptr;
     }
     uint16_t new_class = quickjs_pool_class_for(pool, size);
@@ -1851,6 +1910,7 @@ static void *quickjs_pool_realloc(void *opaque, void *ptr, size_t size)
         QuickJSPoolHeader *replacement = budget_realloc_category(
             pool->budget, BUDGET_CATEGORY_JAVASCRIPT, header, new_charge);
         if (replacement == NULL) return NULL;
+        quickjs_pool_note_resize(pool, replacement, old_size, size);
         replacement->data.requested = (uint32_t) size;
         replacement->data.class_index = QUICKJS_POOL_DIRECT_CLASS;
         replacement->data.magic = QUICKJS_POOL_MAGIC;
@@ -2441,6 +2501,30 @@ size_t budget_quickjs_pool_largest_request(const BudgetQuickJSPool *pool)
 size_t budget_quickjs_pool_js_malloc_current(const BudgetQuickJSPool *pool)
 {
     return pool == NULL ? 0 : pool->js_malloc_current;
+}
+
+size_t budget_quickjs_pool_new_live(const BudgetQuickJSPool *pool)
+{
+    return pool == NULL ? 0 : pool->new_live;
+}
+
+size_t budget_quickjs_pool_new_allocations(const BudgetQuickJSPool *pool)
+{
+    return pool == NULL ? 0 : pool->new_allocations;
+}
+
+size_t budget_quickjs_pool_old_freed(const BudgetQuickJSPool *pool)
+{
+    return pool == NULL ? 0 : pool->old_freed;
+}
+
+void budget_quickjs_pool_note_collection(BudgetQuickJSPool *pool)
+{
+    if (pool == NULL) return;
+    pool->collection_epoch++;
+    pool->new_live = 0;
+    pool->new_allocations = 0;
+    pool->old_freed = 0;
 }
 
 size_t budget_quickjs_pool_rejection_count(const BudgetQuickJSPool *pool)

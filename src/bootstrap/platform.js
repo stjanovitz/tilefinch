@@ -5,7 +5,8 @@
      global. DOMException is compat.js's, bound when compat.js defines it. */
   const { String, Number, Map, Set, Error, TypeError, RangeError, Node,
     Document, HTMLDocument, XMLDocument, DocumentType, Element, HTMLElement,
-    SVGElement, Text, ShadowRoot, NodeList, HTMLCollection, HTMLBodyElement,
+    SVGElement, SVGSVGElement, Text, CDATASection, Comment, ProcessingInstruction,
+    ShadowRoot, NodeList, HTMLCollection, HTMLBodyElement,
     HTMLFrameSetElement, HTMLIFrameElement, HTMLStyleElement, HTMLImageElement,
     HTMLMediaElement, HTMLAudioElement, HTMLVideoElement, HTMLSourceElement,
     HTMLFormElement, HTMLInputElement, HTMLButtonElement, HTMLSelectElement,
@@ -1489,6 +1490,15 @@
     },
   }));
   __tilefinchRealmGlobal.URL = TilefinchURL;
+  domShared.reflectSourceURL = (element, value) => {
+    /* SVG and generic elements don't have HTML's URL-reflecting src. */
+    if (element.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+        !/^(?:audio|embed|frame|iframe|img|input|script|source|track|video)$/
+          .test(element.localName)) return value;
+    const text = tilefinchUSVString(value);
+    try { return new TilefinchURL(text, element.baseURI).href; }
+    catch { return text; }
+  };
   __tilefinchRealmGlobal.URLSearchParams = TilefinchURLSearchParams;
   if (__tilefinchRealmGlobal.TextEncoder === undefined)
     __tilefinchRealmGlobal.TextEncoder = class TextEncoder {
@@ -3830,11 +3840,11 @@
   };
   __tilefinchRealmGlobal.__tilefinchSubmissionBody = (form, submitter) =>
     formCollections().submissionBody(form, submitter, FormData, URLSearchParams,
-      fileStates, trustedWeakMapGet, String, domShared.multipartSubmission);
-  __tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter) =>
-    formCollections().queueFormSubmission(form, submitter, String, document,
-      location, HTMLFormElement, HTMLIFrameElement, TilefinchURL,
-      __tilefinchRealmGlobal.__tilefinchSubmissionBody);
+      fileStates, trustedWeakMapGet, String, domShared.multipartSubmission,
+      domShared.submitDialog);
+  __tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter, body) =>
+    formCollections().queueFormSubmission(form, submitter, body, String, document,
+      location, HTMLFormElement, HTMLIFrameElement, TilefinchURL);
   /* Web IDL static operations are non-constructible built-in functions and
      do not expose an own `prototype`. Concise methods have that shape; plain
      function expressions do not. */
@@ -3939,12 +3949,13 @@
     }),
   });
   /* hardening.js captures this sink and deletes its global before page
-     script runs. Only the lazy IDB bootstrap receives these storage hooks;
-     it gives back the maker of a worker's factory, which the Worker module
-     reads from the share. */
+     script runs. Only the lazy IDB bootstrap receives these storage hooks
+     and its reserved task slot; it gives back the maker of a worker's
+     factory, which the Worker module reads from the share. */
   __tilefinchRealmGlobal.__tilefinchSetIndexedDBKeySizeReader = (accept) => {
     domShared.workerIndexedDB = accept(
-      (value) => domShared.cryptoKeySize?.(value), cloneWorkerValueForStorage);
+      (value) => domShared.cryptoKeySize?.(value), cloneWorkerValueForStorage,
+      domShared.scheduleReservedTask);
   };
   const cloneErrorTypes = (intrinsics) => ({
     __proto__: null,
@@ -4699,6 +4710,16 @@
           ? parent.__detachedChildren[at]
           : null;
       },
+      detachedElementIn = (list, at, step) => {
+        for (; at >= 0 && at < list.length; at += step)
+          if (list[at].nodeType === Node.ELEMENT_NODE) return list[at];
+        return null;
+      },
+      detachedElementSibling = (node, step) => {
+        const list = node.__detachedParent?.__detachedChildren;
+        return list ? detachedElementIn(list, listIndex(list, node) + step, step)
+          : null;
+      },
       cloneParsedNode = (owner, source, state, depth = 0) => {
         if (depth > 64 || ++state.nodes > 4096)
           throw new DOMException(
@@ -4843,12 +4864,21 @@
               return this.__detachedChildren[0] || null;
             },
           },
+          firstElementChild: {
+            get() { return detachedElementIn(this.__detachedChildren, 0, 1); },
+          },
           lastChild: {
             get() {
               return (
                 this.__detachedChildren[this.__detachedChildren.length - 1] ||
                 null
               );
+            },
+          },
+          lastElementChild: {
+            get() {
+              const children = this.__detachedChildren;
+              return detachedElementIn(children, children.length - 1, -1);
             },
           },
           nextSibling: {
@@ -4861,10 +4891,21 @@
               return sibling(this, -1);
             },
           },
+          nextElementSibling: {
+            get() { return detachedElementSibling(this, 1); },
+          },
+          previousElementSibling: {
+            get() { return detachedElementSibling(this, -1); },
+          },
+          childElementCount: {
+            get() { return this.children.length; },
+          },
           textContent: {
             get() {
               return this.__detachedChildren
-                .map((node) => node.textContent)
+                .map((node) => node.nodeType === Node.COMMENT_NODE ||
+                  node.nodeType === Node.PROCESSING_INSTRUCTION_NODE
+                    ? "" : node.textContent)
                 .join("");
             },
             set(value) {
@@ -4884,6 +4925,7 @@
             },
           },
           innerHTML: {
+            get() { return domShared.markup(this, false); },
             set(value) {
               replaceDetachedHTML(this, value);
             },
@@ -5183,7 +5225,7 @@
       __tilefinchRealmGlobal.__tilefinchEnsureDetachedDocumentsBootstrap;
     let detachedDocumentFactory = null;
     const detachedDocument = (title, xml, suppliedDoctype, namespace,
-      qualifiedName, initialize) => {
+      qualifiedName, initialize, contentType) => {
       if (!detachedDocumentFactory) {
         ensureDetachedDocumentsBootstrap();
         const create = __tilefinchRealmGlobal.__tilefinchCreateDetachedDocument;
@@ -5191,7 +5233,9 @@
         detachedDocumentFactory = create({
           Object, String, Map, TypeError, DOMException, Node, Document,
           DocumentType, Element, HTMLDocument, XMLDocument, HTMLElement,
-          HTMLBodyElement, HTMLFrameSetElement, SVGElement, ShadowRoot,
+          CDATASection, Comment, ProcessingInstruction,
+          HTMLBodyElement, HTMLFrameSetElement, SVGElement, SVGSVGElement,
+          ShadowRoot,
           domShared, secondaryDocumentPrototype, elementPrototype,
           textPrototype, htmlNamespace, checkElementName, checkQualifiedName,
           checkDoctypeName, asciiLower, listCopy, listOfType,
@@ -5199,8 +5243,10 @@
         });
       }
       return detachedDocumentFactory(title, xml, suppliedDoctype, namespace,
-        qualifiedName, initialize);
+        qualifiedName, initialize, contentType);
     };
+    domShared.createXMLDocument = (contentType) =>
+      detachedDocument(undefined, true, null, null, "", false, contentType);
     /* new Document() asks for an XML document (type "xml", as the DOM
        standard's constructor makes); the template contents owner and the
        page's createElement fallback take an HTML one. */
@@ -6747,31 +6793,56 @@
         options,
       );
     };
-    let pendingImageDecodes = 0;
+    /* decode() binds to the image's current request in its first
+       microtask, as HTML says: it takes a native ticket there, which a
+       later source change cancels, so a decode waiting its turn rejects
+       with EncodingError rather than decode the replacement. Sixteen run
+       at once with a poll task; the rest wait with their ticket (256
+       tickets in all; past them decode() rejects with QuotaExceededError). */
+    let pendingImageDecodes = 0, firstImageDecode = null, lastImageDecode = null,
+      promotingImageDecodes = false;
     const imageProperty = __tilefinchImageProperty,
       imageListen = Function.prototype.call.bind(EventTarget.prototype.addEventListener),
-      imageUnlisten = Function.prototype.call.bind(EventTarget.prototype.removeEventListener);
+      imageUnlisten = Function.prototype.call.bind(EventTarget.prototype.removeEventListener),
+      unlinkImageDecode = (waiter) => {
+        const {previous, next} = waiter;
+        if (previous) previous.next = next; else firstImageDecode = next;
+        if (next) next.previous = previous; else lastImageDecode = previous;
+        waiter.previous = waiter.next = null;
+      },
+      promoteImageDecodes = () => {
+        if (promotingImageDecodes) return;
+        promotingImageDecodes = true;
+        try {
+          /* A failed microtask admission settles that waiter inline; do
+             not recurse through the rest of the queue on memory pressure. */
+          while (firstImageDecode && pendingImageDecodes < 16)
+            firstImageDecode.start();
+        } finally { promotingImageDecodes = false; }
+      };
     HTMLImageElement.prototype.decode = function decode() {
       const image = this;
       return new Promise((resolve, reject) => {
-        if (pendingImageDecodes >= 16) {
-          reject(new DOMException(
-            "Too many pending image decodes", "QuotaExceededError"));
-          return;
-        }
         const handle = image.__handle;
-        pendingImageDecodes++;
-        let settled = false, polls = 0, ticket = 0;
+        let settled = false, running = false, polls = 0, ticket = 0,
+          waiter = null;
         const finish = (error = null) => {
           if (settled) return;
           settled = true;
-          pendingImageDecodes--;
+          if (waiter) {
+            unlinkImageDecode(waiter);
+            waiter = null;
+          }
           if (ticket) {
             imageProperty(handle, 6, ticket);
             imageUnlisten(image, "load", check);
             imageUnlisten(image, "error", check);
           }
           if (error) reject(error); else resolve();
+          if (running) {
+            pendingImageDecodes--;
+            promoteImageDecodes();
+          }
         },
         failed = () => finish(new DOMException(
           "The image could not be decoded", "EncodingError")),
@@ -6786,16 +6857,42 @@
         poll = () => {
           check();
           if (settled) return;
-          if (!ticket) {
+          if (++polls >= 300) { failed(); return; }
+          if (!__tilefinchRealmGlobal.__tilefinchScheduleTask(poll, 100)) failed();
+        },
+        start = () => {
+          if (waiter) {
+            unlinkImageDecode(waiter);
+            waiter = null;
+          }
+          running = true;
+          pendingImageDecodes++;
+          try { trustedEnqueueMicrotask(poll); } catch (error) { finish(error); }
+        };
+        try {
+          trustedEnqueueMicrotask(() => { try {
+            check();
+            if (settled) return;
+            /* -1: every ticket is out; 0: no image request to bind. */
             ticket = imageProperty(handle, 4);
+            if (ticket < 0) {
+              ticket = 0;
+              finish(new DOMException(
+                "Too many pending image decodes", "QuotaExceededError"));
+              return;
+            }
             if (!ticket) { failed(); return; }
             imageListen(image, "load", check);
             imageListen(image, "error", check);
-          }
-          if (++polls >= 300) { failed(); return; }
-          if (!__tilefinchRealmGlobal.__tilefinchScheduleTask(poll, 100)) failed();
-        };
-        try { trustedEnqueueMicrotask(poll); } catch (error) { finish(error); }
+            if (pendingImageDecodes < 16) start();
+            else {
+              waiter = {__proto__: null, previous: lastImageDecode, next: null, start};
+              if (lastImageDecode) lastImageDecode.next = waiter;
+              else firstImageDecode = waiter;
+              lastImageDecode = waiter;
+            }
+          } catch (error) { finish(error); } });
+        } catch (error) { finish(error); }
       });
     };
     const nativeEventDispatch = {};
@@ -9673,8 +9770,11 @@
       });
     });
   };
+  //#if TEST_PROBES
+  /* The census exists in test-probe realms only (dom.js). */
   if (__tilefinchRealmGlobal.__tilefinchRootCensus)
     Object.defineProperty(__tilefinchRealmGlobal.__tilefinchRootCensus, "frameWindows", {
       get: () => frames.frameWindowCount(),
     });
+  //#endif
 })();

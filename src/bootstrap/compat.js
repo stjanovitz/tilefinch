@@ -26,8 +26,10 @@
       EventTarget.prototype.addEventListener),
     trustedRemoveEventListener = Function.call.bind(
       EventTarget.prototype.removeEventListener),
+    //#if TEST_PROBES
     /* Host and validation realms only (see hardening.js). */
     testProbes = !!globalThis.__tilefinchTestProbes,
+    //#endif
     TrustedObject = Object,
     TrustedString = String,
     /* Platform's URL; internal reads use its fields (_origin, _href), which
@@ -409,13 +411,13 @@
     writable: false,
   });
   /* WebIDL event attributes live on the prototype in browsers.  Keeping the
-     dispatcher state in a private table avoids exposing Tilefinch's mutable
+     dispatcher state in a private field avoids exposing Tilefinch's mutable
      bookkeeping as enumerable/own page properties while still allowing the
-     DOM bridge to update one event during propagation. */
-  const eventStates = new WeakMap(),
-    eventStateGet = eventStates.get.bind(eventStates),
-    eventStateSet = eventStates.set.bind(eventStates),
-    eventState = (event) => {
+     DOM bridge to update one event during propagation.  The state names the
+     target, which often reaches the event (a resolver awaiting it, a stored
+     last event): on the event, ordinary cycle collection frees the group. */
+  let eventStateGet;
+  const eventState = (event) => {
       const state = eventStateGet(event);
       if (!state) throw new TypeError("Illegal invocation");
       return state;
@@ -436,13 +438,19 @@
      locals (EventInterface and the rest) stay the bootstrap's own after a
      page replaces the globals; browserEvent below builds with them. */
   const EventInterface = globalThis.Event = class Event {
+    #state;
+    static {
+      eventStateGet = (event) => event !== null &&
+        (typeof event === "object" || typeof event === "function") &&
+        #state in event ? event.#state : undefined;
+    }
     constructor(type, options = {}) {
       options ??= {};
       if (arguments.length < 1)
         throw new TypeError("Event type is required");
       /* Null prototype: a field another interface adds later (ProgressEvent's
          loaded) must not reach a setter the page put on Object.prototype. */
-      eventStateSet(this, {
+      this.#state = {
         __proto__: null,
         type: String(type),
         bubbles: !!options.bubbles,
@@ -460,7 +468,7 @@
         passive: false,
         path: null,
         trusted: false,
-      });
+      };
       trustedDefineProperty(this, "isTrusted", isTrustedDescriptor);
     }
     preventDefault() {
@@ -955,9 +963,11 @@
       value: progressEventConstructor,
     },
   });
-  const errorEventStates = new WeakMap(),
-    errorEventState = (event) => {
-      const state = errorEventStates.get(event);
+  /* Interface state below sits in Event's private state, for the same
+     reason: an ErrorEvent's error or a MessageEvent's data or source can
+     reach the event. */
+  const errorEventState = (event) => {
+      const state = eventStateGet(event)?.errorEvent;
       if (!state) throw new TypeError("Illegal invocation");
       return state;
     };
@@ -965,13 +975,13 @@
     constructor(type, options = {}) {
       options ??= {};
       super(type, options);
-      errorEventStates.set(this, {
+      eventState(this).errorEvent = {
         message: String(options.message || ""),
         filename: String(options.filename || ""),
         lineno: Math.max(0, Math.trunc(Number(options.lineno) || 0)),
         colno: Math.max(0, Math.trunc(Number(options.colno) || 0)),
         error: options.error === undefined ? null : options.error,
-      });
+      };
     }
     get [Symbol.toStringTag]() { return "ErrorEvent"; }
   };
@@ -1000,9 +1010,8 @@
      document navigation fires the other two. `fields` maps each attribute
      to its default and its conversion. PageTransitionEvent and
      BeforeUnloadEvent are left out: nothing fires them. */
-  const initEventStates = new WeakMap(),
-    initEventState = (event) => {
-      const state = initEventStates.get(event);
+  const initEventState = (event) => {
+      const state = eventStateGet(event)?.init;
       if (!state) throw new TypeError("Illegal invocation");
       return state;
     },
@@ -1014,7 +1023,7 @@
           ? fields[name][0]
           : fields[name][1](value);
       }
-      initEventStates.set(event, state);
+      eventState(event).init = state;
       return state;
     },
     defineInitEvent = (Interface, fields) => {
@@ -1131,9 +1140,9 @@
       if (record.timer) pendingRejections.set(promise, record);
     },
   });
-  const messageEventStates = new WeakMap(),
-    messageEventStateGet = messageEventStates.get.bind(messageEventStates),
-    messageEventStateSet = messageEventStates.set.bind(messageEventStates),
+  const messageEventStateSet = (event, state) => {
+      eventState(event).message = state;
+    },
     trustedIsArray = Array.isArray,
     messageEventPorts = (ports) => {
       const result = [];
@@ -1150,7 +1159,7 @@
       return Object.freeze(result);
     },
     messageEventState = (event) => {
-      const state = messageEventStateGet(event);
+      const state = eventStateGet(event)?.message;
       if (!state) throw new TypeError("Illegal invocation");
       return state;
     };
@@ -1581,19 +1590,22 @@
       this.querySelector("button,input,textarea,select,[tabindex]") || this;
     target.focus();
   };
+  const closeDialog = domShared.closeDialog = (dialog, value) => {
+    if (!dialog.open) return;
+    if (value !== undefined) dialog.returnValue = value;
+    dialog.removeAttribute("open");
+    dialog.removeAttribute("data-tilefinch-modal");
+    dispatchNode(dialog, trustedEvent(browserEvent(EventInterface, "close")));
+  };
   HTMLDialogElement.prototype.close = function close(value) {
-    if (!this.open) return;
-    if (value !== undefined) this.returnValue = value;
-    this.removeAttribute("open");
-    this.removeAttribute("data-tilefinch-modal");
-    dispatchNode(this, trustedEvent(browserEvent(EventInterface, "close")));
+    closeDialog(this, value);
   };
   HTMLDialogElement.prototype.requestClose = function requestClose(value) {
     if (!this.open) return;
     const event = trustedEvent(
       browserEvent(EventInterface, "cancel", { cancelable: true }),
     );
-    if (dispatchNode(this, event)) this.close(value);
+    if (dispatchNode(this, event)) closeDialog(this, value);
   };
   Object.defineProperty(HTMLDetailsElement.prototype, "open", Object.getOwnPropertyDescriptor({
     get open() {
@@ -2599,17 +2611,15 @@
       return true;
     };
     globalThis.__tilefinchValidatePreInsert = validatePreInsert;
-    const genericInsertBefore = function insertBefore(node, child) {
+    /* As Node.prototype.appendChild (dom.js): the platform operation for a
+       handle-backed node, so an override that delegates here ends. */
+    const nativeInsertBefore = domShared.nativeInsertBefore,
+      genericInsertBefore = function insertBefore(node, child) {
       if (arguments.length < 2)
         throw new TypeError("insertBefore requires two arguments");
-      validatePreInsert(this, node, child);
-      const own = this.insertBefore;
-      if (typeof own === "function" && own !== genericInsertBefore)
-        return own.call(this, node, child);
-      throw new DOMException(
-        "Node cannot accept children",
-        "HierarchyRequestError",
-      );
+      if (this instanceof Node && this.__handle > 0)
+        return nativeInsertBefore.call(this, node, child);
+      return domShared.insertUnbackedNode(this, node, child);
     };
     Object.defineProperty(Node.prototype, "insertBefore", {
       configurable: true,
@@ -2930,7 +2940,8 @@
             configurable: true,
             writable: true,
             value: function appendChild(node) {
-              return this.insertBefore(node, null);
+              validatePreInsert(this, node, null);
+              return rawDetachedInsert(this, node, null);
             },
           },
           append: { configurable: true, writable: true, value: append },
@@ -3238,6 +3249,10 @@
         makeDoctype,
         asciiLower,
         createAttribute: globalThis.__tilefinchCreateAttribute,
+        createXMLDocument: domShared.createXMLDocument,
+        xmlBuiltins: [RegExp.prototype.exec, Array.prototype.join,
+          String.prototype.indexOf, String.prototype.slice,
+          String.prototype.startsWith, String.fromCodePoint, Number],
         secondaryDocumentPrototype,
         htmlDocumentPrototype: HTMLDocument.prototype,
         xmlDocumentPrototype: XMLDocument.prototype,
@@ -3260,6 +3275,16 @@
       },
       ensureDocumentsBootstrap = globalThis.__tilefinchEnsureDocumentsBootstrap;
     let documentBuilder = null;
+    domShared.insertUnbackedNode = (parent, node, before) => {
+      /* A secondary document backed by native elements owns its child
+         list privately; a shim element/document owns a mutable list. */
+      const inserted = documentBuilder?.tryInsertDocumentChild(parent, node, before);
+      if (inserted !== undefined) return inserted;
+      validatePreInsert(parent, node, before);
+      if (trustedIsArray(parent.__detachedChildren))
+        return rawDetachedInsert(parent, node, before);
+      throw new DOMException("Node cannot accept children", "HierarchyRequestError");
+    };
     const nativeDocuments = () => {
       if (documentBuilder) return documentBuilder;
       ensureDocumentsBootstrap();
@@ -3286,8 +3311,7 @@
           return nativeDocuments().parseNativeHTMLDocument(source);
         if (mime === "image/svg+xml")
           return nativeDocuments().parseNativeSVGDocument(source, mime);
-        return nativeDocuments().parseErrorDocument(
-          mime, "XML documents are not supported by this browser.");
+        return nativeDocuments().parseNativeXMLDocument(source, mime);
       }
     };
     domShared.createHTMLDocument = (title) =>
@@ -4833,10 +4857,11 @@
       peakBytes: 0,
       waiting: 0,
       active: 0,
-    },
-    networkQueueView = testProbes ? {} : null;
+    };
+  //#if TEST_PROBES
   /* A read-only view for host tests. */
-  if (networkQueueView) {
+  if (testProbes) {
+    const networkQueueView = {};
     for (const key of Object.keys(networkQueueStats))
       Object.defineProperty(networkQueueView, key, {
         enumerable: true,
@@ -4849,6 +4874,7 @@
       configurable: false,
     });
   }
+  //#endif
   /* The native result snapshot and pending-work count read the backing
      record directly: plain data properties, no getter call per turn. */
   globalThis.__tilefinchHostChannel.networkQueueStats = networkQueueStats;
@@ -5143,11 +5169,13 @@
       url,
     };
   };
+  //#if TEST_PROBES
   /* The lab's per-request telemetry globals (test-probe realms only). */
   if (testProbes) {
     globalThis.__tilefinchXHRSendCalls = 0;
     globalThis.__tilefinchXHRLastError = "";
   }
+  //#endif
   const responseBrands = new WeakSet(),
     responseMetadata = new WeakMap(),
     responseBodyStorage = new TrustedWeakMap(),
@@ -5936,23 +5964,29 @@
   const xhrIteratorPrototype = Object.getPrototypeOf((function* () {})()),
     xhrIteratorNext = Function.call.bind(xhrIteratorPrototype.next),
     xhrIteratorReturn = Function.call.bind(xhrIteratorPrototype.return);
+  //#if TEST_PROBES
   /* The host lab's private-session recorder. Test-probe realms hand its
      installer to native code; nothing else can enable it. */
   let xhrDiagnosticRecord = null;
   const xhrDiagnosticAdd = (state, column, value = 1, replace = false) => {
     if (xhrDiagnosticRecord && state && state.diagnosticSequence)
       xhrDiagnosticRecord(state.diagnosticSequence, column, value, replace);
-  },
-    /* A readyState change: the lab's state trace and recorder phase. */
-    xhrTracePhase = (state, phase) => {
-      if (!testProbes) return;
-      state.stateTrace.push(phase);
-      xhrDiagnosticAdd(state, 4, phase, true);
-    };
+  };
+  //#endif
+  /* A readyState change: the lab's state trace and recorder phase. */
+  const xhrTracePhase = (state, phase) => {
+    //#if TEST_PROBES
+    if (!testProbes) return;
+    state.stateTrace.push(phase);
+    xhrDiagnosticAdd(state, 4, phase, true);
+    //#endif
+  };
+  //#if TEST_PROBES
   if (testProbes)
     globalThis.__tilefinchHostChannel.xhrDiagnostics = (recorder) => {
       xhrDiagnosticRecord = recorder;
     };
+  //#endif
   const xhrEventHandlerTypes = [
       "abort",
       "error",
@@ -6066,16 +6100,22 @@
         responseText: "",
         responseType: "",
         sent: false,
+        //#if TEST_PROBES
         stateTrace: testProbes ? [] : null,
+        //#endif
         timeoutId: 0,
         uploadBytes: 0,
         uploadComplete: false,
         uploadStarted: false,
         url: "",
+        //#if TEST_PROBES
         diagnosticSequence: 0,
+        //#endif
       };
+      //#if TEST_PROBES
       if (testProbes)
         xhrEventTargetState(this).diagnosticState = this.#privateState;
+      //#endif
     }
     get responseType() {
       return xhrPrivateState(this).responseType;
@@ -6100,7 +6140,9 @@
     }
     get responseText() {
       const state = xhrPrivateState(this);
+      //#if TEST_PROBES
       xhrDiagnosticAdd(state, 5);
+      //#endif
       if (state.responseType !== "" && state.responseType !== "text")
         throw new DOMException(
           "responseText is unavailable for this response type",
@@ -6140,7 +6182,9 @@
       state.uploadStarted = false;
       const opening = xhrPublicState(this).readyState !== 1;
       xhrSetPublic(this, "readyState", 1);
+      //#if TEST_PROBES
       if (testProbes) state.stateTrace = [1];
+      //#endif
       if (opening) xhrEmit(this, "readystatechange");
     }
     setRequestHeader(name, value) {
@@ -6194,7 +6238,9 @@
         }
       }
       xhrSetPublic(this, "status", Number(raw.status) || 0);
+      //#if TEST_PROBES
       xhrDiagnosticAdd(state, 1, Number(raw.status) || 0, true);
+      //#endif
       xhrSetPublic(this, "responseURL", raw.url || state.url);
       state.responseHeaders = headersFromTransport(raw);
       xhrSetPublic(this, "readyState", 2);
@@ -6231,7 +6277,9 @@
           ? String(raw.body)
           : decodedText
         : "";
+      //#if TEST_PROBES
       xhrDiagnosticAdd(state, 3, state.responseText.length, true);
+      //#endif
       xhrSetPublic(this, "readyState", 3);
       xhrTracePhase(state, 3);
       yield [this, "readystatechange", 0, 0, false];
@@ -6243,7 +6291,9 @@
             ? supplied.byteLength
             : new TextEncoder().encode(fallbackBody).byteLength;
       state.responseBytes = byteLength;
+      //#if TEST_PROBES
       xhrDiagnosticAdd(state, 2, byteLength, true);
+      //#endif
       state.responseLengthComputable = true;
       yield [this, "progress", byteLength, byteLength, true];
       if (state.generation !== generation || state.done) return;
@@ -6299,16 +6349,20 @@
       yield [this, "load", byteLength, byteLength, true];
       if (state.generation !== generation) return;
       yield [this, "loadend", byteLength, byteLength, true];
+      //#if TEST_PROBES
       if (state.generation === generation)
         xhrDiagnosticAdd(state, 4, 5, true);
+      //#endif
     }
     _fail(error, type = "error", generation) {
       const state = xhrPrivateState(this);
       if (state.done || state.generation !== generation) return;
+      //#if TEST_PROBES
       if (testProbes)
         globalThis.__tilefinchXHRLastError = String(
           (error && error.stack) || error || type,
         );
+      //#endif
       state.sent = false;
       xhrResetResponse(this);
       if (!xhrState(this, 4, generation)) return;
@@ -6319,11 +6373,15 @@
       const state = xhrPrivateState(this);
       if (this.readyState !== 1 || state.sent)
         throw new DOMException("Request is not open", "InvalidStateError");
+      //#if TEST_PROBES
       if (testProbes) globalThis.__tilefinchXHRSendCalls++;
+      //#endif
       /* XHR drops the body of a GET or HEAD (pages pass "" to every send). */
       if (state.method === "GET" || state.method === "HEAD") body = null;
+      //#if TEST_PROBES
       if (xhrDiagnosticRecord)
         state.diagnosticSequence = xhrDiagnosticRecord(0, 0, 0, false);
+      //#endif
       state.sent = true;
       state.done = false;
       const generation = state.generation;
@@ -6455,7 +6513,9 @@
       const state = xhrPrivateState(this);
       const readyState = this.readyState;
       if (readyState === 0 || (readyState === 1 && !state.sent)) return;
+      //#if TEST_PROBES
       xhrDiagnosticAdd(state, 4, 7, true);
+      //#endif
       state.generation += 1;
       const generation = state.generation;
       if (state.timeoutId) domShared.cancelTimer(state.timeoutId);
@@ -6500,6 +6560,7 @@
     configurable: true,
     value: "XMLHttpRequest",
   });
+  //#if TEST_PROBES
   if (testProbes) {
     globalThis.__tilefinchXHRResponseCount = 0;
     globalThis.__tilefinchXHRLastStatus = 0;
@@ -6508,6 +6569,7 @@
     globalThis.__tilefinchXHRLastByteLength = 0;
     globalThis.__tilefinchXHRLastStates = "";
   }
+  //#endif
   for (const name of [
     "readyState",
     "status",
@@ -6525,7 +6587,9 @@
         const state = xhrPublicState(this);
         if (!state) throw new TypeError("Illegal invocation");
         if (name === "response") {
+          //#if TEST_PROBES
           xhrDiagnosticAdd(privateState, 6);
+          //#endif
           if (privateState.responseType === "" ||
               privateState.responseType === "text")
             return state.readyState === 3 || state.readyState === 4
@@ -6600,11 +6664,13 @@
               total,
             }),
       );
+      //#if TEST_PROBES
       const state = xhrDiagnosticRecord
         ? xhrEventTargetState(target).diagnosticState : null;
       if (type === "readystatechange") xhrDiagnosticAdd(state, 7);
       else if (type === "progress") xhrDiagnosticAdd(state, 8);
       else if (type === "load") xhrDiagnosticAdd(state, 9);
+      //#endif
       if (complete) xhrCheckpointDispatch(target, event, complete);
       else fileReaderDispatch(target, event);
     },
@@ -6653,6 +6719,8 @@
       xhrFinishImpl.call(xhr, type, generation),
     xhrApply = (xhr, raw, generation) => {
       if (!xhrGenerationCurrent(xhr, generation)) return;
+      //#if TEST_PROBES
+      /* For the lab telemetry in completed(). */
       const supplied =
           raw.bodyBytes instanceof ArrayBuffer
             ? raw.bodyBytes.byteLength
@@ -6663,8 +6731,10 @@
           : supplied !== null
             ? supplied
             : new TextEncoder().encode(String(raw.body || "")).byteLength;
+      //#endif
       const iterator = xhrApplyImpl.call(xhr, raw, generation),
         completed = () => {
+          //#if TEST_PROBES
           if (testProbes && xhrGenerationCurrent(xhr, generation)
           && xhr.readyState === 4 && xhr.status !== 0) {
             const state = xhrPrivateState(xhr);
@@ -6678,6 +6748,7 @@
             globalThis.__tilefinchXHRLastByteLength = byteLength;
             globalThis.__tilefinchXHRLastStates = state.stateTrace.join(".");
           }
+          //#endif
         };
       /* Serialize the buffered native response across browser-invoked event
          checkpoints. Never advance readyState past a listener's pending
@@ -6722,11 +6793,15 @@
     },
     xhrFail = (xhr, error, type = "error", generation) => {
       if (!xhrGenerationCurrent(xhr, generation)) return;
+      //#if TEST_PROBES
       const previous = testProbes ? globalThis.__tilefinchXHRLastError : "";
+      //#endif
       xhrFailImpl.call(xhr, error, type, generation);
+      //#if TEST_PROBES
       xhrDiagnosticAdd(xhrPrivateState(xhr), 4, 6, true);
       if (testProbes && type !== "error")
         globalThis.__tilefinchXHRLastError = previous;
+      //#endif
     };
   const constructXHRForWorker = Reflect.construct;
   trustedDefineProperty(globalThis, "__tilefinchCreateWorkerXHR", {
@@ -6840,10 +6915,13 @@
   Object.defineProperty(globalThis.SharedWorker.prototype, Symbol.toStringTag,
     { configurable: true, value: "SharedWorker" });
   markXhrNative(globalThis.SharedWorker);
+  //#if TEST_PROBES
+  /* The census exists in test-probe realms only (dom.js). */
   if (globalThis.__tilefinchRootCensus)
     Object.defineProperty(globalThis.__tilefinchRootCensus, "pendingNetwork", {
       get: () => pendingNetwork.size,
     });
+  //#endif
 
   /* Small device-state APIs live with the compatibility layer so platform.js
      remains below the source-fallback admission ceiling. Public objects are

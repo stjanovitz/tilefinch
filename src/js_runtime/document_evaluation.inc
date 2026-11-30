@@ -480,10 +480,11 @@ bool script_runtime_finish_loading(ScriptRuntime *runtime,
     /*
      * Parser-script temporaries are no longer observable at this boundary.
      * Reclaim them before lifecycle-event allocation when a bounded realm is
-     * close to its ceiling; ordinary realms avoid the collection entirely.
+     * close to its ceiling and has allocated enough since its last
+     * collection (js_rt_gc_due); ordinary realms avoid the collection.
      */
     if (script_runtime_heap_remaining(runtime) < 512u * 1024u)
-        (void) script_runtime_collect_and_trim(runtime);
+        (void) script_runtime_collect_and_trim_when_due(runtime);
     /* The dispatcher is part of the trusted bootstrap and already compiled.
        Calling it directly avoids compiling a fresh wrapper at every document
        boundary.  That transient compilation could exhaust a tight 2 MiB

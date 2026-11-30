@@ -305,11 +305,27 @@ resolve to it. `tests/test_psp_sdk_contracts.py` pins all of this.
 | Crypto selftest | `PERMIT_UNCREDITED` | known-answer vectors; runs under PPSSPP |
 
 Under `REQUIRE_CREDIT`, one attempt gathers for at most 0.75 s (plus one batch)
-or 128 batches. If it falls short, the poll fails, `psa_crypto_init()` fails and
-curl's global initialization reports failure; the credit already earned is
-kept, so the next request's attempt continues from there. Under
-`PERMIT_UNCREDITED` the pool is released after one attempt either way and the
-report says which.
+or 128 batches. The transport's first user draws one byte from the platform's
+secure random service before curl's global initialization, so an attempt that
+falls short fails that request with "secure random source is not ready" and
+curl is never initialized without entropy. The credit already earned is kept,
+and the next first user gathers again from there. The hermetic replay build
+(curl stub) and the legacy SDK transport skip this draw; their TLS does not
+seed from the pool. Under `PERMIT_UNCREDITED` the pool is released after one
+attempt either way and the report says which.
+
+curl 8.22 marks its TLS backend initialized before calling it, so a failed
+`psa_crypto_init()` would otherwise stay "done": a later global initialization
+would then run TLS on an uninitialized PSA and a zeroed DRBG.
+`patches/curl-8.22.0-psp.patch` keeps a failed backend init retryable, and
+undoes a backend init when a later step of global initialization fails.
+
+Local content never needs the pool. Native local pages and every document
+committed from the offline library, including an installed app at its https
+source URL, start their resource scheduler deferred: opening them does not
+start the transport, and only a request they make that needs the network
+does. Under emulation, where the shipping policy may never release, installed
+apps therefore still open; their `crypto.getRandomValues()` fails closed.
 
 **Seed file.** `entropy-seed.bin` in the install's data directory: `"TFES"`,
 version 1, 32 seed bytes, then 8 bytes of SHA-256 over the rest (torn-write
@@ -349,8 +365,9 @@ seed-file read and write. The samples, estimator, credit and release rule are
 the same on every path.
 
 Without completed preparation (leaving Home for a page before the warm-up
-finishes, with Wi-Fi already up), the rest of the first seeding runs inside
-curl's global initialization on the browser thread: at least 4 work and 3
+finishes, with Wi-Fi already up), the rest of the first seeding runs in the
+transport's first secure-random draw, just before curl's global
+initialization, on the browser thread: at least 4 work and 3
 sleep batches (1,216 samples) when every batch earns the maximum, plus one
 small Memory Stick read and a 48-byte write. Sleep batches dominate that
 time. After release, each mbed TLS entropy poll costs about ten SHA-256

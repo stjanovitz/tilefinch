@@ -571,6 +571,7 @@ static void psp_input_script_test_until(const NavigationSession *navigation)
         || psp_input_script_until_js[0] == '\0'
         || psp_input_script_until_directive("@media-playing")
         || psp_input_script_until_directive("@watch-play-ready")
+        || psp_input_script_until_directive("@page-committed")
         || navigation->page.runtime == NULL) return;
     unsigned long long now = sceKernelGetSystemTimeWide();
     if (psp_input_script_until_checks != 0
@@ -645,6 +646,17 @@ void psp_input_script_observe_page(
                    (unsigned long long) sceKernelGetSystemTimeWide());
             psp_input_script_satisfy_condition(&psp_input_script);
         }
+    }
+    /* The first main-loop frame after a load commits: an anchor that does
+       not depend on how long the load took (the perf journeys' reload). */
+    if (engine && psp_input_script_awaiting_condition(&psp_input_script)
+        && psp_input_script_until_directive("@page-committed")
+        && !browser_engine_navigation_pending(engine)) {
+        printf("tilefinch-input-script: until-met step=%u "
+               "native=page-committed at-us=%llu\n",
+               (unsigned) psp_input_script.step,
+               (unsigned long long) sceKernelGetSystemTimeWide());
+        psp_input_script_satisfy_condition(&psp_input_script);
     }
     if (navigation != NULL) psp_input_script_test_until(navigation);
     const char *mark = psp_input_script_mark(&psp_input_script);

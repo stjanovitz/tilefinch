@@ -382,6 +382,24 @@ static bool test_stepper(void)
           && input.analog_x == 0 && input.analog_y == 255
           && input.pressed == PSP_UI_BUTTON_CONFIRM);
 
+    /* Busy supervisor polls must not release a drag chord between samples.
+       They neither consume the next stick sample nor repeat its press edge. */
+    CHECK(psp_input_script_parse(
+        &script, "hold 1 cross\nstick 2 right cross\nwait 1\nend\n",
+        "inline", record_warning, NULL));
+    CHECK(psp_input_script_advance(&script, &input, 0, true)
+          && input.pressed == PSP_UI_BUTTON_CONFIRM);
+    for (unsigned sample = 0; sample < 2; sample++) {
+        CHECK(psp_input_script_advance(&script, &input, input.held, false)
+              && input.held == PSP_UI_BUTTON_CONFIRM && input.pressed == 0
+              && input.analog_x == 128 && script.ticks == sample + 1);
+        CHECK(psp_input_script_advance(&script, &input, input.held, true)
+              && input.held == PSP_UI_BUTTON_CONFIRM && input.pressed == 0
+              && input.analog_x == 255 && script.ticks == sample + 2);
+    }
+    CHECK(psp_input_script_advance(&script, &input, input.held, true)
+          && input.held == 0 && input.pressed == 0);
+
     CHECK(psp_input_script_parse(
         &script, "stick 2 right\nstick 1 up\nend\n", "inline",
         record_warning, NULL));

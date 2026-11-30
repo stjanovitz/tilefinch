@@ -227,6 +227,14 @@ else()
     # rebuilt before a tool or test is run.
     add_library(tilefinch_core SHARED ${TILEFINCH_CORE_SOURCES})
     set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
+    if(PSP_BROWSER_BUILD_TESTS)
+        # The shipping copy of the bootstrap, under other names, for host
+        # tests. Standalone desktop builds need only the ordinary copy.
+        target_sources(tilefinch_core PRIVATE src/js_bootstrap_shipping_twin.c)
+        # Host tests that inspect ScriptRuntime must see the same struct.
+        target_compile_definitions(tilefinch_core PUBLIC
+            JS_RT_BOOTSTRAP_SHIPPING_TWIN=1)
+    endif()
 endif()
 option(TILEFINCH_BUDGET_CALLSITE_TRACE
     "Log injected Budget refusal callsites in a disposable host build" OFF)
@@ -264,6 +272,11 @@ if(PSP)
     find_program(TILEFINCH_PSP_OBJDUMP psp-objdump
         HINTS "$ENV{PSPDEV}/bin"
         REQUIRED)
+endif()
+if(PSP OR CMAKE_CROSSCOMPILING)
+    # The generator links the target's QuickJS and cannot be assumed to
+    # run on the build host. Check the complete committed manifest here;
+    # native builds still compile and run the generator to verify bytecode.
     add_custom_target(check_tilefinch_bootstrap_generated
         COMMAND ${CMAKE_COMMAND}
             -DTILEFINCH_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
@@ -274,7 +287,7 @@ if(PSP)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap_bytecode.c"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMENT "Checking PSP bootstrap source/artifact manifest")
+        COMMENT "Checking cross-build bootstrap source/artifact manifest")
     add_dependencies(tilefinch_core check_tilefinch_bootstrap_generated)
 else()
     set(TILEFINCH_BOOTSTRAP_SOURCE_DIR
@@ -322,6 +335,11 @@ target_include_directories(tilefinch_core PUBLIC include PRIVATE
     "${stb_SOURCE_DIR}" "${nanosvg_SOURCE_DIR}/src"
     "${libwebp_SOURCE_DIR}/src")
 target_link_libraries(tilefinch_core PUBLIC webpdecoder tilefinch_sheenbidi)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The C11 build uses POSIX interfaces such as strnlen and clock_gettime.
+    # glibc otherwise hides them in strict ISO C mode.
+    target_compile_definitions(tilefinch_core PRIVATE _DEFAULT_SOURCE)
+endif()
 if(PSP)
     target_link_libraries(tilefinch_core PUBLIC z)
 else()
@@ -451,7 +469,8 @@ endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_core PRIVATE -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
-    set_property(SOURCE src/generated/js_bootstrap.c APPEND PROPERTY
+    set_property(SOURCE src/generated/js_bootstrap.c
+        src/js_bootstrap_shipping_twin.c APPEND PROPERTY
         COMPILE_OPTIONS -Wno-overlength-strings)
     # The YouTube sources compose error text from provider and transport
     # strings; only a literal may be a format string there.

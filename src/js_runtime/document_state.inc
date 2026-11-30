@@ -11,6 +11,16 @@ void script_runtime_relocate_document_storage(ScriptRuntime *runtime,
 
 static size_t script_runtime_current_limit(const ScriptRuntime *runtime);
 
+/* Where automatic collection re-arms once the live heap is known (after an
+   explicit full collection, and after the bootstrap): QuickJS's own 1.5x
+   of live, with at least its default 256 KiB window. */
+static uint64_t js_rt_gc_rearm_threshold(uint64_t live)
+{
+    uint64_t growth = live >> 1;
+    if (growth < 256u * 1024u) growth = 256u * 1024u;
+    return live > UINT64_MAX - growth ? UINT64_MAX : live + growth;
+}
+
 size_t script_runtime_collect_and_trim_phase(
     ScriptRuntime *runtime, ScriptRuntimeCollectPhase phase)
 {
@@ -29,16 +39,16 @@ size_t script_runtime_collect_and_trim_phase(
        heap census. */
     uint64_t current =
         budget_quickjs_pool_js_malloc_current(runtime->quickjs_pool);
-    uint64_t growth = current >> 1;
-    if (growth < 256u * 1024u) growth = 256u * 1024u;
-    uint64_t threshold = current > UINT64_MAX - growth
-        ? UINT64_MAX : current + growth;
+    uint64_t threshold = js_rt_gc_rearm_threshold(current);
     uint64_t limit = script_runtime_current_limit(runtime);
     if (limit > 0 && threshold >= limit) {
         uint64_t reserve = limit / 8u;
         if (reserve > 256u * 1024u) reserve = 256u * 1024u;
         threshold = limit > reserve ? limit - reserve : current;
-        if (threshold < current) threshold = current;
+        /* Within the reserve of the limit, a threshold at the live heap
+           would collect the graph just collected at the next object; at
+           the limit it collects only an object that would not fit. */
+        if (threshold < current) threshold = limit;
     }
     JS_SetGCThreshold(
         runtime->runtime,
@@ -72,6 +82,31 @@ size_t script_runtime_collect_and_trim(ScriptRuntime *runtime)
     /* The collection above may have finalized the last instance. */
     js_wasm_release_idle_runtime();
     return reclaimed;
+}
+
+/* A boundary collection the allocator cannot justify: a structure that
+   was live at the last collection and has been dropped since is garbage
+   without any allocation (dropping it frees only its root by refcount).
+   It is worth marking the heap for when the page Budget is short, here
+   when the heap live at the last collection is more than half of what
+   the Budget has left and some of that older data has been freed. */
+static bool js_rt_gc_boundary_pressure(const ScriptRuntime *runtime)
+{
+    if (runtime->budget == NULL || runtime->heap_collections == 0
+        || budget_quickjs_pool_old_freed(runtime->quickjs_pool) == 0)
+        return false;
+    return runtime->heap_live_after_gc > budget_remaining(runtime->budget) / 2u;
+}
+
+size_t script_runtime_collect_and_trim_when_due(ScriptRuntime *runtime)
+{
+    if (runtime == NULL) return 0;
+    /* Skipping the collection must not also keep the pool's cached free
+       blocks charged to the page Budget: near the heap ceiling those bytes
+       are what the next heap growth asks the Budget for. */
+    return js_rt_gc_due(runtime) || js_rt_gc_boundary_pressure(runtime)
+        ? script_runtime_collect_and_trim(runtime)
+        : script_runtime_trim_pool(runtime);
 }
 
 size_t script_runtime_collect_idle(ScriptRuntime *runtime)
@@ -914,7 +949,18 @@ bool js_rt_gc_due(const ScriptRuntime *runtime)
         || js_rt_gc_pacing_disabled()) return true;
     size_t now = script_runtime_heap_used(runtime);
     size_t after = runtime->heap_live_after_gc;
-    return now > after && now - after >= js_rt_gc_amortized_step(after);
+    size_t step = js_rt_gc_amortized_step(after);
+    if (now > after && now - after >= step) return true;
+    /* Refcount frees and shrinking blocks can return older allocations,
+       masking new cyclic garbage even when the heap did not grow.
+       Only an undercount of a step or more makes it due: a step's worth of
+       blocks allocated since and still live (all a collection can find
+       among them) while at least a step of older data was freed. New data
+       alone, with little freed, is the page growing, which net growth
+       already paces. */
+    const BudgetQuickJSPool *pool = runtime->quickjs_pool;
+    return budget_quickjs_pool_new_live(pool) >= step
+        && budget_quickjs_pool_old_freed(pool) >= step;
 }
 
 /* After every collection the allocation threshold runs (JS_SetGCPacingHook).

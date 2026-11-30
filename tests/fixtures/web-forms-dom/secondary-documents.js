@@ -1,7 +1,6 @@
 // JR-02 / JR-04: createHTMLDocument and DOMParser documents are whole
 // documents whose elements are real ones: selectors, element queries,
-// innerHTML both ways, head and root attributes, title; SVG parses and other
-// XML reports a parsererror instead of an empty root.
+// innerHTML both ways, head and root attributes, title, and XML parsing.
 const failures = [], expect = (name, ok) => { if (!ok) failures.push(name); };
 const check = (name, read) => {
   try { expect(name, read()); } catch (error) { failures.push(name + ": " + error); }
@@ -72,11 +71,105 @@ check("svg root", () => svg.documentElement.localName === "svg"
 check("svg children", () => svg.documentElement.children.length === 2
   && svg.documentElement.lastElementChild.tagName === "linearGradient");
 
-const rss = new DOMParser().parseFromString(
-  '<?xml version="1.0"?><rss><channel><item><title>A</title></item></channel></rss>',
-  "application/xml");
-check("xml parsererror", () => rss.documentElement.localName === "parsererror"
-  && rss.getElementsByTagName("parsererror").length === 1);
+const parseXml = (source, type = "application/xml") =>
+  new DOMParser().parseFromString(source, type);
+check("xml chart", () => {
+  const xml = parseXml('<?xml version="1.0"?><TileMapService><TileMaps>'
+    + '<TileMap title="Coast &amp; Sea" href="MapOne.xml"/>'
+    + '<TileMap title="Inland"/></TileMaps></TileMapService>', "text/xml");
+  const maps = xml.getElementsByTagName("TileMap"),
+    fromRoot = xml.documentElement.getElementsByTagName("TileMap");
+  return xml.contentType === "text/xml" && maps.length === 2
+    && xml.getElementsByTagName("tilemap").length === 0
+    && fromRoot.length === 2 && fromRoot[1] === maps[1]
+    && maps[0].ownerDocument === xml && maps[0].getAttribute("title") === "Coast & Sea"
+    && maps[0].getAttribute("href") === "MapOne.xml";
+});
+check("xml namespaces and case", () => {
+  const xml = parseXml('<Root xmlns="urn:a" xmlns:p="urn:b" Flag="yes" p:Flag="1">'
+    + '<p:Child xmlns:p="urn:c" xml:lang="en"><Child xmlns="" Flag="no"/></p:Child>'
+    + '<p:Child/></Root>');
+  const root = xml.documentElement, nested = root.firstElementChild;
+  return root.tagName === "Root" && root.namespaceURI === "urn:a"
+    && root.getAttributeNS(null, "Flag") === "yes" && root.getAttribute("flag") === null
+    && root.getAttributeNS("urn:b", "Flag") === "1"
+    && root.getAttributeNS("http://www.w3.org/2000/xmlns/", "p") === "urn:b"
+    && nested.tagName === "p:Child" && nested.localName === "Child"
+    && nested.namespaceURI === "urn:c" && nested.getAttributeNS(
+      "http://www.w3.org/XML/1998/namespace", "lang") === "en"
+    && nested.firstElementChild.namespaceURI === null
+    && root.lastElementChild.namespaceURI === "urn:b"
+    && xml.getElementsByTagNameNS("urn:c", "Child")[0] === nested;
+});
+check("xml scope reuses long namespace bindings", () => {
+  const uri = "urn:" + "x".repeat(60000),
+    xml = parseXml('<r xmlns:q="' + uri + '">' + '<q:n q:a="b"/>'.repeat(80) + '</r>'),
+    nodes = xml.getElementsByTagNameNS(uri, "n");
+  return nodes.length === 80 && nodes[79].getAttributeNS(uri, "a") === "b";
+});
+check("xml parsing does not use the page's RegExp.exec", () => {
+  const original = RegExp.prototype.exec;
+  try {
+    RegExp.prototype.exec = function (source) {
+      return this.sticky ? ["no progress"] : original.call(this, source);
+    };
+    return parseXml("<r><Kid>&lt;</Kid></r>").documentElement.firstElementChild
+      .textContent === "<";
+  } finally { RegExp.prototype.exec = original; }
+});
+check("xml characters and nodes", () => {
+  const xml = parseXml('\ufeff<?xml version="1.0" encoding="UTF-8"?>\r\n'
+    + '<?data key="value"?><!-- note -->'
+    + '<Résumé Attr="a\r\nb\t&#x9;">a\r\nb &lt;&#62;&#x1F642;'
+    + '<![CDATA[<&]]><?next go?><!-- internal --></Résumé>');
+  const root = xml.documentElement, cdata = root.childNodes[1], pi = root.childNodes[2];
+  return root.tagName === "Résumé" && root.getAttribute("Attr") === "a b \t"
+    && root.textContent === "a\nb <>🙂<&"
+    && xml.firstChild.target === "data" && xml.firstChild.data === 'key="value"'
+    && xml.childNodes[1].nodeType === Node.COMMENT_NODE
+    && cdata instanceof CDATASection && cdata.data === "<&"
+    && pi instanceof ProcessingInstruction && pi.target === "next" && pi.data === "go";
+});
+check("xml normalization across batches", () => {
+  const xml = parseXml("<r Data='" + "\t".repeat(500) + "'>"
+    + "\r\n&amp;".repeat(500) + "</r>");
+  return xml.documentElement.getAttribute("Data") === " ".repeat(500)
+    && xml.documentElement.textContent === "\n&".repeat(500);
+});
+check("xhtml is XML, not HTML error recovery", () => {
+  const xml = parseXml('<html xmlns="http://www.w3.org/1999/xhtml">'
+    + '<head/><body><Br/><div/></body></html>', "application/xhtml+xml");
+  return xml.contentType === "application/xhtml+xml" && xml.body.children.length === 2
+    && xml.body.firstElementChild.tagName === "Br";
+});
+check("xml doctype stays inert", () => {
+  const xml = parseXml('<!DOCTYPE a SYSTEM "https://test.invalid/dtd"><a/>');
+  return xml.doctype?.name === "a" && xml.doctype.systemId === "https://test.invalid/dtd"
+    && xml.documentElement.localName === "a";
+});
+for (const bad of [
+  '<Root><Child></Root>', '<a/><b/>', 'text<a/>', '<a/>text', '<a A=1/>',
+  '<a A="1"A="2"/>', '<a x="1" x="2"/>', '<a><p:b/></a>',
+  '<a xmlns:p="urn" xmlns:q="urn" p:b="1" q:b="2"/>',
+  '<a xmlns:xml="urn:wrong"/>', '<a><!--bad--tail--></a>', '<a>]]></a>',
+  '<a>&missing;</a>', '<a>&amp</a>', '<a>&#0;</a>', '<a>&#xD800;</a>',
+  '<a>&#x110000;</a>', '<a>\u0001</a>', '<?XML version="1.0"?><a/>',
+  '<!DOCTYPE a [<!ENTITY a "not expanded">]><a>&a;</a>',
+  '<!DOCTYPE a PUBLIC "missing-system"><a/>',
+  '<a>'.repeat(257) + '</a>'.repeat(257), '<a>' + '<b/>'.repeat(4096) + '</a>',
+  '<a' + Array.from({length: 129}, (_, i) => ' a' + i + '=""').join('') + '/>',
+]) check("xml rejects " + bad.slice(0, 42), () => {
+  const xml = parseXml(bad);
+  return xml.documentElement.localName === "parsererror"
+    && xml.getElementsByTagName("parsererror").length === 1
+    && xml.getElementsByTagNameNS("http://www.mozilla.org/newlayout/xml/parsererror.xml",
+      "parsererror").length === 1;
+});
+check("xml source ceiling", () => {
+  let name;
+  try { parseXml("<a/>" + " ".repeat(256 * 1024)); } catch (error) { name = error.name; }
+  return name === "RangeError";
+});
 
 // Mutating a secondary document's own children follows the DOM standard's
 // pre-insertion and replace checks, run on everything the call inserts

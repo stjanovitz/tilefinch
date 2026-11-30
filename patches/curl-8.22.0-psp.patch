@@ -224,3 +224,37 @@ diff --git a/lib/strerror.c b/lib/strerror.c
    switch(error) {
    case CURLUE_OK:
      return "No error";
+diff --git a/lib/vtls/vtls.c b/lib/vtls/vtls.c
+--- a/lib/vtls/vtls.c
++++ b/lib/vtls/vtls.c
+@@ -155,8 +155,15 @@
+     return 1;
+   init_ssl = TRUE; /* never again */
+ 
+-  if(Curl_ssl->init)
+-    return Curl_ssl->init();
++  if(Curl_ssl->init) {
++    int ok = Curl_ssl->init();
++    /* Tilefinch: a failed backend init (no entropy yet) is not done. Keep
++       it retryable, so a later curl_global_init never runs TLS on an
++       uninitialized backend. */
++    if(!ok)
++      init_ssl = FALSE;
++    return ok;
++  }
+   return 1;
+ }
+ 
+diff --git a/lib/easy.c b/lib/easy.c
+--- a/lib/easy.c
++++ b/lib/easy.c
+@@ -193,6 +193,9 @@
+   return CURLE_OK;
+ 
+ fail:
++  /* Tilefinch: undo a TLS backend init that succeeded before a later step
++     failed, so the next global init starts it again. */
++  Curl_ssl_cleanup();
+   initialized--; /* undo the increase */
+   return CURLE_FAILED_INIT;
+ }

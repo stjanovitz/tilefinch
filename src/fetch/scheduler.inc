@@ -1698,6 +1698,12 @@ static bool scheduled_replay_body(FetchScheduler *scheduler,
     item->writer.pump_bytes_remaining = bytes_remaining;
     item->writer.pump_callbacks_remaining = callbacks_remaining;
     item->writer.pump_metrics = pump;
+#if !defined(__PSP__)
+    if (tilefinch_test_faults()->replay_quiet_pumps != 0) {
+        tilefinch_test_faults()->replay_quiet_pumps--;
+        return true;
+    }
+#endif
     while (item->replay_offset < item->replay_length
            && *bytes_remaining != 0 && *callbacks_remaining != 0
            && (maximum_time_us == 0

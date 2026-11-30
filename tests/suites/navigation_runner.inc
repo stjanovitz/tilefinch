@@ -39,7 +39,8 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--style-scope-only") == 0)
         return test_style_scope_matches_cold_cache()
             && test_style_scope_overflow_and_mixed_turns()
-            && test_style_scope_install_refusals() ? 0 : 1;
+            && test_style_scope_install_refusals()
+            && test_style_scope_many_shadow_style_instances() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--frame-oom-cleanup-only") == 0) {
         RUN_TEST(test_frame_completion_oom_cleanup_cannot_erase_failure);
         RUN_TEST(test_frame_completion_author_error_keeps_realm);
@@ -141,6 +142,8 @@ int main(int argc, char **argv)
             RUN_TEST(test_streaming_preview_measures_appended_children);
         if (stream_growth_selected(only, "foster-after"))
             RUN_TEST(test_streaming_preview_follows_content_fostered_after);
+        if (stream_growth_selected(only, "foster-rows"))
+            RUN_TEST(test_streaming_preview_restyles_rows_after_fostered);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--parser-frees-only") == 0) {
@@ -377,6 +380,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_streaming_preview_follows_adoption_agency);
     RUN_TEST(test_streaming_preview_measures_appended_children);
     RUN_TEST(test_streaming_preview_follows_content_fostered_after);
+    RUN_TEST(test_streaming_preview_restyles_rows_after_fostered);
     RUN_TEST(test_stale_frame_snapshot_activation);
     RUN_TEST(test_stale_frame_snapshot_pointer);
     RUN_TEST(test_stale_frame_snapshot_refused_rebuild);
@@ -483,6 +487,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_style_scope_matches_cold_cache);
     RUN_TEST(test_style_scope_overflow_and_mixed_turns);
     RUN_TEST(test_style_scope_install_refusals);
+    RUN_TEST(test_style_scope_many_shadow_style_instances);
     RUN_TEST(test_full_relayout_reclaims_owner_caches);
     RUN_TEST(test_confined_style_append_keeps_selector_cache);
     RUN_TEST(test_style_append_past_source_bound_keeps_confinement);

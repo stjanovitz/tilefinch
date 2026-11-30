@@ -222,7 +222,7 @@ static bool browser_engine_live_text_draft(const BrowserEngine *engine)
 {
     const LayoutDocument *layout = &engine->navigation.page.layout;
     for (size_t i = 0; i < layout->control_count; i++)
-        if (document_control_value_changed(layout->controls[i].node)) return true;
+        if (document_control_user_draft(layout->controls[i].node)) return true;
     return false;
 }
 
@@ -313,6 +313,10 @@ static bool browser_engine_store_current_controls(BrowserEngine *engine)
     if (disclosures != NULL) disclosures->control_index = (uint16_t) ordinal;
     const LayoutDocument *layout = &engine->navigation.page.layout;
     bool complete = true;
+    /* The user's drafts and selections take slots first, values only a page
+       script set get what is left. Restore matches by identity, so the
+       record order does not matter. */
+    for (unsigned pass = 0u; pass < 2u; pass++)
     for (size_t index = 0; index < layout->control_count; index++) {
         lxb_dom_node_t *node = layout->controls[index].node;
         if (node == NULL || browser_engine_history_sensitive_control(node)) continue;
@@ -321,6 +325,8 @@ static bool browser_engine_store_current_controls(BrowserEngine *engine)
         size_t option_count = controller_select_history_edited(node, selected, sizeof(selected));
         bool text_changed = document_control_value_changed(node);
         if (!text_changed && option_count == 0) continue;
+        bool draft = document_control_user_draft(node);
+        if ((draft || option_count != 0) == (pass != 0u)) continue;
         const char *value = document_control_value(node, &value_length);
         if (option_count != 0) {
             value = selected;
@@ -330,14 +336,16 @@ static bool browser_engine_store_current_controls(BrowserEngine *engine)
         if (value == NULL || (!option_count && value_length >= 128u)
             || index > UINT16_MAX || entry->control_count == NAVIGATION_HISTORY_CONTROL_LIMIT
             || browser_engine_history_unique_control(&engine->navigation, identity) != index) {
-            complete &= !text_changed;
+            /* A value only a page script set is not the user's to lose. */
+            complete &= !draft;
             continue;
         }
         NavigationHistoryControl *saved =
             &entry->controls[entry->control_count++];
         saved->identity = identity;
         saved->control_index = (uint16_t) index;
-        saved->value_length = (uint16_t) value_length | (option_count ? NAVIGATION_HISTORY_CONTROL_OPTIONS : 0u);
+        saved->value_length = (uint16_t) value_length | (option_count ? NAVIGATION_HISTORY_CONTROL_OPTIONS
+            : draft ? NAVIGATION_HISTORY_CONTROL_USER : 0u);
         if (value_length != 0u)
             memcpy(saved->value, value, value_length);
         if (value_length < sizeof(saved->value)) saved->value[value_length] = '\0';
@@ -400,12 +408,17 @@ static bool browser_engine_restore_controls(
                     saved->value_length & NAVIGATION_HISTORY_CONTROL_LENGTH_MASK, true);
                 if (restored == SIZE_MAX) return false;
                 selected |= restored != 0;
-            } else if ((node->local_name == LXB_TAG_INPUT
-                         || node->local_name == LXB_TAG_TEXTAREA)
-                       && saved->value_length < sizeof(saved->value)
-                       && !document_control_value_set(&navigation->page.document,
-                               node, saved->value, saved->value_length)) {
-                return false;
+            } else {
+                size_t length = saved->value_length & ~NAVIGATION_HISTORY_CONTROL_USER;
+                if ((node->local_name == LXB_TAG_INPUT
+                     || node->local_name == LXB_TAG_TEXTAREA)
+                    && length < sizeof(saved->value)
+                    && !document_control_value_set(&navigation->page.document,
+                           node, saved->value, length)) return false;
+                /* A restored draft stays the user's, so leaving again records
+                   or asks again; a value a page script set stays the page's. */
+                if (saved->value_length & NAVIGATION_HISTORY_CONTROL_USER)
+                    document_control_mark_user_edit(node);
             }
         }
     }

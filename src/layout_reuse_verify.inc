@@ -169,7 +169,7 @@ static bool layout_verify_strings_equal(const char *a, const char *b,
     F(grid_auto_column_second) F(grid_auto_row_second) F(z_index) \
     F(opacity) B(has_transform) B(has_perspective) B(has_filter) \
     B(has_layout_containment) B(will_change_transform) \
-    B(pointer_events_none) B(table_border_collapse) B(list_item) \
+    B(pointer_events_none) B(pointer_events_inherit) B(table_border_collapse) B(list_item) \
     B(containing_block_reserved) B(individual_rotate_quadrants) \
     B(resize_mode) B(touch_action) B(content_visibility) \
     F(transform_scale_q14) F(transform_x_percent) F(transform_y_percent) \

@@ -27,7 +27,13 @@
    or before its last child by foster parenting, a move by the adoption
    agency, an attribute the parser merged into <html> or <body>, a subtree
    a script freed) restyles that element's children, or its whole subtree
-   when the path below it is gone. */
+   when the path below it is gone.
+
+   An element's last child that is not the path's next node (the table a
+   fostered element left open) is still open: the parser appends to it
+   once it returns there, and the next build may find the path through it
+   or past it. So its subtree restyles at each build while the path leaves
+   it aside. */
 
 #define LAYOUT_REUSE_FRONTIER_DEPTH 128u
 /* New children noted one by one for :has(); past this the parent is
@@ -398,6 +404,14 @@ static void layout_reuse_parser_advance(LayoutReuseCache *cache,
             }
         }
         lxb_dom_node_t *last = frontier->last[i];
+        /* Off the path, and still open (the level check found it in
+           place). */
+        if (!leaf && last != NULL && last != frontier->nodes[i + 1u]
+            && last->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            kept = layout_reuse_parser_disordered(cache, last);
+            grown = last;
+            if (!kept) break;
+        }
         if ((last == NULL ? node->first_child : last->next) == NULL)
             continue;
         kept = layout_reuse_parser_appended(cache, facts, node, last,

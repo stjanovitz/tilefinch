@@ -939,6 +939,37 @@ static void navigation_rank_deferred_images(NavigationSession *session, int scro
         page->image_continuation_pending = false;
 }
 
+/* One publication-local index for document images. Draw commands and
+   priority targets both reference them by node. Keep first-match order
+   (including unloaded entries) like images_find_node. One byte per slot
+   is enough for all resource indices plus the empty sentinel. */
+#define NAVIGATION_PAINT_IMAGE_SLOTS 256u
+_Static_assert(IMAGE_TRACKED_NODE_LIMIT < NAVIGATION_PAINT_IMAGE_SLOTS,
+               "paint image index must have room for every tracked image");
+
+static uint8_t *navigation_paint_image_slot(
+    uint8_t *slots, const ImageResources *images, const lxb_dom_node_t *node)
+{
+    uintptr_t bits = (uintptr_t) node >> 3;
+    size_t at = ((bits ^ (bits >> 8)) * UINT32_C(0x7feb352d)
+                 >> 24) & (NAVIGATION_PAINT_IMAGE_SLOTS - 1u);
+    for (size_t n = 0; n < NAVIGATION_PAINT_IMAGE_SLOTS; n++) {
+        uint8_t entry = slots[at];
+        if (entry == 0 || images->items[entry - 1u].node == node)
+            return &slots[at];
+        at = (at + 1u) & (NAVIGATION_PAINT_IMAGE_SLOTS - 1u);
+    }
+    return NULL;
+}
+
+static const ImageResource *navigation_paint_document_image(
+    uint8_t *slots, const ImageResources *images, const lxb_dom_node_t *node)
+{
+    if (node == NULL || images->count == 0) return NULL;
+    const uint8_t *slot = navigation_paint_image_slot(slots, images, node);
+    return slot == NULL || *slot == 0 ? NULL : &images->items[*slot - 1u];
+}
+
 static bool navigation_publish_fixed_image_paint(NavigationSession *session)
 {
     NavigationPage *page = &session->page;
@@ -959,17 +990,42 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         return NAVIGATION_FIXED_REFUSED("style-gen");
     if (layout->image_resource_count > page->images.count)
         return NAVIGATION_FIXED_REFUSED("table-shrunk");
+    ImageResources *images = &page->images;
+    if (images->count > IMAGE_TRACKED_NODE_LIMIT)
+        return NAVIGATION_FIXED_REFUSED("image-index-limit");
+    uint8_t slots[NAVIGATION_PAINT_IMAGE_SLOTS] = {0};
+    for (size_t i = 0; i < images->count; i++) {
+        const ImageResource *image = &images->items[i];
+        if (image->node == NULL || image->is_background || image->is_mask)
+            continue;
+        uint8_t *slot = navigation_paint_image_slot(slots, images, image->node);
+        if (slot == NULL) return NAVIGATION_FIXED_REFUSED("image-index-full");
+        if (*slot == 0) *slot = (uint8_t) (i + 1u);
+    }
     /* Resource-table growth can move every ImageResource, not just the new
        images. Preflight the entire list without dereferencing old pointers.
        Unknown paint/intrinsic forms retain the transactional full rebuild.
        A filter code is a colour transform of the command's own pixels
        (grayscale, invert, ...), painted with it, so an arriving image changes
        nothing outside its box and needs no flow for it. A backdrop blur
-       samples what lies under it. */
+       samples what lies under it.
+       A ratio slot's box is the loaded box only at exactly its attribute
+       size. Every one about to bind is checked here, before the binding
+       below mutates anything: its image may have been in the table,
+       unloaded, when the layout was built, so it is not only the suffix. */
     for (size_t i = 0; i < layout->count; i++) {
         const DrawCommand *command = &layout->commands[i];
         if (draw_command_backdrop_blur(command) != 0)
             return NAVIGATION_FIXED_REFUSED("backdrop");
+        if (command->type == DRAW_IMAGE && command->image == NULL
+            && (command->font_family & LAYOUT_IMAGE_SLOT_RATIO) != 0) {
+            lxb_dom_node_t *node = (lxb_dom_node_t *) command->text;
+            const ImageResource *next = navigation_paint_document_image(
+                slots, images, node);
+            if (image_resource_available(next)
+                && !layout_ratio_image_matches(node, next))
+                return NAVIGATION_FIXED_REFUSED("ratio-size");
+        }
     }
     /* Already-laid-out intrinsic images and SVGs need no new proof. Only the
        newly appended suffix can change geometry. Table moves are rebound by
@@ -1010,7 +1066,7 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         DrawCommand *command = &layout->commands[i];
         if (command->type == DRAW_TEXT && command->opacity_scale != 0
             && (command->radius & LAYOUT_TEXT_IMAGE_ALT) != 0
-            && image_resource_available(images_find_node(&page->images,
+            && image_resource_available(navigation_paint_document_image(slots, images,
                 (lxb_dom_node_t *) command->image))) {
             command->opacity_scale = 0;
             command->radius |= LAYOUT_TEXT_FIND_EXCLUDED;
@@ -1022,7 +1078,8 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         if (!mask_slot && command->text_length != 0) continue;
         const ImageResource *next = mask_slot
             ? images_find_mask_node(&page->images, (lxb_dom_node_t *) command->text)
-            : images_find_node(&page->images, (lxb_dom_node_t *) command->text);
+            : navigation_paint_document_image(
+                slots, images, (lxb_dom_node_t *) command->text);
         bool available = image_resource_available(next);
         if (command->image == NULL && available) {
             int r = command->x > INT_MAX - command->width
@@ -1047,7 +1104,8 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
             ? images_find_mask_source(&page->images, target->node,
                 target->source, target->pseudo)
             : target->kind == IMAGE_PRIORITY_KIND_DOCUMENT
-                ? images_find_node(&page->images, target->node) : NULL;
+                ? navigation_paint_document_image(slots, images, target->node)
+                : NULL;
         if (!image_resource_available(image))
             unresolved = true;
     }

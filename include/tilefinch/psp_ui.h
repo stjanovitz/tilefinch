@@ -1677,6 +1677,20 @@ void psp_ui_show_heavy_recovery(PspUiState *ui, const char *detail,
 /* Abandon page-directed held/analog input while a candidate navigation owns
    the foreground. The cursor position is retained for the next analog move. */
 void psp_ui_suspend_page_input(PspUiState *ui);
+/* One frame's input while a navigation is pending. On the page screen a
+   Circle press cancels the load (PSP_UI_LOAD_INPUT_CANCEL, Circle removed)
+   and a lone X under the Details strip is its Play
+   (PSP_UI_LOAD_INPUT_DETAILS, input kept for psp_ui_update). Otherwise an
+   unsupervised load (!forwarded) loses its buttons and page input; a
+   supervised one forwards them to the loading page. */
+enum { PSP_UI_LOAD_INPUT_PENDING, PSP_UI_LOAD_INPUT_CANCEL, PSP_UI_LOAD_INPUT_DETAILS };
+unsigned psp_ui_loading_input(PspUiState *ui, PspUiInput *input,
+                              bool forwarded, bool media_visible);
+/* Settle the intent of a PSP_UI_LOAD_INPUT_DETAILS press once the preview
+   answered: a Play taken is consumed, and a refused one falls back to the
+   ordinary rule, so an unsupervised load never hands it to the page. */
+void psp_ui_finish_details_press(PspUiState *ui, PspUiIntent *intent,
+                                 bool forwarded, bool played);
 PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input);
 /* Short-lived visual motion which benefits from entering the presenter
  * without a redundant pre-vblank wait.  False in the steady state, so this

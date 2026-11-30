@@ -7,21 +7,38 @@
 #include <string.h>
 #include <zlib.h>
 
-#define CANVAS_BRIDGE_PIXEL_BYTE_LIMIT (512u * 1024u)
 #define CANVAS_RASTER_WORK_LIMIT (4u * 1024u * 1024u)
-/* canvas.js keeps every surface at or below 512 KiB of RGBA pixels and
-   flushes rectangle batches of at most 32 commands. The facade retains a
-   batch whose native call reports status 2 (clipped), so a batch of 32
-   full-surface rectangles must always fit one call's allowance; otherwise a
-   retained batch could replay rectangles that were already blended. */
-#define CANVAS_SURFACE_PIXEL_LIMIT ((512u * 1024u) / 4u)
 #define CANVAS_RECT_BATCH_LIMIT 32u
 #define CANVAS_OP_MASK 15
 #define CANVAS_OP_OPAQUE 16
 #define CANVAS_OP_FULL_CLIP 32
-_Static_assert(CANVAS_RECT_BATCH_LIMIT * CANVAS_SURFACE_PIXEL_LIMIT
-                   <= CANVAS_RASTER_WORK_LIMIT,
-               "canvas rectangle batch must fit the raster work allowance");
+
+/* Capture once during lazy bootstrap, then remove the native from the realm.
+   The facade can retain a batch after a clipped call, so even a batch of
+   full-surface rectangle or image draws must fit the raster work allowance. */
+JSValue js_canvas_configured_limit(JSContext *context, JSValueConst this_value,
+                                   int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    const DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 1 || !JS_IsNumber(argv[0]))
+        return JS_UNDEFINED;
+    int32_t field = 0;
+    if (JS_ToInt32(context, &field, argv[0]) < 0) return JS_EXCEPTION;
+    const Canvas2DLimits *limits = &bridge->canvas_2d;
+    switch (field) {
+    case 0: return JS_NewUint32(context, limits->maximum_width);
+    case 1: return JS_NewUint32(context, limits->maximum_height);
+    case 2: return JS_NewUint32(context, (uint32_t) limits->maximum_surface_bytes);
+    case 3: {
+        size_t count =
+            CANVAS_RASTER_WORK_LIMIT / (limits->maximum_surface_bytes / 4u);
+        return JS_NewUint32(context, count > CANVAS_RECT_BATCH_LIMIT
+            ? CANVAS_RECT_BATCH_LIMIT : (uint32_t) count);
+    }
+    default: return JS_UNDEFINED;
+    }
+}
 
 static bool canvas_work_take(size_t *remaining, size_t cost)
 {
@@ -166,13 +183,22 @@ static bool canvas_integer(double value, CanvasIntegerRounding rounding,
     return true;
 }
 
-static bool canvas_dimensions(int32_t width, int32_t height, size_t *required)
+static inline bool canvas_dimensions(size_t byte_limit, int32_t width,
+                                     int32_t height, size_t *required)
 {
     if (width <= 0 || height <= 0
-        || (size_t) width > SIZE_MAX / (size_t) height
-        || (size_t) width * (size_t) height > SIZE_MAX / 4u) return false;
+        || (size_t) width > (byte_limit / 4u) / (size_t) height) return false;
     *required = (size_t) width * (size_t) height * 4u;
-    return *required <= CANVAS_BRIDGE_PIXEL_BYTE_LIMIT;
+    return true;
+}
+
+static inline bool canvas_context_dimensions(JSContext *context,
+                                               int32_t width, int32_t height,
+                                               size_t *required)
+{
+    const DomBridge *bridge = JS_GetContextOpaque(context);
+    return bridge != NULL && canvas_dimensions(
+        bridge->canvas_2d.maximum_surface_bytes, width, height, required);
 }
 
 static const FontFace *canvas_font_face(const DomBridge *bridge,
@@ -269,7 +295,9 @@ static uint8_t *canvas_store_allocate(const DomBridge *bridge,
 {
     size_t required = 0;
     JSRuntime *runtime = canvas_store_runtime(bridge);
-    if (runtime == NULL || !canvas_dimensions(width, height, &required))
+    if (runtime == NULL
+        || !canvas_dimensions(bridge->canvas_2d.maximum_surface_bytes,
+                              width, height, &required))
         return NULL;
     uint8_t *pixels = js_malloc_rt(runtime, required);
     if (pixels == NULL) return NULL;
@@ -417,9 +445,9 @@ static bool canvas_mutable_pixels(JSContext *context, JSValueConst value,
     return true;
 }
 
-/* The decoded pixels script may draw from an element (its image, its
-   committed canvas surface, or its preload), pinned at full decoded size;
-   NULL when none is available or it exceeds a canvas surface. */
+/* DOM decoded images and preloads use the existing import envelope, including
+   the WebGL texture-source caller. Canvas 2D-to-2D copies use the live backing
+   buffers or protected stores instead of this decoded-image snapshot path. */
 static const ImageResource *canvas_image_resolve(DomBridge *bridge,
                                                  lxb_dom_node_t *node)
 {
@@ -445,7 +473,8 @@ static const ImageResource *canvas_image_resolve(DomBridge *bridge,
     }
     size_t required = 0;
     if (!image_resource_available(image) || image->pixels == NULL
-        || !canvas_dimensions(image->width, image->height, &required))
+        || !canvas_dimensions(CANVAS_2D_DEFAULT_SURFACE_BYTES,
+                              image->width, image->height, &required))
         return NULL;
     return image;
 }
@@ -493,7 +522,8 @@ static bool canvas_source_pixels(JSContext *context, JSValueConst value,
         return true;
     }
     size_t required = 0, count = 0;
-    if (!canvas_dimensions(width, height, &required)) return false;
+    if (!canvas_context_dimensions(context, width, height, &required))
+        return false;
     if (!canvas_typed_bytes(context, value, 1u, &source->pixels, &count,
                             &source->buffer)) return false;
     if (count < required) {
@@ -541,12 +571,13 @@ JSValue js_canvas_commit_surface(JSContext *context,
         || JS_ToInt32(context, &bottom, argv[7]) < 0) {
         return JS_EXCEPTION;
     }
-    if (width <= 0 || height <= 0
-        || (size_t) width > SIZE_MAX / (size_t) height
-        || (size_t) width * (size_t) height > SIZE_MAX / 4u) {
+    size_t required = 0;
+    if (!canvas_dimensions(bridge->canvas_2d.maximum_surface_bytes,
+                           width, height, &required)
+        || (unsigned) width > bridge->canvas_2d.maximum_width
+        || (unsigned) height > bridge->canvas_2d.maximum_height) {
         return JS_FALSE;
     }
-    size_t required = (size_t) width * (size_t) height * 4u;
     /* A tainted canvas commits its native store and passes null here. */
     JSValue buffer = JS_UNDEFINED;
     const uint8_t *bytes = NULL;
@@ -588,9 +619,10 @@ JSValue js_canvas_commit_surface(JSContext *context,
     }
     ImageCanvasCommitResult committed = IMAGE_CANVAS_COMMIT_REFUSED;
     if (valid) {
-        committed = images_commit_canvas_surface(
+        committed = images_commit_canvas_surface_bounded(
             bridge->images, bridge->budget, commit_node,
-            bytes, length, width, height, left, top, right, bottom);
+            bytes, length, width, height, left, top, right, bottom,
+            &bridge->canvas_2d);
     }
     JS_FreeValue(context, buffer);
     if (committed == IMAGE_CANVAS_COMMIT_REFUSED) return JS_FALSE;
@@ -620,7 +652,10 @@ JSValue js_canvas_native_surface(JSContext *context, JSValueConst this_value,
     bool sized = width > 0 && height > 0;
     bool initialize_opaque = sized && argc > 4 && JS_ToBool(context, argv[4]) > 0;
     size_t required = 0;
-    if (sized && !canvas_dimensions(width, height, &required))
+    if (sized && (!canvas_dimensions(bridge->canvas_2d.maximum_surface_bytes,
+                                    width, height, &required)
+                  || (unsigned) width > bridge->canvas_2d.maximum_width
+                  || (unsigned) height > bridge->canvas_2d.maximum_height))
         return JS_FALSE;
     const uint8_t *copy = NULL;
     size_t count = 0;
@@ -843,18 +878,16 @@ JSValue js_canvas_raster_rect(JSContext *context,
         || JS_ToInt32(context, &operation, argv[12]) < 0) {
         return JS_EXCEPTION;
     }
-    if (width <= 0 || height <= 0 || left < 0 || top < 0
+    size_t required = 0;
+    if (left < 0 || top < 0
         || right < left || bottom < top || right > width || bottom > height
         || red < 0 || red > 255 || green < 0 || green > 255
         || blue < 0 || blue > 255 || alpha < 0 || alpha > 255
         || global_alpha < 0.0 || global_alpha > 1.0
         || !canvas_operation_valid(operation, 0)
-        || (size_t) width > SIZE_MAX / (size_t) height
-        || (size_t) width * (size_t) height > SIZE_MAX / 4u) {
+        || !canvas_context_dimensions(context, width, height, &required)) {
         return JS_FALSE;
     }
-    size_t required = (size_t) width * (size_t) height * 4u;
-    if (required > CANVAS_BRIDGE_PIXEL_BYTE_LIMIT) return JS_FALSE;
     /* Optional clip paths (serializedClips): a tainted canvas's clipped
        fillRect, which a clean canvas blends in script. */
     const uint8_t *clip_paths = NULL;
@@ -1019,7 +1052,8 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
     size_t required = 0;
     if (argc < 4 || JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0) return JS_EXCEPTION;
-    if (!canvas_dimensions(width, height, &required)) return JS_FALSE;
+    if (!canvas_context_dimensions(context, width, height, &required))
+        return JS_FALSE;
     uint8_t *pixels = NULL;
     JSValue pixel_buffer = JS_UNDEFINED;
     bool native = false;
@@ -1342,7 +1376,7 @@ static JSValue canvas_raster_text_with_work(
         return JS_EXCEPTION;
     }
     size_t required = 0;
-    if (!canvas_dimensions(width, height, &required)
+    if (!canvas_context_dimensions(context, width, height, &required)
         || pixel_height < 1 || pixel_height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT
         || family < 0 || family > 2 || !isfinite(x) || !isfinite(baseline)
         || !isfinite(horizontal_scale) || horizontal_scale <= 0.0
@@ -2127,7 +2161,7 @@ static JSValue canvas_raster_path_with_work(
         return JS_EXCEPTION;
     }
     size_t required = 0;
-    if (!canvas_dimensions(width, height, &required)
+    if (!canvas_context_dimensions(context, width, height, &required)
         || !canvas_operation_valid(operation, 1)
         || line_cap < 0 || line_cap > 2
         || line_join < 0 || line_join > 2
@@ -2520,8 +2554,9 @@ JSValue js_canvas_raster_image(JSContext *context,
         return JS_EXCEPTION;
     }
     size_t required = 0, source_required = 0;
-    if (!canvas_dimensions(width, height, &required)
-        || !canvas_dimensions(source_width, source_height, &source_required)
+    if (!canvas_context_dimensions(context, width, height, &required)
+        || !canvas_context_dimensions(context, source_width, source_height,
+                                      &source_required)
         || !isfinite(sx) || !isfinite(sy) || !isfinite(sw) || !isfinite(sh)
         || !isfinite(dx) || !isfinite(dy) || !isfinite(dw) || !isfinite(dh)
         || sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0
@@ -2593,7 +2628,8 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
     size_t required = 0;
     if (argc < 5 || JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0) return JS_EXCEPTION;
-    if (!canvas_dimensions(width, height, &required)) return JS_FALSE;
+    if (!canvas_context_dimensions(context, width, height, &required))
+        return JS_FALSE;
     /* Source lookups are property reads on an author object, so a getter or
        Proxy can detach the target or the command buffer. Read the source
        indices, fetch every source value, and only then resolve the raw
@@ -2767,7 +2803,7 @@ JSValue js_canvas_raster_pattern(JSContext *context, JSValueConst this_value,
         || JS_ToFloat64(context, &global_alpha, argv[5]) < 0
         || JS_ToInt32(context, &operation, argv[6]) < 0) return JS_EXCEPTION;
     size_t required = 0;
-    if (!canvas_dimensions(width, height, &required)
+    if (!canvas_context_dimensions(context, width, height, &required)
         || global_alpha < 0.0 || global_alpha > 1.0
         || !canvas_operation_valid(operation, 1)) return JS_FALSE;
     bool even_odd = JS_ToBool(context, argv[4]) > 0;

@@ -6,6 +6,7 @@
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/media_candidates.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/preview_policy.h"
 #include "tilefinch/budget_quickjs.h"
 #include "tilefinch/site_adapter.h"
 #include "tilefinch/site_identity.h"
@@ -342,9 +343,15 @@ static bool capture_provisional_present(
 #include "suites/youtube_memory_journey.inc"
 #include "suites/youtube_watch_next.inc"
 #include "suites/browser_engine_teardown.inc"
+#include "suites/browser_engine_dynamic_map.inc"
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--canvas-limits-only") == 0)
+        return test_embedder_canvas_2d_limits(false)
+            || test_embedder_canvas_2d_limits(true);
+    if (argc == 2 && strcmp(argv[1], "--dynamic-map-only") == 0)
+        return test_dynamic_map_surface() || test_pointer_transparent_map_layer();
     if (argc == 2 && strcmp(argv[1], "--scroll-after-growth-only") == 0)
         return test_scroll_after_document_growth();
     if (argc == 2 && strcmp(argv[1], "--layout-jump-only") == 0)
@@ -358,6 +365,14 @@ int main(int argc, char **argv)
         CHECK(test_reader_screen_text_first() == 0);
         CHECK(test_provisional_preview_retries_and_refreshes(false, true)
               == 0);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--preview-follow-only") == 0) {
+        CHECK(test_preview_scrolls_ahead_during_load(false) == 0);
+        CHECK(test_preview_scrolls_ahead_during_load(true) == 0);
+        CHECK(test_preview_rests_between_extensions() == 0);
+        CHECK(test_preview_rest_waits_for_style_preparation() == 0);
+        CHECK(test_preview_waits_out_style_run() == 0);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--grid-columns-only") == 0)
@@ -391,6 +406,7 @@ int main(int argc, char **argv)
             || test_page_video_prefers_own_video()
             || test_page_video_json_renditions()
             || test_embed_hop_flow()
+            || test_embed_hop_draft_stay_keeps_scripts()
             || test_declared_media_card_live_player()
             || test_page_audio_activation();
     if (argc == 2 && strcmp(argv[1], "--script-limits-only") == 0)
@@ -564,6 +580,10 @@ int main(int argc, char **argv)
         return computed_style_dump(argv[2], argv[3], NULL);
     if (argc == 5 && strcmp(argv[1], "--computed-style-golden") == 0)
         return computed_style_dump(argv[2], argv[4], argv[3]);
+    if (argc == 2 && strcmp(argv[1], "--embed-hop-draft-only") == 0)
+        return test_embed_hop_draft_stay_keeps_scripts();
+    if (argc == 2 && strcmp(argv[1], "--failed-dispatch-only") == 0)
+        return test_failed_dispatch_in_kept_realm_fails_closed();
     if (argc == 2 && strcmp(argv[1], "--cleanup-drain-only") == 0)
         return test_idle_page_drains_wrapper_cleanups();
     if (argc == 2 && strcmp(argv[1], "--managed-challenge-heap-only") == 0)
@@ -638,6 +658,8 @@ int main(int argc, char **argv)
         "/tests/fixtures/http-pointer-search", "https://search-journey.test/",
         0, true, "psp", false) == 0);
     CHECK(test_loading_interaction_journey() == 0);
+    CHECK(test_dynamic_map_surface() == 0);
+    CHECK(test_pointer_transparent_map_layer() == 0);
     CHECK(test_text_content_does_not_retain_scratch() == 0);
     CHECK(test_script_focus_adoption() == 0);
     CHECK(test_late_script_text_focus_adoption() == 0);
@@ -687,6 +709,7 @@ int main(int argc, char **argv)
     CHECK(test_svg_decode_limit_waits_for_decoded_bytes() == 0);
     CHECK(test_deferred_images_paint_on_oversized_pages() == 0);
     CHECK(test_same_document_and_script_free_defaults() == 0);
+    CHECK(test_failed_dispatch_in_kept_realm_fails_closed() == 0);
     CHECK(test_same_document_event_mutations_settle_immediately() == 0);
     CHECK(test_contenteditable_relayout_refusal_retires_shell() == 0);
     CHECK(test_author_relayout_refusal_retires_shell() == 0);
@@ -705,6 +728,7 @@ int main(int argc, char **argv)
     CHECK(test_page_video_prefers_own_video() == 0);
     CHECK(test_page_video_json_renditions() == 0);
     CHECK(test_embed_hop_flow() == 0);
+    CHECK(test_embed_hop_draft_stay_keeps_scripts() == 0);
     CHECK(test_declared_media_card_live_player() == 0);
     CHECK(test_page_audio_activation() == 0);
     CHECK(test_structured_audio_preview_activation() == 0);
@@ -756,6 +780,8 @@ int main(int argc, char **argv)
     CHECK(test_committed_document_glyph_script_hints() == 0);
     CHECK(test_responsive_navigation_convergence() == 0);
     CHECK(test_animated_canvas_follows_transactional_page_move() == 0);
+    CHECK(test_embedder_canvas_2d_limits(false) == 0);
+    CHECK(test_embedder_canvas_2d_limits(true) == 0);
     CHECK(test_scrollable_provisional_navigation() == 0);
     CHECK(test_reader_screen_masthead() == 0);
     CHECK(test_reader_screen_masthead_night() == 0);
@@ -772,6 +798,8 @@ int main(int argc, char **argv)
     CHECK(test_bounded_focus_pending_mutations_settle() == 0);
     CHECK(test_preview_scrolls_ahead_during_load(false) == 0);
     CHECK(test_preview_scrolls_ahead_during_load(true) == 0);
+    CHECK(test_preview_rests_between_extensions() == 0);
+    CHECK(test_preview_rest_waits_for_style_preparation() == 0);
     CHECK(test_preview_focus_and_activation() == 0);
     CHECK(test_preview_scroll_precedes_autofocus() == 0);
     CHECK(test_preview_author_replaces_field() == 0);

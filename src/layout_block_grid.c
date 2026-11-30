@@ -2344,6 +2344,7 @@ bool layout_block_grid_section(LayoutContext *context,
             FlatItemIterator *positioned_iterator =
                 &scratch->traversal.flat.iterator;
             FlatItem *positioned_item = &scratch->traversal.flat.item;
+            LayoutPositionedPaintScan paint_scan = {0};
             flat_iterator_init(positioned_iterator, context, node, style);
             while (flat_iterator_next(positioned_iterator,
                                       positioned_item)) {
@@ -2411,7 +2412,8 @@ bool layout_block_grid_section(LayoutContext *context,
                         area_x, area_y, area_width, area_height, false,
                         &grid_area, &positioned_bottom)
                     || !layout_record_positioned_item_paint(
-                           context, positioned_item, positioned_start)) {
+                           context, &paint_scan, positioned_item,
+                           positioned_start)) {
                     budget_free(context->layout->budget, row_tables);
                     flex_order_plan_destroy(grid_order);
                     return false;

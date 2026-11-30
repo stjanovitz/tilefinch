@@ -3409,6 +3409,9 @@ bool psp_platform_cooperate(
             /* These are resumable owner boundaries, not VM interrupts.
                Leave jobs and prepared tiles intact; the main loop dispatches
                queued focus only after the borrowed page work has returned. */
+            if ((boundary & TILEFINCH_COOPERATE_IMAGE_ADMISSION) != 0
+                && psp_validation_paces_image_admission())
+                return true;
             return cooperate->pending_page_input_count == 0
                 && psp_completed_supervisor_page_input_count == 0;
         }
@@ -3456,7 +3459,10 @@ bool psp_platform_cooperate(
             cooperate->provisional_present_requested = 0;
         }
     }
-    if (PSP_VALIDATION_KNOB(psp_validation_preview_scroll != 0)
+    if (PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 2)
+        && !tilefinch_cancellation_requested(&cooperate->cancellation))
+        psp_validation_follow_preview(cooperate->engine);
+    else if (PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 1)
         && !cooperate->validation_preview_scroll_injected
         && cooperate->engine != NULL
         && !tilefinch_cancellation_requested(

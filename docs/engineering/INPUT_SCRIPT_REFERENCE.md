@@ -235,6 +235,12 @@ the same watchdog. This avoids repeated source compilation and clipboard
 bookkeeping; it still does not drain jobs. A missing, throwing, or non-callable
 predicate cannot satisfy the condition. Malformed `@global` directives fail
 the check rather than executing as JavaScript.
+The `.until.js` file may also hold a native predicate that runs no
+JavaScript: `@media-playing` (visible, playing, non-buffering media with a
+nonzero clock), `@watch-play-ready` (the focused element is a watch target
+and no navigation is pending), or `@page-committed` (the first main-loop
+frame with no navigation pending, an anchor that does not move with how long
+a load took).
 `COUNT` stays the upper bound, so a probe that never holds costs the same as
 the fixed wait it replaces. The probe never runs inside page script. Like
 `<script>.mark.js`, which is evaluated at every mark and logged, it is a

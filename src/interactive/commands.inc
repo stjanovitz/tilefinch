@@ -441,6 +441,7 @@ static const LabCommand lab_commands[] = {
     {"dpad-left", LAB_INPUT, NULL},
     {"tap", LAB_INPUT | LAB_PRIVATE, "tap X Y"},
     {"pointer-move", LAB_INPUT, "pointer-move X Y"},
+    {"nub-drag", LAB_INPUT, "nub-drag X Y SAMPLES RAW_X RAW_Y"},
     {"click", LAB_INPUT | LAB_PRIVATE, "click TARGET|X Y"},
     {"focus-up", LAB_INPUT | LAB_PRIVATE,
         "focus-up|focus-down|focus-left|focus-right"},
@@ -2454,6 +2455,55 @@ static bool run_command_loop(FILE *commands, bool interactive,
                 fprintf(stderr, "lab-pointer-move: x=%ld y=%ld ok=%d "
                         "page-changed=%d\n", x, y, (int) ok,
                         (int) page_changed);
+        } else if (strcmp(line, "nub-drag") == 0 && argument != NULL) {
+            /* Replay raw analog samples and held Cross, through the same UI
+               state and browser dispatch as the PSP frontend. */
+            unsigned x, y, samples;
+            int analog_x, analog_y;
+            char extra;
+            ok = sscanf(argument, "%u %u %u %d %d %c", &x, &y, &samples,
+                        &analog_x, &analog_y, &extra) == 5
+                && x < 480 && y < 272 && samples > 0 && samples <= 64
+                && analog_x >= 0 && analog_x <= 255
+                && analog_y >= 0 && analog_y <= 255
+                && (analog_x != 128 || analog_y != 128);
+            if (ok) {
+                PspUiState ui;
+                psp_ui_init(&ui);
+                ui.cursor_x_milli = (int) x * 1000;
+                ui.cursor_y_milli = (int) y * 1000;
+                ui.cursor_visible = true;
+                bool activate_pointer = false, page_changed = false;
+                PspUiInput input = {
+                    .analog_x = 128, .analog_y = 128, .elapsed_ms = 20,
+                    .pressed = PSP_UI_BUTTON_CONFIRM,
+                    .held = PSP_UI_BUTTON_CONFIRM
+                };
+                PspUiIntent intent = {0};
+                for (unsigned i = 0; ok && i <= samples + 1; ++i) {
+                    if (i != 0) input.pressed = 0;
+                    if (i > 0 && i <= samples) {
+                        input.analog_x = (uint8_t) analog_x;
+                        input.analog_y = (uint8_t) analog_y;
+                    } else if (i > samples) {
+                        input.held = 0;
+                        input.analog_x = input.analog_y = 128;
+                    }
+                    intent = psp_ui_update(&ui, &input);
+                    const PspUiPointerPhase expected = i == 0
+                        ? PSP_UI_POINTER_DOWN : i > samples
+                        ? PSP_UI_POINTER_UP : PSP_UI_POINTER_MOVE;
+                    ok = intent.pointer_phase == expected
+                        && browser_engine_pointer_event(engine,
+                             (ControllerPointerPhase) intent.pointer_phase,
+                             intent.pointer_x, intent.pointer_y, &activate_pointer,
+                             &page_changed)
+                        && browser_engine_advance_runtime(engine, 20, 16, NULL);
+                }
+                if (ok && activate_pointer) pointer_activation_pending = true;
+                printf("loop-nub-drag ok=%d end=%d,%d click=%d\n",
+                       ok, intent.pointer_x, intent.pointer_y, activate_pointer);
+            }
         } else if (strcmp(line, "click") == 0 && argument != NULL) {
             char *end = NULL;
             long x = strtol(argument, &end, 10);

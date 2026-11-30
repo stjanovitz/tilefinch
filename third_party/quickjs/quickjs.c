@@ -447,6 +447,7 @@ struct JSRuntime {
 #ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
     uint64_t last_eval_rope_physical_work;
     uint64_t gc_run_count;
+    uint64_t gc_weak_record_visits;
 #endif
 
     int class_count;    /* size of class_array */
@@ -462,6 +463,10 @@ struct JSRuntime {
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
     struct list_head weakref_list; /* list of JSWeakRefHeader.link */
+    /* during gc_scan: the live weak maps with deferred records */
+    struct JSMapState *gc_deferred_maps;
+    struct JSMapRecord *gc_weak_index;
+    BOOL gc_weak_indexed;
 #ifdef DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -1516,6 +1521,7 @@ _Static_assert(sizeof(JSObject) <= (sizeof(void *) == 4 ? 40 : 64),
 typedef struct JSMapRecord {
     int ref_count; /* used during enumeration to avoid freeing the record */
     BOOL empty : 8; /* TRUE if the record is deleted */
+    BOOL gc_deferred : 8; /* weak record whose value gc_scan has not reached */
     struct list_head link;
     struct JSMapRecord *hash_next;
     JSValue key;
@@ -1524,6 +1530,10 @@ typedef struct JSMapRecord {
 
 typedef struct JSMapState {
     BOOL is_weak; /* TRUE if WeakSet/WeakMap */
+    /* during gc_scan: the number of deferred records, and the next map in
+       rt->gc_deferred_maps while it is nonzero */
+    uint32_t gc_deferred;
+    struct JSMapState *gc_deferred_next;
     struct list_head records; /* list of JSMapRecord.link */
     uint32_t record_count;
     JSMapRecord **hash_table;
@@ -1827,6 +1837,10 @@ static JSValue JS_InstantiateFunctionListItem2(JSContext *ctx, JSObject *p,
 static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv, int is_map);
 static void map_delete_weakrefs(JSRuntime *rt, JSWeakRefHeader *wh);
+static BOOL gc_scan_weak_values(JSRuntime *rt, BOOL drop);
+static void gc_scan_weak_key(JSRuntime *rt, JSGCObjectHeader *p);
+static void gc_build_weak_index(JSRuntime *rt);
+static void gc_finish_weak_index(JSRuntime *rt);
 static void weakref_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh);
 static void finrec_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh);
 static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects);
@@ -3011,6 +3025,11 @@ uint64_t JS_GetEvalRopePhysicalWork(JSRuntime *rt)
 uint64_t JS_GetGCRunCount(JSRuntime *rt)
 {
     return rt->gc_run_count;
+}
+
+uint64_t JS_GetGCWeakRecordVisits(JSRuntime *rt)
+{
+    return rt->gc_weak_record_visits;
 }
 
 uint32_t JS_GetFastArrayCapacityForTest(JSValueConst value)
@@ -8216,18 +8235,47 @@ static void gc_scan_incref_child2(JSRuntime *rt, JSGCObjectHeader *p)
     js_rc(p)->ref_count++;
 }
 
+/* gc_scan rounds that rescan the deferred weak values before it looks up
+   each newly live object in the maps instead */
+#define GC_WEAK_VALUE_ROUNDS 8
+
 static void gc_scan(JSRuntime *rt)
 {
     struct list_head *el;
     JSGCObjectHeader *p;
+    int rounds = 0;
 
-    /* keep the objects with a refcount > 0 and their children. */
-    list_for_each(el, &rt->gc_obj_list) {
-        p = list_entry(el, JSGCObjectHeader, link);
-        assert(js_rc(p)->ref_count > 0);
-        js_rc(p)->mark = 0; /* reset the mark for the next GC call */
-        mark_children(rt, p, gc_scan_incref_child);
+    /* keep the objects with a refcount > 0 and their children. A live
+       WeakMap's value is kept only once its key is: each round scans the
+       objects the previous one made live, then the deferred weak values
+       whose keys are now live, until nothing changes. A chain whose keys
+       are reached only through values would take a round per link, each
+       revisiting every deferred record. After a few rounds switch to a
+       collector-local index shared by all weak maps. */
+    el = rt->gc_obj_list.next;
+    for(;;) {
+        for(; el != &rt->gc_obj_list; el = el->next) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            assert(js_rc(p)->ref_count > 0);
+            js_rc(p)->mark = 0; /* reset the mark for the next GC call */
+            mark_children(rt, p, gc_scan_incref_child);
+            if (rt->gc_weak_indexed)
+                gc_scan_weak_key(rt, p);
+        }
+        if (rt->gc_weak_indexed)
+            break;
+        el = el->prev; /* the last scanned object: new ones follow it */
+        if (!gc_scan_weak_values(rt, FALSE))
+            break;
+        if (++rounds == GC_WEAK_VALUE_ROUNDS)
+            gc_build_weak_index(rt);
+        el = el->next;
     }
+    /* the remaining deferred values belong to dead keys */
+    if (rt->gc_weak_indexed)
+        gc_finish_weak_index(rt);
+    else
+        gc_scan_weak_values(rt, TRUE);
 
     /* restore the refcount of the objects to be deleted. */
     list_for_each(el, &rt->tmp_obj_list) {
@@ -51215,11 +51263,23 @@ static int js_obj_to_desc_ordinary(JSContext *ctx, JSPropertyDescriptor *d,
     return 1;
 }
 
+/* HasProperty is a three-way result, not a boolean. Stop before a getter
+   can replace a pending exception from the existence check. */
+static int js_get_descriptor_field(JSContext *ctx, JSValueConst desc,
+                                   JSAtom atom, JSValue *out)
+{
+    int present = JS_HasProperty(ctx, desc, atom);
+    if (present <= 0)
+        return present;
+    *out = JS_GetProperty(ctx, desc, atom);
+    return JS_IsException(*out) ? -1 : 1;
+}
+
 static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
                           JSValueConst desc)
 {
-    JSValue val, getter, setter;
-    int flags, ret;
+    JSValue val, getter, setter, prop;
+    int flags, ret, present;
 
     if (!JS_IsObject(desc)) {
         JS_ThrowTypeErrorNotAnObject(ctx);
@@ -51231,50 +51291,51 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
     val = JS_UNDEFINED;
     getter = JS_UNDEFINED;
     setter = JS_UNDEFINED;
-    if (JS_HasProperty(ctx, desc, JS_ATOM_enumerable)) {
-        JSValue prop = JS_GetProperty(ctx, desc, JS_ATOM_enumerable);
-        if (JS_IsException(prop))
-            goto fail;
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_enumerable, &prop);
+    if (present < 0)
+        goto fail;
+    if (present) {
         flags |= JS_PROP_HAS_ENUMERABLE;
         if (JS_ToBoolFree(ctx, prop))
             flags |= JS_PROP_ENUMERABLE;
     }
-    if (JS_HasProperty(ctx, desc, JS_ATOM_configurable)) {
-        JSValue prop = JS_GetProperty(ctx, desc, JS_ATOM_configurable);
-        if (JS_IsException(prop))
-            goto fail;
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_configurable, &prop);
+    if (present < 0)
+        goto fail;
+    if (present) {
         flags |= JS_PROP_HAS_CONFIGURABLE;
         if (JS_ToBoolFree(ctx, prop))
             flags |= JS_PROP_CONFIGURABLE;
     }
-    if (JS_HasProperty(ctx, desc, JS_ATOM_value)) {
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_value, &val);
+    if (present < 0)
+        goto fail;
+    if (present)
         flags |= JS_PROP_HAS_VALUE;
-        val = JS_GetProperty(ctx, desc, JS_ATOM_value);
-        if (JS_IsException(val))
-            goto fail;
-    }
-    if (JS_HasProperty(ctx, desc, JS_ATOM_writable)) {
-        JSValue prop = JS_GetProperty(ctx, desc, JS_ATOM_writable);
-        if (JS_IsException(prop))
-            goto fail;
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_writable, &prop);
+    if (present < 0)
+        goto fail;
+    if (present) {
         flags |= JS_PROP_HAS_WRITABLE;
         if (JS_ToBoolFree(ctx, prop))
             flags |= JS_PROP_WRITABLE;
     }
-    if (JS_HasProperty(ctx, desc, JS_ATOM_get)) {
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_get, &getter);
+    if (present < 0)
+        goto fail;
+    if (present) {
         flags |= JS_PROP_HAS_GET;
-        getter = JS_GetProperty(ctx, desc, JS_ATOM_get);
-        if (JS_IsException(getter) ||
-            !(JS_IsUndefined(getter) || JS_IsFunction(ctx, getter))) {
+        if (!(JS_IsUndefined(getter) || JS_IsFunction(ctx, getter))) {
             JS_ThrowTypeError(ctx, "invalid getter");
             goto fail;
         }
     }
-    if (JS_HasProperty(ctx, desc, JS_ATOM_set)) {
+    present = js_get_descriptor_field(ctx, desc, JS_ATOM_set, &setter);
+    if (present < 0)
+        goto fail;
+    if (present) {
         flags |= JS_PROP_HAS_SET;
-        setter = JS_GetProperty(ctx, desc, JS_ATOM_set);
-        if (JS_IsException(setter) ||
-            !(JS_IsUndefined(setter) || JS_IsFunction(ctx, setter))) {
+        if (!(JS_IsUndefined(setter) || JS_IsFunction(ctx, setter))) {
             JS_ThrowTypeError(ctx, "invalid setter");
             goto fail;
         }
@@ -51982,6 +52043,14 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsObject(obj))
         return JS_TRUE;
 
+    /* Test extensibility before requesting property names, as required by
+       TestIntegrityLevel. A throwing proxy owns no enumeration to leak. */
+    res = JS_IsExtensible(ctx, obj);
+    if (res < 0)
+        return JS_EXCEPTION;
+    if (res)
+        return JS_FALSE;
+
     p = JS_VALUE_GET_OBJ(obj);
     flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p, flags))
@@ -52003,10 +52072,7 @@ static JSValue js_object_isSealed(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
-    res = JS_IsExtensible(ctx, obj);
-    if (res < 0)
-        return JS_EXCEPTION;
-    res ^= 1;
+    res = TRUE;
 done:
     JS_FreePropertyEnum(ctx, props, len);
     return JS_NewBool(ctx, res);
@@ -63791,6 +63857,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
         return NULL;
     mr->ref_count = 1;
     mr->empty = FALSE;
+    mr->gc_deferred = FALSE;
     if (s->is_weak) {
         mr->key = js_weakref_new(ctx, key);
         if (JS_IsException(mr->key)) {
@@ -64255,6 +64322,57 @@ static void js_map_finalizer(JSRuntime *rt, JSValue val)
     }
 }
 
+/* An allocation-free digital search tree. During the scan, deferred
+   records lend their hash link and their backward iteration link to the
+   index. Forward links stay intact; no map operations run in this phase.
+   Rebuild both links before the first finalizer. Pointer digits bound a
+   walk independently of the number of maps. Entries with identical keys
+   can share the terminal bucket, which is only walked for that key. */
+#define GC_WEAK_KEY_BITS (sizeof(uintptr_t) * CHAR_BIT)
+#ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
+#define GC_WEAK_VISIT(rt) ((rt)->gc_weak_record_visits++)
+#else
+#define GC_WEAK_VISIT(rt) ((void)0)
+#endif
+TILEFINCH_SIZE_REGION_BEGIN
+static JSMapRecord *gc_weak_left(JSMapRecord *record)
+{
+    return record->link.prev == NULL ? NULL
+        : list_entry(record->link.prev, JSMapRecord, link);
+}
+
+static void gc_index_weak_record(JSRuntime *rt, JSMapRecord *record)
+{
+    uintptr_t key = (uintptr_t)JS_VALUE_GET_PTR(record->key);
+    JSMapRecord *at = rt->gc_weak_index;
+    unsigned depth = 0;
+    record->link.prev = NULL;
+    record->hash_next = NULL;
+    if (at == NULL) {
+        rt->gc_weak_index = record;
+        return;
+    }
+    for (;;) {
+        GC_WEAK_VISIT(rt);
+        if (depth == GC_WEAK_KEY_BITS) {
+            record->hash_next = at->hash_next;
+            at->hash_next = record;
+            return;
+        }
+        BOOL right = (key >> depth++) & 1;
+        JSMapRecord *next = right ? at->hash_next : gc_weak_left(at);
+        if (next == NULL) {
+            if (right)
+                at->hash_next = record;
+            else
+                at->link.prev = &record->link;
+            return;
+        }
+        at = next;
+    }
+}
+TILEFINCH_SIZE_REGION_END
+
 static void js_map_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
@@ -64266,12 +64384,155 @@ static void js_map_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
     if (s) {
         list_for_each(el, &s->records) {
             mr = list_entry(el, JSMapRecord, link);
-            if (!s->is_weak)
+            if (!s->is_weak) {
                 JS_MarkValue(rt, mr->key, mark_func);
+            } else if (mark_func == gc_scan_incref_child &&
+                       JS_VALUE_GET_TAG(mr->value) == JS_TAG_OBJECT &&
+                       !js_weakref_is_live(mr->key)) {
+                /* ephemeron: wait until the key is known to be live */
+                mr->gc_deferred = TRUE;
+                if (s->gc_deferred++ == 0) {
+                    s->gc_deferred_next = rt->gc_deferred_maps;
+                    rt->gc_deferred_maps = s;
+                }
+                if (rt->gc_weak_indexed)
+                    gc_index_weak_record(rt, mr);
+                continue;
+            }
             JS_MarkValue(rt, mr->value, mark_func);
         }
     }
 }
+
+/* Revisits the deferred records of the live weak maps after a gc_scan
+   round. Without 'drop', keeps the value of each record whose key has
+   become live and returns TRUE if there was one. With 'drop', every key
+   still deferred is dead: gc_decref already discounted the map's reference
+   to the value, so the record lets go of it without a release and is
+   deleted with its key by the next gc_remove_weak_objects. A map leaves
+   rt->gc_deferred_maps once it has no deferred record. */
+TILEFINCH_SIZE_REGION_BEGIN
+static BOOL gc_scan_weak_values(JSRuntime *rt, BOOL drop)
+{
+    JSMapState **ps, *s;
+    struct list_head *el;
+    JSMapRecord *mr;
+    BOOL changed = FALSE;
+
+    for(ps = &rt->gc_deferred_maps; (s = *ps) != NULL;) {
+        list_for_each(el, &s->records) {
+            if (s->gc_deferred == 0)
+                break;
+            mr = list_entry(el, JSMapRecord, link);
+#ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
+            rt->gc_weak_record_visits++;
+#endif
+            if (!mr->gc_deferred)
+                continue;
+            if (drop) {
+                mr->value = JS_UNDEFINED;
+            } else if (js_weakref_is_live(mr->key)) {
+                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
+                changed = TRUE;
+            } else {
+                continue;
+            }
+            mr->gc_deferred = FALSE;
+            s->gc_deferred--;
+        }
+        if (s->gc_deferred == 0)
+            *ps = s->gc_deferred_next;
+        else
+            ps = &s->gc_deferred_next;
+    }
+    return changed;
+}
+
+static void gc_build_weak_index(JSRuntime *rt)
+{
+    JSMapState *s;
+    struct list_head *el;
+
+    rt->gc_weak_indexed = TRUE;
+    for (s = rt->gc_deferred_maps; s != NULL; s = s->gc_deferred_next) {
+        list_for_each(el, &s->records) {
+            GC_WEAK_VISIT(rt);
+            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            if (!mr->gc_deferred)
+                continue;
+            /* A preceding map in the last scan may just have made the
+               key live. It will not necessarily get another mark callback. */
+            if (js_weakref_is_live(mr->key)) {
+                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
+                mr->gc_deferred = FALSE;
+            } else {
+                gc_index_weak_record(rt, mr);
+            }
+        }
+    }
+}
+
+static void gc_scan_weak_key(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    JSMapRecord *mr = rt->gc_weak_index;
+    unsigned depth = 0;
+    if (js_rc(p)->gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT ||
+        ((JSObject *)p)->weakref_count == 0)
+        return;
+    for (; mr != NULL;) {
+        GC_WEAK_VISIT(rt);
+        if (JS_VALUE_GET_PTR(mr->key) == p) {
+            if (mr->gc_deferred) {
+                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
+                mr->gc_deferred = FALSE;
+            }
+        } else if (depth == GC_WEAK_KEY_BITS) {
+            /* All remaining entries match the terminal record's key. */
+            break;
+        }
+        if (depth == GC_WEAK_KEY_BITS || (((uintptr_t)p >> depth++) & 1))
+            mr = mr->hash_next;
+        else
+            mr = gc_weak_left(mr);
+    }
+}
+
+static void gc_finish_weak_index(JSRuntime *rt)
+{
+    JSMapState *s;
+    while ((s = rt->gc_deferred_maps) != NULL) {
+        struct list_head *el, *prev = &s->records;
+        list_for_each(el, &s->records) {
+            GC_WEAK_VISIT(rt);
+            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            if (!mr->empty)
+                s->hash_table[map_hash_key(mr->key, s->hash_bits)] = NULL;
+        }
+        list_for_each(el, &s->records) {
+            GC_WEAK_VISIT(rt);
+            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+            el->prev = prev;
+            prev = el;
+            if (mr->gc_deferred) {
+                mr->value = JS_UNDEFINED;
+                mr->gc_deferred = FALSE;
+            }
+            if (!mr->empty) {
+                uint32_t hash = map_hash_key(mr->key, s->hash_bits);
+                mr->hash_next = s->hash_table[hash];
+                s->hash_table[hash] = mr;
+            }
+        }
+        s->records.prev = prev;
+        rt->gc_deferred_maps = s->gc_deferred_next;
+        s->gc_deferred = 0;
+    }
+    rt->gc_weak_index = NULL;
+    rt->gc_weak_indexed = FALSE;
+}
+TILEFINCH_SIZE_REGION_END
+#undef GC_WEAK_VISIT
+#undef GC_WEAK_KEY_BITS
 
 /* Map Iterator */
 

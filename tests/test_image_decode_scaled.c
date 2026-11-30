@@ -1269,6 +1269,61 @@ static int test_rebuild_without_resources_frees_boxes(Budget *budget)
     return 0;
 }
 
+/* Only web raster formats decode: BMP still does, while Photoshop, Targa,
+   Softimage PIC and Netpbm bodies, each a valid 1x1 image of its format,
+   are refused by the probe and by the decoder. */
+static int test_non_web_formats_refused(Budget *budget)
+{
+    static const unsigned char bmp[] = {
+        'B', 'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+        0, 0, 0, 0, 4, 0, 0, 0, 0x13, 0x0b, 0, 0, 0x13, 0x0b, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0};
+    static const unsigned char pnm[] = "P6\n1 1\n255\n\x01\x02\x03";
+    static const unsigned char tga[] = {
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 1, 2, 3};
+    static const unsigned char psd[] = {
+        '8', 'B', 'P', 'S', 0, 1, 0, 0, 0, 0, 0, 0, 0, 3,
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3};
+    static const unsigned char pic[] = {
+        0x53, 0x80, 0xf6, 0x34, /* then 84 bytes of comment and padding */
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        'P', 'I', 'C', 'T', 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 8, 0, 0xe0, 1, 2, 3};
+    static const struct {
+        const unsigned char *bytes;
+        size_t length;
+        bool decodes;
+    } cases[] = {
+        {bmp, sizeof(bmp), true},
+        {pnm, sizeof(pnm) - 1u, false},
+        {tga, sizeof(tga), false},
+        {psd, sizeof(psd), false},
+        {pic, sizeof(pic), false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int width = 0, height = 0, components = 0;
+        ImageDecodeProbeResult probe = image_decode_probe_info(
+            budget, cases[i].bytes, cases[i].length,
+            &width, &height, &components, NULL);
+        if ((probe == IMAGE_DECODE_PROBE_SUPPORTED) != cases[i].decodes) {
+            fprintf(stderr, "format case %zu probe=%d\n", i, (int) probe);
+            return 1;
+        }
+        Bytes encoded = {(unsigned char *) cases[i].bytes, cases[i].length,
+                         cases[i].length};
+        DecodeRun run = decode_at(budget, &encoded, 1, 1, 1, 1);
+        CHECK((run.status == IMAGE_DECODE_SUCCEEDED) == cases[i].decodes);
+        if (run.pixels != NULL) image_resource_free_decoded(budget, run.pixels);
+        CHECK(budget->current == 0);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Budget budget;
@@ -1280,6 +1335,7 @@ int main(int argc, char **argv)
         int (*run)(Budget *);
     } tests[] = {
         {"png-formats", test_png_formats},
+        {"non-web-formats", test_non_web_formats_refused},
         {"large-png", test_large_png_peak},
         {"jpeg", test_jpeg_scaled},
         {"jpeg-gray-rows", test_jpeg_gray_rows},

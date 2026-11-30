@@ -323,6 +323,14 @@ static void image_free(void *pointer)
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
+/* Photoshop, Targa, Softimage PIC and Netpbm are not web image formats: no
+   other browser shows them in <img>, and nothing in Tilefinch feeds them to
+   this decoder. Targa also has no signature, so its probe claimed arbitrary
+   bytes as an image. */
+#define STBI_NO_PSD
+#define STBI_NO_TGA
+#define STBI_NO_PIC
+#define STBI_NO_PNM
 /* Nothing reads stbi_failure_reason() (every caller only checks for a NULL
    or zero result, which stbi__err still returns), and the flip,
    unpremultiply and iPhone-PNG flags are never set, so their per-thread

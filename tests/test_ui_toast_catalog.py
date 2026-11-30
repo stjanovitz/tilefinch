@@ -84,7 +84,8 @@ SOURCES = ("src/psp_app/*.c", "src/psp_app/*.inc",
            "src/psp_media_open.c", "src/psp_media_seek.c",
            "src/psp_update_session.c", "src/update_client.c",
            "src/update_installer.c", "src/psp_ui_language_repair.c",
-           "src/psp_ui_settings.c", "src/media_failure_message.c")
+           "src/psp_ui_settings.c", "src/media_failure_message.c",
+           "src/psp_tabs.c")
 
 # Functions whose returned literals the caller shows as a toast.
 STATUS_RETURNS = ("psp_offline_store_route_cancel_status",
@@ -99,7 +100,13 @@ STATUS_RETURNS = ("psp_offline_store_route_cancel_status",
                   "media_failure_headline", "media_failure_detail_text",
                   # A failed load's headline and next step, composed as
                   # two lines of its toast and failure page.
-                  "psp_ui_failure_headline", "psp_ui_failure_next_step")
+                  "psp_ui_failure_headline", "psp_ui_failure_next_step",
+                  # A saved YouTube login that boot could not use or remove
+                  # (shown once the browser starts).
+                  "psp_app_youtube_login_boot",
+                  # The boot notice for unreadable settings or last tabs,
+                  # and a refused or busy tab request's status.
+                  "psp_tabs_unread_notice", "psp_tabs_refusal_status")
 
 # An installer job's message: a font-pack install started from the page's
 # language-pack offer shows it as a toast when the install fails or is
@@ -364,6 +371,8 @@ def shipped_toasts():
         sources += [path for path in sorted(ROOT.glob(pattern))
                     if path not in validation_only]
     sources += sorted(ROOT.glob("src/psp_app/*.h"))
+    # PSP_TABS_*_UNREAD_NOTICE, which psp_tabs_unread_notice returns.
+    sources.append(ROOT / "include/tilefinch/psp_tabs.h")
     for path in sources:
         source = without_comments(path.read_text(encoding="utf-8"))
         for match in DEFINE.finditer(source):

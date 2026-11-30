@@ -605,6 +605,8 @@ struct DocumentControlState {
     char *default_value;
     size_t default_length;
     bool default_value_known;
+    /* The user changed the value (document_control_mark_user_edit). */
+    bool user_edited;
     int resized_width;
     int resized_height;
     uint8_t checked_state;
@@ -4813,6 +4815,19 @@ bool document_control_value_changed(lxb_dom_node_t *node)
         && (!state->default_value_known || state->length != state->default_length
             || (state->length != 0
                 && memcmp(state->value, state->default_value, state->length) != 0));
+}
+
+void document_control_mark_user_edit(lxb_dom_node_t *node)
+{
+    DocumentControlState *state = document_control_state_live(node);
+    if (state != NULL) state->user_edited = true;
+}
+
+bool document_control_user_draft(lxb_dom_node_t *node)
+{
+    const DocumentControlState *state = document_control_state_live(node);
+    return state != NULL && state->user_edited
+        && document_control_value_changed(node);
 }
 
 lxb_dom_node_t *document_control_parser_form_owner(lxb_dom_node_t *node)

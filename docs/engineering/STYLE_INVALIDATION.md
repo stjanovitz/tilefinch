@@ -146,10 +146,13 @@ tests counting from the end and what reads them through `+`, `~` or a
 descendant combinator, the `:has()` answers the new children reach (with an
 anchor's remembered "no `::before` or `::after`"), and the measurements of
 every element whose content grew, text the parser merged into the node
-before a table included. Anything else on the path (an attribute merged
-into `<html>` or `<body>`, foster parenting before a recorded node, the
-adoption agency, a subtree a script freed, a path past 128 levels) restyles
-that element's subtree. Once the parse ends, the page's first build (or a
+before a table included. A table a fostered element left open is its
+parent's last child but off the path, and the parser appends rows to it
+once it returns there: its subtree restyles at each build while the path
+leaves it aside. Anything else on the path (an attribute merged into
+`<html>` or `<body>`, foster parenting before a recorded node, the adoption
+agency, a subtree a script freed, a path past 128 levels) restyles that
+element's subtree. Once the parse ends, the page's first build (or a
 style read before it) applies the same step one last time, against the sheet
 the page has by then, and the cache stops following the parse
 (`src/layout_reuse_parser.inc`). The commit often adds rules first (body

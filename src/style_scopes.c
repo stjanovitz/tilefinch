@@ -219,6 +219,45 @@ const lxb_dom_node_t *style_shadow_scope_carrier(const Stylesheet *sheet,
     return scope == NULL ? NULL : scope->carrier;
 }
 
+uint32_t style_shadow_carrier_group(const Stylesheet *sheet,
+                                    const lxb_dom_node_t *carrier)
+{
+    size_t begin = 0, end = sheet->shadow_carrier_count;
+    while (carrier != NULL && begin < end) {
+        size_t middle = begin + (end - begin) / 2u;
+        uintptr_t at = (uintptr_t) sheet->shadow_carriers[middle];
+        if (at == (uintptr_t) carrier) return (uint32_t) middle + 1u;
+        if (at < (uintptr_t) carrier) begin = middle + 1u;
+        else end = middle;
+    }
+    return 0;
+}
+
+/* Out of line: the cascade calls it only when a range it plans holds
+   grouped rules, and keeps its own planning code small. */
+__attribute__((noinline))
+void style_shadow_groups_find(const Stylesheet *sheet,
+                              StyleShadowGroups *groups)
+{
+    const lxb_dom_node_t *node = groups->node;
+    groups->known = true;
+    groups->group[0] = groups->group[1] = groups->group[2] = 0;
+    if (node == NULL || sheet->shadow_carrier_count == 0) return;
+    /* The carriers style_shadow_scope_admits compares a rule's with, by
+       kind: inside, :host, ::slotted(). */
+    const lxb_dom_node_t *carriers[3] = {
+        document_shadow_carrier_containing(node),
+        document_shadow_carrier_of_host(node),
+        document_shadow_carrier_of_host(node->parent)
+    };
+    for (size_t i = 0; i < 3u; i++) {
+        bool repeated = (i > 0 && carriers[0] == carriers[i])
+            || (i > 1 && carriers[1] == carriers[i]);
+        if (!repeated)
+            groups->group[i] = style_shadow_carrier_group(sheet, carriers[i]);
+    }
+}
+
 bool style_subject_near_shadow_tree(const StyleMatchSubject *subject)
 {
     const lxb_dom_node_t *node = subject == NULL ? NULL : subject->node;

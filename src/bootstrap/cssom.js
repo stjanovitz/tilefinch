@@ -195,6 +195,7 @@
       transitionEvictions: 0,
       get transitionsRunning() { return runningTransitions.size; },
     };
+  //#if TEST_PROBES
   /* Host and validation realms only (tests read the bounds). */
   if (globalThis.__tilefinchTestProbes)
     Object.defineProperty(globalThis, "__tilefinchTransitionStats", {
@@ -203,6 +204,7 @@
       writable: false,
       value: transitionStats,
     });
+  //#endif
   /* dom.js's private share, handed over once dom.js builds it: the
      transition and effect clocks take reserved timer slots from it. */
   let domShared = null;

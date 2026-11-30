@@ -1259,7 +1259,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          int clip_inset_left, int clip_inset_top,
                          bool clip_only_x, bool clip_only_y,
                          uint8_t positioned_ancestor_distance,
-                         bool cssom_geometry_authoritative,
+                         bool cssom_geometry_authoritative, bool pointer_events_none,
                          size_t command_start, size_t command_end,
                          size_t scroll_command_start,
                          size_t scroll_command_end,
@@ -1267,6 +1267,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          size_t control_start, size_t control_end)
 {
     if (node == NULL || width < 0 || height < 0) return false;
+    if (pointer_events_none) layout->has_pointer_transparent_boxes = true;
     if (command_start > UINT32_MAX || command_end > UINT32_MAX
         || scroll_command_start > UINT32_MAX
         || scroll_command_end > UINT32_MAX
@@ -1349,6 +1350,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                 >> STYLE_OVERFLOW_CLIP_BOX_SHIFT),
             .positioned_ancestor_distance = positioned_ancestor_distance,
             .cssom_geometry_authoritative = cssom_geometry_authoritative,
+            .pointer_events_none = pointer_events_none,
             .clip_inset_left = (uint8_t) (
                 clip_inset_left > UINT8_MAX ? UINT8_MAX
                 : (clip_inset_left < 0 ? 0 : clip_inset_left)),
@@ -1462,6 +1464,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
             >> STYLE_OVERFLOW_CLIP_BOX_SHIFT),
         .positioned_ancestor_distance = positioned_ancestor_distance,
         .cssom_geometry_authoritative = cssom_geometry_authoritative,
+        .pointer_events_none = pointer_events_none,
         .clip_inset_left = (uint8_t) (
             clip_inset_left > UINT8_MAX ? UINT8_MAX
             : (clip_inset_left < 0 ? 0 : clip_inset_left)),

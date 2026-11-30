@@ -152,7 +152,7 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
         + sheet->math_program_capacity * sizeof(*sheet->math_programs)
         + sheet->deferred_instruction_capacity
             * sizeof(*sheet->deferred_instructions)
-        + sheet->custom_rule_index_bytes
+        + sheet->custom_rule_index_bytes + sheet->shadow_carrier_bytes
         + (sheet->conditional_queries == NULL ? 0
            : sizeof(*sheet->conditional_queries))
         + (sheet->grid_areas == NULL ? 0 : sizeof(*sheet->grid_areas))

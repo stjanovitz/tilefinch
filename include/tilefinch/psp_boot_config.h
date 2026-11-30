@@ -408,6 +408,18 @@ bool psp_boot_config_validation_js_heap_detail(void);
    Same storage and lifetime as validation_js_heap_detail. Default 1 (on, the
    shipping behaviour). */
 bool psp_boot_config_validation_preconnect_disabled(void);
+/* Validation only: boot.cfg `validation_rule_tree_groups=0` files every
+   shadow-tree <style> rule with the document's rules in the style rule
+   index, as before the tree groups (TILEFINCH_RULE_INDEX_TREE_GROUPS=0),
+   for a same-binary device A/B. Same storage and lifetime as
+   validation_js_heap_detail. Default 1 (grouped, the shipping behaviour). */
+bool psp_boot_config_validation_rule_tree_groups_disabled(void);
+/* Validation only: boot.cfg `validation_slice_parser_progress=0` leaves the
+   parser's progress out of the frame's navigation slice counter, as before
+   aaa1e62bb (frame_navigation_slice_run), for a same-binary device A/B of
+   the parser-only pumps' share of the frame. Same storage and lifetime as
+   validation_js_heap_detail. Default 1 (counted, the shipping behaviour). */
+bool psp_boot_config_validation_slice_parser_progress_disabled(void);
 #endif
 
 #endif

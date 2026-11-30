@@ -2221,15 +2221,12 @@ int main(void) {
 
         canvas = (ROOT / "src/bootstrap/canvas.js").read_text(
             encoding="utf-8")
+        # The Canvas 2D envelope and safe dynamic batches are exercised by
+        # test_embedder_canvas_2d_limits (tilefinch-browser-engine-tests).
         for token in (
-            "pixelByteLimit = 512 * 1024",
-            "maximumDrawingWidth = 480",
-            "maximumDrawingHeight = 272",
             "imageBitmapByteLimit = 1024 * 1024",
             "imageBitmapCountLimit = 8",
             "state.paintCommands.length >= 16",
-            "state.rectCommands.length >= 32",
-            "target.imageCommands.length >= 16",
             "pendingCommits.length < 8",
             "this._commands.length < 256",
         ):
@@ -2237,8 +2234,6 @@ int main(void) {
         image = (ROOT / "src/image.c").read_text(encoding="utf-8")
         for token in (
             "#define IMAGE_CANVAS_SURFACE_LIMIT 4u",
-            "#define IMAGE_CANVAS_BYTES_LIMIT (1024u * 1024u)",
-            "#define IMAGE_CANVAS_SINGLE_BYTES_LIMIT (512u * 1024u)",
         ):
             self.assertIn(token, image)
 
@@ -10157,7 +10152,8 @@ int main(void) {
         self.assertLess(admission, lazy_arm)
         self.assertIn("psp_runtime_cooperate_activate(cooperate);",
                       cooperate[admission:admission + 350])
-        self.assertEqual(cooperate.count("TILEFINCH_COOPERATE_IMAGE_ADMISSION"), 1)
+        # The second mention is the validation-only journey pacing.
+        self.assertEqual(cooperate.count("TILEFINCH_COOPERATE_IMAGE_ADMISSION"), 2)
         self.assertEqual(cooperate.count("PSP_COOPERATE_YIELD_BOUNDARY"), 2)
         self.assertIn("psp_completed_supervisor_page_input_count == 0", cooperate)
         fill = runtime[runtime.index("static void psp_runtime_serve_completion_scroll("):
@@ -11018,24 +11014,6 @@ int main(void) {
             "char css[SITE_ADAPTER_READER_CSS_LIMIT"
             " + CONTENT_BLOCKER_COSMETIC_CSS_LIMIT"
             " + CONTENT_BLOCKER_COOKIE_CSS_LIMIT + 2u];", page)
-
-    def test_canvas_rect_batch_fits_native_work_allowance(self):
-        # canvas.js retains a rectangle batch whose native call reported
-        # status 2, so the facade's batch cap and surface ceiling must match
-        # the constants the bridge's _Static_assert checks against the
-        # per-call work allowance.
-        facade = (ROOT / "src/bootstrap/canvas.js").read_text(
-            encoding="utf-8")
-        bridge = (ROOT / "src/js_canvas_bridge.c").read_text(
-            encoding="utf-8")
-        self.assertIn("const pixelByteLimit = 512 * 1024,", facade)
-        self.assertIn("state.rectCommands.length >= 32 &&", facade)
-        self.assertIn(
-            "#define CANVAS_SURFACE_PIXEL_LIMIT ((512u * 1024u) / 4u)", bridge)
-        self.assertIn("#define CANVAS_RECT_BATCH_LIMIT 32u", bridge)
-        self.assertIn("_Static_assert(CANVAS_RECT_BATCH_LIMIT * "
-                      "CANVAS_SURFACE_PIXEL_LIMIT", bridge)
-        self.assertIn("<= CANVAS_RASTER_WORK_LIMIT", bridge)
 
     def test_page_press_outcome_is_the_host_tested_file(self):
         # tests/test_psp_page_press.c runs psp_app_page_press.inc itself, with

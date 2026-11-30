@@ -373,6 +373,7 @@ static void script_runtime_gc_hook(void *opaque, int begin)
     if (!begin && owner->quickjs_pool != NULL) {
         owner->heap_live_after_gc =
             budget_quickjs_pool_js_malloc_current(owner->quickjs_pool);
+        budget_quickjs_pool_note_collection(owner->quickjs_pool);
         owner->heap_collections++;
         owner->bridge.node_wrapper_sweep_remaining = owner->bridge.wrapper_refs
             ? owner->bridge.node_count : 0;

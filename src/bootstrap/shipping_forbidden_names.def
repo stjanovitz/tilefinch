@@ -1,0 +1,33 @@
+/*
+ * Names the shipping copy of the bootstrap must not contain
+ * (src/bootstrap/README.md): test-only state whose every reader and writer
+ * belongs in a //#if TEST_PROBES region. The generator refuses a shipping
+ * copy that still names one, as a whole identifier, in strings too
+ * (tools/bootstrap_bytecode_generator.c); the shipping-copy test checks the
+ * embedded copies (tests/test_bootstrap_shipping_copy.c). "testProbes" is
+ * checked separately, in any case and anywhere.
+ *
+ * SHIPPING_FORBIDDEN_NAME(name, module that keeps it)
+ */
+SHIPPING_FORBIDDEN_NAME("profileDrawPhases", "webgl.js")
+SHIPPING_FORBIDDEN_NAME("xhrDiagnosticRecord", "compat.js")
+SHIPPING_FORBIDDEN_NAME("xhrDiagnosticAdd", "compat.js")
+SHIPPING_FORBIDDEN_NAME("diagnosticState", "compat.js")
+SHIPPING_FORBIDDEN_NAME("diagnosticSequence", "compat.js")
+SHIPPING_FORBIDDEN_NAME("wrapperTrace", "dom.js")
+SHIPPING_FORBIDDEN_NAME("canvasDiagnostics", "canvas.js")
+SHIPPING_FORBIDDEN_NAME("motionInlineHintScans", "dom.js")
+SHIPPING_FORBIDDEN_NAME("datasetNameMappings", "dom.js")
+SHIPPING_FORBIDDEN_NAME("bufferGrowths", "opfs.js")
+SHIPPING_FORBIDDEN_NAME("bufferCopiedBytes", "opfs.js")
+SHIPPING_FORBIDDEN_NAME("declarationParses", "motion.js")
+SHIPPING_FORBIDDEN_NAME("retainedKeyframes", "motion.js")
+SHIPPING_FORBIDDEN_NAME("retainedRules", "motion.js")
+SHIPPING_FORBIDDEN_NAME("matchedElements", "motion.js")
+SHIPPING_FORBIDDEN_NAME("transitionSnapshots", "motion.js")
+SHIPPING_FORBIDDEN_NAME("transitionSnapshotReads", "motion.js")
+SHIPPING_FORBIDDEN_NAME("transitionDiscoveryVisits", "motion.js")
+SHIPPING_FORBIDDEN_NAME("ruleParses", "motion.js")
+SHIPPING_FORBIDDEN_NAME("ruleCacheHits", "motion.js")
+SHIPPING_FORBIDDEN_NAME("scanYields", "motion.js")
+SHIPPING_FORBIDDEN_NAME("motionScanCount", "motion.js")

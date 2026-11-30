@@ -705,6 +705,16 @@ void psp_validation_apply_env_knobs(const PspBootConfig *config)
         printf("tilefinch-gc-pacing: mode=0 set-status=%d\n",
                pacing_set_status);
     }
+    /* Applied by psp_loop_pump_navigation; logged so a run shows it took. */
+    printf("tilefinch-navigation-slice: parser-progress=%d\n",
+           psp_boot_config_validation_slice_parser_progress_disabled()
+               ? 0 : 1);
+    if (psp_boot_config_validation_rule_tree_groups_disabled()) {
+        int groups_set_status =
+            setenv("TILEFINCH_RULE_INDEX_TREE_GROUPS", "0", 1);
+        printf("tilefinch-rule-tree-groups: mode=0 set-status=%d\n",
+               groups_set_status);
+    }
     if (config->trace_ignore_request_body == 1) {
         int body_set_status = setenv(
             "TILEFINCH_REPLAY_IGNORE_REQUEST_BODY", "1", 1);

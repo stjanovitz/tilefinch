@@ -98,13 +98,18 @@ bool layout_block_replaced_section(LayoutContext *context,
         if (image_height < 1) image_height = 1;
         bool fixed_image_slot = layout_fixed_image_slot(
             node, style, parent, containing_height);
-        if (image_available || fixed_image_slot) {
+        /* ratio_width is set only for an unloaded image boxed by its ratio. */
+        bool ratio_image_slot = !fixed_image_slot && ratio_width > 0
+            && layout_ratio_image_slot(node, style, parent);
+        if (image_available || fixed_image_slot || ratio_image_slot) {
             DrawCommand command = {
                 .type = DRAW_IMAGE, .x = content_x, .y = line->y,
                 .width = image_width, .height = image_height,
                 .image = image_available ? block_image : NULL,
                 .image_fit = style->object_fit,
-                .text = fixed_image_slot ? (const char *) node : NULL,
+                .text = fixed_image_slot || ratio_image_slot
+                    ? (const char *) node : NULL,
+                .font_family = ratio_image_slot ? LAYOUT_IMAGE_SLOT_RATIO : 0,
                 .scale = border_radius_code
             };
             draw_command_set_object_position(

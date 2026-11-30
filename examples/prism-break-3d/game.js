@@ -1935,7 +1935,8 @@
         ].join(" ");
         globalThis.pocSummary = summary;
         console.log(summary);
-        if (bridge) bridge.profileDrawPhases = false;
+        if (bridge && "profileDrawPhases" in bridge)
+          bridge.profileDrawPhases = false;
       }
     }
   }
@@ -1979,7 +1980,8 @@
     for (const key of Object.keys(qualificationTiming))
       qualificationTiming[key] = 0;
     const bridge = globalThis.__tilefinchWebGLDiagnostics;
-    if (bridge) {
+    // Release builds carry only the read-only shader counts.
+    if (bridge && "profileDrawPhases" in bridge) {
       bridge.profileDrawPhases = qualificationBridgeProfile;
       for (const key of ["profileDraws", "profileBasicMs",
         "profileInstancesMs", "profileRangesMs", "profilePrepareMs",

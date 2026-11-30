@@ -49,6 +49,26 @@ class OfflineAppFixture(unittest.TestCase):
         self.assertNotEqual(self.run_tool("game.css").returncode, 0)
         self.assertEqual(files, {p.name: p.read_bytes() for p in self.output.iterdir()})
 
+    def test_existing_directory_is_named(self):
+        self.output.mkdir()
+        result = self.run_tool("game.js")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("%s already exists; --web-app makes a new library"
+                      % self.output, result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
+        append = subprocess.run(
+            [TOOL, "--web-app-append", str(self.output),
+             "https://other.test/index.html", str(self.source), "game.js"],
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(append.returncode, 1)
+        self.assertIn("holds no library to add to", append.stderr)
+        missing = subprocess.run(
+            [TOOL, "--web-app-append", str(self.root / "missing"),
+             "https://other.test/index.html", str(self.source), "game.js"],
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("is not a directory", missing.stderr)
+
     def test_append_adds_a_second_saved_row(self):
         self.assertNotEqual(subprocess.run(
             [TOOL, "--web-app-append", str(self.output),

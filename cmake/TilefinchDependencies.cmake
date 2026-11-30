@@ -414,9 +414,9 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "f67e5dd6a005e861faa4795d6925e693e8d4a0ceecab10261208dad72797e139")
+        "9cfbd4ba7558a6175a0e10df4671fca1a5238345b6feaddb6742cd0ef6684ebf")
 set(tilefinch_quickjs_vendor_h_sha256
-        "c60deb2f569c242fb5aa44aeccd2c3c623b785cec0a81aaf4752e4146871e9e1")
+        "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.h" tilefinch_quickjs_h_sha256)
 if(NOT tilefinch_quickjs_c_sha256 STREQUAL tilefinch_quickjs_vendor_c_sha256
@@ -485,7 +485,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-atomics-no-block.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-bootstrap-unused-locals.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds-compact.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds-compact.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-weak-map-ephemerons.patch")
 set(quickjs_SOURCE_DIR "${tilefinch_quickjs_vendor_dir}")
 # Lab variants (a capture-getter control, compact character/byte-array
 # control, the property-fault trace) are the only remaining patch users.
@@ -502,19 +503,19 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         "${PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH}-${PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY}-${PSP_BROWSER_JS_PROPERTY_FAULT_TRACE}")
     # capture-getter, compact-char-array, property-fault-trace -> quickjs.c
     set(tilefinch_quickjs_variant_ON-OFF-OFF
-        "73aead7e8044fb286524918b5a881edb19ab7b372e989b638bb4d3ca1826dd14")
+        "eaee0c730c47082588f3e353aa06b9237eb92082c6b790e306ad77b50c42ed83")
     set(tilefinch_quickjs_variant_ON-ON-ON
-        "35791c8ff943489eccd023759492e4b9349748554663115dfb11075a9e2dd843")
+        "0162a470d1f8f47676f10e8bb89b938e193c2f072cff69b18218c77e65bcc8c2")
     set(tilefinch_quickjs_variant_ON-OFF-ON
-        "d52777bf553a73cf239533723934c8598d7a90e9e796f342cdc18b748e76bf2c")
+        "1cca774683134da41aa0262d1473773526fe24f4d48d1457d7699d2ed8fed643")
     set(tilefinch_quickjs_variant_OFF-ON-OFF
-        "84b8b6f3c9adfce56ff5ae3bc6425914e4d6e819330e21e1c1d4f91fa8c95ef0")
+        "92567992306555c8f4a0a9b5c312cd1975181abf2f618257216e0fba77d1d96e")
     set(tilefinch_quickjs_variant_OFF-ON-ON
-        "673913bd63a7f77d72c4746a194f525cc4673cd4aed9e7e937d44afb2a69a4ac")
+        "2a538eb3170bab633a62ef9f5a478d8255862487ef5bce337d69d44a01a6018b")
     set(tilefinch_quickjs_variant_OFF-OFF-OFF
-        "bdb5993b1c9c16d4a2b74cbeeac625601eb4c59aa191637d62d3980424b4a7a3")
+        "cfa3266dfe8e082dd1248789251a3ce8cff5d7bc6fd6a7065cc1650ca4017e74")
     set(tilefinch_quickjs_variant_OFF-OFF-ON
-        "7c41d4f3f016f060cac36f8769b4dfa8cd2fe7d2fc15729de04f247d6e244af1")
+        "0263722da5e4243241062d5f990a3671c1b250717e8c2b1f0428cc3c6a875082")
     if(NOT DEFINED tilefinch_quickjs_variant_${tilefinch_quickjs_variant_key})
         message(FATAL_ERROR
             "No pinned QuickJS variant for capture-getter/compact/property-fault "
@@ -543,6 +544,7 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         endforeach()
         # Reverse the default stack above the shared bounded baseline.
         foreach(layer
+                weak-map-ephemerons
                 engine-bounds-compact engine-bounds bootstrap-unused-locals
                 atomics-no-block
                 size-regions
@@ -577,7 +579,7 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.c"
              tilefinch_quickjs_variant_baseline)
         if(NOT tilefinch_quickjs_variant_baseline STREQUAL
-               "5a0e1cf0b13f891ac77773502554938feab42586bc07b886076482e55ae8139e")
+               "d5c026a645c969c88d273d2efeb12d6b1a3bfbd4260f287d515405f40c1c2329")
             message(FATAL_ERROR
                 "Reversing the QuickJS default stack reached "
                 "${tilefinch_quickjs_variant_baseline}, not the pinned "
@@ -619,6 +621,7 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
             list(APPEND tilefinch_quickjs_forward engine-bounds-compact)
         endif()
+        list(APPEND tilefinch_quickjs_forward weak-map-ephemerons)
         foreach(layer IN LISTS tilefinch_quickjs_forward)
             execute_process(COMMAND "${PATCH_EXECUTABLE}" --force --forward --silent -p1
                 -i "${tilefinch_quickjs_patches}/bellard-quickjs-04be246-${layer}.patch"
@@ -689,14 +692,21 @@ if(NOT PSP OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
 endif()
 if(NOT PSP)
     # Deterministic host proof that repeated-string eval skips shared rope
-    # nodes while preserving its logical interrupt accounting; and
-    # JS_CompileLazyFunctions, which the lazy-function tests use to
+    # nodes while preserving its logical interrupt accounting; the
+    # collector's weak-record visit count, which bounds ephemeron work;
+    # and JS_CompileLazyFunctions, which the lazy-function tests use to
     # compile every deferred body of a script.
     target_compile_definitions(qjs PUBLIC
         CONFIG_TILEFINCH_EVAL_ROPE_TEST=1
         CONFIG_TILEFINCH_LAZY_TOOLS=1)
 endif()
 target_compile_options(qjs PRIVATE -funsigned-char -fwrapv)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The pinned VM uses INT_MAX and CHAR_BIT. glibc's other VM headers do
+    # not pull in their declaration; leave the vendored source and its
+    # PSP PGO/cache fingerprint unchanged for this build-only adaptation.
+    target_compile_options(qjs PRIVATE -include limits.h)
+endif()
 if(PSP)
     # The PSP presets are MinSizeRel (-Os); the JavaScript engine alone
     # is built at -O2 (it follows the build type's flags, so it wins).

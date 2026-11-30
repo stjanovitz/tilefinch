@@ -346,12 +346,16 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     const submissionLineBreaks = (value) =>
       value.replace(/\r\n|\r|\n/g, "\r\n");
     const submissionBody = (form, submitter, FormData, URLSearchParams,
-                            fileStates, weakMapGet, String, multipart) => {
+                            fileStates, weakMapGet, String, multipart, submitDialog) => {
       const data = new FormData(form, submitter);
       const method = String(
         submitter?.getAttribute?.("formmethod") ??
           form.getAttribute("method") ?? "",
       ).toLowerCase();
+      if (method === "dialog") {
+        submitDialog(form, submitter);
+        return null;
+      }
       const enctype = String(
         submitter?.getAttribute?.("formenctype") ??
           form.getAttribute("enctype") ?? "",
@@ -450,10 +454,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       }
       return bytes;
     };
-    const queueFormSubmission = (form, submitter, String, document, location,
-                                 HTMLFormElement, HTMLIFrameElement, TilefinchURL,
-                                 submitBody) => {
+    const queueFormSubmission = (form, submitter, serialized, String, document,
+                                 location, HTMLFormElement, HTMLIFrameElement,
+                                 TilefinchURL) => {
       if (!(form instanceof HTMLFormElement)) return false;
+      if (typeof serialized !== "string") return false;
       const target = String(
         submitter?.getAttribute?.("formtarget") ??
           form.getAttribute("target") ??
@@ -488,8 +493,6 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       } catch (_) {
         return false;
       }
-      const serialized = submitBody(form, submitter);
-      if (typeof serialized !== "string") return false;
       frame.src =
         url._origin +
         url._pathname +

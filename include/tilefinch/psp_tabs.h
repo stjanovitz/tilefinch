@@ -22,7 +22,9 @@ typedef enum {
     PSP_TAB_REQUEST_CAPTURE_FAILED,
     PSP_TAB_REQUEST_HIBERNATION_FAILED,
     PSP_TAB_REQUEST_COMPLETE,
-    PSP_TAB_REQUEST_LOAD
+    PSP_TAB_REQUEST_LOAD,
+    /* A page load or another tab change is still in progress. */
+    PSP_TAB_REQUEST_BUSY
 } PspTabRequestResult;
 
 bool psp_tabs_document_visible(const PspUiState *ui);
@@ -34,6 +36,10 @@ PspTabRequestResult psp_tabs_request(
 bool psp_tabs_finish(
     BrowserTabs *tabs, BrowserEngine *engine, PspTabTransition *transition,
     bool succeeded, bool hibernation_enabled, const char *hibernation_path);
+/* The status for a refused or busy request (NULL for any other result). */
+const char *psp_tabs_refusal_status(PspTabRequestResult result,
+                                    const BrowserTabs *tabs,
+                                    PspUiAction action);
 /* The one boot notice for a profile or tab session that could not be read
    (saving is then refused, browser_profile_save_blocked), or NULL. */
 #define PSP_TABS_PROFILE_UNREAD_NOTICE "SETTINGS UNREADABLE - NOT SAVING"

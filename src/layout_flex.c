@@ -383,6 +383,89 @@ void layout_expand_table_cell(LayoutContext *context, lxb_dom_node_t *cell,
                 ? (free_height + 1) / 2 : free_height);
 }
 
+/* A cheap, exact sizing path for the simple automatic items that often
+   surround a single growing app panel. Decline anything that would need
+   actual block layout. Do not publish a speculative layout or run the
+   display-list traversal a second time. */
+bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
+                                int width, int *basis)
+{
+    const ComputedStyle *style = &item->style;
+    if (style->flex_grow != 0 || style->content_visibility != 0) return false;
+    if (item->anonymous_text) {
+        size_t length = 0;
+        const char *text = layout_text_data(item->node, &length);
+        if (!text || !length || length > 32 || style->letter_spacing_fixed != 0
+            || style->text_transform != 0 || computed_style_direction_rtl(style)
+            || computed_style_word_break(style) != WORD_BREAK_NORMAL
+            || computed_style_overflow_wrap(style) != OVERFLOW_WRAP_NORMAL)
+            return false;
+        /* A single short ASCII word has no forced/wrap opportunities and
+           no mixed-face or bidi strut. Reject the narrow cross-size case. */
+        for (size_t i = 0; i < length; i++) {
+            unsigned char c = (unsigned char) text[i];
+            if (c < 'A' || (c > 'Z' && c < 'a') || c > 'z') return false;
+        }
+        const FontFace *face = font_context_face(
+            context->fonts, context->web_fonts, style->font_family);
+        if (font_text_width_at_size_fixed(face, text, length,
+                computed_style_font_size_fixed(style), style->font_bold) / 64
+                >= width - 2)
+            return false;
+        *basis = layout_fixed_ceil(layout_inline_style_line_height_fixed(context, style));
+        return true;
+    }
+    if (item->generated_pseudo != PSEUDO_NONE) return false;
+    if (style->display != DISPLAY_BLOCK || style->has_height || style->list_item
+        || style->has_layout_containment || context->sheet->has_multicolumn_rules
+        || style->aspect_height > 0 || style->generated_image
+        || style->max_height != STYLE_LENGTH_NONE
+        || layout_replaced_element_tag(item->node)) return false;
+    if (style_node_pseudo_rules_may_affect_discovery(context->sheet, item->node)) {
+        for (unsigned i = 0; i < 2; i++) {
+            ComputedStyle pseudo = style_for_pseudo(context->sheet, item->node,
+                i ? PSEUDO_AFTER : PSEUDO_BEFORE, style);
+            if (pseudo.generated_content || pseudo.generated_image) return false;
+        }
+    }
+    lxb_dom_node_t *only = NULL;
+    unsigned scanned = 0;
+    for (lxb_dom_node_t *node = document_flat_first_child(item->node); node;
+         node = document_flat_next_sibling(node)) {
+        if (scanned++ == 16u) return false;
+        if (node->type == LXB_DOM_NODE_TYPE_COMMENT) continue;
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            size_t length = 0;
+            const char *text = layout_text_data(node, &length);
+            if (length > 64u || (length && !text) || style->white_space_mode != 0)
+                return false;
+            for (size_t i = 0; i < length; i++)
+                if (text[i] != ' ' && text[i] != '\t' && text[i] != '\n'
+                    && text[i] != '\r') return false;
+            continue;
+        }
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT || only) return false;
+        only = node;
+    }
+    if (!only || layout_replaced_element_tag(only)) return false;
+    ComputedStyle child;
+    layout_style_for_node_into(context, only, style, &child);
+    if (child.display != DISPLAY_BLOCK || !child.has_height || child.height_percent
+        || child.height < 0 || child.height >= STYLE_LENGTH_FIT_CONTENT
+        || child.min_height || child.max_height != STYLE_LENGTH_NONE
+        || child.out_of_flow || child.fixed_position || child.float_mode != FLOAT_NONE
+        || child.clear_mode != CLEAR_NONE || child.content_visibility != 0
+        || child.margin_top_auto || child.margin_bottom_auto)
+        return false;
+    /* Vertical edges can depend on the wrapper's eventual width or
+       collapse through it. Only admit zero terms. */
+    if (child.margin.top != 0 || child.margin.bottom != 0 ||
+        child.padding.top != 0 || child.padding.bottom != 0 ||
+        child.border.top != 0 || child.border.bottom != 0) return false;
+    *basis = child.height;
+    return true;
+}
+
 int layout_fit_column_scroller(LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const FlexOrderPlan *order, int width, int height)
 {
@@ -882,7 +965,7 @@ bool layout_anonymous_text(LayoutContext *context,
                       item->style.padding.top + item->style.padding.bottom,
                       false, false, 0, 0, 0, 0,
                       false, false,
-                      false, true,
+                      false, true, item->style.pointer_events_none,
                       command_start, context->layout->count,
                       command_start, context->layout->count,
                       line.link_start, context->layout->link_count,

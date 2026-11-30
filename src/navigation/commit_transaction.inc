@@ -1481,7 +1481,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
         txn->streaming->scheduler_transferred = true;
     }
     if (!navigation_resolve_page_viewport(
-            session, &session->page.document, txn->viewport_width, 272,
+            session, &session->page.document, txn->viewport_width,
+            session->device_viewport_height,
             navigation_page_zoom(session), &session->viewport)) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "mobile viewport resolution failed");
@@ -1539,12 +1540,19 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
         }
         size_t reserved = maximum_file <= SIZE_MAX / 4u
                           ? maximum_file * 4u : maximum_file;
+        bool local_commit = session->next_commit_local;
+        session->next_commit_local = false;
         if (session->page.resource_scheduler == NULL) {
-            /* Native local entry surfaces have no initial network resources.
-               Ordinary documents retain eager admission, including the curl
-               reservation used by their font/resource pressure decisions. */
-            bool local_entry = site_adapter_handles_navigation("GET", txn->url)
-                && !site_adapter_navigation_requires_network("GET", txn->url);
+            /* Native local entry surfaces and documents committed from the
+               offline library have no initial network resources, and must
+               open without the transport (whose TLS waits for secure
+               random). Ordinary documents retain eager admission, including
+               the curl reservation used by their font/resource pressure
+               decisions. */
+            bool local_entry = local_commit
+                || (site_adapter_handles_navigation("GET", txn->url)
+                    && !site_adapter_navigation_requires_network(
+                        "GET", txn->url));
             session->page.resource_scheduler =
                 local_entry ? fetch_scheduler_create_deferred_in_domain(
                     session->page.fetch_domain, 12, reserved)
@@ -1702,9 +1710,12 @@ static TILEFINCH_OUT_OF_LINE bool commit_external_sheets(NavigationSession *sess
         /* Parser-time author code may leave temporary QuickJS objects alive
            immediately before the authoritative stylesheet pass. A normal GC
            checkpoint is standards-safe here and lets visible presentation
-           reclaim capacity before optional script state can crowd it out. */
+           reclaim capacity before optional script state can crowd it out,
+           once enough was allocated since the last collection to pay for
+           marking the whole heap. */
         if (session->page.runtime != NULL) {
-            (void) script_runtime_collect_and_trim(session->page.runtime);
+            (void) script_runtime_collect_and_trim_when_due(
+                session->page.runtime);
         }
         if (!txn->stylesheet_external_current
             && !stylesheets_load_external_tracked_with_context(
@@ -2086,7 +2097,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_final_style(NavigationSession *session,
         stylesheet_web_font_set(&session->page.stylesheet) != NULL;
     if (session->external_resources_enabled) {
         if (session->page.runtime != NULL) {
-            (void) script_runtime_collect_and_trim(session->page.runtime);
+            (void) script_runtime_collect_and_trim_when_due(
+                session->page.runtime);
         }
         if (!txn->stylesheet_external_current
             && !stylesheets_load_external_tracked_with_context(

@@ -341,7 +341,12 @@ static bool test_forced_layout_adopted_when_table_unchanged(void)
     LayoutReuseStats before = {0}, after = {0};
     /* A div already displays as block. If the cache can prove its box is
        unchanged, that read legitimately skips the build; there is then
-       nothing to adopt. Require a different measured height as well. */
+       nothing to adopt. Whether it can prove it varies from run to run:
+       the proof needs the committed layout to be covered by the style
+       table, and the table is keyed by element address, so whether the
+       commit's build evicted a style it used (and lost coverage) depends
+       on where the allocator put the nodes. Require a different measured
+       height as well, so the read builds on either path. */
     size_t builds = navigation.page.script_result.geometry_snapshot_builds;
     CHECK(evaluate("(()=>{const b=document.getElementById('box');"
                    "b.style.cssText='display:block;height:29px';"
@@ -361,12 +366,19 @@ static bool test_forced_layout_adopted_when_table_unchanged(void)
 static bool test_long_sibling_list_keeps_styles(void)
 {
     CHECK(open_page("", "<div id=first>a</div>", 1000, ""));
+    /* The style table is keyed by element address, so how many entries
+       collide, and are evicted and resolved again, changes from run to run
+       with where the allocator put the nodes. Each eviction costs at most
+       one later miss: allow those since the page opened on top of the
+       restyles. Restyling the siblings would miss about a thousand. */
+    LayoutReuseStats opened = {0}, before = {0}, after = {0};
+    layout_reuse_cache_stats(navigation.page.layout_reuse, &opened);
     CHECK(step("document.getElementById('first').textContent='b'"));
-    LayoutReuseStats before = {0}, after = {0};
     layout_reuse_cache_stats(navigation.page.layout_reuse, &before);
     CHECK(step("document.getElementById('first').textContent='c'"));
     layout_reuse_cache_stats(navigation.page.layout_reuse, &after);
-    CHECK(after.style_misses - before.style_misses < 20u);
+    CHECK(after.style_misses - before.style_misses
+          < 20u + (after.style_evictions - opened.style_evictions));
     CHECK(close_page());
 
     CHECK(open_page("div:first-child+p{height:50px}",
@@ -1320,6 +1332,587 @@ static bool test_painting_page_loads_revealed_images(void)
     return close_page();
 }
 
+/* An <img> whose pixels arrive late, with width and height attributes and
+   one specified width: its box comes from the attributes' ratio, so when
+   the natural size is exactly that pair it paints in place
+   (layout_ratio_image_slot). Any other size, or anything else that reads
+   the natural size, relayouts. */
+/* Past IMAGE_COUNT_EXEMPT_DATA_URL_BYTES, so the image count holds it. */
+#define RATIO_PAD_64 "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+#define RATIO_PAD_1K RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 \
+    RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 \
+    RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 RATIO_PAD_64 \
+    RATIO_PAD_64 RATIO_PAD_64
+#define RATIO_PAD RATIO_PAD_1K RATIO_PAD_1K RATIO_PAD_1K RATIO_PAD_1K \
+    RATIO_PAD_1K
+#define RATIO_SVG(w, h) "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/" \
+    "2000/svg' width='" #w "' height='" #h "'%3E%3Cdesc%3E" RATIO_PAD \
+    "%3C/desc%3E%3Cpath d='M0 0h" #w "v" #h "H0z'/%3E%3C/svg%3E"
+#define RATIO_IMG(attributes, style, w, h) "<img id=r " attributes \
+    " alt='A red fox' style='" style "' src=\"" RATIO_SVG(w, h) "\">"
+/* 3000 px of filler above the case keeps its image out of the first
+   load; enough quota for every picture below. */
+enum {
+    RATIO_FILLER = 3000,
+    RATIO_QUOTA = 256 * 1024,
+    RATIO_DECODED_QUOTA = 2 * 1024 * 1024
+};
+
+typedef struct {
+    const char *name;
+    const char *css;
+    const char *body;
+} RatioCase;
+
+/* A static page: a loaded 4 px image at the top (it spends an admission
+   of 1), then filler, then the case in #case. Only `admitted` images load
+   before the reader goes looking; the rest arrive when it scrolls to
+   them. */
+static bool open_ratio_page(const RatioCase *test, size_t admitted,
+                            size_t encoded_quota)
+{
+    size_t length = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><style>body{margin:0}b{display:block;height:1px}"
+        "%s</style><body><img style='display:block;width:4px;height:4px' "
+        "src='data:image/gif;p=" RATIO_PAD ";base64,"
+        "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>", test->css);
+    for (unsigned i = 0; i < RATIO_FILLER; i++)
+        length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                    "<b></b> ");
+    length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                "<div id=case>%s</div>", test->body);
+    for (unsigned i = 0; i < 600u; i++)
+        length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                    "<b></b> ");
+    if (length + 1u >= sizeof(html)
+        || !navigation_init(&navigation, &budget, 2)) return false;
+    navigation.relayout_preview_threshold_us = UINT64_MAX;
+    navigation_enable_external_resources(
+        &navigation, 2, 32 * 1024, 32 * 1024, admitted, encoded_quota,
+        32 * 1024, RATIO_DECODED_QUOTA, 1000);
+    uint64_t generation = navigation_begin(&navigation);
+    return navigation_commit_static_html(
+               &navigation, generation, "https://img-relayout.test/", html,
+               length, 480, NULL, NULL, true)
+        && navigation_complete_layout_sync(&navigation) && settle_images();
+}
+
+static bool ratio_available(const lxb_dom_node_t *node)
+{
+    return image_resource_available(
+        images_find_node(&navigation.page.images, (lxb_dom_node_t *) node));
+}
+
+/* The unloaded image's slot: a DRAW_IMAGE naming its node, no pixels. */
+static const DrawCommand *ratio_slot_for(const lxb_dom_node_t *node)
+{
+    const LayoutDocument *layout = &navigation.page.layout;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *command = &layout->commands[i];
+        if (command->type == DRAW_IMAGE && command->image == NULL
+            && command->text == (const char *) node
+            && (command->font_family & LAYOUT_IMAGE_SLOT_RATIO) != 0)
+            return command;
+    }
+    return NULL;
+}
+
+static bool ratio_alt_text(const DrawCommand *command)
+{
+    return command->type == DRAW_TEXT
+        && (command->radius & LAYOUT_TEXT_IMAGE_ALT) != 0;
+}
+
+/* The geometry of a page: its height and every command's box, without the
+   alt text a late image leaves behind (retired, see test 7). */
+typedef struct {
+    DrawCommandType type;
+    int x, y, width, height;
+} RatioBox;
+static RatioBox ratio_boxes[16384];
+static size_t ratio_box_count;
+static int ratio_page_height;
+
+static bool ratio_snapshot(void)
+{
+    const LayoutDocument *layout = &navigation.page.layout;
+    ratio_box_count = 0;
+    ratio_page_height = layout->height;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *command = &layout->commands[i];
+        if (ratio_alt_text(command)) continue;
+        if (ratio_box_count == sizeof(ratio_boxes) / sizeof(ratio_boxes[0]))
+            return false;
+        ratio_boxes[ratio_box_count++] = (RatioBox) {
+            command->type, command->x, command->y,
+            command->width, command->height };
+    }
+    return true;
+}
+
+static bool ratio_matches_snapshot(void)
+{
+    const LayoutDocument *layout = &navigation.page.layout;
+    bool same = layout->height == ratio_page_height;
+    if (!same)
+        fprintf(stderr, "height %d, snapshot %d\n", layout->height,
+                ratio_page_height);
+    size_t at = 0;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *command = &layout->commands[i];
+        if (ratio_alt_text(command)) continue;
+        if (at == ratio_box_count) {
+            fprintf(stderr, "more commands than the snapshot's %zu\n",
+                    ratio_box_count);
+            return false;
+        }
+        const RatioBox *box = &ratio_boxes[at++];
+        if (box->type != command->type || box->x != command->x
+            || box->y != command->y || box->width != command->width
+            || box->height != command->height) {
+            fprintf(stderr, "command %zu: type %d %d,%d %dx%d, snapshot "
+                    "type %d %d,%d %dx%d\n", i, (int) command->type,
+                    command->x, command->y, command->width, command->height,
+                    (int) box->type, box->x, box->y, box->width, box->height);
+            return false;
+        }
+    }
+    if (at != ratio_box_count)
+        fprintf(stderr, "%zu commands, snapshot %zu\n", at, ratio_box_count);
+    return same && at == ratio_box_count;
+}
+
+static size_t ratio_relayouts(void)
+{
+    return navigation.performance.background_image_relayouts
+        + navigation.performance.fast_relayouts
+        + navigation.performance.full_relayouts;
+}
+
+/* The reader reaches the case and its picture arrives. *painted: it was
+   published without a relayout. */
+static bool ratio_arrive(bool *painted)
+{
+    lxb_dom_node_t *image = by_id("r");
+    size_t paints = navigation.incremental_relayouts;
+    size_t relayouts = ratio_relayouts();
+    if (image == NULL || ratio_available(image)
+        || !scroll_to_node(by_id("case"))
+        || !navigation_complete_layout_sync(&navigation)
+        || !ratio_available(image)) return false;
+    *painted = navigation.incremental_relayouts > paints
+        && ratio_relayouts() == relayouts;
+    return image_command_for(image) != NULL;
+}
+
+/* The same page with the picture loaded before it is laid out, laid out
+   again from scratch, against the snapshot. */
+static bool ratio_fresh_build_matches(const RatioCase *test)
+{
+    if (!open_ratio_page(test, 64, RATIO_QUOTA)
+        || (!ratio_available(by_id("r")) && !scroll_to_node(by_id("case")))
+        || !ratio_available(by_id("r"))
+        || !navigation_relayout(&navigation)
+        || !navigation_complete_layout_sync(&navigation)) return false;
+    bool same = ratio_matches_snapshot();
+    return close_page() && same;
+}
+
+/* Late arrival, then a fresh build. `slot`: whether the unloaded image is a
+   ratio slot; `painted`: whether its arrival painted in place. */
+static bool ratio_case(const RatioCase *test, bool slot, bool painted)
+{
+    if (!open_ratio_page(test, 1, RATIO_QUOTA)) {
+        fprintf(stderr, "%s: open\n", test->name);
+        return false;
+    }
+    lxb_dom_node_t *image = by_id("r");
+    if ((ratio_slot_for(image) != NULL) != slot) {
+        fprintf(stderr, "%s: slot %d, want %d\n", test->name,
+                ratio_slot_for(image) != NULL, slot);
+        return false;
+    }
+    bool arrived_painted = false;
+    if (!ratio_arrive(&arrived_painted)
+        || arrived_painted != painted || !ratio_snapshot()) {
+        fprintf(stderr, "%s: painted %d, want %d\n", test->name,
+                arrived_painted, painted);
+        return false;
+    }
+    if (!close_page() || !ratio_fresh_build_matches(test)) {
+        fprintf(stderr, "%s: differs from a fresh build\n", test->name);
+        return false;
+    }
+    return true;
+}
+
+/* 1. The core proof: a late picture of exactly its attributes' size paints
+   in place, and the page is what laying it out loaded gives. */
+static bool test_ratio_slot_matches_fresh_build(void)
+{
+    static const RatioCase cases[] = {
+        {"link", ".w img{max-width:100%;height:auto !important}",
+         "<p class=w><a href='#x'>"
+         RATIO_IMG("width=250 height=142", "", 250, 142)
+         "</a> A caption after the picture.</p>"},
+        /* The article journey's thumbnails: inline in a link in a floated
+           table figure, with Minerva's rules. */
+        {"figure", ":root{--image-size-user:250px}"
+         "figure{display:table;border-collapse:collapse;float:left;"
+         "margin:0 .6em .6em 0}"
+         "figcaption{display:table-caption;caption-side:bottom}"
+         "img{max-width:100%}"
+         ".f a > img{max-width:100% !important;height:auto !important}"
+         ".f img[width='250']{height:auto;width:calc(var(--image-size-user)"
+         " * var(--mw-file-upright,1))}",
+         "<p>Text before.</p><figure class=f><a href='#x'>"
+         RATIO_IMG("width=250 height=142", "", 250, 142)
+         "</a><figcaption>A caption under the picture.</figcaption></figure>"
+         "<p>Text beside the figure, long enough to wrap around it and "
+         "run on below it.</p>"},
+        {"block", "", RATIO_IMG("width=250 height=142",
+                                "display:block;height:auto", 250, 142)
+         "<p>Below.</p>"},
+        {"floated", "", "<div>" RATIO_IMG("width=250 height=142",
+                                          "float:left;height:auto", 250, 142)
+         "Text beside the float, long enough to wrap around it and run on "
+         "below it.</div><p>After.</p>"},
+        {"in a float", "", "<div style='float:left;width:300px'>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         "</div>Text beside the float, long enough to wrap around it and "
+         "run on below it.<p>After.</p>"},
+        {"table cell", "", "<table><tr><td>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         "</td><td>Cell</td></tr></table>"},
+        {"shrink-to-fit", "", "<div style='display:inline-block;"
+         "border:1px solid #000'>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         "</div> after"},
+        {"scaled down", "", "<div style='width:100px'>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         " words</div>"},
+        {"padding and border", "",
+         RATIO_IMG("width=250 height=142",
+                   "height:auto;padding:3px;border:2px solid #000", 250, 142)},
+        {"object-fit", "", RATIO_IMG("width=250 height=142",
+                                     "height:auto;object-fit:cover", 250, 142)},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        CHECK(ratio_case(&cases[i], true, true));
+    return true;
+}
+
+/* 2. One pixel off its attributes: laid out again. */
+static bool test_ratio_slot_size_mismatch_relayouts(void)
+{
+    static const RatioCase test = {"mismatch", "",
+        RATIO_IMG("width=250 height=188", "display:block;height:auto",
+                  250, 187)};
+    CHECK(ratio_case(&test, true, false));
+    return true;
+}
+
+/* 3. The same ratio at twice the size (a 2x candidate) is another natural
+   size, which shrink-to-fit reads: laid out again. */
+static bool test_ratio_slot_scaled_source_relayouts(void)
+{
+    static const RatioCase test = {"2x", "",
+        "<div style='display:inline-block'>"
+        RATIO_IMG("width=250 height=142", "height:auto", 500, 284) "</div>"};
+    CHECK(ratio_case(&test, true, false));
+    return true;
+}
+
+/* 4. What reads the natural size other than through the attribute pair
+   lays out no ratio slot, and relayouts as before. */
+static bool test_ratio_slot_exclusions(void)
+{
+    static const RatioCase cases[] = {
+        {"aspect-ratio", "", RATIO_IMG("width=250 height=142",
+            "display:block;height:auto;aspect-ratio:2/1", 250, 142)},
+        {"percentage width", "", RATIO_IMG("width=250 height=142",
+            "display:block;width:50%;height:auto", 250, 142)},
+        {"max-height min-content", "", RATIO_IMG("width=250 height=142",
+            "display:block;height:auto;max-height:min-content", 250, 142)},
+        {"absolute", "", "<div style='position:relative;height:300px'>"
+         RATIO_IMG("width=250 height=142",
+                   "position:absolute;top:0;left:0;height:auto", 250, 142)
+         "</div>"},
+        {"flex item", "", "<div style='display:flex'>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         "</div>"},
+        {"grid item", "", "<div style='display:grid'>"
+         RATIO_IMG("width=250 height=142", "height:auto", 250, 142)
+         "</div>"},
+        {"height only", "", RATIO_IMG("width=250 height=142",
+            "display:block;width:auto", 250, 142)},
+        {"zero width attribute", "", RATIO_IMG("width=0 height=142",
+            "display:block;width:250px;height:auto", 250, 142)},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        CHECK(ratio_case(&cases[i], false, false));
+    return true;
+}
+
+/* 5. Two late pictures reached at one scroll, one exact and one a pixel
+   off: the check over every slot, before anything binds, refuses the
+   paint, and the page is laid out again with both. (Here each arrives
+   with its table entry. One already in the table, unloaded, when the
+   layout was built goes through the same check, which reads every slot,
+   not only the newly appended part of the table.) */
+static bool test_ratio_slot_checks_before_binding(void)
+{
+    static const RatioCase test = {"pair", "",
+        RATIO_IMG("width=250 height=142", "display:block;height:auto",
+                  250, 142)
+        "<img id=q width=250 height=188 style='display:block;height:auto' "
+        "src=\"" RATIO_SVG(250, 187) "\">"};
+    CHECK(open_ratio_page(&test, 1, RATIO_QUOTA));
+    lxb_dom_node_t *image = by_id("r"), *other = by_id("q");
+    CHECK(ratio_slot_for(image) != NULL);
+    CHECK(ratio_slot_for(other) != NULL);
+    bool painted = true;
+    CHECK(ratio_arrive(&painted));
+    CHECK(!painted);
+    CHECK(ratio_available(other));
+    CHECK(image_command_for(other) != NULL);
+    CHECK(ratio_snapshot());
+    CHECK(close_page());
+    CHECK(ratio_fresh_build_matches(&test));
+    return true;
+}
+
+/* 6. A painted ratio slot names its node, so a far reader's eviction may
+   take it (its box does not depend on its resource): the page keeps its
+   geometry, and the picture paints in place again when the reader is
+   back. The encoded quota holds one of the two pictures (about 5.2 KB
+   each), and its eviction room (a quarter free, see
+   navigation_image_quota_room) is less than one, so reaching either
+   picture evicts the other. The decoded quota cannot force this here:
+   display retargeting drops a far raster to its encoded bytes first. */
+static bool test_ratio_slot_eviction_keeps_geometry(void)
+{
+    static const RatioCase test = {"evicted", "",
+        RATIO_IMG("width=250 height=142", "display:block;height:auto",
+                  250, 142)
+        "<div style='height:3000px'></div><div id=far>"
+        "<img id=s width=250 height=143 style='display:block;height:auto' "
+        "src=\"" RATIO_SVG(250, 143) "\"></div>"};
+    CHECK(open_ratio_page(&test, 1, 6 * 1024));
+    lxb_dom_node_t *image = by_id("r"), *far = by_id("s");
+    size_t relayouts = ratio_relayouts();
+    bool painted = false;
+    CHECK(ratio_arrive(&painted));
+    CHECK(painted);
+    CHECK(ratio_snapshot());
+    size_t evictions = navigation.performance.viewport_image_evictions;
+    CHECK(scroll_to_node(by_id("far")));
+    CHECK(ratio_available(far));
+    CHECK(!ratio_available(image));
+    CHECK(navigation.performance.viewport_image_evictions > evictions);
+    CHECK(ratio_matches_snapshot());
+    size_t paints = navigation.incremental_relayouts;
+    CHECK(scroll_to_node(by_id("case")));
+    CHECK(ratio_available(image));
+    CHECK(image_command_for(image) != NULL);
+    CHECK(navigation.incremental_relayouts > paints);
+    CHECK(ratio_relayouts() == relayouts);
+    CHECK(ratio_matches_snapshot());
+    CHECK(slots_match_table());
+    return close_page();
+}
+
+/* 7. Its alt text is retired when the picture binds, as a fixed slot's. */
+static bool test_ratio_slot_retires_alt_text(void)
+{
+    static const RatioCase test = {"alt", "", RATIO_IMG(
+        "width=250 height=142", "display:block;height:auto", 250, 142)};
+    CHECK(open_ratio_page(&test, 1, RATIO_QUOTA));
+    lxb_dom_node_t *image = by_id("r");
+    const LayoutDocument *layout = &navigation.page.layout;
+    size_t alt = SIZE_MAX;
+    for (size_t i = 0; i < layout->count; i++)
+        if (ratio_alt_text(&layout->commands[i])
+            && layout->commands[i].image == (const ImageResource *) image)
+            alt = i;
+    CHECK(alt != SIZE_MAX);
+    CHECK(layout->commands[alt].opacity_scale != 0);
+    bool painted = false;
+    CHECK(ratio_arrive(&painted));
+    CHECK(painted);
+    CHECK(layout->commands[alt].opacity_scale == 0);
+    CHECK((layout->commands[alt].radius & LAYOUT_TEXT_FIND_EXCLUDED) != 0);
+    return close_page();
+}
+
+/* An unloaded floated picture's alt text is painted inside the float's box
+   and clipped there; it is no part of the lines beside the float. Those
+   lines are where they would be with no alt text, for a box from the
+   attribute ratio and for one from both dimensions. */
+#define FLOAT_ALT_CASE(alt, style) "<div><img id=r width=250 height=142 " \
+    alt " style='float:left;" style "' src=\"" RATIO_SVG(250, 142) "\">" \
+    "Text beside the float, long enough to wrap around it and run on " \
+    "below it.</div><p>After.</p>"
+static bool float_alt_matches(const RatioCase *without, const RatioCase *with)
+{
+    CHECK(open_ratio_page(without, 1, RATIO_QUOTA));
+    CHECK(!ratio_available(by_id("r")));
+    CHECK(ratio_snapshot());
+    CHECK(close_page());
+    CHECK(open_ratio_page(with, 1, RATIO_QUOTA));
+    CHECK(!ratio_available(by_id("r")));
+    CHECK(ratio_matches_snapshot());
+    return close_page();
+}
+
+static bool test_float_alt_text_leaves_lines_alone(void)
+{
+    static const RatioCase cases[] = {
+        {"ratio", "", FLOAT_ALT_CASE("", "height:auto")},
+        {"ratio alt", "", FLOAT_ALT_CASE("alt='A red fox'", "height:auto")},
+        {"fixed", "", FLOAT_ALT_CASE("", "width:250px;height:142px")},
+        {"fixed alt", "", FLOAT_ALT_CASE("alt='A red fox'",
+                                         "width:250px;height:142px")},
+    };
+    CHECK(float_alt_matches(&cases[0], &cases[1]));
+    CHECK(float_alt_matches(&cases[2], &cases[3]));
+    return true;
+}
+
+/* 9. A picture's box that sets a baseline: a baseline-aligned flex or grid
+   item, an inline-flex, inline-grid, inline-block or button, a table cell,
+   a line with other text. Unloaded, the box also paints its alt text; the
+   alt text of a box that holds a slot is no baseline candidate (the
+   picture's box, which the slot keeps, is), so when the picture arrives
+   in place the page is what laying it out loaded gives. Each case paints
+   in place, or relayouts, as `painted` says; either way it must match. */
+#define SLOT_IMG(style) RATIO_IMG("width=250 height=142", style, 250, 142)
+#define SLOT_RATIO SLOT_IMG("height:auto")
+#define SLOT_FIXED SLOT_IMG("width:250px;height:142px")
+#define SLOT_NO_ALT(style) "<img id=r width=250 height=142 alt='' style='" \
+    style "' src=\"" RATIO_SVG(250, 142) "\">"
+#define SLOT_FLEX_BASELINE(item) "<div style='display:flex;" \
+    "align-items:baseline'>" item "<div>Text</div></div>"
+typedef struct {
+    RatioCase test;
+    bool painted;
+} SlotBaselineCase;
+
+static bool test_slot_baseline_contexts_match_fresh_build(void)
+{
+    static const SlotBaselineCase cases[] = {
+        {{"flex baseline ratio", "", SLOT_FLEX_BASELINE("<div>" SLOT_RATIO "</div>")}, true},
+        {{"flex baseline fixed", "", SLOT_FLEX_BASELINE("<div>" SLOT_FIXED "</div>")}, true},
+        {{"flex baseline ratio no alt", "", SLOT_FLEX_BASELINE(
+            "<div>" SLOT_NO_ALT("height:auto") "</div>")}, true},
+        {{"flex baseline fixed no alt", "", SLOT_FLEX_BASELINE(
+            "<div>" SLOT_NO_ALT("width:250px;height:142px") "</div>")}, true},
+        {{"flex baseline float fixed", "", SLOT_FLEX_BASELINE(
+            "<div style='width:300px'>"
+            SLOT_IMG("float:left;width:250px;height:142px") "</div>")}, true},
+        {{"flex baseline float ratio", "", SLOT_FLEX_BASELINE(
+            "<div style='width:300px'>" SLOT_IMG("float:left;height:auto")
+            "</div>")}, true},
+        {{"flex baseline link ratio", "", SLOT_FLEX_BASELINE(
+            "<a href='#x'>" SLOT_RATIO "</a>")}, true},
+        {{"flex baseline link fixed", "", SLOT_FLEX_BASELINE(
+            "<a href='#x'>" SLOT_FIXED "</a>")}, true},
+        {{"flex baseline bordered link", "", SLOT_FLEX_BASELINE(
+            "<a href='#x' style='border:1px solid #000'>" SLOT_RATIO "</a>")}, true},
+        {{"flex baseline text first", "", SLOT_FLEX_BASELINE(
+            "<div>Caption " SLOT_RATIO "</div>")}, true},
+        {{"flex baseline text after", "", SLOT_FLEX_BASELINE(
+            "<div>" SLOT_RATIO " caption</div>")}, true},
+        {{"flex baseline wrap", "", "<div style='display:flex;flex-wrap:wrap;"
+          "align-items:baseline'><div>" SLOT_RATIO "</div><div>Text</div></div>"}, true},
+        {{"flex align-self baseline", "", "<div style='display:flex'>"
+          "<div style='align-self:baseline'>" SLOT_RATIO "</div>"
+          "<div style='align-self:baseline'>Text</div></div>"}, true},
+        {{"flex center", "", "<div style='display:flex;align-items:center'><div>"
+          SLOT_RATIO "</div><div>Text</div></div>"}, true},
+        {{"flex default", "", "<div style='display:flex'><div>" SLOT_RATIO
+          "</div><div>Text</div></div>"}, true},
+        {{"natural column in inline-block", "", "before <span style='"
+          "display:inline-block'><div style='display:flex;flex-direction:column'>"
+          "<div>" SLOT_RATIO "</div><div>Text</div></div></span> after"}, true},
+        {{"grid baseline", "", "<div style='display:grid;grid-template-columns:"
+          "auto auto;align-items:baseline'><div>" SLOT_RATIO "</div>"
+          "<div>Text</div></div>"}, true},
+        {{"grid default", "", "<div style='display:grid;grid-template-columns:"
+          "auto auto'><div>" SLOT_RATIO "</div><div>Text</div></div>"}, true},
+        {{"inline-flex ratio", "", "<div style='display:inline-flex'><span>"
+          SLOT_RATIO "</span></div> after"}, true},
+        {{"inline-flex fixed", "", "<div style='display:inline-flex'><span>"
+          SLOT_FIXED "</span></div> after"}, true},
+        {{"inline-flex float fixed", "", "<div style='display:inline-flex'>"
+          "<span style='display:block;width:300px'>"
+          SLOT_IMG("float:left;width:250px;height:142px") "</span></div> after"}, true},
+        {{"inline-grid ratio", "", "before <span style='display:inline-grid'><span>"
+          SLOT_RATIO "</span></span> after"}, true},
+        {{"inline-grid fixed", "", "before <span style='display:inline-grid'><span>"
+          SLOT_FIXED "</span></span> after"}, true},
+        {{"inline-block ratio", "", "before <span style='display:inline-block'>"
+          SLOT_RATIO "</span> after"}, true},
+        {{"inline-block caption", "", "before <span style='display:inline-block'>"
+          SLOT_RATIO "<br>caption</span> after"}, true},
+        {{"inline-block float fixed", "", "before <span style='display:inline-block;"
+          "width:300px'>" SLOT_IMG("float:left;width:250px;height:142px")
+          "</span> after"}, true},
+        {{"inline-block float ratio", "", "before <span style='display:inline-block;"
+          "width:300px'>" SLOT_IMG("float:left;height:auto") "</span> after"}, true},
+        {{"inline-table", "", "before <span style='display:inline-table'>"
+          SLOT_RATIO "</span> after"}, true},
+        {{"button ratio", "", "before <button>" SLOT_RATIO "</button> after"}, true},
+        {{"button fixed", "", "before <button>" SLOT_FIXED "</button> after"}, true},
+        {{"list item", "", "<ul><li>" SLOT_RATIO " item</li></ul>"}, true},
+        {{"table cell baseline", "", "<table><tr><td style='vertical-align:baseline'>"
+          SLOT_RATIO "</td><td style='vertical-align:baseline'>Cell</td></tr></table>"}, true},
+        {{"table cell text first", "", "<table><tr><td style='vertical-align:baseline'>"
+          "Caption " SLOT_RATIO "</td><td style='vertical-align:baseline'>Cell</td>"
+          "</tr></table>"}, true},
+        {{"vertical-align middle", "", "Before " SLOT_IMG("height:auto;"
+          "vertical-align:middle") " after"}, true},
+        {{"vertical-align top", "", "Before " SLOT_IMG("height:auto;"
+          "vertical-align:top") " after"}, true},
+        {{"vertical-align text-bottom", "", "Before " SLOT_IMG("height:auto;"
+          "vertical-align:text-bottom") " after"}, true},
+        {{"min-width", "", SLOT_IMG("height:auto;min-width:300px") " after"}, true},
+        {{"max-width", "", SLOT_IMG("height:auto;max-width:100px") " after"}, true},
+        {{"min-height", "", SLOT_IMG("height:auto;min-height:200px") " after"}, true},
+        {{"max-height", "", SLOT_IMG("height:auto;max-height:100px") " after"}, true},
+        {{"border-box padding", "", SLOT_IMG("height:auto;box-sizing:border-box;"
+          "padding:4px") " after"}, true},
+        {{"centered", "", "<p style='text-align:center'>" SLOT_RATIO "</p>"}, true},
+        {{"line-height 0", "", "<p style='line-height:0'>" SLOT_RATIO " text</p>"}, true},
+        {{"picture", "", "<picture>" SLOT_RATIO "</picture> after"}, true},
+        {{"transform", "", SLOT_IMG("height:auto;transform:translateX(4px)")
+          " after"}, true},
+        {{"filter", "", SLOT_IMG("height:auto;filter:grayscale(1)") " after"}, true},
+        {{"relative", "", SLOT_IMG("height:auto;position:relative;top:3px")
+          " after"}, true},
+        {{"inline background", "", "<span style='background:#ff0;padding:2px'>"
+          SLOT_RATIO "</span> text"}, true},
+        {{"inline border", "", "<span style='border:1px solid #000'>"
+          SLOT_RATIO "</span> text"}, true},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const SlotBaselineCase *slot = &cases[i];
+        const RatioCase *test = &slot->test;
+        bool painted = false;
+        bool opened = open_ratio_page(test, 1, RATIO_QUOTA);
+        bool arrived = opened && ratio_arrive(&painted) && ratio_snapshot();
+        bool closed = opened && close_page();
+        bool same = arrived && closed && ratio_fresh_build_matches(test);
+        if (!same || painted != slot->painted) {
+            fprintf(stderr, "%s: arrived %d painted %d (want %d) fresh %d\n",
+                    test->name, arrived, painted, slot->painted, same);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     budget_init(&budget, 48 * MIB);
@@ -1359,6 +1952,15 @@ int main(int argc, char **argv)
         {"inserted wrapper svg", test_inserted_wrapper_finds_inline_svg},
         {"evicted stays loaded", test_evicted_image_stays_loaded_to_script},
         {"evicted new source", test_evicted_image_new_source_loads_again},
+        {"ratio slot", test_ratio_slot_matches_fresh_build},
+        {"ratio mismatch", test_ratio_slot_size_mismatch_relayouts},
+        {"ratio 2x", test_ratio_slot_scaled_source_relayouts},
+        {"ratio exclusions", test_ratio_slot_exclusions},
+        {"ratio check before binding", test_ratio_slot_checks_before_binding},
+        {"ratio eviction", test_ratio_slot_eviction_keeps_geometry},
+        {"ratio alt text", test_ratio_slot_retires_alt_text},
+        {"float alt text", test_float_alt_text_leaves_lines_alone},
+        {"slot baselines", test_slot_baseline_contexts_match_fresh_build},
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

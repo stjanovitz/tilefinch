@@ -67,6 +67,85 @@ the compacted text compiles to the same bytecode as the authored file. It
 records that compacted text's length and FNV-1a hash beside every bytecode
 program, so runtime bytecode admission is tied to the embedded source bytes.
 
+### Test probes
+
+Host and validation realms publish test-only probes: counters, census
+getters and hooks that host tests and the lab read, enabled by the host's
+`__tilefinchTestProbes` flag. The shipping PSP build carries none of that
+code. Documented page API is not a probe: every realm keeps
+`__tilefinchWebGLDiagnostics` with its read-only shader refusal and warning
+counts ([WEBGL.md](../../docs/WEBGL.md)), and only a test-probe realm swaps
+in the full counter object and the draw-phase profiler switch. Every probe
+site sits in a region of its own lines:
+
+```js
+  //#if TEST_PROBES
+  if (globalThis.__tilefinchTestProbes) ...
+  //#endif
+```
+
+The directives are line comments, so the authored file is the host and
+validation program. For the shipping build the generator blanks every line
+of each region, the directive lines included, and keeps the newlines, so
+both copies have the same lines. A directive is exactly `//#if TEST_PROBES`
+or `//#endif` on a line of its own (indentation allowed). The generator
+refuses, rather than guesses at, anything that looks like one but is not:
+
+- any other `//#` line, a nested `//#if`, an `//#endif` without its `//#if`,
+  and an `//#if` never closed;
+- `// #if TEST_PROBES` or `// #endif`, with a blank after `//`: it is not
+  read as a directive, so the region would ship;
+- a directive after code on the same line;
+- a directive line inside a template literal, a string or a block comment,
+  where blanking the line would change the program.
+
+It refuses to emit, too, when the shipping copy of any module still names
+the probes (`testProbes` in any case, after compaction) or any other
+test-only state listed in `shipping_forbidden_names.def` (as a whole
+identifier, in strings too): a site outside a region would ship, or would
+read an alias whose definition a region removed. A name that leaves the
+test-only list must leave that file in the same change.
+
+Last, it refuses a region that declares a binding (`var`, `let`, `const`,
+a function, class, parameter or catch binding) which code outside the
+regions still reads: the shipping copy would throw a `ReferenceError`
+there. It compiles each copy of the module with the region's names
+declared around it and compares the result with fresh names in their
+place, so it finds exactly the names each copy reads as free variables; a
+name free in the shipping copy but not in the full one lost its declaration
+with a region. This does not see shadowing of another binding, a name that
+is already free elsewhere in the same module, or a region assignment to
+a global property (`globalThis.x = ...`) that code outside reads as `x`.
+`tilefinch-bootstrap-shipping-realm-tests` is the
+backstop for those: it boots realms from the shipping copy and runs a page
+that uses every module with a region. `tilefinch-bootstrap-generator-refusal-tests`
+checks that each refusal above fires.
+
+Both copies are in the generated files, selected by
+`TILEFINCH_BOOTSTRAP_TEST_PROBES` (`../js_runtime_internal.h`), which is
+defined wherever `JS_RT_TEST_INSTRUMENTS` is. A module the regions touch
+has two bytecode arrays and, in `../generated/js_bootstrap.c`, two spellings
+of each line that differs. The shipping atom table holds a placeholder (an
+atom no source names) for each atom only the regions named, so every other
+atom keeps its index; the modules without regions then serialize to the
+same bytes in both copies except the table hash in their header, and share
+one array. `tilefinch-bootstrap-shipping-copy-tests` and
+`tilefinch-bootstrap-full-copy-tests` compile the generated files outside
+`tilefinch_core` as each build does, and check that only the full copy names
+the probes and the test-only names and that every module restores under
+its copy's table.
+
+Host builds of `tilefinch_core` with `PSP_BROWSER_BUILD_TESTS=ON` also carry
+the shipping copy under other names. `../js_bootstrap_shipping_twin.c`
+compiles the generated files again with `TILEFINCH_BOOTSTRAP_SHIPPING_COPY`
+and a `TILEFINCH_BOOTSTRAP_SYMBOL` that renames every symbol they define. A host
+test that sets `ScriptRuntimeOptions.shipping_bootstrap_copy` gets a realm
+that pins the shipping atom table and evaluates the shipping copy of every
+module, as the PSP does; `script_runtime_shipping_bootstrap_modules()`
+counts them. A PSP build must not define `TILEFINCH_BOOTSTRAP_SHIPPING_COPY`
+(`../js_runtime_internal.h` stops it): a validation EBOOT would then run the
+shipping copy under natives that still publish the probes.
+
 Host and PSP builds both make `tilefinch_core` depend on
 `check_tilefinch_bootstrap_generated`, so a stale artifact fails the next core
 build either way. They check different things:

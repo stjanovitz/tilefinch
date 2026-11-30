@@ -36,13 +36,21 @@ PspTabRequestResult psp_tabs_request(
     char destination[NAVIGATION_URL_LIMIT])
 {
     if (tabs == NULL || engine == NULL || transition == NULL
-        || destination == NULL || transition->pending
-        || browser_engine_navigation_pending(engine)) {
-        return PSP_TAB_REQUEST_REFUSED;
-    }
+        || destination == NULL) return PSP_TAB_REQUEST_REFUSED;
+    if (transition->pending || browser_engine_navigation_pending(engine))
+        return PSP_TAB_REQUEST_BUSY;
     size_t previous = browser_tabs_active_index(tabs);
+    size_t count = browser_tabs_count(tabs);
     if (action == PSP_UI_ACTION_SWITCH_TAB && requested_index == previous
         && capture_current_document) return PSP_TAB_REQUEST_COMPLETE;
+    /* Refuse what cannot be done before the departure below can ask
+       whether to leave a draft. */
+    if ((action == PSP_UI_ACTION_SWITCH_TAB && requested_index >= count)
+        || (action == PSP_UI_ACTION_NEW_TAB && count >= BROWSER_TAB_LIMIT)
+        || (action != PSP_UI_ACTION_SWITCH_TAB
+            && action != PSP_UI_ACTION_NEW_TAB
+            && action != PSP_UI_ACTION_CLOSE_TAB))
+        return PSP_TAB_REQUEST_REFUSED;
     if (capture_current_document
         && action != PSP_UI_ACTION_CLOSE_TAB) {
         BrowserFrontendSnapshot snapshot = {0};
@@ -71,7 +79,6 @@ PspTabRequestResult psp_tabs_request(
             return PSP_TAB_REQUEST_REFUSED;
         added = true;
     } else if (action == PSP_UI_ACTION_CLOSE_TAB) {
-        size_t count = browser_tabs_count(tabs);
         if (requested_index >= count || count <= 1u)
             return PSP_TAB_REQUEST_REFUSED;
         if (requested_index != previous) {
@@ -117,6 +124,19 @@ PspTabRequestResult psp_tabs_request(
         return PSP_TAB_REQUEST_CAPTURE_FAILED;
     }
     return PSP_TAB_REQUEST_LOAD;
+}
+
+const char *psp_tabs_refusal_status(PspTabRequestResult result,
+                                    const BrowserTabs *tabs,
+                                    PspUiAction action)
+{
+    if (result == PSP_TAB_REQUEST_BUSY)
+        return "WAIT FOR THE PAGE TO FINISH, THEN RETRY";
+    if (result != PSP_TAB_REQUEST_REFUSED) return NULL;
+    if (tabs == NULL) return "TABS UNAVAILABLE";
+    return browser_tabs_count(tabs) >= BROWSER_TAB_LIMIT
+            && action == PSP_UI_ACTION_NEW_TAB
+        ? "FIVE TAB LIMIT" : "KEEP ONE TAB OPEN";
 }
 
 bool psp_tabs_finish(

@@ -184,6 +184,140 @@ static int test_animated_canvas_follows_transactional_page_move(void)
     return 0;
 }
 
+static int test_embedder_canvas_2d_limits(bool expanded)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    profile.framebuffer_width = profile.navigation_viewport_width = 800;
+    profile.framebuffer_height = 480;
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.javascript.heap_limit = 12u * MIB;
+    char error[256] = {0};
+    CHECK(config.canvas_2d.maximum_width == 480u
+          && config.canvas_2d.maximum_height == 272u
+          && config.canvas_2d.maximum_surface_bytes == 512u * 1024u
+          && config.canvas_2d.maximum_publication_bytes == 1024u * 1024u);
+    if (expanded) {
+        config.canvas_2d = (Canvas2DLimits) {
+            .maximum_width = 800,
+            .maximum_height = 480,
+            .maximum_surface_bytes = 800u * 480u * 4u,
+            .maximum_publication_bytes = 800u * 480u * 4u + 512u * 1024u
+        };
+        config.canvas_2d.maximum_width = CANVAS_2D_MAX_DIMENSION + 1u;
+        CHECK(!browser_config_validate(&config, error, sizeof(error)));
+        config.canvas_2d.maximum_width = 800;
+        size_t publication_bytes = config.canvas_2d.maximum_publication_bytes;
+        config.canvas_2d.maximum_publication_bytes =
+            config.canvas_2d.maximum_surface_bytes - 1u;
+        CHECK(!browser_config_validate(&config, error, sizeof(error)));
+        config.canvas_2d.maximum_publication_bytes = publication_bytes;
+    }
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    if (engine == NULL) fprintf(stderr, "canvas engine setup: %s\n", error);
+    CHECK(engine != NULL);
+    static const char html[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>html,body{margin:0}canvas{display:block}</style>"
+        "<canvas id=drawing width=800 height=480></canvas>"
+        "<script>"
+        "const canvas=document.getElementById('drawing'), ctx=canvas.getContext('2d');"
+        "ctx.fillStyle='#0000ff';ctx.globalAlpha=0.0625;"
+        "for(let i=0;i<40;i++) ctx.fillRect(0,0,800,480);"
+        "ctx.globalAlpha=1;ctx.fillRect(0,0,2,2);"
+        "ctx.fillStyle='#ff0000'; ctx.fillRect(798,478,2,2);"
+        "</script>";
+    CHECK(browser_engine_commit_html(engine, "https://canvas.test/", html,
+                                     sizeof(html) - 1u, true)
+          && browser_engine_render_frame(engine, NULL));
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    CHECK(navigation != NULL && navigation->page.runtime != NULL
+          && navigation->page.images.count == 1u);
+    const ImageResource *image = &navigation->page.images.items[0];
+    CHECK(image->is_canvas && image->pixels != NULL
+          && image->width == (expanded ? 800 : 453)
+          && image->height == (expanded ? 480 : 272));
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "let pixel;try{"
+        "const full=ctx.getImageData(0,0,800,480).data;"
+        "pixel=[Array.from(full.slice(-4)).join('/'),full.length].join(':')"
+        "}catch(e){pixel=e.name}"
+        "pocSummary=[pixel,ctx.getImageData(40,30,1,1).data[3],"
+        "typeof __tilefinchCanvasConfiguredLimit].join(':');",
+        "<canvas-cap-readback>", &result));
+    /* Without dynamically shrinking the batch the full-size translucent
+       rectangles either clip or replay already-painted ones, changing alpha. */
+    const char *expected = expanded ? "255/0/0/255:1536000:235:undefined"
+        : "QuotaExceededError:235:undefined";
+    if (strcmp(result.summary, expected) != 0)
+        fprintf(stderr, "canvas readback: got %s, expected %s\n",
+                result.summary, expected);
+    CHECK(strcmp(result.summary, expected) == 0);
+    if (expanded) {
+        size_t count = 0;
+        const uint16_t *pixels = browser_engine_framebuffer(engine, &count);
+        CHECK(count == 800u * 480u && pixels[0] == 0x001fu
+              && pixels[479u * 800u + 799u] == 0xf800u);
+        /* A resized publication is transactional even when the bytes fit
+           the canvas policy but the page Budget cannot admit a new copy. */
+        static const unsigned char smaller[16u * 16u * 4u] = {0};
+        Budget *budget = browser_engine_budget(engine);
+        const unsigned char *published = image->pixels;
+        budget_inject_failure_after(budget, 0);
+        ImageCanvasCommitResult resize = images_commit_canvas_surface_bounded(
+            &navigation->page.images, budget, image->node,
+            smaller, sizeof(smaller), 16, 16, 0, 0, 16, 16, &config.canvas_2d);
+        budget_clear_failure_injection(budget);
+        CHECK(resize == IMAGE_CANVAS_COMMIT_REFUSED && image->pixels == published
+              && image->width == 800 && image->height == 480);
+        /* Pixel allocation for a second canvas is possible, yet publication
+           fails softly at the configured aggregate, not at the old 1 MiB.
+           A live full-sized canvas can still be used as a pixel source. */
+        CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+            "const second=document.createElement('canvas');"
+            "second.width=800; second.height=480; document.body.appendChild(second);"
+            "const other=second.getContext('2d');"
+            "other.drawImage(canvas,0,0);"
+            "pocSummary=Array.from(other.getImageData(799,479,1,1).data).join('/');",
+            "<canvas-publication-limit>", &result)
+              && strcmp(result.summary, "255/0/0/255") == 0);
+        bool changed = false;
+        CHECK(browser_engine_advance_runtime(engine, 16, 4, &changed)
+              && navigation->page.images.count == 1u);
+        /* A new document gets the same limits, not the old publication
+           owner's retained total. */
+        CHECK(browser_engine_commit_html(engine, "https://canvas.test/next",
+                                         html, sizeof(html) - 1u, true)
+              && browser_engine_render_frame(engine, NULL)
+              && navigation->page.images.count == 1u
+              && navigation->page.images.items[0].width == 800);
+    }
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "const webglCanvas=document.createElement('canvas');"
+        "webglCanvas.width=800;webglCanvas.height=480;"
+        "document.body.appendChild(webglCanvas);"
+        "const gl=webglCanvas.getContext('webgl');"
+        "gl.clearColor(0,1,0,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.flush();"
+        "pocSummary=[gl.drawingBufferWidth,gl.drawingBufferHeight].join('/');",
+        "<unchanged-webgl-cap>", &result)
+          && strcmp(result.summary, "453/272") == 0);
+    CHECK(navigation->page.images.count == 2u);
+    const ImageResource *webgl = &navigation->page.images.items[1];
+    CHECK(webgl->is_canvas && webgl->width == 453 && webgl->height == 272
+          && webgl->pixels != NULL && webgl->pixels[1] == 255);
+    CHECK(browser_engine_shutdown(engine));
+    BrowserEngineMetrics metrics = {0};
+    CHECK(browser_engine_metrics(engine, &metrics)
+          && metrics.budget_current == 0
+          && metrics.budget_active_allocations == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 /* A preview that is rejected (only a rule has arrived) is retried as the
    body grows even without scripts, whose checkpoints used to be the only
    retry; a header-only preview is repainted once real content arrives, and
@@ -1351,7 +1485,15 @@ static size_t preview_checkerboard_pixels(
 typedef struct {
     ProvisionalPresentProbe present;
     bool refuse_band, armed;
+    /* The clock, held still: previews cost nothing, so none rests (that
+       is test_preview_rests_between_extensions). */
+    uint64_t now_us;
 } ArticleBandProbe;
+
+static uint64_t article_band_clock_us(void *opaque)
+{
+    return ((ArticleBandProbe *) opaque)->now_us;
+}
 
 static bool refuse_article_band(void *opaque, const char *phase, size_t work)
 {
@@ -1380,10 +1522,14 @@ static int test_preview_scrolls_ahead_during_load(bool refuse_band)
     BrowserEngine *engine = browser_engine_create(
         &config, error, sizeof(error));
     CHECK(engine != NULL);
-    ArticleBandProbe probe = {.refuse_band = refuse_band};
+    ArticleBandProbe probe = {
+        .refuse_band = refuse_band,
+        .now_us = tilefinch_platform_monotonic_time_us()
+    };
     TilefinchPlatformServices present_services = {
         .context = &probe, .cooperate = refuse_article_band,
-        .present_rgb565 = capture_provisional_present
+        .present_rgb565 = capture_provisional_present,
+        .monotonic_time_us = article_band_clock_us
     };
     tilefinch_platform_set_services(&present_services);
     NavigationSession *navigation = browser_engine_navigation(engine);
@@ -1572,6 +1718,321 @@ static int test_preview_scrolls_ahead_during_load(bool refuse_band)
         line = provisional_commit_text(&navigation->page.layout, number);
         CHECK(line && line->x == x && line->y == y);
     }
+    fetch_trace_end();
+    tilefinch_platform_set_services(NULL);
+    CHECK(browser_engine_shutdown(engine));
+    BrowserEngineMetrics metrics = {0};
+    CHECK(browser_engine_metrics(engine, &metrics)
+          && metrics.budget_current == 0
+          && metrics.budget_active_allocations == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* A reader parked at the end of the preview, as one holding R is, used to
+   get a layout from the top after every couple of parser slices. Each
+   extension now rests PREVIEW_POLICY_EXTENSION_REST times its cost first,
+   and a pump that brings no bytes ends a rest that ran out meanwhile. The
+   clock moves only when the test moves it, and by PREVIEW_REST_COST_US
+   when a pump presents a preview: that is each attempt's cost. */
+enum { PREVIEW_REST_COST_US = 5000 };
+
+typedef struct {
+    ProvisionalPresentProbe present;
+    uint64_t now_us;
+    uint64_t present_cost_us;
+    /* Moves the clock on by this much at every read (0: held still). */
+    uint64_t tick_us;
+} PreviewRestClock;
+
+static uint64_t preview_rest_clock_us(void *context)
+{
+    PreviewRestClock *clock = context;
+    uint64_t now = clock->now_us;
+    clock->now_us += clock->tick_us;
+    return now;
+}
+
+static bool preview_rest_present(void *context, const uint16_t *pixels,
+                                 size_t width, size_t height,
+                                 size_t stride_pixels)
+{
+    PreviewRestClock *clock = context;
+    clock->now_us += clock->present_cost_us;
+    return capture_provisional_present(&clock->present, pixels, width,
+                                       height, stride_pixels);
+}
+
+/* Parks the reader at the preview's maximum scroll (free of cost), then
+   pumps once. */
+static BrowserNavigationJobStatus preview_rest_pump(
+    BrowserEngine *engine, const BrowserNavigationJobQuota *quota,
+    PreviewRestClock *clock, bool park)
+{
+    BrowserProvisionalViewport viewport = {0};
+    if (park && browser_engine_provisional_viewport(engine, &viewport)
+        && viewport.scroll_y < viewport.maximum_scroll_y) {
+        (void) browser_engine_scroll_provisional_by(
+            engine, viewport.maximum_scroll_y - viewport.scroll_y);
+    }
+    clock->present_cost_us = PREVIEW_REST_COST_US;
+    BrowserNavigationJobStatus status =
+        browser_engine_pump_navigation(engine, quota);
+    clock->present_cost_us = 0;
+    return status;
+}
+
+static int preview_rest_end(BrowserEngine *engine)
+{
+    BrowserProvisionalViewport viewport = {0};
+    return browser_engine_provisional_viewport(engine, &viewport)
+        ? viewport.content_end_y : 0;
+}
+
+static int test_preview_rests_between_extensions(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.session_cache_limit = 256u * 1024u;
+    config.maximum_document_bytes = 1u * MIB;
+    config.tile_capacity = 4;
+    config.resources.enabled = true;
+    config.javascript.enabled = false;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(
+        &config, error, sizeof(error));
+    CHECK(engine != NULL);
+    PreviewRestClock clock = {.now_us = UINT64_C(1000000)};
+    TilefinchPlatformServices services = {
+        .context = &clock, .monotonic_time_us = preview_rest_clock_us,
+        .present_rgb565 = preview_rest_present
+    };
+    tilefinch_platform_set_services(&services);
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    navigation_set_stream_delivery(navigation, 512, 0, 0, 0, 0, 0);
+    BrowserNavigationJobQuota quota = {
+        .load = {
+            .fetch = {
+                .maximum_body_bytes = 512,
+                .maximum_body_callbacks = 1,
+                .maximum_time_us = 10000
+            },
+            .maximum_parser_body_bytes = 512,
+            .maximum_parser_time_us = 10000,
+            .maximum_finalize_work_units = 8,
+            .maximum_finalize_time_us = 1000
+        }
+    };
+    CHECK(fetch_trace_replay_begin(
+              TILEFINCH_TEST_SOURCE_DIR "/fixtures/http-preview-scroll-ahead",
+              error, sizeof(error))
+          && browser_engine_begin_navigation_url(
+                 engine, "https://preview-scroll-ahead.test/document",
+                 256u * 1024u, 1000, true));
+    BrowserNavigationJobStatus status = BROWSER_NAVIGATION_JOB_PENDING;
+    for (size_t pumps = 0;
+         pumps < 4096 && status == BROWSER_NAVIGATION_JOB_PENDING
+             && preview_rest_end(engine) == 0;
+         pumps++) {
+        status = preview_rest_pump(engine, &quota, &clock, false);
+    }
+    const NavigationPerformance *performance = &navigation->performance;
+    size_t first_attempts = performance->streaming_preview_attempts;
+    int end = preview_rest_end(engine);
+    CHECK(status == BROWSER_NAVIGATION_JOB_PENDING && end > 0
+          && first_attempts >= 1);
+
+    /* Parked at the end while ten slices (5 KiB) parse: the first preview's
+       rest has not passed on the clock, so nothing is laid out. Before the
+       rest, this was an extension every other slice. */
+    for (int i = 0; i < 10; i++) {
+        CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING);
+    }
+    CHECK(navigation->provisional_reader_y > 0
+          && performance->streaming_preview_attempts == first_attempts
+          && preview_rest_end(engine) == end);
+    /* The rest ends exactly REST times the attempt's cost after it. */
+    clock.now_us += PREVIEW_POLICY_EXTENSION_REST * PREVIEW_REST_COST_US - 1u;
+    CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING
+          && performance->streaming_preview_attempts == first_attempts);
+    clock.now_us += 1u;
+    CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING
+          && performance->streaming_preview_attempts == first_attempts + 1u
+          && preview_rest_end(engine) > end);
+    end = preview_rest_end(engine);
+
+    /* Another 5 KiB parses during the next rest; then the server goes
+       quiet. With nothing to feed, the pump asks again once the rest has
+       passed, and the reader gets the deeper preview without new bytes. */
+    for (int i = 0; i < 10; i++) {
+        CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING);
+    }
+    CHECK(performance->streaming_preview_attempts == first_attempts + 1u
+          && preview_rest_end(engine) == end);
+    /* Each quiet pump consumes one, delivering nothing. */
+    tilefinch_test_faults()->replay_quiet_pumps = 8;
+    CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING
+          && tilefinch_test_faults()->replay_quiet_pumps == 7
+          && performance->streaming_preview_attempts == first_attempts + 1u);
+    clock.now_us += PREVIEW_POLICY_EXTENSION_REST * PREVIEW_REST_COST_US;
+    CHECK(preview_rest_pump(engine, &quota, &clock, true)
+              == BROWSER_NAVIGATION_JOB_PENDING
+          && tilefinch_test_faults()->replay_quiet_pumps == 6
+          && performance->streaming_preview_attempts == first_attempts + 2u
+          && preview_rest_end(engine) > end);
+    tilefinch_test_faults()->replay_quiet_pumps = 0;
+
+    /* The reader stays where they are; the load commits there. */
+    int reader = navigation->provisional_reader_y;
+    for (size_t pumps = 0;
+         pumps < 8192 && status == BROWSER_NAVIGATION_JOB_PENDING;
+         pumps++) {
+        clock.now_us += 1000u;
+        status = preview_rest_pump(engine, &quota, &clock, false);
+    }
+    const NavigationEntry *entry = navigation_current(navigation);
+    CHECK(status == BROWSER_NAVIGATION_JOB_SUCCEEDED && entry != NULL
+          && reader > 0 && entry->scroll_y == reader
+          && performance->streaming_preview_attempts <= first_attempts + 4u);
+    fetch_trace_end();
+    tilefinch_platform_set_services(NULL);
+    CHECK(browser_engine_shutdown(engine));
+    BrowserEngineMetrics metrics = {0};
+    CHECK(browser_engine_metrics(engine, &metrics)
+          && metrics.budget_current == 0
+          && metrics.budget_active_allocations == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* The rest can end while a parser-blocking script's stylesheet is being
+   prepared across pumps (style_prepare.inc): every such pump feeds
+   nothing, so the pump's wake-up runs then too. The sheet is not current
+   until the preparation finishes, and the preview's one style refresh,
+   not yet spent, cannot prepare (one is running), so the attempt used to
+   rebuild the whole sheet in that pump, cancelling the preparation. The
+   wake-up now waits for the preparation; the sheet it prepares is the one
+   the script, the next preview and the committed page use. The clock
+   ticks a microsecond a read, so a pump's preparation takes few steps. */
+static int test_preview_rest_waits_for_style_preparation(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 24u * MIB;
+    config.session_cache_limit = 256u * 1024u;
+    config.maximum_document_bytes = 1u * MIB;
+    config.tile_capacity = 4;
+    config.resources.enabled = true;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.javascript.heap_limit = 3u * MIB;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(
+        &config, error, sizeof(error));
+    CHECK(engine != NULL);
+    PreviewRestClock clock = {.now_us = UINT64_C(1000000)};
+    TilefinchPlatformServices services = {
+        .context = &clock, .monotonic_time_us = preview_rest_clock_us,
+        .present_rgb565 = preview_rest_present
+    };
+    tilefinch_platform_set_services(&services);
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    navigation_set_stream_delivery(navigation, 512, 0, 0, 0, 0, 0);
+    BrowserNavigationJobQuota quota = {
+        .load = {
+            .fetch = {
+                .maximum_body_bytes = 512,
+                .maximum_body_callbacks = 1,
+                .maximum_time_us = 10000
+            },
+            .maximum_parser_body_bytes = 512,
+            .maximum_parser_time_us = 1,
+            .maximum_finalize_work_units = 8,
+            .maximum_finalize_time_us = 1000
+        }
+    };
+    CHECK(fetch_trace_replay_begin(
+              TILEFINCH_TEST_SOURCE_DIR
+              "/fixtures/http-preview-rest-style-prepare",
+              error, sizeof(error))
+          && browser_engine_begin_navigation_url(
+                 engine, "https://preview-rest-prepare.test/document",
+                 256u * 1024u, 1000, true));
+    BrowserNavigationJobStatus status = BROWSER_NAVIGATION_JOB_PENDING;
+    for (size_t pumps = 0;
+         pumps < 4096 && status == BROWSER_NAVIGATION_JOB_PENDING
+             && preview_rest_end(engine) == 0;
+         pumps++) {
+        status = preview_rest_pump(engine, &quota, &clock, false);
+    }
+    const NavigationPerformance *performance = &navigation->performance;
+    size_t first_attempts = performance->streaming_preview_attempts;
+    /* The first preview's own sheet was prepared (in one pump: the clock
+       was held still). */
+    size_t prepare_pumps = performance->blocking_stylesheet_prepare_pumps;
+    size_t prepared = performance->blocking_stylesheet_prepared;
+    CHECK(status == BROWSER_NAVIGATION_JOB_PENDING
+          && preview_rest_end(engine) > 0 && first_attempts >= 1
+          && performance->blocking_stylesheet_prepare_abandoned == 0
+          && performance->streaming_preview_style_refresh_attempts == 0);
+
+    /* Parked at the end while the parser reaches the script: resting. */
+    clock.tick_us = 1;
+    for (size_t pumps = 0;
+         pumps < 4096 && status == BROWSER_NAVIGATION_JOB_PENDING
+             && performance->blocking_stylesheet_prepare_pumps
+                    == prepare_pumps;
+         pumps++) {
+        status = preview_rest_pump(engine, &quota, &clock, true);
+    }
+    CHECK(status == BROWSER_NAVIGATION_JOB_PENDING
+          && navigation->provisional_reader_y > 0
+          && performance->blocking_stylesheet_prepare_pumps != prepare_pumps
+          && performance->blocking_stylesheet_prepared == prepared
+          && performance->streaming_preview_attempts == first_attempts);
+    size_t refreshes = performance->streaming_preview_style_refresh_attempts;
+
+    /* The rest ends during the preparation: nothing is attempted until it
+       is done. */
+    clock.now_us += 64u * PREVIEW_POLICY_EXTENSION_REST * PREVIEW_REST_COST_US;
+    bool attempted = false;
+    for (size_t pumps = 0;
+         pumps < 100000 && status == BROWSER_NAVIGATION_JOB_PENDING
+             && performance->blocking_stylesheet_prepared == prepared
+             && performance->blocking_stylesheet_prepare_abandoned == 0;
+         pumps++) {
+        status = preview_rest_pump(engine, &quota, &clock, true);
+        if (performance->blocking_stylesheet_prepared == prepared
+            && (performance->streaming_preview_attempts != first_attempts
+                || performance->streaming_preview_style_refresh_attempts
+                       != refreshes))
+            attempted = true;
+    }
+    CHECK(!attempted && status == BROWSER_NAVIGATION_JOB_PENDING
+          && performance->blocking_stylesheet_prepared == prepared + 1u
+          && performance->blocking_stylesheet_prepare_abandoned == 0
+          && performance->blocking_stylesheet_prepare_pumps
+                 > prepare_pumps + 100u);
+
+    for (size_t pumps = 0;
+         pumps < 100000 && status == BROWSER_NAVIGATION_JOB_PENDING;
+         pumps++) {
+        status = preview_rest_pump(engine, &quota, &clock, true);
+    }
+    CHECK(status == BROWSER_NAVIGATION_JOB_SUCCEEDED
+          && performance->blocking_stylesheet_prepare_abandoned == 0
+          && strcmp(navigation->page.script_result.summary,
+                    "tail:rgb(64, 80, 96)") == 0);
     fetch_trace_end();
     tilefinch_platform_set_services(NULL);
     CHECK(browser_engine_shutdown(engine));
@@ -1931,7 +2392,8 @@ static int test_preview_scroll_precedes_autofocus(void)
 /* Bytes are not content: while the parser is inside a long run of inline
    <style> elements, a reader waiting at the end of the preview gets no new layout (each
    would hold the parser up for nothing); once elements close again, the
-   preview follows them. */
+   preview follows them. The clock is held still, so no preview rests (that
+   is test_preview_rests_between_extensions). */
 static int test_preview_waits_out_style_run(void)
 {
     enum { STYLE_START = 2221, STYLE_END = 23773 };
@@ -1949,6 +2411,11 @@ static int test_preview_waits_out_style_run(void)
     BrowserEngine *engine = browser_engine_create(
         &config, error, sizeof(error));
     CHECK(engine != NULL);
+    PreviewRestClock held = {.now_us = tilefinch_platform_monotonic_time_us()};
+    TilefinchPlatformServices held_services = {
+        .context = &held, .monotonic_time_us = preview_rest_clock_us
+    };
+    tilefinch_platform_set_services(&held_services);
     NavigationSession *navigation = browser_engine_navigation(engine);
     navigation_set_stream_delivery(navigation, 512, 0, 0, 0, 0, 0);
     BrowserNavigationJobQuota quota = {
@@ -2020,6 +2487,7 @@ static int test_preview_waits_out_style_run(void)
     }
     CHECK(status == BROWSER_NAVIGATION_JOB_SUCCEEDED);
     fetch_trace_end();
+    tilefinch_platform_set_services(NULL);
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;

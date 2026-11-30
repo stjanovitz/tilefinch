@@ -55,7 +55,9 @@
     observing = false,
     lifecycleTimer = 0,
     lifecycleTimerDue = Infinity,
-    scans = 0,
+    //#if TEST_PROBES
+    /* The test census's counters (published below). */
+    motionScanCount = 0,
     declarationParses = 0,
     retainedKeyframes = 0,
     retainedRules = 0,
@@ -66,13 +68,15 @@
     ruleParses = 0,
     ruleCacheHits = 0,
     scanYields = 0,
+    //#endif
     scanVersion = 0,
     scanIterator = null,
     scanRunning = false,
     ruleCache = null;
+  //#if TEST_PROBES
   if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus)
     Object.defineProperties(globalThis.__tilefinchRootCensus, {
-      motionScans: { get: () => scans },
+      motionScans: { get: () => motionScanCount },
       motionDeclarationParses: { get: () => declarationParses },
       motionKeyframes: { get: () => retainedKeyframes },
       motionRules: { get: () => retainedRules },
@@ -87,6 +91,7 @@
       transitionSnapshotReads: { get: () => transitionSnapshotReads },
       transitionDiscoveryVisits: { get: () => transitionDiscoveryVisits },
     });
+  //#endif
 
   class AnimationEvent extends Event {
     constructor(type, init = {}) {
@@ -119,7 +124,9 @@
       return limit;
     },
     declarationMap = function* (text) {
+      //#if TEST_PROBES
       declarationParses++;
+      //#endif
       const declarations = new Map();
       for (let at = 0; at < text.length; ) {
         let end = at,
@@ -681,7 +688,9 @@
       matchMedia("(prefers-color-scheme: dark)").matches,
     ].join(":"),
     scan = function* () {
-      scans++;
+      //#if TEST_PROBES
+      motionScanCount++;
+      //#endif
       const selectionVersion = scanVersion;
       let retainedBytes = 0,
         retainedNodes = 0,
@@ -708,7 +717,9 @@
           totalKeyframes, totalRules].join(":");
         let entry = cache.entries.get(root);
         if (entry?.input === input) {
+          //#if TEST_PROBES
           ruleCacheHits++;
+          //#endif
           retainedBytes += entry.bytes;
           retainedNodes += entry.nodes;
           retainedStyles += entry.styles;
@@ -724,7 +735,9 @@
             styleCount = Math.min(STYLE_LIMIT - retainedStyles, styleNodes.length);
           retainedStyles += styleCount;
           entry.styles = styleCount;
+          //#if TEST_PROBES
           ruleParses++;
+          //#endif
           if (nativeMotion) {
             retainedBytes += boundedUtf8Length(nativeSource);
             yield* parseRules(nativeSource, 0, nativeSource.length,
@@ -888,9 +901,11 @@
              animationstart/iteration/end timing independently. */
         });
       }
+      //#if TEST_PROBES
       retainedKeyframes = totalKeyframes;
       retainedRules = totalRules;
       matchedElements = candidates.size;
+      //#endif
       return true;
     },
     documentHasMotionHint = () => {
@@ -913,7 +928,9 @@
         if (!step.value) globalThis.__tilefinchMotionRecheck();
         return;
       }
+      //#if TEST_PROBES
       scanYields++;
+      //#endif
       /* A timer task, not another microtask: the owner gets an input/render
          turn between bounded parsing/matching chunks. One reserved task is
          live, so author timers cannot exhaust continuation admission. */
@@ -1008,8 +1025,10 @@
             state.explicit.filter((name) => !TRANSITION_SAMPLE.includes(name)))
         : TRANSITION_SAMPLE,
     transitionSnapshot = (element, names) => {
+      //#if TEST_PROBES
       transitionSnapshots++;
       transitionSnapshotReads += names.length;
+      //#endif
       try {
         return globalThis.__tilefinchTransitionSnapshot(element.__handle, names);
       } catch {
@@ -1303,13 +1322,17 @@
       const found = __tilefinchTransitionDiscover(root.__handle, limit);
       for (let at = 1; at < found.length; at++)
         watchTransitionElement(globalThis.__tilefinchWrap(found[at]));
+      //#if TEST_PROBES
       transitionDiscoveryVisits += found[0];
+      //#endif
       return found[0];
     }
     let node = root.firstElementChild, visited = 0, ascents = 0;
     while (node && visited < limit && ascents < limit) {
       visited++;
+      //#if TEST_PROBES
       transitionDiscoveryVisits++;
+      //#endif
       if (transitionWatched.has(node) ||
           __tilefinchTransitionSnapshot(node.__handle, null, true)) {
         if (root.__tilefinchWebkitTransitionEnd)

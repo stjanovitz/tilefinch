@@ -1457,6 +1457,212 @@ static int test_map_computed_insert(void)
     return failed;
 }
 
+/* A WeakMap entry is an ephemeron: its value is reachable only while both
+   the map and the key are. A value that reaches its own key, directly or
+   through another live WeakMap, must not keep that key alive, and a key that
+   is alive keeps its value whatever order the collector meets the maps in. */
+static int test_weak_map_ephemerons(void)
+{
+    JSRuntime *runtime;
+    JSContext *context = open_realm(&runtime);
+    CHECK(context != NULL);
+    static const char check[] =
+        "var result = (() => {"
+        " const before = new WeakMap(), self = new WeakMap(), after = new WeakMap(),"
+        "  refs = [], payload = () => new Uint8Array(4096);"
+        " (() => {"
+        "  for (let i = 0; i < 64; i++) {"
+        "   const k = {};"
+        "   self.set(k, { owner: k, payload: payload() });"
+        "   if (!i) refs.push(new WeakRef(k));"
+        "  }"
+        "  const a = {}, b = {};"   /* a's value reaches b's key in another map */
+        "  before.set(b, { other: a }); after.set(a, { other: b });"
+        "  refs.push(new WeakRef(a), new WeakRef(b));"
+        "  const shared = { payload: payload() }, k = {};"
+        "  self.set(k, shared); globalThis.shared = shared;"
+        "  refs.push(new WeakRef(k));"
+        " })();"
+        " const root = {};"         /* live chains, met in either order */
+        " (() => {"
+        "  const k1 = {}, k2 = {};"
+        "  after.set(root, { next: k1 }); before.set(k1, { next: k2 });"
+        "  self.set(k2, { value: 17, owner: k2 });"
+        "  const r1 = {}, r2 = {};"
+        "  before.set(root, { next: r1 }); after.set(r1, { next: r2 });"
+        "  self.set(r2, { value: 23 });"
+        " })();"
+        " collect(); collect();"
+        " const kept = refs.filter(r => r.deref() !== undefined).length;"
+        " if (kept) return kept + ' unreachable keys survived';"
+        " if (shared.payload.length !== 4096) return 'a shared value was lost';"
+        " const k2 = before.get(after.get(root).next).next;"
+        " if (self.get(k2)?.value !== 17 || self.get(k2).owner !== k2)"
+        "  return 'a live ephemeron chain lost its value';"
+        " const r2 = after.get(before.get(root).next).next;"
+        " if (self.get(r2)?.value !== 23) return 'a reversed chain lost its value';"
+        " delete globalThis.shared; collect();"
+        " return 'OK';"
+        "})();";
+    int failed = run_page(context, "weak-map-ephemerons", check);
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    return failed;
+}
+
+/* Chains whose links live only in WeakMap values, built tail first, so
+   that each link's key is reached only through the previous link's value.
+   Links are cut mid-chain: what follows the cut goes, values that point
+   back at their own keys included, and the rest stays, with a WeakMap that
+   is itself reached only through a link deep in the chain. */
+static int test_weak_map_ephemeron_chains(void)
+{
+    JSRuntime *runtime;
+    JSContext *context = open_realm(&runtime);
+    CHECK(context != NULL);
+    static const char check[] =
+        "var result = (() => {"
+        " const N = 2000, cut = 1200;"
+        " for (const tailFirst of [true, false]) {"
+        "  const next = new WeakMap(), refs = { live: [], dead: [] };"
+        "  let head, inner;"
+        "  (() => {"
+        "   const k = [];"
+        "   for (let i = 0; i <= N; i++) k.push({ id: i });"
+        "   for (let j = 0; j < N; j++) {"
+        "    const i = tailFirst ? N - 1 - j : j;"
+        "    next.set(k[i], { to: k[i + 1], self: k[i] });"
+        "   }"
+        "   inner = new WeakMap();" /* reached only through link 500 */
+        "   inner.set(k[700], { tag: 'live' });"
+        "   inner.set(k[1500], { tag: 'dead', self: k[1500] });"
+        "   next.get(k[500]).inner = inner;"
+        "   next.set(k[cut], { to: null, self: k[cut] });"
+        "   for (const i of [1, 500, 700, cut - 1, cut])"
+        "    refs.live.push(new WeakRef(k[i]));"
+        "   for (const i of [cut + 1, 1500, N - 1, N])"
+        "    refs.dead.push(new WeakRef(k[i]));"
+        "   head = k[0];"
+        "  })();"
+        "  inner = null;"
+        "  collect(); collect();"
+        "  const order = tailFirst ? 'tail first' : 'head first';"
+        "  if (refs.dead.some(r => r.deref() !== undefined))"
+        "   return order + ': a link after the cut survived';"
+        "  if (refs.live.some(r => r.deref() === undefined))"
+        "   return order + ': a link before the cut was lost';"
+        "  let n = 0, found;"
+        "  for (let key = head; key; key = next.get(key).to, n++) {"
+        "   if (next.get(key).self !== key || key.id !== n)"
+        "    return order + ': link ' + n + ' changed';"
+        "   if (n === 500) found = next.get(key).inner;"
+        "  }"
+        "  if (n !== cut + 1) return order + ': the chain kept ' + n + ' links';"
+        "  if (found?.get(refs.live[2].deref())?.tag !== 'live')"
+        "   return order + ': a WeakMap reached through the chain lost a value';"
+        " }"
+        " return 'OK';"
+        "})();";
+    int failed = run_page(context, "weak-map-ephemeron-chains", check);
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    return failed;
+}
+
+#ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
+static JSValue js_weak_visits(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    (void) argc;
+    (void) argv;
+    return JS_NewFloat64(context, (double) JS_GetGCWeakRecordVisits(
+                                      JS_GetRuntime(context)));
+}
+
+/* A linked list built by prepending, whose links live only in WeakMap
+   values (the value is the next key, or one map per downlevelled private
+   field), resolves one link per rescan of the deferred records unless the
+   collector looks keys up as they become live. One collection must visit
+   a number of weak records proportional to the list, not to its square. */
+static int test_weak_map_ephemeron_work(void)
+{
+    JSRuntime *runtime;
+    JSContext *context = open_realm(&runtime);
+    CHECK(context != NULL);
+    JSValue global = JS_GetGlobalObject(context);
+    JS_SetPropertyStr(context, global, "weakVisits",
+                      JS_NewCFunction(context, js_weak_visits, "weakVisits", 0));
+    JS_FreeValue(context, global);
+    static const char check[] =
+        "var result = (() => {"
+        " const N = 8000, limit = 95 * N;"
+        " function visits() { const v = weakVisits(); collect();"
+        "  return weakVisits() - v; }"
+        " function valueChain() {"   /* built in a frame that then ends */
+        "  const next = new WeakMap();"
+        "  let head = { id: N };"
+        "  for (let i = N - 1; i >= 0; i--) { const p = { id: i };"
+        "   next.set(p, head); head = p; }"
+        "  return { next, head };"
+        " }"
+        " function privateFieldList() {"
+        "  const value = new WeakMap(), link = new WeakMap();"
+        "  function Node(v, nx) { value.set(this, { v }); link.set(this, nx); }"
+        "  let list = null;"
+        "  for (let i = 0; i < N; i++) list = new Node(i, list);"
+        "  return { value, link, list };"
+        " }"
+        " function manyMaps() {"
+        "  const N = 640, chain = new WeakMap(), maps = [];"
+        "  let head = { id: N }, shared = head;"
+        "  for (let i = N - 1; i >= 0; i--) {"
+        "   const key = { id: i }, side = new WeakMap(), dead = {};"
+        "   chain.set(key, head);"
+        "   side.set(dead, { dead });"
+        "   side.set(shared, { id: i });"
+        "   maps[i] = side; head = key;"
+        "  }"
+        "  return { head, chain, maps };"
+        " }"
+        " collect();"
+        " let chain = valueChain(), v = visits(), n = 0;"
+        " if (v > limit) return 'a value chain of ' + N + ' visited ' + v;"
+        " for (let k = chain.head; chain.next.has(k); k = chain.next.get(k), n++)"
+        "  if (k.id !== n) return 'value chain link ' + n + ' changed';"
+        " if (n !== N) return 'the value chain kept ' + n + ' links';"
+        " chain = null; collect(); collect();"
+        " let list = privateFieldList();"
+        " v = visits();"
+        " if (v > limit) return 'a private-field list of ' + N + ' visited ' + v;"
+        " n = 0;"
+        " for (let k = list.list; k; k = list.link.get(k), n++)"
+        "  if (list.value.get(k).v !== N - 1 - n)"
+        "   return 'list node ' + n + ' changed';"
+        " if (n !== N) return 'the list kept ' + n + ' nodes';"
+        " list = null; collect(); collect();"
+        " const wide = manyMaps(); v = visits();"
+        " if (v > 160 * wide.maps.length) return 'many maps visited ' + v;"
+        " let last = wide.head;"
+        " for (let i = 0; i < wide.maps.length; i++) {"
+        "  if (last?.id !== i) return 'many-map chain lost link ' + i;"
+        "  last = wide.chain.get(last);"
+        " }"
+        " collect(); collect();"
+        " for (let i = 0; i < wide.maps.length; i++) {"
+        "  const map = wide.maps[i];"
+        "  if (map.get(last)?.id !== i || !map.delete(last) || map.has(last))"
+        "   return 'weak map lookup/delete after collection failed at ' + i;"
+        " }"
+        " return 'OK';"
+        "})();";
+    int failed = run_page(context, "weak-map-ephemeron-work", check);
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    return failed;
+}
+#endif
+
 static JSValue js_author_running(JSContext *context, JSValueConst this_value,
                                  int argc, JSValueConst *argv)
 {
@@ -1690,6 +1896,11 @@ int main(void)
     failed |= test_promise_jobs();
     failed |= test_async_generator_views();
     failed |= test_map_computed_insert();
+    failed |= test_weak_map_ephemerons();
+    failed |= test_weak_map_ephemeron_chains();
+#ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
+    failed |= test_weak_map_ephemeron_work();
+#endif
     failed |= test_author_code_running();
 #if !defined(__PSP__)
     failed |= test_refused_twin();

@@ -658,6 +658,15 @@ bool psp_input_script_advance_with_page(
             script->finished = true;
             return false;
         }
+        /* No new scripted sample was consumed. Keep an already held chord
+           latched while a hold or stick step is paused. Publishing neutral
+           here would manufacture a release and a new Cross edge on resume,
+           breaking drag gestures whenever layout interrupts the input loop. */
+        if (input != NULL
+            && (step->kind == (uint8_t) PSP_INPUT_SCRIPT_STEP_HOLD
+                || step->kind == (uint8_t) PSP_INPUT_SCRIPT_STEP_ANALOG)) {
+            input->held = previous_buttons & step->buttons;
+        }
         return true;
     }
     script->stalled_ticks = 0;

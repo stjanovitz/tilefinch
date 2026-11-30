@@ -235,6 +235,8 @@ typedef struct {
     uint64_t committed_before_us;
     uint64_t committed_us;
     uint64_t started_us;
+    /* Armed, the page being left not yet released (embed_hop.inc). */
+    bool release_pending;
 } BrowserEngineEmbedHop;
 
 struct BrowserEngine {
@@ -395,6 +397,8 @@ static bool browser_engine_restore_controls(
     const NavigationHistoryControl *controls, size_t count);
 static void browser_engine_embed_hop_navigation(
     BrowserEngine *engine, const ControllerAction *action);
+static void browser_engine_embed_hop_departure(BrowserEngine *engine,
+                                               bool leaving);
 
 #if !defined(__PSP__)
 static uint64_t browser_engine_test_recovery_time_us;
@@ -688,6 +692,7 @@ void browser_config_init(BrowserConfig *config,
                          : BROWSER_PAINT_AHEAD_TILE_CAPACITY,
         .idle_work_budget_us = 500,
         .idle_work_maximum_units = 8,
+        .canvas_2d = canvas_2d_default_limits(),
         .javascript = {
             .enabled = false,
             .document_scripts_enabled = false,
@@ -1089,6 +1094,8 @@ bool browser_config_validate(const BrowserConfig *config,
                    "framebuffer dimensions overflow size_t");
     CONFIG_REQUIRE(config->memory_limit != 0,
                    "content memory limit must be nonzero");
+    CONFIG_REQUIRE(canvas_2d_limits_valid(config->canvas_2d),
+                   "Canvas 2D limits must be bounded positive RGBA sizes");
     CONFIG_REQUIRE(config->non_page_memory_reserve
                        <= SIZE_MAX - config->memory_limit,
                    "content limit and non-page reserve overflow size_t");
@@ -1623,6 +1630,8 @@ static bool browser_engine_configure_navigation(BrowserEngine *engine)
     NavigationSession *navigation = &engine->navigation;
     navigation->reclaim_optional = browser_engine_reclaim_for_full_relayout;
     navigation->reclaim_optional_opaque = engine;
+    navigation->device_viewport_height = engine->config.device.framebuffer_height;
+    navigation->canvas_2d = engine->config.canvas_2d;
     navigation->declared_css_width = engine->config.declared_css_width;
     navigation->declared_css_height = engine->config.declared_css_height;
     navigation_attach_browser_session(navigation, &engine->session);
@@ -2776,10 +2785,12 @@ static bool browser_engine_begin_navigation_request(
     browser_engine_store_current_focus(engine);
     if (!browser_engine_store_current_controls(engine) && protect_draft
         && !tilefinch_platform_confirm_draft_loss()) {
+        browser_engine_embed_hop_departure(engine, false);
         engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
         return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-draft", BROWSER_DRAFT_RETAINED_ERROR);
     }
+    browser_engine_embed_hop_departure(engine, true);
     bool preserve_incumbent = browser_engine_live_text_draft(engine);
     browser_engine_youtube_on_navigation_begin(engine, url, signin_recovery);
     browser_engine_youtube_note_request(engine, url, method, body, body_length);
@@ -3075,6 +3086,7 @@ bool browser_engine_begin_navigation_action(
             .record_history = true
         };
         snprintf(work->url, sizeof(work->url), "%s", action->url);
+        browser_engine_embed_hop_departure(engine, true);
         bool committed = browser_engine_commit_same_document_action(
             engine, action->url);
         engine->navigation.pending_navigation_user_activated = false;
@@ -5306,6 +5318,7 @@ bool browser_engine_execute_action(BrowserEngine *engine,
                &engine->navigation, action->url)) {
         browser_engine_store_current_focus(engine);
         browser_engine_store_current_controls(engine);
+        browser_engine_embed_hop_departure(engine, true);
         return browser_engine_commit_same_document_action(
             engine, action->url);
     }
@@ -5314,9 +5327,11 @@ bool browser_engine_execute_action(BrowserEngine *engine,
         && action->type == CONTROLLER_ACTION_NAVIGATE
         && action->navigation_source == CONTROLLER_NAVIGATION_USER
         && !tilefinch_platform_confirm_draft_loss()) {
+        browser_engine_embed_hop_departure(engine, false);
         return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-draft", BROWSER_DRAFT_RETAINED_ERROR);
     }
+    browser_engine_embed_hop_departure(engine, true);
     if (strcasecmp(method, "GET") == 0
         && site_adapter_handles_navigation(method, action->url)) {
         browser_engine_note_adapter_navigation(engine, action);

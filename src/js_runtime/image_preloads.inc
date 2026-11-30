@@ -26,11 +26,15 @@ typedef struct {
     uint64_t start_attempt_ns;
 } ScriptImagePreload;
 
+/* Every outstanding decode() holds a ticket from its first microtask,
+   queued ones included (platform.js runs 16 at once): 1 KiB on the PSP,
+   allocated on first use. */
+#define SCRIPT_IMAGE_DECODE_TICKET_LIMIT 256
 typedef struct ScriptImageDecodeTickets {
     /* Only outstanding decode() waiters have tickets. A canceled ticket
        stays occupied (negative handle) until its own waiter releases it:
        returning to the same URL cannot revive it. No wrapper is retained. */
-    long handles[16];
+    long handles[SCRIPT_IMAGE_DECODE_TICKET_LIMIT];
     unsigned count;
 } ScriptImageDecodeTickets;
 
@@ -311,7 +315,8 @@ static ScriptImagePreloads *image_preloads_open(ScriptRuntime *runtime)
     return runtime->image_preloads;
 }
 
-/* 4: acquire, 5: still current?, 6: release. Zero is not a ticket. */
+/* 4: acquire (-1 when every ticket is out), 5: still current?, 6: release.
+   Zero is not a ticket. */
 int js_rt_image_decode_ticket(DomBridge *bridge, long handle, int op, int ticket)
 {
     ScriptRuntime *runtime = bridge->host;
@@ -323,12 +328,15 @@ int js_rt_image_decode_ticket(DomBridge *bridge, long handle, int op, int ticket
             if (!waiters) return 0;
             runtime->image_decode_tickets = waiters;
         }
-        for (int i = 0; i < 16; i++) if (!waiters->handles[i]) {
-            waiters->handles[i] = handle;
-            waiters->count++;
-            return i + 1;
-        }
-    } else if (waiters && ticket > 0 && ticket <= 16) {
+        for (int i = 0; i < SCRIPT_IMAGE_DECODE_TICKET_LIMIT; i++)
+            if (!waiters->handles[i]) {
+                waiters->handles[i] = handle;
+                waiters->count++;
+                return i + 1;
+            }
+        return -1;
+    } else if (waiters && ticket > 0
+               && ticket <= SCRIPT_IMAGE_DECODE_TICKET_LIMIT) {
         long *current = &waiters->handles[ticket - 1];
         if (op == 5) return *current == handle;
         if (op == 6 && (*current == handle || *current == -handle)) {
@@ -461,7 +469,7 @@ bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
         }
     }
     if (h > 0 && waiters && waiters->count)
-        for (size_t i = 0; i < 16; i++)
+        for (size_t i = 0; i < SCRIPT_IMAGE_DECODE_TICKET_LIMIT; i++)
             if (waiters->handles[i] == h) waiters->handles[i] = -h;
     if (loads != NULL) {
         for (size_t i = 0; h > 0 && i < loads->error_count; i++) {
@@ -518,7 +526,8 @@ void js_rt_image_preload_forget_released(DomBridge *bridge)
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     ScriptImagePreloads *loads = runtime == NULL ? NULL : runtime->image_preloads;
     ScriptImageDecodeTickets *waiters = runtime ? runtime->image_decode_tickets : NULL;
-    if (waiters && waiters->count) for (size_t i = 0; i < 16; i++) {
+    for (size_t i = 0; waiters && waiters->count
+         && i < SCRIPT_IMAGE_DECODE_TICKET_LIMIT; i++) {
         long h = waiters->handles[i];
         if (h && !js_rt_bridge_node_slot_for_handle(bridge, h > 0 ? h : -h, NULL)) {
             waiters->handles[i] = 0;

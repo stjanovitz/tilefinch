@@ -18,6 +18,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     makeDoctype,
     asciiLower,
     createAttribute,
+    createXMLDocument,
+    xmlBuiltins,
     secondaryDocumentPrototype,
     htmlDocumentPrototype,
     xmlDocumentPrototype,
@@ -42,6 +44,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
        errors, promises and platform objects with the constructors
        hardening.js captured. */
     const { TypeError, apply } = globalThis.__tilefinchEventInterfaces;
+    let xmlParser;
     const nativeDocumentState = createPrivateSlot(),
       nativeDocumentPrototypes = new MapType(),
       xhtmlNamespace = "http://www.w3.org/1999/xhtml",
@@ -528,18 +531,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         if (!doc.body) html.appendChild(doc.createElement("body"));
         return doc;
       },
-      /* DOMParser XML types. SVG is parsed by the HTML parser's foreign
-         content rules, which keep SVG's case and self-closing tags; other XML
-         is not parsed, and the result says so with a parsererror root, as an
-         XML parser's failure does, instead of an empty document that looks
-         like a successful parse. */
-      parseErrorDocument = (contentType, message) => {
-        const doc = nativeDocument({ xml: true, contentType }),
-          root = doc.appendChild(doc.createElementNS(
-            xhtmlNamespace, "parsererror"));
-        root.textContent = message;
-        return doc;
-      },
+      /* Keep the existing native SVG route so CSS selectors, typed SVG
+         interfaces and mutation continue to use the rendering DOM. */
       parseNativeSVGDocument = (source, contentType) => {
         const doc = nativeDocument({ xml: true, contentType }),
           holder = doc.createElement("div");
@@ -553,11 +546,269 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           root.namespaceURI !== "http://www.w3.org/2000/svg" ||
           root.localName !== "svg"
         )
-          return parseErrorDocument(
-            contentType, "This SVG document has no single <svg> root element.");
+          return parseErrorDocument(contentType);
         doc.appendChild(root);
         return doc;
+      },
+      parseErrorDocument = (contentType) => {
+        const doc = createXMLDocument(contentType),
+          root = doc.appendChild(doc.createElementNS(
+            "http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror"));
+        root.textContent = "Malformed XML or unsupported XML construct.";
+        return doc;
       };
+    const buildXMLParser = () => {
+      const regexpExec = xmlBuiltins[0],
+        join = (parts) => apply(xmlBuiltins[1], parts, [""]),
+        stringIndexOf = (input, needle, at = 0) => apply(xmlBuiltins[2], input, [needle, at]),
+        stringSlice = (input, start, end) => apply(xmlBuiltins[3], input, [start, end]),
+        stringStartsWith = (input, needle, at) => apply(xmlBuiltins[4], input, [needle, at]),
+        stringFromCodePoint = xmlBuiltins[5], NumberType = xmlBuiltins[6],
+        xmlNamespace = "http://www.w3.org/XML/1998/namespace",
+        xmlnsNamespace = "http://www.w3.org/2000/xmlns/",
+        invalidXML = objectCreate(null),
+        xmlError = () => { throw invalidXML; },
+        runRegexp = (pattern, input) => apply(regexpExec, pattern, [input]),
+        replaceXML = (pattern, input, replacement) => {
+          pattern.lastIndex = 0;
+          let match = runRegexp(pattern, input);
+          if (!match) return input;
+          /* RegExp@@replace retains all matches before invoking a callback.
+             Consume one result at a time and join in small batches instead. */
+          const pieces = [], batch = [];
+          let cursor = 0;
+          do {
+            const end = pattern.lastIndex, start = match.index;
+            if (start < cursor || end <= start || end > input.length) xmlError();
+            batch[batch.length] = stringSlice(input, cursor, start) + replacement(match[0]);
+            cursor = end;
+            if (batch.length === 128) {
+              pieces[pieces.length] = join(batch);
+              batch.length = 0;
+            }
+          } while ((match = runRegexp(pattern, input)));
+          batch[batch.length] = stringSlice(input, cursor);
+          pieces[pieces.length] = join(batch);
+          /* Flat string: the scanner repeatedly searches at a new offset. */
+          return stringSlice(join(pieces), 0);
+        },
+        xmlCharacter = /[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u,
+        xmlLineEnd = /\r\n?/g,
+        xmlAttributeSpace = /[\t\n]/g,
+        xmlReference = /&(?:amp|lt|gt|apos|quot|#[0-9]+|#x[0-9a-fA-F]+);|&/g,
+        xmlReferences = {
+          __proto__: null, "&apos;": "'", "&quot;": '"', "&lt;": "<", "&gt;": ">", "&amp;": "&",
+        },
+        decodeXML = (value) => replaceXML(xmlReference, value, (ref) => {
+          const predefined = xmlReferences[ref];
+          if (predefined) return predefined;
+          if (ref[1] !== "#") xmlError();
+          const digits = stringSlice(ref, 2, -1),
+            code = NumberType(ref[2] === "x" ? "0" + digits : digits);
+          if (code > 0x10ffff) xmlError();
+          const decoded = stringFromCodePoint(code);
+          if (runRegexp(xmlCharacter, decoded)) xmlError();
+          return decoded;
+        }),
+        /* XML 1.0 NameStartChar/NameChar, minus the namespace separator.
+           A QName is one segment, or exactly two with a colon between them. */
+        xmlNameSegment = /[A-Z_a-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02ff\u0370-\u037d\u037f-\u1fff\u200c-\u200d\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{effff}][A-Z_a-z.0-9\u00b7\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u037d\u037f-\u1fff\u200c-\u200d\u203f-\u2040\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{effff}-]*/uy,
+        scanXML = (source, doc) => {
+          const stack = [], namespaces = objectCreate(null);
+          let nextNamespace = 0;
+          /* Intern a namespace at its declaration. A long URI contributes
+             its bytes once, not once per expanded attribute name. */
+          const internNamespace = (uri) => namespaces[uri] ||=
+            { uri, id: ++nextNamespace };
+          const base = { __proto__: null, xml: internNamespace(xmlNamespace) },
+            declarationNamespace = internNamespace(xmlnsNamespace);
+          let at = source[0] === "\ufeff" ? 1 : 0, root = false, doctype = false,
+            nodes = 0, attributes = 0, documentChildren = 0;
+          const limit = source.length,
+            space = () => {
+              const before = at;
+              while (source[at] === " " || source[at] === "\n" || source[at] === "\t") at++;
+              return before !== at;
+            },
+            take = (token) => {
+              if (!stringStartsWith(source, token, at)) return false;
+              at += token.length;
+              return true;
+            },
+            required = (token) => { if (!take(token)) xmlError(); },
+            until = (end) => {
+              const stop = stringIndexOf(source, end, at);
+              if (stop < 0) xmlError();
+              const value = stringSlice(source, at, stop);
+              at = stop + end.length;
+              return value;
+            },
+            segment = () => {
+              xmlNameSegment.lastIndex = at;
+              const match = runRegexp(xmlNameSegment, source),
+                end = xmlNameSegment.lastIndex;
+              if (!match || end <= at || end > limit) xmlError();
+              at = end;
+              return match[0];
+            },
+            name = () => {
+              const first = segment();
+              return take(":") ? first + ":" + segment() : first;
+            },
+            quoted = () => {
+              const quote = source[at++];
+              if (quote !== "'" && quote !== '"') xmlError();
+              return until(quote);
+            },
+            addNode = (make) => {
+              if (++nodes > 4096 || (!stack.length && ++documentChildren > 128)) xmlError();
+              if (!doc) return null;
+              const node = make(), parent = stack[stack.length - 1]?.node || doc,
+                list = parent.__detachedChildren;
+              /* Already owned by this inert document, never seen by script:
+                 do not dispatch connection callbacks while building it. */
+              node.__detachedParent = node.__tilefinchDetachedParent = parent;
+              list[list.length] = node;
+              return node;
+            };
+          const declarationAt = at;
+          if (take("<?xml") && space()) {
+            const declaration = until("?>");
+            if (!runRegexp(/^version[ \t\n]*=[ \t\n]*(?:"1\.0"|'1\.0')(?:[ \t\n]+encoding[ \t\n]*=[ \t\n]*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:[ \t\n]+standalone[ \t\n]*=[ \t\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\n]*$/, declaration))
+              xmlError();
+          } else at = declarationAt;
+          while (at < limit) {
+            const parent = stack[stack.length - 1];
+            if (source[at] !== "<") {
+              if (!parent) { if (!space()) xmlError(); continue; }
+              const stop = stringIndexOf(source, "<", at);
+              if (stop < 0) xmlError();
+              const text = stringSlice(source, at, stop);
+              if (stringIndexOf(text, "]]>") >= 0) xmlError();
+              const data = decodeXML(text);
+              at = stop;
+              addNode(() => doc.createTextNode(data));
+            } else if (take("<!--")) {
+              const data = until("-->");
+              if (stringIndexOf(data, "--") >= 0 || data[data.length - 1] === "-") xmlError();
+              addNode(() => doc.createComment(data));
+            } else if (take("<![CDATA[")) {
+              if (!parent) xmlError();
+              const data = until("]]>");
+              addNode(() => doc.createCDATASection(data));
+            } else if (take("<?")) {
+              const target = name();
+              if (runRegexp(/^[xX][mM][lL]$/, target)) xmlError();
+              const spaced = space(), data = until("?>");
+              if (!spaced && data) xmlError();
+              addNode(() => doc.createProcessingInstruction(target, data));
+            } else if (take("<!DOCTYPE")) {
+              if (root || doctype || !space()) xmlError();
+              doctype = true;
+              const typeName = name(), spaced = space();
+              let publicId = "", systemId = "";
+              /* External IDs are metadata only. No resolver or DTD expansion
+                 (including internal subsets) runs in a scripting realm. */
+              if (spaced && take("SYSTEM")) {
+                if (!space()) xmlError();
+                systemId = quoted();
+              } else if (spaced && take("PUBLIC")) {
+                if (!space()) xmlError();
+                publicId = quoted();
+                if (!space() || !runRegexp(/^[\r\n a-zA-Z0-9-'()+,./:=?;!*#@$_%]*$/, publicId))
+                  xmlError();
+                systemId = quoted();
+              }
+              space();
+              required(">");
+              addNode(() => doc.createDocumentType(typeName, publicId, systemId));
+            } else if (take("</")) {
+              if (!parent || name() !== parent.name) xmlError();
+              space();
+              required(">");
+              stack.length--;
+            } else {
+              required("<");
+              if (!parent && root || stack.length >= 256) xmlError();
+              root = true;
+              const tag = name(), attrs = [], seen = objectCreate(null);
+              let inherited = parent?.bindings || base, bindings = inherited,
+                closed = false;
+              for (;;) {
+                const spaced = space();
+                if (take("/>")) { closed = true; break; }
+                if (take(">")) break;
+                if (!spaced || attrs.length >= 128 || ++attributes > 8192) xmlError();
+                const key = name();
+                if (seen[key]) xmlError();
+                seen[key] = true;
+                space();
+                required("=");
+                space();
+                const raw = quoted();
+                if (stringIndexOf(raw, "<") >= 0) xmlError();
+                const value = decodeXML(replaceXML(xmlAttributeSpace, raw, () => " ")),
+                  colon = stringIndexOf(key, ":"),
+                  prefix = colon < 0 ? "" : stringSlice(key, 0, colon),
+                  local = stringSlice(key, colon + 1),
+                  declaration = key === "xmlns" || prefix === "xmlns";
+                if (declaration) {
+                  const declared = prefix ? local : "";
+                  if (declared === "xmlns" || value === xmlnsNamespace
+                      || (declared === "xml") !== (value === xmlNamespace)
+                      || (declared && !value)) xmlError();
+                  if (bindings === inherited) bindings = objectCreate(inherited);
+                  bindings[declared] = value ? internNamespace(value) : null;
+                }
+                attrs[attrs.length] = { key, value, prefix, local, declaration };
+              }
+              const colon = stringIndexOf(tag, ":"),
+                prefix = colon < 0 ? "" : stringSlice(tag, 0, colon),
+                namespace = bindings[prefix];
+              if (tag === "xmlns" || prefix === "xmlns" || (prefix && !namespace)) xmlError();
+              const expanded = objectCreate(null);
+              for (let i = 0; i < attrs.length; i++) {
+                const attr = attrs[i];
+                attr.namespace = attr.declaration ? declarationNamespace
+                  : attr.prefix ? bindings[attr.prefix] : null;
+                if (attr.prefix && !attr.namespace) xmlError();
+                const key = (attr.namespace?.id || 0) + "\0" + attr.local;
+                if (expanded[key]) xmlError();
+                expanded[key] = true;
+              }
+              const node = addNode(() => {
+                const element = doc.createElementNS(namespace?.uri ?? null, tag);
+                for (let i = 0; i < attrs.length; i++) {
+                  const attr = attrs[i];
+                  element.setAttributeNS(attr.namespace?.uri ?? null, attr.key, attr.value);
+                }
+                return element;
+              });
+              if (!closed) stack[stack.length] = { node, name: tag, bindings };
+            }
+          }
+          if (!root || stack.length) xmlError();
+        };
+      return (source, contentType) => {
+        /* The XML tree has its own detached document, including all attributes.
+           The live HTML DOM would fold names and lose attributes kept through
+           weak wrappers. Validate before allocating any nodes; a refused
+           input cannot leave behind a partly constructed tree. */
+        try {
+          if (runRegexp(xmlCharacter, source)) xmlError();
+          source = replaceXML(xmlLineEnd, source, () => "\n");
+          scanXML(source, null);
+        } catch (error) {
+          if (error !== invalidXML) throw error;
+          return parseErrorDocument(contentType);
+        }
+        const doc = createXMLDocument(contentType);
+        scanXML(source, doc);
+        return doc;
+      };
+    };
+    const parseNativeXMLDocument = (source, contentType) =>
+      (xmlParser ||= buildXMLParser())(source, contentType);
     /* A refused append, prepend or replaceChildren on any document takes
        its arguments out of where they were (platform.js
        planDocumentInsert), including a child of one of these documents,
@@ -568,12 +819,14 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         removeDocumentChild(doc, node);
     };
     return {
+      tryInsertDocumentChild: (doc, node, before) => nativeDocumentState.get(doc)
+        ? insertDocumentChild(doc, node, before ?? null) : undefined,
       createNativeHTMLDocument,
       createNativeFrameDocument,
       bindFrameDocument,
       parseNativeHTMLDocument,
       parseNativeSVGDocument,
-      parseErrorDocument,
+      parseNativeXMLDocument,
     };
   },
 });

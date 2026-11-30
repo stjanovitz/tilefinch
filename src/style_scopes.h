@@ -135,6 +135,25 @@ bool style_shadow_selector_rewrite(const Stylesheet *sheet,
    order `order`, or NULL for a rule of no shadow tree's <style>. */
 const lxb_dom_node_t *style_shadow_scope_carrier(const Stylesheet *sheet,
                                                 unsigned order);
+/* The tree group of shadow carrier `carrier`: one plus its rank in
+   Stylesheet.shadow_carriers, or 0 when no <style> of the sheet is in its
+   tree (or there is no table). Both rule indexes key shadow-tree <style>
+   rules by it (StyleCustomRuleIndexEntry.key, Stylesheet.rule_index_groups). */
+uint32_t style_shadow_carrier_group(const Stylesheet *sheet,
+                                    const lxb_dom_node_t *carrier);
+/* The tree groups whose <style> rules style_shadow_scope_admits can let
+   apply to `node`: those of the trees it is inside, hosts, or is a light
+   child of; 0 for none, and each named once. Found on first need
+   (style_shadow_groups_find): the carrier lookups walk the ancestors and
+   scan children, so a lookup that meets no grouped rule never pays them.
+   One value serves every lookup for the same element. */
+typedef struct {
+    const lxb_dom_node_t *node;
+    uint32_t group[3];
+    bool known;
+} StyleShadowGroups;
+void style_shadow_groups_find(const Stylesheet *sheet,
+                              StyleShadowGroups *groups);
 /* Whether a shadow-confined rule (adopted by shadow roots only, or from a
    shadow tree's <style>) may apply to `node`, given its selector: a :host
    rule applies to the scope's host, a ::slotted() rule to the host's light

@@ -5543,8 +5543,10 @@ JSValue js_webgl_render(JSContext *context, JSValueConst this_value,
     uint8_t *surface = NULL;
     ImageCanvasCommitResult prepared = node == NULL
         ? IMAGE_CANVAS_COMMIT_REFUSED
-        : images_prepare_canvas_surface(bridge->images, bridge->budget, node,
-                                        width, height, &surface);
+        : images_prepare_canvas_surface_bounded(
+              bridge->images, bridge->budget, node, width, height, &surface,
+              CANVAS_2D_DEFAULT_SURFACE_BYTES,
+              bridge->canvas_2d.maximum_publication_bytes);
     bool rendered = prepared != IMAGE_CANVAS_COMMIT_REFUSED && surface != NULL;
     bool needs_depth = false;
     for (size_t i = 0; rendered && i < command_count; i++) {

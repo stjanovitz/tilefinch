@@ -257,12 +257,20 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
     int saved_basis_width = context->percentage_basis_width;
     context->percentage_basis_node = node;
     context->percentage_basis_width = containing_width;
+    size_t float_commands = context->layout->count;
     bool placed = layout_block(context, node, parent, float_x, float_top,
                                desired_width, containing_height, true,
                                &line->positioned_box, &float_bottom);
     context->percentage_basis_node = saved_basis_node;
     context->percentage_basis_width = saved_basis_width;
     if (!placed) return false;
+    /* What the float painted moves with the float, not with the line it
+       interrupts. Its own lines aligned their text already; text painted
+       in a box (an unloaded image's alt text) would otherwise join the
+       baseline pass of the line beside the float and grow it. */
+    for (size_t i = float_commands; i < context->layout->count; i++)
+        if (context->layout->commands[i].type == DRAW_TEXT)
+            context->layout->commands[i].radius |= LAYOUT_TEXT_BASELINE_ALIGNED;
     if (continue_line) {
         line->atomics->entries[line->atomics->count++] = (LineAtomic) {
             .node = node, .mode = LINE_ATOMIC_FLOAT,

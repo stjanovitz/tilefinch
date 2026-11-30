@@ -13,6 +13,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2946,6 +2947,9 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     return true;
 }
 
+static bool computed_background_layers(const ComputedStyleRead *read,
+                                       char *value, size_t size);
+
 /* Serializes a resolved read into `value`, which holds value_size bytes:
    at least 640, because the bounded grid-template-areas parser accepts up
    to 511 source bytes and canonical row separators can add a few, and a
@@ -3261,15 +3265,9 @@ static void computed_style_serialize(const ComputedStyleRead *read,
         snprintf(value, value_size, "%upx %upx", x, y);
         break;
     }
-    case CSP_BACKGROUND_IMAGE: {
-        if (style->background_image == NULL || style->background_image[0] == '\0') {
-            snprintf(value, value_size, "none");
-        } else {
-            snprintf(value, value_size, "url(\"%s\")",
-                     style->background_image);
-        }
+    case CSP_BACKGROUND_IMAGE:
+        if (!computed_background_layers(read, value, value_size)) value[0] = '\0';
         break;
-    }
     case CSP_CONTENT: {
         if (!style->generated_content) {
             snprintf(value, value_size, "none");
@@ -4257,6 +4255,116 @@ static void computed_style_serialize(const ComputedStyleRead *read,
     }
 }
 
+typedef struct {
+    char *text;
+    size_t capacity;
+    size_t used;
+} ComputedImageText;
+
+static bool computed_image_append(ComputedImageText *out, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(out->text + out->used, out->capacity - out->used, format, args);
+    va_end(args);
+    if (n < 0 || (size_t) n >= out->capacity - out->used) return false;
+    out->used += (size_t) n;
+    return true;
+}
+
+static bool computed_background_layer(ComputedImageText *out,
+    const StyleGradient *gradient, const char *url)
+{
+    if (out->used && !computed_image_append(out, ", ")) return false;
+    if (gradient == NULL || gradient->stop_count < 2) {
+        if (url == NULL || url[0] == '\0') return computed_image_append(out, "none");
+        if (!computed_image_append(out, "url(\"")) return false;
+        for (const unsigned char *at = (const unsigned char *) url; *at; at++) {
+            unsigned c = *at;
+            if (c < 32 || c == 127) {
+                if (!computed_image_append(out, "\\%x ", c)) return false;
+                continue;
+            }
+            if (out->capacity - out->used <= (c == '"' || c == '\\' ? 2u : 1u))
+                return false;
+            if (c == '"' || c == '\\') out->text[out->used++] = '\\';
+            out->text[out->used++] = (char) c;
+        }
+        return computed_image_append(out, "\")");
+    }
+    unsigned angle = gradient->angle;
+    const char *repeat = (angle & STYLE_GRADIENT_REPEATING) ? "repeating-" : "";
+    if (angle & STYLE_GRADIENT_RADIAL) {
+        if (!computed_image_append(out, "%sradial-gradient(%s", repeat,
+                (angle & STYLE_GRADIENT_RADIAL_CIRCLE) ? "circle" : "ellipse"))
+            return false;
+    } else if (!computed_image_append(out, "%slinear-gradient(%udeg", repeat,
+                                       angle & STYLE_GRADIENT_ANGLE_MASK)) return false;
+    for (size_t i = 0; i < gradient->stop_count && i < STYLE_GRADIENT_STOP_LIMIT; i++) {
+        char color[40];
+        uint32_t argb = gradient->stop_argb[i];
+        int n = serialize_computed_color(color, sizeof(color), argb, argb >> 24);
+        if (n < 0 || (size_t) n >= sizeof(color)) return false;
+        /* The retained ramp is quantized to bytes; two decimal places
+           preserve a stop through the parser instead of flooring it. */
+        unsigned pos = (gradient->stop_position[i] * 10000u + 127u) / 255u;
+        if (!(pos % 100u
+                ? computed_image_append(out, ", %s %u.%02u%%", color, pos / 100u, pos % 100u)
+                : computed_image_append(out, ", %s %u%%", color, pos / 100u)))
+            return false;
+    }
+    return computed_image_append(out, ")");
+}
+
+static bool computed_background_layers(const ComputedStyleRead *read,
+                                       char *value, size_t size)
+{
+    const Stylesheet *sheet = read->bridge->stylesheet;
+    const ComputedStyle *style = &read->style;
+    const StylePaintStack *paint = stylesheet_paint_stack(
+        sheet, computed_style_paint_stack_id(style));
+    ComputedImageText out = {value, size, 0};
+    if (paint && (paint->components & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE)
+        && paint->background_count) {
+        /* CSSOM order is topmost first, the reverse of painting. */
+        for (size_t i = 0; i < paint->background_count && i < STYLE_PAINT_LAYER_LIMIT; i++) {
+            const StylePaintLayer *layer = &paint->backgrounds[i];
+            if (!computed_background_layer(&out,
+                    layer->kind == STYLE_PAINT_IMAGE_GRADIENT ? &layer->gradient : NULL,
+                    layer->kind == STYLE_PAINT_IMAGE_URL ? layer->image : NULL))
+                return false;
+        }
+        return true;
+    }
+    const StyleGradient *overlay = stylesheet_background_overlay_gradient(
+        sheet, computed_style_background_overlay_gradient(style));
+    if (overlay && !computed_background_layer(&out, overlay, NULL)) return false;
+    return computed_background_layer(&out, stylesheet_background_gradient(sheet, style),
+                                     style->background_image);
+}
+
+static JSValue computed_read_result(JSContext *context, const ComputedStyleRead *read,
+                                    bool *empty)
+{
+    char value[640] = "";
+    computed_style_serialize(read, value, sizeof(value));
+    if (read->id == CSP_BACKGROUND_IMAGE && value[0] == '\0') {
+        /* Only unusually large layered values need scratch beyond the
+           shared serializer buffer. Never return an invalid prefix. */
+        Budget *budget = read->bridge->budget;
+        const size_t capacity = 4096u;
+        char *scratch = budget_malloc_category(budget, BUDGET_CATEGORY_STYLE, capacity);
+        if (scratch) {
+            bool ok = computed_background_layers(read, scratch, capacity);
+            JSValue result = computed_style_string(context, ok ? scratch : "", empty);
+            budget_free(budget, scratch);
+            return result;
+        }
+        value[0] = '\0';
+    }
+    return computed_style_string(context, value, empty);
+}
+
 /* The value of `name` (dashed, lower-case) on the element `node` for
    __tilefinchComputedStyleGet and __tilefinchComputedStyleRead; argv[2],
    when argc > 2, names the pseudo-element. The caller owns `name`. */
@@ -4271,9 +4379,7 @@ static JSValue computed_style_value(JSContext *context, DomBridge *bridge,
     if (!computed_style_resolve(context, bridge, node, name, name_length,
                                 argc, argv, &read, &answer, empty))
         return answer;
-    char value[640] = "";
-    computed_style_serialize(&read, value, sizeof(value));
-    return computed_style_string(context, value, empty);
+    return computed_read_result(context, &read, empty);
 }
 
 /* HTML innerText for a connected, rendered element: the text as laid
@@ -4770,10 +4876,8 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
             read.property_flags = computed_style_properties[id].flags;
             /* Fixed paddings: the containing width is never consulted. */
             read.containing_width = 0;
-            char serialized[640] = "";
-            computed_style_serialize(&read, serialized, sizeof(serialized));
             bool empty = false;
-            value = computed_style_string(context, serialized, &empty);
+            value = computed_read_result(context, &read, &empty);
             if (empty && !JS_IsException(value)) {
                 JS_FreeValue(context, value);
                 value = JS_UNDEFINED;

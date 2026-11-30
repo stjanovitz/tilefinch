@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core embedder demo</title>
+<style>
+  body { margin: 0; height: 960px; background: #101830; color: white; }
+  h1 { margin: 16px; }
+  #status {
+    position: absolute; left: 8px; top: 504px;
+    width: 32px; height: 32px; background: #0000ff;
+  }
+  #toggle {
+    position: absolute; left: 712px; top: 856px;
+    width: 80px; height: 64px; padding: 0; border: 0;
+  }
+</style>
+<h1>Tilefinch core</h1>
+<div id="status" aria-label="Status"></div>
+<button type="button" id="toggle">Confirm</button>
+<script>
+  document.getElementById("toggle").addEventListener("click", function () {
+    if (innerWidth === 800 && innerHeight === 480 && screen.height === 480)
+      document.getElementById("status").style.backgroundColor = "#00ff00";
+  });
+</script>

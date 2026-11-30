@@ -155,6 +155,37 @@ class ResourceTests(unittest.TestCase):
             "translations/ui/v19/as.tful": "ef017d328b24fa20c0dbaa2959b80ea7c137f3b547d0abe56546067dead2bea6",
             "translations/ui/v19/he.tful": "fd9130a521cdd9f16ad1691a8dfce21f77982c958cd8772436563d26a224e53c",
         })
+        # v20, pinned by 0.1.53, and v21, pinned by 0.1.54.
+        published.update({
+            "translations/ui/v20/es.tful": "5a93ad46bb40fb9184dc205d94e21b64e43b471eb7b768e4e32d149f4d0e94bb",
+            "translations/ui/v20/fr.tful": "c5217d0146f828228cdf1aabbfa2059a7925035ed3ecf64218f34928d8705509",
+            "translations/ui/v20/de.tful": "9fd5cfb70b01516322611991e7cc4d59bce48e771bcce5379dd5d28cae6bc65c",
+            "translations/ui/v20/ja.tful": "85b838cb33506e671b44fc8541520ca8641344e53cad5a36ff23b93a1f750993",
+            "translations/ui/v20/ru.tful": "99eb8e94e1d0ce7f4d4daa7ae126680f72572e16179bb14606c6b886ba30f3a3",
+            "translations/ui/v20/uk.tful": "8f3079be0a7a6eb76197add8fdf3ec2f121f1764c31aa28f704bd934b66a683e",
+            "translations/ui/v20/zh-hans.tful": "521d03591c152c0af6f89f55ee037418ea108261c4c8372b8ab88b2eb091a90e",
+            "translations/ui/v20/ko.tful": "137056455573666e692994c4305ea0ec6c4d7235f46e23865c771e5b9bd403ba",
+            "translations/ui/v20/hi.tful": "08ec07672423c8da0aa0e041c20dbddcb55df41ad628ae2c3ba948f44b6fd4ad",
+            "translations/ui/v20/ar.tful": "aca44b6f76505832f441e4bb086027f15eda6f5c32f1ad0f25590f2491015dc2",
+            "translations/ui/v20/pt.tful": "d4fc5e777935c42199ca95a42cc998767f5eb0cf48b735114b178c6df828a200",
+            "translations/ui/v20/bn.tful": "6edf91914194a622a5178af47c9bdf389c63400dd336e4c3bf207693bb3a98ea",
+            "translations/ui/v20/as.tful": "1547cacfb575dd93a13cc7cf7cb868bd1892fbd48b342030e8dcfc8b7f82e12b",
+            "translations/ui/v20/he.tful": "68d97535fde6fd870a9534c4cff65a44be11857b839824365328ebae419069ec",
+            "translations/ui/v21/es.tful": "afa810169b896cdfbc8d43bd1a8678df25c2a0b096e0508a853440cd8bc53ce3",
+            "translations/ui/v21/fr.tful": "4ae0841a3cb4229241540a04ee1636709772b244814e15cc9bf4abb8ea40e37d",
+            "translations/ui/v21/de.tful": "c9038abf56320a34aa22d9436bdff911799e4c90c51f883933461c32453d7c7a",
+            "translations/ui/v21/ja.tful": "d583997dbfd19c844c1ed769d6094c52feaed2b548e918584b097908ea326e9f",
+            "translations/ui/v21/ru.tful": "2ba712f48f7a12a773d6bf659cf4c693042dd323b70fc38324215971fde68d68",
+            "translations/ui/v21/uk.tful": "fbee87cfb637c3ee335e1ec669248ba40be5d6add607c11308a0fc9996352a28",
+            "translations/ui/v21/zh-hans.tful": "2d09991f26feb44fc09bfafbc2acf5ba08d7a79f73593b3a170683afc6f1c925",
+            "translations/ui/v21/ko.tful": "b05635fe09731df86e2aa50f6a1e0d6df5882d029d38f24d216533afdf793f9b",
+            "translations/ui/v21/hi.tful": "1db6bc6bdc7baafc3fae93896085e3fb0ff532087ab597bd6cb787e973be2938",
+            "translations/ui/v21/ar.tful": "70f97cd9efc49635fe882e698d41266dae9a8d82a6c4c4e8c74d262ffa2fa40e",
+            "translations/ui/v21/pt.tful": "ebd691a22140eeaa6a3c522935ff1e49425046ea35878f91f9273d2ba7c069e8",
+            "translations/ui/v21/bn.tful": "fa28b5c34f92890a59083032fb4100d35cfa8699922314def800d1aa73cf6f39",
+            "translations/ui/v21/as.tful": "05441bbfda1b6ba3e8c548d21bba6dfc42cbfba95445d6c05585de526f978143",
+            "translations/ui/v21/he.tful": "cd0f4d26077e94879fd9ea4b13160784785867e5554b4018057ff393c3ec04f1",
+        })
         generated = outputs(resources)
         for key, digest in published.items():
             self.assertEqual(hashlib.sha256(generated[resources / key]).hexdigest(),
@@ -289,6 +320,23 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v20/source.tsv")
                                         .read_bytes()).hexdigest(),
                          "7f190b5363fb8e99f1846f4461b21eaffb1667be55f36068d82a8ab9d5fa0f53")
+
+    def test_v22_adds_labels_without_rewriting_v21(self):
+        # v21 is pinned by 0.1.54; the boot notices for an unusable saved
+        # YouTube login and unreadable settings or tabs went into v22.
+        versions = dict(generator.CATALOGS)
+        self.assertEqual(versions[22], versions[21])
+        previous = generator.read_rows(21, versions[21])
+        current = generator.read_rows(22, versions[22])
+        old = {row[0]: row for row in previous}
+        self.assertEqual({row[0]: row for row in current if row[0] in old}, old)
+        self.assertEqual({row[0] for row in current} - set(old), {
+            "UNUSABLE YOUTUBE LOGIN COULD NOT BE REMOVED",
+            "SETTINGS UNREADABLE - NOT SAVING",
+            "LAST TABS UNREADABLE - NOT SAVING"})
+        self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v21/source.tsv")
+                                        .read_bytes()).hexdigest(),
+                         "db6577bed9554709807e5395fd402f2d2e0a9fdf14f3dd8e0ee5f0e44f6c3a36")
 
     def test_active_clusters_are_in_the_required_glyph_revision(self):
         # A pack revision is built from the sequences of the catalog that

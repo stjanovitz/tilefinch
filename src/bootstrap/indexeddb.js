@@ -10,13 +10,14 @@
      without reserved hooks takes plain globals. */
   const privatePublish = claimHooks?.(),
     publish = privatePublish || ((name, value) => { globalThis[name] = value; });
-  let cryptoKeySize, cloneForStorage, workerFactory;
+  let cryptoKeySize, cloneForStorage, workerFactory, scheduleReservedTask;
   /* platform.js keeps what this returns in its private share, where the
      Worker module finds a worker's factory (IDBFactory's workerFactory). */
   privatePublish?.("__tilefinchIndexedDBKeySizeReader",
-    (read, cloneBounded) => {
+    (read, cloneBounded, scheduleReserved) => {
       cryptoKeySize = read;
       cloneForStorage = cloneBounded;
+      scheduleReservedTask = scheduleReserved;
       return (reader, release) => workerFactory(reader, release);
     });
   if (globalThis.indexedDB !== undefined) return;
@@ -36,6 +37,7 @@
   const RECORD_BYTE_LIMIT = 4 * 1024 * 1024;
   const BYTE_LIMIT = 16 * 1024 * 1024;
   const REQUEST_LIMIT = 4096;
+  const TASK_QUEUE_LIMIT = 8192;
   const PENDING_REQUEST_LIMIT = 4096;
   const TRANSACTION_QUEUE_LIMIT = 128;
   const OPEN_QUEUE_LIMIT = 32;
@@ -68,9 +70,61 @@
   delete globalThis.__tilefinchQueueCheckpointContinuation;
   let activityCloses = [];
   let activityCloseScheduled = false;
-  const scheduleDatabaseTask = (callback) => {
-    const id = intrinsicApply(trustedScheduleTask, globalThis, [callback]);
-    return id !== 0;
+  /* Every database step is a task of its own, queued here in order. The
+     queue holds one timer, from a slot reserved above the page's (the
+     ordinary table in a realm without one), and takes the next task when
+     that runs, so neither requests in flight nor the page's timers bound
+     how many requests a transaction may queue. Arming never throws, and
+     scheduleDatabaseTask refuses (false, which callers report) rather
+     than throw, so no caller is left with a raised count. */
+  let taskHead = null, taskTail = null, taskCount = 0, taskArmed = false;
+  const armDatabaseTask = () => {
+    /* A scheduler that throws (allocation failure) refuses as 0 does. */
+    try {
+      taskArmed = intrinsicApply(scheduleReservedTask || trustedScheduleTask,
+        globalThis, [runDatabaseTask, 0]) !== 0;
+    } catch (_) {
+      taskArmed = false;
+    }
+    /* Without a timer the next task runs after this one's promise jobs. */
+    if (!taskArmed && taskHead) try {
+      intrinsicApply(trustedQueueCheckpointContinuation, globalThis,
+        [runDatabaseTask]);
+      taskArmed = true;
+    } catch (_) {}
+    return taskArmed;
+  }, runDatabaseTask = () => {
+    taskArmed = false;
+    let failed = false, failure;
+    /* With no wakeup to arm, the accepted tasks run here, in order, rather
+       than wait for one that never comes. Arming fails for new tasks too,
+       so the queue only shrinks: the loop is bounded by its length. */
+    for (let task; (task = taskHead);) {
+      taskHead = task.next;
+      if (!taskHead) taskTail = null;
+      taskCount--;
+      try {
+        task.callback();
+      } catch (error) {
+        if (!failed) failed = true, failure = error;
+      }
+      if (!taskHead || taskArmed || armDatabaseTask()) break;
+    }
+    if (failed) throw failure;
+  }, scheduleDatabaseTask = (callback) => {
+    if (taskCount >= TASK_QUEUE_LIMIT || (!taskArmed && !armDatabaseTask()))
+      return false;
+    let task;
+    try {
+      task = { __proto__: null, callback, next: null };
+    } catch (_) {
+      return false;
+    }
+    if (taskTail) taskTail.next = task;
+    else taskHead = task;
+    taskTail = task;
+    taskCount++;
+    return true;
   }, closeTransactionActivities = () => {
     activityCloseScheduled = false;
     const closing = activityCloses,
@@ -116,6 +170,7 @@
     peakBytes: 0,
     quotaErrors: 0,
   };
+  //#if TEST_PROBES
   /* A read-only view for host tests (test-probe realms only). */
   if (globalThis.__tilefinchTestProbes) {
     const statsView = {};
@@ -131,6 +186,7 @@
       configurable: false,
     });
   }
+  //#endif
   /* Read directly by the native result snapshot (see compat.js). */
   globalThis.__tilefinchHostChannel.indexedDBStats = stats;
 
@@ -148,8 +204,11 @@
       throw fail("The value could not be cloned", "DataCloneError");
     }
   };
+  /* Sizes the storage copy, which the clone has already bounded: 64 nested
+     objects below the root and their leaves (platform.js), so a value the
+     clone accepts is never refused here. */
   const retainedSize = (value, depth = 0, seen = new Set()) => {
-    if (depth > 8)
+    if (depth > 65)
       throw fail("The value is nested too deeply", "DataCloneError");
     if (value === null || value === undefined) return 8;
     if (typeof value === "string") return 16 + value.length * 2;
@@ -537,7 +596,8 @@
       globalThis.__tilefinchFinishEventDispatch(event);
     }
   };
-  let idbHandlerState, idbRequestState, idbReader;
+  let idbHandlerState, idbRequestState, idbReader, settleUpgradeWith,
+    databaseState;
   class TilefinchIDBEventTarget extends EventTarget {
     #handlers = new Map();
     static {
@@ -779,7 +839,7 @@
   };
   const assertSource = (source) => {
     const store = storeFor(source), schema = source._schema;
-    if (source.transaction.db._state.stores.get(store.name) !== store ||
+    if (databaseState(source.transaction.db).stores.get(store.name) !== store ||
         (schema && store.indexes.get(schema.name) !== schema))
       throw fail("The store or index has been deleted", "InvalidStateError");
   };
@@ -883,6 +943,23 @@
   };
 
   class IDBTransaction extends TilefinchIDBEventTarget {
+    /* An upgrade's open request settles from here, after the transaction's
+       complete or abort event, whatever page listeners did with it. */
+    #settle = null;
+    static {
+      settleUpgradeWith = (transaction, settle) => {
+        transaction.#settle = settle;
+      };
+    }
+    _dispatchFinish(type) {
+      try {
+        this._dispatch(type);
+      } finally {
+        const settle = this.#settle;
+        this.#settle = null;
+        settle?.(type === "complete");
+      }
+    }
     constructor(connection, stores, mode = "readonly", upgrade = false) {
       super();
       this.db = connection;
@@ -907,7 +984,7 @@
       this._snapshots = new Map();
       this._lockedStores = [];
       this._upgradeSnapshot = null;
-      const state = connection._state;
+      const state = databaseState(connection);
       if (upgrade) {
         if (
           state.upgrading ||
@@ -948,7 +1025,7 @@
     }
     get objectStoreNames() {
       return this._objectStoreNames ??= nameList(this._upgrade
-        ? this.db._state.stores.keys() : this._scope);
+        ? databaseState(this.db).stores.keys() : this._scope);
     }
     _storeHandle(store) {
       const handles = this._storeHandles ??= new WeakMap();
@@ -985,7 +1062,7 @@
     _activate() {
       if (this._state !== "pending") return;
       this._state = "active";
-      const state = this.db._state;
+      const state = databaseState(this.db);
       state.activeTransactions.add(this);
       if (this.mode === "readwrite") {
         for (const name of this._scope) {
@@ -1051,14 +1128,14 @@
       sequence.operations = [];
       if (this._abortSequence === sequence) this._abortSequence = null;
       this._releaseLocks();
-      this._dispatch("abort");
+      this._dispatchFinish("abort");
     }
     _queueAbortEvent() {
       if (!this._abortEventPending || this._operationTasks) return;
       this._abortEventPending = false;
       const dispatch = () => {
         this._releaseLocks();
-        this._dispatch("abort");
+        this._dispatchFinish("abort");
       };
       if (!scheduleDatabaseTask(dispatch)) dispatch();
     }
@@ -1072,7 +1149,7 @@
           "Object store is outside transaction scope",
           "NotFoundError",
         );
-      const store = this.db._state.stores.get(name);
+      const store = databaseState(this.db).stores.get(name);
       if (!store) throw fail("Object store does not exist", "NotFoundError");
       return this._storeHandle(store);
     }
@@ -1136,7 +1213,7 @@
       const request = new IDBRequest(cursor || source, this);
       if (
         this._state === "pending" &&
-        this.db._state.pendingRequests >= PENDING_REQUEST_LIMIT
+        databaseState(this.db).pendingRequests >= PENDING_REQUEST_LIMIT
       )
         throw fail(
           "Pending request queue quota exceeded",
@@ -1166,7 +1243,7 @@
         this._maybeComplete();
       };
       if (this._state === "pending") {
-        this.db._state.pendingRequests++;
+        databaseState(this.db).pendingRequests++;
         this._operations.push(run);
       } else if (!this._scheduleOperation(run)) {
         this._pending--;
@@ -1183,7 +1260,7 @@
       const request = new IDBRequest(source, this);
       if (
         this._state === "pending" &&
-        this.db._state.pendingRequests >= PENDING_REQUEST_LIMIT
+        databaseState(this.db).pendingRequests >= PENDING_REQUEST_LIMIT
       )
         throw fail(
           "Pending request queue quota exceeded",
@@ -1224,7 +1301,7 @@
         cursor._emit();
       };
       if (this._state === "pending") {
-        this.db._state.pendingRequests++;
+        databaseState(this.db).pendingRequests++;
         this._operations.push(run);
       } else if (!this._scheduleOperation(run)) {
         this._pending--;
@@ -1258,7 +1335,7 @@
         if (this._upgrade) void this.objectStoreNames;
         this._upgradeSnapshot = null;
         this._releaseLocks();
-        this._dispatch("complete");
+        this._dispatchFinish("complete");
       })) {
         this._completionScheduled = false;
         this._abort(fail(
@@ -1275,7 +1352,7 @@
           : fail(String(error), "AbortError");
       if (this._upgradeSnapshot) {
         this._rolledBackSchema = true;
-        const before = stateUsage(this.db._state),
+        const before = stateUsage(databaseState(this.db)),
           restored = { records: 0, bytes: 0 };
         for (const store of this._upgradeSnapshot.stores.values()) {
           restored.records += store.records.size;
@@ -1283,8 +1360,8 @@
         }
         stats.records += restored.records - before.records;
         stats.bytes += restored.bytes - before.bytes;
-        this.db._state.stores = this._upgradeSnapshot.stores;
-        this.db._state.version = this._upgradeSnapshot.version;
+        databaseState(this.db).stores = this._upgradeSnapshot.stores;
+        databaseState(this.db).version = this._upgradeSnapshot.version;
         this.db._refreshStoreNames();
         void this.objectStoreNames;
       } else {
@@ -1303,7 +1380,7 @@
       if (this._operations.length) {
         const operations = this._operations;
         this._operations = [];
-        if (wasPending) this.db._state.pendingRequests -= operations.length;
+        if (wasPending) databaseState(this.db).pendingRequests -= operations.length;
         /* Reuse the ordered drain: a refused timer must never deliver a
            later request ahead of one that was already admitted. */
         const pending = {operations, cursor: 0, aborting: true,
@@ -1320,7 +1397,7 @@
       this._queueAbortEvent();
     }
     _releaseLocks() {
-      const state = this.db._state;
+      const state = databaseState(this.db);
       if (state.upgrading === this) state.upgrading = null;
       state.activeTransactions.delete(this);
       for (const name of this._lockedStores) {
@@ -1352,7 +1429,7 @@
         throw fail("Transaction is inactive", "TransactionInactiveError");
       const name = boundedName(value, 128, "Object store name");
       if (name === store.name) return;
-      const stores = db._state.stores;
+      const stores = databaseState(db).stores;
       if (stores.has(name)) throw fail("Object store already exists", "ConstraintError");
       stores.set(name, store);
       stores.delete(store.name);
@@ -1447,8 +1524,12 @@
       assertSource(this);
       const tx = this.transaction;
       tx._checkRequestState(true);
-      if (!cursor && this._store.keyPath !== null && key !== undefined)
+      const path = this._store.keyPath, generator = this._store.autoIncrement;
+      if (!cursor && path !== null && key !== undefined)
         throw fail("Inline keys cannot be supplied separately", "DataError");
+      /* A missing or invalid key throws here, before any request exists. */
+      if (!cursor && path === null && key === undefined && !generator)
+        throw fail("A key is required", "DataError");
       const copiedKey = key === undefined ? undefined : cloneKey(validateKey(key));
       /* Enforce the backing-buffer cap while cloning so accessors are only
          visited once and over-quota bytes need not be copied first. Author
@@ -1484,8 +1565,23 @@
           cursor,
         );
       const copied = storageCopy.value;
-      if (!cursor && Array.isArray(this._store.keyPath))
-        validateKey(keyAtPath(copied, this._store.keyPath));
+      if (!cursor && path !== null) {
+        const inline = keyAtPath(copied, path);
+        if (inline !== undefined) validateKey(inline);
+        else if (!generator) throw fail("A key is required", "DataError");
+        else {
+          /* The generated key must have somewhere to go: an object at
+             every step that already exists (injectKeyAtPath). */
+          const parts = String(path).split(".");
+          let at = copied;
+          for (let index = 0; at !== undefined && index < parts.length; index++) {
+            if (at === null || typeof at !== "object")
+              throw fail("The generated key could not be injected", "DataError");
+            at = index + 1 < parts.length && Object.hasOwn(at, parts[index])
+              ? at[parts[index]] : undefined;
+          }
+        }
+      }
       if (cursor && this._store.keyPath !== null &&
           compareKeys(validateKey(keyAtPath(copied, this._store.keyPath)), copiedKey) !== 0)
         throw fail("The cursor key cannot change", "DataError");
@@ -1610,7 +1706,7 @@
         if (tx._pending >= REQUEST_LIMIT || !tx._scheduleOperation(() => {
           tx._pending--;
           if (tx._state === "finished") return;
-          if (tx.db._state.stores.get(store.name) === store &&
+          if (databaseState(tx.db).stores.get(store.name) === store &&
               store.indexes.get(schema.name) === schema) {
             try {
               const seen = new Set();
@@ -1753,7 +1849,6 @@
       this._continued = false;
       this._finished = false;
       this._generation = 0;
-      this._sync();
     }
     _sync() {
       const entry = this._entries[this._position];
@@ -1785,7 +1880,15 @@
         this._finish();
         return;
       }
-      this._sync();
+      /* Copying the record can fail (out of memory): the request fails
+         with that error and the transaction aborts, as a failed move does. */
+      try {
+        this._sync();
+      } catch (error) {
+        abortOnIDBRequestError(this._transaction, this.request, error);
+        this._finish();
+        return;
+      }
       if (succeedIDBRequest(this.request, this)) {
         this._transaction._abort(fail(
           "A cursor success handler threw an exception",
@@ -1939,7 +2042,7 @@
 
   const finishIDBClose = (database) => {
     if (!database._closed) return;
-    const state = database._state;
+    const state = databaseState(database);
     if (state.upgrading && state.upgrading.db === database) return;
     for (const transaction of state.activeTransactions)
       if (transaction.db === database) return;
@@ -1960,12 +2063,17 @@
       throw fail("Transaction is inactive", "TransactionInactiveError");
   };
   class IDBDatabase extends TilefinchIDBEventTarget {
-    #reader;
-    static { idbReader = (database) => database.#reader; }
+    /* The database's shared state, every connection's (a worker's among
+       them), stays private: a page reaches only its own connection. */
+    #reader; #state;
+    static {
+      idbReader = (database) => database.#reader;
+      databaseState = (database) => database.#state;
+    }
     constructor(state, reader) {
       super();
       this.#reader = reader;
-      this._state = state;
+      this.#state = state;
       this.name = state.name;
       this.version = state.version;
       this.onabort = null;
@@ -1977,7 +2085,7 @@
       state.connections.add(this);
     }
     get objectStoreNames() {
-      return this._objectStoreNames ??= nameList(this._state.stores.keys());
+      return this._objectStoreNames ??= nameList(this.#state.stores.keys());
     }
     _refreshStoreNames() {
       this._objectStoreNames = null;
@@ -1986,9 +2094,9 @@
     createObjectStore(name, options = {}) {
       assertUpgradeActive(this._upgradeTransaction, "Object stores can only be created during upgrade");
       name = boundedName(name, 128, "Object store name");
-      if (this._state.stores.has(name))
+      if (this.#state.stores.has(name))
         throw fail("Object store already exists", "ConstraintError");
-      if (this._state.stores.size >= STORE_LIMIT)
+      if (this.#state.stores.size >= STORE_LIMIT)
         throw fail("Object store quota exceeded", "QuotaExceededError");
       const store = {
         name,
@@ -2003,19 +2111,19 @@
         bytes: 0,
         revision: 0,
       };
-      this._state.stores.set(name, store);
+      this.#state.stores.set(name, store);
       this._refreshStoreNames();
       return this._upgradeTransaction._storeHandle(store);
     }
     deleteObjectStore(name) {
       assertUpgradeActive(this._upgradeTransaction, "Object stores can only be deleted during upgrade");
       name = boundedName(name, 128, "Object store name");
-      const store = this._state.stores.get(name);
+      const store = this.#state.stores.get(name);
       if (!store) throw fail("Object store does not exist", "NotFoundError");
       stats.records -= store.records.size;
       stats.bytes -= store.bytes;
       store.deleted = true;
-      this._state.stores.delete(name);
+      this.#state.stores.delete(name);
       this._refreshStoreNames();
     }
     transaction(storeNames, mode = "readonly") {
@@ -2030,7 +2138,7 @@
       );
       if (
         !boundedStores.length ||
-        boundedStores.some((name) => !this._state.stores.has(name))
+        boundedStores.some((name) => !this.#state.stores.has(name))
       )
         throw fail("Object store does not exist", "NotFoundError");
       const normalizedMode = String(mode);
@@ -2197,23 +2305,22 @@
             state.version = connection.version = requested;
             connection._upgradeTransaction = transaction;
             prepareIDBUpgradeRequest(request, connection, transaction);
-            addListener(transaction, "complete", () => {
+            settleUpgradeWith(transaction, (completed) => {
               connection._upgradeTransaction = null;
               setIDBRequestTransaction(request, null);
-              if (connection._closed) {
-                resetIDBRequest(request);
+              if (completed && !connection._closed) {
+                succeedIDBRequest(request, connection, true);
+                finishOpen(false);
+                return;
+              }
+              resetIDBRequest(request);
+              if (completed) {
                 failIDBRequest(request,
                   fail("Database connection was closed", "AbortError"));
-              } else {
-                succeedIDBRequest(request, connection, true);
+                finishOpen(false);
+                return;
               }
-              finishOpen(false);
-            });
-            addListener(transaction, "abort", () => {
               connection.version = oldVersion;
-              connection._upgradeTransaction = null;
-              setIDBRequestTransaction(request, null);
-              resetIDBRequest(request);
               connection.close();
               /* Whatever aborted the upgrade (transaction.error), the open
                  request fails with AbortError. */
@@ -2293,8 +2400,8 @@
   globalThis.indexedDB = new IDBFactory();
   publish("__tilefinchAbortIndexedDBForWorker", (database) => {
     if (!(database instanceof IDBDatabase)
-        || !database._state.connections.has(database)) return false;
-    const state = database._state,
+        || !databaseState(database).connections.has(database)) return false;
+    const state = databaseState(database),
       cancellation = fail("Worker is terminated", "AbortError");
     if (state.upgrading && state.upgrading.db === database)
       state.upgrading._abort(cancellation);

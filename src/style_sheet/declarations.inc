@@ -562,7 +562,7 @@ struct StyleCustomRuleIndexEntry {
     /* The rule's name hash with its low STYLE_CUSTOM_KEY_GROUP_BITS
        replaced by its tree group: 0 for a rule any element may match, or
        one plus the rank of its shadow tree's carrier in
-       Stylesheet.custom_rule_index_carriers for a rule of a shadow tree's
+       Stylesheet.shadow_carriers for a rule of a shadow tree's
        <style>. A component that keeps a <style> in each instance's root
        repeats each declaration once per instance, and only the trees an
        element is in, hosts or is slotted into can admit one
@@ -963,54 +963,6 @@ static size_t custom_rule_index_lower_bound(
     return begin;
 }
 
-/* The tree group of shadow carrier `carrier` (see
-   StyleCustomRuleIndexEntry.key), or 0 when no <style> of the sheet is in
-   its tree. */
-static uint32_t custom_rule_carrier_group(const Stylesheet *sheet,
-                                          const lxb_dom_node_t *carrier)
-{
-    size_t begin = 0, end = sheet->custom_rule_index_carrier_count;
-    while (carrier != NULL && begin < end) {
-        size_t middle = begin + (end - begin) / 2u;
-        uintptr_t at = (uintptr_t) sheet->custom_rule_index_carriers[middle];
-        if (at == (uintptr_t) carrier) return (uint32_t) middle + 1u;
-        if (at < (uintptr_t) carrier) begin = middle + 1u;
-        else end = middle;
-    }
-    return 0;
-}
-
-/* The tree groups (see StyleCustomRuleIndexEntry.key) whose rules may
-   apply to an element: those of the trees it is inside, hosts, or is a
-   light child of; 0 for none, and each named once. Found on first need
-   (custom_rule_spans): the carrier lookups walk the ancestors and scan
-   children, so a name no shadow tree's <style> declares never pays them.
-   One value serves every name looked up on the same element. */
-typedef struct {
-    const lxb_dom_node_t *node;
-    uint32_t group[3];
-    bool known;
-} StyleCustomRuleGroups;
-
-static void custom_rule_groups_find(const Stylesheet *sheet,
-                                    StyleCustomRuleGroups *groups)
-{
-    const lxb_dom_node_t *node = groups->node;
-    groups->known = true;
-    if (node == NULL) return;
-    const lxb_dom_node_t *carriers[3] = {
-        document_shadow_carrier_containing(node),
-        document_shadow_carrier_of_host(node),
-        document_shadow_carrier_of_host(node->parent)
-    };
-    for (size_t i = 0; i < 3u; i++) {
-        bool repeated = (i > 0 && carriers[0] == carriers[i])
-            || (i > 1 && carriers[1] == carriers[i]);
-        groups->group[i] = repeated ? 0
-            : custom_rule_carrier_group(sheet, carriers[i]);
-    }
-}
-
 /* Where one name's rules able to apply to an element start in the index
    (or, without the index, the custom rule list): the ungrouped rules, and
    the element's tree groups'. Each run of the index ends at the first
@@ -1026,7 +978,7 @@ typedef struct {
 
 static void custom_rule_spans(const Stylesheet *sheet, uint32_t hash,
                               const StyleMatchSubject *subject,
-                              StyleCustomRuleGroups *groups,
+                              StyleShadowGroups *groups,
                               StyleCustomRuleSpans *spans)
 {
     spans->begin[0] = 0;
@@ -1039,14 +991,14 @@ static void custom_rule_spans(const Stylesheet *sheet, uint32_t hash,
     spans->begin[0] = custom_rule_index_lower_bound(entries, count, base);
     spans->key[0] = base;
     spans->stop_scoped = style_subject_outside_custom_scopes(sheet, subject);
-    if (sheet->custom_rule_index_carrier_count == 0) return;
+    if (sheet->shadow_carrier_count == 0) return;
     /* Tree-group entries of this name's key range, if any, follow the
        ungrouped ones. */
     size_t grouped = custom_rule_index_lower_bound(entries, count, base + 1u);
     if (grouped == count
         || (entries[grouped].key & ~STYLE_CUSTOM_KEY_GROUP_MASK) != base)
         return;
-    if (!groups->known) custom_rule_groups_find(sheet, groups);
+    if (!groups->known) style_shadow_groups_find(sheet, groups);
     for (size_t i = 0; i < 3u; i++) {
         uint32_t group = groups->group[i];
         if (group == 0) continue;
@@ -1355,7 +1307,7 @@ static const StyleCustomRule *custom_rule_winner_filtered(
 {
     if (name_length >= STYLE_CUSTOM_NAME_CAPACITY) return NULL;
     const StyleCustomRule *winner = NULL;
-    StyleCustomRuleGroups groups = {.node = node};
+    StyleShadowGroups groups = {.node = node};
     StyleCustomRuleSpans spans;
     custom_rule_spans(sheet, hash, subject, &groups, &spans);
     size_t limit = custom_rule_span_limit(sheet);
@@ -2376,7 +2328,7 @@ bool style_retained_presentation_values(
         bool matched;
     } PresentationSelectorCache;
     PresentationSelectorCache selector_cache[SELECTOR_CACHE_CAPACITY] = {0};
-    StyleCustomRuleGroups groups = {.node = node};
+    StyleShadowGroups groups = {.node = node};
     size_t limit = custom_rule_span_limit(sheet);
     for (size_t property = 0;
          property < STYLE_RETAINED_PRESENTATION_COUNT; property++) {

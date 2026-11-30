@@ -41,6 +41,18 @@ static PreviewDecision preview_policy_none(const char *reason)
                                .reason = reason };
 }
 
+/* The attempt ended at now_us: rest REST times what it cost. A clock that
+   went backwards costs nothing; a huge cost saturates. */
+static void preview_policy_rest(PreviewPolicy *policy, uint64_t now_us)
+{
+    uint64_t cost = now_us >= policy->attempt_started_us
+        ? now_us - policy->attempt_started_us : 0;
+    uint64_t rest = cost > UINT64_MAX / PREVIEW_POLICY_EXTENSION_REST
+        ? UINT64_MAX : cost * PREVIEW_POLICY_EXTENSION_REST;
+    policy->rest_until_us = rest > UINT64_MAX - now_us
+        ? UINT64_MAX : now_us + rest;
+}
+
 PreviewDecision preview_policy_decide(const PreviewPolicy *policy,
                                       const PreviewPolicyInput *input)
 {
@@ -126,6 +138,13 @@ PreviewDecision preview_policy_decide(const PreviewPolicy *policy,
                    rebuild once more of the body is here. */
                 return preview_policy_none("no-growth");
             }
+            if (input->now_us < policy->rest_until_us) {
+                /* Let the parser get ahead first
+                   (PREVIEW_POLICY_EXTENSION_REST). */
+                PreviewDecision resting = preview_policy_none("resting");
+                resting.resting = true;
+                return resting;
+            }
             decision.action = PREVIEW_ACTION_EXTEND;
             /* Through the screens after the reader's, and at least twice
                as deep as the last one: each preview is a layout from the
@@ -173,10 +192,11 @@ void preview_policy_reopen_checks(PreviewPolicy *policy)
 
 void preview_policy_attempt_started(PreviewPolicy *policy,
                                     const PreviewDecision *decision,
-                                    size_t parsed_bytes)
+                                    size_t parsed_bytes, uint64_t now_us)
 {
     if (policy == NULL || decision == NULL) return;
     policy->building = true;
+    policy->attempt_started_us = now_us;
     policy->refused = false;
     policy->deep_retry = false;
     policy->attempt_bytes = parsed_bytes;
@@ -187,10 +207,11 @@ void preview_policy_attempt_started(PreviewPolicy *policy,
 void preview_policy_painted(PreviewPolicy *policy,
                             const PreviewDecision *decision,
                             const PreviewPaintResult *result,
-                            int previous_content_end_y)
+                            int previous_content_end_y, uint64_t now_us)
 {
     if (policy == NULL || decision == NULL || result == NULL) return;
     policy->building = false;
+    preview_policy_rest(policy, now_us);
     switch (decision->action) {
         case PREVIEW_ACTION_FIRST:
         case PREVIEW_ACTION_REFRESH:
@@ -215,9 +236,11 @@ void preview_policy_painted(PreviewPolicy *policy,
     }
 }
 
-void preview_policy_failed(PreviewPolicy *policy)
+void preview_policy_failed(PreviewPolicy *policy, uint64_t now_us)
 {
-    if (policy != NULL) policy->building = false;
+    if (policy == NULL) return;
+    policy->building = false;
+    preview_policy_rest(policy, now_us);
 }
 
 void preview_policy_abandon(PreviewPolicy *policy)
@@ -229,10 +252,12 @@ void preview_policy_abandon(PreviewPolicy *policy)
 
 void preview_policy_empty(PreviewPolicy *policy,
                           const PreviewDecision *decision,
-                          size_t closed_content_elements, bool covered)
+                          size_t closed_content_elements, bool covered,
+                          uint64_t now_us)
 {
     if (policy == NULL) return;
     policy->building = false;
+    preview_policy_rest(policy, now_us);
     if (decision == NULL || decision->action == PREVIEW_ACTION_EXTEND)
         return;
     if (covered && decision->deepens) {

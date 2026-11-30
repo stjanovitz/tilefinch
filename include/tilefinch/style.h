@@ -969,6 +969,8 @@ typedef struct {
     uint8_t resize_mode : 2;
     uint8_t touch_action : 2;
     uint8_t content_visibility : 2;
+    /* Declaration-only; the cascade publishes the resolved none/auto bit. */
+    uint8_t pointer_events_inherit : 1;
     /* Uniform CSS scale in Q2.14, reusing alignment padding before x/y. */
     uint16_t transform_scale_q14;
     bool transform_x_percent;
@@ -2503,6 +2505,13 @@ typedef struct {
        StyleRuleIndexBucket.unscoped), and whether any rule is scoped. */
     uint32_t rule_index_universal_unscoped_ends[PSEUDO_COUNT];
     bool rule_index_scoped_split;
+    /* Each rule's tree group (see StyleRuleIndexBucket.unscoped): 0 for a
+       rule any element may match, or one plus the rank of its shadow
+       tree's carrier in `shadow_carriers` for a rule of a shadow tree's
+       <style>. Owned by the rule index; NULL without a shadow-tree
+       <style>, past STYLE_RULE_TREE_GROUP_RULE_LIMIT rules, or when
+       refused (every rule then shares group 0). */
+    uint16_t *rule_index_groups;
     size_t rule_index_bytes;
     StyleSelectorInstruction *selector_program;
     uint16_t *selector_program_offsets;
@@ -2532,11 +2541,13 @@ typedef struct {
     size_t custom_rule_index_count;
     size_t custom_rule_index_bytes;
     /* The distinct carriers of the shadow-tree <style> scopes, ascending
-       by address: the tree groups of the custom rule index's keys. Owned
-       with the index; none without a scope or when refused (every rule
-       then shares group 0). */
-    const lxb_dom_node_t **custom_rule_index_carriers;
-    size_t custom_rule_index_carrier_count;
+       by address: the tree groups of the custom rule index's keys and of
+       rule_index_groups. Built by whichever index needs it first and freed
+       when neither index is left, so both number groups alike; none
+       without a scope or when refused (every rule then shares group 0). */
+    const lxb_dom_node_t **shadow_carriers;
+    size_t shadow_carrier_count;
+    size_t shadow_carrier_bytes;
     /* Which retained standard properties (not custom properties) a rule
        could give an element, by a key every element the rule selects must
        carry: slot (key hash) -> one bit per property-name hash. A clear bit
@@ -3044,7 +3055,9 @@ void stylesheet_prepare_for_document_reuse(Stylesheet *sheet);
 /* How many rules style resolution tests on every element before its tag,
    id and classes add theirs: the rule index's unscoped universal rules,
    building the index first if it is missing (as resolution does); every
-   rule when it cannot be built, as resolution then scans them all. */
+   rule when it cannot be built, as resolution then scans them all. The
+   universal rules of shadow trees' <style>s are left out when the index
+   groups them by tree: only their own trees' elements test them. */
 size_t stylesheet_rules_tested_per_element(Stylesheet *sheet);
 /* Cuts the sheet back to what it held when its first source outside <head>
    (or the user stylesheet) began (Stylesheet.head_mark): every rule, custom and transition

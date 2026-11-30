@@ -6,9 +6,10 @@
    counting from the end, :has() answers and a ::after the cache remembered
    as generating nothing, a stylesheet that arrived, :empty, attributes
    merged into <body>, the measurements of content that grew), wherever the
-   parser put it (foster parenting, the adoption agency, after </body>,
-   below the frontier's depth bound). The committed page, which adopts the
-   preview's cache, is checked the same way. */
+   parser put it (foster parenting, rows a table gets after its fostered
+   content, the adoption agency, after </body>, below the frontier's depth
+   bound). The committed page, which adopts the preview's cache, is checked
+   the same way. */
 
 #define STREAM_GROWTH_HOST "https://stream-growth.test"
 
@@ -979,6 +980,40 @@ static bool test_streaming_preview_follows_content_fostered_after(void)
     bool ok = html != NULL
         && stream_growth_run("stream-growth-foster-after", html, length,
                              stream_growth_check_fostered_after);
+    free(html);
+    return ok;
+}
+
+/* Rows the parser appends to a table after an element foster-parented out
+   of it was its current node: the table stays open but is off the recorded
+   path, only its parent's last child. #r1 loses :last-child once #r2
+   arrives, though by the next preview the parser has left the table, and
+   body::after appears once #late, in the fostered element just before #r2,
+   arrived. */
+static bool stream_growth_check_fostered_rows(const LayoutDocument *layout,
+                                              size_t *checked, char *why,
+                                              size_t size)
+{
+    return stream_growth_check_list_last(layout, checked, why, size)
+        && stream_growth_check_fostered_after(layout, checked, why, size);
+}
+
+static bool test_streaming_preview_restyles_rows_after_fostered(void)
+{
+    size_t length = 0;
+    char *html = stream_growth_repeat(
+        "<!doctype html><title>Stream growth</title><style>"
+        "table,tbody,tr,td{display:block;margin:0;padding:0;border:0}"
+        "p{display:block;height:0;margin:0}"
+        STREAM_GROWTH_LAST_RULES "body:has(#late)::after{content:\"zq\"}"
+        "</style></head><body><h1>Streaming page</h1>"
+        "<table><tbody id=list><tr id=r1><td></td></tr><div id=f>",
+        "<p title=0123456789012345678901234567890123456789></p>", 3000,
+        "<p id=late></p><tr id=r2><td></td></tr></tbody></table>"
+        "<div id=tail>", 1500, "</div></body>", &length);
+    bool ok = html != NULL
+        && stream_growth_run("stream-growth-foster-rows", html, length,
+                             stream_growth_check_fostered_rows);
     free(html);
     return ok;
 }

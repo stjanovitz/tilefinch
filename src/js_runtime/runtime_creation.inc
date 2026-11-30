@@ -446,6 +446,13 @@ static bool runtime_evaluate_bootstrap_profiled(
     bool trace, uint64_t *bootstrap_total_us,
     uint64_t *bootstrap_compile_us)
 {
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+    /* A host test's realm of the shipping copy: the same module, as the
+       shipping build embeds it. */
+    if (runtime->shipping_bootstrap
+        && js_rt_bootstrap_shipping_twin(&source, &length, &bytecode))
+        runtime->shipping_bootstrap_modules++;
+#endif
     uint64_t compile_before = runtime->result.host_compile_total_us;
     /* Heap census per module: which QuickJS categories the module's
        evaluation retained. Walks the whole heap, so trace mode only. The
@@ -1156,8 +1163,10 @@ static bool runtime_take_host_channel(ScriptRuntime *runtime,
 
 /* Lazy modules run after hardening.js deleted the eager test-probe flag.
    Define it for the module's synchronous initialization only, over any
-   page-defined value, and remove it before author code resumes. Shipping
-   realms get `false`, so a page cannot switch the probes on.
+   page-defined value, and remove it before author code resumes. A realm
+   built without probes gets `false`, so a page cannot switch them on. The
+   shipping build's bootstrap carries no probes to switch (the generator
+   strips them), so it defines nothing.
 
    Only TRUE counts as success. Without JS_PROP_THROW, QuickJS answers FALSE
    (not -1) when a page owns a non-configurable flag (a top-level `var`, or
@@ -1165,13 +1174,15 @@ static bool runtime_take_host_channel(ScriptRuntime *runtime,
    The caller fails the load instead: no module, so no probes. */
 static bool runtime_lazy_test_probes(ScriptRuntime *runtime, bool open)
 {
+#ifndef JS_RT_TEST_INSTRUMENTS
+    (void) runtime;
+    (void) open;
+    return true;
+#else
     JSContext *context = runtime->context;
     JSValue global = JS_GetGlobalObject(context);
     JSAtom atom = JS_NewAtom(context, "__tilefinchTestProbes");
-    bool probes = false;
-#ifdef JS_RT_TEST_INSTRUMENTS
-    probes = runtime->test_probes;
-#endif
+    bool probes = runtime->test_probes;
     bool ok = !JS_IsException(global) && atom != JS_ATOM_NULL
         && (open
             ? JS_DefinePropertyValue(context, global, atom,
@@ -1181,6 +1192,7 @@ static bool runtime_lazy_test_probes(ScriptRuntime *runtime, bool open)
     if (atom != JS_ATOM_NULL) JS_FreeAtom(context, atom);
     JS_FreeValue(context, global);
     return ok;
+#endif
 }
 
 /* The dom.js share, and with `trusted` the trusted-event marker, for one
@@ -1229,6 +1241,8 @@ static const JsRtNative runtime_media_capture_command = {
     JS_RT_NATIVE_TRANSIENT };
 /* canvas.js captures these; page code never sees them. */
 static const JsRtNative runtime_canvas_private_natives[] = {
+    { "__tilefinchCanvasConfiguredLimit", js_canvas_configured_limit, 1,
+      JS_RT_NATIVE_UNPROFILED | JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasNativeSurface", js_canvas_native_surface, 4,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasBitmapSurface", js_canvas_bitmap_surface, 2,
@@ -3115,6 +3129,11 @@ static bool runtime_create_check_options(
         || viewport->device_width <= 0 || viewport->device_height <= 0)
         return false;
     memset(result, 0, sizeof(*result));
+    if (!canvas_2d_limits_valid(options->canvas_2d)) {
+        snprintf(result->error, sizeof(result->error),
+                 "invalid Canvas 2D limits");
+        return false;
+    }
 #if !defined(TILEFINCH_QUICKJS_DYNAMIC_CODE_POLICY)
     if (options->dynamic_code_disabled) {
         snprintf(result->error, sizeof(result->error), "%s",
@@ -3256,6 +3275,11 @@ static ScriptRuntime *runtime_create_host(
 #ifdef JS_RT_TEST_INSTRUMENTS
     host->test_probes = !options->omit_test_probes;
 #endif
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+    /* The shipping copy has no probes to publish. */
+    host->shipping_bootstrap = options->shipping_bootstrap_copy;
+    if (host->shipping_bootstrap) host->test_probes = false;
+#endif
     host->bridge.stylesheet = options->stylesheet;
     host->bridge.maximum_scripts = options->maximum_scripts == 0
         ? SCRIPT_DYNAMIC_TASK_LIMIT : options->maximum_scripts;
@@ -3335,8 +3359,15 @@ static bool runtime_create_engine(ScriptRuntime *host, Budget *budget,
     /* First, before anything else interns an atom: the embedded bytecode
        names these atoms by index. Without them it cannot be restored
        (bootstrap source fallback, or a failed realm on the PSP). */
-    (void) JS_PinAtomTable(host->runtime, browser_bootstrap_atom_table,
-                           browser_bootstrap_atom_table_length);
+    {
+        const unsigned char *atoms = browser_bootstrap_atom_table;
+        size_t atoms_length = browser_bootstrap_atom_table_length;
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+        if (host->shipping_bootstrap)
+            atoms = js_rt_bootstrap_shipping_twin_atoms(&atoms_length);
+#endif
+        (void) JS_PinAtomTable(host->runtime, atoms, atoms_length);
+    }
     clock->runtime_ready_ns = js_rt_monotonic_time_ns();
     {
         const char *window_env = getenv("TILEFINCH_JS_BOOT_WINDOW_KB");
@@ -3390,6 +3421,12 @@ static bool runtime_create_engine(ScriptRuntime *host, Budget *budget,
     }
     JS_SetGCHook(host->runtime, script_runtime_gc_hook, host);
     JS_SetGCPacingHook(host->runtime, js_rt_gc_pacing, host);
+    /* The bootstrap's graph is all reachable and makes no cycles, so a
+       collection while it runs frees nothing, yet QuickJS's 256 KiB first
+       threshold and 1.5x re-arm collect it about five times. Until the
+       bootstrap is done (script_runtime_create_internal re-arms then),
+       collect only for an object that would not otherwise fit. */
+    JS_SetGCThreshold(host->runtime, js_memory_limit);
     JS_SetLazyCompileHook(host->runtime, script_runtime_lazy_compile_hook,
                           host);
     /* The page runtime's thread owns the script split (script_split.h).
@@ -3446,6 +3483,9 @@ static bool runtime_create_bind_bridge(
     const bool deterministic = replay->deterministic;
     const uint64_t replay_seed = replay->seed;
     const uint64_t replay_clock_origin_ms = replay->clock_origin_ms;
+    host->bridge.canvas_2d =
+        canvas_2d_limits_default_requested(options->canvas_2d)
+        ? canvas_2d_default_limits() : options->canvas_2d;
     host->bridge.document = document;
     host->bridge.budget = budget;
     host->bridge.result = &host->result;
@@ -4728,10 +4768,11 @@ static bool runtime_start_document(ScriptRuntime *host,
          * Bootstrap and parser-script garbage is dead before the loading
          * lifecycle begins.  On deliberately small realms, collect it
          * before allocating the DOMContentLoaded/load event graph rather
-         * than turning recoverable pressure into a failed navigation.
+         * than turning recoverable pressure into a failed navigation, once
+         * enough was allocated since the last collection (js_rt_gc_due).
          */
         if (script_runtime_heap_remaining(host) < 256u * 1024u)
-            (void) script_runtime_collect_and_trim(host);
+            (void) script_runtime_collect_and_trim_when_due(host);
         static const char dispatch[] = "__tilefinchDispatchDOMContentLoaded()";
         evaluated = runtime_evaluate_checkpointed(
             host, dispatch, sizeof(dispatch) - 1,
@@ -4845,6 +4886,16 @@ static ScriptRuntime *script_runtime_create_internal(
 #if defined(TILEFINCH_MEMORY_DIAGNOSTICS)
         if (evaluated) js_rt_note_bootstrap_memory(host);
 #endif
+        /* Page script makes garbage: arm automatic collection from the
+           bootstrap's live heap, as after an explicit collection. */
+        {
+            uint64_t threshold = js_rt_gc_rearm_threshold(
+                budget_quickjs_pool_js_malloc_current(host->quickjs_pool));
+            size_t limit = script_runtime_current_limit(host);
+            JS_SetGCThreshold(host->runtime,
+                              limit > 0 && threshold > limit
+                                  ? limit : (size_t) threshold);
+        }
         if (evaluated)
             evaluated = runtime_start_document(host, document,
                                                run_document_scripts);

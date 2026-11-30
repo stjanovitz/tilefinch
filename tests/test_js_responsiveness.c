@@ -1466,6 +1466,291 @@ static int test_gc_pacing_pregrows_growable_heap(void)
     return 0;
 }
 
+/* Collections that free nothing. Each test opens its own realm. */
+typedef struct {
+    Budget budget;
+    PocDocument document;
+    ScriptResult result;
+    ScriptRuntime *runtime;
+} GcWasteRealm;
+
+static int gc_waste_open_in(GcWasteRealm *realm, size_t heap_limit,
+                            size_t budget_limit)
+{
+    memset(realm, 0, sizeof(*realm));
+    budget_init(&realm->budget, budget_limit);
+    CHECK(budget_install_lexbor(&realm->budget));
+    static const char html[] = "<!doctype html><body>Ready</body>";
+    CHECK(document_parse(&realm->document, &realm->budget, html,
+                         sizeof(html) - 1u, 17));
+    realm->runtime = script_runtime_create_with_session(
+        &realm->document, &realm->budget, heap_limit, 4000,
+        "https://gc-waste.test/", NULL, &realm->result);
+    CHECK(realm->runtime != NULL);
+    return 0;
+}
+
+static int gc_waste_open(GcWasteRealm *realm, size_t heap_limit)
+{
+    return gc_waste_open_in(realm, heap_limit, 16u * MIB);
+}
+
+static int gc_waste_close(GcWasteRealm *realm)
+{
+    script_runtime_destroy(realm->runtime);
+    document_destroy(&realm->document);
+    CHECK(realm->budget.current == 0
+          && budget_uninstall_lexbor(&realm->budget));
+    return 0;
+}
+
+/* The bootstrap's objects are all reachable and make no cycles, so a
+   collection during realm creation frees nothing. Creation collects
+   nothing, then re-arms automatic collection from the live bootstrap heap,
+   so page garbage still collects long before the limit. A realm whose
+   bootstrap only just fits still boots and runs script. */
+static int test_gc_realm_creation_collects_nothing(void)
+{
+    GcWasteRealm realm;
+    CHECK(gc_waste_open(&realm, 5u * MIB) == 0);
+    ScriptRuntime *runtime = realm.runtime;
+    CHECK(runtime->heap_collections == 0);
+    size_t live = budget_quickjs_pool_js_malloc_current(runtime->quickjs_pool);
+    CHECK(JS_GetGCThreshold(runtime->runtime) > live);
+    CHECK(JS_GetGCThreshold(runtime->runtime) < runtime->base_memory_limit);
+    /* 2 MiB of dead cycles: well under the 5 MiB limit from here. */
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime,
+        "for(let i=0;i<32;i++){const o={b:new ArrayBuffer(65536)};o.self=o;}"
+        "globalThis.pocSummary='CHURNED';",
+        "<gc-creation-churn>", &realm.result));
+    CHECK(runtime->gc_threshold_collections != 0);
+    CHECK(gc_waste_close(&realm) == 0);
+
+    /* The tightest realm this bootstrap fits, with 128 KiB to spare. */
+    CHECK(gc_waste_open(&realm, 5u * MIB) == 0);
+    JS_RunGC(realm.runtime->runtime);
+    size_t boot = budget_quickjs_pool_js_malloc_current(
+        realm.runtime->quickjs_pool);
+    CHECK(gc_waste_close(&realm) == 0);
+    CHECK(gc_waste_open(&realm, boot + 128u * 1024u) == 0);
+    CHECK(realm.result.success);
+    CHECK(script_runtime_evaluate_diagnostic(
+        realm.runtime, "globalThis.pocSummary=String(1+1);",
+        "<gc-creation-tight>", &realm.result));
+    CHECK(strcmp(realm.result.summary, "2") == 0);
+    CHECK(gc_waste_close(&realm) == 0);
+    return 0;
+}
+
+/* Garbage a commit boundary must see although the heap did not grow.
+   B: 4 MiB freed by refcount, then 3.75 MiB of new dead cycles: net growth
+   since the collection is negative, bytes allocated since are not. A: 4 MiB
+   of cycles live at the collection, then dropped with no allocation at all;
+   only the page Budget's pressure justifies marking the heap for it, and
+   without that pressure the boundary still waits. Neither boundary marks
+   the heap again right after it collected. */
+static int test_commit_boundary_sees_garbage_without_growth(void)
+{
+    static const char keep_cycles[] =
+        "globalThis.keep=[];for(let i=0;i<64;i++)"
+        "{const o={b:new ArrayBuffer(65536)};o.self=o;keep.push(o);}";
+    GcWasteRealm realm;
+    CHECK(gc_waste_open_in(&realm, 12u * MIB, 64u * MIB) == 0);
+    ScriptRuntime *runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime,
+        "globalThis.keep=[];for(let i=0;i<64;i++)keep.push(new ArrayBuffer(65536));",
+        "<gc-boundary-live>", &realm.result));
+    (void) script_runtime_collect_and_trim(runtime);
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime,
+        "globalThis.keep=null;"
+        "for(let i=0;i<60;i++){const o={b:new ArrayBuffer(65536)};o.self=o;}",
+        "<gc-boundary-swap>", &realm.result));
+    size_t before = runtime->heap_collections;
+    size_t used = script_runtime_heap_used(runtime);
+    CHECK(used <= runtime->heap_live_after_gc);
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections > before);
+    CHECK(script_runtime_heap_used(runtime) + 3u * MIB < used);
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(gc_waste_close(&realm) == 0);
+
+    /* Shrinking a surviving buffer also releases older bytes. Unlike a
+       resized replacement handled by pool malloc/free, a direct realloc
+       never goes through the pool's free path. */
+    CHECK(gc_waste_open_in(&realm, 12u * MIB, 64u * MIB) == 0);
+    runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.keep=new ArrayBuffer(4194304,{maxByteLength:4194304});"
+        "new Uint8Array(keep)[0]=42;", "<gc-boundary-resizable>",
+        &realm.result));
+    (void) script_runtime_collect_and_trim(runtime);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "keep.resize(65536);if(new Uint8Array(keep)[0]!==42)throw Error('resize');"
+        "for(let i=0;i<60;i++){const o={b:new ArrayBuffer(65536)};o.self=o;}",
+        "<gc-boundary-resize>", &realm.result));
+    CHECK(budget_quickjs_pool_old_freed(runtime->quickjs_pool) >= 3u * MIB);
+    before = runtime->heap_collections;
+    used = script_runtime_heap_used(runtime);
+    CHECK(used <= runtime->heap_live_after_gc);
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections > before);
+    CHECK(script_runtime_heap_used(runtime) + 3u * MIB < used);
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(gc_waste_close(&realm) == 0);
+
+    /* A, under pressure: the 6 MB heap is more than half of what the
+       16 MiB Budget has left. */
+    CHECK(gc_waste_open_in(&realm, 12u * MIB, 16u * MIB) == 0);
+    runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, keep_cycles, "<gc-boundary-keep>", &realm.result));
+    (void) script_runtime_collect_and_trim(runtime);
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, "globalThis.keep=null;", "<gc-boundary-drop>",
+        &realm.result));
+    used = script_runtime_heap_used(runtime);
+    size_t charged = realm.budget.current;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections > before);
+    CHECK(script_runtime_heap_used(runtime) + 3u * MIB < used);
+    CHECK(realm.budget.current + 3u * MIB < charged);
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(gc_waste_close(&realm) == 0);
+
+    /* A, without pressure: a 64 MiB Budget has room to spare. */
+    CHECK(gc_waste_open_in(&realm, 12u * MIB, 64u * MIB) == 0);
+    runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, keep_cycles, "<gc-boundary-keep>", &realm.result));
+    (void) script_runtime_collect_and_trim(runtime);
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, "globalThis.keep=null;", "<gc-boundary-drop>",
+        &realm.result));
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(gc_waste_close(&realm) == 0);
+    return 0;
+}
+
+/* Navigation collects before the stylesheet pass and again before the
+   final style pass, in case parser script left garbage. Each site collects
+   only once an amortized step was allocated since the last collection:
+   the second of two calls with nothing allocated between marks the same
+   graph for nothing. A commit's parser garbage is still collected, also
+   when the heap did not grow (test_commit_boundary_sees_garbage_without_
+   growth). */
+static int test_commit_style_passes_collect_only_when_due(void)
+{
+    CHECK(test_commit_boundary_sees_garbage_without_growth() == 0);
+    GcWasteRealm realm;
+    CHECK(gc_waste_open(&realm, 5u * MIB) == 0);
+    ScriptRuntime *runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    size_t before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    /* Not due, but the blocks acyclic garbage left in the pool's free
+       caches still go back to the page Budget. */
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, "for(let i=0;i<8;i++)new ArrayBuffer(4096);",
+        "<gc-commit-cache>", &realm.result));
+    size_t charged = realm.budget.current;
+    before = runtime->heap_collections;
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections == before);
+    CHECK(realm.budget.current < charged);
+    /* 384 KiB of dead cycles is more than an amortized step. */
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime,
+        "for(let i=0;i<24;i++){const o={b:new ArrayBuffer(16384)};o.self=o;}"
+        "globalThis.pocSummary='CHURNED';",
+        "<gc-commit-churn>", &realm.result));
+    before = runtime->heap_collections;
+    size_t used = script_runtime_heap_used(runtime);
+    (void) script_runtime_collect_and_trim_when_due(runtime);
+    CHECK(runtime->heap_collections > before);
+    CHECK(script_runtime_heap_used(runtime) + 256u * 1024u < used);
+    CHECK(gc_waste_close(&realm) == 0);
+
+    static const char html[] =
+        "<!doctype html><body><p>kept</p><script>"
+        "for(let i=0;i<4;i++){const o={b:new ArrayBuffer(16384)};o.self=o;}"
+        "</script></body>";
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    NavigationSession navigation = {0};
+    CHECK(navigation_init(&navigation, &budget, 4));
+    navigation_enable_scripts(&navigation, 5u * MIB, 1000);
+    navigation_enable_document_scripts(&navigation, 4, 64u * 1024u,
+                                        32u * 1024u, 1000);
+    navigation_enable_external_resources(
+        &navigation, 2, 32u * 1024u, 16u * 1024u,
+        2, 32u * 1024u, 16u * 1024u, 64u * 1024u, 1000);
+    navigation.fixed_script_memory_limits = true;
+    CHECK(navigation_commit_html(
+        &navigation, navigation_begin(&navigation),
+        "https://gc-commit.test/", html, sizeof(html) - 1u, 480, NULL,
+        NULL, true));
+    runtime = navigation.page.runtime;
+    CHECK(runtime != NULL);
+    CHECK(runtime->heap_collections > runtime->gc_threshold_collections);
+    navigation_destroy(&navigation);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* Collect-and-trim leaves automatic collection armed with headroom: within
+   256 KiB of the limit the re-arm used to land on the live heap itself, so
+   the very next object collected the same graph again. */
+static int test_trim_rearm_near_limit_waits_for_the_limit(void)
+{
+    GcWasteRealm realm;
+    CHECK(gc_waste_open(&realm, 5u * MIB) == 0);
+    ScriptRuntime *runtime = realm.runtime;
+    CHECK(script_runtime_advance(runtime, 16, 4, &realm.result));
+    runtime->boot_window_active = false;
+    JS_RunGC(runtime->runtime);
+    size_t live = budget_quickjs_pool_js_malloc_current(runtime->quickjs_pool);
+    runtime->base_memory_limit = live + 128u * 1024u;
+    JS_SetMemoryLimit(runtime->runtime, runtime->base_memory_limit);
+    (void) script_runtime_collect_and_trim(runtime);
+    size_t before = runtime->heap_collections;
+    JSValue object = JS_NewObject(runtime->context);
+    CHECK(!JS_IsException(object));
+    JS_FreeValue(runtime->context, object);
+    CHECK(runtime->heap_collections == before);
+    CHECK(JS_GetGCThreshold(runtime->runtime) > live);
+    CHECK(gc_waste_close(&realm) == 0);
+    return 0;
+}
+
+static int test_gc_wasted_collections(void)
+{
+    int failed = test_gc_realm_creation_collects_nothing();
+    failed |= test_commit_style_passes_collect_only_when_due();
+    failed |= test_trim_rearm_near_limit_waits_for_the_limit();
+    return failed;
+}
+
 /* Collection thrash near the heap limit (xe.com on the PSP: 165 full
    collections, 25.6 s of one 27.7 s task, each marking ~12 MB that was
    almost all live). One realm per case: `live` MiB retained, its limit a
@@ -5738,7 +6023,9 @@ static int test_wrapper_cleanup_backlog(void)
 static int test_discarded_browser_state_ownership(unsigned kind)
 {
     static const char *const names[] = {"abort", "indexeddb", "slots",
-        "performance-observer", "performance-entry", "performance-list"};
+        "performance-observer", "performance-entry", "performance-list",
+        "event", "error-event", "message-event", "init-event", "intl-format",
+        "keyframe-effect", "canvas-context", "control-validity"};
     static const char *const warm[] = {
         "void new AbortController().signal;pocSummary='WARM'",
         "void indexedDB;void new IDBRequest();pocSummary='WARM'",
@@ -5748,6 +6035,17 @@ static int test_discarded_browser_state_ownership(unsigned kind)
         "void new PerformanceObserver(()=>{});pocSummary='WARM'",
         "void new PerformanceMark('warm',{detail:{}});pocSummary='WARM'",
         "void new PerformanceObserverEntryList([]);pocSummary='WARM'",
+        "(()=>{const t=new EventTarget();t.addEventListener('x',e=>{t.last=e});"
+        "t.dispatchEvent(new Event('x'));pocSummary='WARM'})()",
+        "void new ErrorEvent('error',{error:{}});pocSummary='WARM'",
+        "void new MessageEvent('message',{data:{}}).data;pocSummary='WARM'",
+        "void new PopStateEvent('popstate',{state:{}}).state;pocSummary='WARM'",
+        "void new Intl.NumberFormat('en-US').format(1);pocSummary='WARM'",
+        "(()=>{const a=document.createElement('div').animate([{opacity:0},{opacity:1}],"
+        "1000);void a.effect.getComputedTiming();a.cancel();pocSummary='WARM'})()",
+        "(()=>{const c=document.createElement('canvas');c.width=4;c.height=4;"
+        "c.getContext('2d').fillRect(0,0,1,1);pocSummary='WARM'})()",
+        "void document.createElement('input').validity.valid;pocSummary='WARM'",
     };
     static const char *const drop[] = {
         "(()=>{for(let i=0;i<32;i++){const c=new AbortController(),s=c.signal;"
@@ -5771,6 +6069,36 @@ static int test_discarded_browser_state_ownership(unsigned kind)
         "{detail:{payload:new Uint8Array(8192)}}),l=new PerformanceObserverEntryList([e]);"
         "e.detail.owner=l;if(!i)globalThis.discardedOwner=new WeakRef(l)}"
         "pocSummary='DROPPED'})()",
+        /* The awaited-event idiom: the target's listener resolves a promise
+           with the event, whose state names the target. */
+        "(()=>{for(let i=0;i<32;i++){const t=new EventTarget();t.payload=new Uint8Array(8192);"
+        "new Promise(r=>t.addEventListener('x',r)).then(e=>{t.last=e});"
+        "t.dispatchEvent(new Event('x'));"
+        "if(!i)globalThis.discardedOwner=new WeakRef(t)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const o={payload:new Uint8Array(8192)},"
+        "e=new ErrorEvent('error',{error:o});o.event=e;"
+        "if(!i)globalThis.discardedOwner=new WeakRef(e)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const e=new MessageEvent('message',"
+        "{data:{payload:new Uint8Array(8192)}});e.data.owner=e;"
+        "if(!i)globalThis.discardedOwner=new WeakRef(e)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const e=new PopStateEvent('popstate',"
+        "{state:{payload:new Uint8Array(8192)}});e.state.owner=e;"
+        "if(!i)globalThis.discardedOwner=new WeakRef(e)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const f=new Intl.NumberFormat('en-US');"
+        "f.payload=new Uint8Array(8192);void f.format(i);"
+        "if(!i)globalThis.discardedOwner=new WeakRef(f)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const d=document.createElement('div'),"
+        "a=d.animate([{opacity:0},{opacity:1}],1000);a.payload=new Uint8Array(8192);"
+        "void a.effect.getComputedTiming();a.cancel();"
+        "if(!i)globalThis.discardedOwner=new WeakRef(a)}pocSummary='DROPPED'})()",
+        /* Browser state keyed by a node in a WeakMap whose value names the
+           node: freed with a discarded node by the engine's ephemerons. */
+        "(()=>{for(let i=0;i<32;i++){const c=document.createElement('canvas');"
+        "c.width=4;c.height=4;c.payload=new Uint8Array(8192);c.getContext('2d').fillRect(0,0,4,4);"
+        "if(!i)globalThis.discardedOwner=new WeakRef(c)}pocSummary='DROPPED'})()",
+        "(()=>{for(let i=0;i<32;i++){const c=document.createElement('input');"
+        "c.payload=new Uint8Array(8192);void c.validity.valid;"
+        "if(!i)globalThis.discardedOwner=new WeakRef(c)}pocSummary='DROPPED'})()",
     };
     static const char *const keep[] = {
         "globalThis.heldController=new AbortController();globalThis.heldSignal=heldController.signal;"
@@ -5793,6 +6121,24 @@ static int test_discarded_browser_state_ownership(unsigned kind)
         "(()=>{const e=new PerformanceMark('kept',{startTime:7,detail:{value:17}});"
         "globalThis.heldList=new PerformanceObserverEntryList([e]);"
         "e.detail.owner=heldList;Object.freeze(heldList)})();pocSummary='HELD'",
+        "globalThis.heldTarget=new EventTarget();heldTarget.addEventListener('x',"
+        "e=>{heldTarget.last=e});heldTarget.dispatchEvent(new Event('x',{bubbles:true}));"
+        "pocSummary='HELD'",
+        "globalThis.heldError={};globalThis.heldEvent=new ErrorEvent('error',"
+        "{error:heldError,message:'kept',lineno:7});heldError.event=heldEvent;pocSummary='HELD'",
+        "globalThis.heldEvent=new MessageEvent('message',{data:{value:17},origin:'https://a.test'});"
+        "heldEvent.data.owner=heldEvent;pocSummary='HELD'",
+        "globalThis.heldEvent=new PopStateEvent('popstate',{state:{value:17}});"
+        "heldEvent.state.owner=heldEvent;pocSummary='HELD'",
+        "globalThis.heldFormat=new Intl.NumberFormat('en-US');"
+        "globalThis.heldBound=heldFormat.format;pocSummary='HELD'",
+        "globalThis.heldAnimation=document.createElement('div').animate("
+        "[{opacity:0},{opacity:1}],{duration:1000,delay:5});pocSummary='HELD'",
+        "globalThis.heldCanvas=document.createElement('canvas');heldCanvas.width=4;"
+        "heldCanvas.height=4;globalThis.heldContext=heldCanvas.getContext('2d');"
+        "heldContext.fillStyle='#ff0000';heldContext.fillRect(0,0,4,4);pocSummary='HELD'",
+        "globalThis.heldControl=document.createElement('input');heldControl.required=true;"
+        "globalThis.heldValidity=heldControl.validity;pocSummary='HELD'",
     };
     static const char *const verify[] = {
         "heldController.abort('kept');pocSummary=heldSignal.aborted&&heldSignal.reason==='kept'"
@@ -5808,6 +6154,20 @@ static int test_discarded_browser_state_ownership(unsigned kind)
         "(()=>{const e=heldList.getEntriesByName('kept','mark')[0];"
         "pocSummary=e&&e.startTime===7&&e.detail.value===17&&e.detail.owner===heldList"
         "&&heldList.getEntriesByType('mark')[0]===e?'LIVE':'LOST'})()",
+        "pocSummary=heldTarget.last.target===heldTarget&&heldTarget.last.type==='x'"
+        "&&heldTarget.last.bubbles&&heldTarget.last.eventPhase===0?'LIVE':'LOST'",
+        "pocSummary=heldEvent.error===heldError&&heldEvent.message==='kept'"
+        "&&heldEvent.lineno===7&&heldError.event===heldEvent?'LIVE':'LOST'",
+        "pocSummary=heldEvent.data.value===17&&heldEvent.data.owner===heldEvent"
+        "&&heldEvent.origin==='https://a.test'&&heldEvent.ports.length===0?'LIVE':'LOST'",
+        "pocSummary=heldEvent.state.value===17&&heldEvent.state.owner===heldEvent"
+        "&&heldEvent.hasUAVisualTransition===false?'LIVE':'LOST'",
+        "pocSummary=heldFormat.format===heldBound&&heldBound(1234)==='1,234'?'LIVE':'LOST'",
+        "pocSummary=heldAnimation.effect.getComputedTiming().endTime===1005?'LIVE':'LOST'",
+        "pocSummary=heldCanvas.getContext('2d')===heldContext&&heldContext.canvas===heldCanvas"
+        "&&heldContext.getImageData(1,1,1,1).data[0]===255?'LIVE':'LOST'",
+        "pocSummary=heldControl.validity===heldValidity&&heldValidity.valueMissing"
+        "?'LIVE':'LOST'",
     };
     Budget budget;
     budget_init(&budget, 24u * MIB);
@@ -7624,14 +7984,74 @@ static int test_detached_image_preloads(void)
         CHECK(script_runtime_advance(runtime, 16, 8, &result));
     CHECK(handle_table_eval(runtime, "pocSummary=outcomes.sort().join()", "6,EncodingError", &result));
     CHECK(handle_table_eval(runtime,
-        "globalThis.replaced=0;globalThis.quota=0;watch.src='data:,bad';"
-        "for(let i=0;i<17;i++)watch.decode().catch(e=>{"
+        "globalThis.replaced=0;globalThis.quota=0;globalThis.decoded=0;watch.src='data:,bad';"
+        "for(let i=0;i<17;i++)watch.decode().then(()=>decoded++,e=>{"
         "if(e.name==='EncodingError')replaced++;if(e.name==='QuotaExceededError')quota++});"
         "pocSummary='BOUND'", "BOUND", &result));
     CHECK(handle_table_eval(runtime, "watch.src=a;pocSummary='NEW'", "NEW", &result));
     for (size_t i = 0; i < 32; i++)
         CHECK(script_runtime_advance(runtime, 16, 8, &result));
-    CHECK(handle_table_eval(runtime, "pocSummary=replaced+','+quota", "16,1", &result));
+    /* Sixteen decodes run at once; the seventeenth waits for a slot, but
+       it was bound to the old request when called, so the change rejects
+       it as well (HTML: decode() never completes for a later request). */
+    CHECK(handle_table_eval(runtime, "pocSummary=replaced+','+quota+','+decoded",
+        "17,0,0", &result));
+    /* Other requests can finish while all sixteen poll slots are busy.
+       Each leaves the wait queue as it settles, without waiting for a poll
+       slot to open: no timer or image job is pumped between binding the
+       requests and settling them. Sixteen such waiters, were any left
+       queued, would take every slot once the blocking decodes end, and a
+       decode that needs its poll to settle would then never run. */
+    CHECK(handle_table_eval(runtime,
+        "globalThis.blocking=new Image();blocking.src='data:,hold';"
+        "for(let i=0;i<16;i++)blocking.decode().catch(()=>{});"
+        "pocSummary='BLOCKING'", "BLOCKING", &result));
+    CHECK(handle_table_eval(runtime,
+        "globalThis.queuedImgs=[];globalThis.queuedOutcomes=[];"
+        "for(let i=0;i<16;i++){const img=new Image();img.src='data:,first'+i;"
+        "queuedImgs.push(img);img.decode().then(()=>queuedOutcomes.push('decoded'),"
+        "e=>queuedOutcomes.push(e.name))}"
+        "pocSummary='QUEUED'", "QUEUED", &result));
+    CHECK(handle_table_eval(runtime,
+        "pocSummary=String(queuedOutcomes.length);"
+        "for(const img of queuedImgs){img.src='data:,second';"
+        "__tilefinchTestDomShared.dispatchSimpleEvent(img,new Event('error'))}",
+        "0", &result));
+    CHECK(handle_table_eval(runtime,
+        "pocSummary=queuedOutcomes.length+':'"
+        "+queuedOutcomes.every(n=>n==='EncodingError');queuedImgs=null;"
+        "blocking.src='data:,replacement';"
+        "__tilefinchTestDomShared.dispatchSimpleEvent(blocking,new Event('error'));",
+        "16:true", &result));
+    CHECK(handle_table_eval(runtime,
+        "globalThis.many=[];for(let i=0;i<40;i++)watch.decode().then(()=>many.push(i),"
+        "e=>many.push(e.name));pocSummary='MANY'", "MANY", &result));
+    for (size_t i = 0; i < 32; i++)
+        CHECK(script_runtime_advance(runtime, 16, 8, &result));
+    CHECK(handle_table_eval(runtime,
+        "pocSummary=many.length+','+many.every((v,i)=>v===i)", "40,true", &result));
+    CHECK(handle_table_eval(runtime,
+        "globalThis.late='pending';watch.src='data:,late';"
+        "watch.decode().catch(e=>late=e.name);pocSummary='LATE'", "LATE", &result));
+    for (size_t i = 0; i < 32; i++)
+        CHECK(script_runtime_advance(runtime, 16, 8, &result));
+    CHECK(handle_table_eval(runtime, "pocSummary=late", "EncodingError", &result));
+    /* Every waiter holds a ticket from its first microtask: past 256 of
+       them decode() rejects at once with QuotaExceededError. */
+    CHECK(handle_table_eval(runtime,
+        "globalThis.over={};watch.src='data:,bad';for(let i=0;i<260;i++)"
+        "watch.decode().catch(e=>over[e.name]=(over[e.name]||0)+1);"
+        "pocSummary='OVER'", "OVER", &result));
+    /* Checkpoints only (64 jobs each), so every call binds before the
+       image's own request can fail. */
+    for (size_t i = 0; i < 8; i++)
+        CHECK(handle_table_eval(runtime, "pocSummary='BIND'", "BIND", &result));
+    CHECK(handle_table_eval(runtime, "pocSummary=JSON.stringify(over)",
+        "{\"QuotaExceededError\":4}", &result));
+    for (size_t i = 0; i < 32; i++)
+        CHECK(script_runtime_advance(runtime, 16, 8, &result));
+    CHECK(handle_table_eval(runtime, "pocSummary=JSON.stringify(over)",
+        "{\"QuotaExceededError\":4,\"EncodingError\":256}", &result));
     CHECK(handle_table_eval(runtime,
         "globalThis.timers=[];for(let i=0;i<160;i++){const t=setTimeout(()=>{},60000);"
         "if(!t)break;timers.push(t)}globalThis.denied='pending';watch.src='data:,busy';"
@@ -9753,6 +10173,172 @@ static bool idb_worker_cycle(ScriptRuntime *runtime, unsigned cycle)
     return strcmp(result.summary, "done") == 0;
 }
 
+/* A cursor whose record value cannot be copied for lack of memory fails
+   its request with DataCloneError and aborts its transaction, so a later
+   write to the store runs. Before, the clone's exception left the cursor
+   task: the request never settled and the transaction held its store. */
+static int test_indexeddb_cursor_clone_refusal(void)
+{
+    Budget budget; budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = host_state_runtime_with_heap(
+        &budget, &document, 12u * MIB, &result);
+    CHECK(runtime != NULL);
+    static const char store[] =
+        "pocSummary='STORE-PENDING';globalThis.q=r=>new Promise((y,n)=>{"
+        "r.onsuccess=()=>y(r.result);r.onerror=()=>n(r.error)});(async()=>{"
+        "const o=indexedDB.open('cursor-clone',1);o.onupgradeneeded=()=>"
+        "o.result.createObjectStore('s');globalThis.db=await q(o);"
+        "const big=globalThis.big=[];for(let i=0;i<64;i++){const row=[];"
+        "for(let j=0;j<1000;j++)row.push(j+0.5);big.push(row)}"
+        "await q(db.transaction('s','readwrite').objectStore('s').put(big,1));"
+        "pocSummary='STORED'})().catch(e=>pocSummary='STORE-'+e.name)";
+    static const char cursor[] =
+        "pocSummary='CURSOR-PENDING';globalThis.tx=db.transaction('s');"
+        "const c=tx.objectStore('s').openCursor();let failed='';"
+        "c.onsuccess=()=>{pocSummary='CURSOR-SUCCESS'};"
+        "c.onerror=()=>{failed=c.error.name};"
+        "tx.onabort=()=>{pocSummary='CURSOR-ABORTED:'+failed+':'+tx.error.name}";
+    static const char later[] =
+        "pocSummary='LATER-PENDING';(async()=>{await q(db.transaction('s',"
+        "'readwrite').objectStore('s').put(2,2));const kept=await q("
+        "db.transaction('s').objectStore('s').count());db.close();"
+        "await q(indexedDB.deleteDatabase('cursor-clone'));"
+        "pocSummary=kept===2&&big.length===64?'LATER-OK':'LATER-'+kept"
+        "})().catch(e=>pocSummary='LATER-'+e.name)";
+    CHECK(script_runtime_evaluate_diagnostic(runtime, store, "<idb-store>", &result));
+    for (unsigned tick = 0; tick < 32 && strcmp(result.summary, "STORED"); tick++)
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+    CHECK(!strcmp(result.summary, "STORED"));
+    CHECK(script_runtime_evaluate_diagnostic(runtime, cursor, "<idb-cursor>", &result));
+    /* Room for the request's events, not for a copy of the record. */
+    JS_RunGC(runtime->runtime);
+    JS_SetMemoryLimit(runtime->runtime,
+        budget_quickjs_pool_js_malloc_current(runtime->quickjs_pool)
+        + 256u * 1024u);
+    for (unsigned tick = 0; tick < 32
+         && !strcmp(result.summary, "CURSOR-PENDING"); tick++)
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+    JS_SetMemoryLimit(runtime->runtime, runtime->base_memory_limit);
+    if (strcmp(result.summary, "CURSOR-ABORTED:DataCloneError:DataCloneError"))
+        fprintf(stderr, "IDB cursor clone: %s %s\n", result.summary, result.error);
+    CHECK(!strcmp(result.summary, "CURSOR-ABORTED:DataCloneError:DataCloneError"));
+    CHECK(script_runtime_evaluate_diagnostic(runtime, later, "<idb-later>", &result));
+    for (unsigned tick = 0; tick < 32 && !strcmp(result.summary, "LATER-PENDING"); tick++)
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+    if (strcmp(result.summary, "LATER-OK"))
+        fprintf(stderr, "IDB cursor clone later: %s %s\n", result.summary, result.error);
+    CHECK(!strcmp(result.summary, "LATER-OK"));
+    script_runtime_destroy(runtime); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* Fills the checkpoint continuation queue with its argument, as a page
+   with eight continuations already queued would have it. */
+static JSValue idb_fill_continuations(JSContext *context, JSValueConst this_value,
+                                      int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    ScriptRuntime *runtime = bridge->host;
+    if (argc < 1 || !JS_IsFunction(context, argv[0])) return JS_UNDEFINED;
+    while (runtime->checkpoint_continuation_count
+           < SCRIPT_CHECKPOINT_CONTINUATION_LIMIT) {
+        size_t slot = ((size_t) runtime->checkpoint_continuation_head
+                       + runtime->checkpoint_continuation_count)
+            % SCRIPT_CHECKPOINT_CONTINUATION_LIMIT;
+        runtime->checkpoint_continuations[slot] = JS_DupValue(context, argv[0]);
+        runtime->checkpoint_continuation_count++;
+    }
+    return JS_UNDEFINED;
+}
+
+/* IndexedDB's one queue timer cannot be armed: the reserved scheduler
+   throws (its allocation failed), or it refuses and the checkpoint queue
+   is full too. Requests already accepted still run and their transaction
+   completes, and a request refused for want of a wakeup throws
+   QuotaExceededError without leaving its transaction waiting for it.
+   Before, a throw left the queue with no wakeup (requests stranded, the
+   transaction never finished), the refusal path did the same silently,
+   and a throw on a new request left the transaction's count raised. */
+static int test_indexeddb_queue_arming_refusal(void)
+{
+    Budget budget; budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = host_state_runtime_with_heap(
+        &budget, &document, 8u * MIB, &result);
+    CHECK(runtime != NULL);
+    JSValue global = JS_GetGlobalObject(runtime->context);
+    CHECK(JS_SetPropertyStr(runtime->context, global, "__idbFillContinuations",
+        JS_NewCFunction(runtime->context, idb_fill_continuations,
+                        "fillContinuations", 1)) >= 0);
+    JS_FreeValue(runtime->context, global);
+    /* The wrapper is in place before IndexedDB loads and takes it. */
+    static const char setup[] =
+        "pocSummary='OPEN-PENDING';const shared=__tilefinchTestDomShared,"
+        "base=shared.scheduleReservedTask;globalThis.mode='';"
+        "shared.scheduleReservedTask=(c,d)=>{const m=mode;if(m==='throw'){"
+        "mode='';throw new RangeError('no timer')}if(m==='full'){"
+        "__idbFillContinuations(()=>{});return 0}return base(c,d)};"
+        "globalThis.q=r=>new Promise((y,n)=>{r.onsuccess=()=>y(r.result);"
+        "r.onerror=()=>n(r.error)});globalThis.done=t=>new Promise(y=>{"
+        "t.oncomplete=()=>y('complete');t.onabort=()=>y('abort')});"
+        "globalThis.reads=(tag,k1,k3)=>(async()=>{const tx=db.transaction('s'),"
+        "s=tx.objectStore('s'),fin=done(tx),got=[];for(let k=1;k<=3;k++){"
+        "const r=s.get(k);r.onsuccess=()=>{got.push(r.result);if(k===1)mode=k1;"
+        "if(k===3)mode=k3}}const end=await fin;pocSummary=tag+':'+got.join()"
+        "+':'+end})().catch(e=>pocSummary=tag+'-'+e.name);"
+        "(async()=>{const o=indexedDB.open('arm',1);o.onupgradeneeded=()=>{"
+        "const s=o.result.createObjectStore('s');for(let k=1;k<=3;k++)"
+        "s.put(k*10,k)};globalThis.db=await q(o);pocSummary='OPEN'})()"
+        ".catch(e=>pocSummary='OPEN-'+e.name)";
+    static const struct { const char *script, *pending, *expected; } cases[] = {
+        /* The scheduler throws while the queue re-arms after a task. */
+        {"pocSummary='A-PENDING';reads('A','throw','')", "A-PENDING",
+         "A:10,20,30:complete"},
+        /* It refuses, and the continuation fallback is full as well. */
+        {"pocSummary='B-PENDING';reads('B','full','')", "B-PENDING",
+         "B:10,20,30:complete"},
+        /* It throws for a new request on an empty queue. */
+        {"pocSummary='C-PENDING';(async()=>{const tx=db.transaction('s'),"
+         "s=tx.objectStore('s'),fin=done(tx);let name='none';const r=s.get(1);"
+         "r.onsuccess=()=>{mode='throw';try{s.get(2)}catch(e){name=e.name}};"
+         "const end=await fin;pocSummary='C:'+name+':'+end})()"
+         ".catch(e=>pocSummary='C-'+e.name)", "C-PENDING",
+         "C:QuotaExceededError:complete"},
+    };
+    CHECK(script_runtime_evaluate_diagnostic(runtime, setup, "<idb-arm-setup>", &result));
+    for (unsigned tick = 0; tick < 64 && !strcmp(result.summary, "OPEN-PENDING"); tick++)
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+    CHECK(!strcmp(result.summary, "OPEN"));
+    for (size_t at = 0; at < sizeof(cases) / sizeof(cases[0]); at++) {
+        CHECK(script_runtime_evaluate_diagnostic(runtime, cases[at].script,
+                                                 "<idb-arm>", &result));
+        for (unsigned tick = 0; tick < 64
+             && !strcmp(result.summary, cases[at].pending); tick++)
+            CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+        if (strcmp(result.summary, cases[at].expected))
+            fprintf(stderr, "IDB arming: expected %s got %s %s\n",
+                    cases[at].expected, result.summary, result.error);
+        CHECK(!strcmp(result.summary, cases[at].expected));
+    }
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "pocSummary='CLOSE-PENDING';db.close();q(indexedDB.deleteDatabase('arm'))"
+        ".then(()=>pocSummary='CLOSED',e=>pocSummary='CLOSE-'+e.name)",
+        "<idb-arm-close>", &result));
+    for (unsigned tick = 0; tick < 64 && !strcmp(result.summary, "CLOSE-PENDING"); tick++)
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+    CHECK(!strcmp(result.summary, "CLOSED"));
+    script_runtime_destroy(runtime); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 /* A terminated worker that used IndexedDB gives back its realm: the
    factory's record of the worker's constructors (for IDBKeyRange bounds)
    goes with it. Before, each such worker kept its realm and global until
@@ -10008,6 +10594,8 @@ static int test_indexeddb_view_backing(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--gc-wasted-only") == 0)
+        return test_gc_wasted_collections();
     if (argc == 2 && strcmp(argv[1], "--idb-write-state-only") == 0)
         return test_indexeddb_write_state();
     if (argc == 2 && strcmp(argv[1], "--idb-views-only") == 0)
@@ -10029,6 +10617,12 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--idb-worker-realms-only") == 0)
         return test_indexeddb_worker_realms_released();
     CHECK(test_indexeddb_worker_realms_released() == 0);
+    if (argc == 2 && strcmp(argv[1], "--idb-cursor-clone-only") == 0)
+        return test_indexeddb_cursor_clone_refusal();
+    CHECK(test_indexeddb_cursor_clone_refusal() == 0);
+    if (argc == 2 && strcmp(argv[1], "--idb-queue-arming-only") == 0)
+        return test_indexeddb_queue_arming_refusal();
+    CHECK(test_indexeddb_queue_arming_refusal() == 0);
     if (argc == 2 && strcmp(argv[1], "--profile-abandon-only") == 0)
         return test_refused_context_frees_profile();
     if (argc == 2 && strcmp(argv[1], "--component-stack-only") == 0)
@@ -10058,6 +10652,8 @@ int main(int argc, char **argv)
         return test_discarded_browser_state_ownership(4);
     if (argc == 2 && strcmp(argv[1], "--performance-list-ownership-only") == 0)
         return test_discarded_browser_state_ownership(5);
+    if (argc == 3 && strcmp(argv[1], "--state-ownership-only") == 0)
+        return test_discarded_browser_state_ownership((unsigned) atoi(argv[2]));
     if (argc == 2 && strcmp(argv[1], "--worker-ownership-only") == 0)
         return test_worker_state_ownership(0);
     if (argc == 2 && strcmp(argv[1], "--worker-observer-ownership-only") == 0)
@@ -10076,6 +10672,8 @@ int main(int argc, char **argv)
     CHECK(test_discarded_browser_state_ownership(3) == 0);
     CHECK(test_discarded_browser_state_ownership(4) == 0);
     CHECK(test_discarded_browser_state_ownership(5) == 0);
+    for (unsigned kind = 6; kind < 14; kind++)
+        CHECK(test_discarded_browser_state_ownership(kind) == 0);
     if (argc == 2 && strcmp(argv[1], "--detached-style-only") == 0)
         return test_detached_style_ownership();
     CHECK(test_detached_style_ownership() == 0);
@@ -10272,6 +10870,7 @@ int main(int argc, char **argv)
           && test_attribute_write_timing_needs_profiler() == 0
           && test_heap_reachable_counts_stored_text_once() == 0);
     CHECK(test_gc_thrash() == 0);
+    CHECK(test_gc_wasted_collections() == 0);
     CHECK(test_dom_wrapper_receiver_sharing() == 0);
     CHECK(test_dom_order_without_sibling_wrappers() == 0);
     CHECK(test_dom_handle_table_exhaustion() == 0);
@@ -14255,13 +14854,12 @@ int main(int argc, char **argv)
         "await queuedDone;Array.prototype.includes=originalIncludes;"
         "const timersBefore=__tilefinchSchedulerSnapshot()[2],timers=[];for(let i=0;"
         "i<160;i++){const id=setTimeout(()=>{},1000);if(!id)break;timers.push(id)}"
-        "let saturatedName='',replacementFinished=false;const saturated="
-        "db.transaction('records'),replacementReady=new Promise((resolve,reject)"
-        "=>saturated.addEventListener('abort',()=>{saturatedName=saturated.error."
-        "name;for(const id of timers)clearTimeout(id);try{const replacement="
-        "db.transaction('records');finished(replacement).then(()=>{"
-        "replacementFinished=true;resolve()},reject)}catch(error){reject(error)}}));"
-        "await replacementReady;"
+        /* A page that fills its timer table still has IndexedDB: the
+           requests wait in IndexedDB's own queue. */
+        "const saturated=db.transaction('records'),saturatedDone=finished("
+        "saturated),saturatedValue=await request(saturated.objectStore("
+        "'records').get(1));await saturatedDone;"
+        "for(const id of timers)clearTimeout(id);"
         "const recovered=db.transaction('records'),recoveredDone=finished("
         "recovered),recoveredValue=await request(recovered.objectStore('records')."
         "get(1));await recoveredDone;"
@@ -14303,7 +14901,7 @@ int main(int argc, char **argv)
         "&&quotaDoneName==='QuotaExceededError'&&kept==='kept'&&count===1"
         "&&lockedResult==='kept'&&queuedBeforeRelease&&queuedResult==='kept'"
         "&&timers.length+timersBefore===128"
-        "&&saturatedName==='QuotaExceededError'&&replacementFinished"
+        "&&saturatedValue==='kept'"
         "&&recoveredValue==='kept'"
         "&&badName==='AbortError'&&retryOld===1&&rolledBack"
         "&&persisted==='kept'&&__tilefinchIndexedDBStats.quotaErrors"
@@ -14314,7 +14912,7 @@ int main(int argc, char **argv)
         "?'INDEXEDDB-FAILURES-OK':'INDEXEDDB-FAILURES-FAILED:'"
         "+JSON.stringify({abortResults,restoredKey,quotaName,quotaTrailing,"
         "quotaDoneName,kept,count,lockedResult,queuedBeforeRelease,queuedResult,"
-        "timers:timers.length,timersBefore,saturatedName,replacementFinished,"
+        "timers:timers.length,timersBefore,saturatedValue,"
         "recoveredValue,badName,"
         "retryOld,rolledBack,persisted,currentVersion,doomedName,"
         "stats:__tilefinchIndexedDBStats});})()"
@@ -14339,6 +14937,9 @@ int main(int argc, char **argv)
           && result.indexed_db_records == 0
           && result.indexed_db_bytes == 0);
 
+    /* A pending transaction's 140 requests, more than the page's timer
+       table holds, all run in order once a blocking transaction finishes:
+       they queue on IndexedDB's own queue, not one timer each. */
     static const char indexeddb_task_admission_probe[] =
         "(async()=>{const request=req=>new Promise((resolve,reject)=>{req."
         "addEventListener('success',()=>resolve(req.result));req.addEventListener("
@@ -14361,7 +14962,8 @@ int main(int argc, char **argv)
         "objectStore('records');for(let i=0;i<140;i++){const item=store.put(i,i+2);"
         "requests.push(item);"
         "settled.push(new Promise(resolve=>{item.addEventListener('success',()=>"
-        "resolve('success'));item.addEventListener('error',()=>{order.push(i);if(i===139)"
+        "{order.push(i);resolve('success')});item.addEventListener('error',()=>{"
+        "order.push('error');if(i===139)"
         "queueMicrotask(()=>lastErrorCheckpoint=true);resolve(item.error."
         "name)})}))}await blockerRead;await blockerDone;const outcomes=await Promise."
         "all(settled),abortName=await queuedDone,verify=db.transaction('records'),"
@@ -14370,10 +14972,9 @@ int main(int argc, char **argv)
         "reuseDone=finished(reuse),reused=await request(reuse.objectStore('records')"
         ".put('after',2));await reuseDone;db.close();await request(indexedDB."
         "deleteDatabase(name));globalThis.pocSummary=outcomes.length===140&&"
-        "outcomes.every(value=>value==='AbortError')&&aborts===1&&pendingAtAbort===0&&"
-        "checkpointAtAbort&&"
-        "order.length===141&&order.every((value,index)=>index<140?value===index:value==="
-        "'abort')&&abortName==='QuotaExceededError'&&count===1&&reused===2?"
+        "outcomes.every(value=>value==='success')&&aborts===0&&"
+        "order.length===140&&order.every((value,index)=>value===index)&&"
+        "abortName===''&&count===141&&reused===2?"
         "'INDEXEDDB-ADMISSION-OK':"
         "'INDEXEDDB-ADMISSION-FAILED:'+JSON.stringify({outcomes:outcomes.length,"
         "errors:outcomes.filter(value=>value==='AbortError').length,aborts,abortName,"

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "tilefinch/budget.h"
+#include "tilefinch/canvas_limits.h"
 #include "tilefinch/document.h"
 #include "tilefinch/session.h"
 #include "tilefinch/style.h"
@@ -1272,6 +1273,14 @@ ImageCanvasCommitResult images_commit_canvas_surface(
     const unsigned char *rgba_pixels, size_t rgba_length,
     int width, int height, int dirty_left, int dirty_top,
     int dirty_right, int dirty_bottom);
+/* Canvas 2D bridge variant. Limits are immutable realm settings, not owned by
+   this table (navigation can replace the table during the canvas's lifetime).
+   The combined canvas slot limit is unchanged. */
+ImageCanvasCommitResult images_commit_canvas_surface_bounded(
+    ImageResources *images, Budget *budget, lxb_dom_node_t *node,
+    const unsigned char *rgba_pixels, size_t rgba_length,
+    int width, int height, int dirty_left, int dirty_top,
+    int dirty_right, int dirty_bottom, const Canvas2DLimits *limits);
 /* Reserve the native canvas surface without a script-owned pixel copy.
    WebGL renders into a bounded native backend and asks for this destination
    only after the command list completes. The returned pointer remains owned
@@ -1279,6 +1288,10 @@ ImageCanvasCommitResult images_commit_canvas_surface(
 ImageCanvasCommitResult images_prepare_canvas_surface(
     ImageResources *images, Budget *budget, lxb_dom_node_t *node,
     int width, int height, unsigned char **rgba_pixels);
+ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
+    ImageResources *images, Budget *budget, lxb_dom_node_t *node,
+    int width, int height, unsigned char **rgba_pixels,
+    size_t maximum_surface_bytes, size_t maximum_publication_bytes);
 /* Persistent depth is separate from the hot ImageResource entries and exists
    only for the at-most-two bounded WebGL contexts. Values use the PSP GE's
    reversed 16-bit depth representation (near is larger). */

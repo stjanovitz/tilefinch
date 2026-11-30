@@ -27,10 +27,23 @@ static void runtime_trace_dispatch(const char *event, unsigned phase,
 #endif
 }
 
+/* Whether a listener cancelled an event is known only once the bootstrap
+   call returns. Until then it reads as cancelled, so a dispatch that never
+   finished (a refused allocation then a failure the realm survives, which
+   navigation reports as delivered) fails closed: no form submission, no
+   followed link, no edit, instead of the previous event's answer. */
+static void runtime_begin_cancelable_dispatch(ScriptRuntime *runtime,
+                                              ScriptResult *result)
+{
+    runtime->result.last_event_cancelled = true;
+    if (result != NULL) result->last_event_cancelled = true;
+}
+
 bool script_runtime_dispatch(ScriptRuntime *runtime, const char *selector,
                              const char *event_type, ScriptResult *result)
 {
     if (runtime == NULL || event_type == NULL) return false;
+    runtime_begin_cancelable_dispatch(runtime, result);
     js_rt_runtime_arm_watchdog(runtime);
     JSValue arguments[2] = {
         JS_NewString(runtime->context, selector == NULL ? "" : selector),
@@ -150,6 +163,7 @@ bool script_runtime_dispatch_node(ScriptRuntime *runtime,
         }
         return false;
     }
+    runtime_begin_cancelable_dispatch(runtime, result);
     int64_t handle = js_rt_bridge_register_node(&runtime->bridge, node);
     if (handle == 0) {
         if (trace_failure) {
@@ -270,6 +284,7 @@ bool script_runtime_dispatch_pointer_node(
     unsigned buttons, ScriptResult *result)
 {
     if (runtime == NULL || (node == NULL && phase != 1u)) return false;
+    runtime_begin_cancelable_dispatch(runtime, result);
     runtime->result.event_dispatch_entered = false;
     if (result != NULL) result->event_dispatch_entered = false;
     int64_t handle = node == NULL
@@ -446,6 +461,7 @@ bool script_runtime_dispatch_input_node(ScriptRuntime *runtime,
 {
     if (runtime == NULL || node == NULL || event_type == NULL
         || input_type == NULL) return false;
+    runtime_begin_cancelable_dispatch(runtime, result);
     int64_t handle = js_rt_bridge_register_node(&runtime->bridge, node);
     if (handle == 0) return false;
     js_rt_runtime_arm_watchdog(runtime);
@@ -479,6 +495,7 @@ bool script_runtime_dispatch_submit_node(ScriptRuntime *runtime,
                                          ScriptResult *result)
 {
     if (runtime == NULL || form == NULL) return false;
+    runtime_begin_cancelable_dispatch(runtime, result);
     runtime->result.event_dispatch_entered = false;
     if (result != NULL) result->event_dispatch_entered = false;
     int64_t form_handle = js_rt_bridge_register_node(&runtime->bridge, form);

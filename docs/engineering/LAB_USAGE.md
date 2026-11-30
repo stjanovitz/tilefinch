@@ -284,6 +284,9 @@ and frame rendering. PSP aliases include `dpad-up`, `dpad-down`,
 `dpad-left`, `dpad-right`, `cross`, `circle`, `ltrigger`, and `rtrigger`.
 Focus movement automatically scrolls the focused link or control into view,
 and each history entry retains its own scroll position.
+Use `nub-drag X Y SAMPLES RAW_X RAW_Y` to replay a held Cross and 1–64
+analog-stick samples from a device-space cursor position. Raw axes use the
+PSP's 0–255 range (128 is neutral); this follows the native pointer path.
 Same-document DOM relayouts retain the focused node, compare the old and new
 display lists, and invalidate only intersecting cached tiles. Mutations that do
 not change paint commands preserve every tile; stylesheet/link/image source

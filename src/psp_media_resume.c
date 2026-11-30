@@ -40,6 +40,11 @@ uint64_t psp_media_duration_us(const PspMediaSession *media)
 
 void psp_media_note_resume_output(PspMediaSession *media, uint64_t pts_us)
 {
+    /* A held scrub shows its origin, already noted, or a preview of the
+       highlighted time, which was never played. */
+    if (media->job_preview
+        || (psp_media_scrub_active(&media->scrub) && !media->ui.playing))
+        return;
     if (media->resume_output_blocked && pts_us == media->resume_output_us)
         return;
     media->resume_output_us = pts_us;

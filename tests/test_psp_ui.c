@@ -10266,6 +10266,50 @@ static bool test_media_open_complete_keeps_open_menu(void)
     return true;
 }
 
+/* An X press offered as the Details strip's Play during a pending load:
+   when the preview refuses it, an unsupervised load drops it like every
+   other press instead of activating the incumbent page. */
+static bool test_details_press_during_pending_load(void)
+{
+    for (unsigned forwarded = 0; forwarded < 2u; forwarded++) {
+        for (unsigned played = 0; played < 2u; played++) {
+            PspUiState ui;
+            psp_ui_init(&ui);
+            psp_ui_set_loading(&ui, true, -1);
+            psp_ui_show_video_details(&ui, "Fixture title", "Fixture channel");
+            ui.cursor_visible = false;
+            ui.focus_repeat_direction = 1;
+            PspUiInput input = { .pressed = PSP_UI_BUTTON_CONFIRM,
+                                 .held = PSP_UI_BUTTON_CONFIRM, .analog_x = 128,
+                                 .analog_y = 128, .elapsed_ms = 16 };
+            CHECK(psp_ui_loading_input(&ui, &input, forwarded != 0u, false)
+                  == PSP_UI_LOAD_INPUT_DETAILS);
+            PspUiIntent intent = psp_ui_update(&ui, &input);
+            CHECK(intent.action == PSP_UI_ACTION_ACTIVATE);
+            ui.focus_repeat_direction = 1;
+            psp_ui_finish_details_press(&ui, &intent, forwarded != 0u, played != 0u);
+            if (played || !forwarded) CHECK(intent.action == PSP_UI_ACTION_NONE);
+            else CHECK(intent.action == PSP_UI_ACTION_ACTIVATE);
+            CHECK((ui.focus_repeat_direction == 0) == (!played && !forwarded));
+        }
+    }
+    /* Not under the strip, or with the player up: the ordinary rule. */
+    PspUiState ui;
+    psp_ui_init(&ui);
+    PspUiInput input = { .pressed = PSP_UI_BUTTON_CONFIRM, .held = PSP_UI_BUTTON_CONFIRM };
+    CHECK(psp_ui_loading_input(&ui, &input, false, false) == PSP_UI_LOAD_INPUT_PENDING
+          && input.pressed == 0 && input.held == 0);
+    psp_ui_set_loading(&ui, true, -1);
+    psp_ui_show_video_details(&ui, "Fixture title", "Fixture channel");
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    CHECK(psp_ui_loading_input(&ui, &input, true, true) == PSP_UI_LOAD_INPUT_PENDING
+          && input.pressed == PSP_UI_BUTTON_CONFIRM);
+    input.pressed = PSP_UI_BUTTON_CANCEL | PSP_UI_BUTTON_CONFIRM;
+    CHECK(psp_ui_loading_input(&ui, &input, false, false) == PSP_UI_LOAD_INPUT_CANCEL
+          && input.pressed == PSP_UI_BUTTON_CONFIRM);
+    return true;
+}
+
 static bool test_collection_download_progress(void)
 {
     PspUiCollectionsRow row = {0};
@@ -10285,6 +10329,7 @@ static bool test_collection_download_progress(void)
 int main(void)
 {
     if (!test_collection_download_progress()) return 1;
+    if (!test_details_press_during_pending_load()) return 1;
     if (!test_media_open_press_has_one_owner()) return 1;
     if (!test_media_open_press_has_one_owner_audio_only()) return 1;
     if (!test_media_open_command_outlasts_later_presses()) return 1;

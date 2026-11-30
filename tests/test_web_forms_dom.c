@@ -305,6 +305,7 @@ int main(int argc, char **argv)
         {"page-document-children", "<div id=host></div>"},
         {"dom0-forms", "<div id=host></div>"},
         {"control-defaults", "<div id=host></div>"},
+        {"dialog-submission", "<div id=host></div>"},
         {"focus-rendering", "<div id=host></div>"},
         {"range-text", "<div id=host></div>"},
         {"engine-markers", "<div id=host></div>"},
@@ -315,6 +316,21 @@ int main(int argc, char **argv)
         const char *name;
         const char *body;
     } layout_probes[] = {
+        {"computed-gradients", "<div id=host></div>"},
+        {"nested-column-flex",
+         "<style>"
+         ".outer{display:flex;flex-direction:column;width:300px;height:200px;row-gap:5px;line-height:20px}"
+         ".grow{display:flex;flex-direction:column;flex:1 1 0;min-height:0}"
+         ".inner{height:100%;flex:none;min-height:0}"
+         ".tail>div{height:40px}"
+         ".generated::after{content:'END';display:block;height:12px;flex:none;min-height:0}"
+         "</style>"
+         "<div class=outer id=outer><section class=grow id=grow>"
+         "<a class=inner id=inner href=/inside>Inside</a></section>"
+         "<footer class=tail id=tail><div><a href=/after>After</a></div></footer>"
+         "</div><div class='outer generated' id=extra><section class=grow id=extraGrow>"
+         "<a class=inner id=extraInner href=/inside>Inside</a></section>"
+         "<footer class=tail id=extraTail><div><a href=/after>After</a></div></footer>Tail</div>"},
         {"offset-geometry",
          "<style>body{margin:8px}div{margin:0}</style>"
          "<div style='height:600px'></div><div id=target>t</div>"
@@ -326,6 +342,9 @@ int main(int argc, char **argv)
         const char *name;
         const char *body;
     } stream_probes[] = {
+        {"source-url", "<base href='/assets/'><div id=host></div>"
+         "<script src='data:text/javascript,globalThis.scriptSource%3D"
+         "document.currentScript.src'></script>"},
         {"removed-body",
          "<div id=a>before</div><script>globalThis.removedBody = document.body;"
          "document.body.remove();globalThis.afterRemove = String(document.body)"

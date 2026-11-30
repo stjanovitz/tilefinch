@@ -1182,6 +1182,97 @@ static const char namespaced_attribute_probe[] =
     "&&records[0].oldValue==='1'&&records[0].attributeNamespace==='urn:x'});}"
     PROBE_SUMMARY("NAMESPACED-ATTRIBUTES-OK");
 
+/* Chromium's results: Node.prototype.appendChild called on any parent kind
+   appends, as insertBefore does; removeAttributeNS with a null namespace
+   removes an event handler attribute's handler like removeAttribute; and
+   createPattern takes a null repetition as "repeat". */
+static const char node_operation_probe[] =
+    PROBE_PRELUDE
+    "const append=Node.prototype.appendChild;"
+    "t('appendChild through Node.prototype',()=>{"
+    "const e=document.createElement('div'),f=document.createDocumentFragment(),"
+    "host=document.createElement('div'),root=host.attachShadow({mode:'open'}),"
+    "s=document.createElement('script');s.type='text/plain';"
+    "const parents=[e,f,root,document.body,document.head];"
+    "for(const p of parents){const k=document.createElement('i');"
+    "if(append.call(p,k)!==k||k.parentNode!==p||p.lastChild!==k)return false}"
+    "return append.call(document.head,s)===s&&s.parentNode===document.head"
+    "&&Element.prototype.appendChild.call(e,document.createTextNode('x'))"
+    ".parentNode===e});"
+    "t('appendChild through Node.prototype still refuses a leaf',()=>"
+    "throwsName(()=>append.call(document.createTextNode('a'),"
+    "document.createElement('b')),'HierarchyRequestError'));"
+    "t('removeAttributeNS clears an inline handler',()=>{"
+    "const e=document.createElement('button');let hits=0;globalThis.hit=()=>hits++;"
+    "e.setAttribute('onclick','hit()');e.click();e.removeAttributeNS(null,'onclick');"
+    "e.click();return hits===1&&e.onclick===null&&!e.hasAttribute('onclick')});"
+    "t('createPattern with a null repetition repeats',()=>{"
+    "const c=document.createElement('canvas');c.width=2;c.height=2;"
+    "const x=c.getContext('2d'),p=x.createPattern(c,null);"
+    "return p instanceof CanvasPattern&&throwsName(()=>x.createPattern(c,'bad'),"
+    "'SyntaxError')});"
+    PROBE_SUMMARY("NODE-OPERATIONS-OK");
+
+/* An override nearer the instance (an own property, a shared per-tag
+   prototype, a custom element class) that delegates to the generic
+   appendChild or insertBefore inserts once instead of calling itself until
+   the stack runs out; super.appendChild still works. The interface
+   snapshot already hides a page's overrides from the generic operations,
+   so the realm without one is the case that recursed. */
+static const char node_override_probe[] =
+    PROBE_PRELUDE
+    "const append=Node.prototype.appendChild;"
+    "t('overrides that delegate to Node.prototype',()=>{"
+    "const ins=Node.prototype.insertBefore,log=[],"
+    "a=n=>function(c){log.push(n);return append.call(this,c)},"
+    "b=n=>function(c,r){log.push(n);return ins.call(this,c,r)},"
+    "check=p=>{const x=document.createElement('i'),y=document.createElement('b');"
+    "return p.appendChild(x)===x&&p.insertBefore(y,x)===y&&p.firstChild===y"
+    "&&p.lastChild===x&&p.childNodes.length===2};"
+    "const own=document.createElement('div');own.appendChild=a('own');"
+    "own.insertBefore=b('own');if(!check(own))return false;"
+    "const P=HTMLSpanElement.prototype;P.appendChild=a('span');"
+    "P.insertBefore=b('span');let span;try{span=check(document.createElement('span'))"
+    "}finally{delete P.appendChild;delete P.insertBefore}"
+    "class Del extends HTMLElement{appendChild(c){log.push('ce');return super.appendChild(c)}"
+    "insertBefore(c,r){log.push('ce');return ins.call(this,c,r)}}"
+    "customElements.define('x-delegating',Del);"
+    "const ce=document.createElement('x-delegating');document.body.appendChild(ce);"
+    "const r=span&&check(ce)&&log.join()==='own,own,span,span,ce,ce';ce.remove();return r});"
+    "t('detached insertion never calls an override',()=>{"
+    "const insert=Node.prototype.insertBefore,"
+    "check=(doc,parent)=>{let calls=0;"
+    "parent.appendChild=parent.insertBefore=()=>{calls++;throw Error('override')};"
+    "const a=doc.createElement('a'),b=doc.createElement('b');"
+    "return append.call(parent,a)===a&&insert.call(parent,b,a)===b"
+    "&&parent.firstChild===b&&parent.lastChild===a&&calls===0};"
+    "const shim=new Document(),secondary=document.implementation.createHTMLDocument('x');"
+    "const root=shim.createElement('root');let calls=0;"
+    "shim.appendChild=()=>{calls++;throw Error('shim document override')};"
+    "return append.call(shim,root)===root&&calls===0&&check(shim,root)"
+    "&&check(secondary,secondary.body)});"
+    "t('fragment insertion does not call a public method for each child',()=>{"
+    "const parent=document.createElement('div'),ref=document.createElement('i');"
+    "append.call(parent,ref);parent.appendChild=parent.insertBefore=()=>{throw Error('override')};"
+    "let f=document.createDocumentFragment(),a=document.createElement('a');f.appendChild(a);"
+    "if(append.call(parent,f)!==f||parent.lastChild!==a||f.firstChild)return false;"
+    "f=document.createDocumentFragment();const b=document.createElement('b');f.appendChild(b);"
+    "return Node.prototype.insertBefore.call(parent,f,ref)===f&&parent.firstChild===b"
+    "&&b.nextSibling===ref&&ref.nextSibling===a&&!f.firstChild});"
+    PROBE_SUMMARY("NODE-OVERRIDES-OK");
+
+static int test_node_operations(void)
+{
+    puts("test: Node.prototype.appendChild, removeAttributeNS handlers, createPattern");
+    CHECK(run_probe("node-operations", node_operation_probe,
+                    "NODE-OPERATIONS-OK"));
+    CHECK(run_probe("node-overrides", node_override_probe,
+                    "NODE-OVERRIDES-OK"));
+    CHECK(run_probe_realm("node-overrides-no-snapshot", "<p id=p>text</p>",
+                          node_override_probe, "NODE-OVERRIDES-OK", true));
+    return 0;
+}
+
 static int test_namespaced_attributes(void)
 {
     puts("test: namespaced attributes through copies and Attr nodes");
@@ -2073,6 +2164,7 @@ int main(int argc, char **argv)
     failures += test_live_ranges();
     failures += test_document_markup();
     failures += test_namespaced_attributes();
+    failures += test_node_operations();
     failures += test_get_html();
     failures += test_console_untouched();
     failures += test_no_touch_handlers();

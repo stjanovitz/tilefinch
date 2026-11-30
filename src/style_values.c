@@ -3347,6 +3347,14 @@ bool style_parse_background_shorthand_image(Stylesheet *sheet,
         while (style_next_top_level_token(resolved, seg_end, &token_cursor,
                                           &token_start, &token_end)) {
             size_t token_length = token_end - token_start;
+            if (token_length == 4
+                && strncasecmp(resolved + token_start, "none", 4) == 0) {
+                if (layer_image_found) return false;
+                layer_image_found = true;
+                if (layer_index < STYLE_PAINT_LAYER_LIMIT)
+                    stack.background_count = (uint8_t) (layer_index + 1u);
+                continue;
+            }
             StyleGradient candidate = {0};
             if (style_parse_gradient(
                     sheet, resolved + token_start, token_length,

@@ -94,12 +94,17 @@ static bool offline_commit(
        still leaves the existing bounded fallback available. */
     (void) browser_engine_prepare_navigation_fonts(engine, "GET", url);
     (void) browser_engine_set_user_css(engine, "", 0);
+    /* Library content is local even when it commits at an app's https
+       source URL: its scheduler starts deferred, so opening it never
+       starts the transport (which needs secure random first). One-shot. */
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    navigation_arm_next_commit_local(navigation, true);
     bool loaded = record_history
         ? browser_engine_commit_html(engine, url, html, length, true)
         : browser_engine_commit_history_html(engine, url, html, length);
+    navigation_arm_next_commit_local(navigation, false);
     budget_free(browser_engine_budget(engine), html);
     if (!loaded || !browser_engine_refresh_shell(engine)) return false;
-    NavigationSession *navigation = browser_engine_navigation(engine);
     if (navigation != NULL
         && navigation->page.document.autofocus_attribute_present) {
         /* HTML autofocus is advisory. A hidden, disabled, or malformed target

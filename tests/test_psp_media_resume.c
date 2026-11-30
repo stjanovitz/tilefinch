@@ -152,6 +152,31 @@ int main(void)
     CHECK(psp_media_record_resume(&m, true) && writes == 8);
     CHECK(browser_profile_resume(m.profile, "tf000000002", &r)
           && r.position_us == 23000000);
+
+    /* A scrub holds playback. A preview picture published while it is held,
+       before or after a restore, is the highlighted time, not progress. */
+    m.ui.playing = false;
+    psp_media_scrub_begin(&m.scrub, true);
+    psp_media_note_resume_output(&m, 50000000);
+    m.job_preview = true;
+    m.job_phase = PSP_MEDIA_JOB_PREVIEW_RESTORE_DECODE;
+    psp_media_note_resume_output(&m, 51000000);
+    CHECK(!psp_media_record_resume(&m, true) && writes == 8);
+    CHECK(browser_profile_resume(m.profile, "tf000000002", &r)
+          && r.position_us == 23000000);
+    m.job_preview = false;
+    m.job_phase = PSP_MEDIA_JOB_NONE;
+    psp_media_note_resume_output(&m, 52000000); /* Restore failed, preview shown. */
+    CHECK(!psp_media_record_resume(&m, true) && writes == 8);
+    m.ui.playing = true; /* Played on from where the source sits. */
+    psp_media_note_resume_output(&m, 53000000);
+    CHECK(psp_media_record_resume(&m, true) && writes == 9);
+    CHECK(browser_profile_resume(m.profile, "tf000000002", &r)
+          && r.position_us == 53000000);
+    psp_media_scrub_end(&m.scrub);
+    m.ui.playing = false;
+    psp_media_note_resume_output(&m, 54000000); /* Paused after the scrub. */
+    CHECK(psp_media_record_resume(&m, true) && writes == 10);
     browser_profile_destroy(m.profile);
     CHECK(budget.current == 0);
     return 0;

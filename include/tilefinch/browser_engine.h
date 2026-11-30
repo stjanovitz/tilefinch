@@ -215,6 +215,7 @@ typedef struct {
     uint64_t startup_resource_deferral_us;
     uint64_t idle_work_budget_us;
     size_t idle_work_maximum_units;
+    Canvas2DLimits canvas_2d;
     BrowserJavaScriptConfig javascript;
     BrowserResourceConfig resources;
     BrowserFontConfig fonts;

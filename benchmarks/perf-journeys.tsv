@@ -4,7 +4,7 @@
 name	script	url	trace	trace_sha256	data_dir	boot	cpu_mhz	clock	sheet_marks	frames
 home-menu	menu-tour	-	-	-	tests/fixtures/ppsspp-menu-tour-data	-	-	-	-	-
 site-restore	site-restore	-	-	-	tests/fixtures/ppsspp-site-data	-	-	-	-	-
-article-scroll-during-load	scroll-during-load-live	https://en.wikipedia.org/w/index.php?search=PlayStation+Portable&title=Special%3ASearch&go=Go	wikipedia-article	594a2d634958f0c802782a275eb1c00f3c4236a2dec0dc982479829a5e5d4e3b	-	-	-	-	-	-
+article-scroll-during-load	scroll-follow-load-live	https://en.wikipedia.org/w/index.php?search=PlayStation+Portable&title=Special%3ASearch&go=Go	wikipedia-article	594a2d634958f0c802782a275eb1c00f3c4236a2dec0dc982479829a5e5d4e3b	-	validation_preview_scroll=2	-	-	-	-
 article-page-down-fast	scroll-fast-live	https://en.wikipedia.org/w/index.php?search=PlayStation+Portable&title=Special%3ASearch&go=Go	wikipedia-article	594a2d634958f0c802782a275eb1c00f3c4236a2dec0dc982479829a5e5d4e3b	-	-	-	-	-	-
 article-drawer	drawer-scroll-during-completion-live	https://en.wikipedia.org/w/index.php?search=PlayStation+Portable&title=Special%3ASearch&go=Go	wikipedia-article	594a2d634958f0c802782a275eb1c00f3c4236a2dec0dc982479829a5e5d4e3b	-	-	-	-	-	-
 youtube-bbb	youtube-bbb	https://m.youtube.com/results?search_query=big+buck+bunny	youtube-bbb	fafb53c9be7d0b28f3e7e718ee4b7694859b247b316c55ac73242f7358ed26d0	-	-	-	-	returned	-
@@ -16,4 +16,4 @@ bbc-home-load	news-load	https://www.bbc.com/news	bbc-home	d43eaf3317b0f9961519ee
 bbc-home-load-night	news-load	https://www.bbc.com/news	bbc-home	d43eaf3317b0f9961519ee2d0792ead8cda7cdd57f589d476b612831f22c8d80	-	-	-	22:00	-	-
 www-reddit-load	news-load	https://www.reddit.com/r/PSP/	www-reddit	a9aa18f1cf477d2fddcdc130a0fe9e4582b1d0d7b1f9d716a45625df01739af5	-	-	-	-	-	-
 ia-search	ia-search-probe	https://archive.org/search?query=psp	ia-search-thumbs	4f129161abd46044f4dd90accc13bcf48a07c8905eb96e2dc293d715c2b1e88a	-	trace_ignore_request_body=1	-	-	top,p3	-
-press-during-preview	scroll-during-load-live	https://en.wikipedia.org/wiki/PlayStation_Portable	wikipedia-article-psp	9eec364a1b400cc87de616a75839304a3eba709be9840cc2a50a4a86b83fef42	-	-	-	-	-	-
+press-during-preview	scroll-follow-load-live	https://en.wikipedia.org/wiki/PlayStation_Portable	wikipedia-article-psp	9eec364a1b400cc87de616a75839304a3eba709be9840cc2a50a4a86b83fef42	-	validation_preview_scroll=2	-	-	-	-

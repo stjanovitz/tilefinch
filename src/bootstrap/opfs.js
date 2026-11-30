@@ -36,13 +36,16 @@
     FILE_LIMIT = 64 * 1024, WRITER_LIMIT = 4,
     token = {}, handleStates = createPrivateWeakMap(),
     writerStates = createPrivateWeakMap(), syncStates = createPrivateWeakMap();
-  let activeWriters = 0, bufferGrowths = 0,
-    bufferCopiedBytes = 0;
+  let activeWriters = 0;
+  //#if TEST_PROBES
+  /* Buffer growth, for the test census. */
+  let bufferGrowths = 0, bufferCopiedBytes = 0;
   if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus)
     Object.defineProperties(globalThis.__tilefinchRootCensus, {
       opfsBufferGrowths: { get: () => bufferGrowths },
       opfsBufferCopiedBytes: { get: () => bufferCopiedBytes },
     });
+  //#endif
 
   const task = (operation) => new TrustedPromise((resolve, reject) => {
     const id = scheduleTask(() => {
@@ -119,8 +122,10 @@
       }
       const next = new Uint8Array(capacity);
       next.set(state.bytes.subarray(0, state.length));
+      //#if TEST_PROBES
       bufferGrowths++;
       bufferCopiedBytes += state.length;
+      //#endif
       state.bytes = next;
     },
     resize = (state, length) => {

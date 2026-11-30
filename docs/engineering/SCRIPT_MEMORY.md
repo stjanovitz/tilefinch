@@ -2,8 +2,8 @@
 
 This page is for engineers changing how page scripts are admitted, compiled,
 and kept in memory: the admission rules and the parser-stage circuit breaker,
-when a realm that runs out of memory is stopped, compiled-script reuse, lazy
-webpack bundles, and the function-source store.
+when a collection is due, when a realm that runs out of memory is stopped,
+compiled-script reuse, lazy webpack bundles, and the function-source store.
 The rules are summarized in
 [Architecture](../ARCHITECTURE.md#script-admission); this page holds the
 mechanism. The memory profiles and the realm's heap are in
@@ -150,6 +150,29 @@ realm is left to observe one). The validation log and the host's
 line with the reason; the lab's parser-checkpoint line counts the author
 exceptions the breaker left uncounted (`author-exceptions=`).
 
+## When a collection is due
+
+A collection taken only in case garbage is waiting runs when `js_rt_gc_due`
+(`src/js_runtime/document_state.inc`) says one is due. A realm with no
+collection yet is always due, and so is every realm while pacing is
+switched off (see [Diagnostic switches](../DIAGNOSTIC_SWITCHES.md)).
+Otherwise the amortized step is a sixteenth of the heap live after the last
+collection, and at least 256 KiB (`js_rt_gc_amortized_step`). A collection
+is due when net heap growth since the last one reaches the step. It is also
+due when the blocks allocated since then that are still live and the bytes
+freed from older blocks each reach the step
+(`budget_quickjs_pool_new_live`, `budget_quickjs_pool_old_freed`): freeing or
+shrinking older allocations can hide new cyclic garbage from net growth.
+
+The commit's style passes, and `DOMContentLoaded` in a realm close to its
+heap limit, collect through `script_runtime_collect_and_trim_when_due`.
+There a collection is also due when the heap live at the last collection is
+more than half of the page Budget left and some older data has been freed.
+When none is due, the boundary still returns the pool's cached free blocks
+to the Budget. While the realm's bootstrap runs, automatic collection waits
+for an allocation that would not otherwise fit. It is armed from the
+bootstrap's live heap before page script starts.
+
 ## Exhaustion
 
 A realm whose allocation was refused is judged by the heap it can still
@@ -198,10 +221,10 @@ obtain, never by how the refusal reached the page
 - **A challenge frame goes first.** While a frame of a managed challenge
   runs (the frame `navigation_script_heap_limit` raises) and under a quarter
   of the page Budget is free, each other realm of the page whose heap has
-  grown an amortized step since its last collection is collected before the
-  frame's turn and returns its cached pool blocks
-  (`navigation_collect_for_challenge_frame`). An idle parent's own pacing
-  can leave its garbage in place for megabytes.
+  grown an [amortized step](#when-a-collection-is-due) since its last
+  collection is collected before the frame's turn and returns its cached pool
+  blocks (`navigation_collect_for_challenge_frame`). An idle parent's own
+  pacing can leave its garbage in place for megabytes.
 
 A layout or style rebuild the Budget refuses stops the page's realms to give
 their memory to the page; that is the page's need, not this rule. A page

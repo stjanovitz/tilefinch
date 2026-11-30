@@ -7678,8 +7678,7 @@ static int test_shadow_style_variable_scan_bounded(void)
     CHECK(sheet.scopes.shadow_scope_count == SHADOW_VARIABLE_INSTANCES + 1);
     stylesheet_prepare_rule_index(&sheet);
     CHECK(sheet.custom_rule_index_ready
-          && sheet.custom_rule_index_carrier_count
-                 == SHADOW_VARIABLE_INSTANCES);
+          && sheet.shadow_carrier_count == SHADOW_VARIABLE_INSTANCES);
 
     /* The cascade itself. */
     char value[64];
@@ -7772,8 +7771,7 @@ static int test_shadow_style_variable_scan_bounded(void)
         }
         stylesheet_prepare_rule_index(&sheet);
         CHECK(sheet.custom_rule_index_ready
-              && sheet.custom_rule_index_carrier_count
-                     == SHADOW_VARIABLE_INSTANCES);
+              && sheet.shadow_carrier_count == SHADOW_VARIABLE_INSTANCES);
         CHECK(shadow_variable_snapshot(&sheet, nodes, PROBES, grouped,
                                        SNAPSHOT));
         /* The unindexed path scans every custom rule. */
@@ -7796,17 +7794,23 @@ static int test_shadow_style_variable_scan_bounded(void)
                                sizeof(value)) != 0
           && strcmp(value, "#00007f") == 0);
     /* Each allocation of the index refused in turn: without the carrier
-       table every rule stays in group 0 and the full scan's answers hold;
-       a refused index or gate leaves the unindexed or ungated path. */
+       table every rule stays in group 0 (a lookup then scans every
+       instance's copy) and the full scan's answers hold; a refused index
+       or gate leaves the unindexed or ungated path. Both indexes are
+       dropped, as the carrier table they share lives while either does. */
     bool degraded = false;
     for (size_t failure_at = 0; failure_at < 8u; failure_at++) {
+        stylesheet_drop_rule_index(&sheet);
         stylesheet_drop_custom_rule_index(&sheet);
         size_t before = budget.injected_failure_count;
         budget_inject_failure_after(&budget, failure_at);
         stylesheet_prepare_rule_index(&sheet);
         budget_clear_failure_injection(&budget);
+        uint64_t scan_from = sheet.variable_rule_candidates;
+        (void) style_for_node(&sheet, inside, NULL);
         if (sheet.custom_rule_index_ready
-            && sheet.custom_rule_index_carrier_count == 0
+            && sheet.variable_rule_candidates - scan_from
+                   >= SHADOW_VARIABLE_INSTANCES
             && before != budget.injected_failure_count) degraded = true;
         CHECK(shadow_variable_snapshot(&sheet, nodes, PROBES, grouped,
                                        SNAPSHOT));
@@ -7818,6 +7822,498 @@ static int test_shadow_style_variable_scan_bounded(void)
     CHECK(degraded);
     free(grouped);
     free(full);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* A component without adopted sheets keeps a <style> in each instance's
+   shadow root, so the main rule index holds each of its rules once per
+   instance: every element of the page met every instance's :host,
+   ::slotted(*), `*` and attribute-only rules (the universal range) and
+   each of its keyed rules, although style_shadow_scope_admits lets only
+   the trees an element is inside, hosts, or is slotted into apply to it.
+   The index files those rules by tree; the styles must equal the full
+   scan's (the unindexed path) across every shadow rule kind, the shapes
+   that give an element two or three trees, and mutation, and an element's
+   candidates must not grow with the instance count. */
+enum {
+    RULE_GROUP_INSTANCES = 48,
+    RULE_GROUP_FEW = 8,
+    /* More classes than a plan has ranges: the class-list path. */
+    RULE_GROUP_CLASSES = 40
+};
+
+static char *rule_group_html(int instances, size_t *length)
+{
+    enum { CAPACITY = 1024 * 1024 };
+    char *html = malloc(CAPACITY);
+    if (html == NULL) return NULL;
+    char classes[RULE_GROUP_CLASSES * 4 + 1] = {0};
+    char class_rules[RULE_GROUP_CLASSES * 32 + 1] = {0};
+    size_t class_used = 0, rules_used = 0;
+    for (int k = 0; k < RULE_GROUP_CLASSES; k++) {
+        class_used += (size_t) snprintf(classes + class_used,
+            sizeof(classes) - class_used, "%sk%d", k == 0 ? "" : " ", k);
+        rules_used += (size_t) snprintf(class_rules + rules_used,
+            sizeof(class_rules) - rules_used, ".k%d{word-spacing:%dpx}",
+            k, k + 1);
+    }
+    size_t used = (size_t) snprintf(html, CAPACITY,
+        "<style>x-host{display:block;color:#010203}"
+        "x-host.hc{color:#222222!important}.s{margin-left:2px}"
+        "p{margin-left:1px}.plain{color:#0a0b0c}.imp{color:#654321}"
+        "</style><body><p class=plain id=plain data-q>outside</p>");
+    for (int i = 0; i < instances; i++) {
+        used += (size_t) snprintf(html + used, CAPACITY - used,
+            "<x-host id=h%d class=hc data-on><span id=l%d class=s>light"
+            "</span><b id=lb%d>b</b>", i, i, i);
+        /* A host slotted into another host: its own :host rules and the
+           outer tree's ::slotted(*) both reach it. */
+        if (i == 1)
+            used += (size_t) snprintf(html + used, CAPACITY - used,
+                "<x-host id=hs class=x><div id=cs><style>"
+                ":host{padding-right:6px}*{padding-top:3px}</style>"
+                "<p id=sp>s</p></div></x-host>");
+        used += (size_t) snprintf(html + used, CAPACITY - used,
+            "<div id=c%d><style>"
+            ":host{color:#7f00%02x;margin-left:%dpx}"
+            ":host(.x){margin-top:3px}"
+            ":host([data-on]){margin-bottom:%dpx}"
+            "::slotted(span){color:#0000%02x}"
+            "::slotted(*){padding-left:2px}"
+            "*{padding-top:1px}"
+            "p{margin-right:%dpx}"
+            ".t{color:#00%02x00}"
+            "#u%d{padding-bottom:7px}"
+            ":is(.a,.b){padding-right:4px}"
+            "[data-q]{margin-top:5px}"
+            ".t::before{content:'b';color:#%02x0000}"
+            ".t::after{content:'a'}"
+            ".imp{color:#123456!important}"
+            ":host{color:#333333!important}%s</style>",
+            i, i + 1, i + 1, i + 2, i + 1, i + 3, i + 1, i, i + 1,
+            class_rules);
+        /* The probed instance has a second <style>: two scopes, one tree
+           group. */
+        if (i == instances / 2)
+            used += (size_t) snprintf(html + used, CAPACITY - used,
+                "<style id=second>.t{margin-top:9px}</style>");
+        used += (size_t) snprintf(html + used, CAPACITY - used,
+            "<slot></slot><p class=t id=t%d>t</p>"
+            "<p class='a imp' id=a%d data-q>a</p><p id=u%d>u</p>"
+            "<p class='%s' id=m%d>m</p>", i, i, i, classes, i);
+        /* The first instance nests one component with its own <style> and
+           one without: the outer tree's rules reach into neither. */
+        if (i == 0)
+            used += (size_t) snprintf(html + used, CAPACITY - used,
+                "<x-host id=n1><div id=nc1><style>p{margin-right:21px}"
+                "</style><p class=t id=np1>n</p></div></x-host>"
+                "<x-host id=n2><div id=nc2><p class=t id=np2>n</p></div>"
+                "</x-host>");
+        used += (size_t) snprintf(html + used, CAPACITY - used,
+                                  "</div></x-host>");
+        if (used >= CAPACITY) {
+            free(html);
+            return NULL;
+        }
+    }
+    used += (size_t) snprintf(html + used, CAPACITY - used, "</body>");
+    if (used >= CAPACITY) {
+        free(html);
+        return NULL;
+    }
+    *length = used;
+    return html;
+}
+
+static bool rule_group_mark_carriers(lxb_dom_node_t *root, int instances)
+{
+    char id[16];
+    for (int i = 0; i < instances; i++) {
+        snprintf(id, sizeof(id), "c%d", i);
+        if (!document_mark_shadow_carrier(find_id(root, id))) return false;
+    }
+    return document_mark_shadow_carrier(find_id(root, "nc1"))
+        && document_mark_shadow_carrier(find_id(root, "nc2"))
+        && document_mark_shadow_carrier(find_id(root, "cs"));
+}
+
+/* Each node's style and ::before/::after styles with the index and with
+   the full scan (the index's plan withheld) are the same. */
+static bool rule_group_matches_full(Stylesheet *sheet,
+                                    lxb_dom_node_t *const *nodes,
+                                    size_t count)
+{
+    stylesheet_prepare_rule_index(sheet);
+    if (!sheet->rule_index_ready) return false;
+    for (size_t i = 0; i < count; i++) {
+        for (int pseudo = PSEUDO_NONE; pseudo <= PSEUDO_AFTER; pseudo++) {
+            ComputedStyle indexed = pseudo == PSEUDO_NONE
+                ? style_for_node(sheet, nodes[i], NULL)
+                : style_for_pseudo(sheet, nodes[i], (PseudoElement) pseudo,
+                                   NULL);
+            sheet->rule_index_ready = false;
+            ComputedStyle full = pseudo == PSEUDO_NONE
+                ? style_for_node(sheet, nodes[i], NULL)
+                : style_for_pseudo(sheet, nodes[i], (PseudoElement) pseudo,
+                                   NULL);
+            sheet->rule_index_ready = true;
+            if (!computed_style_same(sheet, &indexed, &full)) {
+                size_t length = 0;
+                const char *id = document_attribute(nodes[i], "id", &length);
+                fprintf(stderr, "rule groups: #%.*s pseudo %d differs "
+                        "(color %06x/%06x)\n", (int) length,
+                        id == NULL ? "" : id, pseudo, indexed.color,
+                        full.color);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Every rule's group names its current scope's carrier. */
+static bool rule_groups_current(const Stylesheet *sheet)
+{
+    for (size_t i = 0; sheet->rule_index_groups != NULL && i < sheet->count;
+         i++) {
+        uint32_t group = style_shadow_carrier_group(
+            sheet, style_shadow_scope_carrier(sheet, sheet->rules[i].order));
+        if (sheet->rule_index_groups[i] != group) return false;
+    }
+    return true;
+}
+
+static const char *const rule_group_probe_ids[] = {
+    "plain", "h", "l", "lb", "t", "a", "u", "m"
+};
+enum { RULE_GROUP_PROBES = 8 + 7 };
+
+/* The probed nodes: those of instance `probe`, then the nested and
+   slotted hosts' (`nodes` has RULE_GROUP_PROBES slots). */
+static bool rule_group_probes(lxb_dom_node_t *root, int probe,
+                              lxb_dom_node_t **nodes)
+{
+    char id[16];
+    for (size_t i = 0; i < 8; i++) {
+        if (i == 0) snprintf(id, sizeof(id), "%s", rule_group_probe_ids[i]);
+        else snprintf(id, sizeof(id), "%s%d", rule_group_probe_ids[i], probe);
+        nodes[i] = find_id(root, id);
+    }
+    static const char *const fixed[] = {
+        "n1", "np1", "n2", "np2", "hs", "sp", "l1"
+    };
+    for (size_t i = 0; i < 7; i++) nodes[8 + i] = find_id(root, fixed[i]);
+    for (size_t i = 0; i < RULE_GROUP_PROBES; i++)
+        if (nodes[i] == NULL) return false;
+    return true;
+}
+
+/* The candidates the index offers for the probed instance's nodes. */
+static int rule_group_candidates(int instances, uint64_t *candidates)
+{
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    size_t length = 0;
+    char *html = rule_group_html(instances, &length);
+    CHECK(html != NULL);
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, length, 17));
+    free(html);
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    CHECK(rule_group_mark_carriers(root, instances));
+    lxb_dom_node_t *nodes[RULE_GROUP_PROBES];
+    CHECK(rule_group_probes(root, 3, nodes));
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    stylesheet_prepare_rule_index(&sheet);
+    CHECK(sheet.rule_index_ready && sheet.rule_index_groups != NULL);
+    uint64_t before = sheet.rule_index_candidates;
+    /* Inside the tree: the class, tag, id and keyless rules. */
+    for (size_t i = 4; i < 8; i++) (void) style_for_node(&sheet, nodes[i], NULL);
+    *candidates = sheet.rule_index_candidates - before;
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static int test_shadow_style_rule_index_grouped(void)
+{
+    _Static_assert(STYLE_SHADOW_SCOPE_LIMIT <= UINT16_MAX
+                   && STYLE_SHADOW_SCOPE_LIMIT
+                      < (UINT32_C(1) << (32u - STYLE_RULE_TREE_GROUP_INDEX_BITS)),
+                   "every tree group fits the group type and the sort key");
+    /* Bounded work: the same candidates at 8 and at 48 instances. */
+    uint64_t few = 0, many = 0;
+    CHECK(rule_group_candidates(RULE_GROUP_FEW, &few) == 0);
+    CHECK(rule_group_candidates(RULE_GROUP_INSTANCES, &many) == 0);
+    printf("shadow <style> rule index: candidates %d instances=%llu "
+           "%d instances=%llu\n", RULE_GROUP_FEW, (unsigned long long) few,
+           RULE_GROUP_INSTANCES, (unsigned long long) many);
+    CHECK(few != 0 && many == few);
+
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    size_t length = 0;
+    char *html = rule_group_html(RULE_GROUP_INSTANCES, &length);
+    CHECK(html != NULL);
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, length, 17));
+    free(html);
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    CHECK(rule_group_mark_carriers(root, RULE_GROUP_INSTANCES));
+    const int probe = RULE_GROUP_INSTANCES / 2;
+    lxb_dom_node_t *nodes[RULE_GROUP_PROBES];
+    CHECK(rule_group_probes(root, probe, nodes));
+    lxb_dom_node_t *host = nodes[1], *light = nodes[2], *inside = nodes[4];
+    lxb_dom_node_t *other_host = find_id(root, "h25");
+    lxb_dom_node_t *other_carrier = find_id(root, "c25");
+    CHECK(other_host != NULL && other_carrier != NULL);
+
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(sheet.scopes.shadow_scope_count == RULE_GROUP_INSTANCES + 3u);
+    stylesheet_prepare_rule_index(&sheet);
+    /* One group per tree with a <style>: the instances, n1's and hs's. */
+    CHECK(sheet.rule_index_ready && sheet.rule_index_groups != NULL
+          && sheet.shadow_carrier_count == RULE_GROUP_INSTANCES + 2u);
+    CHECK(sizeof(*sheet.rule_index_groups) == sizeof(uint16_t));
+    /* Every element tests the document's keyless rules alone. */
+    CHECK(stylesheet_rules_tested_per_element(&sheet) == 0);
+
+    /* The cascade itself. */
+    CHECK(style_for_node(&sheet, host, NULL).color == 0x333333u);
+    CHECK(style_for_node(&sheet, host, NULL).margin.left == probe + 1);
+    CHECK(style_for_node(&sheet, host, NULL).margin.bottom == probe + 2);
+    ComputedStyle slotted = style_for_node(&sheet, light, NULL);
+    CHECK(slotted.color == (uint32_t) (probe + 1)
+          && slotted.padding.left == 2);
+    ComputedStyle text = style_for_node(&sheet, inside, NULL);
+    CHECK(text.color == (uint32_t) ((probe + 1) << 8)
+          && text.margin.right == probe + 3 && text.margin.top == 9
+          && text.padding.top == 1);
+    CHECK(style_for_pseudo(&sheet, inside, PSEUDO_BEFORE, NULL).color
+          == (uint32_t) ((probe + 1) << 16));
+    CHECK(style_for_node(&sheet, nodes[5], NULL).color == 0x123456u
+          && style_for_node(&sheet, nodes[5], NULL).padding.right == 4
+          && style_for_node(&sheet, nodes[5], NULL).margin.top == 5);
+    CHECK(style_for_node(&sheet, nodes[6], NULL).padding.bottom == 7);
+    CHECK(style_for_node(&sheet, nodes[7], NULL).word_spacing != 0);
+    /* Outside every tree, a shadow tree's keyless rules never apply. */
+    CHECK(style_for_node(&sheet, nodes[0], NULL).padding.top == 0
+          && style_for_node(&sheet, nodes[0], NULL).padding.left == 0);
+    /* Nested trees take neither the outer tree's rules nor each other's. */
+    CHECK(style_for_node(&sheet, nodes[9], NULL).margin.right == 21);
+    CHECK(style_for_node(&sheet, nodes[11], NULL).margin.right == 0
+          && style_for_node(&sheet, nodes[11], NULL).padding.top == 0);
+    /* The slotted host: its tree's :host and the outer ::slotted(*). */
+    CHECK(style_for_node(&sheet, nodes[12], NULL).padding.right == 6
+          && style_for_node(&sheet, nodes[12], NULL).padding.left == 2);
+    CHECK(style_for_node(&sheet, nodes[13], NULL).padding.top == 3);
+
+    /* The full scan's answers, before and after each mutation. */
+    CHECK(rule_group_matches_full(&sheet, nodes, RULE_GROUP_PROBES));
+    for (int step = 0; step < 3; step++) {
+        if (step == 0) {
+            /* Class changes on a host and inside its tree. */
+            CHECK(lxb_dom_element_set_attribute(
+                lxb_dom_interface_element(host),
+                (const lxb_char_t *) "class", 5,
+                (const lxb_char_t *) "hc x", 4) != NULL);
+            CHECK(lxb_dom_element_set_attribute(
+                lxb_dom_interface_element(inside),
+                (const lxb_char_t *) "class", 5,
+                (const lxb_char_t *) "t b k3", 6) != NULL);
+        } else if (step == 1) {
+            /* A light child moves to another host. */
+            lxb_dom_node_remove(light);
+            lxb_dom_node_insert_child(other_host, light);
+        } else {
+            /* An element moves into another tree. */
+            lxb_dom_node_remove(inside);
+            lxb_dom_node_insert_child(other_carrier, inside);
+        }
+        CHECK(rule_group_matches_full(&sheet, nodes, RULE_GROUP_PROBES));
+    }
+    CHECK(style_for_node(&sheet, host, NULL).margin.top == 3);
+    CHECK(style_for_node(&sheet, light, NULL).color == 26u);
+    CHECK(style_for_node(&sheet, inside, NULL).margin.right == 28
+          && style_for_node(&sheet, inside, NULL).padding.right == 4);
+
+    /* Each allocation of the index refused in turn: a refused group
+       table leaves every rule in group 0, a refused index the full scan;
+       the answers hold either way and nothing is left behind. */
+    stylesheet_drop_rule_index(&sheet);
+    stylesheet_drop_custom_rule_index(&sheet);
+    CHECK(sheet.shadow_carriers == NULL);
+    size_t dropped = budget.current;
+    bool degraded = false, complete = false;
+    for (size_t failure_at = 0; failure_at < 256u; failure_at++) {
+        size_t before = budget.injected_failure_count;
+        budget_inject_failure_after(&budget, failure_at);
+        stylesheet_prepare_rule_index(&sheet);
+        budget_clear_failure_injection(&budget);
+        bool refused = before != budget.injected_failure_count;
+        if (sheet.rule_index_ready && sheet.rule_index_groups == NULL
+            && refused) degraded = true;
+        if (!refused) complete = true;
+        if (sheet.rule_index_ready)
+            CHECK(rule_group_matches_full(&sheet, nodes, RULE_GROUP_PROBES));
+        stylesheet_drop_rule_index(&sheet);
+        stylesheet_drop_custom_rule_index(&sheet);
+        CHECK(sheet.shadow_carriers == NULL
+              && sheet.rule_index_groups == NULL);
+        CHECK(budget.current == dropped);
+        if (complete) break;
+    }
+    CHECK(degraded && complete);
+
+    /* A <style> removed, and another's text changed, in a rebuilt sheet. */
+    lxb_dom_node_t *second = find_id(root, "second");
+    CHECK(second != NULL);
+    lxb_dom_node_remove(second);
+    lxb_dom_node_t *style = find_id(root, "c3")->first_child;
+    CHECK(style != NULL && style->first_child != NULL);
+    static const char replaced[] = ":host{margin-left:40px}.t{color:#0000aa}";
+    CHECK(lxb_dom_node_text_content_set(style->first_child,
+              (const lxb_char_t *) replaced, sizeof(replaced) - 1u)
+          == LXB_STATUS_OK);
+    stylesheet_destroy(&sheet);
+    sheet = (Stylesheet) {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(rule_group_matches_full(&sheet, nodes, RULE_GROUP_PROBES));
+    lxb_dom_node_t *probe3[RULE_GROUP_PROBES];
+    CHECK(rule_group_probes(root, 3, probe3));
+    CHECK(rule_group_matches_full(&sheet, probe3, RULE_GROUP_PROBES));
+    CHECK(style_for_node(&sheet, probe3[4], NULL).color == 0x0000aau
+          && style_for_node(&sheet, probe3[1], NULL).margin.left == 40);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* The limits: STYLE_SHADOW_SCOPE_LIMIT trees with a <style> each take
+   the groups 1..limit; the tree after them gets no scope, so its <style>
+   is not parsed, and the grouped answers still equal the full scan's. */
+static int test_shadow_style_rule_group_limits(void)
+{
+    Budget budget;
+    budget_init(&budget, 64u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    enum { TREES = STYLE_SHADOW_SCOPE_LIMIT + 1, CAPACITY = 512 * 1024 };
+    char *html = malloc(CAPACITY);
+    CHECK(html != NULL);
+    size_t used = (size_t) snprintf(html, CAPACITY,
+        "<style>p{margin-left:1px}</style><body>");
+    for (int i = 0; i < TREES; i++) {
+        used += (size_t) snprintf(html + used, CAPACITY - used,
+            "<x-host id=h%d><div id=c%d><style>:host{margin-left:%dpx}"
+            "*{padding-top:%dpx}.t{padding-left:%dpx}</style>"
+            "<p class=t id=t%d>t</p></div></x-host>",
+            i, i, i % 97 + 1, i % 89 + 1, i % 83 + 1, i);
+        CHECK(used < CAPACITY);
+    }
+    used += (size_t) snprintf(html + used, CAPACITY - used, "</body>");
+    CHECK(used < CAPACITY);
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, used, 17));
+    free(html);
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    char id[16];
+    for (int i = 0; i < TREES; i++) {
+        snprintf(id, sizeof(id), "c%d", i);
+        CHECK(document_mark_shadow_carrier(find_id(root, id)));
+    }
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(sheet.scopes.shadow_scope_count == STYLE_SHADOW_SCOPE_LIMIT);
+    stylesheet_prepare_rule_index(&sheet);
+    CHECK(sheet.rule_index_ready && sheet.rule_index_groups != NULL
+          && sheet.shadow_carrier_count == STYLE_SHADOW_SCOPE_LIMIT);
+    uint16_t highest = 0;
+    for (size_t i = 0; i < sheet.count; i++)
+        if (sheet.rule_index_groups[i] > highest)
+            highest = sheet.rule_index_groups[i];
+    CHECK(highest == STYLE_SHADOW_SCOPE_LIMIT);
+    static const int probed[] = {0, 1, STYLE_SHADOW_SCOPE_LIMIT / 2,
+                                 STYLE_SHADOW_SCOPE_LIMIT - 1,
+                                 STYLE_SHADOW_SCOPE_LIMIT};
+    lxb_dom_node_t *nodes[2 * 5];
+    for (size_t i = 0; i < 5; i++) {
+        snprintf(id, sizeof(id), "h%d", probed[i]);
+        nodes[2 * i] = find_id(root, id);
+        snprintf(id, sizeof(id), "t%d", probed[i]);
+        nodes[2 * i + 1] = find_id(root, id);
+        CHECK(nodes[2 * i] != NULL && nodes[2 * i + 1] != NULL);
+    }
+    CHECK(rule_group_matches_full(&sheet, nodes, 10));
+    int last = STYLE_SHADOW_SCOPE_LIMIT - 1;
+    CHECK(style_for_node(&sheet, nodes[6], NULL).margin.left == last % 97 + 1
+          && style_for_node(&sheet, nodes[7], NULL).padding.left
+                 == last % 83 + 1);
+    /* The tree past the limit has no scope: none of its rules apply. */
+    CHECK(style_for_node(&sheet, nodes[8], NULL).margin.left == 0
+          && style_for_node(&sheet, nodes[9], NULL).padding.left == 0);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static bool append_front_style(Stylesheet *sheet, void *unused)
+{
+    (void) unused;
+    static const char css[] = ".front{color:#abcdef}";
+    return stylesheet_add_css(sheet, css, sizeof(css) - 1u);
+}
+
+/* The tree groups are valid only for the scopes they were built from: a
+   change that moves the shadow scopes in place (here a source inserted in
+   front of the shadow trees' <style>s, which shifts their cascade orders)
+   drops the rule index, its groups and the carrier table with it. */
+static int test_shadow_scope_change_drops_rule_groups(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] =
+        "<style>p{margin-left:1px}</style><body>"
+        "<x-host id=a><div id=ca><style>.t{color:#ff0000}*{padding-top:1px}"
+        "</style><p class=t id=ta>a</p></div></x-host>"
+        "<x-host id=b><div id=cb><style>.t{color:#00ff00}*{padding-top:2px}"
+        "</style><p class=t id=tb>b</p></div></x-host></body>";
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    CHECK(document_mark_shadow_carrier(find_id(root, "ca"))
+          && document_mark_shadow_carrier(find_id(root, "cb")));
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    stylesheet_prepare_rule_index(&sheet);
+    CHECK(sheet.rule_index_ready && sheet.rule_index_groups != NULL
+          && sheet.shadow_carriers != NULL);
+    unsigned begin = sheet.scopes.shadow_scopes[0].begin;
+    StylesheetAppendResult append = {0};
+    CHECK(stylesheet_append_sources_tracked(&sheet, append_front_style, NULL,
+                                            1, &append));
+    stylesheet_append_result_release(&sheet, &append);
+    CHECK(sheet.scopes.shadow_scopes[0].begin != begin);
+    CHECK(!sheet.rule_index_ready && sheet.rule_index_groups == NULL
+          && sheet.shadow_carriers == NULL);
+    lxb_dom_node_t *nodes[] = {
+        find_id(root, "a"), find_id(root, "ta"), find_id(root, "tb")
+    };
+    CHECK(nodes[0] != NULL && nodes[1] != NULL && nodes[2] != NULL);
+    CHECK(rule_group_matches_full(&sheet, nodes, 3));
+    CHECK(sheet.rule_index_groups != NULL && rule_groups_current(&sheet));
+    CHECK(style_for_node(&sheet, nodes[1], NULL).color == 0xff0000u
+          && style_for_node(&sheet, nodes[2], NULL).padding.top == 2);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
@@ -8986,6 +9482,10 @@ int main(int argc, char **argv)
         return test_shadow_scope_allocation_refusal();
     if (argc == 2 && strcmp(argv[1], "--shadow-style-variables-only") == 0)
         return test_shadow_style_variable_scan_bounded();
+    if (argc == 2 && strcmp(argv[1], "--shadow-rule-groups-only") == 0)
+        return test_shadow_style_rule_index_grouped()
+            || test_shadow_style_rule_group_limits()
+            || test_shadow_scope_change_drops_rule_groups();
     if (argc == 2 && strcmp(argv[1], "--shadow-carrier-scan-only") == 0)
         return test_shadow_carrier_scan_memo();
     if (argc == 2 && strcmp(argv[1], "--document-attribute-only") == 0)
@@ -9006,6 +9506,9 @@ int main(int argc, char **argv)
     CHECK(test_selector_attribute_names() == 0);
     CHECK(test_shadow_scope_allocation_refusal() == 0);
     CHECK(test_shadow_style_variable_scan_bounded() == 0);
+    CHECK(test_shadow_style_rule_index_grouped() == 0);
+    CHECK(test_shadow_style_rule_group_limits() == 0);
+    CHECK(test_shadow_scope_change_drops_rule_groups() == 0);
     CHECK(test_shadow_carrier_scan_memo() == 0);
     CHECK(test_shadow_carrier_is_the_marker() == 0);
     CHECK(test_manual_slot_assignment() == 0);

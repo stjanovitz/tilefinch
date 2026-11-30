@@ -137,6 +137,10 @@
       sourcePacketMisses: 0,
       sourcePacketIndexHits: 0,
       sourcePacketIndexMisses: 0,
+      //#if TEST_PROBES
+      /* The draw-phase profiler (test-probe realms only): the lab and the
+         qualification fixtures switch it on through the published object
+         below. */
       profileDrawPhases: false,
       profileDraws: 0,
       profileBasicMs: 0,
@@ -151,6 +155,7 @@
       profileWireStateMs: 0,
       profileWireInstancesMs: 0,
       profileWireRetainMs: 0,
+      //#endif
     },
     /* WebGL 1.0's constants are the interface object's; the two extension
        values (ANGLE_instanced_arrays, OES_vertex_array_object) are not. */
@@ -3870,9 +3875,11 @@
                  instanceColor, instanceTransform, matrix, uniformColor,
                  candidateSources, vertices, drawPlan, material = null,
                  normal = null) {
+      //#if TEST_PROBES
       const profile = diagnostics.profileDrawPhases;
       let profileAt = profile ? performance.now() : 0,
         profilePackStarted = profileAt;
+      //#endif
       /* Ordinary WebGL draws carry resources through retained buffer
          objects, so candidateSources is null. Keep their overwhelmingly
          common in-budget admission in this frame instead of paying two
@@ -3883,12 +3890,14 @@
         && vertices <= MAX_VERTICES - this._queuedVertices;
       const tail = directCurrent ? false : this._selectCommandTail(
         candidateSources, textureSnapshot, vertices);
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileQueueAdmissionMs += now - profileAt;
         profileAt = now;
         profilePackStarted = now;
       }
+      //#endif
       if (tail === null) return false;
       this._touchRepeatedCommandState();
       if (tail) {
@@ -3945,8 +3954,10 @@
         this._tailCommands.push(command);
         this._retainCommandInputs(
           true, candidateSources, textureSnapshot, vertices);
+        //#if TEST_PROBES
         if (profile)
           diagnostics.profileWirePackMs += performance.now() - profilePackStarted;
+        //#endif
         return true;
       }
       const commandAt = this._commands.length,
@@ -4016,18 +4027,22 @@
           sources, null, texcoord?.enabled ? texcoord.buffer?._data : null);
         wireI32[base + 26] = this._textureIndex(textures, textureSnapshot);
       }
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileWireSourcesMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       wireF32.set(matrix, base + 44);
       wireF32.set(uniformColor, base + 60);
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileWireStateMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       wireI32[base + 65] = index?.generation || 0;
       wireI32[base + 68] = position?.enabled
         ? position.buffer?._generation || 0 : 0;
@@ -4076,11 +4091,13 @@
           drawPlan.commandPacketMask = packetMask >>> 0;
         }
       }
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileWireInstancesMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       if (candidateSources === null) this._queuedVertices += vertices;
       else this._retainCommandInputs(
         false, candidateSources, textureSnapshot, vertices);
@@ -4120,11 +4137,13 @@
           this._captureRepeatedCommand(record);
         }
       }
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileWireRetainMs += now - profileAt;
         diagnostics.profileWirePackMs += now - profilePackStarted;
       }
+      //#endif
       return true;
     }
     /* frameEnd: this batch ends the task's frame, which painters may then
@@ -6011,8 +6030,10 @@
       return true;
     }
     _draw(mode, first, count, index = null, instanceCount = 1) {
+      //#if TEST_PROBES
       const profile = diagnostics.profileDrawPhases;
       let profileAt = profile ? performance.now() : 0;
+      //#endif
       if (!this._program?._linked) { this._setError(constants.INVALID_OPERATION); return; }
       if (!Number.isInteger(mode) || mode < constants.POINTS
           || mode > constants.TRIANGLE_FAN) {
@@ -6158,6 +6179,7 @@
       if (translation.usesTexture && !this._texture?._pixels) {
         this._setError(constants.INVALID_OPERATION); return;
       }
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileBasicMs += now - profileAt;
@@ -6173,6 +6195,7 @@
         diagnostics.profileRangesMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       /* Finite authored uniforms can still overflow while matrices are
          multiplied. That invalidates this primitive's geometry; it is not a
          corrupt JS/native command contract and must not lose context. */
@@ -6210,11 +6233,13 @@
         for (let component = 0; component < 4; component++)
           uniformColor[component] *= color?.constant?.[component] ?? 1;
       }
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profilePrepareMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       if (split ? !this._enqueueSplitDraw(
             mode, first, count, index, position, color, texcoord,
             textureSnapshot, instanceCount, instanceMatrix, instanceColor,
@@ -6225,21 +6250,25 @@
             textureSnapshot, instanceCount, instanceMatrix, instanceColor,
             instanceTransform, program._combinedMatrix, uniformColor,
             null, count * instanceCount, cachedPlan, material, normal)) return;
+      //#if TEST_PROBES
       if (profile) {
         const now = performance.now();
         diagnostics.profileEnqueueMs += now - profileAt;
         profileAt = now;
       }
+      //#endif
       diagnostics.drawCalls++;
       diagnostics.vertices += count * instanceCount; this._schedule();
       if (instanceCount > 1) {
         diagnostics.instancedDrawCalls++;
         diagnostics.instances += instanceCount;
       }
+      //#if TEST_PROBES
       if (profile) {
         diagnostics.profileFinishMs += performance.now() - profileAt;
         diagnostics.profileDraws++;
       }
+      //#endif
     }
     drawArrays(mode, first, count) { this._draw(mode, Number(first), Number(count)); }
     _drawElements(mode, count, type, offset, instanceCount = 1) {
@@ -6545,6 +6574,16 @@
   } catch {
     /* A page's own non-configurable global of that name stays. */
   }
+  /* The shader refusal and warning counts the game profile names
+     (docs/WEBGL.md), read-only in every realm. */
+  let published = freeze({ __proto__: null,
+    get shaderRefusals() { return diagnostics.shaderRefusals; },
+    get shaderWarnings() { return diagnostics.shaderWarnings; } });
+  //#if TEST_PROBES
+  /* Host tests, the lab and the qualification fixtures get every counter and
+     the draw-phase profiler switch (test-probe realms only). */
+  if (globalThis.__tilefinchTestProbes) published = diagnostics;
+  //#endif
   defineProperty(globalThis, "__tilefinchWebGLDiagnostics",
-    { __proto__: null, value: diagnostics, configurable: false, enumerable: false });
+    { __proto__: null, value: published, configurable: false, enumerable: false });
 })();

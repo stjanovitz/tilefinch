@@ -682,6 +682,19 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
         }
         layout_insert_shift_node_boxes(layout, index, count);
         layout_insert_shift_links(layout, index, count);
+        /* The atomic inline boxes of the lines not yet flushed name their
+           commands by index: an inline box's border, outline or later
+           background fragment inserted before them must not leave a box's
+           last command (a control's value, an image's alt text) outside
+           the range the flush moves with the box. */
+        for (size_t i = 0; i < context->line_atomics.count; i++) {
+            LineAtomic *atomic = &context->line_atomics.entries[i];
+            if (atomic->command_end == 0) continue;
+            if (index <= atomic->command_start)
+                atomic->command_start += (uint32_t) count;
+            if (index < atomic->command_end)
+                atomic->command_end += (uint32_t) count;
+        }
         layout->performance.command_insert_visits +=
             context->stacking_context_count
             + context->visibility_range_count;
@@ -718,6 +731,14 @@ bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
                                   size_t start, size_t end)
 {
     if (end <= start || anchor >= start || end > UINT32_MAX) return true;
+    /* Right after the last range, at its anchor (out-of-flow siblings
+       before the same item): moving both at once paints the same. */
+    LayoutDeferredPaint *last = context->deferred_paint_count == 0 ? NULL
+        : &context->deferred_paint[context->deferred_paint_count - 1u];
+    if (last != NULL && last->anchor == anchor && last->end == start) {
+        last->end = (uint32_t) end;
+        return true;
+    }
     if (context->deferred_paint_count == context->deferred_paint_capacity) {
         size_t capacity = context->deferred_paint_capacity == 0
             ? 8 : context->deferred_paint_capacity * 2u;
@@ -1590,10 +1611,29 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
 
     size_t stack_count = 0;
     size_t output = 0;
+    unsigned pointer_order = 0;
+    /* If memory pressure refused the box index, don't fall back to a full
+       box scan for every context. The hit test can still skip the layer. */
+    const bool retain_pointer_order = layout->has_pointer_transparent_boxes
+        && layout->node_index != NULL
+        && layout->node_index_count == layout->node_box_count;
     uint32_t at = nodes[root].first_child;
     while (at != PAINT_TREE_NONE) {
         uint32_t next = nodes[at].next_sibling;
         if (at >= layout->count) {
+            if (retain_pointer_order) {
+                const LayoutStackingContext *range =
+                    &context->stacking_contexts[at - layout->count];
+                LayoutNodeBox *box = range->generated_pseudo ? NULL
+                    : layout_box_for_node_mutable(layout, range->node);
+                /* Once exhausted, preserve the old first-hit ordering for
+                   later contexts that cannot be distinguished. */
+                if (box != NULL) {
+                    if (pointer_order < 4095u) pointer_order++;
+                    box->pointer_order_high = (uint8_t) (pointer_order >> 8);
+                    box->pointer_order_low = (uint8_t) pointer_order;
+                }
+            }
             if (next != PAINT_TREE_NONE) stack[stack_count++] = next;
             at = nodes[at].first_child;
             if (at == PAINT_TREE_NONE && stack_count != 0) {

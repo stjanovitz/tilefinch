@@ -1713,6 +1713,26 @@ bool layout_generated_flex_item(LayoutContext *context, const FlatItem *item,
     return true;
 }
 
+/* The alt text an unloaded <img> paints in a box that holds its slot (a
+   DRAW_IMAGE naming the node with no pixels, fixed or ratio): both layout
+   sites add it directly after the slot. When the picture arrives the slot
+   paints it in place and the alt text is retired
+   (navigation_publish_fixed_image_paint), so the box's geometry must be
+   the loaded picture's: such alt text is neither a baseline candidate nor
+   the text an inline box's background or border is fitted to. Alt text of
+   an image with no slot is the box's content and still counts. */
+static bool layout_slotted_alt_text(const LayoutDocument *layout, size_t index)
+{
+    if (index == 0 || index >= layout->count) return false;
+    const DrawCommand *command = &layout->commands[index];
+    const DrawCommand *slot = &layout->commands[index - 1];
+    return command->type == DRAW_TEXT
+        && (command->radius & LAYOUT_TEXT_IMAGE_ALT) != 0
+        && slot->type == DRAW_IMAGE && slot->image == NULL
+        && slot->text != NULL
+        && (const void *) slot->text == (const void *) command->image;
+}
+
 /* Fills the inline background placeholder at `index` for the first line
    fragment of the content after it and inserts one rectangle per later
    fragment. Each fragment spans the text runs on its line, plus the
@@ -1736,7 +1756,7 @@ static bool paint_inline_background(LayoutContext *context, LineState *line,
         const DrawCommand *command = i < layout->count
             ? &layout->commands[i] : NULL;
         bool text = command != NULL && command->type == DRAW_TEXT
-            && command->width > 0;
+            && command->width > 0 && !layout_slotted_alt_text(layout, i);
         bool new_line = text && group_start != SIZE_MAX
             && command->y > group_top + (group_bottom - group_top) / 2;
         if (group_start != SIZE_MAX && (command == NULL || new_line)) {
@@ -2025,7 +2045,8 @@ bool layout_box_first_text_baseline(const LayoutDocument *layout,
     size_t end = box->command_end < layout->count ? box->command_end : layout->count;
     for (size_t i = box->command_start; i < end; i++) {
         const DrawCommand *command = &layout->commands[i];
-        if (command->type != DRAW_TEXT || command->text_length == 0) continue;
+        if (command->type != DRAW_TEXT || command->text_length == 0
+            || layout_slotted_alt_text(layout, i)) continue;
         /* Out-of-flow text is in the positioned paint phase, as is the
            in-flow text of relative, sticky and z-indexed boxes. Generated
            out-of-flow text carries its own bit; an element's lies inside
@@ -2364,7 +2385,8 @@ static int atomic_block_baseline(const LayoutContext *context,
             candidate = command->y + command->height - top;
         } else {
             if (command->type != DRAW_TEXT
-                || !draw_command_text_baseline_aligned(command)) continue;
+                || !draw_command_text_baseline_aligned(command)
+                || layout_slotted_alt_text(layout, i)) continue;
             int text = line_text_baseline(layout, command);
             if (text < 0) continue;
             candidate = command->y + text - top;
@@ -2821,7 +2843,8 @@ static bool paint_inline_strokes(
     int height = 0, baseline = -1;
     for (size_t i = background_insertion; i < context->layout->count; i++) {
         const DrawCommand *text = &context->layout->commands[i];
-        if (text->type != DRAW_TEXT) continue;
+        if (text->type != DRAW_TEXT
+            || layout_slotted_alt_text(context->layout, i)) continue;
         y = text->y - style->padding.top - style->border.top;
         height = text->height + style->padding.top + style->padding.bottom
             + style->border.top + style->border.bottom;
@@ -3600,6 +3623,17 @@ static size_t fitting_line_text_prefix(
         face, metric_family, text, length, font_size_fixed,
         synthetic_bold, metric_bold, scale, letter_spacing,
         available_fixed, transform, kerning);
+}
+
+bool layout_ratio_image_matches(lxb_dom_node_t *node,
+                                const ImageResource *image)
+{
+    return node != NULL && image_resource_available(image)
+        && image->width > 0 && image->height > 0
+        && image_resource_intrinsic_width(image)
+               == html_dimension_attribute(node, "width")
+        && image_resource_intrinsic_height(image)
+               == html_dimension_attribute(node, "height");
 }
 
 bool layout_unloaded_image_ratio(lxb_dom_node_t *node,
@@ -5208,7 +5242,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                               style.padding.top + style.padding.bottom,
                               false, false, 0, 0,
                               style.border.left, style.border.top, false,
-                              false, false, true,
+                              false, false, true, style.pointer_events_none,
                               inline_control_command_start,
                               context->layout->count,
                               inline_control_command_start,
@@ -5419,14 +5453,19 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         }
         size_t image_command = context->layout->count;
         bool fixed_image_slot = layout_fixed_image_slot(node, &style, parent, 0);
-        if (image_available || fixed_image_slot) {
+        /* ratio_width is set only for an unloaded image boxed by its ratio. */
+        bool ratio_image_slot = !fixed_image_slot && ratio_width > 0
+            && layout_ratio_image_slot(node, &style, parent);
+        if (image_available || fixed_image_slot || ratio_image_slot) {
             int border_radius_code = stylesheet_border_radius_code(
                 context->sheet, &style);
             DrawCommand command = {
                 .type = DRAW_IMAGE, .x = content_x, .y = content_y,
                 .width = width, .height = height,
                 .image = image_available ? image : NULL,
-                .text = fixed_image_slot ? (const char *) node : NULL,
+                .text = fixed_image_slot || ratio_image_slot
+                    ? (const char *) node : NULL,
+                .font_family = ratio_image_slot ? LAYOUT_IMAGE_SLOT_RATIO : 0,
                 .image_fit = style.object_fit,
                 .scale = border_radius_code
             };
@@ -5484,9 +5523,10 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                               style.padding.top + style.padding.bottom,
                               false, false, 0, 0,
                               style.border.left, style.border.top, false,
-                              false, false, true,
+                              false, false, true, style.pointer_events_none,
                               image_command,
-                              image_command + ((image_available || fixed_image_slot) ? 1u : 0u),
+                              image_command + ((image_available || fixed_image_slot
+                                                || ratio_image_slot) ? 1u : 0u),
                               image_command,
                               image_command,
                               replaced_link_start,
@@ -5818,6 +5858,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 style.padding.left + style.padding.right,
                 style.padding.top + style.padding.bottom,
                 false, false, 0, 0, 0, 0, false, false, 0, true,
+                style.pointer_events_none,
                 inline_command_start, context->layout->count,
                 inline_command_start, context->layout->count,
                 inline_link_start, context->layout->link_count,

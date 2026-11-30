@@ -1436,7 +1436,8 @@ static bool navigation_frame_element_hidden(
    response ledger, its images into the frame's table, under the page's
    limits and the child document's CSP, with the top-level page as the
    site for cookies. A frame that links no stylesheet, or whose sheets fail
-   to load, keeps its inline styles. */
+   to load, keeps its inline styles. Eager child images may drive script
+   initialization even when the parent doesn't paint the frame. */
 static bool navigation_frame_build_style(
     NavigationSession *session, NavigationFrame *frame, Stylesheet *sheet,
     const ViewportContext *viewport, bool *renumbered)
@@ -1568,6 +1569,12 @@ static bool navigation_refresh_frame_presentation(
     uintptr_t image_base = (uintptr_t) frame->images.items;
     size_t image_count = frame->images.count;
     bool renumbered = false;
+    /* A hidden frame keeps its layout (the child's script sees the same
+       viewport and geometry), but drawing pixels nothing shows would cost
+       the 4-byte surface the parent's image table keeps (0.18 MB at the
+       300x150 default).
+       Whether it is hidden reads only the parent's layout. */
+    bool hidden = navigation_frame_element_hidden(session, frame);
     bool okay = images_reserve_capacity(
             &frame->images, session->budget, NAVIGATION_FRAME_LIMIT)
         && viewport_context_init(&viewport, width, height, width, height);
@@ -1590,11 +1597,7 @@ static bool navigation_refresh_frame_presentation(
             &fresh->layout, session->budget, &frame->document,
             &fresh->stylesheet, session->fonts, &frame->images, &viewport);
 
-    /* A hidden frame keeps its layout (the child's script sees the same
-       viewport and geometry), but drawing pixels nothing shows would cost
-       the 4-byte surface the parent's image table keeps (0.18 MB at the
-       300x150 default). */
-    fresh->hidden = okay && navigation_frame_element_hidden(session, frame);
+    fresh->hidden = okay && hidden;
 #if defined(TILEFINCH_FRAME_LITE)
     if (fresh->hidden) tilefinch_frame_lite_counters.hidden_snapshots_skipped++;
 #endif

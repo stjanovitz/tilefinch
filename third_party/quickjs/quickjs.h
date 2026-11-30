@@ -387,6 +387,8 @@ int JS_TestRefusalPending(void);
 #ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
 uint64_t JS_GetEvalRopePhysicalWork(JSRuntime *rt);
 uint64_t JS_GetGCRunCount(JSRuntime *rt);
+/* weak map records the collector has visited to resolve ephemerons */
+uint64_t JS_GetGCWeakRecordVisits(JSRuntime *rt);
 uint32_t JS_GetFastArrayCapacityForTest(JSValueConst value);
 #endif
 void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold);

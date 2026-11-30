@@ -500,6 +500,99 @@ static int test_positioned_cover_auto_height(void)
     return 0;
 }
 
+/* A flex or grid container (`display`) holding `pairs` groups of
+   `before` out-of-flow children (fills 0x100000 + n) and one in-flow
+   position:relative child (fill 0x200000 + group). */
+static char *positioned_paint_page(const char *display, size_t pairs,
+                                   size_t before, size_t *length)
+{
+    size_t capacity = 256 + pairs * (before + 1u) * 48u;
+    char *html = malloc(capacity);
+    if (html == NULL) return NULL;
+    size_t at = (size_t) snprintf(html, capacity,
+        "<!doctype html><style>body{margin:0}"
+        "#c{position:relative;width:400px;display:%s}"
+        "i{position:absolute;left:0;top:0;width:2px;height:2px}"
+        "b{position:relative;width:2px;height:2px}</style><div id=c>",
+        display);
+    for (size_t pair = 0, n = 0; pair < pairs && at < capacity; pair++) {
+        for (size_t k = 0; k < before && at < capacity; k++, n++)
+            at += (size_t) snprintf(html + at, capacity - at,
+                "<i style=background:#%06zx></i>", 0x100000u + n);
+        if (at < capacity)
+            at += (size_t) snprintf(html + at, capacity - at,
+                "<b style=background:#%06zx></b>", 0x200000u + pair);
+    }
+    if (at >= capacity) {
+        free(html);
+        return NULL;
+    }
+    *length = at;
+    return html;
+}
+
+/* Out-of-flow flex and grid children paint in tree order among the items
+   (test_positioned_cover_auto_height) at a cost proportional to the
+   children: the scan for each one's later item does not walk all the later
+   siblings again. Their paint records stop at LAYOUT_DEFERRED_PAINT_LIMIT,
+   past which the rest keep physical order (after the items). */
+static int test_positioned_item_paint_bounded(void)
+{
+    static const struct {
+        const char *display;
+        size_t pairs, before;
+        bool bounded;
+    } cases[] = {
+        {"flex", 1, 3000, false},
+        {"grid", 1, 3000, false},
+        {"flex", 1000, 1, false},
+        {"grid", 1000, 1, false},
+        {"flex", LAYOUT_DEFERRED_PAINT_LIMIT + 76u, 1, true},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        size_t length = 0, children = cases[c].pairs * (cases[c].before + 1u);
+        char *page = positioned_paint_page(cases[c].display, cases[c].pairs,
+                                           cases[c].before, &length);
+        CHECK(page != NULL);
+        Budget budget;
+        budget_init(&budget, 64u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        LayoutDocument layout = {0};
+        CHECK(document_parse(&document, &budget, page, length, 17)
+              && stylesheet_build(&sheet, &budget, &document, 480)
+              && layout_build(&layout, &budget, &document, &sheet, NULL,
+                              NULL, 480));
+        free(page);
+        uint64_t visits = layout.performance.positioned_paint_visits;
+        size_t last = cases[c].pairs * cases[c].before - 1u;
+        size_t first_child = correction_fill_order(&layout, 0x100000u);
+        size_t first_item = correction_fill_order(&layout, 0x200000u);
+        size_t last_child = correction_fill_order(&layout,
+                                                  0x100000u + (uint32_t) last);
+        size_t last_item = correction_fill_order(&layout,
+            0x200000u + (uint32_t) (cases[c].pairs - 1u));
+        bool ordered = first_child < first_item && last_item != SIZE_MAX
+            && last_child != SIZE_MAX
+            && (cases[c].bounded ? last_child > last_item
+                                 : last_child < last_item);
+        if (visits > (uint64_t) children * 4u || !ordered) {
+            fprintf(stderr, "positioned paint %s %zux%zu: visits=%llu "
+                    "first %zu<%zu last %zu %zu\n", cases[c].display,
+                    cases[c].pairs, cases[c].before,
+                    (unsigned long long) visits, first_child, first_item,
+                    last_child, last_item);
+            CHECK(false);
+        }
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+        CHECK(budget.current == 0u && budget_uninstall_lexbor(&budget));
+    }
+    return 0;
+}
+
 /* An absolutely positioned replaced element with auto width and height
    keeps its natural size (or the 300x150 default of canvas and iframe)
    under `inset:0` (CSS 2.1 10.3.8 / 10.6.5): the opposing insets
@@ -1881,6 +1974,8 @@ static int test_layout_corrections(void)
     CHECK(test_table_track_equivalence() == 0);
     puts("test: positioned covers resolve against auto-height blocks");
     CHECK(test_positioned_cover_auto_height() == 0);
+    puts("test: out-of-flow flex and grid children paint at linear cost");
+    CHECK(test_positioned_item_paint_bounded() == 0);
     puts("test: positioned replaced elements keep their size under insets");
     CHECK(test_positioned_replaced_insets() == 0);
     puts("test: fixed table cell widths yield to a narrower table");

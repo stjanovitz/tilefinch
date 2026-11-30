@@ -49,6 +49,18 @@ size_t budget_quickjs_pool_reserved_peak(const BudgetQuickJSPool *pool);
 size_t budget_quickjs_pool_reserved_current(const BudgetQuickJSPool *pool);
 /* Current enforced QuickJS malloc_size (O(1), maintained at alloc/free). */
 size_t budget_quickjs_pool_js_malloc_current(const BudgetQuickJSPool *pool);
+/* Requested bytes of the live blocks allocated since the last
+   budget_quickjs_pool_note_collection (O(1), maintained at alloc/free):
+   the most a collection can find as garbage among blocks allocated since,
+   whatever older blocks were freed meanwhile. */
+size_t budget_quickjs_pool_new_live(const BudgetQuickJSPool *pool);
+/* Allocations (and resizes) since the last collection, freed or not. */
+size_t budget_quickjs_pool_new_allocations(const BudgetQuickJSPool *pool);
+/* Requested bytes freed or trimmed by a shrink since the last collection
+   from blocks that were already live then. */
+size_t budget_quickjs_pool_old_freed(const BudgetQuickJSPool *pool);
+/* Called when a collection ends: every live block becomes old. */
+void budget_quickjs_pool_note_collection(BudgetQuickJSPool *pool);
 /* Asked when an allocation would pass the realm's heap limit: `live` bytes
    are in use and `growth` more are requested against `limit`. Return a
    larger limit to admit the allocation, or 0 to refuse it. Runs inside the

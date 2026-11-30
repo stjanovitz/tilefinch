@@ -377,19 +377,34 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ppsspp_network_check.py)
         set_tests_properties(tilefinch-ppsspp-network-check-tests PROPERTIES
             LABELS "tilefinch;unit;psp;network;tooling" TIMEOUT 10)
+        add_test(NAME tilefinch-ppsspp-shipping-smoke-tests
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ppsspp_shipping_smoke.py)
+        set_tests_properties(tilefinch-ppsspp-shipping-smoke-tests PROPERTIES
+            LABELS "tilefinch;unit;psp;tooling" TIMEOUT 60)
         add_test(NAME tilefinch-input-timeline-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_input_timeline.py)
         set_tests_properties(tilefinch-input-timeline-tests PROPERTIES
             LABELS "tilefinch;unit;input;performance" TIMEOUT 10)
-        add_test(NAME tilefinch-bootstrap-generated-check
-            COMMAND tilefinch_bootstrap_bytecode_generator --check
-                "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap.c"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap_bytecode.c"
-                "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(tilefinch-bootstrap-generated-check PROPERTIES
-            TIMEOUT 30)
+        if(TARGET tilefinch_bootstrap_bytecode_generator)
+            add_test(NAME tilefinch-bootstrap-generated-check
+                COMMAND tilefinch_bootstrap_bytecode_generator --check
+                    "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap.c"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/js_bootstrap_bytecode.c"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(tilefinch-bootstrap-generated-check PROPERTIES
+                TIMEOUT 30)
+            add_test(NAME tilefinch-bootstrap-generator-refusal-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_generator_refusals.py
+                    $<TARGET_FILE:tilefinch_bootstrap_bytecode_generator>
+                    "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}")
+            set_tests_properties(tilefinch-bootstrap-generator-refusal-tests
+                PROPERTIES LABELS "tilefinch;unit;javascript;bootstrap"
+                TIMEOUT 120)
+        endif()
         add_test(NAME tilefinch-bootstrap-verification-cache-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_verification_cache.py)
@@ -1624,6 +1639,54 @@ if(PSP_BROWSER_BUILD_TESTS)
         COMMAND tilefinch-bootstrap-footprint-tests)
     set_tests_properties(tilefinch-bootstrap-footprint-tests PROPERTIES
         LABELS "tilefinch;unit;javascript;budget"
+        TIMEOUT 60)
+
+    # The generated bootstrap compiled outside tilefinch_core, as the
+    # shipping PSP build compiles it and as every other build does
+    # (src/bootstrap/README.md).
+    foreach(copy shipping full)
+        tilefinch_add_test_binary(tilefinch-bootstrap-${copy}-copy-tests
+            tests/test_bootstrap_shipping_copy.c
+            src/generated/js_bootstrap.c
+            src/generated/js_bootstrap_bytecode.c)
+        target_include_directories(tilefinch-bootstrap-${copy}-copy-tests
+            PRIVATE $<TARGET_PROPERTY:tilefinch_core,INCLUDE_DIRECTORIES>)
+        target_link_libraries(tilefinch-bootstrap-${copy}-copy-tests
+            PRIVATE qjs lexbor_static)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(tilefinch-bootstrap-${copy}-copy-tests
+                PRIVATE -Wno-overlength-strings)
+        endif()
+        add_test(NAME tilefinch-bootstrap-${copy}-copy-tests
+            COMMAND tilefinch-bootstrap-${copy}-copy-tests)
+        set_tests_properties(tilefinch-bootstrap-${copy}-copy-tests PROPERTIES
+            LABELS "tilefinch;unit;javascript;bootstrap"
+            TIMEOUT 30)
+    endforeach()
+    target_compile_definitions(tilefinch-bootstrap-shipping-copy-tests
+        PRIVATE TILEFINCH_BOOTSTRAP_SHIPPING_COPY=1)
+
+    # A PSP build cannot pick the shipping copy by hand.
+    add_test(NAME tilefinch-bootstrap-copy-guard-tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_copy_guard.py
+            ${CMAKE_C_COMPILER}
+            "$<JOIN:$<TARGET_PROPERTY:tilefinch_core,INCLUDE_DIRECTORIES>;$<TARGET_PROPERTY:qjs,INTERFACE_INCLUDE_DIRECTORIES>;$<TARGET_PROPERTY:lexbor_static,INTERFACE_INCLUDE_DIRECTORIES>,|>")
+    set_tests_properties(tilefinch-bootstrap-copy-guard-tests PROPERTIES
+        LABELS "tilefinch;unit;javascript;bootstrap"
+        TIMEOUT 60)
+
+    # A realm booted from the shipping copy runs a page that uses every
+    # module with a test-probe region.
+    tilefinch_add_test_binary(tilefinch-bootstrap-shipping-realm-tests
+        tests/test_bootstrap_shipping_realm.c)
+    target_link_libraries(tilefinch-bootstrap-shipping-realm-tests
+        PRIVATE tilefinch_core)
+    add_test(NAME tilefinch-bootstrap-shipping-realm-tests
+        COMMAND tilefinch-bootstrap-shipping-realm-tests)
+    set_tests_properties(tilefinch-bootstrap-shipping-realm-tests PROPERTIES
+        LABELS "tilefinch;unit;javascript;bootstrap"
+        ENVIRONMENT "TILEFINCH_TEST_SCRATCH_DIR=${CMAKE_BINARY_DIR}/test-scratch"
         TIMEOUT 60)
 
     tilefinch_add_test_binary(tilefinch-blob-memory-budget-tests
@@ -3706,7 +3769,7 @@ if(PSP_BROWSER_BUILD_TESTS)
                 psp-browser-lab
                 psp-browser-interactive-lab
                 psp-browser-failure-recovery)
-    if(NOT PSP)
+    if(TARGET tilefinch_bootstrap_bytecode_generator)
         add_dependencies(tilefinch-test-binaries
             tilefinch_bootstrap_bytecode_generator)
     endif()

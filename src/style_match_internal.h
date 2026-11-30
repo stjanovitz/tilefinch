@@ -30,12 +30,27 @@ struct StyleRuleIndexBucket {
     uint32_t representative;
     uint32_t first;
     uint32_t count;
-    /* The bucket's rules that are not shadow-scoped (adopted only by
-       shadow roots) come first, ascending; the scoped ones follow,
-       ascending. An element outside every adopting carrier is planned on
-       the first part alone. Equal to `count` when nothing is scoped. */
+    /* The bucket's rules any element may match come first, ascending.
+       The tail follows, sorted by (tree group, rule index): first the
+       shadow-scoped rules (adopted only by shadow roots; group 0), then
+       the rules of shadow trees' <style>s, tree by tree
+       (Stylesheet.rule_index_groups). An element outside every adopting
+       carrier is planned without the scoped part, and any element only
+       with its own trees' groups (style_shadow_groups_find), since
+       style_shadow_scope_admits refuses every other tree's rules. A
+       component that keeps a <style> in each instance's shadow root
+       repeats its rules once per instance, so this bounds an element's
+       candidates by its own trees instead of the instance count. Equal to
+       `count` when nothing is scoped or grouped. The universal ranges are
+       split alike (Stylesheet.rule_index_universal_unscoped_ends). */
     uint32_t unscoped;
 };
+
+/* A tail sort key packs a rule's tree group above its index, so grouping
+   stops at this many rules (every rule then stays in group 0). */
+#define STYLE_RULE_TREE_GROUP_INDEX_BITS 20u
+#define STYLE_RULE_TREE_GROUP_RULE_LIMIT \
+    (UINT32_C(1) << STYLE_RULE_TREE_GROUP_INDEX_BITS)
 
 #define STYLE_TOKEN_BLOOM_WORDS 2u
 #define STYLE_RELATIONAL_TOKEN_LIMIT 8u

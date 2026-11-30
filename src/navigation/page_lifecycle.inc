@@ -909,6 +909,7 @@ static ScriptRuntime *navigation_create_runtime(
         .stylesheet = stylesheet,
         .viewport = viewport == NULL ? session->viewport : *viewport,
         .execution_policy = session->script_execution_policy,
+        .canvas_2d = session->canvas_2d,
         .maximum_scripts = session->document_scripts_enabled
             ? session->maximum_scripts : 0,
         .maximum_script_bytes = session->document_scripts_enabled

@@ -56,6 +56,7 @@
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
+#include "mbedtls/oid.h"
 #include "mbedtls/rsa.h"
 #include "mbedtls/sha256.h"
 
@@ -260,6 +261,19 @@ static int run_library_selftests(void)
     report_step("mpi_self_test", mbedtls_mpi_self_test(0));
     report_step("rsa_self_test", mbedtls_rsa_self_test(0));
     report_step("ecp_self_test", mbedtls_ecp_self_test(0));
+    /* Certificate parsing needs this curve even though the browser does
+       not offer it in the ClientHello. Test the linked library's OID table
+       and group, not just which macros the selftest was compiled with. */
+    unsigned char curve_oid[] = MBEDTLS_OID_EC_GRP_SECP256K1;
+    mbedtls_asn1_buf oid = {.p = curve_oid, .len = sizeof(curve_oid) - 1u};
+    mbedtls_ecp_group_id id = MBEDTLS_ECP_DP_NONE;
+    mbedtls_ecp_group group;
+    mbedtls_ecp_group_init(&group);
+    int rc = mbedtls_oid_get_ec_grp(&oid, &id);
+    if (rc == 0) rc = id == MBEDTLS_ECP_DP_SECP256K1
+        ? mbedtls_ecp_group_load(&group, id) : -1;
+    mbedtls_ecp_group_free(&group);
+    report_step("x509_secp256k1_curve", rc);
     return failures;
 }
 

@@ -133,6 +133,9 @@
         return shown ? integer + "." + shown : integer;
       };
     class NumberFormat {
+      /* The bound format closes over the formatter: a private field, not a
+         WeakMap entry whose value reaches its key, lets the two be freed. */
+      #format;
       constructor(locales, options = {}) {
         this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
         options = options === undefined ? {} : Object(options);
@@ -317,16 +320,11 @@
       }
       /* ECMA-402: format is an accessor returning a bound function. */
       get format() {
-        let bound = boundFormats.get(this);
-        if (!bound) {
-          bound = (value) => {
-            let text = "";
-            for (const part of this.formatToParts(value)) text += part.value;
-            return text;
-          };
-          boundFormats.set(this, bound);
-        }
-        return bound;
+        return this.#format ??= (value) => {
+          let text = "";
+          for (const part of this.formatToParts(value)) text += part.value;
+          return text;
+        };
       }
       resolvedOptions() {
         const r = this.resolved,
@@ -469,8 +467,7 @@
       },
       dateFields = ["weekday", "year", "month", "day"],
       timeFields = ["hour", "minute", "second"];
-    const boundFormats = new WeakMap(),
-      two = (value) => String(value).padStart(2, "0"),
+    const two = (value) => String(value).padStart(2, "0"),
       named = (names, index, style) =>
         style === "long"
           ? names[index]
@@ -479,6 +476,7 @@
             : names[index].slice(0, 3),
       numeric = (value, style) => (style === "2-digit" ? two(value) : value);
     class DateTimeFormat {
+      #format;
       constructor(locales, options = {}) {
         this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
         options = options || {};
@@ -627,15 +625,10 @@
       /* ECMA-402: format is an accessor returning a function bound to this
          formatter, so `dates.map(formatter.format)` works. */
       get format() {
-        let bound = boundFormats.get(this);
-        if (!bound) {
-          bound = (value) =>
-            this.formatToParts(value)
-              .map((part) => part.value)
-              .join("");
-          boundFormats.set(this, bound);
-        }
-        return bound;
+        return this.#format ??= (value) =>
+          this.formatToParts(value)
+            .map((part) => part.value)
+            .join("");
       }
       resolvedOptions() {
         const result = {

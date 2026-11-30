@@ -20,6 +20,7 @@ bool navigation_init(NavigationSession *session, Budget *budget,
         return false;
     }
     session->window_name->budget = budget;
+    session->device_viewport_height = 272;
     session->stream_delivery.chunk_bytes = 16384;
     session->progressive_preview_lookahead_percent = 50;
     /* A relayout that cost a visible fraction of a second shows its first
@@ -296,6 +297,11 @@ void navigation_arm_next_top_level_heap(NavigationSession *session,
                                         size_t heap_limit)
 {
     if (session != NULL) session->next_top_level_js_heap = heap_limit;
+}
+
+void navigation_arm_next_commit_local(NavigationSession *session, bool armed)
+{
+    if (session != NULL) session->next_commit_local = armed;
 }
 
 uint64_t navigation_begin(NavigationSession *session)
@@ -781,6 +787,10 @@ typedef struct {
     NavigationParserRefusalReason pending_parser_refusal;
     /* When the load preview is (re)built and how deep (preview_policy.h). */
     PreviewPolicy preview_policy;
+    /* The last decision held an extension back for its rest: a pump that
+       feeds nothing asks again, since the rest can end while no bytes
+       arrive (a slow server, a parser waiting for a script). */
+    bool preview_resting;
     bool pre_eof_preview_style_refresh_attempted;
     /* Two slots: a new preview is built and painted at its final address
        while the live one stays scrollable. At most one is live. */

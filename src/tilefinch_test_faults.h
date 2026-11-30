@@ -237,6 +237,10 @@ typedef struct {
        chain, so a page's requests hold worker descriptors as they do on the
        PSP: until their own scheduler is pumped. */
     bool replay_lane_runs_page_hops;
+    /* The next this many scheduler pumps of a replayed response body
+       deliver nothing, as a server that has gone quiet between packets
+       does; one is consumed per body pump. */
+    unsigned replay_quiet_pumps;
     /* The replay lane answers a request for this URL as the worker answers
        one it can never carry (FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED). */
     const char *replay_lane_unsupported_url;

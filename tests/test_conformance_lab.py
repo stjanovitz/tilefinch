@@ -175,6 +175,38 @@ class ConformanceLabTest(unittest.TestCase):
         }
         _, values = self.run_lab(pages, '/top', 'tick 20 33\njs String(window.R)\n')
         self.assertEqual(values, ['rgb(1, 2, 3),123,7,5'])
+    def test_hidden_frame_loads_eager_image_before_reveal(self):
+        # The hidden child must load its own eager image before the parent
+        # reveals it. A separate shown frame is the ordinary load control.
+        child = ('<!doctype html><link rel=stylesheet href=/frame.css>'
+                 '<body><img id=i src=/dot%s.png><script>'
+                 'function report(when){parent.postMessage(["%s",when,'
+                 'getComputedStyle(document.body).backgroundColor,'
+                 'i.naturalWidth,i.naturalHeight].join(),"*")}'
+                 'setTimeout(function(){report(1)},50);'
+                 'setTimeout(function(){report(2)},500)</script></body>')
+        pages = {
+            '/top': ('<!doctype html><body><iframe src=/shown width=300 '
+                     'height=150></iframe><div id=d style=display:none>'
+                     '<iframe src=/hidden width=300 height=150></iframe>'
+                     '</div><script>window.R=[];addEventListener("message",'
+                     'function(e){R.push(e.data);R.sort();'
+                     'if(e.data.startsWith("hidden,1,")&&e.data.endsWith(",9,3"))'
+                     'd.style.display="block"});</script>'
+                     '</body>', HTML),
+            '/shown': (child % ('-shown', 'shown'), HTML),
+            '/hidden': (child % ('-hidden', 'hidden'), HTML),
+            '/frame.css': ('body{background:rgb(1,2,3)}', 'text/css'),
+            '/dot-shown.png': (png(7, 5, (200, 10, 10)), 'image/png'),
+            '/dot-hidden.png': (png(9, 3, (10, 200, 10)), 'image/png'),
+        }
+        _, values = self.run_lab(pages, '/top',
+                                 'tick 30 33\njs R.join("|")\njs d.style.display\n')
+        self.assertEqual(values, ['hidden,1,rgb(1, 2, 3),9,3|'
+                                  'hidden,2,rgb(1, 2, 3),9,3|'
+                                  'shown,1,rgb(1, 2, 3),7,5|'
+                                  'shown,2,rgb(1, 2, 3),7,5', 'block'])
+
     def test_post_message_requires_a_message(self):
         # postMessage() with no arguments throws TypeError from a child
         # frame's parent and from the parent's view of the frame.

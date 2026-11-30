@@ -678,7 +678,10 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
             &initial_load_stopped);
     }
     psp_validation_cancel_after_ms = 0;
-    psp_validation_preview_scroll = 0;
+    /* 1 is spent on the initial load; 2 (the journeys' reader) is for the
+       loads the input script makes after it. */
+    psp_validation_preview_scroll =
+        PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 2) ? 2u : 0u;
     __sync_synchronize();
     bool initial_download_offer = !loaded && psp_offline_store_take_download_offer(
         &browser->offline_store, browser->engine);

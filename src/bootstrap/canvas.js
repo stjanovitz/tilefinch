@@ -17,11 +17,13 @@
      so page script can never call them. Without them (an unexpected
      evaluation path) nothing can be tainted, so unclean sources are not
      drawn. */
-  const nativeSurface = globalThis.__tilefinchCanvasNativeSurface,
+  const canvasLimit = globalThis.__tilefinchCanvasConfiguredLimit,
+    nativeSurface = globalThis.__tilefinchCanvasNativeSurface,
     bitmapSurface = globalThis.__tilefinchCanvasBitmapSurface,
     rasterPattern = globalThis.__tilefinchCanvasRasterPattern,
     originCleanNative = globalThis.__tilefinchCanvasOriginClean,
     pngChecksum = globalThis.__tilefinchCanvasPngChecksum;
+  delete globalThis.__tilefinchCanvasConfiguredLimit;
   delete globalThis.__tilefinchCanvasNativeSurface;
   delete globalThis.__tilefinchCanvasBitmapSurface;
   delete globalThis.__tilefinchCanvasRasterPattern;
@@ -67,10 +69,14 @@
      backing Uint8ClampedArray to the existing script heap, while this
      per-surface ceiling prevents one canvas from consuming the whole PSP
      profile before ordinary script state gets a chance to run. */
-  const pixelByteLimit = 512 * 1024,
+  const pixelByteLimit = canvasLimit?.(2) ?? 512 * 1024,
     pixelLimit = pixelByteLimit / 4,
-    maximumDrawingWidth = 480,
-    maximumDrawingHeight = 272,
+    maximumDrawingWidth = canvasLimit?.(0) ?? 480,
+    maximumDrawingHeight = canvasLimit?.(1) ?? 272,
+    maximumPositiveDrawingWidth = Math.min(maximumDrawingWidth, pixelLimit),
+    maximumPositiveDrawingHeight = Math.min(maximumDrawingHeight, pixelLimit),
+    rectBatchLimit = canvasLimit?.(3) ?? 32,
+    imageBatchLimit = Math.min(16, rectBatchLimit),
     compositeOperations = [
       "", "source-over", "copy", "destination-over", "source-in",
       "source-out", "source-atop", "destination-in", "destination-out",
@@ -103,6 +109,8 @@
           if (held.surface) bitmapSurface(held.surface);
         }) : null,
     pendingCommits = [],
+    //#if TEST_PROBES
+    /* Batching counters for host tests (published below). */
     canvasDiagnostics = {
       rectangleCommands: 0,
       rectangleBatches: 0,
@@ -117,6 +125,7 @@
       shadowCommands: 0,
       surfaceCommits: 0,
     },
+    //#endif
     flushPaintCommands = (state) => {
       const target = state.paintCommands.length ? surfaceTarget(state) : null;
       if (!target) return true;
@@ -135,13 +144,17 @@
         if (failed & (1 << index)) {
           if (state.originClean !== false) fallbackPaintCommand(state, command);
         }
+        //#if TEST_PROBES
         else {
           if (clipped & (1 << index)) canvasDiagnostics.clippedCommands++;
           if (command.kind === 0) canvasDiagnostics.pathRasters++;
           else canvasDiagnostics.textRasters++;
         }
+        //#endif
       }
+      //#if TEST_PROBES
       canvasDiagnostics.paintBatches++;
+      //#endif
       state.paintCommands.length = 0;
       state.paintCommandValues = 0;
       return true;
@@ -168,8 +181,10 @@
         target, state.width, state.height, sources, serialized,
       ));
       if (!outcome) return false;
+      //#if TEST_PROBES
       if (outcome === 2) canvasDiagnostics.clippedCommands++;
       canvasDiagnostics.imageBatches++;
+      //#endif
       state.imageCommands.length = 0;
       state.imageCommandBytes = 0;
       return true;
@@ -186,10 +201,14 @@
         target, state.width, state.height, serialized,
       ));
       if (outcome !== 1) {
+        //#if TEST_PROBES
         if (outcome === 2) canvasDiagnostics.clippedCommands++;
+        //#endif
         return false;
       }
+      //#if TEST_PROBES
       canvasDiagnostics.rectangleBatches++;
+      //#endif
       state.rectCommands.length = 0;
       return true;
     },
@@ -214,7 +233,9 @@
         dirty.bottom,
       );
       if (committed) state.dirty = null;
+      //#if TEST_PROBES
       if (committed) canvasDiagnostics.surfaceCommits++;
+      //#endif
       return !committed;
     },
     flushCanvasSurfaces = (deferredState = null) => {
@@ -288,8 +309,8 @@
       };
       const scale = Math.min(
         1,
-        maximumDrawingWidth / width,
-        maximumDrawingHeight / height,
+        maximumPositiveDrawingWidth / width,
+        maximumPositiveDrawingHeight / height,
         Math.sqrt(pixelLimit / (width * height)),
       );
       return {
@@ -801,8 +822,10 @@
       state.paintCommandValues = Math.min(
         8192, state.paintCommandValues + cost,
       );
+      //#if TEST_PROBES
       canvasDiagnostics.paintCommands++;
       if (command.shadow) canvasDiagnostics.shadowCommands++;
+      //#endif
       return state.paintCommands.length < 16 || flushPaintCommands(state);
     },
     fallbackPaintCommand = (state, command) => {
@@ -2276,11 +2299,13 @@
           red, green, blue, state.fill[3], state.globalAlpha,
           operation,
         ]);
+        //#if TEST_PROBES
         canvasDiagnostics.rectangleCommands++;
-        /* Thirty-two maximum-sized PSP surfaces remain below the native call's
-           all-or-nothing work allowance. This keeps status 2 exceptional and
-           prevents a retained batch from replaying already-blended rects. */
-        if (state.rectCommands.length >= 32 && !flushRectCommands(state)) return;
+        //#endif
+        /* The native batch limit allows every rectangle to paint the whole
+           surface. A clipped, partially blended batch must not be replayed. */
+        if (state.rectCommands.length >= rectBatchLimit &&
+            !flushRectCommands(state)) return;
       }
       scheduleCanvasCommit(state, rect);
     }
@@ -2967,7 +2992,8 @@
         return;
       const operation = rasterOperation(target);
       if (!target.clipPaths.length) {
-        if (target.imageCommands.length >= 16 && !flushImageCommands(target))
+        if (target.imageCommands.length >= imageBatchLimit &&
+            !flushImageCommands(target))
           return;
         const sourceAlreadyQueued = target.imageCommands.some(
           (command) => command.source === retainedSourcePixels,
@@ -2992,7 +3018,9 @@
           clip: [...target.clipRect],
         });
         target.imageCommandBytes += sourceBytes;
+        //#if TEST_PROBES
         canvasDiagnostics.imageCommands++;
+        //#endif
         scheduleCanvasCommit(target, dirty);
         return;
       }
@@ -3005,7 +3033,9 @@
         new Float64Array(target.transform), new Float64Array(target.clipRect),
         serializedClips(target),
       )) {
+        //#if TEST_PROBES
         canvasDiagnostics.imageRasters++;
+        //#endif
         scheduleCanvasCommit(target, dirty);
       }
     }
@@ -3021,7 +3051,8 @@
       return new CanvasGradient("conic", [startAngle, x, y]);
     }
     createPattern(source, repetition) {
-      repetition = repetition === undefined || repetition === ""
+      /* [LegacyNullToEmptyString]: null is the empty string, "repeat". */
+      repetition = repetition == null || repetition === ""
         ? "repeat" : String(repetition);
       if (!["repeat", "repeat-x", "repeat-y", "no-repeat"].includes(repetition))
         throw new DOMException("Invalid pattern repetition", "SyntaxError");
@@ -3424,6 +3455,7 @@
       pixels: state.pixels ? state.pixels.slice().buffer : null,
       originClean: true };
   });
+  //#if TEST_PROBES
   /* Batching counters for host tests (test-probe realms only). */
   if (globalThis.__tilefinchTestProbes)
     defineProperty(globalThis, "__tilefinchCanvasDiagnostics", {
@@ -3433,6 +3465,7 @@
       value: canvasDiagnostics,
       writable: false,
     });
+  //#endif
   publish("__tilefinchCanvasConnected", (root) => {
     /* DOMParser, createHTMLDocument, and ordinary detached construction use
        the same Node wrappers as the live page.  They must remain inert: even

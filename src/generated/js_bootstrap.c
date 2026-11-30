@@ -1,7 +1,7 @@
 /* Generated from src/bootstrap/sources.def. Do not edit. */
 #include "js_runtime_internal.h"
 
-const char browser_bootstrap_cssom[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -200,6 +200,8 @@ const char browser_bootstrap_cssom[] =
     "get transitionsRunning() { return runningTransitions.size; },\n"
     "};\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchTestProbes)\n"
     "Object.defineProperty(globalThis, \"__tilefinchTransitionStats\", {\n"
     "configurable: false,\n"
@@ -207,6 +209,16 @@ const char browser_bootstrap_cssom[] =
     "writable: false,\n"
     "value: transitionStats,\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "let domShared = null;\n"
@@ -2073,12 +2085,13 @@ const char browser_bootstrap_cssom[] =
     "else node.removeAttribute(\"style\");\n"
     "});\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_cssom_length = sizeof(browser_bootstrap_cssom) - 1;
-_Static_assert(sizeof(browser_bootstrap_cssom) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_cssom exceeds strict PSP bootstrap source ceiling");
 
-const char browser_deterministic_clock_bootstrap[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_clock_bootstrap)[] =
     "(() => {\n"
     "\"use strict\";\n"
     "const NativeDate = globalThis.Date,\n"
@@ -2240,11 +2253,12 @@ const char browser_deterministic_clock_bootstrap[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_deterministic_clock_bootstrap_length = sizeof(browser_deterministic_clock_bootstrap) - 1;
-_Static_assert(sizeof(browser_deterministic_clock_bootstrap) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_clock_bootstrap_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_clock_bootstrap)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_clock_bootstrap)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_deterministic_clock_bootstrap exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap)[] =
     "\n"
     "\n"
     "\n"
@@ -2343,7 +2357,13 @@ const char browser_bootstrap[] =
     "elementNonce = __tilefinchRealmGlobal.__tilefinchElementNonce,\n"
     "prepareDynamicSubtree = __tilefinchRealmGlobal.__tilefinchPrepareDynamicSubtree,\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "testProbes = !!__tilefinchRealmGlobal.__tilefinchTestProbes,\n"
+#else
+    "\n"
+#endif
+    "\n"
     "ancestorApply = Reflect.apply,\n"
     "\n"
     "\n"
@@ -2695,7 +2715,13 @@ const char browser_bootstrap[] =
     "let uncaughtReportCount = 0;\n"
     "__tilefinchRealmGlobal.__tilefinchUncaughtErrors = uncaughtErrors;\n"
     "__tilefinchRealmGlobal.__tilefinchUncaughtErrorCount = 0;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) __tilefinchRealmGlobal.__tilefinchLastUncaughtTask = \"\";\n"
+#else
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "const hostConsoleLog = __tilefinchRealmGlobal.__tilefinchConsoleLog;\n"
@@ -2724,6 +2750,8 @@ const char browser_bootstrap[] =
     "stack && stack.indexOf(message) < 0\n"
     "\? message + \"\\n\" + stack\n"
     ": stack || message;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes && !script)\n"
     "__tilefinchRealmGlobal.__tilefinchLastUncaughtTask =\n"
     "\"realm=\" +\n"
@@ -2734,6 +2762,19 @@ const char browser_bootstrap[] =
     "String(activeTaskSequence) +\n"
     "\" context=\" +\n"
     "String(context).slice(0, 64);\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (!script) {\n"
     "if (uncaughtErrors.length >= 16) uncaughtErrors.shift();\n"
     "uncaughtErrors.push(String(context) + \": \" + detail);\n"
@@ -3670,9 +3711,21 @@ const char browser_bootstrap[] =
     "\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "let datasetNameMappings = 0;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "const datasetAttributeOf = (key) => {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "datasetNameMappings++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (/-[a-z]/.test(key)) return null;\n"
     "if (!/[A-Z]/.test(key)) return \"data-\" + key;\n"
     "let name = \"data-\";\n"
@@ -4145,11 +4198,18 @@ const char browser_bootstrap[] =
     "});\n"
     "\n"
     "\n"
-    "\n"
     "const SVGGraphicsElement = SVGElement,\n"
     "SVGGeometryElement = SVGElement,\n"
-    "SVGTextContentElement = SVGElement,\n"
-    "SVGSVGElement = SVGElement;\n"
+    "SVGTextContentElement = SVGElement;\n"
+    "class SVGSVGElement extends SVGElement {\n"
+    "createSVGRect() {\n"
+    "if (!(this instanceof SVGSVGElement) ||\n"
+    "!(this.__handle > 0 || this.__detachedOwner) ||\n"
+    "this.localName !== \"svg\" || this.namespaceURI !== \"http://www.w3.org/2000/svg\")\n"
+    "throw new TypeError(\"SVG root required\");\n"
+    "return new DOMRect();\n"
+    "}\n"
+    "}\n"
     "class HTMLDivElement extends HTMLElement {}\n"
     "class HTMLBodyElement extends HTMLElement {}\n"
     "class HTMLFrameSetElement extends HTMLElement {}\n"
@@ -4178,18 +4238,37 @@ const char browser_bootstrap[] =
     "return type;\n"
     "};\n"
     "domShared.validateFormSubmitter = validateFormSubmitter;\n"
+    "domShared.submitDialog = (form, submitter) => {\n"
+    "if (!form.isConnected) return;\n"
+    "for (let at = form.parentElement, depth = 0; at && depth < ancestorLimit;\n"
+    "at = at.parentElement, depth++) {\n"
+    "if (!(at instanceof HTMLDialogElement)) continue;\n"
+    "\n"
+    "\n"
+    "domShared.closeDialog(at, submitButtonType(submitter) === \"image\"\n"
+    "\? \"0,0\" : submitter\?.getAttribute(\"value\") \?\? undefined);\n"
+    "break;\n"
+    "}\n"
+    "};\n"
+    "const submitForm = (form, submitter) => {\n"
+    "const body = __tilefinchRealmGlobal.__tilefinchSubmissionBody\?.(form, submitter);\n"
+    "if (body === null) return;\n"
+    "if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission\?.(\n"
+    "form, submitter, body)) return;\n"
+    "__tilefinchRealmGlobal.__tilefinchSubmittedBody = body \?\? false;\n"
+    "__tilefinchRealmGlobal.__tilefinchSubmitted = true;\n"
+    "const submitterHandle = submitter\?.__handle || 0;\n"
+    "__tilefinchKeepNodeHandle(form.__handle);\n"
+    "__tilefinchKeepNodeHandle(submitterHandle);\n"
+    "__tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = form.__handle;\n"
+    "__tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = submitterHandle;\n"
+    "};\n"
     "let submittingForms;\n"
     "const weakSetDelete = Function.call.bind(WeakSet.prototype.delete),\n"
     "TrustedWeakSet = WeakSet;\n"
     "class HTMLFormElement extends HTMLElement {\n"
     "submit() {\n"
-    "if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission\?.(this, null)) return;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedBody =\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmissionBody\?.(this, null) \?\? false;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmitted = true;\n"
-    "__tilefinchKeepNodeHandle(this.__handle);\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = this.__handle;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = 0;\n"
+    "submitForm(this, null);\n"
     "}\n"
     "requestSubmit(submitter = null) {\n"
     "validateFormSubmitter(this, submitter);\n"
@@ -4202,17 +4281,7 @@ const char browser_bootstrap[] =
     "const event = trustedEvent(newEvent(\"submit\", {\n"
     "bubbles: true, cancelable: true, submitter,\n"
     "}, \"SubmitEvent\"));\n"
-    "if (dispatchNodeEvent(this, event)) {\n"
-    "if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission\?.(this, submitter))\n"
-    "return;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedBody =\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmissionBody\?.(this, submitter) \?\? false;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmitted = true;\n"
-    "__tilefinchKeepNodeHandle(this.__handle);\n"
-    "__tilefinchKeepNodeHandle(submitter\?.__handle || 0);\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedFormHandle = this.__handle;\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmittedSubmitterHandle = submitter\?.__handle || 0;\n"
-    "}\n"
+    "if (dispatchNodeEvent(this, event)) submitForm(this, submitter);\n"
     "} finally { weakSetDelete(submittingForms, this); }\n"
     "}\n"
     "}\n"
@@ -4939,9 +5008,12 @@ const char browser_bootstrap[] =
     "child = next;\n"
     "}\n"
     "};\n"
+    "\n"
+    "\n"
     "Node.prototype.appendChild = function appendChild(child) {\n"
-    "__tilefinchRealmGlobal.__tilefinchValidatePreInsert\?.(this, child, null);\n"
-    "throw new DOMException(\"Node cannot have children\", \"HierarchyRequestError\");\n"
+    "if (this instanceof Node && this.__handle > 0)\n"
+    "return nativeNodeReceiverDescriptors.appendChild.value.call(this, child);\n"
+    "return domShared.insertUnbackedNode(this, child, null);\n"
     "};\n"
     "const nativeRootNode = __tilefinchRealmGlobal.__tilefinchRootNode;\n"
     "Node.prototype.getRootNode = function getRootNode(options = {}) {\n"
@@ -6496,10 +6568,6 @@ const char browser_bootstrap[] =
     "\n"
     "\n"
     "\n"
-    "const effectClocks = new WeakMap();\n"
-    "__tilefinchRealmGlobal.__tilefinchBindEffectClock = (effect, clock) => {\n"
-    "effectClocks.set(effect, clock);\n"
-    "};\n"
     "const timingNumber = (value, fallback) => {\n"
     "const number = Number(value);\n"
     "return Number.isFinite(number) && number >= 0 \? number : fallback;\n"
@@ -6508,6 +6576,14 @@ const char browser_bootstrap[] =
     "#target;\n"
     "#keyframes;\n"
     "#timing;\n"
+    "\n"
+    "\n"
+    "#clock;\n"
+    "static {\n"
+    "__tilefinchRealmGlobal.__tilefinchBindEffectClock = (effect, clock) => {\n"
+    "if (#clock in Object(effect)) effect.#clock = clock;\n"
+    "};\n"
+    "}\n"
     "constructor(target, keyframes, options) {\n"
     "this.#target = target \?\? null;\n"
     "this.#keyframes = __tilefinchArrayIsArray(keyframes)\n"
@@ -6563,7 +6639,7 @@ const char browser_bootstrap[] =
     "0,\n"
     "timing.delay + activeDuration + timing.endDelay,\n"
     "),\n"
-    "clock = effectClocks.get(this),\n"
+    "clock = this.#clock,\n"
     "localTime = clock \? clock() : null;\n"
     "let progress = null,\n"
     "currentIteration = null;\n"
@@ -6620,7 +6696,8 @@ const char browser_bootstrap[] =
     "if (nodeType === Node.DOCUMENT_FRAGMENT_NODE)\n"
     "return DocumentFragment.prototype;\n"
     "if (namespaceURI === \"http://www.w3.org/2000/svg\")\n"
-    "return SVGElement.prototype;\n"
+    "return tag === \"svg\" || tag.endsWith(\":svg\")\n"
+    "\? SVGSVGElement.prototype : SVGElement.prototype;\n"
     "if (\n"
     "nodeType === Node.ELEMENT_NODE &&\n"
     "namespaceURI !== undefined &&\n"
@@ -7579,7 +7656,8 @@ const char browser_bootstrap[] =
     "return __tilefinchChildren(this.__handle).length;\n"
     "},\n"
     "get src() {\n"
-    "return this.getAttribute(\"src\") || \"\";\n"
+    "const value = this.getAttribute(\"src\");\n"
+    "return value === null \? \"\" : domShared.reflectSourceURL(this, value);\n"
     "},\n"
     "set src(value) {\n"
     "this.setAttribute(\"src\", value);\n"
@@ -7750,12 +7828,16 @@ const char browser_bootstrap[] =
     "},\n"
     "get clientWidth() {\n"
     "if (this === document.documentElement) return innerWidth;\n"
+    "if (!this.isConnected) return 0;\n"
     "const geometry = this.__tilefinchGeometryValue();\n"
     "\n"
     "\n"
     "\n"
     "if (geometry.retained) return geometry.clientWidth;\n"
-    "const style = getComputedStyle(this), width = parseFloat(style.width),\n"
+    "const style = getComputedStyle(this);\n"
+    "if (typeof style.width === \"string\" && style.width.endsWith(\"%\"))\n"
+    "return layoutlessGeometry()(this, geometry, style, \"width\");\n"
+    "const width = parseFloat(style.width),\n"
     "left = parseFloat(style.getPropertyValue(\"padding-left\")) || parseFloat(style.padding) || 0,\n"
     "right = parseFloat(style.getPropertyValue(\"padding-right\")) || parseFloat(style.padding) || 0;\n"
     "if (Number.isFinite(width) && width > 0)\n"
@@ -7764,9 +7846,13 @@ const char browser_bootstrap[] =
     "},\n"
     "get clientHeight() {\n"
     "if (this === document.documentElement) return innerHeight;\n"
+    "if (!this.isConnected) return 0;\n"
     "const geometry = this.__tilefinchGeometryValue();\n"
     "if (geometry.retained) return geometry.clientHeight;\n"
-    "const style = getComputedStyle(this), height = parseFloat(style.height),\n"
+    "const style = getComputedStyle(this);\n"
+    "if (typeof style.height === \"string\" && style.height.endsWith(\"%\"))\n"
+    "return layoutlessGeometry()(this, geometry, style, \"height\");\n"
+    "const height = parseFloat(style.height),\n"
     "top = parseFloat(style.getPropertyValue(\"padding-top\")) || parseFloat(style.padding) || 0,\n"
     "bottom = parseFloat(style.getPropertyValue(\"padding-bottom\")) || parseFloat(style.padding) || 0;\n"
     "if (Number.isFinite(height) && height > 0) return Math.round(height + top + bottom);\n"
@@ -8961,7 +9047,7 @@ const char browser_bootstrap[] =
     "const match = this.attributes.getNamedItem(name);\n"
     "if (!match) return false;\n"
     "nativeNodeReceiverDescriptors.removeAttributeNS.value.call(this,\n"
-    "match.namespaceURI, match.localName, true);\n"
+    "match.namespaceURI, match.localName);\n"
     "return true;\n"
     "}\n"
     "const state = attributeState(this), cachedAttributes = state\?.objects,\n"
@@ -9023,7 +9109,7 @@ const char browser_bootstrap[] =
     "}\n"
     "return result;\n"
     "},\n"
-    "removeAttributeNS(namespace, name, byName = false) {\n"
+    "removeAttributeNS(namespace, name) {\n"
     "namespace = normalizeNamespace(namespace);\n"
     "name = String(name);\n"
     "const values = namespaceAttributes(this), attributes = [...this.attributes],\n"
@@ -9051,10 +9137,9 @@ const char browser_bootstrap[] =
     "if (at >= 0) state.order.splice(at, 1);\n"
     "state.memo = null;\n"
     "}\n"
-    "if (namespace === null)\n"
+    "if (namespace === null) {\n"
     "__tilefinchRealmGlobal.__tilefinchCanvasAttributeChanged\?.(\n"
     "this, removed.localName);\n"
-    "if (namespace === null && byName) {\n"
     "if (name === \"style\" && this.__detachedOwner)\n"
     "__tilefinchRealmGlobal.__tilefinchInvalidateDetachedStyle(this);\n"
     "invalidateInlineEventHandler(this, name);\n"
@@ -9282,7 +9367,8 @@ const char browser_bootstrap[] =
     "dynamicPreparationSuppressed++;\n"
     "connectionReactionsDeferred++;\n"
     "try {\n"
-    "for (const node of nodes) this.appendChild(node);\n"
+    "for (const node of nodes)\n"
+    "nativeNodeReceiverDescriptors.appendChild.value.call(this, node);\n"
     "} finally {\n"
     "connectionReactionsDeferred--;\n"
     "dynamicPreparationSuppressed--;\n"
@@ -9484,7 +9570,7 @@ const char browser_bootstrap[] =
     "item.ownerDocument !== owner ||\n"
     "!__tilefinchInsertBefore(\n"
     "nativeReceiver.__handle, item.__handle, child.__handle)) {\n"
-    "this.insertBefore(item, child);\n"
+    "nativeNodeReceiverDescriptors.insertBefore.value.call(this, item, child);\n"
     "continue;\n"
     "}\n"
     "if (item instanceof HTMLDetailsElement)\n"
@@ -9522,7 +9608,7 @@ const char browser_bootstrap[] =
     "if (!connectionReactionsDeferred) connectInserted(nodes);\n"
     "return node;\n"
     "}\n"
-    "if (!child) return this.appendChild(node);\n"
+    "if (!child) return nativeNodeReceiverDescriptors.appendChild.value.call(this, node);\n"
     "const previousSibling = child.previousSibling;\n"
     "if (!__tilefinchInsertBefore(nativeReceiver.__handle, node.__handle, child.__handle))\n"
     "throw new Error(\"insertBefore failed\");\n"
@@ -9603,6 +9689,8 @@ const char browser_bootstrap[] =
     "return undefined;\n"
     "},\n"
     "});\n"
+    "\n"
+    "domShared.nativeInsertBefore = nativeNodeReceiverDescriptors.insertBefore.value;\n"
     "const internalNodeEvent = {},\n"
     "nodeDispatch = nativeNodeReceiverDescriptors.dispatchEvent.value,\n"
     "\n"
@@ -10159,7 +10247,11 @@ const char browser_bootstrap[] =
     "let shared = false;\n"
     "for (let at = 0; at < sharedLayerPrototypes.length; at++)\n"
     "if (sharedLayerPrototypes[at] === base) shared = true;\n"
-    "if (shared) {\n"
+    "if (base === SVGSVGElement.prototype) {\n"
+    "\n"
+    "setPrototypeOf(base, nativeLayer(SVGElement.prototype));\n"
+    "prototype = base;\n"
+    "} else if (shared) {\n"
     "\n"
     "\n"
     "\n"
@@ -10234,7 +10326,14 @@ const char browser_bootstrap[] =
     "});\n"
     "const nodeIdentity = [\"\", 0, null, 0, false],\n"
     "makeWrapper = __tilefinchMakeWrapper;\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "let wrapperTrace = null;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "function wrap(handle) {\n"
     "if (!handle) return null;\n"
     "const cached = cachedNode(handle);\n"
@@ -10267,7 +10366,14 @@ const char browser_bootstrap[] =
     "mayBeCustom = nodeIdentity[4];\n"
     "\n"
     "if (!ownNamespace && nodeType !== 9 && !heldIn && !wrapperEpochs &&\n"
-    "wrapperTrace === null && weakNodeCache) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "wrapperTrace === null &&\n"
+#else
+    "\n"
+#endif
+    "\n"
+    "weakNodeCache) {\n"
     "const made = makeWrapper(prototype, handle, \"__handle\", classListValue,\n"
     "wrapperListeners, listeners);\n"
     "if (mayBeCustom)\n"
@@ -10286,13 +10392,22 @@ const char browser_bootstrap[] =
     "value: listeners,\n"
     "writable: true,\n"
     "});\n"
-    "const exposed =\n"
-    "wrapperTrace !== null\n"
-    "\? wrapperTrace(\n"
+    "let exposed = node;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "if (wrapperTrace !== null)\n"
+    "exposed = wrapperTrace(\n"
     "node,\n"
     "\"element.\" + String(node.tagName || \"unknown\").toLowerCase(),\n"
-    ")\n"
-    ": node;\n"
+    ");\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -10309,16 +10424,31 @@ const char browser_bootstrap[] =
     "\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchTestProbes)\n"
     "Object.defineProperty(__tilefinchRealmGlobal, \"__tilefinchSetWrapperTrace\", {\n"
     "value: (trace) => {\n"
     "wrapperTrace = typeof trace === \"function\" \? trace : null;\n"
     "},\n"
     "});\n"
+#else
     "\n"
     "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchTestProbes) {\n"
+#else
     "\n"
+#endif
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "Object.defineProperty(Node.prototype, \"__tilefinchHandleLease\", {\n"
     "configurable: true,\n"
     "get() {\n"
@@ -10327,13 +10457,32 @@ const char browser_bootstrap[] =
     "},\n"
     "});\n"
     "__tilefinchRealmGlobal.__tilefinchClearNodeCache = () => {\n"
+#else
     "\n"
     "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (nodeCache) nodeCache.clear();\n"
     "wrapperEpochs ||= new WeakMap();\n"
     "wrapperEpoch++;\n"
     "};\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "Document.prototype.elementsFromPoint = function elementsFromPoint(x, y) {\n"
     "if (arguments.length < 2) throw new TypeError(\"Two coordinates required\");\n"
     "return pointHits(this, x, y);\n"
@@ -11368,8 +11517,15 @@ const char browser_bootstrap[] =
     "let motionInlineHintGeneration = 1,\n"
     "styleSheetGeneration = 1,\n"
     "motionInlineHintCheckedGeneration = 0,\n"
-    "motionInlineHintCached = false,\n"
-    "motionInlineHintScans = 0;\n"
+    "motionInlineHintCached = false;\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "let motionInlineHintScans = 0;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "Object.defineProperty(__tilefinchRealmGlobal, \"__tilefinchStyleSheetGeneration\", {\n"
     "configurable: false,\n"
     "enumerable: false,\n"
@@ -11514,7 +11670,13 @@ const char browser_bootstrap[] =
     "motionInlineHint = () => {\n"
     "if (motionInlineHintCheckedGeneration !== motionInlineHintGeneration) {\n"
     "motionInlineHintCached = false;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "motionInlineHintScans++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "motionInlineHintCached = motionInlineScan();\n"
     "motionInlineHintCheckedGeneration = motionInlineHintGeneration;\n"
     "}\n"
@@ -12062,6 +12224,8 @@ const char browser_bootstrap[] =
     "};\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) {\n"
     "const census = {};\n"
     "Object.defineProperties(census, {\n"
@@ -12079,13 +12243,34 @@ const char browser_bootstrap[] =
     "});\n"
     "__tilefinchRealmGlobal.__tilefinchRootCensus = census;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_length = sizeof(browser_bootstrap) - 1;
-_Static_assert(sizeof(browser_bootstrap) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_platform[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_platform)[] =
     "(() => {\n"
     "const Object = __tilefinchObject;\n"
     "\n"
@@ -12093,7 +12278,8 @@ const char browser_bootstrap_platform[] =
     "\n"
     "const { String, Number, Map, Set, Error, TypeError, RangeError, Node,\n"
     "Document, HTMLDocument, XMLDocument, DocumentType, Element, HTMLElement,\n"
-    "SVGElement, Text, ShadowRoot, NodeList, HTMLCollection, HTMLBodyElement,\n"
+    "SVGElement, SVGSVGElement, Text, CDATASection, Comment, ProcessingInstruction,\n"
+    "ShadowRoot, NodeList, HTMLCollection, HTMLBodyElement,\n"
     "HTMLFrameSetElement, HTMLIFrameElement, HTMLStyleElement, HTMLImageElement,\n"
     "HTMLMediaElement, HTMLAudioElement, HTMLVideoElement, HTMLSourceElement,\n"
     "HTMLFormElement, HTMLInputElement, HTMLButtonElement, HTMLSelectElement,\n"
@@ -13577,6 +13763,15 @@ const char browser_bootstrap_platform[] =
     "},\n"
     "}));\n"
     "__tilefinchRealmGlobal.URL = TilefinchURL;\n"
+    "domShared.reflectSourceURL = (element, value) => {\n"
+    "\n"
+    "if (element.namespaceURI !== \"http://www.w3.org/1999/xhtml\" ||\n"
+    "!/^(\?:audio|embed|frame|iframe|img|input|script|source|track|video)$/\n"
+    ".test(element.localName)) return value;\n"
+    "const text = tilefinchUSVString(value);\n"
+    "try { return new TilefinchURL(text, element.baseURI).href; }\n"
+    "catch { return text; }\n"
+    "};\n"
     "__tilefinchRealmGlobal.URLSearchParams = TilefinchURLSearchParams;\n"
     "if (__tilefinchRealmGlobal.TextEncoder === undefined)\n"
     "__tilefinchRealmGlobal.TextEncoder = class TextEncoder {\n"
@@ -15918,11 +16113,11 @@ const char browser_bootstrap_platform[] =
     "};\n"
     "__tilefinchRealmGlobal.__tilefinchSubmissionBody = (form, submitter) =>\n"
     "formCollections().submissionBody(form, submitter, FormData, URLSearchParams,\n"
-    "fileStates, trustedWeakMapGet, String, domShared.multipartSubmission);\n"
-    "__tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter) =>\n"
-    "formCollections().queueFormSubmission(form, submitter, String, document,\n"
-    "location, HTMLFormElement, HTMLIFrameElement, TilefinchURL,\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmissionBody);\n"
+    "fileStates, trustedWeakMapGet, String, domShared.multipartSubmission,\n"
+    "domShared.submitDialog);\n"
+    "__tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter, body) =>\n"
+    "formCollections().queueFormSubmission(form, submitter, body, String, document,\n"
+    "location, HTMLFormElement, HTMLIFrameElement, TilefinchURL);\n"
     "\n"
     "\n"
     "\n"
@@ -16032,7 +16227,8 @@ const char browser_bootstrap_platform[] =
     "\n"
     "__tilefinchRealmGlobal.__tilefinchSetIndexedDBKeySizeReader = (accept) => {\n"
     "domShared.workerIndexedDB = accept(\n"
-    "(value) => domShared.cryptoKeySize\?.(value), cloneWorkerValueForStorage);\n"
+    "(value) => domShared.cryptoKeySize\?.(value), cloneWorkerValueForStorage,\n"
+    "domShared.scheduleReservedTask);\n"
     "};\n"
     "const cloneErrorTypes = (intrinsics) => ({\n"
     "__proto__: null,\n"
@@ -16787,6 +16983,16 @@ const char browser_bootstrap_platform[] =
     "\? parent.__detachedChildren[at]\n"
     ": null;\n"
     "},\n"
+    "detachedElementIn = (list, at, step) => {\n"
+    "for (; at >= 0 && at < list.length; at += step)\n"
+    "if (list[at].nodeType === Node.ELEMENT_NODE) return list[at];\n"
+    "return null;\n"
+    "},\n"
+    "detachedElementSibling = (node, step) => {\n"
+    "const list = node.__detachedParent\?.__detachedChildren;\n"
+    "return list \? detachedElementIn(list, listIndex(list, node) + step, step)\n"
+    ": null;\n"
+    "},\n"
     "cloneParsedNode = (owner, source, state, depth = 0) => {\n"
     "if (depth > 64 || ++state.nodes > 4096)\n"
     "throw new DOMException(\n"
@@ -16931,12 +17137,21 @@ const char browser_bootstrap_platform[] =
     "return this.__detachedChildren[0] || null;\n"
     "},\n"
     "},\n"
+    "firstElementChild: {\n"
+    "get() { return detachedElementIn(this.__detachedChildren, 0, 1); },\n"
+    "},\n"
     "lastChild: {\n"
     "get() {\n"
     "return (\n"
     "this.__detachedChildren[this.__detachedChildren.length - 1] ||\n"
     "null\n"
     ");\n"
+    "},\n"
+    "},\n"
+    "lastElementChild: {\n"
+    "get() {\n"
+    "const children = this.__detachedChildren;\n"
+    "return detachedElementIn(children, children.length - 1, -1);\n"
     "},\n"
     "},\n"
     "nextSibling: {\n"
@@ -16949,10 +17164,21 @@ const char browser_bootstrap_platform[] =
     "return sibling(this, -1);\n"
     "},\n"
     "},\n"
+    "nextElementSibling: {\n"
+    "get() { return detachedElementSibling(this, 1); },\n"
+    "},\n"
+    "previousElementSibling: {\n"
+    "get() { return detachedElementSibling(this, -1); },\n"
+    "},\n"
+    "childElementCount: {\n"
+    "get() { return this.children.length; },\n"
+    "},\n"
     "textContent: {\n"
     "get() {\n"
     "return this.__detachedChildren\n"
-    ".map((node) => node.textContent)\n"
+    ".map((node) => node.nodeType === Node.COMMENT_NODE ||\n"
+    "node.nodeType === Node.PROCESSING_INSTRUCTION_NODE\n"
+    "\? \"\" : node.textContent)\n"
     ".join(\"\");\n"
     "},\n"
     "set(value) {\n"
@@ -16972,6 +17198,7 @@ const char browser_bootstrap_platform[] =
     "},\n"
     "},\n"
     "innerHTML: {\n"
+    "get() { return domShared.markup(this, false); },\n"
     "set(value) {\n"
     "replaceDetachedHTML(this, value);\n"
     "},\n"
@@ -17271,7 +17498,7 @@ const char browser_bootstrap_platform[] =
     "__tilefinchRealmGlobal.__tilefinchEnsureDetachedDocumentsBootstrap;\n"
     "let detachedDocumentFactory = null;\n"
     "const detachedDocument = (title, xml, suppliedDoctype, namespace,\n"
-    "qualifiedName, initialize) => {\n"
+    "qualifiedName, initialize, contentType) => {\n"
     "if (!detachedDocumentFactory) {\n"
     "ensureDetachedDocumentsBootstrap();\n"
     "const create = __tilefinchRealmGlobal.__tilefinchCreateDetachedDocument;\n"
@@ -17279,7 +17506,9 @@ const char browser_bootstrap_platform[] =
     "detachedDocumentFactory = create({\n"
     "Object, String, Map, TypeError, DOMException, Node, Document,\n"
     "DocumentType, Element, HTMLDocument, XMLDocument, HTMLElement,\n"
-    "HTMLBodyElement, HTMLFrameSetElement, SVGElement, ShadowRoot,\n"
+    "CDATASection, Comment, ProcessingInstruction,\n"
+    "HTMLBodyElement, HTMLFrameSetElement, SVGElement, SVGSVGElement,\n"
+    "ShadowRoot,\n"
     "domShared, secondaryDocumentPrototype, elementPrototype,\n"
     "textPrototype, htmlNamespace, checkElementName, checkQualifiedName,\n"
     "checkDoctypeName, asciiLower, listCopy, listOfType,\n"
@@ -17287,8 +17516,10 @@ const char browser_bootstrap_platform[] =
     "});\n"
     "}\n"
     "return detachedDocumentFactory(title, xml, suppliedDoctype, namespace,\n"
-    "qualifiedName, initialize);\n"
+    "qualifiedName, initialize, contentType);\n"
     "};\n"
+    "domShared.createXMLDocument = (contentType) =>\n"
+    "detachedDocument(undefined, true, null, null, \"\", false, contentType);\n"
     "\n"
     "\n"
     "\n"
@@ -18835,31 +19066,56 @@ const char browser_bootstrap_platform[] =
     "options,\n"
     ");\n"
     "};\n"
-    "let pendingImageDecodes = 0;\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "let pendingImageDecodes = 0, firstImageDecode = null, lastImageDecode = null,\n"
+    "promotingImageDecodes = false;\n"
     "const imageProperty = __tilefinchImageProperty,\n"
     "imageListen = Function.prototype.call.bind(EventTarget.prototype.addEventListener),\n"
-    "imageUnlisten = Function.prototype.call.bind(EventTarget.prototype.removeEventListener);\n"
+    "imageUnlisten = Function.prototype.call.bind(EventTarget.prototype.removeEventListener),\n"
+    "unlinkImageDecode = (waiter) => {\n"
+    "const {previous, next} = waiter;\n"
+    "if (previous) previous.next = next; else firstImageDecode = next;\n"
+    "if (next) next.previous = previous; else lastImageDecode = previous;\n"
+    "waiter.previous = waiter.next = null;\n"
+    "},\n"
+    "promoteImageDecodes = () => {\n"
+    "if (promotingImageDecodes) return;\n"
+    "promotingImageDecodes = true;\n"
+    "try {\n"
+    "\n"
+    "\n"
+    "while (firstImageDecode && pendingImageDecodes < 16)\n"
+    "firstImageDecode.start();\n"
+    "} finally { promotingImageDecodes = false; }\n"
+    "};\n"
     "HTMLImageElement.prototype.decode = function decode() {\n"
     "const image = this;\n"
     "return new Promise((resolve, reject) => {\n"
-    "if (pendingImageDecodes >= 16) {\n"
-    "reject(new DOMException(\n"
-    "\"Too many pending image decodes\", \"QuotaExceededError\"));\n"
-    "return;\n"
-    "}\n"
     "const handle = image.__handle;\n"
-    "pendingImageDecodes++;\n"
-    "let settled = false, polls = 0, ticket = 0;\n"
+    "let settled = false, running = false, polls = 0, ticket = 0,\n"
+    "waiter = null;\n"
     "const finish = (error = null) => {\n"
     "if (settled) return;\n"
     "settled = true;\n"
-    "pendingImageDecodes--;\n"
+    "if (waiter) {\n"
+    "unlinkImageDecode(waiter);\n"
+    "waiter = null;\n"
+    "}\n"
     "if (ticket) {\n"
     "imageProperty(handle, 6, ticket);\n"
     "imageUnlisten(image, \"load\", check);\n"
     "imageUnlisten(image, \"error\", check);\n"
     "}\n"
     "if (error) reject(error); else resolve();\n"
+    "if (running) {\n"
+    "pendingImageDecodes--;\n"
+    "promoteImageDecodes();\n"
+    "}\n"
     "},\n"
     "failed = () => finish(new DOMException(\n"
     "\"The image could not be decoded\", \"EncodingError\")),\n"
@@ -18874,16 +19130,42 @@ const char browser_bootstrap_platform[] =
     "poll = () => {\n"
     "check();\n"
     "if (settled) return;\n"
-    "if (!ticket) {\n"
+    "if (++polls >= 300) { failed(); return; }\n"
+    "if (!__tilefinchRealmGlobal.__tilefinchScheduleTask(poll, 100)) failed();\n"
+    "},\n"
+    "start = () => {\n"
+    "if (waiter) {\n"
+    "unlinkImageDecode(waiter);\n"
+    "waiter = null;\n"
+    "}\n"
+    "running = true;\n"
+    "pendingImageDecodes++;\n"
+    "try { trustedEnqueueMicrotask(poll); } catch (error) { finish(error); }\n"
+    "};\n"
+    "try {\n"
+    "trustedEnqueueMicrotask(() => { try {\n"
+    "check();\n"
+    "if (settled) return;\n"
+    "\n"
     "ticket = imageProperty(handle, 4);\n"
+    "if (ticket < 0) {\n"
+    "ticket = 0;\n"
+    "finish(new DOMException(\n"
+    "\"Too many pending image decodes\", \"QuotaExceededError\"));\n"
+    "return;\n"
+    "}\n"
     "if (!ticket) { failed(); return; }\n"
     "imageListen(image, \"load\", check);\n"
     "imageListen(image, \"error\", check);\n"
+    "if (pendingImageDecodes < 16) start();\n"
+    "else {\n"
+    "waiter = {__proto__: null, previous: lastImageDecode, next: null, start};\n"
+    "if (lastImageDecode) lastImageDecode.next = waiter;\n"
+    "else firstImageDecode = waiter;\n"
+    "lastImageDecode = waiter;\n"
     "}\n"
-    "if (++polls >= 300) { failed(); return; }\n"
-    "if (!__tilefinchRealmGlobal.__tilefinchScheduleTask(poll, 100)) failed();\n"
-    "};\n"
-    "try { trustedEnqueueMicrotask(poll); } catch (error) { finish(error); }\n"
+    "} catch (error) { finish(error); } });\n"
+    "} catch (error) { finish(error); }\n"
     "});\n"
     "};\n"
     "const nativeEventDispatch = {};\n"
@@ -21761,17 +22043,28 @@ const char browser_bootstrap_platform[] =
     "});\n"
     "});\n"
     "};\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchRootCensus)\n"
     "Object.defineProperty(__tilefinchRealmGlobal.__tilefinchRootCensus, \"frameWindows\", {\n"
     "get: () => frames.frameWindowCount(),\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_platform_length = sizeof(browser_bootstrap_platform) - 1;
-_Static_assert(sizeof(browser_bootstrap_platform) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_platform_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_platform)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_platform)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_platform exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_canvas[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_canvas)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -21791,11 +22084,13 @@ const char browser_bootstrap_canvas[] =
     "\n"
     "\n"
     "\n"
-    "const nativeSurface = globalThis.__tilefinchCanvasNativeSurface,\n"
+    "const canvasLimit = globalThis.__tilefinchCanvasConfiguredLimit,\n"
+    "nativeSurface = globalThis.__tilefinchCanvasNativeSurface,\n"
     "bitmapSurface = globalThis.__tilefinchCanvasBitmapSurface,\n"
     "rasterPattern = globalThis.__tilefinchCanvasRasterPattern,\n"
     "originCleanNative = globalThis.__tilefinchCanvasOriginClean,\n"
     "pngChecksum = globalThis.__tilefinchCanvasPngChecksum;\n"
+    "delete globalThis.__tilefinchCanvasConfiguredLimit;\n"
     "delete globalThis.__tilefinchCanvasNativeSurface;\n"
     "delete globalThis.__tilefinchCanvasBitmapSurface;\n"
     "delete globalThis.__tilefinchCanvasRasterPattern;\n"
@@ -21841,10 +22136,14 @@ const char browser_bootstrap_canvas[] =
     "\n"
     "\n"
     "\n"
-    "const pixelByteLimit = 512 * 1024,\n"
+    "const pixelByteLimit = canvasLimit\?.(2) \?\? 512 * 1024,\n"
     "pixelLimit = pixelByteLimit / 4,\n"
-    "maximumDrawingWidth = 480,\n"
-    "maximumDrawingHeight = 272,\n"
+    "maximumDrawingWidth = canvasLimit\?.(0) \?\? 480,\n"
+    "maximumDrawingHeight = canvasLimit\?.(1) \?\? 272,\n"
+    "maximumPositiveDrawingWidth = Math.min(maximumDrawingWidth, pixelLimit),\n"
+    "maximumPositiveDrawingHeight = Math.min(maximumDrawingHeight, pixelLimit),\n"
+    "rectBatchLimit = canvasLimit\?.(3) \?\? 32,\n"
+    "imageBatchLimit = Math.min(16, rectBatchLimit),\n"
     "compositeOperations = [\n"
     "\"\", \"source-over\", \"copy\", \"destination-over\", \"source-in\",\n"
     "\"source-out\", \"source-atop\", \"destination-in\", \"destination-out\",\n"
@@ -21877,6 +22176,9 @@ const char browser_bootstrap_canvas[] =
     "if (held.surface) bitmapSurface(held.surface);\n"
     "}) : null,\n"
     "pendingCommits = [],\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics = {\n"
     "rectangleCommands: 0,\n"
     "rectangleBatches: 0,\n"
@@ -21891,6 +22193,23 @@ const char browser_bootstrap_canvas[] =
     "shadowCommands: 0,\n"
     "surfaceCommits: 0,\n"
     "},\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "flushPaintCommands = (state) => {\n"
     "const target = state.paintCommands.length \? surfaceTarget(state) : null;\n"
     "if (!target) return true;\n"
@@ -21909,13 +22228,29 @@ const char browser_bootstrap_canvas[] =
     "if (failed & (1 << index)) {\n"
     "if (state.originClean !== false) fallbackPaintCommand(state, command);\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "else {\n"
     "if (clipped & (1 << index)) canvasDiagnostics.clippedCommands++;\n"
     "if (command.kind === 0) canvasDiagnostics.pathRasters++;\n"
     "else canvasDiagnostics.textRasters++;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.paintBatches++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "state.paintCommands.length = 0;\n"
     "state.paintCommandValues = 0;\n"
     "return true;\n"
@@ -21942,8 +22277,15 @@ const char browser_bootstrap_canvas[] =
     "target, state.width, state.height, sources, serialized,\n"
     "));\n"
     "if (!outcome) return false;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (outcome === 2) canvasDiagnostics.clippedCommands++;\n"
     "canvasDiagnostics.imageBatches++;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "state.imageCommands.length = 0;\n"
     "state.imageCommandBytes = 0;\n"
     "return true;\n"
@@ -21960,10 +22302,22 @@ const char browser_bootstrap_canvas[] =
     "target, state.width, state.height, serialized,\n"
     "));\n"
     "if (outcome !== 1) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (outcome === 2) canvasDiagnostics.clippedCommands++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "return false;\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.rectangleBatches++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "state.rectCommands.length = 0;\n"
     "return true;\n"
     "},\n"
@@ -21988,7 +22342,13 @@ const char browser_bootstrap_canvas[] =
     "dirty.bottom,\n"
     ");\n"
     "if (committed) state.dirty = null;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (committed) canvasDiagnostics.surfaceCommits++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "return !committed;\n"
     "},\n"
     "flushCanvasSurfaces = (deferredState = null) => {\n"
@@ -22062,8 +22422,8 @@ const char browser_bootstrap_canvas[] =
     "};\n"
     "const scale = Math.min(\n"
     "1,\n"
-    "maximumDrawingWidth / width,\n"
-    "maximumDrawingHeight / height,\n"
+    "maximumPositiveDrawingWidth / width,\n"
+    "maximumPositiveDrawingHeight / height,\n"
     "Math.sqrt(pixelLimit / (width * height)),\n"
     ");\n"
     "return {\n"
@@ -22575,8 +22935,15 @@ const char browser_bootstrap_canvas[] =
     "state.paintCommandValues = Math.min(\n"
     "8192, state.paintCommandValues + cost,\n"
     ");\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.paintCommands++;\n"
     "if (command.shadow) canvasDiagnostics.shadowCommands++;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "return state.paintCommands.length < 16 || flushPaintCommands(state);\n"
     "},\n"
     "fallbackPaintCommand = (state, command) => {\n"
@@ -24050,11 +24417,17 @@ const char browser_bootstrap_canvas[] =
     "red, green, blue, state.fill[3], state.globalAlpha,\n"
     "operation,\n"
     "]);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.rectangleCommands++;\n"
+#else
+    "\n"
+#endif
     "\n"
     "\n"
     "\n"
-    "if (state.rectCommands.length >= 32 && !flushRectCommands(state)) return;\n"
+    "if (state.rectCommands.length >= rectBatchLimit &&\n"
+    "!flushRectCommands(state)) return;\n"
     "}\n"
     "scheduleCanvasCommit(state, rect);\n"
     "}\n"
@@ -24741,7 +25114,8 @@ const char browser_bootstrap_canvas[] =
     "return;\n"
     "const operation = rasterOperation(target);\n"
     "if (!target.clipPaths.length) {\n"
-    "if (target.imageCommands.length >= 16 && !flushImageCommands(target))\n"
+    "if (target.imageCommands.length >= imageBatchLimit &&\n"
+    "!flushImageCommands(target))\n"
     "return;\n"
     "const sourceAlreadyQueued = target.imageCommands.some(\n"
     "(command) => command.source === retainedSourcePixels,\n"
@@ -24766,7 +25140,13 @@ const char browser_bootstrap_canvas[] =
     "clip: [...target.clipRect],\n"
     "});\n"
     "target.imageCommandBytes += sourceBytes;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.imageCommands++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "scheduleCanvasCommit(target, dirty);\n"
     "return;\n"
     "}\n"
@@ -24779,7 +25159,13 @@ const char browser_bootstrap_canvas[] =
     "new Float64Array(target.transform), new Float64Array(target.clipRect),\n"
     "serializedClips(target),\n"
     ")) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "canvasDiagnostics.imageRasters++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "scheduleCanvasCommit(target, dirty);\n"
     "}\n"
     "}\n"
@@ -24795,7 +25181,8 @@ const char browser_bootstrap_canvas[] =
     "return new CanvasGradient(\"conic\", [startAngle, x, y]);\n"
     "}\n"
     "createPattern(source, repetition) {\n"
-    "repetition = repetition === undefined || repetition === \"\"\n"
+    "\n"
+    "repetition = repetition == null || repetition === \"\"\n"
     "\? \"repeat\" : String(repetition);\n"
     "if (![\"repeat\", \"repeat-x\", \"repeat-y\", \"no-repeat\"].includes(repetition))\n"
     "throw new DOMException(\"Invalid pattern repetition\", \"SyntaxError\");\n"
@@ -25199,6 +25586,8 @@ const char browser_bootstrap_canvas[] =
     "originClean: true };\n"
     "});\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchTestProbes)\n"
     "defineProperty(globalThis, \"__tilefinchCanvasDiagnostics\", {\n"
     "__proto__: null,\n"
@@ -25207,6 +25596,17 @@ const char browser_bootstrap_canvas[] =
     "value: canvasDiagnostics,\n"
     "writable: false,\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "publish(\"__tilefinchCanvasConnected\", (root) => {\n"
     "\n"
     "\n"
@@ -25242,12 +25642,13 @@ const char browser_bootstrap_canvas[] =
     "Path2D,\n"
     "});\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_canvas_length = sizeof(browser_bootstrap_canvas) - 1;
-_Static_assert(sizeof(browser_bootstrap_canvas) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_canvas_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_canvas)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_canvas)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_canvas exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_custom_elements[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_custom_elements)[] =
     "(() => {\n"
     "const Object = __tilefinchObject;\n"
     "const trustedEvent =\n"
@@ -27120,11 +27521,12 @@ const char browser_bootstrap_custom_elements[] =
     "};\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_custom_elements_length = sizeof(browser_bootstrap_custom_elements) - 1;
-_Static_assert(sizeof(browser_bootstrap_custom_elements) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_custom_elements_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_custom_elements)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_custom_elements)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_custom_elements exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_compat[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_compat)[] =
     "(() => {\n"
     "const Object = __tilefinchObject;\n"
     "\n"
@@ -27154,7 +27556,13 @@ const char browser_bootstrap_compat[] =
     "trustedRemoveEventListener = Function.call.bind(\n"
     "EventTarget.prototype.removeEventListener),\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "testProbes = !!globalThis.__tilefinchTestProbes,\n"
+#else
+    "\n"
+#endif
+    "\n"
     "TrustedObject = Object,\n"
     "TrustedString = String,\n"
     "\n"
@@ -27539,10 +27947,10 @@ const char browser_bootstrap_compat[] =
     "\n"
     "\n"
     "\n"
-    "const eventStates = new WeakMap(),\n"
-    "eventStateGet = eventStates.get.bind(eventStates),\n"
-    "eventStateSet = eventStates.set.bind(eventStates),\n"
-    "eventState = (event) => {\n"
+    "\n"
+    "\n"
+    "let eventStateGet;\n"
+    "const eventState = (event) => {\n"
     "const state = eventStateGet(event);\n"
     "if (!state) throw new TypeError(\"Illegal invocation\");\n"
     "return state;\n"
@@ -27563,13 +27971,19 @@ const char browser_bootstrap_compat[] =
     "\n"
     "\n"
     "const EventInterface = globalThis.Event = class Event {\n"
+    "#state;\n"
+    "static {\n"
+    "eventStateGet = (event) => event !== null &&\n"
+    "(typeof event === \"object\" || typeof event === \"function\") &&\n"
+    "#state in event \? event.#state : undefined;\n"
+    "}\n"
     "constructor(type, options = {}) {\n"
     "options \?\?= {};\n"
     "if (arguments.length < 1)\n"
     "throw new TypeError(\"Event type is required\");\n"
     "\n"
     "\n"
-    "eventStateSet(this, {\n"
+    "this.#state = {\n"
     "__proto__: null,\n"
     "type: String(type),\n"
     "bubbles: !!options.bubbles,\n"
@@ -27587,7 +28001,7 @@ const char browser_bootstrap_compat[] =
     "passive: false,\n"
     "path: null,\n"
     "trusted: false,\n"
-    "});\n"
+    "};\n"
     "trustedDefineProperty(this, \"isTrusted\", isTrustedDescriptor);\n"
     "}\n"
     "preventDefault() {\n"
@@ -28082,9 +28496,11 @@ const char browser_bootstrap_compat[] =
     "value: progressEventConstructor,\n"
     "},\n"
     "});\n"
-    "const errorEventStates = new WeakMap(),\n"
-    "errorEventState = (event) => {\n"
-    "const state = errorEventStates.get(event);\n"
+    "\n"
+    "\n"
+    "\n"
+    "const errorEventState = (event) => {\n"
+    "const state = eventStateGet(event)\?.errorEvent;\n"
     "if (!state) throw new TypeError(\"Illegal invocation\");\n"
     "return state;\n"
     "};\n"
@@ -28092,13 +28508,13 @@ const char browser_bootstrap_compat[] =
     "constructor(type, options = {}) {\n"
     "options \?\?= {};\n"
     "super(type, options);\n"
-    "errorEventStates.set(this, {\n"
+    "eventState(this).errorEvent = {\n"
     "message: String(options.message || \"\"),\n"
     "filename: String(options.filename || \"\"),\n"
     "lineno: Math.max(0, Math.trunc(Number(options.lineno) || 0)),\n"
     "colno: Math.max(0, Math.trunc(Number(options.colno) || 0)),\n"
     "error: options.error === undefined \? null : options.error,\n"
-    "});\n"
+    "};\n"
     "}\n"
     "get [Symbol.toStringTag]() { return \"ErrorEvent\"; }\n"
     "};\n"
@@ -28127,9 +28543,8 @@ const char browser_bootstrap_compat[] =
     "\n"
     "\n"
     "\n"
-    "const initEventStates = new WeakMap(),\n"
-    "initEventState = (event) => {\n"
-    "const state = initEventStates.get(event);\n"
+    "const initEventState = (event) => {\n"
+    "const state = eventStateGet(event)\?.init;\n"
     "if (!state) throw new TypeError(\"Illegal invocation\");\n"
     "return state;\n"
     "},\n"
@@ -28141,7 +28556,7 @@ const char browser_bootstrap_compat[] =
     "\? fields[name][0]\n"
     ": fields[name][1](value);\n"
     "}\n"
-    "initEventStates.set(event, state);\n"
+    "eventState(event).init = state;\n"
     "return state;\n"
     "},\n"
     "defineInitEvent = (Interface, fields) => {\n"
@@ -28258,9 +28673,9 @@ const char browser_bootstrap_compat[] =
     "if (record.timer) pendingRejections.set(promise, record);\n"
     "},\n"
     "});\n"
-    "const messageEventStates = new WeakMap(),\n"
-    "messageEventStateGet = messageEventStates.get.bind(messageEventStates),\n"
-    "messageEventStateSet = messageEventStates.set.bind(messageEventStates),\n"
+    "const messageEventStateSet = (event, state) => {\n"
+    "eventState(event).message = state;\n"
+    "},\n"
     "trustedIsArray = Array.isArray,\n"
     "messageEventPorts = (ports) => {\n"
     "const result = [];\n"
@@ -28277,7 +28692,7 @@ const char browser_bootstrap_compat[] =
     "return Object.freeze(result);\n"
     "},\n"
     "messageEventState = (event) => {\n"
-    "const state = messageEventStateGet(event);\n"
+    "const state = eventStateGet(event)\?.message;\n"
     "if (!state) throw new TypeError(\"Illegal invocation\");\n"
     "return state;\n"
     "};\n"
@@ -28708,19 +29123,22 @@ const char browser_bootstrap_compat[] =
     "this.querySelector(\"button,input,textarea,select,[tabindex]\") || this;\n"
     "target.focus();\n"
     "};\n"
+    "const closeDialog = domShared.closeDialog = (dialog, value) => {\n"
+    "if (!dialog.open) return;\n"
+    "if (value !== undefined) dialog.returnValue = value;\n"
+    "dialog.removeAttribute(\"open\");\n"
+    "dialog.removeAttribute(\"data-tilefinch-modal\");\n"
+    "dispatchNode(dialog, trustedEvent(browserEvent(EventInterface, \"close\")));\n"
+    "};\n"
     "HTMLDialogElement.prototype.close = function close(value) {\n"
-    "if (!this.open) return;\n"
-    "if (value !== undefined) this.returnValue = value;\n"
-    "this.removeAttribute(\"open\");\n"
-    "this.removeAttribute(\"data-tilefinch-modal\");\n"
-    "dispatchNode(this, trustedEvent(browserEvent(EventInterface, \"close\")));\n"
+    "closeDialog(this, value);\n"
     "};\n"
     "HTMLDialogElement.prototype.requestClose = function requestClose(value) {\n"
     "if (!this.open) return;\n"
     "const event = trustedEvent(\n"
     "browserEvent(EventInterface, \"cancel\", { cancelable: true }),\n"
     ");\n"
-    "if (dispatchNode(this, event)) this.close(value);\n"
+    "if (dispatchNode(this, event)) closeDialog(this, value);\n"
     "};\n"
     "Object.defineProperty(HTMLDetailsElement.prototype, \"open\", Object.getOwnPropertyDescriptor({\n"
     "get open() {\n"
@@ -29726,17 +30144,15 @@ const char browser_bootstrap_compat[] =
     "return true;\n"
     "};\n"
     "globalThis.__tilefinchValidatePreInsert = validatePreInsert;\n"
-    "const genericInsertBefore = function insertBefore(node, child) {\n"
+    "\n"
+    "\n"
+    "const nativeInsertBefore = domShared.nativeInsertBefore,\n"
+    "genericInsertBefore = function insertBefore(node, child) {\n"
     "if (arguments.length < 2)\n"
     "throw new TypeError(\"insertBefore requires two arguments\");\n"
-    "validatePreInsert(this, node, child);\n"
-    "const own = this.insertBefore;\n"
-    "if (typeof own === \"function\" && own !== genericInsertBefore)\n"
-    "return own.call(this, node, child);\n"
-    "throw new DOMException(\n"
-    "\"Node cannot accept children\",\n"
-    "\"HierarchyRequestError\",\n"
-    ");\n"
+    "if (this instanceof Node && this.__handle > 0)\n"
+    "return nativeInsertBefore.call(this, node, child);\n"
+    "return domShared.insertUnbackedNode(this, node, child);\n"
     "};\n"
     "Object.defineProperty(Node.prototype, \"insertBefore\", {\n"
     "configurable: true,\n"
@@ -30057,7 +30473,8 @@ const char browser_bootstrap_compat[] =
     "configurable: true,\n"
     "writable: true,\n"
     "value: function appendChild(node) {\n"
-    "return this.insertBefore(node, null);\n"
+    "validatePreInsert(this, node, null);\n"
+    "return rawDetachedInsert(this, node, null);\n"
     "},\n"
     "},\n"
     "append: { configurable: true, writable: true, value: append },\n"
@@ -30365,6 +30782,10 @@ const char browser_bootstrap_compat[] =
     "makeDoctype,\n"
     "asciiLower,\n"
     "createAttribute: globalThis.__tilefinchCreateAttribute,\n"
+    "createXMLDocument: domShared.createXMLDocument,\n"
+    "xmlBuiltins: [RegExp.prototype.exec, Array.prototype.join,\n"
+    "String.prototype.indexOf, String.prototype.slice,\n"
+    "String.prototype.startsWith, String.fromCodePoint, Number],\n"
     "secondaryDocumentPrototype,\n"
     "htmlDocumentPrototype: HTMLDocument.prototype,\n"
     "xmlDocumentPrototype: XMLDocument.prototype,\n"
@@ -30387,6 +30808,16 @@ const char browser_bootstrap_compat[] =
     "},\n"
     "ensureDocumentsBootstrap = globalThis.__tilefinchEnsureDocumentsBootstrap;\n"
     "let documentBuilder = null;\n"
+    "domShared.insertUnbackedNode = (parent, node, before) => {\n"
+    "\n"
+    "\n"
+    "const inserted = documentBuilder\?.tryInsertDocumentChild(parent, node, before);\n"
+    "if (inserted !== undefined) return inserted;\n"
+    "validatePreInsert(parent, node, before);\n"
+    "if (trustedIsArray(parent.__detachedChildren))\n"
+    "return rawDetachedInsert(parent, node, before);\n"
+    "throw new DOMException(\"Node cannot accept children\", \"HierarchyRequestError\");\n"
+    "};\n"
     "const nativeDocuments = () => {\n"
     "if (documentBuilder) return documentBuilder;\n"
     "ensureDocumentsBootstrap();\n"
@@ -30413,8 +30844,7 @@ const char browser_bootstrap_compat[] =
     "return nativeDocuments().parseNativeHTMLDocument(source);\n"
     "if (mime === \"image/svg+xml\")\n"
     "return nativeDocuments().parseNativeSVGDocument(source, mime);\n"
-    "return nativeDocuments().parseErrorDocument(\n"
-    "mime, \"XML documents are not supported by this browser.\");\n"
+    "return nativeDocuments().parseNativeXMLDocument(source, mime);\n"
     "}\n"
     "};\n"
     "domShared.createHTMLDocument = (title) =>\n"
@@ -31960,10 +32390,12 @@ const char browser_bootstrap_compat[] =
     "peakBytes: 0,\n"
     "waiting: 0,\n"
     "active: 0,\n"
-    "},\n"
-    "networkQueueView = testProbes \? {} : null;\n"
+    "};\n"
     "\n"
-    "if (networkQueueView) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "if (testProbes) {\n"
+    "const networkQueueView = {};\n"
     "for (const key of Object.keys(networkQueueStats))\n"
     "Object.defineProperty(networkQueueView, key, {\n"
     "enumerable: true,\n"
@@ -31976,6 +32408,23 @@ const char browser_bootstrap_compat[] =
     "configurable: false,\n"
     "});\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "globalThis.__tilefinchHostChannel.networkQueueStats = networkQueueStats;\n"
@@ -32271,10 +32720,19 @@ const char browser_bootstrap_compat[] =
     "};\n"
     "};\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) {\n"
     "globalThis.__tilefinchXHRSendCalls = 0;\n"
     "globalThis.__tilefinchXHRLastError = \"\";\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "const responseBrands = new WeakSet(),\n"
     "responseMetadata = new WeakMap(),\n"
     "responseBodyStorage = new TrustedWeakMap(),\n"
@@ -33065,21 +33523,48 @@ const char browser_bootstrap_compat[] =
     "xhrIteratorReturn = Function.call.bind(xhrIteratorPrototype.return);\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "let xhrDiagnosticRecord = null;\n"
     "const xhrDiagnosticAdd = (state, column, value = 1, replace = false) => {\n"
     "if (xhrDiagnosticRecord && state && state.diagnosticSequence)\n"
     "xhrDiagnosticRecord(state.diagnosticSequence, column, value, replace);\n"
-    "},\n"
+    "};\n"
+#else
     "\n"
-    "xhrTracePhase = (state, phase) => {\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
+    "\n"
+    "const xhrTracePhase = (state, phase) => {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (!testProbes) return;\n"
     "state.stateTrace.push(phase);\n"
     "xhrDiagnosticAdd(state, 4, phase, true);\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "};\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes)\n"
     "globalThis.__tilefinchHostChannel.xhrDiagnostics = (recorder) => {\n"
     "xhrDiagnosticRecord = recorder;\n"
     "};\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "const xhrEventHandlerTypes = [\n"
     "\"abort\",\n"
     "\"error\",\n"
@@ -33193,16 +33678,35 @@ const char browser_bootstrap_compat[] =
     "responseText: \"\",\n"
     "responseType: \"\",\n"
     "sent: false,\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "stateTrace: testProbes \? [] : null,\n"
+#else
+    "\n"
+#endif
+    "\n"
     "timeoutId: 0,\n"
     "uploadBytes: 0,\n"
     "uploadComplete: false,\n"
     "uploadStarted: false,\n"
     "url: \"\",\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "diagnosticSequence: 0,\n"
+#else
+    "\n"
+#endif
+    "\n"
     "};\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes)\n"
     "xhrEventTargetState(this).diagnosticState = this.#privateState;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "}\n"
     "get responseType() {\n"
     "return xhrPrivateState(this).responseType;\n"
@@ -33227,7 +33731,13 @@ const char browser_bootstrap_compat[] =
     "}\n"
     "get responseText() {\n"
     "const state = xhrPrivateState(this);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(state, 5);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (state.responseType !== \"\" && state.responseType !== \"text\")\n"
     "throw new DOMException(\n"
     "\"responseText is unavailable for this response type\",\n"
@@ -33267,7 +33777,13 @@ const char browser_bootstrap_compat[] =
     "state.uploadStarted = false;\n"
     "const opening = xhrPublicState(this).readyState !== 1;\n"
     "xhrSetPublic(this, \"readyState\", 1);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) state.stateTrace = [1];\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (opening) xhrEmit(this, \"readystatechange\");\n"
     "}\n"
     "setRequestHeader(name, value) {\n"
@@ -33321,7 +33837,13 @@ const char browser_bootstrap_compat[] =
     "}\n"
     "}\n"
     "xhrSetPublic(this, \"status\", Number(raw.status) || 0);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(state, 1, Number(raw.status) || 0, true);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "xhrSetPublic(this, \"responseURL\", raw.url || state.url);\n"
     "state.responseHeaders = headersFromTransport(raw);\n"
     "xhrSetPublic(this, \"readyState\", 2);\n"
@@ -33358,7 +33880,13 @@ const char browser_bootstrap_compat[] =
     "\? String(raw.body)\n"
     ": decodedText\n"
     ": \"\";\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(state, 3, state.responseText.length, true);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "xhrSetPublic(this, \"readyState\", 3);\n"
     "xhrTracePhase(state, 3);\n"
     "yield [this, \"readystatechange\", 0, 0, false];\n"
@@ -33370,7 +33898,13 @@ const char browser_bootstrap_compat[] =
     "\? supplied.byteLength\n"
     ": new TextEncoder().encode(fallbackBody).byteLength;\n"
     "state.responseBytes = byteLength;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(state, 2, byteLength, true);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "state.responseLengthComputable = true;\n"
     "yield [this, \"progress\", byteLength, byteLength, true];\n"
     "if (state.generation !== generation || state.done) return;\n"
@@ -33426,16 +33960,32 @@ const char browser_bootstrap_compat[] =
     "yield [this, \"load\", byteLength, byteLength, true];\n"
     "if (state.generation !== generation) return;\n"
     "yield [this, \"loadend\", byteLength, byteLength, true];\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (state.generation === generation)\n"
     "xhrDiagnosticAdd(state, 4, 5, true);\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "}\n"
     "_fail(error, type = \"error\", generation) {\n"
     "const state = xhrPrivateState(this);\n"
     "if (state.done || state.generation !== generation) return;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes)\n"
     "globalThis.__tilefinchXHRLastError = String(\n"
     "(error && error.stack) || error || type,\n"
     ");\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "state.sent = false;\n"
     "xhrResetResponse(this);\n"
     "if (!xhrState(this, 4, generation)) return;\n"
@@ -33446,11 +33996,24 @@ const char browser_bootstrap_compat[] =
     "const state = xhrPrivateState(this);\n"
     "if (this.readyState !== 1 || state.sent)\n"
     "throw new DOMException(\"Request is not open\", \"InvalidStateError\");\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) globalThis.__tilefinchXHRSendCalls++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "\n"
     "if (state.method === \"GET\" || state.method === \"HEAD\") body = null;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (xhrDiagnosticRecord)\n"
     "state.diagnosticSequence = xhrDiagnosticRecord(0, 0, 0, false);\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "state.sent = true;\n"
     "state.done = false;\n"
     "const generation = state.generation;\n"
@@ -33582,7 +34145,13 @@ const char browser_bootstrap_compat[] =
     "const state = xhrPrivateState(this);\n"
     "const readyState = this.readyState;\n"
     "if (readyState === 0 || (readyState === 1 && !state.sent)) return;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(state, 4, 7, true);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "state.generation += 1;\n"
     "const generation = state.generation;\n"
     "if (state.timeoutId) domShared.cancelTimer(state.timeoutId);\n"
@@ -33627,6 +34196,8 @@ const char browser_bootstrap_compat[] =
     "configurable: true,\n"
     "value: \"XMLHttpRequest\",\n"
     "});\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes) {\n"
     "globalThis.__tilefinchXHRResponseCount = 0;\n"
     "globalThis.__tilefinchXHRLastStatus = 0;\n"
@@ -33635,6 +34206,17 @@ const char browser_bootstrap_compat[] =
     "globalThis.__tilefinchXHRLastByteLength = 0;\n"
     "globalThis.__tilefinchXHRLastStates = \"\";\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "for (const name of [\n"
     "\"readyState\",\n"
     "\"status\",\n"
@@ -33652,7 +34234,13 @@ const char browser_bootstrap_compat[] =
     "const state = xhrPublicState(this);\n"
     "if (!state) throw new TypeError(\"Illegal invocation\");\n"
     "if (name === \"response\") {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(privateState, 6);\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (privateState.responseType === \"\" ||\n"
     "privateState.responseType === \"text\")\n"
     "return state.readyState === 3 || state.readyState === 4\n"
@@ -33727,11 +34315,21 @@ const char browser_bootstrap_compat[] =
     "total,\n"
     "}),\n"
     ");\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "const state = xhrDiagnosticRecord\n"
     "\? xhrEventTargetState(target).diagnosticState : null;\n"
     "if (type === \"readystatechange\") xhrDiagnosticAdd(state, 7);\n"
     "else if (type === \"progress\") xhrDiagnosticAdd(state, 8);\n"
     "else if (type === \"load\") xhrDiagnosticAdd(state, 9);\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (complete) xhrCheckpointDispatch(target, event, complete);\n"
     "else fileReaderDispatch(target, event);\n"
     "},\n"
@@ -33780,6 +34378,9 @@ const char browser_bootstrap_compat[] =
     "xhrFinishImpl.call(xhr, type, generation),\n"
     "xhrApply = (xhr, raw, generation) => {\n"
     "if (!xhrGenerationCurrent(xhr, generation)) return;\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "const supplied =\n"
     "raw.bodyBytes instanceof ArrayBuffer\n"
     "\? raw.bodyBytes.byteLength\n"
@@ -33790,8 +34391,23 @@ const char browser_bootstrap_compat[] =
     ": supplied !== null\n"
     "\? supplied\n"
     ": new TextEncoder().encode(String(raw.body || \"\")).byteLength;\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "const iterator = xhrApplyImpl.call(xhr, raw, generation),\n"
     "completed = () => {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (testProbes && xhrGenerationCurrent(xhr, generation)\n"
     "&& xhr.readyState === 4 && xhr.status !== 0) {\n"
     "const state = xhrPrivateState(xhr);\n"
@@ -33805,6 +34421,22 @@ const char browser_bootstrap_compat[] =
     "globalThis.__tilefinchXHRLastByteLength = byteLength;\n"
     "globalThis.__tilefinchXHRLastStates = state.stateTrace.join(\".\");\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "};\n"
     "\n"
     "\n"
@@ -33849,11 +34481,25 @@ const char browser_bootstrap_compat[] =
     "},\n"
     "xhrFail = (xhr, error, type = \"error\", generation) => {\n"
     "if (!xhrGenerationCurrent(xhr, generation)) return;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "const previous = testProbes \? globalThis.__tilefinchXHRLastError : \"\";\n"
+#else
+    "\n"
+#endif
+    "\n"
     "xhrFailImpl.call(xhr, error, type, generation);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "xhrDiagnosticAdd(xhrPrivateState(xhr), 4, 6, true);\n"
     "if (testProbes && type !== \"error\")\n"
     "globalThis.__tilefinchXHRLastError = previous;\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "};\n"
     "const constructXHRForWorker = Reflect.construct;\n"
     "trustedDefineProperty(globalThis, \"__tilefinchCreateWorkerXHR\", {\n"
@@ -33967,10 +34613,20 @@ const char browser_bootstrap_compat[] =
     "Object.defineProperty(globalThis.SharedWorker.prototype, Symbol.toStringTag,\n"
     "{ configurable: true, value: \"SharedWorker\" });\n"
     "markXhrNative(globalThis.SharedWorker);\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchRootCensus)\n"
     "Object.defineProperty(globalThis.__tilefinchRootCensus, \"pendingNetwork\", {\n"
     "get: () => pendingNetwork.size,\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -34493,12 +35149,13 @@ const char browser_bootstrap_compat[] =
     "}\n"
     "}\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_compat_length = sizeof(browser_bootstrap_compat) - 1;
-_Static_assert(sizeof(browser_bootstrap_compat) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_compat_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_compat)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_compat)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_compat exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_scheduler[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_scheduler)[] =
     "(() => {\n"
     "const Object = __tilefinchObject;\n"
     "\n"
@@ -34524,8 +35181,16 @@ const char browser_bootstrap_scheduler[] =
     "pageVisible = __tilefinchRealmGlobal.__tilefinchPageVisible,\n"
     "schedulerNow = __tilefinchRealmGlobal.__tilefinchSchedulerNow,\n"
     "createMessageEvent = __tilefinchRealmGlobal.__tilefinchCreateMessageEvent,\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "diagnosticString = String,\n"
     "diagnosticOwnDescriptor = Object.getOwnPropertyDescriptor,\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "timerApply = Reflect.apply,\n"
     "\n"
     "\n"
@@ -34576,6 +35241,8 @@ const char browser_bootstrap_scheduler[] =
     "});\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchTestProbes)\n"
     "Object.defineProperty(__tilefinchRealmGlobal, \"__tilefinchDiagnosticLookup\", {\n"
     "enumerable: false,\n"
@@ -34591,6 +35258,24 @@ const char browser_bootstrap_scheduler[] =
     "return descriptor.value;\n"
     "},\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "const initialSchedulerSample = Number(schedulerNow()),\n"
     "usesSampledClock = Number.isFinite(initialSchedulerSample) &&\n"
     "initialSchedulerSample >= 0;\n"
@@ -34631,7 +35316,7 @@ const char browser_bootstrap_scheduler[] =
     "\n"
     "\n"
     "\n"
-    "reservedLimit = limit + 5;\n"
+    "reservedLimit = limit + 6;\n"
     "\n"
     "\n"
     "\n"
@@ -34673,10 +35358,20 @@ const char browser_bootstrap_scheduler[] =
     "}\n"
     "return now;\n"
     "};\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchRootCensus)\n"
     "Object.defineProperty(__tilefinchRealmGlobal.__tilefinchRootCensus, \"timers\", {\n"
     "get: () => timers.length,\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "function schedule(callback, delay, repeat, args, kind = \"timeout\",\n"
     "reserved = false, owner = 0) {\n"
     "if (typeof callback !== \"function\" ||\n"
@@ -34821,8 +35516,15 @@ const char browser_bootstrap_scheduler[] =
     "domShared.scheduleReservedFrame = (callback) =>\n"
     "schedule(callback, 16, false, EMPTY_TIMER_ARGS, \"animation-frame\", true);\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (__tilefinchRealmGlobal.__tilefinchTestProbes)\n"
     "__tilefinchRealmGlobal.__tilefinchTestDomShared = domShared;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -35971,9 +36673,10 @@ const char browser_bootstrap_scheduler[] =
     "\n"
     "if (proceed) {\n"
     "try {\n"
-    "__tilefinchRealmGlobal.__tilefinchNativeSubmittedBody =\n"
-    "__tilefinchRealmGlobal.__tilefinchSubmissionBody\?.(form, submitter) \?\?\n"
-    "false;\n"
+    "const body = __tilefinchRealmGlobal.__tilefinchSubmissionBody\?.(\n"
+    "form, submitter);\n"
+    "if (body === null) return false;\n"
+    "__tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = body \?\? false;\n"
     "} catch {\n"
     "__tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = false;\n"
     "}\n"
@@ -35981,12 +36684,13 @@ const char browser_bootstrap_scheduler[] =
     "return proceed;\n"
     "};\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_scheduler_length = sizeof(browser_bootstrap_scheduler) - 1;
-_Static_assert(sizeof(browser_bootstrap_scheduler) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_scheduler_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_scheduler)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_scheduler)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_scheduler exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_motion[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_motion)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -36044,7 +36748,10 @@ const char browser_bootstrap_motion[] =
     "observing = false,\n"
     "lifecycleTimer = 0,\n"
     "lifecycleTimerDue = Infinity,\n"
-    "scans = 0,\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "motionScanCount = 0,\n"
     "declarationParses = 0,\n"
     "retainedKeyframes = 0,\n"
     "retainedRules = 0,\n"
@@ -36055,13 +36762,29 @@ const char browser_bootstrap_motion[] =
     "ruleParses = 0,\n"
     "ruleCacheHits = 0,\n"
     "scanYields = 0,\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "scanVersion = 0,\n"
     "scanIterator = null,\n"
     "scanRunning = false,\n"
     "ruleCache = null;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus)\n"
     "Object.defineProperties(globalThis.__tilefinchRootCensus, {\n"
-    "motionScans: { get: () => scans },\n"
+    "motionScans: { get: () => motionScanCount },\n"
     "motionDeclarationParses: { get: () => declarationParses },\n"
     "motionKeyframes: { get: () => retainedKeyframes },\n"
     "motionRules: { get: () => retainedRules },\n"
@@ -36076,6 +36799,26 @@ const char browser_bootstrap_motion[] =
     "transitionSnapshotReads: { get: () => transitionSnapshotReads },\n"
     "transitionDiscoveryVisits: { get: () => transitionDiscoveryVisits },\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "class AnimationEvent extends Event {\n"
     "constructor(type, init = {}) {\n"
@@ -36108,7 +36851,13 @@ const char browser_bootstrap_motion[] =
     "return limit;\n"
     "},\n"
     "declarationMap = function* (text) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "declarationParses++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "const declarations = new Map();\n"
     "for (let at = 0; at < text.length; ) {\n"
     "let end = at,\n"
@@ -36670,7 +37419,13 @@ const char browser_bootstrap_motion[] =
     "matchMedia(\"(prefers-color-scheme: dark)\").matches,\n"
     "].join(\":\"),\n"
     "scan = function* () {\n"
-    "scans++;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "motionScanCount++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "const selectionVersion = scanVersion;\n"
     "let retainedBytes = 0,\n"
     "retainedNodes = 0,\n"
@@ -36697,7 +37452,13 @@ const char browser_bootstrap_motion[] =
     "totalKeyframes, totalRules].join(\":\");\n"
     "let entry = cache.entries.get(root);\n"
     "if (entry\?.input === input) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "ruleCacheHits++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "retainedBytes += entry.bytes;\n"
     "retainedNodes += entry.nodes;\n"
     "retainedStyles += entry.styles;\n"
@@ -36713,7 +37474,13 @@ const char browser_bootstrap_motion[] =
     "styleCount = Math.min(STYLE_LIMIT - retainedStyles, styleNodes.length);\n"
     "retainedStyles += styleCount;\n"
     "entry.styles = styleCount;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "ruleParses++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (nativeMotion) {\n"
     "retainedBytes += boundedUtf8Length(nativeSource);\n"
     "yield* parseRules(nativeSource, 0, nativeSource.length,\n"
@@ -36877,9 +37644,17 @@ const char browser_bootstrap_motion[] =
     "\n"
     "});\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "retainedKeyframes = totalKeyframes;\n"
     "retainedRules = totalRules;\n"
     "matchedElements = candidates.size;\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "return true;\n"
     "},\n"
     "documentHasMotionHint = () => {\n"
@@ -36902,7 +37677,13 @@ const char browser_bootstrap_motion[] =
     "if (!step.value) globalThis.__tilefinchMotionRecheck();\n"
     "return;\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "scanYields++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -36997,8 +37778,15 @@ const char browser_bootstrap_motion[] =
     "state.explicit.filter((name) => !TRANSITION_SAMPLE.includes(name)))\n"
     ": TRANSITION_SAMPLE,\n"
     "transitionSnapshot = (element, names) => {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "transitionSnapshots++;\n"
     "transitionSnapshotReads += names.length;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "try {\n"
     "return globalThis.__tilefinchTransitionSnapshot(element.__handle, names);\n"
     "} catch {\n"
@@ -37292,13 +38080,25 @@ const char browser_bootstrap_motion[] =
     "const found = __tilefinchTransitionDiscover(root.__handle, limit);\n"
     "for (let at = 1; at < found.length; at++)\n"
     "watchTransitionElement(globalThis.__tilefinchWrap(found[at]));\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "transitionDiscoveryVisits += found[0];\n"
+#else
+    "\n"
+#endif
+    "\n"
     "return found[0];\n"
     "}\n"
     "let node = root.firstElementChild, visited = 0, ascents = 0;\n"
     "while (node && visited < limit && ascents < limit) {\n"
     "visited++;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "transitionDiscoveryVisits++;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "if (transitionWatched.has(node) ||\n"
     "__tilefinchTransitionSnapshot(node.__handle, null, true)) {\n"
     "if (root.__tilefinchWebkitTransitionEnd)\n"
@@ -37345,12 +38145,13 @@ const char browser_bootstrap_motion[] =
     "if (transitionCheckQueued) checkTransitions();\n"
     "};\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_motion_length = sizeof(browser_bootstrap_motion) - 1;
-_Static_assert(sizeof(browser_bootstrap_motion) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_motion_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_motion)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_motion)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_motion exceeds strict PSP bootstrap source ceiling");
 
-const char browser_deterministic_scheduler_clock_bootstrap[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_scheduler_clock_bootstrap)[] =
     "(() => {\n"
     "const schedule = globalThis.requestAnimationFrame;\n"
     "let frameKey = NaN,\n"
@@ -37385,11 +38186,12 @@ const char browser_deterministic_scheduler_clock_bootstrap[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_deterministic_scheduler_clock_bootstrap_length = sizeof(browser_deterministic_scheduler_clock_bootstrap) - 1;
-_Static_assert(sizeof(browser_deterministic_scheduler_clock_bootstrap) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_scheduler_clock_bootstrap_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_scheduler_clock_bootstrap)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_scheduler_clock_bootstrap)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_deterministic_scheduler_clock_bootstrap exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_indexeddb[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_indexeddb)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -37402,13 +38204,14 @@ const char browser_bootstrap_indexeddb[] =
     "\n"
     "const privatePublish = claimHooks\?.(),\n"
     "publish = privatePublish || ((name, value) => { globalThis[name] = value; });\n"
-    "let cryptoKeySize, cloneForStorage, workerFactory;\n"
+    "let cryptoKeySize, cloneForStorage, workerFactory, scheduleReservedTask;\n"
     "\n"
     "\n"
     "privatePublish\?.(\"__tilefinchIndexedDBKeySizeReader\",\n"
-    "(read, cloneBounded) => {\n"
+    "(read, cloneBounded, scheduleReserved) => {\n"
     "cryptoKeySize = read;\n"
     "cloneForStorage = cloneBounded;\n"
+    "scheduleReservedTask = scheduleReserved;\n"
     "return (reader, release) => workerFactory(reader, release);\n"
     "});\n"
     "if (globalThis.indexedDB !== undefined) return;\n"
@@ -37428,6 +38231,7 @@ const char browser_bootstrap_indexeddb[] =
     "const RECORD_BYTE_LIMIT = 4 * 1024 * 1024;\n"
     "const BYTE_LIMIT = 16 * 1024 * 1024;\n"
     "const REQUEST_LIMIT = 4096;\n"
+    "const TASK_QUEUE_LIMIT = 8192;\n"
     "const PENDING_REQUEST_LIMIT = 4096;\n"
     "const TRANSACTION_QUEUE_LIMIT = 128;\n"
     "const OPEN_QUEUE_LIMIT = 32;\n"
@@ -37460,9 +38264,61 @@ const char browser_bootstrap_indexeddb[] =
     "delete globalThis.__tilefinchQueueCheckpointContinuation;\n"
     "let activityCloses = [];\n"
     "let activityCloseScheduled = false;\n"
-    "const scheduleDatabaseTask = (callback) => {\n"
-    "const id = intrinsicApply(trustedScheduleTask, globalThis, [callback]);\n"
-    "return id !== 0;\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "let taskHead = null, taskTail = null, taskCount = 0, taskArmed = false;\n"
+    "const armDatabaseTask = () => {\n"
+    "\n"
+    "try {\n"
+    "taskArmed = intrinsicApply(scheduleReservedTask || trustedScheduleTask,\n"
+    "globalThis, [runDatabaseTask, 0]) !== 0;\n"
+    "} catch (_) {\n"
+    "taskArmed = false;\n"
+    "}\n"
+    "\n"
+    "if (!taskArmed && taskHead) try {\n"
+    "intrinsicApply(trustedQueueCheckpointContinuation, globalThis,\n"
+    "[runDatabaseTask]);\n"
+    "taskArmed = true;\n"
+    "} catch (_) {}\n"
+    "return taskArmed;\n"
+    "}, runDatabaseTask = () => {\n"
+    "taskArmed = false;\n"
+    "let failed = false, failure;\n"
+    "\n"
+    "\n"
+    "\n"
+    "for (let task; (task = taskHead);) {\n"
+    "taskHead = task.next;\n"
+    "if (!taskHead) taskTail = null;\n"
+    "taskCount--;\n"
+    "try {\n"
+    "task.callback();\n"
+    "} catch (error) {\n"
+    "if (!failed) failed = true, failure = error;\n"
+    "}\n"
+    "if (!taskHead || taskArmed || armDatabaseTask()) break;\n"
+    "}\n"
+    "if (failed) throw failure;\n"
+    "}, scheduleDatabaseTask = (callback) => {\n"
+    "if (taskCount >= TASK_QUEUE_LIMIT || (!taskArmed && !armDatabaseTask()))\n"
+    "return false;\n"
+    "let task;\n"
+    "try {\n"
+    "task = { __proto__: null, callback, next: null };\n"
+    "} catch (_) {\n"
+    "return false;\n"
+    "}\n"
+    "if (taskTail) taskTail.next = task;\n"
+    "else taskHead = task;\n"
+    "taskTail = task;\n"
+    "taskCount++;\n"
+    "return true;\n"
     "}, closeTransactionActivities = () => {\n"
     "activityCloseScheduled = false;\n"
     "const closing = activityCloses,\n"
@@ -37509,6 +38365,8 @@ const char browser_bootstrap_indexeddb[] =
     "quotaErrors: 0,\n"
     "};\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchTestProbes) {\n"
     "const statsView = {};\n"
     "for (const key of Object.keys(stats))\n"
@@ -37523,6 +38381,23 @@ const char browser_bootstrap_indexeddb[] =
     "configurable: false,\n"
     "});\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "globalThis.__tilefinchHostChannel.indexedDBStats = stats;\n"
     "\n"
@@ -37540,8 +38415,11 @@ const char browser_bootstrap_indexeddb[] =
     "throw fail(\"The value could not be cloned\", \"DataCloneError\");\n"
     "}\n"
     "};\n"
+    "\n"
+    "\n"
+    "\n"
     "const retainedSize = (value, depth = 0, seen = new Set()) => {\n"
-    "if (depth > 8)\n"
+    "if (depth > 65)\n"
     "throw fail(\"The value is nested too deeply\", \"DataCloneError\");\n"
     "if (value === null || value === undefined) return 8;\n"
     "if (typeof value === \"string\") return 16 + value.length * 2;\n"
@@ -37929,7 +38807,8 @@ const char browser_bootstrap_indexeddb[] =
     "globalThis.__tilefinchFinishEventDispatch(event);\n"
     "}\n"
     "};\n"
-    "let idbHandlerState, idbRequestState, idbReader;\n"
+    "let idbHandlerState, idbRequestState, idbReader, settleUpgradeWith,\n"
+    "databaseState;\n"
     "class TilefinchIDBEventTarget extends EventTarget {\n"
     "#handlers = new Map();\n"
     "static {\n"
@@ -38171,7 +39050,7 @@ const char browser_bootstrap_indexeddb[] =
     "};\n"
     "const assertSource = (source) => {\n"
     "const store = storeFor(source), schema = source._schema;\n"
-    "if (source.transaction.db._state.stores.get(store.name) !== store ||\n"
+    "if (databaseState(source.transaction.db).stores.get(store.name) !== store ||\n"
     "(schema && store.indexes.get(schema.name) !== schema))\n"
     "throw fail(\"The store or index has been deleted\", \"InvalidStateError\");\n"
     "};\n"
@@ -38275,6 +39154,23 @@ const char browser_bootstrap_indexeddb[] =
     "};\n"
     "\n"
     "class IDBTransaction extends TilefinchIDBEventTarget {\n"
+    "\n"
+    "\n"
+    "#settle = null;\n"
+    "static {\n"
+    "settleUpgradeWith = (transaction, settle) => {\n"
+    "transaction.#settle = settle;\n"
+    "};\n"
+    "}\n"
+    "_dispatchFinish(type) {\n"
+    "try {\n"
+    "this._dispatch(type);\n"
+    "} finally {\n"
+    "const settle = this.#settle;\n"
+    "this.#settle = null;\n"
+    "settle\?.(type === \"complete\");\n"
+    "}\n"
+    "}\n"
     "constructor(connection, stores, mode = \"readonly\", upgrade = false) {\n"
     "super();\n"
     "this.db = connection;\n"
@@ -38299,7 +39195,7 @@ const char browser_bootstrap_indexeddb[] =
     "this._snapshots = new Map();\n"
     "this._lockedStores = [];\n"
     "this._upgradeSnapshot = null;\n"
-    "const state = connection._state;\n"
+    "const state = databaseState(connection);\n"
     "if (upgrade) {\n"
     "if (\n"
     "state.upgrading ||\n"
@@ -38340,7 +39236,7 @@ const char browser_bootstrap_indexeddb[] =
     "}\n"
     "get objectStoreNames() {\n"
     "return this._objectStoreNames \?\?= nameList(this._upgrade\n"
-    "\? this.db._state.stores.keys() : this._scope);\n"
+    "\? databaseState(this.db).stores.keys() : this._scope);\n"
     "}\n"
     "_storeHandle(store) {\n"
     "const handles = this._storeHandles \?\?= new WeakMap();\n"
@@ -38377,7 +39273,7 @@ const char browser_bootstrap_indexeddb[] =
     "_activate() {\n"
     "if (this._state !== \"pending\") return;\n"
     "this._state = \"active\";\n"
-    "const state = this.db._state;\n"
+    "const state = databaseState(this.db);\n"
     "state.activeTransactions.add(this);\n"
     "if (this.mode === \"readwrite\") {\n"
     "for (const name of this._scope) {\n"
@@ -38443,14 +39339,14 @@ const char browser_bootstrap_indexeddb[] =
     "sequence.operations = [];\n"
     "if (this._abortSequence === sequence) this._abortSequence = null;\n"
     "this._releaseLocks();\n"
-    "this._dispatch(\"abort\");\n"
+    "this._dispatchFinish(\"abort\");\n"
     "}\n"
     "_queueAbortEvent() {\n"
     "if (!this._abortEventPending || this._operationTasks) return;\n"
     "this._abortEventPending = false;\n"
     "const dispatch = () => {\n"
     "this._releaseLocks();\n"
-    "this._dispatch(\"abort\");\n"
+    "this._dispatchFinish(\"abort\");\n"
     "};\n"
     "if (!scheduleDatabaseTask(dispatch)) dispatch();\n"
     "}\n"
@@ -38464,7 +39360,7 @@ const char browser_bootstrap_indexeddb[] =
     "\"Object store is outside transaction scope\",\n"
     "\"NotFoundError\",\n"
     ");\n"
-    "const store = this.db._state.stores.get(name);\n"
+    "const store = databaseState(this.db).stores.get(name);\n"
     "if (!store) throw fail(\"Object store does not exist\", \"NotFoundError\");\n"
     "return this._storeHandle(store);\n"
     "}\n"
@@ -38528,7 +39424,7 @@ const char browser_bootstrap_indexeddb[] =
     "const request = new IDBRequest(cursor || source, this);\n"
     "if (\n"
     "this._state === \"pending\" &&\n"
-    "this.db._state.pendingRequests >= PENDING_REQUEST_LIMIT\n"
+    "databaseState(this.db).pendingRequests >= PENDING_REQUEST_LIMIT\n"
     ")\n"
     "throw fail(\n"
     "\"Pending request queue quota exceeded\",\n"
@@ -38558,7 +39454,7 @@ const char browser_bootstrap_indexeddb[] =
     "this._maybeComplete();\n"
     "};\n"
     "if (this._state === \"pending\") {\n"
-    "this.db._state.pendingRequests++;\n"
+    "databaseState(this.db).pendingRequests++;\n"
     "this._operations.push(run);\n"
     "} else if (!this._scheduleOperation(run)) {\n"
     "this._pending--;\n"
@@ -38575,7 +39471,7 @@ const char browser_bootstrap_indexeddb[] =
     "const request = new IDBRequest(source, this);\n"
     "if (\n"
     "this._state === \"pending\" &&\n"
-    "this.db._state.pendingRequests >= PENDING_REQUEST_LIMIT\n"
+    "databaseState(this.db).pendingRequests >= PENDING_REQUEST_LIMIT\n"
     ")\n"
     "throw fail(\n"
     "\"Pending request queue quota exceeded\",\n"
@@ -38616,7 +39512,7 @@ const char browser_bootstrap_indexeddb[] =
     "cursor._emit();\n"
     "};\n"
     "if (this._state === \"pending\") {\n"
-    "this.db._state.pendingRequests++;\n"
+    "databaseState(this.db).pendingRequests++;\n"
     "this._operations.push(run);\n"
     "} else if (!this._scheduleOperation(run)) {\n"
     "this._pending--;\n"
@@ -38650,7 +39546,7 @@ const char browser_bootstrap_indexeddb[] =
     "if (this._upgrade) void this.objectStoreNames;\n"
     "this._upgradeSnapshot = null;\n"
     "this._releaseLocks();\n"
-    "this._dispatch(\"complete\");\n"
+    "this._dispatchFinish(\"complete\");\n"
     "})) {\n"
     "this._completionScheduled = false;\n"
     "this._abort(fail(\n"
@@ -38667,7 +39563,7 @@ const char browser_bootstrap_indexeddb[] =
     ": fail(String(error), \"AbortError\");\n"
     "if (this._upgradeSnapshot) {\n"
     "this._rolledBackSchema = true;\n"
-    "const before = stateUsage(this.db._state),\n"
+    "const before = stateUsage(databaseState(this.db)),\n"
     "restored = { records: 0, bytes: 0 };\n"
     "for (const store of this._upgradeSnapshot.stores.values()) {\n"
     "restored.records += store.records.size;\n"
@@ -38675,8 +39571,8 @@ const char browser_bootstrap_indexeddb[] =
     "}\n"
     "stats.records += restored.records - before.records;\n"
     "stats.bytes += restored.bytes - before.bytes;\n"
-    "this.db._state.stores = this._upgradeSnapshot.stores;\n"
-    "this.db._state.version = this._upgradeSnapshot.version;\n"
+    "databaseState(this.db).stores = this._upgradeSnapshot.stores;\n"
+    "databaseState(this.db).version = this._upgradeSnapshot.version;\n"
     "this.db._refreshStoreNames();\n"
     "void this.objectStoreNames;\n"
     "} else {\n"
@@ -38695,7 +39591,7 @@ const char browser_bootstrap_indexeddb[] =
     "if (this._operations.length) {\n"
     "const operations = this._operations;\n"
     "this._operations = [];\n"
-    "if (wasPending) this.db._state.pendingRequests -= operations.length;\n"
+    "if (wasPending) databaseState(this.db).pendingRequests -= operations.length;\n"
     "\n"
     "\n"
     "const pending = {operations, cursor: 0, aborting: true,\n"
@@ -38712,7 +39608,7 @@ const char browser_bootstrap_indexeddb[] =
     "this._queueAbortEvent();\n"
     "}\n"
     "_releaseLocks() {\n"
-    "const state = this.db._state;\n"
+    "const state = databaseState(this.db);\n"
     "if (state.upgrading === this) state.upgrading = null;\n"
     "state.activeTransactions.delete(this);\n"
     "for (const name of this._lockedStores) {\n"
@@ -38744,7 +39640,7 @@ const char browser_bootstrap_indexeddb[] =
     "throw fail(\"Transaction is inactive\", \"TransactionInactiveError\");\n"
     "const name = boundedName(value, 128, \"Object store name\");\n"
     "if (name === store.name) return;\n"
-    "const stores = db._state.stores;\n"
+    "const stores = databaseState(db).stores;\n"
     "if (stores.has(name)) throw fail(\"Object store already exists\", \"ConstraintError\");\n"
     "stores.set(name, store);\n"
     "stores.delete(store.name);\n"
@@ -38839,8 +39735,12 @@ const char browser_bootstrap_indexeddb[] =
     "assertSource(this);\n"
     "const tx = this.transaction;\n"
     "tx._checkRequestState(true);\n"
-    "if (!cursor && this._store.keyPath !== null && key !== undefined)\n"
+    "const path = this._store.keyPath, generator = this._store.autoIncrement;\n"
+    "if (!cursor && path !== null && key !== undefined)\n"
     "throw fail(\"Inline keys cannot be supplied separately\", \"DataError\");\n"
+    "\n"
+    "if (!cursor && path === null && key === undefined && !generator)\n"
+    "throw fail(\"A key is required\", \"DataError\");\n"
     "const copiedKey = key === undefined \? undefined : cloneKey(validateKey(key));\n"
     "\n"
     "\n"
@@ -38876,8 +39776,23 @@ const char browser_bootstrap_indexeddb[] =
     "cursor,\n"
     ");\n"
     "const copied = storageCopy.value;\n"
-    "if (!cursor && Array.isArray(this._store.keyPath))\n"
-    "validateKey(keyAtPath(copied, this._store.keyPath));\n"
+    "if (!cursor && path !== null) {\n"
+    "const inline = keyAtPath(copied, path);\n"
+    "if (inline !== undefined) validateKey(inline);\n"
+    "else if (!generator) throw fail(\"A key is required\", \"DataError\");\n"
+    "else {\n"
+    "\n"
+    "\n"
+    "const parts = String(path).split(\".\");\n"
+    "let at = copied;\n"
+    "for (let index = 0; at !== undefined && index < parts.length; index++) {\n"
+    "if (at === null || typeof at !== \"object\")\n"
+    "throw fail(\"The generated key could not be injected\", \"DataError\");\n"
+    "at = index + 1 < parts.length && Object.hasOwn(at, parts[index])\n"
+    "\? at[parts[index]] : undefined;\n"
+    "}\n"
+    "}\n"
+    "}\n"
     "if (cursor && this._store.keyPath !== null &&\n"
     "compareKeys(validateKey(keyAtPath(copied, this._store.keyPath)), copiedKey) !== 0)\n"
     "throw fail(\"The cursor key cannot change\", \"DataError\");\n"
@@ -39002,7 +39917,7 @@ const char browser_bootstrap_indexeddb[] =
     "if (tx._pending >= REQUEST_LIMIT || !tx._scheduleOperation(() => {\n"
     "tx._pending--;\n"
     "if (tx._state === \"finished\") return;\n"
-    "if (tx.db._state.stores.get(store.name) === store &&\n"
+    "if (databaseState(tx.db).stores.get(store.name) === store &&\n"
     "store.indexes.get(schema.name) === schema) {\n"
     "try {\n"
     "const seen = new Set();\n"
@@ -39145,7 +40060,6 @@ const char browser_bootstrap_indexeddb[] =
     "this._continued = false;\n"
     "this._finished = false;\n"
     "this._generation = 0;\n"
-    "this._sync();\n"
     "}\n"
     "_sync() {\n"
     "const entry = this._entries[this._position];\n"
@@ -39177,7 +40091,15 @@ const char browser_bootstrap_indexeddb[] =
     "this._finish();\n"
     "return;\n"
     "}\n"
+    "\n"
+    "\n"
+    "try {\n"
     "this._sync();\n"
+    "} catch (error) {\n"
+    "abortOnIDBRequestError(this._transaction, this.request, error);\n"
+    "this._finish();\n"
+    "return;\n"
+    "}\n"
     "if (succeedIDBRequest(this.request, this)) {\n"
     "this._transaction._abort(fail(\n"
     "\"A cursor success handler threw an exception\",\n"
@@ -39331,7 +40253,7 @@ const char browser_bootstrap_indexeddb[] =
     "\n"
     "const finishIDBClose = (database) => {\n"
     "if (!database._closed) return;\n"
-    "const state = database._state;\n"
+    "const state = databaseState(database);\n"
     "if (state.upgrading && state.upgrading.db === database) return;\n"
     "for (const transaction of state.activeTransactions)\n"
     "if (transaction.db === database) return;\n"
@@ -39352,12 +40274,17 @@ const char browser_bootstrap_indexeddb[] =
     "throw fail(\"Transaction is inactive\", \"TransactionInactiveError\");\n"
     "};\n"
     "class IDBDatabase extends TilefinchIDBEventTarget {\n"
-    "#reader;\n"
-    "static { idbReader = (database) => database.#reader; }\n"
+    "\n"
+    "\n"
+    "#reader; #state;\n"
+    "static {\n"
+    "idbReader = (database) => database.#reader;\n"
+    "databaseState = (database) => database.#state;\n"
+    "}\n"
     "constructor(state, reader) {\n"
     "super();\n"
     "this.#reader = reader;\n"
-    "this._state = state;\n"
+    "this.#state = state;\n"
     "this.name = state.name;\n"
     "this.version = state.version;\n"
     "this.onabort = null;\n"
@@ -39369,7 +40296,7 @@ const char browser_bootstrap_indexeddb[] =
     "state.connections.add(this);\n"
     "}\n"
     "get objectStoreNames() {\n"
-    "return this._objectStoreNames \?\?= nameList(this._state.stores.keys());\n"
+    "return this._objectStoreNames \?\?= nameList(this.#state.stores.keys());\n"
     "}\n"
     "_refreshStoreNames() {\n"
     "this._objectStoreNames = null;\n"
@@ -39378,9 +40305,9 @@ const char browser_bootstrap_indexeddb[] =
     "createObjectStore(name, options = {}) {\n"
     "assertUpgradeActive(this._upgradeTransaction, \"Object stores can only be created during upgrade\");\n"
     "name = boundedName(name, 128, \"Object store name\");\n"
-    "if (this._state.stores.has(name))\n"
+    "if (this.#state.stores.has(name))\n"
     "throw fail(\"Object store already exists\", \"ConstraintError\");\n"
-    "if (this._state.stores.size >= STORE_LIMIT)\n"
+    "if (this.#state.stores.size >= STORE_LIMIT)\n"
     "throw fail(\"Object store quota exceeded\", \"QuotaExceededError\");\n"
     "const store = {\n"
     "name,\n"
@@ -39395,19 +40322,19 @@ const char browser_bootstrap_indexeddb[] =
     "bytes: 0,\n"
     "revision: 0,\n"
     "};\n"
-    "this._state.stores.set(name, store);\n"
+    "this.#state.stores.set(name, store);\n"
     "this._refreshStoreNames();\n"
     "return this._upgradeTransaction._storeHandle(store);\n"
     "}\n"
     "deleteObjectStore(name) {\n"
     "assertUpgradeActive(this._upgradeTransaction, \"Object stores can only be deleted during upgrade\");\n"
     "name = boundedName(name, 128, \"Object store name\");\n"
-    "const store = this._state.stores.get(name);\n"
+    "const store = this.#state.stores.get(name);\n"
     "if (!store) throw fail(\"Object store does not exist\", \"NotFoundError\");\n"
     "stats.records -= store.records.size;\n"
     "stats.bytes -= store.bytes;\n"
     "store.deleted = true;\n"
-    "this._state.stores.delete(name);\n"
+    "this.#state.stores.delete(name);\n"
     "this._refreshStoreNames();\n"
     "}\n"
     "transaction(storeNames, mode = \"readonly\") {\n"
@@ -39422,7 +40349,7 @@ const char browser_bootstrap_indexeddb[] =
     ");\n"
     "if (\n"
     "!boundedStores.length ||\n"
-    "boundedStores.some((name) => !this._state.stores.has(name))\n"
+    "boundedStores.some((name) => !this.#state.stores.has(name))\n"
     ")\n"
     "throw fail(\"Object store does not exist\", \"NotFoundError\");\n"
     "const normalizedMode = String(mode);\n"
@@ -39589,23 +40516,22 @@ const char browser_bootstrap_indexeddb[] =
     "state.version = connection.version = requested;\n"
     "connection._upgradeTransaction = transaction;\n"
     "prepareIDBUpgradeRequest(request, connection, transaction);\n"
-    "addListener(transaction, \"complete\", () => {\n"
+    "settleUpgradeWith(transaction, (completed) => {\n"
     "connection._upgradeTransaction = null;\n"
     "setIDBRequestTransaction(request, null);\n"
-    "if (connection._closed) {\n"
+    "if (completed && !connection._closed) {\n"
+    "succeedIDBRequest(request, connection, true);\n"
+    "finishOpen(false);\n"
+    "return;\n"
+    "}\n"
     "resetIDBRequest(request);\n"
+    "if (completed) {\n"
     "failIDBRequest(request,\n"
     "fail(\"Database connection was closed\", \"AbortError\"));\n"
-    "} else {\n"
-    "succeedIDBRequest(request, connection, true);\n"
-    "}\n"
     "finishOpen(false);\n"
-    "});\n"
-    "addListener(transaction, \"abort\", () => {\n"
+    "return;\n"
+    "}\n"
     "connection.version = oldVersion;\n"
-    "connection._upgradeTransaction = null;\n"
-    "setIDBRequestTransaction(request, null);\n"
-    "resetIDBRequest(request);\n"
     "connection.close();\n"
     "\n"
     "\n"
@@ -39685,8 +40611,8 @@ const char browser_bootstrap_indexeddb[] =
     "globalThis.indexedDB = new IDBFactory();\n"
     "publish(\"__tilefinchAbortIndexedDBForWorker\", (database) => {\n"
     "if (!(database instanceof IDBDatabase)\n"
-    "|| !database._state.connections.has(database)) return false;\n"
-    "const state = database._state,\n"
+    "|| !databaseState(database).connections.has(database)) return false;\n"
+    "const state = databaseState(database),\n"
     "cancellation = fail(\"Worker is terminated\", \"AbortError\");\n"
     "if (state.upgrading && state.upgrading.db === database)\n"
     "state.upgrading._abort(cancellation);\n"
@@ -39700,12 +40626,13 @@ const char browser_bootstrap_indexeddb[] =
     "return true;\n"
     "});\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_indexeddb_length = sizeof(browser_bootstrap_indexeddb) - 1;
-_Static_assert(sizeof(browser_bootstrap_indexeddb) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_indexeddb_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_indexeddb)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_indexeddb)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_indexeddb exceeds strict PSP bootstrap source ceiling");
 
-const char browser_deterministic_replay_surface_bootstrap[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_replay_surface_bootstrap)[] =
     "(() => {\n"
     "\"use strict\";\n"
     "\n"
@@ -39755,11 +40682,12 @@ const char browser_deterministic_replay_surface_bootstrap[] =
     "delete globalThis.__tilefinchDeterministicDateFacade;\n"
     "})();\n"
     "";
-const size_t browser_deterministic_replay_surface_bootstrap_length = sizeof(browser_deterministic_replay_surface_bootstrap) - 1;
-_Static_assert(sizeof(browser_deterministic_replay_surface_bootstrap) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_replay_surface_bootstrap_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_replay_surface_bootstrap)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_deterministic_replay_surface_bootstrap)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_deterministic_replay_surface_bootstrap exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_hardening[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_hardening)[] =
     "(() => {\n"
     "const nativeOwnKeys = Reflect.ownKeys,\n"
     "ownPropertyNames = Object.getOwnPropertyNames,\n"
@@ -39770,7 +40698,13 @@ const char browser_bootstrap_hardening[] =
     "freeze = Object.freeze;\n"
     "\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "deleteProperty(globalThis, \"__tilefinchTestProbes\");\n"
+#else
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -40213,12 +41147,13 @@ const char browser_bootstrap_hardening[] =
     "value: reflectedOwnPropertyDescriptors,\n"
     "});\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_hardening_length = sizeof(browser_bootstrap_hardening) - 1;
-_Static_assert(sizeof(browser_bootstrap_hardening) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_hardening_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_hardening)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_hardening)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_hardening exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_streams[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_streams)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -41449,11 +42384,12 @@ const char browser_bootstrap_streams[] =
     "}\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_streams_length = sizeof(browser_bootstrap_streams) - 1;
-_Static_assert(sizeof(browser_bootstrap_streams) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_streams_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_streams)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_streams)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_streams exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_game_audio[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -42014,11 +42950,12 @@ const char browser_bootstrap_game_audio[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_game_audio_length = sizeof(browser_bootstrap_game_audio) - 1;
-_Static_assert(sizeof(browser_bootstrap_game_audio) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_game_audio exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_webgl[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl)[] =
     "(() => {\n"
     "\"use strict\";\n"
     "\n"
@@ -42158,6 +43095,11 @@ const char browser_bootstrap_webgl[] =
     "sourcePacketMisses: 0,\n"
     "sourcePacketIndexHits: 0,\n"
     "sourcePacketIndexMisses: 0,\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "profileDrawPhases: false,\n"
     "profileDraws: 0,\n"
     "profileBasicMs: 0,\n"
@@ -42172,6 +43114,23 @@ const char browser_bootstrap_webgl[] =
     "profileWireStateMs: 0,\n"
     "profileWireInstancesMs: 0,\n"
     "profileWireRetainMs: 0,\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "},\n"
     "\n"
     "\n"
@@ -45891,9 +46850,17 @@ const char browser_bootstrap_webgl[] =
     "instanceColor, instanceTransform, matrix, uniformColor,\n"
     "candidateSources, vertices, drawPlan, material = null,\n"
     "normal = null) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "const profile = diagnostics.profileDrawPhases;\n"
     "let profileAt = profile \? performance.now() : 0,\n"
     "profilePackStarted = profileAt;\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -45904,12 +46871,23 @@ const char browser_bootstrap_webgl[] =
     "&& vertices <= MAX_VERTICES - this._queuedVertices;\n"
     "const tail = directCurrent \? false : this._selectCommandTail(\n"
     "candidateSources, textureSnapshot, vertices);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileQueueAdmissionMs += now - profileAt;\n"
     "profileAt = now;\n"
     "profilePackStarted = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (tail === null) return false;\n"
     "this._touchRepeatedCommandState();\n"
     "if (tail) {\n"
@@ -45966,8 +46944,15 @@ const char browser_bootstrap_webgl[] =
     "this._tailCommands.push(command);\n"
     "this._retainCommandInputs(\n"
     "true, candidateSources, textureSnapshot, vertices);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile)\n"
     "diagnostics.profileWirePackMs += performance.now() - profilePackStarted;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "return true;\n"
     "}\n"
     "const commandAt = this._commands.length,\n"
@@ -46037,18 +47022,38 @@ const char browser_bootstrap_webgl[] =
     "sources, null, texcoord\?.enabled \? texcoord.buffer\?._data : null);\n"
     "wireI32[base + 26] = this._textureIndex(textures, textureSnapshot);\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileWireSourcesMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "wireF32.set(matrix, base + 44);\n"
     "wireF32.set(uniformColor, base + 60);\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileWireStateMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "wireI32[base + 65] = index\?.generation || 0;\n"
     "wireI32[base + 68] = position\?.enabled\n"
     "\? position.buffer\?._generation || 0 : 0;\n"
@@ -46097,11 +47102,21 @@ const char browser_bootstrap_webgl[] =
     "drawPlan.commandPacketMask = packetMask >>> 0;\n"
     "}\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileWireInstancesMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (candidateSources === null) this._queuedVertices += vertices;\n"
     "else this._retainCommandInputs(\n"
     "false, candidateSources, textureSnapshot, vertices);\n"
@@ -46141,11 +47156,21 @@ const char browser_bootstrap_webgl[] =
     "this._captureRepeatedCommand(record);\n"
     "}\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileWireRetainMs += now - profileAt;\n"
     "diagnostics.profileWirePackMs += now - profilePackStarted;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "return true;\n"
     "}\n"
     "\n"
@@ -48032,8 +49057,15 @@ const char browser_bootstrap_webgl[] =
     "return true;\n"
     "}\n"
     "_draw(mode, first, count, index = null, instanceCount = 1) {\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "const profile = diagnostics.profileDrawPhases;\n"
     "let profileAt = profile \? performance.now() : 0;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (!this._program\?._linked) { this._setError(constants.INVALID_OPERATION); return; }\n"
     "if (!Number.isInteger(mode) || mode < constants.POINTS\n"
     "|| mode > constants.TRIANGLE_FAN) {\n"
@@ -48179,6 +49211,8 @@ const char browser_bootstrap_webgl[] =
     "if (translation.usesTexture && !this._texture\?._pixels) {\n"
     "this._setError(constants.INVALID_OPERATION); return;\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileBasicMs += now - profileAt;\n"
@@ -48194,6 +49228,24 @@ const char browser_bootstrap_webgl[] =
     "diagnostics.profileRangesMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "\n"
     "\n"
@@ -48231,11 +49283,21 @@ const char browser_bootstrap_webgl[] =
     "for (let component = 0; component < 4; component++)\n"
     "uniformColor[component] *= color\?.constant\?.[component] \?\? 1;\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profilePrepareMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "if (split \? !this._enqueueSplitDraw(\n"
     "mode, first, count, index, position, color, texcoord,\n"
     "textureSnapshot, instanceCount, instanceMatrix, instanceColor,\n"
@@ -48246,21 +49308,40 @@ const char browser_bootstrap_webgl[] =
     "textureSnapshot, instanceCount, instanceMatrix, instanceColor,\n"
     "instanceTransform, program._combinedMatrix, uniformColor,\n"
     "null, count * instanceCount, cachedPlan, material, normal)) return;\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "const now = performance.now();\n"
     "diagnostics.profileEnqueueMs += now - profileAt;\n"
     "profileAt = now;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "diagnostics.drawCalls++;\n"
     "diagnostics.vertices += count * instanceCount; this._schedule();\n"
     "if (instanceCount > 1) {\n"
     "diagnostics.instancedDrawCalls++;\n"
     "diagnostics.instances += instanceCount;\n"
     "}\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (profile) {\n"
     "diagnostics.profileFinishMs += performance.now() - profileAt;\n"
     "diagnostics.profileDraws++;\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "}\n"
     "drawArrays(mode, first, count) { this._draw(mode, Number(first), Number(count)); }\n"
     "_drawElements(mode, count, type, offset, instanceCount = 1) {\n"
@@ -48566,15 +49647,30 @@ const char browser_bootstrap_webgl[] =
     "} catch {\n"
     "\n"
     "}\n"
+    "\n"
+    "\n"
+    "let published = freeze({ __proto__: null,\n"
+    "get shaderRefusals() { return diagnostics.shaderRefusals; },\n"
+    "get shaderWarnings() { return diagnostics.shaderWarnings; } });\n"
+    "\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "if (globalThis.__tilefinchTestProbes) published = diagnostics;\n"
+#else
+    "\n"
+#endif
+    "\n"
     "defineProperty(globalThis, \"__tilefinchWebGLDiagnostics\",\n"
-    "{ __proto__: null, value: diagnostics, configurable: false, enumerable: false });\n"
+    "{ __proto__: null, value: published, configurable: false, enumerable: false });\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_webgl_length = sizeof(browser_bootstrap_webgl) - 1;
-_Static_assert(sizeof(browser_bootstrap_webgl) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_webgl exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_worker[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_worker)[] =
     "\n"
     "\n"
     "\n"
@@ -48764,6 +49860,7 @@ const char browser_bootstrap_worker[] =
     "    delete globalThis.__tilefinchWorkerEventInterfaces;\n"
     "    const {TypeError,RangeError,DOMException,Promise}=globalThis;\n"
     "    const root=globalThis,proto=Object.getPrototypeOf(root),\n"
+    "      hasInstance=Function.prototype[Symbol.hasInstance],\n"
     "      names=['AnimationEvent','XMLHttpRequest','XMLHttpRequestEventTarget',\n"
     "        'XMLHttpRequestUpload','FileReader','File','FileList','CustomEvent',\n"
     "        'ProgressEvent','CloseEvent','DOMRect','IDBFactory','IDBDatabase',\n"
@@ -48810,6 +49907,13 @@ const char browser_bootstrap_worker[] =
     "          }):inherited;\n"
     "          Object.defineProperty(local.prototype,'constructor',{\n"
     "            value:local,writable:true,configurable:true});\n"
+    "          /* IndexedDB hands out the owner's objects: they are instances\n"
+    "             of the local interface too (a subclass keeps its own test). */\n"
+    "          if(name.startsWith('IDB'))Object.defineProperty(local,\n"
+    "            Symbol.hasInstance,{configurable:true,value:{[Symbol.hasInstance](\n"
+    "              value){return Reflect.apply(hasInstance,this,[value])||\n"
+    "                this===local&&Reflect.apply(hasInstance,original,[value])}\n"
+    "            }[Symbol.hasInstance]});\n"
     "        }else local=localMethod(original,name);\n"
     "        try{Object.defineProperty(local,'name',{value:name,configurable:true})}\n"
     "        catch(_){}\n"
@@ -49722,6 +50826,8 @@ const char browser_bootstrap_worker[] =
     "lastTaskMs: 0,\n"
     "};\n"
     "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus) {\n"
     "const workerProgressProperties = {\n"
     "workers: () => activeWorkers,\n"
@@ -49757,6 +50863,44 @@ const char browser_bootstrap_worker[] =
     "get: workerProgressProperties[key],\n"
     "});\n"
     "}\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "globalThis.Worker = class Worker extends EventTarget {\n"
     "constructor(url, options = undefined) {\n"
     "super();\n"
@@ -51464,12 +52608,13 @@ const char browser_bootstrap_worker[] =
     "markNative(descriptor\?.set);\n"
     "}\n"
     "};\n"
-    "";
-const size_t browser_bootstrap_worker_length = sizeof(browser_bootstrap_worker) - 1;
-_Static_assert(sizeof(browser_bootstrap_worker) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_worker_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_worker)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_worker)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_worker exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_wasm[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_wasm)[] =
     "(() => {\n"
     "\"use strict\";\n"
     "\n"
@@ -52001,11 +53146,12 @@ const char browser_bootstrap_wasm[] =
     "instantiateStreaming, validate, cloneModule]) markNative(fn);\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_wasm_length = sizeof(browser_bootstrap_wasm) - 1;
-_Static_assert(sizeof(browser_bootstrap_wasm) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_wasm_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_wasm)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_wasm)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_wasm exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_capabilities[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_capabilities)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -52353,11 +53499,12 @@ const char browser_bootstrap_capabilities[] =
     "globalThis.PerformanceEventTiming = PerformanceEventTiming;\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_capabilities_length = sizeof(browser_bootstrap_capabilities) - 1;
-_Static_assert(sizeof(browser_bootstrap_capabilities) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_capabilities_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_capabilities)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_capabilities)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_capabilities exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_frames[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frames)[] =
     "\n"
     "\n"
     "\n"
@@ -53053,11 +54200,12 @@ const char browser_bootstrap_frames[] =
     "});\n"
     "};\n"
     "";
-const size_t browser_bootstrap_frames_length = sizeof(browser_bootstrap_frames) - 1;
-_Static_assert(sizeof(browser_bootstrap_frames) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frames_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frames)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frames)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_frames exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_intl[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_intl)[] =
     "\n"
     "\n"
     "\n"
@@ -53193,6 +54341,9 @@ const char browser_bootstrap_intl[] =
     "return shown \? integer + \".\" + shown : integer;\n"
     "};\n"
     "class NumberFormat {\n"
+    "\n"
+    "\n"
+    "#format;\n"
     "constructor(locales, options = {}) {\n"
     "this.locale = localeTag(Array.isArray(locales) \? locales[0] : locales);\n"
     "options = options === undefined \? {} : Object(options);\n"
@@ -53377,16 +54528,11 @@ const char browser_bootstrap_intl[] =
     "}\n"
     "\n"
     "get format() {\n"
-    "let bound = boundFormats.get(this);\n"
-    "if (!bound) {\n"
-    "bound = (value) => {\n"
+    "return this.#format \?\?= (value) => {\n"
     "let text = \"\";\n"
     "for (const part of this.formatToParts(value)) text += part.value;\n"
     "return text;\n"
     "};\n"
-    "boundFormats.set(this, bound);\n"
-    "}\n"
-    "return bound;\n"
     "}\n"
     "resolvedOptions() {\n"
     "const r = this.resolved,\n"
@@ -53529,8 +54675,7 @@ const char browser_bootstrap_intl[] =
     "},\n"
     "dateFields = [\"weekday\", \"year\", \"month\", \"day\"],\n"
     "timeFields = [\"hour\", \"minute\", \"second\"];\n"
-    "const boundFormats = new WeakMap(),\n"
-    "two = (value) => String(value).padStart(2, \"0\"),\n"
+    "const two = (value) => String(value).padStart(2, \"0\"),\n"
     "named = (names, index, style) =>\n"
     "style === \"long\"\n"
     "\? names[index]\n"
@@ -53539,6 +54684,7 @@ const char browser_bootstrap_intl[] =
     ": names[index].slice(0, 3),\n"
     "numeric = (value, style) => (style === \"2-digit\" \? two(value) : value);\n"
     "class DateTimeFormat {\n"
+    "#format;\n"
     "constructor(locales, options = {}) {\n"
     "this.locale = localeTag(Array.isArray(locales) \? locales[0] : locales);\n"
     "options = options || {};\n"
@@ -53687,15 +54833,10 @@ const char browser_bootstrap_intl[] =
     "\n"
     "\n"
     "get format() {\n"
-    "let bound = boundFormats.get(this);\n"
-    "if (!bound) {\n"
-    "bound = (value) =>\n"
+    "return this.#format \?\?= (value) =>\n"
     "this.formatToParts(value)\n"
     ".map((part) => part.value)\n"
     ".join(\"\");\n"
-    "boundFormats.set(this, bound);\n"
-    "}\n"
-    "return bound;\n"
     "}\n"
     "resolvedOptions() {\n"
     "const result = {\n"
@@ -54185,11 +55326,12 @@ const char browser_bootstrap_intl[] =
     "}\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_intl_length = sizeof(browser_bootstrap_intl) - 1;
-_Static_assert(sizeof(browser_bootstrap_intl) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_intl_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_intl)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_intl)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_intl exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_opfs[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_opfs)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -54228,13 +55370,25 @@ const char browser_bootstrap_opfs[] =
     "FILE_LIMIT = 64 * 1024, WRITER_LIMIT = 4,\n"
     "token = {}, handleStates = createPrivateWeakMap(),\n"
     "writerStates = createPrivateWeakMap(), syncStates = createPrivateWeakMap();\n"
-    "let activeWriters = 0, bufferGrowths = 0,\n"
-    "bufferCopiedBytes = 0;\n"
+    "let activeWriters = 0;\n"
+    "\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
+    "let bufferGrowths = 0, bufferCopiedBytes = 0;\n"
     "if (globalThis.__tilefinchTestProbes && globalThis.__tilefinchRootCensus)\n"
     "Object.defineProperties(globalThis.__tilefinchRootCensus, {\n"
     "opfsBufferGrowths: { get: () => bufferGrowths },\n"
     "opfsBufferCopiedBytes: { get: () => bufferCopiedBytes },\n"
     "});\n"
+#else
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+#endif
+    "\n"
     "\n"
     "const task = (operation) => new TrustedPromise((resolve, reject) => {\n"
     "const id = scheduleTask(() => {\n"
@@ -54311,8 +55465,15 @@ const char browser_bootstrap_opfs[] =
     "}\n"
     "const next = new Uint8Array(capacity);\n"
     "next.set(state.bytes.subarray(0, state.length));\n"
+    "\n"
+#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES
     "bufferGrowths++;\n"
     "bufferCopiedBytes += state.length;\n"
+#else
+    "\n"
+    "\n"
+#endif
+    "\n"
     "state.bytes = next;\n"
     "},\n"
     "resize = (state, length) => {\n"
@@ -54746,12 +55907,13 @@ const char browser_bootstrap_opfs[] =
     "},\n"
     "});\n"
     "})();\n"
-    "";
-const size_t browser_bootstrap_opfs_length = sizeof(browser_bootstrap_opfs) - 1;
-_Static_assert(sizeof(browser_bootstrap_opfs) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+;
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_opfs_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_opfs)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_opfs)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_opfs exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_traversal[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_traversal)[] =
     "\n"
     "\n"
     "\n"
@@ -55498,11 +56660,12 @@ const char browser_bootstrap_traversal[] =
     "}\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_traversal_length = sizeof(browser_bootstrap_traversal) - 1;
-_Static_assert(sizeof(browser_bootstrap_traversal) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_traversal_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_traversal)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_traversal)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_traversal exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_game_audio_slots[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio_slots)[] =
     "((cap) => {\n"
     "\n"
     "\n"
@@ -55646,11 +56809,12 @@ const char browser_bootstrap_game_audio_slots[] =
     "AudioContext, AudioContext, BiquadFilterNode, MediaStreamAudioSourceNode, AnalyserNode]);\n"
     "})\n"
     "";
-const size_t browser_bootstrap_game_audio_slots_length = sizeof(browser_bootstrap_game_audio_slots) - 1;
-_Static_assert(sizeof(browser_bootstrap_game_audio_slots) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio_slots_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio_slots)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_game_audio_slots)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_game_audio_slots exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_shadow[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_shadow)[] =
     "\n"
     "globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,\n"
     "\"__tilefinchCreateShadowState\", {\n"
@@ -55725,11 +56889,12 @@ const char browser_bootstrap_shadow[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_shadow_length = sizeof(browser_bootstrap_shadow) - 1;
-_Static_assert(sizeof(browser_bootstrap_shadow) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_shadow_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_shadow)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_shadow)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_shadow exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_documents[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_documents)[] =
     "\n"
     "\n"
     "\n"
@@ -55750,6 +56915,8 @@ const char browser_bootstrap_documents[] =
     "makeDoctype,\n"
     "asciiLower,\n"
     "createAttribute,\n"
+    "createXMLDocument,\n"
+    "xmlBuiltins,\n"
     "secondaryDocumentPrototype,\n"
     "htmlDocumentPrototype,\n"
     "xmlDocumentPrototype,\n"
@@ -55774,6 +56941,7 @@ const char browser_bootstrap_documents[] =
     "\n"
     "\n"
     "const { TypeError, apply } = globalThis.__tilefinchEventInterfaces;\n"
+    "let xmlParser;\n"
     "const nativeDocumentState = createPrivateSlot(),\n"
     "nativeDocumentPrototypes = new MapType(),\n"
     "xhtmlNamespace = \"http://www.w3.org/1999/xhtml\",\n"
@@ -56262,16 +57430,6 @@ const char browser_bootstrap_documents[] =
     "},\n"
     "\n"
     "\n"
-    "\n"
-    "\n"
-    "\n"
-    "parseErrorDocument = (contentType, message) => {\n"
-    "const doc = nativeDocument({ xml: true, contentType }),\n"
-    "root = doc.appendChild(doc.createElementNS(\n"
-    "xhtmlNamespace, \"parsererror\"));\n"
-    "root.textContent = message;\n"
-    "return doc;\n"
-    "},\n"
     "parseNativeSVGDocument = (source, contentType) => {\n"
     "const doc = nativeDocument({ xml: true, contentType }),\n"
     "holder = doc.createElement(\"div\");\n"
@@ -56285,11 +57443,269 @@ const char browser_bootstrap_documents[] =
     "root.namespaceURI !== \"http://www.w3.org/2000/svg\" ||\n"
     "root.localName !== \"svg\"\n"
     ")\n"
-    "return parseErrorDocument(\n"
-    "contentType, \"This SVG document has no single <svg> root element.\");\n"
+    "return parseErrorDocument(contentType);\n"
     "doc.appendChild(root);\n"
     "return doc;\n"
+    "},\n"
+    "parseErrorDocument = (contentType) => {\n"
+    "const doc = createXMLDocument(contentType),\n"
+    "root = doc.appendChild(doc.createElementNS(\n"
+    "\"http://www.mozilla.org/newlayout/xml/parsererror.xml\", \"parsererror\"));\n"
+    "root.textContent = \"Malformed XML or unsupported XML construct.\";\n"
+    "return doc;\n"
     "};\n"
+    "const buildXMLParser = () => {\n"
+    "const regexpExec = xmlBuiltins[0],\n"
+    "join = (parts) => apply(xmlBuiltins[1], parts, [\"\"]),\n"
+    "stringIndexOf = (input, needle, at = 0) => apply(xmlBuiltins[2], input, [needle, at]),\n"
+    "stringSlice = (input, start, end) => apply(xmlBuiltins[3], input, [start, end]),\n"
+    "stringStartsWith = (input, needle, at) => apply(xmlBuiltins[4], input, [needle, at]),\n"
+    "stringFromCodePoint = xmlBuiltins[5], NumberType = xmlBuiltins[6],\n"
+    "xmlNamespace = \"http://www.w3.org/XML/1998/namespace\",\n"
+    "xmlnsNamespace = \"http://www.w3.org/2000/xmlns/\",\n"
+    "invalidXML = objectCreate(null),\n"
+    "xmlError = () => { throw invalidXML; },\n"
+    "runRegexp = (pattern, input) => apply(regexpExec, pattern, [input]),\n"
+    "replaceXML = (pattern, input, replacement) => {\n"
+    "pattern.lastIndex = 0;\n"
+    "let match = runRegexp(pattern, input);\n"
+    "if (!match) return input;\n"
+    "\n"
+    "\n"
+    "const pieces = [], batch = [];\n"
+    "let cursor = 0;\n"
+    "do {\n"
+    "const end = pattern.lastIndex, start = match.index;\n"
+    "if (start < cursor || end <= start || end > input.length) xmlError();\n"
+    "batch[batch.length] = stringSlice(input, cursor, start) + replacement(match[0]);\n"
+    "cursor = end;\n"
+    "if (batch.length === 128) {\n"
+    "pieces[pieces.length] = join(batch);\n"
+    "batch.length = 0;\n"
+    "}\n"
+    "} while ((match = runRegexp(pattern, input)));\n"
+    "batch[batch.length] = stringSlice(input, cursor);\n"
+    "pieces[pieces.length] = join(batch);\n"
+    "\n"
+    "return stringSlice(join(pieces), 0);\n"
+    "},\n"
+    "xmlCharacter = /[^\\t\\n\\r\\u0020-\\ud7ff\\ue000-\\ufffd\\u{10000}-\\u{10ffff}]/u,\n"
+    "xmlLineEnd = /\\r\\n\?/g,\n"
+    "xmlAttributeSpace = /[\\t\\n]/g,\n"
+    "xmlReference = /&(\?:amp|lt|gt|apos|quot|#[0-9]+|#x[0-9a-fA-F]+);|&/g,\n"
+    "xmlReferences = {\n"
+    "__proto__: null, \"&apos;\": \"'\", \"&quot;\": '\"', \"&lt;\": \"<\", \"&gt;\": \">\", \"&amp;\": \"&\",\n"
+    "},\n"
+    "decodeXML = (value) => replaceXML(xmlReference, value, (ref) => {\n"
+    "const predefined = xmlReferences[ref];\n"
+    "if (predefined) return predefined;\n"
+    "if (ref[1] !== \"#\") xmlError();\n"
+    "const digits = stringSlice(ref, 2, -1),\n"
+    "code = NumberType(ref[2] === \"x\" \? \"0\" + digits : digits);\n"
+    "if (code > 0x10ffff) xmlError();\n"
+    "const decoded = stringFromCodePoint(code);\n"
+    "if (runRegexp(xmlCharacter, decoded)) xmlError();\n"
+    "return decoded;\n"
+    "}),\n"
+    "\n"
+    "\n"
+    "xmlNameSegment = /[A-Z_a-z\\u00c0-\\u00d6\\u00d8-\\u00f6\\u00f8-\\u02ff\\u0370-\\u037d\\u037f-\\u1fff\\u200c-\\u200d\\u2070-\\u218f\\u2c00-\\u2fef\\u3001-\\ud7ff\\uf900-\\ufdcf\\ufdf0-\\ufffd\\u{10000}-\\u{effff}][A-Z_a-z.0-9\\u00b7\\u00c0-\\u00d6\\u00d8-\\u00f6\\u00f8-\\u037d\\u037f-\\u1fff\\u200c-\\u200d\\u203f-\\u2040\\u2070-\\u218f\\u2c00-\\u2fef\\u3001-\\ud7ff\\uf900-\\ufdcf\\ufdf0-\\ufffd\\u{10000}-\\u{effff}-]*/uy,\n"
+    "scanXML = (source, doc) => {\n"
+    "const stack = [], namespaces = objectCreate(null);\n"
+    "let nextNamespace = 0;\n"
+    "\n"
+    "\n"
+    "const internNamespace = (uri) => namespaces[uri] ||=\n"
+    "{ uri, id: ++nextNamespace };\n"
+    "const base = { __proto__: null, xml: internNamespace(xmlNamespace) },\n"
+    "declarationNamespace = internNamespace(xmlnsNamespace);\n"
+    "let at = source[0] === \"\\ufeff\" \? 1 : 0, root = false, doctype = false,\n"
+    "nodes = 0, attributes = 0, documentChildren = 0;\n"
+    "const limit = source.length,\n"
+    "space = () => {\n"
+    "const before = at;\n"
+    "while (source[at] === \" \" || source[at] === \"\\n\" || source[at] === \"\\t\") at++;\n"
+    "return before !== at;\n"
+    "},\n"
+    "take = (token) => {\n"
+    "if (!stringStartsWith(source, token, at)) return false;\n"
+    "at += token.length;\n"
+    "return true;\n"
+    "},\n"
+    "required = (token) => { if (!take(token)) xmlError(); },\n"
+    "until = (end) => {\n"
+    "const stop = stringIndexOf(source, end, at);\n"
+    "if (stop < 0) xmlError();\n"
+    "const value = stringSlice(source, at, stop);\n"
+    "at = stop + end.length;\n"
+    "return value;\n"
+    "},\n"
+    "segment = () => {\n"
+    "xmlNameSegment.lastIndex = at;\n"
+    "const match = runRegexp(xmlNameSegment, source),\n"
+    "end = xmlNameSegment.lastIndex;\n"
+    "if (!match || end <= at || end > limit) xmlError();\n"
+    "at = end;\n"
+    "return match[0];\n"
+    "},\n"
+    "name = () => {\n"
+    "const first = segment();\n"
+    "return take(\":\") \? first + \":\" + segment() : first;\n"
+    "},\n"
+    "quoted = () => {\n"
+    "const quote = source[at++];\n"
+    "if (quote !== \"'\" && quote !== '\"') xmlError();\n"
+    "return until(quote);\n"
+    "},\n"
+    "addNode = (make) => {\n"
+    "if (++nodes > 4096 || (!stack.length && ++documentChildren > 128)) xmlError();\n"
+    "if (!doc) return null;\n"
+    "const node = make(), parent = stack[stack.length - 1]\?.node || doc,\n"
+    "list = parent.__detachedChildren;\n"
+    "\n"
+    "\n"
+    "node.__detachedParent = node.__tilefinchDetachedParent = parent;\n"
+    "list[list.length] = node;\n"
+    "return node;\n"
+    "};\n"
+    "const declarationAt = at;\n"
+    "if (take(\"<\?xml\") && space()) {\n"
+    "const declaration = until(\"\?>\");\n"
+    "if (!runRegexp(/^version[ \\t\\n]*=[ \\t\\n]*(\?:\"1\\.0\"|'1\\.0')(\?:[ \\t\\n]+encoding[ \\t\\n]*=[ \\t\\n]*(\?:\"[A-Za-z][A-Za-z0-9._-]*\"|'[A-Za-z][A-Za-z0-9._-]*'))\?(\?:[ \\t\\n]+standalone[ \\t\\n]*=[ \\t\\n]*(\?:\"(\?:yes|no)\"|'(\?:yes|no)'))\?[ \\t\\n]*$/, declaration))\n"
+    "xmlError();\n"
+    "} else at = declarationAt;\n"
+    "while (at < limit) {\n"
+    "const parent = stack[stack.length - 1];\n"
+    "if (source[at] !== \"<\") {\n"
+    "if (!parent) { if (!space()) xmlError(); continue; }\n"
+    "const stop = stringIndexOf(source, \"<\", at);\n"
+    "if (stop < 0) xmlError();\n"
+    "const text = stringSlice(source, at, stop);\n"
+    "if (stringIndexOf(text, \"]]>\") >= 0) xmlError();\n"
+    "const data = decodeXML(text);\n"
+    "at = stop;\n"
+    "addNode(() => doc.createTextNode(data));\n"
+    "} else if (take(\"<!--\")) {\n"
+    "const data = until(\"-->\");\n"
+    "if (stringIndexOf(data, \"--\") >= 0 || data[data.length - 1] === \"-\") xmlError();\n"
+    "addNode(() => doc.createComment(data));\n"
+    "} else if (take(\"<![CDATA[\")) {\n"
+    "if (!parent) xmlError();\n"
+    "const data = until(\"]]>\");\n"
+    "addNode(() => doc.createCDATASection(data));\n"
+    "} else if (take(\"<\?\")) {\n"
+    "const target = name();\n"
+    "if (runRegexp(/^[xX][mM][lL]$/, target)) xmlError();\n"
+    "const spaced = space(), data = until(\"\?>\");\n"
+    "if (!spaced && data) xmlError();\n"
+    "addNode(() => doc.createProcessingInstruction(target, data));\n"
+    "} else if (take(\"<!DOCTYPE\")) {\n"
+    "if (root || doctype || !space()) xmlError();\n"
+    "doctype = true;\n"
+    "const typeName = name(), spaced = space();\n"
+    "let publicId = \"\", systemId = \"\";\n"
+    "\n"
+    "\n"
+    "if (spaced && take(\"SYSTEM\")) {\n"
+    "if (!space()) xmlError();\n"
+    "systemId = quoted();\n"
+    "} else if (spaced && take(\"PUBLIC\")) {\n"
+    "if (!space()) xmlError();\n"
+    "publicId = quoted();\n"
+    "if (!space() || !runRegexp(/^[\\r\\n a-zA-Z0-9-'()+,./:=\?;!*#@$_%]*$/, publicId))\n"
+    "xmlError();\n"
+    "systemId = quoted();\n"
+    "}\n"
+    "space();\n"
+    "required(\">\");\n"
+    "addNode(() => doc.createDocumentType(typeName, publicId, systemId));\n"
+    "} else if (take(\"</\")) {\n"
+    "if (!parent || name() !== parent.name) xmlError();\n"
+    "space();\n"
+    "required(\">\");\n"
+    "stack.length--;\n"
+    "} else {\n"
+    "required(\"<\");\n"
+    "if (!parent && root || stack.length >= 256) xmlError();\n"
+    "root = true;\n"
+    "const tag = name(), attrs = [], seen = objectCreate(null);\n"
+    "let inherited = parent\?.bindings || base, bindings = inherited,\n"
+    "closed = false;\n"
+    "for (;;) {\n"
+    "const spaced = space();\n"
+    "if (take(\"/>\")) { closed = true; break; }\n"
+    "if (take(\">\")) break;\n"
+    "if (!spaced || attrs.length >= 128 || ++attributes > 8192) xmlError();\n"
+    "const key = name();\n"
+    "if (seen[key]) xmlError();\n"
+    "seen[key] = true;\n"
+    "space();\n"
+    "required(\"=\");\n"
+    "space();\n"
+    "const raw = quoted();\n"
+    "if (stringIndexOf(raw, \"<\") >= 0) xmlError();\n"
+    "const value = decodeXML(replaceXML(xmlAttributeSpace, raw, () => \" \")),\n"
+    "colon = stringIndexOf(key, \":\"),\n"
+    "prefix = colon < 0 \? \"\" : stringSlice(key, 0, colon),\n"
+    "local = stringSlice(key, colon + 1),\n"
+    "declaration = key === \"xmlns\" || prefix === \"xmlns\";\n"
+    "if (declaration) {\n"
+    "const declared = prefix \? local : \"\";\n"
+    "if (declared === \"xmlns\" || value === xmlnsNamespace\n"
+    "|| (declared === \"xml\") !== (value === xmlNamespace)\n"
+    "|| (declared && !value)) xmlError();\n"
+    "if (bindings === inherited) bindings = objectCreate(inherited);\n"
+    "bindings[declared] = value \? internNamespace(value) : null;\n"
+    "}\n"
+    "attrs[attrs.length] = { key, value, prefix, local, declaration };\n"
+    "}\n"
+    "const colon = stringIndexOf(tag, \":\"),\n"
+    "prefix = colon < 0 \? \"\" : stringSlice(tag, 0, colon),\n"
+    "namespace = bindings[prefix];\n"
+    "if (tag === \"xmlns\" || prefix === \"xmlns\" || (prefix && !namespace)) xmlError();\n"
+    "const expanded = objectCreate(null);\n"
+    "for (let i = 0; i < attrs.length; i++) {\n"
+    "const attr = attrs[i];\n"
+    "attr.namespace = attr.declaration \? declarationNamespace\n"
+    ": attr.prefix \? bindings[attr.prefix] : null;\n"
+    "if (attr.prefix && !attr.namespace) xmlError();\n"
+    "const key = (attr.namespace\?.id || 0) + \"\\0\" + attr.local;\n"
+    "if (expanded[key]) xmlError();\n"
+    "expanded[key] = true;\n"
+    "}\n"
+    "const node = addNode(() => {\n"
+    "const element = doc.createElementNS(namespace\?.uri \?\? null, tag);\n"
+    "for (let i = 0; i < attrs.length; i++) {\n"
+    "const attr = attrs[i];\n"
+    "element.setAttributeNS(attr.namespace\?.uri \?\? null, attr.key, attr.value);\n"
+    "}\n"
+    "return element;\n"
+    "});\n"
+    "if (!closed) stack[stack.length] = { node, name: tag, bindings };\n"
+    "}\n"
+    "}\n"
+    "if (!root || stack.length) xmlError();\n"
+    "};\n"
+    "return (source, contentType) => {\n"
+    "\n"
+    "\n"
+    "\n"
+    "\n"
+    "try {\n"
+    "if (runRegexp(xmlCharacter, source)) xmlError();\n"
+    "source = replaceXML(xmlLineEnd, source, () => \"\\n\");\n"
+    "scanXML(source, null);\n"
+    "} catch (error) {\n"
+    "if (error !== invalidXML) throw error;\n"
+    "return parseErrorDocument(contentType);\n"
+    "}\n"
+    "const doc = createXMLDocument(contentType);\n"
+    "scanXML(source, doc);\n"
+    "return doc;\n"
+    "};\n"
+    "};\n"
+    "const parseNativeXMLDocument = (source, contentType) =>\n"
+    "(xmlParser ||= buildXMLParser())(source, contentType);\n"
     "\n"
     "\n"
     "\n"
@@ -56300,21 +57716,24 @@ const char browser_bootstrap_documents[] =
     "removeDocumentChild(doc, node);\n"
     "};\n"
     "return {\n"
+    "tryInsertDocumentChild: (doc, node, before) => nativeDocumentState.get(doc)\n"
+    "\? insertDocumentChild(doc, node, before \?\? null) : undefined,\n"
     "createNativeHTMLDocument,\n"
     "createNativeFrameDocument,\n"
     "bindFrameDocument,\n"
     "parseNativeHTMLDocument,\n"
     "parseNativeSVGDocument,\n"
-    "parseErrorDocument,\n"
+    "parseNativeXMLDocument,\n"
     "};\n"
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_documents_length = sizeof(browser_bootstrap_documents) - 1;
-_Static_assert(sizeof(browser_bootstrap_documents) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_documents_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_documents)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_documents)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_documents exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_forms[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_forms)[] =
     "\n"
     "\n"
     "\n"
@@ -56663,12 +58082,16 @@ const char browser_bootstrap_forms[] =
     "const submissionLineBreaks = (value) =>\n"
     "value.replace(/\\r\\n|\\r|\\n/g, \"\\r\\n\");\n"
     "const submissionBody = (form, submitter, FormData, URLSearchParams,\n"
-    "fileStates, weakMapGet, String, multipart) => {\n"
+    "fileStates, weakMapGet, String, multipart, submitDialog) => {\n"
     "const data = new FormData(form, submitter);\n"
     "const method = String(\n"
     "submitter\?.getAttribute\?.(\"formmethod\") \?\?\n"
     "form.getAttribute(\"method\") \?\? \"\",\n"
     ").toLowerCase();\n"
+    "if (method === \"dialog\") {\n"
+    "submitDialog(form, submitter);\n"
+    "return null;\n"
+    "}\n"
     "const enctype = String(\n"
     "submitter\?.getAttribute\?.(\"formenctype\") \?\?\n"
     "form.getAttribute(\"enctype\") \?\? \"\",\n"
@@ -56767,10 +58190,11 @@ const char browser_bootstrap_forms[] =
     "}\n"
     "return bytes;\n"
     "};\n"
-    "const queueFormSubmission = (form, submitter, String, document, location,\n"
-    "HTMLFormElement, HTMLIFrameElement, TilefinchURL,\n"
-    "submitBody) => {\n"
+    "const queueFormSubmission = (form, submitter, serialized, String, document,\n"
+    "location, HTMLFormElement, HTMLIFrameElement,\n"
+    "TilefinchURL) => {\n"
     "if (!(form instanceof HTMLFormElement)) return false;\n"
+    "if (typeof serialized !== \"string\") return false;\n"
     "const target = String(\n"
     "submitter\?.getAttribute\?.(\"formtarget\") \?\?\n"
     "form.getAttribute(\"target\") \?\?\n"
@@ -56805,8 +58229,6 @@ const char browser_bootstrap_forms[] =
     "} catch (_) {\n"
     "return false;\n"
     "}\n"
-    "const serialized = submitBody(form, submitter);\n"
-    "if (typeof serialized !== \"string\") return false;\n"
     "frame.src =\n"
     "url._origin +\n"
     "url._pathname +\n"
@@ -56833,11 +58255,12 @@ const char browser_bootstrap_forms[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_forms_length = sizeof(browser_bootstrap_forms) - 1;
-_Static_assert(sizeof(browser_bootstrap_forms) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_forms_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_forms)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_forms)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_forms exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_cssom_rules[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom_rules)[] =
     "\n"
     "\n"
     "\n"
@@ -57064,11 +58487,12 @@ const char browser_bootstrap_cssom_rules[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_cssom_rules_length = sizeof(browser_bootstrap_cssom_rules) - 1;
-_Static_assert(sizeof(browser_bootstrap_cssom_rules) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom_rules_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom_rules)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_cssom_rules)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_cssom_rules exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_media_capture[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_media_capture)[] =
     "(() => {\n"
     "\n"
     "\n"
@@ -57553,11 +58977,12 @@ const char browser_bootstrap_media_capture[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_media_capture_length = sizeof(browser_bootstrap_media_capture) - 1;
-_Static_assert(sizeof(browser_bootstrap_media_capture) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_media_capture_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_media_capture)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_media_capture)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_media_capture exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_serialize[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_serialize)[] =
     "\n"
     "\n"
     "\n"
@@ -57886,11 +59311,12 @@ const char browser_bootstrap_serialize[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_serialize_length = sizeof(browser_bootstrap_serialize) - 1;
-_Static_assert(sizeof(browser_bootstrap_serialize) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_serialize_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_serialize)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_serialize)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_serialize exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_frame_clone[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frame_clone)[] =
     "\n"
     "\n"
     "\n"
@@ -58300,11 +59726,12 @@ const char browser_bootstrap_frame_clone[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_frame_clone_length = sizeof(browser_bootstrap_frame_clone) - 1;
-_Static_assert(sizeof(browser_bootstrap_frame_clone) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frame_clone_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frame_clone)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_frame_clone)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_frame_clone exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_webgl_interfaces[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl_interfaces)[] =
     "(() => {\n"
     "\"use strict\";\n"
     "\n"
@@ -58598,11 +60025,12 @@ const char browser_bootstrap_webgl_interfaces[] =
     "freeze({ __proto__: null, ...interfaces, stubs: freeze(stubs) }));\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_webgl_interfaces_length = sizeof(browser_bootstrap_webgl_interfaces) - 1;
-_Static_assert(sizeof(browser_bootstrap_webgl_interfaces) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl_interfaces_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl_interfaces)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_webgl_interfaces)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_webgl_interfaces exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_geometry[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_geometry)[] =
     "\n"
     "\n"
     "\n"
@@ -58627,7 +60055,81 @@ const char browser_bootstrap_geometry[] =
     "\n"
     "\n"
     "\n"
-    "return (element, g, style) => {\n"
+    "\n"
+    "\n"
+    "\n"
+    "const estimatePercentageSize = (element, style, container, axis, outer) => {\n"
+    "if (!element.isConnected || style.display === \"none\" ||\n"
+    "style.display === \"contents\") return 0;\n"
+    "if (style.position === \"absolute\" || style.position === \"fixed\" ||\n"
+    "style.display === \"inline\" || !String(style[axis]).endsWith(\"%\"))\n"
+    "return NaN;\n"
+    "const vertical = axis === \"height\";\n"
+    "const length = (value, reference) => {\n"
+    "if (typeof value !== \"string\") return NaN;\n"
+    "const number = parseFloat(value);\n"
+    "if (value === \"0\" || value.endsWith(\"px\")) return number;\n"
+    "if (value.endsWith(\"%\")) return number * reference / 100;\n"
+    "return NaN;\n"
+    "};\n"
+    "const edges = (s, horizontal, basis, border = false) => {\n"
+    "const a = horizontal \? \"left\" : \"top\",\n"
+    "b = horizontal \? \"right\" : \"bottom\";\n"
+    "return border\n"
+    "\? (parseFloat(s.getPropertyValue(\"border-\" + a + \"-width\")) || 0) +\n"
+    "(parseFloat(s.getPropertyValue(\"border-\" + b + \"-width\")) || 0)\n"
+    ": (length(s.getPropertyValue(\"padding-\" + a), basis) || 0) +\n"
+    "(length(s.getPropertyValue(\"padding-\" + b), basis) || 0);\n"
+    "};\n"
+    "const chain = [];\n"
+    "let at = container;\n"
+    "while (at && at !== document.documentElement && chain.length < 16) {\n"
+    "chain.push(at);\n"
+    "at = at.parentElement;\n"
+    "}\n"
+    "if (!at) return NaN;\n"
+    "let width = innerWidth, height = innerHeight;\n"
+    "for (let i = chain.length - 1; i >= 0; i--) {\n"
+    "const parentStyle = getComputedStyle(chain[i]);\n"
+    "if (parentStyle.display === \"none\") return 0;\n"
+    "if (parentStyle.display === \"contents\") continue;\n"
+    "if ((parentStyle.display !== \"block\" &&\n"
+    "parentStyle.display !== \"flow-root\" &&\n"
+    "parentStyle.display !== \"list-item\") ||\n"
+    "parentStyle.position === \"fixed\" ||\n"
+    "parentStyle.position === \"absolute\") return NaN;\n"
+    "const xPad = edges(parentStyle, true, width),\n"
+    "yPad = edges(parentStyle, false, width),\n"
+    "borderBox = parentStyle.boxSizing === \"border-box\";\n"
+    "let nextWidth = length(parentStyle.width, width),\n"
+    "nextHeight = length(parentStyle.height, height);\n"
+    "if (borderBox) {\n"
+    "nextWidth -= xPad + edges(parentStyle, true, width, true);\n"
+    "nextHeight -= yPad + edges(parentStyle, false, width, true);\n"
+    "}\n"
+    "if (parentStyle.width === \"auto\")\n"
+    "nextWidth = width - xPad - edges(parentStyle, true, width, true) -\n"
+    "(length(parentStyle.marginLeft, width) || 0) -\n"
+    "(length(parentStyle.marginRight, width) || 0);\n"
+    "width = Math.max(nextWidth, 0);\n"
+    "height = Math.max(nextHeight, 0);\n"
+    "}\n"
+    "const size = length(style[axis], vertical \? height : width);\n"
+    "if (!Number.isFinite(size)) return NaN;\n"
+    "const borders = edges(style, !vertical, width, true);\n"
+    "const edge = style.boxSizing === \"border-box\"\n"
+    "\? (outer \? 0 : -borders)\n"
+    ": edges(style, !vertical, width) + (outer \? borders : 0);\n"
+    "return Math.max(0, size + edge);\n"
+    "};\n"
+    "return (element, g, style, clientAxis) => {\n"
+    "if (clientAxis) {\n"
+    "if (g.authoritative || g.retained)\n"
+    "return clientAxis === \"height\" \? g.clientHeight : g.clientWidth;\n"
+    "const size = estimatePercentageSize(\n"
+    "element, style, element.parentElement, clientAxis, false);\n"
+    "return Number.isFinite(size) \? Math.round(size) : 0;\n"
+    "}\n"
     "const retainedWidth = Number(g.width) || 0,\n"
     "retainedHeight = Number(g.height) || 0,\n"
     "parentElement = element.parentElement,\n"
@@ -58663,8 +60165,8 @@ const char browser_bootstrap_geometry[] =
     "containingElement =\n"
     "style.position === \"absolute\" || style.position === \"fixed\"\n"
     "\? positionedContainingElement\n"
-    ": parentElement,\n"
-    "containingGeometry =\n"
+    ": parentElement;\n"
+    "const containingGeometry =\n"
     "containingElement\?.__tilefinchGeometryValue\?.() || null,\n"
     "containingRect = containingGeometry\n"
     "\? new DOMRect(\n"
@@ -58703,8 +60205,14 @@ const char browser_bootstrap_geometry[] =
     "getComputedStyle(containingElement).height === \"auto\"\n"
     "\? NaN\n"
     ": cssPixels(style.height, containingRect.height, innerHeight);\n"
-    "if (Number.isFinite(cssWidth) && cssWidth > 0) width = cssWidth;\n"
-    "if (Number.isFinite(cssHeight) && cssHeight > 0) height = cssHeight;\n"
+    "const percentWidth = !g.authoritative\n"
+    "\? estimatePercentageSize(element, style, containingElement, \"width\", true) : NaN,\n"
+    "percentHeight = !g.authoritative\n"
+    "\? estimatePercentageSize(element, style, containingElement, \"height\", true) : NaN;\n"
+    "if (Number.isFinite(percentWidth)) width = percentWidth;\n"
+    "else if (Number.isFinite(cssWidth) && cssWidth > 0) width = cssWidth;\n"
+    "if (Number.isFinite(percentHeight)) height = percentHeight;\n"
+    "else if (Number.isFinite(cssHeight) && cssHeight > 0) height = cssHeight;\n"
     "if (\n"
     "height <= 0 &&\n"
     "!Number.isFinite(cssHeight) &&\n"
@@ -58971,11 +60479,12 @@ const char browser_bootstrap_geometry[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_geometry_length = sizeof(browser_bootstrap_geometry) - 1;
-_Static_assert(sizeof(browser_bootstrap_geometry) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_geometry_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_geometry)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_geometry)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_geometry exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_validation[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_validation)[] =
     "\n"
     "\n"
     "\n"
@@ -59144,11 +60653,12 @@ const char browser_bootstrap_validation[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_validation_length = sizeof(browser_bootstrap_validation) - 1;
-_Static_assert(sizeof(browser_bootstrap_validation) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_validation_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_validation)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_validation)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_validation exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_detached_documents[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_detached_documents)[] =
     "\n"
     "\n"
     "\n"
@@ -59178,6 +60688,10 @@ const char browser_bootstrap_detached_documents[] =
     "HTMLBodyElement,\n"
     "HTMLFrameSetElement,\n"
     "SVGElement,\n"
+    "SVGSVGElement,\n"
+    "CDATASection,\n"
+    "Comment,\n"
+    "ProcessingInstruction,\n"
     "ShadowRoot,\n"
     "domShared,\n"
     "secondaryDocumentPrototype,\n"
@@ -59195,6 +60709,49 @@ const char browser_bootstrap_detached_documents[] =
     "detach,\n"
     "adoptOwner,\n"
     "}) {\n"
+    "const dataDescriptors = Object.getOwnPropertyDescriptors(textPrototype),\n"
+    "elementDescriptors = new Map(),\n"
+    "byTag = (node, name) => name === \"*\" || (node.namespaceURI === htmlNamespace &&\n"
+    "node.ownerDocument.contentType === \"text/html\"\n"
+    "\? node.localName === asciiLower(name)\n"
+    ": node.tagName === name),\n"
+    "below = (root, match, first = false) => {\n"
+    "const frames = [{ children: root.__detachedChildren, index: 0 }],\n"
+    "results = [];\n"
+    "let visited = 0;\n"
+    "while (frames.length) {\n"
+    "const top = frames[frames.length - 1];\n"
+    "if (top.index >= top.children.length) {\n"
+    "frames.length--;\n"
+    "continue;\n"
+    "}\n"
+    "if (++visited > 32768)\n"
+    "throw new DOMException(\"Detached query exceeds node limit\", \"QuotaExceededError\");\n"
+    "const child = top.children[top.index++];\n"
+    "if (child.nodeType !== Node.ELEMENT_NODE) continue;\n"
+    "if (match(child)) {\n"
+    "if (first) return child;\n"
+    "results[results.length] = child;\n"
+    "}\n"
+    "const children = child.__detachedChildren;\n"
+    "if (children\?.length) frames[frames.length] = { children, index: 0 };\n"
+    "}\n"
+    "return first \? null : results;\n"
+    "},\n"
+    "select = (root, input, first) => {\n"
+    "const selector = String(input),\n"
+    "match = selector[0] === \"#\" \? (node) => node.getAttribute(\"id\") === selector.slice(1)\n"
+    ": selector[0] === \".\" \? (node) => node.classList.contains(selector.slice(1))\n"
+    ": (node) => byTag(node, selector);\n"
+    "return below(root, match, first);\n"
+    "},\n"
+    "byTagCollection = (root, input) => {\n"
+    "const name = String(input);\n"
+    "return __tilefinchLiveHTMLCollection(() => below(root, (node) => byTag(node, name)));\n"
+    "},\n"
+    "queryDescriptor = (value) => ({ value, configurable: true, writable: true });\n"
+    "delete dataDescriptors.nodeType;\n"
+    "delete dataDescriptors.nodeName;\n"
     "const detachedDocument = (\n"
     "title,\n"
     "xml = false,\n"
@@ -59202,7 +60759,7 @@ const char browser_bootstrap_detached_documents[] =
     "namespace = null,\n"
     "qualifiedName = \"\",\n"
     "initialize = true,\n"
-    "compatMode = \"CSS1Compat\",\n"
+    "contentType = undefined,\n"
     ") => {\n"
     "const doc = Object.create(\n"
     "secondaryDocumentPrototype(\n"
@@ -59225,9 +60782,9 @@ const char browser_bootstrap_detached_documents[] =
     "\? HTMLFrameSetElement.prototype\n"
     ": HTMLElement.prototype\n"
     ": normalizedNamespace === \"http://www.w3.org/2000/svg\"\n"
-    "\? SVGElement.prototype\n"
+    "\? (tag === \"svg\" || tag.endsWith(\":svg\")\n"
+    "\? SVGSVGElement.prototype : SVGElement.prototype)\n"
     ": Element.prototype,\n"
-    "detachedPrototype = elementPrototype(base),\n"
     "\n"
     "\n"
     "\n"
@@ -59235,10 +60792,22 @@ const char browser_bootstrap_detached_documents[] =
     "\n"
     "\n"
     "node = Object.create(base);\n"
-    "const detachedDescriptors =\n"
-    "Object.getOwnPropertyDescriptors(detachedPrototype);\n"
+    "let detachedDescriptors = elementDescriptors.get(base);\n"
+    "if (!detachedDescriptors) {\n"
+    "detachedDescriptors = Object.getOwnPropertyDescriptors(elementPrototype(base));\n"
     "for (const descriptor of Object.values(detachedDescriptors))\n"
     "descriptor.configurable = true;\n"
+    "detachedDescriptors.querySelector = queryDescriptor(function querySelector(selector) {\n"
+    "return select(this, selector, true);\n"
+    "});\n"
+    "detachedDescriptors.querySelectorAll = queryDescriptor(function querySelectorAll(selector) {\n"
+    "return select(this, selector, false);\n"
+    "});\n"
+    "detachedDescriptors.getElementsByTagName = queryDescriptor(function getElementsByTagName(tag) {\n"
+    "return byTagCollection(this, tag);\n"
+    "});\n"
+    "elementDescriptors.set(base, detachedDescriptors);\n"
+    "}\n"
     "Object.defineProperties(node, detachedDescriptors);\n"
     "Object.defineProperties(node, {\n"
     "__detachedOwner: { value: doc, writable: true },\n"
@@ -59250,13 +60819,15 @@ const char browser_bootstrap_detached_documents[] =
     "},\n"
     "__detachedChildren: { value: [], writable: true },\n"
     "__detachedParent: { value: null, writable: true },\n"
-    "__detachedAttributes: { value: new Map() },\n"
     "__detachedAttributeNodes: { value: [], writable: true },\n"
     "});\n"
     "return node;\n"
     "},\n"
     "makeData = (value, type, name) => {\n"
-    "const node = Object.create(textPrototype);\n"
+    "const base = type === Node.COMMENT_NODE \? Comment\n"
+    ": type === Node.CDATA_SECTION_NODE \? CDATASection : ProcessingInstruction;\n"
+    "const node = Object.create(base.prototype);\n"
+    "Object.defineProperties(node, dataDescriptors);\n"
     "Object.defineProperties(node, {\n"
     "__detachedOwner: { value: doc, writable: true },\n"
     "__detachedParent: { value: null, writable: true },\n"
@@ -59264,24 +60835,10 @@ const char browser_bootstrap_detached_documents[] =
     "nodeType: { value: type },\n"
     "nodeName: { value: name },\n"
     "});\n"
+    "if (type === Node.PROCESSING_INSTRUCTION_NODE)\n"
+    "Object.defineProperty(node, \"target\", { value: name });\n"
     "node.cloneNode = () => makeData(node.data, type, name);\n"
     "return node;\n"
-    "},\n"
-    "walk = (root, selector, output) => {\n"
-    "const children =\n"
-    "listCopy(root.__detachedChildren || root.childNodes || []);\n"
-    "for (let at = 0; at < children.length; at++) {\n"
-    "const child = children[at];\n"
-    "if (child.nodeType !== Node.ELEMENT_NODE) continue;\n"
-    "const match =\n"
-    "selector[0] === \"#\"\n"
-    "\? child.getAttribute(\"id\") === selector.slice(1)\n"
-    ": child.namespaceURI === htmlNamespace && !xml\n"
-    "\? child.localName === selector.toLowerCase()\n"
-    ": child.tagName === selector;\n"
-    "if (match) output[output.length] = child;\n"
-    "walk(child, selector, output);\n"
-    "}\n"
     "};\n"
     "Object.defineProperty(doc, \"__detachedChildren\", {\n"
     "value: [],\n"
@@ -59309,12 +60866,12 @@ const char browser_bootstrap_detached_documents[] =
     "nodeName: { value: \"#document\" },\n"
     "ownerDocument: { value: null },\n"
     "contentType: {\n"
-    "value: !xml \? \"text/html\"\n"
+    "value: contentType \?\? (!xml \? \"text/html\"\n"
     ": namespace === htmlNamespace \? \"application/xhtml+xml\"\n"
     ": namespace === \"http://www.w3.org/2000/svg\" \? \"image/svg+xml\"\n"
-    ": \"application/xml\",\n"
+    ": \"application/xml\"),\n"
     "},\n"
-    "compatMode: { value: compatMode },\n"
+    "compatMode: { value: \"CSS1Compat\" },\n"
     "defaultView: { value: null, configurable: true },\n"
     "documentElement: { get: rootElement },\n"
     "doctype: {\n"
@@ -59522,19 +61079,10 @@ const char browser_bootstrap_detached_documents[] =
     "for (const child of [...doc.__detachedChildren]) doc.removeChild(child);\n"
     "for (const item of items) doc.insertBefore(item, null);\n"
     "};\n"
-    "doc.querySelector = (selector) => {\n"
-    "const output = [];\n"
-    "walk(doc, String(selector), output);\n"
-    "return output[0] || null;\n"
-    "};\n"
-    "doc.querySelectorAll = (selector) => {\n"
-    "const output = [];\n"
-    "walk(doc, String(selector), output);\n"
-    "return output;\n"
-    "};\n"
+    "doc.querySelector = (selector) => select(doc, selector, true);\n"
+    "doc.querySelectorAll = (selector) => select(doc, selector, false);\n"
     "doc.getElementById = (id) => doc.querySelector(\"#\" + String(id));\n"
-    "doc.getElementsByTagName = (tag) =>\n"
-    "__tilefinchLiveHTMLCollection(() => doc.querySelectorAll(String(tag)));\n"
+    "doc.getElementsByTagName = (tag) => byTagCollection(doc, tag);\n"
     "doc.adoptNode = (node) => {\n"
     "if (node instanceof Document)\n"
     "throw new DOMException(\"Documents cannot be adopted\", \"NotSupportedError\");\n"
@@ -59553,6 +61101,7 @@ const char browser_bootstrap_detached_documents[] =
     "null,\n"
     "\"\",\n"
     "false,\n"
+    "doc.contentType,\n"
     ");\n"
     "Object.setPrototypeOf(clone, Object.getPrototypeOf(doc));\n"
     "if (deep)\n"
@@ -59579,11 +61128,12 @@ const char browser_bootstrap_detached_documents[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_detached_documents_length = sizeof(browser_bootstrap_detached_documents) - 1;
-_Static_assert(sizeof(browser_bootstrap_detached_documents) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_detached_documents_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_detached_documents)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_detached_documents)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_detached_documents exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_dom_attributes[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_dom_attributes)[] =
     "\n"
     "\n"
     "\n"
@@ -59823,11 +61373,12 @@ const char browser_bootstrap_dom_attributes[] =
     "};\n"
     "});\n"
     "";
-const size_t browser_bootstrap_dom_attributes_length = sizeof(browser_bootstrap_dom_attributes) - 1;
-_Static_assert(sizeof(browser_bootstrap_dom_attributes) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_dom_attributes_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_dom_attributes)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_dom_attributes)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_dom_attributes exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_subtle_crypto[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_subtle_crypto)[] =
     "\n"
     "\n"
     "\n"
@@ -60742,11 +62293,12 @@ const char browser_bootstrap_subtle_crypto[] =
     "},\n"
     "});\n"
     "";
-const size_t browser_bootstrap_subtle_crypto_length = sizeof(browser_bootstrap_subtle_crypto) - 1;
-_Static_assert(sizeof(browser_bootstrap_subtle_crypto) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_subtle_crypto_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_subtle_crypto)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_subtle_crypto)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_subtle_crypto exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_event_source[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_event_source)[] =
     "\n"
     "\n"
     "\n"
@@ -61010,11 +62562,12 @@ const char browser_bootstrap_event_source[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_event_source_length = sizeof(browser_bootstrap_event_source) - 1;
-_Static_assert(sizeof(browser_bootstrap_event_source) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_event_source_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_event_source)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_event_source)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_event_source exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_file_reader[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_file_reader)[] =
     "\n"
     "\n"
     "\n"
@@ -61194,11 +62747,12 @@ const char browser_bootstrap_file_reader[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_file_reader_length = sizeof(browser_bootstrap_file_reader) - 1;
-_Static_assert(sizeof(browser_bootstrap_file_reader) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_file_reader_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_file_reader)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_file_reader)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_file_reader exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_multiplayer[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_multiplayer)[] =
     "\n"
     "\n"
     "\n"
@@ -61434,11 +62988,12 @@ const char browser_bootstrap_multiplayer[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_multiplayer_length = sizeof(browser_bootstrap_multiplayer) - 1;
-_Static_assert(sizeof(browser_bootstrap_multiplayer) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_multiplayer_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_multiplayer)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_multiplayer)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_multiplayer exceeds strict PSP bootstrap source ceiling");
 
-const char browser_bootstrap_gpu[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_gpu)[] =
     "\n"
     "\n"
     "\n"
@@ -61610,11 +63165,12 @@ const char browser_bootstrap_gpu[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_bootstrap_gpu_length = sizeof(browser_bootstrap_gpu) - 1;
-_Static_assert(sizeof(browser_bootstrap_gpu) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_gpu_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_gpu)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_bootstrap_gpu)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_bootstrap_gpu exceeds strict PSP bootstrap source ceiling");
 
-const char browser_dpu_diagnostic[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_dpu_diagnostic)[] =
     "(() => {\n"
     "const NativeWritableStream = globalThis.WritableStream;\n"
     "globalThis.WritableStream = class extends NativeWritableStream {\n"
@@ -61659,11 +63215,12 @@ const char browser_dpu_diagnostic[] =
     "});\n"
     "})();\n"
     "";
-const size_t browser_dpu_diagnostic_length = sizeof(browser_dpu_diagnostic) - 1;
-_Static_assert(sizeof(browser_dpu_diagnostic) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_dpu_diagnostic_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_dpu_diagnostic)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_dpu_diagnostic)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_dpu_diagnostic exceeds strict PSP bootstrap source ceiling");
 
-const char browser_eval_source_diagnostic[] =
+const char TILEFINCH_BOOTSTRAP_SYMBOL(browser_eval_source_diagnostic)[] =
     "(() => {\n"
     "const nativeEval = globalThis.eval,\n"
     "traceSource = typeof globalThis.__tilefinchTraceEvalSource === \"function\"\n"
@@ -61687,6 +63244,7 @@ const char browser_eval_source_diagnostic[] =
     "};\n"
     "})();\n"
     "";
-const size_t browser_eval_source_diagnostic_length = sizeof(browser_eval_source_diagnostic) - 1;
-_Static_assert(sizeof(browser_eval_source_diagnostic) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
+const size_t TILEFINCH_BOOTSTRAP_SYMBOL(browser_eval_source_diagnostic_length) =
+    sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_eval_source_diagnostic)) - 1;
+_Static_assert(sizeof(TILEFINCH_BOOTSTRAP_SYMBOL(browser_eval_source_diagnostic)) - 1 <= SCRIPT_BOOTSTRAP_STRICT_MAXIMUM_HOST_COMPILE_BYTES,
                "browser_eval_source_diagnostic exceeds strict PSP bootstrap source ceiling");

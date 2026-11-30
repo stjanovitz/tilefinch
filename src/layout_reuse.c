@@ -322,6 +322,9 @@ size_t layout_reuse_cache_reclaim_styles(LayoutReuseCache *cache)
     if (cache == NULL) return 0;
     layout_reuse_clear_styles(cache);
     cache->style_pressure_trimmed = true;
+    /* No entry holds what the covered layout used; a prepare without a
+       build clears the trimmed flag once pressure eases. */
+    cache->proof_coverage = 0;
     size_t released = 0;
     for (size_t i = 0; i < LAYOUT_REUSE_STYLE_PAGE_COUNT; i++) {
         if (cache->style_pages[i] == NULL) continue;
@@ -1273,6 +1276,9 @@ static bool layout_reuse_has_reaches_reader(LayoutReuseCache *cache,
 static void layout_reuse_has_flush(LayoutReuseCache *cache)
 {
     StyleHasPending *pending = &cache->has_pending;
+    /* The ancestors this period's walks visited say nothing about the
+       next one's, even when no walk marked anything. */
+    pending->walked_count = 0;
     if (!pending->active) return;
     size_t dropped = 0;
     LayoutHasSelectMemo memo;

@@ -532,3 +532,188 @@ static bool test_style_scope_install_refusals(void)
     style_scope_quiet = false;
     return ok;
 }
+
+/* A component that keeps a <style> in each instance's shadow root, built
+   through real custom elements and read with getComputedStyle. The rule
+   index files each instance's rules under its tree, so an element meets
+   only its own trees' copies: the reads must equal the full scan's (the
+   index withheld) before and after each change a page makes to such a
+   list (an instance appended, a <style> removed, insertRule on one
+   instance, an adopted sheet beside a tree's <style>, a host's class, a
+   light child moved between hosts), and the candidates a cold read takes
+   must not grow with the instance count. */
+#define MANY_SHADOW_STYLE_PROBE \
+    "globalThis.pocSummary=targets().map(e=>{const c=getComputedStyle(e);" \
+    "return [c.color,c.marginLeft,c.marginTop,c.marginRight," \
+    "c.marginBottom,c.paddingTop,c.paddingLeft].join(',')}).join(';')"
+
+static bool many_shadow_style_read(NavigationSession *navigation,
+                                   bool indexed, char *out, size_t size)
+{
+    Stylesheet *sheet = &navigation->page.stylesheet;
+    js_rt_bridge_computed_style_cache_free(&navigation->page.runtime->bridge);
+    bool ready = sheet->rule_index_ready;
+    if (!indexed) sheet->rule_index_ready = false;
+    ScriptResult result = {0};
+    bool ok = script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        MANY_SHADOW_STYLE_PROBE, "<many-shadow-style>", &result)
+        && result.error[0] == '\0';
+    sheet->rule_index_ready = ready;
+    if (ok) snprintf(out, size, "%s", result.summary);
+    return ok;
+}
+
+static bool many_shadow_style_open(NavigationSession *navigation,
+                                   Budget *budget, int instances)
+{
+    char html[4096];
+    int used = snprintf(html, sizeof(html),
+        "<!doctype html><style>body{margin:0}x-c{display:block}"
+        ".out{color:rgb(5,5,5)}</style><body><p class=out id=out>o</p>"
+        "<div id=list></div><script>"
+        "const css=i=>'<style>:host{margin-left:'+(i+1)+'px;"
+        "color:rgb('+i+',0,0)}:host(.x){margin-top:3px}"
+        "::slotted(span){color:rgb(0,'+i+',0)}::slotted(*){padding-left:2px}"
+        "*{padding-top:1px}p{margin-right:'+(i+3)+'px}"
+        ".t{color:rgb(0,0,'+i+')}[data-q]{margin-bottom:5px}</style>';"
+        "customElements.define('x-c',class extends HTMLElement{"
+        "connectedCallback(){if(this.shadowRoot)return;"
+        "const r=this.attachShadow({mode:'open'});"
+        "r.innerHTML=css(+this.dataset.i)+'<slot></slot>"
+        "<p class=t data-q>t</p>'}});"
+        "globalThis.add=i=>{const e=document.createElement('x-c');"
+        "e.dataset.i=i;e.id='h'+i;e.innerHTML='<span>light</span>';"
+        "document.getElementById('list').appendChild(e);return e};"
+        "for(let i=0;i<%d;i++)add(i);"
+        "globalThis.inner=i=>document.getElementById('h'+i).shadowRoot"
+        ".querySelector('p');"
+        "globalThis.targets=()=>[document.getElementById('out')]"
+        ".concat(...[3,4,5,6,7].map(i=>{const h=document.getElementById("
+        "'h'+i);return [h,h.firstElementChild,inner(i)]}));"
+        "</script></body>", instances);
+    if (used <= 0 || (size_t) used >= sizeof(html)) return false;
+    if (!navigation_init(navigation, budget, 4)) return false;
+    navigation->relayout_preview_threshold_us = UINT64_MAX;
+    navigation_enable_scripts(navigation, 4 * MIB, 1000);
+    navigation_enable_document_scripts(navigation, 4, 32 * 1024, 16 * 1024,
+                                       1000);
+    bool ok = navigation_commit_html(navigation, navigation_begin(navigation),
+        "https://many-shadow-style.test/", html, (size_t) used, 480, NULL,
+        NULL, true);
+    for (size_t i = 0; ok && i < 4; i++)
+        ok = navigation_advance_runtime(navigation, 16, 8);
+    if (ok && script_runtime_consume_relayout(navigation->page.runtime))
+        ok = navigation_relayout(navigation);
+    return ok;
+}
+
+/* The candidates one cold read of the probed elements takes. */
+static bool many_shadow_style_candidates(int instances, uint64_t *candidates,
+                                         char *read, size_t size)
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession navigation = {0};
+    bool ok = installed
+        && many_shadow_style_open(&navigation, &budget, instances);
+    if (ok) {
+        uint64_t before = navigation.page.stylesheet.rule_index_candidates;
+        ok = many_shadow_style_read(&navigation, true, read, size)
+            && navigation.page.stylesheet.rule_index_ready
+            && navigation.page.stylesheet.rule_index_groups != NULL;
+        *candidates = navigation.page.stylesheet.rule_index_candidates - before;
+    }
+    navigation_destroy(&navigation);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
+static bool test_style_scope_many_shadow_style_instances(void)
+{
+    char few_read[2048] = {0}, many_read[2048] = {0};
+    uint64_t few = 0, many = 0;
+    if (!many_shadow_style_candidates(8, &few, few_read, sizeof(few_read))
+        || !many_shadow_style_candidates(48, &many, many_read,
+                                         sizeof(many_read))) {
+        fprintf(stderr, "many shadow styles: page failed\n");
+        return false;
+    }
+    /* The probed instances answer alike whatever follows them. */
+    if (few == 0 || many != few || strcmp(few_read, many_read) != 0) {
+        fprintf(stderr, "many shadow styles: candidates 8=%llu 48=%llu\n"
+                "  8=%s\n  48=%s\n", (unsigned long long) few,
+                (unsigned long long) many, few_read, many_read);
+        return false;
+    }
+    /* The host's :host rules, its light child's ::slotted() rules and
+       the tree's own rules, from the instance's tree only. */
+    if (strstr(many_read, "rgb(3, 0, 0),4px") == NULL
+        || strstr(many_read, "rgb(0, 3, 0)") == NULL
+        || strstr(many_read, "rgb(0, 0, 3),0px,16px,6px,5px,1px") == NULL) {
+        fprintf(stderr, "many shadow styles: values %s\n", many_read);
+        return false;
+    }
+    static const struct {
+        const char *label;
+        const char *change;
+        const char *expect;
+    } changes[] = {
+        {"an instance is appended", "add(48);"
+         "targets=(t=>()=>t().concat([document.getElementById('h48'),"
+         "inner(48)]))(targets)", "rgb(48, 0, 0),49px"},
+        {"one instance's <style> is removed",
+         "document.getElementById('h4').shadowRoot.querySelector('style')"
+         ".remove()", NULL},
+        {"insertRule on one instance",
+         "const s=document.getElementById('h5').shadowRoot"
+         ".querySelector('style').sheet;"
+         "s.insertRule('.t{color:rgb(9,9,9)}',s.cssRules.length)",
+         "rgb(9, 9, 9)"},
+        {"a tree adopts a sheet beside its <style>",
+         "const a=new CSSStyleSheet();a.replaceSync("
+         "'.t{margin-left:7px}:host{padding-top:4px}');"
+         "document.getElementById('h6').shadowRoot.adoptedStyleSheets=[a]",
+         ",7px,"},
+        {"a host's class changes", "document.getElementById('h3')"
+         ".className='x'", "rgb(3, 0, 0),4px,3px"},
+        {"a light child moves to another host",
+         "const m=document.getElementById('h8').firstElementChild;"
+         "document.getElementById('h3').appendChild(m);"
+         "targets=(t=>()=>t().concat([m]))(targets)",
+         ";rgb(0, 3, 0),0px,0px,0px,0px,0px,2px"},
+    };
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession navigation = {0};
+    bool ok = installed && many_shadow_style_open(&navigation, &budget, 48);
+    char indexed[2048] = {0}, full[2048] = {0};
+    for (size_t i = 0; ok && i <= sizeof(changes) / sizeof(changes[0]); i++) {
+        const char *label = i == 0 ? "before any change" : changes[i - 1].label;
+        if (i != 0) {
+            ScriptResult result = {0};
+            ok = script_runtime_evaluate_diagnostic(navigation.page.runtime,
+                    changes[i - 1].change, "<many-shadow-style-change>",
+                    &result) && result.error[0] == '\0';
+            if (ok && script_runtime_consume_relayout(navigation.page.runtime))
+                ok = navigation_relayout(&navigation);
+        }
+        ok = ok && many_shadow_style_read(&navigation, true, indexed,
+                                          sizeof(indexed))
+            && many_shadow_style_read(&navigation, false, full, sizeof(full));
+        bool expected = i == 0 || changes[i - 1].expect == NULL
+            || strstr(indexed, changes[i - 1].expect) != NULL;
+        if (!ok || strcmp(indexed, full) != 0 || !expected) {
+            fprintf(stderr, "many shadow styles: %s: ok=%d\n  indexed=%s\n"
+                    "  full=%s\n  nav=%s\n", label, (int) ok, indexed, full,
+                    navigation.last_error);
+            ok = false;
+        }
+    }
+    navigation_destroy(&navigation);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}

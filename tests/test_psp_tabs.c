@@ -87,7 +87,7 @@ static int test_retained_tab_selection_and_failure(void)
     PspTabTransition retained = transition;
     CHECK(psp_tabs_request(tabs, engine, false, PSP_UI_ACTION_NEW_TAB,
         0, TILEFINCH_HOMEPAGE_URL, NULL, &transition, destination)
-        == PSP_TAB_REQUEST_REFUSED);
+        == PSP_TAB_REQUEST_BUSY);
     CHECK(!memcmp(&transition, &retained, sizeof(transition)));
     CHECK(psp_tabs_finish(tabs, engine, &transition, false, false, NULL));
     CHECK(!transition.pending && browser_tabs_count(tabs) == 1
@@ -584,6 +584,268 @@ static int test_tab_draft_stays_with_its_form(void)
     return 0;
 }
 
+/* Text a page script put in a field is not a draft: leaving asks nothing
+   and keeps low-memory replacement, though the value is too long to
+   record. (Before, any value that differed from the HTML one counted, so
+   this page asked on every link and replaced transactionally.) Text the
+   user typed still asks. */
+static int test_script_filled_field_is_not_a_draft(void)
+{
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    config.memory_limit = 16u * 1024u * 1024u;
+    config.resources.enabled = config.fonts.enabled = false;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.navigation_replacement_mode = NAVIGATION_REPLACEMENT_LOW_MEMORY;
+    BrowserEngine *engine = browser_engine_create(&config, NULL, 0);
+    CHECK(engine != NULL);
+    static const char page[] = "<title>Filled</title>"
+        "<input id=filled><input id=typed><a href='/next'>Next</a>"
+        "<script>document.getElementById('filled').value="
+        "'s'.repeat(200)</script>";
+    static const char other[] = "<title>Next</title><p>Next page</p>";
+    CHECK(browser_engine_commit_html(engine, "https://tabs.example/filled",
+                                     page, sizeof(page) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    char value[256];
+    CHECK(focus_control_id(engine, "filled")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && strlen(value) == 200u);
+    DraftDecision choice = {0};
+    TilefinchPlatformServices dialog = {.context = &choice, .confirm_draft_loss = confirm_loss};
+    tilefinch_platform_set_services(&dialog);
+    ControllerAction action = {0};
+    const LayoutDocument *layout = &nav->page.layout;
+    CHECK(layout->link_count != 0u
+          && browser_engine_focus_node(engine, layout->links[0].node)
+          && browser_engine_activate(engine, &action)
+          && action.type == CONTROLLER_ACTION_NAVIGATE);
+    size_t fallbacks = nav->performance.low_memory_transactional_fallbacks;
+    char replay[] = "/tmp/tilefinch-draft-script-XXXXXX";
+    CHECK(draft_replay_begin(replay, "GET", "https://tabs.example/next", "", other));
+    bool began = browser_engine_begin_navigation_action(engine, &action, 4096, 1000);
+    if (!began || choice.asks != 0
+        || nav->performance.low_memory_transactional_fallbacks != fallbacks)
+        fprintf(stderr, "script-filled field: began=%d asks=%u fallbacks=%zu/%zu\n",
+                began, choice.asks,
+                nav->performance.low_memory_transactional_fallbacks, fallbacks);
+    CHECK(began && choice.asks == 0
+          && nav->performance.low_memory_transactional_fallbacks == fallbacks
+          && draft_navigation_succeeds(engine) && draft_replay_end(replay));
+    CHECK(browser_engine_commit_html(engine, "https://tabs.example/filled",
+                                     page, sizeof(page) - 1u, true));
+    char typed[200];
+    memset(typed, 't', sizeof(typed) - 1u);
+    typed[sizeof(typed) - 1u] = '\0';
+    layout = &nav->page.layout;
+    CHECK(focus_control_id(engine, "typed")
+          && browser_engine_replace_text(engine, typed, sizeof(typed) - 1u)
+          && layout->link_count != 0u
+          && browser_engine_focus_node(engine, layout->links[0].node)
+          && browser_engine_activate(engine, &action)
+          && action.type == CONTROLLER_ACTION_NAVIGATE
+          && !browser_engine_begin_navigation_action(engine, &action, 4096, 1000)
+          && choice.asks == 1);
+    tilefinch_platform_set_services(NULL);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static bool control_id_draft(BrowserEngine *engine, const char *id)
+{
+    const LayoutDocument *layout = &browser_engine_navigation(engine)->page.layout;
+    size_t length = strlen(id);
+    for (size_t i = 0; i < layout->control_count; i++) {
+        lxb_dom_node_t *node = layout->controls[i].node;
+        size_t actual_length = 0;
+        const char *actual = document_attribute(node, "id", &actual_length);
+        if (actual != NULL && length == actual_length && !memcmp(actual, id, length))
+            return document_control_user_draft(node);
+    }
+    return false;
+}
+
+static bool leave_by_link(BrowserEngine *engine, const char *replay_name,
+                          const char *url, const char *html)
+{
+    const LayoutDocument *layout = &browser_engine_navigation(engine)->page.layout;
+    ControllerAction action = {0};
+    char replay[64];
+    snprintf(replay, sizeof(replay), "/tmp/tilefinch-%s-XXXXXX", replay_name);
+    return layout->link_count != 0u
+        && browser_engine_focus_node(engine, layout->links[0].node)
+        && browser_engine_activate(engine, &action)
+        && action.type == CONTROLLER_ACTION_NAVIGATE
+        && draft_replay_begin(replay, "GET", url, "", html)
+        && browser_engine_begin_navigation_action(engine, &action, 4096, 1000)
+        && draft_navigation_succeeds(engine) && draft_replay_end(replay);
+}
+
+static bool go_back(BrowserEngine *engine, const char *url, const char *html)
+{
+    char replay[] = "/tmp/tilefinch-draft-slots-back-XXXXXX";
+    return draft_replay_begin(replay, "GET", url, "", html)
+        && browser_engine_begin_navigation_history(engine, false, 4096, 1000)
+        && draft_navigation_succeeds(engine) && draft_replay_end(replay);
+}
+
+/* The user's draft takes a history slot before values only a page script
+   set, and Back restores those script values as the page's, not as drafts.
+   (Before, nine script-filled fields ahead of the typed one took all eight
+   slots, so leaving asked "Leave without saving?" and Back lost the draft;
+   and every value restored on Back counted as a draft, so the page could no
+   longer be replaced to save memory when left again.) */
+static int test_user_drafts_take_history_slots_first(void)
+{
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    config.memory_limit = 16u * 1024u * 1024u;
+    config.resources.enabled = config.fonts.enabled = false;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.navigation_replacement_mode = NAVIGATION_REPLACEMENT_LOW_MEMORY;
+    BrowserEngine *engine = browser_engine_create(&config, NULL, 0);
+    CHECK(engine != NULL);
+    static const char first[] = "https://tabs.example/filled-form";
+    static const char next[] = "https://tabs.example/next";
+    static const char page[] = "<title>Filled form</title>"
+        "<input id=s0><input id=s1><input id=s2><input id=s3><input id=s4>"
+        "<input id=s5><input id=s6><input id=s7><input id=s8>"
+        "<input id=typed><a href='/next'>Next</a>"
+        "<script>for (var i = 0; i < 9; i++)"
+        " document.getElementById('s' + i).value = 'filled ' + i</script>";
+    static const char other[] = "<title>Next</title><p>Next page</p>";
+    CHECK(browser_engine_commit_html(engine, first, page, sizeof(page) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    DraftDecision choice = {0};
+    TilefinchPlatformServices dialog = {.context = &choice, .confirm_draft_loss = confirm_loss};
+    tilefinch_platform_set_services(&dialog);
+    char value[64];
+    CHECK(focus_control_id(engine, "typed")
+          && browser_engine_replace_text(engine, "my draft", 8u)
+          && control_id_draft(engine, "typed") && !control_id_draft(engine, "s0"));
+    /* The typed field is recorded, so leaving asks nothing. */
+    bool left = leave_by_link(engine, "draft-slots-link", next, other);
+    if (!left || choice.asks != 0)
+        fprintf(stderr, "draft behind script values: left=%d asks=%u\n", left, choice.asks);
+    CHECK(left && choice.asks == 0);
+    CHECK(go_back(engine, first, page)
+          && focus_control_id(engine, "typed")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "my draft") && control_id_draft(engine, "typed")
+          && focus_control_id(engine, "s0")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "filled 0"));
+    /* A restored script value is the page's; the restored typed one is still
+       the user's, so leaving keeps the incumbent page. */
+    for (char ch = '0'; ch <= '8'; ch++) {
+        char id[] = {'s', ch, '\0'};
+        if (control_id_draft(engine, id)) fprintf(stderr, "restored %s counts as a draft\n", id);
+        CHECK(!control_id_draft(engine, id));
+    }
+    size_t fallbacks = nav->performance.low_memory_transactional_fallbacks;
+    CHECK(leave_by_link(engine, "draft-slots-kept", next, other)
+          && choice.asks == 0
+          && nav->performance.low_memory_transactional_fallbacks == fallbacks + 1u);
+    /* With the draft cleared, only script values remain after Back, and the
+       page may be replaced to save memory when left again. */
+    CHECK(go_back(engine, first, page)
+          && focus_control_id(engine, "typed")
+          && browser_engine_replace_text(engine, "", 0u)
+          && !control_id_draft(engine, "typed"));
+    CHECK(leave_by_link(engine, "draft-slots-clear", next, other)
+          && go_back(engine, first, page)
+          && focus_control_id(engine, "s0")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "filled 0"));
+    fallbacks = nav->performance.low_memory_transactional_fallbacks;
+    CHECK(leave_by_link(engine, "draft-slots-script", next, other) && choice.asks == 0);
+    if (nav->performance.low_memory_transactional_fallbacks != fallbacks)
+        fprintf(stderr, "script-only page after Back kept as a draft\n");
+    CHECK(nav->performance.low_memory_transactional_fallbacks == fallbacks);
+    tilefinch_platform_set_services(NULL);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* A request that cannot be met is refused before the draft question, and
+   one made while a page loads says so. (Before, five tabs and a long draft
+   asked "Leave without saving?" and then refused with FIVE TAB LIMIT; a
+   request during a load reported KEEP ONE TAB OPEN.) */
+static int test_tab_refusals_precede_the_draft_question(void)
+{
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    config.memory_limit = 8u * 1024u * 1024u;
+    config.javascript.enabled = config.resources.enabled = config.fonts.enabled = false;
+    BrowserEngine *engine = browser_engine_create(&config, NULL, 0);
+    CHECK(engine != NULL);
+    static const char page[] = "<title>Draft</title>"
+        "<input id=note name=note><a href='/next'>Next</a>";
+    static const char other[] = "<title>Next</title><p>Next page</p>";
+    CHECK(browser_engine_commit_html(engine, "https://tabs.example/draft",
+                                     page, sizeof(page) - 1u, true));
+    Budget *budget = browser_engine_budget(engine);
+    BrowserTabs *tabs = browser_tabs_create(budget, browser_engine_navigation(engine));
+    CHECK(tabs != NULL);
+    char draft[200];
+    memset(draft, 'n', sizeof(draft) - 1u);
+    draft[sizeof(draft) - 1u] = '\0';
+    CHECK(focus_control_id(engine, "note")
+          && browser_engine_replace_text(engine, draft, sizeof(draft) - 1u));
+    DraftDecision choice = {.leave = true};
+    TilefinchPlatformServices dialog = {.context = &choice, .confirm_draft_loss = confirm_loss};
+    tilefinch_platform_set_services(&dialog);
+    PspTabTransition transition = {0};
+    char destination[NAVIGATION_URL_LIMIT];
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 3,
+              "https://tabs.example/", NULL, &transition, destination)
+              == PSP_TAB_REQUEST_REFUSED
+          && choice.asks == 0);
+    while (browser_tabs_count(tabs) < BROWSER_TAB_LIMIT) {
+        size_t index = 0;
+        CHECK(browser_tabs_add(tabs, "https://tabs.example/", "Tab", &index));
+    }
+    CHECK(browser_tabs_select(tabs, 0));
+    PspTabRequestResult full = psp_tabs_request(
+        tabs, engine, true, PSP_UI_ACTION_NEW_TAB, 0, "https://tabs.example/",
+        NULL, &transition, destination);
+    if (full != PSP_TAB_REQUEST_REFUSED || choice.asks != 0)
+        fprintf(stderr, "five tabs: result=%d asks=%u\n", (int) full, choice.asks);
+    CHECK(full == PSP_TAB_REQUEST_REFUSED && choice.asks == 0 && !transition.pending
+          && !strcmp(psp_tabs_refusal_status(full, tabs, PSP_UI_ACTION_NEW_TAB),
+                     "FIVE TAB LIMIT"));
+    ControllerAction action = {0};
+    NavigationSession *nav = browser_engine_navigation(engine);
+    char replay[] = "/tmp/tilefinch-tab-busy-XXXXXX";
+    CHECK(nav->page.layout.link_count != 0u
+          && browser_engine_focus_node(engine, nav->page.layout.links[0].node)
+          && browser_engine_activate(engine, &action)
+          && draft_replay_begin(replay, "GET", "https://tabs.example/next", "", other)
+          && browser_engine_begin_navigation_action(engine, &action, 4096, 1000)
+          && browser_engine_navigation_pending(engine) && choice.asks == 1);
+    PspTabRequestResult loading = psp_tabs_request(
+        tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 1, "https://tabs.example/",
+        NULL, &transition, destination);
+    const char *status = psp_tabs_refusal_status(
+        loading, tabs, PSP_UI_ACTION_SWITCH_TAB);
+    if (status == NULL || strcmp(status, "WAIT FOR THE PAGE TO FINISH, THEN RETRY"))
+        fprintf(stderr, "tab during load: result=%d status=%s\n", (int) loading,
+                status == NULL ? "(none)" : status);
+    CHECK(status != NULL
+          && !strcmp(status, "WAIT FOR THE PAGE TO FINISH, THEN RETRY")
+          && choice.asks == 1 && !transition.pending
+          && draft_navigation_succeeds(engine) && draft_replay_end(replay));
+    tilefinch_platform_set_services(NULL);
+    browser_tabs_destroy(tabs);
+    CHECK(browser_engine_shutdown(engine) && budget->current == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 /* A refused allocation while replacing the other tab's history with the
    committed page must not leave the engine with no history entry. */
 static int test_recovered_history_keeps_an_entry(void)
@@ -624,10 +886,19 @@ int main(int argc, char **argv)
         return test_retained_tab_selection_and_failure();
     if (argc == 2 && !strcmp(argv[1], "--draft-only"))
         return test_tab_draft_stays_with_its_form();
+    if (argc == 2 && !strcmp(argv[1], "--tab-refusals-only"))
+        return test_tab_refusals_precede_the_draft_question();
+    if (argc == 2 && !strcmp(argv[1], "--script-draft-only"))
+        return test_script_filled_field_is_not_a_draft();
+    if (argc == 2 && !strcmp(argv[1], "--draft-slots-only"))
+        return test_user_drafts_take_history_slots_first();
     if (test_native_surface_capture() || test_retained_tab_selection_and_failure()
         || test_session_storage_follows_tab_identity()
         || test_committed_tab_restore_boundaries()
         || test_tab_draft_stays_with_its_form()
+        || test_script_filled_field_is_not_a_draft()
+        || test_user_drafts_take_history_slots_first()
+        || test_tab_refusals_precede_the_draft_question()
         || test_recovered_history_keeps_an_entry()) return 1;
     puts("tab lifecycle tests passed");
     return 0;

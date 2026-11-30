@@ -186,13 +186,16 @@ typedef struct {
        exactly NAVIGATION_HISTORY_CONTROL_DISCLOSURES for the one record of
        disclosure open states: bit n of value is DOM disclosure ordinal n,
        and control_index is how many were recorded. Neither record contains
-       a DOM pointer. */
+       a DOM pointer. A text value's length may carry
+       NAVIGATION_HISTORY_CONTROL_USER: the user, not only a page script,
+       edited it, so restoring it restores a draft. */
     uint16_t value_length;
     char value[128];
 } NavigationHistoryControl;
 
 #define NAVIGATION_HISTORY_CONTROL_OPTIONS 0x8000u
 #define NAVIGATION_HISTORY_CONTROL_DISCLOSURES 0x4000u
+#define NAVIGATION_HISTORY_CONTROL_USER 0x2000u
 #define NAVIGATION_HISTORY_CONTROL_LENGTH_MASK 0x7fffu
 
 #define NAVIGATION_HISTORY_CONTROL_LIMIT 8u
@@ -1043,6 +1046,9 @@ struct NavigationSession {
     unsigned js_timeout_ms;
     ScriptExecutionPolicy script_execution_policy;
     ViewportContext viewport;
+    /* Physical height for new documents; direct clients default to 272. */
+    int device_viewport_height;
+    Canvas2DLimits canvas_2d;
     /* Optional declared layout viewport (the fidelity oracle's emulated
        CSS viewport).  When nonzero it overrides the document's
        meta-derived resolution; the device frame keeps its size. */
@@ -1299,6 +1305,11 @@ struct NavigationSession {
     uint64_t history_replace_url_hash;
     uint64_t history_replace_generation;
     bool history_replace_armed;
+    /* One-shot: the next committed document is local content (a document
+       committed from the offline library), so its resource scheduler starts
+       deferred like a native local entry's and prepares the transport only
+       for a request it admits. Consumed by that commit's setup. */
+    bool next_commit_local;
     char *user_css;
     size_t user_css_length;
     NavigationCandidatePrepareCallback candidate_prepare;
@@ -1410,9 +1421,11 @@ typedef struct {
     size_t progress_units;
     /* Monotonic count of the streaming parser's own work: document bytes
        it has consumed and scripts its realm has evaluated. Kept apart from
-       progress_units, which also paces in-frame pumping, so that a stall
-       watchdog can add it: a parse that runs long scripts or style
-       rebuilds after the transport has delivered its bytes still moves. */
+       progress_units so that each consumer adds it: a stall watchdog (a
+       parse that runs long scripts or style rebuilds after the transport
+       has delivered its bytes still moves) and in-frame pumping
+       (frame_navigation_slice_units: a pump that parses part of a staged
+       delivery made progress). */
     size_t parser_progress_units;
     /* The candidate page's scripts evaluated so far, in the parser's realm
        or the candidate page's (its runtime's telemetry; 0 without one). */
@@ -1550,6 +1563,9 @@ void navigation_set_fixed_script_memory_limits(NavigationSession *session,
    heap (0 disarms). Carved from the same page Budget, never added to it. */
 void navigation_arm_next_top_level_heap(NavigationSession *session,
                                         size_t heap_limit);
+/* Mark the next committed document as local content (false disarms); see
+   NavigationSession.next_commit_local. */
+void navigation_arm_next_commit_local(NavigationSession *session, bool armed);
 void navigation_set_stream_delivery(
     NavigationSession *session, size_t chunk_bytes, uint64_t irregular_seed,
     size_t irregular_max_chunk_bytes, size_t stall_every_chunks,

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /*
  * When a streaming document's load preview is (re)built, and how deep.
@@ -58,6 +59,14 @@
    flows below the screen. */
 #define PREVIEW_POLICY_EMPTY_ELEMENTS 32u
 #define PREVIEW_POLICY_EMPTY_ELEMENTS_LIMIT (64u * 1024u)
+/* After any attempt ends, no extension starts until the stream has had
+   this many times that attempt's cost (layout, retained copy, raster and
+   compose). Each extension lays the document out from the top, and the
+   parser does not run during it: a reader at the preview's edge otherwise
+   gets a layout after every few kilobytes and the parser never gets ahead.
+   Extension layouts then take at most a third of the following phase,
+   whatever the reader does. */
+#define PREVIEW_POLICY_EXTENSION_REST 2u
 /* Admitted checks (past the stream's cheap gates) without new input. */
 #define PREVIEW_POLICY_CHECK_LIMIT 4u
 
@@ -106,9 +115,15 @@ typedef struct {
        the empty wait. */
     bool deep_first;
     bool deep_retry;
+    /* When the attempt in progress started, and before when no extension
+       starts (PREVIEW_POLICY_EXTENSION_REST). */
+    uint64_t attempt_started_us;
+    uint64_t rest_until_us;
 } PreviewPolicy;
 
 typedef struct {
+    /* The monotonic clock at this checkpoint. */
+    uint64_t now_us;
     size_t parsed_bytes;
     /* Closed elements that can draw (not style, script, link, meta,
        template). */
@@ -134,6 +149,9 @@ typedef struct {
     /* A first-screen attempt shallower than the refresh depth: if it comes
        out empty and covered, the next one goes that deep. */
     bool deepens;
+    /* An extension would be built but the last attempt's rest has not
+       passed: the stream asks again when no bytes arrive. */
+    bool resting;
     /* Why nothing is built (for validation logs); NULL when building. */
     const char *reason;
 } PreviewDecision;
@@ -161,22 +179,26 @@ void preview_policy_refused(PreviewPolicy *policy,
                             size_t parsed_bytes);
 /* A structural checkpoint (head or body closed): checks may run again. */
 void preview_policy_reopen_checks(PreviewPolicy *policy);
+/* now_us: the monotonic clock. Each outcome below takes it too: the time
+   since the attempt started is its cost, and the next extension rests
+   PREVIEW_POLICY_EXTENSION_REST times that. */
 void preview_policy_attempt_started(PreviewPolicy *policy,
                                     const PreviewDecision *decision,
-                                    size_t parsed_bytes);
+                                    size_t parsed_bytes, uint64_t now_us);
 /* previous_content_end_y: the live preview's, before this one (0 if none). */
 void preview_policy_painted(PreviewPolicy *policy,
                             const PreviewDecision *decision,
                             const PreviewPaintResult *result,
-                            int previous_content_end_y);
-void preview_policy_failed(PreviewPolicy *policy);
+                            int previous_content_end_y, uint64_t now_us);
+void preview_policy_failed(PreviewPolicy *policy, uint64_t now_us);
 /* The attempt laid out but nothing in the viewport could be shown.
    closed_content_elements: the input's, when the attempt was decided;
    covered: the layout reached its limit (its flow covers the first
    screen). */
 void preview_policy_empty(PreviewPolicy *policy,
                           const PreviewDecision *decision,
-                          size_t closed_content_elements, bool covered);
+                          size_t closed_content_elements, bool covered,
+                          uint64_t now_us);
 void preview_policy_abandon(PreviewPolicy *policy);
 /* Nothing has been painted or attempted, and more may still be. */
 bool preview_policy_awaiting_first(const PreviewPolicy *policy);

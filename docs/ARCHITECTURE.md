@@ -245,7 +245,12 @@ bounded pumps. The main loop spends a quota, presents progress the user can
 see, and resumes from an owned continuation. A pending navigation pumps again
 within a frame while each pump makes progress of its own, for at most a 12 ms
 slice, so the frame still ends in its vblank wait and the lower-priority I/O
-threads keep the rest of the interval. Parser-blocking classic scripts are
+threads keep the rest of the interval. Progress counts the body bytes the
+parser consumed and the scripts it ran as well as downloads; for a
+same-binary A/B, PSP validation builds read `boot.cfg`'s
+`validation_slice_parser_progress=0` (absent from shipping builds) to count
+downloads only, and a `tilefinch-navigation-slice: parser-progress=0` line
+confirms it. Parser-blocking classic scripts are
 the bounded exception: they stay synchronous, with cooperative checkpoints,
 inside the limits described in [Script admission](#script-admission).
 
@@ -483,9 +488,9 @@ member runs. A lazy module's interfaces are marked when it loads, and only
 what the module itself defined, so what a page adds to an interface is never
 marked ([receiver checks](engineering/JS_RUNTIME.md#web-idl-receiver-checks)).
 
-WeakMap values must not retain their own keys, because this collector cannot
-reclaim that ephemeron cycle; state that refers back to its owner lives in a
-private field on the owner
+A WeakMap entry is an ephemeron: its value is kept only while its key is,
+so a value may refer back to its key. Bootstrap state that refers back to a
+bootstrap-class owner still lives in a private field on the owner
 ([WeakMap cycles](engineering/JS_RUNTIME.md#weakmap-cycles-and-namespace-mirrors)).
 
 ### Interface snapshot
@@ -761,9 +766,8 @@ snapshot, invalidating only the affected tiles, so a same-size animation
 rebuilds no style, layout, or display list. Animation frames and Page
 Visibility follow the presented screen
 ([animation frames](engineering/JS_RUNTIME.md#animation-frames-and-visibility)).
-Authored dimensions are scaled down to the
-PSP surface envelope, and deep clip stacks or excess raster work fail softly
-while the rest of the page stays usable.
+Canvas fits the [configured drawing envelope](../examples/core-embedder/README.md#canvas-2d-limits)
+(PSP-sized by default). Deep clip stacks or excess raster work fail softly.
 
 ### Gamepad and fullscreen
 

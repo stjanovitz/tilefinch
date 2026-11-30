@@ -151,5 +151,41 @@ bool frame_paint_progress_due(uint64_t now, uint64_t last,
 #define FRAME_NAVIGATION_SLICE_US UINT64_C(12000)
 bool frame_navigation_slice_continue(size_t units_before, size_t units_after,
                                      uint64_t started, uint64_t now);
+/* The counter that slice compares: a navigation's progress units less the
+   document bytes the transport thread downloaded, which move while a pump
+   only waits (a parser blocked on a script, say; spinning on such pumps
+   would take the frame from that very thread), plus the parser's own
+   progress (the body bytes it consumed and the scripts it ran). A pump
+   that only parses part of a staged delivery moves nothing but that last
+   term. A site adapter's counter has neither term. Compared for change
+   only, so wrapping is harmless. */
+size_t frame_navigation_slice_units(size_t progress_units,
+                                    size_t downloaded_bytes,
+                                    size_t parser_progress_units);
+
+/* One frame's slice of a navigation's pumps (the PSP loop's, behind these
+   callbacks so the host can run it): pump once, then again while the
+   counter moved and the slice has time. `sample` reads the counters (false:
+   the navigation has none, so it is pumped once); `pump` pumps once and
+   says whether the navigation is still pending and may be pumped again.
+   With `count_parser_progress` false the parser's term is left out of the
+   counter, as before aaa1e62bb (validation_slice_parser_progress=0, for
+   the device A/B): a parser-only pump then ends the slice. Returns the
+   number of pumps. Bounded by the slice's time on `now_us`. */
+typedef struct {
+    size_t progress_units;
+    size_t downloaded_bytes;
+    size_t parser_progress_units;
+} FrameNavigationSliceSample;
+
+typedef struct {
+    void *context;
+    bool (*sample)(void *context, FrameNavigationSliceSample *sample);
+    bool (*pump)(void *context);
+    uint64_t (*now_us)(void *context);
+    bool count_parser_progress;
+} FrameNavigationSlice;
+
+size_t frame_navigation_slice_run(const FrameNavigationSlice *slice);
 
 #endif

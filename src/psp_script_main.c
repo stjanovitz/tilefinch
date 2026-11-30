@@ -2969,37 +2969,28 @@ static TILEFINCH_OUT_OF_LINE uint32_t psp_canvas_followup_wait(PspLoop *loop)
     return wait_us;
 }
 
-enum { LOAD_INPUT_PENDING, LOAD_INPUT_CANCELLED, LOAD_INPUT_CONFIRM_DETAILS };
 static TILEFINCH_OUT_OF_LINE unsigned psp_loop_loading_input(
     PspLoop *loop, PspAppFrameState *frame, PspUiInput *input, bool forwarded)
 {
-    PspUiState *ui = &loop->app.process->presentation.ui;
-    if (ui->screen == PSP_UI_SCREEN_PAGE) {
-        if (input->pressed & PSP_UI_BUTTON_CANCEL) {
-            psp_loop_cancel_navigation(loop, frame);
-            input->pressed &= ~PSP_UI_BUTTON_CANCEL;
-            return LOAD_INPUT_CANCELLED;
-        }
-        if (input->pressed == PSP_UI_BUTTON_CONFIRM && !loop->app.browser->media.ui.visible
-            && ui->toast_kind == PSP_UI_TOAST_VIDEO_DETAILS && ui->toast_frames
-            && !ui->cursor_visible) return LOAD_INPUT_CONFIRM_DETAILS;
-    }
-    if (!forwarded) {
-        /* Unsupervised loads accept only their own Cancel/Play controls. */
-        psp_ui_suspend_page_input(ui);
-        input->pressed = input->held = 0;
-    }
-    return LOAD_INPUT_PENDING;
+    unsigned load_input = psp_ui_loading_input(&loop->app.process->presentation.ui,
+        input, forwarded, loop->app.browser->media.ui.visible);
+    if (load_input == PSP_UI_LOAD_INPUT_CANCEL) psp_loop_cancel_navigation(loop, frame);
+    return load_input;
 }
 
 /* The owner, never the input supervisor, retires the Details navigation
    and opens the selected result through the ordinary native-player route.
+   A press the preview refuses follows the load's ordinary input rule.
    Keep the large ControllerAction off the common frame's stack. */
-static TILEFINCH_OUT_OF_LINE bool psp_loop_play_details_preview(PspLoop *loop, PspAppFrameState *frame)
+static TILEFINCH_OUT_OF_LINE bool psp_loop_play_details_preview(
+    PspLoop *loop, PspAppFrameState *frame, PspUiIntent *intent, bool forwarded)
 {
     PspApp *app = &loop->app;
     ControllerAction action;
-    if (!browser_engine_youtube_preview_play(app->browser->engine, &action)) return false;
+    bool played = intent->action == PSP_UI_ACTION_ACTIVATE
+        && browser_engine_youtube_preview_play(app->browser->engine, &action);
+    psp_ui_finish_details_press(&app->process->presentation.ui, intent, forwarded, played);
+    if (!played) return false;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     printf("tilefinch-details-preview: play-before-commit\n");
 #endif
@@ -3357,8 +3348,8 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     bool navigation_pending =
         browser_engine_navigation_pending(browser->engine);
     unsigned load_input = navigation_pending
-        ? psp_loop_loading_input(loop, &frame, &input, loading_page_input) : LOAD_INPUT_PENDING;
-    if (load_input == LOAD_INPUT_CANCELLED) {
+        ? psp_loop_loading_input(loop, &frame, &input, loading_page_input) : PSP_UI_LOAD_INPUT_PENDING;
+    if (load_input == PSP_UI_LOAD_INPUT_CANCEL) {
         navigation_pending = false;
         navigation_visual_changed = true;
     }
@@ -3374,9 +3365,8 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
         media_visual_changed = psp_loop_media_input(loop, &input);
     } else {
         intent = psp_ui_update(&process->presentation.ui, &input);
-        if (load_input == LOAD_INPUT_CONFIRM_DETAILS && !reader_shortcut && intent.action == PSP_UI_ACTION_ACTIVATE
-            && psp_loop_play_details_preview(loop, &frame)) {
-            intent.action = PSP_UI_ACTION_NONE;
+        if (load_input == PSP_UI_LOAD_INPUT_DETAILS && !reader_shortcut
+            && psp_loop_play_details_preview(loop, &frame, &intent, loading_page_input)) {
             navigation_pending = false;
             navigation_visual_changed = true;
         }
@@ -5337,17 +5327,50 @@ static TILEFINCH_HOT_BOUNDARY bool psp_loop_media_input(
     return media_visual_changed;
 }
 
-/* The progress a navigation's own pumps made: its progress counter less
-   the document bytes the transport thread downloaded, which move while a
-   pump only waits (a parser blocked on a script, say). Spinning on such
-   pumps would take the frame from that very thread. A site adapter's
-   counter has no such term. Compared for change only, so wrapping is
-   harmless. */
-static size_t psp_navigation_slice_units(
-    const BrowserNavigationJobMetrics *metrics)
+/* One frame's navigation pumps (frame_navigation_slice_run). */
+typedef struct {
+    PspLoop *loop;
+    BrowserEngine *engine;
+    const BrowserNavigationJobQuota *quota;
+    bool site_data_waiting;
+    BrowserNavigationJobStatus status;
+} PspNavigationSlice;
+
+/* The progress a navigation's own pumps made
+   (frame_navigation_slice_units). */
+static bool psp_navigation_slice_sample(
+    void *context, FrameNavigationSliceSample *sample)
 {
-    return metrics->load.progress_units
-        - metrics->load.stream.downloaded_bytes;
+    PspNavigationSlice *slice = context;
+    BrowserNavigationJobMetrics metrics = {0};
+    if (slice->site_data_waiting
+        || !browser_engine_navigation_job_metrics(slice->engine, &metrics))
+        return false;
+    *sample = (FrameNavigationSliceSample) {
+        metrics.load.progress_units, metrics.load.stream.downloaded_bytes,
+        metrics.load.parser_progress_units };
+    return true;
+}
+
+/* Defined after psp_loop_pump_navigation, beside its other steps. */
+static bool psp_navigation_slice_pump(void *context);
+
+static uint64_t psp_navigation_slice_now(void *context)
+{
+    (void) context;
+    return (uint64_t) sceKernelGetSystemTimeWide();
+}
+
+/* Validation only: boot.cfg validation_slice_parser_progress=0 leaves the
+   parser's term out of the slice counter (before aaa1e62bb), for the
+   device A/B with one binary. Shipping always counts it. */
+static bool psp_navigation_slice_counts_parser(void)
+{
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    return !psp_boot_config_validation_slice_parser_progress_disabled();
+#else
+    return true;
+#endif
 }
 
 /* One bounded slice of the pending navigation's pumps under the input
@@ -5388,42 +5411,22 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_pump_navigation(
     BrowserNavigationJobQuota navigation_quota =
         psp_navigation_quota();
     /* The navigation keeps pumping while its pumps make progress, inside
-       one bounded slice (frame_navigation_slice_continue). */
-    BrowserNavigationJobMetrics slice_metrics = {0};
-    bool sliced = !site_data_waiting
-        && browser_engine_navigation_job_metrics(
-               browser->engine, &slice_metrics);
-    uint64_t slice_started_us =
-        sliced ? (uint64_t) sceKernelGetSystemTimeWide() : 0;
-    BrowserNavigationJobStatus navigation_status;
-    for (;;) {
-        navigation_status =
-            site_data_waiting
-                ? BROWSER_NAVIGATION_JOB_PENDING
-                : browser_engine_pump_navigation(
-                      browser->engine, &navigation_quota);
-        /* Same cooperation point the boot loop marks: this loop
-           polls the pad every pass, so the gap between two pumps is
-           not a blind window and must not be charged as one. */
-        if (!site_data_waiting) loop->navigation_pump_boundaries++;
-        if (!site_data_waiting && !tilefinch_platform_cooperate(
-                "navigation-pump", loop->navigation_pump_boundaries)
-            && navigation_status
-                   == BROWSER_NAVIGATION_JOB_PENDING) {
-            browser_engine_cancel_navigation(
-                browser->engine, "cancelled from PSP browser UI");
-            navigation_status = BROWSER_NAVIGATION_JOB_CANCELLED;
-        }
-        if (!sliced || navigation_status != BROWSER_NAVIGATION_JOB_PENDING
-            || psp_navigation_cancel_requested()) break;
-        size_t units_before = psp_navigation_slice_units(&slice_metrics);
-        if (!browser_engine_navigation_job_metrics(
-                browser->engine, &slice_metrics)
-            || !frame_navigation_slice_continue(
-                   units_before, psp_navigation_slice_units(&slice_metrics),
-                   slice_started_us,
-                   (uint64_t) sceKernelGetSystemTimeWide())) break;
-    }
+       one bounded slice (frame_navigation_slice_run). */
+    PspNavigationSlice slice_state = {
+        .loop = loop, .engine = browser->engine,
+        .quota = &navigation_quota,
+        .site_data_waiting = site_data_waiting,
+        .status = BROWSER_NAVIGATION_JOB_PENDING
+    };
+    const FrameNavigationSlice slice = {
+        .context = &slice_state,
+        .sample = psp_navigation_slice_sample,
+        .pump = psp_navigation_slice_pump,
+        .now_us = psp_navigation_slice_now,
+        .count_parser_progress = psp_navigation_slice_counts_parser()
+    };
+    (void) frame_navigation_slice_run(&slice);
+    BrowserNavigationJobStatus navigation_status = slice_state.status;
     psp_show_page_script_clock(&process->presentation.ui, browser->engine);
     if (psp_navigation_cancel_requested()) {
         if (navigation_status
@@ -5480,6 +5483,28 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_pump_navigation(
         psp_loop_finish_navigation(
             loop, frame, navigation_status, &navigation_metrics);
     psp_log_set_phase(PSP_LOG_PHASE_INTERACTIVE);
+}
+
+static bool psp_navigation_slice_pump(void *context)
+{
+    PspNavigationSlice *slice = context;
+    PspLoop *loop = slice->loop;
+    slice->status = slice->site_data_waiting
+        ? BROWSER_NAVIGATION_JOB_PENDING
+        : browser_engine_pump_navigation(slice->engine, slice->quota);
+    /* Same cooperation point the boot loop marks: this loop polls the
+       pad every pass, so the gap between two pumps is not a blind window
+       and must not be charged as one. */
+    if (!slice->site_data_waiting) loop->navigation_pump_boundaries++;
+    if (!slice->site_data_waiting && !tilefinch_platform_cooperate(
+            "navigation-pump", loop->navigation_pump_boundaries)
+        && slice->status == BROWSER_NAVIGATION_JOB_PENDING) {
+        browser_engine_cancel_navigation(
+            slice->engine, "cancelled from PSP browser UI");
+        slice->status = BROWSER_NAVIGATION_JOB_CANCELLED;
+    }
+    return slice->status == BROWSER_NAVIGATION_JOB_PENDING
+        && !psp_navigation_cancel_requested();
 }
 
 /* One raster slice of the pending page render. Returns what it left to

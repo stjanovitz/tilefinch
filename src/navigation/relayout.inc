@@ -2087,6 +2087,7 @@ typedef struct {
     const NavigationEntry *entry;
     uint64_t started;
     uint64_t fingerprint;
+    int image_damage[4]; /* left, top, right, bottom of replaced rasters */
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     bool full_style_rebuild;
 #endif
@@ -2341,6 +2342,19 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
             ? incumbent_height : next.height;
     } else {
         navigation_measure_damage(session, &session->page.layout, &next);
+        const int *image = pass->image_damage;
+        if (image[2] > image[0] && image[3] > image[1]) {
+            bool valid = session->relayout_damage_valid;
+            if (!valid || image[0] < session->relayout_damage_left)
+                session->relayout_damage_left = image[0];
+            if (!valid || image[1] < session->relayout_damage_top)
+                session->relayout_damage_top = image[1];
+            if (!valid || image[2] > session->relayout_damage_right)
+                session->relayout_damage_right = image[2];
+            if (!valid || image[3] > session->relayout_damage_bottom)
+                session->relayout_damage_bottom = image[3];
+            session->relayout_damage_valid = true;
+        }
         bool focus_only = plan->mutation_driven && !plan->full_rebuild
             && !plan->image_rebuild && !plan->image_resource_scan && !plan->image_resource_refresh
             && !plan->style_append_tried && !mutations->overflowed
@@ -3066,6 +3080,7 @@ static bool navigation_relayout_body(NavigationSession *session,
         layout_validation_note("full:image-rebuild");
 #endif
     }
+    int image_damage[4] = {0};
     if (!plan.full_rebuild && !plan.image_rebuild && session->external_resources_enabled
         && (plan.image_resource_scan || plan.image_resource_refresh)) {
         /* The loads below refuse while a decode they did not start holds the
@@ -3087,13 +3102,15 @@ static bool navigation_relayout_body(NavigationSession *session,
         bool journal_scan_only = !plan.image_rebuild
             && (!appended_images || !appended_scope.whole_document);
         if (images_loaded && plan.image_resource_refresh) {
-            lxb_dom_node_t *candidates[SCRIPT_MUTATION_JOURNAL_LIMIT];
+            union {
+                lxb_dom_node_t *nodes[SCRIPT_MUTATION_JOURNAL_LIMIT];
+                uintptr_t pixels[SCRIPT_MUTATION_JOURNAL_LIMIT];
+            } candidates;
             lxb_dom_node_t *refresh[SCRIPT_MUTATION_JOURNAL_LIMIT];
             bool refresh_bounded_out = false, refresh_cancelled = false;
             size_t candidate_count =
                 navigation_mutation_image_refresh_nodes(
-                    &mutations, candidates,
-                    sizeof(candidates) / sizeof(candidates[0]),
+                    &mutations, candidates.nodes, SCRIPT_MUTATION_JOURNAL_LIMIT,
                     &refresh_bounded_out, &refresh_cancelled);
             if (refresh_cancelled)
                 return navigation_relayout_failed(session, true);
@@ -3104,19 +3121,20 @@ static bool navigation_relayout_body(NavigationSession *session,
             size_t refresh_count = 0, missing_count = 0;
             for (size_t i = 0;
                  !refresh_bounded_out && i < candidate_count; i++) {
+                lxb_dom_node_t *candidate = candidates.nodes[i];
                 if (images_find_node(
-                        &session->page.images, candidates[i]) == NULL) {
+                        &session->page.images, candidate) == NULL) {
                     bool queued = false;
                     for (size_t at = session->page.deferred_image_cursor;
                          at < session->page.deferred_image_count; at++) {
                         const ImagePriorityTarget *target =
                             &session->page.deferred_image_targets[at];
-                        if (target->node == candidates[i]
+                        if (target->node == candidate
                             && (target->weak_handle == 0
                                 || (session->page.runtime != NULL
                                     && script_runtime_node_handle_resolve_connected(
                                         session->page.runtime, target->weak_handle)
-                                           == candidates[i]))) {
+                                           == candidate))) {
                             queued = true;
                             break;
                         }
@@ -3132,20 +3150,20 @@ static bool navigation_relayout_body(NavigationSession *session,
                        images are image_resource_scan's). One that failed
                        stays failed until its source changes. */
                     if (!images_node_failed(
-                            &session->page.images, candidates[i])
+                            &session->page.images, candidate)
                         || navigation_mutations_rewrote_source(
-                               &mutations, candidates[i])) {
-                        refresh[refresh_count++] = candidates[i];
+                               &mutations, candidate)) {
+                        refresh[refresh_count++] = candidate;
                         missing_count++;
                     }
                 } else {
                     /* Ancestor visibility/color changes need not discard a
                        decoded photograph. Only a direct image mutation can
                        change its source; inline SVG still needs repainting. */
-                    bool direct_image_change = !node_name_is(candidates[i], "img");
+                    bool direct_image_change = !node_name_is(candidate, "img");
                     for (size_t m = 0; !direct_image_change && m < mutations.count; ++m)
-                        direct_image_change = mutations.records[m].node == candidates[i];
-                    if (direct_image_change) refresh[refresh_count++] = candidates[i];
+                        direct_image_change = mutations.records[m].node == candidate;
+                    if (direct_image_change) refresh[refresh_count++] = candidate;
                 }
             }
             {
@@ -3175,6 +3193,15 @@ static bool navigation_relayout_body(NavigationSession *session,
                 refresh_count = kept;
             }
             if (!refresh_bounded_out) {
+                /* A replacement can reuse the image-table slot, so comparing
+                   DrawCommands alone can mistake changed pixels in the same
+                   rectangle (e.g. an inline path edit) for unchanged paint.
+                   Do not read the incumbent commands' borrowed image
+                   pointers after the resource table is replaced. */
+                for (size_t i = 0; i < refresh_count; i++)
+                    candidates.pixels[i] = (uintptr_t)
+                        image_resource_backing_identity(images_find_node(
+                            &session->page.images, refresh[i]));
                 images_loaded =
                     refresh_count == 0
                     || images_refresh_external_nodes_reusing_layout_styles(
@@ -3190,6 +3217,19 @@ static bool navigation_relayout_body(NavigationSession *session,
                     session->page.resource_scheduler,
                     session->browser_session, session->page.layout_reuse,
                     session->fonts, session->viewport.css_width);
+                for (size_t i = 0; images_loaded && i < refresh_count; i++) {
+                    const ImageResource *next =
+                        images_find_node(&session->page.images, refresh[i]);
+                    if (candidates.pixels[i] ==
+                        (uintptr_t) image_resource_backing_identity(next))
+                        continue;
+                    const LayoutNodeBox *box = layout_box_for_node(
+                        &session->page.layout, refresh[i]);
+                    if (box != NULL)
+                        damage_add_rect(&image_damage[0], &image_damage[1],
+                            &image_damage[2], &image_damage[3],
+                            box->x, box->y, box->width, box->height);
+                }
                 plan.image_table_unchanged = images_loaded && refresh_count == 0
                     && !scan_for_additions;
             }
@@ -3277,6 +3317,8 @@ static bool navigation_relayout_body(NavigationSession *session,
     NavigationRelayoutPass pass = {
         .mutations = &mutations, .entry = entry, .started = started,
         .fingerprint = fingerprint,
+        .image_damage = {image_damage[0], image_damage[1],
+                         image_damage[2], image_damage[3]},
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         .full_style_rebuild = full_style_rebuild,
 #endif

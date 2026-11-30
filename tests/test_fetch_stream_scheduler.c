@@ -1288,6 +1288,72 @@ static bool test_deferred_transport_startup(void)
     return ok && budget.current == 0;
 }
 
+static bool refuse_secure_random(void *context, void *data, size_t length)
+{
+    (void) data;
+    (void) length;
+    (*(size_t *) context)++;
+    return false;
+}
+
+static bool grant_secure_random(void *context, void *data, size_t length)
+{
+    (*(size_t *) context)++;
+    memset(data, 0x5a, length);
+    return true;
+}
+
+/* curl's global initialization must not run until secure random is ready
+   (curl 8.22 keeps a failed TLS init as done). A refusal fails the first
+   user with its own error, costs nothing, and is asked again by the next
+   first user rather than remembered. */
+static bool test_secure_random_gate(void)
+{
+    Budget budget;
+    budget_init(&budget, 4u * 1024u * 1024u);
+    size_t draws = 0;
+    TilefinchPlatformServices services = {
+        .context = &draws, .secure_random = refuse_secure_random
+    };
+    tilefinch_platform_set_services(&services);
+    char error[96] = {0};
+    FetchScheduler *scheduler = fetch_scheduler_create_ex(
+        &budget, 1, 4096, error, sizeof(error));
+    bool ok = scheduler == NULL && draws == 1u
+        && strcmp(error, "secure random source is not ready") == 0
+        && budget.current == 0;
+    scheduler = fetch_scheduler_create_ex(
+        &budget, 1, 4096, error, sizeof(error));
+    ok = ok && scheduler == NULL && draws == 2u
+        && strcmp(error, "secure random source is not ready") == 0;
+    /* A deferred scheduler reports the same refusal at its first request. */
+    FetchSchedulerDomain *domain = fetch_scheduler_domain_create(&budget, 1);
+    FetchScheduler *deferred = domain == NULL ? NULL
+        : fetch_scheduler_create_deferred_in_domain(domain, 1, 4096);
+    FetchRequest shape = request();
+    ok = ok && deferred != NULL && draws == 2u
+        && fetch_scheduler_enqueue(deferred, "https://stream.test/document",
+                                   &shape, 4096, 1000) == 0
+        && draws == 3u
+        && strcmp(fetch_scheduler_last_error(deferred),
+                  "secure random source is not ready") == 0;
+    fetch_scheduler_destroy(deferred);
+    fetch_scheduler_domain_release(domain);
+
+    services.secure_random = grant_secure_random;
+    tilefinch_platform_set_services(&services);
+    scheduler = fetch_scheduler_create_ex(
+        &budget, 1, 4096, error, sizeof(error));
+    ok = ok && scheduler != NULL && draws == 4u && error[0] == '\0';
+    /* Later users share the initialized transport without drawing again. */
+    FetchScheduler *second = fetch_scheduler_create(&budget, 1, 4096);
+    ok = ok && second != NULL && draws == 4u;
+    fetch_scheduler_destroy(second);
+    fetch_scheduler_destroy(scheduler);
+    tilefinch_platform_set_services(NULL);
+    return ok && budget.current == 0;
+}
+
 static bool test_lazy_shared_scheduler_domain(void)
 {
     Budget budget;
@@ -1983,6 +2049,7 @@ int main(void)
         {"buffered-pump-quota", test_buffered_fetch_respects_pump_quota},
         {"allocation-failure", test_allocation_failure},
         {"deferred-transport", test_deferred_transport_startup},
+        {"secure-random-gate", test_secure_random_gate},
         {"shared-scheduler-domain", test_lazy_shared_scheduler_domain},
         {"reservation-headroom", test_reservation_headroom_gate},
         {"stall-abort", test_stall_abort_window},

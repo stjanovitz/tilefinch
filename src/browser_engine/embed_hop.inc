@@ -42,18 +42,32 @@ static void browser_engine_embed_hop_navigation(
     }
     engine->embed_hop = (BrowserEngineEmbedHop) {
         .phase = BROWSER_EMBED_HOP_PHASE_WAITING,
-        .committed_before_us = engine->navigation.page.committed_us
+        .committed_before_us = engine->navigation.page.committed_us,
+        .release_pending = true
     };
     content_blocker_set_player_page(engine->content_blocker, action->url);
-    /* The player page needs the room the page being left holds: its
-       script realm and the optional caches go now, and its document goes
-       as the player page starts loading (its last frame stays on screen).
-       Back reloads the page as any history move does. */
+    engine->navigation.parser_script_stage_extended_next = true;
+}
+
+/* The player page needs the room the page being left holds: its script
+   realm and the optional caches go once the user has agreed to leave (the
+   draft question, browser_engine_embed_hop_departure), and its document
+   goes as the player page starts loading (its last frame stays on screen).
+   Back reloads the page as any history move does. A page the user stays
+   on keeps its scripts, and the hop ends. */
+static void browser_engine_embed_hop_departure(BrowserEngine *engine,
+                                               bool leaving)
+{
+    if (engine == NULL || !engine->embed_hop.release_pending) return;
+    if (!leaving) {
+        browser_engine_embed_hop_end(engine);
+        return;
+    }
+    engine->embed_hop.release_pending = false;
     if (engine->navigation_ready) {
         navigation_retire_current_page_scripts(&engine->navigation);
         engine->navigation.replacement_low_memory_next = true;
     }
-    engine->navigation.parser_script_stage_extended_next = true;
     BrowserOptionalMemoryReclaim reclaim;
     (void) browser_engine_reclaim_optional_memory(engine, &reclaim);
 }

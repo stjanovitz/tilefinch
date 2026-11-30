@@ -2878,6 +2878,46 @@ static int test_mobile_overflow_intrinsic_minimums(Budget *budget)
     return 0;
 }
 
+/* A pressure reclaim empties the style table: the layout built before it
+   loses the cache's word for every style it used, and keeps losing it
+   after a later prepare with no build (an image pass) finds the pressure
+   gone and lets the table store again. */
+static int test_reclaim_ends_geometry_proof_coverage(Budget *budget)
+{
+    static const char html[] = "<!doctype html><style>.w{width:300px}"
+        "div{height:4px}</style><body><div id=a></div><div id=b></div>"
+        "<div id=c></div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext viewport;
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1u, 19)
+        && viewport_context_init(&viewport, 480, 272, 480, 272)
+        && stylesheet_build_context(&sheet, budget, &document, &viewport));
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
+        NULL, NULL, &viewport, reuse));
+    CHECK(layout_reuse_proof_covers(reuse, &layout));
+    /* A prepare without a build keeps the coverage it does not touch. */
+    layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, viewport.css_width);
+    CHECK(layout_reuse_proof_covers(reuse, &layout));
+    CHECK(layout_reuse_cache_reclaim_styles(reuse) > 0);
+    CHECK(!layout_reuse_proof_covers(reuse, &layout));
+    layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, viewport.css_width);
+    CHECK(!layout_reuse_proof_covers(reuse, &layout));
+    layout_destroy(&layout);
+    /* The next build covers its own layout again. */
+    CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
+        NULL, NULL, &viewport, reuse));
+    CHECK(layout_reuse_proof_covers(reuse, &layout));
+    layout_destroy(&layout);
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    return 0;
+}
+
 static int test_retained_matches_reuse(Budget *budget)
 {
     /* More elements than the computed-style reuse cache holds, so a rebuild

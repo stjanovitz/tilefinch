@@ -361,6 +361,48 @@ are in [Input scenarios](engineering/INPUT_SCENARIOS.md). A receiver golden
 proves input delivery and script completion, not visual correctness, so read
 the captures.
 
+### Shipping EBOOT smoke
+
+The harnesses above run the validation build. The shipping EBOOT writes no
+log, refuses validation boot keys, and releases TLS entropy only after it is
+credited, which PPSSPP's clock may never earn; installed offline apps are the
+pages it can open there. `scripts/run-ppsspp-shipping-smoke.sh` boots it
+straight into one app from an offline library, offline:
+
+```sh
+cmake --build build-preset-release --target tilefinch-offline-library-fixture
+build-preset-release/tilefinch-offline-library-fixture --web-app \
+  /absolute/scratch/offline 'https://game.test/index.html' \
+  examples/treadline-arena \
+  $(awk '!/^#/ && NF == 1 { print $1 }' examples/treadline-arena/package-files.txt)
+scripts/run-ppsspp-shipping-smoke.sh --offline-library /absolute/scratch/offline \
+  --seconds 90
+```
+
+The fixture tool is described in
+[USB-only installed-game tests](engineering/PSPLINK_DEV_LOOP.md#usb-only-installed-game-tests);
+`--web-app` makes a new library and refuses a directory that already exists
+(`--web-app-append` adds to one).
+The script refuses a validation build directory, whatever true value
+`TILEFINCH_PSP_VALIDATION_LOG` holds in its `CMakeCache.txt`. It launches
+through LaunchServices like the other harnesses, with the emulated PSP's
+Wi-Fi off, writes a
+`boot.cfg` holding only `url=`, `profile`, `network_profile` and `file_kb`
+(an automation key would send a shipping start URL to HOME), runs for a fixed
+time, and records a lossless frame dump and PPSSPP's `-d` log. The emulator's
+home goes under `TMPDIR`; a `TMPDIR` in a folder macOS guards (Documents,
+Desktop, Downloads, iCloud Drive or a volume under `/Volumes`) is replaced by
+the per-user temporary folder, with a note.
+`tools/check_ppsspp_network.py` must find no outbound traffic: the script
+exits 1 if it does, and 2 if the run is unusable, including a log the check
+cannot read. The verdict is
+`last-frame.png` in the reported run directory: the app, not the "Page
+unavailable" panel. Each run writes to a new subdirectory of `--out`
+(default `build-preset-psp/ppsspp-shipping-smoke/`) and leaves earlier files
+alone. First boot may rewrite `boot.cfg` and leave
+`boot.cfg.bak`; both are kept with the results. Use `--software-renderer` for
+an app whose canvas or WebGL output it reads back.
+
 ### Canvas and WebGL game qualification
 
 The [WebGL authoring guide](WEBGL.md) defines the PSP profile this lane

@@ -326,6 +326,98 @@ static int test_resource_overlaps_are_pinned(void)
     return failures == 0 ? 0 : 1;
 }
 
+/* A navigation behind the PSP loop's slice: a staged body the parser
+   consumes 2 KiB per pump at 2 ms each, a transport thread that downloads
+   meanwhile (progress units and downloaded bytes move together), and a
+   clock the pumps move. */
+typedef struct {
+    uint64_t now_us;
+    size_t staged;
+    size_t progress_units;
+    size_t downloaded_bytes;
+    size_t parser_progress_units;
+    size_t download_per_pump;
+    bool pending;
+    bool has_metrics;
+} SliceNavigation;
+
+static bool slice_sample(void *context, FrameNavigationSliceSample *sample)
+{
+    const SliceNavigation *navigation = context;
+    if (!navigation->has_metrics) return false;
+    *sample = (FrameNavigationSliceSample) {
+        navigation->progress_units, navigation->downloaded_bytes,
+        navigation->parser_progress_units };
+    return true;
+}
+
+static bool slice_pump(void *context)
+{
+    SliceNavigation *navigation = context;
+    size_t parsed = navigation->staged < 2048 ? navigation->staged : 2048;
+    navigation->staged -= parsed;
+    navigation->parser_progress_units += parsed;
+    navigation->now_us += parsed != 0 ? 2000 : 100;
+    navigation->progress_units += navigation->download_per_pump;
+    navigation->downloaded_bytes += navigation->download_per_pump;
+    return navigation->pending;
+}
+
+static uint64_t slice_now(void *context)
+{
+    return ((SliceNavigation *) context)->now_us;
+}
+
+static size_t slice_run(SliceNavigation *navigation, bool count_parser)
+{
+    FrameNavigationSlice slice = {
+        .context = navigation, .sample = slice_sample, .pump = slice_pump,
+        .now_us = slice_now, .count_parser_progress = count_parser
+    };
+    return frame_navigation_slice_run(&slice);
+}
+
+/* The slice loop itself: parser-only pumps continue it until its time is
+   spent; with the parser term switched off (the device A/B) one ends it,
+   as before. It is self-limiting: a pump with nothing staged makes no
+   progress, whatever the transport thread downloads meanwhile, and ends
+   the slice; so does a navigation that finished, and one with no
+   counters is pumped once. */
+static int test_navigation_slice_loop(void)
+{
+    SliceNavigation staged = {
+        .now_us = 1000, .staged = 16384, .download_per_pump = 4096,
+        .pending = true, .has_metrics = true };
+    CHECK(slice_run(&staged, true) == 6);
+    CHECK(staged.parser_progress_units == 6 * 2048
+          && staged.now_us == 1000 + FRAME_NAVIGATION_SLICE_US);
+    SliceNavigation before = {
+        .now_us = 1000, .staged = 16384, .download_per_pump = 4096,
+        .pending = true, .has_metrics = true };
+    CHECK(slice_run(&before, false) == 1);
+    CHECK(before.parser_progress_units == 2048);
+
+    SliceNavigation drained = {
+        .now_us = 1000, .staged = 4096, .download_per_pump = 4096,
+        .pending = true, .has_metrics = true };
+    CHECK(slice_run(&drained, true) == 3);
+    CHECK(drained.staged == 0 && drained.now_us == 1000 + 4000 + 100);
+    SliceNavigation waiting = {
+        .now_us = 1000, .download_per_pump = 16384,
+        .pending = true, .has_metrics = true };
+    CHECK(slice_run(&waiting, true) == 1);
+    CHECK(slice_run(&waiting, false) == 1);
+
+    SliceNavigation finished = {
+        .now_us = 1000, .staged = 16384, .pending = false,
+        .has_metrics = true };
+    CHECK(slice_run(&finished, true) == 1);
+    SliceNavigation uncounted = {
+        .now_us = 1000, .staged = 16384, .pending = true };
+    CHECK(slice_run(&uncounted, true) == 1);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(frame_paint_progress_due(1000, 1000, true, false));
@@ -346,6 +438,25 @@ int main(void)
     CHECK(!frame_navigation_slice_continue(10, 10, 1000, 1001));
     CHECK(frame_navigation_slice_continue(SIZE_MAX, 0, 1000, 1001));
     CHECK(!frame_navigation_slice_continue(10, 11, 1000, 999));
+    /* A pump that only parsed part of a staged delivery is progress; one
+       that only waited is not, and neither are document bytes the
+       transport thread downloaded meanwhile (progress units count them
+       too). A delivery and a finalize step still are. */
+    size_t units = frame_navigation_slice_units(16384, 4096, 2048);
+    CHECK(frame_navigation_slice_continue(
+        units, frame_navigation_slice_units(16384, 4096, 4096), 1000, 1001));
+    CHECK(!frame_navigation_slice_continue(
+        units, frame_navigation_slice_units(16384, 4096, 2048), 1000, 1001));
+    CHECK(!frame_navigation_slice_continue(
+        units, frame_navigation_slice_units(16384 + 8192, 4096 + 8192, 2048),
+        1000, 1001));
+    CHECK(frame_navigation_slice_continue(
+        units, frame_navigation_slice_units(16384 + 16384, 4096, 2048),
+        1000, 1001));
+    CHECK(frame_navigation_slice_continue(
+        units, frame_navigation_slice_units(16384 + 1, 4096, 2048),
+        1000, 1001));
+    if (test_navigation_slice_loop() != 0) return 1;
     if (test_policy_table() != 0) return 1;
     if (test_admission() != 0) return 1;
     if (test_order_is_observed() != 0) return 1;

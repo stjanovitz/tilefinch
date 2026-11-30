@@ -23,8 +23,11 @@
     pageVisible = __tilefinchRealmGlobal.__tilefinchPageVisible,
     schedulerNow = __tilefinchRealmGlobal.__tilefinchSchedulerNow,
     createMessageEvent = __tilefinchRealmGlobal.__tilefinchCreateMessageEvent,
+    //#if TEST_PROBES
+    /* __tilefinchDiagnosticLookup's (below). */
     diagnosticString = String,
     diagnosticOwnDescriptor = Object.getOwnPropertyDescriptor,
+    //#endif
     timerApply = Reflect.apply,
     /* MessagePort's handler attributes register through these, never
        through a page's patched EventTarget.prototype methods. */
@@ -73,6 +76,7 @@
     "platform-task": 7,
     idle: 8,
   });
+  //#if TEST_PROBES
   /* Lab capability traces decode generated functions by name; host and
      validation realms only. */
   if (__tilefinchRealmGlobal.__tilefinchTestProbes)
@@ -90,6 +94,7 @@
         return descriptor.value;
       },
     });
+  //#endif
   const initialSchedulerSample = Number(schedulerNow()),
     usesSampledClock = Number.isFinite(initialSchedulerSample) &&
       initialSchedulerSample >= 0;
@@ -127,10 +132,10 @@
   const limit = 128,
     /* Browser-owned clocks that each keep at most one timer pending (the CSS
        transition event clock, the property-effect frame, the CSS animation
-       event clock, the motion scan's next chunk and the PBKDF2 slice task)
-       draw on these slots above the author limit, so a page that fills the
-       table cannot strand one. */
-    reservedLimit = limit + 5;
+       event clock, the motion scan's next chunk, the PBKDF2 slice task and
+       IndexedDB's task queue) draw on these slots above the author limit,
+       so a page that fills the table cannot strand one. */
+    reservedLimit = limit + 6;
   /* The frame loop registers an animation-frame timer every presented frame.
      Reusing retired records and one shared empty argument list keeps the
      steady game loop free of per-frame allocations, which would otherwise
@@ -172,10 +177,13 @@
     }
     return now;
   };
+  //#if TEST_PROBES
+  /* The census exists in test-probe realms only (dom.js). */
   if (__tilefinchRealmGlobal.__tilefinchRootCensus)
     Object.defineProperty(__tilefinchRealmGlobal.__tilefinchRootCensus, "timers", {
       get: () => timers.length,
     });
+  //#endif
   function schedule(callback, delay, repeat, args, kind = "timeout",
                     reserved = false, owner = 0) {
     if (typeof callback !== "function" ||
@@ -319,9 +327,11 @@
     schedule(callback, delay, false, EMPTY_TIMER_ARGS, "platform-task", true);
   domShared.scheduleReservedFrame = (callback) =>
     schedule(callback, 16, false, EMPTY_TIMER_ARGS, "animation-frame", true);
+  //#if TEST_PROBES
   /* Host and validation realms only: tests fill the reserved slots with it. */
   if (__tilefinchRealmGlobal.__tilefinchTestProbes)
     __tilefinchRealmGlobal.__tilefinchTestDomShared = domShared;
+  //#endif
   /* The public timer functions are distinct objects whose name and length
      match WebIDL (the optional timeout/handle arguments do not count), as
      page scripts and fingerprinting probes read both. */
@@ -1470,9 +1480,10 @@
        list that fails to build must not send the stale native values. */
     if (proceed) {
       try {
-        __tilefinchRealmGlobal.__tilefinchNativeSubmittedBody =
-          __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(form, submitter) ??
-          false;
+        const body = __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(
+          form, submitter);
+        if (body === null) return false; // Dialog default already ran.
+        __tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = body ?? false;
       } catch {
         __tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = false;
       }

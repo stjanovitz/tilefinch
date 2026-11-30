@@ -54,6 +54,10 @@
 /* Image commands do not use the text-family bits. One bit identifies an
    empty, fixed-size inline mask's native paint-only publication slot. */
 #define LAYOUT_IMAGE_SLOT_MASK UINT8_C(1)
+/* Another marks an unloaded <img> boxed by the ratio of its width and
+   height attributes (layout_ratio_image_slot), which paints in place only
+   at exactly that natural size (layout_ratio_image_matches). */
+#define LAYOUT_IMAGE_SLOT_RATIO UINT8_C(2)
 #define LAYOUT_STROKE_SOLID UINT8_C(0)
 #define LAYOUT_STROKE_DASHED UINT8_C(1)
 #define LAYOUT_STROKE_DOTTED UINT8_C(2)
@@ -183,8 +187,10 @@ typedef enum {
 typedef struct {
     /* DRAW_TEXT borrows UTF-8; fixed raster DRAW_IMAGE slots may instead
        borrow native node identity here, with text_length zero (document
-       image). Fixed empty inline masks also borrow their node here, marked
-       by LAYOUT_IMAGE_SLOT_MASK in the otherwise unused font-family bits.
+       image); an unloaded ratio-boxed <img> does too, marked by
+       LAYOUT_IMAGE_SLOT_RATIO. Fixed empty inline masks also borrow their
+       node here, marked by LAYOUT_IMAGE_SLOT_MASK in the otherwise unused
+       font-family bits.
        While its image is NULL, text_length keeps the stable paint-stack ID;
        after binding it contains the usual sprite geometry. A solid
        generated-pseudo fill borrows its owner here, with text_length equal
@@ -950,7 +956,17 @@ typedef struct {
     uint8_t scroll_rtl : 1;
     /* overflow-y:hidden: scripts may scroll the box, the reader may not. */
     uint8_t scroll_hidden_y : 1;
+    uint8_t pointer_events_none : 1;
+    /* Paint-tree context order for transparent-layer hit testing. Zero
+       means this box did not establish a retained stacking context. */
+    uint8_t pointer_order_high : 4;
+    uint8_t pointer_order_low;
 } LayoutNodeBox;
+
+static inline unsigned layout_box_pointer_order(const LayoutNodeBox *box)
+{
+    return ((unsigned) box->pointer_order_high << 8) | box->pointer_order_low;
+}
 
 typedef struct LayoutUntransformedBox LayoutUntransformedBox;
 typedef struct LayoutInlineFragments LayoutInlineFragments;
@@ -1214,6 +1230,10 @@ typedef struct {
        indices after a command insertion (border strokes and other
        decorations inserted ahead of a box's content). */
     uint64_t command_insert_visits;
+    /* Siblings examined while placing out-of-flow flex and grid children
+       in tree order among their containers' items; proportional to the
+       children, not to children times siblings. */
+    size_t positioned_paint_visits;
     /* List children stepped over while numbering ordered-list markers;
        proportional to the lists' children, not to items times position. */
     uint64_t list_marker_steps;
@@ -1373,6 +1393,7 @@ typedef struct LayoutDocument {
     size_t untransformed_count;
     LayoutInlineFragments *inline_fragments;
     bool inline_fragments_disabled, untransformed_disabled;
+    bool has_pointer_transparent_boxes;
     size_t node_box_count;
     size_t node_box_capacity;
     /* Build-only bounds of the command indices held by node boxes (the
@@ -1892,6 +1913,12 @@ void layout_reuse_cache_update_images(LayoutReuseCache *cache,
 bool layout_bind_fixed_mask_image(const Stylesheet *sheet,
                                   DrawCommand *command,
                                   const ImageResource *image);
+/* Whether `image`, now decoded, has exactly the natural size that the
+   width and height attributes of `node` gave its ratio slot
+   (LAYOUT_IMAGE_SLOT_RATIO): only then is the slot's box the box a layout
+   with the image loaded gives. */
+bool layout_ratio_image_matches(lxb_dom_node_t *node,
+                                const ImageResource *image);
 /* Rebind image pointers retained by an already-committed display list after
    append-only growth moved the bounded ImageResources table. Capture the old
    numeric base before growth; no access to the retired allocation is needed.

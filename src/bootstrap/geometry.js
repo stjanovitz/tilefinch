@@ -22,7 +22,81 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     /* `g` is the element's retained (non-authoritative) geometry and
        `style` its computed style, whose display is neither none nor
        contents. */
-    return (element, g, style) => {
+    /* A startup read may see authored percentages. Resolve only definite
+       normal-flow sizes, without retrying the refused synchronous layout
+       for every ancestor. Do not infer flex/grid tracks or auto heights. */
+    const estimatePercentageSize = (element, style, container, axis, outer) => {
+      if (!element.isConnected || style.display === "none" ||
+          style.display === "contents") return 0;
+      if (style.position === "absolute" || style.position === "fixed" ||
+          style.display === "inline" || !String(style[axis]).endsWith("%"))
+        return NaN;
+      const vertical = axis === "height";
+      const length = (value, reference) => {
+        if (typeof value !== "string") return NaN;
+        const number = parseFloat(value);
+        if (value === "0" || value.endsWith("px")) return number;
+        if (value.endsWith("%")) return number * reference / 100;
+        return NaN;
+      };
+      const edges = (s, horizontal, basis, border = false) => {
+        const a = horizontal ? "left" : "top",
+          b = horizontal ? "right" : "bottom";
+        return border
+          ? (parseFloat(s.getPropertyValue("border-" + a + "-width")) || 0) +
+            (parseFloat(s.getPropertyValue("border-" + b + "-width")) || 0)
+          : (length(s.getPropertyValue("padding-" + a), basis) || 0) +
+            (length(s.getPropertyValue("padding-" + b), basis) || 0);
+      };
+      const chain = [];
+      let at = container;
+      while (at && at !== document.documentElement && chain.length < 16) {
+        chain.push(at);
+        at = at.parentElement;
+      }
+      if (!at) return NaN;
+      let width = innerWidth, height = innerHeight;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const parentStyle = getComputedStyle(chain[i]);
+        if (parentStyle.display === "none") return 0;
+        if (parentStyle.display === "contents") continue;
+        if ((parentStyle.display !== "block" &&
+             parentStyle.display !== "flow-root" &&
+             parentStyle.display !== "list-item") ||
+            parentStyle.position === "fixed" ||
+            parentStyle.position === "absolute") return NaN;
+        const xPad = edges(parentStyle, true, width),
+          yPad = edges(parentStyle, false, width),
+          borderBox = parentStyle.boxSizing === "border-box";
+        let nextWidth = length(parentStyle.width, width),
+          nextHeight = length(parentStyle.height, height);
+        if (borderBox) {
+          nextWidth -= xPad + edges(parentStyle, true, width, true);
+          nextHeight -= yPad + edges(parentStyle, false, width, true);
+        }
+        if (parentStyle.width === "auto")
+          nextWidth = width - xPad - edges(parentStyle, true, width, true) -
+            (length(parentStyle.marginLeft, width) || 0) -
+            (length(parentStyle.marginRight, width) || 0);
+        width = Math.max(nextWidth, 0);
+        height = Math.max(nextHeight, 0);
+      }
+      const size = length(style[axis], vertical ? height : width);
+      if (!Number.isFinite(size)) return NaN;
+      const borders = edges(style, !vertical, width, true);
+      const edge = style.boxSizing === "border-box"
+        ? (outer ? 0 : -borders)
+        : edges(style, !vertical, width) + (outer ? borders : 0);
+      return Math.max(0, size + edge);
+    };
+    return (element, g, style, clientAxis) => {
+      if (clientAxis) {
+        if (g.authoritative || g.retained)
+          return clientAxis === "height" ? g.clientHeight : g.clientWidth;
+        const size = estimatePercentageSize(
+          element, style, element.parentElement, clientAxis, false);
+        return Number.isFinite(size) ? Math.round(size) : 0;
+      }
       const retainedWidth = Number(g.width) || 0,
         retainedHeight = Number(g.height) || 0,
         parentElement = element.parentElement,
@@ -58,8 +132,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         containingElement =
           style.position === "absolute" || style.position === "fixed"
             ? positionedContainingElement
-            : parentElement,
-        containingGeometry =
+            : parentElement;
+      const containingGeometry =
           containingElement?.__tilefinchGeometryValue?.() || null,
         containingRect = containingGeometry
           ? new DOMRect(
@@ -98,8 +172,14 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           getComputedStyle(containingElement).height === "auto"
             ? NaN
             : cssPixels(style.height, containingRect.height, innerHeight);
-      if (Number.isFinite(cssWidth) && cssWidth > 0) width = cssWidth;
-      if (Number.isFinite(cssHeight) && cssHeight > 0) height = cssHeight;
+      const percentWidth = !g.authoritative
+          ? estimatePercentageSize(element, style, containingElement, "width", true) : NaN,
+        percentHeight = !g.authoritative
+          ? estimatePercentageSize(element, style, containingElement, "height", true) : NaN;
+      if (Number.isFinite(percentWidth)) width = percentWidth;
+      else if (Number.isFinite(cssWidth) && cssWidth > 0) width = cssWidth;
+      if (Number.isFinite(percentHeight)) height = percentHeight;
+      else if (Number.isFinite(cssHeight) && cssHeight > 0) height = cssHeight;
       if (
         height <= 0 &&
         !Number.isFinite(cssHeight) &&

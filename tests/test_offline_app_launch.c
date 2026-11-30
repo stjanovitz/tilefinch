@@ -11,6 +11,7 @@
 #include "tilefinch/fetch.h"
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/offline_library.h"
+#include "tilefinch/platform.h"
 #include "tilefinch/psp_offline_store.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/web_app_manifest.h"
@@ -1098,6 +1099,117 @@ static bool install_svg_icon(const char *directory)
     return true;
 }
 
+#define LOCAL_BASE "https://apps.test/local/"
+
+static bool refuse_secure_random(void *context, void *data, size_t length)
+{
+    (void) data;
+    (void) length;
+    (*(size_t *) context)++;
+    return false;
+}
+
+/* An installed app is local content, even though it commits at its https
+   source URL. With the platform's secure random refusing (the shipping
+   entropy policy under emulation, or a PSP that has not gathered enough),
+   it still opens and renders, its scripts run, opening it never starts the
+   transport, and only the page's own crypto request fails closed. */
+static bool opens_without_secure_random(const char *directory)
+{
+    static const char style[] = "html,body{margin:0;background:#00ff00}";
+    static const char script[] =
+        "document.getElementById('out').textContent='ran';"
+        "var c='none';try{crypto.getRandomValues(new Uint8Array(4));"
+        "c='filled';}catch(e){c='refused';}globalThis.cryptoState=c;";
+    static const char html[] =
+        "<!doctype html><title>Local</title>"
+        "<link rel=manifest href=manifest.webmanifest>"
+        "<link rel=stylesheet href=app.css>"
+        "<p id=out>static</p><script src=app.js></script>";
+    static const char manifest_json[] = "{\"name\":\"Local\"}";
+    static const char page_url[] = LOCAL_BASE "index.html";
+
+    BrowserEngine *engine = make_engine();
+    CHECK(engine != NULL);
+    Budget *budget = browser_engine_budget(engine);
+    BrowserSession *session = browser_engine_session(engine);
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    CHECK(browser_session_cache_set_maximum_bytes(session, 2u * MIB));
+    CHECK(cache_resource(engine, page_url, LOCAL_BASE "app.css", "text/css",
+                         TILEFINCH_DESTINATION_STYLE, style,
+                         sizeof(style) - 1u)
+          && cache_resource(engine, page_url, LOCAL_BASE "app.js",
+                            "text/javascript", TILEFINCH_DESTINATION_SCRIPT,
+                            script, sizeof(script) - 1u));
+    PocDocument document;
+    TilefinchWebAppManifest manifest = {0};
+    char error[256] = {0};
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1u, 512)
+          && tilefinch_web_app_manifest_parse(
+              manifest_json, sizeof(manifest_json) - 1u,
+              LOCAL_BASE "manifest.webmanifest", page_url, &manifest,
+              error, sizeof(error)));
+    OfflineLibrary library;
+    offline_library_init(&library, budget, directory);
+    uint32_t id = 0;
+    CHECK(offline_library_save_web_app(
+        &library, &document, session, page_url, &manifest, NULL, 0, &id,
+        error, sizeof(error)));
+    document_destroy(&document);
+    browser_session_cache_clear(session);
+
+    PspOfflineStore store;
+    psp_offline_store_init(&store, budget, session, directory);
+    BrowserProfile *profile = browser_profile_create(budget);
+    CHECK(profile != NULL);
+    size_t draws = 0;
+    TilefinchPlatformServices services = {
+        .context = &draws, .secure_random = refuse_secure_random
+    };
+    tilefinch_platform_set_services(&services);
+    bool opened = launch(&store, engine, profile, id);
+    /* The transport is idle: libcurl refuses a CA bundle change only while
+       some user holds its global initialization. */
+    bool transport_idle = fetch_set_ca_bundle_path(NULL);
+    ScriptResult probe = {0};
+    bool probed = opened && navigation->page.runtime != NULL
+        && script_runtime_evaluate_diagnostic(
+            navigation->page.runtime,
+            "globalThis.pocSummary=document.getElementById('out')"
+            ".textContent+':'+globalThis.cryptoState",
+            "<local-probe>", &probe);
+    size_t pixels = 0;
+    const uint16_t *frame = opened
+        ? browser_engine_framebuffer(engine, &pixels) : NULL;
+    tilefinch_platform_set_services(NULL);
+    fprintf(stderr, "local launch: opened=%d idle=%d scripts=%zu/%zu "
+            "failed=%zu draws=%zu state=%s pixel=%04x\n", opened,
+            transport_idle, navigation->script_loaded,
+            navigation->script_discovered, navigation->script_failed, draws,
+            probed ? probe.summary : "-",
+            frame != NULL && pixels != 0 ? (unsigned) frame[0] : 0u);
+    CHECK(opened && transport_idle && probed
+          && navigation->script_failed == 0
+          && strcmp(probe.summary, "ran:refused") == 0
+          /* The only draw is the page's own getRandomValues(). */
+          && draws == 1u
+          /* The app's stylesheet painted: #00ff00 in RGB565. */
+          && frame != NULL && pixels != 0 && frame[0] == 0x07e0u);
+    /* Only the library commit is local: an ordinary document that follows
+       keeps eager admission and holds the transport while it is shown. */
+    static const char next[] =
+        "<!doctype html><title>Next</title><p>next</p>";
+    CHECK(browser_engine_commit_html(engine, "https://example.test/next",
+                                     next, sizeof(next) - 1u, true)
+          && !fetch_set_ca_bundle_path(NULL));
+
+    psp_offline_store_destroy(&store);
+    browser_profile_destroy(profile);
+    CHECK(offline_library_remove(&library, id));
+    browser_engine_destroy(engine);
+    return true;
+}
+
 /* The store turns library progress into the busy-work status line. */
 static bool store_progress_line(const char *directory)
 {
@@ -1128,6 +1240,7 @@ int main(void)
     bool okay = store_progress_line(directory)
         && install_fetches_evicted(directory)
         && install_svg_icon(directory)
+        && opens_without_secure_random(directory)
         && installed_app_heap_scope(directory)
         && on_demand_triggers(directory)
         && stale_library_flow(directory)

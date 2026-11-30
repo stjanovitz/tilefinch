@@ -824,6 +824,7 @@ void psp_app_tab_request(
         intent->tab_index, homepage_url,
         tab_hibernation_path, &app->interactive->tab_transition, destination);
     if (result != PSP_TAB_REQUEST_REFUSED
+        && result != PSP_TAB_REQUEST_BUSY
         && result != PSP_TAB_REQUEST_CAPTURE_FAILED
         && result != PSP_TAB_REQUEST_HIBERNATION_FAILED) {
         if (intent->action == PSP_UI_ACTION_CLOSE_TAB)
@@ -841,17 +842,11 @@ void psp_app_tab_request(
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         psp_ui_show_status(
             &app->process->presentation.ui, "HIBERNATED TAB COULD NOT OPEN", 240);
-    } else if (result == PSP_TAB_REQUEST_REFUSED) {
+    } else if (result == PSP_TAB_REQUEST_REFUSED
+               || result == PSP_TAB_REQUEST_BUSY) {
         psp_ui_show_status(
-            &app->process->presentation.ui, tabs == NULL
-                ? "TABS UNAVAILABLE"
-                : (browser_tabs_count(tabs) >=
-                           BROWSER_TAB_LIMIT
-                       && intent->action
-                              == PSP_UI_ACTION_NEW_TAB
-                       ? "FIVE TAB LIMIT"
-                       : "KEEP ONE TAB OPEN"),
-            180);
+            &app->process->presentation.ui,
+            psp_tabs_refusal_status(result, tabs, intent->action), 180);
     } else if (result == PSP_TAB_REQUEST_COMPLETE) {
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         psp_ui_show_status(

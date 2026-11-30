@@ -368,6 +368,11 @@ void psp_vprobe_swdec_finish(
     bool drawing, const PspMediaPresentGeCost *cost, bool drawn);
 void psp_load_scroll_note_press(void);
 void psp_load_scroll_note_moved(void);
+/* boot.cfg validation_preview_scroll=2: once the input script is armed,
+   page a load's preview down to its end at an owner checkpoint. */
+void psp_validation_follow_preview(BrowserEngine *engine);
+/* The same knob: image admission does not yield to queued page input. */
+bool psp_validation_paces_image_admission(void);
 
 #else
 
@@ -657,6 +662,14 @@ static inline void psp_vprobe_swdec_finish(
 }
 static inline void psp_load_scroll_note_press(void) {}
 static inline void psp_load_scroll_note_moved(void) {}
+static inline void psp_validation_follow_preview(BrowserEngine *engine)
+{
+    (void) engine;
+}
+static inline bool psp_validation_paces_image_admission(void)
+{
+    return false;
+}
 
 #endif
 

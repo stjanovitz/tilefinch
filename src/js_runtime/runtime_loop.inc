@@ -314,6 +314,18 @@ unsigned script_runtime_private_probe(ScriptRuntime *runtime, bool failures)
                                              failures ? 3 : 2);
 }
 
+#ifndef __PSP__
+size_t script_runtime_shipping_bootstrap_modules(const ScriptRuntime *runtime)
+{
+#ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
+    return runtime == NULL ? 0 : runtime->shipping_bootstrap_modules;
+#else
+    (void) runtime;
+    return 0;
+#endif
+}
+#endif
+
 static JSValue runtime_diagnostic_json_parse(JSContext *context,
     JSValueConst receiver, int argc, JSValueConst *argv, int magic, JSValue *data)
 {

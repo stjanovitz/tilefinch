@@ -226,6 +226,7 @@
     CHECK(test_reuse_image_load_in_place(&budget) == 0);
     CHECK(test_generated_counter_lookup_work(&budget) == 0);
     CHECK(test_retained_matches_reuse(&budget) == 0);
+    CHECK(test_reclaim_ends_geometry_proof_coverage(&budget) == 0);
     CHECK(test_stylesheet_append_matches_rebuild(&budget) == 0);
     CHECK(test_checked_toggle_retains_matches(&budget) == 0);
     puts("test: :has() invalidation stays scoped and matches a fresh build");

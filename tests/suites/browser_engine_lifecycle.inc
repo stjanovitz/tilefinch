@@ -1722,6 +1722,103 @@ static int test_embed_hop_flow(void)
     return 0;
 }
 
+static lxb_dom_node_t *actionable_find_id(PocDocument *document,
+                                          const char *identifier);
+
+typedef struct { unsigned asks; bool leave; } EmbedHopDraftChoice;
+
+static bool embed_hop_draft_choice(void *context)
+{
+    EmbedHopDraftChoice *choice = context;
+    choice->asks++;
+    return choice->leave;
+}
+
+/* Play on a page with an embedded player and a draft too long to record:
+   answering Stay keeps the page as it was, scripts included, and ends the
+   hop; answering Leave goes. (Before, the hop retired the page's realm
+   before the question, so Stay kept a page whose scripts were gone.) */
+static int test_embed_hop_draft_stay_keeps_scripts(void)
+{
+    const JsonMediaRecord records[] = {
+        {"https://news.test/watch/1/", "text/html",
+         "<!doctype html><title>Watch</title><meta property=og:title "
+         "content=\"Clip abc123\"><meta name=twitter:player "
+         "content=https://player.test/embed/abc123><body><p>Story</p>"
+         "<textarea id=reply name=reply></textarea>"
+         "<video controls width=320 height=180></video>"
+         "<script>globalThis.alive=1</script></body>", NULL},
+        {"https://player.test/embed/abc123", "text/html",
+         EMBED_HOP_PLAYER("abc123"), NULL},
+    };
+    const size_t count = sizeof(records) / sizeof(records[0]);
+    char directory[128] = {0}, error[256] = {0};
+    CHECK(write_json_media_replay(directory, records, count)
+          && fetch_trace_replay_begin_response_keyed(
+                 directory, error, sizeof(error)));
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.session_cache_limit = 256u * 1024u;
+    config.tile_capacity = 2;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    BrowserEngine *engine = browser_engine_create(
+        &config, error, sizeof(error));
+    CHECK(engine != NULL);
+    CHECK(browser_engine_load_url(engine, "https://news.test/watch/1/", true));
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    lxb_dom_node_t *reply = actionable_find_id(
+        &navigation->page.document, "reply");
+    char draft[200];
+    memset(draft, 'd', sizeof(draft) - 1u);
+    draft[sizeof(draft) - 1u] = '\0';
+    CHECK(reply != NULL && navigation->page.runtime != NULL
+          && browser_engine_focus_node(engine, reply)
+          && browser_engine_replace_text(engine, draft, sizeof(draft) - 1u));
+    ControllerAction action;
+    memset(&action, 0, sizeof(action));
+    CHECK(controller_build_document_media_action(
+              browser_engine_controller(engine), &action)
+          && action.type == CONTROLLER_ACTION_NAVIGATE && action.embed_hop);
+    EmbedHopDraftChoice choice = {0};
+    TilefinchPlatformServices dialog = {
+        .context = &choice, .confirm_draft_loss = embed_hop_draft_choice};
+    tilefinch_platform_set_services(&dialog);
+    bool executed = browser_engine_execute_action(
+        engine, &action, 4u * MIB, 20000);
+    char url[NAVIGATION_URL_LIMIT];
+    ScriptResult probe = {0};
+    bool alive = navigation->page.runtime != NULL
+        && script_runtime_evaluate_diagnostic(
+               navigation->page.runtime,
+               "if(globalThis.alive!==1)throw Error('realm lost')",
+               "embed-hop-stay", &probe);
+    if (executed || choice.asks != 1 || !alive
+        || browser_engine_embed_hop_active(engine))
+        fprintf(stderr, "embed hop stay: executed=%d asks=%u runtime=%p "
+                "alive=%d hop=%d\n", executed, choice.asks,
+                (void *) navigation->page.runtime, alive,
+                browser_engine_embed_hop_active(engine));
+    CHECK(!executed && choice.asks == 1 && alive
+          && !browser_engine_embed_hop_active(engine)
+          && browser_engine_current_entry(engine, url, sizeof(url), NULL)
+          && strcmp(url, "https://news.test/watch/1/") == 0);
+    choice.leave = true;
+    CHECK(browser_engine_execute_action(engine, &action, 4u * MIB, 20000)
+          && choice.asks == 2 && browser_engine_embed_hop_active(engine)
+          && browser_engine_current_entry(engine, url, sizeof(url), NULL)
+          && strcmp(url, "https://player.test/embed/abc123") == 0);
+    tilefinch_platform_set_services(NULL);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    fetch_trace_end();
+    remove_json_media_replay(directory, count);
+    return 0;
+}
+
 /* The device case behind the declared media card on a page that keeps
    running: a network (streamed) load whose head declares an HLS
    VideoObject, whose application stays busy (a timer), some of whose
@@ -7917,6 +8014,86 @@ static int test_same_document_and_script_free_defaults(void)
     TestCpuPacedClock clock;
     test_cpu_paced_clock_install(&clock);
     int failed = test_same_document_and_script_free_defaults_on_clock();
+    tilefinch_platform_set_services(NULL);
+    return failed;
+}
+
+/* A handler cancels its submit or click and then fails: here a refused
+   allocation it catches, then the watchdog. The refusal is a memory
+   refusal the realm survives (kept, navigation_assess_script_memory), so
+   navigation reports the event delivered; whether a listener cancelled it
+   is unknown and must read as cancelled. Before, the cancel bit was the
+   previous event's (the button's uncancelled keydown), and the GET form
+   went out with its password in the address, the link was followed. */
+static int test_failed_dispatch_in_kept_realm_fails_closed_on_clock(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 24u * MIB;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.javascript.runtime_timeout_ms = 200u;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(
+        &config, error, sizeof(error));
+    CHECK(engine != NULL);
+#define FAILED_CANCEL_HANDLER \
+    "event.preventDefault();try{new ArrayBuffer(64<<20)}catch(e){}" \
+    "while(true){}"
+    static const char page[] =
+        "<!doctype html><title>Sign in</title><body>"
+        "<form action=/signed-in onsubmit='" FAILED_CANCEL_HANDLER "'>"
+        "<input name=user value=someone>"
+        "<input type=password name=pass value=hunter2>"
+        "<button id=submit>Sign in</button></form>"
+        "<a id=link href=/followed onclick='" FAILED_CANCEL_HANDLER "'>"
+        "Link</a><script>globalThis.alive=1</script></body>";
+#undef FAILED_CANCEL_HANDLER
+    CHECK(browser_engine_commit_html(
+        engine, "https://cancel.test/page", page, sizeof(page) - 1u, true));
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    PocDocument *document = &navigation->page.document;
+    lxb_dom_node_t *submit = actionable_find_id(document, "submit");
+    lxb_dom_node_t *link = actionable_find_id(document, "link");
+    CHECK(submit != NULL && link != NULL && navigation->page.runtime != NULL);
+    size_t loads_before = navigation->loads_started;
+    ControllerAction action = {0};
+    bool submitted = browser_engine_focus_node(engine, submit)
+        && browser_engine_activate(engine, &action);
+    if (action.type != CONTROLLER_ACTION_NONE || action.url[0] != '\0'
+        || navigation->page.runtime == NULL)
+        fprintf(stderr, "failed submit: activated=%d type=%d outcome=%d "
+                "url=%s runtime=%p error=%s\n", submitted, (int) action.type,
+                (int) action.activation_outcome, action.url,
+                (void *) navigation->page.runtime,
+                navigation->page.script_result.error);
+    /* The realm was kept, so this was the delivered-but-failed path. */
+    CHECK(navigation->page.runtime != NULL
+          && script_runtime_allocation_refusals(navigation->page.runtime) != 0
+          && action.type == CONTROLLER_ACTION_NONE && action.url[0] == '\0'
+          && navigation->loads_started == loads_before);
+    memset(&action, 0, sizeof(action));
+    bool followed = browser_engine_focus_node(engine, link)
+        && browser_engine_activate(engine, &action);
+    if (action.type != CONTROLLER_ACTION_NONE || action.url[0] != '\0')
+        fprintf(stderr, "failed link: activated=%d type=%d outcome=%d "
+                "url=%s\n", followed, (int) action.type,
+                (int) action.activation_outcome, action.url);
+    CHECK(navigation->page.runtime != NULL
+          && action.type == CONTROLLER_ACTION_NONE && action.url[0] == '\0'
+          && navigation->loads_started == loads_before);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_failed_dispatch_in_kept_realm_fails_closed(void)
+{
+    TestCpuPacedClock clock;
+    test_cpu_paced_clock_install(&clock);
+    int failed = test_failed_dispatch_in_kept_realm_fails_closed_on_clock();
     tilefinch_platform_set_services(NULL);
     return failed;
 }

@@ -79,6 +79,8 @@ void psp_boot_config_defaults(PspBootConfig *config)
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
 static long boot_config_js_heap_detail;
 static long boot_config_preconnect = 1;
+static long boot_config_rule_tree_groups = 1;
+static long boot_config_slice_parser_progress = 1;
 
 bool psp_boot_config_validation_js_heap_detail(void)
 {
@@ -88,6 +90,16 @@ bool psp_boot_config_validation_js_heap_detail(void)
 bool psp_boot_config_validation_preconnect_disabled(void)
 {
     return boot_config_preconnect == 0;
+}
+
+bool psp_boot_config_validation_rule_tree_groups_disabled(void)
+{
+    return boot_config_rule_tree_groups == 0;
+}
+
+bool psp_boot_config_validation_slice_parser_progress_disabled(void)
+{
+    return boot_config_slice_parser_progress == 0;
 }
 #endif
 
@@ -196,6 +208,8 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     boot_config_js_heap_detail = 0;
     boot_config_preconnect = 1;
+    boot_config_rule_tree_groups = 1;
+    boot_config_slice_parser_progress = 1;
     tilefinch_frame_lite_reset();
 #endif
 }
@@ -237,6 +251,8 @@ static BootConfigLoad psp_boot_config_load_one(
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     long loaded_js_heap_detail = boot_config_js_heap_detail;
     long loaded_preconnect = boot_config_preconnect;
+    long loaded_rule_tree_groups = boot_config_rule_tree_groups;
+    long loaded_slice_parser_progress = boot_config_slice_parser_progress;
     /* Frame-realm prototype switches (frame_lite_* keys, frame_lite.h):
        applied as they parse and restored if the file is not accepted. */
     TilefinchFrameLiteSwitches loaded_frame_lite = *tilefinch_frame_lite();
@@ -430,6 +446,10 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded_js_heap_detail = atol(value);
         } else if (strcmp(line, "validation_preconnect") == 0) {
             loaded_preconnect = atol(value);
+        } else if (strcmp(line, "validation_rule_tree_groups") == 0) {
+            loaded_rule_tree_groups = atol(value);
+        } else if (strcmp(line, "validation_slice_parser_progress") == 0) {
+            loaded_slice_parser_progress = atol(value);
         } else if (strncmp(line, "frame_lite_", 11) == 0
                    && tilefinch_frame_lite_set(line + 11, value)) {
             /* applied; restored below unless the load is accepted */
@@ -452,6 +472,8 @@ static BootConfigLoad psp_boot_config_load_one(
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     boot_config_js_heap_detail = loaded_js_heap_detail;
     boot_config_preconnect = loaded_preconnect;
+    boot_config_rule_tree_groups = loaded_rule_tree_groups;
+    boot_config_slice_parser_progress = loaded_slice_parser_progress;
 #endif
     return BOOT_CONFIG_LOADED;
 }
@@ -790,8 +812,8 @@ bool psp_boot_config_validate(
             && config->validation_cancel_after_ms <= 30000,
         "validation_cancel_after_ms");
     REQUIRE_CONFIG(
-        config->validation_preview_scroll == 0
-            || config->validation_preview_scroll == 1,
+        config->validation_preview_scroll >= 0
+            && config->validation_preview_scroll <= 2,
         "validation_preview_scroll");
     REQUIRE_CONFIG(
         config->trace_keyed == 0 || config->trace_keyed == 1,
@@ -961,9 +983,11 @@ bool psp_boot_config_automation_requires_engine_first(
        deliberately absent: it observes whichever native surface shipping
        boot selected and must not change that selection. The media-play flag
        is included explicitly even though today's runner also supplies an
-       external URL; the policy must remain correct without that coupling. */
+       external URL; the policy must remain correct without that coupling.
+       validation_preview_scroll=2 follows only loads under an input script,
+       which arms after the boot navigation, so it leaves boot alone. */
     return config->validation_cancel_after_ms != 0
-        || config->validation_preview_scroll != 0
+        || config->validation_preview_scroll == 1
         || config->validation_media_play != 0
         || config->validation_media_stability_auto != 0
         || config->validation_media_fixture_auto != 0

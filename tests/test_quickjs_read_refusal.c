@@ -395,6 +395,40 @@ static int ownkeys_allocation_bounds(void)
     return okay ? 0 : 1;
 }
 
+static int property_descriptor_exceptions(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
+    bool okay = ctx != NULL;
+    const char *cases[] = {
+        "(()=>{const error=new Error('descriptor');let reads=0;"
+        "const descriptor=new Proxy({}, {has(){throw error}, get(){reads++}});"
+        "try{Object.defineProperty({},'x',descriptor);return false}"
+        "catch(e){return e===error&&reads===0}})()",
+        "(()=>{const error=new Error('accessor');"
+        "for(const name of ['get','set']){"
+        "try{Object.defineProperty({},'x',{get [name](){throw error}});"
+        "return false}catch(e){if(e!==error)return false}}"
+        "return true})()",
+        "(()=>{let inspected=0;const object=new Proxy({},"
+        "{isExtensible(){return true},ownKeys(){inspected++;return []}});"
+        "return !Object.isSealed(object)&&!Object.isFrozen(object)&&!inspected"
+        "&&Object.isFrozen(Object.freeze({}))&&Object.isSealed(Object.seal({}))})()"
+    };
+    for (size_t i = 0; ctx && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        JSValue result = JS_Eval(ctx, cases[i], strlen(cases[i]),
+                                 "<descriptor-exception>", JS_EVAL_TYPE_GLOBAL);
+        bool passed = JS_ToBool(ctx, result) == 1;
+        if (!passed) fprintf(stderr, "property check case %zu failed\n", i);
+        okay = okay && passed;
+        JS_FreeValue(ctx, result);
+    }
+    if (ctx != NULL) JS_FreeContext(ctx);
+    if (rt != NULL) JS_FreeRuntime(rt);
+    if (okay) puts("Property descriptor exceptions and integrity checks: PASS");
+    return okay ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bigint-only") == 0)
@@ -411,8 +445,10 @@ int main(int argc, char **argv)
         return append_publication_refusal();
     if (argc == 2 && strcmp(argv[1], "--ownkeys-only") == 0)
         return ownkeys_allocation_bounds();
+    if (argc == 2 && strcmp(argv[1], "--descriptor-only") == 0)
+        return property_descriptor_exceptions();
     return unicode_refusal() || bigint_truncation()
         || symbol_key_ownership() || captured_reference_limit()
         || promise_publication_refusal() || append_publication_refusal()
-        || ownkeys_allocation_bounds();
+        || ownkeys_allocation_bounds() || property_descriptor_exceptions();
 }

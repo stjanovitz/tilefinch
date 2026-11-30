@@ -258,6 +258,71 @@ static bool test_cursor_press(void)
     return close_page();
 }
 
+/* A real cursor click on a label that overflows the button's ControlRegion
+   targets the painted child, but the button still owns the default. */
+static bool test_pointer_dialog_submit(void)
+{
+    CHECK(open_page(
+        "var modal=document.createElement('dialog');"
+        "modal.innerHTML='<form id=df method=dialog action=/never>"
+        "<button id=db value=done style=\"position:relative;width:24px\">"
+        "<span id=caption style=\"position:absolute;left:65px;top:38px;"
+        "width:60px;height:30px\">"
+        "Done</span></button></form>';"
+        "document.body.append(modal);modal.show();"
+        "var form=document.getElementById('df'), count=0;"
+        "form.addEventListener('submit', e=>{if(e.isTrusted && "
+        "e.submitter.id==='db') count++});"));
+    const LayoutNodeBox *box = layout_box_for_node(
+        &page.navigation.page.layout, node("caption"));
+    CHECK(box != NULL);
+    int x = box->x + 4, y = box->y + 4;
+    for (int cancelled = 1; cancelled >= 0; cancelled--) {
+        if (cancelled)
+            CHECK(evaluate("modal.addEventListener('click',"
+                           "e=>e.preventDefault(),{once:true})"));
+        bool activate = false;
+        CHECK(controller_pointer_event(&page.controller, CONTROLLER_POINTER_DOWN,
+                                       x, y, &activate));
+        CHECK(controller_pointer_event(&page.controller, CONTROLLER_POINTER_UP,
+                                       x, y, &activate) && activate);
+        CHECK(page.controller.focus_kind == CONTROLLER_FOCUS_POINTER);
+        ControllerAction action;
+        CHECK(controller_activate(&page.controller, &action));
+        CHECK(action.type == CONTROLLER_ACTION_NONE);
+        CHECK(evaluate("pocSummary=[modal.open,modal.returnValue,count].join('|')"));
+        CHECK(strcmp(page.navigation.page.script_result.summary,
+                     cancelled ? "true||0" : "false|done|1") == 0);
+    }
+    return close_page();
+}
+
+static bool test_dialog_submit_without_script(void)
+{
+    static const char html[] =
+        "<dialog id=dialog open><form method=dialog action=/never>"
+        "<button id=close>Close</button></form></dialog>";
+    memset(&page, 0, sizeof(page));
+    budget_init(&page.budget, 16 * MIB);
+    CHECK(budget_install_lexbor(&page.budget));
+    CHECK(navigation_init(&page.navigation, &page.budget, 2));
+    CHECK(navigation_commit_static_html(
+        &page.navigation, navigation_begin(&page.navigation),
+        "https://input.test/page", html, sizeof(html) - 1u, 480, NULL,
+        NULL, true));
+    CHECK(page.navigation.page.runtime == NULL);
+    CHECK(controller_init(&page.controller, &page.navigation));
+    CHECK(controller_configure_viewport(&page.controller, 272, 0));
+    CHECK(controller_focus_node(&page.controller, node("close")));
+    size_t length = 0;
+    CHECK(document_attribute(node("dialog"), "open", &length) != NULL);
+    ControllerAction action;
+    CHECK(controller_activate(&page.controller, &action));
+    CHECK(action.type == CONTROLLER_ACTION_NONE && !action.form_not_sent);
+    CHECK(document_attribute(node("dialog"), "open", &length) == NULL);
+    return close_page();
+}
+
 /* The keyboard session's Done: one composition replaces the field's text.
    beforeinput cannot cancel it; the value is in place by compositionend;
    input follows compositionend, as in Chrome. */
@@ -422,6 +487,10 @@ int main(void)
         { "X on an unfocusable element sends keys to the body",
           test_unfocusable_enter },
         { "X with the cursor is a mouse press", test_cursor_press },
+        { "pointer activates a dialog form button's painted child",
+          test_pointer_dialog_submit },
+        { "a dialog's close button works without scripts",
+          test_dialog_submit_without_script },
         { "keyboard Done commits a composition", test_keyboard_commit },
         { "typed text is a keyboard commit", test_keyboard_insert },
         { "Backspace is its own key", test_backspace },

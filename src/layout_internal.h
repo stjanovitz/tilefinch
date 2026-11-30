@@ -57,6 +57,35 @@ static inline bool layout_fixed_image_slot(lxb_dom_node_t *node,
             || style->max_height <= STYLE_LENGTH_DIRECT_LIMIT);
 }
 
+/* A "ratio slot" (LAYOUT_IMAGE_SLOT_RATIO): an unloaded <img> with a
+   specified width and its box from the ratio of its width and height
+   attributes (layout_unloaded_image_ratio). Its box is computed by the
+   code a loaded one's is, with the attribute pair for the natural pair, so
+   it is that box when the image arrives at exactly the attribute size
+   (checked then, layout_ratio_image_matches). Excluded is what reads the
+   natural size or availability apart from that pair: a CSS aspect-ratio,
+   a percentage or max-content width, a specified height (both make a
+   fixed slot), positioning out of flow, max-height:min-content, CSS
+   content, and a flex or grid item. The caller adds that its image is
+   unavailable and the attribute ratio applies. */
+static inline bool layout_ratio_image_slot(lxb_dom_node_t *node,
+                                           const ComputedStyle *style,
+                                           const ComputedStyle *parent)
+{
+    return document_node_is_tag(node, LXB_TAG_IMG)
+        && !style->generated_image
+        && style->has_width && !style->has_height
+        && !style->width_percent && !style->width_max_content
+        && style->aspect_width <= 0
+        && !style->out_of_flow && !style->fixed_position
+        && style->max_height != STYLE_LENGTH_MIN_CONTENT
+        && parent != NULL
+        && parent->display != DISPLAY_FLEX
+        && parent->display != DISPLAY_INLINE_FLEX
+        && parent->display != DISPLAY_GRID
+        && parent->display != DISPLAY_INLINE_GRID;
+}
+
 #undef budget_malloc
 #undef budget_calloc
 #undef budget_realloc
@@ -1702,7 +1731,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node, int x, int y,
                   uint8_t overflow_clip_margin, int clip_inset_left,
                   int clip_inset_top, bool clip_only_x, bool clip_only_y,
                   uint8_t positioned_ancestor_distance,
-                  bool cssom_geometry_authoritative,
+                  bool cssom_geometry_authoritative, bool pointer_events_none,
                   size_t command_start, size_t command_end,
                   size_t scroll_command_start, size_t scroll_command_end,
                   size_t link_start, size_t link_end,
@@ -1830,8 +1859,19 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
    `anchor` (LayoutDeferredPaint). False only when out of memory. */
 bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
                                   size_t start, size_t end);
+/* What one flex or grid container's out-of-flow children, placed in tree
+   order, learned about their later siblings' paint
+   (layout_record_positioned_item_paint): zero before the first. */
+typedef struct {
+    /* The child placed last, and its later sibling with the earliest
+       command (NULL when none had a box). */
+    const lxb_dom_node_t *after;
+    const lxb_dom_node_t *first;
+    /* Those siblings' first commands rise in tree order. */
+    bool ordered;
+} LayoutPositionedPaintScan;
 bool layout_record_positioned_item_paint(LayoutContext *context,
-    const FlatItem *item, size_t start);
+    LayoutPositionedPaintScan *scan, const FlatItem *item, size_t start);
 bool layout_insert_command(LayoutContext *context, size_t index,
                            DrawCommand command);
 #define layout_node_within document_node_within
@@ -2047,6 +2087,8 @@ void layout_shrink_grid_scroller(LayoutContext *context, const FlatItem *item,
                                  int target_height, bool percent_of_area);
 int layout_fit_column_scroller(LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const FlexOrderPlan *order, int width, int height);
+bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
+                                int width, int *basis);
 bool apply_visual_range(LayoutContext *context, lxb_dom_node_t *node,
                         size_t command_start, size_t link_start,
                         size_t control_start, const ComputedStyle *style,

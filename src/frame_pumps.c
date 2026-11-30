@@ -14,6 +14,42 @@ bool frame_navigation_slice_continue(size_t units_before, size_t units_after,
         && now - started < FRAME_NAVIGATION_SLICE_US;
 }
 
+size_t frame_navigation_slice_units(size_t progress_units,
+                                    size_t downloaded_bytes,
+                                    size_t parser_progress_units)
+{
+    return progress_units - downloaded_bytes + parser_progress_units;
+}
+
+static size_t frame_navigation_slice_sample_units(
+    const FrameNavigationSlice *slice,
+    const FrameNavigationSliceSample *sample)
+{
+    return frame_navigation_slice_units(
+        sample->progress_units, sample->downloaded_bytes,
+        slice->count_parser_progress ? sample->parser_progress_units : 0);
+}
+
+size_t frame_navigation_slice_run(const FrameNavigationSlice *slice)
+{
+    FrameNavigationSliceSample sample = {0};
+    bool sliced = slice->sample(slice->context, &sample);
+    uint64_t started = sliced ? slice->now_us(slice->context) : 0;
+    size_t units = frame_navigation_slice_sample_units(slice, &sample);
+    size_t pumps = 0;
+    for (;;) {
+        pumps++;
+        if (!slice->pump(slice->context) || !sliced) break;
+        size_t before = units;
+        if (!slice->sample(slice->context, &sample)) break;
+        units = frame_navigation_slice_sample_units(slice, &sample);
+        if (!frame_navigation_slice_continue(
+                before, units, started, slice->now_us(slice->context)))
+            break;
+    }
+    return pumps;
+}
+
 #define PUMP(id) FRAME_PUMP_BIT(FRAME_PUMP_##id)
 
 /* Optional page work never competes with the surfaces the user is looking

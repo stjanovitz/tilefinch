@@ -4056,6 +4056,33 @@ void psp_ui_suspend_page_input(PspUiState *ui)
     ui->focus_repeat_elapsed_ms = 0;
 }
 
+unsigned psp_ui_loading_input(PspUiState *ui, PspUiInput *input,
+                              bool forwarded, bool media_visible)
+{
+    if (ui->screen == PSP_UI_SCREEN_PAGE) {
+        if (input->pressed & PSP_UI_BUTTON_CANCEL) {
+            input->pressed &= ~PSP_UI_BUTTON_CANCEL;
+            return PSP_UI_LOAD_INPUT_CANCEL;
+        }
+        if (input->pressed == PSP_UI_BUTTON_CONFIRM && !media_visible
+            && ui->toast_kind == PSP_UI_TOAST_VIDEO_DETAILS && ui->toast_frames
+            && !ui->cursor_visible) return PSP_UI_LOAD_INPUT_DETAILS;
+    }
+    if (!forwarded) {
+        /* Unsupervised loads accept only their own Cancel/Play controls. */
+        psp_ui_suspend_page_input(ui);
+        input->pressed = input->held = 0;
+    }
+    return PSP_UI_LOAD_INPUT_PENDING;
+}
+
+void psp_ui_finish_details_press(PspUiState *ui, PspUiIntent *intent,
+                                 bool forwarded, bool played)
+{
+    if (played || !forwarded) intent->action = PSP_UI_ACTION_NONE;
+    if (!played && !forwarded) psp_ui_suspend_page_input(ui);
+}
+
 bool psp_ui_color_mode_is_dark(BrowserColorMode mode, unsigned local_hour)
 {
     if (mode == BROWSER_COLOR_MODE_DARK) return true;

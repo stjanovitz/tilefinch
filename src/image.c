@@ -1069,8 +1069,6 @@ static bool image_node_already_tracked(const ImageResources *images,
                                        PseudoElement pseudo);
 
 #define IMAGE_CANVAS_SURFACE_LIMIT 4u
-#define IMAGE_CANVAS_BYTES_LIMIT (1024u * 1024u)
-#define IMAGE_CANVAS_SINGLE_BYTES_LIMIT (512u * 1024u)
 
 static size_t images_canvas_bytes(const ImageResources *images,
                                   size_t *surface_count)
@@ -1157,9 +1155,10 @@ static void images_canvas_held_release(ImageResources *images, Budget *budget,
     }
 }
 
-ImageCanvasCommitResult images_prepare_canvas_surface(
+ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
     ImageResources *images, Budget *budget, lxb_dom_node_t *node,
-    int width, int height, unsigned char **rgba_pixels)
+    int width, int height, unsigned char **rgba_pixels,
+    size_t maximum_surface_bytes, size_t maximum_publication_bytes)
 {
     if (rgba_pixels != NULL) *rgba_pixels = NULL;
     if (images == NULL || budget == NULL || node == NULL
@@ -1170,7 +1169,7 @@ ImageCanvasCommitResult images_prepare_canvas_surface(
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     size_t surface_bytes = (size_t) width * (size_t) height * 4u;
-    if (surface_bytes > IMAGE_CANVAS_SINGLE_BYTES_LIMIT) {
+    if (surface_bytes > maximum_surface_bytes) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
 
@@ -1204,8 +1203,8 @@ ImageCanvasCommitResult images_prepare_canvas_surface(
     }
     if (old_bytes > retained_bytes) return IMAGE_CANVAS_COMMIT_REFUSED;
     retained_bytes -= old_bytes;
-    if (retained_bytes > IMAGE_CANVAS_BYTES_LIMIT
-        || surface_bytes > IMAGE_CANVAS_BYTES_LIMIT - retained_bytes) {
+    if (retained_bytes > maximum_publication_bytes
+        || surface_bytes > maximum_publication_bytes - retained_bytes) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     /* image_add() grows the resource table through its owning Budget. A
@@ -1264,6 +1263,15 @@ ImageCanvasCommitResult images_prepare_canvas_surface(
     images->stats.decoded_bytes += surface_bytes;
     *rgba_pixels = copy;
     return IMAGE_CANVAS_COMMIT_RESIZED;
+}
+
+ImageCanvasCommitResult images_prepare_canvas_surface(
+    ImageResources *images, Budget *budget, lxb_dom_node_t *node,
+    int width, int height, unsigned char **rgba_pixels)
+{
+    return images_prepare_canvas_surface_bounded(
+        images, budget, node, width, height, rgba_pixels,
+        CANVAS_2D_DEFAULT_SURFACE_BYTES, CANVAS_2D_DEFAULT_PUBLICATION_BYTES);
 }
 
 bool images_prepare_canvas_depth(ImageResources *images, Budget *budget,
@@ -1420,15 +1428,18 @@ static void image_canvas_update_opacity(ImageResource *resource,
     resource->canvas_translucent_pixel = opaque ? 0u : translucent + 1u;
 }
 
-ImageCanvasCommitResult images_commit_canvas_surface(
+ImageCanvasCommitResult images_commit_canvas_surface_bounded(
     ImageResources *images, Budget *budget, lxb_dom_node_t *node,
     const unsigned char *rgba_pixels, size_t rgba_length,
     int width, int height, int dirty_left, int dirty_top,
-    int dirty_right, int dirty_bottom)
+    int dirty_right, int dirty_bottom, const Canvas2DLimits *limits)
 {
     if (rgba_pixels == NULL || width <= 0 || height <= 0
         || (size_t) width > SIZE_MAX / (size_t) height
-        || (size_t) width * (size_t) height > SIZE_MAX / 4u) {
+        || (size_t) width * (size_t) height > SIZE_MAX / 4u
+        || (limits != NULL
+            && ((unsigned) width > limits->maximum_width
+                || (unsigned) height > limits->maximum_height))) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     size_t surface_bytes = (size_t) width * (size_t) height * 4u;
@@ -1441,8 +1452,12 @@ ImageCanvasCommitResult images_commit_canvas_surface(
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     unsigned char *destination = NULL;
-    ImageCanvasCommitResult prepared = images_prepare_canvas_surface(
-        images, budget, node, width, height, &destination);
+    ImageCanvasCommitResult prepared = images_prepare_canvas_surface_bounded(
+        images, budget, node, width, height, &destination,
+        limits == NULL ? CANVAS_2D_DEFAULT_SURFACE_BYTES
+                       : limits->maximum_surface_bytes,
+        limits == NULL ? CANVAS_2D_DEFAULT_PUBLICATION_BYTES
+                       : limits->maximum_publication_bytes);
     if (prepared == IMAGE_CANVAS_COMMIT_REFUSED || destination == NULL) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
@@ -1463,6 +1478,17 @@ ImageCanvasCommitResult images_commit_canvas_surface(
         resource, destination, prepared != IMAGE_CANVAS_COMMIT_UPDATED,
         dirty_left, dirty_top, dirty_right, dirty_bottom);
     return prepared;
+}
+
+ImageCanvasCommitResult images_commit_canvas_surface(
+    ImageResources *images, Budget *budget, lxb_dom_node_t *node,
+    const unsigned char *rgba_pixels, size_t rgba_length,
+    int width, int height, int dirty_left, int dirty_top,
+    int dirty_right, int dirty_bottom)
+{
+    return images_commit_canvas_surface_bounded(
+        images, budget, node, rgba_pixels, rgba_length, width, height,
+        dirty_left, dirty_top, dirty_right, dirty_bottom, NULL);
 }
 
 bool images_set_canvas_opaque(ImageResources *images,

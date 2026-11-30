@@ -950,6 +950,7 @@ static ComputedStyle style_initial_inherited(const Stylesheet *sheet,
         style.list_style_type = parent->list_style_type;
         style.list_style_inside = parent->list_style_inside;
         style.visibility_hidden = parent->visibility_hidden;
+        style.pointer_events_none = parent->pointer_events_none;
         style.table_border_collapse = parent->table_border_collapse;
         style.filter_code = (uint8_t) (
             (style.filter_code
@@ -1528,24 +1529,104 @@ static bool style_rule_add_range(StyleRuleIndexPlan *plan, uint32_t begin,
     return true;
 }
 
-/* A bucket's candidates: its unscoped rules, and its shadow-scoped ones
-   (a separately sorted range) unless the subject is outside every
-   adopting carrier. */
+/* The first entry of [begin, end), a tail sorted by (tree group, rule
+   index), whose group is at least `group`. */
+static uint32_t style_rule_tail_lower_bound(const Stylesheet *sheet,
+                                            uint32_t begin, uint32_t end,
+                                            uint32_t group)
+{
+    const uint32_t *entries = sheet->rule_index_entries;
+    const uint16_t *groups = sheet->rule_index_groups;
+    while (begin < end) {
+        uint32_t middle = begin + (end - begin) / 2u;
+        if (groups[entries[middle]] < group) begin = middle + 1u;
+        else end = middle;
+    }
+    return begin;
+}
+
+/* The parts of the tail [begin, end) of a bucket or universal range (see
+   StyleRuleIndexBucket.unscoped) whose rules may apply to the subject,
+   into `parts`: the scoped rules unless `outside_scopes`, and the runs of
+   the subject's tree groups, each ascending by rule index; returns how
+   many. Out of line, so the planning code stays small: it runs only for
+   a tail that holds grouped rules. */
+__attribute__((noinline))
+static size_t style_rule_grouped_tail_parts(const Stylesheet *sheet,
+                                            uint32_t begin, uint32_t end,
+                                            bool outside_scopes,
+                                            StyleShadowGroups *groups,
+                                            StyleRuleIndexRange parts[4])
+{
+    const uint32_t *entries = sheet->rule_index_entries;
+    const uint16_t *group_of = sheet->rule_index_groups;
+    uint32_t grouped = style_rule_tail_lower_bound(sheet, begin, end, 1u);
+    size_t count = 0;
+    if (!outside_scopes && begin < grouped)
+        parts[count++] = (StyleRuleIndexRange) {.begin = begin, .end = grouped};
+    if (!groups->known) style_shadow_groups_find(sheet, groups);
+    for (size_t i = 0; i < 3u; i++) {
+        uint32_t group = groups->group[i];
+        if (group == 0) continue;
+        uint32_t at = style_rule_tail_lower_bound(sheet, grouped, end, group);
+        uint32_t stop = at;
+        /* A run is one tree's rules of one key: a few entries. */
+        while (stop < end && group_of[entries[stop]] == group) stop++;
+        if (stop != at)
+            parts[count++] = (StyleRuleIndexRange) {.begin = at, .end = stop};
+    }
+    return count;
+}
+
+/* The same for any tail; one part, or none, without grouped rules. */
+static inline size_t style_rule_tail_parts(const Stylesheet *sheet,
+                                           uint32_t begin, uint32_t end,
+                                           bool outside_scopes,
+                                           StyleShadowGroups *groups,
+                                           StyleRuleIndexRange parts[4])
+{
+    if (begin >= end) return 0;
+    if (sheet->rule_index_groups != NULL
+        && sheet->rule_index_groups[sheet->rule_index_entries[end - 1u]] != 0)
+        return style_rule_grouped_tail_parts(sheet, begin, end,
+                                             outside_scopes, groups, parts);
+    if (outside_scopes) return 0;
+    parts[0] = (StyleRuleIndexRange) {.begin = begin, .end = end};
+    return 1;
+}
+
+/* A bucket's or universal range's candidates: its unscoped rules and the
+   parts of its tail the subject may match (style_rule_tail_parts). */
+static bool style_rule_add_split_range(const Stylesheet *sheet,
+                                       StyleRuleIndexPlan *plan,
+                                       uint32_t begin, uint32_t unscoped,
+                                       uint32_t end, bool outside_scopes,
+                                       StyleShadowGroups *groups)
+{
+    if (!style_rule_add_range(plan, begin, unscoped)) return false;
+    StyleRuleIndexRange parts[4];
+    size_t count = style_rule_tail_parts(sheet, unscoped, end,
+                                         outside_scopes, groups, parts);
+    for (size_t i = 0; i < count; i++)
+        if (!style_rule_add_range(plan, parts[i].begin, parts[i].end))
+            return false;
+    return true;
+}
+
 static bool style_rule_add_key_source(const Stylesheet *sheet,
                                       StyleRuleIndexPlan *plan,
                                       SelectorType type, const char *text,
                                       size_t length, PseudoElement pseudo,
-                                      bool outside_scopes)
+                                      bool outside_scopes,
+                                      StyleShadowGroups *groups)
 {
     if (text == NULL || length == 0) return true;
     StyleRuleIndexBucket *bucket = style_rule_find_bucket(
         sheet, type, text, length, false, pseudo);
     if (bucket == NULL) return true;
-    if (!style_rule_add_range(plan, bucket->first,
-                              bucket->first + bucket->unscoped)) return false;
-    return outside_scopes || style_rule_add_range(
-        plan, bucket->first + bucket->unscoped,
-        bucket->first + bucket->count);
+    return style_rule_add_split_range(
+        sheet, plan, bucket->first, bucket->first + bucket->unscoped,
+        bucket->first + bucket->count, outside_scopes, groups);
 }
 
 static StyleMatchedRangeCacheEntry *style_matched_range_slot(
@@ -1632,8 +1713,8 @@ bool style_pseudo_known_absent(const Stylesheet *sheet,
    into `list`; false when they do not fit. */
 static bool style_rule_gather_class_candidates(
     const Stylesheet *sheet, const StyleMatchSubject *subject,
-    PseudoElement pseudo, bool outside_scopes, uint32_t *list,
-    size_t capacity, size_t *count)
+    PseudoElement pseudo, bool outside_scopes, StyleShadowGroups *groups,
+    uint32_t *list, size_t capacity, size_t *count)
 {
     size_t used = 0;
     size_t at = 0;
@@ -1648,9 +1729,16 @@ static bool style_rule_gather_class_candidates(
             sheet, SELECTOR_CLASS, subject->classes + begin, at - begin,
             false, pseudo);
         if (bucket == NULL) continue;
-        uint32_t end = bucket->first
-            + (outside_scopes ? bucket->unscoped : bucket->count);
-        for (uint32_t entry = bucket->first; entry < end; entry++) {
+        StyleRuleIndexRange parts[5];
+        parts[0] = (StyleRuleIndexRange) {
+            .begin = bucket->first, .end = bucket->first + bucket->unscoped
+        };
+        size_t part_count = 1u + style_rule_tail_parts(
+            sheet, bucket->first + bucket->unscoped,
+            bucket->first + bucket->count, outside_scopes, groups, parts + 1);
+        for (size_t part = 0; part < part_count; part++)
+        for (uint32_t entry = parts[part].begin; entry < parts[part].end;
+             entry++) {
             uint32_t index = sheet->rule_index_entries[entry];
             /* Insertion sort: a bucket is usually one rule here. */
             size_t slot = used;
@@ -1693,21 +1781,21 @@ static StyleRuleIndexPlan style_rule_index_plan(
     /* Shadow-scoped rules are left out for an element outside every
        adopting carrier: the matcher would refuse each of them anyway. */
     bool outside = style_subject_outside_adopted_scopes(sheet, subject);
+    /* The subject's tree groups, found once for every range that needs
+       them. */
+    StyleShadowGroups groups = {.node = subject->node};
     uint32_t universal_begin = pseudo == PSEUDO_NONE ? 0
         : sheet->rule_index_universal_ends[pseudo - 1];
-    uint32_t universal_unscoped =
-        sheet->rule_index_universal_unscoped_ends[pseudo];
-    if (!style_rule_add_range(&plan, universal_begin, universal_unscoped)
-        || (!outside
-            && !style_rule_add_range(
-                   &plan, universal_unscoped,
-                   sheet->rule_index_universal_ends[pseudo]))
+    if (!style_rule_add_split_range(
+            sheet, &plan, universal_begin,
+            sheet->rule_index_universal_unscoped_ends[pseudo],
+            sheet->rule_index_universal_ends[pseudo], outside, &groups)
         || !style_rule_add_key_source(
             sheet, &plan, SELECTOR_TAG, subject->tag, subject->tag_length,
-            pseudo, outside)
+            pseudo, outside, &groups)
         || !style_rule_add_key_source(
             sheet, &plan, SELECTOR_ID, subject->id,
-            subject->id_length, pseudo, outside))
+            subject->id_length, pseudo, outside, &groups))
         return (StyleRuleIndexPlan) {0};
     size_t keyed_count = plan.count;
     size_t at = 0;
@@ -1719,13 +1807,13 @@ static StyleRuleIndexPlan style_rule_index_plan(
                && !isspace((unsigned char) subject->classes[at])) at++;
         if (at != begin && !style_rule_add_key_source(
                 sheet, &plan, SELECTOR_CLASS, subject->classes + begin,
-                at - begin, pseudo, outside)) {
+                at - begin, pseudo, outside, &groups)) {
             /* Too many class buckets for `ranges`: merge them all into the
                caller's list, keeping the universal/tag/id ranges. */
             size_t listed = 0;
             if (list == NULL || !style_rule_gather_class_candidates(
-                    sheet, subject, pseudo, outside, list, list_capacity,
-                    &listed))
+                    sheet, subject, pseudo, outside, &groups, list,
+                    list_capacity, &listed))
                 return (StyleRuleIndexPlan) {0};
             plan.count = keyed_count;
             plan.list = list;
@@ -1852,6 +1940,135 @@ static void style_apply_or_collect(const Stylesheet *sheet,
     } else matches->overflow = true;
 }
 
+#ifndef TILEFINCH_NO_TRACE
+/* TILEFINCH_TRACE_STYLE_INDEX_VERIFY=1 (host only): every indexed query
+   is checked against a full scan of the same rule range, and the process
+   prints `style-index-verify queries=N mismatches=M skipped=K` at exit
+   (with up to eight `style-index-verify-diff` lines). The plan's ranges,
+   merged as the candidate loop merges them, must select the same matching
+   rules in the same order as the scan; an empty plan must match nothing.
+   Each query is matched twice: for proving equality, never for timing. */
+#define STYLE_INDEX_VERIFY_MATCH_LIMIT 1024u
+static int style_index_verify_state = -1;
+static unsigned long long style_index_verify_queries;
+static unsigned long long style_index_verify_mismatches;
+static unsigned long long style_index_verify_skipped;
+
+static void style_index_verify_report(void)
+{
+    fprintf(stderr, "style-index-verify queries=%llu mismatches=%llu "
+            "skipped=%llu\n", style_index_verify_queries,
+            style_index_verify_mismatches, style_index_verify_skipped);
+}
+
+static bool style_index_verify_enabled(void)
+{
+    if (style_index_verify_state < 0) {
+        style_index_verify_state =
+            getenv("TILEFINCH_TRACE_STYLE_INDEX_VERIFY") != NULL;
+        if (style_index_verify_state) atexit(style_index_verify_report);
+    }
+    return style_index_verify_state != 0;
+}
+
+static bool style_index_verify_matches(const Stylesheet *sheet, size_t index,
+                                       lxb_dom_node_t *node,
+                                       const StyleMatchSubject *subject,
+                                       PseudoElement pseudo)
+{
+    const StyleRule *rule = &sheet->rules[index];
+    return rule->pseudo == pseudo
+        && style_rule_selector_matches_subject(sheet, index, node, subject)
+        && style_container_query_matches(
+               sheet, style_rule_container_query(rule), node);
+}
+
+static void style_index_verify(const Stylesheet *sheet, lxb_dom_node_t *node,
+                               const StyleMatchSubject *subject,
+                               const StyleRuleIndexPlan *plan,
+                               PseudoElement pseudo, size_t start, size_t end)
+{
+    if (end > sheet->count) end = sheet->count;
+    uint32_t indexed[STYLE_INDEX_VERIFY_MATCH_LIMIT];
+    uint32_t scanned[STYLE_INDEX_VERIFY_MATCH_LIMIT];
+    size_t indexed_count = 0, scanned_count = 0;
+    bool overflow = false, unsorted = false;
+    /* The candidate loop's merge: the smallest next index of any source. */
+    size_t sources = plan->count + (plan->list_count != 0);
+    uint32_t at[STYLE_RULE_INDEX_MAX_SOURCES + 1u];
+    for (size_t i = 0; i < sources; i++) {
+        bool listed = i == plan->count;
+        const uint32_t *entries = listed ? plan->list
+                                         : sheet->rule_index_entries;
+        uint32_t begin = listed ? 0 : plan->ranges[i].begin;
+        uint32_t stop = listed ? (uint32_t) plan->list_count
+                               : plan->ranges[i].end;
+        for (uint32_t k = begin; k + 1u < stop; k++)
+            if (entries[k] >= entries[k + 1u]) unsorted = true;
+        at[i] = begin;
+    }
+    uint32_t previous = STYLE_RULE_INDEX_EMPTY;
+    for (;;) {
+        uint32_t candidate = STYLE_RULE_INDEX_EMPTY;
+        for (size_t i = 0; i < sources; i++) {
+            bool listed = i == plan->count;
+            const uint32_t *entries = listed ? plan->list
+                                             : sheet->rule_index_entries;
+            uint32_t stop = listed ? (uint32_t) plan->list_count
+                                   : plan->ranges[i].end;
+            while (at[i] < stop && entries[at[i]] < start) at[i]++;
+            if (at[i] < stop && entries[at[i]] < end
+                && (candidate == STYLE_RULE_INDEX_EMPTY
+                    || entries[at[i]] < candidate))
+                candidate = entries[at[i]];
+        }
+        if (candidate == STYLE_RULE_INDEX_EMPTY) break;
+        for (size_t i = 0; i < sources; i++) {
+            bool listed = i == plan->count;
+            const uint32_t *entries = listed ? plan->list
+                                             : sheet->rule_index_entries;
+            uint32_t stop = listed ? (uint32_t) plan->list_count
+                                   : plan->ranges[i].end;
+            while (at[i] < stop && entries[at[i]] == candidate) at[i]++;
+        }
+        if (candidate == previous) continue;
+        previous = candidate;
+        if (!style_index_verify_matches(sheet, candidate, node, subject,
+                                        pseudo)) continue;
+        if (indexed_count == STYLE_INDEX_VERIFY_MATCH_LIMIT) overflow = true;
+        else indexed[indexed_count++] = candidate;
+    }
+    for (size_t i = start; i < end; i++) {
+        if (!style_index_verify_matches(sheet, i, node, subject, pseudo))
+            continue;
+        if (scanned_count == STYLE_INDEX_VERIFY_MATCH_LIMIT) overflow = true;
+        else scanned[scanned_count++] = (uint32_t) i;
+    }
+    if (sheet->selector_cooperate_cancelled || overflow) {
+        style_index_verify_skipped++;
+        return;
+    }
+    style_index_verify_queries++;
+    bool same = !unsorted && indexed_count == scanned_count
+        && memcmp(indexed, scanned, indexed_count * sizeof(*indexed)) == 0;
+    if (same) return;
+    if (style_index_verify_mismatches++ >= 8u) return;
+    size_t first = 0;
+    while (first < indexed_count && first < scanned_count
+           && indexed[first] == scanned[first]) first++;
+    uint32_t rule = first < scanned_count ? scanned[first]
+        : first < indexed_count ? indexed[first] : STYLE_RULE_INDEX_EMPTY;
+    const StyleRule *differing = rule < sheet->count ? &sheet->rules[rule]
+                                                     : NULL;
+    fprintf(stderr, "style-index-verify-diff pseudo=%d indexed=%zu "
+            "scanned=%zu unsorted=%d ranges=%zu listed=%zu rule=%u "
+            "selector=%.*s\n", (int) pseudo, indexed_count, scanned_count,
+            unsorted ? 1 : 0, plan->count, plan->list_count, (unsigned) rule,
+            differing == NULL ? 0 : (int) differing->selector_length,
+            differing == NULL ? "" : differing->selector);
+}
+#endif
+
 static void style_apply_matching_ordered_range(const Stylesheet *sheet,
                                        const ComputedStyle *parent,
                                        lxb_dom_node_t *node,
@@ -1880,6 +2097,10 @@ static void style_apply_matching_ordered_range(const Stylesheet *sheet,
         }
         return;
     }
+#ifndef TILEFINCH_NO_TRACE
+    if (plan != NULL && plan->ready && style_index_verify_enabled())
+        style_index_verify(sheet, node, subject, plan, pseudo, start, end);
+#endif
     if (plan != NULL && plan->ready && plan->count == 0
         && plan->list_count == 0) return;
     /* Diagnostics counters only; the match result never depends on them. */
@@ -2716,7 +2937,9 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
         style->will_change_transform = values->will_change_transform;
     }
     if (mask_high & S2_POINTER_EVENTS) {
-        style->pointer_events_none = values->pointer_events_none;
+        style->pointer_events_none = values->pointer_events_inherit
+            ? parent != NULL && parent->pointer_events_none
+            : values->pointer_events_none;
     }
     if (mask_high & S2_OVERFLOW_CLIP_MARGIN) {
         style->overflow_clip_margin = values->overflow_clip_margin;
