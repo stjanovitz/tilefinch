@@ -25,6 +25,7 @@
 #include "tilefinch/text_encoding.h"
 
 #include "js_runtime_internal.h"
+#include "tilefinch_compiler.h"
 #if defined(TILEFINCH_JSMEM_CENSUS)
 #include <stdarg.h>
 #if defined(__PSP__)
@@ -33,6 +34,7 @@
 #endif
 #include "js_source_store.h"
 #include "image_decode_internal.h"
+#include "data_url.h"
 #include "tilefinch/image_retarget.h"
 
 #include <stdio.h>

@@ -3105,6 +3105,20 @@ typedef enum {
     IMAGE_DECODED_CACHE_FAILED
 } ImageDecodedCacheResult;
 
+/* An eager stock raster should not crowd out the validation pixels of
+   the remaining tracked images. Apply this to warm and cold loads alike. */
+static bool image_stock_preload_needs_preview(const ImageLoadContext *context,
+                                              size_t bytes, size_t remaining)
+{
+    if (context->priority_target_count != 1u
+        || !context->priority_targets[0].stock_preload) return false;
+    size_t count = context->images->count;
+    size_t reserve = count < IMAGE_TRACKED_NODE_LIMIT
+        ? (IMAGE_TRACKED_NODE_LIMIT - count - 1u) * 4u : 0;
+    return bytes > CANVAS_2D_DEFAULT_SURFACE_BYTES || bytes > remaining
+        || remaining - bytes < reserve;
+}
+
 static ImageDecodedCacheResult image_adopt_decoded_cache(
     ImageLoadContext *context, PendingImageFetch *pending,
     const BrowserCacheEntry *cached,
@@ -3150,7 +3164,9 @@ static ImageDecodedCacheResult image_adopt_decoded_cache(
                > context->maximum_decoded_bytes
         || decoded.pixels->length
                > context->maximum_decoded_bytes
-                    - context->images->stats.decoded_bytes) {
+                    - context->images->stats.decoded_bytes
+        || image_stock_preload_needs_preview(context, decoded.pixels->length,
+               context->maximum_decoded_bytes - context->images->stats.decoded_bytes)) {
         browser_shared_body_release(decoded.pixels);
         return IMAGE_DECODED_CACHE_MISS;
     }
@@ -3598,10 +3614,11 @@ static bool finish_image_fetch(ImageLoadContext *context,
         size_t available = budget_remaining(context->budget);
         if (available < reserve)
             (void) images_reclaim_rebuildable_rasters(images,
-                context->session, reserve - available);
+                context->session, reserve - available, SIZE_MAX);
     }
-    size_t decoded_remaining = context->maximum_decoded_bytes
-                               - images->stats.decoded_bytes;
+    size_t decoded_remaining = images->stats.decoded_bytes
+        < context->maximum_decoded_bytes
+        ? context->maximum_decoded_bytes - images->stats.decoded_bytes : 0;
     unsigned char *pixels = NULL;
     bool svg_limited = false;
     ImageSvgLimit svg_limit = {0};
@@ -3694,8 +3711,10 @@ static bool finish_image_fetch(ImageLoadContext *context,
     int source_height = is_svg ? svg_source_height : height;
     size_t source_decoded = (size_t) source_width * (size_t) source_height * 4u;
     size_t decoded = (size_t) width * (size_t) height * 4u;
-    size_t decoded_limit = is_svg ? decoded_remaining
-                                  : context->maximum_decoded_bytes;
+    bool detached = context->priority_target_count == 1u
+        && context->priority_targets[0].kind == IMAGE_PRIORITY_KIND_PRELOAD;
+    size_t decoded_limit = is_svg || detached ? decoded_remaining
+                                              : context->maximum_decoded_bytes;
     if (!is_svg) {
         size_t working_limit = context->maximum_decoded_bytes;
         if (working_limit <= SIZE_MAX / 4u) working_limit *= 4u;
@@ -3744,11 +3763,17 @@ static bool finish_image_fetch(ImageLoadContext *context,
             && context->layout_boxes != NULL
             && context->layout_boxes->decode_after_layout
             && image_pending_backgrounds_only(pending);
-        if (layout_sized) {
+        if (detached && (decoded > decoded_limit
+            || image_stock_preload_needs_preview(context, decoded, decoded_limit))) {
+            /* Complete a real decode; the source and intrinsic dimensions
+               outlive its validation pixel. */
+            width = height = 1;
+            decoded = 4;
+        } else if (layout_sized) {
             width = layout_width;
             height = layout_height;
             decoded = (size_t) width * (size_t) height * 4u;
-        } else if (context->eager_decode_rasters
+        } else if (!detached && context->eager_decode_rasters
             && context->viewport_width > 0
             && width > context->viewport_width) {
             height = tilefinch_mul_div_int(
@@ -3757,7 +3782,9 @@ static bool finish_image_fetch(ImageLoadContext *context,
             width = context->viewport_width;
             decoded = (size_t) width * (size_t) height * 4u;
         }
-        while (decoded > decoded_limit && (width > 1 || height > 1)) {
+        /* Detached images may become canvas sources. Don't report an image
+           with unaddressable source pixels just to fit the last few bytes. */
+        while (!detached && decoded > decoded_limit && (width > 1 || height > 1)) {
             width = width > 1 ? (width + 1) / 2 : 1;
             height = height > 1 ? (height + 1) / 2 : 1;
             decoded = (size_t) width * (size_t) height * 4u;
@@ -3791,7 +3818,8 @@ static bool finish_image_fetch(ImageLoadContext *context,
                               .pseudo = primary.pseudo,
                               .count_exempt_surface = pending->count_exempt,
                               .owns_pixels = is_svg};
-    if (background_sized) {
+    if (background_sized || (detached && !is_svg
+            && (width != source_width || height != source_height))) {
         /* Display retargeting decodes it again at source size if a later
            layout paints it larger than this tile. */
         resource.full_width = source_width;
@@ -3855,13 +3883,15 @@ static bool finish_image_fetch(ImageLoadContext *context,
         fetched->capacity = 0;
     }
     if (!is_svg) {
-        bool scaled_jpeg = resource.encoded_length >= 2u
+        bool worker_jpeg = resource.encoded_length >= 2u
             && resource.encoded[0] == 0xffu
             && resource.encoded[1] == 0xd8u
-            && resource.source_width > resource.width
-            && resource.source_height > resource.height;
+            /* Detached images do not have a layout reduction, but should
+               still decode off the owner turn like reduced priority JPEGs. */
+            && (detached || (resource.source_width > resource.width
+                             && resource.source_height > resource.height));
         if (context->externally_pumped && context->eager_decode_rasters
-            && scaled_jpeg && resource.encoded_body != NULL
+            && worker_jpeg && resource.encoded_body != NULL
             && !context->raster_decode.active) {
             context->raster_decode = (ImagePendingRasterDecode) {
                 .resource = resource,
@@ -4420,11 +4450,7 @@ static bool load_image_node_with_provenance_impl(
             return true;
         }
         bool count_exempt = source_length <= IMAGE_COUNT_EXEMPT_DATA_URL_BYTES;
-        if ((!count_exempt && image_count_exhausted(context))
-            || images->stats.encoded_bytes
-                   >= context->maximum_total_encoded_bytes
-            || images->stats.decoded_bytes
-                   >= context->maximum_decoded_bytes) {
+        if (!count_exempt && image_count_exhausted(context)) {
             images->stats.skipped_limit++;
             return true;
         }
@@ -4456,6 +4482,13 @@ static bool load_image_node_with_provenance_impl(
             };
             images->stats.duplicate++;
             return image_add(images, alias);
+        }
+        /* A live alias above adds no encoded or decoded bytes. Only gate
+           new data here, as we do for image requests over HTTP. */
+        if (images->stats.encoded_bytes >= context->maximum_total_encoded_bytes
+            || images->stats.decoded_bytes >= context->maximum_decoded_bytes) {
+            images->stats.skipped_limit++;
+            return true;
         }
         ImageResource role = {
             .node = node, .source_hash = source_hash, .is_mask = is_mask,

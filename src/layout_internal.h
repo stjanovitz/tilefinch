@@ -1340,21 +1340,10 @@ static inline int layout_fixed_fraction(int value)
     return value & 63;
 }
 
-/* Out of line: the saturating 64-bit form is larger than a call. */
-__attribute__((noinline)) static inline int layout_fixed_add(int left, int right)
-{
-    int64_t sum = (int64_t) left + right;
-    return sum > INT_MAX ? INT_MAX
-           : (sum < INT_MIN ? INT_MIN : (int) sum);
-}
-
-__attribute__((noinline)) static inline int layout_fixed_subtract(
-    int left, int right)
-{
-    int64_t difference = (int64_t) left - right;
-    return difference > INT_MAX ? INT_MAX
-           : (difference < INT_MIN ? INT_MIN : (int) difference);
-}
+/* Shared out-of-line implementations: the saturating 64-bit forms are
+   larger than a call. */
+int layout_fixed_add(int left, int right);
+int layout_fixed_subtract(int left, int right);
 
 typedef struct {
     bool active;

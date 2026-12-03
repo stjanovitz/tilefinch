@@ -59,10 +59,8 @@ static bool realm_close(Realm *realm)
     return realm->budget.current == 0;
 }
 
-static int expect_ok(JSContext *ctx, const char *name, const char *source)
+static int expect_value_ok(JSContext *ctx, const char *name, JSValue value)
 {
-    JSValue value = JS_Eval(ctx, source, strlen(source), name,
-                            JS_EVAL_TYPE_GLOBAL);
     int failed = 1;
     if (JS_IsException(value)) {
         JSValue exception = JS_GetException(ctx);
@@ -81,6 +79,12 @@ static int expect_ok(JSContext *ctx, const char *name, const char *source)
     }
     JS_FreeValue(ctx, value);
     return failed;
+}
+
+static int expect_ok(JSContext *ctx, const char *name, const char *source)
+{
+    return expect_value_ok(ctx, name,
+        JS_Eval(ctx, source, strlen(source), name, JS_EVAL_TYPE_GLOBAL));
 }
 
 static const char results_source[] =
@@ -152,6 +156,131 @@ static uint64_t work_units(JSRuntime *rt)
     JS_GetWorkCounters(rt, counters);
     return counters[JS_WORK_UNITS];
 }
+
+/* A Number already on the stack still needs ECMAScript's modulo conversion.
+   BigInt arithmetic supplies an independent oracle for the float cases. */
+static const char numeric_bitops_source[] =
+    "(() => {"
+    "const values=[-Infinity,-1e30,-9007199254740991,-4294967297.75,"
+    "-2147483648.5,-2147483648,-33,-1.5,-0,0,Number.MIN_VALUE,1.5,31,32,"
+    "2147483648,4294967295.75,4294967296,9007199254740991,1e30,Infinity,NaN];"
+    "const signed=x=>Number.isFinite(x)?BigInt.asIntN(32,BigInt(Math.trunc(x))):0n;"
+    "for(const a of values)for(const b of values){"
+    "const x=signed(a),y=signed(b),n=BigInt.asUintN(5,y);"
+    "if((a>>>b)!==Number(BigInt.asUintN(32,x)>>n)"
+    "||(a>>b)!==Number(x>>n)||(a<<b)!==Number(BigInt.asIntN(32,x<<n))"
+    "||(a&b)!==Number(x&y)||(a|b)!==Number(x|y)||(a^b)!==Number(x^y))"
+    "throw Error('Number bit operators: '+a+', '+b);}"
+    "for(const f of [(a,b)=>a>>>b,(a,b)=>a<<b,(a,b)=>a>>b,"
+    "(a,b)=>a&b,(a,b)=>a|b,(a,b)=>a^b]){"
+    "let order='';const a={valueOf(){order+='a';return 3.5}},"
+    "b={valueOf(){order+='b';return 1}};"
+    "if(f(a,b)!==f(3,1)||order!=='ab')throw Error('coercion order');"
+    "try{f(a,1n);throw Error('mixed operands')}catch(e){if(!(e instanceof TypeError))throw e;}}"
+    "const a=2n**70n,b=3n;"
+    "if((a|b)!==a+b||(a&b)!==0n||(a^b)!==a+b||(a>>b)!==2n**67n"
+    "||(a<<b)!==2n**73n)throw Error('BigInt result');"
+    "try{a>>>b;throw Error('BigInt unsigned shift')}catch(e){if(!(e instanceof TypeError))throw e;}"
+    "return 'ok'})()";
+
+/* Use the exact two-argument leaf, without any hash or caller hint.
+   Check rotations with an independent integer oracle and exercise paths
+   where both JavaScript coercions must still be observable. */
+static int run_rotate_right(void)
+{
+    Realm realm;
+    if (!realm_open(&realm)) return 1;
+    static const char source[] =
+        "(() => {"
+        "function rotate(x,n){return (x>>>n)|(x<<(32-n));}"
+        "const words=[-Infinity,Infinity,NaN,Number.MIN_VALUE,-0,0,1,-1,"
+        "-1.5,2147483647,2147483648,-2147483649,4294967295,4294967296,"
+        "4294967297.75,-4294967297.75,9007199254740991,1e35];"
+        "for(const x of words)for(let n=0;n<32;n++){"
+        "const w=Number.isFinite(x)?BigInt.asUintN(32,BigInt(Math.trunc(x))):0n;"
+        "const k=BigInt(n),expect=Number(BigInt.asIntN(32,(w>>k)|(w<<(32n-k))));"
+        "if(!Object.is(rotate(x,n),expect))throw Error('rotate Number');}"
+        "for(const n of [-1,32,2.5,undefined,NaN,'8']){"
+        "const x=0x80000001;"
+        "if(rotate(x,n)!==((x>>>n)|(x<<(32-n))))throw Error('rotate distance');}"
+        "const nearMatch=(x,n)=>(x>>>n)^(x<<(32-n));"
+        "if(nearMatch(-1,0)!==0)throw Error('rotate accepted XOR');"
+        "let order='';const x={valueOf(){order+='x';return 16385;}},"
+        "n={valueOf(){order+='n';return 7.5;}};"
+        "const want=(x>>>n)|(x<<(32-n)),first=order;order='';"
+        "if(rotate(x,n)!==want||order!==first||first!=='xnnx')throw Error('coercions');"
+        "try{rotate(1n,2);throw Error('missing error');}catch(e){if(!(e instanceof TypeError))throw e;}"
+        "let calls=0;const proxy=new Proxy(rotate,{apply(){calls++;return 97;}});"
+        "if(proxy(1,2)!==97||calls!==1||!(new rotate(1,2) instanceof rotate))"
+        "throw Error('call kind');"
+        "return 'ok';})()";
+    int failed = expect_ok(realm.ctx, "<rotate>", source);
+    /* The recognizer may not depend on a source-compile-only annotation. */
+    JSValue code = JS_Eval(realm.ctx, source, sizeof(source) - 1u,
+                           "<cached-rotate>",
+                           JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    size_t length = 0;
+    uint8_t *bytes = JS_IsException(code) ? NULL
+        : JS_WriteObject(realm.ctx, &length, code, JS_WRITE_OBJ_BYTECODE);
+    JS_FreeValue(realm.ctx, code);
+    if (bytes == NULL) {
+        failed = 1;
+    } else {
+        code = JS_ReadObject(realm.ctx, bytes, length,
+                             JS_READ_OBJ_BYTECODE);
+        JSValue result = JS_IsException(code) ? code
+            : JS_EvalFunction(realm.ctx, code);
+        failed |= expect_value_ok(realm.ctx, "<restored-rotate>", result);
+        js_free(realm.ctx, bytes);
+    }
+    if (!realm_close(&realm)) {
+        fprintf(stderr, "rotate: memory not returned\n");
+        failed = 1;
+    }
+    return failed;
+}
+
+#ifdef CONFIG_TILEFINCH_EXECUTION_CENSUS
+static uint32_t rotate_frame_probe(void *opaque, const char *file,
+    const char *name, int line, int column, int bytes)
+{
+    (void)opaque;
+    (void)file;
+    (void)name;
+    (void)line;
+    (void)column;
+    (void)bytes;
+    return 1;
+}
+
+/* Count interpreter-frame initializations rather than testing a clock.
+   The instrumented opcode-count build deliberately retains all dispatches. */
+static int run_rotate_frame_probe(void)
+{
+    Realm realm;
+    if (!realm_open(&realm)) return 1;
+    const char *names[256];
+    uint64_t counts[256], paths[JS_CENSUS_COUNT] = {0};
+    bool opcounts = JS_GetOpcodeCounts(realm.rt, names, counts, 256) != 0;
+    JS_ResetExecutionCensusPaths();
+    JS_SetExecutionCensusFunctionHook(realm.rt, rotate_frame_probe, NULL);
+    JS_SetExecutionCensus(realm.rt, 1);
+    int failed = expect_ok(realm.ctx, "<rotate-frame-probe>",
+        "(()=>{const r=(x,n)=>(x>>>n)|(x<<(32-n));let a=1;"
+        "for(let i=0;i<512;i++)a=r(a,9);return a===1?'ok':'rotation';})()");
+    if (!opcounts && (JS_ReadExecutionCensusPaths(paths, JS_CENSUS_COUNT)
+                      != JS_CENSUS_COUNT ||
+                     paths[JS_CENSUS_FRAME_INITIALIZE] == 0 ||
+                     paths[JS_CENSUS_FRAME_INITIALIZE] >= 16)) {
+        fprintf(stderr, "rotate: unexpected interpreter frames (%llu)\n",
+                (unsigned long long)paths[JS_CENSUS_FRAME_INITIALIZE]);
+        failed = 1;
+    }
+    JS_SetExecutionCensus(realm.rt, 0);
+    JS_SetExecutionCensusFunctionHook(realm.rt, NULL, NULL);
+    return failed | !realm_close(&realm);
+}
+#endif
 
 /* A native call consumes one unit of interrupt budget, as it did through
    JS_CallInternal(): straight-line code (no loop, no bytecode call) with
@@ -423,12 +552,17 @@ int main(void)
     Realm realm;
     if (!realm_open(&realm)) return 1;
     failed |= expect_ok(realm.ctx, "<results>", results_source);
+    failed |= expect_ok(realm.ctx, "<numeric-bitops>", numeric_bitops_source);
     if (!realm_close(&realm)) {
         fprintf(stderr, "results: memory not returned\n");
         failed = 1;
     }
     failed |= run_interrupt_budget();
     failed |= run_interrupt_stop();
+    failed |= run_rotate_right();
+#ifdef CONFIG_TILEFINCH_EXECUTION_CENSUS
+    failed |= run_rotate_frame_probe();
+#endif
     failed |= run_single_capture_storage();
     failed |= run_shared_function_metadata();
     puts(failed ? "QuickJS native calls: FAIL" : "QuickJS native calls: PASS");

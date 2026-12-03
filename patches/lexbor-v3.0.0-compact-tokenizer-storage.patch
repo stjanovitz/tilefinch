@@ -1,6 +1,57 @@
 --- a/source/lexbor/html/tokenizer.c
 +++ b/source/lexbor/html/tokenizer.c
-@@ -61,16 +61,21 @@
+@@ -39,5 +39,45 @@
+-lxb_html_tokenizer_t *
+-lxb_html_tokenizer_create(void)
+-{
+-    return lexbor_calloc(1, sizeof(lxb_html_tokenizer_t));
+-}
++lxb_html_tokenizer_t *
++lxb_html_tokenizer_create(void)
++{
++    return lexbor_calloc(1, sizeof(lxb_html_tokenizer_t));
++}
++
++
++/* Share the rare growth path; append helpers remain inline. */
++lxb_status_t
++lxb_html_tokenizer_temp_realloc(lxb_html_tokenizer_t *tkz, size_t size)
++{
++    lxb_char_t *start;
++    size_t length = tkz->pos - tkz->start;
++    size_t capacity = tkz->end - tkz->start;
++    size_t new_size;
++
++    /*
++     * Tilefinch: grow by at least a quarter of the buffer. Growing by the
++     * pending bytes alone copies a multi-megabyte <style> or <script> body
++     * hundreds of times (about 180 MB of copying for a 2 MB token), and
++     * keep the old buffer when the allocation is refused.
++     */
++    if (size > ((size_t) -1) - capacity - 4096) {
++        tkz->status = LXB_STATUS_ERROR_OVERFLOW;
++        return tkz->status;
++    }
++
++    new_size = capacity + size + 4096;
++
++    if (capacity / 4 > size + 4096 && capacity / 4 <= ((size_t) -1) - capacity) {
++        new_size = capacity + capacity / 4;
++    }
++
++    start = (lxb_char_t *) lexbor_realloc(tkz->start, new_size);
++    if (start == NULL) {
++        tkz->status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
++        return tkz->status;
++    }
++
++    tkz->start = start;
++    tkz->pos = tkz->start + length;
++    tkz->end = tkz->start + new_size;
++
++    return LXB_STATUS_OK;
++}
+@@ -61,16 +101,21 @@
      /* Init Token */
      tkz->token = NULL;
  
@@ -26,42 +77,24 @@
          return status;
 --- a/source/lexbor/html/tokenizer.h
 +++ b/source/lexbor/html/tokenizer.h
-@@ -289,15 +289,35 @@
- lxb_inline lxb_status_t
- lxb_html_tokenizer_temp_realloc(lxb_html_tokenizer_t *tkz, size_t size)
- {
-+    lxb_char_t *start;
-     size_t length = tkz->pos - tkz->start;
+@@ -289,17 +289,2 @@
+-lxb_inline lxb_status_t
+-lxb_html_tokenizer_temp_realloc(lxb_html_tokenizer_t *tkz, size_t size)
+-{
+-    size_t length = tkz->pos - tkz->start;
 -    size_t new_size = (tkz->end - tkz->start) + size + 4096;
-+    size_t capacity = tkz->end - tkz->start;
-+    size_t new_size;
- 
+-
 -    tkz->start = (lxb_char_t *)lexbor_realloc(tkz->start, new_size);
 -    if (tkz->start == NULL) {
-+    /*
-+     * Tilefinch: grow by at least a quarter of the buffer. Growing by the
-+     * pending bytes alone copies a multi-megabyte <style> or <script> body
-+     * hundreds of times (about 180 MB of copying for a 2 MB token), and
-+     * keep the old buffer when the allocation is refused.
-+     */
-+    if (size > ((size_t) -1) - capacity - 4096) {
-+        tkz->status = LXB_STATUS_ERROR_OVERFLOW;
-+        return tkz->status;
-+    }
-+
-+    new_size = capacity + size + 4096;
-+
-+    if (capacity / 4 > size + 4096 && capacity / 4 <= ((size_t) -1) - capacity) {
-+        new_size = capacity + capacity / 4;
-+    }
-+
-+    start = (lxb_char_t *) lexbor_realloc(tkz->start, new_size);
-+    if (start == NULL) {
-         tkz->status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
-         return tkz->status;
-     }
- 
-+    tkz->start = start;
-     tkz->pos = tkz->start + length;
-     tkz->end = tkz->start + new_size;
+-        tkz->status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
+-        return tkz->status;
+-    }
+-
+-    tkz->pos = tkz->start + length;
+-    tkz->end = tkz->start + new_size;
+-
+-    return LXB_STATUS_OK;
+-}
++LXB_API lxb_status_t
++lxb_html_tokenizer_temp_realloc(lxb_html_tokenizer_t *tkz, size_t size);
  

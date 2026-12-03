@@ -17,6 +17,8 @@
 #include "tilefinch/validation_cpu.h"
 #include "tilefinch/frame_lite.h"
 
+#define SCRIPT_DETACHED_IMAGE_BYTES_MAX (16u * 1024u * 1024u)
+
 /* QuickJS parsing/bytecode generation is a dependency call. The vendored
    parser polls the watchdog, but admission still needs a hard byte ceiling
    before that call begins. This policy does not claim to bound strings which
@@ -948,6 +950,9 @@ typedef struct {
        insertion is transient, these writes changed content no connected
        element can still see (navigation_reuse_detached_only). */
     uint16_t inside_insert;
+    /* This record is exactly one empty focus-marker insertion or removal,
+       not a value change or a series of coalesced writes. */
+    bool focus_edge;
 } ScriptMutationRecord;
 
 typedef struct {
@@ -1342,6 +1347,9 @@ typedef struct {
     ViewportContext viewport;
     ScriptExecutionPolicy execution_policy;
     Canvas2DLimits canvas_2d;
+    /* Zero keeps the 1 MiB preload and default canvas image-source ceilings.
+       A nonzero limit can extend imports but not destination surfaces. */
+    size_t maximum_detached_image_bytes;
     /* Zero selects the bounded standalone defaults. Navigation supplies the
        same limits used by its parser-oriented document script pipeline. */
     size_t maximum_scripts;

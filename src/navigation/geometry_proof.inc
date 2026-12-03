@@ -21,27 +21,27 @@ static bool navigation_proof_attribute_styled_only(const char *name)
    styles: then the rows decide. Attribute selectors must be confined to
    the element's own style, and attr() reading it to a style a row checks
    (the element's own, when the write dropped its entry). */
-static const char *navigation_proof_styled_refusal(
+static NavigationHiddenRefusal navigation_proof_styled_refusal(
     const Stylesheet *sheet, const LayoutReuseCache *cache,
     const ScriptMutationRecord *record)
 {
     lxb_dom_node_t *node = record->node;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || node->ns != LXB_NS_HTML || !navigation_node_connected(node))
-        return "styled-node";
+        return NAVIGATION_HIDDEN_REFUSED("styled-node");
     const char *name = record->kind == SCRIPT_MUTATION_INLINE_STYLE
         ? "style" : record->attribute;
     size_t length = strlen(name);
     if (length >= SCRIPT_MUTATION_ATTRIBUTE_LIMIT - 1u
         || !navigation_proof_attribute_styled_only(name))
-        return "styled-name";
+        return NAVIGATION_HIDDEN_REFUSED("styled-name");
     if (!layout_reuse_proof_checks(cache, node)
         && stylesheet_declarations_read_attribute(sheet, name, length))
-        return "styled-attr";
+        return NAVIGATION_HIDDEN_REFUSED("styled-attr");
     if (stylesheet_selectors_reference_attribute_prefix(sheet, name, length)
         && !stylesheet_attribute_selectors_subject_only(sheet, name, length))
-        return "styled-selector";
-    return NULL;
+        return NAVIGATION_HIDDEN_REFUSED("styled-selector");
+    return 0;
 }
 
 static bool navigation_geometry_proof_disabled(void)
@@ -58,7 +58,7 @@ typedef struct {
     /* Records the reading layout has not seen (reuse_applied clear when
        the read began). */
     uint64_t unapplied[(SCRIPT_MUTATION_JOURNAL_LIMIT + 63u) / 64u];
-    const char *refusal;
+    NavigationHiddenRefusal refusal;
 } NavigationGeometryProof;
 
 static void navigation_geometry_proof_trace(const NavigationGeometryProof *proof,
@@ -69,7 +69,7 @@ static void navigation_geometry_proof_trace(const NavigationGeometryProof *proof
     if (trace < 0) trace = getenv("TILEFINCH_TRACE_GEOMETRY_PROOF") != NULL;
     if (trace)
         fprintf(stderr, "geometry-proof %s records=%zu\n",
-                proof->refusal == NULL ? "holds" : proof->refusal,
+                !proof->refusal ? "holds" : proof->refusal,
                 mutations == NULL ? (size_t) 0 : mutations->count);
 #else
     (void) proof;
@@ -86,20 +86,20 @@ static void navigation_geometry_proof_begin(
     memset(proof, 0, sizeof(*proof));
     const Stylesheet *sheet = &session->page.stylesheet;
     if (navigation_geometry_proof_disabled()) {
-        proof->refusal = "disabled";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("disabled");
         return;
     }
     if (!session->page.loaded || session->style_rebuild_required
         || session->page.visual_image_publication_pending
         || navigation_layout_provisional(session)
         || session->page.layout_reuse == NULL) {
-        proof->refusal = "page";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("page");
         return;
     }
     /* No journal: the document moved without a record (a refresh), or its
        changes went unrecorded. */
     if (mutations == NULL) {
-        proof->refusal = "no-journal";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("no-journal");
         return;
     }
     /* A journal that audits every record, and no stylesheet or image
@@ -107,14 +107,17 @@ static void navigation_geometry_proof_begin(
        need (an image refresh or scan, the conservative scan after
        innerHTML) is the next relayout's: a build now would read the same
        sheet and image table. */
-    proof->refusal = mutations->overflowed ? "overflowed"
-        : mutations->retirement_unobserved ? "retirement-unobserved"
-        : mutations->resource_rebuild_required ? "resource-rebuild" : NULL;
-    if (proof->refusal != NULL) return;
+    proof->refusal = mutations->overflowed
+        ? NAVIGATION_HIDDEN_REFUSED("overflowed")
+        : mutations->retirement_unobserved
+        ? NAVIGATION_HIDDEN_REFUSED("retirement-unobserved")
+        : mutations->resource_rebuild_required
+        ? NAVIGATION_HIDDEN_REFUSED("resource-rebuild") : 0;
+    if (proof->refusal) return;
     if (script_runtime_has_shadow_roots(session->page.runtime)
         || stylesheet_has_container_queries(sheet)
         || style_container_layout_state_present(sheet)) {
-        proof->refusal = "page-features";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("page-features");
         return;
     }
     size_t unapplied = 0;
@@ -122,7 +125,7 @@ static void navigation_geometry_proof_begin(
         const ScriptMutationRecord *record = &mutations->records[i];
         if (record->reuse_applied) continue;
         if (record->relational) {
-            proof->refusal = "relational";
+            proof->refusal = NAVIGATION_HIDDEN_REFUSED("relational");
             return;
         }
         proof->unapplied[i / 64u] |= UINT64_C(1) << (i % 64u);
@@ -131,19 +134,20 @@ static void navigation_geometry_proof_begin(
     /* The document's generation moved, yet every record was already
        applied: something changed it without a record. */
     if (unapplied == 0) {
-        proof->refusal = "no-record";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("no-record");
         return;
     }
     /* An image arrived, or changed size, since the reading layout. */
     if (reading != NULL && reading->reuse_serial != 0
         && reading->image_fingerprint
             != images_layout_fingerprint(&session->page.images)) {
-        proof->refusal = "images";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("images");
         return;
     }
     if (!layout_reuse_proof_begin(session->page.layout_reuse, reading)) {
         proof->refusal = reading == NULL || reading->reuse_serial == 0
-            ? "not-covered-layout" : "not-covered";
+            ? NAVIGATION_HIDDEN_REFUSED("not-covered-layout")
+            : NAVIGATION_HIDDEN_REFUSED("not-covered");
         return;
     }
     layout_reuse_cache_stats(session->page.layout_reuse, &proof->before);
@@ -165,18 +169,18 @@ static bool navigation_geometry_proof_finish(
     LayoutReuseCache *cache = session->page.layout_reuse;
     const Stylesheet *sheet = &session->page.stylesheet;
     bool head_checked = false;
-    for (size_t i = 0; proof->refusal == NULL && i < mutations->count; i++) {
+    for (size_t i = 0; !proof->refusal && i < mutations->count; i++) {
         if ((proof->unapplied[i / 64u] & (UINT64_C(1) << (i % 64u))) == 0)
             continue;
         const ScriptMutationRecord *record = &mutations->records[i];
         /* Content inserted and removed again before any build saw it. */
         if (navigation_mutation_is_transient(mutations, i)) {
-            if (record->reuse_seen) proof->refusal = "transient-seen";
+            if (record->reuse_seen) proof->refusal = NAVIGATION_HIDDEN_REFUSED("transient-seen");
             continue;
         }
-        const char *hidden = navigation_hidden_record_refusal(
+        NavigationHiddenRefusal hidden = navigation_hidden_record_refusal(
             session, mutations, record, &head_checked);
-        if (hidden == NULL) continue;
+        if (!hidden) continue;
         if (record->kind != SCRIPT_MUTATION_ATTRIBUTE
             && record->kind != SCRIPT_MUTATION_INLINE_STYLE) {
             proof->refusal = hidden;
@@ -184,7 +188,7 @@ static bool navigation_geometry_proof_finish(
         }
         proof->refusal = navigation_proof_styled_refusal(sheet, cache, record);
 #ifndef TILEFINCH_NO_TRACE
-        if (proof->refusal != NULL
+        if (proof->refusal
             && getenv("TILEFINCH_TRACE_GEOMETRY_PROOF") != NULL)
             fprintf(stderr, "geometry-proof-record %s kind=%d attribute=%s "
                     "hidden=%s\n", proof->refusal, (int) record->kind,
@@ -195,19 +199,20 @@ static bool navigation_geometry_proof_finish(
     layout_reuse_cache_stats(cache, &after);
     /* A :has() answer moved, or the cache was reset: the rows do not say
        what changed. */
-    if (proof->refusal == NULL
+    if (!proof->refusal
         && (after.full_resets != proof->before.full_resets
             || after.has_dropped != proof->before.has_dropped
             || after.has_fallbacks != proof->before.has_fallbacks))
-        proof->refusal = "has-or-reset";
+        proof->refusal = NAVIGATION_HIDDEN_REFUSED("has-or-reset");
     proof->open = false;
-    if (proof->refusal != NULL) {
+    if (proof->refusal) {
         layout_reuse_proof_abort(cache);
         navigation_geometry_proof_trace(proof, mutations);
         return false;
     }
     LayoutReuseProofOutcome outcome =
         layout_reuse_proof_finish(cache, sheet, session->fonts);
+#ifndef TILEFINCH_NO_TRACE
     static const char *const outcomes[] = {
         [LAYOUT_REUSE_PROOF_HOLDS] = NULL,
         [LAYOUT_REUSE_PROOF_NOT_COVERED] = "rows-not-covered",
@@ -218,9 +223,14 @@ static bool navigation_geometry_proof_finish(
         [LAYOUT_REUSE_PROOF_PATH] = "rows-path",
     };
     proof->refusal = outcomes[outcome];
+#else
+    proof->refusal = outcome != LAYOUT_REUSE_PROOF_HOLDS;
+#endif
     navigation_geometry_proof_trace(proof, mutations);
-    return proof->refusal == NULL;
+    return !proof->refusal;
 }
+
+#undef NAVIGATION_HIDDEN_REFUSED
 
 /* The geometry read's journal application (navigation_prepare_geometry_
    reuse), with a proof around it when the caller can use one. */

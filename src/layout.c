@@ -4,6 +4,7 @@
 
 #include "layout_internal.h"
 #include "style_cache_internal.h"
+#include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
 #include "layout_validation_diff.h"
 
@@ -1714,6 +1715,16 @@ static void layout_build_focus_index(LayoutDocument *layout);
 static bool layout_collect_container_state(Stylesheet *stylesheet,
                                            Budget *budget,
                                            const LayoutDocument *layout);
+static TILEFINCH_OUT_OF_LINE bool layout_recollect_container_state(
+    Stylesheet *sheet, Budget *budget, const LayoutDocument *layout,
+    bool *equivalent)
+{
+    StyleContainerGeometry before[STYLE_CONTAINER_GEOMETRY_LIMIT];
+    size_t count = style_container_geometry_snapshot(sheet, before);
+    if (!layout_collect_container_state(sheet, budget, layout)) return false;
+    *equivalent = style_container_geometry_equivalent(sheet, before, count);
+    return true;
+}
 static bool layout_document_has_inline_container_units(
     const PocDocument *document, const Stylesheet *stylesheet);
 
@@ -1765,7 +1776,9 @@ struct LayoutBuildJob {
     uint64_t container_previous_signature;
     /* One-pass container queries (style.h): eligible for this build, and
        the current pass owns the evaluation log. */
-    uint64_t container_log_generation;
+    /* The frozen geometry's generation, or the DOM generation when this
+       pass owns a live evaluation log. The two proofs are exclusive. */
+    uint64_t container_input_generation;
     bool container_log_eligible;
     bool container_log;
 #ifndef TILEFINCH_NO_TRACE
@@ -1864,7 +1877,8 @@ static bool layout_job_init(LayoutBuildJob *job)
              && job->stylesheet->container_state_complete)) {
         job->container_log = style_container_log_begin(
             (Stylesheet *) job->stylesheet, job->budget, job);
-        job->container_log_generation = job->document->content_generation;
+        if (job->container_log)
+            job->container_input_generation = job->document->content_generation;
     }
     context->container_live = job->container_log;
     memset(layout, 0, sizeof(*layout));
@@ -2330,6 +2344,7 @@ LayoutBuildJob *layout_build_job_begin(
     if (container_queries) {
         job->container_previous_signature =
             style_container_layout_state_signature(stylesheet);
+        job->container_input_generation = stylesheet->container_state_generation;
         job->container_log_eligible =
             stylesheet_has_container_queries(stylesheet)
             && !stylesheet->has_container_relative_units
@@ -2467,19 +2482,35 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
         job->status = LAYOUT_BUILD_COMPLETE;
         return job->status;
     case LAYOUT_JOB_CONTAINER_STATE: {
-        okay = layout_collect_container_state(
-            (Stylesheet *) job->stylesheet, job->budget, &job->layout);
+        Stylesheet *sheet = (Stylesheet *)job->stylesheet;
+        bool equivalent = false;
+        bool compare = !job->container_log && job->container_log_eligible
+            && sheet->container_state_complete && !sheet->container_units_used
+            && job->preview_y_limit <= 0 && !job->preview_truncated
+            && job->container_input_generation == sheet->container_state_generation;
+#ifndef TILEFINCH_NO_TRACE
+        if (compare && getenv("TILEFINCH_DISABLE_CONTAINER_EQUIVALENCE") != NULL)
+            compare = false;
+#endif
+        okay = compare
+            ? layout_recollect_container_state(sheet, job->budget, &job->layout,
+                                               &equivalent)
+            : layout_collect_container_state(sheet, job->budget, &job->layout);
         if (!okay) break;
-        ((Stylesheet *) job->stylesheet)->container_state_complete =
+        sheet->container_state_complete =
             job->preview_y_limit <= 0 && !job->preview_truncated;
         uint64_t measured_signature =
             style_container_layout_state_signature(job->stylesheet);
-        /* Every query this pass evaluated answers the same against the
-           geometry it measured: a rebuild would repeat it exactly. */
-        bool verified = job->container_log
-            && job->document->content_generation
-                   == job->container_log_generation
-            && style_container_log_verified(job->stylesheet);
+        /* Every query answer and used size is unchanged on this geometry:
+           a rebuild would repeat this pass, including cached styles. */
+        bool verified = !sheet->container_units_used
+            && job->layout.image_content_generation == job->document->content_generation
+            && job->layout.image_sheet_generation == sheet->build_generation
+            && ((equivalent && measured_signature != job->container_previous_signature
+                 && job->layout.image_style_generation == document_style_generation())
+                || (job->container_log
+                    && job->document->content_generation == job->container_input_generation
+                    && style_container_log_verified(sheet)));
         layout_job_end_container_log(job);
         job->probe_pass = false;
         job->retain_container_padding = false;
@@ -2497,6 +2528,14 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
 #endif
         if (measured_signature == job->container_previous_signature
             || verified) {
+            /* Only the geometry collector needs these sidecars. A kept
+               probe must publish the same storage as a finished rebuild. */
+            budget_free(job->budget, job->layout.node_container_padding_sums);
+            budget_free(job->budget, job->layout.node_container_contained_heights);
+            job->layout.node_container_padding_sums = NULL;
+            job->layout.node_container_contained_heights = NULL;
+            job->layout.node_container_padding_capacity = 0;
+            job->layout.retain_container_padding = false;
             layout_job_record_phase(job, started_us);
             job->layout.performance.total_us = job->build_active_us;
             job->layout.performance.resumable_phases =

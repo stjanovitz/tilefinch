@@ -442,6 +442,14 @@ static void navigation_relayout_phase_log_emit(const char *line)
 #endif
 
 #if NAVIGATION_RELAYOUT_PHASE_LOG
+/* The high word identifies the cache allocation; invalidation moves only
+   its epoch within that range. Phase counters start at zero on replacement,
+   even if the allocator reused the old cache's address. */
+static uint64_t navigation_relayout_cache_instance(const NavigationSession *session)
+{
+    return layout_reuse_cache_epoch(session->page.layout_reuse) >> 32;
+}
+
 /* A fast relayout's prepare span: the journal and style append (its walk,
    source loads, order bookkeeping, reuse note, discovery check), the
    resource decision, reuse invalidation and the image pass, with the styles
@@ -451,12 +459,15 @@ static void navigation_log_prepare_phases(
     const uint64_t append_before[5], uint64_t decided,
     uint64_t reuse_prepared, uint64_t images_done,
     const LayoutReuseStats *images_before,
-    const LayoutReuseStats *images_after, uint64_t events_us)
+    const LayoutReuseStats *images_after, uint64_t image_instance,
+    uint64_t build_instance, uint64_t events_us)
 {
     if (!navigation_relayout_phase_log_wanted()) return;
     /* Styles the layout build resolved after the image pass. */
     LayoutReuseStats built = {0};
     layout_reuse_cache_stats(session->page.layout_reuse, &built);
+    bool same_image_cache = image_instance == build_instance;
+    bool same_build_cache = build_instance == navigation_relayout_cache_instance(session);
     const NavigationPerformance *counters = &session->performance;
     uint64_t append[5] = {
         counters->style_append_walk_us - append_before[0],
@@ -471,7 +482,7 @@ static void navigation_log_prepare_phases(
         "append-walk=%lluus append-load=%lluus append-track=%lluus "
         "append-note=%lluus append-discovery=%lluus reuse=%lluus "
         "images=%lluus image-styles=%zu/%zu build-styles=%zu/%zu "
-        "evictions=%zu events=%lluus",
+        "evictions=%zu events=%lluus cache-replaced=%d/%d",
         (unsigned long long) (append_started - started),
         (unsigned long long) (decided - append_started),
         (unsigned long long) append[0], (unsigned long long) append[1],
@@ -479,12 +490,12 @@ static void navigation_log_prepare_phases(
         (unsigned long long) append[4],
         (unsigned long long) (reuse_prepared - decided),
         (unsigned long long) (images_done - reuse_prepared),
-        images_after->style_hits - images_before->style_hits,
-        images_after->style_misses - images_before->style_misses,
-        built.style_hits - images_after->style_hits,
-        built.style_misses - images_after->style_misses,
+        images_after->style_hits - (same_image_cache ? images_before->style_hits : 0),
+        images_after->style_misses - (same_image_cache ? images_before->style_misses : 0),
+        built.style_hits - (same_build_cache ? images_after->style_hits : 0),
+        built.style_misses - (same_build_cache ? images_after->style_misses : 0),
         built.style_evictions,
-        (unsigned long long) events_us);
+        (unsigned long long) events_us, !same_image_cache, !same_build_cache);
     navigation_relayout_phase_log_emit(line);
 }
 #endif
@@ -1617,7 +1628,16 @@ static bool navigation_attribute_inert_when_hidden(const Stylesheet *sheet,
     return known && !navigation_selector_mentions_attribute(sheet, attribute);
 }
 
-static const char *navigation_hidden_record_refusal(
+/* Production callers need only the proof's result, not diagnostic strings. */
+#ifndef TILEFINCH_NO_TRACE
+typedef const char *NavigationHiddenRefusal;
+#define NAVIGATION_HIDDEN_REFUSED(reason) (reason)
+#else
+typedef bool NavigationHiddenRefusal;
+#define NAVIGATION_HIDDEN_REFUSED(reason) true
+#endif
+
+static NavigationHiddenRefusal navigation_hidden_record_refusal(
     NavigationSession *session, const ScriptMutationJournal *mutations,
     const ScriptMutationRecord *record, bool *head_checked)
 {
@@ -1630,51 +1650,51 @@ static const char *navigation_hidden_record_refusal(
         if ((!*head_checked || record->relational)
             && !navigation_head_scripts_are_nonvisual(
                    &session->page, record->relational, node))
-            return "head";
+            return NAVIGATION_HIDDEN_REFUSED("head");
         *head_checked = true;
-        return NULL;
+        return 0;
     case SCRIPT_MUTATION_CHILD_LIST:
         if (record->inserted_from_detached) {
             if (node == NULL || !navigation_node_connected(node))
-                return "insert-gone";
+                return NAVIGATION_HIDDEN_REFUSED("insert-gone");
             lxb_dom_node_t *parent = node->parent;
             if (parent == NULL || parent->type != LXB_DOM_NODE_TYPE_ELEMENT)
-                return "insert-parent";
+                return NAVIGATION_HIDDEN_REFUSED("insert-parent");
             lxb_dom_node_t *hidden =
                 navigation_display_none_root(session, node);
-            if (hidden == NULL) return "insert-renders";
+            if (hidden == NULL) return NAVIGATION_HIDDEN_REFUSED("insert-renders");
             if (hidden == node) {
-                if (node->local_name == LXB_TAG_LI) return "insert-li";
+                if (node->local_name == LXB_TAG_LI) return NAVIGATION_HIDDEN_REFUSED("insert-li");
                 if (layout_insertion_reaches_siblings(
                         session->page.layout_reuse, sheet, node,
                         navigation_journal_inserted, (void *) mutations))
-                    return "insert-siblings";
+                    return NAVIGATION_HIDDEN_REFUSED("insert-siblings");
             }
             if (!navigation_strictly_within(parent, hidden)
                 && !navigation_keeps_nonempty_child(mutations, parent, NULL))
-                return "insert-empty";
+                return NAVIGATION_HIDDEN_REFUSED("insert-empty");
             if (record->relational
                 && !layout_tree_change_has_inert(
                        session->page.layout_reuse, sheet, node, parent,
                        record->has_entries, serial))
-                return "insert-has";
-            return NULL;
+                return NAVIGATION_HIDDEN_REFUSED("insert-has");
+            return 0;
         }
         /* A removal; a node still connected was moved. */
-        if (node != NULL && navigation_node_connected(node)) return "move";
+        if (node != NULL && navigation_node_connected(node)) return NAVIGATION_HIDDEN_REFUSED("move");
         if (record->scope == NULL
             || !navigation_node_connected(record->scope)
             || record->scope->type != LXB_DOM_NODE_TYPE_ELEMENT)
-            return "remove-scope";
+            return NAVIGATION_HIDDEN_REFUSED("remove-scope");
         {
             lxb_dom_node_t *hidden =
                 navigation_display_none_root(session, record->scope);
-            if (hidden == NULL) return "remove-renders";
+            if (hidden == NULL) return NAVIGATION_HIDDEN_REFUSED("remove-renders");
             /* Still nonempty now, so nonempty before: no :empty flip. */
             if (hidden == record->scope
                 && !navigation_keeps_nonempty_child(
                        mutations, record->scope, NULL))
-                return "remove-empty";
+                return NAVIGATION_HIDDEN_REFUSED("remove-empty");
             /* A freed subtree's keys are gone: only the plan can tell. */
             if (record->relational
                 && (node == NULL
@@ -1683,26 +1703,26 @@ static const char *navigation_hidden_record_refusal(
                     : !layout_tree_change_has_inert(
                           session->page.layout_reuse, sheet, node,
                           record->scope, record->has_entries, serial)))
-                return "remove-has";
+                return NAVIGATION_HIDDEN_REFUSED("remove-has");
         }
-        return NULL;
+        return 0;
     case SCRIPT_MUTATION_TEXT:
     case SCRIPT_MUTATION_INNER_HTML:
     {
-        if (node == NULL || !navigation_node_connected(node)) return "text-gone";
+        if (node == NULL || !navigation_node_connected(node)) return NAVIGATION_HIDDEN_REFUSED("text-gone");
         lxb_dom_node_t *element = node->type == LXB_DOM_NODE_TYPE_ELEMENT
             ? node : node->parent;
         if (element == NULL || element->type != LXB_DOM_NODE_TYPE_ELEMENT)
-            return "text-parent";
+            return NAVIGATION_HIDDEN_REFUSED("text-parent");
         lxb_dom_node_t *hidden = navigation_display_none_root(session, element);
-        if (hidden == NULL) return "text-renders";
+        if (hidden == NULL) return NAVIGATION_HIDDEN_REFUSED("text-renders");
         /* Its old children are unknown: only an element still holding
            another nonempty child cannot have flipped :empty. */
         if (!navigation_strictly_within(element, hidden)
             && (record->kind == SCRIPT_MUTATION_INNER_HTML || element == node
                 || !navigation_keeps_nonempty_child(mutations, element,
                                                     node)))
-            return "text-empty";
+            return NAVIGATION_HIDDEN_REFUSED("text-empty");
         /* innerHTML's old children are gone: only the plan can tell. */
         if (record->relational
             && (record->kind == SCRIPT_MUTATION_INNER_HTML
@@ -1711,34 +1731,34 @@ static const char *navigation_hidden_record_refusal(
                 : !layout_tree_change_has_inert(
                       session->page.layout_reuse, sheet, NULL, element,
                       record->has_entries, serial)))
-            return "text-has";
-        return NULL;
+            return NAVIGATION_HIDDEN_REFUSED("text-has");
+        return 0;
     }
     case SCRIPT_MUTATION_ATTRIBUTE:
     case SCRIPT_MUTATION_INLINE_STYLE:
     {
         if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-            || !navigation_node_connected(node)) return "attribute-gone";
-        if (record->relational) return "attribute-has";
+            || !navigation_node_connected(node)) return NAVIGATION_HIDDEN_REFUSED("attribute-gone");
+        if (record->relational) return NAVIGATION_HIDDEN_REFUSED("attribute-has");
         lxb_dom_node_t *hidden = navigation_display_none_root(session, node);
-        if (hidden == NULL) return "attribute-renders";
-        if (hidden != node) return NULL;
+        if (hidden == NULL) return NAVIGATION_HIDDEN_REFUSED("attribute-renders");
+        if (hidden != node) return 0;
         /* The element that hides its subtree: the write must not have been
            able to change its display, nor reach its siblings. */
         if (record->kind == SCRIPT_MUTATION_ATTRIBUTE)
             return navigation_attribute_inert_when_hidden(
-                       sheet, record->attribute) ? NULL : "attribute-own";
+                       sheet, record->attribute) ? 0 : NAVIGATION_HIDDEN_REFUSED("attribute-own");
         if (record->attribute[0] == '\0'
             || strlen(record->attribute) >= SCRIPT_MUTATION_ATTRIBUTE_LIMIT - 1u
             || strcmp(record->attribute, "display") == 0
             || strcmp(record->attribute, "all") == 0
             || strncmp(record->attribute, "--", 2u) == 0
             || navigation_selector_mentions_attribute(sheet, "style"))
-            return "style-own";
-        return NULL;
+            return NAVIGATION_HIDDEN_REFUSED("style-own");
+        return 0;
     }
     default:
-        return "kind";
+        return NAVIGATION_HIDDEN_REFUSED("kind");
     }
 }
 
@@ -1778,9 +1798,9 @@ static bool navigation_mutations_are_hidden_only(
         /* Inserted from a detached tree and gone again in the same turn
            (a measurement probe): the tree is as it was. */
         if (navigation_mutation_is_transient(mutations, i)) continue;
-        const char *refusal = navigation_hidden_record_refusal(
+        NavigationHiddenRefusal refusal = navigation_hidden_record_refusal(
             session, mutations, &mutations->records[i], &head_checked);
-        if (refusal == NULL) continue;
+        if (!refusal) continue;
 #ifndef TILEFINCH_NO_TRACE
         if (getenv("TILEFINCH_TRACE_MUTATION_JOURNAL") != NULL)
             fprintf(stderr, "hidden-relayout refused=%s record=%zu/%zu\n",
@@ -1892,10 +1912,12 @@ bool navigation_relayout(NavigationSession *session)
         && getenv("TILEFINCH_TRACE_RELAYOUT_CENSUS") != NULL;
     NavigationPerformance before = {0};
     LayoutReuseStats styles_before = {0};
+    uint64_t cache_before = 0;
     uint64_t census_started = 0;
     if (census) {
         before = session->performance;
         layout_reuse_cache_stats(session->page.layout_reuse, &styles_before);
+        cache_before = navigation_relayout_cache_instance(session);
         census_started = navigation_now_us();
     }
 #endif
@@ -1939,6 +1961,8 @@ bool navigation_relayout(NavigationSession *session)
         const NavigationPerformance *after = &session->performance;
         LayoutReuseStats styles_after = {0};
         layout_reuse_cache_stats(session->page.layout_reuse, &styles_after);
+        bool same_cache = cache_before == navigation_relayout_cache_instance(session);
+        if (!same_cache) styles_before = (LayoutReuseStats) {0};
         const char *kind =
             after->full_relayouts != before.full_relayouts ? "full"
             : after->bounded_focus_relayouts != before.bounded_focus_relayouts
@@ -1959,12 +1983,12 @@ bool navigation_relayout(NavigationSession *session)
                 ? "skip-focus" : "other";
         fprintf(stderr,
                 "relayout-census kind=%s ok=%d us=%llu styles=%zu/%zu "
-                "resets=%zu commands=%zu height=%d\n", kind, (int) ok,
+                "resets=%zu commands=%zu height=%d cache-replaced=%d\n", kind, (int) ok,
                 (unsigned long long) (navigation_now_us() - census_started),
                 styles_after.style_hits - styles_before.style_hits,
                 styles_after.style_misses - styles_before.style_misses,
                 styles_after.full_resets - styles_before.full_resets,
-                session->page.layout.count, session->page.layout.height);
+                session->page.layout.count, session->page.layout.height, !same_cache);
     }
 #endif
     work_ledger_leave(ledger);
@@ -2100,6 +2124,7 @@ typedef struct {
     uint64_t images_done;
     LayoutReuseStats images_before;
     LayoutReuseStats images_after;
+    uint64_t image_instance, build_instance;
 #endif
 } NavigationRelayoutPass;
 
@@ -2277,6 +2302,14 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         layout_validation_note(note);
     }
 #endif
+    /* Newly discovered image sizes and their containing boxes can change
+       the measured container geometry without changing any query result.
+       Keep those sizes as probe inputs but require the query log proof,
+       rather than automatically rebuilding if the geometry hash changes. */
+    if (!geometry_adopted && session->external_resources_enabled
+        && (plan->image_resource_scan || plan->image_rebuild
+            || (plan->image_resource_refresh && !plan->image_table_unchanged)))
+        session->page.stylesheet.container_state_complete = false;
     /* Forced geometry, when script already built it, is the complete
        layout at no cost: a bounded focus build gives way to it. */
     bool built = geometry_adopted ? true : provisional
@@ -2355,21 +2388,16 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
                 session->relayout_damage_bottom = image[3];
             session->relayout_damage_valid = true;
         }
-        bool focus_only = plan->mutation_driven && !plan->full_rebuild
-            && !plan->image_rebuild && !plan->image_resource_scan && !plan->image_resource_refresh
-            && !plan->style_append_tried && !mutations->overflowed
-            && !mutations->retirement_unobserved && mutations->count != 0;
         bool attributes_only = plan->mutation_driven && !plan->full_rebuild
             && !plan->style_append_tried && !mutations->overflowed
             && !mutations->retirement_unobserved && mutations->count != 0;
+        bool focus_only = attributes_only && !plan->image_rebuild
+            && !plan->image_resource_scan && !plan->image_resource_refresh;
         for (size_t i = 0; attributes_only && i < mutations->count; i++) {
-            ScriptMutationKind kind = mutations->records[i].kind;
-            attributes_only = kind == SCRIPT_MUTATION_ATTRIBUTE
-                || kind == SCRIPT_MUTATION_INLINE_STYLE;
-        }
-        for (size_t i = 0; focus_only && i < mutations->count; i++) {
             const ScriptMutationRecord *record = &mutations->records[i];
-            focus_only = record->kind == SCRIPT_MUTATION_ATTRIBUTE
+            attributes_only = record->kind == SCRIPT_MUTATION_ATTRIBUTE
+                || record->kind == SCRIPT_MUTATION_INLINE_STYLE;
+            focus_only = focus_only && record->kind == SCRIPT_MUTATION_ATTRIBUTE
                 && strcmp(record->attribute, "data-tilefinch-focus") == 0;
         }
         if ((focus_only || attributes_only)
@@ -2432,6 +2460,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         session, started, pass->append_started, pass->append_before,
         pass->decided, pass->reuse_prepared, pass->images_done,
         &pass->images_before, &pass->images_after,
+        pass->image_instance, pass->build_instance,
         events_done - events_started);
 #endif
     /* A retired realm may have owned detached nodes the journal names. */
@@ -2728,7 +2757,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
     size_t layout_free = budget_remaining(session->budget);
     if (layout_free < rebuild_reserve)
         (void) images_reclaim_rebuildable_rasters(&session->page.images,
-            session->browser_session, rebuild_reserve - layout_free);
+            session->browser_session, rebuild_reserve - layout_free, SIZE_MAX);
 #ifdef TILEFINCH_LAYOUT_DIFF
     layout_validation_set_cause("relayout-full");
 #endif
@@ -3071,6 +3100,7 @@ static bool navigation_relayout_body(NavigationSession *session,
     uint64_t reuse_prepared = navigation_now_us();
     LayoutReuseStats images_before = {0}, images_after = {0};
     layout_reuse_cache_stats(session->page.layout_reuse, &images_before);
+    uint64_t image_instance = navigation_relayout_cache_instance(session);
 #endif
     if (!plan.full_rebuild && plan.image_rebuild && session->external_resources_enabled
         && !navigation_rebuild_images(session)) {
@@ -3255,6 +3285,7 @@ static bool navigation_relayout_body(NavigationSession *session,
         }
         if (appended_images && scan_root_count != SIZE_MAX)
             session->performance.style_append_scoped_image_scans++;
+        size_t image_scan_start = session->page.images.count;
         if (scan_root_count != SIZE_MAX) {
             navigation_ensure_layout_reuse(session);
             lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
@@ -3289,6 +3320,13 @@ static bool navigation_relayout_body(NavigationSession *session,
                 session->browser_session, session->page.layout_reuse,
                 session->fonts, session->viewport.css_width, deferred, deferred_count);
         }
+        size_t free = budget_remaining(session->budget);
+        const size_t reserve = LAYOUT_REUSE_STYLE_WORKING_BYTES
+            + LAYOUT_REUSE_STYLE_RESERVE_BYTES;
+        if (images_loaded && session->page.layout_reuse != NULL
+            && free < reserve)
+            (void) images_reclaim_rebuildable_rasters(&session->page.images,
+                session->browser_session, reserve - free, image_scan_start);
         /* What the refresh and the scan put in the table is the page's: a
            deferred job still waiting must not roll it back if it fails or
            is given up later. */
@@ -3331,6 +3369,8 @@ static bool navigation_relayout_body(NavigationSession *session,
         .decided = decided, .reuse_prepared = reuse_prepared,
         .images_done = images_done, .images_before = images_before,
         .images_after = images_after,
+        .image_instance = image_instance,
+        .build_instance = navigation_relayout_cache_instance(session),
 #endif
     };
     if (!plan.full_rebuild)

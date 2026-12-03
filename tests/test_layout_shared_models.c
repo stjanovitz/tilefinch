@@ -4,8 +4,11 @@
    through more than one formatting path so the paths cannot drift apart. */
 
 #include "tilefinch_test_common.h"
+#include "tilefinch/integer_math.h"
 #include <strings.h>
 #include "../src/layout_internal.h"
+#include "../src/style_sheet_internal.h"
+#include "../src/style_values_internal.h"
 
 typedef struct {
     Budget budget;
@@ -328,8 +331,191 @@ static int test_tag_id_predicate_equivalence(void)
     return 0;
 }
 
+static int test_outward_integer_rounding(void)
+{
+    static const int operands[] = {
+        INT_MIN, INT_MIN + 1, -100000, -46341, -46340, -2, -1, 0,
+        1, 2, 46340, 46341, 100000, INT_MAX - 1, INT_MAX,
+    };
+    static const int denominators[] = {INT_MIN, -1, 0, 1, 2, 3, 46341, INT_MAX};
+    for (size_t i = 0; i < sizeof operands / sizeof operands[0]; i++) {
+        for (size_t j = 0; j < sizeof operands / sizeof operands[0]; j++) {
+            const int l = operands[i], r = operands[j];
+            const int64_t product = (int64_t) l * r;
+            for (size_t k = 0; k < sizeof denominators / sizeof denominators[0]; k++) {
+                const int d = denominators[k];
+                int64_t floor = 0, ceil = 0;
+                if (d > 0) {
+                    const int64_t quotient = product / d, remainder = product % d;
+                    floor = quotient - (remainder < 0);
+                    ceil = quotient + (remainder > 0);
+                }
+                const int expected_floor = floor > INT_MAX ? INT_MAX
+                    : (floor < INT_MIN ? INT_MIN : (int) floor);
+                const int expected_ceil = ceil > INT_MAX ? INT_MAX
+                    : (ceil < INT_MIN ? INT_MIN : (int) ceil);
+                CHECK(tilefinch_mul_div_floor_int(l, r, d) == expected_floor);
+                CHECK(tilefinch_mul_div_ceil_int(l, r, d) == expected_ceil);
+            }
+        }
+    }
+    return 0;
+}
+
+/* The alignment keywords share a lookup, not a grammar. In particular
+   overflow alignment, legacy aliases and baseline values differ by axis
+   or by whether they align content, items or the element itself. */
+static int test_alignment_keyword_grammars(void)
+{
+    static Stylesheet sheet;
+    static const struct {
+        const char *declaration;
+        bool accepted;
+        unsigned items, justify_items, self, justify_self, content, justify;
+    } cases[] = {
+        {"align-items:right", false, 0, 0, 0, 0, 0, 0},
+        {"justify-items:right legacy", true, 0, ALIGN_END, 0, 0, 0, 0},
+        {"justify-items:safe legacy center", true, 0, ALIGN_CENTER, 0, 0, 0, 0},
+        {"align-self:left", false, 0, 0, 0, 0, 0, 0},
+        {"justify-self:left", true, 0, 0, 0, ALIGN_SELF_START, 0, 0},
+        {"align-content:baseline", true, 0, 0, 0, 0, JUSTIFY_START, 0},
+        {"justify-content:baseline", false, 0, 0, 0, 0, 0, 0},
+        {"justify-content:unsafe center", true, 0, 0, 0, 0, 0, JUSTIFY_UNSAFE_CENTER},
+        {"align-items:unsafe center", true, ALIGN_CENTER, 0, 0, 0, 0, 0},
+        {"place-content:last baseline", true, 0, 0, 0, 0, JUSTIFY_START, JUSTIFY_START},
+        {"place-items:center left", true, ALIGN_CENTER, ALIGN_START, 0, 0, 0, 0},
+        {"place-self:safe end unsafe center", true, 0, 0, ALIGN_SELF_END, ALIGN_SELF_CENTER, 0, 0},
+        {"align-items:unsafe unsafe center", false, 0, 0, 0, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ComputedStyle style = {0};
+        uint64_t mask = 0, high = 0, inherit = 0, revert = 0, revert_high = 0;
+        CHECK(style_parse_declarations(&sheet, cases[i].declaration,
+                                       strlen(cases[i].declaration), &style,
+                                       &mask, &high, &inherit, false, -1,
+                                       &revert, &revert_high));
+        CHECK(((mask | high) != 0) == cases[i].accepted);
+        CHECK(style.align_items == cases[i].items);
+        CHECK(style.justify_items == cases[i].justify_items);
+        CHECK(style.align_self == cases[i].self);
+        CHECK(computed_style_justify_self(&style) == cases[i].justify_self);
+        CHECK(style.align_content == cases[i].content);
+        CHECK(style.justify_content == cases[i].justify);
+    }
+    return 0;
+}
+
+static int test_declaration_priority_font_bases(void)
+{
+    static Stylesheet sheet;
+    StyleResolveScratch scratch = {0};
+    scratch.font_resolution_inherited = 19;
+    scratch.font_resolution_active = true;
+    sheet.resolve_scratch = &scratch;
+
+    static const char declarations[] =
+        "padding-left:2em; padding-left:3em ! /**/ important;"
+        "font-size:16px; font-size:24px !important;"
+        "margin-left:3px; color:inherit; color:revert-rule !important;";
+    ComputedStyle normal = {0}, important = {0};
+    uint64_t n[5] = {0}, i[5] = {0};
+    CHECK(style_parse_declarations_split(
+        &sheet, declarations, sizeof declarations - 1u,
+        &normal, &n[0], &n[1], &n[2],
+        &important, &i[0], &i[1], &i[2], &n[3], &n[4], &i[3], &i[4]));
+    CHECK(normal.padding.left == 32 && important.padding.left == 72);
+    CHECK(normal.margin.left == 3 && important.margin.left == 0);
+    CHECK(n[2] != 0 && i[2] == 0 && n[3] == 0 && i[3] != 0);
+    CHECK(scratch.font_resolution_active && scratch.font_resolution_inherited == 19);
+
+    ComputedStyle single = {0};
+    uint64_t s[5] = {0};
+    CHECK(style_parse_declarations(
+        &sheet, declarations, sizeof declarations - 1u, &single,
+        &s[0], &s[1], &s[2], false, 1, &s[3], &s[4]));
+    CHECK(single.padding.left == important.padding.left);
+    CHECK(memcmp(s, i, sizeof s) == 0);
+    CHECK(scratch.font_resolution_inherited == 19);
+
+    /* A refusal must restore the caller's basis without parsing any
+       declarations after the failed custom-property publication. */
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    sheet.budget = &budget;
+    budget_inject_failure_after(&budget, 0);
+    memset(&single, 0, sizeof single);
+    memset(s, 0, sizeof s);
+    static const char refused[] =
+        "padding-left:2em; --test:8px; padding-right:4px; font-size:18px";
+    CHECK(!style_parse_declarations(
+        &sheet, refused, sizeof refused - 1u, &single,
+        &s[0], &s[1], &s[2], true, -1, &s[3], &s[4]));
+    CHECK(single.padding.left == 36 && single.padding.right == 0);
+    CHECK(scratch.font_resolution_active && scratch.font_resolution_inherited == 19);
+    CHECK(sheet.variable_count == 0 && budget.current == 0);
+    return 0;
+}
+
+static int test_grid_template_only_publishes_after_success(void)
+{
+    static const char named[] = "[start] 12px [end]";
+    static Stylesheet sheet;
+    Budget budget;
+    ComputedStyle initial = {0};
+    computed_style_set_grid_auto_fill(&initial, true);
+    computed_style_set_grid_row_template_id(&initial, 7);
+    initial.grid_min_column_width = 49;
+    initial.padding.left = 12;
+
+    /* Storage header, index, block, and named-line table can each refuse.
+       None of those failures may clear the old template or other fields. */
+    for (size_t fail = 0; fail < 4u; fail++) {
+        budget_init(&budget, 16u * MIB);
+        sheet.budget = &budget;
+        ComputedStyle style;
+        memcpy(&style, &initial, sizeof style);
+        budget_inject_failure_after(&budget, fail);
+        CHECK(!style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
+        CHECK(memcmp(&style, &initial, sizeof style) == 0);
+        stylesheet_destroy(&sheet);
+        CHECK(budget.current == 0);
+    }
+
+    budget_init(&budget, 16u * MIB);
+    sheet.budget = &budget;
+    ComputedStyle style = initial;
+    CHECK(style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
+    const uint8_t column_id = computed_style_grid_column_template_id(&style);
+    CHECK(column_id != 0 && !computed_style_grid_auto_fill(&style));
+    CHECK(style.grid_min_column_width == 0 && style.padding.left == 12);
+    CHECK(computed_style_grid_row_template_id(&style) == 7);
+    CHECK(style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
+    CHECK(computed_style_grid_column_template_id(&style) == column_id);
+    CHECK(style_parse_grid_rows(&sheet, "subgrid [top]", 13, &style));
+    CHECK(computed_style_grid_subgrid_rows(&style));
+    CHECK(style_parse_grid_rows(&sheet, "none", 4, &style));
+    CHECK(!computed_style_grid_subgrid_rows(&style));
+    CHECK(computed_style_grid_row_template_id(&style) == 0);
+    CHECK(computed_style_grid_column_template_id(&style) == column_id);
+    stylesheet_destroy(&sheet);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(layout_fixed_add(INT_MAX - 10, 10) == INT_MAX);
+    CHECK(layout_fixed_add(INT_MAX - 10, 11) == INT_MAX);
+    CHECK(layout_fixed_add(INT_MIN, -1) == INT_MIN);
+    CHECK(layout_fixed_add(INT_MAX, INT_MIN) == -1);
+    CHECK(layout_fixed_subtract(INT_MAX, INT_MIN) == INT_MAX);
+    CHECK(layout_fixed_subtract(INT_MIN + 10, 11) == INT_MIN);
+    CHECK(layout_fixed_subtract(INT_MIN, INT_MIN) == 0);
+    CHECK(layout_fixed_subtract(-384, 96) == -480);
+    CHECK(test_outward_integer_rounding() == 0);
+    CHECK(test_alignment_keyword_grammars() == 0);
+    CHECK(test_declaration_priority_font_bases() == 0);
+    CHECK(test_grid_template_only_publishes_after_success() == 0);
     CHECK(test_textarea_resize_grip_every_display() == 0);
     CHECK(test_control_value_text_every_display() == 0);
     CHECK(test_replaced_intrinsic_model_every_path() == 0);

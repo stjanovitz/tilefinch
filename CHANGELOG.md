@@ -8,6 +8,15 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.56 — 2026-12-03
+
+- The PSP browser uses less executable memory, and scripts that repeatedly create closures do less work.
+- Moving between links in the same card can update focus without laying out the page again. Cards that resize when focus enters or leaves still do so.
+- Gradient shading stays in the right place when a card or panel scrolls.
+- Large inline stylesheets with ordinary declaration blocks take less work to parse during page updates.
+- Script-created images can finish loading without keeping every image at full resolution. Canvas crops still require the exact source pixels and stay within the existing memory limits.
+- In reduced-motion mode, a partial or zero animation iteration no longer hides an element as if its exit animation had finished.
+
 ## 0.1.55 — 2026-11-29
 
 - For game developers: the PSP release no longer has the draw-phase profiler switch `__tilefinchWebGLDiagnostics.profileDrawPhases` or the draw, flush and cache counters beside it, which were meant for tests; host and validation builds keep them. `__tilefinchWebGLDiagnostics.shaderRefusals` and `.shaderWarnings` remain in every build, now read-only.

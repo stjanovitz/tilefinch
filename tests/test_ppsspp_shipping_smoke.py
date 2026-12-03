@@ -21,6 +21,12 @@ for arg; do
             [ -n "${NO_LOG:-}" ] \\
                 || printf '00:00:000 D[LOADER]: Started\\n' > "${arg#--log=}" ;;
         --appendconfig=*) cp "${arg#--appendconfig=}" "$FAKE_ROOT/smoke.ini" ;;
+        */PSP/GAME/TILEFINCH)
+            (cd "$arg" && find . -type f | sort) > "$FAKE_ROOT/staged-files.txt"
+            if [ -f "$arg/slot-a/EBOOT.PBP" ]; then
+                cp "$arg/EBOOT.PBP" "$FAKE_ROOT/launcher.pbp"
+                cp "$arg/slot-a/EBOOT.PBP" "$FAKE_ROOT/browser.pbp"
+            fi ;;
     esac
 done
 exit 1
@@ -65,10 +71,10 @@ class ShippingSmokeTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_smoke(self, out="output", **env):
+    def run_smoke(self, out="output", args=(), **env):
         return subprocess.run(
             ["sh", str(SCRIPT), "--offline-library", str(self.library),
-             "--build-dir", str(self.build), "--out", out, "--seconds", "5"],
+             "--build-dir", str(self.build), "--out", out, "--seconds", "5", *args],
             cwd=self.root, env=dict(self.env, **env), capture_output=True,
             text=True, timeout=20,
         )
@@ -103,6 +109,33 @@ class ShippingSmokeTests(unittest.TestCase):
         self.assertFalse([line for line in ini
                           if line.startswith(("EnableWlan = True",
                                               "InfrastructureAutoDNS"))], ini)
+
+    def test_launcher_does_not_fall_back_to_static_eboot(self):
+        result = self.run_smoke(args=("--launcher",))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("tilefinch-install/Tilefinch/EBOOT.PBP", result.stderr)
+        self.assertFalse((self.root / "open-args.txt").exists())
+
+    def test_launcher_stages_slot_and_places_offline_files_in_data(self):
+        install = self.build / "tilefinch-install/Tilefinch"
+        slot = install / "slot-a"
+        slot.mkdir(parents=True)
+        (install / "EBOOT.PBP").write_bytes(b"stable launcher")
+        (slot / "EBOOT.PBP").write_bytes(b"relocatable browser")
+        for name in ("roots.pem", "tilefinch-wasm.prx", "startup-digest.prx"):
+            (slot / name).touch()
+        result = self.run_smoke(args=("--launcher",))
+        self.assertEqual(result.returncode, 2, result.stderr)  # fake early exit
+        files = (self.root / "staged-files.txt").read_text().splitlines()
+        for path in ("./data/boot-overrides.cfg", "./data/offline/library.bin",
+                     "./slot-a/startup-digest.prx"):
+            self.assertIn(path, files)
+        self.assertNotIn("./boot.cfg", files)
+        self.assertNotIn("./offline/library.bin", files)
+        self.assertEqual((self.root / "launcher.pbp").read_bytes(), b"stable launcher")
+        self.assertEqual((self.root / "browser.pbp").read_bytes(), b"relocatable browser")
+        [config] = (self.root / "output").glob("run.*/boot-overrides.cfg")
+        self.assertIn("url=https://tilefinch.local/offline/app?id=1", config.read_text())
 
     def test_validation_tree_refused_for_any_true_value(self):
         for line in ("TILEFINCH_PSP_VALIDATION_LOG:BOOL=ON",

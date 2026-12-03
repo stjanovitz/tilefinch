@@ -492,6 +492,64 @@ static bool navigation_stream_account_parser_script(
                stream, summary, reason);
 }
 
+typedef struct {
+    size_t failed;
+    size_t execution_failures;
+    size_t author_exceptions;
+    size_t skipped_quota;
+    size_t skipped_pressure;
+} NavigationParserScriptCounters;
+
+static inline NavigationParserScriptCounters navigation_parser_script_counters(
+    const NavigationDocumentStream *stream)
+{
+    const ExternalScriptMetrics *metrics = &stream->scripts.early;
+    return (NavigationParserScriptCounters) {
+        .failed = metrics->failed,
+        .execution_failures = metrics->execution_failures,
+        .author_exceptions = metrics->author_exceptions,
+        .skipped_quota = metrics->skipped_quota,
+        .skipped_pressure = metrics->skipped_pressure
+    };
+}
+
+/* The regular and nested parser paths settle preloads and previews at
+   different times. Share only completion accounting and limit decisions. */
+static TILEFINCH_OUT_OF_LINE bool navigation_stream_finish_closed_script(
+    NavigationDocumentStream *stream, const NavigationParserScriptCounters *before,
+    const NavigationBlockingScriptSample *sample, uint64_t stage_us,
+    DocumentScriptProcessResult result, bool cumulative_work_limited,
+    bool refusal_pending, bool *individual_source_limit)
+{
+    NavigationSession *session = stream->session;
+    navigation_record_blocking_script_sample(session, sample);
+    session->performance.parser_script_us += sample->process_us;
+    session->performance.parser_callback_us += sample->total_us;
+    const ExternalScriptMetrics *metrics = &stream->scripts.early;
+    bool script_failed = metrics->failed > before->failed;
+    bool execution_failed = navigation_parser_script_troubled(
+        stream, before->execution_failures, before->author_exceptions);
+    bool source_limited = result == DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT;
+    *individual_source_limit = source_limited && !cumulative_work_limited
+                              && !refusal_pending;
+    if (script_failed && stream->runtime != NULL) {
+        script_runtime_preserve_first_error(stream->runtime, &stream->script_result);
+    }
+    bool completed_cleanly = sample->succeeded && !script_failed
+        && metrics->skipped_quota == before->skipped_quota
+        && metrics->skipped_pressure == before->skipped_pressure;
+    if (!navigation_stream_account_parser_script(
+            stream, stage_us, sample->source_bytes, execution_failed,
+            completed_cleanly)) {
+        return false;
+    }
+    return !source_limited || !cumulative_work_limited
+        || stream->parser_script_circuit_open
+        || navigation_stream_open_parser_script_circuit(
+               stream, "Limited page: JavaScript stopped after bounded parser work",
+               NAVIGATION_PARSER_SCRIPT_BREAKER_WORK);
+}
+
 /* What the scripts written so far added to the shared execution-time and
    source-work counters, taken when a script's checkpoint starts. */
 typedef struct {
@@ -1001,17 +1059,10 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
         ScriptRuntimeTelemetry telemetry_before = {0};
         script_runtime_telemetry(stream->runtime, &telemetry_before);
         size_t source_bytes_before = stream->scripts.early.source_work_bytes;
-        size_t failed_before = stream->scripts.early.failed;
-        size_t execution_failures_before =
-            stream->scripts.early.execution_failures;
-        size_t author_exceptions_before =
-            stream->scripts.early.author_exceptions;
+        NavigationParserScriptCounters before = navigation_parser_script_counters(stream);
         uint64_t execution_us_before = stream->scripts.early.execution_us;
         NavigationWrittenShare written_mark =
             navigation_stream_written_mark(stream);
-        size_t skipped_quota_before = stream->scripts.early.skipped_quota;
-        size_t skipped_pressure_before =
-            stream->scripts.early.skipped_pressure;
         uint64_t script_started = navigation_now_us();
         NavigationParserScriptAllowance allowance = {0};
         NavigationParserScriptAllowanceResult allowance_result =
@@ -1086,40 +1137,11 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
             .external = external,
             .succeeded = processed
         };
-        navigation_record_blocking_script_sample(session, &sample);
-        session->performance.parser_script_us += process_us;
-        session->performance.parser_callback_us += sample.total_us;
-        size_t failure_count = stream->scripts.early.failed >= failed_before
-            ? stream->scripts.early.failed - failed_before : 0u;
-        bool script_failed = failure_count != 0u;
-        bool execution_failed = navigation_parser_script_troubled(
-            stream, execution_failures_before, author_exceptions_before);
-        bool cumulative_work_exhausted =
-            process_result == DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT
-            && allowance.cumulative_work_limited;
-        bool individual_source_limit =
-            process_result == DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT
-            && !allowance.cumulative_work_limited
-            && !parser_refusal_pending;
-        if (script_failed && stream->runtime != NULL) {
-            script_runtime_preserve_first_error(
-                stream->runtime, &stream->script_result);
-        }
-        bool completed_cleanly = processed && !script_failed
-            && stream->scripts.early.skipped_quota == skipped_quota_before
-            && stream->scripts.early.skipped_pressure
-                   == skipped_pressure_before;
-        if (!navigation_stream_account_parser_script(
-                stream, stage_us, source_bytes, execution_failed,
-                completed_cleanly)) {
-            return false;
-        }
-        if (cumulative_work_exhausted
-            && !stream->parser_script_circuit_open
-            && !navigation_stream_open_parser_script_circuit(
-                   stream,
-                   "Limited page: JavaScript stopped after bounded parser work",
-                   NAVIGATION_PARSER_SCRIPT_BREAKER_WORK)) {
+        bool individual_source_limit;
+        if (!navigation_stream_finish_closed_script(
+                stream, &before, &sample, stage_us, process_result,
+                allowance.cumulative_work_limited, parser_refusal_pending,
+                &individual_source_limit)) {
             return false;
         }
         if (stream->parser_script_circuit_open) return true;
@@ -1302,16 +1324,10 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
     ScriptRuntimeTelemetry telemetry_before = {0};
     script_runtime_telemetry(stream->runtime, &telemetry_before);
     size_t source_bytes_before = stream->scripts.early.source_work_bytes;
-    size_t failed_before = stream->scripts.early.failed;
-    size_t execution_failures_before =
-        stream->scripts.early.execution_failures;
-    size_t author_exceptions_before =
-        stream->scripts.early.author_exceptions;
+    NavigationParserScriptCounters before = navigation_parser_script_counters(stream);
     uint64_t execution_us_before = stream->scripts.early.execution_us;
     NavigationWrittenShare written_mark =
         navigation_stream_written_mark(stream);
-    size_t skipped_quota_before = stream->scripts.early.skipped_quota;
-    size_t skipped_pressure_before = stream->scripts.early.skipped_pressure;
     uint64_t script_started = stylesheet_finished;
     NavigationParserScriptAllowance allowance = {0};
     NavigationParserScriptAllowanceResult allowance_result =
@@ -1423,41 +1439,11 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
         .external = external,
         .succeeded = processed
     };
-    navigation_record_blocking_script_sample(session, &sample);
-    session->performance.parser_script_us +=
-        process_us;
-    session->performance.parser_callback_us +=
-        sample.total_us;
-    size_t failure_count = stream->scripts.early.failed >= failed_before
-        ? stream->scripts.early.failed - failed_before : 0u;
-    bool script_failed = failure_count != 0u;
-    bool execution_failed = navigation_parser_script_troubled(
-        stream, execution_failures_before, author_exceptions_before);
-    bool cumulative_work_exhausted =
-        process_result == DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT
-        && allowance.cumulative_work_limited;
-    bool individual_source_limit =
-        process_result == DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT
-        && !allowance.cumulative_work_limited
-        && !parser_refusal_pending;
-    if (script_failed && stream->runtime != NULL) {
-        script_runtime_preserve_first_error(
-            stream->runtime, &stream->script_result);
-    }
-    bool completed_cleanly = processed && !script_failed
-        && stream->scripts.early.skipped_quota == skipped_quota_before
-        && stream->scripts.early.skipped_pressure == skipped_pressure_before;
-    if (!navigation_stream_account_parser_script(
-            stream, stage_us, source_bytes, execution_failed,
-            completed_cleanly)) {
-        return false;
-    }
-    if (cumulative_work_exhausted
-        && !stream->parser_script_circuit_open
-        && !navigation_stream_open_parser_script_circuit(
-               stream,
-               "Limited page: JavaScript stopped after bounded parser work",
-               NAVIGATION_PARSER_SCRIPT_BREAKER_WORK)) {
+    bool individual_source_limit;
+    if (!navigation_stream_finish_closed_script(
+            stream, &before, &sample, stage_us, process_result,
+            allowance.cumulative_work_limited, parser_refusal_pending,
+            &individual_source_limit)) {
         return false;
     }
     if (stream->parser_script_circuit_open) return true;

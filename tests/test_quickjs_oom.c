@@ -2617,6 +2617,87 @@ static const JSMallocFunctions regexp_guard_functions = {
     regexp_guard_usable_size,
 };
 
+static int run_capture_spare_pressure(void)
+{
+    static const char seed[] = "(()=>{let captured = 7; return () => captured})()";
+#if !defined(__SANITIZE_ADDRESS__)
+    /* A refusal that releases the spare can open a slot in a full arena
+       without returning any backing bytes. This same request can use it.
+       Sweep the small size classes instead of exposing JSVarRef's ABI. */
+    bool recovered = false;
+    for (size_t size = 8; size <= 64 && !recovered; size += 8) {
+        RegexpGuardState state = { .refuse_from = SIZE_MAX };
+        JSRuntime *rt = JS_NewRuntime2(&regexp_guard_functions, &state);
+        JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
+        if (!ctx) { if (rt) JS_FreeRuntime(rt); return 1; }
+        JS_RunGC(rt);
+        JSValue closure = JS_Eval(ctx, seed, sizeof(seed) - 1,
+                                  "<small-capture>", JS_EVAL_TYPE_GLOBAL);
+        bool ok = JS_IsFunction(ctx, closure);
+        JS_FreeValue(ctx, closure);
+        state.refuse_from = state.calls;
+        void *held[512];
+        size_t count = 0;
+        while (ok && count < sizeof(held) / sizeof(held[0])) {
+            size_t before = state.calls;
+            void *block = js_malloc_rt(rt, size);
+            if (!block) break;
+            held[count++] = block;
+            if (state.calls != before) { recovered = true; break; }
+        }
+        state.refuse_from = SIZE_MAX;
+        while (count) js_free_rt(rt, held[--count]);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        if (!ok || state.live || state.corrupted) return 1;
+    }
+    if (!recovered) {
+        fprintf(stderr, "capture spare did not serve the pending small allocation\n");
+        return 1;
+    }
+#endif
+    for (unsigned mode = 0; mode < 3; mode++) {
+        RegexpGuardState state = { .refuse_from = SIZE_MAX };
+        JSRuntime *rt = JS_NewRuntime2(&regexp_guard_functions, &state);
+        JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
+        if (!ctx) {
+            if (rt) JS_FreeRuntime(rt);
+            return 1;
+        }
+        unsigned char *old = mode ? js_malloc_rt(rt, 4096) : NULL;
+        if (old)
+            old[0] = 0x5a;
+        JS_RunGC(rt);
+        JSValue closure = JS_Eval(ctx, seed, sizeof(seed) - 1,
+                                  "<dead-capture>", JS_EVAL_TYPE_GLOBAL);
+        bool okay = JS_IsFunction(ctx, closure) && (!mode || old);
+        JS_FreeValue(ctx, closure); /* leaves one dead cell, not a live value */
+        if (okay) {
+            size_t start = state.calls;
+            state.refuse_from = start;
+            state.refuse_count = mode == 2 ? 2u : 1u;
+            unsigned char *result = mode ? js_realloc_rt(rt, old, 8192)
+                                         : js_malloc_rt(rt, 8192);
+            state.refuse_from = SIZE_MAX;
+            okay = state.calls == start + 2
+                && ((result != NULL) == (mode != 2));
+            if (mode)
+                okay = okay && (result ? result[0] : old[0]) == 0x5a;
+            js_free_rt(rt, result ? result : old);
+        } else if (old) {
+            js_free_rt(rt, old);
+        }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        if (!okay || state.live != 0 || state.corrupted) {
+            fprintf(stderr, "capture spare backing refusal mode=%u live=%zu\n",
+                    mode, state.live);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* One RegExp construction with growth refused from host allocation number
    `refuse_after` on (counted from the call).  Returns 0 when the compile
    either succeeds or raises cleanly with every guard intact; *completed
@@ -3601,6 +3682,8 @@ int main(int argc, char **argv)
         return run_bound_function_refusals();
     if (argc == 2 && strcmp(argv[1], "--capture-refusal-only") == 0)
         return run_single_capture_refusals();
+    if (argc == 2 && strcmp(argv[1], "--capture-spare-pressure-only") == 0)
+        return run_capture_spare_pressure();
     if (argc == 2 && strcmp(argv[1], "--metadata-refusal-only") == 0)
         return run_function_metadata_refusals();
     if (argc == 2 && strcmp(argv[1], "--backtrace-refusal-only") == 0)
@@ -3614,6 +3697,7 @@ int main(int argc, char **argv)
     if (argc != 1) return 2;
     if (run_set_prototype_refusals() != 0) return 1;
     if (run_single_capture_refusals() != 0) return 1;
+    if (run_capture_spare_pressure() != 0) return 1;
     if (run_function_metadata_refusals() != 0) return 1;
     if (run_context_creation_refusals() != 0) return 1;
     if (run_global_autoinit_refusals() != 0) return 1;

@@ -72,6 +72,9 @@ typedef struct {
        amortized near-limit pacing (TILEFINCH_JS_GC_PACING=0), for a
        same-binary A/B; 1 (default) is the shipping pacing. */
     long validation_gc_pacing;
+    /* Validation only: restore linked storage for strong (bit 0) or
+       weak (bit 1) collections. Zero uses both shipping defaults. */
+    long validation_linked_collections;
     long validation_execution_census;
     /* Validation only: replay recorded POSTs without matching their bodies
        (pages mint fresh tokens into them), as the host lab's
@@ -230,6 +233,8 @@ typedef struct {
      * nightly run rather than a gate.
      */
     long validation_media_range_probe;
+    /* Validation only: 1 (default) uses 256 KiB; 0 opts into 64 KiB for split audio. */
+    long validation_media_full_audio_window;
     /*
      * Validation-only signed-update transaction. Ordinary PSP builds parse
      * these fields so one staged tree can boot after the trial handoff, but

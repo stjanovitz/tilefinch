@@ -4,6 +4,7 @@
 
 #include "style_budget_category.h"
 #include "style_internal.h"
+#include "tilefinch_compiler.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -180,7 +181,23 @@ typedef struct {
    and dispatch table stay private while each CSS responsibility is local. */
 #include "style_properties/visual_basics.inc"
 #include "style_properties/typography.inc"
+
+/* Keep the bool result on the PSP: otherwise GCC can specialize it away
+   and make each edge wrapper pay for a call and a separate return. */
+#ifdef PSP
+#define STYLE_EDGE_BODY TILEFINCH_HOT_BOUNDARY
+#else
+#define STYLE_EDGE_BODY TILEFINCH_OUT_OF_LINE
+#endif
+#define STYLE_EDGE_HANDLER(name, apply, selection)                 \
+    static bool style_property_##name(const StylePropertyParse *p) \
+    { return style_property_##apply(p, selection); }
+
 #include "style_properties/box_model.inc"
 #include "style_properties/layout.inc"
 #include "style_properties/positioning_visual.inc"
+
+#undef STYLE_EDGE_HANDLER
+#undef STYLE_EDGE_BODY
+
 #include "style_properties/dispatch.inc"

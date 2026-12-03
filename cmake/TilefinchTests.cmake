@@ -2303,6 +2303,14 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;javascript;allocator;sanitizer"
         TIMEOUT 40)
 
+    tilefinch_add_test_binary(tilefinch-quickjs-compact-map-tests
+        tests/test_quickjs_compact_map.c)
+    target_link_libraries(tilefinch-quickjs-compact-map-tests PRIVATE tilefinch_core)
+    add_test(NAME tilefinch-quickjs-compact-map-tests
+        COMMAND tilefinch-quickjs-compact-map-tests)
+    set_tests_properties(tilefinch-quickjs-compact-map-tests PROPERTIES
+        LABELS "tilefinch;unit;javascript;allocator;sanitizer" TIMEOUT 30)
+
     tilefinch_add_test_binary(tilefinch-quickjs-pinned-atoms-tests
         tests/test_quickjs_pinned_atoms.c)
     target_link_libraries(tilefinch-quickjs-pinned-atoms-tests PRIVATE tilefinch_core)

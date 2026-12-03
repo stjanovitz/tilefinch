@@ -583,6 +583,62 @@ static int test_icon_refill_keeps_listed_icons(Budget *budget,
     return 0;
 }
 
+static int test_stylesheet_artifact_replacement(Budget *budget)
+{
+    const char *page = "https://example.test/page";
+    const char *style = "https://example.test/fixture.css";
+    const char *other = "https://example.test/older.css";
+    static const unsigned char source[] = "p{a:b}";
+    const size_t length = sizeof source - 1u;
+    TilefinchRequestContext context = {
+        .target_url = style, .initiator_url = page, .top_level_url = page,
+        .method = "GET", .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
+        .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
+        .destination = TILEFINCH_DESTINATION_STYLE
+    };
+    const size_t baseline = budget->current;
+    for (unsigned ir = 0; ir < 2; ir++) {
+        BrowserSession session;
+        CHECK(browser_session_init(&session, budget, 48));
+        CHECK(browser_session_cache_put_http(
+            &session, style, source, length, "", "", "text/css",
+            "max-age=30", "", 1));
+        for (unsigned which = 0; which < 2; which++) {
+            unsigned char *owned = budget_malloc(budget, 16);
+            CHECK(owned != NULL);
+            memset(owned, which == 0 ? 'F' : 'I', 16);
+            CHECK((which == 0 ? browser_session_stylesheet_fragment_put_take
+                              : browser_session_stylesheet_ir_put_take)(
+                &session, style, &context, source, length, owned, 16));
+        }
+        CHECK(browser_session_cache_put_http(
+            &session, other, source, length, "", "", "text/css",
+            "max-age=30", "", 1));
+        CHECK(session.cache_bytes == 2 * length + 32);
+        unsigned char *rejected = budget_malloc(budget, 32);
+        CHECK(rejected != NULL);
+        memset(rejected, 'R', 32);
+        CHECK(!(ir == 0 ? browser_session_stylesheet_fragment_put_take
+                        : browser_session_stylesheet_ir_put_take)(
+            &session, style, &context, source, length, rejected, 32));
+        CHECK(rejected[0] == 'R' && rejected[31] == 'R');
+        budget_free(budget, rejected);
+        CHECK(session.cache_evictions == 1
+              && session.cache_bytes == length + 16);
+        BrowserSharedBody *fragment = NULL, *parsed = NULL;
+        CHECK(browser_session_stylesheet_artifacts_acquire(
+            &session, style, &context, source, length, &fragment, &parsed));
+        CHECK(ir == 0
+            ? fragment == NULL && parsed != NULL && parsed->data[0] == 'I'
+            : parsed == NULL && fragment != NULL && fragment->data[0] == 'F');
+        browser_shared_body_release(fragment);
+        browser_shared_body_release(parsed);
+        browser_session_destroy(&session);
+        CHECK(budget->current == baseline);
+    }
+    return 0;
+}
+
 int main(void)
 {
     char directory[160];
@@ -592,6 +648,7 @@ int main(void)
     Budget budget;
     budget_init(&budget, 8u * 1024u * 1024u);
     budget_install_lexbor(&budget);
+    CHECK(test_stylesheet_artifact_replacement(&budget) == 0);
     char p2_root[200];
     snprintf(p2_root, sizeof(p2_root), "%s-p2", directory);
     CHECK(mkdir(p2_root, 0700) == 0);

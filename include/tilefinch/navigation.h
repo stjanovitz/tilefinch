@@ -1049,6 +1049,7 @@ struct NavigationSession {
     /* Physical height for new documents; direct clients default to 272. */
     int device_viewport_height;
     Canvas2DLimits canvas_2d;
+    size_t maximum_detached_image_bytes;
     /* Optional declared layout viewport (the fidelity oracle's emulated
        CSS viewport).  When nonzero it overrides the document's
        meta-derived resolution; the device frame keeps its size. */

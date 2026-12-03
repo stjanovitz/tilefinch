@@ -313,6 +313,21 @@ static int test_worker_fallback_matches_submit(Budget *budget)
     ImageDecodeWorkerResult result = {0};
     CHECK(image_decode_worker_collect(token, &result));
     budget_free(budget, result.pixels);
+    /* A detached image uses the same off-thread job at intrinsic size. */
+    ImageResource full = image;
+    full.width = full.source_width;
+    full.height = full.source_height;
+    unsigned char *expected = NULL;
+    CHECK(image_resource_decode_checked(&full, budget, &expected)
+              == IMAGE_DECODE_SUCCEEDED);
+    CHECK(image_decode_worker_submit(&full, budget, &token, &refused)
+              == IMAGE_DECODE_SUBMIT_ACCEPTED
+          && image_decode_worker_collect(token, &result)
+          && result.status == IMAGE_DECODE_SUCCEEDED
+          && result.pixel_bytes == 721u * 721u * 4u
+          && memcmp(expected, result.pixels, result.pixel_bytes) == 0);
+    budget_free(budget, expected);
+    budget_free(budget, result.pixels);
     size_t limit = budget->limit, base = budget->current;
     budget->limit = base;
     CHECK(image_decode_worker_submit(&half, budget, &token, &refused)

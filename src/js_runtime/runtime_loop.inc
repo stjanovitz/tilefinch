@@ -1123,6 +1123,10 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
     uint64_t network_elapsed_ns = 0;
     uint64_t timer_elapsed_ns = 0;
     uint64_t microtask_elapsed_ns = 0;
+#ifndef TILEFINCH_NO_TRACE
+    uint64_t longest_timer_pump_ns = 0;
+    size_t timer_pumps = 0;
+#endif
 
     /* Advance the timer wheel once even when this turn's callback budget is
        zero. No author callback runs at this preparation boundary. */
@@ -1306,6 +1310,13 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
 #endif
         uint64_t timer_turn_ns = js_rt_monotonic_time_ns() - phase_started;
         timer_elapsed_ns += timer_turn_ns;
+#ifndef TILEFINCH_NO_TRACE
+        if (trace_steps) {
+            timer_pumps++;
+            if (longest_timer_pump_ns < timer_turn_ns)
+                longest_timer_pump_ns = timer_turn_ns;
+        }
+#endif
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         if (timer_callbacks != 0 && frame_callback) {
             runtime->timing_metrics.frame_callbacks++;
@@ -1368,9 +1379,17 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         fprintf(stderr, "runtime-step phase=network-pump us=%llu\n",
                 (unsigned long long)
                   (network_elapsed_ns / UINT64_C(1000)));
+#ifndef TILEFINCH_NO_TRACE
+        fprintf(stderr, "runtime-step phase=timer-pump us=%llu prepare-us=%llu "
+                "pumps=%zu callbacks=%zu longest-pump-us=%llu\n",
+                (unsigned long long) (timer_elapsed_ns / UINT64_C(1000)),
+                (unsigned long long) (timer_prepare_ns / UINT64_C(1000)),
+                timer_pumps, callbacks,
+                (unsigned long long) (longest_timer_pump_ns / UINT64_C(1000)));
+#else
         fprintf(stderr, "runtime-step phase=timer-pump us=%llu\n",
-                (unsigned long long)
-                  (timer_elapsed_ns / UINT64_C(1000)));
+                (unsigned long long) (timer_elapsed_ns / UINT64_C(1000)));
+#endif
         fprintf(stderr, "runtime-step phase=microtasks us=%llu\n",
                 (unsigned long long)
                   (microtask_elapsed_ns / UINT64_C(1000)));

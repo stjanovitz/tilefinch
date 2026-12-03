@@ -521,8 +521,10 @@ static void bridge_mutation_journal_append(
         if (bridge_mutation_record_equal(
                 record, kind, node, attribute, attribute_length)) {
             record->keeps_images =
-                record->keeps_images && bridge->mutation_keeps_images;
+                record->keeps_images
+                && (bridge->mutation_hints & BRIDGE_MUTATION_KEEPS_IMAGES);
             record->reuse_applied = false;
+            record->focus_edge = false;
             if (record->inside_insert != 0
                 && bridge_mutation_inside_insert(journal, node)
                        != record->inside_insert)
@@ -589,6 +591,7 @@ static void bridge_mutation_journal_append(
         : bridge_mutation_inside_insert(journal, node);
     ScriptMutationRecord *record = &journal->records[journal->count++];
     record->inside_insert = inside_insert;
+    record->focus_edge = (bridge->mutation_hints & BRIDGE_MUTATION_FOCUS_EDGE) != 0;
     record->kind = kind;
     record->node = node;
     record->relational = relational;
@@ -599,7 +602,8 @@ static void bridge_mutation_journal_append(
     record->removed_last = false;
     record->reuse_seen = false;
     record->reuse_applied = false;
-    record->keeps_images = bridge->mutation_keeps_images;
+    record->keeps_images =
+        (bridge->mutation_hints & BRIDGE_MUTATION_KEEPS_IMAGES) != 0;
     size_t copy_length = attribute == NULL ? 0 : attribute_length;
     if (copy_length >= sizeof(record->attribute)) {
         copy_length = sizeof(record->attribute) - 1;
@@ -687,7 +691,10 @@ static void bridge_mutated_summarized(
        one child-list record over the complete subtree. Besides avoiding
        wasted work, this keeps a framework assembling one card from
        overflowing the PSP's fixed mutation journal before it is appended. */
-    if (node != NULL && !bridge_node_is_connected(node)) return;
+    if (node != NULL && !bridge_node_is_connected(node)) {
+        bridge->mutation_hints = 0;
+        return;
+    }
     /* A declaration miss is valid only for the DOM generation that was
        scanned. Author mutation may hydrate metadata or a playable element,
        or remove the declarations (the kept one then stays the answer);
@@ -734,15 +741,14 @@ static void bridge_mutated_summarized(
     if (bridge->relayout_dirty != NULL) *bridge->relayout_dirty = true;
 
     if (kind == SCRIPT_MUTATION_INLINE_STYLE)
-        bridge->mutation_keeps_images =
-            !bridge_mutation_style_property_reaches_images(
-                attribute, attribute_length);
-    bool keeps_images = bridge->mutation_keeps_images;
+        bridge->mutation_hints = !bridge_mutation_style_property_reaches_images(
+            attribute, attribute_length) ? BRIDGE_MUTATION_KEEPS_IMAGES : 0;
+    bool keeps_images = (bridge->mutation_hints & BRIDGE_MUTATION_KEEPS_IMAGES) != 0;
     bridge_mutation_journal_append(
         bridge, kind, node, attribute, attribute_length, changed_tokens,
         changed_token_count, relational_selector_sensitive, has_entries,
         has_serial);
-    bridge->mutation_keeps_images = false;
+    bridge->mutation_hints = 0;
 
     bool resource_rebuild = false;
     /* resource_rebuild's causes: a stylesheet source and/or an image. */

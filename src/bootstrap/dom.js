@@ -9218,7 +9218,8 @@ const __tilefinchObject = (() => {
   /* CSS motion's bounded style-text scan, shared with the lazy motion.js
      (__tilefinchMotionStyleScan): at most 64 sibling elements per root,
      256 KiB and 4096 text nodes in all. */
-  const MOTION_STYLE_LIMIT = 64,
+  const nativeInlineMotionHint = __tilefinchRealmGlobal.__tilefinchInlineMotionHint,
+    MOTION_STYLE_LIMIT = 64,
     MOTION_STYLE_BYTES_LIMIT = 256 * 1024,
     MOTION_STYLE_NODE_LIMIT = 4096,
     motionUtf8Length = (text) => {
@@ -9287,9 +9288,12 @@ const __tilefinchObject = (() => {
     /* Whether a <style> or style attribute in the head or body names
        keyframes or an animation. */
     motionInlineScan = () => {
+      const head = document.head, body = document.body;
+      if (nativeInlineMotionHint?.(head?.__handle || 0, body?.__handle || 0) === false)
+        return false;
       let inspectedBytes = 0,
         inspectedNodes = 0;
-      for (const root of [document.head, document.body]) {
+      for (const root of [head, body]) {
         let node = root?.firstElementChild || null;
         for (
           let visited = 0;

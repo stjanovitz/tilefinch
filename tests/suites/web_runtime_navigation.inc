@@ -1641,6 +1641,26 @@
         CHECK(interactive.performance.mutation_resource_rebuilds == rebuilds
               && interactive.performance.mutation_style_appends == 4
               && late_init_text_color(&interactive.page.layout, "middle") == 0x555555);
+        /* Interning a generated string leaves styles outside the source's
+           subject keys valid, while the new pseudo must still render. */
+        {
+            LayoutReuseStats before = {0}, after = {0};
+            layout_reuse_cache_stats(interactive.page.layout_reuse, &before);
+            CHECK(script_runtime_evaluate_diagnostic(interactive.page.runtime,
+                      "const labelSheet=document.createElement('style');"
+                      "labelSheet.textContent=\".b::before{content:'Added label';"
+                      "display:block;color:#135724}\";"
+                      "document.head.appendChild(labelSheet)", "<late-generated-label>",
+                      &interactive.page.script_result)
+                  && script_runtime_consume_relayout(interactive.page.runtime)
+                  && navigation_relayout(&interactive));
+            layout_reuse_cache_stats(interactive.page.layout_reuse, &after);
+            CHECK(interactive.performance.mutation_style_appends == 5
+                  && late_init_text_color(&interactive.page.layout, "Added label") == 0x135724
+                  && late_init_text_color(&interactive.page.layout, "middle") == 0x555555
+                  && after.style_misses - before.style_misses < 16
+                  && after.style_hits - before.style_hits > 200);
+        }
         navigation_destroy(&interactive);
         browser_session_destroy(&browser_session);
         CHECK(budget.current == 0);
@@ -3690,7 +3710,7 @@
             StyleFocusPseudoTranslation translation;
             lxb_dom_node_t *selected = find_id(root, move % 2 ? "two" : "one");
             CHECK(style_focus_pseudo_change_classify(&session.page.stylesheet,
-                      selected, NULL, &normal, &focused, &translation, NULL)
+                      selected, NULL, &normal, &focused, &translation, NULL, NULL)
                       == STYLE_FOCUS_CHANGE_OUTSET_PAINT_ONLY
                   && layout_apply_focus_pseudo_translation(&session.page.layout,
                       selected, &translation, true, false, NULL, NULL, NULL, NULL));
@@ -4186,7 +4206,7 @@
         /* Unsupported geometry still supplies a locality receipt, so the
            fallback need not repeat the selector/pseudo proof. */
         CHECK(style_focus_pseudo_change_classify(&session.page.stylesheet,
-                  target, NULL, &normal, &focused, &translation, &local)
+                  target, NULL, &normal, &focused, &translation, &local, NULL)
                   == STYLE_FOCUS_CHANGE_UNSAFE
               && local && normal.width == 100 && focused.width == 120);
         CHECK(controller_focus_node(&controller, target)
@@ -4194,6 +4214,62 @@
               && session.performance.layout_reuse_full_resets == resets
               && layout_box_for_node(&session.page.layout, target)->width == 120
               && navigation_current(&session)->scroll_y == 0);
+        navigation_destroy(&session);
+        CHECK(budget.current == 0);
+    }
+
+    {
+        puts("test: same-card focus keeps a shared ancestor styled");
+        static const char page[] =
+            "<!doctype html><meta name=viewport content='width=device-width'>"
+            "<style>body{margin:0}.card{height:48px}.rail:has(:focus-visible) .card{padding-top:4px}"
+            ".card:is(:focus-visible,:has(:focus-visible)){height:64px}"
+            "a{display:inline-block;width:64px;height:20px}"
+            "a:focus{outline:2px solid red}</style>"
+            "<section class=rail><div class=card id=card1>"
+            "<a id=a href=/a>A</a><a id=b href=/b>B</a></div>"
+            "<div class=card id=card2><a id=c href=/c>C</a></div></section>"
+            "<a id=outside href=/out>Out</a>";
+        static NavigationSession session;
+        CHECK(navigation_init(&session, &budget, 2));
+        navigation_enable_scripts(&session, 4 * MIB, 1000);
+        CHECK(navigation_commit_html(&session, navigation_begin(&session),
+            "https://focus.test/cards", page, sizeof(page) - 1u, 480,
+            NULL, NULL, true));
+        BrowserController controller;
+        CHECK(controller_init(&controller, &session));
+        lxb_dom_node_t *root =
+            lxb_dom_interface_node(session.page.document.html);
+        lxb_dom_node_t *a = find_id(root, "a"), *b = find_id(root, "b");
+        lxb_dom_node_t *c = find_id(root, "c");
+        lxb_dom_node_t *card1 = find_id(root, "card1");
+        lxb_dom_node_t *card2 = find_id(root, "card2");
+        CHECK(layout_box_for_node(&session.page.layout, card1)->height == 48);
+        CHECK(controller_focus_node(&controller, a)
+              && layout_box_for_node(&session.page.layout, card1)->height == 68);
+        size_t relayouts = session.incremental_relayouts;
+        CHECK(controller_focus_node(&controller, b)
+              && session.incremental_relayouts == relayouts
+              && layout_box_for_node(&session.page.layout, card1)->height == 68
+              && navigation_current(&session)->scroll_y == 0);
+        CHECK(controller_focus_node(&controller, c)
+              && session.incremental_relayouts == relayouts + 1u
+              && layout_box_for_node(&session.page.layout, card1)->height == 52
+              && layout_box_for_node(&session.page.layout, card2)->height == 68);
+        CHECK(controller_focus_node(&controller, find_id(root, "outside"))
+              && layout_box_for_node(&session.page.layout, card1)->height == 48
+              && layout_box_for_node(&session.page.layout, card2)->height == 48);
+        /* Two records with opposite final values are not sufficient: a
+           transient write can coalesce without changing the old marker. */
+        relayouts = session.incremental_relayouts;
+        ScriptResult result = {0};
+        CHECK(script_runtime_evaluate_diagnostic(session.page.runtime,
+            "let x=document.getElementById('a');"
+            "x.setAttribute('data-tilefinch-focus','');x.removeAttribute('data-tilefinch-focus');"
+            "document.getElementById('b').setAttribute('data-tilefinch-focus','');",
+            "https://focus.test/move.js", &result) && navigation_relayout(&session)
+            && session.incremental_relayouts == relayouts + 1u
+            && layout_box_for_node(&session.page.layout, card1)->height == 68);
         navigation_destroy(&session);
         CHECK(budget.current == 0);
     }

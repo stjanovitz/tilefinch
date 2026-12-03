@@ -2163,7 +2163,7 @@ static bool load_stylesheet_imports(ResourceContext *context,
         }
         if (css[at] == '{') { braces++; continue; }
         if (css[at] == '}' && braces > 0) { braces--; continue; }
-        if (braces != 0 || at + 7 > length
+        if (css[at] != '@' || braces != 0 || length - at < 7u
             || !ascii_starts(css + at, length - at, "@import")) continue;
         unsigned char boundary = at + 7 < length
                                  ? (unsigned char) css[at + 7] : 0;

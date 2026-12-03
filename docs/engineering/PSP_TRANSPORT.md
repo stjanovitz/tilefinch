@@ -5,7 +5,8 @@ Tilefinch owns the complete HTTPS chain used by the PSP release build:
 - curl 8.22.0;
 - Mbed TLS 3.6.7 LTS;
 - nghttp2 1.69.0 when HTTP/2 is enabled;
-- PSPDEV zlib 1.3.1.
+- zlib 1.3.1, the PSPDEV package's source version, with separate function and
+  data sections so only referenced code and tables survive the final link.
 
 `third_party/psp_transport/dependencies.lock` records official archive URLs and
 SHA-256 digests. `scripts/fetch-psp-transport-deps.sh` populates the ignored
@@ -13,6 +14,11 @@ local cache; later cross-builds are offline and verify every archive before
 extraction. The owned libraries include only narrow PSP portability changes.
 Runtime initialization also checks the linked curl, TLS, and nghttp2
 provenance against the versions compiled into Tilefinch.
+
+PNG decoding, WOFF1, diagnostics, and HTTP share the selected zlib. The
+owned transport builds it at the SDK's Release optimization level without
+source changes. `TILEFINCH_PSP_SECTIONED_ZLIB=OFF` uses the SDK archive
+for comparison; legacy transport and hermetic replay keep the SDK dependency.
 
 The pinned Mbed TLS also carries upstream 3.6.8 client safety fixes
 (`patches/mbedtls-3.6.7-client-safety.patch`): TLS 1.2 ServerHello version

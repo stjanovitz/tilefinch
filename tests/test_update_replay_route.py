@@ -12,7 +12,9 @@ Skips (77) when openssl is unavailable.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,7 @@ TOOL = ROOT / "tools" / "tilefinch_update_tool.py"
 MAKER = ROOT / "scripts" / "make-update-replay.py"
 URL = "https://updates.tilefinch.test/route/tilefinch-update-v1.tfum"
 PROBE = None
+CANDIDATE_SLOT = None
 
 SLOT_FILES = {
     "EBOOT.PBP": b"\0PBP\0\0\1\0" + bytes(range(256)) * 300,
@@ -54,10 +57,14 @@ class UpdateReplayRouteTests(unittest.TestCase):
             "2000000000", "--root-threshold", "1", "--release-threshold", "1",
             "--root-key", work / "root-public.pem", "--release-key",
             work / "release-public.pem", "--output", work / "root-v1.tfur")
-        slot = work / "candidate-slot"
-        slot.mkdir()
-        for name, body in SLOT_FILES.items():
-            (slot / name).write_bytes(body)
+        if CANDIDATE_SLOT is None:
+            slot = work / "candidate-slot"
+            slot.mkdir()
+            for name, body in SLOT_FILES.items():
+                (slot / name).write_bytes(body)
+        else:
+            slot = CANDIDATE_SLOT
+        cls.slot = slot
         cls.package = work / "tilefinch-update-v1.tfup"
         run(sys.executable, TOOL, "pack", "--directory", slot, "--output",
             cls.package)
@@ -111,8 +118,17 @@ class UpdateReplayRouteTests(unittest.TestCase):
         self.assertIn("journal after generation=", result.stdout)
         self.assertIn("pending=2 previous=0 trial=1 installed=48 "
                       "candidate=49", result.stdout)
-        for name, body in SLOT_FILES.items():
-            self.assertEqual((install / "slot-b" / name).read_bytes(), body)
+        expected = {
+            p.relative_to(self.slot).as_posix(): p
+            for p in self.slot.rglob("*") if p.is_file() and not re.fullmatch(
+                r"startup-[0-9a-f]{64}\.prx", p.relative_to(self.slot).as_posix())
+        }
+        applied = {(p.relative_to(install / "slot-b").as_posix()): p
+                   for p in (install / "slot-b").rglob("*") if p.is_file()}
+        self.assertEqual(set(applied), set(expected) | {"READY", "slot.tfut", "slot.tfum"})
+        self.assertEqual(applied["slot.tfum"].read_bytes(), self.metadata.read_bytes())
+        for name, original in expected.items():
+            self.assertEqual(applied[name].read_bytes(), original.read_bytes(), name)
         # The running slot is never touched.
         self.assertEqual((install / "slot-a" / "EBOOT.PBP").read_bytes(),
                          b"\0PBP\0\0\1\0old")
@@ -171,11 +187,14 @@ class UpdateReplayRouteTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("usage: test_update_replay_route.py PROBE", file=sys.stderr)
-        sys.exit(2)
-    PROBE = Path(sys.argv.pop(1))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("probe", type=Path)
+    parser.add_argument("--candidate-slot", type=Path,
+                        help="Pack a staged slot-a instead of the synthetic fixture")
+    args, remaining = parser.parse_known_args()
+    PROBE = args.probe
+    CANDIDATE_SLOT = args.candidate_slot
     if shutil.which("openssl") is None:
         print("openssl unavailable; skipping", file=sys.stderr)
         sys.exit(77)
-    unittest.main()
+    unittest.main(argv=[sys.argv[0], *remaining])

@@ -4,6 +4,7 @@
 #include "tilefinch/ui_language.h"
 #include "tilefinch/url.h"
 #include "tilefinch/viewport.h"
+#include "tilefinch_compiler.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -655,6 +656,101 @@ static bool profile_write_page(ProfileWriter *writer, char kind,
         && profile_writef(writer, "\t%u\n", (unsigned) page->visits);
 }
 
+/* Standalone boolean records only. The on-disk order and grammar are
+   deliberately independent of the profile's in-memory field order. */
+enum {
+    PROFILE_BOOL_DECIMAL,      /* Historical nonzero-to-true parsing. */
+    PROFILE_BOOL_OPTIONAL,     /* Same decimal grammar; omit when false. */
+    PROFILE_BOOL_DIGIT,        /* Ignore values other than exact 0 or 1. */
+    PROFILE_BOOL_EXACT_ONE     /* Only exact 1 is true; all else is false. */
+};
+
+typedef enum {
+    PROFILE_BOOL_BLOCK_PAYWALL,
+    PROFILE_BOOL_TABS,
+    PROFILE_BOOL_TLS,
+    PROFILE_BOOL_DIAGNOSTICS,
+    PROFILE_BOOL_DISCOVERY,
+    PROFILE_BOOL_WIFI_DIAGNOSTICS,
+    PROFILE_BOOL_CHANNEL_BANNERS,
+    PROFILE_BOOL_SCRIPT_CACHE,
+    PROFILE_BOOL_STORAGE_OFFERS,
+    PROFILE_BOOL_RESUME,
+    PROFILE_BOOL_COUNT
+} ProfileBoolId;
+
+typedef struct {
+    char key[12];
+    uint8_t key_length;
+    uint8_t grammar;
+    size_t offset;
+} ProfileBoolRecord;
+
+#define PROFILE_BOOL_RECORD(name, field, format) \
+    {name, sizeof(name) - 1u, PROFILE_BOOL_##format, offsetof(BrowserProfile, field)}
+static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
+    [PROFILE_BOOL_BLOCK_PAYWALL] =
+        PROFILE_BOOL_RECORD("BLOCKPAY", content_blocker_paywall_scripts, OPTIONAL),
+    [PROFILE_BOOL_TABS] =
+        PROFILE_BOOL_RECORD("TABS", tab_hibernation_enabled, DECIMAL),
+    [PROFILE_BOOL_TLS] =
+        PROFILE_BOOL_RECORD("TLSSESS", tls_session_persistence, DECIMAL),
+    [PROFILE_BOOL_DIAGNOSTICS] =
+        PROFILE_BOOL_RECORD("DIAG", save_diagnostic_reports, DIGIT),
+    [PROFILE_BOOL_DISCOVERY] =
+        PROFILE_BOOL_RECORD("DISCOVERY", youtube_topics, DIGIT),
+    [PROFILE_BOOL_WIFI_DIAGNOSTICS] =
+        PROFILE_BOOL_RECORD("WIFIDIAG", wifi_diagnostics, DIGIT),
+    [PROFILE_BOOL_CHANNEL_BANNERS] =
+        PROFILE_BOOL_RECORD("YTBANNER", youtube_channel_banners_hidden, DIGIT),
+    [PROFILE_BOOL_SCRIPT_CACHE] =
+        PROFILE_BOOL_RECORD("SCRIPTCACHE", keep_compiled_scripts, DIGIT),
+    [PROFILE_BOOL_STORAGE_OFFERS] =
+        PROFILE_BOOL_RECORD("STORE", site_storage_offers, DECIMAL),
+    [PROFILE_BOOL_RESUME] =
+        PROFILE_BOOL_RECORD("RESUME", save_playback_positions, EXACT_ONE)
+};
+#undef PROFILE_BOOL_RECORD
+
+static TILEFINCH_OUT_OF_LINE bool profile_write_booleans(
+    ProfileWriter *writer, const BrowserProfile *profile,
+    ProfileBoolId first, ProfileBoolId last)
+{
+    for (unsigned i = first; i <= (unsigned) last; i++) {
+        const ProfileBoolRecord *record = &profile_bool_records[i];
+        bool enabled = *(const bool *) ((const char *) profile + record->offset);
+        if (!enabled && record->grammar == PROFILE_BOOL_OPTIONAL) continue;
+        char line[sizeof(record->key) + 3u];
+        size_t length = record->key_length;
+        memcpy(line, record->key, length);
+        line[length++] = '\t';
+        line[length++] = enabled ? '1' : '0';
+        line[length++] = '\n';
+        if (!profile_write_bytes(writer, line, length)) return false;
+    }
+    return true;
+}
+
+static TILEFINCH_OUT_OF_LINE void profile_read_boolean(
+    BrowserProfile *profile, const char *key, const char *value)
+{
+    for (unsigned i = 0; i < PROFILE_BOOL_COUNT; i++) {
+        const ProfileBoolRecord *record = &profile_bool_records[i];
+        if (strcmp(key, record->key) != 0) continue;
+        bool enabled;
+        if (record->grammar == PROFILE_BOOL_DIGIT
+            || record->grammar == PROFILE_BOOL_EXACT_ONE) {
+            enabled = value[0] == '1' && value[1] == '\0';
+            if (!enabled && record->grammar == PROFILE_BOOL_DIGIT
+                && !(value[0] == '0' && value[1] == '\0')) return;
+        } else {
+            enabled = strtoul(value, NULL, 10) != 0;
+        }
+        *(bool *) ((char *) profile + record->offset) = enabled;
+        return;
+    }
+}
+
 /* The profile body: everything before the END footer. */
 static bool profile_serialize(ProfileWriter *writer,
                               const BrowserProfile *profile)
@@ -737,12 +833,9 @@ static bool profile_serialize(ProfileWriter *writer,
     /* Its own record, written only when on: an older build reading a
        profile ignores it, and the default profile's bytes stay as they
        were. */
-    if (ok && profile->content_blocker_paywall_scripts)
-        ok = profile_writef(writer, "BLOCKPAY\t1\n");
     if (ok) {
-        ok = profile_writef(
-            writer, "TABS\t%u\n",
-            profile->tab_hibernation_enabled ? 1u : 0u);
+        ok = profile_write_booleans(
+            writer, profile, PROFILE_BOOL_BLOCK_PAYWALL, PROFILE_BOOL_TABS);
     }
     if (ok) {
         ok = profile_writef(
@@ -784,23 +877,8 @@ static bool profile_serialize(ProfileWriter *writer,
             profile->site_data_allowed ? 1u : 0u);
     }
     if (ok) {
-        /* Cross-boot transport persistence is independent of page storage.
-           Older builds ignore this record and retain the historical default. */
-        ok = profile_writef(
-            writer, "TLSSESS\t%u\n",
-            profile->tls_session_persistence ? 1u : 0u);
-    }
-    if (ok) {
-        /* Append-only and default-off for profiles written by older slots. */
-        ok = profile_writef(
-            writer, "DIAG\t%u\n",
-            profile->save_diagnostic_reports ? 1u : 0u);
-    }
-    if (ok) {
-        /* Independent records: discovery defaults on, diagnostics off. */
-        ok = profile_writef(writer, "DISCOVERY\t%u\nWIFIDIAG\t%u\n",
-                     profile->youtube_topics ? 1u : 0u,
-                     profile->wifi_diagnostics ? 1u : 0u);
+        ok = profile_write_booleans(
+            writer, profile, PROFILE_BOOL_TLS, PROFILE_BOOL_WIFI_DIAGNOSTICS);
     }
     if (ok) {
         /* Append-only; marks MEDIA field 5 as a choice made with Compact as
@@ -809,8 +887,8 @@ static bool profile_serialize(ProfileWriter *writer,
     }
     if (ok) {
         /* Append-only; a profile without it shows channel banners. */
-        ok = profile_writef(writer, "YTBANNER\t%u\n",
-                     profile->youtube_channel_banners_hidden ? 1u : 0u);
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_CHANNEL_BANNERS, PROFILE_BOOL_CHANNEL_BANNERS);
     }
     if (ok) {
         /* Append-only; a profile without it reads as 100%. */
@@ -822,8 +900,8 @@ static bool profile_serialize(ProfileWriter *writer,
     }
     if (ok) {
         /* Append-only and default-off, like DIAG. */
-        ok = profile_writef(writer, "SCRIPTCACHE\t%u\n",
-                     profile->keep_compiled_scripts ? 1u : 0u);
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_SCRIPT_CACHE, PROFILE_BOOL_SCRIPT_CACHE);
     }
     if (ok) {
         ok = profile_writef(writer, "JSDEFAULT\t%u\n",
@@ -838,8 +916,8 @@ static bool profile_serialize(ProfileWriter *writer,
             && profile_writef(writer, "JSD\t%s\n", encoded);
     }
     if (ok) {
-        ok = profile_writef(writer, "STORE\t%u\n",
-                     profile->site_storage_offers ? 1u : 0u);
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_STORAGE_OFFERS, PROFILE_BOOL_STORAGE_OFFERS);
     }
     for (size_t i = 0; ok && i < profile->storage_site_count; i++) {
         char encoded[CONTENT_BLOCKER_HOST_LIMIT * 3u];
@@ -934,8 +1012,8 @@ static bool profile_serialize(ProfileWriter *writer,
         ok = profile_write_page(writer, 'B', &profile->bookmarks[i]);
     for (size_t i = 0; ok && i < profile->history_count; i++)
         ok = profile_write_page(writer, 'H', &profile->history[i]);
-    if (ok) ok = profile_writef(writer, "RESUME\t%u\n",
-        profile->save_playback_positions ? 1u : 0u);
+    if (ok) ok = profile_write_booleans(
+        writer, profile, PROFILE_BOOL_RESUME, PROFILE_BOOL_RESUME);
     for (size_t i = 0; ok && profile->save_playback_positions
          && i < profile->resume_count; i++)
         ok = profile_writef(
@@ -1276,21 +1354,12 @@ static ProfileRead profile_load_internal(
             if (second != NULL)
                 loaded->content_blocker_cosmetic_hiding =
                     strtoul(second, NULL, 10) != 0;
-        } else if (strcmp(line, "BLOCKPAY") == 0) {
-            loaded->content_blocker_paywall_scripts =
-                strtoul(first, NULL, 10) != 0;
         } else if (strcmp(line, "STATS") == 0) {
             /* Older profiles persisted this cosmetic lifetime counter. It is
                now session-only so blocking a request never dirties the card. */
             continue;
-        } else if (strcmp(line, "TABS") == 0) {
-            loaded->tab_hibernation_enabled =
-                strtoul(first, NULL, 10) != 0;
         } else if (strcmp(line, "YTRESULTS") == 0) {
             results_choice_seen = strcmp(first, "1") == 0;
-        } else if (strcmp(line, "YTBANNER") == 0) {
-            if (strcmp(first, "0") == 0 || strcmp(first, "1") == 0)
-                loaded->youtube_channel_banners_hidden = first[0] == '1';
         } else if (strcmp(line, "PAGEZOOM") == 0) {
             char *end = NULL;
             unsigned long zoom = strtoul(first, &end, 10);
@@ -1304,24 +1373,9 @@ static ProfileRead profile_load_internal(
         } else if (strcmp(line, "POLICY") == 0 && second != NULL) {
             loaded->javascript_enabled = strtoul(first, NULL, 10) != 0;
             loaded->site_data_allowed = strtoul(second, NULL, 10) != 0;
-        } else if (strcmp(line, "TLSSESS") == 0) {
-            loaded->tls_session_persistence =
-                strtoul(first, NULL, 10) != 0;
-        } else if (strcmp(line, "DIAG") == 0) {
-            if (strcmp(first, "0") == 0 || strcmp(first, "1") == 0)
-                loaded->save_diagnostic_reports = first[0] == '1';
-        } else if (strcmp(line, "SCRIPTCACHE") == 0) {
-            if (strcmp(first, "0") == 0 || strcmp(first, "1") == 0)
-                loaded->keep_compiled_scripts = first[0] == '1';
-        } else if (strcmp(line, "DISCOVERY") == 0) {
-            if (strcmp(first, "0") == 0 || strcmp(first, "1") == 0)
-                loaded->youtube_topics = first[0] == '1';
         } else if (strcmp(line, "YTLOGIN") == 0) {
             if (strlen(first) == 1u && first[0] >= '0' && first[0] <= '2')
                 loaded->youtube_login_policy = (uint8_t) (first[0] - '0');
-        } else if (strcmp(line, "WIFIDIAG") == 0) {
-            if (strcmp(first, "0") == 0 || strcmp(first, "1") == 0)
-                loaded->wifi_diagnostics = first[0] == '1';
         } else if (strcmp(line, "JSDEFAULT") == 0) {
             /* Only the defined bit is admitted; malformed/future records
                retain the safe default rather than granting an exception. */
@@ -1424,8 +1478,6 @@ static ProfileRead profile_load_internal(
                session-only, so accepting an old record must not silently
                restore a durable HTTPS downgrade exception. */
             continue;
-        } else if (strcmp(line, "STORE") == 0) {
-            loaded->site_storage_offers = strtoul(first, NULL, 10) != 0;
         } else if (strcmp(line, "SS") == 0 && second != NULL
                    && loaded->storage_site_count
                           < BROWSER_PROFILE_STORAGE_SITE_LIMIT) {
@@ -1480,8 +1532,6 @@ static ProfileRead profile_load_internal(
                                  "%s", site);
                 }
             }
-        } else if (strcmp(line, "RESUME") == 0) {
-            loaded->save_playback_positions = strcmp(first, "1") == 0;
         } else if (strcmp(line, "UPDCHK") == 0) {
             loaded->update_check_enabled =
                 strtoul(first, NULL, 10) != 0;
@@ -1623,6 +1673,8 @@ static ProfileRead profile_load_internal(
             resume->position_us = strtoull(second, NULL, 10);
             resume->duration_us = strtoull(third, NULL, 10);
             loaded->resume_count++;
+        } else {
+            profile_read_boolean(loaded, line, first);
         }
     }
     bool read_ok = !ferror(file);

@@ -70,10 +70,14 @@ decoder add-on is user-managed and is not a release asset.
 - **Dependency refresh sweep** per release: re-snapshot the Public
   Suffix List and `certs/roots.pem`; run the native-Mbed-TLS top-site and
   resource-origin audit documented in `certs/README.md`; check pinned curl,
-  Mbed TLS, nghttp2, FreeType, and lexbor for security releases; and diff the
+  Mbed TLS, nghttp2, zlib, FreeType, and lexbor for security releases; and diff the
   pinned Bellard QuickJS commit against upstream master for memory-safety
   fixes — the shipping engine has no CVE feed, so this manual diff is
   its only advisory stream.
+- For the owned PSP transport, verify the pinned zlib archive against
+  `third_party/psp_transport/dependencies.lock`, check that the final link
+  uses that one archive for HTTP, PNG, fonts and diagnostics, and compare
+  the packaged zlib notice with the pinned source's notice.
 
 ## Public source preparation
 
@@ -447,6 +451,11 @@ both the installed build and the candidate embed a throwaway root with
 package signed for the route installs only into an install built for it.
 `tests/test_update_replay_route.py` runs the trace maker, replay, client and
 installer on the host against a temporary A/B install.
+To repeat that host check with the exact staged payload rather than the
+synthetic fixture, pass `--candidate-slot` with the install tree's `slot-a`
+directory. The probe uses disposable signing keys, compares the installed
+files byte-for-byte and checks that the first-install-only startup PRX stays
+out of the update. It does not boot the pending slot.
 
 ## Optional device investigations
 

@@ -24,6 +24,11 @@ Tilefinch opens its local Home with YouTube and Wikipedia shortcuts by default.
 Append `--args --no-home` to start blank, `--args --fixture /path/to/page.html`
 to load a local HTML file, or `--args --url https://example.org/` to open a URL.
 Elsewhere, run the `tilefinch-desktop` executable directly with the same options.
+Use `--memory-mib 512` to give the desktop engine a larger page budget
+(`--args --memory-mib 512` with `open`). The accepted range is 16–512 MiB,
+and the default is 32 MiB. This sets a ceiling, not a reservation. Budgets
+above the default also admit larger, still-bounded script bundles and
+detached images such as raster map tiles.
 
 - Use the mouse or trackpad to scroll and click, or use Tab and Return for focus and activation.
 - Click the address field to place the caret, or press Ctrl/Cmd+L to select the

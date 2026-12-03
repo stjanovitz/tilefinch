@@ -18,6 +18,16 @@ compiled-script tier and lazy bundle records, hashes the compiled `quickjs.c`
 with that fingerprint, so any engine change rebuilds the tier. Retrain the PSP
 QuickJS PGO profile before releasing an engine change.
 
+The indexed storage for `Map`, `Set`, `WeakMap` and `WeakSet` is enabled by
+default, following upstream's use of indexed collections. The weak backport
+keeps Tilefinch's ephemeron semantics: storage remains stable during marking
+and is compacted after dead-key removal. Strong compaction rebases iterators
+without allocation; a refused growth leaves earlier entries reachable, and
+empty large collections give up their high-water storage without throwing.
+The lab can restore linked strong or weak storage independently with
+`TILEFINCH_JS_COMPACT_MAP_SET=0` or `TILEFINCH_JS_COMPACT_WEAK_MAP_SET=0`.
+`tilefinch-quickjs-compact-map-tests` exercises both formats and the defaults.
+
 Upstream fixes carried individually: `c8ef88981b` (`Atomics.store`
 out-of-bounds value release), `817509a87c` (Unicode script-range allocation
 refusal), `79f58c104c` (truncated BigInt limb release), `5febaaa49f`
@@ -85,6 +95,8 @@ pinned baseline fingerprint, which already contains them.
 | `platform-receiver` | baseline | `JS_MarkPlatformInterfaces`, `JS_MarkPlatformInterface`, `JS_SetPlatformMember`: two object flags mark Web IDL interface prototype objects and their member functions; calling a marked member with a receiver that does not have the member's interface prototype on its chain throws "Illegal invocation" (a 10-bit interface id per prototype and member, taken from the weak reference count's word in the `interface-snapshot` layer's patch, which leaves a 14-bit count with a checked limit; a member several interfaces share takes the nearest interface they inherit from, `JS_SetPlatformMemberOf` marks one for a given interface; the embedder's own code keeps the any-interface check; `JS_MarkPlatformLayer` marks an embedder object as a platform layer, with one more bit from the same word, and a receiver under one passes, call by call, for a member the layer held when marked and still holds). The marking pass also defines each interface prototype's `@@toStringTag`. `JS_SnapshotPlatformInterfaces` records what the interfaces hold, so that a later pass marks only what embedder script added since. | `tilefinch-foundation-tests`, `tilefinch-module-bytecode-tests` |
 | `property-creation` | baseline | Closures get their final shape directly; array spread, ordinary class fields and ordinary descriptor objects take direct paths; function creation fails on a refused `length`, `name` or `prototype`. | `tilefinch-quickjs-property-creation-tests` |
 | `native-calls` | baseline | Calls from bytecode enter a C function without a bytecode frame; integer `charCodeAt`, one-unit `fromCharCode` and `Math.imul` skip general conversions. | `tilefinch-quickjs-native-call-tests` |
+| `number-bitwise` | baseline | Shifts and binary bitwise operators with two Number operands skip generic coercion and BigInt dispatch, keeping the usual modulo conversion. | `tilefinch-quickjs-native-call-tests` |
+| `rotate-right` | baseline | An ordinary call to the exact rotate-right bytecode leaf can return directly for a Number word and integer distance 0–31, after interrupt and stack checks. Opcode-count builds still interpret the leaf. | `tilefinch-quickjs-native-call-tests` |
 | `add-in-place` | baseline | `OP_add` appends in place to a flat string whose only other reference is the local the next opcode overwrites. | `quickjs-oom` |
 | `locale-date-shape` | baseline | `toLocale*String` on dates produce browser en-US shapes, matching the default `Intl.DateTimeFormat`. | `tilefinch-web-conformance-tests` |
 | `required-arguments` | baseline (the field shares the `interface-snapshot` layer's word) | `JS_SetRequiredArguments`: a function's own `length` becomes the fewest arguments a call or construction needs; fewer throws Chrome's Web IDL TypeError ("Failed to execute 'f' on 'Interface': N argument(s) required, but only M present.") after the receiver check, before the function runs. A 4-bit field taken from the weak reference count's word. `JS_SetPromiseOperation` (one more bit from that word): a promise-returning operation's failed receiver check, where an undefined or null receiver fails too, and argument count return a promise rejected with the TypeError instead; a marked async function gets the receiver check. | `tilefinch-web-platform-conformance-tests` |
@@ -145,6 +157,13 @@ pinned baseline fingerprint, which already contains them.
 | `atomics-no-block` | No agent may suspend: `Atomics.wait` checks and converts its arguments, then throws "cannot block in this thread" (the TypeError the specification gives when AgentCanSuspend() is false), and `Atomics.notify`, with nobody waiting, returns 0 after its own checks. Upstream's waiter list, its mutex and condition variables, and `JS_SetCanBlock`, which nothing called, are gone. | `tilefinch-quickjs-atomics-tests` |
 | `bootstrap-unused-locals` | `JS_WRITE_OBJ_STRIP_UNUSED_LOCALS`, which only the bootstrap generator passes: a function whose arguments and locals nothing captures (`var_ref_count` 0: no closure, mapped `arguments` or reference object reads them through a variable reference) and whose table names none of them (compiled with `JS_STRIP_DEBUG`, so without direct eval) is written with no variable table, as a function with no locals is. Nothing reads such a table: the closure, `OP_close_loc`, mapped-arguments and reference paths need a captured local, direct eval needs the names, and the lexical-variable error, the memory census and the free path already accept a missing table. The writer also scans the function's code and keeps the table if any opcode that reaches one of those readers appears (`close_loc`, `make_loc_ref`, `make_arg_ref`, `eval`, `apply_eval`, or `special_object` building mapped `arguments` for declared arguments), so a later engine path that sets one of them without a captured local cannot strip a table it needs. Each realm then holds 12 bytes less per argument and local of such a function; its frame slots are unchanged. The reader refuses ("invalid function variables") a function record whose table length is neither zero nor its argument and local count, or that has no table while `var_ref_count` says a local is captured. Compilation and every other writer are unchanged, so page scripts and their cached bytecode are as before. | `tilefinch-quickjs-unused-locals-tests` |
 | `weak-map-ephemerons` | A WeakMap entry keeps its value only while its key is reachable without it. `gc_scan` defers a live map's object value whose key it has not yet reached, rescans the deferred values whose keys became live until none does (after eight rescans it looks each newly live object up in the maps with deferred records instead, so a chain of keys reached only through values costs time proportional to its length; the maps with deferred records form a list on the runtime), and then lets the rest go without a release (`gc_decref` already discounted them), leaving each entry for the next collection to delete with its key. A value that reaches its own key, directly or through another WeakMap, no longer keeps both alive. Symbol keys, which the collector does not trace, stay live as before. Host builds count the weak records the collector visits (`JS_GetGCWeakRecordVisits`). | `tilefinch-quickjs-interface-snapshot-tests`, `tilefinch-js-responsiveness-tests` |
+
+The final `closure-creation` layer initializes the ordinary inferred
+name/length pair directly when a fresh closure owns the canonical
+descriptor shape, and keeps one dead captured-variable cell for reuse.
+The cell owns no JS value and is discarded on collection, limit changes,
+and a backing-allocation refusal. The property-creation and OOM tests
+cover metadata independence and refusal recovery.
 
 ## Code compiled for size
 

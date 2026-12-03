@@ -85,13 +85,12 @@ ImageRetargetOutcome images_retarget_display_step(
     ImageResources *images, const LayoutDocument *layout,
     BrowserSession *session, size_t generation,
     const ImageRetargetReader *reader);
-/* Whether the table holds a surface the distance rule can change: a large
-   SVG raster, or one released to its markup. */
+/* Whether the table holds a large SVG raster or a distant image yielded
+   to layout, for which the reader's position can trigger restoration. */
 bool images_retarget_distance_candidates(const ImageResources *images);
-/* Before a frame at `reader`: rasterize, at most `limit` of them, the large
-   SVG rasters that are released and painted within reader->near of the
-   viewport, so a scroll that reached one before idle work did pays one
-   rasterization, not one per tile. Returns how many were rasterized. */
+/* Before a frame at `reader`: restore at most `limit` released rasters
+   painted near the viewport, so arriving before idle work costs one
+   restoration per image, not one per tile. */
 size_t images_retarget_restore_near(ImageResources *images,
                                     const LayoutDocument *layout,
                                     BrowserSession *session,
@@ -130,10 +129,12 @@ void images_retarget_release_svg_parses(ImageResources *images);
 
 /* At an owner rebuild boundary, release only unpinned, reproducible pixels.
    Encoded bytes, intrinsic dimensions and aliases remain valid; painting or
-   a later retarget step can restore them. Never call during a paint. */
+   a later retarget step can restore them. SIZE_MAX lets a full rebuild
+   consider all rasters; an additive scan can yield only distant rasters
+   newly admitted at or after first. Never call during a paint. */
 size_t images_reclaim_rebuildable_rasters(ImageResources *images,
                                          BrowserSession *session,
-                                         size_t needed_bytes);
+                                         size_t needed_bytes, size_t first);
 
 /* Page script is about to read the pixels of images->items[index]: decode it
    back to full resolution if it was reduced or released, and pin it there.

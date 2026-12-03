@@ -1446,6 +1446,65 @@ static int test_long_custom_property_values(void)
    friends are undefined and every gradient is invalid. A non-inheriting
    registration sees only the element's own declaration, else its
    initial value; an inheriting one inherits and starts from it. */
+static int test_stylesheet_document_setup_modes(void)
+{
+    static const char html[] =
+        "<style>#probe{width:var(--width)}</style>"
+        "<div id=probe style='width:50px'></div>";
+    static const char headers[] =
+        "content-security-policy: style-src-attr 'none'\n";
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1, 17));
+    CHECK(tilefinch_csp_parse_response_headers(&document.content_security_policy,
+        "https://page.test/", headers, sizeof(headers) - 1, false));
+    DocumentRegisteredProperty *registration =
+        budget_malloc(&budget, sizeof(*registration));
+    CHECK(registration != NULL);
+    *registration = (DocumentRegisteredProperty) {
+        .name = "--width", .initial_value = "37px", .length_syntax = true
+    };
+    document.registered_properties = registration;
+    document.registered_property_count = 1;
+
+    ViewportContext viewport;
+    CHECK(viewport_context_init(&viewport, 320, 200, 480, 272));
+    viewport.screen_width = 512;
+    viewport.screen_height = 320;
+    const size_t baseline = budget.current;
+    for (int deferred = 0; deferred <= 1; deferred++) {
+        bool (*build)(Stylesheet *, Budget *, const PocDocument *,
+                      const ViewportContext *) = deferred
+            ? stylesheet_build_context_deferred : stylesheet_build_context;
+        Stylesheet sheet = {0};
+        /* Refuse the scratch, registration array, and registration text. */
+        for (size_t failure = 0; failure < 3; failure++) {
+            budget_inject_failure_after(&budget, failure);
+            bool built = build(&sheet, &budget, &document, &viewport);
+            budget_clear_failure_injection(&budget);
+            CHECK(!built && budget.current == baseline);
+        }
+        CHECK(build(&sheet, &budget, &document, &viewport));
+        CHECK(sheet.block_inline_style_attributes
+              && sheet.viewport_width == 320 && sheet.viewport_height == 200
+              && sheet.device_width == 512 && sheet.device_height == 320
+              && sheet.document_rules_deferred == (deferred != 0)
+              && sheet.registered_property_count == 1
+              && sheet.api_registrations == registration);
+        lxb_dom_node_t *node = find_id(lxb_dom_interface_node(document.html), "probe");
+        CHECK(node != NULL);
+        ComputedStyle style = style_for_node(&sheet, node, NULL);
+        CHECK(deferred ? !style.has_width : style.width == 37);
+        stylesheet_destroy(&sheet);
+        CHECK(budget.current == baseline);
+    }
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_registered_custom_properties(void)
 {
     static const char css[] =
@@ -9289,7 +9348,10 @@ static int test_focus_has_anchor_scope(void)
         {".menu:has(+ #outside:focus){color:red}", false},
         {".menu:has(~ #outside:focus){color:red}", false},
         {".menu:not(:has(:focus)) .child{color:red}", false},
-        {".menu:has(:is(:focus)){color:red}", false}
+        {".menu:has(:is(:focus)){color:red}", false},
+        {".wrap > .menu:is(:focus-visible,:has(:focus-visible)) + .result{color:red}", true},
+        {".wrap > .menu:not(:is(:focus-visible,:has(:focus-visible))) + .result{color:red}", false},
+        {".menu:is(:focus-visible,:has(+ :focus-visible)){color:red}", false}
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         Budget budget;
@@ -9313,7 +9375,22 @@ static int test_focus_has_anchor_scope(void)
             return 1;
         }
         bool inside_local = style_focus_change_is_local(&sheet, inside);
-        if (i < 4u) CHECK(!inside_local);
+        if (i < 4u || i == 8u) CHECK(!inside_local);
+        if (i == 0u) {
+            /* The carousel-like ancestor must still get a full layout.
+               Its retained-paint probe need not resolve either leaf style
+               after finding that dependency. */
+            ComputedStyle normal = {0}, focused = {0};
+            StyleFocusPseudoTranslation translation;
+            normal.font_size = focused.font_size = 1;
+            CHECK(style_focus_pseudo_change_classify(&sheet, inside, NULL,
+                &normal, &focused, &translation, &inside_local, NULL)
+                == STYLE_FOCUS_CHANGE_UNSAFE && !inside_local
+                && normal.font_size == 1 && focused.font_size == 1);
+            CHECK(style_focus_change_classify(&sheet, inside, NULL,
+                &normal, &focused) == STYLE_FOCUS_CHANGE_UNSAFE
+                && normal.font_size != 1 && focused.font_size != 1);
+        }
         size_t length = 0;
         CHECK(document_attribute(outside, "data-tilefinch-focus", &length) == NULL
             && document_attribute(inside, "data-tilefinch-focus", &length) == NULL);
@@ -9324,8 +9401,76 @@ static int test_focus_has_anchor_scope(void)
     return 0;
 }
 
+static int test_flat_and_nested_declaration_spans(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] =
+        "<!doctype html><div id=flat></div><div id=comment></div>"
+        "<div id=complex class=wide></div>";
+    static const char css[] =
+        "@media(min-width:100px){#flat{color:#123456;width:19px;background:none}"
+        "#comment{color:#123456;/*{*/width:19px;background:none}}"
+        "#complex{width:13px;content:'{';&.wide{width:23px;}color:#654321;}";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 32u)
+        && stylesheet_build(&sheet, &budget, &document, 480)
+        && stylesheet_add_css(&sheet, css, sizeof(css) - 1u));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    ComputedStyle flat = style_for_node(&sheet, find_id(root, "flat"), NULL);
+    ComputedStyle comment = style_for_node(&sheet, find_id(root, "comment"), NULL);
+    ComputedStyle nested = style_for_node(&sheet, find_id(root, "complex"), NULL);
+    CHECK(flat.width == 19 && flat.color == 0x123456
+          && memcmp(&flat, &comment, sizeof(flat)) == 0
+          && nested.width == 23 && nested.color == 0x654321);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static int test_paired_focus_respects_relative_search_limit(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    enum { FILLERS = 4100 };
+    char html[4 * FILLERS + 160] =
+        "<!doctype html><style>.rail:has(:focus){padding:9px}</style>"
+        "<div class=rail><button id=one>One</button>";
+    size_t prefix = strlen(html);
+    for (unsigned i = 0; i < FILLERS; i++) {
+        memcpy(html + prefix, "<br>", 4);
+        prefix += 4;
+    }
+    static const char tail[] = "<button id=two>Two</button></div>";
+    memcpy(html + prefix, tail, sizeof(tail));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html,
+                         prefix + sizeof(tail) - 1u, FILLERS + 32u)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *one = find_id(root, "one"), *two = find_id(root, "two");
+    ComputedStyle normal, focused;
+    StyleFocusPseudoTranslation translation;
+    CHECK(one != NULL && two != NULL
+          && style_focus_pseudo_change_classify(&sheet, one, NULL,
+                &normal, &focused, &translation, NULL, two)
+             == STYLE_FOCUS_CHANGE_UNSAFE);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    CHECK(test_stylesheet_document_setup_modes() == 0);
+    CHECK(test_flat_and_nested_declaration_spans() == 0);
+    CHECK(test_paired_focus_respects_relative_search_limit() == 0);
     if (argc == 2 && strcmp(argv[1], "--attribute-candidates-only") == 0)
         return test_attribute_candidates();
     if (argc == 2 && strcmp(argv[1], "--modern-lookups-only") == 0)

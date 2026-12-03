@@ -118,7 +118,7 @@ target_include_directories(tilefinch_diagnostic_qr
     PUBLIC include
     PRIVATE third_party/qrcodegen)
 if(PSP)
-    target_link_libraries(tilefinch_diagnostic_qr PUBLIC z)
+    target_link_libraries(tilefinch_diagnostic_qr PUBLIC ${TILEFINCH_PSP_ZLIB_LIBRARY})
 else()
     find_package(ZLIB REQUIRED)
     target_link_libraries(tilefinch_diagnostic_qr PUBLIC ZLIB::ZLIB)

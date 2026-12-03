@@ -1331,19 +1331,9 @@ static void gradient_build_lut(const StyleGradient *ramp, uint32_t lut[256])
 }
 
 static void gradient_build_geometry(RenderGradientCacheEntry *entry,
-                                    const DrawCommand *command,
+                                    const RenderGradientBox *command,
                                     const StyleGradient *ramp)
 {
-    DrawCommand local;
-    if (command->type == DRAW_IMAGE) {
-        local = *command;
-        local.x = local.y = 0;
-        if ((draw_command_rotation_quadrants(command) & 1u) != 0) {
-            local.width = command->height;
-            local.height = command->width;
-        }
-        command = &local;
-    }
     if ((ramp->angle & STYLE_GRADIENT_RADIAL) != 0) {
         int width = command->width > 0 ? command->width : 1;
         int height = command->height > 0 ? command->height : 1;
@@ -1427,6 +1417,11 @@ static const RenderGradientCacheEntry *gradient_cached_setup(
     TileCache *cache, const DrawCommand *command, size_t slot,
     const StyleGradient *ramp, RenderGradientCacheEntry *fallback)
 {
+    /* Scroll and positioned paint pass a translated stack copy of the
+       command. Its address identifies neither the command nor its origin.
+       Mask callers already pass their unrotated local box. */
+    RenderGradientBox box = {command->x, command->y,
+                             command->width, command->height};
     if (cache->gradient_cache == NULL) {
         cache->gradient_cache = budget_calloc(
             cache->budget, 1, sizeof(*cache->gradient_cache));
@@ -1435,7 +1430,7 @@ static const RenderGradientCacheEntry *gradient_cached_setup(
         memset(fallback, 0, sizeof(*fallback));
         gradient_build_lut(ramp, fallback->lut);
         fallback->long_color_runs = gradient_lut_has_long_runs(fallback->lut);
-        gradient_build_geometry(fallback, command, ramp);
+        gradient_build_geometry(fallback, &box, ramp);
         cache->gradient_lut_builds++;
         return fallback;
     }
@@ -1443,7 +1438,7 @@ static const RenderGradientCacheEntry *gradient_cached_setup(
     for (size_t i = 0; i < RENDER_GRADIENT_CACHE_ENTRIES; i++) {
         RenderGradientCacheEntry *entry = &cache->gradient_cache->entries[i];
         if (entry->valid && entry->slot == slot
-            && entry->command == command) {
+            && memcmp(&entry->box, &box, sizeof(box)) == 0) {
             entry->last_used = ++cache->gradient_cache->clock;
             cache->gradient_lut_hits++;
             return entry;
@@ -1455,9 +1450,9 @@ static const RenderGradientCacheEntry *gradient_cached_setup(
     }
     gradient_build_lut(ramp, victim->lut);
     victim->long_color_runs = gradient_lut_has_long_runs(victim->lut);
-    gradient_build_geometry(victim, command, ramp);
+    gradient_build_geometry(victim, &box, ramp);
     victim->slot = slot;
-    victim->command = command;
+    victim->box = box;
     victim->valid = true;
     victim->last_used = ++cache->gradient_cache->clock;
     cache->gradient_lut_builds++;
@@ -1670,7 +1665,7 @@ static void image_mask_gradient_prepare(TileCache *cache,
         paint->local.width = command->height;
         paint->local.height = command->width;
     }
-    paint->setup = gradient_cached_setup(cache, command, slot,
+    paint->setup = gradient_cached_setup(cache, &paint->local, slot,
                                          paint->ramp, fallback);
 }
 

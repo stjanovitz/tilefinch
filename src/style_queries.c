@@ -6,6 +6,7 @@
  */
 
 #include "style_budget_category.h"
+#include "style_cache_internal.h"
 #include "style_internal.h"
 
 #include <stdlib.h>
@@ -652,6 +653,80 @@ uint64_t style_container_layout_state_signature(const Stylesheet *sheet)
     return scratch->container_state_count == 0 ? 0 : hash;
 }
 
+static bool query_applies_to_container(const StyleContainerQuery *query,
+                                       const StyleContainerState *state)
+{
+    return (query->name_bit == 0 || (state->name_bits & query->name_bit) != 0)
+        && (query->condition_length == 0
+            || ((!query->needs_block_size || state->type == STYLE_CONTAINER_TYPE_SIZE)
+                && (!query->needs_inline_size
+                    || state->type == STYLE_CONTAINER_TYPE_INLINE_SIZE
+                    || state->type == STYLE_CONTAINER_TYPE_SIZE)));
+}
+
+static bool container_condition_matches(const Stylesheet *sheet,
+    const StyleContainerQuery *query, int width, int height)
+{
+    return style_container_condition_matches(
+        query->condition, query->condition_length, width, height,
+        sheet->viewport_width, sheet->viewport_height);
+}
+
+size_t style_container_geometry_snapshot(
+    const Stylesheet *sheet, StyleContainerGeometry *saved)
+{
+    const StyleResolveScratch *scratch = sheet->resolve_scratch;
+    if (scratch == NULL || scratch->container_states == NULL
+        || scratch->container_state_count > STYLE_CONTAINER_GEOMETRY_LIMIT)
+        return SIZE_MAX;
+    size_t count = 0, expected = scratch->container_state_count;
+    for (size_t i = 0; i < scratch->container_state_capacity && count < expected; i++) {
+        const StyleContainerState *state = &scratch->container_states[i];
+        if (!state->occupied) continue;
+        saved[count++] = (StyleContainerGeometry) {
+            state->node, state->name_bits, state->content_width,
+            state->content_height, state->type
+        };
+    }
+    return count == expected ? count : SIZE_MAX;
+}
+
+bool style_container_geometry_equivalent(
+    const Stylesheet *sheet, const StyleContainerGeometry *saved, size_t count)
+{
+    const StyleResolveScratch *scratch = sheet->resolve_scratch;
+    if (count > STYLE_CONTAINER_GEOMETRY_LIMIT || sheet->container_units_used
+        || sheet->conditional_queries == NULL || scratch == NULL
+        || scratch->container_state_count != count)
+        return false;
+    const StyleConditionalQueries *queries = sheet->conditional_queries;
+    /* Give up rather than parse a large cross product on the input path. */
+    size_t remaining = 128;
+    for (size_t i = 0; i < count; i++) {
+        const StyleContainerGeometry *old = &saved[i];
+        const StyleContainerState *now = container_state_find(sheet, old->node);
+        if (now == NULL || now->name_bits != old->names || now->type != old->type)
+            return false;
+        if (now->content_width == old->width && now->content_height == old->height)
+            continue;
+        /* Same members, types and names means every selector still chooses
+           the same nearest eligible ancestor in the unchanged DOM. Check
+           all its possible conditions, including ones answered by warm
+           caches rather than looked up during this pass. */
+        for (size_t q = 0; q < queries->query_count; q++) {
+            const StyleContainerQuery *query = &queries->queries[q];
+            if (query->condition_length == 0 || !query_applies_to_container(query, now))
+                continue;
+            if (remaining-- == 0
+                || container_condition_matches(sheet, query, old->width, old->height)
+                   != container_condition_matches(
+                       sheet, query, now->content_width, now->content_height))
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool query_matches_one(const Stylesheet *sheet, uint8_t query_id,
                               const StyleContainerQuery *query,
                               lxb_dom_node_t *node)
@@ -662,24 +737,15 @@ static bool query_matches_one(const Stylesheet *sheet, uint8_t query_id,
          ancestor = ancestor->parent) {
         if (ancestor->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         StyleContainerState *state = container_state_find(sheet, ancestor);
-        if (state == NULL) continue;
-        if (query->name_bit != 0
-            && (state->name_bits & query->name_bit) == 0) continue;
+        if (state == NULL || !query_applies_to_container(query, state)) continue;
         if (query->condition_length == 0) return true;
-        if (query->needs_block_size
-            && state->type != STYLE_CONTAINER_TYPE_SIZE) continue;
-        if (query->needs_inline_size
-            && state->type != STYLE_CONTAINER_TYPE_INLINE_SIZE
-            && state->type != STYLE_CONTAINER_TYPE_SIZE) continue;
         /* Container selection stops at the first eligible ancestor even
            when its query evaluates false. */
         uint64_t bit = UINT64_C(1) << (query_id - 1u);
         if ((state->conditions_evaluated & bit) != 0)
             return (state->conditions_matched & bit) != 0;
-        bool matched = style_container_condition_matches(
-            query->condition, query->condition_length,
-            state->content_width, state->content_height,
-            sheet->viewport_width, sheet->viewport_height);
+        bool matched = container_condition_matches(
+            sheet, query, state->content_width, state->content_height);
         state->conditions_evaluated |= bit;
         if (matched) state->conditions_matched |= bit;
         return matched;

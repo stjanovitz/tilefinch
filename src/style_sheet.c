@@ -20,6 +20,7 @@
 #include "tilefinch/platform.h"
 #include "tilefinch/url.h"
 #include "diagnostic_trace.h"
+#include "tilefinch_compiler.h"
 
 #define STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES 256u
 /* The getComputedStyle lease is retained for the page's lifetime, unlike
@@ -3216,9 +3217,9 @@ static bool stylesheet_initialize(
     return sheet->resolve_scratch != NULL;
 }
 
-bool stylesheet_build_context(Stylesheet *sheet, Budget *budget,
-                              const PocDocument *document,
-                              const ViewportContext *viewport)
+static TILEFINCH_OUT_OF_LINE bool stylesheet_initialize_document(
+    Stylesheet *sheet, Budget *budget, const PocDocument *document,
+    const ViewportContext *viewport, bool defer_document_rules)
 {
     if (sheet == NULL || budget == NULL || document == NULL
         || document->html == NULL || viewport == NULL
@@ -3238,6 +3239,7 @@ bool stylesheet_build_context(Stylesheet *sheet, Budget *budget,
     sheet->font_text_pages = document->font_text_pages;
     sheet->api_registrations = document->registered_properties;
     sheet->noscript_images = document->noscript_images;
+    sheet->document_rules_deferred = defer_document_rules;
     for (const DocumentRegisteredProperty *property = document->registered_properties;
          property != NULL; property = property->next) {
         if (!stylesheet_register_api_property(sheet, property)) {
@@ -3245,6 +3247,15 @@ bool stylesheet_build_context(Stylesheet *sheet, Budget *budget,
             return false;
         }
     }
+    return true;
+}
+
+bool stylesheet_build_context(Stylesheet *sheet, Budget *budget,
+                              const PocDocument *document,
+                              const ViewportContext *viewport)
+{
+    if (!stylesheet_initialize_document(sheet, budget, document, viewport,
+                                        false)) return false;
     lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
     StyleCssParseContext parse = {
         .sheet = sheet,
@@ -3271,33 +3282,8 @@ bool stylesheet_build_context_deferred(
     Stylesheet *sheet, Budget *budget, const PocDocument *document,
     const ViewportContext *viewport)
 {
-    if (sheet == NULL || budget == NULL || document == NULL
-        || document->html == NULL || viewport == NULL
-        || viewport->css_width <= 0 || viewport->css_height <= 0) return false;
-    if (!stylesheet_initialize(
-            sheet, budget, viewport->css_width, viewport->css_height,
-            viewport->screen_width > 0
-                ? viewport->screen_width : viewport->device_width,
-            viewport->screen_height > 0
-                ? viewport->screen_height : viewport->device_height)) {
-        return false;
-    }
-    sheet->block_inline_style_attributes =
-        !tilefinch_csp_allows_style_attribute(
-            &document->content_security_policy);
-    sheet->noscript_rendered = document->noscript_rendered;
-    sheet->font_text_pages = document->font_text_pages;
-    sheet->api_registrations = document->registered_properties;
-    sheet->noscript_images = document->noscript_images;
-    sheet->document_rules_deferred = true;
-    for (const DocumentRegisteredProperty *property = document->registered_properties;
-         property != NULL; property = property->next) {
-        if (!stylesheet_register_api_property(sheet, property)) {
-            stylesheet_destroy(sheet);
-            return false;
-        }
-    }
-    return true;
+    return stylesheet_initialize_document(sheet, budget, document, viewport,
+                                          true);
 }
 
 bool stylesheet_reset_document_rules(Stylesheet *sheet)
@@ -4868,6 +4854,8 @@ static unsigned stylesheet_trailing_user_order(const Stylesheet *sheet,
 }
 
 static uint64_t stylesheet_head_fixed_signature(const Stylesheet *sheet);
+static uint64_t stylesheet_parse_context_with_text_count(
+    const Stylesheet *sheet, size_t generated_text_count);
 
 bool stylesheet_append_sources_tracked(
     Stylesheet *sheet, StylesheetSourceAppender append, void *opaque,
@@ -4893,6 +4881,7 @@ bool stylesheet_append_sources_tracked(
         old_orders[i] = sheet->rules[i].order * 2u
             + (sheet->rules[i].important ? 1u : 0u);
     }
+    size_t old_generated_text = sheet->generated_text_count;
     uint64_t signature_before = stylesheet_parse_context_signature(sheet);
     uint64_t fixed_before = stylesheet_head_fixed_signature(sheet);
     unsigned tail_start = sheet->next_order;
@@ -4904,6 +4893,13 @@ bool stylesheet_append_sources_tracked(
     result->old_count = old_count;
     result->context_changed =
         stylesheet_parse_context_signature(sheet) != signature_before;
+    /* Old generated text IDs and their strings are append-only. A new
+       string affects the source-order compilation key but can't change an
+       existing computed value. All other context differences stay wide. */
+    result->local_context = !result->context_changed
+        || (sheet->generated_text_count > old_generated_text
+            && stylesheet_parse_context_with_text_count(sheet, old_generated_text)
+                 == signature_before);
     result->cascade_unchanged = sheet->count == old_count
         && !result->context_changed
         && stylesheet_head_fixed_signature(sheet) == fixed_before;
@@ -5559,7 +5555,8 @@ static uint64_t stylesheet_signature_container_queries(
     return hash;
 }
 
-uint64_t stylesheet_parse_context_signature(const Stylesheet *sheet)
+static uint64_t stylesheet_parse_context_with_text_count(
+    const Stylesheet *sheet, size_t generated_text_count)
 {
     if (sheet == NULL) return 0;
     uint64_t hash = UINT64_C(1469598103934665603);
@@ -5606,8 +5603,7 @@ uint64_t stylesheet_parse_context_signature(const Stylesheet *sheet)
     hash = stylesheet_signature_bytes(
         hash, &sheet->image_url_count, sizeof(sheet->image_url_count));
     hash = stylesheet_signature_bytes(
-        hash, &sheet->generated_text_count,
-        sizeof(sheet->generated_text_count));
+        hash, &generated_text_count, sizeof(generated_text_count));
     hash = stylesheet_signature_bytes(
         hash, &sheet->counter_operation_set_count,
         sizeof(sheet->counter_operation_set_count));
@@ -5662,6 +5658,12 @@ uint64_t stylesheet_parse_context_signature(const Stylesheet *sheet)
         }
     }
     return hash;
+}
+
+uint64_t stylesheet_parse_context_signature(const Stylesheet *sheet)
+{
+    return stylesheet_parse_context_with_text_count(
+        sheet, sheet == NULL ? 0 : sheet->generated_text_count);
 }
 
 /* What a head mark cannot cut back: root variables (rewritten in place),

@@ -216,7 +216,9 @@
         duration = 0,
         delay = 0,
         iterations = 1,
+        exactIterations = true,
         infinite = false,
+        forwardFill = false,
         direction = "normal",
         easing = "ease";
       const shorthand = firstListItem(declarations.get("animation"));
@@ -233,7 +235,9 @@
               name = "";
               duration = delay = 0;
               iterations = 1;
+              exactIterations = true;
               infinite = false;
+              forwardFill = false;
               direction = "normal";
               easing = "ease";
               break;
@@ -250,11 +254,17 @@
             iterations = ITERATION_LIMIT;
             infinite = true;
           }
-          else if (/^\d+(?:\.\d+)?$/.test(token))
+          else if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(token)) {
+            const count = Number(token);
+            exactIterations =
+              Number.isInteger(count) && count > 0 && count <= ITERATION_LIMIT;
             iterations = Math.max(
               1,
-              Math.min(ITERATION_LIMIT, Math.ceil(Number(token))),
+              Math.min(ITERATION_LIMIT, Math.ceil(count)),
             );
+          }
+          else if (token === "forwards" || token === "both")
+            forwardFill = true;
           else if (
             ["normal", "reverse", "alternate", "alternate-reverse"].includes(
               token,
@@ -293,6 +303,9 @@
       );
       if (authoredIterations) {
         infinite = authoredIterations === "infinite";
+        const count = Number(authoredIterations);
+        exactIterations =
+          Number.isInteger(count) && count > 0 && count <= ITERATION_LIMIT;
         iterations =
           infinite ? ITERATION_LIMIT : Math.max(
                 1,
@@ -304,6 +317,10 @@
       }
       if (declarations.has("animation-direction"))
         direction = firstListItem(declarations.get("animation-direction"));
+      if (declarations.has("animation-fill-mode")) {
+        const fill = firstListItem(declarations.get("animation-fill-mode"));
+        forwardFill = fill === "forwards" || fill === "both";
+      }
       const authoredTiming = declarations.get("animation-timing-function");
       if (authoredTiming && !VAR_REFERENCE.test(authoredTiming))
         easing = timingListFirst(authoredTiming) ?? easing;
@@ -320,6 +337,8 @@
             delay,
             iterations,
             infinite,
+            /* A rounded or clamped count cannot establish a terminal keyframe. */
+            forwardFill: forwardFill && exactIterations,
             direction,
             easing,
             scrollLinked,
@@ -558,6 +577,13 @@
     },
     stopAnimation = (element, state, cancelled) => {
       state.animation?.cancel();
+      for (const [name, value, priority, installed] of state.staticStyles || []) {
+        const style = element.style;
+        if (style.getPropertyValue(name) !== installed ||
+            style.getPropertyPriority(name) !== "important") continue;
+        if (value) style.setProperty(name, value, priority);
+        else style.removeProperty(name);
+      }
       lifecycleStates.delete(state);
       if (cancelled && !state.ended)
         dispatchAnimationEvent(
@@ -570,11 +596,27 @@
       active.delete(element);
       armLifecycleTimer();
     },
+    keepsStaticEnd = (config) =>
+      config.forwardFill && !config.infinite && !config.scrollLinked,
     staticFrame = (frames, config) => {
       const reverse =
         config.direction === "reverse" ||
         (config.direction === "alternate" && config.iterations % 2 === 0) ||
         (config.direction === "alternate-reverse" && config.iterations % 2);
+      /* A finite forwards-filled exit should dismiss an overlay, not keep
+         it on screen forever. Keep the visible fallback for loop effects
+         and animations that do not explicitly retain their end state. */
+      if (keepsStaticEnd(config)) {
+        const offset = reverse ? 0 : 1;
+        let endpoint;
+        /* Missing endpoints keep the underlying style. At a repeated
+           offset, later declarations override earlier ones per property. */
+        for (const keyframe of frames) {
+          if (keyframe.offset === offset)
+            endpoint = endpoint ? { ...endpoint, ...keyframe } : keyframe;
+        }
+        return endpoint;
+      }
       let frame = frames[reverse ? 0 : frames.length - 1];
       const hidden = (candidate) =>
         String(candidate?.opacity || "") === "0" ||
@@ -586,18 +628,29 @@
       return frame;
     },
     applyStaticFrame = (element, frames, config, signature) => {
-      const frame = staticFrame(frames, config);
-      if (!frame) return;
-      for (const property of ["opacity", "visibility", "display"]) {
-        if (frame[property] !== undefined)
-          element.style.setProperty(property, frame[property], "important");
+      /* An implicit endpoint needs no overrides, but still has a lifecycle. */
+      const frame = staticFrame(frames, config) ?? {};
+      const style = element.style, staticStyles = [];
+      const apply = (name, next) => {
+        if (next === undefined) return;
+        const value = style.getPropertyValue(name),
+          priority = style.getPropertyPriority(name);
+        if (priority === "important") return;
+        style.setProperty(name, next, "important");
+        const installed = style.getPropertyValue(name);
+        if (installed && style.getPropertyPriority(name) === "important")
+          staticStyles.push([name, value, priority, installed]);
+      };
+      for (const name of ["opacity", "visibility", "display"])
+        apply(name, frame[name]);
+      if (keepsStaticEnd(config)) {
+        /* Opacity by itself leaves the element hit-testable. Retain the
+           authored collapse/stacking, without running geometry per frame. */
+        for (const name of ["height", "bottom", "z-index", "pointer-events"])
+          apply(name, frame[name]);
       }
-      if (config.scrollLinked) {
-        element.style.setProperty("transform", "none", "important");
-      } else if (frame.transform !== undefined) {
-        element.style.setProperty("transform", frame.transform, "important");
-      }
-      const state = { animation: null, config, signature, static: true };
+      apply("transform", config.scrollLinked ? "none" : frame.transform);
+      const state = { animation: null, config, signature, staticStyles };
       applied.set(element, state);
       active.add(element);
       startLifecycle(element, state);
@@ -854,7 +907,11 @@
       }
       for (const [element, config] of candidates) {
         const frames = candidateFrames.get(element);
-        if (!frames || frames.length < 2) continue;
+        const previous = applied.get(element);
+        if (!frames || frames.length < 2) {
+          if (previous) stopAnimation(element, previous, true);
+          continue;
+        }
         const signature =
           config.name +
           ":" +
@@ -866,6 +923,8 @@
           ":" +
           config.infinite +
           ":" +
+          config.forwardFill +
+          ":" +
           config.direction +
           ":" +
           config.easing +
@@ -873,7 +932,6 @@
           config.scrollLinked +
           ":" +
           JSON.stringify(frames);
-        const previous = applied.get(element);
         if (previous?.signature === signature) continue;
         if (previous) stopAnimation(element, previous, true);
         if (reducedMotion) {

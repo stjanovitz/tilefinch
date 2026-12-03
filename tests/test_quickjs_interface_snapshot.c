@@ -1585,11 +1585,12 @@ static JSValue js_weak_visits(JSContext *context, JSValueConst this_value,
    field), resolves one link per rescan of the deferred records unless the
    collector looks keys up as they become live. One collection must visit
    a number of weak records proportional to the list, not to its square. */
-static int test_weak_map_ephemeron_work(void)
+static int test_weak_map_ephemeron_work(bool compact)
 {
     JSRuntime *runtime;
     JSContext *context = open_realm(&runtime);
     CHECK(context != NULL);
+    JS_SetCompactWeakMapSet(runtime, compact);
     JSValue global = JS_GetGlobalObject(context);
     JS_SetPropertyStr(context, global, "weakVisits",
                       JS_NewCFunction(context, js_weak_visits, "weakVisits", 0));
@@ -1899,7 +1900,8 @@ int main(void)
     failed |= test_weak_map_ephemerons();
     failed |= test_weak_map_ephemeron_chains();
 #ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
-    failed |= test_weak_map_ephemeron_work();
+    failed |= test_weak_map_ephemeron_work(false);
+    failed |= test_weak_map_ephemeron_work(true);
 #endif
     failed |= test_author_code_running();
 #if !defined(__PSP__)

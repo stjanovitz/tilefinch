@@ -123,7 +123,8 @@ uint8_t style_subject_attribute_bits(lxb_dom_node_t *node)
 {
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || node->ns != LXB_NS_HTML) return UINT8_MAX;
-    uint8_t bits = node == style_focus_override.node
+    uint8_t bits = (node == style_focus_override.node
+                    || node == style_focus_override.peer)
         ? style_attribute_bit((const unsigned char *) STYLE_FOCUS_MARKER) : 0;
     unsigned count = 0;
     for (lxb_dom_attr_t *attr = lxb_dom_interface_element(node)->first_attr;
@@ -150,12 +151,14 @@ StyleFocusOverride style_focus_override_swap(StyleFocusOverride next)
    attribute `name` (the focus marker), -1 when the DOM does. Out of line:
    the matcher's call sites keep only the element compare. */
 static TILEFINCH_OUT_OF_LINE int style_focus_override_attribute(
-    const char *name, size_t length)
+    const lxb_dom_node_t *node, const char *name, size_t length)
 {
+    bool primary = node == style_focus_override.node;
+    if (!primary && node != style_focus_override.peer) return -1;
     if (length == SIZE_MAX) length = strlen(name);
     if (length != sizeof(STYLE_FOCUS_MARKER) - 1u
         || !span_case_equal(name, length, STYLE_FOCUS_MARKER)) return -1;
-    return style_focus_override.focused ? 1 : 0;
+    return primary == style_focus_override.focused ? 1 : 0;
 }
 
 /* lxb_dom_element_has_attribute on an element, seen through the override.
@@ -164,8 +167,8 @@ static TILEFINCH_OUT_OF_LINE int style_focus_override_attribute(
 static inline __attribute__((always_inline)) bool style_element_has_attribute(
     lxb_dom_node_t *node, const lxb_char_t *name, size_t length)
 {
-    if (__builtin_expect(node == style_focus_override.node, 0)) {
-        int decided = style_focus_override_attribute((const char *) name,
+    if (__builtin_expect(style_focus_override.node != NULL, 0)) {
+        int decided = style_focus_override_attribute(node, (const char *) name,
                                                      length);
         if (decided >= 0) return decided != 0;
     }
@@ -179,8 +182,8 @@ static inline __attribute__((always_inline)) const char *
 style_element_attribute(lxb_dom_node_t *node, const char *name,
                         size_t *length)
 {
-    if (__builtin_expect(node == style_focus_override.node, 0)) {
-        int decided = style_focus_override_attribute(name, SIZE_MAX);
+    if (__builtin_expect(style_focus_override.node != NULL, 0)) {
+        int decided = style_focus_override_attribute(node, name, SIZE_MAX);
         if (decided >= 0) {
             if (length != NULL) *length = 0;
             return decided != 0 ? "" : NULL;
@@ -1192,8 +1195,6 @@ typedef struct {
     bool exhausted;
 } RelativeSelectorWalk;
 
-#define STYLE_RELATIVE_SELECTOR_VISIT_LIMIT 4096u
-#define STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT 64u
 
 void style_relative_selector_cache_begin(Stylesheet *sheet)
 {

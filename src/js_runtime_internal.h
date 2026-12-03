@@ -653,6 +653,8 @@ typedef struct {
     uint8_t *pixels;
 } DomBridgeCanvasStore;
 
+enum { BRIDGE_MUTATION_KEEPS_IMAGES = 1u, BRIDGE_MUTATION_FOCUS_EDGE = 2u };
+
 typedef struct DomBridge {
     PocDocument *document;
     Budget *budget;
@@ -690,8 +692,8 @@ typedef struct DomBridge {
        http-equiv/content changed): navigation looks for a declarative
        refresh again (script_runtime_take_refresh_meta_mutation). */
     bool refresh_meta_mutated;
-    /* The write being journaled is ScriptMutationRecord.keeps_images. */
-    bool mutation_keeps_images;
+    /* Transient facts about the single write being journaled. */
+    uint8_t mutation_hints;
     /* Native URL publication precedes advisory same-document callbacks.  A
        generation lets the Location facade detect and repair a callback/OOM
        split without allocating a URL string on ordinary property reads. */
@@ -1686,6 +1688,7 @@ struct ScriptRuntime {
     size_t image_load_state_capacity;
     size_t image_load_pending;
     struct ScriptImagePreloads *image_preloads;
+    size_t maximum_detached_image_bytes;
     struct ScriptImageDecodeTickets *image_decode_tickets;
     /* Created lazily as a private callable, never published to page script. */
     JSValue media_update;
@@ -2189,7 +2192,7 @@ const ImageResource *js_rt_image_preload_find(DomBridge *bridge,
                                              const lxb_dom_node_t *node);
 ImageResources *js_rt_image_preload_resources(DomBridge *bridge);
 /* Before pinning js_rt_image_preload_resources(bridge)->items[index]. */
-void js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index);
+bool js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index, size_t full_bytes);
 int js_rt_image_preload_status(DomBridge *bridge, const lxb_dom_node_t *node);
 /* Whether the page was told `node`'s current source loaded, or is about to be,
    and the natural size it reported: an image's load outlives its table entry,
@@ -2762,6 +2765,8 @@ JSValue js_dom_get_text_prefix(JSContext *context,
 JSValue js_dom_get_style_attribute_prefix(
     JSContext *context, JSValueConst this_value,
     int argc, JSValueConst *argv);
+JSValue js_dom_inline_motion_hint(JSContext *context, JSValueConst this_value,
+                                  int argc, JSValueConst *argv);
 JSValue js_dom_insert_before(JSContext *context,
                              JSValueConst this_value,
                              int argc, JSValueConst *argv);

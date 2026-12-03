@@ -40,6 +40,68 @@ static void capture_warning(
     snprintf(capture->key, sizeof(capture->key), "%s", key);
 }
 
+static int test_linked_collections_selector(void)
+{
+    char path[] = "/tmp/tilefinch-boot-collections-XXXXXX";
+    int descriptor = mkstemp(path);
+    CHECK(descriptor >= 0 && close(descriptor) == 0);
+    PspBootConfig config;
+    psp_boot_config_defaults(&config);
+    CHECK(config.validation_linked_collections == 0);
+    for (long mask = 0; mask <= 3; mask++) {
+        FILE *file = fopen(path, "wb");
+        CHECK(file != NULL);
+        CHECK(fprintf(file, "validation_linked_collections=%ld\n", mask) > 0);
+        CHECK(fclose(file) == 0);
+        CHECK(psp_boot_config_load(&config, path, NULL, NULL));
+        CHECK(config.validation_linked_collections == mask);
+        CHECK(psp_boot_config_validate(&config, NULL));
+        CHECK(psp_boot_config_automated(&config) == (mask != 0));
+        psp_boot_config_disable_automation(&config);
+        CHECK(config.validation_linked_collections == 0);
+    }
+    FILE *file = fopen(path, "wb");
+    CHECK(file != NULL);
+    CHECK(fputs("validation_linked_collections=1junk\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(!psp_boot_config_load(&config, path, NULL, NULL));
+    CHECK(unlink(path) == 0);
+    return 0;
+}
+
+static int test_first_audio_window_selector(void)
+{
+    PspBootConfig config;
+    psp_boot_config_defaults(&config);
+    CHECK(config.validation_media_full_audio_window == 1);
+    CHECK(!psp_boot_config_automated(&config));
+
+    char path[] = "/tmp/tilefinch-boot-audio-window-XXXXXX";
+    int descriptor = mkstemp(path);
+    CHECK(descriptor >= 0 && close(descriptor) == 0);
+    for (long full = 0; full <= 1; full++) {
+        FILE *file = fopen(path, "wb");
+        CHECK(file != NULL);
+        CHECK(fprintf(file, "validation_media_full_audio_window=%ld\n", full) > 0);
+        CHECK(fclose(file) == 0);
+        CHECK(psp_boot_config_load(&config, path, NULL, NULL));
+        CHECK(config.validation_media_full_audio_window == full);
+        CHECK(psp_boot_config_validate(&config, NULL));
+        CHECK(psp_boot_config_automated(&config) == (full == 0));
+        psp_boot_config_disable_automation(&config);
+        CHECK(config.validation_media_full_audio_window == 1);
+    }
+
+    FILE *file = fopen(path, "wb");
+    CHECK(file != NULL);
+    CHECK(fputs("validation_media_full_audio_window=off\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    CHECK(!psp_boot_config_load(&config, path, NULL, NULL));
+    CHECK(config.validation_media_full_audio_window == 1);
+    CHECK(unlink(path) == 0);
+    return 0;
+}
+
 static int test_game_audio_reference_selector(void)
 {
     char path[] = "/tmp/tilefinch-boot-audio-slots-XXXXXX";
@@ -724,6 +786,8 @@ int main(int argc, char **argv)
     CHECK(test_defaults_match_shared_app_profile() == 0);
     CHECK(test_script_heap_profiles() == 0);
     CHECK(test_game_audio_reference_selector() == 0);
+    CHECK(test_linked_collections_selector() == 0);
+    CHECK(test_first_audio_window_selector() == 0);
     CHECK(test_app_heap_key() == 0);
     CHECK(test_retired_decoder_spellings_boot() == 0);
     CHECK(test_file_kb_migration() == 0);

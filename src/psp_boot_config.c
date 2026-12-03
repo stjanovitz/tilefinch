@@ -49,6 +49,7 @@ void psp_boot_config_defaults(PspBootConfig *config)
     /* Two thirds, which is where the fraction was hardcoded. */
     config->validation_media_seek_permille = 667;
     config->validation_media_stability_seconds = 120;
+    config->validation_media_full_audio_window = 1;
     config->validation_js_profile = 1;
     config->validation_script_split = 2;
     config->validation_gc_pacing = 1;
@@ -122,6 +123,7 @@ bool psp_boot_config_automated(const PspBootConfig *config)
         || config->validation_script_split != 2
         || config->validation_execution_census != 0
         || config->validation_gc_pacing != 1
+        || config->validation_linked_collections != 0
         || config->trace_ignore_request_body != 0
         || config->trace_volatile_uuids != 0
         || config->trace_replay_pump_us != 0
@@ -147,6 +149,7 @@ bool psp_boot_config_automated(const PspBootConfig *config)
         || config->validation_playback_ab != 0
         || config->validation_swdec_present != 0
         || config->validation_media_range_probe != 0
+        || config->validation_media_full_audio_window != 1
         || config->validation_update_auto != 0
         || config->validation_update_url[0] != '\0'
         || config->input_script[0] != '\0'
@@ -176,6 +179,7 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     config->validation_script_split = 2;
     config->validation_execution_census = 0;
     config->validation_gc_pacing = 1;
+    config->validation_linked_collections = 0;
     config->trace_ignore_request_body = 0;
     config->trace_volatile_uuids = 0;
     config->trace_replay_pump_us = 0;
@@ -201,6 +205,7 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     config->validation_playback_ab = 0;
     config->validation_swdec_present = 0;
     config->validation_media_range_probe = 0;
+    config->validation_media_full_audio_window = 1;
     config->validation_update_auto = 0;
     config->validation_update_url[0] = '\0';
     config->input_script[0] = '\0';
@@ -384,6 +389,14 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded.validation_script_split = atol(value);
         } else if (strcmp(line, "validation_gc_pacing") == 0) {
             loaded.validation_gc_pacing = atol(value);
+        } else if (strcmp(line, "validation_linked_collections") == 0) {
+            if (value[0] < '0' || value[0] > '3' || value[1] != '\0') {
+                if (warning != NULL)
+                    warning(warning_context, path, line_number, line);
+                complete = false;
+                break;
+            }
+            loaded.validation_linked_collections = value[0] - '0';
         } else if (strcmp(line, "validation_execution_census") == 0) {
             loaded.validation_execution_census = atol(value);
         } else if (strcmp(line, "validation_cancel_after_ms") == 0) {
@@ -434,6 +447,14 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded.validation_swdec_present = atol(value);
         } else if (strcmp(line, "validation_media_range_probe") == 0) {
             loaded.validation_media_range_probe = atol(value);
+        } else if (strcmp(line, "validation_media_full_audio_window") == 0) {
+            if ((value[0] != '0' && value[0] != '1') || value[1] != '\0') {
+                if (warning != NULL)
+                    warning(warning_context, path, line_number, line);
+                complete = false;
+                break;
+            }
+            loaded.validation_media_full_audio_window = value[0] - '0';
         } else if (strcmp(line, "validation_update_auto") == 0) {
             loaded.validation_update_auto = atol(value);
         } else if (strcmp(line, "validation_update_url") == 0) {
@@ -912,6 +933,9 @@ bool psp_boot_config_validate(
     REQUIRE_CONFIG(
         config->validation_gc_pacing == 0 || config->validation_gc_pacing == 1,
         "validation_gc_pacing");
+    REQUIRE_CONFIG(config->validation_linked_collections >= 0
+               && config->validation_linked_collections <= 3,
+               "validation_linked_collections");
     REQUIRE_CONFIG(config->validation_execution_census >= 0
                && config->validation_execution_census <= 2,
                "validation_execution_census");
@@ -950,6 +974,10 @@ bool psp_boot_config_validate(
         config->validation_media_range_probe == 0
             || config->validation_media_range_probe == 1,
         "validation_media_range_probe");
+    REQUIRE_CONFIG(
+        config->validation_media_full_audio_window == 0
+            || config->validation_media_full_audio_window == 1,
+        "validation_media_full_audio_window");
     REQUIRE_CONFIG(
         config->validation_update_auto == 0
             || config->validation_update_auto == 1,

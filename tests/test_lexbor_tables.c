@@ -5,12 +5,15 @@
 #include <string.h>
 #include <time.h>
 #include <lexbor/core/sbst.h>
+#include <lexbor/dom/interfaces/document_type.h>
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/html/html.h>
 #include <lexbor/html/interface.h>
 #include <lexbor/html/interfaces/document.h>
 #include <lexbor/html/interfaces/element.h>
+#include <lexbor/html/parser.h>
 #include <lexbor/html/tokenizer.h>
+#include <lexbor/html/tokenizer/error.h>
 #define LXB_HTML_INTERFACE_RES_CONSTRUCTORS
 #define LXB_HTML_INTERFACE_RES_DESTRUCTOR
 #include <lexbor/html/interface_res.h>
@@ -28,6 +31,172 @@ typedef lexbor_sbst_entry_static_t lxb_html_entity_entry_t;
 #define CAPACITY (1024u * 1024u)
 static char markup[CAPACITY], expected[CAPACITY];
 static size_t markup_length, expected_length, entity_count;
+
+static void *refuse_growth(void *ptr, size_t size)
+{
+    (void) ptr;
+    (void) size;
+    return NULL;
+}
+
+static void check_tokenizer_growth(void)
+{
+    enum { CAP = 32768, USED = 193 };
+    lxb_html_tokenizer_t tokenizer = {0};
+    tokenizer.start = lexbor_malloc(CAP);
+    assert(tokenizer.start);
+    memset(tokenizer.start, 'x', USED);
+    tokenizer.pos = tokenizer.start + USED;
+    tokenizer.end = tokenizer.start + CAP;
+    lxb_char_t *original = tokenizer.start;
+
+    assert(lxb_html_tokenizer_temp_realloc(&tokenizer, SIZE_MAX)
+           == LXB_STATUS_ERROR_OVERFLOW);
+    assert(lexbor_memory_setup(malloc, refuse_growth, calloc, free)
+           == LXB_STATUS_OK);
+    assert(lxb_html_tokenizer_temp_realloc(&tokenizer, 1)
+           == LXB_STATUS_ERROR_MEMORY_ALLOCATION);
+    assert(tokenizer.start == original && tokenizer.pos == original + USED
+           && tokenizer.end == original + CAP);
+    assert(lexbor_memory_setup(malloc, realloc, calloc, free) == LXB_STATUS_OK);
+
+    tokenizer.status = LXB_STATUS_OK;
+    assert(lxb_html_tokenizer_temp_realloc(&tokenizer, 1) == LXB_STATUS_OK);
+    assert(tokenizer.pos == tokenizer.start + USED
+           && tokenizer.end == tokenizer.start + CAP + CAP / 4);
+    for (size_t i = 0; i < USED; i++) assert(tokenizer.start[i] == 'x');
+    lexbor_free(tokenizer.start);
+}
+
+static void check_doctype_identifiers(void)
+{
+    static const struct {
+        const char *html;
+        size_t length;
+        const char *public_id, *system_id;
+        lxb_html_tokenizer_error_id_t error;
+        lxb_dom_document_cmode_t mode;
+    } cases[] = {
+#define DOCTYPE_CASE(html_, public_, system_, error_, mode_)               \
+        {html_, sizeof(html_) - 1, public_, system_,                       \
+         LXB_HTML_TOKENIZER_ERROR_##error_, LXB_DOM_DOCUMENT_CMODE_##mode_}
+        DOCTYPE_CASE("<!doctype html PUBLIC \"pub'lic\r\nx\" 'sys\"tem\rZ'><p>text",
+                     "pub'lic\nx", "sys\"tem\nZ", LAST_ENTRY, NO_QUIRKS),
+        DOCTYPE_CASE("<!doctype html PUBLIC 'pub\"lic\rX' \"sys'tem\r\nY\"><p>text",
+                     "pub\"lic\nX", "sys'tem\nY", LAST_ENTRY, NO_QUIRKS),
+        DOCTYPE_CASE("<!doctype html SYSTEM 'A\0B'><p>text", "", "A\xef\xbf\xbd" "B",
+                     UNNUCH, NO_QUIRKS),
+        DOCTYPE_CASE("<!doctype html PUBLIC \"pub><p>text", "pub", "",
+                     ABDOPUID, QUIRKS),
+        DOCTYPE_CASE("<!doctype html SYSTEM 'sys><p>text", "", "sys",
+                     ABDOSYID, QUIRKS),
+        DOCTYPE_CASE("<!doctype html PUBLIC '", "", "", EOINDO, QUIRKS),
+#undef DOCTYPE_CASE
+    };
+    lxb_html_parser_t *parser = lxb_html_parser_create();
+    assert(parser && lxb_html_parser_init(parser) == LXB_STATUS_OK);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const lxb_char_t *html = (const lxb_char_t *)cases[i].html;
+        const size_t length = cases[i].length;
+        /* Split at every boundary in or after the quoted state. Keyword
+           recognition (including splits inside PUBLIC/SYSTEM) is separate. */
+        const char *quote = strpbrk(cases[i].html, "\"'");
+        assert(quote);
+        size_t quoted = (size_t)(quote - cases[i].html);
+        for (size_t split = 0; split <= length; split++) {
+            if (split != 0 && split < quoted) continue;
+            lxb_html_document_t *doc = lxb_html_parse_chunk_begin(parser);
+            assert(doc);
+            if (split) {
+                assert(lxb_html_parse_chunk_process(parser, html, split)
+                       == LXB_STATUS_OK);
+            }
+            if (split < length) {
+                assert(lxb_html_parse_chunk_process(parser, html + split,
+                                                    length - split)
+                       == LXB_STATUS_OK);
+            }
+            assert(lxb_html_parse_chunk_end(parser) == LXB_STATUS_OK);
+            assert(doc->dom_document.compat_mode == cases[i].mode);
+            lxb_dom_document_type_t *type = doc->dom_document.doctype;
+            assert(type);
+            size_t n = 0;
+            const lxb_char_t *name = lxb_dom_document_type_name(type, &n);
+            assert(n == 4 && !memcmp(name, "html", n));
+            const lxb_char_t *value = lxb_dom_document_type_public_id(type, &n);
+            assert(n == strlen(cases[i].public_id));
+            assert(n == 0 || !memcmp(value, cases[i].public_id, n));
+            value = lxb_dom_document_type_system_id(type, &n);
+            assert(n == strlen(cases[i].system_id));
+            assert(n == 0 || !memcmp(value, cases[i].system_id, n));
+            lexbor_array_obj_t *errors = lxb_html_parser_tokenizer(parser)->parse_errors;
+            size_t want = cases[i].error != LXB_HTML_TOKENIZER_ERROR_LAST_ENTRY;
+            if (lexbor_array_obj_length(errors) != want) {
+                fprintf(stderr, "doctype case=%zu split=%zu errors=%zu want=%zu\n",
+                        i, split, lexbor_array_obj_length(errors), want);
+                for (size_t j = 0; j < lexbor_array_obj_length(errors); j++) {
+                    const lxb_html_tokenizer_error_t *error = lexbor_array_obj_get(errors, j);
+                    fprintf(stderr, "  id=%u\n", (unsigned)error->id);
+                }
+            }
+            assert(lexbor_array_obj_length(errors) == want);
+            if (want) {
+                const lxb_html_tokenizer_error_t *error = lexbor_array_obj_get(errors, 0);
+                assert(error->id == cases[i].error);
+            }
+            lxb_html_document_destroy(doc);
+        }
+    }
+    lxb_html_parser_destroy(parser);
+}
+
+static void check_raw_text_end_tags(void)
+{
+    static const struct {
+        const char *html, *text;
+        lxb_tag_id_t tag;
+    } cases[] = {
+        {"<!doctype html><style>p{content:'</styleX>';} </style/><p>after",
+         "p{content:'</styleX>';} ", LXB_TAG_STYLE},
+        {"<!doctype html><script>x='</scrip>';y=1;</ScRiPt title='close'><p>after",
+         "x='</scrip>';y=1;", LXB_TAG_SCRIPT},
+        /* A false end tag in escaped script data must restore that state.
+           The next <script> then makes its closing tag literal text. */
+        {"<!doctype html><script><!--</bogus><script>in</script>tail</script><p>after",
+         "<!--</bogus><script>in</script>tail", LXB_TAG_SCRIPT},
+    };
+    lxb_html_parser_t *parser = lxb_html_parser_create();
+    assert(parser && lxb_html_parser_init(parser) == LXB_STATUS_OK);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const lxb_char_t *html = (const lxb_char_t *)cases[i].html;
+        const size_t length = strlen(cases[i].html);
+        for (size_t split = 0; split <= length; split++) {
+            lxb_html_document_t *doc = lxb_html_parse_chunk_begin(parser);
+            assert(doc);
+            if (split) {
+                assert(lxb_html_parse_chunk_process(parser, html, split)
+                       == LXB_STATUS_OK);
+            }
+            if (split < length) {
+                assert(lxb_html_parse_chunk_process(parser, html + split,
+                                                    length - split)
+                       == LXB_STATUS_OK);
+            }
+            assert(lxb_html_parse_chunk_end(parser) == LXB_STATUS_OK);
+            lxb_dom_node_t *head = lxb_dom_interface_node(lxb_html_document_head_element(doc));
+            lxb_dom_node_t *body = lxb_dom_interface_node(lxb_html_document_body_element(doc));
+            assert(head && body && head->first_child && body->first_child);
+            assert(head->first_child->local_name == cases[i].tag);
+            size_t n = 0;
+            lxb_char_t *text = lxb_dom_node_text_content(head->first_child, &n);
+            assert(text && n == strlen(cases[i].text) && !memcmp(text, cases[i].text, n));
+            text = lxb_dom_node_text_content(body, &n);
+            assert(text && n == 5 && !memcmp(text, "after", n));
+            lxb_html_document_destroy(doc);
+        }
+    }
+    lxb_html_parser_destroy(parser);
+}
 
 static void check_interfaces(void)
 {
@@ -140,6 +309,9 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(sizeof(lxb_html_entity_entry_t) == (sizeof(void *) == 4 ? 12u : 16u));
+    check_tokenizer_growth();
+    check_doctype_identifiers();
+    check_raw_text_end_tags();
     check_interfaces();
     const size_t count = sizeof(original_entities) / sizeof(original_entities[0]);
     assert(count == sizeof(lxb_html_tokenizer_res_entities_sbst) / sizeof(lxb_html_tokenizer_res_entities_sbst[0]));

@@ -5,6 +5,21 @@
 
 #include <string.h>
 
+/* A short stack snapshot for a non-live layout pass. Not a retained cache:
+   when the table exceeds this proof's work bound, layout rebuilds as before. */
+#define STYLE_CONTAINER_GEOMETRY_LIMIT 32u
+typedef struct {
+    lxb_dom_node_t *node;
+    uint32_t names;
+    int width, height;
+    uint8_t type;
+} StyleContainerGeometry;
+
+size_t style_container_geometry_snapshot(
+    const Stylesheet *sheet, StyleContainerGeometry *saved);
+bool style_container_geometry_equivalent(
+    const Stylesheet *sheet, const StyleContainerGeometry *saved, size_t count);
+
 bool stylesheet_prepare_focus_rule_index(Stylesheet *sheet);
 bool style_node_focus_shadow_may_match(const Stylesheet *sheet, lxb_dom_node_t *node,
                                      bool outset);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.55 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.56 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -48,7 +48,7 @@ if(NOT TILEFINCH_ALLOW_BUILD_DIR
     endif()
 endif()
 
-set(TILEFINCH_RELEASE_SEQUENCE "58" CACHE STRING
+set(TILEFINCH_RELEASE_SEQUENCE "59" CACHE STRING
     "Monotonic signed release sequence compiled into this build")
 set(TILEFINCH_UPDATE_ROOT_V1 "" CACHE FILEPATH
     "Public binary Tilefinch root-v1 metadata embedded into updater builds")
@@ -129,6 +129,7 @@ include(cmake/TilefinchDependencies.cmake)
 include(cmake/TilefinchCore.cmake)
 include(cmake/TilefinchUiResources.cmake)
 include(cmake/TilefinchTargets.cmake)
+include(cmake/TilefinchPspCompactLink.cmake)
 include(cmake/PspSwdec.cmake)
 include(cmake/TilefinchTests.cmake)
 

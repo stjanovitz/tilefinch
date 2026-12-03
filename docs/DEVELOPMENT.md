@@ -296,10 +296,17 @@ cmake --build build-preset-psp \
   --target tilefinch_core psp-browser-fixture psp-browser-script
 ```
 
+PSP builds use selective link-time optimization by default. QuickJS keeps
+its independent build and profile, and the main frame loop, the recursive
+block/grid layouts, and the image decoder retain their ordinary compiler
+settings. Set `-DPSP_BROWSER_COMPACT_LINK=OFF` for an ordinary PSP control;
+host compiler settings do not depend on this option. Check the relocatable
+browser and staged installer as well as the standalone EBOOT.
+
 ### PSP transport dependencies
 
 The live-network PSP build consumes project-owned, hash-pinned curl, Mbed
-TLS, and optional nghttp2 archives. Populate the ignored offline cache once
+TLS, zlib, and optional nghttp2 archives. Populate the ignored offline cache once
 before configuring a fresh PSP tree:
 
 ```sh
@@ -378,6 +385,11 @@ build-preset-release/tilefinch-offline-library-fixture --web-app \
 scripts/run-ppsspp-shipping-smoke.sh --offline-library /absolute/scratch/offline \
   --seconds 90
 ```
+
+To exercise the exact install instead of the standalone executable, build
+`tilefinch-psp-install-tree` and add `--launcher` to the smoke command. This
+boots the staged launcher and slot A and puts the offline library and
+`boot-overrides.cfg` under `data/` in the disposable install.
 
 The fixture tool is described in
 [USB-only installed-game tests](engineering/PSPLINK_DEV_LOOP.md#usb-only-installed-game-tests);

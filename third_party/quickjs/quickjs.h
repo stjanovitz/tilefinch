@@ -1194,6 +1194,10 @@ void JS_SetGCHook(JSRuntime *rt, void (*hook)(void *opaque, int begin),
 typedef size_t JSGCPacingFunc(void *opaque, size_t live, size_t limit,
                               size_t proposed);
 void JS_SetGCPacingHook(JSRuntime *rt, JSGCPacingFunc *hook, void *opaque);
+/* Prototype: select storage for subsequently constructed Map and Set only. */
+void JS_SetCompactMapSet(JSRuntime *rt, int enabled);
+/* Prototype: select storage for subsequently constructed WeakMap and WeakSet. */
+void JS_SetCompactWeakMapSet(JSRuntime *rt, int enabled);
 size_t JS_GetGCThreshold(JSRuntime *rt);
 /* Why the collection in progress runs, for a JS_SetGCHook observer. */
 #define JS_GC_CAUSE_EXPLICIT 0      /* any other JS_RunGC */

@@ -13,6 +13,9 @@
 #define SCRIPT_IMAGE_PRELOAD_SLOT_LIMIT 512u
 #define SCRIPT_IMAGE_PRELOAD_SLOT_INITIAL 16u
 #define SCRIPT_IMAGE_PRELOAD_ERROR_LIMIT DOM_BRIDGE_NODE_LIMIT_MAX
+/* Bound the inline URL syntax check performed in the src setter. Longer
+   sources still go through the asynchronous loader as usual. */
+#define SCRIPT_IMAGE_URL_PREFLIGHT_LIMIT 256u
 typedef struct {
     long handle;
     lxb_dom_node_t *node;
@@ -161,7 +164,7 @@ ImageResources *js_rt_image_preload_resources(DomBridge *bridge)
         : &bridge->host->image_preloads->images;
 }
 
-void js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index)
+bool js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index, size_t full_bytes)
 {
     ScriptImagePreloads *loads = bridge == NULL || bridge->host == NULL
         ? NULL : bridge->host->image_preloads;
@@ -169,9 +172,18 @@ void js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index)
        that restore changes the stats the open job's rollback snapshot
        covers, so only it ends the job (which then restarts). Reading a
        pending or an already full-size image leaves the job running. */
-    if (loads != NULL && loads->job != NULL
-        && images_retarget_pin_full_restores(&loads->images, index))
-        image_preload_cancel_job(bridge->host);
+    if (loads == NULL || index >= loads->images.count) return false;
+    if (images_retarget_pin_full_restores(&loads->images, index)) {
+        const ImageResource *item = &loads->images.items[index];
+        size_t old = item->pixels ? (size_t) item->width * item->height * 4u : 0;
+        size_t limit = bridge->host->maximum_detached_image_bytes;
+        if (!limit) limit = SCRIPT_IMAGE_PRELOAD_BYTES;
+        size_t used = loads->images.stats.decoded_bytes;
+        if (used < old || full_bytes > limit || used - old > limit - full_bytes)
+            return false;
+        if (loads->job != NULL) image_preload_cancel_job(bridge->host);
+    }
+    return true;
 }
 
 int js_rt_image_preload_status(DomBridge *bridge, const lxb_dom_node_t *node)
@@ -508,11 +520,14 @@ bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
     }
     loads = runtime->image_preloads;
     uint64_t source_hash = image_current_source_hash(bridge->stylesheet, node);
-    /* Nothing to fetch: the request is broken at once, its error queued. */
-    if (!empty && at == SIZE_MAX) at = image_preload_slot_take(runtime);
-    if (empty || at == SIZE_MAX) {
+    /* A short, malformed inline URL cannot start a fetch or a decode. Its
+       error task can be queued now, even behind a blocked image request. */
+    bool broken = empty || (source_length <= SCRIPT_IMAGE_URL_PREFLIGHT_LIMIT
+        && data_url_is_invalid(source, source_length));
+    if (!broken && at == SIZE_MAX) at = image_preload_slot_take(runtime);
+    if (broken || at == SIZE_MAX) {
         if (image_preload_queue_error(runtime, handle, owner, source_hash,
-                                      empty)) return true;
+                                      broken)) return true;
         JS_ThrowOutOfMemory(runtime->context);
         return false;
     }
@@ -588,17 +603,21 @@ static void image_preloads_pump(ScriptRuntime *runtime)
             }
             /* A busy decoder defers the start; it is not this load failing. */
             if (image_decode_busy()) return;
+            /* Larger embedder profiles prefer eager pixels; stock preloads
+               validate readiness now and import exact canvas pixels on use. */
             ImagePriorityTarget target = {.node = node,
-                .weak_handle = slot->handle, .display_width = 1u,
-                .display_height = 1u, .kind = IMAGE_PRIORITY_KIND_PRELOAD};
+                .weak_handle = slot->handle, .kind = IMAGE_PRIORITY_KIND_PRELOAD,
+                .stock_preload = !runtime->maximum_detached_image_bytes};
             const char *base = js_rt_bridge_calculated_base_url(bridge);
             size_t refusals = runtime->budget->failure_count;
             FetchScheduler *scheduler = script_runtime_fetch_scheduler(runtime);
+            size_t bytes = runtime->maximum_detached_image_bytes;
+            if (bytes == 0) bytes = SCRIPT_IMAGE_PRELOAD_BYTES;
             loads->job = images_priority_load_begin(bridge->document,
                 (Stylesheet *) bridge->stylesheet, &loads->images, &target,
                 runtime->budget, base, bridge->document_url, bridge->referrer_policy,
-                SCRIPT_IMAGE_PRELOAD_LIMIT, SCRIPT_IMAGE_PRELOAD_BYTES,
-                SCRIPT_IMAGE_PRELOAD_BYTES, SCRIPT_IMAGE_PRELOAD_BYTES, runtime->timeout_ms,
+                SCRIPT_IMAGE_PRELOAD_LIMIT, bytes,
+                SCRIPT_IMAGE_PRELOAD_BYTES, bytes, runtime->timeout_ms,
                 scheduler, bridge->session);
             if (loads->job == NULL) {
                 /* The timeout runs from this slot's first refused start, not
@@ -632,8 +651,9 @@ static void image_preloads_pump(ScriptRuntime *runtime)
     size_t active = loads->active;
     ScriptImagePreload *slot = &loads->slots[active];
     lxb_dom_node_t *node = script_runtime_node_handle_resolve(runtime, slot->handle);
-    bool loaded = status == IMAGE_PRIORITY_LOAD_COMPLETE
-        && image_resource_available(images_find_node(&loads->images, node));
+    const ImageResource *image = images_find_node(&loads->images, node);
+    bool loaded = status == IMAGE_PRIORITY_LOAD_COMPLETE && image != NULL
+        && image->pixels != NULL;
     images_priority_load_commit_progress(loads->job);
     images_priority_load_destroy(loads->job);
     loads->job = NULL;

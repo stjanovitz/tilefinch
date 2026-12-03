@@ -74,7 +74,7 @@ static const StylePropertyEntry style_property_table[] = {
     { "font-weight", 11, style_property_font_weight },
     { "grid-column", 11, style_property_grid_column },
     { "inline-size", 11, style_property_inline_size },
-    { "inset-block", 11, style_property_inset_inline },
+    { "inset-block", 11, style_property_inset_block },
     { "line-height", 11, style_property_line_height },
     { "margin-left", 11, style_property_margin_left },
     { "mask-repeat", 11, style_property_mask_repeat },
@@ -142,7 +142,7 @@ static const StylePropertyEntry style_property_table[] = {
     { "border-collapse", 15, style_property_border_collapse },
     { "grid-column-end", 15, style_property_grid_column_end },
     { "grid-column-gap", 15, style_property_column_gap },
-    { "inset-block-end", 15, style_property_inset_inline_start },
+    { "inset-block-end", 15, style_property_inset_block_end },
     { "justify-content", 15, style_property_justify_content },
     { "list-style-type", 15, style_property_list_style },
     { "max-inline-size", 15, style_property_max_inline_size },
@@ -153,11 +153,12 @@ static const StylePropertyEntry style_property_table[] = {
     { "-webkit-box-pack", 16, style_property_webkit_box_pack },
     { "background-color", 16, style_property_background },
     { "background-image", 16, style_property_background },
-    { "border-block-end", 16, style_property_border_inline_start },
+    /* Single-side logical border shorthands retain their physical mapping. */
+    { "border-block-end", 16, style_property_border_bottom },
     { "border-top-color", 16, style_property_border_color },
     { "border-top-style", 16, style_property_border_style },
     { "border-top-width", 16, style_property_border_top_width },
-    { "inset-inline-end", 16, style_property_inset_inline_start },
+    { "inset-inline-end", 16, style_property_inset_inline_end },
     { "margin-block-end", 16, style_property_margin_block_end },
     { "scrollbar-gutter", 16, style_property_scrollbar_gutter },
     { "transform-origin", 16, style_property_transform_origin },
@@ -165,14 +166,14 @@ static const StylePropertyEntry style_property_table[] = {
     { "-webkit-box-lines", 17, style_property_webkit_box_lines },
     { "background-origin", 17, style_property_background_box },
     { "background-repeat", 17, style_property_background_repeat },
-    { "border-inline-end", 17, style_property_border_inline_start },
+    { "border-inline-end", 17, style_property_border_right },
     { "border-left-color", 17, style_property_border_color },
     { "border-left-style", 17, style_property_border_style },
-    { "border-left-width", 17, style_property_border_top_width },
+    { "border-left-width", 17, style_property_border_left_width },
     { "counter-increment", 17, style_property_counter_increment },
     { "grid-auto-columns", 17, style_property_grid_auto_columns },
     { "grid-column-start", 17, style_property_grid_column_start },
-    { "inset-block-start", 17, style_property_inset_inline_start },
+    { "inset-block-start", 17, style_property_inset_block_start },
     { "margin-inline-end", 17, style_property_margin_inline_end },
     { "padding-block-end", 17, style_property_padding_block_end },
     { "-webkit-appearance", 18, style_property_appearance },
@@ -180,11 +181,11 @@ static const StylePropertyEntry style_property_table[] = {
     { "-webkit-line-clamp", 18, style_property_webkit_line_clamp },
     { "-webkit-mask-image", 18, style_property_mask_image },
     { "border-block-color", 18, style_property_border_color },
-    { "border-block-start", 18, style_property_border_inline_start },
+    { "border-block-start", 18, style_property_border_top },
     { "border-block-width", 18, style_property_border_block_width },
     { "border-right-color", 18, style_property_border_color },
     { "border-right-style", 18, style_property_border_style },
-    { "border-right-width", 18, style_property_border_top_width },
+    { "border-right-width", 18, style_property_border_right_width },
     { "content-visibility", 18, style_property_content_visibility },
     { "grid-template-rows", 18, style_property_grid_template_rows },
     { "inset-inline-start", 18, style_property_inset_inline_start },
@@ -193,9 +194,9 @@ static const StylePropertyEntry style_property_table[] = {
     { "background-position", 19, style_property_background_position },
     { "border-bottom-color", 19, style_property_border_color },
     { "border-bottom-style", 19, style_property_border_style },
-    { "border-bottom-width", 19, style_property_border_top_width },
+    { "border-bottom-width", 19, style_property_border_bottom_width },
     { "border-inline-color", 19, style_property_border_color },
-    { "border-inline-start", 19, style_property_border_inline_start },
+    { "border-inline-start", 19, style_property_border_left },
     { "border-inline-width", 19, style_property_border_inline_width },
     { "grid-template-areas", 19, style_property_grid_template_areas },
     { "list-style-position", 19, style_property_list_style },
@@ -661,7 +662,7 @@ static bool span_has_em_unit(const char *text, size_t length)
 
 static bool declaration_absolute_font_basis(
     Stylesheet *sheet, const char *text, size_t length,
-    int important_filter, int *basis);
+    int important_filter, int *basis, int *important_basis);
 
 static bool style_parse_property_declaration(
     const StylePropertyEntry *entry, StylePropertyParse *parse,
@@ -732,7 +733,7 @@ bool style_apply_deferred_program_basis(
     int font_basis = STYLE_DEFAULT_FONT_PX;
     if (font_size_possible
         && declaration_absolute_font_basis(
-            sheet, text, length, important ? 1 : 0, &font_basis)) {
+            sheet, text, length, important ? 1 : 0, &font_basis, NULL)) {
         sheet->resolve_scratch->font_resolution_active = true;
         sheet->resolve_scratch->font_resolution_inherited = font_basis;
     }
@@ -829,7 +830,7 @@ bool style_apply_deferred_program_basis(
    font-sizes remain deferred to normal computed-value resolution. */
 static bool declaration_absolute_font_basis(
     Stylesheet *sheet, const char *text, size_t length,
-    int important_filter, int *basis)
+    int important_filter, int *basis, int *important_basis)
 {
     if (basis == NULL) return false;
     bool found = false;
@@ -842,9 +843,14 @@ static bool declaration_absolute_font_basis(
         if (colon < end) {
             const char *name = text + at;
             size_t name_length = colon - at;
+            trim(&name, &name_length);
+            if (name_length != sizeof("font-size") - 1
+                || memcmp(name, "font-size", name_length) != 0) {
+                at = end + (end < length);
+                continue;
+            }
             const char *value = text + colon + 1;
             size_t value_length = end - colon - 1;
-            trim(&name, &name_length);
             trim(&value, &value_length);
             bool important = declaration_is_important(value, value_length);
             if (important) {
@@ -854,8 +860,6 @@ static bool declaration_absolute_font_basis(
             }
             if ((important_filter < 0
                  || important == (important_filter != 0))
-                && name_length == sizeof("font-size") - 1
-                && memcmp(name, "font-size", name_length) == 0
                 && memchr(value, '(', value_length) == NULL
                 && memchr(value, '%', value_length) == NULL
                 && !span_has_em_unit(value, value_length)) {
@@ -871,7 +875,9 @@ static bool declaration_absolute_font_basis(
                     if (fixed > STYLE_FONT_MAX_PX * 64) {
                         fixed = STYLE_FONT_MAX_PX * 64;
                     }
-                    *basis = (fixed + 32) / 64;
+                    int *result = important && important_basis != NULL
+                        ? important_basis : basis;
+                    *result = (fixed + 32) / 64;
                     found = true;
                 }
             }
@@ -881,34 +887,21 @@ static bool declaration_absolute_font_basis(
     return found;
 }
 
-/* Single-pass variant for inline style attributes: lexes the declaration
-   block once and routes each declaration to the normal or !important
-   accumulator, so style_for_node no longer scans the attribute twice.
-   Application order at the two cascade points is unchanged. */
-bool style_parse_declarations_split(Stylesheet *sheet, const char *text,
-                                    size_t length,
-                                    ComputedStyle *normal_style,
-                                    uint64_t *normal_mask,
-                                    uint64_t *normal_mask_high,
-                                    uint64_t *normal_inherit_mask,
-                                    ComputedStyle *important_style,
-                                    uint64_t *important_mask,
-                                    uint64_t *important_mask_high,
-                                    uint64_t *important_inherit_mask,
-                                    uint64_t *normal_revert_rule_mask,
-                                    uint64_t *normal_revert_rule_mask_high,
-                                    uint64_t *important_revert_rule_mask,
-                                    uint64_t *important_revert_rule_mask_high)
+typedef struct {
+    ComputedStyle *style;
+    uint64_t *mask, *mask_high, *inherit_mask;
+    uint64_t *revert_rule_mask, *revert_rule_mask_high;
+    int absolute_basis;
+} StyleDeclarationLane;
+
+/* Both entry points recover and tokenize the same declaration blocks.
+   The output lane only changes where the declaration's bits are applied. */
+static TILEFINCH_OUT_OF_LINE bool style_parse_declaration_list(
+    Stylesheet *sheet, const char *text, size_t length,
+    const StyleDeclarationLane *normal, const StyleDeclarationLane *important,
+    bool collect_variables, int important_filter)
 {
-    StyleResolveScratch saved_scratch = {0};
-    bool restore_scratch = sheet != NULL && sheet->resolve_scratch != NULL;
-    int normal_basis = STYLE_DEFAULT_FONT_PX;
-    int important_basis = STYLE_DEFAULT_FONT_PX;
-    bool have_normal_basis = declaration_absolute_font_basis(
-        sheet, text, length, 0, &normal_basis);
-    bool have_important_basis = declaration_absolute_font_basis(
-        sheet, text, length, 1, &important_basis);
-    if (restore_scratch) saved_scratch = *sheet->resolve_scratch;
+    StyleResolveScratch *scratch = sheet != NULL ? sheet->resolve_scratch : NULL;
     for (size_t at = 0; at < length;) {
         at = skip_css_space_and_comments(text, length, at);
         if (at >= length) break;
@@ -934,53 +927,92 @@ bool style_parse_declarations_split(Stylesheet *sheet, const char *text,
             size_t value_length = end - colon - 1;
             trim(&name, &name_length);
             trim(&value, &value_length);
-            bool important = declaration_is_important(value, value_length);
-            if (important) {
+            bool prioritized = declaration_is_important(value, value_length);
+            if (prioritized) {
                 value_length = declaration_value_length(
                     value, value_length);
                 trim(&value, &value_length);
             }
-            const StylePropertyEntry *entry = style_property_lookup(
-                name, name_length);
-            if (entry != NULL) {
-                if (restore_scratch
-                    && (important ? have_important_basis
-                                  : have_normal_basis)) {
-                    sheet->resolve_scratch->font_resolution_active = true;
-                    sheet->resolve_scratch->font_resolution_inherited =
-                        important ? important_basis : normal_basis;
-                }
-                StylePropertyParse parse = {
-                    .sheet = sheet,
-                    .name = entry->name,
-                    .name_length = entry->name_length,
-                    .value = value,
-                    .value_length = value_length,
-                    .style = important ? important_style : normal_style,
-                    .mask = important ? important_mask : normal_mask,
-                    .mask_high = important ? important_mask_high
-                                           : normal_mask_high,
-                    .inherit_mask = important ? important_inherit_mask
-                                              : normal_inherit_mask,
-                    .important = important,
-                };
-                if (!style_parse_property_declaration(
-                        entry, &parse,
-                        important ? important_revert_rule_mask
-                                  : normal_revert_rule_mask,
-                        important ? important_revert_rule_mask_high
-                                  : normal_revert_rule_mask_high)) {
-                    if (restore_scratch) {
-                        *sheet->resolve_scratch = saved_scratch;
-                    }
+            if (important_filter >= 0
+                && prioritized != (important_filter != 0)) {
+                at = end + (end < length);
+                continue;
+            }
+            if (collect_variables && name_length > 2
+                && name[0] == '-' && name[1] == '-') {
+                if (!style_set_variable(
+                        sheet, name, name_length, value, value_length))
                     return false;
+            } else {
+                const StylePropertyEntry *entry = style_property_lookup(
+                    name, name_length);
+                if (entry != NULL) {
+                    const StyleDeclarationLane *lane =
+                        prioritized ? important : normal;
+                    if (scratch != NULL && lane->absolute_basis > 0) {
+                        scratch->font_resolution_active = true;
+                        scratch->font_resolution_inherited = lane->absolute_basis;
+                    }
+                    StylePropertyParse parse = {
+                        .sheet = sheet,
+                        .name = entry->name,
+                        .name_length = entry->name_length,
+                        .value = value,
+                        .value_length = value_length,
+                        .style = lane->style,
+                        .mask = lane->mask,
+                        .mask_high = lane->mask_high,
+                        .inherit_mask = lane->inherit_mask,
+                        .important = prioritized,
+                    };
+                    if (!style_parse_property_declaration(
+                            entry, &parse, lane->revert_rule_mask,
+                            lane->revert_rule_mask_high)) return false;
                 }
             }
         }
         at = end + (end < length);
     }
-    if (restore_scratch) *sheet->resolve_scratch = saved_scratch;
     return true;
+}
+
+/* Inline attributes route normal and important rules into independent cascade
+   accumulators without scanning the declaration block twice. */
+bool style_parse_declarations_split(Stylesheet *sheet, const char *text,
+                                    size_t length,
+                                    ComputedStyle *normal_style,
+                                    uint64_t *normal_mask,
+                                    uint64_t *normal_mask_high,
+                                    uint64_t *normal_inherit_mask,
+                                    ComputedStyle *important_style,
+                                    uint64_t *important_mask,
+                                    uint64_t *important_mask_high,
+                                    uint64_t *important_inherit_mask,
+                                    uint64_t *normal_revert_rule_mask,
+                                    uint64_t *normal_revert_rule_mask_high,
+                                    uint64_t *important_revert_rule_mask,
+                                    uint64_t *important_revert_rule_mask_high)
+{
+    StyleDeclarationLane normal = {
+        normal_style, normal_mask, normal_mask_high, normal_inherit_mask,
+        normal_revert_rule_mask, normal_revert_rule_mask_high, 0,
+    };
+    StyleDeclarationLane important = {
+        important_style, important_mask, important_mask_high,
+        important_inherit_mask, important_revert_rule_mask,
+        important_revert_rule_mask_high, 0,
+    };
+    /* Only absolute literal sizes participate, so the last match in each
+       priority can be found in the same scan without resolving variables. */
+    (void) declaration_absolute_font_basis(
+        sheet, text, length, -1, &normal.absolute_basis, &important.absolute_basis);
+    StyleResolveScratch saved_scratch = {0};
+    const bool restore_scratch = sheet != NULL && sheet->resolve_scratch != NULL;
+    if (restore_scratch) saved_scratch = *sheet->resolve_scratch;
+    bool ok = style_parse_declaration_list(
+        sheet, text, length, &normal, &important, false, -1);
+    if (restore_scratch) *sheet->resolve_scratch = saved_scratch;
+    return ok;
 }
 
 bool style_parse_declarations(Stylesheet *sheet, const char *text,
@@ -998,7 +1030,7 @@ bool style_parse_declarations(Stylesheet *sheet, const char *text,
     bool restore_scratch = sheet != NULL && sheet->resolve_scratch != NULL;
     int font_basis = STYLE_DEFAULT_FONT_PX;
     bool have_font_basis = declaration_absolute_font_basis(
-        sheet, text, length, important_filter, &font_basis);
+        sheet, text, length, important_filter, &font_basis, NULL);
     if (restore_scratch) {
         saved_scratch = *sheet->resolve_scratch;
         if (have_font_basis) {
@@ -1006,79 +1038,12 @@ bool style_parse_declarations(Stylesheet *sheet, const char *text,
             sheet->resolve_scratch->font_resolution_inherited = font_basis;
         }
     }
-    for (size_t at = 0; at < length;) {
-        at = skip_css_space_and_comments(text, length, at);
-        if (at >= length) break;
-        if (text[at] == '}') {
-            at++;
-            continue;
-        }
-        if (text[at] == '{') {
-            int depth = 1;
-            for (at++; at < length && depth > 0; at++) {
-                if (text[at] == '{') depth++;
-                else if (text[at] == '}') depth--;
-            }
-            continue;
-        }
-        size_t end = find_declaration_end(text, length, at);
-        size_t colon = at;
-        while (colon < end && text[colon] != ':') colon++;
-        if (colon < end) {
-            const char *name = text + at;
-            size_t name_length = colon - at;
-            const char *value = text + colon + 1;
-            size_t value_length = end - colon - 1;
-            trim(&name, &name_length);
-            trim(&value, &value_length);
-            bool important = declaration_is_important(value, value_length);
-            if (important) {
-                value_length = declaration_value_length(
-                    value, value_length);
-                trim(&value, &value_length);
-            }
-            if (important_filter >= 0
-                && important != (important_filter != 0)) {
-                at = end + (end < length);
-                continue;
-            }
-            if (collect_variables && name_length > 2 && name[0] == '-' && name[1] == '-') {
-                if (!style_set_variable(
-                        sheet, name, name_length, value, value_length)) {
-                    if (restore_scratch) {
-                        *sheet->resolve_scratch = saved_scratch;
-                    }
-                    return false;
-                }
-            } else {
-                const StylePropertyEntry *entry = style_property_lookup(
-                    name, name_length);
-                if (entry != NULL) {
-                    StylePropertyParse parse = {
-                        .sheet = sheet,
-                        .name = entry->name,
-                        .name_length = entry->name_length,
-                        .value = value,
-                        .value_length = value_length,
-                        .style = style,
-                        .mask = mask,
-                        .mask_high = mask_high,
-                        .inherit_mask = inherit_mask,
-                        .important = important,
-                    };
-                    if (!style_parse_property_declaration(
-                            entry, &parse, revert_rule_mask,
-                            revert_rule_mask_high)) {
-                        if (restore_scratch) {
-                            *sheet->resolve_scratch = saved_scratch;
-                        }
-                        return false;
-                    }
-                }
-            }
-        }
-        at = end + (end < length);
-    }
+    const StyleDeclarationLane lane = {
+        style, mask, mask_high, inherit_mask,
+        revert_rule_mask, revert_rule_mask_high, 0,
+    };
+    bool ok = style_parse_declaration_list(
+        sheet, text, length, &lane, &lane, collect_variables, important_filter);
     if (restore_scratch) *sheet->resolve_scratch = saved_scratch;
-    return true;
+    return ok;
 }

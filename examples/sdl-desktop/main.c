@@ -11,7 +11,8 @@
 enum {
     WIDTH = 800, HEIGHT = 480, BAR = 36,
     FONT_PX = 15, BASELINE = 23, ADDRESS_X = 79, ADDRESS_END = 746,
-    MEM = 32 * 1024 * 1024, MAX_HTML = 2 * 1024 * 1024,
+    MIB = 1024 * 1024, DEFAULT_MEMORY_MIB = 32,
+    MIN_MEMORY_MIB = 16, MAX_MEMORY_MIB = 512, MAX_HTML = 2 * MIB,
     NAV_TIMEOUT_MS = 10000, SMOKE_TIMEOUT_MS = 5000
 };
 static const char local_url[] = "https://embedder.test/";
@@ -714,7 +715,7 @@ static bool smoke_open_address(Desktop *app)
         && SDL_PushEvent(&input) && push_click(app, 775, 18);
 }
 
-static bool smoke(Desktop *app, DesktopSmoke mode)
+static bool smoke(Desktop *app, DesktopSmoke mode, bool expect_bundle)
 {
     if (mode == SMOKE_BLANK) {
         if (app->frames == 0) return true;
@@ -768,6 +769,12 @@ static bool smoke(Desktop *app, DesktopSmoke mode)
     if (app->loading || !with_history) return true;
     static const char target[] = "https://async-engine.test/page";
     if (app->smoke_phase == 3 && strcmp(app->current, target) == 0) {
+        if (expect_bundle) {
+            BrowserViewSnapshot view;
+            if (!browser_engine_view_snapshot(app->engine, &view)
+                || strcmp(view.title, "Bundle probe") != 0) return false;
+            if (status != 0x07e0u) return true;
+        }
         app->smoke_phase++;
         return push_click(app, 20, 18);
     }
@@ -783,22 +790,45 @@ static bool smoke(Desktop *app, DesktopSmoke mode)
     return true;
 }
 
+static unsigned parse_memory_mib(const char *text)
+{
+    unsigned value = 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') return 0;
+        /* The previous iteration already bounded value. */
+        value = 10u * value + (unsigned) (*text - '0');
+        if (value > MAX_MEMORY_MIB) return 0;
+    }
+    return value >= MIN_MEMORY_MIB ? value : 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *url = NULL, *path = NULL, *receipt = NULL, *trace = NULL;
-    bool blank = false;
+    unsigned memory_mib = 0;
+    bool blank = false, expect_bundle = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-home") == 0 && !blank) { blank = true; continue; }
+        if (strcmp(argv[i], "--expect-bundle") == 0 && !expect_bundle) {
+            expect_bundle = true;
+            continue;
+        }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "--url") == 0 && !url && !path) url = argv[i + 1];
         else if (strcmp(argv[i], "--fixture") == 0 && !url && !path) path = argv[i + 1];
         else if (strcmp(argv[i], "--smoke") == 0 && !receipt) receipt = argv[i + 1];
         else if (strcmp(argv[i], "--trace") == 0 && !trace) trace = argv[i + 1];
+        else if (strcmp(argv[i], "--memory-mib") == 0 && !memory_mib) {
+            memory_mib = parse_memory_mib(argv[i + 1]);
+            if (!memory_mib) goto usage;
+        }
         else goto usage;
         i++;
     }
-    if ((receipt && url) || (trace && !receipt) || (blank && (url || path || trace)))
+    if ((receipt && url) || (trace && !receipt) || (expect_bundle && !trace)
+        || (blank && (url || path || trace)))
         goto usage;
+    if (!memory_mib) memory_mib = DEFAULT_MEMORY_MIB;
     DesktopSmoke mode = blank ? SMOKE_BLANK :
                         trace ? (path ? SMOKE_HISTORY : SMOKE_HOME_HISTORY) :
                         path ? SMOKE_DEMO : SMOKE_HOME;
@@ -827,13 +857,27 @@ int main(int argc, char **argv)
         goto cleanup;
     const BrowserDeviceProfile profile = {
         .name = "SDL3 desktop", .framebuffer_width = WIDTH, .framebuffer_height = HEIGHT,
-        .navigation_viewport_width = WIDTH, .recommended_memory_limit = MEM,
+        .navigation_viewport_width = WIDTH,
+        .recommended_memory_limit = memory_mib * (size_t) MIB,
         .maximum_tile_capacity = 40
     };
     BrowserConfig config;
     browser_config_init(&config, &profile);
     config.javascript.enabled = true;
     config.javascript.document_scripts_enabled = true;
+    config.resources.enabled = true;
+    if (memory_mib >= DEFAULT_MEMORY_MIB) {
+        /* Match the bounded browser profile for a single app bundle or font.
+           Keep total resource quotas and the explicit low-memory mode. */
+        config.javascript.maximum_file_bytes = BROWSER_PSP_APP_SCRIPT_FILE_KB * 1024u;
+        config.resources.maximum_font_file_bytes = config.resources.maximum_font_bytes;
+    }
+    if (memory_mib > DEFAULT_MEMORY_MIB) {
+        config.javascript.heap_limit = 8u * MIB;
+        config.maximum_detached_image_bytes = 12u * MIB;
+        (void) browser_config_apply_script_limits(
+            &config, SCRIPT_EXECUTION_PROFILE_LAB, 128u, 16u * MIB, 4u * MIB);
+    }
     config.tile_capacity = 40;
     config.maximum_document_bytes = MAX_HTML;
     config.canvas_2d = (Canvas2DLimits) {WIDTH, HEIGHT, WIDTH * HEIGHT * 4u, 4 * 1024 * 1024u};
@@ -899,7 +943,7 @@ int main(int argc, char **argv)
             if (result != BROWSER_RENDER_JOB_PENDING) app.page_dirty = false;
         }
         if (app.display_dirty && !paint(&app, false)) { failure = "presentation"; break; }
-        if (receipt && (!smoke(&app, mode) || now - start > SMOKE_TIMEOUT_MS)) {
+        if (receipt && (!smoke(&app, mode, expect_bundle) || now - start > SMOKE_TIMEOUT_MS)) {
             failure = "SDL scroll, click or displayed pixel smoke";
             break;
         }
@@ -921,9 +965,9 @@ cleanup:
         const char *video = SDL_GetCurrentVideoDriver();
         const char *render = app.renderer ? SDL_GetRendererName(app.renderer) : NULL;
         char report[256];
-        int length = snprintf(report, sizeof(report), "%s video=%s renderer=%s frames=%u phase=%u\n",
+        int length = snprintf(report, sizeof(report), "%s video=%s renderer=%s frames=%u phase=%u memory-mib=%u\n",
             failure ? failure : "PASS", video ? video : "-", render ? render : "-",
-            app.frames, app.smoke_phase);
+            app.frames, app.smoke_phase, memory_mib);
         if (length <= 0 || (size_t) length >= sizeof(report) ||
             !SDL_SaveFile(receipt, report, (size_t) length)) failure = "smoke receipt";
     }
@@ -935,6 +979,8 @@ cleanup:
     SDL_Quit();
     return failure ? 1 : 0;
 usage:
-    fprintf(stderr, "usage: %s [--no-home | --url URL | --fixture HTML] [--smoke RECEIPT [--trace DIR]]\n", argv[0]);
+    fprintf(stderr, "usage: %s [--no-home | --url URL | --fixture HTML]"
+                    " [--memory-mib %u..%u] [--smoke RECEIPT [--trace DIR [--expect-bundle]]]\n",
+            argv[0], MIN_MEMORY_MIB, MAX_MEMORY_MIB);
     return 2;
 }

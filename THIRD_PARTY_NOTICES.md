@@ -86,7 +86,9 @@ runtime assets or immutable engine data.
 - **nghttp2 1.69.0**: MIT License. The default PSP build uses its library for
   TLS-negotiated HTTP/2 with HTTP/1.1 fallback. It can be excluded with
   `TILEFINCH_PSP_HTTP2=OFF` for comparison or emergency fallback.
-- **zlib**: linked from the PSPDEV SDK under the zlib license.
+- **zlib 1.3.1**: built from pinned upstream source for the owned PSP
+  transport, or linked from the PSPDEV SDK in other PSP builds, under
+  the zlib license.
 - **Project Nayuki QR Code generator**, commit
   `2c9044de6b049ca25cb3cd1649ed7e27aa055138`: MIT License. Tilefinch
   vendors the allocation-free C encoder under `third_party/qrcodegen/` for

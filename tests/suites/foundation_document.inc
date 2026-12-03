@@ -3698,6 +3698,44 @@
           && document_provenance_result.success
           && strcmp(document_provenance_result.summary,
                     "NAVIGATION-TIMING-OK") == 0);
+    ScriptResourceTiming document_resource_timing = {
+        .measured = true,
+        .timing_allowed = true,
+        .next_hop_protocol = 3,
+        .name_lookup_us = 5000,
+        .connect_us = 12000,
+        .appconnect_us = 25000,
+        .first_byte_us = 70000,
+        .total_us = 110000,
+        .encoded_body_bytes = UINT32_C(3355443200),
+        .decoded_body_bytes = 1234,
+        .response_status = 200,
+        .content_type = "image/png"
+    };
+    static const char document_resource_source[] =
+        "(()=>{const entry=performance.getEntriesByName("
+        "'https://destination.test/img','resource')[0];"
+        "const near=(n,m)=>Math.abs(n-m)<.01;"
+        "pocSummary=entry&&entry.initiatorType==='img'"
+        "&&near(entry.domainLookupEnd-entry.domainLookupStart,5)"
+        "&&near(entry.connectStart-entry.domainLookupEnd,0)"
+        "&&near(entry.secureConnectionStart-entry.domainLookupStart,12)"
+        "&&near(entry.connectEnd-entry.domainLookupStart,25)"
+        "&&near(entry.responseStart-entry.domainLookupStart,70)"
+        "&&near(entry.duration,110)&&entry.responseStatus===200"
+        "&&entry.encodedBodySize===3355443200&&entry.decodedBodySize===1234"
+        "&&entry.nextHopProtocol==='h2'&&entry.contentType==='image/png'"
+        "?'RESOURCE-TIMING-OK':'RESOURCE-TIMING-FAILED:'"
+        "+JSON.stringify(entry&&entry.toJSON())})()";
+    CHECK(script_runtime_record_resource_timing_details(
+              document_provenance_runtime, "https://destination.test/img",
+              "img", &document_resource_timing)
+          && script_runtime_evaluate_diagnostic(
+              document_provenance_runtime, document_resource_source,
+              "<document-resource-timing>", &document_provenance_result)
+          && document_provenance_result.success
+          && strcmp(document_provenance_result.summary,
+                    "RESOURCE-TIMING-OK") == 0);
     script_runtime_destroy(document_provenance_runtime);
     document_destroy(&document_provenance_document);
     CHECK(budget.current == document_provenance_baseline);
@@ -4105,6 +4143,31 @@
           && motion_scope_result.success
           && strcmp(motion_scope_result.summary, "MOTION-SCAN-SCOPED") == 0);
     script_runtime_destroy(motion_scope_runtime);
+
+    puts("test: native motion hint rules out ordinary CSS but defers ambiguous prefixes");
+    ScriptResult motion_hint_result;
+    ScriptRuntime *motion_hint_runtime = script_runtime_create_configured(
+        &deterministic_tick_document, &budget, 4u * MIB, 1000,
+        "https://motion-hint.test/", &deterministic_tick_options,
+        &motion_hint_result);
+    static const char motion_hint_source[] =
+        "(()=>{const style=document.createElement('style'), root=document.createElement('div');"
+        "root.appendChild(style);"
+        "const hint=()=>__tilefinchInlineMotionHint(root.__handle,0);"
+        "style.textContent='p{color:red}';const ordinary=hint()===false;"
+        "style.textContent='@-WEBKIT-Keyframes x{}';const keyframes=hint()===undefined;"
+        "style.textContent='x{anim';style.appendChild(document.createTextNode('ation:x}'));"
+        "const split=hint()===undefined;style.textContent='';"
+        "const child=document.createElement('p');root.appendChild(child);"
+        "child.setAttribute('style','ANIMATION-NAME:x');"
+        "globalThis.pocSummary=ordinary&&keyframes&&split&&hint()===undefined"
+        "?'INLINE-MOTION-HINT-OK':'INLINE-MOTION-HINT-BAD'})()";
+    CHECK(motion_hint_runtime != NULL
+          && script_runtime_evaluate_diagnostic(
+              motion_hint_runtime, motion_hint_source,
+              "<inline-motion-hint>", &motion_hint_result)
+          && strcmp(motion_hint_result.summary, "INLINE-MOTION-HINT-OK") == 0);
+    script_runtime_destroy(motion_hint_runtime);
 
     puts("test: shadow-tree ancestry stays correct through the native walks");
     ScriptResult shadow_walk_result;
@@ -4690,6 +4753,78 @@
                     "STYLESHEET-MOTION-STATIC") == 0
           && stylesheet_animation_result.bootstrap_lazy_module_loads == 1
           && stylesheet_animation_result.bootstrap_lazy_module_failures == 0);
+
+    puts("test: a reduced-motion exit still exposes the page underneath");
+    CHECK(script_runtime_evaluate_diagnostic(
+        stylesheet_animation_runtime,
+        "(()=>{const style=document.createElement('style');"
+        "style.textContent='@keyframes closeoverlay{from{opacity:1}50%{opacity:0}'"
+        "+'to{opacity:0;height:0;bottom:unset;z-index:-1}}'"
+        "+'@keyframes partialend{from{opacity:1}50%{opacity:0}}'"
+        "+'@keyframes partialstart{50%{opacity:0}to{opacity:1}}'"
+        "+'.closing{animation:closeoverlay .5s linear forwards}'"
+        "+'.replacement{animation:missing .5s linear forwards}'"
+        "+'.looping{animation:closeoverlay .5s linear infinite}'"
+        "+'.longhand{animation:closeoverlay .5s;animation-fill-mode:both}'"
+        "+'@keyframes halfvisible{from{opacity:1}50%{opacity:1}to{opacity:0}}'"
+        "+'.fraction{animation:halfvisible .5s linear 0.5 forwards}'"
+        "+'.zero{animation:closeoverlay .5s linear both;animation-iteration-count:0}'"
+        "+'.implicitEnd{animation:partialend .5s linear forwards}'"
+        "+'.implicitStart{animation:partialstart .5s linear reverse forwards}';"
+        "globalThis.exitSheet=style;"
+        "document.head.appendChild(style);globalThis.overlay=document.createElement('div');"
+        "overlay.style.height='40px';overlay.className='closing';"
+        "globalThis.looping=document.createElement('div');looping.className='looping';"
+        "globalThis.longhand=document.createElement('div');longhand.className='longhand';"
+        "globalThis.fraction=document.createElement('div');fraction.className='fraction';"
+        "globalThis.zero=document.createElement('div');zero.className='zero';"
+        "globalThis.implicitEnd=document.createElement('div');"
+        "globalThis.implicitStart=document.createElement('div');"
+        "implicitEnd.className='implicitEnd';implicitEnd.style.opacity='0.8';"
+        "implicitStart.className='implicitStart';implicitStart.style.opacity='0.7';"
+        "document.body.append(overlay,looping,longhand,implicitEnd,implicitStart,fraction,zero);"
+        "__tilefinchMaybeStartMotion();pocSummary='EXIT-PENDING'})()",
+        "<motion-exit>", &stylesheet_animation_result));
+    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        stylesheet_animation_runtime,
+        "pocSummary=[overlay.style.opacity,parseFloat(overlay.style.height),overlay.style.bottom,"
+        "overlay.style.zIndex,looping.style.opacity,looping.style.height,longhand.style.opacity,"
+        "implicitEnd.style.opacity,implicitStart.style.opacity,"
+        "fraction.style.opacity,zero.style.opacity].join('|')",
+        "<motion-exit-styles>", &stylesheet_animation_result));
+    bool implicit_endpoints_preserved = strcmp(stylesheet_animation_result.summary,
+        "0|0|unset|-1|1||0|0.8|0.7|1|1") == 0;
+    if (!implicit_endpoints_preserved)
+        fprintf(stderr, "motion endpoints: %s\n", stylesheet_animation_result.summary);
+    CHECK(script_runtime_evaluate_diagnostic(stylesheet_animation_runtime,
+        "overlay.className='replacement';pocSummary='RESTORE-PENDING'",
+        "<motion-exit-remove>", &stylesheet_animation_result));
+    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
+    CHECK(script_runtime_evaluate_diagnostic(stylesheet_animation_runtime,
+        "pocSummary=[overlay.style.opacity,overlay.style.height,overlay.style.bottom,"
+        "overlay.style.zIndex].join('|');overlay.className='closing'",
+        "<motion-exit-restore>", &stylesheet_animation_result));
+    bool unresolved_restored =
+        strcmp(stylesheet_animation_result.summary, "|40px||") == 0;
+    if (!unresolved_restored)
+        fprintf(stderr, "motion replacement: %s\n", stylesheet_animation_result.summary);
+    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        stylesheet_animation_runtime,
+        "pocSummary=overlay.style.opacity;"
+        "exitSheet.textContent='.closing{animation:closeoverlay .5s linear forwards}'",
+        "<motion-drop-keyframes>", &stylesheet_animation_result));
+    CHECK(strcmp(stylesheet_animation_result.summary, "0") == 0);
+    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        stylesheet_animation_runtime,
+        "pocSummary=[overlay.style.opacity,overlay.style.height,overlay.style.zIndex].join('|');"
+        "overlay.remove();looping.remove();longhand.remove();"
+        "implicitEnd.remove();implicitStart.remove();fraction.remove();zero.remove();exitSheet.remove()",
+        "<motion-drop-keyframes-restore>", &stylesheet_animation_result));
+    CHECK(strcmp(stylesheet_animation_result.summary, "|40px|") == 0);
+    CHECK(implicit_endpoints_preserved && unresolved_restored);
 
     puts("test: reduced-motion CSS animations retain lifecycle events");
     static const char stylesheet_animation_lifecycle_source[] =

@@ -1324,6 +1324,94 @@ static int test_non_web_formats_refused(Budget *budget)
     return 0;
 }
 
+static int test_distant_scan_yield(Budget *standard_budget)
+{
+    (void) standard_budget;
+    enum { W = 64, H = 48, COUNT = 5, FIRST = 1, YIELDED = 3 };
+    Budget budget;
+    budget_init(&budget, 2u * MIB);
+    unsigned char *source = synthetic_image(W, H, 4);
+    Bytes png = {0};
+    CHECK(stbi_write_png_to_func(write_callback, &png, W, H, 4, source, W * 4));
+    free(source);
+    lxb_dom_node_t nodes[COUNT] = {0};
+    LayoutNodeBox geometry[COUNT] = {0};
+    DrawCommand commands[COUNT] = {0};
+    ImageResources images = {.budget = &budget, .count = COUNT, .capacity = COUNT};
+    images.items = budget_calloc(&budget, COUNT, sizeof(*images.items));
+    CHECK(images.items != NULL);
+    for (size_t i = 0; i < COUNT; i++) {
+        const int top = i == 1 ? 5 : 2048 + (int) i * H;
+        geometry[i] = (LayoutNodeBox) {
+            .node = &nodes[i], .y = top, .width = W, .height = H
+        };
+        commands[i] = (DrawCommand) {
+            .type = DRAW_IMAGE, .image = &images.items[i], .y = top,
+            .width = W, .height = H, .image_fit = LAYOUT_IMAGE_FIT_STRETCH
+        };
+        if (i == 2) continue; /* A near alias of the last entry. */
+        unsigned char *encoded = budget_malloc(&budget, png.length);
+        CHECK(encoded != NULL);
+        memcpy(encoded, png.data, png.length);
+        images.items[i] = (ImageResource) {
+            .node = &nodes[i], .encoded = encoded, .encoded_length = png.length,
+            .width = W, .height = H, .source_width = W, .source_height = H,
+            .owns_encoded = true, .owns_pixels = true
+        };
+        images.items[i].pixels = image_resource_decode(&images.items[i], &budget);
+        CHECK(images.items[i].pixels != NULL);
+        images.stats.decoded_bytes += W * H * 4u;
+    }
+    free(png.data);
+    images.items[2] = images.items[4];
+    images.items[2].node = &nodes[2];
+    images.items[2].owns_pixels = images.items[2].owns_encoded = false;
+    geometry[2].y = commands[2].y = 10;
+    unsigned long expected = crc32(0, images.items[YIELDED].pixels, W * H * 4u);
+    ImageLayoutBoxes boxes = {
+        .taken = geometry, .taken_count = COUNT, .reader_known = true,
+        .reader_top = 0, .reader_bottom = 272, .reader_near = 544
+    };
+    images_set_layout_boxes(&images, &boxes);
+    size_t released = images_reclaim_rebuildable_rasters(
+        &images, NULL, 2u * W * H * 4u, FIRST);
+    CHECK(released >= W * H * 4u && images.stats.decoded_bytes == 3u * W * H * 4u);
+    CHECK(images.items[0].pixels != NULL && images.items[1].pixels != NULL
+        && images.items[2].pixels == images.items[4].pixels
+        && images.items[4].pixels != NULL);
+    CHECK(images.items[YIELDED].pixels == NULL
+        && image_resource_available(&images.items[YIELDED])
+        && images.items[YIELDED].source_width == W
+        && (images.items[YIELDED].retarget_flags & IMAGE_RETARGET_DISTANT) != 0);
+    images_set_layout_boxes(&images, NULL);
+    const LayoutDocument layout = {.commands = commands, .count = COUNT};
+    const ImageRetargetReader reader = {.top = 0, .bottom = 272, .near = 544, .far = 1088};
+    budget_inject_failure_after(&budget, 0);
+    CHECK(images_retarget_display_step(&images, &layout, NULL, 1, &reader)
+        == IMAGE_RETARGET_RETRY);
+    CHECK(images.items[YIELDED].pixels == NULL);
+    budget_clear_failure_injection(&budget);
+    CHECK(images_retarget_display_step(&images, &layout, NULL, 1, &reader)
+        == IMAGE_RETARGET_CHANGED);
+    CHECK(images.items[YIELDED].pixels != NULL
+        && crc32(0, images.items[YIELDED].pixels, W * H * 4u) == expected
+        && (images.items[YIELDED].retarget_flags & IMAGE_RETARGET_DISTANT) == 0);
+    /* A jump before the idle step must also restore the original pixels. */
+    images_set_layout_boxes(&images, &boxes);
+    CHECK(images_reclaim_rebuildable_rasters(&images, NULL, 1, FIRST)
+        >= W * H * 4u);
+    images_set_layout_boxes(&images, NULL);
+    ImageRetargetReader jump = reader;
+    jump.top = geometry[YIELDED].y;
+    jump.bottom = jump.top + 272;
+    CHECK(images_retarget_restore_near(&images, &layout, NULL, &jump, 2) == 1
+        && images.items[YIELDED].pixels != NULL
+        && crc32(0, images.items[YIELDED].pixels, W * H * 4u) == expected);
+    images_destroy(&images);
+    CHECK(budget.current == 0 && budget_categories_reconcile(&budget));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Budget budget;
@@ -1367,6 +1455,7 @@ int main(int argc, char **argv)
         {"background-layout-tile", test_background_decodes_at_layout_tile},
         {"background-box-lookup", test_background_box_lookup_scales},
         {"rebuild-frees-boxes", test_rebuild_without_resources_frees_boxes},
+        {"distant-scan-yield", test_distant_scan_yield},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (only != NULL && strcmp(only, tests[i].name) != 0) continue;

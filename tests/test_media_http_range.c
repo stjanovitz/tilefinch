@@ -106,9 +106,10 @@ static void test_video_lookahead_policy(void)
 static void test_optional_second_lookahead_budget_fallback(void)
 {
     const char *url = "https://media.invalid/video.mp4";
+    /* A released positional cache/depth initializer must still create
+       two successor slots when budget allows (including on host). */
     MediaHttpRangeOptions options = {
-        .cache_bytes = 64u * 1024u,
-        .lookahead_windows = 2u,
+        64u * 1024u, 2u,
         .initial_lookahead_windows = 1u
     };
     char error[256] = {0};
@@ -658,6 +659,100 @@ static void test_metadata_prefetch_is_reused(int port, uint64_t length)
           && after.failures == 0u);
     for (size_t at = 0; at < sizeof(header); at++)
         CHECK(header[at] == expected_byte(at));
+    media_http_range_destroy(range);
+    CHECK(budget.current == 0);
+}
+
+static void test_short_initial_window(int port, uint64_t length)
+{
+    enum { WINDOW = 256u * 1024u, FIRST = 64u * 1024u };
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/query200/media.mp4", port);
+    const MediaHttpRangeOptions options = {
+        .cache_bytes = WINDOW, .initial_window_bytes = FIRST,
+        .timeout_ms = 4000, .connect_timeout_ms = 1000
+    };
+    for (unsigned crosses = 0; crosses < 2; crosses++) {
+        Budget budget;
+        budget_init(&budget, 8u * 1024u * 1024u);
+        char error[256] = {0};
+        MediaHttpRange *range = media_http_range_create(
+            &budget, NULL, url, length, &options, error, sizeof(error));
+        CHECK(range != NULL);
+        if (range == NULL) continue;
+        CHECK(media_http_range_prefetch_metadata(range));
+        MediaRangeReader reader = media_http_range_reader(range);
+        unsigned char bytes[8] = {0};
+        CHECK(reader.read(reader.opaque, 0, bytes, sizeof(bytes)));
+        for (size_t i = 0; i < sizeof(bytes); i++)
+            CHECK(bytes[i] == expected_byte(i));
+        MediaHttpRangeStats s = {0};
+        CHECK(media_http_range_stats(range, &s) && s.requests == 1
+              && s.bytes_received == FIRST && s.last_last_byte == FIRST - 1);
+
+        /* Sequential consumption may already have requested the remainder.
+           A blocking metadata span that crosses the shortened boundary can
+           instead request the usual full window and still read atomically. */
+        if (!crosses)
+            CHECK(reader.read(reader.opaque, FIRST / 2, bytes, sizeof(bytes)));
+        size_t offset = crosses ? FIRST - 4u : FIRST;
+        CHECK(reader.read(reader.opaque, offset, bytes, sizeof(bytes)));
+        for (size_t i = 0; i < sizeof(bytes); i++)
+            CHECK(bytes[i] == expected_byte(offset + i));
+        /* An in-flight readahead for the next full window may already
+           count as a request. Only the first two windows have landed. */
+        CHECK(media_http_range_stats(range, &s) && s.window_installs == 2u
+              && s.failures == 0 && s.last_last_byte == WINDOW - 1
+              && s.last_first_byte == (crosses ? 0u : FIRST)
+              && s.bytes_received == (crosses ? FIRST + WINDOW : WINDOW));
+
+        CHECK(reader.read(reader.opaque, WINDOW, bytes, sizeof(bytes)));
+        for (size_t i = 0; i < sizeof(bytes); i++)
+            CHECK(bytes[i] == expected_byte(WINDOW + i));
+        CHECK(media_http_range_stats(range, &s) && s.requests == 3 && s.failures == 0
+              && s.last_first_byte == WINDOW && s.last_last_byte == 2u * WINDOW - 1);
+        media_http_range_destroy(range);
+        CHECK(budget.current == 0);
+    }
+}
+
+static void test_short_successor_cannot_cover_poll(int port, uint64_t length)
+{
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/query200/media.mp4", port);
+    const MediaHttpRangeOptions options = {
+        .cache_bytes = 8192, .initial_window_bytes = 4096,
+        .timeout_ms = 4000, .connect_timeout_ms = 1000
+    };
+    Budget budget;
+    budget_init(&budget, 8u * 1024u * 1024u);
+    char error[256] = {0};
+    MediaHttpRange *range = media_http_range_create(
+        &budget, NULL, url, length, &options, error, sizeof(error));
+    CHECK(range != NULL);
+    if (range == NULL) return;
+
+    MediaRangeReader reader = media_http_range_reader(range);
+    unsigned char bytes[6144] = {0};
+    CHECK(reader.read(reader.opaque, 2048, bytes, 1));
+    MediaHttpRangeStats stats = {0};
+    CHECK(media_http_range_stats(range, &stats) && stats.window_pending
+          && stats.readahead_requests == 1);
+    /* This span starts in the short prefix but ends past the pending
+       successor. A retry must fetch one window that covers the whole span. */
+    MediaRangeReadStatus status = MEDIA_RANGE_READ_WOULD_BLOCK;
+    for (unsigned frame = 0; frame < 4000u; frame++) {
+        status = reader.poll(reader.opaque, 3072, bytes, sizeof(bytes));
+        if (status != MEDIA_RANGE_READ_WOULD_BLOCK) break;
+        (void) media_http_range_pump(range);
+        usleep(1000);
+    }
+    CHECK(status == MEDIA_RANGE_READ_COMPLETE);
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        CHECK(bytes[i] == expected_byte(3072 + i));
+        if (bytes[i] != expected_byte(3072 + i)) break;
+    }
+    CHECK(media_http_range_stats(range, &stats) && stats.failures == 0);
     media_http_range_destroy(range);
     CHECK(budget.current == 0);
 }
@@ -3067,6 +3162,8 @@ int main(int argc, char **argv)
     test_blocking_open_read(port, length, "query200", 200);
     puts("test: an admitted metadata window is reused by open");
     test_metadata_prefetch_is_reused(port, length);
+    test_short_initial_window(port, length);
+    test_short_successor_cannot_cover_poll(port, length);
     puts("test: a bounded partial response installs the same way");
     test_blocking_open_read(port, length, "partial206", 206);
     puts("test: an HTML media source uses a standard Range header");

@@ -1321,6 +1321,26 @@ static bool supports_positive_integer(const char *value, size_t length)
     return result != 0;
 }
 
+/* Keyword-only validators share the same bounded, exact match. */
+static TILEFINCH_OUT_OF_LINE bool sparse_matches_keywords(
+    const char *value, size_t length, const char *const *words, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (span_case_equal(value, length, words[i])) return true;
+    }
+    return false;
+}
+
+#define SPARSE_KEYWORDS(name, ...) \
+    static bool sparse_supports_##name( \
+        Stylesheet *sheet, const char *value, size_t length) \
+    { \
+        (void) sheet; \
+        static const char *const words[] = { __VA_ARGS__ }; \
+        return sparse_matches_keywords(value, length, words, \
+                                       sizeof(words) / sizeof(words[0])); \
+    }
+
 /* @supports value checks for the sparse properties, one per validator
    named in STYLE_SPARSE_PROPERTIES. Each accepts exactly what the
    retained consumer of that property understands. */
@@ -1334,28 +1354,10 @@ static bool sparse_supports_clip_path(
                 || strncasecmp(value, "circle(", 7) == 0));
 }
 
-static bool sparse_supports_user_select(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "text")
-        || span_case_equal(value, value_length, "none")
-        || span_case_equal(value, value_length, "all");
-}
+SPARSE_KEYWORDS(user_select, "auto", "text", "none", "all")
 
-static bool sparse_supports_touch_action(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "none")
-        || span_case_equal(value, value_length, "manipulation")
-        || span_case_equal(value, value_length, "pan-x")
-        || span_case_equal(value, value_length, "pan-y")
-        || span_case_equal(value, value_length, "pan-x pan-y")
-        || span_case_equal(value, value_length, "pan-y pan-x");
-}
+SPARSE_KEYWORDS(touch_action, "auto", "none", "manipulation", "pan-x",
+                "pan-y", "pan-x pan-y", "pan-y pan-x")
 
 static bool sparse_supports_text_size_adjust(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1373,27 +1375,10 @@ static bool sparse_supports_text_size_adjust(
         && isfinite(number) && number >= 0.0 && number <= 250.0;
 }
 
-static bool sparse_supports_resize(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "none")
-        || span_case_equal(value, value_length, "both")
-        || span_case_equal(value, value_length, "horizontal")
-        || span_case_equal(value, value_length, "vertical")
-        || span_case_equal(value, value_length, "block")
-        || span_case_equal(value, value_length, "inline");
-}
+SPARSE_KEYWORDS(resize, "none", "both", "horizontal", "vertical", "block",
+                "inline")
 
-static bool sparse_supports_text_wrap(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "wrap")
-        || span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "balance")
-        || span_case_equal(value, value_length, "pretty");
-}
+SPARSE_KEYWORDS(text_wrap, "wrap", "auto", "balance", "pretty")
 
 static bool sparse_supports_contain_intrinsic_size(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1413,13 +1398,7 @@ static bool sparse_supports_contain_intrinsic_size(
     return lengths == 1 || lengths == 2;
 }
 
-static bool sparse_supports_isolation(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "isolate");
-}
+SPARSE_KEYWORDS(isolation, "auto", "isolate")
 
 static bool sparse_supports_logical_radius(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1486,22 +1465,9 @@ static bool sparse_supports_cursor(
     return false;
 }
 
-static bool sparse_supports_scroll_behavior(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "smooth");
-}
+SPARSE_KEYWORDS(scroll_behavior, "auto", "smooth")
 
-static bool sparse_supports_scrollbar_width(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "thin")
-        || span_case_equal(value, value_length, "none");
-}
+SPARSE_KEYWORDS(scrollbar_width, "auto", "thin", "none")
 
 static bool sparse_supports_scrollbar_color(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1598,13 +1564,7 @@ static bool sparse_supports_scroll_snap_align(
         || sparse_snap_alignment(value + split, value_length - split));
 }
 
-static bool sparse_supports_scroll_snap_stop(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "normal")
-        || span_case_equal(value, value_length, "always");
-}
+SPARSE_KEYWORDS(scroll_snap_stop, "normal", "always")
 
 /* One to four lengths; scroll-padding also takes `auto`, scroll-margin
    also takes negative lengths. */
@@ -1750,33 +1710,12 @@ static bool sparse_supports_columns(
 /* The values below are those the modern resolver
    (style_apply_modern_properties) acts on, or accepts and resolves to a
    stable flat equivalent. */
-static bool sparse_supports_hyphens(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "none")
-        || span_case_equal(value, value_length, "manual")
-        || span_case_equal(value, value_length, "auto");
-}
+SPARSE_KEYWORDS(hyphens, "none", "manual", "auto")
 
-static bool sparse_supports_font_kerning(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "normal")
-        || span_case_equal(value, value_length, "none");
-}
+SPARSE_KEYWORDS(font_kerning, "auto", "normal", "none")
 
-static bool sparse_supports_text_rendering(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "optimizeSpeed")
-        || span_case_equal(value, value_length, "optimizeLegibility")
-        || span_case_equal(value, value_length, "geometricPrecision");
-}
+SPARSE_KEYWORDS(text_rendering, "auto", "optimizeSpeed", "optimizeLegibility",
+                "geometricPrecision")
 
 static bool sparse_supports_tab_size(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1788,15 +1727,7 @@ static bool sparse_supports_tab_size(
     return true;
 }
 
-static bool sparse_supports_mix_blend_mode(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "normal")
-        || span_case_equal(value, value_length, "multiply")
-        || span_case_equal(value, value_length, "screen")
-        || span_case_equal(value, value_length, "darken");
-}
+SPARSE_KEYWORDS(mix_blend_mode, "normal", "multiply", "screen", "darken")
 
 static bool sparse_supports_backdrop_filter(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1808,21 +1739,9 @@ static bool sparse_supports_backdrop_filter(
         sheet, value + 5, value_length - 6, false);
 }
 
-static bool sparse_supports_backface_visibility(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "visible")
-        || span_case_equal(value, value_length, "hidden");
-}
+SPARSE_KEYWORDS(backface_visibility, "visible", "hidden")
 
-static bool sparse_supports_transform_style(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "flat")
-        || span_case_equal(value, value_length, "preserve-3d");
-}
+SPARSE_KEYWORDS(transform_style, "flat", "preserve-3d")
 
 static bool sparse_supports_color_scheme(
     Stylesheet *sheet, const char *value, size_t value_length)
@@ -1870,15 +1789,9 @@ static bool sparse_supports_border_image_geometry(
     return value_length != 0;
 }
 
-static bool sparse_supports_break_inside(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    return span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "avoid")
-        || span_case_equal(value, value_length, "avoid-page")
-        || span_case_equal(value, value_length, "avoid-column");
-}
+SPARSE_KEYWORDS(break_inside, "auto", "avoid", "avoid-page", "avoid-column")
+
+#undef SPARSE_KEYWORDS
 
 typedef bool (*StyleSparseSupports)(
     Stylesheet *sheet, const char *value, size_t value_length);

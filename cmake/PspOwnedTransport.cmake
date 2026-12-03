@@ -8,6 +8,8 @@ set(TILEFINCH_PSP_TRANSPORT_MODE "OWNED" CACHE STRING
 set_property(CACHE TILEFINCH_PSP_TRANSPORT_MODE PROPERTY STRINGS OWNED LEGACY)
 option(TILEFINCH_PSP_HTTP2
     "Enable nghttp2-backed HTTP/2 with HTTP/1.1 fallback on PSP" ON)
+option(TILEFINCH_PSP_SECTIONED_ZLIB
+    "Build the pinned SDK zlib version with linker-discardable sections for owned PSP transport" ON)
 # Allegrex maddu multiply-accumulate core for mbed TLS's bignum inner loop
 # (patches/mbedtls-3.6.6-psp-bnmul.patch). Mbed TLS 3.6.7 already ships a
 # generic MIPS32 MULADDC block and that block is already active on this
@@ -42,6 +44,7 @@ if(NOT TILEFINCH_PSP_TRANSPORT_MODE MATCHES "^(OWNED|LEGACY)$")
 endif()
 
 set(TILEFINCH_PSP_TRANSPORT_IS_OWNED OFF)
+set(TILEFINCH_PSP_ZLIB_LIBRARY z)
 set(TILEFINCH_PSP_TRANSPORT_LIBRARIES
     curl mbedtls mbedx509 mbedcrypto z)
 set(TILEFINCH_PSP_CRYPTO_LIBRARIES mbedcrypto)
@@ -96,6 +99,8 @@ set(_mbedtls_archive "${TILEFINCH_PSP_TRANSPORT_CACHE}/mbedtls-3.6.7.tar.bz2")
 set(_curl_archive "${TILEFINCH_PSP_TRANSPORT_CACHE}/curl-8.22.0.tar.xz")
 set(_nghttp2_archive
     "${TILEFINCH_PSP_TRANSPORT_CACHE}/nghttp2-1.69.0.tar.xz")
+set(_zlib_archive "${TILEFINCH_PSP_TRANSPORT_CACHE}/zlib-1.3.1.tar.gz")
+set(_zlib_hash 17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c)
 
 if(NOT EXISTS "${_transport_lock}")
     message(FATAL_ERROR "Missing PSP transport lock file: ${_transport_lock}")
@@ -104,7 +109,8 @@ file(READ "${_transport_lock}" _transport_lock_contents)
 foreach(_locked_dependency IN ITEMS
         "curl|8.22.0|curl-8.22.0.tar.xz|f7ef3ae8a22e521f289803fe93543eb64c329b58aa73a9e224dfd915a2a5f4f7|https://curl.se/download/curl-8.22.0.tar.xz"
         "mbedtls|3.6.7|mbedtls-3.6.7.tar.bz2|a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6|https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2"
-        "nghttp2|1.69.0|nghttp2-1.69.0.tar.xz|1fb324b6ec2c56f6bde0658f4139ffd8209fa9e77ce98fd7a5f63af8d0e508ad|https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.xz")
+        "nghttp2|1.69.0|nghttp2-1.69.0.tar.xz|1fb324b6ec2c56f6bde0658f4139ffd8209fa9e77ce98fd7a5f63af8d0e508ad|https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.xz"
+        "zlib|1.3.1|zlib-1.3.1.tar.gz|${_zlib_hash}|https://github.com/madler/zlib/archive/v1.3.1.tar.gz")
     string(FIND "${_transport_lock_contents}" "${_locked_dependency}"
         _locked_dependency_at)
     if(_locked_dependency_at EQUAL -1)
@@ -122,6 +128,10 @@ endforeach()
 if(TILEFINCH_PSP_HTTP2 AND NOT EXISTS "${_nghttp2_archive}")
     message(FATAL_ERROR
         "Missing PSP HTTP/2 source ${_nghttp2_archive}. Run scripts/fetch-psp-transport-deps.sh first.")
+endif()
+if(TILEFINCH_PSP_SECTIONED_ZLIB AND NOT EXISTS "${_zlib_archive}")
+    message(FATAL_ERROR
+        "Missing PSP zlib source ${_zlib_archive}. Run scripts/fetch-psp-transport-deps.sh first.")
 endif()
 
 file(MAKE_DIRECTORY "${_transport_prefix}/include")
@@ -169,6 +179,50 @@ if(DEFINED ENV{PSPDEV} AND NOT "$ENV{PSPDEV}" STREQUAL "")
         " -ffile-prefix-map=$ENV{PSPDEV}=/pspdev"
         " -fdebug-prefix-map=$ENV{PSPDEV}=/pspdev"
         " -fmacro-prefix-map=$ENV{PSPDEV}=/pspdev")
+endif()
+
+# Clear explicit archive/header paths on a switch back to the SDK; the
+# nested CMake cache otherwise remembers arguments removed by the parent.
+set(_curl_zlib_args "-UZLIB_INCLUDE_DIR" "-UZLIB_LIBRARY")
+if(TILEFINCH_PSP_SECTIONED_ZLIB)
+    # Match zlib 1.3.1-8 from PSPDEV, including Release optimization.
+    # Only section placement changes; the linker drops unreferenced APIs.
+    set(_zlib_prefix "${CMAKE_CURRENT_BINARY_DIR}/psp-transport/zlib")
+    set(ZLIB_INCLUDE_DIR "${_zlib_prefix}/include")
+    set(ZLIB_LIBRARY "${_zlib_prefix}/build/libz.a")
+    file(MAKE_DIRECTORY "${ZLIB_INCLUDE_DIR}")
+    ExternalProject_Add(tilefinch_psp_zlib_build
+        URL "${_zlib_archive}"
+        URL_HASH "SHA256=${_zlib_hash}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        PREFIX "${_zlib_prefix}"
+        BINARY_DIR "${_zlib_prefix}/build"
+        CMAKE_ARGS
+            "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+            "-DCMAKE_BUILD_TYPE=Release"
+            "-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections${_transport_prefix_map_flags}"
+            "-DBUILD_SHARED_LIBS=OFF"
+            "-DZLIB_BUILD_EXAMPLES=OFF"
+            "-DUNIX:BOOL=ON"
+        BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --target zlibstatic
+        BUILD_BYPRODUCTS "${ZLIB_LIBRARY}"
+        # Upstream also defines a shared-library target, which the PSP
+        # toolchain turns into a second static archive. Stage only the
+        # headers and use the single archive built by zlibstatic.
+        INSTALL_COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            <SOURCE_DIR>/zlib.h <BINARY_DIR>/zconf.h "${ZLIB_INCLUDE_DIR}")
+    add_library(tilefinch_psp_zlib STATIC IMPORTED)
+    set_target_properties(tilefinch_psp_zlib PROPERTIES
+        IMPORTED_LOCATION "${ZLIB_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${ZLIB_INCLUDE_DIR}")
+    add_dependencies(tilefinch_psp_zlib tilefinch_psp_zlib_build)
+    # FreeType calls FindZLIB; give it the very same target as core/curl,
+    # rather than leaving a second SDK archive on the final link line.
+    add_library(ZLIB::ZLIB ALIAS tilefinch_psp_zlib)
+    set(TILEFINCH_PSP_ZLIB_LIBRARY tilefinch_psp_zlib)
+    set(_curl_zlib_args
+        "-DZLIB_INCLUDE_DIR=${ZLIB_INCLUDE_DIR}"
+        "-DZLIB_LIBRARY=${ZLIB_LIBRARY}")
 endif()
 
 ExternalProject_Add(tilefinch_psp_mbedtls
@@ -249,6 +303,9 @@ if(TILEFINCH_PSP_HTTP2)
 endif()
 
 set(_curl_dependencies tilefinch_psp_mbedtls)
+if(TILEFINCH_PSP_SECTIONED_ZLIB)
+    list(APPEND _curl_dependencies tilefinch_psp_zlib_build)
+endif()
 set(_curl_nghttp2_args "-DUSE_NGHTTP2=OFF")
 if(_nghttp2_dependency)
     list(APPEND _curl_dependencies "${_nghttp2_dependency}")
@@ -306,6 +363,7 @@ ExternalProject_Add(tilefinch_psp_curl
         "-DCURL_BROTLI=OFF"
         "-DCURL_ZSTD=OFF"
         "-DCURL_ZLIB=ON"
+        ${_curl_zlib_args}
         # HTTP_ONLY also compiles curl's WebSocket framing API out. Keep the
         # same protocol footprint explicitly while admitting WS/WSS, which
         # reuse the HTTP/TLS implementation and existing multi worker.
@@ -439,7 +497,7 @@ target_link_libraries(tilefinch_psp_transport INTERFACE
     tilefinch_psp_entropy
     "${_transport_prefix}/lib/libeverest.a"
     "${_transport_prefix}/lib/libp256m.a"
-    z)
+    ${TILEFINCH_PSP_ZLIB_LIBRARY})
 
 add_library(tilefinch_psp_crypto INTERFACE)
 add_dependencies(tilefinch_psp_crypto tilefinch_psp_mbedtls)

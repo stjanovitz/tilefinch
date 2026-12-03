@@ -2923,6 +2923,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchGetTextPrefix", js_dom_get_text_prefix, 3, 0 },
     { "__tilefinchGetStyleAttributePrefix",
       js_dom_get_style_attribute_prefix, 2, 0 },
+    { "__tilefinchInlineMotionHint", js_dom_inline_motion_hint, 2, 0 },
     { "__tilefinchSetText", js_dom_set_text, 2, 0 },
     { "__tilefinchGetInnerHTML", js_dom_get_inner_html, 1, 0 },
     { "__tilefinchSetInnerHTML", js_dom_set_inner_html, 2, 0 },
@@ -3356,6 +3357,14 @@ static bool runtime_create_engine(ScriptRuntime *host, Budget *budget,
                  "could not create QuickJS runtime");
         return false;
     }
+    /* Both indexed formats are the engine defaults. The lab can restore
+       either linked format independently before any intrinsics are created. */
+    const char *compact_maps = tilefinch_lab_getenv("TILEFINCH_JS_COMPACT_MAP_SET");
+    if (compact_maps != NULL && strcmp(compact_maps, "0") == 0)
+        JS_SetCompactMapSet(host->runtime, 0);
+    const char *compact_weak_maps = tilefinch_lab_getenv("TILEFINCH_JS_COMPACT_WEAK_MAP_SET");
+    if (compact_weak_maps != NULL && strcmp(compact_weak_maps, "0") == 0)
+        JS_SetCompactWeakMapSet(host->runtime, 0);
     /* First, before anything else interns an atom: the embedded bytecode
        names these atoms by index. Without them it cannot be restored
        (bootstrap source fallback, or a failed realm on the PSP). */
@@ -3486,6 +3495,9 @@ static bool runtime_create_bind_bridge(
     host->bridge.canvas_2d =
         canvas_2d_limits_default_requested(options->canvas_2d)
         ? canvas_2d_default_limits() : options->canvas_2d;
+    host->maximum_detached_image_bytes =
+        options->maximum_detached_image_bytes <= SCRIPT_DETACHED_IMAGE_BYTES_MAX
+        ? options->maximum_detached_image_bytes : SCRIPT_DETACHED_IMAGE_BYTES_MAX;
     host->bridge.document = document;
     host->bridge.budget = budget;
     host->bridge.result = &host->result;

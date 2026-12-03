@@ -746,6 +746,45 @@ static bool parse_keyframes_block(StyleCssParseContext *context,
         header, header_length, body, body_length);
 }
 
+#ifndef TILEFINCH_NO_TRACE
+static bool style_scan_baseline(void)
+{
+    static int baseline = -1;
+    if (baseline < 0) baseline = getenv("TILEFINCH_STYLE_SCAN_BASELINE") != NULL;
+    return baseline != 0;
+}
+#endif
+
+/* Share the statement scan, preserving the prelude's separate outside-
+   string escape rule for arbitrary-value selectors. */
+static TILEFINCH_OUT_OF_LINE size_t css_block_delimiter(
+    const char *css, size_t at, size_t end, bool prelude)
+{
+    int round = 0, square = 0;
+    char quote = 0;
+    for (; at < end; at++) {
+        char c = css[at];
+        if (quote != 0) {
+            if (c == '\\' && at + 1 < end) at++;
+            else if (c == quote) quote = 0;
+        } else if (prelude && c == '\\' && at + 1 < end) {
+            at++;
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == '/' && at + 1 < end && css[at + 1] == '*') {
+            at += 2;
+            while (at + 1 < end && !(css[at] == '*' && css[at + 1] == '/'))
+                at++;
+            if (at + 1 < end) at++;
+        } else if (c == '(') round++;
+        else if (c == ')' && round > 0) round--;
+        else if (c == '[') square++;
+        else if (c == ']' && square > 0) square--;
+        else if (round == 0 && square == 0 && (c == ';' || c == '{')) break;
+    }
+    return at;
+}
+
 static bool parse_nested_style_block(StyleCssParseContext *context,
                                      const char *css,
                                      size_t begin, size_t end,
@@ -755,42 +794,21 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
 {
     Stylesheet *sheet = context == NULL ? NULL : context->sheet;
     if (depth > 8) return true;
+    /* With no opening brace the nested-statement walk can only reach its
+       final declaration span. Quotes and comments containing a brace keep
+       the ordinary parser; the fast path does not interpret syntax. */
+    if (begin < end && memchr(css + begin, '{', end - begin) == NULL
+#ifndef TILEFINCH_NO_TRACE
+        && !style_scan_baseline()
+#endif
+    ) return selector_list_to_rules(context, selectors, selector_length,
+                                    css + begin, end - begin);
     size_t declaration_start = begin;
     size_t item_start = begin;
     while (item_start < end) {
         item_start = skip_css_space_and_comments(css, end, item_start);
         if (item_start >= end) break;
-        size_t delimiter = item_start;
-        int round = 0;
-        int square = 0;
-        char quote = 0;
-        for (; delimiter < end; delimiter++) {
-            char character = css[delimiter];
-            if (quote != 0) {
-                if (character == '\\' && delimiter + 1 < end) delimiter++;
-                else if (character == quote) quote = 0;
-            } else if (character == '\'' || character == '"') {
-                quote = character;
-            } else if (character == '/' && delimiter + 1 < end
-                       && css[delimiter + 1] == '*') {
-                delimiter += 2;
-                while (delimiter + 1 < end
-                       && !(css[delimiter] == '*'
-                            && css[delimiter + 1] == '/')) delimiter++;
-                if (delimiter + 1 < end) delimiter++;
-            } else if (character == '(') {
-                round++;
-            } else if (character == ')' && round > 0) {
-                round--;
-            } else if (character == '[') {
-                square++;
-            } else if (character == ']' && square > 0) {
-                square--;
-            } else if (round == 0 && square == 0
-                       && (character == ';' || character == '{')) {
-                break;
-            }
-        }
+        size_t delimiter = css_block_delimiter(css, item_start, end, false);
         if (delimiter >= end) break;
         if (css[delimiter] == ';') {
             item_start = delimiter + 1;
@@ -965,43 +983,7 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         at = skip_css_space_and_comments(css, length, at);
         if (at >= length) break;
         size_t prelude = at;
-        size_t brace = at;
-        char quote = 0;
-        int round = 0;
-        int square = 0;
-        while (brace < length) {
-            char character = css[brace];
-            if (quote != 0) {
-                if (character == '\\' && brace + 1 < length) brace++;
-                else if (character == quote) quote = 0;
-            } else if (character == '\\' && brace + 1 < length) {
-                /* Escaped punctuation in an arbitrary-value utility class
-                   is syntax-neutral. In particular, an escaped quote must
-                   not open a string and discard the stylesheet suffix. */
-                brace++;
-            } else if (character == '\'' || character == '"') {
-                quote = character;
-            } else if (character == '/' && brace + 1 < length
-                       && css[brace + 1] == '*') {
-                brace += 2;
-                while (brace + 1 < length
-                       && !(css[brace] == '*'
-                            && css[brace + 1] == '/')) brace++;
-                if (brace + 1 < length) brace++;
-            } else if (character == '(') {
-                round++;
-            } else if (character == ')' && round > 0) {
-                round--;
-            } else if (character == '[') {
-                square++;
-            } else if (character == ']' && square > 0) {
-                square--;
-            } else if (round == 0 && square == 0
-                       && (character == '{' || character == ';')) {
-                break;
-            }
-            brace++;
-        }
+        size_t brace = css_block_delimiter(css, at, length, true);
         /* An unterminated comment ending the input steps past length. */
         if (brace >= length) break;
         if (css[brace] == ';') {
@@ -1033,7 +1015,11 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         trim(&header, &header_length);
         const char *condition = NULL;
         size_t condition_length = 0;
-        if (font_faces_allowed && context->discover_font_faces
+        if (header_length != 0 && header[0] != '@') {
+            if (parse_style_rules && !parse_nested_style_block(
+                    context, css, brace + 1, close, header,
+                    header_length, depth + 1)) return false;
+        } else if (font_faces_allowed && context->discover_font_faces
             && css_header_rule(header, header_length, "@font-face",
                                &condition, &condition_length)) {
             style_parsed_ir_builder_disqualify(context);
@@ -1144,11 +1130,6 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
                 context->resume_close[depth] = close;
                 return true;
             }
-        } else if (parse_style_rules
-                   && header_length != 0 && header[0] != '@') {
-            if (!parse_nested_style_block(
-                    context, css, brace + 1, close, header,
-                    header_length, depth + 1)) return false;
         }
         at = close < length ? close + 1 : length;
     }

@@ -1094,6 +1094,9 @@ bool browser_config_validate(const BrowserConfig *config,
                    "framebuffer dimensions overflow size_t");
     CONFIG_REQUIRE(config->memory_limit != 0,
                    "content memory limit must be nonzero");
+    CONFIG_REQUIRE(config->maximum_detached_image_bytes
+                       <= SCRIPT_DETACHED_IMAGE_BYTES_MAX,
+                   "invalid detached-image byte limit");
     CONFIG_REQUIRE(canvas_2d_limits_valid(config->canvas_2d),
                    "Canvas 2D limits must be bounded positive RGBA sizes");
     CONFIG_REQUIRE(config->non_page_memory_reserve
@@ -1632,6 +1635,8 @@ static bool browser_engine_configure_navigation(BrowserEngine *engine)
     navigation->reclaim_optional_opaque = engine;
     navigation->device_viewport_height = engine->config.device.framebuffer_height;
     navigation->canvas_2d = engine->config.canvas_2d;
+    navigation->maximum_detached_image_bytes =
+        engine->config.maximum_detached_image_bytes;
     navigation->declared_css_width = engine->config.declared_css_width;
     navigation->declared_css_height = engine->config.declared_css_height;
     navigation_attach_browser_session(navigation, &engine->session);

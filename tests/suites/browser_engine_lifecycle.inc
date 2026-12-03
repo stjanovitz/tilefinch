@@ -2460,6 +2460,31 @@ static int test_focus_paint_geometry_reuse(void)
         && result.success && result.geometry_snapshot_builds > snapshots);
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
+    engine = browser_engine_create(&config, error, sizeof(error));
+    static const char anchored[] = "<!doctype html><style>"
+        "#after{width:50px}"
+        ".tray:is(:focus-visible,:has(:focus-visible))+#after{width:123px}"
+        "</style><nav class=tray><button id=inside>Inside</button></nav>"
+        "<div id=after>After</div><button id=outside>Outside</button>"
+        "<button id=next>Next</button>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://focus-geometry.test/anchor", anchored, sizeof(anchored)-1u, true));
+    navigation = browser_engine_navigation(engine);
+    lxb_dom_node_t *after = actionable_find_id(&navigation->page.document, "after");
+    const char *const selectors[] = {"#outside", "#inside", "#outside", "#next"};
+    const int widths[] = {50, 123, 50, 50};
+    for (size_t i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+        relayouts = navigation->incremental_relayouts;
+        CHECK(navigation_dispatch_event(navigation, selectors[i], "focus"));
+        const LayoutNodeBox *box = layout_box_for_node(&navigation->page.layout, after);
+        CHECK(box != NULL && box->width == widths[i]);
+        if (i == 0u || i == 3u)
+            CHECK(navigation->incremental_relayouts == relayouts);
+        else
+            CHECK(navigation->incremental_relayouts > relayouts);
+    }
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
     return 0;
 }
 
@@ -3349,11 +3374,9 @@ static int test_generated_expression_attribute_invalidates_geometry(void)
     return 0;
 }
 
-/* Stripe.js probes colours with an element it appends to <head> and reads
-   through getComputedStyle (npr.org). A page with container queries used to
-   lay out the whole page for each probe; the head renders nothing, so only
-   the root's container state reaches it. A rendered head, and a root whose
-   own style changes, still lay out. */
+/* A feature probe in a hidden head has no layout box. If its cascade does
+   depend on a container in the body, the resolved value still has to
+   follow that size, including changes driven by the root's class. */
 static int test_head_probe_style_read_skips_container_layout(void)
 {
     for (unsigned mode = 0; mode < 3; mode++) {
@@ -3363,13 +3386,15 @@ static int test_head_probe_style_read_skips_container_layout(void)
         browser_config_init(&config, &profile);
         config.javascript.enabled = true;
         config.resources.enabled = false;
-        char page[512], script[768], error[256] = {0};
+        char page[768], script[1024], error[256] = {0};
         int length = snprintf(page, sizeof(page),
-            "<!doctype html><style>body{margin:0}"
+            "<!doctype html><style>body{margin:0}html{color:rgb(0, 0, 0)}"
             "main{container-type:inline-size}"
             "@container (min-width:100px){p{color:rgb(1, 2, 3)}}"
-            "html.x{padding-left:1px}%s</style><main><p id=t>t</p></main>",
-            mode == 1 ? "head{display:block}" : "");
+            "%s%s</style><main><p id=t>t</p></main>",
+            mode == 1 ? "main{width:400px}"
+                : mode == 2 ? "main{width:400px}html.x main{width:250px}" : "",
+            mode == 0 ? "" : "@container (min-width:300px){.probe{color:rgb(4, 5, 6)}}");
         CHECK(length > 0 && (size_t) length < sizeof(page));
         BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
         CHECK(engine != NULL && browser_engine_commit_html(engine,
@@ -3379,15 +3404,24 @@ static int test_head_probe_style_read_skips_container_layout(void)
         int script_length = snprintf(script, sizeof(script),
             "(()=>{for(let i=0;i<40;i++){%s"
             "const d=document.createElement('div');"
+            "d.className='probe';"
             "d.style.backgroundColor='rgb('+i+', 0, 0)';"
-            "document.head.appendChild(d);"
-            "const c=getComputedStyle(d).backgroundColor;d.remove();"
+            "%s.appendChild(d);"
+            "const s=getComputedStyle(d);%s"
+            "const c=s.backgroundColor;d.remove();"
             "if(c!=='rgb('+i+', 0, 0)')throw Error('colour '+c)}})()",
-            mode == 2 ? "document.documentElement.classList.toggle('x');" : "");
+            mode == 2 ? "document.documentElement.classList.toggle('x');" : "",
+            mode == 0 ? "document.head" : "document.querySelector('main')",
+            mode == 1 ? "if(s.color!=='rgb(4, 5, 6)')throw Error('body query '+s.color);"
+                : mode == 2 ? "if(s.color!==(i%2?'rgb(4, 5, 6)':'rgb(0, 0, 0)'))"
+                             "throw Error('root query '+s.color);" : "");
         CHECK(script_length > 0 && (size_t) script_length < sizeof(script));
         ScriptResult result = {0};
-        CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime, script,
-            "<head-probe>", &result) && result.success);
+        bool evaluated = script_runtime_evaluate_diagnostic(nav->page.runtime,
+            script, "<head-probe>", &result);
+        if (!evaluated || !result.success)
+            fprintf(stderr, "container feature probe %u: %s\n", mode, result.error);
+        CHECK(evaluated && result.success);
         CHECK(mode == 0 ? result.geometry_snapshot_builds == 0
                         : result.geometry_snapshot_builds >= 20);
         /* A body element's container-dependent style still lays out. */
@@ -3402,10 +3436,111 @@ static int test_head_probe_style_read_skips_container_layout(void)
     return 0;
 }
 
+static int test_computed_style_local_container_dependency(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] = "<!doctype html><style>"
+        "#box{container-type:inline-size;width:250px}"
+        "#box.wide{width:400px}.fresh #free{color:rgb(4, 5, 6)}"
+        "@container (min-width:300px){#parent{--ink:rgb(1, 2, 3)}}"
+        "#t{color:var(--ink, rgb(0, 0, 0))}"
+        "</style><div id=box><div id=parent><span id=t>t</span></div>"
+        "<span id=u style='font-size:calc(10cqw + 1px)'>u</span></div>"
+        "<div id=free>Independent</div>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://container-style.test/probe", page, sizeof(page)-1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    size_t snapshots = nav->page.script_result.geometry_snapshot_builds;
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "globalThis.box=document.getElementById('box');"
+        "globalThis.read=(id,property)=>getComputedStyle(document.getElementById(id))[property];"
+        "document.documentElement.className='fresh';"
+        "box.className='wide';"
+        "if(read('free','color')!=='rgb(4, 5, 6)')throw Error('stale independent style');",
+        "<independent-container-read>", &result) && result.success);
+    CHECK(result.geometry_snapshot_builds == snapshots);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(read('t','color')!=='rgb(1, 2, 3)')throw Error('stale inherited query');",
+        "<inherited-container-read>", &result) && result.success);
+    CHECK(result.geometry_snapshot_builds > snapshots);
+    snapshots = result.geometry_snapshot_builds;
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "box.className='';"
+        "if(read('u','fontSize')!=='26px')throw Error('stale inline container unit');",
+        "<container-unit-read>", &result) && result.success);
+    CHECK(result.geometry_snapshot_builds > snapshots);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* The image takes width from a flex sibling that is a query container.
+   A different width is not by itself a reason to lay the page out twice. */
+static int test_image_publication_container_queries(void)
+{
+    for (unsigned crossed = 0; crossed < 2; crossed++) {
+        BrowserDeviceProfile profile;
+        browser_device_profile_psp3000(&profile);
+        BrowserConfig config;
+        browser_config_init(&config, &profile);
+        config.javascript.enabled = true;
+        config.resources.enabled = true;
+        config.progressive_first_paint = false;
+        char error[256] = {0}, page[768];
+        int length = snprintf(page, sizeof(page),
+            "<!doctype html><style>body{margin:0}"
+            "#row{display:flex;width:480px}#box{flex:1;container-type:inline-size}"
+            "#pic{flex:none}#t{height:10px}"
+            "@container (width > %dpx){#t{height:30px}}"
+            "</style><div id=row><div id=box><div id=t></div></div>"
+            "<img id=pic></div>", crossed ? 300 : 100);
+        CHECK(length > 0 && (size_t) length < sizeof(page));
+        BrowserEngine *engine = browser_engine_create(&config, error,
+                                                      sizeof(error));
+        CHECK(engine != NULL && browser_engine_commit_html(engine,
+            "https://container-image.test/", page, (size_t) length, true));
+        NavigationSession *nav = browser_engine_navigation(engine);
+        lxb_dom_node_t *root = lxb_dom_interface_node(nav->page.document.html);
+        lxb_dom_node_t *box = test_reader_find_id(root, "box");
+        lxb_dom_node_t *target = test_reader_find_id(root, "t");
+        lxb_dom_node_t *image = test_reader_find_id(root, "pic");
+        CHECK(box != NULL && target != NULL && image != NULL);
+        const LayoutNodeBox *before = layout_box_for_node(&nav->page.layout, box);
+        CHECK(nav->page.stylesheet.container_state_complete
+              && before != NULL && before->width == 480);
+        ScriptResult result = {0};
+        CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+            "document.getElementById('pic').src='data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAPoAAAABCAAAAADS0uw7AAAADElEQVR42mNgGLEAAAD7"
+            "AAEEc13AAAAAAElFTkSuQmCC';",
+            "<container-image-arrival>", &result) && result.success
+            && navigation_relayout(nav));
+        const LayoutNodeBox *after = layout_box_for_node(&nav->page.layout, box);
+        const LayoutNodeBox *child = layout_box_for_node(&nav->page.layout, target);
+        CHECK(image_resource_available(images_find_node(&nav->page.images, image))
+              && after != NULL && after->width == 230
+              && child != NULL && child->height == (crossed ? 10 : 30));
+        CHECK(nav->page.layout.performance.resumable_passes
+              == (crossed ? 2u : 1u));
+        CHECK(browser_engine_shutdown(engine));
+        browser_engine_destroy(engine);
+    }
+    return 0;
+}
+
 static int test_computed_style_tracks_container_geometry(void)
 {
+    CHECK(test_computed_style_local_container_dependency() == 0);
     CHECK(computed_style_container_geometry_case(false) == 0);
     CHECK(computed_style_container_geometry_case(true) == 0);
+    CHECK(test_image_publication_container_queries() == 0);
     return 0;
 }
 
@@ -3677,10 +3812,20 @@ static int test_computed_style_resolved_values(void)
         "['text-rendering','optimizeLegibility'],['color-scheme','light dark'],"
         "['backface-visibility','hidden'],['transform-style','preserve-3d'],"
         "['border-image-source','linear-gradient(red, rgb(0,0,0))'],"
-        "['contain-intrinsic-size','auto 300px'],['user-select','none']])"
+        "['contain-intrinsic-size','auto 300px'],['user-select','none'],"
+        "['-webkit-user-select','TEXT'],['touch-action','PaN-X pAn-Y'],"
+        "['resize','horizontal'],['text-wrap-style','balance'],"
+        "['isolation','isolate'],['scroll-behavior','smooth'],"
+        "['scrollbar-width','thin'],['scroll-snap-stop','always'],"
+        "['break-inside','avoid-column'],['break-inside','revert-layer']])"
         "if(!CSS.supports(p,v))bad.push('supports '+p);"
         "for(const[p,v]of[['mix-blend-mode','overlay'],['hyphens','banana'],"
-        "['backdrop-filter','sepia(1)'],['tab-size','4px']])"
+        "['backdrop-filter','sepia(1)'],['tab-size','4px'],"
+        "['user-select','text auto'],['touch-action','pan-x pan-x'],"
+        "['resize','horizont'],['text-wrap-style','balanced'],"
+        "['isolation','isolated'],['scroll-behavior','smooth auto'],"
+        "['scrollbar-width','thin!'],['scroll-snap-stop','normal always'],"
+        "['break-inside','avoid-col']])"
         "if(CSS.supports(p,v))bad.push('over-supports '+p+':'+v);"
         "want('supblend','color','rgb(255, 0, 0)');"
         "want('supblur','backdrop-filter','blur(2px)');"
@@ -7671,12 +7816,15 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         sizeof(previous_runtime_url)));
     static const char oom_url[] =
         "https://actions.test/reconciled/path?oom=1#current";
-    budget_inject_failure_after(navigation->budget, 0u);
+    /* Refuse the JS string allocation itself, not a single backing growth
+       the engine may legitimately recover by dropping its dead spare. */
+    JS_TestRefuseAllocation(1);
     bool callback_committed = script_runtime_commit_same_document(
         navigation->page.runtime, oom_url, previous_runtime_url,
         &navigation->page.script_result);
-    budget_clear_failure_injection(navigation->budget);
-    CHECK(!callback_committed
+    bool refusal_delivered = !JS_TestRefusalPending();
+    JS_TestRefuseAllocation(0);
+    CHECK(refusal_delivered && !callback_committed
           && script_runtime_evaluate_diagnostic(
                  navigation->page.runtime,
                  "globalThis.pocSummary=[location.href,location.protocol,"

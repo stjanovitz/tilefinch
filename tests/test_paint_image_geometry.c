@@ -342,12 +342,56 @@ static int test_shadow_offset_visual_clone(Budget *budget)
     return 0;
 }
 
+static int test_scrolled_gradient_uses_current_geometry(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "#scroll{width:96px;height:54px;overflow:auto}"
+        ".strip{width:220px;height:36px;"
+        "background-image:linear-gradient(112deg,#222,#f80,#3af)}"
+        "</style><div id=scroll><div class=strip></div></div>";
+    enum { WIDTH = 120, HEIGHT = 72, PIXELS = WIDTH * HEIGHT };
+    uint16_t warm_pixels[PIXELS], cold_pixels[PIXELS];
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache warm = {0}, cold = {0};
+    CHECK(document_parse(&document, budget, page, sizeof(page) - 1u, 32u)
+          && stylesheet_build(&sheet, budget, &document, WIDTH)
+          && layout_build(&layout, budget, &document, &sheet,
+                          NULL, NULL, WIDTH));
+    lxb_dom_node_t *scroller =
+        find_id(lxb_dom_interface_node(document.html), "scroll");
+    CHECK(layout_scroll_node(&layout, scroller, 8, 0)
+          && tile_cache_init(&warm, budget, &layout, 4)
+          && tile_cache_set_frame(&warm, warm_pixels, PIXELS)
+          && tile_cache_render_frame(&warm, 0, WIDTH, HEIGHT, NULL)
+          && warm.gradient_lut_builds != 0);
+    CHECK(layout_scroll_node(&layout, scroller, 64, 0)
+          && layout_box_for_node(&layout, scroller)->scroll_x == 64
+          && tile_cache_render_frame(&warm, 0, WIDTH, HEIGHT, NULL)
+          && tile_cache_init(&cold, budget, &layout, 4)
+          && tile_cache_set_frame(&cold, cold_pixels, PIXELS)
+          && tile_cache_render_frame(&cold, 0, WIDTH, HEIGHT, NULL)
+          && memcmp(warm_pixels, cold_pixels, sizeof(warm_pixels)) == 0);
+    tile_cache_destroy(&cold);
+    tile_cache_destroy(&warm);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0u);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     CHECK(test_overflow_clip_geometry() == 0);
     Budget budget;
     budget_init(&budget, 16u * MIB);
     budget_install_lexbor(&budget);
+    if (argc == 2 && strcmp(argv[1], "--scroll-gradient-only") == 0)
+        return test_scrolled_gradient_uses_current_geometry(&budget);
+    CHECK(test_scrolled_gradient_uses_current_geometry(&budget) == 0);
     if(argc==2 && strcmp(argv[1],"--shadow-scale-only")==0)
         return test_shadow_offset_visual_clone(&budget);
     CHECK(test_shadow_offset_visual_clone(&budget)==0);

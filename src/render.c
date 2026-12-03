@@ -41,8 +41,12 @@ static int render_saturating_subtract_int(int left, int right)
 }
 
 typedef struct {
+    int x, y, width, height;
+} RenderGradientBox;
+
+typedef struct {
     size_t slot;
-    const DrawCommand *command;
+    RenderGradientBox box;
     uint64_t last_used;
     bool valid;
     bool long_color_runs;

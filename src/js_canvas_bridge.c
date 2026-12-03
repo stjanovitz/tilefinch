@@ -201,6 +201,24 @@ static inline bool canvas_context_dimensions(JSContext *context,
         bridge->canvas_2d.maximum_surface_bytes, width, height, required);
 }
 
+/* A trusted embedder can opt into larger decoded image sources without
+   enlarging destination surfaces. Keep each caller's default otherwise. */
+static size_t canvas_source_byte_limit(const DomBridge *bridge, size_t fallback)
+{
+    size_t detached = bridge->host != NULL
+        ? bridge->host->maximum_detached_image_bytes : 0;
+    return detached > fallback ? detached : fallback;
+}
+
+static bool canvas_source_dimensions(JSContext *context, int32_t width,
+                                     int32_t height, size_t *required)
+{
+    const DomBridge *bridge = JS_GetContextOpaque(context);
+    return bridge != NULL && canvas_dimensions(
+        canvas_source_byte_limit(bridge, bridge->canvas_2d.maximum_surface_bytes),
+        width, height, required);
+}
+
 static const FontFace *canvas_font_face(const DomBridge *bridge,
                                         int family, bool italic, bool bold)
 {
@@ -445,7 +463,7 @@ static bool canvas_mutable_pixels(JSContext *context, JSValueConst value,
     return true;
 }
 
-/* DOM decoded images and preloads use the existing import envelope, including
+/* DOM decoded images and preloads use the same import envelope, including
    the WebGL texture-source caller. Canvas 2D-to-2D copies use the live backing
    buffers or protected stores instead of this decoded-image snapshot path. */
 static const ImageResource *canvas_image_resolve(DomBridge *bridge,
@@ -461,9 +479,13 @@ static const ImageResource *canvas_image_resolve(DomBridge *bridge,
         preload = true;
     }
     if (!image_resource_available(image)) return NULL;
-    if (preload)
-        js_rt_image_preload_prepare_pin(
-            bridge, (size_t) (image - owner->items));
+    size_t required = 0;
+    size_t limit = canvas_source_byte_limit(bridge, CANVAS_2D_DEFAULT_SURFACE_BYTES);
+    int width = image->full_width > 0 ? image->full_width : image->width;
+    int height = image->full_height > 0 ? image->full_height : image->height;
+    if (preload && (!canvas_dimensions(limit, width, height, &required)
+        || !js_rt_image_preload_prepare_pin(bridge, (size_t) (image - owner->items),
+                                            required))) return NULL;
     /* The pixels are drawn: undo any display retargeting and keep the
        surface at its full decoded size from now on. */
     if (image_resource_available(image)) {
@@ -471,10 +493,9 @@ static const ImageResource *canvas_image_resolve(DomBridge *bridge,
             owner, (size_t) (image - owner->items),
             bridge->session);
     }
-    size_t required = 0;
     if (!image_resource_available(image) || image->pixels == NULL
-        || !canvas_dimensions(CANVAS_2D_DEFAULT_SURFACE_BYTES,
-                              image->width, image->height, &required))
+        || (preload && (image->width != width || image->height != height))
+        || !canvas_dimensions(limit, image->width, image->height, &required))
         return NULL;
     return image;
 }
@@ -522,7 +543,7 @@ static bool canvas_source_pixels(JSContext *context, JSValueConst value,
         return true;
     }
     size_t required = 0, count = 0;
-    if (!canvas_context_dimensions(context, width, height, &required))
+    if (!canvas_source_dimensions(context, width, height, &required))
         return false;
     if (!canvas_typed_bytes(context, value, 1u, &source->pixels, &count,
                             &source->buffer)) return false;
@@ -2555,8 +2576,8 @@ JSValue js_canvas_raster_image(JSContext *context,
     }
     size_t required = 0, source_required = 0;
     if (!canvas_context_dimensions(context, width, height, &required)
-        || !canvas_context_dimensions(context, source_width, source_height,
-                                      &source_required)
+        || !canvas_source_dimensions(context, source_width, source_height,
+                                     &source_required)
         || !isfinite(sx) || !isfinite(sy) || !isfinite(sw) || !isfinite(sh)
         || !isfinite(dx) || !isfinite(dy) || !isfinite(dw) || !isfinite(dh)
         || sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0

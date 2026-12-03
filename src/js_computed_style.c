@@ -2630,6 +2630,11 @@ typedef struct {
     int containing_width;
 } ComputedStyleRead;
 
+#ifndef TILEFINCH_NO_TRACE
+static void computed_style_verify_container_read(const ComputedStyleRead *read,
+    const ComputedStyle *proof, bool flushed, uint64_t dom, uint64_t cascade);
+#endif
+
 /* Hands `value` back as the read's whole answer and ends resolution. */
 static bool computed_style_answer(JSValue *answer, JSValue value)
 {
@@ -2681,6 +2686,75 @@ static bool computed_style_root_container_only(
     ComputedStyle root_style = style_for_node(sheet, root, NULL);
     ComputedStyle head_style = style_for_node(sheet, head, &root_style);
     return head_style.display == DISPLAY_NONE;
+}
+
+/* Prove independence from stale container geometry by resolving the actual
+   cascade of the element and its ancestors, uncached. A consultation counts
+   even on a cached predicate, an inactive query or a unit with no container.
+   Never write provisional styles to the CSSOM caches on a refusal. */
+static int computed_style_without_container_flush(
+    JSContext *context, DomBridge *bridge, lxb_dom_node_t *node,
+    ComputedStylePropertyId id, int argc, JSValueConst *argv,
+    ComputedStyle *style)
+{
+    switch (id) {
+    case CSP_COLOR: case CSP_BACKGROUND_COLOR: case CSP_VISIBILITY:
+    case CSP_POSITION: case CSP_DISPLAY: case CSP_Z_INDEX:
+    case CSP_FONT_FAMILY: case CSP_FONT_SIZE:
+    case CSP_BORDER_TOP_COLOR: case CSP_BORDER_RIGHT_COLOR:
+    case CSP_BORDER_BOTTOM_COLOR: case CSP_BORDER_LEFT_COLOR:
+        break;
+    default: return 0; /* Only serializers which never read geometry. */
+    }
+    const Stylesheet *sheet = bridge->stylesheet;
+    const ScriptMutationJournal *journal = bridge->mutations;
+    if (!bridge->synchronous_layout_geometry_only || bridge->shadow_root_count
+        || bridge->mutations_unrecorded || journal == NULL || journal->overflowed
+        || journal->retirement_unobserved || journal->stylesheet_rebuild_required
+        || journal->resource_rebuild_required || journal->conservative_resource_scan
+        || sheet->resolve_scratch == NULL || sheet->resolve_scratch->variable_cache
+        || sheet->resolve_scratch->variable_cache_lease || js_rt_bridge_layout(bridge) == NULL
+        || bridge->document == NULL || bridge->document->html == NULL)
+        return 0;
+    /* An already-current snapshot is cheaper than an uncached proof. This
+       is only a hint; the normal flush checks all of its generations. */
+    if (bridge->host != NULL && bridge->host->geometry_content_generation
+            == bridge->document->content_generation) return 0;
+#ifndef TILEFINCH_NO_TRACE
+    static int disabled = -1;
+    if (disabled < 0)
+        disabled = getenv("TILEFINCH_DISABLE_CONTAINER_READ_PROOF") != NULL;
+    if (disabled) return 0;
+#endif
+    if (argc > 2) {
+        if (!JS_IsString(argv[2])) return 0;
+        size_t length;
+        const char *pseudo = JS_ToCStringLen(context, &length, argv[2]);
+        if (pseudo == NULL) return -1;
+        JS_FreeCString(context, pseudo);
+        if (length != 0) return 0;
+    }
+    lxb_dom_node_t *ancestors[32];
+    size_t count = 0;
+    lxb_dom_node_t *at = node;
+    for (; at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT; at = at->parent) {
+        if (count == sizeof(ancestors) / sizeof(ancestors[0])
+            || at->ns != LXB_NS_HTML) return 0;
+        ancestors[count++] = at;
+    }
+    if (at != lxb_dom_interface_node(bridge->document->html)) return 0;
+    uint32_t consults = style_container_consults(sheet);
+    const ComputedStyle *parent = NULL;
+    while (count != 0) {
+        if (bridge->host != NULL && !js_rt_runtime_native_checkpoint(bridge->host)) {
+            (void) js_rt_throw_task_interruption(context, "computed style interrupted");
+            return -1;
+        }
+        *style = style_for_node(sheet, ancestors[--count], parent);
+        if (style_container_consults(sheet) != consults) return 0;
+        parent = style;
+    }
+    return 1;
 }
 
 /* Resolves `name` (dashed, lower-case) on `node` for one read: the layout
@@ -2761,6 +2835,14 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     bool layout_free = geometry_independent
         && (custom_property
             || (independent_style_property && id != CSP_TRANSFORM));
+    int containing_width = 0, content_width = 0;
+    PseudoElement pseudo = PSEUDO_NONE;
+    ComputedStyle *style = &read->style;
+#ifndef TILEFINCH_NO_TRACE
+    bool verify_proof = false, verify_flushed = false;
+    uint64_t verify_dom = 0, verify_cascade = 0;
+    ComputedStyle proof_style;
+#endif
     if (cascade_only ? cascade_refresh
         : ((bridge->relayout_dirty != NULL && *bridge->relayout_dirty
             && !style_only)
@@ -2768,6 +2850,28 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
            /* Script never reads a truncated layout: a read that consumes
               layout completes it first (js_rt_bridge_layout). */
            || (js_rt_bridge_layout_truncated(bridge) && !layout_free))) {
+        if (!geometry_independent && !cascade_only) {
+            int proof = computed_style_without_container_flush(
+                context, bridge, node, id, argc, argv, &read->style);
+            if (proof < 0)
+                return computed_style_answer(answer, JS_EXCEPTION);
+            if (proof > 0) {
+#ifndef TILEFINCH_NO_TRACE
+                if (tilefinch_trace_runtime_steps())
+                    fprintf(stderr, "computed-style-container-proof property=%s\n", name);
+                static int verify = -1;
+                if (verify < 0)
+                    verify = getenv("TILEFINCH_VERIFY_CONTAINER_READ_PROOF") != NULL;
+                if (verify) {
+                    verify_proof = true;
+                    verify_dom = bridge->document->content_generation;
+                    verify_cascade = document_style_generation();
+                    proof_style = read->style;
+                } else
+#endif
+                goto resolved;
+            }
+        }
 #ifndef TILEFINCH_NO_TRACE
         if (tilefinch_trace_runtime_steps())
             fprintf(stderr, "computed-style-layout property=%s independent=%d queries=%d containers=%d\n",
@@ -2776,6 +2880,9 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
                     (int) style_container_layout_state_present(bridge->stylesheet));
 #endif
         if (js_rt_bridge_flush_synchronous_layout(bridge, node)) {
+#ifndef TILEFINCH_NO_TRACE
+            verify_flushed = true;
+#endif
             if (!js_rt_notify_style_flushed(context)) return computed_style_answer(answer, JS_EXCEPTION);
             node = js_rt_bridge_node_arg(context, bridge, argv[0]);
             if (node == NULL || bridge->stylesheet == NULL)
@@ -2846,12 +2953,10 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         js_free(context, long_value);
         return computed_style_answer(answer, value);
     }
-    ComputedStyle *style = &read->style;
     bool padding_geometry = id == CSP_WIDTH || id == CSP_HEIGHT
         || id == CSP_PADDING || id == CSP_PADDING_TOP
         || id == CSP_PADDING_RIGHT || id == CSP_PADDING_BOTTOM
         || id == CSP_PADDING_LEFT;
-    int containing_width = 0, content_width = 0;
     /* Used widths still need their geometry walk. Container-dependent
        cascades are reusable under the container-state generation, after
        the same synchronous layout flush required above. */
@@ -2899,7 +3004,6 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
             style->display = cascaded.display;
         }
     }
-    PseudoElement pseudo = PSEUDO_NONE;
     if (argc > 2) {
         size_t pseudo_length = 0;
         const char *pseudo_name =
@@ -2929,6 +3033,7 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         JS_FreeCString(context, pseudo_name);
     }
     if (pseudo != PSEUDO_NONE) containing_width = content_width;
+resolved:;
     ComputedStylePropertyId physical_id =
         computed_style_scroll_physical_id(id, style);
     if (physical_id != id) {
@@ -2944,6 +3049,11 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     read->name_length = name_length;
     read->property_flags = property_flags;
     read->containing_width = containing_width;
+#ifndef TILEFINCH_NO_TRACE
+    if (verify_proof)
+        computed_style_verify_container_read(read, &proof_style,
+                                             verify_flushed, verify_dom, verify_cascade);
+#endif
     return true;
 }
 
@@ -4342,6 +4452,27 @@ static bool computed_background_layers(const ComputedStyleRead *read,
     return computed_background_layer(&out, stylesheet_background_gradient(sheet, style),
                                      style->background_image);
 }
+
+#ifndef TILEFINCH_NO_TRACE
+static void computed_style_verify_container_read(const ComputedStyleRead *read,
+    const ComputedStyle *proof, bool flushed, uint64_t dom, uint64_t cascade)
+{
+    const char *result;
+    if (!flushed) result = "refused";
+    else if (dom != read->bridge->document->content_generation
+             || cascade != document_style_generation()) result = "changed";
+    else {
+        ComputedStyleRead fast = *read;
+        fast.style = *proof;
+        char a[64] = "", b[64] = "";
+        computed_style_serialize(&fast, a, sizeof(a));
+        computed_style_serialize(read, b, sizeof(b));
+        result = strcmp(a, b) == 0 ? "match" : "mismatch";
+    }
+    fprintf(stderr, "computed-style-container-verify property=%s result=%s\n",
+            read->name, result);
+}
+#endif
 
 static JSValue computed_read_result(JSContext *context, const ComputedStyleRead *read,
                                     bool *empty)

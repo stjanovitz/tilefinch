@@ -93,6 +93,8 @@ option(PSP_BROWSER_EMBED_BOOTSTRAP_SOURCE_FALLBACK
     ${TILEFINCH_BOOTSTRAP_SOURCE_FALLBACK_DEFAULT})
 option(PSP_BROWSER_ENABLE_LTO
     "Build the engine and frontends with link-time optimization" OFF)
+option(PSP_BROWSER_COMPACT_LINK
+    "Use selectively size-optimized linking for PSP browser builds" ${PSP})
 option(PSP_BROWSER_ENABLE_GIF
        "Enable bounded first-frame GIF decoding" ON)
 option(PSP_BROWSER_ENABLE_WEB_FONTS
@@ -218,6 +220,10 @@ set(PSP_BROWSER_LEXBOR_FOSTER_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-foster-parent-insertion-events.patch")
 set(PSP_BROWSER_LEXBOR_TOKENIZER_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-compact-tokenizer-storage.patch")
+set(PSP_BROWSER_LEXBOR_DOCTYPE_PATCH
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-share-doctype-identifiers.patch")
+set(PSP_BROWSER_LEXBOR_TEXT_END_PATCH
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-share-text-end-tags.patch")
 set(PSP_BROWSER_LEXBOR_MRAW_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-mraw-shrink-offset.patch")
 set(PSP_BROWSER_LEXBOR_FRAGMENT_CLONE_PATCH
@@ -358,6 +364,8 @@ endif()
 foreach(lexbor_patch IN ITEMS
         "${PSP_BROWSER_LEXBOR_PATCH}" "${PSP_BROWSER_LEXBOR_FOSTER_PATCH}"
         "${PSP_BROWSER_LEXBOR_TOKENIZER_PATCH}"
+        "${PSP_BROWSER_LEXBOR_DOCTYPE_PATCH}"
+        "${PSP_BROWSER_LEXBOR_TEXT_END_PATCH}"
         "${PSP_BROWSER_LEXBOR_MRAW_PATCH}"
         "${PSP_BROWSER_LEXBOR_FRAGMENT_CLONE_PATCH}"
         "${PSP_BROWSER_LEXBOR_PARSER_REFUSAL_PATCH}"
@@ -414,9 +422,9 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "9cfbd4ba7558a6175a0e10df4671fca1a5238345b6feaddb6742cd0ef6684ebf")
+        "b09c414e4bef2c9fc2b8bf19db33d9c703af3e914629f1f0ce8bb5a746c45e06")
 set(tilefinch_quickjs_vendor_h_sha256
-        "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
+        "62f993546406c13923c5327e6d6f8e56c9886dd39121254013641344af8eb254")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.h" tilefinch_quickjs_h_sha256)
 if(NOT tilefinch_quickjs_c_sha256 STREQUAL tilefinch_quickjs_vendor_c_sha256
@@ -486,7 +494,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-bootstrap-unused-locals.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds-compact.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-weak-map-ephemerons.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-weak-map-ephemerons.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-map-set.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-weak-map-set.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-collection-reclaim.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-closure-creation.patch")
 set(quickjs_SOURCE_DIR "${tilefinch_quickjs_vendor_dir}")
 # Lab variants (a capture-getter control, compact character/byte-array
 # control, the property-fault trace) are the only remaining patch users.
@@ -503,19 +515,19 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         "${PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH}-${PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY}-${PSP_BROWSER_JS_PROPERTY_FAULT_TRACE}")
     # capture-getter, compact-char-array, property-fault-trace -> quickjs.c
     set(tilefinch_quickjs_variant_ON-OFF-OFF
-        "eaee0c730c47082588f3e353aa06b9237eb92082c6b790e306ad77b50c42ed83")
+        "0f47e4e29ba3032c04dde9485fae408f22b65eb0318f7f39619881713b93cf2b")
     set(tilefinch_quickjs_variant_ON-ON-ON
-        "0162a470d1f8f47676f10e8bb89b938e193c2f072cff69b18218c77e65bcc8c2")
+        "40cd3f169596e8eeacd631ef9e5da0fe71cb5b005cb44bedac8417d8c9d1c637")
     set(tilefinch_quickjs_variant_ON-OFF-ON
-        "1cca774683134da41aa0262d1473773526fe24f4d48d1457d7699d2ed8fed643")
+        "9e769d6aaa21b69616ccf7513062a0ffe196eaa7cefe2ed5729ecadb44c0c28f")
     set(tilefinch_quickjs_variant_OFF-ON-OFF
-        "92567992306555c8f4a0a9b5c312cd1975181abf2f618257216e0fba77d1d96e")
+        "552f361385d9fa1917f7023b91a5a3f41bc513a9551904652db36e9a6d0a7126")
     set(tilefinch_quickjs_variant_OFF-ON-ON
-        "2a538eb3170bab633a62ef9f5a478d8255862487ef5bce337d69d44a01a6018b")
+        "7923a02448edf086043cd309a50bbeed44299a20825668d08affe6eee0224d43")
     set(tilefinch_quickjs_variant_OFF-OFF-OFF
-        "cfa3266dfe8e082dd1248789251a3ce8cff5d7bc6fd6a7065cc1650ca4017e74")
+        "30f812da4000a52978e1e0f6ec07033dcd7bcc09775b194a949efdbdf51cf159")
     set(tilefinch_quickjs_variant_OFF-OFF-ON
-        "0263722da5e4243241062d5f990a3671c1b250717e8c2b1f0428cc3c6a875082")
+        "19eeb3a85792b7a102e744c6a2751c5f37cde38ec714a58b39c2f3b6a02390ef")
     if(NOT DEFINED tilefinch_quickjs_variant_${tilefinch_quickjs_variant_key})
         message(FATAL_ERROR
             "No pinned QuickJS variant for capture-getter/compact/property-fault "
@@ -544,6 +556,10 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         endforeach()
         # Reverse the default stack above the shared bounded baseline.
         foreach(layer
+                closure-creation
+                compact-collection-reclaim
+                compact-weak-map-set
+                compact-map-set
                 weak-map-ephemerons
                 engine-bounds-compact engine-bounds bootstrap-unused-locals
                 atomics-no-block
@@ -579,7 +595,7 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.c"
              tilefinch_quickjs_variant_baseline)
         if(NOT tilefinch_quickjs_variant_baseline STREQUAL
-               "d5c026a645c969c88d273d2efeb12d6b1a3bfbd4260f287d515405f40c1c2329")
+               "3278a559bf42211d2756648ac67e1ba49dd7f335bf32de0408a52b163625ed36")
             message(FATAL_ERROR
                 "Reversing the QuickJS default stack reached "
                 "${tilefinch_quickjs_variant_baseline}, not the pinned "
@@ -621,7 +637,8 @@ if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
         if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
             list(APPEND tilefinch_quickjs_forward engine-bounds-compact)
         endif()
-        list(APPEND tilefinch_quickjs_forward weak-map-ephemerons)
+        list(APPEND tilefinch_quickjs_forward weak-map-ephemerons compact-map-set
+            compact-weak-map-set compact-collection-reclaim closure-creation)
         foreach(layer IN LISTS tilefinch_quickjs_forward)
             execute_process(COMMAND "${PATCH_EXECUTABLE}" --force --forward --silent -p1
                 -i "${tilefinch_quickjs_patches}/bellard-quickjs-04be246-${layer}.patch"

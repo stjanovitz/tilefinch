@@ -569,6 +569,10 @@ typedef struct {
 #endif
 } PspMediaSession;
 
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+void psp_media_validation_set_full_audio_window(bool enabled);
+#endif
+
 void psp_media_init(
     PspMediaSession *media, Budget *budget, BrowserSession *session,
     BrowserProfile *profile, const char *profile_path,

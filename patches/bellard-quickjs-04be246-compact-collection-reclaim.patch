@@ -1,0 +1,167 @@
+diff --git a/quickjs.c b/quickjs.c
+index 43bc04809..5071456ab 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -383,7 +383,7 @@ struct JSRuntime {
+     /* JS_SetEmbedderPageView(): embedder code outside any script reads
+        and changes the interfaces as author code does */
+     uint8_t snap_embedder_page_view;
+-    uint8_t compact_map_set; /* host opt-in prototype */
++    uint8_t compact_map_set; /* linked control for lab comparisons */
+     uint8_t compact_weak_map_set;
+     /* a realm of this runtime plans or has a snapshot: promise jobs and
+        async functions record whose work they do; nothing does otherwise */
+@@ -1583,6 +1583,7 @@ typedef struct JSCompactMap {
+         JSCompactWeakRecord *weak_slots;
+     };
+     uint32_t used, capacity;
++    uint32_t small_hash[2];
+ } JSCompactMap;
+
+ static inline JSMapItem *compact_map_item(JSCompactMap *map, uint32_t i)
+@@ -2958,6 +2959,8 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+     rt->malloc_ctx.malloc_state = ms;
+     rt->malloc_gc_threshold = 256 * 1024;
+     rt->lazy_preparse = TRUE;
++    rt->compact_map_set = TRUE;
++    rt->compact_weak_map_set = TRUE;
+
+     init_list_head(&rt->context_list);
+     init_list_head(&rt->gc_obj_list);
+@@ -63710,9 +63713,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+     s->hash_bits = 1;
+     s->hash_size = 1U << s->hash_bits;
+     if (is_compact) {
+-        s->indexed_hash = js_mallocz_array(ctx, s->hash_size, sizeof(uint32_t));
+-        if (!s->indexed_hash)
+-            goto fail;
++        /* An empty or tiny collection does not need a bucket allocation. */
++        s->indexed_hash = ((JSCompactMap *)s)->small_hash;
+     } else {
+         s->hash_table = js_mallocz_array(ctx, s->hash_size, sizeof(s->hash_table[0]));
+         if (!s->hash_table)
+@@ -63987,13 +63989,24 @@ static uint32_t *compact_map_find(JSContext *ctx, JSCompactMap *map,
+                                   JSValueConst key)
+ {
+     uint32_t *link = &map->base.indexed_hash[map_hash_key(key, map->base.hash_bits)];
+-    while (*link) {
+-        uint32_t i = *link - 1;
+-        JSValue candidate = compact_map_item(map, i)->key;
+-        if ((!map->base.is_weak || js_weakref_is_live(candidate)) &&
+-            js_same_value_zero(ctx, candidate, key))
+-            break;
+-        link = compact_map_hash_link(map, i);
++    if (map->base.is_weak) {
++        JSCompactWeakRecord *slots = map->weak_slots;
++        while (*link) {
++            JSCompactWeakRecord *record = &slots[*link - 1];
++            JSValue candidate = record->item.key;
++            if (js_weakref_is_live(candidate) &&
++                js_same_value_zero(ctx, candidate, key))
++                break;
++            link = &record->link.hash_next;
++        }
++    } else {
++        JSCompactMapRecord *slots = map->slots;
++        while (*link) {
++            JSCompactMapRecord *record = &slots[*link - 1];
++            if (js_same_value_zero(ctx, record->item.key, key))
++                break;
++            link = &record->hash_next;
++        }
+     }
+     return link;
+ }
+@@ -64062,7 +64075,8 @@ static JSMapItem *compact_map_add(JSContext *ctx, JSCompactMap *map,
+     }
+     if (s->record_count >= s->record_count_threshold) {
+         uint32_t size = s->hash_size * 2;
+-        uint32_t *hash = js_realloc_array(ctx, s->indexed_hash, size,
++        uint32_t *hash = js_realloc_array(ctx, s->indexed_hash == map->small_hash
++                                          ? NULL : s->indexed_hash, size,
+                                           sizeof(*hash), NULL);
+         if (!hash)
+             return NULL;
+@@ -64178,10 +64192,13 @@ static void compact_map_reclaim(JSRuntime *rt, JSCompactMap *map, BOOL rehash)
+ {
+     JSMapState *s = &map->base;
+     assert(!s->gc_deferred);
+-    if (compact_map_should_compact(map)) {
++    /* Large, empty strong collections should give back both allocations.
++       Preserve the small slot reserve for ordinary insert/delete churn. */
++    BOOL release_empty = !s->record_count && (s->is_weak || s->hash_size >= 16);
++    if (compact_map_should_compact(map) || (release_empty && map->used)) {
+         compact_map_compact(map);
+         rehash = TRUE;
+-        if ((s->is_weak && !map->used) ||
++        if (release_empty ||
+             (map->capacity >= 64 && map->used <= map->capacity / 4)) {
+             uint32_t capacity = map->used * 2;
+             void *slots = js_realloc_rt(rt, s->is_weak ? (void *)map->weak_slots
+@@ -64196,12 +64213,19 @@ static void compact_map_reclaim(JSRuntime *rt, JSCompactMap *map, BOOL rehash)
+             }
+         }
+     }
+-    if (s->is_weak && s->hash_size >= 16 && s->record_count <= s->hash_size / 4) {
++    if ((s->is_weak || release_empty) && s->hash_size >= 16 &&
++        s->record_count <= s->hash_size / 4) {
+         int bits = s->hash_bits - 1;
+         while (bits > 1 && s->record_count <= (1U << (bits - 1)))
+             bits--;
+         uint32_t size = 1U << bits;
+-        uint32_t *hash = js_realloc_rt(rt, s->indexed_hash, size * sizeof(*hash));
++        uint32_t *hash;
++        if (size == countof(map->small_hash)) {
++            js_free_rt(rt, s->indexed_hash);
++            hash = map->small_hash;
++        } else {
++            hash = js_realloc_rt(rt, s->indexed_hash, size * sizeof(*hash));
++        }
+         if (hash) {
+             s->indexed_hash = hash;
+             s->hash_size = size;
+@@ -64335,6 +64359,12 @@ static JSValue map_delete_record(JSContext *ctx, JSMapState *s, JSValueConst key
+         uint32_t i = *link - 1;
+         *link = *compact_map_hash_link(map, i);
+         compact_map_release_item(ctx->rt, s, compact_map_item(map, i));
+-        compact_map_reclaim(ctx->rt, map, FALSE);
++        /* The last unlink cleared the table. Reuse tiny slots without
++           compacting tombstones unless a live iterator needs its cursor. */
++        if (!s->is_weak && !s->record_count && s->hash_size == 2 &&
++            list_empty(&s->records))
++            map->used = 0;
++        else
++            compact_map_reclaim(ctx->rt, map, FALSE);
+         return JS_TRUE;
+     }
+@@ -64456,6 +64486,7 @@ static JSValue js_map_clear(JSContext *ctx, JSValueConst this_val,
+         js_free(ctx, map->slots);
+         map->slots = NULL;
+         map->capacity = map->used = s->record_count = 0;
++        compact_map_reclaim(ctx->rt, map, FALSE);
+         return JS_UNDEFINED;
+     }
+
+@@ -64699,7 +64730,8 @@ static void js_map_finalizer(JSRuntime *rt, JSValue val)
+             } else {
+                 js_free_rt(rt, map->slots);
+             }
+-            js_free_rt(rt, s->indexed_hash);
++            if (s->indexed_hash != map->small_hash)
++                js_free_rt(rt, s->indexed_hash);
+             js_free_rt(rt, s);
+             return;
+         }
+@@ -74599,9 +74631,11 @@ void JS_ComputeMemoryDetail(JSRuntime *rt, JSMemoryDetailRow *row, void *opaque)
+             if (s) {
+                 if (s->is_compact) {
+                     JSCompactMap *map = (JSCompactMap *)s;
+-                    payload += jsmd_size(rt, map) + jsmd_size(rt, s->indexed_hash)
++                    payload += jsmd_size(rt, map)
+                         + jsmd_size(rt, s->is_weak ? (void *)map->weak_slots
+                                                   : (void *)map->slots);
++                    if (s->indexed_hash != map->small_hash)
++                        payload += jsmd_size(rt, s->indexed_hash);
+                     for (uint32_t i = 0; i < map->used; i++) {
+                         JSMapItem item = *compact_map_item(map, i);
+                         if (!JS_IsUninitialized(item.key)) {

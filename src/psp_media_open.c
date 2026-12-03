@@ -701,6 +701,15 @@ static bool psp_media_create_playback_once(PspMediaSession *media,
  */
 #include "psp_media_open_memory.inc"
 
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+static bool full_audio_window = true;
+
+void psp_media_validation_set_full_audio_window(bool enabled)
+{
+    full_audio_window = enabled;
+}
+#endif
+
 static bool psp_media_create_audio_http_range(
     PspMediaSession *media, char *error, size_t error_size)
 {
@@ -708,6 +717,12 @@ static bool psp_media_create_audio_http_range(
     if (media->audio_range != NULL) return true;
     MediaHttpRangeOptions range_options = {
         .cache_bytes = 256u * KIB,
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+        /* Only validation can opt in to a smaller first split-audio read. */
+        .initial_window_bytes =
+            !full_audio_window && !media->page_audio && media->stream.split_streams
+            ? 64u * KIB : 0u,
+#endif
         .minimum_sustained_bytes_per_second =
             psp_media_transport_rate_floor(
                 media->stream.audio_content_length,

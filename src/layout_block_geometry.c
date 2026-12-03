@@ -13,6 +13,21 @@ int tilefinch_mul_div_int_wide(int value, int multiplier, int denominator)
     return (int) wide;
 }
 
+int tilefinch_mul_div_round_wide(int value, int multiplier, int denominator,
+                               bool round_up)
+{
+    const int64_t product = (int64_t) value * multiplier;
+    int64_t quotient = product / denominator;
+    /* The quotient is truncated toward zero, so its scaled magnitude
+       cannot exceed the product's. This avoids a second wide division. */
+    const bool inexact = quotient * denominator != product;
+    if (inexact && (round_up ? product > 0 : product < 0))
+        quotient += round_up ? 1 : -1;
+    if (quotient > INT_MAX) return INT_MAX;
+    if (quotient < INT_MIN) return INT_MIN;
+    return (int) quotient;
+}
+
 bool resolve_computed_length(const Stylesheet *sheet, int value,
                                     bool percent, int reference,
                                     int *resolved)

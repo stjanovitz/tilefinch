@@ -975,8 +975,8 @@ ImageDecodeSubmitResult image_decode_worker_submit(
         || resource->encoded == NULL || resource->encoded_length < 2u
         || resource->encoded_length > INT32_MAX
         || resource->encoded[0] != 0xffu || resource->encoded[1] != 0xd8u
-        || resource->source_width <= resource->width
-        || resource->source_height <= resource->height
+        || resource->source_width < resource->width
+        || resource->source_height < resource->height
         || resource->width <= 0 || resource->height <= 0
         || resource->source_width <= 0 || resource->source_height <= 0)
         return IMAGE_DECODE_SUBMIT_REJECTED;

@@ -534,6 +534,8 @@ enum {
    :focus-within. Focus probes never write it: they set the matcher's
    focus override below. */
 #define STYLE_FOCUS_MARKER "data-tilefinch-focus"
+#define STYLE_RELATIVE_SELECTOR_VISIT_LIMIT 4096u
+#define STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT 64u
 
 /* A focus probe's answer to "is `node` focused?": while `node` is set, the
    matcher reads `focused` for that element's focus marker instead of the
@@ -544,6 +546,7 @@ enum {
 typedef struct {
     const lxb_dom_node_t *node;
     bool focused;
+    const lxb_dom_node_t *peer; /* when set: always in the opposite state */
 } StyleFocusOverride;
 StyleFocusOverride style_focus_override_swap(StyleFocusOverride next);
 /* Whether `node` carries the focus marker, as the matcher sees it. */

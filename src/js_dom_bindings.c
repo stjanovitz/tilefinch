@@ -3953,6 +3953,91 @@ static size_t bridge_utf8_prefix_length(
     return take;
 }
 
+/* Fast negative proof for the bootstrap's bounded motion hint. A candidate
+   word or split text goes through the existing exact check, including its
+   word boundaries, whitespace, and concatenation rules. No wrapper, copy
+   or JS string is needed to rule out an ordinary piece of CSS. */
+static bool bridge_motion_candidate(const unsigned char *text, size_t length)
+{
+    for (; length >= 9u; text++, length--) {
+        unsigned char initial = *text | 0x20u;
+        const char *tail = initial == 'a' ? "nimation"
+            : initial == 'k' ? "eyframes" : NULL;
+        if (tail == NULL) continue;
+        size_t at = 0;
+        while (at < 8u && (text[at + 1u] | 0x20u) == (unsigned char) tail[at])
+            at++;
+        if (at == 8u) return true;
+    }
+    return false;
+}
+
+JSValue js_dom_inline_motion_hint(JSContext *context, JSValueConst this_value,
+                                  int argc, JSValueConst *argv)
+{
+    (void) this_value;
+#ifndef TILEFINCH_NO_TRACE
+    if (getenv("TILEFINCH_DISABLE_INLINE_MOTION_HINT") != NULL)
+        return JS_UNDEFINED;
+#endif
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 2
+        || !JS_IsNumber(argv[0]) || !JS_IsNumber(argv[1])) return JS_UNDEFINED;
+    size_t bytes = DOM_TEXT_PREFIX_BYTE_LIMIT;
+    unsigned nodes = DOM_TEXT_PREFIX_NODE_LIMIT;
+    unsigned siblings = DOM_TEXT_PREFIX_NODE_LIMIT;
+    for (unsigned r = 0; r < 2u && bytes != 0 && nodes != 0; r++) {
+        const lxb_dom_node_t *root =
+            js_rt_bridge_node_arg(context, bridge, argv[r]);
+        unsigned elements = 0;
+        for (lxb_dom_node_t *child = root == NULL ? NULL : root->first_child;
+             child != NULL && elements < 64u && bytes != 0 && nodes != 0;
+             child = child->next) {
+            if (siblings-- == 0) return JS_UNDEFINED;
+            if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+            elements++;
+            /* Preserve the bootstrap's case folding for foreign elements
+               whose local name is not the ordinary HTML tag ID. */
+            if (child->ns != LXB_NS_HTML && child->local_name != LXB_TAG_STYLE) {
+                size_t length = 0;
+                const char *name = document_element_name(child, &length);
+                if (name != NULL && length == 5u
+                    && strncasecmp(name, "style", 5u) == 0)
+                    return JS_UNDEFINED;
+            }
+            if (child->local_name != LXB_TAG_STYLE) {
+                size_t length = 0;
+                const unsigned char *text = (const unsigned char *)
+                    document_attribute(child, "style", &length);
+                size_t take = bridge_utf8_prefix_length(text, length, bytes);
+                if (bridge_motion_candidate(text, take)) return JS_UNDEFINED;
+                bytes -= take;
+                nodes--;
+                continue;
+            }
+            bool found_text = false;
+            DomDocumentOrderTraversal walk = {.next = child, .boundary = child};
+            for (lxb_dom_node_t *node = dom_document_order_next(&walk);
+                 node != NULL && bytes != 0 && nodes != 0;
+                 node = dom_document_order_next(&walk)) {
+                nodes--;
+                size_t length = 0;
+                const unsigned char *text = (const unsigned char *)
+                    document_text_data(node, &length);
+                if (text == NULL || length == 0) continue;
+                size_t take = bridge_utf8_prefix_length(text, length, bytes);
+                if (take == 0) break;
+                if (found_text || bridge_motion_candidate(text, take))
+                    return JS_UNDEFINED;
+                found_text = true;
+                bytes -= take;
+                if (take < length) break;
+            }
+        }
+    }
+    return JS_FALSE;
+}
+
 static JSValue bridge_text_prefix_result(
     JSContext *context, JSValue text, uint32_t visited_nodes,
     uint32_t copied_bytes)
@@ -4756,9 +4841,15 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_attribute)(JSContext *context,
             document_style_attribute_set_cssom_authorized(node, false);
         }
         if (!unchanged_selector_identity) {
-            if (bridge != NULL)
-                bridge->mutation_keeps_images = old_style_is_geometry
-                    && bridge_style_text_is_geometry(value, value_length);
+            if (bridge != NULL) {
+                bridge->mutation_hints = old_style_is_geometry
+                    && bridge_style_text_is_geometry(value, value_length)
+                    ? BRIDGE_MUTATION_KEEPS_IMAGES
+                    : !old_present && value_length == 0
+                        && bridge_mutation_name_equal(
+                            name, name_length, "data-tilefinch-focus")
+                    ? BRIDGE_MUTATION_FOCUS_EDGE : 0;
+            }
             bridge_mutated_with_relational(
                 bridge, SCRIPT_MUTATION_ATTRIBUTE, node,
                 name, name_length, relational_selector_sensitive,
@@ -5022,6 +5113,11 @@ JS_RT_GUARDED_NATIVE(, js_dom_remove_attribute)(JSContext *context,
     document_style_quiet_end();
     bool preload_ok = true;
     if (existed && status == LXB_STATUS_OK) {
+        if (bridge != NULL)
+            bridge->mutation_hints = old_value_length == 0
+                && bridge_mutation_name_equal(name, name_length,
+                                              "data-tilefinch-focus")
+                ? BRIDGE_MUTATION_FOCUS_EDGE : 0;
         bridge_mutated_with_relational(
             bridge, SCRIPT_MUTATION_ATTRIBUTE, node,
             name, name_length, relational_selector_sensitive,

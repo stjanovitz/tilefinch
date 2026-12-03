@@ -913,6 +913,10 @@ void layout_positioned_clip_index_prepare(
         .node_box_count = layout == NULL ? 0 : layout->node_box_count,
         .complete = true
     };
+#ifndef TILEFINCH_NO_TRACE
+    index->single_command_only =
+        getenv("TILEFINCH_DISABLE_POSITIONED_OWNER_INTERVAL") != NULL;
+#endif
     if (layout == NULL) return;
     for (size_t i = 0; i < layout->node_box_count; i++) {
         if (layout->node_boxes[i].positioned_ancestor_distance == 0) continue;
@@ -949,12 +953,15 @@ bool layout_positioned_command_escapes_clip_indexed(
        deferred subtree that made the numeric intervals overlap. */
     const LayoutNodeBox *positioned_owner = NULL;
     size_t positioned_span = SIZE_MAX;
+    size_t owner_until = SIZE_MAX;
     bool snapshot = index != NULL && index->layout == layout
         && index->node_box_count == layout->node_box_count;
     bool indexed = snapshot && index->complete
         && index->count <= LAYOUT_POSITIONED_CLIP_INDEX_LIMIT;
     bool owner_cached = snapshot && index->owner_ready
-        && index->owner_command == command_index;
+        && (index->owner_command == command_index
+            || (index->owner_command < command_index
+                && command_index < index->owner_until));
     if (index != NULL && !snapshot) index->owner_ready = false;
     if (owner_cached) positioned_owner = index->command_owner;
     size_t cursor = 0, word = 0;
@@ -984,9 +991,15 @@ bool layout_positioned_command_escapes_clip_indexed(
         if (index != NULL) index->candidates_visited++;
 #endif
         const LayoutNodeBox *candidate = &layout->node_boxes[at];
-        if (candidate->positioned_ancestor_distance == 0
-            || command_index < candidate->command_start
-            || command_index >= candidate->command_end) continue;
+        if (candidate->positioned_ancestor_distance == 0) continue;
+        if (command_index < candidate->command_start) {
+            if (candidate->command_start < owner_until)
+                owner_until = candidate->command_start;
+            continue;
+        }
+        if (command_index >= candidate->command_end) continue;
+        if (candidate->command_end < owner_until)
+            owner_until = candidate->command_end;
         size_t span = candidate->command_end - candidate->command_start;
         if (positioned_owner == NULL || span < positioned_span) {
             positioned_owner = candidate;
@@ -996,6 +1009,12 @@ bool layout_positioned_command_escapes_clip_indexed(
     if (snapshot && !owner_cached) {
         index->command_owner = positioned_owner;
         index->owner_command = command_index;
+        /* Start and end boundaries are the only places the innermost
+           owner can change. Still check DOM ancestry for each clip. */
+#ifndef TILEFINCH_NO_TRACE
+        if (index->single_command_only) owner_until = command_index;
+#endif
+        index->owner_until = owner_until;
         index->owner_ready = true;
     }
     if (positioned_owner != NULL

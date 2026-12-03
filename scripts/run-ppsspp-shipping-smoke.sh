@@ -1,6 +1,6 @@
 #!/bin/sh
-# Offline PPSSPP smoke for the shipping EBOOT: opens one installed offline app
-# from an offline library, with no network and no validation log.
+# Offline PPSSPP smoke for the shipping EBOOT, optionally via its launcher:
+# opens one installed offline app, with no network and no validation log.
 #
 # A shipping build writes no log and never exits on its own, so the run lasts
 # a fixed time and the evidence is the emulator's: a lossless frame dump (the
@@ -17,18 +17,20 @@ out_dir=
 offline_dir=
 app_id=1
 seconds=60
+launcher=0
 software_renderer=False
 ppsspp=${PPSSPP:-}
 
 usage() {
     printf '%s\n' \
-        "usage: scripts/run-ppsspp-shipping-smoke.sh --offline-library DIR [--app-id N] [--build-dir DIR] [--seconds N] [--software-renderer] [--out DIR]" \
+        "usage: scripts/run-ppsspp-shipping-smoke.sh --offline-library DIR [--app-id N] [--build-dir DIR] [--launcher] [--seconds N] [--software-renderer] [--out DIR]" \
         "" \
         "Boots the shipping EBOOT in an isolated PPSSPP home straight into" \
         "https://tilefinch.local/offline/app?id=N from DIR (an offline/ library" \
         "made by tilefinch-offline-library-fixture --web-app) and stops it after" \
         "--seconds (default 60). Results go in a fresh run directory under" \
         "--out (default BUILD_DIR/ppsspp-shipping-smoke); read last-frame.png there." \
+        "--launcher uses BUILD_DIR/tilefinch-install/Tilefinch, the staged install tree." \
         "--software-renderer makes canvas/WebGL readback observable to PSP code." \
         "The emulated PSP has Wi-Fi off: the offline app needs no network." \
         "Exit status: 0 when the harness ran cleanly and stayed on loopback," \
@@ -50,6 +52,8 @@ while [ "$#" -gt 0 ]; do
         --seconds)
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
             seconds=$2; shift 2 ;;
+        --launcher)
+            launcher=1; shift ;;
         --software-renderer)
             software_renderer=True; shift ;;
         --out)
@@ -79,9 +83,15 @@ case "$out_dir" in /*) ;; *) out_dir="./$out_dir" ;; esac
 # runs those). Ask CMake, so this check and the target use the same truth test.
 cmake "-DBUILD_DIR=$build_dir" -P "$root/cmake/CheckPspShippingBuild.cmake" \
     || exit 2
-for file in EBOOT.PBP roots.pem tilefinch-wasm.prx; do
-    [ -f "$build_dir/$file" ] || {
-        printf 'missing %s\n' "$build_dir/$file" >&2; exit 2; }
+if [ "$launcher" -eq 1 ]; then
+    install_tree="$build_dir/tilefinch-install/Tilefinch"
+    set -- "$install_tree/EBOOT.PBP" "$install_tree/slot-a/EBOOT.PBP" \
+        "$install_tree/slot-a/roots.pem" "$install_tree/slot-a/tilefinch-wasm.prx"
+else
+    set -- "$build_dir/EBOOT.PBP" "$build_dir/roots.pem" "$build_dir/tilefinch-wasm.prx"
+fi
+for file; do
+    [ -f "$file" ] || { printf 'missing %s\n' "$file" >&2; exit 2; }
 done
 command -v ffmpeg >/dev/null 2>&1 || {
     printf 'ffmpeg is needed to read the frame dump\n' >&2; exit 2; }
@@ -190,16 +200,24 @@ app_dir="$home_dir/.config/ppsspp/PSP/GAME/TILEFINCH"
 emulator_log="$run_dir/ppsspp.log"
 mkdir -p "$app_dir" "$home_dir/.config/ppsspp/PSP/SYSTEM"
 : >"$home_dir/.config/ppsspp/PSP/SYSTEM/controls.ini"
-cp "$build_dir/EBOOT.PBP" "$build_dir/roots.pem" \
-    "$build_dir/tilefinch-wasm.prx" "$app_dir/"
-[ ! -f "$build_dir/tilefinch-voice.prx" ] \
-    || cp "$build_dir/tilefinch-voice.prx" "$app_dir/"
-for asset_dir in fonts voice-model; do
-    [ ! -d "$build_dir/$asset_dir" ] \
-        || cp -R "$build_dir/$asset_dir" "$app_dir/$asset_dir"
-done
-mkdir -p "$app_dir/offline"
-cp -R "$offline_dir/." "$app_dir/offline/"
+if [ "$launcher" -eq 1 ]; then
+    cp -R "$install_tree/." "$app_dir/"
+    storage_dir="$app_dir/data"
+    config_path="$storage_dir/boot-overrides.cfg"
+else
+    cp "$build_dir/EBOOT.PBP" "$build_dir/roots.pem" \
+        "$build_dir/tilefinch-wasm.prx" "$app_dir/"
+    [ ! -f "$build_dir/tilefinch-voice.prx" ] \
+        || cp "$build_dir/tilefinch-voice.prx" "$app_dir/"
+    for asset_dir in fonts voice-model; do
+        [ ! -d "$build_dir/$asset_dir" ] \
+            || cp -R "$build_dir/$asset_dir" "$app_dir/$asset_dir"
+    done
+    storage_dir="$app_dir"
+    config_path="$storage_dir/boot.cfg"
+fi
+mkdir -p "$storage_dir/offline"
+cp -R "$offline_dir/." "$storage_dir/offline/"
 
 # Only keys a person could write. Any automation key off its reset value
 # would send a shipping build's start URL back to native HOME
@@ -211,7 +229,7 @@ url="https://tilefinch.local/offline/app?id=$app_id"
         "profile=realistic" \
         "network_profile=1" \
         "file_kb=4096"
-} >"$app_dir/boot.cfg"
+} >"$config_path"
 find "$app_dir" -type f | sed "s|^$app_dir/||" | sort >"$run_dir/files-before.txt"
 
 {
@@ -279,9 +297,9 @@ stop_emulator
 cp "$emulator_log" "$out_dir/ppsspp.log" 2>/dev/null || true
 cat "$run_dir/stdout.log" "$run_dir/stderr.log" \
     >"$out_dir/console.log" 2>/dev/null || true
-# First boot may rewrite boot.cfg (keeping boot.cfg.bak); keep both as found.
-cp "$app_dir/boot.cfg" "$out_dir/boot.cfg"
-[ ! -f "$app_dir/boot.cfg.bak" ] || cp "$app_dir/boot.cfg.bak" "$out_dir/"
+# First boot may rewrite the config; keep both copies if it does.
+cp "$config_path" "$out_dir/"
+[ ! -f "$config_path.bak" ] || cp "$config_path.bak" "$out_dir/"
 find "$app_dir" -type f | sed "s|^$app_dir/||" | sort >"$run_dir/files-after.txt"
 comm -13 "$run_dir/files-before.txt" "$run_dir/files-after.txt" \
     >"$out_dir/new-files.txt"
@@ -307,7 +325,7 @@ entropy=no
 {
     printf 'url=%s\nseconds=%s elapsed=%s early_exit=%s\n' \
         "$url" "$seconds" "$elapsed" "$early_exit"
-    printf 'frames=%s entropy_seed_opened=%s\n' "$frames" "$entropy"
+    printf 'frames=%s entropy_seed_opened=%s launcher=%s\n' "$frames" "$entropy" "$launcher"
     cat "$out_dir/network-check.txt"
 } >"$out_dir/summary.txt"
 cat "$out_dir/summary.txt"

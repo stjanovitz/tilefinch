@@ -72,6 +72,16 @@ static int test_save_fingerprint(void)
     BrowserProfile *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     browser_profile_set_history_enabled(profile, true);
+    browser_profile_set_content_blocker_paywall_scripts(profile, true);
+    browser_profile_set_tab_hibernation_enabled(profile, true);
+    browser_profile_set_tls_session_persistence(profile, false);
+    browser_profile_set_save_diagnostic_reports(profile, true);
+    browser_profile_set_youtube_topics(profile, false);
+    browser_profile_set_wifi_diagnostics(profile, true);
+    browser_profile_set_youtube_channel_banners(profile, false);
+    browser_profile_set_keep_compiled_scripts(profile, true);
+    browser_profile_set_site_storage_offers(profile, false);
+    browser_profile_set_save_playback_positions(profile, false);
     char url[64];
     for (unsigned i = 0; i < 120u; i++) {
         snprintf(url, sizeof(url), "https://example.test/%u?a=b c", i);
@@ -95,6 +105,14 @@ static int test_save_fingerprint(void)
     size_t total = fread(bytes, 1, sizeof(bytes), file);
     fclose(file);
     CHECK(total > written.length && total < sizeof(bytes));
+    bytes[total] = '\0';
+    CHECK(strstr((const char *) bytes, "\nBLOCKPAY\t1\nTABS\t1\n")
+          && strstr((const char *) bytes,
+              "\nTLSSESS\t0\nDIAG\t1\nDISCOVERY\t0\nWIFIDIAG\t1\n"
+              "YTRESULTS\t1\nYTBANNER\t1\nPAGEZOOM\t")
+          && strstr((const char *) bytes, "\nSCRIPTCACHE\t1\nJSDEFAULT\t")
+          && strstr((const char *) bytes, "\nSTORE\t0\n")
+          && strstr((const char *) bytes, "\nRESUME\t0\nEND\t"));
     uint32_t checksum = UINT32_C(2166136261);
     for (size_t i = 0; i < written.length; i++) {
         checksum ^= bytes[i];
@@ -111,6 +129,8 @@ static int test_save_fingerprint(void)
     CHECK(loaded != NULL && browser_profile_load(loaded, path));
     CHECK(browser_profile_history_count(loaded)
           == BROWSER_PROFILE_HISTORY_LIMIT);
+    CHECK(browser_profile_fingerprint(loaded, &computed));
+    CHECK(computed.hash == written.hash && computed.length == written.length);
 
     /* A durable change changes the fingerprint; undoing it restores it. */
     browser_profile_set_ui_scale(profile, 2);
@@ -124,6 +144,44 @@ static int test_save_fingerprint(void)
     (void) remove(other);
     CHECK(remove(path) == 0);
     browser_profile_destroy(loaded);
+    browser_profile_destroy(profile);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
+static int test_boolean_record_compatibility(void)
+{
+    Budget budget;
+    budget_init(&budget, 2u * 1024u * 1024u);
+    BrowserProfile *profile = browser_profile_create(&budget);
+    CHECK(profile != NULL);
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/tilefinch-profile-booleans-%ld.cfg",
+             (long) getpid());
+    FILE *file = fopen(path, "wb");
+    CHECK(file != NULL
+          && fputs("TILEFINCH_PROFILE\t1\n"
+                   "TABS\t2legacy\nTLSSESS\t+1\nBLOCKPAY\t02\n"
+                   "DIAG\t1\textra\nDIAG\t01\n"
+                   "DISCOVERY\t0\nDISCOVERY\t\n"
+                   "WIFIDIAG\t1\nWIFIDIAG\t1junk\n"
+                   "YTBANNER\t1\nYTBANNER\t0junk\n"
+                   "SCRIPTCACHE\t1\nSCRIPTCACHE\t2\n"
+                   "STORE\t0legacy\nRESUME\t1\nRESUME\t01\n"
+                   "FUTURE\t1\n", file) >= 0
+          && fclose(file) == 0 && seal_profile(path)
+          && browser_profile_load(profile, path));
+    CHECK(browser_profile_tab_hibernation_enabled(profile)
+          && browser_profile_tls_session_persistence(profile)
+          && browser_profile_content_blocker_paywall_scripts(profile)
+          && browser_profile_save_diagnostic_reports(profile)
+          && !browser_profile_youtube_topics(profile)
+          && browser_profile_wifi_diagnostics(profile)
+          && !browser_profile_youtube_channel_banners(profile)
+          && browser_profile_keep_compiled_scripts(profile)
+          && !browser_profile_site_storage_offers(profile)
+          && !browser_profile_save_playback_positions(profile));
+    CHECK(remove(path) == 0);
     browser_profile_destroy(profile);
     CHECK(budget.current == 0);
     return 0;
@@ -306,6 +364,7 @@ static int test_site_storage_choices(void)
 int main(void)
 {
     CHECK(test_save_fingerprint() == 0);
+    CHECK(test_boolean_record_compatibility() == 0);
     CHECK(test_javascript_site_defaults() == 0);
     CHECK(test_site_storage_choices() == 0);
     CHECK(BROWSER_GLYPH_LANGUAGE_EMBEDDED == 0

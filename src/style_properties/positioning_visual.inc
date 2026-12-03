@@ -290,225 +290,84 @@ static bool style_property_inset(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_inset_inline(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *name = parse->name;
-    size_t name_length = parse->name_length;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values_storage[4] = {0};
-        bool automatic_storage[4] = {false};
-        bool percentages_storage[4] = {false};
-        size_t count = 0;
-        if (style_parse_inset_components(
-                sheet, value, value_length, 2, values_storage,
-                automatic_storage, percentages_storage, &count)) {
-            if (count == 1) {
-                values_storage[1] = values_storage[0];
-                automatic_storage[1] = automatic_storage[0];
-                percentages_storage[1] = percentages_storage[0];
-            }
-            int *values = values_storage;
-            bool *automatic = automatic_storage;
-            bool *percentages = percentages_storage;
-            bool inline_axis = span_equal(
-                name, name_length, "inset-inline");
-            unsigned start, end;
-            style_logical_edge_indices(
-                sheet, style, inline_axis, &start, &end);
-            unsigned edges[2] = {start, end};
-            for (size_t i = 0; i < 2; i++) {
-                unsigned edge = edges[i];
-                uint8_t percent_bit;
-                uint64_t property_bit;
-                int *destination;
-                if (edge == STYLE_PHYSICAL_TOP) {
-                    destination = &style->top;
-                    style->has_top = !automatic[i];
-                    percent_bit = STYLE_INSET_TOP_PERCENT;
-                    property_bit = S_TOP;
-                } else if (edge == STYLE_PHYSICAL_RIGHT) {
-                    destination = &style->right;
-                    style->has_right = !automatic[i];
-                    percent_bit = STYLE_INSET_RIGHT_PERCENT;
-                    property_bit = S_RIGHT;
-                } else if (edge == STYLE_PHYSICAL_BOTTOM) {
-                    destination = &style->bottom;
-                    style->has_bottom = !automatic[i];
-                    percent_bit = STYLE_INSET_BOTTOM_PERCENT;
-                    property_bit = S_BOTTOM;
-                } else {
-                    destination = &style->left;
-                    style->has_left = !automatic[i];
-                    percent_bit = STYLE_INSET_LEFT_PERCENT;
-                    property_bit = S_LEFT;
-                }
-                *destination = values[i];
-                style->inset_percent_mask &= (uint8_t) ~percent_bit;
-                if (percentages[i]) {
-                    style->inset_percent_mask |= percent_bit;
-                }
-                *mask |= property_bit;
-            }
-        }
-    
-    return true;
-}
+_Static_assert(S_RIGHT == (S_TOP << 1) && S_BOTTOM == (S_TOP << 2)
+               && S_LEFT == (S_TOP << 3)
+               && STYLE_INSET_RIGHT_PERCENT == (STYLE_INSET_TOP_PERCENT << 1)
+               && STYLE_INSET_BOTTOM_PERCENT == (STYLE_INSET_TOP_PERCENT << 2)
+               && STYLE_INSET_LEFT_PERCENT == (STYLE_INSET_TOP_PERCENT << 3),
+               "inset masks must follow the physical edge order");
 
-static bool style_property_inset_inline_start(const StylePropertyParse *parse)
+static TILEFINCH_OUT_OF_LINE void style_set_inset_side(
+    const StylePropertyParse *parse, unsigned edge, int pixels,
+    bool automatic, bool percent)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *name = parse->name;
-    size_t name_length = parse->name_length;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool automatic = false;
-        bool percent = false;
-        int pixels = 0;
-        if (!style_parse_inset_component(
-                sheet, value, value_length, &pixels, &automatic, &percent)) {
-            return true;
-        }
-        bool present = !automatic;
-        bool inline_axis = span_equal(
-            name, name_length, "inset-inline-start")
-            || span_equal(name, name_length, "inset-inline-end");
-        bool start_side = span_equal(
-            name, name_length, "inset-inline-start")
-            || span_equal(name, name_length, "inset-block-start");
-        unsigned start, end;
-        style_logical_edge_indices(
-            sheet, style, inline_axis, &start, &end);
-        unsigned edge = start_side ? start : end;
-        if (edge == STYLE_PHYSICAL_LEFT) {
-            style->has_left = present; style->left = pixels;
-            style->inset_percent_mask &= ~STYLE_INSET_LEFT_PERCENT;
-            if (percent) style->inset_percent_mask |=
-                STYLE_INSET_LEFT_PERCENT;
-            *mask |= S_LEFT;
-        } else if (edge == STYLE_PHYSICAL_RIGHT) {
-            style->has_right = present; style->right = pixels;
-            style->inset_percent_mask &= ~STYLE_INSET_RIGHT_PERCENT;
-            if (percent) style->inset_percent_mask |=
-                STYLE_INSET_RIGHT_PERCENT;
-            *mask |= S_RIGHT;
-        } else if (edge == STYLE_PHYSICAL_TOP) {
-            style->has_top = present; style->top = pixels;
-            style->inset_percent_mask &= ~STYLE_INSET_TOP_PERCENT;
-            if (percent) style->inset_percent_mask |=
-                STYLE_INSET_TOP_PERCENT;
-            *mask |= S_TOP;
-        } else {
-            style->has_bottom = present; style->bottom = pixels;
-            style->inset_percent_mask &= ~STYLE_INSET_BOTTOM_PERCENT;
-            if (percent) style->inset_percent_mask |=
-                STYLE_INSET_BOTTOM_PERCENT;
-            *mask |= S_BOTTOM;
-        }
-    
-    return true;
-}
-
-static bool style_property_top(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            bool automatic = false;
-        bool percent = false;
-        int parsed = 0;
-        if (!style_parse_inset_component(
-                sheet, value, value_length, &parsed, &automatic, &percent)) {
-            return true;
-        }
+    switch (edge) {
+    case STYLE_PHYSICAL_TOP:
+        style->top = pixels;
         style->has_top = !automatic;
-        style->top = parsed;
-        style->inset_percent_mask &= ~STYLE_INSET_TOP_PERCENT;
-        if (percent) style->inset_percent_mask |=
-            STYLE_INSET_TOP_PERCENT;
-        *mask |= S_TOP;
-    
-    return true;
-}
-
-static bool style_property_right(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            bool automatic = false;
-        bool percent = false;
-        int parsed = 0;
-        if (!style_parse_inset_component(
-                sheet, value, value_length, &parsed, &automatic, &percent)) {
-            return true;
-        }
+        break;
+    case STYLE_PHYSICAL_RIGHT:
+        style->right = pixels;
         style->has_right = !automatic;
-        style->right = parsed;
-        style->inset_percent_mask &= ~STYLE_INSET_RIGHT_PERCENT;
-        if (percent) style->inset_percent_mask |=
-            STYLE_INSET_RIGHT_PERCENT;
-        *mask |= S_RIGHT;
-    
-    return true;
-}
-
-static bool style_property_bottom(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            bool automatic = false;
-        bool percent = false;
-        int parsed = 0;
-        if (!style_parse_inset_component(
-                sheet, value, value_length, &parsed, &automatic, &percent)) {
-            return true;
-        }
+        break;
+    case STYLE_PHYSICAL_BOTTOM:
+        style->bottom = pixels;
         style->has_bottom = !automatic;
-        style->bottom = parsed;
-        style->inset_percent_mask &= ~STYLE_INSET_BOTTOM_PERCENT;
-        if (percent) style->inset_percent_mask |=
-            STYLE_INSET_BOTTOM_PERCENT;
-        *mask |= S_BOTTOM;
-    
+        break;
+    default:
+        style->left = pixels;
+        style->has_left = !automatic;
+        break;
+    }
+    uint8_t percent_bit = (uint8_t) (STYLE_INSET_TOP_PERCENT << edge);
+    style->inset_percent_mask &= (uint8_t) ~percent_bit;
+    if (percent) style->inset_percent_mask |= percent_bit;
+    *parse->mask |= S_TOP << edge;
+}
+
+static STYLE_EDGE_BODY bool style_property_inset_pair(
+    const StylePropertyParse *parse, bool inline_axis)
+{
+    int values[4] = {0};
+    bool automatic[4] = {false}, percentages[4] = {false};
+    size_t count = 0;
+    if (style_parse_inset_components(parse->sheet, parse->value,
+            parse->value_length, 2, values, automatic, percentages, &count)) {
+        unsigned start, end;
+        style_logical_edge_indices(parse->sheet, parse->style, inline_axis,
+                                   &start, &end);
+        size_t last = count - 1;
+        style_set_inset_side(parse, start, values[0], automatic[0], percentages[0]);
+        style_set_inset_side(parse, end, values[last], automatic[last],
+                             percentages[last]);
+    }
     return true;
 }
 
-static bool style_property_left(const StylePropertyParse *parse)
+static STYLE_EDGE_BODY bool style_property_inset_side(
+    const StylePropertyParse *parse, unsigned edge)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            bool automatic = false;
-        bool percent = false;
-        int parsed = 0;
-        if (!style_parse_inset_component(
-                sheet, value, value_length, &parsed, &automatic, &percent)) {
-            return true;
-        }
-        style->has_left = !automatic;
-        style->left = parsed;
-        style->inset_percent_mask &= ~STYLE_INSET_LEFT_PERCENT;
-        if (percent) style->inset_percent_mask |=
-            STYLE_INSET_LEFT_PERCENT;
-        *mask |= S_LEFT;
-    
+    bool automatic, percent;
+    int pixels;
+    if (style_parse_inset_component(parse->sheet, parse->value,
+            parse->value_length, &pixels, &automatic, &percent)) {
+        style_set_inset_side(parse, style_box_physical_edge(parse, edge),
+                             pixels, automatic, percent);
+    }
     return true;
 }
+
+STYLE_EDGE_HANDLER(top, inset_side, STYLE_PHYSICAL_TOP)
+STYLE_EDGE_HANDLER(right, inset_side, STYLE_PHYSICAL_RIGHT)
+STYLE_EDGE_HANDLER(bottom, inset_side, STYLE_PHYSICAL_BOTTOM)
+STYLE_EDGE_HANDLER(left, inset_side, STYLE_PHYSICAL_LEFT)
+STYLE_EDGE_HANDLER(inset_inline_start, inset_side, STYLE_LOGICAL_INLINE_START)
+STYLE_EDGE_HANDLER(inset_inline_end, inset_side, STYLE_LOGICAL_INLINE_END)
+STYLE_EDGE_HANDLER(inset_block_start, inset_side, STYLE_LOGICAL_BLOCK_START)
+STYLE_EDGE_HANDLER(inset_block_end, inset_side, STYLE_LOGICAL_BLOCK_END)
+STYLE_EDGE_HANDLER(inset_inline, inset_pair, true)
+STYLE_EDGE_HANDLER(inset_block, inset_pair, false)
 
 static bool style_property_clip(const StylePropertyParse *parse)
 {

@@ -521,13 +521,12 @@ static ImageResource *retarget_owner(ImageResources *images, size_t first,
     return owner;
 }
 
-/* Whether the distance rule applies to the surface `owner` holds: SVG
-   markup whose first raster is IMAGE_RETARGET_DISTANT_MINIMUM_BYTES or
-   more. */
+/* The distance rule covers large SVGs and ordinary rasters temporarily
+   yielded to a layout. */
 static bool retarget_distant_eligible(const ImageResource *owner)
 {
-    if (owner == NULL
-        || (owner->retarget_flags & IMAGE_RETARGET_VECTOR) == 0) return false;
+    if ((owner->retarget_flags & IMAGE_RETARGET_VECTOR) == 0)
+        return (owner->retarget_flags & IMAGE_RETARGET_DISTANT) != 0;
     int width = owner->full_width > 0 ? owner->full_width : owner->width;
     int height = owner->full_height > 0 ? owner->full_height : owner->height;
     return width > 0 && height > 0
@@ -591,7 +590,8 @@ static void retarget_restore_size(const ImageResource *owner,
     *set = *width < full_width ? IMAGE_RETARGET_SHRUNK : IMAGE_RETARGET_GROWN;
 }
 
-/* Rasterizes a released large SVG raster painted near the reader. */
+/* Rebuild a distant surface before it is painted. An ordinary raster
+   yielded to a layout resumes at exactly the size it had. */
 static ImageRetargetOutcome retarget_restore_distant(
     ImageResources *images, ImageResource *owner, const void *identity,
     const RetargetNeed *need, uint8_t flags, BrowserSession *session,
@@ -600,10 +600,11 @@ static ImageRetargetOutcome retarget_restore_distant(
     int full_width = owner->full_width > 0 ? owner->full_width : owner->width;
     int full_height = owner->full_height > 0
         ? owner->full_height : owner->height;
-    int width = 0, height = 0;
+    int width = owner->width, height = owner->height;
     uint8_t set = 0;
-    retarget_restore_size(owner, need, flags, full_width, full_height,
-                          &width, &height, &set);
+    if ((flags & IMAGE_RETARGET_VECTOR) != 0)
+        retarget_restore_size(owner, need, flags, full_width, full_height,
+                              &width, &height, &set);
     ImageRetargetOutcome outcome = retarget_restore(
         images, owner, identity, width, height, set, session,
         &images->retarget.grows);
@@ -763,26 +764,51 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
 
 size_t images_reclaim_rebuildable_rasters(ImageResources *images,
                                          BrowserSession *session,
-                                         size_t needed_bytes)
+                                         size_t needed_bytes, size_t first)
 {
     if (images == NULL || images->budget == NULL || needed_bytes == 0)
         return 0;
+    bool distant = first != SIZE_MAX;
+    const ImageLayoutBoxes *boxes = images->layout_boxes;
     size_t before = budget_remaining(images->budget);
-    /* Parses kept for the next layout are the cheapest to give back. */
-    images_retarget_release_svg_parses(images);
+    if (distant) {
+        if (boxes == NULL || !boxes->reader_known) return 0;
+    } else {
+        /* Parses kept for the next layout are the cheapest to give back. */
+        images_retarget_release_svg_parses(images);
+        first = 0;
+    }
     bool changed = false;
-    for (size_t i = 0; i < images->count; i++) {
-        if (images->items[i].pixels == NULL) continue;
-        const void *identity = retarget_identity(&images->items[i]);
+    unsigned yielded = 0;
+    for (size_t n = first; n < images->count; n++) {
+        size_t i = distant ? images->count - 1 - (n - first) : n;
+        ImageResource *item = &images->items[i];
+        if (item->pixels == NULL) continue;
+        if (distant && (!item->owns_pixels || !item->owns_encoded
+                || item->is_background || item->is_mask
+                || (item->retarget_flags & IMAGE_RETARGET_VECTOR) != 0
+                || !layout_image_box_far(boxes, item->node))) continue;
+        const void *identity = item->pixels;
         bool eligible;
         ImageResource *owner = retarget_owner(images, 0, identity, &eligible);
+        if (distant) {
+            /* An alias can be painted nearby or borrowed by the incumbent.
+               Keep the whole group when the new raster is shared. */
+            for (size_t j = 0; j < images->count && eligible; j++)
+                eligible = j == i || (images->items[j].pixels != identity
+                    && images->items[j].encoded != item->encoded);
+        }
         if (!eligible) continue;
         retarget_replace(images, identity, owner, NULL,
-            owner->width, owner->height, IMAGE_RETARGET_DROPPED, session);
+            owner->width, owner->height, IMAGE_RETARGET_DROPPED
+                | (distant ? IMAGE_RETARGET_DISTANT : 0), session);
         changed = true;
         images->retarget.drops++;
         size_t now = budget_remaining(images->budget);
         if (now > before && now - before >= needed_bytes) break;
+        /* A jump can reach every dropped photo at once. Bound the restore
+           burst, including when these releases didn't cover the reserve. */
+        if (distant && ++yielded == 2) break;
     }
     /* A pending plan may have passed a newly dropped surface already. */
     if (changed) images_retarget_plan_discard(images);
@@ -896,7 +922,8 @@ ImageRetargetOutcome images_retarget_display_step(
                the painted size (never above the original). A large SVG
                raster waits until a paint of it is near the reader. */
             if ((flags & IMAGE_RETARGET_DROPPED) == 0 || !need.painted
-                || (distant && !need.near))
+                || (distant && !need.near
+                    && (flags & IMAGE_RETARGET_VECTOR) != 0))
                 continue;
             if (distant) {
                 outcome = retarget_restore_distant(

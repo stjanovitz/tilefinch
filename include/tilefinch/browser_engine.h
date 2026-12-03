@@ -216,6 +216,11 @@ typedef struct {
     uint64_t idle_work_budget_us;
     size_t idle_work_maximum_units;
     Canvas2DLimits canvas_2d;
+    /* Detached Image() loads: separate encoded and decoded ceilings.
+       Zero selects the existing 1 MiB default; the page Budget still owns
+       all bytes. An explicit limit also extends canvas image-source imports
+       without changing destination or per-response limits. */
+    size_t maximum_detached_image_bytes;
     BrowserJavaScriptConfig javascript;
     BrowserResourceConfig resources;
     BrowserFontConfig fonts;

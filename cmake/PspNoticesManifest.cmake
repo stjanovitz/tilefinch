@@ -41,7 +41,7 @@ set(TILEFINCH_NOTICES_MANIFEST
     NOTICES/voice-model/ALPHA_CEPHEI_LICENSE.txt
     NOTICES/cmudict/LICENSE
     NOTICES/cmudict/NOTICE.md
-    # Project-owned curl, nghttp2, and mbed TLS plus SDK zlib.
+    # Project-owned curl, nghttp2, mbed TLS, and zlib.
     NOTICES/curl/COPYING
     NOTICES/curl/NOTICE.md
     NOTICES/nghttp2/COPYING

@@ -1,0 +1,197 @@
+diff --git a/quickjs.c b/quickjs.c
+index bc2595d7c..b5def64bf 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -555,6 +555,8 @@ struct JSRuntime {
+     int shape_hash_size;
+     int shape_hash_count; /* number of hashed shapes */
+     JSShape **shape_hash;
++    /* One detached, unlinked cell with no live JS value. */
++    struct JSVarRef *var_ref_spare;
+     void *user_opaque;
+ };
+ 
+@@ -2033,6 +2035,37 @@ static inline JSMallocBlockHeader *js_rc(void *ptr)
+     return container_of(ptr, JSMallocBlockHeader, user_data);
+ }
+ 
++static void __js_free(JSMallocContext *s, void *ptr);
++
++static no_inline BOOL js_drop_var_ref_spare(JSMallocContext *s)
++{
++    JSRuntime *rt = container_of(s, JSRuntime, malloc_ctx);
++    void *spare = rt->var_ref_spare;
++    if (!spare)
++        return FALSE;
++    rt->var_ref_spare = NULL;
++    __js_free(s, spare);
++    return TRUE;
++}
++
++/* A dead cell can keep its slab resident. On a real backing refusal
++   release it and retry once, without masking a refusal that still holds. */
++static no_inline void *js_backing_malloc(JSMallocContext *s, size_t size)
++{
++    void *p = s->mf.js_malloc(&s->malloc_state, size);
++    if (unlikely(!p) && js_drop_var_ref_spare(s))
++        p = s->mf.js_malloc(&s->malloc_state, size);
++    return p;
++}
++
++static no_inline void *js_backing_realloc(JSMallocContext *s, void *p, size_t size)
++{
++    void *r = s->mf.js_realloc(&s->malloc_state, p, size);
++    if (unlikely(!r) && js_drop_var_ref_spare(s))
++        r = s->mf.js_realloc(&s->malloc_state, p, size);
++    return r;
++}
++
+ static no_inline JSMallocArena *js_malloc_new_arena(JSMallocContext *s, int block_size_idx)
+ {
+     JSMallocBlockHeader *b;
+@@ -2041,7 +2074,16 @@ static no_inline JSMallocArena *js_malloc_new_arena(JSMallocContext *s, int bloc
+ 
+     block_size = js_malloc_block_sizes[block_size_idx];
+     n_blocks = (JS_MALLOC_ARENA_SIZE - sizeof(JSMallocArena)) / block_size;
+-    ar = s->mf.js_malloc(&s->malloc_state, sizeof(JSMallocArena) + n_blocks * block_size);
++    size_t bytes = sizeof(JSMallocArena) + n_blocks * block_size;
++    ar = s->mf.js_malloc(&s->malloc_state, bytes);
++    if (unlikely(!ar) && js_drop_var_ref_spare(s)) {
++        /* Releasing the cell may open the exact requested size class
++           without freeing a whole arena or any backing bytes. */
++        struct list_head *head = &s->free_arena_list[block_size_idx];
++        if (!list_empty(head))
++            return list_entry(head->next, JSMallocArena, free_link);
++        ar = s->mf.js_malloc(&s->malloc_state, bytes);
++    }
+     if (!ar)
+         return NULL;
+ 
+@@ -2074,7 +2116,7 @@ static no_inline JSMallocArena *js_malloc_new_arena(JSMallocContext *s, int bloc
+ static no_inline void *js_malloc_large(JSMallocContext *s, size_t size)
+ {
+     JSMallocLargeBlockHeader *b;
+-    b = s->mf.js_malloc(&s->malloc_state, sizeof(JSMallocLargeBlockHeader) + size);
++    b = js_backing_malloc(s, sizeof(JSMallocLargeBlockHeader) + size);
+     if (!b)
+         return NULL;
+     b->header.u.block_idx = FREE_NIL;
+@@ -2191,7 +2233,7 @@ static void *__js_realloc(JSMallocContext *s, void *ptr, size_t size)
+ #ifdef JS_MALLOC_USE_ITER
+             list_del(&lb->link);
+ #endif
+-            new_lb = s->mf.js_realloc(&s->malloc_state, lb, sizeof(JSMallocLargeBlockHeader) + size);
++            new_lb = js_backing_realloc(s, lb, sizeof(JSMallocLargeBlockHeader) + size);
+             if (!new_lb) {
+ #ifdef JS_MALLOC_USE_ITER
+                 /* add again in the list */
+@@ -3101,6 +3143,7 @@ JSRuntime *JS_NewRuntime(void)
+ 
+ void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
+ {
++    js_drop_var_ref_spare(&rt->malloc_ctx);
+     rt->malloc_ctx.malloc_state.malloc_limit = limit;
+ }
+ 
+@@ -7725,6 +7768,24 @@ static void set_cycle_flag(JSContext *ctx, JSValueConst obj)
+ {
+ }
+ 
++static no_inline void js_release_var_ref(JSRuntime *rt, JSVarRef *ref)
++{
++    if (ref->is_detached && !rt->var_ref_spare)
++        rt->var_ref_spare = ref;
++    else
++        js_free_rt(rt, ref);
++}
++
++static no_inline JSVarRef *js_alloc_var_ref(JSContext *ctx)
++{
++    JSVarRef *ref = ctx->rt->var_ref_spare;
++    if (ref) {
++        ctx->rt->var_ref_spare = NULL;
++        return ref;
++    }
++    return js_malloc(ctx, sizeof(JSVarRef));
++}
++
+ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+ {
+     if (var_ref) {
+@@ -7742,7 +7803,7 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+                 }
+             }
+             remove_gc_object(&var_ref->header);
+-            js_free_rt(rt, var_ref);
++            js_release_var_ref(rt, var_ref);
+         }
+     }
+ }
+@@ -8452,6 +8513,7 @@ static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
+ 
+     /* free the GC objects in a cycle */
+     gc_free_cycles(rt);
++    js_drop_var_ref_spare(&rt->malloc_ctx);
+ }
+ 
+ void JS_RunGC(JSRuntime *rt)
+@@ -14832,13 +14894,48 @@ static BOOL js_object_has_name(JSContext *ctx, JSValueConst obj)
+     return (p->len != 0);
+ }
+ 
++/* Internal static naming of a fresh closure already checked that the
++   current name is empty and tried the canonical pair switch. Write the
++   owned pair directly if its immutable shape is exactly length/name.
++   The generic path retains authority over other shapes and snapshots. */
++static no_inline int js_define_inferred_closure_name(JSContext *ctx,
++                                                    JSValueConst obj,
++                                                    JSValue name, int flags)
++{
++    JSObject *p = JS_VALUE_GET_OBJ(obj);
++    if (p->shared_closure_metadata && !p->snap_member
++        && flags == JS_PROP_CONFIGURABLE && JS_IsString(name)) {
++        JSShape *shape = p->shape;
++        JSShapeProperty *keys = get_shape_prop(shape);
++        if (shape->prop_count == 2 && shape->prop_size == 2
++            && keys[0].atom == JS_ATOM_length && keys[1].atom == JS_ATOM_name
++            && keys[0].flags == JS_PROP_CONFIGURABLE
++            && keys[1].flags == JS_PROP_CONFIGURABLE
++            && JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT
++            && JS_IsString(p->prop[1].u.value)
++            && JS_VALUE_GET_STRING(p->prop[1].u.value)->len == 0) {
++            JSProperty *pair = js_malloc(ctx, 2 * sizeof(*pair));
++            if (!pair) {
++                JS_FreeValue(ctx, name);
++                return -1;
++            }
++            pair[0].u.value = p->prop[0].u.value;
++            pair[1].u.value = name;
++            p->prop = pair;
++            p->shared_closure_metadata = 0;
++            return 0;
++        }
++    }
++    return JS_DefinePropertyValue(ctx, obj, JS_ATOM_name, name, flags);
++}
++
+ static int JS_DefineObjectName(JSContext *ctx, JSValueConst obj,
+                                JSAtom name, int flags)
+ {
+     if (name != JS_ATOM_NULL && JS_IsObject(obj) && !js_object_has_name(ctx, obj)) {
+         if (js_switch_closure_metadata(ctx, obj, name, flags)) return 0;
+-        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_name,
+-                                   JS_AtomToString(ctx, name), flags) < 0)
++        if (js_define_inferred_closure_name(ctx, obj,
++                                            JS_AtomToString(ctx, name), flags) < 0)
+             return -1;
+     }
+     js_share_closure_metadata(ctx, obj);
+@@ -21959,7 +22056,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
+     }
+ 
+     /* create a new one */
+-    var_ref = js_malloc(ctx, sizeof(JSVarRef));
++    var_ref = js_alloc_var_ref(ctx);
+     if (!var_ref)
+         return NULL;
+     js_rc(var_ref)->ref_count = 1;

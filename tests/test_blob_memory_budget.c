@@ -387,9 +387,9 @@ static bool test_blob_urls_stop_at_the_realm_heap(void)
     printf("blob-budget: free heap %zu, %u URL-held blobs\n", heap_free, large);
     CHECK(large > 1u && (size_t) large * BLOB_BYTES <= heap_free);
 
-    /* QuickJS never shrinks a Map's hash table (a pointer per bucket, at
-       most a bucket per entry), so the registry keeps that after its first
-       peak; the second peak reuses it, so nothing accumulates. */
+    /* The linked control can retain and reuse its pointer buckets. The
+       indexed default drops a large empty table. In either case a second
+       cycle must find the same capacity without accumulating storage. */
     static const char many[] =
         "const small=new Blob(['x']);"
         "for(let i=0;i<1000000;i++)urls.push(URL.createObjectURL(small));";

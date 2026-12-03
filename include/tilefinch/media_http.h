@@ -68,6 +68,9 @@ typedef struct {
     void *transport_opaque;
     FetchCancelCallback cancel;
     void *cancel_opaque;
+    /* Host and PSP validation only: split the first cache window at this
+       many bytes; zero uses the ordinary window. Shipping PSP ignores it. */
+    size_t initial_window_bytes;
 } MediaHttpRangeOptions;
 
 typedef struct {

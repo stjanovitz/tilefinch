@@ -557,6 +557,8 @@ static int style_math_parse_primary(StyleMathParser *parser)
                    || span_case_equal(unit, unit_length, "cqmin")
                    || span_case_equal(unit, unit_length,
                                                   "cqmax"))) {
+        ((Stylesheet *) parser->sheet)->container_consults++;
+        ((Stylesheet *) parser->sheet)->container_units_used = true;
         const StyleResolveScratch *scratch =
             parser->sheet->resolve_scratch;
         int inline_basis = scratch != NULL && scratch->container_basis_active
@@ -1437,6 +1439,8 @@ static int parse_length_depth(const Stylesheet *sheet, const char *text,
                    || strcmp(end, "cqh") == 0 || strcmp(end, "cqb") == 0
                    || strcmp(end, "cqmin") == 0
                    || strcmp(end, "cqmax") == 0)) {
+        ((Stylesheet *) sheet)->container_consults++;
+        ((Stylesheet *) sheet)->container_units_used = true;
         const StyleResolveScratch *scratch = sheet->resolve_scratch;
         int inline_basis = scratch != NULL && scratch->container_basis_active
             ? scratch->container_inline_basis : sheet->viewport_width;

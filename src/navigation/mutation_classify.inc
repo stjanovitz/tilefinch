@@ -374,12 +374,11 @@ static bool navigation_focus_geometry_unchanged(
         StyleFocusPseudoTranslation translation;
         StyleFocusChange change = style_focus_pseudo_change_classify(
             &session->page.stylesheet, record->node,
-            has_parent ? &parent : NULL, &normal, &focused, &translation, NULL);
+            has_parent ? &parent : NULL, &normal, &focused, &translation,
+            NULL, NULL);
         if (change == STYLE_FOCUS_CHANGE_UNSAFE
             || change == STYLE_FOCUS_CHANGE_PSEUDO_TRANSLATION_ONLY
-            || translation.visibility_changed
-            || translation.dx[0] || translation.dx[1]
-            || translation.dy[0] || translation.dy[1]) return false;
+            || style_focus_pseudo_changes(&translation)) return false;
     }
     return true;
 }
@@ -402,6 +401,17 @@ static bool navigation_mutations_are_paint_only_focus(
     lxb_dom_node_t *focused_node = NULL;
     ComputedStyle focused_style = {0};
     bool has_border_paint = false;
+    bool paired = mutations->count == 2 && mutations->records[0].focus_edge
+        && mutations->records[1].focus_edge
+        && mutations->records[0].node != NULL
+        && mutations->records[1].node != NULL
+        && (document_attribute(mutations->records[0].node,
+                               "data-tilefinch-focus", NULL) != NULL)
+            != (document_attribute(mutations->records[1].node,
+                                   "data-tilefinch-focus", NULL) != NULL);
+#ifndef TILEFINCH_NO_TRACE
+    paired = paired && getenv("TILEFINCH_DISABLE_PAIRED_FOCUS") == NULL;
+#endif
     /* The blurred and the focused control are usually siblings in one
        menu: resolve their shared ancestor chain once. */
     const lxb_dom_node_t *parent_of = NULL;
@@ -424,10 +434,24 @@ static bool navigation_mutations_are_paint_only_focus(
         /* The pseudo-aware proof includes the ordinary paint proof. Do not
            repeat its two marker toggles, style queries and dependency scans
            after a non-pseudo refusal (geometry, inherited state, z-order). */
+        /* Keep the established single-node lane for independent changes,
+           including the path that can also recolour inherited text. Use
+           the paired proof only if a single node cannot explain the move. */
         candidates[i].change = style_focus_pseudo_change_classify(
                 &session->page.stylesheet, record->node,
                 has_parent ? &parent : NULL, &candidates[i].normal,
-                &candidates[i].focused, &candidates[i].translation, &local[i]);
+                &candidates[i].focused, &candidates[i].translation,
+                &local[i], NULL);
+        if (paired && candidates[i].change == STYLE_FOCUS_CHANGE_UNSAFE
+            && !local[i]) {
+            candidates[i].change = style_focus_pseudo_change_classify(
+                &session->page.stylesheet, record->node,
+                has_parent ? &parent : NULL, &candidates[i].normal,
+                &candidates[i].focused, &candidates[i].translation,
+                NULL, mutations->records[1u - i].node);
+            if (candidates[i].change == STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY)
+                return false;
+        }
         if (candidates[i].change == STYLE_FOCUS_CHANGE_UNSAFE) return false;
         if (candidates[i].change == STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY
             && !style_focus_color_texts(&session->page.stylesheet,
@@ -439,9 +463,7 @@ static bool navigation_mutations_are_paint_only_focus(
         candidates[i].focused_now = document_attribute(
             record->node, "data-tilefinch-focus", &focus_length) != NULL;
         candidates[i].paint = candidates[i].change != STYLE_FOCUS_CHANGE_OUTLINE_ONLY
-            || candidates[i].translation.visibility_changed
-            || candidates[i].translation.dx[0] || candidates[i].translation.dx[1]
-            || candidates[i].translation.dy[0] || candidates[i].translation.dy[1];
+            || style_focus_pseudo_changes(&candidates[i].translation);
         if (candidates[i].paint) {
             int left, top, right, bottom;
             if (!navigation_focus_paint_candidate(session, &candidates[i], true,

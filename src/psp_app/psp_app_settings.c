@@ -1130,137 +1130,83 @@ static void psp_setting_glyph_offers_reset(
         150);
 }
 
-static void psp_setting_video_scaling(
+/* Apply the selected preference, then use the common persistence/toast tail. */
+static void psp_setting_video_preference(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     BrowserProfile *profile = app->browser->profile;
-    BrowserVideoScaling scaling = intent->setting.value.video_scaling;
-    browser_profile_set_video_scaling(profile, scaling);
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    /* Both presenters read the profile on every present, so a change
-       lands as soon as a frame is drawn. In practice that is the next
-       media open: Options cannot be reached while the player owns the
-       display. */
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        scaling == BROWSER_VIDEO_SCALING_SHARP
-            ? "VIDEO SCALING SHARP"
-            : "VIDEO SCALING SMOOTH",
-        180);
-}
-
-static void psp_setting_youtube_quality(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserYoutubeQuality quality =
-        intent->setting.value.youtube_quality;
-    browser_profile_set_youtube_quality(
-        profile, quality);
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        quality == BROWSER_YOUTUBE_QUALITY_360P
-            ? "YOUTUBE QUALITY 360P"
-            : "YOUTUBE QUALITY 240P",
-        180);
-}
-
-static void psp_setting_video_language(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserVideoLanguage language = intent->setting.value.video_language;
-    browser_profile_set_video_language(profile, language);
-    psp_youtube_preresolve_reset(
-        &app->browser->youtube_preresolve,
-        "video language changed");
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        language == BROWSER_VIDEO_LANGUAGE_ORIGINAL
+    const char *status, *preresolve_reason = NULL;
+    switch (intent->setting.id) {
+    case PSP_UI_SETTING_VIDEO_SCALING: {
+        BrowserVideoScaling scaling = intent->setting.value.video_scaling;
+        /* The presenters pick this up on the next media open. */
+        browser_profile_set_video_scaling(profile, scaling);
+        status = scaling == BROWSER_VIDEO_SCALING_SHARP
+            ? "VIDEO SCALING SHARP" : "VIDEO SCALING SMOOTH";
+        break;
+    }
+    case PSP_UI_SETTING_YOUTUBE_QUALITY: {
+        BrowserYoutubeQuality quality = intent->setting.value.youtube_quality;
+        browser_profile_set_youtube_quality(profile, quality);
+        status = quality == BROWSER_YOUTUBE_QUALITY_360P
+            ? "YOUTUBE QUALITY 360P" : "YOUTUBE QUALITY 240P";
+        break;
+    }
+    case PSP_UI_SETTING_VIDEO_LANGUAGE: {
+        BrowserVideoLanguage language = intent->setting.value.video_language;
+        browser_profile_set_video_language(profile, language);
+        preresolve_reason = "video language changed";
+        status = language == BROWSER_VIDEO_LANGUAGE_ORIGINAL
             ? "VIDEO LANGUAGE ORIGINAL - NEXT VIDEO"
-            : "VIDEO LANGUAGE SAVED - NEXT VIDEO",
-        180);
-}
-
-static void psp_setting_subtitle_language(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserSubtitleLanguage language =
-        intent->setting.value.subtitle_language;
-    browser_profile_set_subtitle_language(profile, language);
-    psp_youtube_preresolve_reset(
-        &app->browser->youtube_preresolve,
-        "subtitle language changed");
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        "SUBTITLE PREF SAVED - CAPTIONS OFF",
-        180);
-}
-
-static void psp_setting_alternate_language(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserAlternateLanguage language =
-        intent->setting.value.alternate_language;
-    browser_profile_set_alternate_language(profile, language);
-    psp_youtube_preresolve_reset(
-        &app->browser->youtube_preresolve,
-        "alternate language changed");
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        language == BROWSER_ALTERNATE_LANGUAGE_NONE
+            : "VIDEO LANGUAGE SAVED - NEXT VIDEO";
+        break;
+    }
+    case PSP_UI_SETTING_SUBTITLE_LANGUAGE:
+        browser_profile_set_subtitle_language(
+            profile, intent->setting.value.subtitle_language);
+        preresolve_reason = "subtitle language changed";
+        status = "SUBTITLE PREF SAVED - CAPTIONS OFF";
+        break;
+    case PSP_UI_SETTING_ALTERNATE_LANGUAGE: {
+        BrowserAlternateLanguage language =
+            intent->setting.value.alternate_language;
+        browser_profile_set_alternate_language(profile, language);
+        preresolve_reason = "alternate language changed";
+        status = language == BROWSER_ALTERNATE_LANGUAGE_NONE
             ? "ALTERNATE LANGUAGE OFF"
-            : "ALTERNATE LANGUAGE SAVED - NEXT VIDEO",
-        180);
-}
-
-static void psp_setting_subtitle_size(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserSubtitleSize size = intent->setting.value.subtitle_size;
-    browser_profile_set_subtitle_size(profile, size);
-    psp_ui_media_set_subtitle_style(
-        &app->browser->media.ui, size,
-        browser_profile_subtitle_background(profile));
+            : "ALTERNATE LANGUAGE SAVED - NEXT VIDEO";
+        break;
+    }
+    case PSP_UI_SETTING_SUBTITLE_SIZE: {
+        BrowserSubtitleSize size = intent->setting.value.subtitle_size;
+        browser_profile_set_subtitle_size(profile, size);
+        psp_ui_media_set_subtitle_style(
+            &app->browser->media.ui, size,
+            browser_profile_subtitle_background(profile));
+        status = size == BROWSER_SUBTITLE_SIZE_SMALL
+            ? "SUBTITLES SMALL" : "SUBTITLES STANDARD";
+        break;
+    }
+    case PSP_UI_SETTING_SUBTITLE_BACKGROUND: {
+        BrowserSubtitleBackground background =
+            intent->setting.value.subtitle_background;
+        browser_profile_set_subtitle_background(profile, background);
+        psp_ui_media_set_subtitle_style(
+            &app->browser->media.ui,
+            browser_profile_subtitle_size(profile), background);
+        status = background == BROWSER_SUBTITLE_BACKGROUND_SHADOW
+            ? "SUBTITLE BACKGROUND SHADOW" : "SUBTITLE BACKGROUND BOX";
+        break;
+    }
+    default:
+        return;
+    }
+    if (preresolve_reason != NULL)
+        psp_youtube_preresolve_reset(
+            &app->browser->youtube_preresolve, preresolve_reason);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        size == BROWSER_SUBTITLE_SIZE_SMALL
-            ? "SUBTITLES SMALL" : "SUBTITLES STANDARD",
-        180);
-}
-
-static void psp_setting_subtitle_background(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
-{
-    BrowserProfile *profile = app->browser->profile;
-    BrowserSubtitleBackground background =
-        intent->setting.value.subtitle_background;
-    browser_profile_set_subtitle_background(profile, background);
-    psp_ui_media_set_subtitle_style(
-        &app->browser->media.ui,
-        browser_profile_subtitle_size(profile), background);
-    psp_profile_store_mark_dirty(
-        &app->browser->profile_store, frame->ui_sample_us);
-    psp_ui_show_status(
-        &app->process->presentation.ui,
-        background == BROWSER_SUBTITLE_BACKGROUND_SHADOW
-            ? "SUBTITLE BACKGROUND SHADOW"
-            : "SUBTITLE BACKGROUND BOX",
-        180);
+    psp_ui_show_status(&app->process->presentation.ui, status, 180);
 }
 
 static void psp_setting_playback_positions(
@@ -1953,25 +1899,13 @@ void psp_app_apply_setting(
         psp_setting_glyph_offers_reset(app, frame, intent);
         break;
     case PSP_UI_SETTING_VIDEO_SCALING:
-        psp_setting_video_scaling(app, frame, intent);
-        break;
     case PSP_UI_SETTING_YOUTUBE_QUALITY:
-        psp_setting_youtube_quality(app, frame, intent);
-        break;
     case PSP_UI_SETTING_VIDEO_LANGUAGE:
-        psp_setting_video_language(app, frame, intent);
-        break;
     case PSP_UI_SETTING_SUBTITLE_LANGUAGE:
-        psp_setting_subtitle_language(app, frame, intent);
-        break;
     case PSP_UI_SETTING_ALTERNATE_LANGUAGE:
-        psp_setting_alternate_language(app, frame, intent);
-        break;
     case PSP_UI_SETTING_SUBTITLE_SIZE:
-        psp_setting_subtitle_size(app, frame, intent);
-        break;
     case PSP_UI_SETTING_SUBTITLE_BACKGROUND:
-        psp_setting_subtitle_background(app, frame, intent);
+        psp_setting_video_preference(app, frame, intent);
         break;
     case PSP_UI_SETTING_SAVE_PLAYBACK_POSITIONS:
     case PSP_UI_SETTING_CLEAR_PLAYBACK_POSITIONS:

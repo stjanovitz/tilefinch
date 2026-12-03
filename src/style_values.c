@@ -4915,17 +4915,10 @@ bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
     if (!style_resolve_value(sheet, text, length, value, sizeof(value), 0)) {
         return false;
     }
-    ComputedStyle candidate = *style;
-    computed_style_set_grid_column_count(&candidate, 0);
-    computed_style_set_grid_auto_fill(&candidate, false);
-    computed_style_set_grid_subgrid_columns(&candidate, false);
-    computed_style_set_grid_column_template_id(&candidate, 0);
-    candidate.grid_min_column_width = 0;
-    if (strcmp(value, "none") == 0) {
-        *style = candidate;
-        return true;
-    }
-    const char *repeat = strstr(value, "repeat(");
+    bool simple = strcmp(value, "none") == 0;
+    bool fill = false;
+    StyleLength minimum_column_width = 0;
+    const char *repeat = simple ? NULL : strstr(value, "repeat(");
     if (repeat == value) {
         const char *argument = repeat + 7;
         while (isspace((unsigned char) *argument)) argument++;
@@ -4947,20 +4940,22 @@ bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
                     && (parsed <= STYLE_LENGTH_DIRECT_LIMIT
                         || (parsed >= STYLE_LENGTH_PERCENT_TAG
                             && parsed <= STYLE_LENGTH_PROGRAM_END))) {
-                    candidate.grid_min_column_width = parsed;
+                    minimum_column_width = parsed;
                 }
             }
-            computed_style_set_grid_column_count(&candidate, 0);
-            computed_style_set_grid_auto_fill(&candidate,
-                                               strncmp(argument, "auto-fill", 9) == 0);
-            *style = candidate;
-            return true;
+            fill = strncmp(argument, "auto-fill", 9) == 0;
+            simple = true;
         }
     }
-    if (!style_parse_grid_track_template(
-            sheet, value, false, &candidate)) return false;
-    *style = candidate;
-    return true;
+    if (simple) {
+        computed_style_set_grid_column_count(style, 0);
+        computed_style_set_grid_auto_fill(style, fill);
+        computed_style_set_grid_subgrid_columns(style, false);
+        computed_style_set_grid_column_template_id(style, 0);
+        style->grid_min_column_width = minimum_column_width;
+        return true;
+    }
+    return style_parse_grid_track_template(sheet, value, false, style);
 }
 
 bool style_parse_grid_line(const Stylesheet *sheet, const char *text,
@@ -5330,16 +5325,6 @@ static bool style_parse_grid_track_template(
     _Static_assert(GRID_TRACK_REPEAT_LIMIT + 1 <= COMPUTED_GRID_LINE_LIMIT,
                    "named grid lines must remain encodable");
 
-    ComputedStyle candidate = *style;
-    if (rows) {
-        computed_style_set_grid_subgrid_rows(&candidate, subgrid);
-        computed_style_set_grid_row_template_id(&candidate, 0);
-    } else {
-        computed_style_set_grid_subgrid_columns(&candidate, subgrid);
-        computed_style_set_grid_column_template_id(&candidate, 0);
-        computed_style_set_grid_column_count(&candidate, parsed.track_count);
-    }
-
     StyleGridTrackStorage *storage = sheet->grid_tracks;
     if (storage == NULL) {
         storage = budget_calloc(sheet->budget, 1, sizeof(*storage));
@@ -5398,26 +5383,33 @@ static bool style_parse_grid_track_template(
         }
     }
 
+    uint8_t template_id = 0;
     for (size_t i = 0; i < storage->count; i++) {
         const StyleGridTrackTemplate *existing =
             style_grid_track_storage_const_slot(storage, i);
         if (existing != NULL && memcmp(existing, &parsed, sizeof(parsed)) == 0) {
-            if (rows) computed_style_set_grid_row_template_id(
-                &candidate, (uint8_t) (i + 1u));
-            else computed_style_set_grid_column_template_id(
-                &candidate, (uint8_t) (i + 1u));
-            *style = candidate;
-            return true;
+            template_id = (uint8_t) (i + 1u);
+            break;
         }
     }
-    if (retained == NULL) return false;
-    size_t index = storage->count++;
-    *retained = parsed;
-    if (rows) computed_style_set_grid_row_template_id(
-        &candidate, (uint8_t) (index + 1u));
-    else computed_style_set_grid_column_template_id(
-        &candidate, (uint8_t) (index + 1u));
-    *style = candidate;
+    if (template_id == 0) {
+        if (retained == NULL) return false;
+        *retained = parsed;
+        template_id = (uint8_t) ++storage->count;
+    }
+
+    /* Only a retained template changes the style. Commit the fields after
+       all parsing, interning and fallible storage work, not a full snapshot. */
+    if (rows) {
+        computed_style_set_grid_subgrid_rows(style, subgrid);
+        computed_style_set_grid_row_template_id(style, template_id);
+    } else {
+        computed_style_set_grid_subgrid_columns(style, subgrid);
+        computed_style_set_grid_column_template_id(style, template_id);
+        computed_style_set_grid_column_count(style, parsed.track_count);
+        computed_style_set_grid_auto_fill(style, false);
+        style->grid_min_column_width = 0;
+    }
     return true;
 }
 
@@ -5431,17 +5423,12 @@ bool style_parse_grid_rows(Stylesheet *sheet, const char *text,
     if (sheet == NULL || style == NULL
         || !style_resolve_value(
                sheet, text, length, value, sizeof(value), 0)) return false;
-    ComputedStyle candidate = *style;
-    computed_style_set_grid_subgrid_rows(&candidate, false);
-    computed_style_set_grid_row_template_id(&candidate, 0);
     if (strcmp(value, "none") == 0) {
-        *style = candidate;
+        computed_style_set_grid_subgrid_rows(style, false);
+        computed_style_set_grid_row_template_id(style, 0);
         return true;
     }
-    if (!style_parse_grid_track_template(
-            sheet, value, true, &candidate)) return false;
-    *style = candidate;
-    return true;
+    return style_parse_grid_track_template(sheet, value, true, style);
 }
 
 static int local_grid_area_name(

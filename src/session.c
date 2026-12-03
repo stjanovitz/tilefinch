@@ -21,6 +21,7 @@
 #include "fnv1a.h"
 #include "session_cookies.h"
 #include "session_site_storage.h"
+#include "tilefinch_compiler.h"
 
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_SESSION, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_SESSION, (n), (s))
@@ -2199,15 +2200,47 @@ bool browser_session_stylesheet_artifacts_acquire(
     return entry->length < session->maximum_cache_bytes;
 }
 
-static void cache_stylesheet_fragment_invalidate_entry(
-    BrowserSession *session, BrowserCacheEntry *entry)
+static TILEFINCH_OUT_OF_LINE bool cache_stylesheet_artifact_put_take(
+    BrowserSession *session, const char *request_url,
+    const TilefinchRequestContext *request_context,
+    const unsigned char *source, size_t source_length,
+    unsigned char *artifact, size_t length, bool parsed_ir)
 {
-    if (entry == NULL || entry->stylesheet_compiled_fragment == NULL) return;
-    size_t length = entry->stylesheet_compiled_fragment->length;
-    if (length <= session->cache_bytes) session->cache_bytes -= length;
-    else session->cache_bytes = 0;
-    browser_shared_body_release(entry->stylesheet_compiled_fragment);
-    entry->stylesheet_compiled_fragment = NULL;
+    if (session == NULL || request_url == NULL || source == NULL
+        || source_length == 0 || artifact == NULL || length == 0
+        || length > session->maximum_cache_bytes) return false;
+    BrowserCacheEntry *entry = cache_stylesheet_response_entry(
+        session, request_url, request_context, source, source_length);
+    if (entry == NULL) return false;
+    BrowserSharedBody **slot = parsed_ir ? &entry->stylesheet_parsed_ir
+        : &entry->stylesheet_compiled_fragment;
+    if (*slot != NULL) {
+        size_t previous = (*slot)->length;
+        session->cache_bytes = previous <= session->cache_bytes
+            ? session->cache_bytes - previous : 0;
+        browser_shared_body_release(*slot);
+        *slot = NULL;
+    }
+    while (session->cache_bytes > session->maximum_cache_bytes - length) {
+        BrowserCacheEntry *victim = NULL;
+        for (size_t i = 0; i < BROWSER_CACHE_ENTRIES; i++) {
+            BrowserCacheEntry *candidate = &session->cache[i];
+            if (candidate->data != NULL && candidate != entry
+                && (victim == NULL || candidate->stamp < victim->stamp)) {
+                victim = candidate;
+            }
+        }
+        if (victim == NULL) return false;
+        cache_remove(session, victim);
+        session->cache_evictions++;
+    }
+    BrowserSharedBody *body = browser_shared_body_take(
+        session->budget, artifact, length);
+    if (body == NULL) return false;
+    *slot = body;
+    entry->stamp = ++session->clock;
+    session->cache_bytes += length;
+    return true;
 }
 
 bool browser_session_stylesheet_fragment_put_take(
@@ -2216,45 +2249,9 @@ bool browser_session_stylesheet_fragment_put_take(
     const unsigned char *source, size_t source_length,
     unsigned char *fragment, size_t fragment_length)
 {
-    if (session == NULL || request_url == NULL || source == NULL
-        || source_length == 0 || fragment == NULL || fragment_length == 0
-        || fragment_length > session->maximum_cache_bytes) return false;
-    BrowserCacheEntry *entry = cache_stylesheet_response_entry(
-        session, request_url, request_context, source, source_length);
-    if (entry == NULL) return false;
-    cache_stylesheet_fragment_invalidate_entry(session, entry);
-    while (session->cache_bytes
-           > session->maximum_cache_bytes - fragment_length) {
-        BrowserCacheEntry *victim = NULL;
-        for (size_t i = 0; i < BROWSER_CACHE_ENTRIES; i++) {
-            BrowserCacheEntry *candidate = &session->cache[i];
-            if (candidate->data != NULL && candidate != entry
-                && (victim == NULL || candidate->stamp < victim->stamp)) {
-                victim = candidate;
-            }
-        }
-        if (victim == NULL) return false;
-        cache_remove(session, victim);
-        session->cache_evictions++;
-    }
-    BrowserSharedBody *body = browser_shared_body_take(
-        session->budget, fragment, fragment_length);
-    if (body == NULL) return false;
-    entry->stylesheet_compiled_fragment = body;
-    entry->stamp = ++session->clock;
-    session->cache_bytes += fragment_length;
-    return true;
-}
-
-static void cache_stylesheet_ir_invalidate_entry(
-    BrowserSession *session, BrowserCacheEntry *entry)
-{
-    if (entry == NULL || entry->stylesheet_parsed_ir == NULL) return;
-    size_t length = entry->stylesheet_parsed_ir->length;
-    if (length <= session->cache_bytes) session->cache_bytes -= length;
-    else session->cache_bytes = 0;
-    browser_shared_body_release(entry->stylesheet_parsed_ir);
-    entry->stylesheet_parsed_ir = NULL;
+    return cache_stylesheet_artifact_put_take(
+        session, request_url, request_context, source, source_length,
+        fragment, fragment_length, false);
 }
 
 bool browser_session_stylesheet_ir_put_take(
@@ -2263,34 +2260,9 @@ bool browser_session_stylesheet_ir_put_take(
     const unsigned char *source, size_t source_length,
     unsigned char *ir, size_t ir_length)
 {
-    if (session == NULL || request_url == NULL || source == NULL
-        || source_length == 0 || ir == NULL || ir_length == 0
-        || ir_length > session->maximum_cache_bytes) return false;
-    BrowserCacheEntry *entry = cache_stylesheet_response_entry(
-        session, request_url, request_context, source, source_length);
-    if (entry == NULL) return false;
-    cache_stylesheet_ir_invalidate_entry(session, entry);
-    while (session->cache_bytes
-           > session->maximum_cache_bytes - ir_length) {
-        BrowserCacheEntry *victim = NULL;
-        for (size_t i = 0; i < BROWSER_CACHE_ENTRIES; i++) {
-            BrowserCacheEntry *candidate = &session->cache[i];
-            if (candidate->data != NULL && candidate != entry
-                && (victim == NULL || candidate->stamp < victim->stamp)) {
-                victim = candidate;
-            }
-        }
-        if (victim == NULL) return false;
-        cache_remove(session, victim);
-        session->cache_evictions++;
-    }
-    BrowserSharedBody *body = browser_shared_body_take(
-        session->budget, ir, ir_length);
-    if (body == NULL) return false;
-    entry->stylesheet_parsed_ir = body;
-    entry->stamp = ++session->clock;
-    session->cache_bytes += ir_length;
-    return true;
+    return cache_stylesheet_artifact_put_take(
+        session, request_url, request_context, source, source_length,
+        ir, ir_length, true);
 }
 
 static BrowserCacheEntry *cache_decoded_image_response_entry(

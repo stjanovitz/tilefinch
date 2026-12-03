@@ -679,6 +679,8 @@ void psp_validation_apply_env_knobs(const PspBootConfig *config)
         printf("tilefinch-js-outlier-config: threshold-us=%ld set-status=%d\n",
                config->validation_js_outlier_us, outlier_set_status);
     }
+    psp_media_validation_set_full_audio_window(
+        config->validation_media_full_audio_window == 1);
     if (config->validation_script_split != 2) {
         int split_set_status = setenv(
             "TILEFINCH_SCRIPT_SPLIT",
@@ -704,6 +706,14 @@ void psp_validation_apply_env_knobs(const PspBootConfig *config)
         int pacing_set_status = setenv("TILEFINCH_JS_GC_PACING", "0", 1);
         printf("tilefinch-gc-pacing: mode=0 set-status=%d\n",
                pacing_set_status);
+    }
+    if (config->validation_linked_collections != 0) {
+        int strong = (config->validation_linked_collections & 1)
+            ? setenv("TILEFINCH_JS_COMPACT_MAP_SET", "0", 1) : 0;
+        int weak = (config->validation_linked_collections & 2)
+            ? setenv("TILEFINCH_JS_COMPACT_WEAK_MAP_SET", "0", 1) : 0;
+        printf("tilefinch-linked-collections: mask=%ld set-status=%d/%d\n",
+               config->validation_linked_collections, strong, weak);
     }
     /* Applied by psp_loop_pump_navigation; logged so a run shows it took. */
     printf("tilefinch-navigation-slice: parser-progress=%d\n",

@@ -362,10 +362,9 @@ typedef struct ImageResource {
    decodes it at its painted size before that layout is painted
    (images_retarget_decode_awaiting). */
 #define IMAGE_RETARGET_AWAITING_LAYOUT UINT8_C(64)
-/* With DROPPED and VECTOR: a large SVG raster that is not held because
-   every paint of it is far from the reader (or that a load never
-   rasterized for that reason); display retargeting rasterizes it when the
-   reader comes near (see tilefinch/image_retarget.h). */
+/* With DROPPED: a large SVG waiting for a nearby paint, or a distant
+   ordinary raster temporarily yielded to the required layout. The latter
+   can be rebuilt in idle work before the reader reaches it. */
 #define IMAGE_RETARGET_DISTANT UINT8_C(128)
 
 /* At most this many parsed SVG documents, holding this many budget bytes
@@ -652,6 +651,8 @@ typedef struct {
     uint8_t background_size_flags;
     uint8_t background_fit;
     bool background_sized;
+    /* Stock detached preloads need no eager bitmap above the canvas import cap. */
+    bool stock_preload;
 } ImagePriorityTarget;
 
 _Static_assert(

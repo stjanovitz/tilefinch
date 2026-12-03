@@ -2703,9 +2703,28 @@ static int test_web_runtime(void)
         }
     }
     /* A command's positioned owner is independent of which clipping ancestor
-       asks: find it once, not once per command/clip pair. */
+       asks: at most one search per command, not once per command/clip pair. */
     CHECK(clip_index.candidates_visited
-          == clip_index.count * geometry_navigation.page.layout.count);
+          <= clip_index.count * geometry_navigation.page.layout.count);
+    LayoutNodeBox interval_boxes[] = {
+        {.node = sibling_clip_box->node, .command_start = 0,
+         .command_end = 80, .positioned_ancestor_distance = 1},
+        {.node = sibling_positioned_box->node, .command_start = 32,
+         .command_end = 40, .positioned_ancestor_distance = 1},
+    };
+    LayoutDocument interval_layout = {.node_boxes = interval_boxes,
+        .node_box_count = sizeof(interval_boxes) / sizeof(*interval_boxes)};
+    layout_positioned_clip_index_prepare(&interval_layout, &clip_index);
+    for (size_t i = 0; i < 120u; i++)
+        CHECK(layout_positioned_command_escapes_clip_indexed(
+            &interval_layout, i, sibling_clip_box, &clip_index)
+            == (i >= 32u && i < 40u));
+    CHECK(clip_index.candidates_visited <= 8u);
+    /* A new range may resume earlier in the command list. */
+    CHECK(layout_positioned_command_escapes_clip_indexed(
+        &interval_layout, 33u, sibling_clip_box, &clip_index));
+    CHECK(!layout_positioned_command_escapes_clip_indexed(
+        &interval_layout, 1u, sibling_clip_box, &clip_index));
     LayoutNodeBox excess_positioned[LAYOUT_POSITIONED_CLIP_INDEX_LIMIT + 1u];
     for (size_t i = 0; i < LAYOUT_POSITIONED_CLIP_INDEX_LIMIT + 1u; i++) {
         excess_positioned[i] = (LayoutNodeBox) {

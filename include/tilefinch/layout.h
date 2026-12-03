@@ -2209,12 +2209,14 @@ typedef struct {
     /* Sorted indices when complete; otherwise membership bits for the
        first limit*32 boxes. The remaining boxes are always scanned. */
     uint32_t boxes[LAYOUT_POSITIONED_CLIP_INDEX_LIMIT];
-    /* Successive clips of one command share its innermost positioned owner. */
+    /* Every command in [owner_command, owner_until) has the same candidates. */
     const LayoutNodeBox *command_owner;
     size_t owner_command;
+    size_t owner_until;
     bool owner_ready;
     bool bitmap_prefix;
     bool complete;
+    bool single_command_only;
 } LayoutPositionedClipIndex;
 _Static_assert(sizeof(LayoutPositionedClipIndex) <= 320u,
                "positioned clip lookup must keep its bounded stack footprint");

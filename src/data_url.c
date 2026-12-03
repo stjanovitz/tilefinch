@@ -19,16 +19,12 @@ static bool token_equals(const char *start, size_t length, const char *token)
     return strlen(token) == length && strncasecmp(start, token, length) == 0;
 }
 
-DataUrlDecodeResult data_url_decode(
-    Budget *budget, const char *url, size_t url_length,
-    size_t maximum_decoded_bytes, unsigned char **data, size_t *length,
+static DataUrlDecodeResult data_url_measure(
+    const char *url, size_t url_length, size_t maximum_decoded_bytes,
+    const unsigned char **body, size_t *body_size, size_t *decoded_size,
+    bool *body_is_base64,
     char *media_type, size_t media_type_size)
 {
-    if (data != NULL) *data = NULL;
-    if (length != NULL) *length = 0;
-    if (media_type != NULL && media_type_size != 0) media_type[0] = '\0';
-    if (budget == NULL || url == NULL || data == NULL || length == NULL
-        || media_type == NULL || media_type_size == 0) return DATA_URL_INVALID;
     if (url_length < 5 || strncasecmp(url, "data:", 5) != 0) {
         return DATA_URL_NOT_DATA;
     }
@@ -103,7 +99,41 @@ DataUrlDecodeResult data_url_decode(
             return DATA_URL_TOO_LARGE;
         }
     }
+    *body = payload;
+    *body_size = payload_length;
+    *decoded_size = decoded_length;
+    *body_is_base64 = base64;
+    return DATA_URL_DECODED;
+}
 
+bool data_url_is_invalid(const char *url, size_t url_length)
+{
+    const unsigned char *payload = NULL;
+    size_t payload_length = 0, decoded_length = 0;
+    bool base64 = false;
+    char media_type[128];
+    return url != NULL && data_url_measure(
+        url, url_length, url_length, &payload, &payload_length, &decoded_length,
+        &base64, media_type, sizeof(media_type)) == DATA_URL_INVALID;
+}
+
+DataUrlDecodeResult data_url_decode(
+    Budget *budget, const char *url, size_t url_length,
+    size_t maximum_decoded_bytes, unsigned char **data, size_t *length,
+    char *media_type, size_t media_type_size)
+{
+    if (data != NULL) *data = NULL;
+    if (length != NULL) *length = 0;
+    if (media_type != NULL && media_type_size != 0) media_type[0] = '\0';
+    if (budget == NULL || url == NULL || data == NULL || length == NULL
+        || media_type == NULL || media_type_size == 0) return DATA_URL_INVALID;
+    const unsigned char *payload = NULL;
+    size_t payload_length = 0, decoded_length = 0;
+    bool base64 = false;
+    DataUrlDecodeResult result = data_url_measure(
+        url, url_length, maximum_decoded_bytes, &payload, &payload_length,
+        &decoded_length, &base64, media_type, media_type_size);
+    if (result != DATA_URL_DECODED) return result;
     unsigned char *decoded = budget_malloc_category(
         budget, BUDGET_CATEGORY_RESOURCE, decoded_length + 1);
     if (decoded == NULL) return DATA_URL_NO_MEMORY;

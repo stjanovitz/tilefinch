@@ -1436,6 +1436,25 @@ bool script_runtime_record_resource_timing(ScriptRuntime *runtime,
         runtime, url, initiator_type, NULL);
 }
 
+static TILEFINCH_OUT_OF_LINE void runtime_timing_connect_args(
+    JSContext *ctx, JSValue *arguments, const uint32_t times[5])
+{
+    for (size_t i = 0; i < 5; i++) {
+        arguments[i] = JS_NewUint32(ctx, times[i]);
+    }
+}
+
+static TILEFINCH_OUT_OF_LINE bool runtime_timing_publish(
+    ScriptRuntime *runtime, ScriptHostCallback target, int count,
+    JSValue *arguments)
+{
+    bool ok = runtime_call_host(runtime, target, count, arguments, NULL);
+    for (int i = 0; i < count; i++) {
+        JS_FreeValue(runtime->context, arguments[i]);
+    }
+    return ok;
+}
+
 bool script_runtime_record_resource_timing_details(
     ScriptRuntime *runtime, const char *url, const char *initiator_type,
     const ScriptResourceTiming *timing)
@@ -1443,62 +1462,54 @@ bool script_runtime_record_resource_timing_details(
     if (runtime == NULL || url == NULL || initiator_type == NULL) return false;
     const ScriptResourceTiming empty = {0};
     if (timing == NULL) timing = &empty;
-    JSValue arguments[16] = {
-        JS_NewString(runtime->context, url),
-        JS_NewString(runtime->context, initiator_type),
-        JS_NewUint32(runtime->context, timing->name_lookup_us),
-        JS_NewUint32(runtime->context, timing->connect_us),
-        JS_NewUint32(runtime->context, timing->appconnect_us),
-        JS_NewUint32(runtime->context, timing->first_byte_us),
-        JS_NewUint32(runtime->context, timing->total_us),
-        JS_NewUint32(runtime->context, timing->encoded_body_bytes),
-        JS_NewUint32(runtime->context, timing->decoded_body_bytes),
-        JS_NewBool(runtime->context, timing->measured),
-        JS_NewBool(runtime->context, timing->cache_hit),
-        JS_NewBool(runtime->context, timing->cache_validated),
-        JS_NewBool(runtime->context, timing->timing_allowed),
-        JS_NewUint32(runtime->context, timing->next_hop_protocol),
-        JS_NewUint32(runtime->context, timing->response_status),
-        JS_NewString(runtime->context, timing->content_type == NULL
-            ? "" : timing->content_type)
+    JSContext *ctx = runtime->context;
+    const uint32_t times[5] = {
+        timing->name_lookup_us, timing->connect_us, timing->appconnect_us,
+        timing->first_byte_us, timing->total_us,
     };
-    bool ok = runtime_call_host(runtime, SCRIPT_HOST_RECORD_RESOURCE_TIMING, 16,
-                           arguments, NULL);
-    for (size_t i = 0; i < 16; i++) {
-        JS_FreeValue(runtime->context, arguments[i]);
-    }
-    return ok;
+    JSValue arguments[16];
+    arguments[0] = JS_NewString(ctx, url);
+    arguments[1] = JS_NewString(ctx, initiator_type);
+    runtime_timing_connect_args(ctx, arguments + 2, times);
+    arguments[7] = JS_NewUint32(ctx, timing->encoded_body_bytes);
+    arguments[8] = JS_NewUint32(ctx, timing->decoded_body_bytes);
+    arguments[9] = JS_NewBool(ctx, timing->measured);
+    arguments[10] = JS_NewBool(ctx, timing->cache_hit);
+    arguments[11] = JS_NewBool(ctx, timing->cache_validated);
+    arguments[12] = JS_NewBool(ctx, timing->timing_allowed);
+    arguments[13] = JS_NewUint32(ctx, timing->next_hop_protocol);
+    arguments[14] = JS_NewUint32(ctx, timing->response_status);
+    arguments[15] = JS_NewString(ctx, timing->content_type == NULL
+        ? "" : timing->content_type);
+    return runtime_timing_publish(runtime, SCRIPT_HOST_RECORD_RESOURCE_TIMING,
+                                  16, arguments);
 }
 
 bool script_runtime_record_navigation_timing(
     ScriptRuntime *runtime, const ScriptNavigationTiming *timing)
 {
     if (runtime == NULL || timing == NULL) return false;
-    JSValue arguments[15] = {
-        JS_NewUint32(runtime->context, timing->name_lookup_us),
-        JS_NewUint32(runtime->context, timing->connect_us),
-        JS_NewUint32(runtime->context, timing->appconnect_us),
-        JS_NewUint32(runtime->context, timing->first_byte_us),
-        JS_NewUint32(runtime->context, timing->total_us),
-        JS_NewFloat64(runtime->context, (double) timing->response_start_us),
-        JS_NewFloat64(runtime->context, (double) timing->response_end_us),
-        JS_NewUint32(runtime->context, timing->encoded_body_bytes),
-        JS_NewUint32(runtime->context, timing->decoded_body_bytes),
-        JS_NewBool(runtime->context, timing->measured),
-        JS_NewBool(runtime->context, timing->response_complete),
-        JS_NewBool(runtime->context, timing->encoded_body_bytes_measured),
-        JS_NewUint32(runtime->context, timing->response_status),
-        JS_NewString(runtime->context, timing->next_hop_protocol == NULL
-            ? "" : timing->next_hop_protocol),
-        JS_NewString(runtime->context, timing->content_type == NULL
-            ? "" : timing->content_type)
+    const uint32_t times[5] = {
+        timing->name_lookup_us, timing->connect_us, timing->appconnect_us,
+        timing->first_byte_us, timing->total_us,
     };
-    bool ok = runtime_call_host(
-        runtime, SCRIPT_HOST_RECORD_NAVIGATION_TIMING, 15, arguments, NULL);
-    for (size_t i = 0; i < 15; i++) {
-        JS_FreeValue(runtime->context, arguments[i]);
-    }
-    return ok;
+    JSContext *ctx = runtime->context;
+    JSValue arguments[15];
+    runtime_timing_connect_args(ctx, arguments, times);
+    arguments[5] = JS_NewFloat64(ctx, (double) timing->response_start_us);
+    arguments[6] = JS_NewFloat64(ctx, (double) timing->response_end_us);
+    arguments[7] = JS_NewUint32(ctx, timing->encoded_body_bytes);
+    arguments[8] = JS_NewUint32(ctx, timing->decoded_body_bytes);
+    arguments[9] = JS_NewBool(ctx, timing->measured);
+    arguments[10] = JS_NewBool(ctx, timing->response_complete);
+    arguments[11] = JS_NewBool(ctx, timing->encoded_body_bytes_measured);
+    arguments[12] = JS_NewUint32(ctx, timing->response_status);
+    arguments[13] = JS_NewString(ctx, timing->next_hop_protocol == NULL
+        ? "" : timing->next_hop_protocol);
+    arguments[14] = JS_NewString(ctx, timing->content_type == NULL
+        ? "" : timing->content_type);
+    return runtime_timing_publish(runtime, SCRIPT_HOST_RECORD_NAVIGATION_TIMING,
+                                  15, arguments);
 }
 
 long script_runtime_node_handle(ScriptRuntime *runtime,

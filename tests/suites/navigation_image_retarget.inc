@@ -355,7 +355,7 @@ static bool test_display_retarget_follows_painted_size(void)
     budget_inject_failure_after(&budget, 0u);
     size_t reclaimed = reference == NULL ? 0
         : images_reclaim_rebuildable_rasters(&navigation.page.images,
-            navigation.browser_session, reference_bytes);
+            navigation.browser_session, reference_bytes, SIZE_MAX);
     bool pressure_layout = reclaimed >= reference_bytes
         && budget.failure_count == failures;
     bool restore_refused = images_retarget_display_step(

@@ -6,8 +6,10 @@
 #include "style_budget_category.h"
 #include "style_internal.h"
 #include "style_cache_internal.h"
+#include "tilefinch_compiler.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool focus_shadow_rule_matches(const Stylesheet *sheet, lxb_dom_node_t *node,
@@ -110,14 +112,57 @@ static bool focus_token_inside_has(const char *text, size_t token_at)
     return false;
 }
 
-/* A descendant :has(:focus) cannot observe a focus move outside its anchor.
-   Prove only a simple positive anchor here. Nested functions, selector lists,
-   escapes and sibling-relative arguments retain the conservative fallback. */
-static bool focus_has_anchor_absent(lxb_dom_node_t *node,
-    const char *text, size_t length, size_t token_at)
+static bool focus_proof_baseline(void)
 {
+#ifndef TILEFINCH_NO_TRACE
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("TILEFINCH_FOCUS_PROOF_BASELINE") != NULL;
+    return enabled != 0;
+#else
+    return false;
+#endif
+}
+
+/* The matcher caps descendant searches. Being under the same anchor is
+   not enough if one end would fall beyond its traversal limit. Only prove
+   the common shallow prefix, without a second full selector evaluation. */
+static bool focus_pair_within_anchor(lxb_dom_node_t *anchor,
+    const lxb_dom_node_t *node, const lxb_dom_node_t *peer, bool inclusive)
+{
+    if (!inclusive && (anchor == node || anchor == peer)) return false;
+    if (!document_node_within(peer, anchor)) return false;
+    unsigned remaining = 2, depth = 0;
+    lxb_dom_node_t *at = anchor;
+    for (unsigned visited = 0; visited <= STYLE_RELATIVE_SELECTOR_VISIT_LIMIT;
+         visited++) {
+        if ((at == node || at == peer) && --remaining == 0) return true;
+        if (at->first_child != NULL) {
+            if (++depth > STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT) return false;
+            at = at->first_child;
+            continue;
+        }
+        while (at != anchor && at->next == NULL) {
+            depth--;
+            at = at->parent;
+        }
+        if (at == anchor) break;
+        at = at->next;
+    }
+    return false;
+}
+
+/* A descendant :has(:focus) cannot observe a focus move outside its anchor.
+   The exact direct-or-descendant idiom has that same anchor for both
+   alternatives. Other nested functions, lists, escapes and sibling-relative
+   arguments retain the conservative fallback. */
+static TILEFINCH_OUT_OF_LINE bool focus_has_anchor_unchanged(lxb_dom_node_t *node,
+    const char *text, size_t length, size_t token_at, lxb_dom_node_t *peer)
+{
+    static const char own_or_child[] = ":is(:focus-visible,:has(:focus-visible))";
     size_t has_at = SIZE_MAX;
+    size_t end = 0;
     unsigned parentheses = 0u, brackets = 0u;
+    bool inclusive = false;
     char quote = '\0';
     for (size_t at = 0; at < length; at++) {
         if (text[at] == ',' || text[at] == '\\') return false;
@@ -134,6 +179,20 @@ static bool focus_has_anchor_absent(lxb_dom_node_t *node,
             || (at + 6u <= length && !memcmp(text + at, ":scope", 6u))
             || (at + 2u <= length && text[at] == ':' && text[at + 1u] == ':'))
             return false;
+        if (parentheses == 0u && text[at] == ':'
+            && length - at >= sizeof(own_or_child) - 1u
+            && (token_at == at + sizeof(":is(") - 1u
+                || token_at == at + sizeof(":is(:focus-visible,:has(") - 1u)
+            && memcmp(text + at, own_or_child, sizeof(own_or_child) - 1u) == 0
+            && !focus_proof_baseline()) {
+            /* The common prefix must not itself depend on focus. */
+            const char *first_focus = strstr(text, ":focus");
+            if (first_focus != text + at + sizeof(":is(") - 1u) return false;
+            has_at = at;
+            end = at + sizeof(own_or_child) - 2u;
+            inclusive = true;
+            break;
+        }
         if (at + 5u <= token_at && !memcmp(text + at, ":has(", 5u)) {
             if (parentheses != 0u) return false;
             has_at = at;
@@ -147,21 +206,38 @@ static bool focus_has_anchor_absent(lxb_dom_node_t *node,
     if (!(isalnum(last) || last == '_' || last == '-' || last == '*'
           || last == ']' || last == ')'))
         return false;
-    size_t end = has_at + 5u;
-    for (; end < length && text[end] != ')'; end++) {
-        char c = text[end];
-        if (c == '(' || c == '[' || c == '\\' || c == '+' || c == '~'
-            || c == ',' || c == '\'' || c == '"') return false;
+    if (end == 0u) {
+        for (end = has_at + 5u; end < length && text[end] != ')'; end++) {
+            char c = text[end];
+            if (c == '(' || c == '[' || c == '\\' || c == '+' || c == '~'
+                || c == ',' || c == '\'' || c == '"') return false;
+        }
+        if (end == length || token_at < has_at + 5u || token_at >= end)
+            return false;
     }
-    if (end == length || token_at < has_at + 5u || token_at >= end)
-        return false;
     for (size_t at = end + 1u; at < length; at++)
         if (text[at] == ',' || text[at] == '\\') return false;
+    /* Only positive existence tests, with no other focus dependency, are
+       held true by the peer. */
+    if (peer != NULL) {
+        size_t used = 0;
+        bool within = false;
+        if ((!inclusive && (token_at != has_at + 5u
+                || !focus_token_at(text, length, token_at, &used, &within)
+                || within || token_at + used != end))
+            || strstr(text + end + 1u, ":focus") != NULL
+            || strstr(text, STYLE_FOCUS_MARKER) != NULL
+            || (!inclusive && strstr(text, ":focus") != text + token_at))
+            peer = NULL;
+    }
     size_t visited = 0u;
     for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
         if (++visited > 128u) return false;
         if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
-            && style_selector_matches(at, text, has_at)) return false;
+            && style_selector_matches(at, text, has_at)
+            && (peer == NULL
+                || !focus_pair_within_anchor(at, node, peer, inclusive)))
+            return false;
     }
     return true;
 }
@@ -425,9 +501,9 @@ static FocusTokenReach focus_token_reach(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *selector, size_t length, size_t at, bool within,
     size_t rightmost, const StyleCustomRule *custom_rule, bool self_local,
-    const StyleRule *rule)
+    const StyleRule *rule, lxb_dom_node_t *peer)
 {
-    if (focus_has_anchor_absent(node, selector, length, at))
+    if (focus_has_anchor_unchanged(node, selector, length, at, peer))
         return FOCUS_TOKEN_LOCAL;
     if (within)
         return focus_within_may_affect_ancestor(sheet, node, selector, length,
@@ -497,7 +573,7 @@ static bool focus_selector_reads_focus_once(const char *selector,
 
 static bool focus_selector_side_effects_are_local(
     const Stylesheet *sheet, lxb_dom_node_t *node, bool allow_pseudos,
-    bool *pseudo_retry)
+    bool *pseudo_retry, lxb_dom_node_t *peer)
 {
     if (sheet == NULL || node == NULL
         || !stylesheet_prepare_focus_rule_index(
@@ -509,6 +585,8 @@ static bool focus_selector_side_effects_are_local(
         if (i >= sheet->count) return false;
         const StyleRule *rule = &sheet->rules[i];
         const char *selector = rule->selector;
+        if (peer != NULL && strstr(selector, STYLE_FOCUS_MARKER) != NULL)
+            return false;
         size_t length = rule->selector_length;
         size_t rightmost = style_rule_rightmost_compound(rule);
         for (size_t at = 0; at < length; at++) {
@@ -518,7 +596,7 @@ static bool focus_selector_side_effects_are_local(
                     selector, length, at, &token_length, &within)) continue;
             FocusTokenReach reach = focus_token_reach(sheet, node, selector,
                 length, at, within, rightmost, NULL,
-                rule->pseudo == PSEUDO_NONE, rule);
+                rule->pseudo == PSEUDO_NONE, rule, peer);
             if (reach == FOCUS_TOKEN_NONLOCAL) {
                 if (!focus_selector_reads_focus_once(selector, length)
                     || !focus_rule_vacuous_forward(sheet, node, i, &visits))
@@ -538,6 +616,8 @@ static bool focus_selector_side_effects_are_local(
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
         const StyleCustomRule *rule = &sheet->custom_rules[i];
         const char *selector = rule->selector;
+        if (peer != NULL && strstr(selector, STYLE_FOCUS_MARKER) != NULL)
+            return false;
         size_t length = strlen(selector);
         if (strstr(selector, ":focus") == NULL) continue;
         size_t rightmost = style_selector_rightmost_compound_start(
@@ -548,11 +628,12 @@ static bool focus_selector_side_effects_are_local(
             if (!focus_token_at(
                     selector, length, at, &token_length, &within)) continue;
             FocusTokenReach reach = focus_token_reach(sheet, node, selector,
-                length, at, within, rightmost, rule, false, NULL);
+                length, at, within, rightmost, rule, false, NULL, peer);
             if (reach == FOCUS_TOKEN_NONLOCAL) return false;
             if (reach == FOCUS_TOKEN_SUBJECT
                 && style_selector_matches(node, selector, length)
-                && !focus_retained_value_unchanged(sheet, node, node, rule)) {
+                && (peer != NULL
+                    || !focus_retained_value_unchanged(sheet, node, node, rule))) {
                 /*
                  * A directly matched custom property can inherit into any
                  * descendant even when this node's concrete ComputedStyle
@@ -579,6 +660,7 @@ typedef struct {
     bool focused;  /* The marker state the matcher sees outside the probe. */
     bool touched;  /* An override was set, so end must restore `saved`. */
     StyleFocusOverride saved;
+    lxb_dom_node_t *peer;
 } FocusOverrideProbe;
 
 static void focus_override_probe_begin(FocusOverrideProbe *probe,
@@ -588,6 +670,7 @@ static void focus_override_probe_begin(FocusOverrideProbe *probe,
     probe->node = node;
     probe->variables = (Stylesheet *) variables;
     probe->touched = false;
+    probe->peer = NULL;
     probe->focused = style_node_has_focus_marker(node);
 }
 
@@ -598,7 +681,7 @@ static bool focus_override_probe_set(FocusOverrideProbe *probe, bool focused)
     if (probe->node == NULL || probe->node->type != LXB_DOM_NODE_TYPE_ELEMENT)
         return false;
     StyleFocusOverride previous = style_focus_override_swap(
-        (StyleFocusOverride) {probe->node, focused});
+        (StyleFocusOverride) {probe->node, focused, probe->peer});
     if (!probe->touched) probe->saved = previous;
     probe->touched = true;
     if (probe->variables != NULL)
@@ -1002,7 +1085,7 @@ static StyleFocusChange focus_change_classify(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal,
     ComputedStyle *focused, StyleFocusPseudoTranslation *translation, bool *local,
-    bool *pseudo_retry)
+    bool *pseudo_retry, lxb_dom_node_t *peer)
 {
     if (local != NULL) *local = false;
     if (pseudo_retry != NULL) *pseudo_retry = false;
@@ -1012,73 +1095,71 @@ static StyleFocusChange focus_change_classify(
     }
     FocusOverrideProbe probe;
     focus_override_probe_begin(&probe, node, sheet);
+    probe.peer = peer;
+    bool resolve_unsafe = focus_proof_baseline();
     ComputedStyle pseudo_focused[2];
     bool pseudo_ok = true;
     if (translation != NULL) *translation = (StyleFocusPseudoTranslation) {0};
 
-    bool focused_set = focus_override_probe_set(&probe, true);
-    bool ok = focused_set;
-    if (focused_set) {
-        *focused = style_for_node(sheet, node, parent);
-        /*
-         * Probe dependencies while the node reads focused. This proves both
-         * ends of a move because every journaled old and new focus node is
-         * independently restored to focused state here; no unfocused-state
-         * selector skip can hide removal of a :has()/sibling effect.
-         */
-        ok = focus_selector_side_effects_are_local(sheet, node, translation != NULL, pseudo_retry);
-        if (ok && translation != NULL) {
-            for (unsigned i = 0; i < 2; i++)
-                pseudo_focused[i] = style_for_pseudo(sheet, node,
-                    i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER, focused);
+    bool ok = true;
+    for (unsigned state = 0; state < 2u; state++) {
+        bool on = state == 0u;
+        if (!focus_override_probe_set(&probe, on)) {
+            ok = false;
+            break;
         }
-    }
-    bool normal_set = focused_set && focus_override_probe_set(&probe, false);
-    ok = ok && normal_set;
-    if (normal_set) {
-        *normal = style_for_node(sheet, node, parent);
-        ok = ok && focus_selector_side_effects_are_local(sheet, node, translation != NULL, pseudo_retry);
-        if (ok && translation != NULL) {
-            for (unsigned i = 0; i < 2; i++) {
-                ComputedStyle pseudo_normal = style_for_pseudo(sheet, node,
-                    i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER, normal);
-                /* Selectors may style a pseudo with content:none. No box
-                   exists in either state, so its visibility cannot paint. */
-                if (!pseudo_normal.generated_content
-                    && !pseudo_focused[i].generated_content) continue;
-                if (pseudo_normal.visibility_hidden != pseudo_focused[i].visibility_hidden
-                    && style_focus_pseudo_visibility_slot(sheet, &pseudo_normal)
-                    && style_focus_pseudo_visibility_slot(sheet, &pseudo_focused[i])) {
-                    ComputedStyle visible_normal = pseudo_normal;
-                    ComputedStyle visible_focused = pseudo_focused[i];
-                    visible_normal.visibility_hidden = false;
-                    visible_focused.visibility_hidden = false;
-                    if (memcmp(&visible_normal, &visible_focused,
-                               sizeof(visible_normal)) == 0) {
-                        translation->visibility_changed |= (uint8_t) (1u << i);
-                        if (pseudo_normal.visibility_hidden)
-                            translation->normal_hidden |= (uint8_t) (1u << i);
-                        if (pseudo_focused[i].visibility_hidden)
-                            translation->focused_hidden |= (uint8_t) (1u << i);
-                        translation->visibility_alpha[i] = pseudo_normal.color_alpha;
-                        continue;
-                    }
-                }
-                if (!focus_pseudo_translation(sheet, &pseudo_normal, &pseudo_focused[i],
-                        &translation->dx[i], &translation->dy[i])) pseudo_ok = false;
+        ComputedStyle *style = on ? focused : normal;
+        if (resolve_unsafe) *style = style_for_node(sheet, node, parent);
+        ok = ok && focus_selector_side_effects_are_local(
+            sheet, node, translation != NULL, pseudo_retry, peer);
+        if (!ok) {
+            if (!resolve_unsafe) break;
+            continue;
+        }
+        if (!resolve_unsafe) *style = style_for_node(sheet, node, parent);
+        for (unsigned i = 0; translation != NULL && i < 2u; i++) {
+            ComputedStyle pseudo = style_for_pseudo(sheet, node,
+                i == 0u ? PSEUDO_BEFORE : PSEUDO_AFTER, style);
+            ComputedStyle *before = &pseudo_focused[i];
+            if (on) {
+                *before = pseudo;
+                continue;
             }
+            /* A pseudo without content has no paint in either state. */
+            if (!pseudo.generated_content && !before->generated_content)
+                continue;
+            bool normal_hidden = pseudo.visibility_hidden;
+            bool focused_hidden = before->visibility_hidden;
+            if (normal_hidden != focused_hidden
+                && style_focus_pseudo_visibility_slot(sheet, &pseudo)
+                && style_focus_pseudo_visibility_slot(sheet, before)) {
+                pseudo.visibility_hidden = before->visibility_hidden = false;
+                bool equal = memcmp(&pseudo, before, sizeof(pseudo)) == 0;
+                pseudo.visibility_hidden = normal_hidden;
+                before->visibility_hidden = focused_hidden;
+                if (equal) {
+                    translation->visibility_changed |= (uint8_t) (1u << i);
+                    if (normal_hidden)
+                        translation->normal_hidden |= (uint8_t) (1u << i);
+                    if (focused_hidden)
+                        translation->focused_hidden |= (uint8_t) (1u << i);
+                    translation->visibility_alpha[i] = pseudo.color_alpha;
+                    continue;
+                }
+            }
+            if (!focus_pseudo_translation(sheet, &pseudo, before,
+                    &translation->dx[i], &translation->dy[i])) pseudo_ok = false;
         }
     }
     focus_override_probe_end(&probe);
     if (local != NULL) *local = ok;
     if (!ok || !pseudo_ok) return STYLE_FOCUS_CHANGE_UNSAFE;
-    if (translation != NULL && (translation->visibility_changed || translation->dx[0] || translation->dx[1]
-            || translation->dy[0] || translation->dy[1])
+    bool moves_pseudo = translation != NULL && style_focus_pseudo_changes(translation);
+    if (moves_pseudo
         && (normal->has_transform || normal->has_perspective
             || normal->opacity != 255 || normal->has_filter)) return STYLE_FOCUS_CHANGE_UNSAFE;
     if (computed_style_equal_without_outline(sheet, normal, focused)) {
-        return translation != NULL && (translation->visibility_changed || translation->dx[0] || translation->dx[1]
-            || translation->dy[0] || translation->dy[1])
+        return moves_pseudo
             ? STYLE_FOCUS_CHANGE_PSEUDO_TRANSLATION_ONLY : STYLE_FOCUS_CHANGE_OUTLINE_ONLY;
     }
 
@@ -1114,10 +1195,7 @@ static StyleFocusChange focus_change_classify(
     computed_style_set_paint_stack_id(&a, 0);
     computed_style_set_paint_stack_id(&b, 0);
     if (memcmp(&a, &b, sizeof(a)) != 0) {
-        return !shadow_changed && (translation == NULL
-                || (!translation->visibility_changed
-                    && !translation->dx[0] && !translation->dx[1]
-                    && !translation->dy[0] && !translation->dy[1]))
+        return !shadow_changed && !moves_pseudo
                 && focus_color_paint_only(sheet, normal, focused)
             ? STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY : STYLE_FOCUS_CHANGE_UNSAFE;
     }
@@ -1279,24 +1357,40 @@ StyleFocusChange style_focus_change_classify(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal, ComputedStyle *focused)
 {
-    return focus_change_classify(sheet, node, parent, normal, focused, NULL, NULL, NULL);
+    StyleFocusChange change = focus_change_classify(
+        sheet, node, parent, normal, focused, NULL, NULL, NULL, NULL);
+    /* This comparison API promises both styles even on a refusal. Paint
+       callers do not need them and keep the smaller early-out path. */
+    if (change == STYLE_FOCUS_CHANGE_UNSAFE && sheet != NULL && node != NULL
+        && normal != NULL && focused != NULL) {
+        FocusOverrideProbe probe;
+        focus_override_probe_begin(&probe, node, sheet);
+        if (focus_override_probe_set(&probe, true)) {
+            *focused = style_for_node(sheet, node, parent);
+            (void) focus_override_probe_set(&probe, false);
+            *normal = style_for_node(sheet, node, parent);
+        }
+        focus_override_probe_end(&probe);
+    }
+    return change;
 }
 
 StyleFocusChange style_focus_pseudo_change_classify(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal, ComputedStyle *focused,
-    StyleFocusPseudoTranslation *translation, bool *local)
+    StyleFocusPseudoTranslation *translation, bool *local, lxb_dom_node_t *peer)
 {
     if (local != NULL) *local = false;
     if (translation == NULL) return STYLE_FOCUS_CHANGE_UNSAFE;
     *translation = (StyleFocusPseudoTranslation) {0};
     bool pseudo_retry = false;
     StyleFocusChange change = focus_change_classify(
-        sheet, node, parent, normal, focused, NULL, local, &pseudo_retry);
+        sheet, node, parent, normal, focused, NULL, local, &pseudo_retry, peer);
     /* Ordinary controls need no pseudo styles. A geometry, dependency or
        stacking-order refusal cannot be repaired by resolving pseudos. */
     if (change != STYLE_FOCUS_CHANGE_UNSAFE || !pseudo_retry) return change;
-    return focus_change_classify(sheet, node, parent, normal, focused, translation, local, NULL);
+    return focus_change_classify(sheet, node, parent, normal, focused,
+                                 translation, local, NULL, peer);
 }
 
 bool style_focus_change_is_local(const Stylesheet *sheet, lxb_dom_node_t *node)
@@ -1304,7 +1398,8 @@ bool style_focus_change_is_local(const Stylesheet *sheet, lxb_dom_node_t *node)
     ComputedStyle normal, focused;
     StyleFocusPseudoTranslation translation;
     bool local;
-    (void) focus_change_classify(sheet, node, NULL, &normal, &focused, &translation, &local, NULL);
+    (void) focus_change_classify(sheet, node, NULL, &normal, &focused,
+                                &translation, &local, NULL, NULL);
     return local;
 }
 
@@ -1320,7 +1415,7 @@ static bool focus_rule_may_reach_others(const Stylesheet *sheet,
         if (!focus_token_at(selector, length, at, &token_length, &within)) continue;
         if (focus_token_reach(sheet, node, selector, length, at, within,
                 style_rule_rightmost_compound(rule), NULL,
-                rule->pseudo == PSEUDO_NONE, rule) == FOCUS_TOKEN_NONLOCAL)
+                rule->pseudo == PSEUDO_NONE, rule, NULL) == FOCUS_TOKEN_NONLOCAL)
             return !focus_selector_reads_focus_once(selector, length)
                 || !focus_rule_vacuous_forward(sheet, node, index, visits);
         at += token_length - 1u;
@@ -1383,7 +1478,7 @@ static bool focus_custom_rule_may_reach_others(const Stylesheet *sheet,
         if (!focus_token_at(selector, length, at, &token_length, &within))
             continue;
         if (focus_token_reach(sheet, node, selector, length, at, within,
-                rightmost, NULL, false, NULL) == FOCUS_TOKEN_NONLOCAL)
+                rightmost, NULL, false, NULL, NULL) == FOCUS_TOKEN_NONLOCAL)
             return true;
         at += token_length - 1u;
     }
@@ -1562,7 +1657,7 @@ static bool focus_custom_properties_inert(const Stylesheet *sheet,
             bool within = false;
             if (!focus_token_at(selector, length, at, &token_length, &within)) continue;
             FocusTokenReach reach = focus_token_reach(sheet, node, selector,
-                length, at, within, rightmost, NULL, false, NULL);
+                length, at, within, rightmost, NULL, false, NULL, NULL);
             if (reach == FOCUS_TOKEN_NONLOCAL
                 || (reach == FOCUS_TOKEN_SUBJECT
                     && style_selector_matches(node, selector, length)))
@@ -1594,7 +1689,7 @@ bool style_focus_change_is_outline_only(
     const ComputedStyle *parent, ComputedStyle *normal,
     ComputedStyle *focused)
 {
-    return style_focus_change_classify(
-        sheet, node, parent, normal, focused)
+    return focus_change_classify(sheet, node, parent, normal, focused,
+                                 NULL, NULL, NULL, NULL)
         == STYLE_FOCUS_CHANGE_OUTLINE_ONLY;
 }

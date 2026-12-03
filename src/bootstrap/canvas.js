@@ -2990,20 +2990,22 @@
         dirty = paintDamage(target, canvasDirtyBounds(target, destination, 1));
       if (!targetPixels || !retainedSourcePixels || !sw || !sh || !dw || !dh)
         return;
-      const operation = rasterOperation(target);
-      if (!target.clipPaths.length) {
+      const operation = rasterOperation(target),
+        retainedBytes = typeof retainedSourcePixels === "number"
+          ? 0 : retainedSourcePixels.byteLength;
+      /* An opted-in image source can be larger than the destination and
+         the batch retention cap. Draw it immediately after older commands,
+         just like a draw with a path clip. */
+      if (!target.clipPaths.length && retainedBytes <= pixelByteLimit) {
         if (target.imageCommands.length >= imageBatchLimit &&
             !flushImageCommands(target))
           return;
         const sourceAlreadyQueued = target.imageCommands.some(
           (command) => command.source === retainedSourcePixels,
         );
-        const sourceBytes = sourceAlreadyQueued ||
-          typeof retainedSourcePixels === "number"
-          ? 0 : retainedSourcePixels.byteLength;
-        if (sourceBytes > pixelByteLimit ||
-            (sourceBytes > pixelByteLimit - target.imageCommandBytes &&
-             !flushImageCommands(target))) return;
+        const sourceBytes = sourceAlreadyQueued ? 0 : retainedBytes;
+        if (sourceBytes > pixelByteLimit - target.imageCommandBytes &&
+            !flushImageCommands(target)) return;
         target.imageCommands.push({
           source: retainedSourcePixels,
           /* Keeps a handle-named source alive until the flush. */

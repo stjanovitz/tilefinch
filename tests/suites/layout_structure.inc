@@ -847,10 +847,114 @@ static int test_container_signature_ignores_inert_boxes(Budget *budget)
     return 0;
 }
 
+static int container_relayout_rescale(Budget *budget, bool units)
+{
+    size_t baseline = budget->current;
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument warm = {0}, control = {0};
+    const ViewportContext viewport = { .css_width = 480, .css_height = 272,
+        .device_width = 480, .device_height = 272,
+        .scale_numerator = 1, .scale_denominator = 1 };
+    const char *page = units
+        ? "<!doctype html><style>.outer{container:card / inline-size}"
+          ":root{--row:10cqw}"
+          ".t{height:var(--row)} @container card (width >= 200px){.t{background:red}}"
+          "</style><div id=outer class=outer style='width:240px'>"
+          "<div class=t id=target></div></div>"
+        : "<!doctype html><style>.outer{container:card / inline-size}"
+          ".other{container:inner / inline-size;width:140px}"
+          ".t{height:10px;background:blue}.t::before{content:'base'}"
+          "@container card (width >= 200px){"
+          " @container inner (width > 100px){.t{height:28px;background:red}"
+          " .t::before{content:'matched'}}}</style>"
+          "<div id=outer class=outer style='width:240px'>"
+          "<div class=other><div class=t id=target></div></div></div>";
+    CHECK(document_parse(&doc, budget, page, strlen(page), 41)
+          && stylesheet_build(&sheet, budget, &doc, 480));
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    layout_reuse_cache_enable_retained_matches(reuse);
+    lxb_dom_node_t *root = lxb_dom_interface_node(doc.html);
+    lxb_dom_node_t *outer = find_id(root, "outer"), *target = find_id(root, "target");
+    CHECK(outer != NULL && target != NULL);
+    CHECK(layout_build_context_reuse(&warm, budget, &doc, &sheet, NULL, NULL,
+                                     &viewport, reuse)
+          && sheet.container_state_complete);
+    uint64_t signature = style_container_layout_state_signature(&sheet);
+    layout_destroy(&warm);
+    /* Rebuild twice from the same prior geometry, first with the proof,
+       then with the former fallback. The DOM remains identical between
+       them, including the nested named query and generated text. */
+    CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(outer),
+              (const lxb_char_t *)"style", 5,
+              (const lxb_char_t *)"width:260px", 11) != NULL);
+    doc.content_generation++;
+    layout_reuse_cache_reset(reuse);
+    CHECK(layout_build_context_reuse(&warm, budget, &doc, &sheet, NULL, NULL,
+                                     &viewport, reuse));
+    CHECK(style_container_layout_state_signature(&sheet) != signature);
+    CHECK(warm.performance.resumable_passes == (units ? 2u : 1u));
+    CHECK(warm.node_container_padding_sums == NULL
+          && warm.node_container_contained_heights == NULL
+          && warm.node_container_padding_capacity == 0
+          && !warm.retain_container_padding);
+    if (units) CHECK(sheet.container_units_used && !sheet.has_container_relative_units);
+    const LayoutNodeBox *box = layout_box_for_node(&warm, target);
+    CHECK(box != NULL && box->height == (units ? 26 : 28));
+
+    CHECK(style_container_layout_state_begin(&sheet, budget, 16)
+          && style_container_layout_state_add(&sheet, outer, 240, box->height, 0, 0));
+    if (!units) {
+        CHECK(style_container_layout_state_add(
+            &sheet, outer->first_child, 140, box->height, 0, 0));
+    }
+    sheet.container_state_complete = true;
+    setenv("TILEFINCH_DISABLE_CONTAINER_EQUIVALENCE", "1", 1);
+    bool built = layout_build_context_reuse(&control, budget, &doc, &sheet,
+                                            NULL, NULL, &viewport, NULL);
+    unsetenv("TILEFINCH_DISABLE_CONTAINER_EQUIVALENCE");
+    CHECK(built && control.performance.resumable_passes == 2
+          && container_layouts_equal(&warm, &control));
+    layout_destroy(&warm);
+    layout_destroy(&control);
+
+    if (!units) {
+        CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(outer),
+                  (const lxb_char_t *)"style", 5,
+                  (const lxb_char_t *)"width:150px", 11) != NULL);
+        doc.content_generation++;
+        layout_reuse_cache_reset(reuse);
+        CHECK(layout_build_context_reuse(&warm, budget, &doc, &sheet, NULL, NULL,
+                                         &viewport, reuse));
+        box = layout_box_for_node(&warm, target);
+        CHECK(warm.performance.resumable_passes == 2
+              && box != NULL && box->height == 10);
+        layout_destroy(&warm);
+        const char *renamed = "width:150px;container-name:changed";
+        CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(outer),
+                  (const lxb_char_t *)"style", 5, (const lxb_char_t *)renamed,
+                  strlen(renamed)) != NULL);
+        doc.content_generation++;
+        layout_reuse_cache_reset(reuse);
+        CHECK(layout_build_context_reuse(&warm, budget, &doc, &sheet, NULL, NULL,
+                                         &viewport, reuse)
+              && warm.performance.resumable_passes == 2);
+        layout_destroy(&warm);
+    }
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget->current == baseline);
+    return 0;
+}
+
 static int test_container_queries_one_pass(Budget *budget)
 {
     size_t baseline = budget->current;
     CHECK(test_container_signature_ignores_inert_boxes(budget) == 0);
+    CHECK(container_relayout_rescale(budget, false) == 0);
+    CHECK(container_relayout_rescale(budget, true) == 0);
 #define CONTAINER_ONE_PASS_STYLE \
         "<!doctype html><style>body{margin:0}" \
         ".card{container:card / inline-size;box-sizing:border-box;" \
@@ -1127,6 +1231,30 @@ static int test_directional_logical_properties(Budget *budget)
         "#horizontal{direction:rtl;margin-inline:12px 14px;"
         "padding-inline-start:15px;position:absolute;"
         "inset-inline:16px 18px}"
+        "#physical{margin-top:auto;margin-right:13%;margin-bottom:-17px;"
+        "margin-left:19px;padding-top:2px;padding-right:3px;"
+        "padding-bottom:5px;padding-left:7px}"
+        "#logical-single{direction:rtl;"
+        "margin-inline-start:auto;margin-inline-end:18%;"
+        "margin-block-start:-19px;margin-block-end:23px;"
+        "padding-inline-start:7px;padding-inline-start:-5px;"
+        "padding-inline-end:var(--pad,11px);"
+        "padding-block-start:13px;padding-block-end:17px}"
+        "#logical-pair{writing-mode:vertical-lr;"
+        "margin-inline:auto;margin-block:3px 8px;"
+        "padding-inline:4px;padding-block:6px 7px}"
+        "#side-border{writing-mode:vertical-rl;direction:rtl;"
+        "border-top:2px solid #123456;border-right:3px dotted #234567;"
+        "border-bottom:4px dashed #345678;border-left:5px solid #456789;"
+        "border-bottom:bogus}"
+        "#border-widths{border:1px solid;"
+        "border-inline-width:5px 7px;border-block-width:11px;"
+        "border-inline-end-width:var(--missing,9px);"
+        "border-block-end-width:bogus;border-left-width:initial;"
+        "border-top-width:13px}"
+        "#side-inset{position:absolute;writing-mode:vertical-rl;direction:ltr;"
+        "top:19%;right:21px;bottom:13%;left:-5px;inset-inline:auto 7%;"
+        "inset-block-end:var(--offset,-17px);inset-inline-end:bogus}"
         "#cross-rule{margin-inline-start:21px}"
         "#cross-rule{writing-mode:vertical-rl}"
         "#inherit-logical{direction:unset;writing-mode:unset;"
@@ -1140,6 +1268,10 @@ static int test_directional_logical_properties(Budget *budget)
         "inset-inline-start:env(tilefinch-unknown,13px)}"
         "</style><section id=vertical><div id=logical></div></section>"
         "<div id=late></div><div id=horizontal></div>"
+        "<div id=physical></div><div id=logical-single></div>"
+        "<div id=logical-pair></div>"
+        "<div id=side-border></div><div id=border-widths></div>"
+        "<div id=side-inset></div>"
         "<div id=cross-rule></div>"
         "<div id=inline style='margin-inline-start:22px;"
         "writing-mode:vertical-lr'></div>"
@@ -1156,6 +1288,12 @@ static int test_directional_logical_properties(Budget *budget)
     lxb_dom_node_t *logical_node = find_id(root, "logical");
     lxb_dom_node_t *late_node = find_id(root, "late");
     lxb_dom_node_t *horizontal_node = find_id(root, "horizontal");
+    lxb_dom_node_t *physical_node = find_id(root, "physical");
+    lxb_dom_node_t *logical_single_node = find_id(root, "logical-single");
+    lxb_dom_node_t *logical_pair_node = find_id(root, "logical-pair");
+    lxb_dom_node_t *side_border_node = find_id(root, "side-border");
+    lxb_dom_node_t *border_widths_node = find_id(root, "border-widths");
+    lxb_dom_node_t *side_inset_node = find_id(root, "side-inset");
     lxb_dom_node_t *cross_rule_node = find_id(root, "cross-rule");
     lxb_dom_node_t *inline_node = find_id(root, "inline");
     lxb_dom_node_t *inherit_parent_node = find_id(root, "inherit-parent");
@@ -1165,6 +1303,9 @@ static int test_directional_logical_properties(Budget *budget)
     lxb_dom_node_t *unknown_env_node = find_id(root, "unknown-env");
     CHECK(vertical_node != NULL && logical_node != NULL
           && late_node != NULL && horizontal_node != NULL
+          && physical_node != NULL && logical_single_node != NULL
+          && logical_pair_node != NULL && side_border_node != NULL
+          && border_widths_node != NULL && side_inset_node != NULL
           && cross_rule_node != NULL && inline_node != NULL
           && inherit_parent_node != NULL && inherit_logical_node != NULL
           && initial_logical_node != NULL && safe_env_node != NULL
@@ -1176,6 +1317,12 @@ static int test_directional_logical_properties(Budget *budget)
     ComputedStyle late = style_for_node(&sheet, late_node, NULL);
     ComputedStyle horizontal = style_for_node(
         &sheet, horizontal_node, NULL);
+    ComputedStyle physical = style_for_node(&sheet, physical_node, NULL);
+    ComputedStyle logical_single = style_for_node(&sheet, logical_single_node, NULL);
+    ComputedStyle logical_pair = style_for_node(&sheet, logical_pair_node, NULL);
+    ComputedStyle side_border = style_for_node(&sheet, side_border_node, NULL);
+    ComputedStyle border_widths = style_for_node(&sheet, border_widths_node, NULL);
+    ComputedStyle side_inset = style_for_node(&sheet, side_inset_node, NULL);
     ComputedStyle cross_rule = style_for_node(
         &sheet, cross_rule_node, NULL);
     ComputedStyle inline_style = style_for_node(
@@ -1218,6 +1365,45 @@ static int test_directional_logical_properties(Budget *budget)
           && horizontal.padding.right == 15
           && horizontal.has_right && horizontal.right == 16
           && horizontal.has_left && horizontal.left == 18);
+    CHECK(physical.margin_top_auto && physical.margin.top == 0
+          && physical.margin_right_percent && physical.margin.right == 13
+          && physical.margin.bottom == -17 && physical.margin.left == 19
+          && physical.padding.top == 2 && physical.padding.right == 3
+          && physical.padding.bottom == 5 && physical.padding.left == 7);
+    CHECK(logical_single.margin_right_auto && logical_single.margin.right == 0
+          && logical_single.margin_left_percent && logical_single.margin.left == 18
+          && logical_single.margin.top == -19 && logical_single.margin.bottom == 23
+          && logical_single.padding.right == 7 && logical_single.padding.left == 11
+          && logical_single.padding.top == 13 && logical_single.padding.bottom == 17);
+    CHECK(logical_pair.margin_top_auto && logical_pair.margin_bottom_auto
+          && logical_pair.margin.left == 3 && logical_pair.margin.right == 8
+          && logical_pair.padding.top == 4 && logical_pair.padding.bottom == 4
+          && logical_pair.padding.left == 6 && logical_pair.padding.right == 7);
+    CHECK(side_border.border.top == 2 && side_border.border.right == 3
+          && side_border.border.bottom == 4 && side_border.border.left == 5
+          && computed_style_border_line(&side_border, STYLE_BORDER_TOP)
+              == STYLE_BORDER_SOLID
+          && computed_style_border_line(&side_border, STYLE_BORDER_RIGHT)
+              == STYLE_BORDER_DOTTED
+          && computed_style_border_line(&side_border, STYLE_BORDER_BOTTOM)
+              == STYLE_BORDER_DASHED
+          && computed_style_border_line(&side_border, STYLE_BORDER_LEFT)
+              == STYLE_BORDER_SOLID
+          && stylesheet_border_color(&sheet, &side_border, STYLE_BORDER_TOP,
+                                     NULL) == 0x123456
+          && stylesheet_border_color(&sheet, &side_border, STYLE_BORDER_RIGHT,
+                                     NULL) == 0x234567
+          && stylesheet_border_color(&sheet, &side_border, STYLE_BORDER_BOTTOM,
+                                     NULL) == 0x345678
+          && stylesheet_border_color(&sheet, &side_border, STYLE_BORDER_LEFT,
+                                     NULL) == 0x456789);
+    CHECK(border_widths.border.top == 13 && border_widths.border.right == 9
+          && border_widths.border.bottom == 11 && border_widths.border.left == 3);
+    CHECK(!side_inset.has_top && side_inset.top == 0
+          && side_inset.has_right && side_inset.right == 21
+          && side_inset.has_bottom && side_inset.bottom == 7
+          && side_inset.has_left && side_inset.left == -17
+          && side_inset.inset_percent_mask == STYLE_INSET_BOTTOM_PERCENT);
     CHECK(computed_style_writing_mode(&cross_rule)
               == STYLE_WRITING_VERTICAL_RL
           && cross_rule.margin.top == 21

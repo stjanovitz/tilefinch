@@ -1685,176 +1685,167 @@ static const char *style_alignment_position(const char *value)
     return value;
 }
 
+typedef enum {
+    STYLE_PARSE_ALIGN_ITEMS,
+    STYLE_PARSE_JUSTIFY_ITEMS,
+    STYLE_PARSE_ALIGN_SELF,
+    STYLE_PARSE_JUSTIFY_SELF,
+    STYLE_PARSE_ALIGN_CONTENT,
+    STYLE_PARSE_JUSTIFY_CONTENT,
+    STYLE_PARSE_ALIGNMENT_COUNT
+} StyleAlignmentGrammar;
+
+/* Grouped by first byte so a value only probes its own short group.
+   Each column keeps its existing grammar and geometry result. */
+enum {
+    ALIGN_KW_AUTO,
+    ALIGN_KW_BASELINE,
+    ALIGN_KW_CENTER,
+    ALIGN_KW_CENTER_LEGACY,
+    ALIGN_KW_END,
+    ALIGN_KW_FIRST_BASELINE,
+    ALIGN_KW_FLEX_END,
+    ALIGN_KW_FLEX_START,
+    ALIGN_KW_INITIAL,
+    ALIGN_KW_LAST_BASELINE,
+    ALIGN_KW_LEFT,
+    ALIGN_KW_LEFT_LEGACY,
+    ALIGN_KW_LEGACY,
+    ALIGN_KW_NORMAL,
+    ALIGN_KW_RIGHT,
+    ALIGN_KW_RIGHT_LEGACY,
+    ALIGN_KW_SELF_END,
+    ALIGN_KW_SELF_START,
+    ALIGN_KW_SPACE_AROUND,
+    ALIGN_KW_SPACE_BETWEEN,
+    ALIGN_KW_SPACE_EVENLY,
+    ALIGN_KW_START,
+    ALIGN_KW_STRETCH,
+};
+static const struct {
+    const char *keyword;
+    uint8_t value[STYLE_PARSE_ALIGNMENT_COUNT];
+} style_alignment_keywords[] = {
+    [ALIGN_KW_AUTO] = {"auto", {UINT8_MAX, UINT8_MAX,
+        ALIGN_SELF_AUTO, ALIGN_SELF_AUTO, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_BASELINE] = {"baseline", {ALIGN_BASELINE, ALIGN_BASELINE,
+        ALIGN_SELF_BASELINE, ALIGN_SELF_BASELINE, JUSTIFY_START, UINT8_MAX}},
+    [ALIGN_KW_CENTER] = {"center", {ALIGN_CENTER, ALIGN_CENTER,
+        ALIGN_SELF_CENTER, ALIGN_SELF_CENTER, JUSTIFY_CENTER, JUSTIFY_CENTER}},
+    [ALIGN_KW_CENTER_LEGACY] = {"center legacy", {UINT8_MAX, ALIGN_CENTER,
+        UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_END] = {"end", {ALIGN_END, ALIGN_END,
+        ALIGN_SELF_END, ALIGN_SELF_END, JUSTIFY_END_LOGICAL, JUSTIFY_END_LOGICAL}},
+    [ALIGN_KW_FIRST_BASELINE] = {"first baseline", {ALIGN_BASELINE, ALIGN_BASELINE,
+        ALIGN_SELF_BASELINE, ALIGN_SELF_BASELINE, JUSTIFY_START, UINT8_MAX}},
+    [ALIGN_KW_FLEX_END] = {"flex-end", {ALIGN_END, ALIGN_END,
+        ALIGN_SELF_END, ALIGN_SELF_END, JUSTIFY_END, JUSTIFY_END}},
+    [ALIGN_KW_FLEX_START] = {"flex-start", {ALIGN_START, ALIGN_START,
+        ALIGN_SELF_START, ALIGN_SELF_START, JUSTIFY_START, JUSTIFY_FLEX_START}},
+    [ALIGN_KW_INITIAL] = {"initial", {ALIGN_STRETCH, ALIGN_STRETCH,
+        ALIGN_SELF_AUTO, ALIGN_SELF_AUTO, JUSTIFY_STRETCH, JUSTIFY_START}},
+    [ALIGN_KW_LAST_BASELINE] = {"last baseline", {ALIGN_BASELINE, ALIGN_BASELINE,
+        ALIGN_SELF_BASELINE, ALIGN_SELF_BASELINE, JUSTIFY_START, UINT8_MAX}},
+    [ALIGN_KW_LEFT] = {"left", {UINT8_MAX, ALIGN_START,
+        UINT8_MAX, ALIGN_SELF_START, UINT8_MAX, JUSTIFY_LEFT}},
+    [ALIGN_KW_LEFT_LEGACY] = {"left legacy", {UINT8_MAX, ALIGN_START,
+        UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_LEGACY] = {"legacy", {UINT8_MAX, ALIGN_STRETCH,
+        UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_NORMAL] = {"normal", {ALIGN_STRETCH, ALIGN_STRETCH,
+        ALIGN_SELF_AUTO, ALIGN_SELF_AUTO, JUSTIFY_STRETCH, JUSTIFY_START}},
+    [ALIGN_KW_RIGHT] = {"right", {UINT8_MAX, ALIGN_END,
+        UINT8_MAX, ALIGN_SELF_END, UINT8_MAX, JUSTIFY_RIGHT}},
+    [ALIGN_KW_RIGHT_LEGACY] = {"right legacy", {UINT8_MAX, ALIGN_END,
+        UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_SELF_END] = {"self-end", {ALIGN_END, ALIGN_END,
+        ALIGN_SELF_END, ALIGN_SELF_END, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_SELF_START] = {"self-start", {ALIGN_START, ALIGN_START,
+        ALIGN_SELF_START, ALIGN_SELF_START, UINT8_MAX, UINT8_MAX}},
+    [ALIGN_KW_SPACE_AROUND] = {"space-around", {UINT8_MAX, UINT8_MAX,
+        UINT8_MAX, UINT8_MAX, JUSTIFY_SPACE_AROUND, JUSTIFY_SPACE_AROUND}},
+    [ALIGN_KW_SPACE_BETWEEN] = {"space-between", {UINT8_MAX, UINT8_MAX,
+        UINT8_MAX, UINT8_MAX, JUSTIFY_SPACE_BETWEEN, JUSTIFY_SPACE_BETWEEN}},
+    [ALIGN_KW_SPACE_EVENLY] = {"space-evenly", {UINT8_MAX, UINT8_MAX,
+        UINT8_MAX, UINT8_MAX, JUSTIFY_SPACE_EVENLY, JUSTIFY_SPACE_EVENLY}},
+    [ALIGN_KW_START] = {"start", {ALIGN_START, ALIGN_START,
+        ALIGN_SELF_START, ALIGN_SELF_START, JUSTIFY_START_EXPLICIT, JUSTIFY_START_EXPLICIT}},
+    [ALIGN_KW_STRETCH] = {"stretch", {ALIGN_STRETCH, ALIGN_STRETCH,
+        ALIGN_SELF_STRETCH, ALIGN_SELF_STRETCH, JUSTIFY_STRETCH, JUSTIFY_STRETCH}},
+};
+static const uint8_t style_alignment_first[26] = {
+    ['a' - 'a'] = ALIGN_KW_AUTO + 1,
+    ['b' - 'a'] = ALIGN_KW_BASELINE + 1,
+    ['c' - 'a'] = ALIGN_KW_CENTER + 1,
+    ['e' - 'a'] = ALIGN_KW_END + 1,
+    ['f' - 'a'] = ALIGN_KW_FIRST_BASELINE + 1,
+    ['i' - 'a'] = ALIGN_KW_INITIAL + 1,
+    ['l' - 'a'] = ALIGN_KW_LAST_BASELINE + 1,
+    ['n' - 'a'] = ALIGN_KW_NORMAL + 1,
+    ['r' - 'a'] = ALIGN_KW_RIGHT + 1,
+    ['s' - 'a'] = ALIGN_KW_SELF_END + 1,
+};
+
+static TILEFINCH_OUT_OF_LINE bool style_parse_alignment_keyword(
+    const char *value, StyleAlignmentGrammar grammar, unsigned *result)
+{
+    const bool content = grammar >= STYLE_PARSE_ALIGN_CONTENT;
+    const bool unsafe = content && strncmp(value, "unsafe ", 7) == 0;
+    value = style_alignment_position(value);
+    if (grammar == STYLE_PARSE_JUSTIFY_ITEMS
+        && strncmp(value, "legacy ", 7) == 0) value += 7;
+
+    const unsigned first = (unsigned char) *value - (unsigned) 'a';
+    if (first >= sizeof(style_alignment_first)
+        || style_alignment_first[first] == 0) return false;
+    for (size_t i = style_alignment_first[first] - 1u;
+         i < sizeof(style_alignment_keywords) / sizeof(style_alignment_keywords[0])
+         && style_alignment_keywords[i].keyword[0] == *value; i++) {
+        const uint8_t matched = style_alignment_keywords[i].value[grammar];
+        if (matched != UINT8_MAX
+            && strcmp(value, style_alignment_keywords[i].keyword) == 0) {
+            *result = unsafe && matched == JUSTIFY_CENTER
+                ? JUSTIFY_UNSAFE_CENTER : matched;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool style_parse_align_items_keyword(const char *value,
                                             unsigned *result)
 {
-    value = style_alignment_position(value);
-    if (strcmp(value, "normal") == 0 || strcmp(value, "initial") == 0
-        || strcmp(value, "stretch") == 0) {
-        *result = ALIGN_STRETCH;
-    } else if (strcmp(value, "baseline") == 0
-               || strcmp(value, "first baseline") == 0
-               || strcmp(value, "last baseline") == 0) {
-        *result = ALIGN_BASELINE;
-    } else if (strcmp(value, "center") == 0) {
-        *result = ALIGN_CENTER;
-    } else if (strcmp(value, "end") == 0
-               || strcmp(value, "self-end") == 0
-               || strcmp(value, "flex-end") == 0) {
-        *result = ALIGN_END;
-    } else if (strcmp(value, "start") == 0
-               || strcmp(value, "self-start") == 0
-               || strcmp(value, "flex-start") == 0) {
-        *result = ALIGN_START;
-    } else {
-        return false;
-    }
-    return true;
+    return style_parse_alignment_keyword(value, STYLE_PARSE_ALIGN_ITEMS, result);
 }
 
 static bool style_parse_justify_items_keyword(const char *value,
                                               unsigned *result)
 {
-    value = style_alignment_position(value);
-    if (strncmp(value, "legacy ", 7) == 0) value += 7;
-    if (strcmp(value, "legacy") == 0
-        || strcmp(value, "normal") == 0 || strcmp(value, "initial") == 0
-        || strcmp(value, "stretch") == 0) {
-        *result = ALIGN_STRETCH;
-    } else if (strcmp(value, "baseline") == 0
-               || strcmp(value, "first baseline") == 0
-               || strcmp(value, "last baseline") == 0) {
-        *result = ALIGN_BASELINE;
-    } else if (strcmp(value, "center") == 0) {
-        *result = ALIGN_CENTER;
-    } else if (strcmp(value, "end") == 0
-               || strcmp(value, "self-end") == 0
-               || strcmp(value, "flex-end") == 0
-               || strcmp(value, "right") == 0
-               || strcmp(value, "right legacy") == 0) {
-        *result = ALIGN_END;
-    } else if (strcmp(value, "start") == 0
-               || strcmp(value, "self-start") == 0
-               || strcmp(value, "flex-start") == 0
-               || strcmp(value, "left") == 0
-               || strcmp(value, "left legacy") == 0) {
-        *result = ALIGN_START;
-    } else if (strcmp(value, "center legacy") == 0) {
-        *result = ALIGN_CENTER;
-    } else {
-        return false;
-    }
-    return true;
-}
-
-static bool style_parse_justify_self_keyword(const char *value,
-                                             unsigned *result)
-{
-    value = style_alignment_position(value);
-    if (strcmp(value, "auto") == 0 || strcmp(value, "normal") == 0
-        || strcmp(value, "initial") == 0) {
-        *result = ALIGN_SELF_AUTO;
-    } else if (strcmp(value, "stretch") == 0) {
-        *result = ALIGN_SELF_STRETCH;
-    } else if (strcmp(value, "baseline") == 0
-               || strcmp(value, "first baseline") == 0
-               || strcmp(value, "last baseline") == 0) {
-        *result = ALIGN_SELF_BASELINE;
-    } else if (strcmp(value, "center") == 0) {
-        *result = ALIGN_SELF_CENTER;
-    } else if (strcmp(value, "end") == 0
-               || strcmp(value, "self-end") == 0
-               || strcmp(value, "flex-end") == 0
-               || strcmp(value, "right") == 0) {
-        *result = ALIGN_SELF_END;
-    } else if (strcmp(value, "start") == 0
-               || strcmp(value, "self-start") == 0
-               || strcmp(value, "flex-start") == 0
-               || strcmp(value, "left") == 0) {
-        *result = ALIGN_SELF_START;
-    } else {
-        return false;
-    }
-    return true;
+    return style_parse_alignment_keyword(value, STYLE_PARSE_JUSTIFY_ITEMS, result);
 }
 
 static bool style_parse_align_self_keyword(const char *value,
                                            unsigned *result)
 {
-    const char *position = style_alignment_position(value);
-    if (strcmp(position, "left") == 0
-        || strcmp(position, "right") == 0) return false;
-    return style_parse_justify_self_keyword(value, result);
+    return style_parse_alignment_keyword(value, STYLE_PARSE_ALIGN_SELF, result);
+}
+
+static bool style_parse_justify_self_keyword(const char *value,
+                                             unsigned *result)
+{
+    return style_parse_alignment_keyword(value, STYLE_PARSE_JUSTIFY_SELF, result);
 }
 
 static bool style_parse_align_content_keyword(const char *value,
-                                              unsigned *result)
+                                             unsigned *result)
 {
-    bool unsafe = strncmp(value, "unsafe ", 7) == 0;
-    value = style_alignment_position(value);
-    if (strcmp(value, "normal") == 0 || strcmp(value, "initial") == 0
-        || strcmp(value, "stretch") == 0) {
-        *result = JUSTIFY_STRETCH;
-    } else if (strcmp(value, "space-between") == 0) {
-        *result = JUSTIFY_SPACE_BETWEEN;
-    } else if (strcmp(value, "space-around") == 0) {
-        *result = JUSTIFY_SPACE_AROUND;
-    } else if (strcmp(value, "space-evenly") == 0) {
-        *result = JUSTIFY_SPACE_EVENLY;
-    } else if (strcmp(value, "center") == 0) {
-        *result = unsafe ? JUSTIFY_UNSAFE_CENTER : JUSTIFY_CENTER;
-    } else if (strcmp(value, "end") == 0) {
-        *result = JUSTIFY_END_LOGICAL;
-    } else if (strcmp(value, "flex-end") == 0) {
-        *result = JUSTIFY_END;
-    } else if (strcmp(value, "start") == 0) {
-        *result = JUSTIFY_START_EXPLICIT;
-    } else if (strcmp(value, "flex-start") == 0
-               || strcmp(value, "baseline") == 0
-               || strcmp(value, "first baseline") == 0
-               || strcmp(value, "last baseline") == 0) {
-        /* The compact layout model has no cross-line baseline distribution;
-           start is the standards-safe geometry fallback. */
-        *result = JUSTIFY_START;
-    } else {
-        return false;
-    }
-    return true;
+    return style_parse_alignment_keyword(value, STYLE_PARSE_ALIGN_CONTENT, result);
 }
 
 static bool style_parse_justify_content_keyword(const char *value,
                                                 unsigned *result)
 {
-    bool unsafe = strncmp(value, "unsafe ", 7) == 0;
-    value = style_alignment_position(value);
-    if (strcmp(value, "normal") == 0 || strcmp(value, "initial") == 0) {
-        *result = JUSTIFY_START;
-    } else if (strcmp(value, "start") == 0) {
-        *result = JUSTIFY_START_EXPLICIT;
-    } else if (strcmp(value, "flex-start") == 0) {
-        *result = JUSTIFY_FLEX_START;
-    } else if (strcmp(value, "left") == 0) {
-        *result = JUSTIFY_LEFT;
-    } else if (strcmp(value, "right") == 0) {
-        *result = JUSTIFY_RIGHT;
-    } else if (strcmp(value, "space-between") == 0) {
-        *result = JUSTIFY_SPACE_BETWEEN;
-    } else if (strcmp(value, "space-around") == 0) {
-        *result = JUSTIFY_SPACE_AROUND;
-    } else if (strcmp(value, "space-evenly") == 0) {
-        *result = JUSTIFY_SPACE_EVENLY;
-    } else if (strcmp(value, "center") == 0) {
-        *result = unsafe ? JUSTIFY_UNSAFE_CENTER : JUSTIFY_CENTER;
-    } else if (strcmp(value, "end") == 0) {
-        *result = JUSTIFY_END_LOGICAL;
-    } else if (strcmp(value, "flex-end") == 0) {
-        *result = JUSTIFY_END;
-    } else if (strcmp(value, "stretch") == 0) {
-        *result = JUSTIFY_STRETCH;
-    } else {
-        return false;
-    }
-    return true;
+    return style_parse_alignment_keyword(value, STYLE_PARSE_JUSTIFY_CONTENT, result);
 }
 
 static bool style_parse_alignment_pair(

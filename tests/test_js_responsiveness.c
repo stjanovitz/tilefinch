@@ -8101,7 +8101,8 @@ typedef struct {
     ScriptRuntime *runtime;
 } PreloadPage;
 
-static int preload_page_open(PreloadPage *page)
+static int preload_page_open_with_image_limit(PreloadPage *page,
+                                             size_t detached_image_bytes)
 {
     memset(page, 0, sizeof(*page));
     budget_init(&page->budget, 16u * MIB);
@@ -8110,12 +8111,21 @@ static int preload_page_open(PreloadPage *page)
     CHECK(document_parse(&page->document, &page->budget, html,
                          sizeof(html) - 1u, 17)
         && stylesheet_build(&page->sheet, &page->budget, &page->document, 480));
-    page->runtime = script_runtime_create(
+    ScriptRuntimeOptions options = {
+        .maximum_detached_image_bytes = detached_image_bytes
+    };
+    CHECK(viewport_context_init(&options.viewport, 480, 272, 480, 272));
+    page->runtime = script_runtime_create_configured(
         &page->document, &page->budget, 8u * MIB, 1500,
-        "https://image.test/", &page->result);
+        "https://image.test/", &options, &page->result);
     CHECK(page->runtime != NULL);
     script_runtime_set_stylesheet(page->runtime, &page->sheet);
     return 0;
+}
+
+static int preload_page_open(PreloadPage *page)
+{
+    return preload_page_open_with_image_limit(page, 0u);
 }
 
 static int preload_page_close(PreloadPage *page)
@@ -8141,6 +8151,160 @@ static bool preload_page_await(PreloadPage *page, size_t turns,
     }
     return handle_table_eval(page->runtime, probe, expected, &page->result);
 }
+
+static int test_invalid_inline_image_error(void)
+{
+    PreloadPage page;
+    CHECK(preload_page_open(&page) == 0);
+    /* A network image at the front of the lane cannot progress while its
+       domain is held. A malformed inline URL needs no network or decoder. */
+    FetchScheduler *scheduler = script_runtime_fetch_scheduler(page.runtime);
+    CHECK(scheduler != NULL);
+    FetchSchedulerDomain *domain = page.runtime->bridge.fetch_scheduler_domain;
+    CHECK(domain != NULL);
+    fetch_scheduler_domain_set_held(domain, true);
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.waiting=new Image();waiting.src='later.png';"
+        "globalThis.badImage=new Image();globalThis.events=[];"
+        "badImage.src='data:image/png;base64,A';"
+        "badImage.addEventListener('error',()=>events.push('error:'+badImage.complete));"
+        "globalThis.replaced=new Image();replaced.onerror=()=>events.push('stale');"
+        "replaced.src='data:image/png;base64,B';replaced.removeAttribute('src');"
+        "badImage.addEventListener('load',()=>events.push('load'));"
+        "pocSummary=String(events.length)", "0", &page.result));
+    CHECK(preload_page_await(&page, 64u,
+        "pocSummary=JSON.stringify([events,badImage.complete,badImage.naturalWidth,waiting.complete])",
+        "[[\"error:true\"],true,0,false]"));
+    for (size_t i = 0; i < 8u; i++)
+        CHECK(script_runtime_advance(page.runtime, 16u, 4u, &page.result));
+    CHECK(handle_table_eval(page.runtime, "pocSummary=events.join(',')",
+                            "error:true", &page.result));
+    CHECK(preload_page_close(&page) == 0);
+    return 0;
+}
+
+static int test_detached_image_crop(void)
+{
+    PreloadPage page;
+    CHECK(preload_page_open(&page) == 0);
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.tile=new Image();tile.src='data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR4nGP4z8Dw"
+        "HxkzkC4AADxAH+HggXe0AAAAAElFTkSuQmCC';pocSummary='queued'",
+        "queued", &page.result));
+    CHECK(preload_page_await(&page, 64u,
+        "pocSummary=tile.complete+':'+tile.naturalWidth", "true:4"));
+    CHECK(handle_table_eval(page.runtime,
+        "const c=document.createElement('canvas');c.width=c.height=2;"
+        "const g=c.getContext('2d');g.drawImage(tile,2,2,2,2,0,0,2,2);"
+        "pocSummary=Array.from(g.getImageData(1,1,1,1).data).join(',')",
+        "255,0,0,255", &page.result));
+    CHECK(preload_page_close(&page) == 0);
+    return 0;
+}
+
+/* 512x512 indexed PNG: blue except for the red bottom-right quadrant. */
+#define PRELOAD_TEST_TILE "data:image/png;base64," \
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIAAQMAAADOtka5AAAABlBMVEUAAP//AADF+ovT" \
+    "AAAAZklEQVR4nO3MIQEAAAgDsPcvDREuMIgtwBIAAAAAAAAAAAAAAAAAAACA56YQCAQC" \
+    "gUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoF" \
+    "AIDgGCxrB4dLfAXLBAAAAAElFTkSuQmCC"
+
+static int test_detached_image_source_limit(void)
+{
+    /* Each indexed PNG is blue except its bottom-right red pixel. Keep
+       three canvas-sized sources that cannot all be pinned within 1 MiB
+       and a 600px image that only needs readiness/attachment. */
+    PreloadPage gallery;
+    CHECK(preload_page_open(&gallery) == 0);
+    CHECK(handle_table_eval(gallery.runtime,
+        "globalThis.seen=[];globalThis.tiles=["
+        "'iVBORw0KGgoAAAANSUhEUgAAAUAAAAFAAQMAAAD3XjfpAAAABlBMVEUAAP//AADF+ovTAAAAJElEQVR42u3BAQkAAAACoPp/uh+hJgAAAAAAAAAAAAAAAHCrAzNBAAJxTvvxAAAAAElFTkSuQmCC',"
+        "'iVBORw0KGgoAAAANSUhEUgAAAUEAAAFBAQMAAADTwI9yAAAABlBMVEUAAP//AADF+ovTAAAAJElEQVR42u3BIQEAAAACIKc73RFWIAEAAAAAAAAAAAAAAAA4dTUqAIE+97yIAAAAAElFTkSuQmCC',"
+        "'iVBORw0KGgoAAAANSUhEUgAAAUIAAAFCAQMAAAC+Y0bfAAAABlBMVEUAAP//AADF+ovTAAAAJklEQVR42u3BIQEAAAACIKf5f5UvTEACAAAAAAAAAAAAAAAAcNMBNRQAQY5nEzoAAAAASUVORK5CYII=',"
+        "'iVBORw0KGgoAAAANSUhEUgAAAlgAAAJYAQMAAACEqAqfAAAABlBMVEUAAP//AADF+ovTAAAARElEQVR42u3BAQkAAAACoPp/uh2BmgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAXOsAsiEAAo/4CqIAAAAASUVORK5CYII=']"
+        ".map(b=>{const im=new Image();im.onload=()=>seen.push(im.naturalWidth);"
+        "im.onerror=()=>seen.push('error');im.src='data:image/png;base64,'+b;return im});"
+        "pocSummary='queued'", "queued", &gallery.result));
+    CHECK(preload_page_await(&gallery, 256, "pocSummary=seen.join(',')",
+                             "320,321,322,600"));
+    /* Dimensions alone are not readiness: this PNG has a valid header and
+       palette, but its IDAT payload cannot produce even a validation pixel. */
+    CHECK(handle_table_eval(gallery.runtime,
+        "globalThis.bad=new Image();bad.onload=()=>seen.push('bad-load');"
+        "bad.onerror=()=>seen.push('bad-error');bad.src='data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAlgAAAJYAQMAAACEqAqfAAAABlBMVEUAAP//AADF+ovT"
+        "AAAAEUlEQVRub3QgYSB6bGliIHN0cmVhbUUA3FEAAAAASUVORK5CYII=';pocSummary='queued'",
+        "queued", &gallery.result));
+    CHECK(preload_page_await(&gallery, 64,
+        "pocSummary=seen[4]+':'+bad.naturalWidth", "bad-error:0"));
+    CHECK(handle_table_eval(gallery.runtime,
+        "document.body.appendChild(tiles[3]);"
+        "globalThis.crop=(im)=>{const c=document.createElement('canvas');"
+        "c.width=c.height=1;const g=c.getContext('2d');"
+        "g.drawImage(im,im.naturalWidth-1,im.naturalHeight-1,1,1,0,0,1,1);"
+        "return Array.from(g.getImageData(0,0,1,1).data).join(',')};"
+        "pocSummary=[tiles[3].isConnected,tiles[3].naturalWidth,...tiles.map(crop)].join('|')",
+        "true|600|255,0,0,255|255,0,0,255|0,0,0,0|0,0,0,0", &gallery.result));
+    CHECK(js_rt_image_preload_resources(&gallery.runtime->bridge)->stats.decoded_bytes <= MIB);
+    /* Once the first pin is released, the reduced third source restores
+       its exact corner rather than upscaling its validation pixel. */
+    CHECK(handle_table_eval(gallery.runtime,
+        "tiles[0].removeAttribute('src');pocSummary=crop(tiles[2])",
+        "255,0,0,255", &gallery.result));
+    CHECK(preload_page_close(&gallery) == 0);
+    for (unsigned desktop = 0; desktop <= 1; desktop++) {
+        PreloadPage page;
+        CHECK(preload_page_open_with_image_limit(&page, desktop ? 12u * MIB : 0u) == 0);
+        CHECK(handle_table_eval(page.runtime,
+            "globalThis.tile=new Image();tile.src='" PRELOAD_TEST_TILE "';"
+            "pocSummary='queued'", "queued", &page.result));
+        CHECK(preload_page_await(&page, 64u,
+            "pocSummary=tile.complete+':'+tile.naturalWidth", "true:512"));
+        /* Keep the destination at its PSP-sized limit even with the opt-in
+           source allowance. Test two crops, not just the load event. */
+        bool drawn = handle_table_eval(page.runtime,
+            "const c=document.createElement('canvas');c.width=2;c.height=1;"
+            "const g=c.getContext('2d');g.imageSmoothingEnabled=false;"
+            "const prior=document.createElement('canvas');prior.width=prior.height=1;"
+            "const p=prior.getContext('2d');p.fillStyle='#00ff00';p.fillRect(0,0,1,1);"
+            "g.drawImage(prior,0,0);"
+            "g.drawImage(tile,400,400,1,1,0,0,1,1);"
+            "g.drawImage(tile,400,100,1,1,1,0,1,1);"
+            "pocSummary=Array.from(g.getImageData(0,0,2,1).data).join(',')",
+            desktop ? "255,0,0,255,0,0,255,255" : "0,255,0,255,0,0,0,0",
+            &page.result);
+        CHECK(preload_page_close(&page) == 0);
+        CHECK(drawn);
+    }
+    return 0;
+}
+
+static int test_detached_inline_alias_at_quota(void)
+{
+    PreloadPage page;
+    /* Allow an eager 1 MiB source so this exercises the exact quota. */
+    CHECK(preload_page_open_with_image_limit(&page, MIB) == 0);
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.tile=new Image();tile.src='" PRELOAD_TEST_TILE "';"
+        "pocSummary='queued'", "queued", &page.result));
+    CHECK(preload_page_await(&page, 64u,
+        "pocSummary=tile.complete+':'+tile.naturalWidth", "true:512"));
+    /* The live tile uses the full 1 MiB decoded allowance. A duplicate
+       shares those bytes, but a different image still exceeds the quota. */
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.outcomes=[];globalThis.images=[new Image(),new Image()];"
+        "for(const img of images){img.onload=()=>outcomes.push('load:'+img.naturalWidth);"
+        "img.onerror=()=>outcomes.push('error:'+img.naturalWidth)}"
+        "images[0].src=tile.src;images[1].src='" PRELOAD_TEST_SVG(2, 2) "';"
+        "pocSummary='queued'", "queued", &page.result));
+    CHECK(preload_page_await(&page, 64u, "pocSummary=outcomes.join(',')",
+                             "load:512,error:0"));
+    CHECK(preload_page_close(&page) == 0);
+    return 0;
+}
+
+#undef PRELOAD_TEST_TILE
 
 /* A page that awaits every detached image settles, however many it makes.
    Images past the first slots queue and load as earlier ones finish. The
@@ -10795,6 +10959,11 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--static-shell-fallback-only") == 0)
         return test_static_shell_fallback_keeps_wrapped_children();
     if (argc == 2 && strcmp(argv[1], "--image-preloads-only") == 0) {
+        int crop = test_detached_image_source_limit();
+        int alias = test_detached_inline_alias_at_quota();
+        CHECK(crop == 0 && alias == 0);
+        CHECK(test_invalid_inline_image_error() == 0);
+        CHECK(test_detached_image_crop() == 0);
         CHECK(test_detached_image_preloads() == 0);
         CHECK(test_detached_image_preload_drawn_while_loading() == 0);
         CHECK(test_detached_image_preload_unrelated_clear() == 0);
@@ -10806,6 +10975,10 @@ int main(int argc, char **argv)
         CHECK(test_connected_image_errors() == 0);
         return 0;
     }
+    CHECK(test_invalid_inline_image_error() == 0);
+    CHECK(test_detached_image_crop() == 0);
+    CHECK(test_detached_image_source_limit() == 0);
+    CHECK(test_detached_inline_alias_at_quota() == 0);
     CHECK(test_detached_image_preloads() == 0);
     CHECK(test_detached_image_preload_drawn_while_loading() == 0);
     CHECK(test_detached_image_preload_unrelated_clear() == 0);

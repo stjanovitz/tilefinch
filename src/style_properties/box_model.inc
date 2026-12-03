@@ -117,393 +117,114 @@ static bool style_property_padding(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_margin_top(const StylePropertyParse *parse)
+/* Dispatch wrappers pass a known physical side or logical edge. Keep the
+   distinction in the wrapper rather than rediscovering it from CSS text. */
+enum {
+    STYLE_LOGICAL_INLINE_START = STYLE_PHYSICAL_LEFT + 1,
+    STYLE_LOGICAL_INLINE_END,
+    STYLE_LOGICAL_BLOCK_START,
+    STYLE_LOGICAL_BLOCK_END
+};
+
+static unsigned style_box_physical_edge(const StylePropertyParse *parse,
+                                        unsigned edge)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0; bool automatic = false, percent = false;
-        if (style_parse_margin_component(sheet, value, value_length,
-                                         &parsed, &automatic, &percent)) {
-            style_margin_edge_set(style, STYLE_PHYSICAL_TOP, parsed,
-                                  automatic, percent);
-            *mask |= S_MARGIN_TOP;
-        }
-    
+    if (edge <= STYLE_PHYSICAL_LEFT) return edge;
+    unsigned start, end;
+    style_logical_edge_indices(parse->sheet, parse->style,
+        edge <= STYLE_LOGICAL_INLINE_END, &start, &end);
+    return edge == STYLE_LOGICAL_INLINE_START || edge == STYLE_LOGICAL_BLOCK_START
+        ? start : end;
+}
+
+
+static STYLE_EDGE_BODY bool style_property_margin_edge(
+    const StylePropertyParse *parse, unsigned edge)
+{
+    int value = 0;
+    bool automatic = false, percent = false;
+    if (style_parse_margin_component(parse->sheet, parse->value,
+                                     parse->value_length, &value,
+                                     &automatic, &percent)) {
+        edge = style_box_physical_edge(parse, edge);
+        style_margin_edge_set(parse->style, edge, value, automatic, percent);
+        *parse->mask |= style_margin_edge_mask(edge);
+    }
     return true;
 }
 
-static bool style_property_margin_right(const StylePropertyParse *parse)
+static STYLE_EDGE_BODY bool style_property_padding_edge(
+    const StylePropertyParse *parse, unsigned edge)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0; bool automatic = false, percent = false;
-        if (style_parse_margin_component(sheet, value, value_length,
-                                         &parsed, &automatic, &percent)) {
-            style_margin_edge_set(style, STYLE_PHYSICAL_RIGHT, parsed,
-                                  automatic, percent);
-            *mask |= S_MARGIN_RIGHT;
-        }
-    
+    StyleLength value = 0;
+    if (parse_style_length(parse->sheet, parse->value, parse->value_length,
+                           &value, NULL) && value >= 0) {
+        edge = style_box_physical_edge(parse, edge);
+        *style_edge_value(&parse->style->padding, edge) = value;
+        *parse->mask |= style_padding_edge_mask(edge);
+    }
     return true;
 }
 
-static bool style_property_margin_bottom(const StylePropertyParse *parse)
+static STYLE_EDGE_BODY bool style_property_margin_pair(
+    const StylePropertyParse *parse, bool inline_axis)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0; bool automatic = false, percent = false;
-        if (style_parse_margin_component(sheet, value, value_length,
-                                         &parsed, &automatic, &percent)) {
-            style_margin_edge_set(style, STYLE_PHYSICAL_BOTTOM, parsed,
-                                  automatic, percent);
-            *mask |= S_MARGIN_BOTTOM;
-        }
-    
-    return true;
-}
-
-static bool style_property_margin_left(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0; bool automatic = false, percent = false;
-        if (style_parse_margin_component(sheet, value, value_length,
-                                         &parsed, &automatic, &percent)) {
-            style_margin_edge_set(style, STYLE_PHYSICAL_LEFT, parsed,
-                                  automatic, percent);
-            *mask |= S_MARGIN_LEFT;
-        }
-    
-    return true;
-}
-
-static bool style_property_margin_inline(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0};
-        bool automatic[2] = {false};
-        bool percentages[2] = {false};
-        if (style_parse_pair_with_auto(sheet, value, value_length, values,
-                                 automatic, percentages)) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, true, &start, &end);
-            style_margin_edge_set(
-                style, start, values[0], automatic[0], percentages[0]);
-            style_margin_edge_set(
-                style, end, values[1], automatic[1], percentages[1]);
-            *mask |= style_margin_edge_mask(start)
-                     | style_margin_edge_mask(end);
-        }
-    
-    return true;
-}
-
-static bool style_property_margin_block(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0};
-        bool automatic[2] = {false};
-        bool percentages[2] = {false};
-        if (style_parse_pair_with_auto(sheet, value, value_length, values,
-                                 automatic, percentages)) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, false, &start, &end);
-            style_margin_edge_set(
-                style, start, values[0], automatic[0], percentages[0]);
-            style_margin_edge_set(
-                style, end, values[1], automatic[1], percentages[1]);
-            *mask |= style_margin_edge_mask(start)
-                     | style_margin_edge_mask(end);
-        }
-    
-    return true;
-}
-
-static bool style_property_margin_inline_start(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool automatic = false, percent = false;
-        int parsed = 0;
-        if (!style_parse_margin_component(sheet, value, value_length,
-                                          &parsed, &automatic, &percent))
-            return true;
+    int values[2] = {0};
+    bool automatic[2] = {false}, percentages[2] = {false};
+    if (style_parse_pair_with_auto(parse->sheet, parse->value, parse->value_length,
+                                   values, automatic, percentages)) {
         unsigned start, end;
-        style_logical_edge_indices(sheet, style, true, &start, &end);
-        style_margin_edge_set(style, start, parsed, automatic, percent);
-        *mask |= style_margin_edge_mask(start);
-    
+        style_logical_edge_indices(parse->sheet, parse->style, inline_axis,
+                                   &start, &end);
+        style_margin_edge_set(parse->style, start,
+                              values[0], automatic[0], percentages[0]);
+        style_margin_edge_set(parse->style, end,
+                              values[1], automatic[1], percentages[1]);
+        *parse->mask |= style_margin_edge_mask(start)
+                      | style_margin_edge_mask(end);
+    }
     return true;
 }
 
-static bool style_property_margin_inline_end(const StylePropertyParse *parse)
+static STYLE_EDGE_BODY bool style_property_padding_pair(
+    const StylePropertyParse *parse, bool inline_axis)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool automatic = false, percent = false;
-        int parsed = 0;
-        if (!style_parse_margin_component(sheet, value, value_length,
-                                          &parsed, &automatic, &percent))
-            return true;
+    int values[2] = {0};
+    if (style_parse_padding_pair(parse->sheet, parse->value, parse->value_length,
+                                 &values[0], &values[1])) {
         unsigned start, end;
-        style_logical_edge_indices(sheet, style, true, &start, &end);
-        style_margin_edge_set(style, end, parsed, automatic, percent);
-        *mask |= style_margin_edge_mask(end);
-    
+        style_logical_edge_indices(parse->sheet, parse->style, inline_axis,
+                                   &start, &end);
+        *style_edge_value(&parse->style->padding, start) = values[0];
+        *style_edge_value(&parse->style->padding, end) = values[1];
+        *parse->mask |= style_padding_edge_mask(start)
+                      | style_padding_edge_mask(end);
+    }
     return true;
 }
 
-static bool style_property_margin_block_start(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool automatic = false, percent = false;
-        int parsed = 0;
-        if (!style_parse_margin_component(sheet, value, value_length,
-                                          &parsed, &automatic, &percent))
-            return true;
-        unsigned start, end;
-        style_logical_edge_indices(sheet, style, false, &start, &end);
-        style_margin_edge_set(style, start, parsed, automatic, percent);
-        *mask |= style_margin_edge_mask(start);
-    
-    return true;
-}
 
-static bool style_property_margin_block_end(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool automatic = false, percent = false;
-        int parsed = 0;
-        if (!style_parse_margin_component(sheet, value, value_length,
-                                          &parsed, &automatic, &percent))
-            return true;
-        unsigned start, end;
-        style_logical_edge_indices(sheet, style, false, &start, &end);
-        style_margin_edge_set(style, end, parsed, automatic, percent);
-        *mask |= style_margin_edge_mask(end);
-    
-    return true;
-}
+STYLE_EDGE_HANDLER(margin_top, margin_edge, STYLE_PHYSICAL_TOP)
+STYLE_EDGE_HANDLER(margin_right, margin_edge, STYLE_PHYSICAL_RIGHT)
+STYLE_EDGE_HANDLER(margin_bottom, margin_edge, STYLE_PHYSICAL_BOTTOM)
+STYLE_EDGE_HANDLER(margin_left, margin_edge, STYLE_PHYSICAL_LEFT)
+STYLE_EDGE_HANDLER(margin_inline_start, margin_edge, STYLE_LOGICAL_INLINE_START)
+STYLE_EDGE_HANDLER(margin_inline_end, margin_edge, STYLE_LOGICAL_INLINE_END)
+STYLE_EDGE_HANDLER(margin_block_start, margin_edge, STYLE_LOGICAL_BLOCK_START)
+STYLE_EDGE_HANDLER(margin_block_end, margin_edge, STYLE_LOGICAL_BLOCK_END)
+STYLE_EDGE_HANDLER(margin_inline, margin_pair, true)
+STYLE_EDGE_HANDLER(margin_block, margin_pair, false)
 
-static bool style_property_padding_top(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            style->padding.top = parsed;
-            *mask |= S_PADDING_TOP;
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_right(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            style->padding.right = parsed;
-            *mask |= S_PADDING_RIGHT;
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_bottom(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            style->padding.bottom = parsed;
-            *mask |= S_PADDING_BOTTOM;
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_left(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            style->padding.left = parsed;
-            *mask |= S_PADDING_LEFT;
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_inline(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0};
-        if (style_parse_padding_pair(sheet, value, value_length,
-                                     &values[0], &values[1])) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, true, &start, &end);
-            *style_edge_value(&style->padding, start) = values[0];
-            *style_edge_value(&style->padding, end) = values[1];
-            *mask |= style_padding_edge_mask(start)
-                     | style_padding_edge_mask(end);
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_block(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0};
-        if (style_parse_padding_pair(sheet, value, value_length,
-                                     &values[0], &values[1])) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, false, &start, &end);
-            *style_edge_value(&style->padding, start) = values[0];
-            *style_edge_value(&style->padding, end) = values[1];
-            *mask |= style_padding_edge_mask(start)
-                     | style_padding_edge_mask(end);
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_inline_start(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, true, &start, &end);
-            *style_edge_value(&style->padding, start) = parsed;
-            *mask |= style_padding_edge_mask(start);
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_inline_end(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, true, &start, &end);
-            *style_edge_value(&style->padding, end) = parsed;
-            *mask |= style_padding_edge_mask(end);
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_block_start(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, false, &start, &end);
-            *style_edge_value(&style->padding, start) = parsed;
-            *mask |= style_padding_edge_mask(start);
-        }
-    
-    return true;
-}
-
-static bool style_property_padding_block_end(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        StyleLength parsed = 0;
-        if (parse_style_length(sheet, value, value_length, &parsed,
-                               NULL) && parsed >= 0) {
-            unsigned start, end;
-            style_logical_edge_indices(sheet, style, false, &start, &end);
-            *style_edge_value(&style->padding, end) = parsed;
-            *mask |= style_padding_edge_mask(end);
-        }
-    
-    return true;
-}
+STYLE_EDGE_HANDLER(padding_top, padding_edge, STYLE_PHYSICAL_TOP)
+STYLE_EDGE_HANDLER(padding_right, padding_edge, STYLE_PHYSICAL_RIGHT)
+STYLE_EDGE_HANDLER(padding_bottom, padding_edge, STYLE_PHYSICAL_BOTTOM)
+STYLE_EDGE_HANDLER(padding_left, padding_edge, STYLE_PHYSICAL_LEFT)
+STYLE_EDGE_HANDLER(padding_inline_start, padding_edge, STYLE_LOGICAL_INLINE_START)
+STYLE_EDGE_HANDLER(padding_inline_end, padding_edge, STYLE_LOGICAL_INLINE_END)
+STYLE_EDGE_HANDLER(padding_block_start, padding_edge, STYLE_LOGICAL_BLOCK_START)
+STYLE_EDGE_HANDLER(padding_block_end, padding_edge, STYLE_LOGICAL_BLOCK_END)
+STYLE_EDGE_HANDLER(padding_inline, padding_pair, true)
+STYLE_EDGE_HANDLER(padding_block, padding_pair, false)
 
 /* outline-style takes the border <line-style> keywords, which share their
    codes with the outline's, plus auto, drawn solid. */
@@ -694,107 +415,47 @@ static bool style_property_border(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_border_top(const StylePropertyParse *parse)
+_Static_assert((unsigned) STYLE_BORDER_TOP == STYLE_PHYSICAL_TOP
+               && (unsigned) STYLE_BORDER_RIGHT == STYLE_PHYSICAL_RIGHT
+               && (unsigned) STYLE_BORDER_BOTTOM == STYLE_PHYSICAL_BOTTOM
+               && (unsigned) STYLE_BORDER_LEFT == STYLE_PHYSICAL_LEFT,
+               "border side order must match physical edges");
+_Static_assert(S_BORDER_RIGHT == (S_BORDER_TOP << 1)
+               && S_BORDER_BOTTOM == (S_BORDER_TOP << 2)
+               && S_BORDER_LEFT == (S_BORDER_TOP << 3)
+               && S2_BORDER_COLOR_RIGHT == (S2_BORDER_COLOR_TOP << 1)
+               && S2_BORDER_COLOR_BOTTOM == (S2_BORDER_COLOR_TOP << 2)
+               && S2_BORDER_COLOR_LEFT == (S2_BORDER_COLOR_TOP << 3)
+               && S2_BORDER_LINE_RIGHT == (S2_BORDER_LINE_TOP << 1)
+               && S2_BORDER_LINE_BOTTOM == (S2_BORDER_LINE_TOP << 2)
+               && S2_BORDER_LINE_LEFT == (S2_BORDER_LINE_TOP << 3),
+               "border masks must follow the physical edge order");
+
+static STYLE_EDGE_BODY bool style_property_border_side(
+    const StylePropertyParse *parse, unsigned edge)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            uint32_t color = UINT32_MAX;
-        uint8_t alpha = 255;
-        unsigned line_style = STYLE_BORDER_NONE;
-        uint64_t parsed = style_parse_border(
-            sheet, value, value_length, &style->border.top,
-            &color, &alpha, &line_style, S_BORDER_TOP);
-        if (parsed != 0) {
-            *mask |= parsed;
-            style_set_border_color(
-                sheet, style, STYLE_BORDER_TOP, color, alpha);
-            computed_style_set_border_line(
-                style, STYLE_BORDER_TOP, line_style);
-            *parse->mask_high |= S2_BORDER_COLOR_TOP | S2_BORDER_LINE_TOP;
-        }
-    
+    uint32_t color = UINT32_MAX;
+    uint8_t alpha = 255;
+    unsigned line_style = STYLE_BORDER_NONE;
+    uint64_t parsed = style_parse_border(
+        parse->sheet, parse->value, parse->value_length,
+        style_edge_value(&style->border, edge), &color, &alpha, &line_style,
+        S_BORDER_TOP << edge);
+    if (parsed != 0) {
+        *parse->mask |= parsed;
+        style_set_border_color(parse->sheet, style, (StyleBorderSide) edge,
+                               color, alpha);
+        computed_style_set_border_line(style, (StyleBorderSide) edge, line_style);
+        *parse->mask_high |= (S2_BORDER_COLOR_TOP | S2_BORDER_LINE_TOP) << edge;
+    }
     return true;
 }
 
-static bool style_property_border_right(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            uint32_t color = UINT32_MAX;
-        uint8_t alpha = 255;
-        unsigned line_style = STYLE_BORDER_NONE;
-        uint64_t parsed = style_parse_border(
-            sheet, value, value_length, &style->border.right,
-            &color, &alpha, &line_style, S_BORDER_RIGHT);
-        if (parsed != 0) {
-            *mask |= parsed;
-            style_set_border_color(
-                sheet, style, STYLE_BORDER_RIGHT, color, alpha);
-            computed_style_set_border_line(
-                style, STYLE_BORDER_RIGHT, line_style);
-            *parse->mask_high |=
-                S2_BORDER_COLOR_RIGHT | S2_BORDER_LINE_RIGHT;
-        }
-    
-    return true;
-}
-
-static bool style_property_border_bottom(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            uint32_t color = UINT32_MAX;
-        uint8_t alpha = 255;
-        unsigned line_style = STYLE_BORDER_NONE;
-        uint64_t parsed = style_parse_border(
-            sheet, value, value_length, &style->border.bottom,
-            &color, &alpha, &line_style, S_BORDER_BOTTOM);
-        if (parsed != 0) {
-            *mask |= parsed;
-            style_set_border_color(
-                sheet, style, STYLE_BORDER_BOTTOM, color, alpha);
-            computed_style_set_border_line(
-                style, STYLE_BORDER_BOTTOM, line_style);
-            *parse->mask_high |=
-                S2_BORDER_COLOR_BOTTOM | S2_BORDER_LINE_BOTTOM;
-        }
-    
-    return true;
-}
-
-static bool style_property_border_left(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            uint32_t color = UINT32_MAX;
-        uint8_t alpha = 255;
-        unsigned line_style = STYLE_BORDER_NONE;
-        uint64_t parsed = style_parse_border(
-            sheet, value, value_length, &style->border.left,
-            &color, &alpha, &line_style, S_BORDER_LEFT);
-        if (parsed != 0) {
-            *mask |= parsed;
-            style_set_border_color(
-                sheet, style, STYLE_BORDER_LEFT, color, alpha);
-            computed_style_set_border_line(
-                style, STYLE_BORDER_LEFT, line_style);
-            *parse->mask_high |= S2_BORDER_COLOR_LEFT | S2_BORDER_LINE_LEFT;
-        }
-    
-    return true;
-}
+STYLE_EDGE_HANDLER(border_top, border_side, STYLE_PHYSICAL_TOP)
+STYLE_EDGE_HANDLER(border_right, border_side, STYLE_PHYSICAL_RIGHT)
+STYLE_EDGE_HANDLER(border_bottom, border_side, STYLE_PHYSICAL_BOTTOM)
+STYLE_EDGE_HANDLER(border_left, border_side, STYLE_PHYSICAL_LEFT)
 
 static bool style_property_border_inline(const StylePropertyParse *parse)
 {
@@ -850,58 +511,6 @@ static bool style_property_border_inline(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_border_inline_start(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *name = parse->name;
-    size_t name_length = parse->name_length;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            int *edge = span_equal(name, name_length,
-                               "border-inline-start")
-                    ? &style->border.left
-                    : (span_equal(name, name_length,
-                                  "border-inline-end")
-                       ? &style->border.right
-                       : (span_equal(name, name_length,
-                                     "border-block-start")
-                          ? &style->border.top
-                          : &style->border.bottom));
-        uint64_t edge_mask = edge == &style->border.left
-                             ? S_BORDER_LEFT
-                             : (edge == &style->border.right
-                                ? S_BORDER_RIGHT
-                                : (edge == &style->border.top
-                                   ? S_BORDER_TOP
-                                   : S_BORDER_BOTTOM));
-        uint32_t color = UINT32_MAX;
-        uint8_t alpha = 255;
-        unsigned line_style = STYLE_BORDER_NONE;
-        uint64_t parsed = style_parse_border(
-            sheet, value, value_length, edge, &color, &alpha,
-            &line_style, edge_mask);
-        if (parsed != 0) {
-            StyleBorderSide side = edge == &style->border.left
-                ? STYLE_BORDER_LEFT
-                : (edge == &style->border.right ? STYLE_BORDER_RIGHT
-                   : (edge == &style->border.top ? STYLE_BORDER_TOP
-                                                 : STYLE_BORDER_BOTTOM));
-            *mask |= parsed;
-            style_set_border_color(sheet, style, side, color, alpha);
-            computed_style_set_border_line(style, side, line_style);
-            *parse->mask_high |= side == STYLE_BORDER_LEFT
-                ? S2_BORDER_COLOR_LEFT | S2_BORDER_LINE_LEFT
-                : (side == STYLE_BORDER_RIGHT
-                   ? S2_BORDER_COLOR_RIGHT | S2_BORDER_LINE_RIGHT
-                   : (side == STYLE_BORDER_TOP
-                      ? S2_BORDER_COLOR_TOP | S2_BORDER_LINE_TOP
-                      : S2_BORDER_COLOR_BOTTOM | S2_BORDER_LINE_BOTTOM));
-        }
-    
-    return true;
-}
 
 static bool style_property_border_color(const StylePropertyParse *parse)
 {
@@ -1153,149 +762,61 @@ static bool style_property_border_width(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_border_top_width(const StylePropertyParse *parse)
+static STYLE_EDGE_BODY bool style_property_border_pair_width(
+    const StylePropertyParse *parse, bool inline_axis)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *name = parse->name;
-    size_t name_length = parse->name_length;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            int *edge = span_equal(name, name_length,
-                               "border-top-width")
-                    ? &style->border.top
-                    : (span_equal(name, name_length,
-                                  "border-right-width")
-                       ? &style->border.right
-                       : (span_equal(name, name_length,
-                                     "border-bottom-width")
-                          ? &style->border.bottom
-                          : &style->border.left));
-        uint64_t edge_mask = edge == &style->border.top
-                             ? S_BORDER_TOP
-                             : (edge == &style->border.right
-                                ? S_BORDER_RIGHT
-                                : (edge == &style->border.bottom
-                                   ? S_BORDER_BOTTOM
-                                   : S_BORDER_LEFT));
-        if (span_case_equal(value, value_length, "initial")
-            || span_case_equal(value, value_length, "unset")
-            || span_case_equal(value, value_length, "revert")
-            || span_case_equal(value, value_length, "revert-layer")) {
-            *edge = 3;
-        } else {
-            int parsed = 0;
-            if (!parse_border_width_value(
-                    sheet, value, value_length, &parsed)) return true;
-            *edge = parsed;
-        }
-        *mask |= edge_mask;
-    
+    int values[2] = {0, 0};
+    size_t count = 0;
+    if (parse_border_width_list(parse->sheet, parse->value,
+                                parse->value_length, values, 2, &count)) {
+        unsigned start = inline_axis ? STYLE_PHYSICAL_LEFT : STYLE_PHYSICAL_TOP;
+        unsigned end = inline_axis ? STYLE_PHYSICAL_RIGHT : STYLE_PHYSICAL_BOTTOM;
+        *style_edge_value(&parse->style->border, start) = values[0];
+        *style_edge_value(&parse->style->border, end) = values[count - 1];
+        *parse->mask |= (S_BORDER_TOP << start) | (S_BORDER_TOP << end);
+    }
     return true;
 }
 
-static bool style_property_border_inline_width(const StylePropertyParse *parse)
+enum { STYLE_BORDER_PHYSICAL_DEFAULTS = 4u };
+
+static STYLE_EDGE_BODY bool style_property_border_side_width(
+    const StylePropertyParse *parse, unsigned selection)
 {
-    Stylesheet *sheet = parse->sheet;
+    int width;
     const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0, 0};
-        size_t count = 0;
-        if (parse_border_width_list(sheet, value, value_length, values, 2,
-                                    &count)) {
-            style->border.left = values[0];
-            style->border.right = values[count - 1];
-            *mask |= S_BORDER_LEFT | S_BORDER_RIGHT;
-        }
-    
+    size_t length = parse->value_length;
+    if ((selection & STYLE_BORDER_PHYSICAL_DEFAULTS)
+        && (span_case_equal(value, length, "initial")
+            || span_case_equal(value, length, "unset")
+            || span_case_equal(value, length, "revert")
+            || span_case_equal(value, length, "revert-layer"))) {
+        width = 3;
+    } else if (!parse_border_width_value(parse->sheet, value, length, &width)) {
+        return true;
+    }
+    unsigned edge = selection & ~STYLE_BORDER_PHYSICAL_DEFAULTS;
+    *style_edge_value(&parse->style->border, edge) = width;
+    *parse->mask |= S_BORDER_TOP << edge;
     return true;
 }
 
-static bool style_property_border_block_width(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int values[2] = {0, 0};
-        size_t count = 0;
-        if (parse_border_width_list(sheet, value, value_length, values, 2,
-                                    &count)) {
-            style->border.top = values[0];
-            style->border.bottom = values[count - 1];
-            *mask |= S_BORDER_TOP | S_BORDER_BOTTOM;
-        }
-    
-    return true;
-}
+STYLE_EDGE_HANDLER(border_top_width, border_side_width,
+                   STYLE_PHYSICAL_TOP | STYLE_BORDER_PHYSICAL_DEFAULTS)
+STYLE_EDGE_HANDLER(border_right_width, border_side_width,
+                   STYLE_PHYSICAL_RIGHT | STYLE_BORDER_PHYSICAL_DEFAULTS)
+STYLE_EDGE_HANDLER(border_bottom_width, border_side_width,
+                   STYLE_PHYSICAL_BOTTOM | STYLE_BORDER_PHYSICAL_DEFAULTS)
+STYLE_EDGE_HANDLER(border_left_width, border_side_width,
+                   STYLE_PHYSICAL_LEFT | STYLE_BORDER_PHYSICAL_DEFAULTS)
 
-static bool style_property_border_inline_start_width(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0;
-        if (parse_border_width_value(sheet, value, value_length, &parsed)) {
-            style->border.left = parsed;
-            *mask |= S_BORDER_LEFT;
-        }
-    
-    return true;
-}
-
-static bool style_property_border_inline_end_width(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0;
-        if (parse_border_width_value(sheet, value, value_length, &parsed)) {
-            style->border.right = parsed;
-            *mask |= S_BORDER_RIGHT;
-        }
-    
-    return true;
-}
-
-static bool style_property_border_block_start_width(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0;
-        if (parse_border_width_value(sheet, value, value_length, &parsed)) {
-            style->border.top = parsed;
-            *mask |= S_BORDER_TOP;
-        }
-    
-    return true;
-}
-
-static bool style_property_border_block_end_width(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        int parsed = 0;
-        if (parse_border_width_value(sheet, value, value_length, &parsed)) {
-            style->border.bottom = parsed;
-            *mask |= S_BORDER_BOTTOM;
-        }
-    
-    return true;
-}
+/* Keep the existing physical mapping and width grammar of these aliases. */
+STYLE_EDGE_HANDLER(border_inline_width, border_pair_width, true)
+STYLE_EDGE_HANDLER(border_block_width, border_pair_width, false)
+STYLE_EDGE_HANDLER(border_inline_start_width, border_side_width, STYLE_PHYSICAL_LEFT)
+STYLE_EDGE_HANDLER(border_inline_end_width, border_side_width, STYLE_PHYSICAL_RIGHT)
+STYLE_EDGE_HANDLER(border_block_start_width, border_side_width, STYLE_PHYSICAL_TOP)
+STYLE_EDGE_HANDLER(border_block_end_width, border_side_width, STYLE_PHYSICAL_BOTTOM)
 
 static bool style_property_gap(const StylePropertyParse *parse)
 {

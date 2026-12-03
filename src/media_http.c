@@ -16,6 +16,13 @@
 #define MEDIA_HTTP_DEFAULT_CACHE_BYTES (64u * 1024u)
 #define MEDIA_HTTP_MINIMUM_CACHE_BYTES (4u * 1024u)
 #define MEDIA_HTTP_MAXIMUM_CACHE_BYTES (256u * 1024u)
+/* Keep the short first split-audio request available for host tests and
+   device comparisons; shipping PSP playback always uses regular windows. */
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#define MEDIA_HTTP_SHORT_INITIAL_WINDOW 1
+#else
+#define MEDIA_HTTP_SHORT_INITIAL_WINDOW 0
+#endif
 #define MEDIA_HTTP_MAXIMUM_LOOKAHEAD_WINDOWS 2u
 /* A retained window served a read within this many completed reads is still
    in use. One sequential reader leaves its previous window behind within a
@@ -64,6 +71,9 @@ struct MediaHttpRange {
     FetchPreparedPageRequest *prepared_request;
     unsigned char *cache;
     size_t cache_capacity;
+#if MEDIA_HTTP_SHORT_INITIAL_WINDOW
+    size_t initial_window_bytes;
+#endif
     uint64_t cache_offset;
     size_t cache_length;
     /* High-water mark of consumption inside the active window. What is left
@@ -1580,16 +1590,34 @@ static bool range_fill_install_active(
 
 static size_t range_window_bytes(const MediaHttpRange *range, uint64_t aligned)
 {
+    size_t capacity = range->cache_capacity;
+#if MEDIA_HTTP_SHORT_INITIAL_WINDOW
+    /* A short initial window rejoins the regular alignment at the end of
+       its immediate successor, without downloading the prefix again. */
+    if (aligned != 0 && aligned == range->initial_window_bytes)
+        capacity -= range->initial_window_bytes;
+#endif
     uint64_t remaining = range->content_length - aligned;
-    return remaining < range->cache_capacity
-        ? (size_t) remaining : range->cache_capacity;
+    return remaining < capacity ? (size_t) remaining : capacity;
 }
 
 static uint64_t range_window_start(
-    const MediaHttpRange *range, uint64_t offset, size_t span_length)
+    const MediaHttpRange *range, uint64_t offset, size_t span_length,
+    size_t *window_bytes)
 {
-    uint64_t aligned =
-        offset - offset % (uint64_t) range->cache_capacity;
+    size_t capacity = range->cache_capacity;
+    uint64_t aligned = offset - offset % (uint64_t) capacity;
+#if MEDIA_HTTP_SHORT_INITIAL_WINDOW
+    size_t initial = range->initial_window_bytes;
+    if (aligned == 0 && initial != 0) {
+        if (offset >= initial) {
+            aligned = initial;
+            capacity -= initial;
+        } else if (span_length <= initial - (size_t) offset) {
+            capacity = initial;
+        }
+    }
+#endif
     /* A non-blocking caller restarts the same logical read after WOULD_BLOCK.
        If that read straddles our arbitrary cache boundary, copying its first
        half and fetching its second creates a permanent A/B cache ping-pong:
@@ -1598,11 +1626,13 @@ static uint64_t range_window_start(
        start so the retry becomes atomic. This is especially important for a
        lazy MP4 moof, whose scratch buffer is intentionally released on a
        yielded read. */
-    if (span_length != 0 && span_length <= range->cache_capacity
-        && offset - aligned
-               > (uint64_t) (range->cache_capacity - span_length)) {
-        return offset;
+    if (span_length <= range->cache_capacity
+        && span_length > capacity - (size_t) (offset - aligned)) {
+        aligned = offset;
+        capacity = range->cache_capacity;
     }
+    uint64_t remaining = range->content_length - aligned;
+    *window_bytes = remaining < capacity ? (size_t) remaining : capacity;
     return aligned;
 }
 
@@ -1804,8 +1834,8 @@ static MediaRangeReadStatus range_fill_window(
     MediaHttpRange *range, uint64_t offset, size_t span_length,
     bool may_wait)
 {
-    uint64_t aligned = range_window_start(range, offset, span_length);
-    size_t wanted = range_window_bytes(range, aligned);
+    size_t wanted = 0;
+    uint64_t aligned = range_window_start(range, offset, span_length, &wanted);
     /* Selecting another window retires the outstanding fill. When that fill
        has completed it is not a misprediction to throw away -- with two read
        positions in one range it is the other position's next window -- so
@@ -2103,6 +2133,7 @@ static MediaRangeReadStatus range_read_bounded(
         bool split_sequential = !may_wait && cached
             && length <= range->cache_capacity && length > available
             && range->fill_request != 0
+            && length - available <= range->fill_length
             && range->cache_offset <= UINT64_MAX - range->cache_length
             && range->fill_offset
                  == range->cache_offset + range->cache_length;
@@ -2128,10 +2159,9 @@ static MediaRangeReadStatus range_read_bounded(
                     range->cache_length = 0;
                     range->cache_consumed = 0;
                 }
+                size_t retry_length = 0;
                 uint64_t retry_offset =
-                    range_window_start(range, offset, length);
-                size_t retry_length =
-                    range_window_bytes(range, retry_offset);
+                    range_window_start(range, offset, length, &retry_length);
                 /* The shifted request is not another attempt at the failed
                    aligned window. Give this exact byte span its own bounded
                    two-attempt scope. Otherwise a first-attempt connection
@@ -2276,6 +2306,14 @@ MediaHttpRange *media_http_range_create(
                          "media cache outside 4-256 KiB");
         return NULL;
     }
+#if MEDIA_HTTP_SHORT_INITIAL_WINDOW
+    size_t initial_bytes = options == NULL ? 0 : options->initial_window_bytes;
+    if (initial_bytes != 0 && (initial_bytes < MEDIA_HTTP_MINIMUM_CACHE_BYTES
+        || initial_bytes >= cache_bytes)) {
+        media_http_error(error, error_size, "media initial window outside cache");
+        return NULL;
+    }
+#endif
     MediaHttpRange *range = budget_calloc_category(
         budget, BUDGET_CATEGORY_NAVIGATION, 1, sizeof(*range));
     if (range == NULL) {
@@ -2349,6 +2387,9 @@ MediaHttpRange *media_http_range_create(
     }
     range->session = session;
     range->cache_capacity = cache_bytes;
+#if MEDIA_HTTP_SHORT_INITIAL_WINDOW
+    range->initial_window_bytes = initial_bytes;
+#endif
     range->stream_publication_bytes = options == NULL
         || options->stream_publication_bytes == 0
         ? 16u * 1024u : options->stream_publication_bytes;

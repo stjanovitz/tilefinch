@@ -891,7 +891,12 @@ static bool navigation_try_append_style_sources(
            context and the transition rules as they were, and whose
            subjects each carry a key, restyles only the elements carrying
            those keys; images may still appear anywhere. */
-        bool keyed = !adopted && style && step_valid && !step.context_changed
+        bool local_context = step.local_context;
+#ifndef TILEFINCH_NO_TRACE
+        if (step.context_changed && getenv("TILEFINCH_DISABLE_TEXT_APPEND_REUSE") != NULL)
+            local_context = false;
+#endif
+        bool keyed = !adopted && style && step_valid && local_context
             && !layout_scope.whole_document
             && sheet->transition_rule_count == transitions_before
             && navigation_style_text_selector_only(node)

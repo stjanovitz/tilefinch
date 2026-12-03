@@ -2247,7 +2247,7 @@ typedef struct {
     /* Geometry/query inputs change independently of authored CSS and DOM
        generations, including native layout rebuilds within one JS task. */
     uint64_t container_state_generation;
-    /* Container queries consulted (any nonzero query id), monotonic: a
+    /* Container queries and relative units consulted, monotonic: a
        resolution that moves it depends on container geometry. Outside the
        resolve scratch, which nested resolutions save and restore. */
     uint32_t container_consults;
@@ -2255,6 +2255,10 @@ typedef struct {
        layout: the next complete layout of the same document normally
        measures the same, so it probes without the evaluation log. */
     bool container_state_complete;
+    /* A resolved value used container units, including through var().
+       Sticky for the sheet: warm layout entries can reuse that value
+       without repeating the length conversion on a later pass. */
+    bool container_units_used;
     /* CSP style-src applies independently to style attributes and <style>
        blocks. This bit survives transactional sheet moves without retaining
        a pointer into a movable PocDocument. */
@@ -2888,6 +2892,7 @@ typedef struct {
     size_t appended_count;
     bool appended_bounded_out;
     bool context_changed;
+    bool local_context; /* unchanged, or only generated text was appended */
     bool cascade_unchanged;
 } StylesheetAppendResult;
 /* `after_source` is the number of already ingested inline sources that
@@ -3318,6 +3323,12 @@ typedef struct {
     uint8_t focused_hidden;
     uint8_t visibility_alpha[2];
 } StyleFocusPseudoTranslation;
+static inline bool style_focus_pseudo_changes(
+    const StyleFocusPseudoTranslation *change)
+{
+    return (change->visibility_changed | change->dx[0] | change->dx[1]
+            | change->dy[0] | change->dy[1]) != 0;
+}
 /* A small, absolutely positioned punctuation decoration can retain one
    invisible text command for exact focus-only visibility changes. */
 bool style_focus_pseudo_visibility_slot(const Stylesheet *sheet,
@@ -3326,11 +3337,14 @@ StyleFocusChange style_focus_change_classify(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal,
     ComputedStyle *focused);
+/* On UNSAFE only the classification and `local` are meaningful. A proof
+   may decline before resolving the two candidate styles. A non-null peer
+   must be the other end of a journaled, opposite empty-marker change. */
 StyleFocusChange style_focus_pseudo_change_classify(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal,
     ComputedStyle *focused, StyleFocusPseudoTranslation *translation,
-    bool *local);
+    bool *local, lxb_dom_node_t *peer);
 /* For a COLOR_PAINT_ONLY change of `node` (its styles `normal` and
    `focused`): every descendant either keeps its style in both states or
    differs only by inheriting the colour, and none renders content the
@@ -3497,7 +3511,7 @@ bool style_container_log_active(const Stylesheet *sheet);
    the first guess, and < 0 or any other container type answers 0. */
 void style_container_live_update(Stylesheet *sheet, lxb_dom_node_t *node,
                                  int content_width, int content_height);
-/* Monotonic count of container-query consultations (dependency probe). */
+/* Monotonic count of container query and relative-unit consultations. */
 uint32_t style_container_consults(const Stylesheet *sheet);
 bool computed_style_has_text_underline(const ComputedStyle *style);
 bool computed_style_has_ancestor_text_underline(const ComputedStyle *style);

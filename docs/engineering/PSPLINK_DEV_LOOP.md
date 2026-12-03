@@ -479,6 +479,11 @@ Two additional validation modes isolate device boundaries:
   firmware color-conversion modes. It needs a physical Media Engine and has no
   meaningful PPSSPP pass.
 
+For split audio/video playback, the first audio range defaults to 256 KiB.
+Set `validation_media_full_audio_window=0` only in a validation build to
+compare against a 64 KiB first audio range. The regular range size remains
+256 KiB.
+
 The scripted scenarios `youtube-watch-live.txt` and
 `youtube-results-live.txt` drive sustained playback and result activation.
 They intentionally have no device golden because CDN and wireless behavior

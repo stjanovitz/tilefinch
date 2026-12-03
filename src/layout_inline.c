@@ -6,11 +6,28 @@
 #include "layout_block_internal.h"
 #include "tilefinch/integer_math.h"
 #include "tilefinch/platform.h"
+#include "tilefinch_compiler.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Keep the single definitions beside the main text-flow caller so the
+   compiler can still see their register use when generating that path. */
+TILEFINCH_OUT_OF_LINE int layout_fixed_add(int left, int right)
+{
+    int64_t sum = (int64_t) left + right;
+    return sum > INT_MAX ? INT_MAX
+           : (sum < INT_MIN ? INT_MIN : (int) sum);
+}
+
+TILEFINCH_OUT_OF_LINE int layout_fixed_subtract(int left, int right)
+{
+    int64_t difference = (int64_t) left - right;
+    return difference > INT_MAX ? INT_MAX
+           : (difference < INT_MIN ? INT_MIN : (int) difference);
+}
 
 /* Keep the two inline replaced/control paths in the same paint order. The
    helper allocates no scratch and propagates the first command refusal. */
