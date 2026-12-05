@@ -23,6 +23,7 @@ typedef bool (*PspTextInputCancelRequested)(void *user);
    them, so the keyboard alone owns the screen and pad. */
 typedef bool (*PspTextInputModalBegin)(void *user);
 typedef void (*PspTextInputModalEnd)(void *user, bool begun);
+typedef void (*PspTextInputIdle)(void *user, bool keyboard);
 
 typedef struct {
     const char *description;
@@ -45,6 +46,10 @@ typedef struct {
     PspTextInputModalBegin modal_begin;
     PspTextInputModalEnd modal_end;
     void *modal_user;
+    /* Owner-thread work while typing or confirming a transcript. Only a
+       keyboard idle may warm the network; never called by voice capture. */
+    PspTextInputIdle idle;
+    void *idle_user;
     const BrowserProfile *profile;
     bool danzeff_enabled;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG

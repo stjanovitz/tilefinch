@@ -550,6 +550,17 @@ uint32_t psp_network_supervisor_violations(
     return result;
 }
 
+bool psp_network_supervisor_keyboard_warmup(
+    const PspNetworkSupervisor *machine, PspNetworkStatus status)
+{
+    /* Advance only an already authorized startup join. Profile lookup and
+       firmware module loads can each block the input owner for many frames. */
+    return machine != NULL && machine->state == PSP_NETWORK_SUPERVISOR_STARTING
+        && machine->target.cause == PSP_NETWORK_TARGET_CAUSE_BOOT
+        && status >= PSP_NETWORK_INITIALIZING_CORE
+        && status <= PSP_NETWORK_WAITING_FOR_IP;
+}
+
 unsigned psp_network_supervisor_pump_units(PspNetworkPumpUrgency urgency)
 {
     switch (urgency) {

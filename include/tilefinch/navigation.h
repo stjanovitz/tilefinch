@@ -196,6 +196,7 @@ typedef struct {
 #define NAVIGATION_HISTORY_CONTROL_OPTIONS 0x8000u
 #define NAVIGATION_HISTORY_CONTROL_DISCLOSURES 0x4000u
 #define NAVIGATION_HISTORY_CONTROL_USER 0x2000u
+#define NAVIGATION_HISTORY_CONTROL_CHOICE 0x1000u
 #define NAVIGATION_HISTORY_CONTROL_LENGTH_MASK 0x7fffu
 
 #define NAVIGATION_HISTORY_CONTROL_LIMIT 8u
@@ -220,6 +221,16 @@ typedef struct {
 typedef struct {
     char *url;
     char *title;
+    /* RAM-only lineage. A history reload can change the effective location
+       without changing the request URL saved for future traversals. */
+    uint64_t history_document_id;
+    char *effective_url;
+    /* A redirect can temporarily separate the one saved view (including
+       a private draft) from the last effective document. While detached,
+       NULL means the request URL; an alias reuses its existing allocation. */
+    char *detached_view_url;
+    int detached_scroll_y;
+    bool view_detached;
     int scroll_y;
     int focus_kind;
     /* Semantic ordinal within focus_kind; independent of inline fragments. */
@@ -228,18 +239,46 @@ typedef struct {
     uint64_t focus_identity;
     NavigationHistoryControl controls[NAVIGATION_HISTORY_CONTROL_LIMIT];
     size_t control_count;
+    /* RAM only: the controls, focus and scroll describe the Basic tree. */
+    bool basic_view;
+    bool basic_focus_visible;
 } NavigationEntry;
+
+static inline const char *navigation_entry_effective_url(const NavigationEntry *entry)
+{
+    return entry == NULL ? NULL : entry->effective_url != NULL
+        ? entry->effective_url : entry->url;
+}
+static inline const char *navigation_entry_view_url(const NavigationEntry *entry)
+{
+    if (entry == NULL || !entry->view_detached) return navigation_entry_effective_url(entry);
+    return entry->detached_view_url != NULL ? entry->detached_view_url : entry->url;
+}
 
 typedef struct {
     const char *url;
     const char *title;
+    /* Optional RAM-only addresses. NULL aliases the request URL. */
+    const char *effective_url;
+    const char *detached_view_url;
+    int detached_scroll_y;
+    bool view_detached;
     int scroll_y;
     int focus_kind;
     size_t focus_index;
     uint64_t focus_identity;
     const NavigationHistoryControl *controls;
     size_t control_count;
+    bool basic_view;
+    bool basic_focus_visible;
 } NavigationHistoryRecord;
+
+static inline const char *navigation_record_view_url(const NavigationHistoryRecord *record)
+{
+    const char *owner = record->view_detached
+        ? record->detached_view_url : record->effective_url;
+    return owner != NULL ? owner : record->url;
+}
 
 /* Consecutive refresh navigations (meta refresh or the Refresh header) that
    may run with no user input between them. The next one that comes due is
@@ -372,6 +411,7 @@ typedef struct {
        resource-driven style rebuild can re-request external CSS, images,
        and fonts without depending on a history entry being present. */
     char document_url[NAVIGATION_URL_LIMIT];
+    uint64_t history_document_id;
     ScriptRuntime *runtime;
     ScriptResult script_result;
     /* Current-document fact. Session script counters are diagnostic totals
@@ -542,6 +582,8 @@ typedef struct {
        the scroll position (layout.content_limit_y); idle work completes it
        with navigation_complete_layout. */
     bool layout_provisional;
+    /* The native, script-free Basic sheet owns the current presentation. */
+    bool basic_presentation;
     /* If an idle extension prepared extra readable screens, schedule the
        next extension from its original target, not from the end of the
        reserve. Zero for ordinary builds; never a scroll or hit-test limit. */
@@ -1535,6 +1577,9 @@ NavigationUserCssTransaction *navigation_apply_user_css_begin(
 NavigationUserCssTransaction *navigation_apply_presentation_begin(
     NavigationSession *session, const char *css, size_t length,
     unsigned zoom_percent);
+NavigationUserCssTransaction *navigation_apply_basic_presentation_begin(
+    NavigationSession *session, const char *css, size_t length,
+    bool allow_preview, bool history_band);
 /* True when the loaded page already has this user sheet and `zoom_percent`
    resolves to its current viewport (a desktop page at most zoom-out steps),
    so a change to that zoom needs only navigation_set_page_zoom. */
@@ -1663,6 +1708,9 @@ NavigationLoad *navigation_load_begin_request(
     const char *content_type, size_t maximum_bytes, long timeout_ms,
     int viewport_width, const FontSet *fonts,
     const ImageResources *images, bool record_history);
+/* Before the first pump, prefer the saved Basic presentation over raw
+   streaming previews and allow a bounded source layout for plain text. */
+void navigation_load_prepare_basic_history(NavigationLoad *load);
 NavigationLoadStatus navigation_load_pump(
     NavigationLoad *load, const NavigationLoadQuota *quota);
 NavigationLoadStatus navigation_load_status(const NavigationLoad *load);
@@ -1760,6 +1808,18 @@ void navigation_note_user_input(NavigationSession *session);
 bool navigation_cancel_refresh(NavigationSession *session);
 const char *navigation_active_document_url(
     const NavigationSession *session);
+/* Resolve a document's effective URL against the supplied committed
+   history entry, e.g. while the cursor provisionally names another entry. */
+const char *navigation_document_url_for_entry(
+    const NavigationSession *session, const NavigationEntry *entry);
+/* True only for entries belonging to the page currently in memory. */
+bool navigation_entry_is_same_document(
+    const NavigationSession *session, const NavigationEntry *entry);
+/* Bind a completed full history load to the selected entry. The request
+   URL stays unchanged; an optional effective-URL copy is budgeted. */
+void navigation_bind_history_document(NavigationSession *session);
+/* A new document with an explicit view or draft takes the one saved slot. */
+void navigation_claim_detached_view(NavigationSession *session, NavigationEntry *entry);
 /*
  * Transactionally replaces only the bounded top-level history list. Every
  * string is copied before the incumbent list is changed, so OOM leaves the
@@ -2022,6 +2082,8 @@ bool navigation_dispatch_node_pointer(
     NavigationSession *session, lxb_dom_node_t *node, unsigned phase,
     int client_x, int client_y, int offset_x, int offset_y,
     unsigned buttons);
+/* True when keydown cancelled the navigation default or the page retired. */
+bool navigation_dispatch_page_arrow(NavigationSession *session, int arrow);
 bool navigation_dispatch_node_input_event(NavigationSession *session,
                                           lxb_dom_node_t *node,
                                           const char *event_type,

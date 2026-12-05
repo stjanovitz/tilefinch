@@ -1232,8 +1232,78 @@ static int test_kept_declarations(void)
     return 0;
 }
 
+static int test_protected_video_declarations(void)
+{
+    static const char title[] = "https://watch.test/movie/13579/title";
+    static const char drm[] =
+        "{\"manifest\":{\"url\":\"https:\\u002F\\u002Fcdn.test\\u002F"
+        "opaque.m3u8\"},\"type\":\"hlsv6_fairplay\"}";
+    char html[2048], url[256], stream[256];
+    Budget budget;
+    budget_init(&budget, 4u * MIB);
+    budget_install_lexbor(&budget);
+    for (unsigned i = 0; i < 11; i++) {
+        /* The ID comes after the protected renditions. An opaque trailer
+           URL, unlike an authored src, is not another rendition. */
+        int length;
+        if (i < 4) length = snprintf(html, sizeof(html),
+            "<!doctype html><meta property=og:type content=video.movie>"
+            "<meta property=og:video content=/preview/trailer.mp4>"
+            "<script%s>%s{%s\"catalog\":{\"title\":{"
+            "\"renditions\":[%s%s],\"id\":\"%s\"}}}%s</script>",
+            i == 1 ? " type=application/json" : "",
+            i == 1 ? "" : "window.data=",
+            i == 1 ? "" : "\"unused\":{\"empty\":undefined},",
+            drm, i == 2 ? ",{\"url\":\"/streams/feature.mp4\"}" : "",
+            i == 3 ? "24680" : "13579", i == 1 ? "" : ";");
+        else {
+            char locked[512], alternative[512];
+            CHECK(snprintf(locked, sizeof(locked),
+                "<script type=application/json>{\"asset\":{\"id\":\"13579\","
+                "\"renditions\":[%s]}}</script>", i >= 9
+                ? "{\"url\":\"/streams/feature.mp4?variant=1#start\",\"drm\":\"widevine\"}"
+                : drm) > 0);
+            CHECK(snprintf(alternative, sizeof(alternative),
+                "<script%s>%s{\"asset\":{\"id\":\"%s\","
+                "\"renditions\":[{\"url\":\"%s\"}]}}%s</script>",
+                i == 8 ? "" : " type=application/json",
+                i == 8 ? "window.data=" : "",
+                i == 6 ? "24680" : "13579",
+                i == 7 ? "https://cdn.test/opaque.m3u8"
+                    : i == 9 ? "https://watch.test/streams/feature.mp4?variant=1#end"
+                    : i == 10 ? "/streams/feature.mp4?variant=2" : "/streams/feature.mp4",
+                i == 8 ? ";" : "") > 0);
+            length = snprintf(html, sizeof(html),
+                "<!doctype html><meta property=og:type content=video.movie>"
+                "<meta property=og:video content=/preview/trailer.mp4>%s%s",
+                i == 5 ? alternative : locked, i == 5 ? locked : alternative);
+        }
+        CHECK(length > 0 && (size_t) length < sizeof(html));
+        PocDocument document;
+        CHECK(document_parse(&document, &budget, html, (size_t) length, 17));
+        MediaDiscoveryResult result;
+        CHECK(media_discover_document_candidates(
+            &document, title, NULL, url, sizeof(url), stream, sizeof(stream),
+            &result));
+        if (i < 2 || i == 6 || i == 7 || i == 9)
+            CHECK(result.kind == MEDIA_DISCOVERY_DRM
+                  && url[0] == '\0' && stream[0] == '\0');
+        else if (i == 2 || i >= 4)
+            CHECK(result.kind == MEDIA_DISCOVERY_MP4
+                  && strcmp(url, i == 10 ? "/streams/feature.mp4?variant=2"
+                                          : "/streams/feature.mp4") == 0
+                  && stream[0] == '\0');
+        else
+            CHECK(result.kind != MEDIA_DISCOVERY_DRM);
+        document_destroy(&document);
+        CHECK(budget.current == 0u);
+    }
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_protected_video_declarations() == 0);
     CHECK(test_kept_declarations() == 0);
     CHECK(test_declared_embed_url() == 0);
     CHECK(test_stream_response_capture() == 0);

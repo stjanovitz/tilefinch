@@ -550,6 +550,10 @@ static bool browser_engine_paint_progressive_preview(
         || candidate->budget != &engine->budget
         || engine->config.device.framebuffer_width <= 0
         || engine->config.device.framebuffer_height <= 0) return false;
+    /* A raw preview uses another focus order and scroll range. Keep the
+       incumbent on screen until the destination's Basic view can commit. */
+    if (layout != NULL && engine->navigation_work.history_move
+        && engine->navigation_work.restore.basic_view) return false;
     size_t width = (size_t) engine->config.device.framebuffer_width;
     size_t height = (size_t) engine->config.device.framebuffer_height;
     if (width > SIZE_MAX / height

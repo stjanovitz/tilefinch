@@ -390,6 +390,61 @@ Without the environment variables (or in an updater-disabled build) the
 test skips, so ordinary suite runs are unaffected. See "Root v1 provenance"
 in SECURE_UPDATES.md for the ceremony record.
 
+## Basic view release journey
+
+The host gate always runs `tilefinch-basic-view-journey` against synthetic
+offline responses. It opens a headline's article and goes Back to the same
+Basic view, scroll and focus. It also submits a typed search over a real
+document transition, checks the exact query in the request, and goes Back
+through the cooperative navigation path to the still-editable query. For a
+release candidate, also run the offline site journey against a qualified
+private census corpus. Use a news article with a collapsed site menu, a
+catalog/product with navigation before its main area, a reference page with
+an authored skip link, and a page with a labelled search submit action.
+For example, with the current maintainer corpus:
+
+```sh
+python3 scripts/check-basic-view-journeys.py \
+  --lab build-preset-release/psp-browser-interactive-lab \
+  --corpus "$PRIVATE_CENSUS_CORPUS" --out "$PRIVATE_RELEASE_RESULTS/basic-view" \
+  --article bbc-article --catalog amazon --reference mdn --form openstreetmap \
+  --submit-label Go
+```
+
+Use a fresh output directory, not a live service or an authenticated
+capture. The runner rejects incomplete traces and checks the D-pad path,
+opening and closing a disclosure in place, local jumps without a reload,
+exact scroll/focus and frame restoration on Back, and a visible form action.
+Keep the captures, logs and screenshots in private release evidence. If a
+capture no longer supplies the relevant markup, replace it with a qualified
+one for the same scenario; do not turn off the check.
+
+On the PSP before release, run the USB-only cross-document gate. Build
+`psp-browser-script-dev-prx` in the validation tree first, leave PSPLink open,
+and provide a complete private trace with the anonymous HTML GET of a
+headlines page and the exact successful response for one of its article links.
+Use the number of D-pad Down presses to reach that article in Basic view.
+
+```sh
+python3 scripts/run-psplink-basic-view.py \
+  --trace "$PRIVATE_HEADLINES_TRACE" \
+  --headlines-url "$HEADLINES_URL" --article-url "$ARTICLE_URL" \
+  --headline-stops "$ARTICLE_DOWN_PRESSES" \
+  --out "$PRIVATE_RELEASE_RESULTS/psp-basic-view"
+```
+
+All journeys must pass on the same validation binary. The headline journey
+requires a different committed document, then the same Basic view, headline
+focus, and nonzero scroll on Back. The synthetic form journey verifies the
+original request, then appends one character to the restored field and
+verifies the edited request. Two more synthetic journeys check that a moved
+headline is revealed but a replacement is not armed, and that an edited
+dropdown submits the same value after its options are reordered. A
+same-page fragment jump, replay miss, or
+aborted script fails the gate. The runner keeps its profile, logs and replay
+files in the fresh private output directory; it needs no Wi-Fi or Memory
+Stick writes. A document-only trace qualifies navigation, not full fidelity.
+
 ## Private local PPSSPP qualification
 
 A signed update can be exercised end to end before any release asset is

@@ -29,6 +29,10 @@ and maintainers. Tilefinch's documentation has three layers:
   acquisition.
 - [Core embedding example](../examples/core-embedder/README.md): an opt-in
   non-PSP C consumer with a local HTML/CSS/JavaScript rendering smoke test.
+- [Installed embedding API](../examples/embed-sdk/README.md): a small C
+  interface and standalone consumer for new host frontends.
+- [Desktop frontends](../frontends/README.md): one SDL3 desktop shell with
+  macOS and Linux packaging, built against the same engine facade.
 - [Security model](SECURITY_MODEL.md): canonical URLs, request context,
   redirects, cookies, cache identity, trace handling, and explicit
   omissions.

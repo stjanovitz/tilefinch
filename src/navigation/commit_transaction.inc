@@ -154,6 +154,52 @@ static bool navigation_provisional_commit_eligible(
         && session->viewport.css_height > 0;
 }
 
+/* Basic copies text, actions and tables directly from the complete DOM.
+   A raw layout contributes only its settled image widths to extraction.
+   For a scriptless document with no visual resource producers,
+   keep a readable raw prefix for rollback and leave the rest to the
+   ordinary layout-completion path if the Basic extraction is refused. */
+static bool navigation_basic_text_source(
+    const NavigationSession *session, const NavigationDocumentStream *stream)
+{
+    const NavigationPage *page = &session->page;
+    if (stream == NULL || !stream->basic_history_target
+        || page->runtime != NULL || page->script_degradation_observed
+        || page->reader_analysis.prepared || page->images.count != 0
+        || page->stylesheet.image_url_count != 0 || page->stylesheet.image_sources != NULL
+        || page->stylesheet.image_declarations_use_variables
+        || page->document.html == NULL || page->document.node_count < 256u
+        || page->document.node_count >= NAVIGATION_PROVISIONAL_COMMIT_NODES
+        || session->viewport.css_height <= 0
+        || session->relayout_preview_threshold_us == UINT64_MAX) return false;
+    lxb_dom_node_t *root = lxb_dom_interface_node(page->document.html);
+    size_t remaining = NAVIGATION_PROVISIONAL_COMMIT_NODES;
+    for (lxb_dom_node_t *node = root; node != NULL;) {
+        if (remaining-- == 0) return false;
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            switch (node->local_name) {
+            case LXB_TAG_IMG: case LXB_TAG_SVG: case LXB_TAG_VIDEO:
+            case LXB_TAG_CANVAS: case LXB_TAG_IFRAME: case LXB_TAG_FRAME:
+            case LXB_TAG_OBJECT: case LXB_TAG_EMBED:
+            case LXB_TAG_LINK: case LXB_TAG_STYLE:
+                return false;
+            default: break;
+            }
+            if (document_attribute(node, "style", NULL) != NULL
+                || document_attribute(node, "background", NULL) != NULL)
+                return false;
+        }
+        if (node->first_child != NULL) {
+            node = node->first_child;
+        } else {
+            while (node != root && node->next == NULL) node = node->parent;
+            if (node == root) break;
+            node = node->next;
+        }
+    }
+    return true;
+}
+
 static bool navigation_document_may_have_images(
     const PocDocument *document, const Stylesheet *stylesheet)
 {
@@ -1371,6 +1417,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
     session->pending_response_referrer_policy[0] = '\0';
     session->canvas_paint_damage_pending = false;
     memset(&session->page, 0, sizeof(session->page));
+    session->page.history_document_id = txn->generation;
     session->committed_scroll_reflection_pending = false;
     if (txn->streaming != NULL) {
         session->page.images = txn->streaming->canvas_images;
@@ -2376,6 +2423,10 @@ static void navigation_lend_preview_svgs(NavigationSession *session,
 static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
                                                 NavigationCommitTxn *txn)
 {
+    if (navigation_basic_text_source(session, txn->streaming)) {
+        txn->provisional_commit = true;
+        return navigation_commit_checkpoint(session, "navigation-images", 0u);
+    }
     uint64_t phase_started = 0;
 
     ImagePriorityTarget image_priority_targets[
@@ -2886,10 +2937,12 @@ static TILEFINCH_OUT_OF_LINE bool commit_publish(NavigationSession *session,
         }
     }
     if ((txn->record_history
-         && !history_push(session, txn->url, session->page.document.title))
+         && !history_push(session, txn->url, session->page.document.title,
+                          session->page.history_document_id))
         || (txn->replace_history
             && !history_replace_current(session, txn->url,
-                                        session->page.document.title))) {
+                                        session->page.document.title,
+                                        session->page.history_document_id))) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "history entry allocation failed");
         return false;

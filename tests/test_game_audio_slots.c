@@ -6,6 +6,7 @@
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/viewport.h"
 #include "../src/js_runtime_internal.h"
+#include "../src/tilefinch_test_faults.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -436,7 +437,7 @@ static void run_spec_lane(void)
         "()=>pocSummary='RUNNING');pocSummary='READY'", "READY");
     activate(&test, "RUNNING");
 
-    /* Argument errors, the event quota and the pan restriction. */
+    /* Argument errors and the event quota. */
     evaluate(&test,
         "(()=>{const c=specTest.context,g=c.createGain(),p=g.gain,names=[],"
         "attempt=f=>{try{f();names.push('ok')}catch(e){names.push(e.name)}};"
@@ -451,9 +452,8 @@ static void run_spec_lane(void)
         "attempt(()=>p.cancelScheduledValues(0));"
         "const chained=p.setValueAtTime(0,2)===p;p.cancelScheduledValues(0);"
         "attempt(()=>{for(let i=0;i<33;i++)p.setValueAtTime(i/33,1+i/100)});"
-        "attempt(()=>c.createStereoPanner().pan.linearRampToValueAtTime(1,c.currentTime+1));"
         "const expected='RangeError,TypeError,RangeError,RangeError,InvalidStateError,ok,"
-        "NotSupportedError,ok,ok,QuotaExceededError,NotSupportedError';"
+        "NotSupportedError,ok,ok,QuotaExceededError';"
         "pocSummary=chained&&names.join()===expected?'ERRORS':names.join()})()", "ERRORS");
 
     /* A beep, scheduled ahead: the 1024-frame ramp starts with the voice
@@ -783,6 +783,122 @@ static void run_closed_source_lane(bool native)
     end_case(&test);
 }
 
+static void run_pan_and_output_lane(bool stereo)
+{
+    AudioCase test;
+    begin_case(&test, true);
+    evaluate(&test,
+        "const context=new AudioContext();"
+        "const timing=()=>{let t=context.getOutputTimestamp();"
+        "return t.contextTime===0&&t.performanceTime===0&&context.outputLatency===0&&"
+        "context.baseLatency===512/context.sampleRate};"
+        "document.getElementById('start').onclick=()=>context.resume().then("
+        "()=>pocSummary='RUNNING');pocSummary=timing()?'READY':'TIMING'", "READY");
+    activate(&test, "RUNNING");
+    static int16_t pcm[6u * 512u * 2u];
+    static const char setup[] =
+        "const src=context.createBufferSource(),pan=context.createStereoPanner();"
+        "const b=context.createBuffer(channels,512,44100);"
+        "b.getChannelData(0).fill(.125);if(channels===2)b.getChannelData(1).fill(.25);"
+        "src.buffer=b;src.loop=true;src.connect(pan).connect(context.destination);"
+        "const start=context.currentTime+.03;"
+        "const chain=pan.pan.setValueAtTime(-1,start)===pan.pan;"
+        "pan.pan.linearRampToValueAtTime(1,start+1024/44100);src.start(start);"
+        "pocSummary=chain?'SCHEDULED':'CHAIN'";
+    evaluate(&test, stereo ? "const channels=2;pocSummary='CHANNELS'"
+                          : "const channels=1;pocSummary='CHANNELS'", "CHANNELS");
+    evaluate(&test, setup, "SCHEDULED");
+    for (size_t at = 0; at < 6u; at++)
+        (void) mix_rms(&test, pcm + at * 1024u, 512u, 0, 512u);
+    size_t onset = 0;
+    while (onset < 6u * 512u && pcm[onset * 2u] == 0) onset++;
+    CHECK(onset > 0 && onset + 1072u < 6u * 512u);
+    CHECK(pcm[2u * onset] == (stereo ? 12288 : 4096));
+    CHECK(pcm[2u * onset + 1u] == 0);
+    CHECK(abs(pcm[2u * (onset + 512u)] - (stereo ? 4096 : 2896)) < 100);
+    CHECK(abs(pcm[2u * (onset + 512u) + 1u] - (stereo ? 8192 : 2896)) < 100);
+    CHECK(pcm[2u * (onset + 1072u)] == 0);
+    CHECK(pcm[2u * (onset + 1072u) + 1u] == (stereo ? 12288 : 4096));
+
+    /* A connected second panner is refused without replacing the active
+       path. Host mixing alone still must not invent device output. */
+    evaluate(&test,
+        "const second=context.createStereoPanner();let refused=false;"
+        "try{pan.connect(second)}catch(e){refused=e.name==='NotSupportedError'}"
+        "pocSummary=timing()&&refused?'KEPT':'STATE'", "KEPT");
+    (void) mix_rms(&test, pcm, 512u, 0, 512u);
+    CHECK(pcm[0] == 0 && pcm[1] == (stereo ? 12288 : 4096));
+    evaluate(&test,
+        "context.suspend().then(()=>{pocSummary=timing()?'SUSPENDED':'CLOCK'});",
+        "SUSPENDED");
+    evaluate(&test,
+        "context.close().then(()=>{pocSummary=timing()?'CLOSED':'CLOCK'});",
+        "CLOSED");
+    end_case(&test);
+}
+
+static void run_first_stereo_pan_event(bool clear_buffer)
+{
+    AudioCase test;
+    begin_case(&test, true);
+    evaluate(&test,
+        "const c=new AudioContext(),s=c.createBufferSource(),p=c.createStereoPanner();"
+        "const b=c.createBuffer(2,512,44100);b.getChannelData(0).fill(.125);"
+        "b.getChannelData(1).fill(.25);s.buffer=b;s.loop=true;"
+        "s.connect(p).connect(c.destination);"
+        "document.getElementById('start').onclick=()=>c.resume().then(()=>{"
+        "s.start();pocSummary='PLAYING'});pocSummary='READY'", "READY");
+    activate(&test, "PLAYING");
+    int16_t before[1024], pending[1024];
+    CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, before, 512u));
+    CHECK(before[0] == 4096 && before[1] == 8192);
+    if (clear_buffer) {
+        /* The running voice already acquired its stereo PCM. A graph
+           refresh must not take its channel count from the cleared property. */
+        evaluate(&test, "s.buffer=null;p.pan.value=0;pocSummary='CLEARED'", "CLEARED");
+        CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pending, 512u));
+        CHECK(memcmp(before, pending, sizeof(before)) == 0);
+    }
+    /* The manual mixer advances PCM, not currentTime. Leave enough lead
+       for the extra block in the buffer-clear case before sampling again. */
+    evaluate(&test, "p.pan.setValueAtTime(1,c.currentTime+1536/44100);"
+                    "pocSummary='SCHEDULED'", "SCHEDULED");
+    CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pending, 512u));
+    CHECK(memcmp(before, pending, sizeof(before)) == 0);
+    for (unsigned i = 0; i < 2u; i++)
+        CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pending, 512u));
+    CHECK(pending[1022] == 0 && pending[1023] == 12288);
+    end_case(&test);
+}
+
+static void run_pan_retry_after_mixer_refusal(void)
+{
+    AudioCase test;
+    begin_case(&test, true);
+    evaluate(&test,
+        "const c=new AudioContext(),s=c.createOscillator(),p=c.createStereoPanner();"
+        "s.type='square';s.connect(p).connect(c.destination);"
+        "document.getElementById('start').onclick=()=>c.resume().then(()=>{"
+        "s.start();pocSummary='PLAYING'});pocSummary='READY'", "READY");
+    activate(&test, "PLAYING");
+    int16_t pcm[1024];
+    CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pcm, 512u));
+    CHECK(pcm[0] != 0 && pcm[0] == pcm[1]);
+    tilefinch_test_faults()->refuse_next_audio_mixer_scratch = true;
+    evaluate(&test,
+        "const at=c.currentTime+1024/44100;try{p.pan.setValueAtTime(-1,at);"
+        "pocSummary='ACCEPTED'}catch(e){pocSummary=e.name}", "QuotaExceededError");
+    CHECK(!tilefinch_test_faults()->refuse_next_audio_mixer_scratch);
+    CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pcm, 512u));
+    for (unsigned i = 0; i < 512u; i++) CHECK(pcm[2u * i] == pcm[2u * i + 1u]);
+    evaluate(&test, "p.pan.setValueAtTime(-1,at);pocSummary='RETRIED'", "RETRIED");
+    for (unsigned i = 0; i < 2u; i++)
+        CHECK(tilefinch_game_audio_mix(test.runtime->game_audio, pcm, 512u));
+    for (unsigned i = 0; i < 512u; i++)
+        CHECK(pcm[2u * i] != 0 && pcm[2u * i + 1u] == 0);
+    end_case(&test);
+}
+
 int main(int argc, char **argv)
 {
     AudioResult reference, native;
@@ -794,6 +910,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[1], "--clock-reference")) run_context_clock_lane(false);
         else if (!strcmp(argv[1], "--clock-native")) run_context_clock_lane(true);
         else if (!strcmp(argv[1], "--closed-source-reference")) run_closed_source_lane(false);
+        else if (!strcmp(argv[1], "--first-stereo-pan")) run_first_stereo_pan_event(false);
+        else if (!strcmp(argv[1], "--pan-after-buffer-clear")) run_first_stereo_pan_event(true);
+        else if (!strcmp(argv[1], "--mixer-refusal")) run_pan_retry_after_mixer_refusal();
         else return 2;
         return 0;
     }
@@ -808,6 +927,11 @@ int main(int argc, char **argv)
     run_oscillator_lane(false, &reference_oscillators);
     run_oscillator_lane(true, &native_oscillators);
     run_spec_lane();
+    run_pan_and_output_lane(false);
+    run_pan_and_output_lane(true);
+    run_first_stereo_pan_event(false);
+    run_first_stereo_pan_event(true);
+    run_pan_retry_after_mixer_refusal();
     run_graph_lane();
     script_runtime_configure_deterministic_replay(false, 0);
     CHECK(reference.count == native.count);

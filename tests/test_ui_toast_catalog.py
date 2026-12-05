@@ -242,7 +242,8 @@ def shipping_text(source):
 
 def literal_values(expression, macros):
     for name, value in macros.items():
-        expression = re.sub(r"\b%s\b" % name, value, expression)
+        # C escape sequences are literal until we decode the expanded string.
+        expression = re.sub(r"\b%s\b" % name, lambda _: value, expression)
     for run in LITERAL_RUN.finditer(expression):
         text = "".join(LITERAL.findall(run.group(0)))
         # A C literal is bytes: "\xe2\x96\xa1" and a raw "□" both
@@ -590,6 +591,9 @@ class UiToastCatalogTests(unittest.TestCase):
         source = 'f("\\xe2\\x96\\xa1 CAPTIONS", "□ X")'
         self.assertEqual(["□ CAPTIONS", "□ X"],
                          list(literal_values(source, {})))
+        self.assertEqual(["△"],
+                         list(literal_values('f(BUTTON)',
+                                             {"BUTTON": r'"\xe2\x96\xb3"'})))
 
     def test_suffix_rule_matches_the_painter(self):
         self.assertEqual(["SAVING SCREENSHOT"],

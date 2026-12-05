@@ -54,7 +54,8 @@ typedef struct {
     bool valid;
     bool smoothed;
     /* Uses pre-existing padding on the host and 32-bit PSP ABI. */
-    uint8_t humanist_profile;
+    uint8_t humanist_profile : 2;
+    uint8_t x_phase : 2;
     uint64_t last_used;
     size_t bytes;
     FontGlyph glyph;
@@ -260,6 +261,10 @@ typedef struct {
     bool native_source;
     bool setup_once;
 } RenderCanvasConversionMetrics;
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+/* Use the generic conversion if disabled, without changing publication. */
+void tile_cache_validation_canvas_linear(bool enabled);
+#endif
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
 /* Measurement-only switch between the ordinary Allegrex kernel (the
    default, as in shipping builds) and its scalar reference. The probe

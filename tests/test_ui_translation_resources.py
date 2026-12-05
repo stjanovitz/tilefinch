@@ -338,6 +338,20 @@ class ResourceTests(unittest.TestCase):
                                         .read_bytes()).hexdigest(),
                          "db6577bed9554709807e5395fd402f2d2e0a9fdf14f3dd8e0ee5f0e44f6c3a36")
 
+    def test_v23_adds_settings_without_rewriting_v22(self):
+        versions = dict(generator.CATALOGS)
+        self.assertEqual(versions[23], versions[22])
+        old = {row[0]: row for row in generator.read_rows(22, versions[22])}
+        current = {row[0]: row for row in generator.read_rows(23, versions[23])}
+        self.assertEqual({key: current[key] for key in old}, old)
+        self.assertEqual(set(current) - set(old), {
+            "Screen timeout", "Smart keeps the screen on during video",
+            "Follow system", "Always on", "Arrow keys",
+            "Send D-pad presses to web pages"})
+        self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v22/source.tsv")
+                                        .read_bytes()).hexdigest(),
+                         "5efd8194ccb1945b891b43854ccc19a0c1ff3f2b80e385818e0155448f2486c5")
+
     def test_active_clusters_are_in_the_required_glyph_revision(self):
         # A pack revision is built from the sequences of the catalog that
         # introduced it (MINIMUM_GLYPH_SEQUENCES). A later catalog that keeps

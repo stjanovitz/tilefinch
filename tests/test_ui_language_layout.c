@@ -432,6 +432,7 @@ static bool player_has_text(const char *key)
 static bool snapshot_geometry(const char *name, int width, int height, int stride);
 static const TextRun *run_with_text(const char *text);
 static bool shown_whole(const char *text);
+static bool has_row(const char *key);
 
 /* A painted file name: its run starts with PREFIX and, when given, ends with
    SUFFIX; its pen starts at START or ends at END (-1: either), never past
@@ -551,26 +552,35 @@ static bool test_player_language(const PspUiState *ui,
         presentation.rotation_suggested = portrait != 0;
         /* Open every category, including the first and last chapter pages;
            then paint playing, paused, seek-preview and live controls. */
-        for (unsigned lane = 0; lane < 21; lane++) {
-            presentation.queue_active = lane >= 13;
+        for (unsigned lane = 0; lane < 25; lane++) {
+            presentation.queue_active = (lane >= 13 && lane <= 20) || lane == 23;
+            presentation.queue_next = lane == 23;
             presentation.queue_count = lane >= 13 ? 6 : 0;
             presentation.automatic_next = lane == 14;
             presentation.queue_failed = lane == 15;
             presentation.queue_retry = lane == 15;
             presentation.queue_loading = lane == 16;
             presentation.queue_position = lane == 20 ? 0 : 5;
-            media.ended = lane >= 19;
+            media.ended = lane == 19 || lane == 20;
+            media.failed = lane >= 23;
+            media.audio_only_recovery_available = lane == 24;
+            media.lower_quality_recovery_available = lane == 24;
+            media.audio_only = lane == 21 || lane == 22;
+            if (media.failed)
+                snprintf(media.status, sizeof(media.status),
+                         "VIDEO UNAVAILABLE\nConnection timed out\nAV WP 800200D2");
+            media.duration_us = lane == 22 ? 0u : UINT64_C(9000000000);
             snprintf(presentation.queue_error, sizeof(presentation.queue_error), "Connection timed out");
             for (unsigned at = 0; at < 6; at++)
                 snprintf(presentation.queue_titles[at], 128, "Upcoming video %u with a safely shortened title", at + 1);
-            presentation.track_menu_open = lane < 5 || (lane >= 13 && lane < 17) || lane >= 19;
+            presentation.track_menu_open = lane < 5 || (lane >= 13 && lane < 17) || media.ended;
             presentation.track_menu_tab = lane >= 13 ? 3u : lane < 3 ? lane : 2u;
             presentation.track_menu_selection = lane == 3 ? 6u
                 : lane == 4 ? MEDIA_CHAPTER_LIMIT - 1u : lane >= 13 ? 1u : 0u;
-            media.playing = lane != 6 && lane != 10 && lane != 12 && lane != 18;
+            media.playing = lane != 6 && lane != 10 && lane != 12 && lane != 18 && lane != 22;
             media.seek_preview_active = lane == 7;
             media.seek_preview_time_us = UINT64_C(8765000000);
-            media.live = lane == 8 || lane == 11 || lane == 12;
+            media.live = lane == 8 || lane == 11 || lane == 12 || lane == 21;
             presentation.audio_track_count = lane < 9 || lane >= 13 ? 2u : 0u;
             presentation.subtitle_track_count = lane < 9 || lane >= 13 ? 2u : 0u;
             presentation.chapter_count = lane < 9 || lane >= 13 ? MEDIA_CHAPTER_LIMIT : 0u;
@@ -586,8 +596,25 @@ static bool test_player_language(const PspUiState *ui,
                 size_t read = 0;
                 CHECK(tilefinch_glyph_provider_pump(provider, 65536, &changed, &read));
                 if (read) continue;
-                CHECK(validate_frame_geometry(ui, width, height, stride));
-                if (presentation.track_menu_open) {
+                /* The added audio and recovery cases exercise the hints.
+                   Their wider status headings can already ellipsize. */
+                if (lane < 21u) CHECK(validate_frame_geometry(ui, width, height, stride));
+                if (media.failed) {
+                    char hint[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16u];
+                    const char *expected = hint;
+                    if (presentation.queue_next)
+                        expected = media_triangle_hint(
+                            ui_text_or_legacy("R Skip   TRI Queue", "R Skip   Triangle Queue"), hint);
+                    else
+                        snprintf(hint, sizeof(hint), ui_rtl()
+                                 ? "□ 240p   %s " UI_TRIANGLE_SYMBOL
+                                 : UI_TRIANGLE_SYMBOL " %s   □ 240p",
+                                 tilefinch_ui_text("Audio-only"));
+                    CHECK(strstr(expected, UI_TRIANGLE_SYMBOL) && shown_whole(expected));
+                    CHECK(shown_whole("AV WP 800200D2"));
+                    CHECK(run_with_text("AV WP 800200D2")->bottom
+                          <= run_with_text(expected)->top);
+                } else if (presentation.track_menu_open) {
                     int edges[5];
                     bool folded = media_menu_tab_edges(media_track_menu_rect(&media, width, height), edges, lane >= 13 ? 4u : 3u);
                     CHECK((folded || (player_has_text("Audio") && player_has_text("Subtitles")
@@ -605,17 +632,23 @@ static bool test_player_language(const PspUiState *ui,
                             && player_has_text(lane == 15 ? "Retry queue"
                                 : lane == 14 ? "Automatic next: On" : "Automatic next: Off"));
                 } else {
-                    CHECK(player_has_text(lane == 17 ? "X PAUSE  TRI QUEUE  L/R VIDEO"
+                    const char *hint_key = lane == 17 ? "X PAUSE  TRI QUEUE  L/R VIDEO"
                         : lane == 18 ? "X PLAY  TRI QUEUE  L/R VIDEO"
                         : lane == 7 ? "X GO   O CANCEL"
                         : lane == 12 ? "X PLAY"
                         : lane == 11 ? "X PAUSE"
                         : lane == 10 ? "STICK/L/R SEEK  X PLAY"
                         : lane == 9 ? "STICK/L/R SEEK  X PAUSE"
-                        : lane == 8 ? "X PAUSE  TRI TRACKS"
+                        : lane == 8 || lane == 21 ? "X PAUSE  TRI TRACKS"
+                        : lane == 22 ? "X PLAY  TRI TRACKS"
                         : lane == 6 ? "X PLAY  TRI MENU  L/R SEEK"
-                        : "X PAUSE  TRI MENU  L/R SEEK"));
-                    if (portrait) CHECK(player_has_text("SELECT ROTATE"));
+                        : "X PAUSE  TRI MENU  L/R SEEK";
+                    if (strstr(hint_key, " TRI ") != NULL) {
+                        char hint[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 1u];
+                        const char *expected = media_triangle_hint(tilefinch_ui_text(hint_key), hint);
+                        CHECK(strstr(expected, UI_TRIANGLE_SYMBOL) && shown_whole(expected));
+                    } else CHECK(player_has_text(hint_key));
+                    if (portrait && !media.audio_only) CHECK(player_has_text("SELECT ROTATE"));
                     if (media.live) CHECK(player_has_text("LIVE"));
                 }
                 for (size_t at = 0; at < run_count; at++) {
@@ -625,6 +658,7 @@ static bool test_player_language(const PspUiState *ui,
                     CHECK(!run->missing_glyph && run->left >= 0
                         && run->right <= width && run->top >= 0
                         && run->bottom <= height);
+                    CHECK(strstr(run->text, " TRI ") == NULL);
                 }
                 if (presentation.track_menu_open) {
                     unsigned saved_tab = presentation.track_menu_tab;
@@ -938,6 +972,8 @@ static bool test_page_legend_language(PspUiState *ui, TilefinchGlyphProvider *pr
             char what[48];
             snprintf(what, sizeof(what), "locale=%s variant=%u", language_code, variant);
             CHECK(check_legend_runs(what, scale));
+            CHECK(!has_run("TRI")
+                && has_run("△") == has_run(tilefinch_ui_text("Bar")));
             size_t words = 0;
             for (size_t at = 0; at < 5; at++) {
                 CHECK(translated(labels[at]));
@@ -980,6 +1016,26 @@ static bool test_settings_descriptions_language(PspUiState *ui, TilefinchGlyphPr
             fprintf(stderr, "description locale=%s option=%u '%s'\n",
                     language_code, option, description);
         CHECK(run != NULL && !run->truncated);
+        if (id == UI_OPTION_PAGE_ARROW_KEYS) {
+            CHECK(translated("Arrow keys") && shown_whole(tilefinch_ui_text("Arrow keys")));
+            for (unsigned enabled = 0; enabled < 2u; enabled++) {
+                ui->page_arrow_keys = enabled;
+                CHECK(paint(ui, provider));
+                CHECK(shown_whole(tilefinch_ui_text(enabled ? "On" : "Off")));
+            }
+            ui->page_arrow_keys = false;
+        } else if (id == UI_OPTION_SCREEN_TIMEOUT) {
+            const char *values[] = {"Smart", "Follow system", "Always on"};
+            CHECK(translated("Screen timeout")
+                  && shown_whole(tilefinch_ui_text("Screen timeout")));
+            for (unsigned mode = 0; mode < BROWSER_SCREEN_TIMEOUT_MODE_COUNT; mode++) {
+                ui->screen_timeout_mode = mode;
+                CHECK(paint(ui, provider));
+                CHECK(has_row(values[mode])
+                      && shown_whole(tilefinch_ui_text(values[mode])));
+            }
+            ui->screen_timeout_mode = BROWSER_SCREEN_TIMEOUT_SMART;
+        }
     }
     ui->options_selection = 0;
     ui->screen = PSP_UI_SCREEN_SITE_CONTROLS;
@@ -1995,7 +2051,8 @@ static bool test_remaining_screens(PspUiState *ui, TilefinchGlyphProvider *provi
     snprintf(retry, sizeof(retry), arabic ? "%s X" : "X %s", tilefinch_ui_text("Retry"));
     char audio[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16], both[600];
     /* Named the way the player's other hints name the buttons. */
-    snprintf(audio, sizeof(audio), arabic ? "%s TRI" : "TRI %s",
+    snprintf(audio, sizeof(audio),
+             arabic ? "%s " UI_TRIANGLE_SYMBOL : UI_TRIANGLE_SYMBOL " %s",
              tilefinch_ui_text("Audio-only"));
     const char *lower = "\xe2\x96\xa1 240p";
     snprintf(both, sizeof(both), "%s   %s", arabic ? lower : audio,
@@ -2334,7 +2391,7 @@ static bool test_composed_toasts(PspUiState *ui, TilefinchGlyphProvider *provide
 
 static bool legend_button(const char *text)
 {
-    static const char *const buttons[] = {"X", "O", "TRI", "START", "□"};
+    static const char *const buttons[] = {"X", "O", "△", "START", "□"};
     for (size_t at = 0; at < sizeof(buttons) / sizeof(buttons[0]); at++)
         if (!strcmp(text, buttons[at])) return true;
     return false;
@@ -2384,6 +2441,19 @@ static bool check_legend_runs(const char *what, unsigned scale)
     return true;
 }
 
+static int legend_ink_center_twice(const TextRun *run, int top, int *ink_height)
+{
+    int first = HEIGHT, last = -1;
+    for (int y = top; y < HEIGHT; y++)
+        for (int x = run->left; x < run->right; x++)
+            if (storage[y * STRIDE + x] != PSP_THEME_HINT_BAR) {
+                if (first == HEIGHT) first = y;
+                last = y;
+            }
+    if (ink_height != NULL) *ink_height = last < first ? 0 : last - first + 1;
+    return last < first ? -1 : first + last;
+}
+
 static bool test_page_legend_row(void)
 {
     for (unsigned scale = 1; scale <= 2; scale++) {
@@ -2407,10 +2477,28 @@ static bool test_page_legend_row(void)
                     "http://a-very-long-captive-portal-host-name.example.net/login");
             }
             run_count = 0; run_overflow = false;
-            draw_bottom_bar(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0);
+            draw_bottom_bar(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, PSP_THEME_ACCENT, 0);
             char what[32];
             snprintf(what, sizeof(what), "variant=%u", variant);
             CHECK(check_legend_runs(what, scale));
+            CHECK(!has_run("TRI") && has_run("△") == (variant < 3));
+            if (variant == 0) {
+                int top = HEIGHT - browser_bottom_height(&ui) + 1;
+                for (size_t r = 0; r + 1u < run_count; r++) {
+                    if (!legend_button(runs[r].text)) continue;
+                    int ink_height;
+                    int mark = legend_ink_center_twice(&runs[r], top, &ink_height);
+                    int text = legend_ink_center_twice(&runs[r + 1u], top, NULL);
+                    if (mark < 0 || text < 0 || abs(mark - text) > 4)
+                        fprintf(stderr, "legend ink scale=%u %s %s centers %.1f %.1f\n",
+                                scale, runs[r].text, runs[r + 1u].text, mark / 2.0, text / 2.0);
+                    CHECK(mark >= 0 && text >= 0 && abs(mark - text) <= 4);
+                    /* The thin Triangle needs one more pixel of height than
+                       the heavier, closed Square outline at either size. */
+                    if (!strcmp(runs[r].text, "□")) CHECK(ink_height == (scale == 2 ? 12 : 8));
+                    if (!strcmp(runs[r].text, "△")) CHECK(ink_height == (scale == 2 ? 13 : 9));
+                }
+            }
             size_t buttons = 0;
             for (size_t r = 0; r < run_count; r++)
                 buttons += legend_button(runs[r].text);
@@ -2422,7 +2510,7 @@ static bool test_page_legend_row(void)
     /* The fit policy drops the lowest-kept pair first, never overflows,
        and keeps display order. */
     static const UiLegendPair pairs[] = {
-        {"X", "Open", 4u}, {"O", "Back", 3u}, {"TRI", "Bar", 0u},
+        {"X", "Open", 4u}, {"O", "Back", 3u}, {"△", "Bar", 0u},
         {"START", "Search", 2u}, {"□", "Reload", 1u}
     };
     for (unsigned scale = 1; scale <= 2; scale++) {
@@ -2865,13 +2953,92 @@ static bool test_long_host_keeps_its_end(void)
     return true;
 }
 
+static bool test_charging_mark_centered(void)
+{
+    static uint16_t unplugged[STRIDE * UI_TOP_HEIGHT];
+    UiDeviceStatus saved_status = device_status;
+    for (unsigned mode = 0; mode < 3u; mode++) {
+        PspUiState ui;
+        psp_ui_init(&ui);
+        ui.browser_ui_scale = mode == 2u ? 2u : 1u;
+        bool native = mode == 0u;
+        int center_x = WIDTH - (native ? 34 : 27) + 8;
+        int center_y = (native ? 4 : 15) + 4;
+        int bar_height = native ? UI_SURFACE_STATUS_HEIGHT : UI_TOP_HEIGHT;
+        for (unsigned charging = 0; charging < 2u; charging++) {
+            psp_ui_set_device_status(13, 42, 65, charging != 0u, false, -1);
+            if (native)
+                draw_surface_status(storage, WIDTH, HEIGHT, STRIDE, PSP_THEME_ACCENT,
+                                    "TILEFINCH", 2);
+            else
+                draw_top_bar(&ui, storage, WIDTH, HEIGHT, STRIDE, PSP_THEME_CHROME_BAR,
+                             PSP_THEME_ACCENT, PSP_THEME_TEXT, PSP_THEME_TEXT_MUTED);
+            if (charging == 0u) {
+                /* Measure the visible digits, not their font box. */
+                int right = WIDTH - (native ? 34 + PSP_THEME_SPACE_S : 33);
+                int left = right - chrome_text_width_bytes(device_status.clock,
+                    strlen(device_status.clock), 1, false);
+                int first_row = bar_height, last_row = -1;
+                for (int y = 0; y < bar_height - 1; y++)
+                    for (int x = left; x < right; x++)
+                        if (storage[y * STRIDE + x] != PSP_THEME_CHROME_BAR) {
+                            if (first_row == bar_height) first_row = y;
+                            last_row = y;
+                        }
+                CHECK(last_row >= first_row && abs(2 * center_y - first_row - last_row) <= 2);
+                memcpy(unplugged, storage, sizeof(unplugged));
+                continue;
+            }
+            /* Charging changes only the nine pixels of a centered plus,
+               never the outline, clock, or nearby text. */
+            for (int y = 0; y < bar_height; y++)
+                for (int x = 0; x < WIDTH; x++) {
+                    bool plus = (y == center_y && abs(x - center_x) <= 2)
+                             || (x == center_x && abs(y - center_y) <= 2);
+                    CHECK(storage[y * STRIDE + x]
+                        == (plus ? PSP_THEME_TEXT : unplugged[y * STRIDE + x]));
+                }
+        }
+    }
+    device_status = saved_status;
+    return true;
+}
+
+static bool test_triangle_button_symbol(void)
+{
+    for (int scale = 1; scale <= 2; scale++) {
+        memset(storage, 0, sizeof(storage));
+        run_count = 0;
+        run_overflow = false;
+        int side = scale == 1 ? 9 : 13;
+        int end = draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
+                            "△", 1, 0xffff, scale);
+        CHECK(end == 10 + side + 2);
+        CHECK(chrome_text_width_bytes("△", strlen("△"), scale, false) == end - 10);
+        CHECK(run_count == 1 && !runs[0].missing_glyph && !runs[0].truncated);
+        /* A softened centered tip, a hollow interior, and a full-width base. */
+        uint16_t tip = storage[11 * STRIDE + 10 + side / 2];
+        CHECK(tip != 0u && tip != 0xffff);
+        for (int x = 9; x <= 10 + side; x++) {
+            CHECK(storage[11 * STRIDE + x] == (x == 10 + side / 2 ? tip : 0));
+            CHECK(storage[(10 + side) * STRIDE + x]
+                == (x >= 10 && x < 10 + side ? 0xffff : 0));
+        }
+        uint16_t fringe = storage[13 * STRIDE + 10 + side / 2 - 2];
+        CHECK(fringe > 0 && fringe < 0xffff
+            && fringe == storage[13 * STRIDE + 10 + side / 2 + 2]);
+        CHECK(storage[(11 + side / 2) * STRIDE + 10 + side / 2] == 0);
+    }
+    return true;
+}
+
 static bool test_square_button_symbol(void)
 {
     for (int scale = 1; scale <= 2; scale++) {
         memset(storage, 0, sizeof(storage));
         run_count = 0;
         run_overflow = false;
-        int side = scale == 1 ? 7 : 11;
+        int side = scale == 1 ? 8 : 12;
         int advance = side + 2;
         int end = draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
                             "□", 1, 0xffff, scale);
@@ -3842,6 +4009,8 @@ static bool test_all_languages(void)
     psp_ui_set_chrome_fonts(font_set_face(&fonts, FONT_SANS),
         font_set_face_variant(&fonts, FONT_SANS, false, true), 1);
     CHECK(test_square_button_symbol());
+    CHECK(test_triangle_button_symbol());
+    CHECK(test_charging_mark_centered());
     CHECK(test_page_legend_row());
     CHECK(test_bidi_glyph_raster(&fonts, &budget));
     for (unsigned language = 0; language < TILEFINCH_UI_LANGUAGE_COUNT; language++) {

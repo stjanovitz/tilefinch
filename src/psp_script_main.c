@@ -1261,6 +1261,8 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                 app, loaded_url, &analysis);
             return;
         }
+        if (analysis.script_shell)
+            psp_ui_show_status(ui, psp_basic_view_toggle_status(true, &analysis), 240);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-basic-recovery: available=yes forms=%u "
                "anchors=%u truncated=%d\n",
@@ -1278,7 +1280,9 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                 browser_engine_page_generation(engine);
             psp_present_committed_recovery(
                 app, loaded_url,
-                "PAGE SCRIPTS STOPPED. BASIC VIEW CAN SHOW ITS CONTENT",
+                analysis.script_shell
+                    ? "SOME CONTENT MAY BE MISSING"
+                    : "PAGE SCRIPTS STOPPED. BASIC VIEW CAN SHOW ITS CONTENT",
                 psp_basic_fallback_failure_actions(
                     fallback, true, ui->basic_mode, false),
                 false);
@@ -1482,7 +1486,16 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
 static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation(
     PspApp *app, PspAppFrameState *frame, PspUiCommitNotice *notice)
 {
+    bool restored_basic = browser_engine_basic_view_active(app->browser->engine);
+    if (restored_basic) {
+        app->process->presentation.ui.basic_mode = true;
+        app->process->presentation.ui.reader_mode = false;
+    }
     if (psp_basic_default_after_commit(app, frame, notice)) return;
+    if (restored_basic) {
+        app->interactive->blank_reader_recovery_pending = false;
+        return;
+    }
     psp_apply_reader_after_navigation_dirty(
         app, frame == NULL ? NULL : &frame->page_dirty);
 }
@@ -2676,6 +2689,33 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_report_network_warmup(
     PspNetworkStatus previous_network_status);
 #endif
 
+static void psp_loop_text_input_idle(void *opaque, bool keyboard)
+{
+    PspLoop *loop = opaque;
+    psp_display_timer_wait(&loop->app.process->presentation.ui);
+#ifdef TILEFINCH_PSP_LIVE_NETWORK
+    if (!keyboard || !loop->keyboard_background_network) return;
+    if (psp_lifecycle_state(&psp_lifecycle) != PSP_LIFECYCLE_RUNNING) return;
+    PspNetworkLifecycle *lifecycle = loop->app.network_lifecycle;
+    PspNetwork *network = loop->app.network;
+    if (!psp_network_supervisor_keyboard_warmup(&lifecycle->machine,
+                                                network->status)) return;
+    PspNetworkStatus before = network->status;
+    psp_network_lifecycle_pump(lifecycle, network, sceKernelGetSystemTimeWide());
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    if (network->status != before)
+        printf("tilefinch-network-keyboard: status=%s elapsed=%lluus pump=%lluus\n",
+            psp_network_status_name(network->status),
+            (unsigned long long) network->elapsed_us,
+            (unsigned long long) network->last_pump_us);
+#else
+    (void) before;
+#endif
+#else
+    (void) keyboard;
+#endif
+}
+
 /* The resident frame loop. It borrows physical owners and returns only
    cleanup telemetry; lifecycle authority remains in the media and network
    machines reached through PspApp. */
@@ -2868,10 +2908,19 @@ static TILEFINCH_HOT_BOUNDARY PspInteractiveResult psp_app_run_interactive(
         .interactive = interactive
     };
     psp_page_dialog_set_app(&loop->app);
+    browser_engine_set_basic_history_style(browser->engine,
+        psp_app_restore_basic_history_style, &loop->app);
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     browser->media.platform.network_context = &loop->app;
     browser->media.platform.prepare_network = psp_media_prepare_network;
+    if (background_network_allowed
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+        && !psp_boot_config_validation_keyboard_warmup_disabled()
 #endif
+    ) loop->keyboard_background_network = true;
+#endif
+    process->text_input.idle = psp_loop_text_input_idle;
+    process->text_input.idle_user = loop;
     /* The saved profile number is already in UI state. Its name is only
        visible in Options; the normal lazy Options refresh below owns that
        firmware lookup, never Home's first input sample. */
@@ -2918,7 +2967,10 @@ static TILEFINCH_HOT_BOUNDARY PspInteractiveResult psp_app_run_interactive(
     result.power_transition_ms = loop->power_transition_ms;
     browser->media.platform.network_context = NULL;
     browser->media.platform.prepare_network = NULL;
+    process->text_input.idle = NULL;
+    process->text_input.idle_user = NULL;
     psp_page_dialog_set_app(NULL);
+    browser_engine_set_basic_history_style(browser->engine, NULL, NULL);
     return result;
 }
 
@@ -3132,6 +3184,9 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     PspAppFrameState frame;
     frame.ui_sample_us =
         (uint64_t) sceKernelGetSystemTimeWide();
+    psp_display_timer_update(&process->presentation.ui, frame.ui_sample_us,
+        browser->media.ui.playing && browser->media.ui.visible
+        && browser->media.have_frame && !browser->media.ui.audio_only);
     frame.replayed_press_us = 0;
     /* Every flag starts clear: the frame state lives on the stack, and
        focus_partial_presented was never reset, so whatever an earlier call
@@ -3901,6 +3956,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_loop_serve_lifecycle(
             break;
         if (lifecycle_action
                 == PSP_LIFECYCLE_ACTION_QUIESCE) {
+            psp_display_timer_reset();
             if (interactive->gamepad_capture.active) {
                 interactive->gamepad_capture.active = false;
                 interactive->gamepad_capture.chord_latched = false;
@@ -4559,7 +4615,13 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_finish_navigation(
             }
         }
         char ready_status[PSP_UI_STATUS_CAPACITY];
-        if (page_blocked != 0) {
+        ReaderDocumentAnalysis analysis;
+        if (process->presentation.ui.basic_mode
+            && browser_engine_reader_analysis(browser->engine, &analysis)
+            && analysis.script_shell) {
+            snprintf(ready_status, sizeof(ready_status), "%s",
+                psp_basic_view_toggle_status(true, &analysis));
+        } else if (page_blocked != 0) {
             snprintf(
                 ready_status, sizeof(ready_status),
                 page_blocked > 999u

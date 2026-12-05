@@ -259,6 +259,7 @@ struct NavigationLoad {
     bool client_hint_retried;
     bool client_hint_retry_pending;
     bool zero_body_retry_attempted;
+    bool suppress_streaming_preview;
     bool staging_released;
     unsigned char *staged_body;
     size_t staged_body_offset;
@@ -614,6 +615,7 @@ static bool navigation_load_initialize_document_stream(
     if (load == NULL || stream == NULL) return false;
     memset(stream, 0, sizeof(*stream));
     preview_policy_init(&stream->preview_policy);
+    stream->suppress_streaming_preview = load->suppress_streaming_preview;
     stream->session = load->session;
     stream->stylesheet_resources.budget = load->session->budget;
     stream->parser = &load->parser;
@@ -1216,6 +1218,14 @@ static NavigationLoad *navigation_load_begin_common(
     return load;
 }
 
+void navigation_load_prepare_basic_history(NavigationLoad *load)
+{
+    if (load == NULL) return;
+    load->suppress_streaming_preview = true;
+    if (load->document_stream != NULL)
+        load->document_stream->suppress_streaming_preview = true;
+}
+
 bool navigation_load_parser_script_time(const NavigationLoad *load,
                                        uint64_t *used_us,
                                        uint64_t *limit_us)
@@ -1603,6 +1613,13 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
     NavigationSession *candidate = load->candidate_session;
     bool built = true;
     if (candidate == NULL) {
+        if (load->document_stream != NULL) {
+            /* Request keys are normalized and omit fragments. An effective
+               target different from the saved document needs the full path. */
+            load->document_stream->basic_history_target =
+                load->suppress_streaming_preview
+                && strcmp(load->request_url, load->effective_url) == 0;
+        }
         /* The network response is complete before final parser scripts run.
            Update the retained navigation entry on the streaming realm now,
            so author code observes the same responseEnd a browser would. */
@@ -1805,6 +1822,8 @@ static void navigation_page_relocate_runtime_storage(
 {
     if (session == NULL) return;
     if (session->page.runtime != NULL) {
+        script_runtime_set_canvas_author_font_policy(session->page.runtime,
+            navigation_canvas_author_fonts_allowed, session);
         script_runtime_relocate_document_storage(
             session->page.runtime, &session->page.document);
         /* set_layout snapshots the stylesheet generations. Rebind every
@@ -1835,6 +1854,8 @@ static void navigation_page_relocate_runtime_storage(
     }
     for (size_t i = 0; i < session->page.frame_count; i++) {
         NavigationFrame *frame = &session->page.frames[i];
+        script_runtime_set_canvas_author_font_policy(frame->runtime,
+            navigation_canvas_author_fonts_allowed, session);
         script_runtime_relocate_document_storage(frame->runtime,
                                                  &frame->document);
         script_runtime_relocate_messaging_opaque(frame->runtime, session);
@@ -1909,10 +1930,12 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
     }
     if ((load->record_history
          && !history_push(session, load->commit_url,
-                          candidate->page.document.title))
+                          candidate->page.document.title,
+                          candidate->page.history_document_id))
         || (load->replace_history
             && !history_replace_current(session, load->commit_url,
-                                        candidate->page.document.title))) {
+                                        candidate->page.document.title,
+                                        candidate->page.history_document_id))) {
         if (hook_prepared) abort(hook_opaque);
         navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
                                   "history entry allocation failed");

@@ -413,6 +413,8 @@ bool psp_boot_config_validation_js_heap_detail(void);
    Same storage and lifetime as validation_js_heap_detail. Default 1 (on, the
    shipping behaviour). */
 bool psp_boot_config_validation_preconnect_disabled(void);
+/* Validation only: keep the keyboard's old wait-until-submit behavior. */
+bool psp_boot_config_validation_keyboard_warmup_disabled(void);
 /* Validation only: boot.cfg `validation_rule_tree_groups=0` files every
    shadow-tree <style> rule with the document's rules in the style rule
    index, as before the tree groups (TILEFINCH_RULE_INDEX_TREE_GROUPS=0),

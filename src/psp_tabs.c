@@ -19,15 +19,6 @@ bool psp_tabs_document_visible(const PspUiState *ui)
         && !psp_ui_screen_is_native_surface((PspUiScreen) ui->base_screen);
 }
 
-static const BrowserTabHistoryEntry *psp_tabs_target_entry(
-    const BrowserTabs *tabs)
-{
-    const BrowserTabSnapshot *tab = browser_tabs_active(tabs);
-    if (tab == NULL || tab->history_count == 0
-        || tab->history_index >= tab->history_count) return NULL;
-    return &tab->history[tab->history_index];
-}
-
 PspTabRequestResult psp_tabs_request(
     BrowserTabs *tabs, BrowserEngine *engine,
     bool capture_current_document,
@@ -101,13 +92,16 @@ PspTabRequestResult psp_tabs_request(
         return PSP_TAB_REQUEST_REFUSED;
     }
 
-    const BrowserTabHistoryEntry *entry = psp_tabs_target_entry(tabs);
-    if (entry == NULL || entry->url[0] == '\0') {
+    NavigationHistoryRecord records[BROWSER_TAB_HISTORY_LIMIT];
+    size_t current;
+    if (!browser_tab_history_records(browser_tabs_active(tabs), records, NULL, &current)) {
         if (added) (void) browser_tabs_remove(tabs, target);
         (void) browser_tabs_select(tabs, previous);
         return PSP_TAB_REQUEST_REFUSED;
     }
-    snprintf(destination, NAVIGATION_URL_LIMIT, "%s", entry->url);
+    const NavigationHistoryRecord *entry = &records[current];
+    snprintf(destination, NAVIGATION_URL_LIMIT, "%s",
+             entry->effective_url == NULL ? entry->url : entry->effective_url);
     *transition = (PspTabTransition) {
         .pending = true,
         .added_target = added,
@@ -116,10 +110,7 @@ PspTabRequestResult psp_tabs_request(
         .target_index = target,
         .close_after_success = close_after
     };
-    NavigationHistoryRecord records[BROWSER_TAB_HISTORY_LIMIT];
-    size_t current;
-    if (!browser_tab_history_records(browser_tabs_active(tabs), records, NULL, &current)
-        || !browser_engine_set_tab_restore(engine, &records[current])) {
+    if (!browser_engine_set_tab_restore(engine, entry)) {
         (void) psp_tabs_finish(tabs, engine, transition, false, false, NULL);
         return PSP_TAB_REQUEST_CAPTURE_FAILED;
     }
@@ -160,24 +151,17 @@ bool psp_tabs_finish(
     BrowserFrontendSnapshot snapshot = {0};
     (void) browser_engine_frontend_snapshot(engine, &snapshot);
     const NavigationSession *navigation = snapshot.navigation;
-    const char *url = navigation == NULL
-        ? NULL : navigation->page.document_url;
-    const char *title = navigation == NULL
-        ? NULL : navigation->page.document.title;
-    if (url == NULL || url[0] == '\0') {
-        const BrowserTabHistoryEntry *entry =
-            psp_tabs_target_entry(tabs);
-        url = entry == NULL ? NULL : entry->url;
-    }
-    if (title == NULL) title = "";
     const BrowserTabSnapshot *tab = browser_tabs_active(tabs);
     NavigationHistoryRecord records[BROWSER_TAB_HISTORY_LIMIT];
     size_t count = 0;
     size_t current = 0;
-    if (!browser_tabs_update_active_document(tabs, url, title)
-        || !browser_tab_history_records(tab, records, &count, &current)
-        || !browser_engine_replace_history(
-               engine, records, count, current)) {
+    bool restored = browser_tab_history_records(tab, records, &count, &current);
+    if (restored) {
+        if (navigation != NULL && navigation->page.document.title != NULL)
+            records[current].title = navigation->page.document.title;
+        restored = browser_engine_replace_history(engine, records, count, current);
+    }
+    if (!restored) {
         /*
          * The page commit is already authoritative. Do not leave the tab
          * controller wedged in a pending transition if the small history
@@ -193,11 +177,7 @@ bool psp_tabs_finish(
         memset(transition, 0, sizeof(*transition));
         return false;
     }
-    const BrowserTabHistoryEntry *entry =
-        &tab->history[tab->history_index];
-    (void) browser_engine_restore_view_with_identity(
-        engine, entry->scroll_y, entry->focus_kind, entry->focus_index,
-        entry->focus_identity);
+    (void) browser_engine_restore_tab_view(engine, &records[current]);
     if (transition->close_after_success != PSP_TAB_INDEX_NONE) {
         (void) browser_tabs_remove(
             tabs, transition->close_after_success);
@@ -233,7 +213,7 @@ bool psp_tabs_restore_startup(BrowserTabs *tabs, BrowserEngine *engine,
                               const char *path)
 {
     if (!browser_tabs_restore_session(tabs, path)) return false;
-    /* A redirect replaces the active entry only, just as a tab switch. */
+    /* Bind the restored request to the page it reached, as on a tab switch. */
     PspTabTransition transition = {
         .pending = true, .close_after_success = PSP_TAB_INDEX_NONE,
     };

@@ -168,6 +168,7 @@ static int test_boolean_record_compatibility(void)
                    "YTBANNER\t1\nYTBANNER\t0junk\n"
                    "SCRIPTCACHE\t1\nSCRIPTCACHE\t2\n"
                    "STORE\t0legacy\nRESUME\t1\nRESUME\t01\n"
+                   "SCREENTIMEOUT\t1\nSCREENTIMEOUT\t2junk\nSCREENTIMEOUT\t3\n"
                    "FUTURE\t1\n", file) >= 0
           && fclose(file) == 0 && seal_profile(path)
           && browser_profile_load(profile, path));
@@ -180,6 +181,7 @@ static int test_boolean_record_compatibility(void)
           && !browser_profile_youtube_channel_banners(profile)
           && browser_profile_keep_compiled_scripts(profile)
           && !browser_profile_site_storage_offers(profile)
+          && browser_profile_screen_timeout(profile) == BROWSER_SCREEN_TIMEOUT_SYSTEM
           && !browser_profile_save_playback_positions(profile));
     CHECK(remove(path) == 0);
     browser_profile_destroy(profile);
@@ -405,6 +407,7 @@ int main(void)
           && !browser_profile_persist_local_storage(profile)
           && browser_profile_tls_session_persistence(profile)
           && !browser_profile_save_diagnostic_reports(profile)
+          && browser_profile_screen_timeout(profile) == BROWSER_SCREEN_TIMEOUT_SMART
           && !browser_profile_wifi_diagnostics(profile)
           && browser_profile_youtube_topics(profile)
           && browser_profile_javascript_enabled(profile)
@@ -560,6 +563,10 @@ int main(void)
     CHECK(!browser_profile_rotate_hint_always(profile));
     browser_profile_set_rotate_hint_always(profile, true);
     CHECK(browser_profile_rotate_hint_always(profile));
+    CHECK(browser_profile_set_screen_timeout(profile, BROWSER_SCREEN_TIMEOUT_ALWAYS_ON)
+          && !browser_profile_set_screen_timeout(profile, BROWSER_SCREEN_TIMEOUT_MODE_COUNT));
+    CHECK(!browser_profile_page_arrow_keys(profile));
+    browser_profile_set_page_arrow_keys(profile, true);
     browser_profile_set_video_startup_buffering(profile, false);
     browser_profile_set_resume_offline_downloads(profile, true);
     browser_profile_set_text_entry_mode(
@@ -828,6 +835,8 @@ int main(void)
           && browser_profile_video_scaling(loaded)
                  == BROWSER_VIDEO_SCALING_SHARP
           && browser_profile_rotate_hint_always(loaded)
+          && browser_profile_screen_timeout(loaded) == BROWSER_SCREEN_TIMEOUT_ALWAYS_ON
+          && browser_profile_page_arrow_keys(loaded)
           && !browser_profile_video_startup_buffering(loaded)
           && browser_profile_resume_offline_downloads(loaded)
           && browser_profile_text_entry_mode(loaded)
@@ -938,6 +947,8 @@ int main(void)
           && browser_profile_history_enabled(legacy_loaded)
           && !browser_profile_restore_last_page(legacy_loaded)
           && !browser_profile_tab_hibernation_enabled(legacy_loaded)
+          && browser_profile_screen_timeout(legacy_loaded) == BROWSER_SCREEN_TIMEOUT_SMART
+          && !browser_profile_page_arrow_keys(legacy_loaded)
           && !browser_profile_custom_homepage_enabled(legacy_loaded)
           && !browser_profile_experimental_voice_input(legacy_loaded)
           && !browser_profile_adaptive_voice_memory(legacy_loaded)

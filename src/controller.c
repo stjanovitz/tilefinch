@@ -837,7 +837,7 @@ static void media_candidate_add_reference(
 /* The page's discovered candidate, then its best HLS reference when the
    winner is a direct MP4: a stream can offer a rendition the file lacks.
    Kept out of line so its second URL buffer lives only for the scan. */
-static TILEFINCH_OUT_OF_LINE void media_candidate_add_discovered(
+static TILEFINCH_OUT_OF_LINE bool media_candidate_add_discovered(
     MediaCandidateBuild *build, const PocDocument *document,
     lxb_dom_node_t *media)
 {
@@ -846,10 +846,12 @@ static TILEFINCH_OUT_OF_LINE void media_candidate_add_discovered(
     if (!media_discover_document_candidates(
             document, build->base, media, build->action->body,
             MEDIA_ACTION_SCRATCH, streaming, sizeof(streaming),
-            &discovery)) return;
+            &discovery)) return false;
+    if (discovery.kind == MEDIA_DISCOVERY_DRM) return true;
     media_candidate_add(build, strlen(build->action->body), discovery.kind);
     media_candidate_add_reference(
         build, streaming, strlen(streaming), MEDIA_DISCOVERY_HLS);
+    return false;
 }
 
 /* Nothing on the page plays, but it declares a player page: Play opens
@@ -950,6 +952,7 @@ static bool controller_build_media_action(
             &build, reference, length, MEDIA_DISCOVERY_NONE);
     }
     if (!audio_only) {
+        bool author_source = build.found;
         const PocDocument *document = &controller->navigation->page.document;
         const MediaDeclaredVideo *declared =
             media_declared_video_cached(document);
@@ -964,10 +967,17 @@ static bool controller_build_media_action(
         }
         /* The declared URL may itself be the discovered candidate; the
            list never repeats a URL. Skip the scan once the list is full. */
-        if (!build.found || media_candidates_count(
+        if ((!build.found || media_candidates_count(
                 build.packed, build.packed_length)
                 < MEDIA_CANDIDATE_ALTERNATE_LIMIT)
-            media_candidate_add_discovered(&build, document, media);
+            && media_candidate_add_discovered(&build, document, media)
+            && !author_source) {
+            controller_action_clear_body(action);
+            action->url[0] = '\0';
+            action->media_kind = MEDIA_DISCOVERY_DRM;
+            action->type = CONTROLLER_ACTION_MEDIA;
+            return true;
+        }
     }
     if (!build.found) {
         controller_action_clear_body(action);
@@ -2141,6 +2151,94 @@ static bool controller_visible_media_card(
     return false;
 }
 
+typedef struct {
+    size_t flat;
+    int x, y, height;
+} BasicFocusStop;
+
+static bool basic_focus_precedes(const BasicFocusStop *a, const BasicFocusStop *b)
+{
+    if (a->y != b->y) return a->y < b->y;
+    if (a->x != b->x) return a->x < b->x;
+    return a->flat < b->flat;
+}
+
+/* The simplified layout has no authored tab order. Interleave links and
+   controls by their displayed position instead of sending the reader
+   through every link before a visible search field or disclosure. No
+   second index or sorting allocation: scan the admitted regions once. */
+static bool controller_basic_focus_relative(BrowserController *controller,
+                                            bool forward)
+{
+    NavigationSession *nav = controller->navigation;
+    const LayoutDocument *layout = &nav->page.layout;
+    const NavigationEntry *entry = navigation_current(nav);
+    int top = entry == NULL ? 0 : entry->scroll_y;
+    int64_t bottom = (int64_t) top + controller->viewport_height;
+    bool adjusted = layout->fixed_count != 0 || layout->sticky_count != 0
+        || layout->scroll_container_count != 0;
+    lxb_dom_node_t *current = retained_focus_node(controller);
+    BasicFocusStop origin = {0};
+    bool have_origin = false;
+    if (current != NULL && resolve_focus_node(controller, current)) {
+        bool control = controller->focus_kind == CONTROLLER_FOCUS_CONTROL;
+        origin.flat = flat_focus(controller);
+        have_origin = focus_region_rect(controller, NULL, control,
+            controller->focus_index, true, &origin.x, &origin.y, NULL,
+            &origin.height) && origin.y < bottom
+            && (int64_t) origin.y + origin.height > top;
+    }
+    BasicFocusStop best = {.flat = SIZE_MAX};
+    unsigned best_band = 3u;
+    size_t count = layout->link_count + layout->control_count;
+    for (size_t flat = 0; flat < count; flat++) {
+        bool control = flat >= layout->link_count;
+        size_t index = control ? flat - layout->link_count : flat;
+        lxb_dom_node_t *node = flat_focus_node(layout, flat);
+        if (node == NULL || node == current) continue;
+        BasicFocusStop stop = {.flat = flat};
+        int width;
+        if (adjusted) {
+            if (!focus_region_rect(controller, NULL, control, index, true,
+                    &stop.x, &stop.y, &width, &stop.height)) continue;
+        } else if (control) {
+            const ControlRegion *r = &layout->controls[index];
+            stop.x = r->x; stop.y = r->y; stop.height = r->height; width = r->width;
+        } else {
+            const LinkRegion *r = &layout->links[index];
+            stop.x = r->x; stop.y = r->y; stop.height = r->height; width = r->width;
+        }
+        if (width <= 0 || stop.height <= 0) continue;
+        if (have_origin
+            && !(forward ? basic_focus_precedes(&origin, &stop)
+                         : basic_focus_precedes(&stop, &origin))) continue;
+        bool above = (int64_t) stop.y + stop.height <= top;
+        bool below = stop.y >= bottom;
+        unsigned band = have_origin || (!above && !below) ? 0u
+            : (forward ? below : above) ? 1u : 2u;
+        if (band > best_band) continue;
+        bool first = forward != (band == 2u);
+        if (band == best_band
+            && !(first ? basic_focus_precedes(&stop, &best)
+                       : basic_focus_precedes(&best, &stop))) continue;
+        if (!control && index != 0u && layout->links[index - 1u].node == node
+            && layout->links[index - 1u].width > 0
+            && layout->links[index - 1u].height > 0) continue;
+        bool indexed_control = false;
+        size_t indexed = 0;
+        if (!control && layout_focus_for_node(layout, node, &indexed_control, &indexed)
+            && !indexed_control && indexed != index
+            && layout->links[indexed].width > 0 && layout->links[indexed].height > 0)
+            continue;
+        best = stop;
+        best_band = band;
+    }
+    if (best.flat != SIZE_MAX) return select_flat_focus(controller, best.flat);
+    /* Do not wrap to the top of a long reading view. Request the rest of
+       a provisional layout only when the built prefix ran out of stops. */
+    return current != NULL && !nav->page.layout_provisional;
+}
+
 static bool controller_focus_relative(BrowserController *controller,
                                       bool forward)
 {
@@ -2152,6 +2250,8 @@ static bool controller_focus_relative(BrowserController *controller,
     if (!had_focus && forward
         && controller_visible_media_card(controller, &card))
         return select_flat_focus(controller, card);
+    if (controller->navigation->page.basic_presentation)
+        return controller_basic_focus_relative(controller, forward);
     bool resolved = !had_focus || resolve_focus_node(
         controller, retained_focus_node(controller));
     lxb_dom_node_t *current = had_focus
@@ -3513,6 +3613,75 @@ size_t controller_select_history_edited(lxb_dom_node_t *select, char *state,
     return controller_select_history_state(select, state, length, false, true);
 }
 
+static uint64_t controller_select_option_key(lxb_dom_node_t *option)
+{
+    size_t n = 0;
+    const char *value = document_attribute(option, "value", &n);
+    uint64_t key = UINT64_C(14695981039346656037);
+    if (value != NULL) {
+        if (n > 4096u) return 0;
+        for (size_t i = 0; i < n; i++)
+            key = (key ^ (unsigned char)value[i]) * UINT64_C(1099511628211);
+    } else {
+        /* Like form submission, option text is the value when the
+           attribute is absent. Do not distinguish its spelling here. */
+        size_t visited = 0, bytes = 0;
+        for (lxb_dom_node_t *at = option->first_child; at != NULL;
+             at = controller_next_node(at, option, true)) {
+            if (++visited > 128u) return 0;
+            const char *text = document_text_data(at, &n);
+            if (text == NULL) continue;
+            if (n > 4096u - bytes) return 0;
+            for (size_t i = 0; i < n; i++)
+                key = (key ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
+            bytes += n;
+        }
+    }
+    return key ? key : 1u;
+}
+
+uint64_t controller_select_history_choice(lxb_dom_node_t *select)
+{
+    if (!document_node_is_tag(select, LXB_TAG_SELECT)
+        || has_attribute(select, "multiple")) return 0;
+    lxb_dom_node_t *options[128];
+    size_t count = controller_select_options(select, options);
+    if (count == SIZE_MAX) return 0;
+    uint64_t choice = 0;
+    for (size_t at = 0; at < count; at++) {
+        if (!has_attribute(options[at], "data-tilefinch-option-selected")
+            || !controller_option_selected(options[at])) continue;
+        if (choice != 0) return 0;
+        choice = controller_select_option_key(options[at]);
+        if (choice == 0) return 0;
+    }
+    return choice;
+}
+
+size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice)
+{
+    if (!document_node_is_tag(select, LXB_TAG_SELECT) || choice == 0
+        || has_attribute(select, "multiple")) return 0;
+    lxb_dom_node_t *options[128];
+    size_t count = controller_select_options(select, options);
+    if (count == SIZE_MAX) return 0;
+    size_t match = SIZE_MAX;
+    for (size_t at = 0; at < count; at++) {
+        if (controller_select_option_key(options[at]) != choice) continue;
+        if (match != SIZE_MAX || node_effectively_disabled(options[at])) return 0;
+        match = at;
+    }
+    if (match == SIZE_MAX) return 0;
+    char state[128], previous[128];
+    bool changed = false;
+    for (size_t at = 0; at < count; at++) {
+        state[at] = at == match ? '1' : '0';
+        changed |= controller_option_selected(options[at]) != (at == match);
+    }
+    if (!changed) return 0;
+    return controller_select_apply(options, count, state, previous) ? count : SIZE_MAX;
+}
+
 static ControllerNativeDefaultResult controller_advance_select(
     BrowserController *controller, lxb_dom_node_t *select)
 {
@@ -4280,9 +4449,15 @@ static bool controller_activate_press(BrowserController *controller,
         && controller->focus_index < layout->link_count) {
         const LinkRegion *link = &layout->links[controller->focus_index];
         const NavigationEntry *current = navigation_current(navigation);
-        const char *resolution_base = navigation->page.resource_base_url[0]
-            != '\0' ? navigation->page.resource_base_url
-                     : (current == NULL ? NULL : current->url);
+        lxb_dom_node_t *node = link->node;
+        /* An engine shortcut is local even if the author's <base> points
+           to a different page or origin. Authored links still use <base>. */
+        bool native_skip = has_attribute(node, READER_BASIC_SKIP_MARKER)
+            && controller_node_in_native_basic_root(controller, node);
+        const char *resolution_base = !native_skip
+            && navigation->page.resource_base_url[0] != '\0'
+            ? navigation->page.resource_base_url
+            : (current == NULL ? NULL : current->url);
         /* An over-limit URL cannot be represented as a navigation target;
            copying a prefix would follow a different address. The click
            still reaches page handlers below. */
@@ -4290,13 +4465,13 @@ static bool controller_activate_press(BrowserController *controller,
         bool resolved = !oversized && current != NULL
             && fetch_resolve_url(resolution_base, link->url, action->url,
                                  sizeof(action->url));
+        if (native_skip && !resolved) return false;
         if (!resolved && !oversized) {
             size_t length = link->url_length;
             if (length >= sizeof(action->url)) length = sizeof(action->url) - 1;
             memcpy(action->url, link->url, length);
             action->url[length] = '\0';
         }
-        lxb_dom_node_t *node = link->node;
         bool javascript_reference = controller_javascript_reference(
             link->url, link->url_length);
         action->type = javascript_reference
@@ -4305,7 +4480,7 @@ static bool controller_activate_press(BrowserController *controller,
         else if (oversized) action->type = CONTROLLER_ACTION_NONE;
         action->prefer_native_media = has_attribute(
             node, "data-tilefinch-provider-media");
-        action->prefer_download = !javascript_reference
+        action->prefer_download = !native_skip && !javascript_reference
             && (file_download_url_candidate(action->url)
                 || (current != NULL && has_attribute(node, "download")
                     && file_download_url_supported(action->url)

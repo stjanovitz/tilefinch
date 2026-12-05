@@ -509,6 +509,14 @@ void style_parse_transform_translation(Stylesheet *sheet,
             }
             if (fabs(sx - sy) > 0.000001) return;
             a *= sx; b *= sx; c *= sy; d *= sy;
+        } else if (name_length == 6
+                   && (strncasecmp(name, "scalex", 6) == 0
+                       || strncasecmp(name, "scaley", 6) == 0)) {
+            /* An identity axis scale in a generated transform list
+               does not make its preceding translate unsupported. */
+            double scale = 0.0;
+            if (count != 1 || !transform_scale_number(parts[0], part_lengths[0], &scale)
+                || scale != 1.0) return;
         } else if ((name_length == 6
                     && strncasecmp(name, "rotate", 6) == 0)
                    || (name_length == 7
@@ -832,8 +840,16 @@ static bool parse_function_color(const char *value, uint32_t *color,
     bool oklch = strncmp(value, "oklch(", 6) == 0;
     bool oklab = strncmp(value, "oklab(", 6) == 0;
     bool lab = strncmp(value, "lab(", 4) == 0;
-    if (!(rgb || hsl || oklch || oklab || lab)) return false;
+    bool color_function = strncmp(value, "color(", 6) == 0;
+    if (!(rgb || hsl || oklch || oklab || lab || color_function)) return false;
     const char *cursor = strchr(value, '(') + 1;
+    if (color_function) {
+        while (isspace((unsigned char) *cursor)) cursor++;
+        if (strncmp(cursor, "display-p3", 10) != 0
+            || !isspace((unsigned char) cursor[10])) return false;
+        cursor += 10;
+        if (strchr(cursor, ',') != NULL) return false;
+    }
     double first = 0.0, second = 0.0, third = 0.0;
     bool first_percent = false, second_percent = false, third_percent = false;
     if (!parse_color_number(&cursor, &first, &first_percent)) return false;
@@ -849,17 +865,26 @@ static bool parse_function_color(const char *value, uint32_t *color,
         if (!parse_color_number(&cursor, &alpha_value, &alpha_percent)) {
             return false;
         }
-    } else if (*cursor != ')' && *cursor != '\0') {
+    } else if (!color_function && *cursor != ')' && *cursor != '\0') {
         if (!parse_color_number(&cursor, &alpha_value, &alpha_percent)) {
             return false;
         }
     }
     skip_color_separator(&cursor);
-    if (*cursor != ')') return false;
+    if (*cursor != ')' || (color_function && cursor[1] != '\0')) return false;
     if (alpha_percent) alpha_value /= 100.0;
     *alpha = (uint8_t) color_byte(alpha_value);
     double red = 0.0, green = 0.0, blue = 0.0;
-    if (rgb) {
+    if (color_function) {
+        /* CSS Color 4: linear Display P3 -> XYZ D65 -> linear sRGB.
+           Scanout is 8-bit sRGB; out-of-gamut channels are clipped. */
+        double r = srgb_to_linear(first_percent ? first / 100.0 : first);
+        double g = srgb_to_linear(second_percent ? second / 100.0 : second);
+        double b = srgb_to_linear(third_percent ? third / 100.0 : third);
+        red = linear_to_srgb(1.2249401763 * r - 0.2249401763 * g);
+        green = linear_to_srgb(-0.0420569547 * r + 1.0420569547 * g);
+        blue = linear_to_srgb(-0.0196375546 * r - 0.0786360456 * g + 1.0982736001 * b);
+    } else if (rgb) {
         red = first_percent ? first / 100.0 : first / 255.0;
         green = second_percent ? second / 100.0 : second / 255.0;
         blue = third_percent ? third / 100.0 : third / 255.0;

@@ -180,11 +180,13 @@ static void translate_flex_item(LayoutDocument *layout, const FlatItem *item,
    display:contents children, without laying out the entire row twice. */
 static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
                                   int target_height, unsigned depth,
-                                  bool flex_cross, bool definite_percent)
+                                  bool flex_cross, bool definite_percent,
+                                  bool column_growth)
 {
     const LayoutNodeBox *box = flex_item_box(context->layout, item);
     if (box == NULL || target_height < 0 || depth >= 16 ||
-        (!flex_cross && target_height <= box->height) ||
+        (target_height == box->height && column_growth) ||
+        (!flex_cross && !column_growth && target_height <= box->height) ||
         (target_height < box->height && !definite_percent)) return;
     if (flex_cross && !box->unresolved_descendant_height) {
         stretch_flex_item_cross(context, item, &item->style,
@@ -202,7 +204,7 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
     sized.height = target_height - (style.box_sizing_border_box ? 0 : edges);
     target_height = style_content_height(context->sheet, &sized, box->width,
                                          target_height) + edges;
-    if ((!flex_cross && target_height <= old_height)
+    if ((!flex_cross && !column_growth && target_height <= old_height)
         || (target_height < old_height && !definite_percent)) return;
     int old_content = old_height > edges ? old_height - edges : 0;
     int content = target_height > edges ? target_height - edges : 0;
@@ -220,6 +222,22 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
     if (box == NULL || box->height != target_height) {
         flex_order_plan_destroy(&order);
         return;
+    }
+    if (column_growth && style.has_height && style.height_percent
+        && layout_replaced_element_tag(item->node)) {
+        /* The replaced content is in the scrollable command range, which
+           the decoration stretch intentionally leaves alone. Its image
+           slot also needs the new CSS height; fit is applied at paint. */
+        LayoutDocument *layout = context->layout;
+        size_t end = box->scroll_command_end < layout->count
+            ? box->scroll_command_end : layout->count;
+        for (size_t i = box->scroll_command_start; i < end; i++) {
+            DrawCommand *command = &layout->commands[i];
+            if (command->type == DRAW_IMAGE && command->image != NULL
+                && command->image->node == item->node
+                && !command->image->is_background && !command->image->is_mask)
+                command->height = content;
+        }
     }
     bool reverse = style.flex_direction == FLEX_COLUMN_REVERSE;
     FlexItemIterator iterator;
@@ -259,7 +277,8 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             int height = style_content_height(context->sheet, &child.style,
                                               box->width, reference);
             stretch_definite_item(context, &child, height + child_edges,
-                                  depth + 1, flex_cross, flex_cross);
+                                  depth + 1, flex_cross, flex_cross || column_growth,
+                                  column_growth);
         } else if (positioned && !child.style.has_height
                    && child.style.has_top && child.style.has_bottom
                    && !child.anonymous_text && child.generated_pseudo == PSEUDO_NONE) {
@@ -271,16 +290,30 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             int height = padding_height - top - bottom
                 - child.style.margin.top - child.style.margin.bottom;
             stretch_definite_item(context, &child, height, depth + 1,
-                                  flex_cross, flex_cross);
+                                  flex_cross, flex_cross || column_growth,
+                                  column_growth);
         } else if (row && !child.style.out_of_flow && !child.style.has_height
                    && !child.style.margin_top_auto && !child.style.margin_bottom_auto
                    && flex_item_alignment(&style, &child.style) == ALIGN_STRETCH) {
             stretch_definite_item(context, &child, content
                 - child.style.margin.top - child.style.margin.bottom, depth + 1,
-                flex_cross, false);
+                flex_cross, false, column_growth);
         }
         child_box = flex_item_box(context->layout, &child);
         int added = child_box != NULL ? child_box->height - old_child_height : 0;
+        /* An absolutely positioned child of a flex box keeps its static
+           cross alignment when the box and its own percentages change. */
+        if (column_growth && positioned && row
+            && !child.style.has_top && !child.style.has_bottom) {
+            AlignItems alignment = flex_item_alignment(&style, &child.style);
+            int delta = content - old_content - added;
+            if (alignment == ALIGN_CENTER)
+                translate_flex_item(context->layout, &child, 0,
+                    (content - old_child_height - added) / 2
+                    - (old_content - old_child_height) / 2);
+            else if (alignment == ALIGN_END)
+                translate_flex_item(context->layout, &child, 0, delta);
+        }
         if (row && !child.style.out_of_flow && added != 0) {
             int old_outer = old_child_height + child.style.margin.top + child.style.margin.bottom;
             int before = content > old_outer ? content - old_outer : 0;
@@ -343,7 +376,7 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
 void layout_stretch_grid_item(LayoutContext *context, const FlatItem *item,
                               int target_height)
 {
-    stretch_definite_item(context, item, target_height, 0, false, false);
+    stretch_definite_item(context, item, target_height, 0, false, false, false);
 }
 
 /* A scroll container in a grid row that final fr sizing shrank takes the
@@ -466,13 +499,15 @@ bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
     return true;
 }
 
-int layout_fit_column_scroller(LayoutContext *context, lxb_dom_node_t *node,
+int layout_fit_column_grower(LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const FlexOrderPlan *order, int width, int height)
 {
     if (height <= 0 || style->flex_wrap) return 0;
     FlexItemIterator iterator;
     FlatItem item;
-    lxb_dom_node_t *scroller = NULL;
+    lxb_dom_node_t *grower = NULL;
+    bool expand_panel = false;
+    bool shrinkable_sibling = false;
     int used = 0, old_height = 0;
     size_t count = 0;
     flex_iterator_init(&iterator, context, node, style, order);
@@ -484,34 +519,47 @@ int layout_fit_column_scroller(LayoutContext *context, lxb_dom_node_t *node,
         used = layout_add_coordinate(used,
             box->height + item.style.margin.top + item.style.margin.bottom);
         if (item.style.flex_grow <= 0) {
-            if (item.style.has_height && item.style.flex_shrink > 0) return 0;
+            shrinkable_sibling |= item.style.has_height && item.style.flex_shrink > 0;
             continue;
         }
         /* Other flexible items require full main-axis distribution. This
            retained fast path has one flexible viewport and content-sized
            siblings, whose automatic minima remain at their measured sizes. */
-        if (scroller != NULL || item.anonymous_text
+        if (grower != NULL || item.anonymous_text
             || item.generated_pseudo != PSEUDO_NONE || item.style.has_height
             || item.style.min_height > 0
-            || item.style.max_height != STYLE_LENGTH_NONE
-            || !item.style.overflow_y_scroll || item.style.overflow_y_clip_only)
+            || item.style.max_height != STYLE_LENGTH_NONE)
             return 0;
-        scroller = item.node;
+        if (!item.style.overflow_y_scroll || item.style.overflow_y_clip_only) {
+            /* A single zero-basis panel can take the remaining height
+               after complex non-growing siblings have been measured.
+               Only grow here; never shrink retained panel content. */
+            if (style->flex_direction != FLEX_COLUMN
+                || item.style.flex_grow < 1000 || item.style.min_height_auto
+                || !item.style.has_flex_basis || item.style.flex_basis_percent
+                || item.style.flex_basis != 0) return 0;
+            expand_panel = true;
+        }
+        grower = item.node;
         old_height = box->height;
     }
-    if (scroller == NULL) return 0;
+    if (grower == NULL || (!expand_panel && shrinkable_sibling)) return 0;
     int target = layout_subtract_coordinate(height, used - old_height);
+    if (expand_panel && target <= old_height) return 0;
     int delta = 0;
     bool after = false;
     flex_iterator_init(&iterator, context, node, style, order);
     while (flex_iterator_next(&iterator, &item)) {
         if (item.style.out_of_flow || item.style.fixed_position) continue;
-        if (item.node == scroller) {
+        if (item.node == grower) {
             resolve_padding(context->sheet, &item.style, width);
             int edges = item.style.padding.top + item.style.padding.bottom
                 + item.style.border.top + item.style.border.bottom;
             if (target < edges) target = edges;
-            stretch_flex_item_cross(context, &item, &item.style, target, false);
+            if (expand_panel)
+                stretch_definite_item(context, &item, target, 0, false, false, true);
+            else
+                stretch_flex_item_cross(context, &item, &item.style, target, false);
             const LayoutNodeBox *box = flex_item_box(context->layout, &item);
             if (box == NULL) return 0;
             delta = box->height - old_height;
@@ -1922,7 +1970,7 @@ void align_flex_row_items(LayoutContext *context,
                                                 target_height, false);
                     else
                         stretch_definite_item(context, &item, target_height, 0,
-                                              true, false);
+                                              true, false, false);
                 }
                 placed++;
                 continue;

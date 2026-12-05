@@ -25,8 +25,43 @@ static bool commit_page(
         480, NULL, NULL, true);
 }
 
+static int test_history_alias_refusal(void)
+{
+    Budget budget;
+    budget_init(&budget, 1024u * 1024u);
+    static const char redirector[] = "https://tabs.test/start";
+    static const char saved[] = "https://tabs.test/article";
+    NavigationSession session = {.budget = &budget, .history_count = 1};
+    NavigationEntry entry = {.url = (char *)redirector, .basic_view = true,
+                             .scroll_y = 137, .history_document_id = 42};
+    entry.effective_url = budget_malloc(&budget, sizeof(saved));
+    CHECK(entry.effective_url != NULL);
+    memcpy(entry.effective_url, saved, sizeof(saved));
+    session.history = &entry;
+    session.page.loaded = true;
+    session.page.history_document_id = 43;
+    snprintf(session.page.document_url, sizeof(session.page.document_url), "%s#chapter", saved);
+    budget_inject_failure_after(&budget, 0);
+    navigation_bind_history_document(&session);
+    budget_clear_failure_injection(&budget);
+    CHECK(entry.view_detached && entry.effective_url == NULL && entry.history_document_id == 0
+          && entry.basic_view && entry.detached_scroll_y == 137
+          && !strcmp(navigation_entry_view_url(&entry), saved));
+    snprintf(session.page.document_url, sizeof(session.page.document_url), "%s", redirector);
+    navigation_bind_history_document(&session);
+    CHECK(entry.view_detached && !strcmp(navigation_entry_view_url(&entry), saved));
+    snprintf(session.page.document_url, sizeof(session.page.document_url), "%s", saved);
+    navigation_bind_history_document(&session);
+    CHECK(!entry.view_detached && !strcmp(navigation_entry_view_url(&entry), saved)
+          && entry.basic_view && entry.history_document_id == 43);
+    budget_free(&budget, entry.effective_url);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_history_alias_refusal() == 0);
     Budget budget;
     budget_init(&budget, 8u * 1024u * 1024u);
     budget_install_lexbor(&budget);
@@ -54,7 +89,8 @@ int main(void)
           && browser_tabs_count(tabs) == 1
           && browser_tabs_active_index(tabs) == 0
           && budget.allocation_count == allocations_before_tabs + 2u
-          && browser_tabs_owned_bytes() <= 72u * 1024u);
+          && browser_tabs_resident_bytes(tabs) < 12u * 1024u
+          && browser_tabs_owned_bytes() <= 152u * 1024u);
     const BrowserTabSnapshot *first = browser_tabs_active(tabs);
     CHECK(first != NULL
           && first->history_count == BROWSER_TAB_HISTORY_LIMIT
@@ -78,6 +114,40 @@ int main(void)
           && strcmp(browser_tabs_active(tabs)->history[3].url,
                     "https://tabs.test/5") == 0);
     navigation.history[5].url = valid_url;
+    /* Both the history request and the owning document survive a tab
+       round trip; transactional refusal leaves the previous snapshot. */
+    navigation.history[5].effective_url = "https://tabs.test/final";
+    navigation.history[5].basic_view = true;
+    NavigationHistoryRecord records[BROWSER_TAB_HISTORY_LIMIT];
+    budget_inject_failure_after(&budget, 0);
+    CHECK(!browser_tabs_capture_active(tabs, &navigation));
+    budget_clear_failure_injection(&budget);
+    CHECK(!first->history[3].basic_view && first->controls == NULL);
+    CHECK(browser_tabs_capture_active(tabs, &navigation)
+        && browser_tab_history_records(first, records, NULL, NULL)
+        && strcmp(first->history[3].url, "https://tabs.test/5") == 0
+        && !strcmp(records[3].effective_url, "https://tabs.test/final")
+        && first->history[3].basic_view && first->history[3].scroll_y == 73
+        && first->history[3].focus_identity == UINT64_C(1234567)
+        && strcmp(navigation.history[5].url, "https://tabs.test/5") == 0);
+    navigation.history[5].view_detached = true;
+    navigation.history[5].detached_view_url = "https://tabs.test/article";
+    navigation.history[5].detached_scroll_y = 92;
+    navigation.history[5].control_count = 1u;
+    CHECK(browser_tabs_capture_active(tabs, &navigation)
+        && browser_tab_history_records(first, records, NULL, NULL)
+        && !strcmp(records[3].url, "https://tabs.test/5")
+        && !strcmp(records[3].effective_url, "https://tabs.test/final")
+        && !strcmp(navigation_record_view_url(&records[3]), "https://tabs.test/article")
+        && records[3].view_detached && records[3].detached_scroll_y == 92
+        && records[3].basic_view && records[3].focus_identity == UINT64_C(1234567)
+        && records[3].control_count == 1u);
+    navigation.history[5].view_detached = false;
+    navigation.history[5].detached_view_url = NULL;
+    navigation.history[5].control_count = 0;
+    navigation.history[5].effective_url = NULL;
+    navigation.history[5].basic_view = false;
+    CHECK(browser_tabs_capture_active(tabs, &navigation));
     CHECK(strcmp(browser_tabs_active_find_query(tabs), "") == 0
           && browser_tabs_set_active_find_query(tabs, "portable console")
           && strcmp(browser_tabs_active_find_query(tabs),
@@ -275,7 +345,6 @@ int main(void)
                  ->history[browser_tabs_active(tabs)->history_index]
                  .title[NAVIGATION_TITLE_LIMIT - 1u] == '\0');
 
-    NavigationHistoryRecord records[BROWSER_TAB_HISTORY_LIMIT];
     size_t count = 0;
     size_t current = 0;
     CHECK(browser_tab_history_records(

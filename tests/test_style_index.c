@@ -5415,6 +5415,75 @@ static int test_attribute_candidates(void)
     return 0;
 }
 
+static int test_required_attribute_filter(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] =
+        "<section data-outer><p id=none data-unrelated='off'></p>"
+        "<p id=match DATA-MODE=active class='first ready' data-inner>"
+        "<p id=case data-mode=ACTIVE><p id=empty title>"
+        "<p id=wide aa ab ac ad ae af ag ah ai aj ak al am an ao ap data-mode=active>"
+        "<svg><rect id=foreign data-mode=active></rect></svg></section>";
+    PocDocument document = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    char css[16384];
+    size_t used = 0;
+    for (unsigned i = 0; i < 160u; i++) {
+        int n = snprintf(css + used, sizeof(css) - used,
+            "[data-feature-%u='on']{color:red}", i);
+        CHECK(n > 0 && (size_t) n < sizeof(css) - used);
+        used += (size_t) n;
+    }
+    static const char tail[] =
+        "[DATA-MODE='active']{color:#123456}"
+        "[data-mode='active' i]{font-weight:700}"
+        "[title='']{height:12px}"
+        "[class~=ready]:not([disabled]){padding-left:17px}"
+        "[data-outer] > [data-inner]{width:43px}"
+        "[data-mode]::before{content:'mark'}"
+        ":is([data-absent],#none){margin-top:11px}";
+    CHECK(sizeof(tail) <= sizeof(css) - used);
+    memcpy(css + used, tail, sizeof(tail));
+    used += sizeof(tail) - 1u;
+
+    Stylesheet fast = {0}, exact = {0};
+    CHECK(stylesheet_build(&fast, &budget, &document, 480)
+          && stylesheet_add_css(&fast, css, used));
+    CHECK(setenv("TILEFINCH_DISABLE_STYLE_RULE_FILTER", "1", 1) == 0);
+    bool built = stylesheet_build(&exact, &budget, &document, 480)
+        && stylesheet_add_css(&exact, css, used);
+    CHECK(unsetenv("TILEFINCH_DISABLE_STYLE_RULE_FILTER") == 0 && built);
+    static const char *const ids[] = {"none", "match", "case", "empty", "wide", "foreign"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        lxb_dom_node_t *node = find_id(lxb_dom_interface_node(document.html), ids[i]);
+        CHECK(node != NULL);
+        uint64_t before = fast.rule_compound_filter_rejections;
+        ComputedStyle a = style_for_node(&fast, node, NULL);
+        ComputedStyle b = style_for_node(&exact, node, NULL);
+        CHECK(equivalent(&fast, &a, &exact, &b) && a.width == b.width
+              && a.height == b.height && a.margin.top == b.margin.top
+              && computed_style_font_weight(&a) == computed_style_font_weight(&b));
+        ComputedStyle pa = style_for_pseudo(&fast, node, PSEUDO_BEFORE, &a);
+        ComputedStyle pb = style_for_pseudo(&exact, node, PSEUDO_BEFORE, &b);
+        CHECK(equivalent(&fast, &pa, &exact, &pb)
+              && pa.generated_content == pb.generated_content
+              && pa.generated_text_length == pb.generated_text_length);
+        if (i == 0) CHECK(fast.rule_compound_filter_rejections - before >= 150u);
+        if (i == 1) CHECK(a.color == 0x123456 && a.padding.left == 17
+                          && a.width == 43 && pa.generated_content);
+        if (i == 2) CHECK(a.color != 0x123456 && computed_style_font_weight(&a) == 700);
+        if (i == 3) CHECK(a.height == 12);
+        if (i == 4) CHECK(a.color == 0x123456); /* over the fast attr-walk bound */
+    }
+    stylesheet_destroy(&exact);
+    stylesheet_destroy(&fast);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_functional_selector_keys(void)
 {
     Budget budget;
@@ -9472,7 +9541,7 @@ int main(int argc, char **argv)
     CHECK(test_flat_and_nested_declaration_spans() == 0);
     CHECK(test_paired_focus_respects_relative_search_limit() == 0);
     if (argc == 2 && strcmp(argv[1], "--attribute-candidates-only") == 0)
-        return test_attribute_candidates();
+        return test_attribute_candidates() || test_required_attribute_filter();
     if (argc == 2 && strcmp(argv[1], "--modern-lookups-only") == 0)
         return test_modern_properties_skip_impossible_lookups();
     if (argc == 2 && strcmp(argv[1], "--letter-spacing-only") == 0)
@@ -9682,6 +9751,7 @@ int main(int argc, char **argv)
     CHECK(test_full_selector_class_token_reuse() == 0);
     CHECK(test_functional_selector_keys() == 0);
     CHECK(test_attribute_candidates() == 0);
+    CHECK(test_required_attribute_filter() == 0);
     CHECK(test_deferred_font_basis() == 0);
     CHECK(test_retained_retirement_probe_holes() == 0);
     CHECK(test_retained_mixed_importance_append() == 0);

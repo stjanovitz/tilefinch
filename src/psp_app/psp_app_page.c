@@ -4,10 +4,10 @@
  */
 #include "psp_app_internal.h"
 
-bool psp_set_presentation_css(
+static bool psp_set_presentation_css_mode(
     BrowserEngine *engine, const PspUiState *ui,
     const BrowserProfile *profile, bool reader_mode,
-    const char *url, unsigned font_percent, bool relayout)
+    const char *url, unsigned font_percent, bool relayout, bool basic)
 {
     /* The Reader/Basic sheet may use its whole limit (the generic
        content-shape sheet is 7.7 KiB), and the cosmetic and cookie-notice
@@ -74,10 +74,21 @@ bool psp_set_presentation_css(
     unsigned zoom = reader_mode || !viewport_page_zoom_valid(
                         ui->page_zoom_percent)
         ? VIEWPORT_PAGE_ZOOM_DEFAULT : ui->page_zoom_percent;
+    if (relayout && basic)
+        return browser_engine_apply_basic_presentation(engine, css, length);
     return relayout
         ? browser_engine_apply_presentation(engine, css, length, zoom)
         : browser_engine_set_user_css(engine, css, length)
               && browser_engine_set_page_zoom(engine, zoom);
+}
+
+bool psp_set_presentation_css(
+    BrowserEngine *engine, const PspUiState *ui,
+    const BrowserProfile *profile, bool reader_mode,
+    const char *url, unsigned font_percent, bool relayout)
+{
+    return psp_set_presentation_css_mode(engine, ui, profile, reader_mode,
+        url, font_percent, relayout, reader_mode && ui->basic_mode);
 }
 
 void psp_leave_reader_for_navigation(
@@ -104,8 +115,9 @@ bool psp_app_set_basic_view(PspApp *app, const char *url, bool enable,
     BrowserProfile *profile = app->browser->profile;
     PspUiState *ui = &app->process->presentation.ui;
     unsigned percent = browser_profile_page_font_percent(profile);
-    if (!psp_set_presentation_css(engine, ui, profile, enable, url, percent,
-                                  true)) {
+    if (enable && !browser_engine_prepare_basic_view(engine, NULL)) return false;
+    if (!psp_set_presentation_css_mode(engine, ui, profile, enable, url, percent,
+                                      true, enable)) {
         printf("tilefinch-basic-view: enable=%d css-refused error=\"%s\"\n",
                enable ? 1 : 0, browser_engine_last_error(engine));
         return false;
@@ -126,6 +138,15 @@ bool psp_app_set_basic_view(PspApp *app, const char *url, bool enable,
     if (controller != NULL) (void) controller_rebind_focus(controller);
     if (page_dirty != NULL) *page_dirty = true;
     return true;
+}
+
+bool psp_app_restore_basic_history_style(
+    BrowserEngine *engine, const char *url, void *opaque)
+{
+    const PspApp *app = opaque;
+    const BrowserProfile *profile = app->browser->profile;
+    return psp_set_presentation_css_mode(engine, &app->process->presentation.ui,
+        profile, true, url, browser_profile_page_font_percent(profile), true, true);
 }
 
 bool psp_reader_navigation_prepare(

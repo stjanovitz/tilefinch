@@ -1365,6 +1365,68 @@ static int test_lazy_module_leaves_page_classes_alone(void)
     return 0;
 }
 
+static JSValue warm_ensure_callback(JSContext *context, JSValueConst self,
+                                    int argc, JSValueConst *argv)
+{
+    (void) self;
+    (void) argc;
+    (void) argv;
+    return JS_NewInt32(context, 73);
+}
+
+/* Reading dimensions on temporary canvases repeatedly reaches the lazy
+   ensure even after Canvas is installed. No new interfaces can have been
+   defined by a warm check without a callback. */
+static int test_warm_lazy_ensure_has_no_allocation(void)
+{
+    ModuleFixture fixture;
+    CHECK(script_page_fixture_open(&fixture, "<script></script>", 0));
+    ScriptResult result;
+    ScriptRuntime *runtime = script_runtime_create_configured(
+        &fixture.document, &fixture.budget, 8u * MIB, 8000,
+        "https://mod.test/", &fixture.options, &result);
+    CHECK(runtime != NULL && result.success);
+    JSContext *context = runtime->context;
+    JSPropertyDescriptor descriptor;
+    JSAtom name = JS_NewAtom(context, "__tilefinchEnsureCanvasBootstrap");
+    CHECK(name != JS_ATOM_NULL
+          && JS_GetBrowserGlobalProperty(context, &descriptor, name) == 1);
+    CHECK(JS_IsFunction(context, descriptor.value));
+    JS_FreeAtom(context, name);
+    JS_FreeValue(context, descriptor.getter);
+    JS_FreeValue(context, descriptor.setter);
+    size_t loads = runtime->result.bootstrap_lazy_module_loads;
+    JSValue initialized = JS_Call(
+        context, descriptor.value, JS_UNDEFINED, 0, NULL);
+    CHECK(JS_IsBool(initialized) && JS_ToBool(context, initialized) == 1);
+    JS_FreeValue(context, initialized);
+    CHECK(runtime->result.bootstrap_lazy_module_loads == loads + 1u);
+
+    BudgetQuickJSActivity before, after;
+    budget_quickjs_pool_activity(runtime->quickjs_pool, &before);
+    for (size_t i = 0; i < 8u; i++) {
+        JSValue ready = JS_Call(context, descriptor.value, JS_UNDEFINED, 0, NULL);
+        CHECK(JS_IsBool(ready) && JS_ToBool(context, ready) == 1);
+        JS_FreeValue(context, ready);
+    }
+    budget_quickjs_pool_activity(runtime->quickjs_pool, &after);
+    CHECK(after.allocation_calls == before.allocation_calls
+          && after.reallocation_calls == before.reallocation_calls);
+
+    JSValue callback = JS_NewCFunction(context, warm_ensure_callback, "test", 0);
+    CHECK(!JS_IsException(callback));
+    JSValue value = JS_Call(context, descriptor.value, JS_UNDEFINED, 1, &callback);
+    int32_t returned = 0;
+    CHECK(JS_ToInt32(context, &returned, value) == 0 && returned == 73);
+    JS_FreeValue(context, value);
+    JS_FreeValue(context, callback);
+    JS_FreeValue(context, descriptor.value);
+    CHECK(runtime->result.bootstrap_lazy_module_loads == loads + 1u);
+    script_runtime_destroy(runtime);
+    CHECK(fixture_close(&fixture));
+    return 0;
+}
+
 int main(void)
 {
     /* The persistent-tier tests use fixed directory names relative to the
@@ -1395,6 +1457,8 @@ int main(void)
     puts("module bytecode cache: PASS");
     CHECK(test_lazy_module_leaves_page_classes_alone() == 0);
     puts("lazy modules leave page classes alone: PASS");
+    CHECK(test_warm_lazy_ensure_has_no_allocation() == 0);
+    puts("warm lazy ensure is allocation-free: PASS");
     /* The persistent tier, modules included: test_script_disk_cache.c. */
     CHECK(test_classic_script_dynamic_import() == 0);
     puts("classic script dynamic import: PASS");

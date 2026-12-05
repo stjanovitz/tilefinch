@@ -21,8 +21,12 @@ typedef struct {
     int scroll_y;
     int focus_kind;
     size_t focus_index;
-    /* RAM-only; hibernation/session files deliberately omit this hint. */
+    /* RAM-only; hibernation/session files deliberately omit these hints. */
     uint64_t focus_identity;
+    bool basic_view;
+    bool basic_focus_visible;
+    bool view_detached;
+    int detached_scroll_y;
 } BrowserTabHistoryEntry;
 
 typedef struct BrowserTabControls BrowserTabControls;
@@ -31,7 +35,7 @@ typedef struct {
     BrowserTabHistoryEntry history[BROWSER_TAB_HISTORY_LIMIT];
     size_t history_count;
     size_t history_index;
-    /* Optional budgeted, RAM-only form history. */
+    /* Optional budgeted, RAM-only controls and redirect aliases. */
     BrowserTabControls *controls;
 } BrowserTabSnapshot;
 

@@ -11,6 +11,8 @@
      without reserved hooks takes plain globals). */
   const publish = claimHooks?.()
     || ((name, value) => { globalThis[name] = value; });
+  const { FinalizationRegistry, registerFinalizer, unregisterFinalizer } =
+    publish.bitmapFinalization ?? { __proto__: null };
   /* Origin-clean authority, and every pixel that is not origin-clean, is
      native (DomBridge.canvas_taints). The host installs these bridges only
      while this module is evaluated: capture them before anything else runs,
@@ -20,12 +22,16 @@
   const canvasLimit = globalThis.__tilefinchCanvasConfiguredLimit,
     nativeSurface = globalThis.__tilefinchCanvasNativeSurface,
     bitmapSurface = globalThis.__tilefinchCanvasBitmapSurface,
+    bitmapImage = globalThis.__tilefinchCanvasBitmapImage,
+    rasterBitmap = globalThis.__tilefinchCanvasRasterBitmap,
     rasterPattern = globalThis.__tilefinchCanvasRasterPattern,
     originCleanNative = globalThis.__tilefinchCanvasOriginClean,
     pngChecksum = globalThis.__tilefinchCanvasPngChecksum;
   delete globalThis.__tilefinchCanvasConfiguredLimit;
   delete globalThis.__tilefinchCanvasNativeSurface;
   delete globalThis.__tilefinchCanvasBitmapSurface;
+  delete globalThis.__tilefinchCanvasBitmapImage;
+  delete globalThis.__tilefinchCanvasRasterBitmap;
   delete globalThis.__tilefinchCanvasRasterPattern;
   delete globalThis.__tilefinchCanvasOriginClean;
   delete globalThis.__tilefinchCanvasPngChecksum;
@@ -96,18 +102,20 @@
     states = new WeakMap(),
     contexts = new WeakMap(),
     contextKinds = new WeakMap(),
-    imageBitmapByteLimit = 1024 * 1024,
-    imageBitmapCountLimit = 8,
+    imageBitmapByteLimit = 4 * 1024 * 1024,
+    imageBitmapMaxBytes = 2 * 1024 * 1024,
+    imageBitmapCountLimit = 16,
     imageBitmapState = { bytes: 0, count: 0 },
-    imageBitmapStates = new WeakMap(),
+    imageBitmapStates = globalThis.__tilefinchCreatePrivateWeakMap(),
     imageBitmapConstructorKey = {},
+    releaseImageBitmap = (storage) => {
+      imageBitmapState.count--;
+      if (--storage.references !== 0) return;
+      imageBitmapState.bytes -= storage.bytes;
+      if (storage.surface) bitmapSurface(storage.surface);
+    },
     imageBitmapFinalizer = typeof FinalizationRegistry === "function"
-      ? new FinalizationRegistry((held) => {
-          imageBitmapState.bytes = Math.max(
-            0, imageBitmapState.bytes - held.bytes);
-          imageBitmapState.count = Math.max(0, imageBitmapState.count - 1);
-          if (held.surface) bitmapSurface(held.surface);
-        }) : null,
+      ? new FinalizationRegistry(releaseImageBitmap) : null,
     pendingCommits = [],
     //#if TEST_PROBES
     /* Batching counters for host tests (published below). */
@@ -119,6 +127,16 @@
       imageRasters: 0,
       imageCommands: 0,
       imageBatches: 0,
+      imageDispatchDirect: 0,
+      referenceImageDispatch: false,
+      referenceImageArguments: false,
+      imageArgumentsDirect: 0,
+      imageArgumentsProfile: null,
+      referenceImageSource: false,
+      imageSourceDirect: 0,
+      referenceImagePacking: false,
+      imagePackingDirect: 0,
+      imagePackingProfile: null,
       paintCommands: 0,
       paintBatches: 0,
       clippedCommands: 0,
@@ -161,22 +179,66 @@
     },
     flushImageCommands = (state) => {
       if (!flushPaintCommands(state)) return false;
-      const target = state.imageCommands.length ? surfaceTarget(state) : null;
+      const commands = state.imageCommands, count = commands.length,
+        target = count ? surfaceTarget(state) : null;
       if (!target) return true;
-      const sources = [],
-        serialized = new Float64Array(state.imageCommands.length * 24);
+      //#if TEST_PROBES
+      const packing = canvasDiagnostics.imagePackingProfile,
+        start = packing ? performance.now() : 0;
+      //#endif
+      const sources = [], serialized = new Float64Array(count * 24);
       let at = 0;
-      for (const command of state.imageCommands) {
-        const sourceIndex = sources.length;
-        sources.push(command.source);
-        for (const value of [
-          sourceIndex, command.sourceWidth, command.sourceHeight,
-          command.sx, command.sy, command.sw, command.sh,
-          command.dx, command.dy, command.dw, command.dh,
-          command.smooth ? 1 : 0, command.globalAlpha, command.operation,
-          ...command.transform, ...command.clip,
-        ]) serialized[at++] = value;
+      //#if TEST_PROBES
+      if (canvasDiagnostics.referenceImagePacking) {
+        for (const command of commands) {
+          const sourceIndex = sources.length;
+          sources.push(command.source);
+          for (const value of [
+            sourceIndex, command.sourceWidth, command.sourceHeight,
+            command.sx, command.sy, command.sw, command.sh,
+            command.dx, command.dy, command.dw, command.dh,
+            command.smooth ? 1 : 0, command.globalAlpha, command.operation,
+            ...command.transform, ...command.clip,
+          ]) serialized[at++] = value;
+        }
+      } else
+      //#endif
+      {
+        /* Write the native packet directly. Retain its exact length and
+           keep it local to this flush; no reusable shared scratch to alias
+           a nested flush, and no short-lived list per command. */
+        for (let i = 0; i < count; i++) {
+          const command = commands[i], transform = command.transform,
+            clip = command.clip;
+          sources[i] = command.source;
+          serialized[at++] = i;
+          serialized[at++] = command.sourceWidth;
+          serialized[at++] = command.sourceHeight;
+          serialized[at++] = command.sx;
+          serialized[at++] = command.sy;
+          serialized[at++] = command.sw;
+          serialized[at++] = command.sh;
+          serialized[at++] = command.dx;
+          serialized[at++] = command.dy;
+          serialized[at++] = command.dw;
+          serialized[at++] = command.dh;
+          serialized[at++] = command.smooth ? 1 : 0;
+          serialized[at++] = command.globalAlpha;
+          serialized[at++] = command.operation;
+          for (let j = 0; j < 6; j++) serialized[at++] = transform[j];
+          for (let j = 0; j < 4; j++) serialized[at++] = clip[j];
+        }
+        //#if TEST_PROBES
+        canvasDiagnostics.imagePackingDirect += count;
+        //#endif
       }
+      //#if TEST_PROBES
+      if (packing) {
+        packing.ms += performance.now() - start;
+        packing.batches++;
+        packing.commands += count;
+      }
+      //#endif
       const outcome = Number(__tilefinchCanvasRasterImageBatch(
         target, state.width, state.height, sources, serialized,
       ));
@@ -750,6 +812,36 @@
       bottom = Math.min(state.clipRect[3], Math.ceil(bottom + padding));
       return right > left && bottom > top ? { left, top, right, bottom } : null;
     },
+    imageDamage = (state, x, y, w, h) => {
+      const m = state.transform;
+      //#if TEST_PROBES
+      if (!canvasDiagnostics.referenceImageDispatch)
+      //#endif
+      if (m[1] === 0 && m[2] === 0) {
+        const x0 = m[0] * x + m[4], x1 = m[0] * (x + w) + m[4],
+          y0 = m[3] * y + m[5], y1 = m[3] * (y + h) + m[5];
+        if (Number.isFinite(x0) && Number.isFinite(x1) &&
+            Number.isFinite(y0) && Number.isFinite(y1)) {
+          //#if TEST_PROBES
+          canvasDiagnostics.imageDispatchDirect++;
+          //#endif
+          if (replacesClip(state)) return paintDamage(state, null);
+          /* Two transformed edges per axis suffice, including for a
+             negative extent/scale. Keep the generic bounds' padding and
+             initial surface extrema so the published damage stays exact. */
+          const clip = state.clipRect,
+            left = Math.max(clip[0], Math.floor(Math.min(state.width, x0, x1) - 1)),
+            top = Math.max(clip[1], Math.floor(Math.min(state.height, y0, y1) - 1)),
+            right = Math.min(clip[2], Math.ceil(Math.max(0, x0, x1) + 1)),
+            bottom = Math.min(clip[3], Math.ceil(Math.max(0, y0, y1) + 1));
+          return right > left && bottom > top ? { left, top, right, bottom } : null;
+        }
+      }
+      return paintDamage(state, canvasDirtyBounds(state, [[
+        transformPoint(state, x, y), transformPoint(state, x + w, y),
+        transformPoint(state, x + w, y + h), transformPoint(state, x, y + h),
+      ]], 1));
+    },
     serializedClips = (state) => {
       let count = 1;
       const paths = [];
@@ -784,18 +876,19 @@
       if (inverse) output.set(inverse, at);
       return output;
     },
-    canvasFontSpec = (font) => {
+    canvasFontSpec = (font, canvas) => {
       const text = String(font),
         sizeMatch = /(?:^|\s)([1-9][0-9]*(?:\.[0-9]+)?)px(?:\s|\/|$)/.exec(text),
-        lower = text.toLowerCase();
+        lower = text.toLowerCase(),
+        author = globalThis.__tilefinchCanvasAuthorFontMatch?.(canvas?.ownerDocument, text);
       return {
         size: Math.max(1, Math.min(256, Math.round(sizeMatch ? Number(sizeMatch[1]) : 10))),
-        family: /\bmonospace\b/.test(lower)
+        family: author?.face ?? (/\bmonospace\b/.test(lower)
           ? 2
           : /\bsans-serif\b/.test(lower)
             ? 0
-            : /\bserif\b/.test(lower) ? 1 : 0,
-        bold: /\b(?:bold|[6-9]00)\b/.test(lower),
+            : /\bserif\b/.test(lower) ? 1 : 0),
+        bold: author?.weight ?? /\b(?:bold|[6-9]00)\b/.test(lower),
         italic: /\b(?:italic|oblique)\b/.test(lower),
       };
     },
@@ -1834,17 +1927,22 @@
   class ImageBitmap {
     /* A clean bitmap keeps script pixels; an unclean one only `surface`,
        the id of its native store. */
-    constructor(key, width, height, pixels, originClean, surface = 0) {
+    constructor(key, width, height, pixels, originClean, surface = 0, storage = null,
+                premultiplyUpload = true) {
       if (key !== imageBitmapConstructorKey)
         throw new TypeError("Illegal constructor");
-      const state = { width, height, pixels, surface,
-        originClean: originClean !== false, bytes: width * height * 4,
+      if (!storage) {
+        storage = { __proto__: null, bytes: width * height * 4, surface, references: 0 };
+        imageBitmapState.bytes += storage.bytes;
+      }
+      storage.references++;
+      const state = { __proto__: null, width, height, pixels, surface, storage,
+        originClean: originClean !== false, premultiplyUpload,
         closed: false, finalizerToken: {} };
       imageBitmapStates.set(this, state);
-      imageBitmapState.bytes += state.bytes;
       imageBitmapState.count++;
-      imageBitmapFinalizer?.register(this,
-        { bytes: state.bytes, surface }, state.finalizerToken);
+      if (imageBitmapFinalizer)
+        registerFinalizer(imageBitmapFinalizer, this, storage, state.finalizerToken);
     }
     get width() { return imageBitmapStates.get(this)?.width || 0; }
     get height() { return imageBitmapStates.get(this)?.height || 0; }
@@ -1852,12 +1950,11 @@
       const state = imageBitmapStates.get(this);
       if (!state || state.closed) return;
       state.closed = true;
-      imageBitmapFinalizer?.unregister(state.finalizerToken);
-      imageBitmapState.bytes -= state.bytes;
-      imageBitmapState.count--;
-      state.bytes = 0;
+      if (imageBitmapFinalizer)
+        unregisterFinalizer(imageBitmapFinalizer, state.finalizerToken);
+      releaseImageBitmap(state.storage);
+      state.storage = null;
       state.pixels = null;
-      if (state.surface) bitmapSurface(state.surface);
       state.surface = 0;
       state.width = 0;
       state.height = 0;
@@ -1878,7 +1975,7 @@
         const state = liveBitmapState(source);
         return { width: state.width, height: state.height,
           pixels: state.pixels || state.surface,
-          originClean: state.originClean };
+          originClean: state.originClean, storage: state.storage };
       }
       if (source instanceof ImageData)
         return { width: source.width, height: source.height,
@@ -1898,13 +1995,11 @@
       }
       if (typeof HTMLImageElement === "function" &&
           source instanceof HTMLImageElement) {
-        const image = __tilefinchCanvasImageSource(source.__handle);
+        const handle = source.__handle, image = bitmapImage(handle, false);
         if (!image) return null;
         const clean = image.sameOrigin === true;
         return { width: Number(image.width), height: Number(image.height),
-          pixels: clean ? new Uint8ClampedArray(image.pixels)
-            : source.__handle,
-          originClean: clean };
+          handle, pixels: clean ? null : handle, originClean: clean };
       }
       throw new TypeError("Unsupported ImageBitmap source");
     },
@@ -1919,6 +2014,11 @@
         options ||= {};
       } else if (args.length !== 0)
         throw new TypeError("Invalid createImageBitmap arguments");
+      const rawAlpha = options.premultiplyAlpha;
+      const alpha = rawAlpha === undefined ? "default" : String(rawAlpha);
+      if (alpha !== "default" && alpha !== "none" && alpha !== "premultiply")
+        throw new TypeError("Invalid bitmap premultiplyAlpha");
+      const premultiplyUpload = alpha !== "none";
       [sx, sy, sw, sh] = [sx, sy, sw, sh].map(Number);
       if (![sx, sy, sw, sh].every(Number.isFinite) || sw === 0 || sh === 0)
         throw new DOMException("Invalid bitmap crop", "IndexSizeError");
@@ -1937,12 +2037,42 @@
         throw new DOMException("Invalid bitmap size", "InvalidStateError");
       width = Math.trunc(width); height = Math.trunc(height);
       const bytes = width * height * 4;
-      if (!Number.isSafeInteger(bytes) || bytes > pixelByteLimit ||
-          imageBitmapState.count >= imageBitmapCountLimit ||
-          bytes > imageBitmapByteLimit - imageBitmapState.bytes)
-        throw new DOMException("ImageBitmap budget exceeded", "QuotaExceededError");
+      if (!Number.isSafeInteger(bytes) || width < 1 || height < 1 ||
+          bytes > imageBitmapMaxBytes)
+        throw new DOMException("ImageBitmap dimensions exceed the limit", "QuotaExceededError");
+      if (imageBitmapState.count >= imageBitmapCountLimit)
+        throw new DOMException("Too many live bitmaps", "QuotaExceededError");
+      /* A plain clone of an origin-clean, immutable bitmap needs only an
+         independent handle. In particular, cloning an atlas for delivery
+         doesn't double-charge storage just because both handles are live. */
+      if (!args.length && input.originClean && input.storage)
+        return new ImageBitmap(imageBitmapConstructorKey, width, height,
+          input.pixels, true, 0, input.storage, premultiplyUpload);
+      if (bytes > imageBitmapByteLimit - imageBitmapState.bytes)
+        throw new DOMException("Live bitmap bytes exceed the limit", "QuotaExceededError");
       /* An unclean bitmap's pixels go straight into a native store. */
       const clean = input.originClean !== false;
+      const adopt = clean && input.handle && sx === 0 && sy === 0 &&
+        sw === width && sh === height && width === input.width && height === input.height;
+      const fitsReserve = () => !(bytes > pixelByteLimit ||
+          imageBitmapState.bytes + bytes > 1024 * 1024 || imageBitmapState.count >= 8)
+        || bytes <= canvasLimit(adopt ? 4 : 5);
+      if (!fitsReserve())
+        throw new DOMException("Not enough free memory for this bitmap", "QuotaExceededError");
+      if (clean && input.handle) {
+        const snapshot = bitmapImage(input.handle, true);
+        if (snapshot === false)
+          throw new DOMException("Not enough free memory for bitmap import", "QuotaExceededError");
+        if (!snapshot || !snapshot.sameOrigin || !snapshot.pixels ||
+            snapshot.width !== input.width || snapshot.height !== input.height)
+          throw new DOMException("The image is not decoded", "InvalidStateError");
+        input.pixels = new Uint8ClampedArray(snapshot.pixels);
+        if (adopt)
+          return new ImageBitmap(imageBitmapConstructorKey, width, height,
+            input.pixels, true, 0, null, premultiplyUpload);
+        if (!fitsReserve())
+          throw new DOMException("Not enough free memory to resize the bitmap", "QuotaExceededError");
+      }
       if (!clean && typeof bitmapSurface !== "function")
         throw new DOMException("Bitmap conversion failed", "OperationError");
       const surface = clean ? 0 : Number(bitmapSurface(width, height)) || 0;
@@ -1950,17 +2080,17 @@
         throw new DOMException("ImageBitmap budget exceeded", "QuotaExceededError");
       const pixels = clean ? new Uint8ClampedArray(bytes) : null,
         smooth = options.resizeQuality !== "pixelated";
-      if (!__tilefinchCanvasRasterImage(
+      if (rasterBitmap(
         pixels || surface, width, height, input.pixels, input.width,
         input.height, sx, sy, sw, sh, 0, 0, width, height, smooth, 1, 1,
         new Float64Array([1, 0, 0, 1, 0, 0]),
         new Float64Array([0, 0, width, height]), new Float64Array(0),
-      )) {
+      ) !== 1) {
         if (surface) bitmapSurface(surface);
         throw new DOMException("Bitmap conversion failed", "OperationError");
       }
       return new ImageBitmap(imageBitmapConstructorKey, width, height,
-        pixels, clean, surface);
+        pixels, clean, surface, null, premultiplyUpload);
     };
   const createImageBitmap = (image, ...args) =>
     Promise.resolve().then(() => createBitmap(image, args));
@@ -2751,7 +2881,7 @@
     measureText(text) {
       text = String(text);
       const state = stateFor(this.canvas),
-        spec = canvasFontSpec(state.font),
+        spec = canvasFontSpec(state.font, this.canvas),
         native = __tilefinchCanvasMeasureText(
           text.slice(0, 1024), spec.size, spec.family, spec.bold, spec.italic,
         ),
@@ -2772,7 +2902,7 @@
       text = String(text).slice(0, 256);
       const state = stateFor(this.canvas),
         metrics = this.measureText(text),
-        spec = canvasFontSpec(state.font),
+        spec = canvasFontSpec(state.font, this.canvas),
         limit =
           maximumWidth === undefined
             ? metrics.width
@@ -2833,7 +2963,7 @@
       text = String(text).slice(0, 256);
       const state = stateFor(this.canvas),
         metrics = this.measureText(text),
-        spec = canvasFontSpec(state.font),
+        spec = canvasFontSpec(state.font, this.canvas),
         limit = maximumWidth === undefined
           ? metrics.width : Math.max(0, Number(maximumWidth)),
         scale = metrics.width > limit && metrics.width > 0
@@ -2875,23 +3005,67 @@
         scheduleCanvasCommit(state, paintDamage(state, dirty));
     }
     /* Web IDL length 3: the shortest overload (image, dx, dy). */
-    drawImage(source, _dx, _dy) {
-      const arguments_ = Array.prototype.slice.call(arguments, 1);
-      /* sourceState.pixels is a clean script buffer or a number naming
+    drawImage(source, first, second) {
+      //#if TEST_PROBES
+      const imageArgsControl = canvasDiagnostics.imageArgumentsProfile,
+        imageArgsSample = imageArgsControl && (imageArgsControl.calls++ & 7) === 0,
+        imageArgsStart = imageArgsSample ? performance.now() : 0,
+        arguments_ = canvasDiagnostics.referenceImageArguments
+          ? Array.prototype.slice.call(arguments, 1) : null,
+        imageSourceStart = imageArgsSample ? performance.now() : 0;
+      //#endif
+      /* sourcePixels is a clean script buffer or a number naming
          unclean pixels (a tainted canvas or cross-origin image by handle,
          an unclean ImageBitmap by store id), which only natives read. */
-      let sourceState = null;
+      let sourceState = null, sourceCanvas = null, sourcePixels,
+        sourceWidth, sourceHeight, sourceWasClean;
       if (source instanceof HTMLCanvasElement) {
         if (contextKinds.get(source) === "webgl")
           sourceState = globalThis.__tilefinchWebGLReadback?.(source);
         else {
-          const state = stateFor(source);
-          if (!flushRectCommands(state)) return;
-          sourceState = { width: state.width, height: state.height,
-            pixels: surfaceTarget(state), originClean: canvasOriginClean(state),
-            state };
+          //#if TEST_PROBES
+          const stateStart = imageArgsSample ? performance.now() : 0;
+          //#endif
+          const state = sourceCanvas = stateFor(source);
+          //#if TEST_PROBES
+          const queueStart = imageArgsSample ? performance.now() : 0;
+          if (canvasDiagnostics.referenceImageSource) {
+            if (!flushRectCommands(state)) return;
+          } else
+          //#endif
+          if ((state.paintCommands.length || state.imageCommands.length ||
+               state.rectCommands.length) && !flushRectCommands(state)) return;
+          //#if TEST_PROBES
+          const snapshotStart = imageArgsSample ? performance.now() : 0;
+          if (canvasDiagnostics.referenceImageSource) {
+            sourceState = { width: state.width, height: state.height,
+              pixels: surfaceTarget(state), originClean: canvasOriginClean(state),
+              state };
+          } else
+          //#endif
+          {
+            /* Snapshot metadata before coercing arguments, which may run
+               script and resize or taint this source. Do not cache origin
+               cleanliness or the pixel buffer across an authored call. */
+            sourceWidth = state.width;
+            sourceHeight = state.height;
+            sourcePixels = surfaceTarget(state);
+            sourceWasClean = canvasOriginClean(state);
+            //#if TEST_PROBES
+            canvasDiagnostics.imageSourceDirect++;
+            //#endif
+          }
+          //#if TEST_PROBES
+          if (imageArgsSample && imageArgsControl.canvas) {
+            const c = imageArgsControl.canvas;
+            c.state += queueStart - stateStart;
+            c.queue += snapshotStart - queueStart;
+            c.snapshot += performance.now() - snapshotStart;
+            c.samples++;
+          }
+          //#endif
         }
-        if (!sourceState) return;
+        if (!sourceCanvas && !sourceState) return;
       }
       else if (
         typeof HTMLImageElement === "function" &&
@@ -2935,59 +3109,93 @@
           "The image source is not supported by this bounded backend",
           "NotSupportedError",
         );
-      const sourcePixels = sourceState.pixels;
-      if (!sourcePixels) return;
+      if (sourceState) {
+        sourcePixels = sourceState.pixels;
+        if (!sourcePixels) return;
+        sourceWidth = sourceState.width;
+        sourceHeight = sourceState.height;
+        sourceWasClean = sourceState.originClean;
+      } else if (!sourcePixels) return;
+      //#if TEST_PROBES
+      const imageConvertStart = imageArgsSample ? performance.now() : 0;
+      if (imageArgsSample) {
+        imageArgsControl.samples++;
+        imageArgsControl.slice += imageSourceStart - imageArgsStart;
+        imageArgsControl.source += imageConvertStart - imageSourceStart;
+      }
+      //#endif
       let sx = 0,
         sy = 0,
-        sw = sourceState.width,
-        sh = sourceState.height,
+        sw = sourceWidth,
+        sh = sourceHeight,
         dx,
         dy,
         dw,
         dh;
-      if (arguments_.length === 2) {
-        [dx, dy] = arguments_;
-        dw = sw;
-        dh = sh;
-      } else if (arguments_.length === 4) {
-        [dx, dy, dw, dh] = arguments_;
-      } else if (arguments_.length === 8) {
-        [sx, sy, sw, sh, dx, dy, dw, dh] = arguments_;
-      } else throw new TypeError("Invalid drawImage arguments");
-      [sx, sy, sw, sh, dx, dy, dw, dh] = [
-        sx,
-        sy,
-        sw,
-        sh,
-        dx,
-        dy,
-        dw,
-        dh,
-      ].map(Number);
-      if (![sx, sy, sw, sh, dx, dy, dw, dh].every(Number.isFinite)) return;
+      //#if TEST_PROBES
+      if (arguments_) {
+        if (arguments_.length === 2) {
+          [dx, dy] = arguments_;
+          dw = sw;
+          dh = sh;
+        } else if (arguments_.length === 4) {
+          [dx, dy, dw, dh] = arguments_;
+        } else if (arguments_.length === 8) {
+          [sx, sy, sw, sh, dx, dy, dw, dh] = arguments_;
+        } else throw new TypeError("Invalid drawImage arguments");
+        [sx, sy, sw, sh, dx, dy, dw, dh] =
+          [sx, sy, sw, sh, dx, dy, dw, dh].map(Number);
+        if (![sx, sy, sw, sh, dx, dy, dw, dh].every(Number.isFinite)) return;
+      } else
+      //#endif
+      {
+        /* Coerce authored coordinates left to right, even when an earlier
+           one is non-finite. Defaults are already numbers; don't create
+           arrays or invoke their iterator just to rediscover the overload. */
+        switch (arguments.length) {
+          case 3:
+            dx = Number(first); dy = Number(second);
+            dw = sw; dh = sh;
+            break;
+          case 5:
+            dx = Number(first); dy = Number(second);
+            dw = Number(arguments[3]); dh = Number(arguments[4]);
+            break;
+          case 9:
+            sx = Number(first); sy = Number(second);
+            sw = Number(arguments[3]); sh = Number(arguments[4]);
+            dx = Number(arguments[5]); dy = Number(arguments[6]);
+            dw = Number(arguments[7]); dh = Number(arguments[8]);
+            break;
+          default: throw new TypeError("Invalid drawImage arguments");
+        }
+        const finite = Number.isFinite;
+        if (!finite(sx) || !finite(sy) || !finite(sw) || !finite(sh) ||
+            !finite(dx) || !finite(dy) || !finite(dw) || !finite(dh)) return;
+        //#if TEST_PROBES
+        canvasDiagnostics.imageArgumentsDirect++;
+        //#endif
+      }
+      //#if TEST_PROBES
+      if (imageArgsSample) imageArgsControl.convert += performance.now() - imageConvertStart;
+      //#endif
       const target = stateFor(this.canvas),
-        sourceClean = sourceState.originClean !== false &&
-          (!(source instanceof HTMLCanvasElement) ||
+        sourceClean = sourceWasClean !== false &&
+          (!(sourceCanvas || source instanceof HTMLCanvasElement) ||
             canvasElementOriginClean(source));
       if (!sourceClean && !taintCanvas(target)) return;
       if (target.rectCommands.length && !flushRectCommands(target)) return;
       /* Tainting the target can move the source's own pixels (a canvas
          drawn onto itself) into its store: name them as they are now. A
          native copies a store that is also the target. */
-      const currentSourcePixels = sourceState.state
-          ? surfaceTarget(sourceState.state) : sourcePixels,
+      const currentSourcePixels = sourceCanvas
+          ? surfaceTarget(sourceCanvas) : sourcePixels,
         retainedSourcePixels = typeof currentSourcePixels === "number" ||
           !currentSourcePixels ? currentSourcePixels
-          : sourceState.state === target
+          : sourceCanvas === target
             ? currentSourcePixels.slice() : currentSourcePixels,
         targetPixels = ensureSurface(target),
-        destination = [[
-          transformPoint(target, dx, dy),
-          transformPoint(target, dx + dw, dy),
-          transformPoint(target, dx + dw, dy + dh),
-          transformPoint(target, dx, dy + dh),
-        ]],
-        dirty = paintDamage(target, canvasDirtyBounds(target, destination, 1));
+        dirty = imageDamage(target, dx, dy, dw, dh);
       if (!targetPixels || !retainedSourcePixels || !sw || !sh || !dw || !dh)
         return;
       const operation = rasterOperation(target),
@@ -3010,8 +3218,7 @@
           source: retainedSourcePixels,
           /* Keeps a handle-named source alive until the flush. */
           element: source,
-          sourceWidth: sourceState.width,
-          sourceHeight: sourceState.height,
+          sourceWidth, sourceHeight,
           sx, sy, sw, sh, dx, dy, dw, dh,
           smooth: target.imageSmoothingEnabled,
           globalAlpha: target.globalAlpha,
@@ -3029,7 +3236,7 @@
       if (!flushImageCommands(target)) return;
       if (__tilefinchCanvasRasterImage(
         targetPixels, target.width, target.height,
-        retainedSourcePixels, sourceState.width, sourceState.height,
+        retainedSourcePixels, sourceWidth, sourceHeight,
         sx, sy, sw, sh, dx, dy, dw, dh,
         target.imageSmoothingEnabled, target.globalAlpha, operation,
         new Float64Array(target.transform), new Float64Array(target.clipRect),
@@ -3456,6 +3663,18 @@
     return { width: state.width, height: state.height,
       pixels: state.pixels ? state.pixels.slice().buffer : null,
       originClean: true };
+  });
+  publish("__tilefinchCanvasUploads", {
+    allowance: () => canvasLimit(5),
+    bitmap: (source, copy = false) => {
+      if (!imageBitmapStates.get(source)) return null;
+      const state = liveBitmapState(source);
+      if (!state.originClean)
+        throw new DOMException("The image is not origin-clean", "SecurityError");
+      return copy === "borrow" ? state.pixels : copy ? new Uint8Array(state.pixels)
+        : { __proto__: null, width: state.width, height: state.height,
+          premultiply: state.premultiplyUpload };
+    },
   });
   //#if TEST_PROBES
   /* Batching counters for host tests (test-probe realms only). */

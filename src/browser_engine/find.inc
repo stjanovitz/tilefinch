@@ -290,6 +290,8 @@ bool browser_engine_capture_text_anchor(
     if (!browser_engine_input_ready(engine) || anchor == NULL) return false;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
     int scroll_y = entry == NULL ? 0 : entry->scroll_y;
+    int64_t bottom = (int64_t) scroll_y
+        + engine->navigation.viewport.css_height;
     const LayoutDocument *layout = &engine->navigation.page.layout;
     /* A bounded focus layout is const here: answer only from its region,
        where its commands are the complete layout's own and come first. */
@@ -300,7 +302,11 @@ bool browser_engine_capture_text_anchor(
         if (command->type != DRAW_TEXT || command->text == NULL
             || command->text_length < 4u
             || draw_command_is_text_shadow(command)
-            || command->y + command->height < scroll_y) continue;
+            || draw_command_text_find_excluded(command)
+            || (layout->command_flags != NULL
+                && (layout->command_flags[at] & LAYOUT_COMMAND_UNTILED) != 0)
+            || command->y >= bottom
+            || (int64_t) command->y + command->height <= scroll_y) continue;
         size_t length = command->text_length;
         if (length > BROWSER_TEXT_ANCHOR_LIMIT)
             length = BROWSER_TEXT_ANCHOR_LIMIT;
@@ -315,8 +321,9 @@ bool browser_engine_capture_text_anchor(
     return false;
 }
 
-bool browser_engine_restore_text_anchor(
-    BrowserEngine *engine, const char *anchor, int nearest_y)
+static bool browser_engine_match_text_anchor(
+    BrowserEngine *engine, const char *anchor, int nearest_y,
+    bool unique_distant, int *matched_y)
 {
     if (!browser_engine_input_ready(engine) || anchor == NULL
         || anchor[0] == '\0'
@@ -325,17 +332,87 @@ bool browser_engine_restore_text_anchor(
     bool restored = page_find_build(
         &temporary, &engine->budget, &engine->navigation.page.layout,
         anchor);
-    if (restored && temporary.match_count != 0) {
-        (void) page_find_select_nearest(&temporary, nearest_y);
-        const PageFindMatch *match = page_find_selected(&temporary);
-        restored = match != NULL
-            && (match->fixed
-                || navigation_set_scroll(&engine->navigation, match->top));
-    } else {
-        restored = false;
+    const PageFindMatch *closest = NULL;
+    const PageFindMatch *only = NULL;
+    size_t eligible = 0;
+    /* If the visible phrase disappeared (for example into a folded menu),
+       an unrelated repeat in the footer is not a useful reading position.
+       Allow more movement deeper in differently reflowed documents. */
+    int64_t nearest_distance = 4 * (int64_t) engine->navigation.viewport.css_height;
+    if (nearest_y > nearest_distance) nearest_distance = nearest_y;
+    const LayoutDocument *layout = &engine->navigation.page.layout;
+    for (size_t i = 0; restored && i < temporary.match_count; i++) {
+        const PageFindMatch *match = &temporary.matches[i];
+        if (match->fixed || (layout->command_flags != NULL
+                && (layout->command_flags[match->start.command_index]
+                        & LAYOUT_COMMAND_STICKY) != 0)) continue;
+        only = match;
+        eligible++;
+        int64_t delta = (int64_t) match->top - nearest_y;
+        int64_t distance = delta < 0 ? -delta : delta;
+        if (distance < nearest_distance) {
+            closest = match;
+            nearest_distance = distance;
+            if (distance == 0 && !unique_distant) break;
+        }
     }
+    /* Find-next deliberately wraps and biases downward. A mode switch
+       needs the closest body text, not a later repeat or a floating bar. */
+    if (closest == NULL && unique_distant && eligible == 1u
+        && temporary.match_count == 1u && strlen(anchor) >= 24u) closest = only;
+    restored = closest != NULL;
+    if (restored) *matched_y = closest->top;
     page_find_clear(&temporary);
     return restored;
+}
+
+typedef struct {
+    char text[BROWSER_TEXT_ANCHOR_LIMIT + 1u];
+    int y;
+} BrowserBasicTextAnchor;
+
+/* Samples two different portions of the visible content. The first paint
+   command may belong to a header, a late-stacked card, or a label omitted
+   by Basic. Do not use repeated decoration as a distant scroll target. */
+static void browser_engine_basic_text_anchors(
+    const BrowserEngine *engine, int scroll_y, BrowserBasicTextAnchor out[2])
+{
+    const NavigationSession *nav = &engine->navigation;
+    const LayoutDocument *layout = &nav->page.layout;
+    int height = nav->viewport.css_height;
+    int64_t bottom = (int64_t) scroll_y + height;
+    int64_t split = (int64_t) scroll_y + height / 2;
+    for (size_t i = 0, best[2] = {0}; i < layout->count; i++) {
+        const DrawCommand *draw = &layout->commands[i];
+        if (draw->y < scroll_y || draw->y >= bottom
+            || draw->type != DRAW_TEXT || draw->text == NULL
+            || draw->text_length < 8u
+            || draw_command_is_text_shadow(draw)
+            || draw_command_text_find_excluded(draw)
+            || (layout->command_flags != NULL
+                && (layout->command_flags[i] & LAYOUT_COMMAND_UNTILED) != 0))
+            continue;
+        size_t slot = draw->y < split ? 0u : 1u;
+        size_t length = draw->text_length;
+        if (length > BROWSER_TEXT_ANCHOR_LIMIT)
+            length = BROWSER_TEXT_ANCHOR_LIMIT;
+        while (length < draw->text_length
+               && ((unsigned char) draw->text[length] & 0xc0u) == 0x80u) length--;
+        if (length <= best[slot]) continue;
+        memcpy(out[slot].text, draw->text, length);
+        out[slot].text[length] = '\0';
+        out[slot].y = draw->y;
+        best[slot] = length;
+    }
+}
+
+bool browser_engine_restore_text_anchor(
+    BrowserEngine *engine, const char *anchor, int nearest_y)
+{
+    int matched_y;
+    return browser_engine_match_text_anchor(
+               engine, anchor, nearest_y, false, &matched_y)
+        && navigation_set_scroll(&engine->navigation, matched_y);
 }
 
 static void browser_engine_paint_find_highlights(BrowserEngine *engine,

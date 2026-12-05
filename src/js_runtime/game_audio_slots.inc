@@ -29,7 +29,10 @@ enum {
 typedef struct AudioSlotContext AudioSlotContext;
 
 typedef struct {
-    bool used, started, loop, buffer_set;
+    bool used, started, loop, pan_automated;
+    /* A non-null buffer may be assigned only once. A playing voice keeps
+       its acquired channels even when the JS property is cleared. */
+    uint8_t buffer_channels;
     unsigned generation, kind, type, lane_epoch;
     uint32_t voice, cache_revision;
     uint8_t source_mask;
@@ -62,6 +65,7 @@ struct AudioSlotContext {
     unsigned references, engine_epoch, revision, node_count, source_count;
     bool closed, running;
     double elapsed, running_started;
+    double output_context_time, output_performance_time, output_latency;
     AudioSlotNode nodes[16];
     unsigned generations[16];
     unsigned active_indices[4];
@@ -360,7 +364,8 @@ static double audio_slot_clock_time(JSContext *ctx, AudioSlotContext *o)
     return out;
 }
 
-static bool audio_slot_delay_at(JSContext *ctx, AudioSlotContext *o, double when, double *delay)
+static bool audio_slot_delay_at(JSContext *ctx, AudioSlotContext *o, double when,
+                                double *delay, double *sampled_now)
 {
     if (!isfinite(when) || when < 0) {
         JS_ThrowTypeError(ctx, "Audio time must be a finite nonnegative number");
@@ -378,6 +383,7 @@ static bool audio_slot_delay_at(JSContext *ctx, AudioSlotContext *o, double when
                          "NotSupportedError");
         return false;
     }
+    if (sampled_now) *sampled_now = now;
     return true;
 }
 
@@ -419,7 +425,7 @@ static uint32_t audio_slot_lane_of(AudioSlotRuntime *screen, const AudioSlotNode
 }
 
 /* A source's program: its own pitch parameters, then the chain to the
-   destination. Unautomated gains and the panner fold into static gains;
+   destination. Unautomated gains and legacy static pan fold into static gains;
    automated gains name their lanes (at most four); the first
    BiquadFilterNode on the chain filters the source, and the first
    AnalyserNode hears it there (before any panner). A chain that does not
@@ -436,8 +442,8 @@ static bool audio_slot_program(JSContext *ctx, AudioSlotContext *o, AudioSlotNod
     p->detune = source->values[AUDIO_SLOT_PARAM_DETUNE];
     p->detune_lane = audio_slot_lane_of(screen, source, AUDIO_SLOT_PARAM_DETUNE);
     double gain = 1, pan = 0;
-    bool panner = false, reached = false;
-    unsigned lanes = 0;
+    bool reached = false;
+    unsigned lanes = 0, panners = 0;
     JSValue target = source->target;
     for (unsigned visits = 0; !JS_IsUndefined(target) && visits < 8; visits++) {
         AudioSlotNodeRef *ref = JS_GetOpaque(target, screen->node_class);
@@ -461,8 +467,13 @@ static bool audio_slot_program(JSContext *ctx, AudioSlotContext *o, AudioSlotNod
             }
         }
         if (n->kind == AUDIO_SLOT_NODE_PAN) {
-            panner = true;
+            panners++;
             pan = audio_slot_clamp(pan + n->values[AUDIO_SLOT_PARAM_PAN], -1, 1);
+            if (n->pan_automated) {
+                p->panned = true;
+                p->pan = n->values[AUDIO_SLOT_PARAM_PAN];
+                p->pan_lane = audio_slot_lane_of(screen, n, AUDIO_SLOT_PARAM_PAN);
+            }
         }
         if (n->kind == AUDIO_SLOT_NODE_ANALYSER && p->analyser == 0u) {
             p->analyser = n->lane_epoch == screen->epoch ? n->analyser : 0u;
@@ -487,7 +498,18 @@ static bool audio_slot_program(JSContext *ctx, AudioSlotContext *o, AudioSlotNod
     }
     gain = audio_slot_clamp(gain, 0, 4);
     p->muted = !reached;
-    if (!panner) {
+    if (p->panned && panners != 1u) {
+        audio_slot_error(ctx, "An automated panner must be the only panner on its source path",
+                         "NotSupportedError");
+        return false;
+    }
+    if (panners == 1u && !p->panned && source->buffer_channels == 2u) {
+        /* Static and scheduled stereo pan use the same law, including
+           before the first event is due. */
+        p->pan = pan;
+        p->panned = true;
+    }
+    if (panners == 0u || p->panned) {
         p->gain_left = p->gain_right = gain;
     } else {
         double angle = (pan + 1) * 3.14159265358979323846 / 4;
@@ -554,9 +576,10 @@ static bool audio_slot_refresh(JSContext *ctx, AudioSlotContext *o, unsigned mas
                 return false;
             voices[count++] = source->voice;
         }
-    for (unsigned i = 0; i < count; i++)
-        (void) tilefinch_game_audio_set_program(screen->host->game_audio, voices[i],
-                                                &programs[i]);
+    if (!tilefinch_game_audio_set_programs(screen->host->game_audio, voices, programs, count)) {
+        audio_slot_error(ctx, "Audio program update could not be admitted", "QuotaExceededError");
+        return false;
+    }
     return true;
 }
 
@@ -963,7 +986,8 @@ static JSValue audio_slot_create_node(JSContext *ctx, JSValueConst self, int arg
     }
     AudioSlotNode *n = audio_slot_node(ctx, object, NULL);
     n->values[AUDIO_SLOT_PARAM_GAIN] = n->defaults[AUDIO_SLOT_PARAM_GAIN] = gain;
-    n->values[AUDIO_SLOT_PARAM_PAN] = n->defaults[AUDIO_SLOT_PARAM_PAN] = pan;
+    n->values[AUDIO_SLOT_PARAM_PAN] = n->defaults[AUDIO_SLOT_PARAM_PAN] =
+        audio_slot_clamp(pan, -1, 1);
     n->values[AUDIO_SLOT_PARAM_FREQUENCY] = n->defaults[AUDIO_SLOT_PARAM_FREQUENCY] = freq;
     n->values[AUDIO_SLOT_PARAM_DETUNE] = n->defaults[AUDIO_SLOT_PARAM_DETUNE] = detune;
     n->values[AUDIO_SLOT_PARAM_RATE] = n->defaults[AUDIO_SLOT_PARAM_RATE] = rate;
@@ -1025,7 +1049,7 @@ static JSValue audio_slot_create_node(JSContext *ctx, JSValueConst self, int arg
             return JS_ThrowTypeError(ctx, "AudioBuffer owner mismatch");
         }
         n->buffer = buffer;
-        n->buffer_set = true;
+        n->buffer_channels = (uint8_t) b->info.channels;
     } else
         JS_FreeValue(ctx, buffer);
     return object;
@@ -1082,6 +1106,53 @@ static JSValue audio_slot_create_context(JSContext *ctx, JSValueConst self, int 
     return object;
 }
 
+static void audio_slot_sample_output(AudioSlotContext *o)
+{
+    ScriptRuntime *host = o->screen->host;
+    TilefinchGameAudioOutputTiming timing;
+    uint64_t origin = host->bridge.performance_origin_ns;
+    if (!o->running || o->engine_epoch != o->screen->epoch || host->bridge.deterministic_clock
+        || !tilefinch_game_audio_output_timing(host->game_audio, &timing)
+        || timing.render_ns < origin || timing.first_sample_ns < timing.render_ns)
+        return;
+    /* Match performance.now()'s realm origin and 100-us resolution. Drop
+       earlier run segments on resume, without advancing the scheduling clock. */
+    double render_ms = (double) ((timing.render_ns - origin) / UINT64_C(100000)) / 10.0;
+    double output_ms = (double) ((timing.first_sample_ns - origin) / UINT64_C(100000)) / 10.0;
+    if (render_ms < o->running_started || output_ms < o->output_performance_time)
+        return;
+    double context_time = o->elapsed + (render_ms - o->running_started) / 1000.0;
+    if (context_time < o->output_context_time)
+        return;
+    o->output_context_time = context_time;
+    o->output_performance_time = output_ms;
+    o->output_latency = (double) (timing.latency_ns / 100000u) / 10000.0;
+}
+
+static JSValue audio_slot_output_timestamp(JSContext *ctx, JSValueConst self, int argc,
+                                           JSValueConst *argv, int magic, JSValue *data)
+{
+    (void) argc;
+    (void) argv;
+    (void) magic;
+    (void) data;
+    AudioSlotContext *o = audio_slot_context(ctx, self);
+    if (!o)
+        return JS_EXCEPTION;
+    audio_slot_sample_output(o);
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result))
+        return result;
+    if (JS_DefinePropertyValueStr(ctx, result, "contextTime",
+            JS_NewFloat64(ctx, o->output_context_time), JS_PROP_C_W_E) < 0
+        || JS_DefinePropertyValueStr(ctx, result, "performanceTime",
+            JS_NewFloat64(ctx, o->output_performance_time), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
+    return result;
+}
+
 static JSValue audio_slot_context_get(JSContext *ctx, JSValueConst self, int argc,
                                       JSValueConst *argv, int magic, JSValue *data)
 {
@@ -1101,7 +1172,13 @@ static JSValue audio_slot_context_get(JSContext *ctx, JSValueConst self, int arg
     case 2:
         return JS_DupValue(ctx, o->destination);
     case 3:
-        return JS_NewInt32(ctx, 44100);
+        return JS_NewInt32(ctx, TILEFINCH_GAME_AUDIO_OUTPUT_RATE);
+    case 4:
+        return JS_NewFloat64(ctx, (double) TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES
+                             / TILEFINCH_GAME_AUDIO_OUTPUT_RATE);
+    case 5:
+        audio_slot_sample_output(o);
+        return JS_NewFloat64(ctx, o->output_latency);
     }
     return JS_UNDEFINED;
 }
@@ -1157,6 +1234,7 @@ static JSValue audio_slot_context_action(JSContext *ctx, JSValueConst self, int 
         if (!JS_HasException(ctx)) {
             double v[] = {1};
             if (audio_slot_emit(ctx, 1, 1, v)) {
+                audio_slot_sample_output(o);
                 o->elapsed = elapsed;
                 o->running = false;
                 changed = true;
@@ -1166,6 +1244,7 @@ static JSValue audio_slot_context_action(JSContext *ctx, JSValueConst self, int 
         }
     } else if (op == 2 && !o->closed) {
         double elapsed = audio_slot_clock_time(ctx, o);
+        audio_slot_sample_output(o);
         double v[] = {2};
         bool published = !JS_HasException(ctx)
             && (o->engine_epoch != screen->epoch
@@ -1317,13 +1396,13 @@ static JSValue audio_slot_node_set(JSContext *ctx, JSValueConst self, int argc, 
         if (!audio_slot_live(ctx, r->owner))
             return JS_EXCEPTION;
         /* [[buffer set]]: a source takes one AudioBuffer for its life. */
-        if (b && n->buffer_set)
+        if (b && n->buffer_channels != 0u)
             return audio_slot_error(ctx, "AudioBufferSourceNode.buffer may be set once",
                                     "InvalidStateError");
         JSValue old = n->buffer;
         n->buffer = JS_IsNull(value) ? JS_UNDEFINED : JS_DupValue(ctx, value);
         if (b)
-            n->buffer_set = true;
+            n->buffer_channels = (uint8_t) b->info.channels;
         JS_FreeValue(ctx, old);
         return JS_UNDEFINED;
     }
@@ -1506,7 +1585,7 @@ static JSValue audio_slot_source_action(JSContext *ctx, JSValueConst self, int a
             return audio_slot_error(ctx, "Source has not started", "InvalidStateError");
         if (n->voice) {
             double delay;
-            if (!audio_slot_delay_at(ctx, r->owner, when, &delay))
+            if (!audio_slot_delay_at(ctx, r->owner, when, &delay, NULL))
                 return JS_EXCEPTION;
             double v[] = {4, n->voice, delay};
             audio_slot_emit(ctx, 4, 3, v);
@@ -1521,8 +1600,10 @@ static JSValue audio_slot_source_action(JSContext *ctx, JSValueConst self, int a
         if (!b || b->engine_epoch != screen->epoch)
             return audio_slot_error(ctx, "No decoded AudioBuffer is attached", "InvalidStateError");
     }
-    double delay;
-    if (!audio_slot_delay_at(ctx, r->owner, when, &delay))
+    double delay, now;
+    /* The same clock sample anchors the native automation and the source
+       start. Reading it again would put the ramp ahead of the first sample. */
+    if (!audio_slot_delay_at(ctx, r->owner, when, &delay, &now))
         return JS_EXCEPTION;
     if (!isfinite(offset) || offset < 0 || !isfinite(duration) || duration < 0)
         return JS_ThrowRangeError(ctx, "Audio offset and duration must be nonnegative");
@@ -1530,9 +1611,6 @@ static JSValue audio_slot_source_action(JSContext *ctx, JSValueConst self, int a
         return audio_slot_error(ctx, "No game-audio voice is available", "QuotaExceededError");
     TilefinchGameAudioProgram program;
     if (!audio_slot_program(ctx, r->owner, n, &program))
-        return JS_EXCEPTION;
-    double now = audio_slot_clock_time(ctx, r->owner);
-    if (JS_HasException(ctx))
         return JS_EXCEPTION;
     /* The specification's actual loop points: loopStart and loopEnd loop
        only as a valid pair (0 <= loopStart < loopEnd, loopEnd > 0); any
@@ -1646,14 +1724,10 @@ static JSValue audio_slot_timeline_error(JSContext *ctx, TilefinchAudioTimelineS
 /* The parameter's lane, made on its first automation. Unreachable nodes
    may still hold lanes until the cycle collector finds them, so one
    collection precedes a refusal. */
-static bool audio_slot_param_lane(JSContext *ctx, AudioSlotContext *o, AudioSlotNode *n,
+static bool audio_slot_new_param_lane(JSContext *ctx, AudioSlotContext *o, AudioSlotNode *n,
                                   unsigned kind, double now, uint32_t *lane)
 {
     AudioSlotRuntime *screen = o->screen;
-    if (n->lanes[kind] != 0u) {
-        *lane = n->lanes[kind];
-        return true;
-    }
     if (!audio_slot_create_engine(screen)) {
         JS_ThrowOutOfMemory(ctx);
         return false;
@@ -1674,17 +1748,6 @@ static bool audio_slot_param_lane(JSContext *ctx, AudioSlotContext *o, AudioSlot
     if (n->anchored & (1u << kind))
         (void) tilefinch_game_audio_lane_anchor(audio, *lane, n->anchor_time[kind],
                                                 n->values[kind]);
-    n->lanes[kind] = *lane;
-    /* Programs now follow the lane instead of the static value. A path
-       that cannot take it keeps the parameter static: no lane stays
-       attached for every later program build to trip over. */
-    if (!audio_slot_refresh(ctx, o, audio_slot_through(o, n))) {
-        n->lanes[kind] = 0u;
-        tilefinch_game_audio_lane_release(audio, *lane);
-        *lane = 0u;
-        return false;
-    }
-    n->anchored &= (uint8_t) ~(1u << kind);
     return true;
 }
 
@@ -1909,19 +1972,20 @@ static JSValue audio_slot_param_schedule(JSContext *ctx, JSValueConst self, int 
             n->anchored &= (uint8_t) ~(1u << p->kind);
         return JS_DupValue(ctx, self);
     }
-    if (p->kind == AUDIO_SLOT_PARAM_PAN) {
-        /* The panner folds into static gains: only an immediate value. */
-        if (op == 3 && isfinite(value) && isfinite(when) && when >= 0 && when <= now) {
-            JSValue arg = JS_NewFloat64(ctx, value);
-            JSValue result = audio_slot_param_set(ctx, self, 1, &arg);
-            JS_FreeValue(ctx, arg);
-            return JS_IsException(result) ? result : JS_DupValue(ctx, self);
-        }
-        return audio_slot_error(ctx, "StereoPannerNode.pan automation is unavailable",
-                                "NotSupportedError");
+    if (p->kind == AUDIO_SLOT_PARAM_PAN && !n->pan_automated
+        && op == 3 && isfinite(value) && isfinite(when) && when >= 0 && when <= now) {
+        /* Preserve the inexpensive immediate pan for existing games. */
+        JSValue arg = JS_NewFloat64(ctx, value);
+        JSValue result = audio_slot_param_set(ctx, self, 1, &arg);
+        JS_FreeValue(ctx, arg);
+        if (JS_IsException(result)) return result;
+        n->anchor_time[AUDIO_SLOT_PARAM_PAN] = now;
+        n->anchored |= 1u << AUDIO_SLOT_PARAM_PAN;
+        return JS_DupValue(ctx, self);
     }
-    uint32_t lane = 0;
-    if (!audio_slot_param_lane(ctx, r->owner, n, p->kind, now, &lane))
+    uint32_t lane = n->lanes[p->kind];
+    bool fresh = lane == 0u;
+    if (fresh && !audio_slot_new_param_lane(ctx, r->owner, n, p->kind, now, &lane))
         return JS_EXCEPTION;
     audio = r->owner->screen->host->game_audio;
     static const TilefinchAudioEventKind kinds[7] = {0, TILEFINCH_AUDIO_EVENT_CURVE,
@@ -1931,8 +1995,26 @@ static JSValue audio_slot_param_schedule(JSContext *ctx, JSValueConst self, int 
         cancel ? tilefinch_game_audio_lane_cancel(audio, lane, now, when, op == 6)
                : tilefinch_game_audio_lane_insert(audio, lane, now, kinds[op], value, when, aux,
                                                   points, count);
-    if (status != TILEFINCH_AUDIO_TIMELINE_OK)
+    if (status != TILEFINCH_AUDIO_TIMELINE_OK) {
+        if (fresh)
+            tilefinch_game_audio_lane_release(audio, lane);
         return audio_slot_timeline_error(ctx, status);
+    }
+    if (fresh) {
+        /* Do not alter the playing graph for an invalid event or a path
+           that cannot fit the newly scheduled parameter. */
+        bool had_pan = n->pan_automated;
+        n->lanes[p->kind] = lane;
+        if (p->kind == AUDIO_SLOT_PARAM_PAN)
+            n->pan_automated = true;
+        if (!audio_slot_refresh(ctx, r->owner, audio_slot_through(r->owner, n))) {
+            n->lanes[p->kind] = 0u;
+            n->pan_automated = had_pan;
+            tilefinch_game_audio_lane_release(audio, lane);
+            return JS_EXCEPTION;
+        }
+        n->anchored &= (uint8_t) ~(1u << p->kind);
+    }
     return JS_DupValue(ctx, self);
 }
 
@@ -2298,6 +2380,12 @@ static JSValue audio_slot_install_slots(JSContext *ctx, JSValueConst self, int a
     for (int i = 0; i < 4; i++)
         INSTALL(audio_slot_accessor(ctx, screen->prototypes[0], ctxprops[i], audio_slot_context_get,
                                     i, NULL));
+    INSTALL(audio_slot_accessor(ctx, screen->prototypes[1], "baseLatency",
+                                audio_slot_context_get, 4, NULL));
+    INSTALL(audio_slot_accessor(ctx, screen->prototypes[1], "outputLatency",
+                                audio_slot_context_get, 5, NULL));
+    INSTALL(audio_slot_method(ctx, screen->prototypes[1], "getOutputTimestamp", 0,
+                              audio_slot_output_timestamp, 0));
     INSTALL(
         audio_slot_method(ctx, screen->prototypes[0], "resume", 0, audio_slot_context_action, 0));
     INSTALL(
@@ -2440,6 +2528,7 @@ static JSValue audio_slot_host_suspend(JSContext *ctx, JSValueConst self, int ar
         double elapsed = audio_slot_clock_time(ctx, o);
         if (JS_HasException(ctx))
             return JS_EXCEPTION;
+        audio_slot_sample_output(o);
         o->elapsed = elapsed;
         o->running = false;
     }

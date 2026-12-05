@@ -60,6 +60,46 @@ static lxb_dom_node_t *browser_engine_resolve_reader_root(
         ? root : NULL;
 }
 
+static lxb_dom_node_t *browser_engine_detached_basic_root(
+    const NavigationPage *page)
+{
+    return page->runtime == NULL && page->reader_root_handle == 0
+        && page->reader_root_kind == READER_PAGE_BASIC
+        && page->reader_root != NULL && page->reader_root->parent == NULL
+        ? page->reader_root : NULL;
+}
+
+/* Author CSS can override the hidden attribute, and a hidden child still
+   changes author :last-child matching. Keep the exact scriptless projection
+   off the author tree while in Normal view, retaining its form/focus nodes.
+   Both edits here are just native tree links; failed layout/shell admission
+   reverses them before returning to the incumbent. */
+static bool browser_engine_basic_switch_tree(
+    NavigationPage *page, bool basic, lxb_dom_node_t **changed)
+{
+    lxb_dom_node_t *body = document_body_node(&page->document);
+    if (basic) {
+        *changed = browser_engine_detached_basic_root(page);
+        return *changed == NULL || (body != NULL
+            && lxb_dom_node_append_child(body, *changed) == LXB_DOM_EXCEPTION_OK);
+    }
+    /* A caller can abandon the CSS step before activating Basic. Leave that
+       live realm's weak-handle topology alone; do not block its return to
+       the original stylesheet if the root did not survive activation. */
+    if (page->runtime != NULL) return true;
+    *changed = browser_engine_resolve_reader_root(page, READER_PAGE_BASIC);
+    if (*changed != NULL) lxb_dom_node_remove(*changed);
+    return true;
+}
+
+static void browser_engine_basic_rollback_tree(
+    NavigationPage *page, bool basic, lxb_dom_node_t *changed)
+{
+    if (changed == NULL) return;
+    if (basic) lxb_dom_node_remove(changed);
+    else (void) lxb_dom_node_append_child(document_body_node(&page->document), changed);
+}
+
 static lxb_dom_node_t *browser_engine_establish_reader_root(
     NavigationPage *page, ReaderPageKind kind)
 {
@@ -280,12 +320,10 @@ bool browser_engine_analyze_reader(
    the page's live scripts hold at least 1 MiB of heap (another 1,024 nodes
    once freed). */
 #define BROWSER_BASIC_RECLAIM_MIN_HEAP (1024u * 1024u)
-static bool browser_engine_basic_view_reclaim_due(
-    const BrowserEngine *engine, const ReaderDocumentAnalysis *prepared)
+static bool browser_engine_basic_view_can_reclaim(const BrowserEngine *engine)
 {
     const NavigationPage *page = &engine->navigation.page;
-    if (!prepared->extraction_truncated || prepared->kind != READER_PAGE_BASIC
-        || page->runtime == NULL
+    if (page->runtime == NULL
         || reader_extract_node_bound(page->document.budget)
                >= READER_EXTRACT_NODE_CEILING_PUBLIC) return false;
     size_t held = script_runtime_heap_used(page->runtime);
@@ -293,6 +331,16 @@ static bool browser_engine_basic_view_reclaim_due(
         if (page->frames[frame].runtime != NULL)
             held += script_runtime_heap_used(page->frames[frame].runtime);
     return held >= BROWSER_BASIC_RECLAIM_MIN_HEAP;
+}
+
+static bool browser_engine_has_script_degradation(
+    const NavigationSession *navigation);
+
+static bool browser_engine_basic_script_shell(
+    const ReaderDocumentAnalysis *analysis)
+{
+    return analysis->kind == READER_PAGE_BASIC && analysis->retained_forms == 0u
+        && analysis->visible_text_bytes < SCRIPT_HEAVY_SHELL_TEXT_BYTES;
 }
 
 bool browser_engine_prepare_basic_view(
@@ -306,7 +354,8 @@ bool browser_engine_prepare_basic_view(
         lxb_dom_node_t *root = browser_engine_resolve_reader_root(
             &engine->navigation.page, READER_PAGE_BASIC);
         if (analysis != NULL) *analysis = *stored;
-        return root != NULL;
+        return root != NULL || browser_engine_detached_basic_root(
+            &engine->navigation.page) != NULL;
     }
     /* An installed Reader tree owns the one extracted presentation slot.
        Switching back to raw CSS is reversible; creating two hidden clones is
@@ -325,29 +374,33 @@ bool browser_engine_prepare_basic_view(
         return false;
     }
     ReaderDocumentAnalysis prepared = {0};
+    bool degraded = browser_engine_has_script_degradation(&engine->navigation);
     bool scripts_stopped = false;
-    if (!reader_document_prepare_basic_complete_with_layout(
+    bool can_reclaim = browser_engine_basic_view_can_reclaim(engine);
+    const LayoutDocument *source_layout =
+        script_runtime_has_pending_mutations(engine->navigation.page.runtime)
+            ? NULL : &engine->navigation.page.layout;
+    if (!(can_reclaim ? reader_document_prepare_basic_for_reclaim
+                       : reader_document_prepare_basic_complete_with_layout)(
             &engine->navigation.page.document,
             &engine->navigation.page.stylesheet,
-            script_runtime_has_pending_mutations(engine->navigation.page.runtime)
-                ? NULL : &engine->navigation.page.layout, &prepared)) {
+            source_layout, &prepared)) {
         if (analysis != NULL) *analysis = prepared;
         return false;
     }
-    if (browser_engine_basic_view_reclaim_due(engine, &prepared)) {
+    if (can_reclaim && prepared.extraction_truncated
+        && !prepared.bounded_out && prepared.kind == READER_PAGE_BASIC) {
         /* Shown, this view retires the page's scripts anyway; their heap is
            what shortened it. Stop them first (as Stop page scripts does)
            and prepare again with the room they held, so a script-heavy
            page's view is not cut at the floor. Nothing was presented yet,
            and the raw page stays usable if the second preparation fails. */
-        if (reader_document_discard_prepared_view(
-                &engine->navigation.page.document, READER_PAGE_BASIC)
-            && browser_engine_stop_page_scripts(engine)) {
+        if (browser_engine_stop_page_scripts(engine)) {
             prepared = (ReaderDocumentAnalysis) {0};
             if (!reader_document_prepare_basic_complete_with_layout(
                     &engine->navigation.page.document,
                     &engine->navigation.page.stylesheet,
-                    &engine->navigation.page.layout, &prepared)) {
+                    source_layout, &prepared)) {
                 if (analysis != NULL) {
                     *analysis = prepared;
                     analysis->scripts_stopped = true;
@@ -362,6 +415,7 @@ bool browser_engine_prepare_basic_view(
             return false;
         }
     }
+    prepared.script_shell = degraded && browser_engine_basic_script_shell(&prepared);
     if (analysis != NULL) {
         *analysis = prepared;
         analysis->scripts_stopped = scripts_stopped;
@@ -420,6 +474,159 @@ bool browser_engine_activate_basic_view(BrowserEngine *engine)
 {
     return browser_engine_activate_extracted_view(
         engine, READER_PAGE_BASIC);
+}
+
+bool browser_engine_apply_basic_presentation(
+    BrowserEngine *engine, const char *css, size_t length)
+{
+    return engine != NULL && length != 0
+        && (browser_engine_resolve_reader_root(
+                &engine->navigation.page, READER_PAGE_BASIC) != NULL
+            || browser_engine_detached_basic_root(
+                &engine->navigation.page) != NULL)
+        && browser_engine_apply_presentation_transaction(
+               engine, css, length, true, VIEWPORT_PAGE_ZOOM_DEFAULT, true);
+}
+
+static uint64_t browser_engine_basic_key(const char *key, size_t length)
+{
+    if (key == NULL || length == 0 || length >= NAVIGATION_URL_LIMIT) return 0;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < length; i++)
+        hash = (hash ^ (unsigned char) key[i]) * UINT64_C(1099511628211);
+    return hash == 0 ? 1 : hash;
+}
+
+static uint64_t browser_engine_basic_focus_id(lxb_dom_node_t *node, bool basic)
+{
+    if (node == NULL) return 0;
+    size_t length = 0;
+    const char *key = document_attribute(node, "id", &length);
+    if (basic && length != 0) {
+        static const char prefix[] = READER_EXTRACTED_ANCHOR_PREFIX;
+        size_t size = sizeof(prefix) - 1u;
+        if (length > size && memcmp(key, prefix, size) == 0) {
+            key += size;
+            length -= size;
+        } else {
+            key = NULL;
+            length = 0;
+        }
+    }
+    return browser_engine_basic_key(key, length);
+}
+
+static uint64_t browser_engine_basic_action_key(
+    lxb_dom_node_t *node, ControllerFocusKind kind)
+{
+    size_t length = 0;
+    if (kind == CONTROLLER_FOCUS_LINK) {
+        const char *href = document_attribute(node, "href", &length);
+        return browser_engine_basic_key(href, length);
+    }
+    if (browser_engine_history_sensitive_control(node)
+        || document_attribute(node, "form", NULL) != NULL
+        || document_attribute(node, "formaction", NULL) != NULL) return 0;
+    const char *name = document_attribute(node, "name", &length);
+    uint64_t key = browser_engine_basic_key(name, length);
+    if (key == 0) return 0;
+    lxb_dom_node_t *form = controller_control_form_owner(node);
+    if (form == NULL) return 0;
+    const char *method = document_attribute(form, "method", &length);
+    if (length != 0 && (length != 3u || strncasecmp(method, "get", 3u) != 0))
+        return 0;
+    key ^= node->local_name;
+    key = browser_engine_history_hash_attribute(key, node, "type");
+    return key == 0 ? 0 : browser_engine_history_hash_attribute(key, form, "action");
+}
+
+/* Consult the label only for repeated destinations. Ignore whitespace and
+   inline wrapper boundaries, which the Basic projection may flatten. */
+static uint64_t browser_engine_basic_link_label(lxb_dom_node_t *link)
+{
+    char label[128];
+    size_t count = 0;
+    lxb_dom_node_t *node = link->first_child;
+    unsigned steps = 0;
+    while (node != NULL && node != link && steps++ < 96u) {
+        size_t length = 0;
+        const char *text = node->type == LXB_DOM_NODE_TYPE_TEXT
+            ? document_text_data(node, &length)
+            : document_node_is_tag(node, LXB_TAG_IMG)
+                ? document_attribute(node, "alt", &length) : NULL;
+        if (text != NULL && length <= sizeof(label)) {
+            for (size_t i = 0; i < length; i++) {
+                if ((unsigned char) text[i] <= ' ') continue;
+                if (count == sizeof(label)) return 0;
+                label[count++] = text[i];
+            }
+        } else if (text != NULL) return 0;
+        if (node->first_child != NULL) node = node->first_child;
+        else {
+            while (node != link && node->next == NULL && steps++ < 96u)
+                node = node->parent;
+            if (node != link && steps <= 96u) node = node->next;
+        }
+    }
+    return steps < 96u ? browser_engine_basic_key(label, count) : 0;
+}
+
+BrowserBasicViewFocus browser_engine_capture_basic_focus(
+    const BrowserEngine *engine, bool basic)
+{
+    if (!browser_engine_input_ready(engine)) return (BrowserBasicViewFocus){0};
+    ControllerFocusKind kind = engine->controller.focus_kind;
+    if (kind != CONTROLLER_FOCUS_LINK && kind != CONTROLLER_FOCUS_CONTROL)
+        return (BrowserBasicViewFocus){0};
+    lxb_dom_node_t *node = controller_focused_node(&engine->controller);
+    if (node == NULL) return (BrowserBasicViewFocus){0};
+    return (BrowserBasicViewFocus) {
+        .generation = engine->navigation.generation,
+        .kind = kind,
+        .identity = browser_engine_basic_focus_id(node, basic),
+        .action = browser_engine_basic_action_key(node, kind),
+        .label = kind == CONTROLLER_FOCUS_LINK
+            ? browser_engine_basic_link_label(node) : 0
+    };
+}
+
+bool browser_engine_restore_basic_focus(BrowserEngine *engine, bool basic,
+                                       BrowserBasicViewFocus saved)
+{
+    if (!browser_engine_input_ready(engine)
+        || (saved.identity == 0 && saved.action == 0)
+        || saved.generation != engine->navigation.generation) return false;
+    const LayoutDocument *layout = &engine->navigation.page.layout;
+    size_t count = saved.kind == CONTROLLER_FOCUS_LINK ? layout->link_count
+        : saved.kind == CONTROLLER_FOCUS_CONTROL ? layout->control_count : 0u;
+    lxb_dom_node_t *found = NULL, *previous = NULL;
+    unsigned best_rank = 0;
+    bool ambiguous = false;
+    for (size_t i = 0; i < count; i++) {
+        lxb_dom_node_t *node = saved.kind == CONTROLLER_FOCUS_LINK
+            ? layout->links[i].node : layout->controls[i].node;
+        if (node == NULL || node == previous) continue; /* Wrapped link. */
+        previous = node;
+        unsigned rank = 0;
+        if (saved.identity != 0
+            && browser_engine_basic_focus_id(node, basic) == saved.identity)
+            rank = 3;
+        else if (saved.action != 0
+                 && browser_engine_basic_action_key(node, saved.kind) == saved.action) {
+            uint64_t label = saved.label == 0 ? 0
+                : browser_engine_basic_link_label(node);
+            if (label == 0) rank = 1;
+            else if (label == saved.label) rank = 2;
+        }
+        if (rank > best_rank) {
+            best_rank = rank;
+            found = node;
+            ambiguous = false;
+        } else if (rank != 0 && rank == best_rank && node != found)
+            ambiguous = true;
+    }
+    return !ambiguous && found != NULL
+        && controller_restore_focus_node(&engine->controller, found);
 }
 
 bool browser_engine_page_is_visually_blank(const BrowserEngine *engine)
@@ -862,16 +1069,48 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
                card, "title",
                declared->title[0] == '\0'
                    ? "Play video" : declared->title);
-    if (okay && declared->duration[0] != '\0')
+    if (okay && declared->duration[0] != '\0') {
+        char clock[MEDIA_DECLARED_VIDEO_DURATION_CAPACITY];
+        const char *duration = declared->duration;
+        size_t digits = strspn(duration, "0123456789");
+        /* Open Graph uses decimal seconds; don't print them as a raw
+           number next to the title. Leave other authored labels alone. */
+        if (digits != 0u && digits <= 8u && duration[digits] == '\0') {
+            unsigned seconds = (unsigned) strtoul(duration, NULL, 10);
+            if (seconds >= 3600u)
+                snprintf(clock, sizeof(clock), "%u:%02u:%02u",
+                         seconds / 3600u, seconds / 60u % 60u, seconds % 60u);
+            else
+                snprintf(clock, sizeof(clock), "%u:%02u",
+                         seconds / 60u, seconds % 60u);
+            duration = clock;
+        }
         okay = browser_engine_media_set_attribute(
-            card, "data-tilefinch-media-duration", declared->duration);
+            card, "data-tilefinch-media-duration", duration);
+    }
     if (okay && anchor == NULL) {
+        /* The synthetic card has no author-supplied slot. Keep its poster
+           proportional in a PSP-sized box, and put that box below any
+           pinned page bar that would cover it at the top of the document. */
+        const NavigationSession *navigation = &engine->navigation;
+        int covered_top, covered_bottom;
+        controller_page_obstructions(
+            &navigation->page.layout, 0, navigation->viewport.css_width,
+            navigation->viewport.css_height, &covered_top, &covered_bottom);
+        const LayoutNodeBox *body_box = layout_box_for_node(
+            &navigation->page.layout, body);
+        if (body_box != NULL && body_box->y > 0)
+            covered_top = covered_top > body_box->y
+                ? covered_top - body_box->y : 0;
+        char card_style[224];
+        snprintf(card_style, sizeof(card_style),
+                 "display:block;width:96%%;height:135px;max-height:50vh;"
+                 "object-fit:contain;box-sizing:border-box;"
+                 "margin:%dpx auto 8px;border:2px solid #547696;"
+                 "border-radius:8px;background:#162431",
+                 covered_top + 8);
         okay = browser_engine_media_set_attribute(card, "controls", "controls")
-            && browser_engine_media_set_attribute(
-                card, "style",
-                "display:block;width:100%;height:135px;max-height:50vh;"
-                "box-sizing:border-box;margin:8px 0;border:2px solid #547696;"
-                "border-radius:8px;background:#162431")
+            && browser_engine_media_set_attribute(card, "style", card_style)
             && (declared->thumbnail_url[0] == '\0'
                 || (!stopped && budget_remaining(document->budget)
                                      < BROWSER_MEDIA_CARD_POSTER_HEADROOM)
@@ -1120,7 +1359,9 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
         return BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE;
     }
     ReaderDocumentAnalysis prepared = {0};
-    if (!reader_document_prepare_basic_complete_with_layout(
+    bool can_reclaim = browser_engine_basic_view_can_reclaim(engine);
+    if (!(can_reclaim ? reader_document_prepare_basic_for_reclaim
+                       : reader_document_prepare_basic_complete_with_layout)(
             &engine->navigation.page.document,
             &engine->navigation.page.stylesheet,
             script_runtime_has_pending_mutations(engine->navigation.page.runtime)
@@ -1128,10 +1369,15 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
         if (analysis != NULL) *analysis = prepared;
         return BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE;
     }
+    prepared.script_shell = browser_engine_basic_script_shell(&prepared);
     if (analysis != NULL) *analysis = prepared;
     if (prepared.kind != READER_PAGE_BASIC || prepared.bounded_out) {
         return BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE;
     }
+    /* Offering Basic must not stop a live realm. Nor should a pressure-cut
+       probe become the cached view used after the user's acceptance. */
+    if (can_reclaim && prepared.extraction_truncated)
+        return BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE;
     lxb_dom_node_t *root = browser_engine_establish_reader_root(
         &engine->navigation.page, READER_PAGE_BASIC);
     if (root == NULL) {

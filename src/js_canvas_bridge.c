@@ -12,6 +12,51 @@
 #define CANVAS_OP_MASK 15
 #define CANVAS_OP_OPAQUE 16
 #define CANVAS_OP_FULL_CLIP 32
+#define CANVAS_AUTHOR_FONT_LIMIT 4u
+#define CANVAS_AUTHOR_FONT_BYTES (256u * 1024u)
+
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef __PSP__
+/* The PSP Canvas facade is owned by the browser thread. */
+#define CANVAS_IMAGE_LOCAL static
+#else
+#define CANVAS_IMAGE_LOCAL static _Thread_local
+#endif
+CANVAS_IMAGE_LOCAL ScriptCanvasImageMetrics canvas_image_metrics;
+CANVAS_IMAGE_LOCAL bool canvas_image_reference;
+CANVAS_IMAGE_LOCAL bool canvas_image_measuring;
+#undef CANVAS_IMAGE_LOCAL
+
+void script_runtime_canvas_image_measure(bool reference, bool active)
+{
+    canvas_image_reference = reference;
+    canvas_image_measuring = active;
+    if (active) memset(&canvas_image_metrics, 0, sizeof(canvas_image_metrics));
+}
+
+ScriptCanvasImageMetrics script_runtime_canvas_image_metrics(void)
+{
+    return canvas_image_metrics;
+}
+#endif
+
+static size_t canvas_expansion_allowance(const DomBridge *bridge)
+{
+    size_t remaining = bridge->budget == NULL ? 0 : budget_remaining(bridge->budget);
+    if (remaining <= JS_RASTER_PAGE_RESERVE) return 0;
+    remaining -= JS_RASTER_PAGE_RESERVE;
+    return remaining < JS_SOFTWARE_TEXTURE_MAX_BYTES
+        ? remaining : JS_SOFTWARE_TEXTURE_MAX_BYTES;
+}
+
+static size_t canvas_heap_expansion_allowance(const DomBridge *bridge)
+{
+    size_t heap = script_runtime_heap_obtainable(bridge->host);
+    /* The typed array and any allocator metadata need room as well. */
+    heap = heap > 4096u ? heap - 4096u : 0u;
+    size_t page = canvas_expansion_allowance(bridge);
+    return heap < page ? heap : page;
+}
 
 /* Capture once during lazy bootstrap, then remove the native from the realm.
    The facade can retain a batch after a clipped call, so even a batch of
@@ -36,6 +81,8 @@ JSValue js_canvas_configured_limit(JSContext *context, JSValueConst this_value,
         return JS_NewUint32(context, count > CANVAS_RECT_BATCH_LIMIT
             ? CANVAS_RECT_BATCH_LIMIT : (uint32_t) count);
     }
+    case 4: return JS_NewUint32(context, (uint32_t) canvas_expansion_allowance(bridge));
+    case 5: return JS_NewUint32(context, (uint32_t) canvas_heap_expansion_allowance(bridge));
     default: return JS_UNDEFINED;
     }
 }
@@ -214,9 +261,107 @@ static bool canvas_source_dimensions(JSContext *context, int32_t width,
                                      int32_t height, size_t *required)
 {
     const DomBridge *bridge = JS_GetContextOpaque(context);
-    return bridge != NULL && canvas_dimensions(
-        canvas_source_byte_limit(bridge, bridge->canvas_2d.maximum_surface_bytes),
-        width, height, required);
+    if (bridge == NULL) return false;
+    size_t limit = canvas_source_byte_limit(
+        bridge, bridge->canvas_2d.maximum_surface_bytes);
+    if (limit < JS_BITMAP_MAX_BYTES) limit = JS_BITMAP_MAX_BYTES;
+    return canvas_dimensions(limit, width, height, required);
+}
+
+typedef struct {
+    FontFace face;
+    DomBridge *owner;
+} CanvasAuthorFont;
+
+static JSClassID canvas_author_font_class;
+
+static void canvas_author_font_finalize(JSRuntime *runtime, JSValue value)
+{
+    (void) runtime;
+    CanvasAuthorFont *font = JS_GetOpaque(value, canvas_author_font_class);
+    if (font == NULL) return;
+    DomBridge *owner = font->owner;
+    if (owner->canvas_author_font_count != 0) owner->canvas_author_font_count--;
+    font_face_destroy(&font->face);
+    budget_free(owner->budget, font);
+}
+
+/* Keep font-src authoritative for explicit URL loads. Fetch additionally
+   applies CORS and connect-src, and the caller refuses HTTP redirects. */
+static bool canvas_author_fonts_enabled(const DomBridge *bridge)
+{
+    return bridge->canvas_author_fonts_allowed == NULL
+        || bridge->canvas_author_fonts_allowed(bridge->canvas_author_fonts_opaque);
+}
+
+void script_runtime_set_canvas_author_font_policy(
+    ScriptRuntime *runtime, bool (*allowed)(const void *), const void *opaque)
+{
+    if (runtime == NULL) return;
+    runtime->bridge.canvas_author_fonts_allowed = allowed;
+    runtime->bridge.canvas_author_fonts_opaque = opaque;
+}
+
+JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || bridge->budget == NULL) return JS_NULL;
+    bool enabled = canvas_author_fonts_enabled(bridge);
+    if (argc == 0) return JS_NewBool(context, enabled);
+    if (!enabled) return JS_NULL;
+    if (JS_IsString(argv[0])) {
+        const char *url = JS_ToCString(context, argv[0]);
+        if (url == NULL) return JS_EXCEPTION;
+        bool allowed = bridge->document != NULL && tilefinch_csp_allows_request(
+            &bridge->document->content_security_policy, TILEFINCH_DESTINATION_FONT, url);
+        JS_FreeCString(context, url);
+        return JS_NewBool(context, allowed);
+    }
+    if (bridge->canvas_author_font_count >= CANVAS_AUTHOR_FONT_LIMIT
+        || canvas_expansion_allowance(bridge) < CANVAS_AUTHOR_FONT_BYTES)
+        return JS_NULL;
+    size_t length = 0;
+    const uint8_t *encoded = JS_GetArrayBuffer(context, &length, argv[0]);
+    if (encoded == NULL) return JS_EXCEPTION;
+    if (length == 0 || length > CANVAS_AUTHOR_FONT_BYTES) return JS_NULL;
+    JSRuntime *rt = JS_GetRuntime(context);
+    if (canvas_author_font_class == 0) JS_NewClassID(&canvas_author_font_class);
+    static const JSClassDef class_definition = {
+        .class_name = "CanvasAuthorFont", .finalizer = canvas_author_font_finalize,
+    };
+    if (!JS_IsRegisteredClass(rt, canvas_author_font_class)
+        && JS_NewClass(rt, canvas_author_font_class, &class_definition) < 0)
+        return JS_ThrowOutOfMemory(context);
+    CanvasAuthorFont *font = budget_calloc(bridge->budget, 1u, sizeof(*font));
+    if (font == NULL) return JS_NULL;
+    if (!font_face_load_encoded(&font->face, bridge->budget, encoded, length,
+                                CANVAS_AUTHOR_FONT_BYTES)) {
+        budget_free(bridge->budget, font);
+        return JS_NULL;
+    }
+    JSValue result = JS_NewObjectClass(context, canvas_author_font_class);
+    if (JS_IsException(result)) {
+        font_face_destroy(&font->face);
+        budget_free(bridge->budget, font);
+        return result;
+    }
+    font->owner = bridge;
+    bridge->canvas_author_font_count++;
+    JS_SetOpaque(result, font);
+    return result;
+}
+
+static const FontFace *canvas_script_face(
+    JSContext *context, const DomBridge *bridge, JSValueConst value, JSValueConst weight)
+{
+    const CanvasAuthorFont *font = canvas_author_font_class != 0
+        ? JS_GetOpaque(value, canvas_author_font_class) : NULL;
+    if (font == NULL || font->owner != bridge) return NULL;
+    int32_t requested = 0;
+    if (JS_IsNumber(weight)) (void) JS_ToInt32(context, &requested, weight);
+    return font_face_at_weight(&font->face, (unsigned) requested);
 }
 
 static const FontFace *canvas_font_face(const DomBridge *bridge,
@@ -819,33 +964,11 @@ JSValue js_canvas_png_checksum(JSContext *context, JSValueConst this_value,
     return JS_NewUint32(context, (uint32_t) value);
 }
 
-/* {width, height, sameOrigin, pixels} for a decoded image or a committed
-   canvas surface. Pixels that are not origin-clean (a no-CORS cross-origin
-   image, or a tainted canvas) never reach script: for those the result has
-   no pixels, and canvas.js draws them by handle into a native store. */
-JSValue js_canvas_image_source(JSContext *context,
-                               JSValueConst this_value,
-                               int argc, JSValueConst *argv)
+/* Consumes pixels. Define fields rather than invoking author setters. */
+static JSValue canvas_image_snapshot(JSContext *context, int width,
+                                     int height, bool same_origin,
+                                     JSValue pixels)
 {
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || argc < 1) return JS_NULL;
-    lxb_dom_node_t *node = js_rt_bridge_node_arg(
-        context, bridge, argv[0]);
-    const ImageResource *image = canvas_image_resolve(bridge, node);
-    if (image == NULL) return JS_NULL;
-    bool same_origin = !image->cross_origin
-        && !js_rt_bridge_canvas_tainted(bridge, node);
-    /* Copy the pixels and read every field before any JavaScript-visible
-       object exists: `image` points into a table page code can grow, and
-       the surface it names can be resized. The fields are defined, not set,
-       so no Object.prototype accessor runs (or can intercept a field)
-       while the result is built. */
-    int width = image->width, height = image->height;
-    JSValue pixels = same_origin
-        ? JS_NewArrayBufferCopy(context, image->pixels,
-                                (size_t) width * (size_t) height * 4u)
-        : JS_UNDEFINED;
     if (JS_IsException(pixels)) return pixels;
     JSValue result = JS_NewObject(context);
     if (JS_IsException(result)) {
@@ -866,13 +989,84 @@ JSValue js_canvas_image_source(JSContext *context,
         JS_FreeValue(context, result);
         return JS_EXCEPTION;
     }
-    if (same_origin
+    if (!JS_IsUndefined(pixels)
         && JS_DefinePropertyValueStr(context, result, "pixels", pixels,
                                      JS_PROP_C_W_E) < 0) {
         JS_FreeValue(context, result);
         return JS_EXCEPTION;
     }
     return result;
+}
+
+/* A no-CORS image or a tainted canvas never hands pixels to script. */
+JSValue js_canvas_image_source(JSContext *context,
+                               JSValueConst this_value,
+                               int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 1) return JS_NULL;
+    lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    const ImageResource *image = canvas_image_resolve(bridge, node);
+    if (image == NULL) return JS_NULL;
+    const bool clean = !image->cross_origin
+        && !js_rt_bridge_canvas_tainted(bridge, node);
+    int width = image->width, height = image->height;
+    JSValue pixels = clean
+        ? JS_NewArrayBufferCopy(context, image->pixels,
+                                (size_t) width * (size_t) height * 4u)
+        : JS_UNDEFINED;
+    return canvas_image_snapshot(context, width, height, clean, pixels);
+}
+
+static void canvas_bitmap_free(JSRuntime *runtime, void *opaque, void *data)
+{
+    (void) runtime;
+    image_resource_free_decoded(opaque, data);
+}
+
+/* ImageBitmap needs the exact source, not the possibly reduced layout
+   raster. Decode only on explicit import; do not grow/pin that image lane.
+   This hook is captured privately by canvas.js. */
+JSValue js_canvas_bitmap_image(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 2) return JS_NULL;
+    lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || node->local_name != LXB_TAG_IMG) return JS_NULL;
+    const ImageResource *image = images_find_node(bridge->images, node);
+    if (!image_resource_available(image))
+        image = js_rt_image_preload_find(bridge, node);
+    if (!image_resource_available(image)) return JS_NULL;
+    bool clean = !image->cross_origin && !js_rt_bridge_canvas_tainted(bridge, node);
+    int width = clean && image->full_width > 0 ? image->full_width : image->width;
+    int height = clean && image->full_height > 0 ? image->full_height : image->height;
+    if (!JS_IsBool(argv[1]) || !JS_ToBool(context, argv[1]) || !clean)
+        return canvas_image_snapshot(context, width, height, clean, JS_UNDEFINED);
+    size_t bytes = 0;
+    if (!canvas_dimensions(JS_BITMAP_MAX_BYTES, width, height, &bytes)
+        || (bytes > CANVAS_2D_DEFAULT_SURFACE_BYTES
+            && bytes > canvas_expansion_allowance(bridge))) return JS_FALSE;
+    JSValue pixels;
+    if (image->pixels != NULL && image->width == width && image->height == height) {
+        if (bytes > CANVAS_2D_DEFAULT_SURFACE_BYTES
+            && bytes > canvas_heap_expansion_allowance(bridge)) return JS_FALSE;
+        pixels = JS_NewArrayBufferCopy(context, image->pixels, bytes);
+    } else {
+        ImageResource source = *image;
+        source.width = width;
+        source.height = height;
+        uint8_t *decoded = NULL;
+        if (image_resource_decode_checked(&source, bridge->budget, &decoded)
+            != IMAGE_DECODE_SUCCEEDED) return JS_NULL;
+        pixels = JS_NewArrayBuffer(context, decoded, bytes, canvas_bitmap_free,
+                                   bridge->budget, false);
+        if (JS_IsException(pixels)) canvas_bitmap_free(NULL, bridge->budget, decoded);
+    }
+    return canvas_image_snapshot(context, width, height, true, pixels);
 }
 
 JSValue js_canvas_raster_rect(JSContext *context,
@@ -1179,10 +1373,11 @@ JSValue js_canvas_measure_text(JSContext *context,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int32_t pixel_height = 0, family = 0;
+    const FontFace *script_face = argc >= 5 ? canvas_script_face(context, bridge, argv[2], argv[3]) : NULL;
     if (bridge == NULL || argc < 5
         || JS_ToInt32(context, &pixel_height, argv[1]) < 0
-        || JS_ToInt32(context, &family, argv[2]) < 0) return JS_NULL;
-    bool bold = JS_ToBool(context, argv[3]) > 0;
+        || (script_face == NULL && JS_ToInt32(context, &family, argv[2]) < 0)) return JS_NULL;
+    bool bold = script_face == NULL && JS_ToBool(context, argv[3]) > 0;
     bool italic = JS_ToBool(context, argv[4]) > 0;
     if (pixel_height < 1 || pixel_height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT
         || family < 0 || family > 2) return JS_NULL;
@@ -1190,8 +1385,8 @@ JSValue js_canvas_measure_text(JSContext *context,
     const char *text = JS_ToCStringLen(context, &length, argv[0]);
     if (text == NULL) return JS_EXCEPTION;
     if (length > 1024u) length = 1024u;
-    const FontFace *face = canvas_font_face(
-        bridge, family, italic, bold);
+    const FontFace *face = script_face != NULL ? script_face
+        : canvas_font_face(bridge, family, italic, bold);
     if (face == NULL) {
         JS_FreeCString(context, text);
         return JS_NULL;
@@ -1375,6 +1570,7 @@ static JSValue canvas_raster_text_with_work(
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
+    const FontFace *script_face = argc >= 10 ? canvas_script_face(context, bridge, argv[7], argv[8]) : NULL;
     int32_t width = 0, height = 0, pixel_height = 0, family = 0;
     int32_t red = 0, green = 0, blue = 0, alpha = 0, operation = 0;
     double x = 0.0, baseline = 0.0, global_alpha = 0.0, line_width = 0.0;
@@ -1385,7 +1581,7 @@ static JSValue canvas_raster_text_with_work(
         || JS_ToFloat64(context, &x, argv[4]) < 0
         || JS_ToFloat64(context, &baseline, argv[5]) < 0
         || JS_ToInt32(context, &pixel_height, argv[6]) < 0
-        || JS_ToInt32(context, &family, argv[7]) < 0
+        || (script_face == NULL && JS_ToInt32(context, &family, argv[7]) < 0)
         || JS_ToInt32(context, &red, argv[10]) < 0
         || JS_ToInt32(context, &green, argv[11]) < 0
         || JS_ToInt32(context, &blue, argv[12]) < 0
@@ -1406,7 +1602,7 @@ static JSValue canvas_raster_text_with_work(
         || blue < 0 || blue > 255 || alpha < 0 || alpha > 255
         || global_alpha < 0.0 || global_alpha > 1.0
         || !canvas_operation_valid(operation, 1)) return JS_FALSE;
-    bool bold = JS_ToBool(context, argv[8]) > 0;
+    bool bold = script_face == NULL && JS_ToBool(context, argv[8]) > 0;
     bool italic = JS_ToBool(context, argv[9]) > 0;
     bool stroke = JS_ToBool(context, argv[16]) > 0;
     /* A string coercion can run author toString(), and that code can detach
@@ -1416,7 +1612,8 @@ static JSValue canvas_raster_text_with_work(
     const char *text = JS_ToCStringLen(context, &text_length, argv[3]);
     if (text == NULL) return JS_EXCEPTION;
     if (text_length > 1024u) text_length = 1024u;
-    const FontFace *face = canvas_font_face(bridge, family, italic, bold);
+    const FontFace *face = script_face != NULL ? script_face
+        : canvas_font_face(bridge, family, italic, bold);
     uint8_t *pixels = NULL;
     JSValue pixel_buffer = JS_UNDEFINED;
     bool native = false;
@@ -1510,6 +1707,17 @@ static JSValue canvas_raster_text_with_work(
         sample_cost = neighborhood > SIZE_MAX - sample_cost
             ? SIZE_MAX : sample_cost + neighborhood;
     }
+    enum { MAP_LIMIT = 256 };
+    int sample_x[MAP_LIMIT], sample_y[MAP_LIMIT];
+    /* The normal Canvas encoding of an empty clip stack is [0], not
+       a zero-length array. Only skip the parser when it would accept the
+       entire record without examining a point. */
+    const bool no_path_clip = clip_path_count == 0u
+        || (clip_path_count == 1u && canvas_double_at(clip_paths, 0u) == 0.0);
+    const bool axis_fill = !stroke && no_path_clip
+        && transform[1] == 0.0 && transform[2] == 0.0;
+    const bool coverage_alpha = operation == 1 && alpha > 0
+        && global_alpha == 1.0;
     while (offset < text_length && glyph_count++ < 256u) {
         unsigned codepoint = 0;
         size_t used = font_utf8_next(text + offset, text_length - offset,
@@ -1537,6 +1745,30 @@ static JSValue canvas_raster_text_with_work(
         }
         int source_left = pen_integer + glyph.x_offset;
         int source_top = baseline_integer + glyph.y_offset;
+        bool mapped = axis_fill && glyph.pixels != NULL
+            && glyph.width >= 5 && glyph.width <= MAP_LIMIT
+            && glyph.height >= 5 && glyph.height <= MAP_LIMIT
+            && source_left <= INT_MAX - glyph.width
+            && source_top <= INT_MAX - glyph.height
+            && (size_t)glyph.width * (size_t)glyph.height <= *work_remaining;
+        /* No off-axis terms or path clip can make a coordinate depend
+           on both glyph axes. Keep the reference expression and rounding
+           on each axis; if a coordinate fails, let the original loop
+           honor coverage and the work limit before reporting a failure. */
+        for (int gx = 0; mapped && gx < glyph.width; gx++) {
+            double local_x = x + (source_left + gx + 0.5 - x) * horizontal_scale;
+            double tx, ty;
+            canvas_transform_point(transform, local_x, source_top + 0.5,
+                                   &tx, &ty);
+            mapped = canvas_integer(tx, CANVAS_INTEGER_FLOOR, &sample_x[gx]);
+        }
+        const double first_x = x + (source_left + 0.5 - x) * horizontal_scale;
+        for (int gy = 0; mapped && gy < glyph.height; gy++) {
+            double tx, ty;
+            canvas_transform_point(transform, first_x, source_top + gy + 0.5,
+                                   &tx, &ty);
+            mapped = canvas_integer(ty, CANVAS_INTEGER_FLOOR, &sample_y[gy]);
+        }
         for (int gy = -stroke_radius;
              gy < glyph.height + stroke_radius && !work_exhausted; gy++) {
             for (int gx = -stroke_radius; gx < glyph.width + stroke_radius;
@@ -1577,24 +1809,40 @@ static JSValue canvas_raster_text_with_work(
                     }
                 }
                 if (coverage == 0u) continue;
-                double tx = 0.0, ty = 0.0;
-                canvas_transform_point(
-                    transform,
-                    x + (source_left + gx + 0.5 - x) * horizontal_scale,
-                    source_top + gy + 0.5, &tx, &ty);
                 int px = 0, py = 0;
-                if (!canvas_integer(tx, CANVAS_INTEGER_FLOOR, &px)
-                    || !canvas_integer(ty, CANVAS_INTEGER_FLOOR, &py)) {
-                    font_glyph_destroy(face, &glyph);
-                    rendered = false;
-                    goto canvas_text_finished;
+                double tx = 0.0, ty = 0.0;
+                if (mapped) {
+                    px = sample_x[gx];
+                    py = sample_y[gy];
+                } else {
+                    canvas_transform_point(
+                        transform,
+                        x + (source_left + gx + 0.5 - x) * horizontal_scale,
+                        source_top + gy + 0.5, &tx, &ty);
+                    if (!canvas_integer(tx, CANVAS_INTEGER_FLOOR, &px)
+                        || !canvas_integer(ty, CANVAS_INTEGER_FLOOR, &py)) {
+                        font_glyph_destroy(face, &glyph);
+                        rendered = false;
+                        goto canvas_text_finished;
+                    }
                 }
                 if (px < clip[0] || py < clip[1]
                     || px >= clip[2] || py >= clip[3]) continue;
-                if (!canvas_clip_stack_contains(
+                if (!no_path_clip && !canvas_clip_stack_contains(
                         clip_paths, clip_path_count, tx, ty)) continue;
                 size_t at = ((size_t) py * (size_t) width
                              + (size_t) px) * 4u;
+                if (coverage_alpha && (pixels[at + 3u] == 0u
+                                       || (alpha == 255 && coverage == 255u))) {
+                    /* Over clear pixels the unpremultiplied color is
+                       unchanged. The odd denominator means rounding the
+                       alpha product has no half-byte ties. */
+                    pixels[at] = (uint8_t) red;
+                    pixels[at + 1u] = (uint8_t) green;
+                    pixels[at + 2u] = (uint8_t) blue;
+                    pixels[at + 3u] = (uint8_t) ((alpha * coverage + 127u) / 255u);
+                    continue;
+                }
                 if (touched != NULL)
                     touched[at / 32u] |= (uint8_t) (1u << ((at / 4u) & 7u));
                 canvas_blend_pixel(pixels, at, red, green, blue, alpha,
@@ -2456,6 +2704,96 @@ static bool canvas_image_sample(const uint8_t *pixels, int width, int height,
     return true;
 }
 
+/* Test and narrow once, rather than inverting an affine for each texel.
+   This range keeps all centre, area and edge arithmetic provably exact
+   in both the old double path and the new integer path. */
+static bool canvas_sprite_integer(double input, int *output)
+{
+    if (!(input >= -32768.0 && input <= 32768.0)) return false;
+    *output = (int) input;
+    return (double) *output == input;
+}
+
+static bool canvas_raster_integer_sprite(
+    uint8_t *target, int width,
+    const uint8_t *source, int source_width, int source_height,
+    double sx, double sy, double sw, double sh, double dx, double dy,
+    const double transform[6], const int clip[4], int operation,
+    size_t *work_remaining)
+{
+    int x, y, w, h, left, top, tx, ty;
+    if (!canvas_sprite_integer(sx, &x) || !canvas_sprite_integer(sy, &y)
+        || !canvas_sprite_integer(sw, &w) || !canvas_sprite_integer(sh, &h)
+        || !canvas_sprite_integer(dx, &left) || !canvas_sprite_integer(dy, &top)
+        || !canvas_sprite_integer(transform[4], &tx)
+        || !canvas_sprite_integer(transform[5], &ty)
+        || x < 0 || y < 0 || x > source_width || y > source_height
+        || w <= 0 || h <= 0 || w > source_width - x || h > source_height - y)
+        return false;
+    left += tx;
+    top += ty;
+    int right = left + w, bottom = top + h;
+    if (right > clip[2]) right = clip[2];
+    if (bottom > clip[3]) bottom = clip[3];
+    if (right <= clip[0] || bottom <= clip[1]) return true;
+    if (left < clip[0]) { x += clip[0] - left; left = clip[0]; }
+    if (top < clip[1]) { y += clip[1] - top; top = clip[1]; }
+    if (right <= left || bottom <= top) return true;
+    size_t cols = (size_t) (right - left), rows = (size_t) (bottom - top);
+    /* Keep the reference's exact partial-write behaviour at the work limit. */
+    if (cols > *work_remaining / rows) return false;
+    *work_remaining -= cols * rows;
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+    if (canvas_image_measuring) {
+        canvas_image_metrics.integer_commands++;
+        canvas_image_metrics.integer_pixels += cols * rows;
+    }
+#endif
+    for (size_t row = 0; row < rows; row++) {
+        const uint8_t *s = source
+            + (((size_t) y + row) * (size_t) source_width + (size_t) x) * 4u;
+        uint8_t *d = target
+            + (((size_t) top + row) * (size_t) width + (size_t) left) * 4u;
+        for (size_t col = 0; col < cols; col++, s += 4, d += 4) {
+            unsigned a = s[3];
+            if (a == 255u) {
+                /* Take the pixel before writing, including for raw typed
+                   array views whose first and last bytes alias. */
+                uint32_t pixel;
+                memcpy(&pixel, s, sizeof(pixel));
+                memcpy(d, &pixel, sizeof(pixel));
+                continue;
+            }
+            const unsigned r = s[0], g = s[1], b = s[2], da = d[3];
+            if ((operation & CANVAS_OP_OPAQUE) == 0) {
+                /* Unpremultiplying a translucent target can land on a tie.
+                   Keep its established floating-point rounding. */
+                canvas_blend_pixel(d, 0, (int) r, (int) g, (int) b,
+                                   (int) a, 1.0, operation, 1.0);
+                continue;
+            }
+            if (da == 255u) {
+                if (a != 0u) {
+                    const unsigned t = 255u - a;
+                    d[0] = (uint8_t) ((r*a + d[0]*t + 127u) / 255u);
+                    d[1] = (uint8_t) ((g*a + d[1]*t + 127u) / 255u);
+                    d[2] = (uint8_t) ((b*a + d[2]*t + 127u) / 255u);
+                }
+            } else {
+                /* An opaque target still reads its actual alpha byte (e.g.
+                   a new store). Denominators 255 and 65025 are odd, so
+                   neither form can hit the reference's half-byte tie. */
+                const unsigned u = 255u * a, v = da * (255u - a);
+                d[0] = (uint8_t) ((r*u + d[0]*v + 32512u) / 65025u);
+                d[1] = (uint8_t) ((g*u + d[1]*v + 32512u) / 65025u);
+                d[2] = (uint8_t) ((b*u + d[2]*v + 32512u) / 65025u);
+                d[3] = 255u;
+            }
+        }
+    }
+    return true;
+}
+
 static bool canvas_raster_image_pixels(
     uint8_t *target, int width,
     const uint8_t *source, int source_width, int source_height,
@@ -2465,6 +2803,20 @@ static bool canvas_raster_image_pixels(
     const int clip[4], const uint8_t *clip_paths, size_t clip_path_count,
     size_t *work_remaining, bool *clipped_out)
 {
+    if (
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+        !canvas_image_reference &&
+#endif
+        !smooth && global_alpha == 1.0 && clip_path_count == 0
+        && (operation & ~CANVAS_OP_OPAQUE) == 1 && sw == dw && sh == dh
+        && transform[0] == 1.0 && transform[1] == 0.0
+        && transform[2] == 0.0 && transform[3] == 1.0
+        && canvas_raster_integer_sprite(target, width, source, source_width,
+              source_height, sx, sy, sw, sh, dx, dy, transform, clip,
+              operation, work_remaining)) {
+        if (clipped_out != NULL) *clipped_out = false;
+        return true;
+    }
     double determinant = transform[0] * transform[3]
         - transform[1] * transform[2];
     if (fabs(determinant) < 1e-12) return true;
@@ -2549,11 +2901,9 @@ static bool canvas_raster_image_pixels(
     return true;
 }
 
-JSValue js_canvas_raster_image(JSContext *context,
-                               JSValueConst this_value,
-                               int argc, JSValueConst *argv)
+static JSValue canvas_raster_image(JSContext *context, int argc,
+                                  JSValueConst *argv, bool bitmap)
 {
-    (void) this_value;
     int32_t width = 0, height = 0, source_width = 0, source_height = 0;
     int32_t operation = 0;
     double sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0;
@@ -2575,7 +2925,8 @@ JSValue js_canvas_raster_image(JSContext *context,
         return JS_EXCEPTION;
     }
     size_t required = 0, source_required = 0;
-    if (!canvas_context_dimensions(context, width, height, &required)
+    if (!(bitmap ? canvas_dimensions(JS_BITMAP_MAX_BYTES, width, height, &required)
+                 : canvas_context_dimensions(context, width, height, &required))
         || !canvas_source_dimensions(context, source_width, source_height,
                                      &source_required)
         || !isfinite(sx) || !isfinite(sy) || !isfinite(sw) || !isfinite(sh)
@@ -2624,11 +2975,22 @@ JSValue js_canvas_raster_image(JSContext *context,
         && clip_path_count <= 8201u) {
         bool smooth = JS_ToBool(context, argv[14]) > 0;
         size_t work_remaining = CANVAS_RASTER_WORK_LIMIT;
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+        uint64_t started = canvas_image_measuring ? js_rt_monotonic_time_ns() : 0u;
+#endif
         rendered = canvas_raster_image_pixels(
             target, width, source.pixels, source.width, source.height,
             sx, sy, sw, sh, dx, dy, dw, dh, smooth, global_alpha, operation,
             transform, clip, clip_paths, clip_path_count, &work_remaining,
             &clipped);
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+        if (canvas_image_measuring) {
+            canvas_image_metrics.single_ns += js_rt_monotonic_time_ns() - started;
+            canvas_image_metrics.singles++;
+            canvas_image_metrics.commands++;
+            canvas_image_metrics.raster_work += CANVAS_RASTER_WORK_LIMIT - work_remaining;
+        }
+#endif
     }
     js_free(context, source_copy);
     JS_FreeValue(context, clip_path_buffer);
@@ -2638,6 +3000,20 @@ JSValue js_canvas_raster_image(JSContext *context,
     JS_FreeValue(context, target_buffer);
     if (!rendered) return JS_FALSE;
     return JS_NewInt32(context, clipped ? 2 : 1);
+}
+
+JSValue js_canvas_raster_image(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    return canvas_raster_image(context, argc, argv, false);
+}
+
+JSValue js_canvas_raster_bitmap(JSContext *context, JSValueConst this_value,
+                                int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    return canvas_raster_image(context, argc, argv, true);
 }
 
 JSValue js_canvas_raster_image_batch(JSContext *context,
@@ -2710,6 +3086,9 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
     }
     bool rendered = true, clipped = false;
     size_t work_remaining = CANVAS_RASTER_WORK_LIMIT;
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+    uint64_t started = canvas_image_measuring ? js_rt_monotonic_time_ns() : 0u;
+#endif
     for (size_t command = 0; command < command_count; command++) {
         size_t base = command * 24u;
         JSValueConst source_value = source_values[command];
@@ -2797,6 +3176,14 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
         JS_FreeValue(context, source_buffer);
         if (!rendered) break;
     }
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+    if (canvas_image_measuring) {
+        canvas_image_metrics.batch_ns += js_rt_monotonic_time_ns() - started;
+        canvas_image_metrics.batches++;
+        canvas_image_metrics.commands += command_count;
+        canvas_image_metrics.raster_work += CANVAS_RASTER_WORK_LIMIT - work_remaining;
+    }
+#endif
     for (size_t at = 0; at < command_count; at++)
         JS_FreeValue(context, source_values[at]);
     JS_FreeValue(context, command_buffer);

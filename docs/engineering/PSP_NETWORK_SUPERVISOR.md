@@ -158,6 +158,13 @@ every five seconds, not a full interface report.
 Background boot warmup advances one bounded ladder unit per frame. Foreground
 navigation demand may advance up to 12 quiescent units in the same frame so
 the eight pre-association rungs do not add roughly 250 ms at a 30 Hz tick.
+When a keyboard owns the frame loop, it may advance an existing boot warmup
+from network-service initialization through the IP wait. It never looks up a
+profile, loads a firmware module, starts a new network request, or pumps
+browser work from that loop. The keyboard does not own the boot request, so
+Cancel returns without submitting anything and leaves the existing network
+policy unchanged. Validation can disable this overlap with
+`validation_keyboard_warmup=0` to compare the same build.
 Suspend stopping has an aggressive but still bounded 24-unit allowance to fit
 the external power-callback deadline. No policy loop exceeds 32 units.
 

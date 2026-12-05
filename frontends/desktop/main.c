@@ -1,4 +1,4 @@
-#include "tilefinch/browser_engine.h"
+#include "view_internal.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/platform.h"
 
@@ -33,12 +33,12 @@ static const char home_html[] =
     "<a href='https://en.wikipedia.org/'>Wikipedia<small>Articles and search</small></a>"
     "</nav>";
 typedef struct {
-    BrowserEngine *engine;
+    TilefinchView *view;
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture *texture, *toolbar;
     SDL_PixelFormat format;
-    bool running, page_dirty, display_dirty, shown, loading, address_edit;
+    bool running, display_dirty, shown, loading, address_edit;
     char address[NAVIGATION_URL_LIMIT];
     char current[NAVIGATION_URL_LIMIT];
     size_t cursor, anchor, address_length;
@@ -47,6 +47,7 @@ typedef struct {
     bool address_drag;
     const char *local_fixture;
     const char *notice;
+    uint16_t displayed_status;
     unsigned smoke_phase, frames;
 } Desktop;
 
@@ -54,13 +55,13 @@ enum { TOOL_NONE, TOOL_BACK, TOOL_FORWARD, TOOL_ADDRESS, TOOL_GO };
 
 static const FontFace *chrome_font(const Desktop *app)
 {
-    return browser_engine_font_face(app->engine, FONT_SANS);
+    return browser_engine_font_face(tilefinch_view_engine(app->view), FONT_SANS);
 }
 
 static void sync_page(Desktop *app)
 {
     char url[NAVIGATION_URL_LIMIT];
-    (void) browser_engine_current_entry(app->engine, url, sizeof(url), NULL);
+    (void) tilefinch_view_location(app->view, url, sizeof(url));
     if (strcmp(url, app->current) != 0) {
         memcpy(app->current, url, strlen(url) + 1);
         app->display_dirty = true;
@@ -69,9 +70,9 @@ static void sync_page(Desktop *app)
 
 static void update_input(Desktop *app)
 {
-    ControllerTextInputInfo field;
+    TilefinchViewState state;
     bool accept = app->address_edit ||
-        (browser_engine_text_input_info(app->engine, &field) && field.editable);
+        (tilefinch_view_state(app->view, &state) && state.editable);
     if (accept == SDL_TextInputActive(app->window)) return;
     if (accept) (void) SDL_StartTextInput(app->window);
     else (void) SDL_StopTextInput(app->window);
@@ -109,7 +110,7 @@ static void nav_started(Desktop *app, bool started)
     app->display_dirty = true;
 }
 
-static void open_url(Desktop *app, const char *url, bool record_history)
+static void open_url(Desktop *app, const char *url)
 {
     if (SDL_strncasecmp(url, "https://", 8) != 0 &&
         SDL_strncasecmp(url, "http://", 7) != 0) {
@@ -117,20 +118,17 @@ static void open_url(Desktop *app, const char *url, bool record_history)
         app->display_dirty = true;
         return;
     }
-    nav_started(app, browser_engine_begin_navigation_url(
-        app->engine, url, MAX_HTML, NAV_TIMEOUT_MS, record_history));
+    nav_started(app, tilefinch_view_navigate(app->view, url));
 }
 
-static bool show_home(Desktop *app, bool from_history)
+static bool show_home(Desktop *app, const bool *forward)
 {
-    bool ok = from_history
-        ? browser_engine_commit_history_html(app->engine, home_url, home_html,
-                                             sizeof(home_html) - 1u)
-        : browser_engine_commit_html(app->engine, home_url, home_html,
-                                     sizeof(home_html) - 1u, true);
+    bool ok = forward != NULL
+        ? tilefinch_view_history_html(app->view, *forward, home_url, home_html,
+                                      sizeof(home_html) - 1u)
+        : tilefinch_view_load_html(app->view, home_url, home_html, sizeof(home_html) - 1u);
     if (ok) {
         app->notice = NULL;
-        app->page_dirty = true;
         sync_page(app);
     }
     return ok;
@@ -184,48 +182,24 @@ static void submit_address(Desktop *app, const char *text)
             app->notice = "Could not show Home";
             app->display_dirty = true;
         }
-    } else open_url(app, url, true);
+    } else open_url(app, url);
 }
 
-static bool fixture(Desktop *app, const char *path, bool from_history);
+static bool fixture(Desktop *app, const char *path, const bool *forward);
 
 static void history(Desktop *app, bool forward)
 {
     char url[NAVIGATION_URL_LIMIT];
-    if (app->loading || !browser_engine_history_peek(
-        app->engine, forward, url, sizeof(url))) return;
+    if (app->loading || !tilefinch_view_history_target(
+        app->view, forward, url, sizeof(url))) return;
     leave_address(app);
     bool home = strcmp(url, home_url) == 0;
     if (home || (app->local_fixture && strcmp(url, local_url) == 0)) {
-        if (!browser_engine_history_step(app->engine, forward, NULL, NULL)) return;
-        if (!(home ? show_home(app, true) : fixture(app, app->local_fixture, true))) {
-            (void) browser_engine_history_step_rollback(app->engine, forward);
+        if (!(home ? show_home(app, &forward) : fixture(app, app->local_fixture, &forward))) {
             app->notice = "Could not reopen local page";
         } else app->notice = NULL;
         sync_page(app);
-    } else nav_started(app, browser_engine_begin_navigation_history(
-        app->engine, forward, MAX_HTML, NAV_TIMEOUT_MS));
-}
-
-static void run_action(Desktop *app, const ControllerAction *action)
-{
-    if (action->type == CONTROLLER_ACTION_NAVIGATE ||
-        action->type == CONTROLLER_ACTION_FORM_SUBMIT) {
-        nav_started(app, browser_engine_begin_navigation_action(
-            app->engine, action, MAX_HTML, NAV_TIMEOUT_MS));
-    } else if (action->type == CONTROLLER_ACTION_MEDIA) {
-        app->notice = "Native media is not wired in this prototype";
-        app->display_dirty = true;
-    }
-}
-
-static void activate(Desktop *app)
-{
-    ControllerAction action;
-    if (browser_engine_activate(app->engine, &action)) run_action(app, &action);
-    (void) browser_engine_adopt_script_text_focus(app->engine);
-    app->page_dirty = true;
-    update_input(app);
+    } else nav_started(app, tilefinch_view_history(app->view, forward));
 }
 
 static size_t address_left(const Desktop *app, size_t pos)
@@ -296,12 +270,14 @@ static void key(Desktop *app, const SDL_KeyboardEvent *event)
 {
     bool command = (event->mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
     SDL_Keycode code = event->key;
-    browser_engine_note_user_input(app->engine);
+    tilefinch_view_note_user_input(app->view);
     if (command && code == SDLK_L) {
         edit_address(app, true);
     } else if (code == SDLK_ESCAPE) {
         if (app->address_edit) leave_address(app);
-        else if (app->loading) browser_engine_cancel_navigation(app->engine, "Cancelled");
+        /* Another queued input may have started navigation since the last
+           step, before the chrome's loading state is updated. */
+        else (void) tilefinch_view_cancel(app->view);
         app->display_dirty = true;
     } else if (app->address_edit) {
         address_key(app, code, command, (event->mod & SDL_KMOD_SHIFT) != 0);
@@ -309,17 +285,16 @@ static void key(Desktop *app, const SDL_KeyboardEvent *event)
                (code == SDLK_LEFT || code == SDLK_RIGHT)) {
         history(app, code == SDLK_RIGHT);
     } else if (code == SDLK_TAB) {
-        app->page_dirty |= browser_engine_focus_move(
-            app->engine, !(event->mod & SDL_KMOD_SHIFT));
+        (void) tilefinch_view_focus(app->view, !(event->mod & SDL_KMOD_SHIFT));
     } else if (code == SDLK_RETURN || code == SDLK_KP_ENTER) {
-        activate(app);
+        (void) tilefinch_view_activate(app->view);
     } else if (code == SDLK_BACKSPACE) {
-        app->page_dirty |= browser_engine_backspace(app->engine);
+        (void) tilefinch_view_backspace(app->view);
     } else if (code == SDLK_PAGEUP || code == SDLK_PAGEDOWN ||
                code == SDLK_UP || code == SDLK_DOWN) {
         int amount = code == SDLK_PAGEUP || code == SDLK_PAGEDOWN ? HEIGHT - 32 : 40;
         if (code == SDLK_PAGEUP || code == SDLK_UP) amount = -amount;
-        app->page_dirty |= browser_engine_scroll_by(app->engine, amount);
+        (void) tilefinch_view_scroll(app->view, amount);
     }
     update_input(app);
 }
@@ -394,31 +369,23 @@ static void pointer(Desktop *app, SDL_Event *event)
     float y = move ? event->motion.y : event->button.y;
     int tool = tool_at(x, y);
     if (tool != TOOL_NONE || app->toolbar_pressed != TOOL_NONE) {
-        if (down) browser_engine_note_user_input(app->engine);
+        if (down) tilefinch_view_note_user_input(app->view);
         toolbar_pointer(app, tool, x, down, move);
         if (!down && !move)
-            (void) browser_engine_pointer_event(app->engine, CONTROLLER_POINTER_CANCEL,
-                                                0, 0, NULL, NULL);
+            (void) tilefinch_view_pointer(app->view, TILEFINCH_POINTER_CANCEL, 0, 0);
         return;
     }
     if (!(x >= 0 && x < WIDTH && y >= BAR && y < BAR + HEIGHT)) {
         if (!down && !move)
-            (void) browser_engine_pointer_event(app->engine, CONTROLLER_POINTER_CANCEL,
-                                                0, 0, NULL, NULL);
+            (void) tilefinch_view_pointer(app->view, TILEFINCH_POINTER_CANCEL, 0, 0);
         return;
     }
     if (down) {
-        browser_engine_note_user_input(app->engine);
         if (app->address_edit) leave_address(app);
     }
-    bool fire = false, changed = false;
-    ControllerPointerPhase phase = move ? CONTROLLER_POINTER_MOVE
-        : down ? CONTROLLER_POINTER_DOWN : CONTROLLER_POINTER_UP;
-    if (browser_engine_pointer_event(app->engine, phase, (int) x, (int) y - BAR,
-                                     &fire, &changed)) {
-        if (fire) activate(app);
-        app->page_dirty |= changed || !move;
-    }
+    TilefinchPointer phase = move ? TILEFINCH_POINTER_MOVE
+        : down ? TILEFINCH_POINTER_DOWN : TILEFINCH_POINTER_UP;
+    (void) tilefinch_view_pointer(app->view, phase, (int) x, (int) y - BAR);
     update_input(app);
 }
 
@@ -432,21 +399,20 @@ static void handle_event(Desktop *app, SDL_Event *event)
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         app->toolbar_pressed = TOOL_NONE;
         app->address_drag = false;
-        (void) browser_engine_pointer_event(app->engine, CONTROLLER_POINTER_CANCEL,
-                                            0, 0, NULL, NULL);
+        (void) tilefinch_view_pointer(app->view, TILEFINCH_POINTER_CANCEL, 0, 0);
         break;
     case SDL_EVENT_KEY_DOWN: key(app, &event->key); break;
     case SDL_EVENT_TEXT_INPUT:
         if (app->address_edit) replace_address(app, event->text.text);
-        else app->page_dirty |= browser_engine_insert_text(
-            app->engine, event->text.text, strlen(event->text.text));
+        else (void) tilefinch_view_insert_text(
+            app->view, event->text.text, strlen(event->text.text));
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
         float wheel = event->wheel.y;
         if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) wheel = -wheel;
         if (!(wheel >= -30)) wheel = -30;
         if (wheel > 30) wheel = 30;
-        app->page_dirty |= browser_engine_scroll_by(app->engine, (int) (-wheel * 80));
+        (void) tilefinch_view_scroll(app->view, (int) (-wheel * 80));
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
@@ -458,13 +424,13 @@ static void handle_event(Desktop *app, SDL_Event *event)
     }
 }
 
-static bool upload(Desktop *app)
+static bool upload(Desktop *app, const TilefinchFrame *frame)
 {
-    size_t count = 0;
-    const uint16_t *src = browser_engine_framebuffer(app->engine, &count);
+    const uint16_t *src = frame->pixels;
     void *dst = NULL;
     int pitch = 0, row = WIDTH * (int) sizeof(*src);
-    if (src == NULL || count != WIDTH * HEIGHT ||
+    if (src == NULL || frame->width != WIDTH || frame->height != HEIGHT
+        || frame->stride_pixels != WIDTH ||
         !SDL_LockTexture(app->texture, NULL, &dst, &pitch)) return false;
     bool ok = true;
     if (app->format == SDL_PIXELFORMAT_RGB565) {
@@ -476,6 +442,7 @@ static bool upload(Desktop *app)
                                app->format, dst, pitch);
     }
     SDL_UnlockTexture(app->texture);
+    if (ok) app->displayed_status = src[36 * WIDTH + 16];
     return ok;
 }
 
@@ -534,11 +501,10 @@ static bool paint_toolbar(Desktop *app)
     uint16_t *pixels = raw;
     int pitch = bytes / 2;
     fill(pixels, pitch, 0, 0, WIDTH, BAR, 0x18e5);
-    char history_url[NAVIGATION_URL_LIMIT];
-    bool back = !app->loading && browser_engine_history_peek(
-        app->engine, false, history_url, sizeof(history_url));
-    bool forward = !app->loading && browser_engine_history_peek(
-        app->engine, true, history_url, sizeof(history_url));
+    TilefinchViewState state;
+    (void) tilefinch_view_state(app->view, &state);
+    bool back = !app->loading && state.can_back;
+    bool forward = !app->loading && state.can_forward;
     fill(pixels, pitch, 4, 5, 30, 26, back ? 0x39cc : 0x2147);
     fill(pixels, pitch, 39, 5, 30, 26, forward ? 0x39cc : 0x2147);
     fill(pixels, pitch, 72, 5, 680, 26, app->address_edit ? 0x5576 : 0x6b8e);
@@ -603,64 +569,46 @@ static bool paint(Desktop *app, bool verify_green)
     return true;
 }
 
-static void service(Desktop *app, unsigned dt)
+static bool service(Desktop *app, unsigned dt)
 {
-    BrowserEngine *engine = app->engine;
-    if (app->loading) {
-        const BrowserNavigationJobQuota quota = { .load = {
-            .fetch = {.maximum_body_bytes = 32 * 1024, .maximum_body_callbacks = 4,
-                      .maximum_time_us = 2000},
-            .maximum_parser_body_bytes = 32 * 1024, .maximum_parser_time_us = 2000
-        }};
-        BrowserNavigationJobStatus status = browser_engine_pump_navigation(engine, &quota);
-        if (status != BROWSER_NAVIGATION_JOB_PENDING) {
-            app->loading = false;
-            app->display_dirty = true;
-            app->page_dirty |= status == BROWSER_NAVIGATION_JOB_SUCCEEDED;
-            app->notice = status == BROWSER_NAVIGATION_JOB_SUCCEEDED ? NULL :
-                status == BROWSER_NAVIGATION_JOB_CANCELLED ? "Cancelled" : "Page unavailable";
-            sync_page(app);
-            update_input(app);
-        }
+    TilefinchStep step = tilefinch_view_step(app->view, dt);
+    /* Upload within the borrow, before making another mutating view call. */
+    if (step.paint == TILEFINCH_PAINT_READY) {
+        if (!upload(app, &step.frame)) return false;
+        app->shown = app->display_dirty = true;
     }
-    if (!browser_engine_page_loaded(engine)) return;
-    bool changed = false;
-    if (browser_engine_advance_runtime(engine, dt, 4, &changed))
-        app->page_dirty |= changed;
-    if (!app->loading) {
-        ControllerAction action;
-        char url[NAVIGATION_URL_LIMIT];
-        bool record_history = false;
-        if (browser_engine_take_script_form_submission(engine, &action))
-            run_action(app, &action);
-        else if (browser_engine_take_script_navigation(
-                     engine, url, sizeof(url), &record_history))
-            open_url(app, url, record_history);
-        else if (browser_engine_take_refresh_navigation(engine, url, sizeof(url))
-                 == NAVIGATION_REFRESH_TAKE_NAVIGATE)
-            open_url(app, url, false);
+    if (step.navigation_changed) {
+        bool was_loading = app->loading;
+        app->loading = step.navigation == TILEFINCH_NAV_LOADING;
+        app->notice = app->loading ? "Loading... Esc to cancel" :
+            step.navigation == TILEFINCH_NAV_SUCCEEDED ? NULL :
+            step.navigation == TILEFINCH_NAV_CANCELLED ? "Cancelled" :
+            was_loading ? "Page unavailable" : "Could not start navigation";
+        app->display_dirty = true;
     }
-    if (!app->loading && !app->page_dirty &&
-        browser_engine_run_idle_work(engine, &changed)) app->page_dirty |= changed;
-    app->page_dirty |= browser_engine_canvas_frame_pending(engine);
+    const char *media_notice = tilefinch_view_take_unsupported_media(app->view);
+    if (media_notice != NULL) {
+        app->notice = media_notice;
+        app->display_dirty = true;
+    }
+    /* Idle relayout can reveal an autofocus target after navigation settles. */
+    update_input(app);
     sync_page(app);
+    return true;
 }
 
-static bool fixture(Desktop *app, const char *path, bool from_history)
+static bool fixture(Desktop *app, const char *path, const bool *forward)
 {
-    Budget *budget = browser_engine_budget(app->engine);
+    Budget *budget = browser_engine_budget(tilefinch_view_engine(app->view));
     unsigned char *html = NULL;
     size_t length = 0;
     if (!tilefinch_platform_read_asset(budget, path, MAX_HTML, &html, &length))
         return false;
-    bool ok = from_history
-        ? browser_engine_commit_history_html(app->engine, local_url, (const char *) html, length)
-        : browser_engine_commit_html(app->engine, local_url, (const char *) html, length, true);
+    bool ok = forward != NULL
+        ? tilefinch_view_history_html(app->view, *forward, local_url, (const char *) html, length)
+        : tilefinch_view_load_html(app->view, local_url, (const char *) html, length);
     budget_free(budget, html);
-    if (ok) {
-        app->page_dirty = true;
-        sync_page(app);
-    }
+    if (ok) sync_page(app);
     return ok;
 }
 
@@ -700,7 +648,7 @@ static bool smoke_long_address(Desktop *app)
 }
 
 typedef enum {
-    SMOKE_DEMO, SMOKE_HISTORY, SMOKE_HOME, SMOKE_HOME_HISTORY, SMOKE_BLANK
+    SMOKE_DEMO, SMOKE_HISTORY, SMOKE_HOME, SMOKE_HOME_HISTORY, SMOKE_BLANK, SMOKE_AUTOFOCUS
 } DesktopSmoke;
 
 static bool smoke_open_address(Desktop *app)
@@ -717,25 +665,54 @@ static bool smoke_open_address(Desktop *app)
 
 static bool smoke(Desktop *app, DesktopSmoke mode, bool expect_bundle)
 {
+    BrowserEngine *engine = tilefinch_view_engine(app->view);
     if (mode == SMOKE_BLANK) {
         if (app->frames == 0) return true;
-        if (app->shown || browser_engine_page_loaded(app->engine) ||
+        if (app->shown || browser_engine_page_loaded(engine) ||
             app->current[0] != '\0') return false;
         app->smoke_phase = 1;
         app->running = false;
         return true;
     }
-    const uint16_t *pixels = browser_engine_framebuffer(app->engine, NULL);
-    if (!app->shown || !pixels) return true;
+    if (!app->shown) return true;
+    if (mode == SMOKE_AUTOFOCUS) {
+        if (app->smoke_phase == 0) {
+            app->smoke_phase++;
+            return smoke_open_address(app);
+        }
+        if (app->smoke_phase == 1) {
+            if (app->loading || strcmp(app->current, "https://async-engine.test/page") != 0)
+                return true;
+            TilefinchViewState state;
+            if (!tilefinch_view_state(app->view, &state)) return false;
+            if (!state.editable) return true;
+            /* SDL doesn't deliver real text events until native input is
+               active. Check that before simulating a first typed character. */
+            SDL_Event input = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = "x"}};
+            if (!SDL_TextInputActive(app->window)) {
+                fputs("Deferred autofocus did not enable SDL text input\n", stderr);
+                return false;
+            }
+            if (!SDL_PushEvent(&input)) return false;
+            app->smoke_phase++;
+            return true;
+        }
+        char value[8];
+        if (!browser_engine_text_value(engine, value, sizeof(value), NULL)
+            || strcmp(value, "x") != 0) return false;
+        app->smoke_phase++;
+        app->running = false;
+        return true;
+    }
     if ((mode == SMOKE_HOME || mode == SMOKE_HOME_HISTORY) && app->smoke_phase == 0) {
         ControllerAction action;
         if (strcmp(app->current, home_url) != 0 ||
-            !browser_engine_focus_move(app->engine, true) ||
-            !browser_engine_activate(app->engine, &action) ||
+            !browser_engine_focus_move(engine, true) ||
+            !browser_engine_activate(engine, &action) ||
             action.type != CONTROLLER_ACTION_NAVIGATE ||
             strcmp(action.url, "https://m.youtube.com/") != 0 ||
-            !browser_engine_focus_move(app->engine, true) ||
-            !browser_engine_activate(app->engine, &action) ||
+            !browser_engine_focus_move(engine, true) ||
+            !browser_engine_activate(engine, &action) ||
             action.type != CONTROLLER_ACTION_NAVIGATE ||
             strcmp(action.url, "https://en.wikipedia.org/") != 0) return false;
         if (mode == SMOKE_HOME_HISTORY) {
@@ -747,7 +724,7 @@ static bool smoke(Desktop *app, DesktopSmoke mode, bool expect_bundle)
         return true;
     }
     bool with_history = mode == SMOKE_HISTORY || mode == SMOKE_HOME_HISTORY;
-    uint16_t status = pixels[36 * WIDTH + 16];
+    uint16_t status = app->displayed_status;
     if (app->smoke_phase == 0) {
         SDL_Event wheel = { .wheel = {.type = SDL_EVENT_MOUSE_WHEEL, .y = -6} };
         app->smoke_phase++;
@@ -771,7 +748,7 @@ static bool smoke(Desktop *app, DesktopSmoke mode, bool expect_bundle)
     if (app->smoke_phase == 3 && strcmp(app->current, target) == 0) {
         if (expect_bundle) {
             BrowserViewSnapshot view;
-            if (!browser_engine_view_snapshot(app->engine, &view)
+            if (!browser_engine_view_snapshot(engine, &view)
                 || strcmp(view.title, "Bundle probe") != 0) return false;
             if (status != 0x07e0u) return true;
         }
@@ -802,15 +779,39 @@ static unsigned parse_memory_mib(const char *text)
     return value >= MIN_MEMORY_MIB ? value : 0;
 }
 
+static bool desktop_font_paths(char fonts[7][1024], const char *base,
+                               const char *data)
+{
+    const char *names[] = {DESKTOP_SANS, DESKTOP_SERIF, DESKTOP_SANS_ITALIC,
+        DESKTOP_SANS_BOLD, DESKTOP_SERIF_BOLD, DESKTOP_METRIC_SANS, DESKTOP_METRIC_SANS_BOLD};
+    for (size_t i = 0; i < SDL_arraysize(names); i++) {
+        int length = snprintf(fonts[i], sizeof(fonts[i]), "%s%sfonts/%s",
+                              base, data, names[i]);
+        if (length <= 0 || (size_t) length >= sizeof(fonts[i])) return false;
+#ifdef DESKTOP_INSTALLED_DATA
+        /* A generic or partially populated bin/fonts must not shadow the
+           complete suite installed in the data directory. */
+        SDL_PathInfo info;
+        if (!SDL_GetPathInfo(fonts[i], &info) || info.type != SDL_PATHTYPE_FILE
+            || info.size == 0) return false;
+#endif
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     const char *url = NULL, *path = NULL, *receipt = NULL, *trace = NULL;
     unsigned memory_mib = 0;
-    bool blank = false, expect_bundle = false;
+    bool blank = false, expect_bundle = false, expect_autofocus = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-home") == 0 && !blank) { blank = true; continue; }
         if (strcmp(argv[i], "--expect-bundle") == 0 && !expect_bundle) {
             expect_bundle = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--expect-autofocus") == 0 && !expect_autofocus) {
+            expect_autofocus = true;
             continue;
         }
         if (i + 1 == argc) goto usage;
@@ -826,10 +827,11 @@ int main(int argc, char **argv)
         i++;
     }
     if ((receipt && url) || (trace && !receipt) || (expect_bundle && !trace)
+        || (expect_autofocus && (!trace || path || expect_bundle))
         || (blank && (url || path || trace)))
         goto usage;
     if (!memory_mib) memory_mib = DEFAULT_MEMORY_MIB;
-    DesktopSmoke mode = blank ? SMOKE_BLANK :
+    DesktopSmoke mode = blank ? SMOKE_BLANK : expect_autofocus ? SMOKE_AUTOFOCUS :
                         trace ? (path ? SMOKE_HISTORY : SMOKE_HOME_HISTORY) :
                         path ? SMOKE_DEMO : SMOKE_HOME;
     bool replaying = false;
@@ -880,23 +882,28 @@ int main(int argc, char **argv)
     }
     config.tile_capacity = 40;
     config.maximum_document_bytes = MAX_HTML;
+    config.navigation_timeout_ms = NAV_TIMEOUT_MS;
     config.canvas_2d = (Canvas2DLimits) {WIDTH, HEIGHT, WIDTH * HEIGHT * 4u, 4 * 1024 * 1024u};
     char error[256] = {0}, fonts[7][1024];
     const char *base = SDL_GetBasePath();
-    const char *names[] = {DESKTOP_SANS, DESKTOP_SERIF, DESKTOP_SANS_ITALIC,
-        DESKTOP_SANS_BOLD, DESKTOP_SERIF_BOLD, DESKTOP_METRIC_SANS, DESKTOP_METRIC_SANS_BOLD};
     failure = "browser data directory";
     if (!base) goto cleanup;
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        int length = snprintf(fonts[i], sizeof(fonts[i]), "%sfonts/%s", base, names[i]);
-        if (length <= 0 || (size_t) length >= sizeof(fonts[i])) goto cleanup;
+    failure = "bundled browser font paths";
+    if (!desktop_font_paths(fonts, base, "")) {
+#ifdef DESKTOP_INSTALLED_DATA
+        const char *data = DESKTOP_INSTALLED_DATA;
+        if (!desktop_font_paths(fonts, data[0] == '/' ? "" : base, data))
+            goto cleanup;
+#else
+        goto cleanup;
+#endif
     }
     failure = "browser font configuration";
     if (!browser_config_set_font_paths(&config, fonts[0], fonts[1], fonts[2], fonts[3],
                                       fonts[4], fonts[5], fonts[6], 3u * 1024u * 1024u))
         goto cleanup;
-    app.engine = browser_engine_create(&config, error, sizeof(error));
-    if (!app.engine) {
+    app.view = tilefinch_view_create_config(&config, error, sizeof(error));
+    if (!app.view) {
         fprintf(stderr, "Engine: %s\n", error);
         failure = "engine initialization";
         goto cleanup;
@@ -909,15 +916,14 @@ int main(int argc, char **argv)
         replaying = fetch_trace_replay_begin_response_keyed(trace, error, sizeof(error));
         if (!replaying) goto cleanup;
     }
-    browser_engine_set_defer_script_navigation(app.engine, true);
     if (url) submit_address(&app, url);
     else if (path) {
         app.local_fixture = path;
-        if (!fixture(&app, path, false)) {
+        if (!fixture(&app, path, NULL)) {
             failure = "local fixture";
             goto cleanup;
         }
-    } else if (!blank && !show_home(&app, false)) {
+    } else if (!blank && !show_home(&app, NULL)) {
         failure = "default Home";
         goto cleanup;
     }
@@ -932,15 +938,9 @@ int main(int argc, char **argv)
         if (!app.running) break;
         Uint64 now = SDL_GetTicks(), dt = now - previous;
         previous = now;
-        service(&app, dt > 100 ? 100u : (unsigned) dt);
-        if (app.page_dirty && browser_engine_page_loaded(app.engine)) {
-            BrowserRenderJobStatus result =
-                browser_engine_render_frame_bounded(app.engine, 3500, 4);
-            if (result == BROWSER_RENDER_JOB_COMPLETE) {
-                if (!upload(&app)) { failure = "texture upload"; break; }
-                app.shown = app.display_dirty = true;
-            }
-            if (result != BROWSER_RENDER_JOB_PENDING) app.page_dirty = false;
+        if (!service(&app, dt > 100 ? 100u : (unsigned) dt)) {
+            failure = "texture upload";
+            break;
         }
         if (app.display_dirty && !paint(&app, false)) { failure = "presentation"; break; }
         if (receipt && (!smoke(&app, mode, expect_bundle) || now - start > SMOKE_TIMEOUT_MS)) {
@@ -948,18 +948,11 @@ int main(int argc, char **argv)
             break;
         }
     }
-    unsigned expected = trace ? 6u : mode == SMOKE_DEMO ? 3u : 1u;
+    unsigned expected = expect_autofocus ? 3u : trace ? 6u : path ? 3u : 1u;
     if (receipt && app.smoke_phase != expected && !failure)
         failure = "incomplete smoke";
 cleanup:
-    if (app.engine) {
-        BrowserEngineMetrics retired;
-        if (!browser_engine_shutdown(app.engine) ||
-            !browser_engine_metrics(app.engine, &retired) ||
-            retired.budget_current != 0 || retired.budget_active_allocations != 0)
-            failure = "engine budget not released";
-        browser_engine_destroy(app.engine);
-    }
+    if (!tilefinch_view_destroy(app.view)) failure = "engine budget not released";
     if (replaying) fetch_trace_end();
     if (receipt) {
         const char *video = SDL_GetCurrentVideoDriver();

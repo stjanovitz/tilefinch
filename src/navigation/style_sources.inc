@@ -173,10 +173,17 @@ static bool navigation_settle_style_preloads(
    select. Every source the sheet already holds must still be connected, in
    the same order, and unchanged; image resources the journal cannot account
    for keep the full rebuild. */
+typedef enum {
+    NAVIGATION_PRESENTATION_AUTHOR,
+    NAVIGATION_PRESENTATION_BASIC,
+    NAVIGATION_PRESENTATION_BASIC_BAND,
+    NAVIGATION_PRESENTATION_BASIC_HISTORY_BAND
+} NavigationPresentationMode;
+
 static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     NavigationSession *session, const char *css, size_t length,
     bool allow_author_fallback, const ViewportContext *viewport,
-    unsigned zoom_percent);
+    unsigned zoom_percent, NavigationPresentationMode mode);
 
 static bool navigation_style_append_refused(const char *reason)
 {

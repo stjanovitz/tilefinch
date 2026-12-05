@@ -22,6 +22,7 @@
 #ifdef TILEFINCH_HAVE_FREETYPE
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 #include FT_MODULE_H
 #include FT_SYSTEM_H
 #include FT_MULTIPLE_MASTERS_H
@@ -929,8 +930,9 @@ static unsigned font_family_matched_weight(const WebFontFamilyFaces *faces,
     return requested < low ? low : requested > high ? high : requested;
 }
 
-static const FontFace *font_weight_instance(const FontFace *face, unsigned weight)
+const FontFace *font_face_at_weight(const FontFace *face, unsigned weight)
 {
+    if (face == NULL || weight < 1 || weight > 1000) return face;
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *state = face->backend == FONT_FACE_BACKEND_FREETYPE_WEB
         ? face->implementation : NULL;
@@ -992,7 +994,7 @@ const FontFace *font_context_face_at_weight(
         if (web_fonts != NULL && slot < TILEFINCH_WEB_FONT_FAMILY_LIMIT) {
             const WebFontFamilyFaces *faces = &web_fonts->families[slot];
             size_t selected = font_family_face_slot_at_weight(faces, weight, true);
-            if (selected != SIZE_MAX) return font_weight_instance(&faces->faces[selected],
+            if (selected != SIZE_MAX) return font_face_at_weight(&faces->faces[selected],
                 font_family_matched_weight(faces, selected, weight));
         }
         family = font_family_web_fallback(family);
@@ -3094,10 +3096,10 @@ int font_kerning_fixed(const FontFace *face, unsigned left, unsigned right,
 
 #include "humanist_ink_bounds.inc"
 
-bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
-                                    int pixel_height_fixed, bool bold,
-                                    unsigned humanist_profile,
-                                    FontGlyph *glyph)
+bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
+                                  int pixel_height_fixed, bool bold,
+                                  unsigned humanist_profile, unsigned x_phase,
+                                  FontGlyph *glyph)
 {
     if (glyph == NULL) return false;
     memset(glyph, 0, sizeof(*glyph));
@@ -3133,6 +3135,8 @@ bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
         if (FT_Load_Glyph(freetype->face, index,
                           freetype_outline_load_flags()) != 0) return false;
         FT_GlyphSlot slot = freetype->face->glyph;
+        if ((x_phase & 3u) && slot->format == FT_GLYPH_FORMAT_OUTLINE)
+            FT_Outline_Translate(&slot->outline, (FT_Pos)(x_phase & 3u) * 16, 0);
         FT_Pos metric_width = slot->metrics.width;
         FT_Pos metric_height = slot->metrics.height;
         if (metric_width < 0 || metric_height < 0) return false;
@@ -3277,6 +3281,15 @@ bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
     glyph->budget = face->budget;
     glyph->provider_pending = provider_pending;
     return glyph->pixels != NULL || (glyph->width == 0 && glyph->height == 0);
+}
+
+bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
+                                    int pixel_height_fixed, bool bold,
+                                    unsigned humanist_profile,
+                                    FontGlyph *glyph)
+{
+    return font_glyph_load_at_size_phase(face, codepoint, pixel_height_fixed,
+                                        bold, humanist_profile, 0, glyph);
 }
 
 bool font_glyph_load_at_size(const FontFace *face, unsigned codepoint,

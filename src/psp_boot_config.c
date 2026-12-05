@@ -80,6 +80,7 @@ void psp_boot_config_defaults(PspBootConfig *config)
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
 static long boot_config_js_heap_detail;
 static long boot_config_preconnect = 1;
+static long boot_config_keyboard_warmup = 1;
 static long boot_config_rule_tree_groups = 1;
 static long boot_config_slice_parser_progress = 1;
 
@@ -91,6 +92,11 @@ bool psp_boot_config_validation_js_heap_detail(void)
 bool psp_boot_config_validation_preconnect_disabled(void)
 {
     return boot_config_preconnect == 0;
+}
+
+bool psp_boot_config_validation_keyboard_warmup_disabled(void)
+{
+    return boot_config_keyboard_warmup == 0;
 }
 
 bool psp_boot_config_validation_rule_tree_groups_disabled(void)
@@ -213,6 +219,7 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     boot_config_js_heap_detail = 0;
     boot_config_preconnect = 1;
+    boot_config_keyboard_warmup = 1;
     boot_config_rule_tree_groups = 1;
     boot_config_slice_parser_progress = 1;
     tilefinch_frame_lite_reset();
@@ -256,6 +263,7 @@ static BootConfigLoad psp_boot_config_load_one(
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     long loaded_js_heap_detail = boot_config_js_heap_detail;
     long loaded_preconnect = boot_config_preconnect;
+    long loaded_keyboard_warmup = boot_config_keyboard_warmup;
     long loaded_rule_tree_groups = boot_config_rule_tree_groups;
     long loaded_slice_parser_progress = boot_config_slice_parser_progress;
     /* Frame-realm prototype switches (frame_lite_* keys, frame_lite.h):
@@ -467,6 +475,8 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded_js_heap_detail = atol(value);
         } else if (strcmp(line, "validation_preconnect") == 0) {
             loaded_preconnect = atol(value);
+        } else if (strcmp(line, "validation_keyboard_warmup") == 0) {
+            loaded_keyboard_warmup = atol(value);
         } else if (strcmp(line, "validation_rule_tree_groups") == 0) {
             loaded_rule_tree_groups = atol(value);
         } else if (strcmp(line, "validation_slice_parser_progress") == 0) {
@@ -493,6 +503,7 @@ static BootConfigLoad psp_boot_config_load_one(
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     boot_config_js_heap_detail = loaded_js_heap_detail;
     boot_config_preconnect = loaded_preconnect;
+    boot_config_keyboard_warmup = loaded_keyboard_warmup;
     boot_config_rule_tree_groups = loaded_rule_tree_groups;
     boot_config_slice_parser_progress = loaded_slice_parser_progress;
 #endif

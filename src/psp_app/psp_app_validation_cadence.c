@@ -22,6 +22,7 @@
 /* Set by the canvas-followup-* and canvas-trace-* input-script marks. */
 static bool psp_validation_canvas_followup_enabled = true;
 static bool psp_validation_canvas_live_trace;
+static bool psp_canvas_blit_reference, psp_canvas_blit_detail;
 
 static const PspDisplayBackend *psp_validation_display_inner;
 static PspDisplayBackendTiming psp_validation_display_timing;
@@ -1520,6 +1521,8 @@ static void psp_webgl_measurement_reset(const NavigationSession *navigation)
         ? psp_canvas_budget_pre_publish : NULL);
     psp_present_validation_measure_cpu(true);
     script_runtime_game_audio_native_measure(psp_validation_native_detail);
+    script_runtime_canvas_image_measure(psp_canvas_blit_reference,
+                                        psp_canvas_blit_detail);
     psp_runtime_advance_total_us = 0;
     psp_runtime_advance_maximum_us = 0;
     psp_runtime_advance_calls = 0;
@@ -1581,10 +1584,41 @@ void psp_webgl_measurement_main_frame(void)
     psp_webgl_measurement_reset(psp_webgl_measurement_navigation);
 }
 
-void psp_webgl_measurement_mark(const char *mark)
+/* Probes can reserve large stack frames after link-time inlining. Keep them
+   behind a real owner-only call boundary: the loading UI supervisor has an
+   8 KiB stack and must not inherit the probes' locals on an ordinary mark. */
+static TILEFINCH_OUT_OF_LINE void psp_measurement_owner_mark(const char *mark)
 {
-    if (mark != NULL && strcmp(mark, "snapshot-copy-probe") == 0)
-        atomic_store(&psp_snapshot_probe_requested, true);
+    if (strcmp(mark, "canvas-blit-ref") == 0) {
+        psp_canvas_blit_reference = true;
+        psp_canvas_blit_detail = true;
+    } else if (strcmp(mark, "canvas-blit-fast") == 0) {
+        psp_canvas_blit_reference = false;
+        psp_canvas_blit_detail = true;
+    } else if (strcmp(mark, "canvas-blit-quiet") == 0) {
+        psp_canvas_blit_detail = false;
+    } else {
+        goto other_marks;
+    }
+    script_runtime_canvas_image_measure(psp_canvas_blit_reference, false);
+    return;
+other_marks:
+    if (strcmp(mark, "basic-history-full") == 0
+        || strcmp(mark, "basic-history-band") == 0) {
+        bool full = strcmp(mark, "basic-history-full") == 0;
+        browser_engine_validation_basic_history_full_layout(full);
+        printf("tilefinch-basic-history-validation: full-layout=%u\n",
+               full ? 1u : 0u);
+        return;
+    }
+    if (strcmp(mark, "basic-raw-on") == 0
+        || strcmp(mark, "basic-raw-off") == 0) {
+        bool enabled = strcmp(mark, "basic-raw-on") == 0;
+        browser_engine_validation_basic_history_raw_previews(enabled);
+        printf("tilefinch-basic-history-validation: raw-previews=%u\n",
+               enabled ? 1u : 0u);
+        return;
+    }
     if (mark != NULL && strcmp(mark, "queue-perf") == 0) {
         bool passed = psp_webgl_measurement_navigation != NULL
             && psp_queue_menu_profile(psp_webgl_measurement_navigation->budget);
@@ -1676,6 +1710,10 @@ void psp_webgl_measurement_mark(const char *mark)
         tile_cache_validation_canvas_setup(false);
     else if (mark != NULL && strcmp(mark, "canvas-setup-probe") == 0)
         tile_cache_validation_canvas_setup_probe(psp_log_file());
+    if (mark != NULL && strcmp(mark, "canvas-linear-on") == 0)
+        tile_cache_validation_canvas_linear(true);
+    else if (mark != NULL && strcmp(mark, "canvas-linear-off") == 0)
+        tile_cache_validation_canvas_linear(false);
     if (mark != NULL && strcmp(mark, "canvas-vfpu-on") == 0)
         tile_cache_validation_vfpu_conversion(true);
     else if (mark != NULL && strcmp(mark, "canvas-vfpu-off") == 0)
@@ -1859,19 +1897,16 @@ void psp_webgl_measurement_mark(const char *mark)
         psp_validation_canvas_followup_enabled = false;
     else if (mark != NULL && strcmp(mark, "canvas-followup-on") == 0)
         psp_validation_canvas_followup_enabled = true;
-    if (mark != NULL && strcmp(mark, "media-stage-cpu") == 0)
-        atomic_store(&psp_validation_video_copy_requested, 1);
-    else if (mark != NULL && strcmp(mark, "media-stage-ge") == 0)
-        atomic_store(&psp_validation_video_copy_requested, 2);
-    if (mark != NULL && strcmp(mark, "video-measure-start") == 0)
-        atomic_store(&psp_validation_video_window_requested, 1);
-    else if (mark != NULL && strcmp(mark, "video-measure-end") == 0)
-        atomic_store(&psp_validation_video_window_requested, 2);
+}
+
+static TILEFINCH_OUT_OF_LINE void psp_webgl_measurement_boundary(
+    bool start, bool owner)
+{
     /* The start mark's own loop frame also runs that mark's diagnostics
        (page report, .mark.js) before its script turn; measuring from the
        next frame keeps that work out of the window. The page's profile hook
        still runs now, so a .mark.js on the same mark can override it. */
-    if (mark != NULL && strcmp(mark, "webgl-measure-start") == 0) {
+    if (start) {
         const NavigationSession *navigation = psp_webgl_measurement_navigation;
         if (navigation != NULL && navigation->page.runtime != NULL) {
             (void) script_runtime_evaluate_diagnostic(
@@ -1881,8 +1916,7 @@ void psp_webgl_measurement_mark(const char *mark)
                 NULL);
         }
         psp_webgl_measurement_reset_pending = true;
-    }
-    if (mark != NULL && strcmp(mark, "webgl-measure-end") == 0) {
+    } else {
         psp_canvas_cadence.causal_window = false;
         psp_canvas_cadence.window_closed = true;
         psp_present_validation_pre_publish_hook(NULL);
@@ -1892,7 +1926,37 @@ void psp_webgl_measurement_mark(const char *mark)
             psp_webgl_measurement_navigation == NULL ? NULL
                 : psp_webgl_measurement_navigation->page.runtime, false);
         psp_log_end_timing_window();
+        if (owner && psp_canvas_blit_detail) {
+            ScriptCanvasImageMetrics m = script_runtime_canvas_image_metrics();
+            script_runtime_canvas_image_measure(psp_canvas_blit_reference, false);
+            printf("tilefinch-canvas-blit: ref=%d batch-us=%llu single-us=%llu "
+                   "batches=%zu singles=%zu draws=%zu work=%zu fast-draws=%zu fast-pixels=%zu\n",
+                psp_canvas_blit_reference, (unsigned long long) (m.batch_ns / 1000u),
+                (unsigned long long) (m.single_ns / 1000u), m.batches, m.singles,
+                m.commands, m.raster_work, m.integer_commands, m.integer_pixels);
+        }
     }
+}
+
+void psp_webgl_measurement_mark(const char *mark, bool owner)
+{
+    if (mark == NULL) return;
+    if (strcmp(mark, "snapshot-copy-probe") == 0)
+        atomic_store(&psp_snapshot_probe_requested, true);
+    else if (strcmp(mark, "media-stage-cpu") == 0)
+        atomic_store(&psp_validation_video_copy_requested, 1);
+    else if (strcmp(mark, "media-stage-ge") == 0)
+        atomic_store(&psp_validation_video_copy_requested, 2);
+    else if (strcmp(mark, "video-measure-start") == 0)
+        atomic_store(&psp_validation_video_window_requested, 1);
+    else if (strcmp(mark, "video-measure-end") == 0)
+        atomic_store(&psp_validation_video_window_requested, 2);
+    else if (strcmp(mark, "webgl-measure-start") == 0)
+        psp_webgl_measurement_boundary(true, owner);
+    else if (strcmp(mark, "webgl-measure-end") == 0)
+        psp_webgl_measurement_boundary(false, owner);
+    else if (owner)
+        psp_measurement_owner_mark(mark);
 }
 
 /* psp_advance_page_runtime's probes. The skipped-advance counters feed the

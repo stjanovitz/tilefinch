@@ -36,7 +36,15 @@ if (!gl) document.body.textContent = "WebGL is unavailable";
 </script>
 ```
 
-The drawing buffer is opaque and stencil buffers are not advertised. Blending
+The ordinary drawing buffer is opaque. Requesting `{stencil: true}` adds an 8-bit
+stencil plane to the default framebuffer. This uses the bounded software
+rasterizer, including on PSP, so it is best suited to modest canvases and
+scenes. It adds one byte per drawing-buffer pixel and does not support
+antialiasing or repeated-frame command lists in that context. In this
+software lane, explicitly requesting `alpha: true` also enables a transparent
+drawing buffer, independent of stencil. User-created framebuffer attachments
+are not supported.
+Contexts that do not request stencil keep the ordinary rendering path. Blending
 takes each WebGL 1 factor that the GE can weigh by exactly. The GE weighs the
 fragment by the drawing buffer's colour and the drawing buffer by the
 fragment's, but neither by its own colour, so which colour factors are taken
@@ -62,10 +70,9 @@ of one byte per channel: each channel of the factor rounds to the nearest
 blends with the exact value can differ by one step in 255 where a channel of
 the factor is not a whole number of 255ths. As WebGL requires, a constant
 colour factor and a constant alpha factor in one colour pair set
-`INVALID_OPERATION`. `blendFuncSeparate()` applies the colour factors to all
-four channels; its alpha factors may be any WebGL 1 factor, since the opaque
-buffer never shows them, and `getParameter(BLEND_SRC_ALPHA)` and
-`getParameter(BLEND_DST_ALPHA)` report them.
+`INVALID_OPERATION`. `blendFuncSeparate()` keeps and reports both factor
+pairs. Only the transparent software buffer consumes the separate alpha
+factors and equations, and uses the actual destination alpha for blending.
 
 `blendEquation()` takes `FUNC_ADD`, `FUNC_SUBTRACT` (0x800A) and
 `FUNC_REVERSE_SUBTRACT` (0x800B). The subtractions use the blend factors:
@@ -355,8 +362,11 @@ are copied into every draw.
 - Create textures once and update only genuinely changing content. Unchanged
   texture generations remain cached by the PSP backend.
 
-One realm admits at most two contexts, 24 buffers, eight textures, and eight
-programs. One native submission contains at most 64 draws and 4,096 effective
+One realm admits at most two contexts. A context admits 24 buffers, eight
+programs, and eight live textures on the ordinary path, or 128 on the software
+stencil path. The larger object count allows small separate glyph textures;
+both paths still allow only eight textures per native submission. One native
+submission contains at most 64 draws and 4,096 effective
 vertices (base vertices multiplied by instance count),
 and exactly 32 distinct payload sources: the maximum 24 buffers plus eight
 textures. Draw state is copied into fixed per-context records, so a queued
@@ -366,8 +376,25 @@ once; only a deferred ordered tail (commands queued behind a submission the
 rendering bridge has not accepted yet, such as a temporarily detached page's)
 keeps object snapshots. The fixed command pool therefore holds 65 records,
 one more than a submission's 64 draws. Buffer storage is capped at
-512 KiB and retained texture pixels at 416 KiB. Exceeding a true bound fails
-soft; it never grants an unbounded page allocation.
+512 KiB. Retained texture pixels are capped at 416 KiB on the ordinary path;
+an opt-in stencil context can use up to 4 MiB for textures with dimensions up
+to 1024, subject to heap availability and a 2 MiB page-budget reserve. This
+does not change the drawing-buffer limit or ordinary PSP texture path.
+Origin-clean image, canvas, and `ImageBitmap` sources work in `texImage2D`
+and `texSubImage2D`
+without silently reducing dimensions. Large RGBA uploads to the software
+path can share already-budgeted pixels until the texture is modified.
+Closing the bitmap does not invalidate the texture, and modifying the
+texture never changes the bitmap.
+Exceeding a bound fails soft and preserves the last admitted texture.
+
+`WEBGL_lose_context` lets a library retire a capability-probe context without
+waiting for garbage collection. Loss invalidates its resources and frees its
+active slot; explicit restoration requires a canceled loss event and an
+available slot. Simple sprite shaders can use GLSL ES preprocessor aliases
+and combine `mat3` transforms for an affine 2D position. Recognized optional
+pixel snapping uses the rasterizer's normal subpixel coordinates and reports
+that approximation.
 
 ### Large draws
 
@@ -508,6 +535,11 @@ The D-pad and analog nub map to the standard Gamepad axes/buttons. Under
 or O is the primary face button; games should use the standard Gamepad button
 indices rather than displaying a hard-coded physical button.
 
+Keyboard-driven games can ask the user to enable **Arrow keys** in the same
+settings group. Outside Gamepad capture, an opted-in D-pad press sends
+trusted arrow-key events; a cancelled `keydown` suppresses the browser's
+focus movement. With the setting off, the D-pad navigates browser focus.
+
 Page fullscreen must start from a user activation. Triangle or Start+Select
 always returns control to Tilefinch. Listen for disconnects and do not assume a
 controller remains captured across navigation, native media, or suspend.
@@ -593,9 +625,11 @@ publishes the batch. GE synchronization remains the ownership boundary before
 CPU readback; command submission is deliberately synchronous.
 
 The PSP's 8888 alpha channel doubles as its stencil plane, which is why the
-drawing buffer is opaque (`alpha: false`): GE output is resolved to an opaque
+GE drawing buffer is opaque (`alpha: false`): GE output is resolved to an opaque
 native surface while each completed row is copied, rather than claiming
-transparent-buffer behavior the hardware cannot implement consistently.
+transparent-buffer behavior the hardware cannot implement consistently. The
+opt-in software stencil plane is independent of that byte and is never
+exposed in the published color surface or `readPixels`.
 
 When a canvas frame is not published by the GE path above, an opaque,
 untransformed canvas update can still publish without rebuilding the

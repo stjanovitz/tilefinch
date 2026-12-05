@@ -1,5 +1,7 @@
 #include "tilefinch/game_audio.h"
+#include "tilefinch/platform.h"
 #include "tilefinch/psp_fpu.h"
+#include "tilefinch_test_faults.h"
 
 #include <math.h>
 #include <float.h>
@@ -38,22 +40,22 @@ typedef struct {
    or filter follow automation lanes, plays a float32 buffer, or passes
    through a BiquadFilterNode. Published by the browser thread as a
    seqlock-protected word block; the mixer decodes a private copy. */
-#define GAME_AUDIO_PROGRAM_WORDS 13u
+#define GAME_AUDIO_PROGRAM_WORDS 14u
 #define GAME_AUDIO_LANE_SEGMENTS TILEFINCH_AUDIO_TIMELINE_SEGMENT_LIMIT
 typedef struct GameAudioLane GameAudioLane;
 typedef struct GameAudioProgramScratch GameAudioProgramScratch;
 
 typedef struct {
     uint32_t generation;
-    float gain_left, gain_right, pitch, detune, detune_factor;
+    float gain_left, gain_right, pitch, detune, detune_factor, pan;
     float filter_values[4];
     uint8_t gain_lanes[TILEFINCH_GAME_AUDIO_PROGRAM_GAIN_LANES];
     uint8_t filter_lanes[4];
     uint8_t pre_filter, pitch_lane, detune_lane, filter;
     /* The analyser tap (game_audio_program.inc); analyser is a slot + 1. */
     float tap_gain;
-    uint8_t analyser, tap_lanes;
-    bool tap_after_filter, muted, source_silent;
+    uint8_t analyser, tap_lanes, pan_lane;
+    bool tap_after_filter, muted, source_silent, panned;
 } GameAudioProgramState;
 
 /* An AnalyserNode's input history. The browser thread allocates it; the
@@ -285,6 +287,11 @@ struct TilefinchGameAudio {
     int channel;
     _Atomic bool worker_exited;
 #endif
+#if defined(PSP) || defined(TILEFINCH_GAME_AUDIO_MIX_TEST)
+    /* One output writer; a browser read never waits for it. Use native
+       words even for the timestamps (Allegrex has no 64-bit atomics). */
+    _Atomic uint32_t timing_sequence, timing_words[5];
+#endif
 };
 
 static void game_audio_collect(TilefinchGameAudio *audio);
@@ -326,6 +333,10 @@ TilefinchGameAudio *tilefinch_game_audio_create(Budget *budget)
     atomic_init(&audio->stop, false);
     atomic_init(&audio->output_frame, 0u);
     atomic_init(&audio->mix_epoch, 0u);
+#if defined(PSP) || defined(TILEFINCH_GAME_AUDIO_MIX_TEST)
+    atomic_init(&audio->timing_sequence, 0u);
+    for (size_t i = 0; i < 5u; i++) atomic_init(&audio->timing_words[i], 0u);
+#endif
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_BUFFER_LIMIT; i++)
         audio->buffers[i].free_epoch = UINT32_MAX;
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_VOICE_LIMIT; i++) {
@@ -566,6 +577,38 @@ static bool game_audio_any_voice(TilefinchGameAudio *audio)
     return false;
 }
 
+#endif
+
+#if defined(PSP) || defined(TILEFINCH_GAME_AUDIO_MIX_TEST)
+static void game_audio_publish_timing(TilefinchGameAudio *audio, uint64_t render,
+                                      uint64_t submitted, uint64_t accepted, int pending)
+{
+    if (pending < 0 || (unsigned) pending > TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES
+        || submitted < render || accepted < submitted)
+        return;
+    unsigned played = TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES - (unsigned) pending;
+    /* 1e9 / 44100 = 22675 + 325 / 441. No 64-bit division per block. */
+    uint32_t played_ns = played * 22675u + played * 325u / 441u;
+    /* RestLen is a channel observation, not a DAC timestamp. Never place
+       this block before its enqueue call, even on a coarse cursor read. */
+    uint64_t first = accepted - submitted > played_ns ? accepted - played_ns : submitted;
+    uint64_t latency = first - submitted;
+    uint32_t words[] = {(uint32_t) render, (uint32_t) (render >> 32),
+        (uint32_t) first, (uint32_t) (first >> 32),
+        latency < UINT32_MAX ? (uint32_t) latency : UINT32_MAX};
+    uint32_t seq = atomic_load_explicit(&audio->timing_sequence, memory_order_relaxed);
+    if (seq == UINT32_MAX - 1u) seq = 0u;
+    atomic_store_explicit(&audio->timing_sequence, seq + 1u, memory_order_relaxed);
+    /* If a reader sees any payload from this write, its acquire fence
+       must also see the odd marker or a later sequence. */
+    atomic_thread_fence(memory_order_release);
+    for (size_t i = 0; i < 5u; i++)
+        atomic_store_explicit(&audio->timing_words[i], words[i], memory_order_relaxed);
+    atomic_store_explicit(&audio->timing_sequence, seq + 2u, memory_order_release);
+}
+#endif
+
+#if defined(PSP)
 static int game_audio_thread(SceSize argument_size, void *arguments)
 {
     psp_fpu_mask_exceptions();
@@ -593,6 +636,7 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
             &audio->output_frame, memory_order_acquire) : 0u;
         if (measure) before = game_audio_cpu_sample();
 #endif
+        uint64_t render_ns = tilefinch_platform_monotonic_time_ns();
         (void) tilefinch_game_audio_mix(
             audio, block, TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -603,6 +647,7 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
         if (atomic_load_explicit(&game_audio_validation_muted, memory_order_relaxed))
             output_volume = 0;
 #endif
+        uint64_t submit_ns = tilefinch_platform_monotonic_time_ns();
         int output_result = sceAudioOutputBlocking(audio->channel, output_volume, block);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         if (measure) {
@@ -613,6 +658,9 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
         }
 #endif
         if (output_result < 0) break;
+        int pending = sceAudioGetChannelRestLen(audio->channel);
+        game_audio_publish_timing(audio, render_ns, submit_ns,
+                                 tilefinch_platform_monotonic_time_ns(), pending);
     }
     atomic_store_explicit(&audio->worker_exited, true, memory_order_release);
     return 0;
@@ -645,6 +693,9 @@ static bool game_audio_platform_start(TilefinchGameAudio *audio)
     if (audio->thread < 0) goto fail;
     TilefinchGameAudio *argument = audio;
     atomic_store_explicit(&audio->worker_exited, false, memory_order_release);
+    /* A resumed context retains its last exposed pair until this new
+       channel accepts output; never reinterpret the old channel's block. */
+    atomic_store_explicit(&audio->timing_sequence, 0u, memory_order_release);
     if (sceKernelStartThread(
             audio->thread, sizeof(argument), &argument) < 0) goto fail;
     return true;
@@ -707,6 +758,32 @@ bool tilefinch_game_audio_resume(TilefinchGameAudio *audio)
     atomic_store_explicit(&audio->suspended, false, memory_order_release);
     game_audio_platform_wake(audio);
     return true;
+}
+
+bool tilefinch_game_audio_output_timing(const TilefinchGameAudio *audio,
+                                       TilefinchGameAudioOutputTiming *timing)
+{
+#if defined(PSP) || defined(TILEFINCH_GAME_AUDIO_MIX_TEST)
+    if (audio == NULL || timing == NULL) return false;
+    uint32_t seq = atomic_load_explicit(&audio->timing_sequence, memory_order_acquire);
+    if (seq == 0u || (seq & 1u) != 0u) return false;
+    uint32_t words[5];
+    for (size_t i = 0; i < 5u; i++)
+        words[i] = atomic_load_explicit(&audio->timing_words[i], memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&audio->timing_sequence, memory_order_relaxed) != seq) return false;
+    *timing = (TilefinchGameAudioOutputTiming) {
+        .render_ns = ((uint64_t) words[1] << 32) | words[0],
+        .first_sample_ns = ((uint64_t) words[3] << 32) | words[2],
+        .latency_ns = words[4],
+    };
+    return true;
+#else
+    (void) audio;
+    (void) timing;
+    /* The host's manual mixer has no output device. */
+    return false;
+#endif
 }
 
 void tilefinch_game_audio_suspend(TilefinchGameAudio *audio)

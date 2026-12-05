@@ -38,9 +38,16 @@ The extracted copy keeps, in document order:
 
 Navigation and site-banner landmarks (`nav`, `role="navigation"` or
 `role="banner"`) become closed, expandable groups in place, labeled with the
-page's `aria-label` when supplied. Their links remain available without
+page's `aria-label` when supplied. Unnamed groups say **Site menu**;
+an explicit table-of-contents landmark says **Contents**. A plus/minus
+marker shows whether a group is closed or open. Their links remain available without
 JavaScript, while the main content and search form no longer sit behind
-several screens of menu links. Ordinary inline word fragments stay joined;
+several screens of menu links. Left and Right move among links and controls
+in visible reading order, rather than going through all links first.
+When a retained main landmark is preceded by other content, **Skip to main
+content** jumps there without loading another page. Use Back to return to
+the original reading position. An early author link to the same landmark
+is kept instead of adding a duplicate. Ordinary inline word fragments stay joined;
 adjacent independent links get a word boundary. Generic block wrappers such
 as `div` are dropped but still end a line when text sits on either side, as
 unstyled HTML would show them, so a story card's label, headline and summary
@@ -54,8 +61,16 @@ blocks, instead of squeezing stories into narrow equal-width cells. Tables
 with data headers or captions keep their structure; nested data tables are
 classified separately from an enclosing layout table.
 
-The simplified presentation resets the site's sizing, text metrics and
-generated decorations on extracted content. Image width hints remain
+The simplified presentation uses Tilefinch's own stylesheet, not the
+site's layout rules. The original stylesheet responses remain available for
+switching back. Tilefinch keeps a reading position and focus for each view
+while this page is open. After you move, it tries to follow the same text,
+link, or search field into the other view. If that item is missing, folded,
+or ambiguous, switching back can recover the other view's own position and
+focus. It does not open a menu or activate a link to restore focus.
+While the ordinary page is shown, the simplified copy is kept outside its
+document tree so website styles cannot display it or change sibling layout.
+Image width hints remain
 available so an illustration awaiting download keeps a usable layout target.
 If an image is unavailable, its alternative text reserves space before the
 caption or following paragraph instead of painting over it. Small images
@@ -76,10 +91,17 @@ scripts, `<noscript>` content stays hidden in both, as in any browser.
 Basic view does not infer behavior from button text, classes, test IDs or
 click-handler-shaped markup. `POST` forms, buttons outside a form, disabled
 controls, downloads and opaque application commands never become new
-actions. A kept search form is limited to authored text/search fields,
+actions. Same-page empty or bare-hash links, or links that only run JavaScript, keep
+their text but are not selectable. Real links, including named fragments,
+still work. A retained blank submit button uses its accessible label or
+title when available, otherwise **Search** or **Submit**. This is just a
+display label; it does not change what the form sends.
+A kept search form is limited to authored text/search fields,
 select/textarea values within the limits below, hidden GET parameters and
-explicit submit controls. Multiple-selection controls are refused rather
-than collapsed to a different single-value submission. Inherited disabled
+explicit submit controls. A large, unmarked filter with no recognized search
+field stays inert; it does not hide the rest of the page. A declared search
+that cannot be safely examined is still refused. Multiple-selection controls
+are refused rather than collapsed to a different single-value submission. Inherited disabled
 state is honored when form wrappers are flattened, and authored read-only
 fields remain read-only.
 
@@ -104,7 +126,8 @@ pages without that headroom get the same smaller, explicitly shortened view.
 When you ask for Basic view on a page whose running scripts hold that
 memory, and the view comes out shortened because of it, Tilefinch stops the
 page's scripts first (Basic view stops them when it is shown anyway) and
-prepares the view again with the memory they held.
+prepares the view again with the memory they held. The shortened first pass
+does not change the original document or invalidate its settled image sizes.
 
 Both limits are fixed when preparation starts, so the same page and memory
 state always give the same view. Preparation stops walking the source as
@@ -127,6 +150,12 @@ have provably failed. The original page must be blank or have no usable
 link or control, unless memory limits prevented the page's scripts from
 starting; in that case, surviving header links do not mean the application
 works. Ordinary widget errors on a useful page leave it alone.
+
+When Back reloads a long Basic page, Tilefinch can show the saved reading
+position and nearby screens before laying out the rest. If the fresh page
+doesn't contain the saved focus target at the expected position, or form
+state needs to be restored, it uses the complete layout instead. This does
+not skip the original layout used to size images.
 
 ## Automatic fallback
 
@@ -256,6 +285,12 @@ start or failed.
 
 ## Switching and fragments
 
+At the start of a long Basic page, Tilefinch can show the first readable
+screens while it lays out the rest in the background. Scrolling stays within
+the text already laid out; an explicit jump to the end resolves the true end
+of the document. A focused control or a deeper reading position can require
+the full layout before the switch.
+
 Switching between the original page and Basic view keeps your place at the
 nearest source position. Extracted IDs and legacy named anchors use a
 `tilefinch-extracted-` prefix. Fragment URLs stay exactly as authored;
@@ -270,6 +305,18 @@ actions. Either view can be turned off to return to the original page. To
 replace one kind with the other on the same document, reload first; this
 keeps memory use in proportion to the page and prevents stale JavaScript
 node references.
+
+Back and Forward reopen entries in Basic view when they can. They restore
+the reading position, focused item and supported form draft from this
+session. If a visible link moves, Tilefinch follows it; if its destination
+changes or the link disappears, it does not focus a different link in its
+place. A reordered dropdown keeps the chosen value if it is still unique
+and available. A redirect or a page that can no longer open in Basic view
+keeps its normal presentation, without the old form values. This state is
+not written to the Memory Stick.
+
+If scripts failed and Basic view could keep very little content, it warns
+that some content may be missing. It still shows the text and links it kept.
 
 Returning from Basic view to the original page does not restart its scripts.
 Reload the page to run them again. This is intentional: Basic view is the

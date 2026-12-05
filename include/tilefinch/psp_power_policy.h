@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "tilefinch/browser_profile.h"
+
 #define PSP_POWER_POLICY_HIGH_CPU_MHZ 333u
 #define PSP_POWER_POLICY_HIGH_BUS_MHZ 166u
 #define PSP_POWER_POLICY_IDLE_CPU_MHZ 222u
@@ -39,5 +41,12 @@ void psp_power_policy_init(
 bool psp_power_policy_update(
     PspPowerPolicy *policy, unsigned elapsed_ms,
     bool interaction, bool active_work);
+
+/* A display timer ticks immediately on activation, then at most once a
+   second. Pass System on suspend so reactivation ticks at once. */
+#define PSP_DISPLAY_KEEP_AWAKE_INTERVAL_US UINT64_C(1000000)
+bool psp_display_keep_awake_due(
+    uint64_t *next_tick_us, uint64_t now_us,
+    BrowserScreenTimeoutMode mode, bool video_playing);
 
 #endif

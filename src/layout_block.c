@@ -1064,6 +1064,7 @@ typedef struct LayoutBlockFlowState {
     size_t node_control_start;
     size_t scroll_command_start;
     bool definite_height;
+    bool column_minimum_height;
     bool clamped_vertical_box;
     bool flex_container;
     bool flex_row;
@@ -1088,9 +1089,13 @@ __attribute__((noinline))
 static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flow,
                                FlexOrderPlan *order, size_t count, bool simple_auto)
 {
-    if (!flow->definite_height || flow->style->flex_wrap ||
+    if ((!flow->definite_height && !flow->column_minimum_height)
+        || flow->style->flex_wrap ||
         count == 0 || count > FLEX_MAIN_LIMIT) return false;
     const int height = flow->declared_content_height, width = flow->content_width;
+    /* A min-height can supply free space, but isn't an authored height
+       against which a percentage flex basis or height can resolve. */
+    const int basis_height = flow->definite_height ? height : 0;
     simple_auto = simple_auto && flow->first_flow_content
         && flow->style->flex_direction == FLEX_COLUMN
         && computed_style_writing_mode(flow->style) == STYLE_WRITING_HORIZONTAL_TB;
@@ -1112,6 +1117,9 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
         bool scrollable = s->overflow_y_scroll && !s->overflow_y_clip_only;
         int basis = 0;
         bool measured = false;
+        if (!basis_height && (s->flex_basis_percent || s->height_percent
+                              || s->min_height_percent || s->max_height_percent))
+            break;
         /* Content-keyword bases (sentinels at the top of the length range)
            need a content measurement: keep the streaming path. */
         if (s->has_flex_basis && s->flex_basis >= STYLE_LENGTH_FIT_CONTENT) break;
@@ -1121,9 +1129,9 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
             measured = true;
         } else if (s->has_flex_basis && s->flex_basis >= 0) {
             basis = resolve_declared_length(context->sheet, s->flex_basis,
-                s->flex_basis_percent, height);
+                s->flex_basis_percent, basis_height);
         } else if (s->has_height && s->height != STYLE_LENGTH_NONE) {
-            basis = layout_block_style_resolved_height(context->sheet, s, width, height);
+            basis = layout_block_style_resolved_height(context->sheet, s, width, basis_height);
         } else if (!empty) {
             if (!simple_auto || !layout_simple_column_basis(context, &item, width, &basis))
                 break;
@@ -1167,7 +1175,21 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
         gaps = layout_clamp_coordinate((int64_t) gaps + flow->style->row_gap
             + after->border_height + after->margin_top + after->margin_bottom);
     }
-    flex_resolve_main(items, count, layout_subtract_coordinate(height, gaps));
+    int available = layout_subtract_coordinate(height, gaps);
+    if (flow->column_minimum_height) {
+        int64_t intrinsic = 0;
+        for (size_t j = 0; j < count; j++)
+            intrinsic += items[j].basis > items[j].minimum
+                ? items[j].basis : items[j].minimum;
+        /* An auto-height column can grow past its minimum; don't shrink
+           children to fit an inactive constraint. */
+        if (intrinsic > available) {
+            order->main_items = NULL;
+            budget_free(order->budget, items);
+            return 0;
+        }
+    }
+    flex_resolve_main(items, count, available);
     return reserve_after ? 2 : 1;
 }
 
@@ -1746,10 +1768,23 @@ static bool layout_block_flow_children(LayoutContext *context,
                 int saved_flex_height = context->assigned_flex_height;
                 bool saved_flex_minimum =
                     context->assigned_flex_minimum;
+                int child_height_reference = flow->child_containing_height;
                 if (column_planned && column_item_count < column_in_flow_count) {
                     assign_planned_column_height(context, flow_item, flow->content_width,
                         column_order->main_items[column_item_count].result);
                 } else if (column_flex) {
+                    /* One full-share grower with no measured basis can take
+                       the unused minimum as a floor in the streaming pass. */
+                    bool growing_at_minimum = flow->column_minimum_height
+                        && !style->flex_wrap && column_growing_count == 1
+                        && flow_item->node == column_growing_tail
+                        && flow_item->style.flex_grow >= 1000
+                        && !flow_item->style.has_height
+                        && ((!flow_item->style.has_flex_basis
+                             && flow_item->style.min_height_auto)
+                            || (flow_item->style.has_flex_basis
+                                && !flow_item->style.flex_basis_percent
+                                && flow_item->style.flex_basis == 0));
                     bool content_basis = !flow->definite_height
                         && flow_item->style.has_flex_basis
                         && flow_item->style.flex_basis_percent;
@@ -1772,7 +1807,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                         && flow_item->style.min_height_auto
                         && (!flow_item->style.overflow_y_scroll
                             || flow_item->style.overflow_y_clip_only);
-                    int assigned_main = growing_tail_item
+                    int assigned_main = (growing_tail_item || growing_at_minimum)
                         ? flow->declared_content_height - (child_y - column_flow_top)
                           - flow_item->style.margin.top
                           - flow_item->style.margin.bottom
@@ -1785,7 +1820,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                                context->sheet, &flow_item->style,
                                child_width, flow->child_containing_height)
                            : 0);
-                    if (growing_tail_item
+                    if ((growing_tail_item || growing_at_minimum)
                         && column_item_count < column_in_flow_count
                         && column_in_flow_count - column_item_count > 1u) {
                         size_t trailing = column_in_flow_count - column_item_count - 1u;
@@ -1793,7 +1828,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                             tilefinch_mul_div_int(style->row_gap,
                                 trailing > INT_MAX ? INT_MAX : (int) trailing, 1));
                     }
-                    if ((growing_tail_item || growing_single_item)
+                    if ((growing_tail_item || growing_single_item || growing_at_minimum)
                         && !flow_item->style.box_sizing_border_box) {
                         resolve_padding(context->sheet, &flow_item->style, flow->content_width);
                         assigned_main -= flow_item->style.padding.top
@@ -1813,15 +1848,19 @@ static bool layout_block_flow_children(LayoutContext *context,
                     } else if (assigned_main > 0) {
                         context->assigned_flex_node = flow_item->node;
                         context->assigned_flex_height = assigned_main;
-                        context->assigned_flex_minimum = preserve_automatic_minimum
+                        context->assigned_flex_minimum =
+                            (growing_at_minimum && flow_item->style.min_height_auto)
+                            || preserve_automatic_minimum
                             || (definite_minimum && !growing_single_item
                                 && !growing_tail_item);
+                        if (growing_at_minimum && flow_item->style.has_flex_basis)
+                            child_height_reference = flow->declared_content_height;
                     }
                 }
                 bool child_ok = layout_block_with_float_output(
                         context, flow_item->node,
                         &flow_item->parent_style, child_x, child_y,
-                        child_width, flow->child_containing_height,
+                        child_width, child_height_reference,
                         assigned_column_cross_size, &flow_positioned_box,
                         &child_bottom, propagated, propagated_capacity,
                         &propagated_count, flow_item->style.display == DISPLAY_TABLE_ROW
@@ -2000,7 +2039,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                                    first_flow_content, column_planned == 2)) goto out;
     if (column_flex && !column_planned && flow->definite_height && column_item_count != 0) {
         line->y = layout_add_coordinate(line->y,
-            layout_fit_column_scroller(context, node, style, column_order,
+            layout_fit_column_grower(context, node, style, column_order,
                                        flow->content_width, flow->declared_content_height));
     }
     /* CSS 2.1 10.6.7: an auto-height formatting context root extends to
@@ -3047,7 +3086,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             .content_width = content_width,
             .child_containing_height = child_containing_height,
             .declared_content_height = declared_content_height,
-            .definite_height = definite_height,
+            .definite_height = definite_height
+                || (flex_container && assigned_minimum_basis),
             /* A definite min-height constrains the grid's available block
                space even though it does not make descendant percentage
                heights definite. Flex tracks may consume that floor; ordinary
@@ -3137,6 +3177,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         .node_control_start = node_control_start,
         .scroll_command_start = scroll_command_start,
         .definite_height = definite_height,
+        .column_minimum_height = !definite_height && declared_content_height > 0
+            && (style->min_height > 0 || assigned_minimum_basis
+                || (context->assigned_flex_node == node
+                    && context->assigned_flex_minimum)),
         .clamped_vertical_box = clamped_vertical_box,
         .flex_container = flex_container,
         .flex_row = flex_row,

@@ -325,6 +325,13 @@ typedef struct {
 
 typedef struct BrowserEngine BrowserEngine;
 
+/* Optional frontend stylesheet policy for reopening Basic on Back/Forward.
+   Apply the Basic stylesheet, not a navigation or a change of UI state.
+   NULL selects the built-in default Basic stylesheet. */
+typedef bool (*BrowserBasicHistoryStyle)(BrowserEngine *, const char *, void *);
+void browser_engine_set_basic_history_style(
+    BrowserEngine *engine, BrowserBasicHistoryStyle apply, void *opaque);
+
 typedef enum {
     BROWSER_NAVIGATION_JOB_IDLE = 0,
     BROWSER_NAVIGATION_JOB_PENDING,
@@ -747,6 +754,8 @@ bool browser_engine_restore_view(
 bool browser_engine_restore_view_with_identity(
     BrowserEngine *engine, int scroll_y, int focus_kind,
     size_t focus_index, uint64_t focus_identity);
+bool browser_engine_restore_tab_view(
+    BrowserEngine *engine, const NavigationHistoryRecord *record);
 bool browser_engine_execute_action(BrowserEngine *engine,
                                    const ControllerAction *action,
                                    size_t maximum_bytes,
@@ -798,6 +807,9 @@ bool browser_engine_embed_hop_take_unavailable(BrowserEngine *engine,
 bool browser_engine_focus_move(BrowserEngine *engine, bool forward);
 bool browser_engine_focus_direction(BrowserEngine *engine,
                                     ControllerFocusDirection direction);
+/* Hardware arrow tap: let the page cancel the normal focus/scroll action. */
+bool browser_engine_press_arrow(BrowserEngine *engine,
+                                ControllerFocusDirection direction);
 bool browser_engine_focus_at(BrowserEngine *engine, int x, int y);
 bool browser_engine_pointer_event(BrowserEngine *engine,
                                   ControllerPointerPhase phase,
@@ -888,6 +900,19 @@ bool browser_engine_capture_text_anchor(
     char anchor[BROWSER_TEXT_ANCHOR_LIMIT + 1u], int *document_y);
 bool browser_engine_restore_text_anchor(
     BrowserEngine *engine, const char *anchor, int nearest_y);
+/* Same-document Basic-view toggle only. An unambiguous surviving ID,
+   link, or named form field keeps focus without dispatching author events. */
+typedef struct {
+    uint64_t generation;
+    uint64_t identity;
+    uint64_t action;
+    uint64_t label;
+    ControllerFocusKind kind;
+} BrowserBasicViewFocus;
+BrowserBasicViewFocus browser_engine_capture_basic_focus(
+    const BrowserEngine *engine, bool basic);
+bool browser_engine_restore_basic_focus(BrowserEngine *engine, bool basic,
+                                       BrowserBasicViewFocus saved);
 void browser_engine_find_clear(BrowserEngine *engine);
 bool browser_engine_text_value(const BrowserEngine *engine, char *output,
                                size_t capacity, size_t *length);
@@ -1181,6 +1206,7 @@ typedef struct {
     char focus_label[64];
     uint32_t focus_serial;
     bool loading;
+    bool basic_view;
     int scroll_y;
     int maximum_scroll_y;
     int focus_x;
@@ -1245,6 +1271,10 @@ bool browser_engine_history_peek(
    without an active navigation session. */
 bool browser_engine_page_document_url(
     const BrowserEngine *engine, char *url, size_t url_capacity);
+/* Effective location of the committed page, including a same-document
+   fragment. A pending navigation must not change it. */
+bool browser_engine_committed_location(
+    const BrowserEngine *engine, char *url, size_t url_capacity);
 /* The committed document's Content-Security-Policy, which native page
    media snapshots so every redirect hop is checked against media-src.
    NULL when there is no engine. */
@@ -1256,6 +1286,12 @@ size_t browser_engine_page_incremental_relayouts(const BrowserEngine *engine);
 /* HTTP status of the last top-level response (0 when none). */
 long browser_engine_last_http_status(const BrowserEngine *engine);
 
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+/* Run the old speculative layouts for a paired Basic history timing run.
+   They are still not displayed. Only the validation input driver uses this. */
+void browser_engine_validation_basic_history_raw_previews(bool enabled);
+void browser_engine_validation_basic_history_full_layout(bool enabled);
+#endif
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
 /* Copied counters that only validation reports read. Shipping PSP builds do
    not declare it, so report-only engine facts cannot leak into policy. */
@@ -1336,6 +1372,10 @@ unsigned browser_engine_page_zoom(const BrowserEngine *engine);
 bool browser_engine_apply_presentation(
     BrowserEngine *engine, const char *css, size_t length,
     unsigned zoom_percent);
+/* Builds the native Basic presentation without rebuilding author CSS.
+   Requires that prepare_basic_view established this page's exact root. */
+bool browser_engine_apply_basic_presentation(
+    BrowserEngine *engine, const char *css, size_t length);
 #if !defined(__PSP__)
 /* Deterministic host seam for proving that CSS adoption and render-shell
    publication roll back as one transaction. */
@@ -1403,11 +1443,13 @@ typedef enum {
     BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE,
     BROWSER_BASIC_VIEW_RECOVERY_DEFERRED
 } BrowserBasicViewRecovery;
-/* Offer a hidden Basic clone after author work settles and current-page
+/* Offer Basic after author work settles and current-page
    degradation is proven: either memory prevented script initialization, or
    the page is blank/has no positive-size actionable region. Surviving header
    links do not suppress measured memory failure. Preparation does not apply
-   CSS or hide raw pixels; the frontend decides whether to switch. */
+   CSS or hide raw pixels; the frontend decides whether to switch and calls
+   prepare_basic_view. A shortened probe can be analysis-only so accepting
+   it can reclaim the heap before installing the view. */
 BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
     BrowserEngine *engine, ReaderDocumentAnalysis *analysis);
 typedef enum {
@@ -1459,6 +1501,7 @@ void browser_engine_set_reader_candidate_mode(BrowserEngine *engine,
                                               bool enabled);
 bool browser_engine_reader_analysis(
     const BrowserEngine *engine, ReaderDocumentAnalysis *analysis);
+bool browser_engine_basic_view_active(const BrowserEngine *engine);
 
 /*
  * Read-only transitional views. They expire at the next engine mutation and

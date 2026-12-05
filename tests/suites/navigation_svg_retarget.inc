@@ -952,6 +952,77 @@ static bool test_svg_oversize_initial_raster_preserves_intrinsic_size(void)
         && budget.current == 0;
 }
 
+static bool test_svg_display_p3_colors(void)
+{
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='8'>"
+        "<defs><linearGradient id='g'><stop stop-color='red' "
+        "style='stop-color:color(display-p3 0.6 0.5 0.4)'/>"
+        "<stop offset='1' stop-color='red' "
+        "style='stop-color:color(display-p3 0.6 0.5 0.4)'/>"
+        "</linearGradient></defs>"
+        "<rect width='8' height='8' fill='red' "
+        "style='fill:color(display-p3 0.6 0.5 0.4)'/>"
+        "<rect x='8' width='8' height='8' fill='url(#g)'/>"
+        "<rect x='16' width='8' height='8' "
+        "style='fill:#306090;fill:color(unsupported 1 1 1)'/></svg>";
+    static const unsigned char modern[] = {158, 126, 98, 255};
+    static const unsigned char fallback[] = {48, 96, 144, 255};
+    Budget budget;
+    budget_init(&budget, MIB);
+    int width = 0, height = 0;
+    unsigned char *pixels = image_svg_decode(svg, sizeof(svg) - 1u, &budget,
+                                             MIB, &width, &height);
+    bool pass = pixels && width == 24 && height == 8
+        && memcmp(pixels + (4 * 24 + 4) * 4, modern, 4) == 0
+        && memcmp(pixels + (4 * 24 + 12) * 4, modern, 4) == 0
+        && memcmp(pixels + (4 * 24 + 20) * 4, fallback, 4) == 0;
+    budget_free(&budget, pixels);
+    return pass && budget.current == 0;
+}
+
+static bool test_svg_shadow_filters(void)
+{
+    const char *graphs[] = {
+        "<feDropShadow dx='0' dy='3' stdDeviation='2' flood-color='#803010'/>",
+        "<feFlood flood-opacity='0' result='clear'/>"
+        "<feColorMatrix in='SourceAlpha' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0' result='mask'/>"
+        "<feOffset dy='3'/><feGaussianBlur stdDeviation='2'/><feComposite in2='mask' operator='out'/>"
+        "<feColorMatrix values='0 0 0 0 .5 0 0 0 0 .1875 0 0 0 0 .0625 0 0 0 1 0'/>"
+        "<feBlend in2='clear' result='shadow'/><feBlend in='SourceGraphic' in2='shadow' result='done'/>",
+        "<feDropShadow dx='0' dy='3' stdDeviation='2' flood-color='#803010'/>"
+        "<feOffset dx='1'/>"
+    };
+    for (unsigned i = 0; i < sizeof(graphs) / sizeof(*graphs); i++) {
+        char svg[1400];
+        int length = snprintf(svg, sizeof(svg),
+            "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='24'>"
+            "<g filter='url(#sh)'><rect x='8' y='6' width='16' height='10' fill='#abcdef'/></g>"
+            "<defs><filter id='sh' filterUnits='userSpaceOnUse' color-interpolation-filters='sRGB'"
+            " x='2' y='2' width='28' height='18'>%s</filter></defs></svg>", graphs[i]);
+        if (length < 0 || (size_t)length >= sizeof(svg)) return false;
+        Budget budget;
+        budget_init(&budget, MIB);
+        int width = 0, height = 0;
+        unsigned char *pixels = image_svg_decode(svg, (size_t)length, &budget, MIB, &width, &height);
+        static const unsigned char interior[] = {0xab, 0xcd, 0xef, 255};
+        bool pass = pixels && width == 32 && height == 24
+            && memcmp(pixels + (10 * 32 + 16) * 4, interior, 4) == 0
+            && pixels[(20 * 32 + 16) * 4 + 3] == 0;
+        if (pass) {
+            const unsigned char *shadow = pixels + (17 * 32 + 16) * 4;
+            pass = i == 2 ? shadow[3] == 0
+                : shadow[0] == 128 && shadow[1] == 48 && shadow[2] == 16 && shadow[3] > 150;
+        }
+        budget_free(&budget, pixels);
+        if (!pass || budget.current != 0) {
+            printf("SVG shadow case %u failed\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Nesting past the parser's depth limits (32 nested <svg> viewports, or
    NSVG_MAX_ATTR = 128 nested elements) is this engine's limit, not markup
    no decoder takes: the decode reports *limited, so the image counts as a

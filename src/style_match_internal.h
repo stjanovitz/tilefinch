@@ -77,6 +77,7 @@ struct StyleRuleFilter {
        Image discovery resolves an element's rules only when one of its
        candidate rules has this set. */
     uint8_t discovery : 1;
+    uint8_t subject_attributes : 1;
     uint8_t attribute_alternatives;
     /* STYLE_RULE_SVG_RASTER_* bits: the rule can change what an inline SVG
        raster resolves. INHERITED (colour, font size, var()) reaches the SVG
@@ -164,6 +165,8 @@ bool style_selector_identity_tokens(const char *text, size_t length,
    reject the test. ..._matches answers it for an attribute value as the
    matcher does (`actual` NULL: the attribute is absent). */
 #define STYLE_ATTRIBUTE_TEST_EXISTS 0u
+#define STYLE_ATTRIBUTE_TEST_EXACT 1u
+#define STYLE_ATTRIBUTE_TEST_WORD 2u
 #define STYLE_ATTRIBUTE_TEST_CASELESS 8u
 bool style_attribute_identity_test_parse(const char *text, size_t length,
                                          unsigned *form, char *wanted,
@@ -302,13 +305,12 @@ static inline uint32_t style_token_hash(
     StyleSelectorOpcode opcode, const char *text, size_t length)
 {
     return style_fnv1a(STYLE_FNV1A_SEED ^ (uint32_t) opcode, text, length,
-                       opcode == STYLE_SELECTOR_TAG);
+                       opcode == STYLE_SELECTOR_TAG
+                           || opcode == STYLE_SELECTOR_ATTRIBUTE_NAME);
 }
 
-static inline StyleTokenBloom style_compound_token_bloom(
-    StyleSelectorOpcode opcode, const char *text, size_t length)
+static inline StyleTokenBloom style_token_bloom_from_hash(uint32_t hash)
 {
-    uint32_t hash = style_token_hash(opcode, text, length);
     StyleTokenBloom bloom = style_token_bloom_empty();
     for (size_t word = 0; word < STYLE_TOKEN_BLOOM_WORDS; word++) {
         uint32_t mixed = hash + UINT32_C(0x9e3779b9) * (uint32_t) word;
@@ -318,6 +320,20 @@ static inline StyleTokenBloom style_compound_token_bloom(
         bloom.words[word] = UINT32_C(1) << (mixed & 31u);
     }
     return bloom;
+}
+
+static inline StyleTokenBloom style_compound_token_bloom(
+    StyleSelectorOpcode opcode, const char *text, size_t length)
+{
+    return style_token_bloom_from_hash(style_token_hash(opcode, text, length));
+}
+
+static inline StyleTokenBloom style_attribute_exact_bloom(
+    const char *name, size_t length, const char *value, size_t value_length)
+{
+    uint32_t name_hash = style_token_hash(STYLE_SELECTOR_ATTRIBUTE_NAME, name, length);
+    return style_token_bloom_from_hash(style_fnv1a(
+        name_hash ^ UINT32_C(0x8d41645f), value, value_length, false));
 }
 
 /* End of the selector-list option starting at `start`: the next

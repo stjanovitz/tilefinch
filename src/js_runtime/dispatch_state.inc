@@ -283,7 +283,8 @@ bool script_runtime_dispatch_pointer_node(
     int client_x, int client_y, int offset_x, int offset_y,
     unsigned buttons, ScriptResult *result)
 {
-    if (runtime == NULL || (node == NULL && phase != 1u)) return false;
+    if (runtime == NULL || (node == NULL && phase != 1u && phase != 9u))
+        return false;
     runtime_begin_cancelable_dispatch(runtime, result);
     runtime->result.event_dispatch_entered = false;
     if (result != NULL) result->event_dispatch_entered = false;
@@ -301,13 +302,14 @@ bool script_runtime_dispatch_pointer_node(
         JS_NewInt32(runtime->context, (int32_t) buttons)
     };
     JSValue returned = JS_UNDEFINED;
-    /* Activation-triggering input (HTML): the press of a click, a pointer
-       or mouse down, an Enter keydown (6, 7). Not keyup (8). */
+    /* A real directional keydown (9) is input, as is an Enter keydown.
+       The matching release is dispatched inside that same directional tap. */
     bool trusted_activation = phase == 0u || phase == 2u || phase == 5u
-        || phase == 6u || phase == 7u;
+        || phase == 6u || phase == 7u || phase == 9u;
     if (trusted_activation) {
         js_rt_bridge_notify_user_activation(&runtime->bridge);
-        runtime_note_activation_target(&runtime->bridge, node, phase != 5u);
+        if (phase != 9u)
+            runtime_note_activation_target(&runtime->bridge, node, phase != 5u);
     }
     runtime->result.event_dispatch_entered = true;
     if (result != NULL) result->event_dispatch_entered = true;

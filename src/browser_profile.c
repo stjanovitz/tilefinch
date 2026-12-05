@@ -52,6 +52,7 @@ struct BrowserProfile {
     bool restore_last_page;
     bool tab_hibernation_enabled;
     bool custom_homepage_enabled;
+    bool page_arrow_keys;
     bool experimental_voice_input;
     bool adaptive_voice_memory;
     bool analog_cursor_enabled;
@@ -102,6 +103,7 @@ struct BrowserProfile {
     bool video_scaling_sharp;
     bool rotate_hint_always;
     bool video_startup_buffering;
+    uint8_t screen_timeout_mode;
     BrowserTextEntryMode text_entry_mode;
     TilefinchGamepadFaceMapping gamepad_face_mapping;
     BrowserReaderFont reader_font;
@@ -676,6 +678,7 @@ typedef enum {
     PROFILE_BOOL_SCRIPT_CACHE,
     PROFILE_BOOL_STORAGE_OFFERS,
     PROFILE_BOOL_RESUME,
+    PROFILE_BOOL_PAGE_ARROW_KEYS,
     PROFILE_BOOL_COUNT
 } ProfileBoolId;
 
@@ -708,7 +711,9 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
     [PROFILE_BOOL_STORAGE_OFFERS] =
         PROFILE_BOOL_RECORD("STORE", site_storage_offers, DECIMAL),
     [PROFILE_BOOL_RESUME] =
-        PROFILE_BOOL_RECORD("RESUME", save_playback_positions, EXACT_ONE)
+        PROFILE_BOOL_RECORD("RESUME", save_playback_positions, EXACT_ONE),
+    [PROFILE_BOOL_PAGE_ARROW_KEYS] =
+        PROFILE_BOOL_RECORD("PAGEARROWS", page_arrow_keys, DIGIT)
 };
 #undef PROFILE_BOOL_RECORD
 
@@ -894,6 +899,12 @@ static bool profile_serialize(ProfileWriter *writer,
         /* Append-only; a profile without it reads as 100%. */
         ok = profile_writef(writer, "PAGEZOOM\t%u\n", profile->page_zoom_percent);
     }
+    if (ok && profile->screen_timeout_mode != BROWSER_SCREEN_TIMEOUT_SMART)
+        ok = profile_writef(writer, "SCREENTIMEOUT\t%u\n",
+                            (unsigned) profile->screen_timeout_mode);
+    if (ok && profile->page_arrow_keys)
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_PAGE_ARROW_KEYS, PROFILE_BOOL_PAGE_ARROW_KEYS);
     if (ok) {
         /* Append-only; Ask is the safe default for old profiles. */
         ok = profile_writef(writer, "YTLOGIN\t%u\n", (unsigned) profile->youtube_login_policy);
@@ -1366,6 +1377,10 @@ static ProfileRead profile_load_internal(
             if (end != first && *end == '\0' && zoom <= UINT_MAX
                 && viewport_page_zoom_valid((unsigned) zoom))
                 loaded->page_zoom_percent = (unsigned) zoom;
+        } else if (strcmp(line, "SCREENTIMEOUT") == 0) {
+            if (first[0] >= '0' && first[0] < '0' + BROWSER_SCREEN_TIMEOUT_MODE_COUNT
+                && first[1] == '\0')
+                loaded->screen_timeout_mode = (uint8_t) (first[0] - '0');
         } else if (strcmp(line, "WAVE") == 0) {
             /* The retired wave background's record. Older profiles carry
                it; it is read and ignored, and no longer written. */
@@ -1821,6 +1836,16 @@ bool browser_profile_analog_cursor_enabled(const BrowserProfile *profile)
     return profile == NULL || profile->analog_cursor_enabled;
 }
 
+bool browser_profile_page_arrow_keys(const BrowserProfile *profile)
+{
+    return profile != NULL && profile->page_arrow_keys;
+}
+
+void browser_profile_set_page_arrow_keys(BrowserProfile *profile, bool enabled)
+{
+    if (profile != NULL) profile->page_arrow_keys = enabled;
+}
+
 unsigned browser_profile_persistent_cache_mb(
     const BrowserProfile *profile)
 {
@@ -2109,6 +2134,13 @@ BrowserVideoScaling browser_profile_video_scaling(
 bool browser_profile_rotate_hint_always(const BrowserProfile *profile)
 {
     return profile != NULL && profile->rotate_hint_always;
+}
+
+BrowserScreenTimeoutMode browser_profile_screen_timeout(
+    const BrowserProfile *profile)
+{
+    return profile != NULL ? (BrowserScreenTimeoutMode) profile->screen_timeout_mode
+                           : BROWSER_SCREEN_TIMEOUT_SMART;
 }
 
 bool browser_profile_video_startup_buffering(
@@ -2738,6 +2770,15 @@ void browser_profile_set_video_scaling(
 void browser_profile_set_rotate_hint_always(BrowserProfile *profile, bool always)
 {
     if (profile != NULL) profile->rotate_hint_always = always;
+}
+
+bool browser_profile_set_screen_timeout(
+    BrowserProfile *profile, BrowserScreenTimeoutMode mode)
+{
+    if (profile == NULL || (unsigned) mode >= BROWSER_SCREEN_TIMEOUT_MODE_COUNT)
+        return false;
+    profile->screen_timeout_mode = (uint8_t) mode;
+    return true;
 }
 
 void browser_profile_set_youtube_quality(

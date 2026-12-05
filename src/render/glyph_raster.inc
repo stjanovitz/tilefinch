@@ -153,13 +153,16 @@ static __attribute__((noinline)) const FontGlyph *glyph_cache_acquire(
                                             const FontFace *face,
                                             unsigned codepoint,
                                             int pixel_height, bool bold,
-                                            unsigned humanist_profile,
+                                            unsigned humanist_profile, unsigned x_phase,
                                             FontGlyph *temporary,
                                             bool *smoothed)
 {
     *smoothed = false;
     humanist_profile = glyph_cache_ink_profile(humanist_profile, codepoint);
-    size_t set = glyph_cache_set(cache, face, codepoint, pixel_height, bold);
+    /* The phase only affects coverage, not identity or advance. Give each
+       phase its own hash input without changing existing phase-zero sets. */
+    size_t set = glyph_cache_set(cache, face, codepoint | (x_phase << 21),
+                                 pixel_height, bold);
     /* A translated line can collide with a neighboring control's glyphs
        despite an almost-empty cache. Four-way eviction then repeatedly
        reloads optional pack blocks and prevents publication from settling.
@@ -180,7 +183,7 @@ static __attribute__((noinline)) const FontGlyph *glyph_cache_acquire(
             && entry->face_serial == (face == NULL ? 0 : face->serial)
             && entry->codepoint == codepoint
             && entry->pixel_height == pixel_height && entry->bold == bold
-            && entry->humanist_profile == humanist_profile) {
+            && entry->humanist_profile == humanist_profile && entry->x_phase == x_phase) {
             entry->last_used = ++cache->clock;
             cache->glyph_cache_hits++;
             *smoothed = entry->smoothed;
@@ -189,15 +192,15 @@ static __attribute__((noinline)) const FontGlyph *glyph_cache_acquire(
     }
     cache->glyph_cache_misses++;
     TILEFINCH_WORK_ADD(glyph_misses, 1);
-    if (!font_glyph_load_at_size_profile(
-            face, codepoint, pixel_height, bold, humanist_profile, temporary)) {
+    if (!font_glyph_load_at_size_phase(
+            face, codepoint, pixel_height, bold, humanist_profile, x_phase, temporary)) {
         return NULL;
     }
-    /* A first useful viewport values latency over the final expansion
-       filter. FreeType coverage is already antialiased; treating it as
-       ready avoids an allocation and a five-tap pass for every cold glyph.
-       The authoritative renderer retains the normal fidelity path. */
-    *smoothed = cache->fast_text_raster
+    /* The expansion filter improves normal-sized text, but steals contrast
+       from one-pixel strokes at tiny device sizes (including page zoom).
+       Preserve the original antialiased coverage there, just as for a fast
+       provisional paint. Neither path needs a second mask allocation. */
+    *smoothed = cache->fast_text_raster || pixel_height <= 8 * 64
         || glyph_prefilter(cache, face, temporary);
     size_t bytes = budget_usable_size(temporary->pixels);
     size_t color_bytes = budget_usable_size(temporary->colors);
@@ -230,6 +233,7 @@ static __attribute__((noinline)) const FontGlyph *glyph_cache_acquire(
     entry->pixel_height = pixel_height;
     entry->bold = bold;
     entry->humanist_profile = (uint8_t) humanist_profile;
+    entry->x_phase = (uint8_t) x_phase;
     entry->valid = true;
     entry->smoothed = *smoothed;
     entry->last_used = ++cache->clock;
@@ -503,6 +507,9 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
     }
     size_t bidi_at = 0;
     bool rtl = bidi_command == NULL && draw_command_text_rtl(command);
+    bool phase_ascii = pixel_height_fixed <= 8 * 64 && rotation == 0
+        && face != NULL && face->backend == FONT_FACE_BACKEND_FREETYPE_WEB
+        && !synthetic_italic && bidi_command == NULL && !rtl;
     /* Left to right, unrotated, with no negative letter spacing, the pen
        only moves right but for kerning and a mark's offset, each well under
        an em: once it is two ems (plus bold) past the target, nothing later
@@ -627,16 +634,27 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
         FontGlyph temporary;
         memset(&temporary, 0, sizeof(temporary));
         bool smoothed = false;
+        int pen_x;
+        unsigned x_phase = 0;
+        /* At very small sizes, rounding each glyph to a whole pixel distorts
+           letter spacing by a substantial part of a stem. Use four mask
+           origins for these web fonts; keep built-in fonts on their existing
+           cache path to avoid increasing cold work on ordinary pages. */
+        if (phase_ascii && codepoint > 32u && codepoint <= 126u) {
+            unsigned fraction = (unsigned) pen_x_fixed & 63u;
+            unsigned quarter = (fraction + 8u) / 16u;
+            pen_x = (pen_x_fixed - (int)fraction) / 64 + (int)(quarter >> 2);
+            x_phase = quarter & 3u;
+        } else pen_x = (int)(((int64_t)pen_x_fixed + 32) / 64);
         const FontGlyph *glyph = glyph_cache_acquire(
             cache, face, codepoint, pixel_height_fixed, synthetic_bold,
-            humanist_profile,
+            humanist_profile, x_phase,
             &temporary, &smoothed);
         if (glyph == NULL) break;
         int first_row = smoothed ? 0 : -1;
         int last_row = smoothed ? glyph->height - 1 : glyph->height;
         int first_column = smoothed ? 0 : -1;
         int last_column = smoothed ? glyph->width - 1 : glyph->width;
-        int pen_x = (pen_x_fixed + 32) / 64;
         for (int row = first_row; row <= last_row; row++) {
             int64_t glyph_y = (int64_t) baseline + glyph->y_offset + row;
             if (rotation == 0

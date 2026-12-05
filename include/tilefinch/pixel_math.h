@@ -41,6 +41,15 @@ _Static_assert(TILEFINCH_RGB565_PACK_CODES_CONST(31u, 0u, 0u) == 0xf800u,
    call and return; always inlining them is no larger than the calls. */
 #define TILEFINCH_PIXEL_INLINE static inline __attribute__((always_inline))
 
+/* Clamp arbitrary authored WebGL pixels whose color exceeds their alpha. */
+TILEFINCH_PIXEL_INLINE unsigned tilefinch_unpremultiply_u8(
+    unsigned color, unsigned alpha)
+{
+    if (alpha == 0u) return 0u;
+    if (color >= alpha) return 255u;
+    return (color * 255u + alpha / 2u) / alpha;
+}
+
 TILEFINCH_PIXEL_INLINE uint16_t tilefinch_rgb565_pack_codes(
     unsigned red, unsigned green, unsigned blue)
 {

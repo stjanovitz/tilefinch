@@ -23,6 +23,41 @@ atomic_uint psp_background_ui_available;
 atomic_bool psp_home_exit_requested;
 PspLifecycle psp_lifecycle;
 
+/* Browser owner only, shared by the frame loop and synchronous dialogs.
+   The presentation supervisor never touches it. */
+static uint64_t psp_next_display_tick_us;
+
+void psp_display_timer_update(
+    const PspUiState *ui, uint64_t now_us, bool video_playing)
+{
+    if (!psp_display_keep_awake_due(
+            &psp_next_display_tick_us, now_us,
+            (BrowserScreenTimeoutMode) ui->screen_timeout_mode,
+            video_playing)) return;
+    if (!psp_lifecycle_presentation_allowed(&psp_lifecycle)) return;
+    /* The display-only tick does not acquire a suspend lock. */
+    int rc = scePowerTick(PSP_POWER_TICK_DISPLAY);
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    if (rc < 0) psp_log_printf("tilefinch-display-tick: rc=%d\n", rc);
+#else
+    (void) rc;
+#endif
+}
+
+void psp_display_timer_wait(const PspUiState *ui)
+{
+    /* Wi-Fi and text confirmation are not video playback. Avoid a clock
+       query entirely in Smart and Follow system. */
+    if (ui == NULL || ui->screen_timeout_mode != BROWSER_SCREEN_TIMEOUT_ALWAYS_ON)
+        return;
+    psp_display_timer_update(ui, sceKernelGetSystemTimeWide(), false);
+}
+
+void psp_display_timer_reset(void)
+{
+    psp_next_display_tick_us = 0;
+}
+
 /* Only the browser's verified VFPU owner may use the accelerated CPU copy.
    The supervisor also presents pages but has no VFPU thread context. */
 static atomic_int psp_present_vfpu_owner;
@@ -1796,7 +1831,8 @@ bool psp_platform_present(
     const PspUiState *shown_ui = cooperate->owner_thread_only
         ? &cooperate->supervisor_ui : cooperate->ui;
     bool shown = psp_present_internal(pixels, shown_ui, false);
-    cooperate->last_present_us = sceKernelGetSystemTimeWide();
+    const uint64_t presented_us = sceKernelGetSystemTimeWide();
+    cooperate->last_present_us = presented_us;
     if (shown) {
         cooperate->presentations++;
         /* Engine presents come from the browser thread: remember a load
@@ -1806,6 +1842,27 @@ bool psp_platform_present(
     cooperate->provisional_present_requested = 0;
     __sync_synchronize();
     cooperate->presenting = 0;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    /* Only owner-thread preview publications come through here. Log after
+       releasing the presentation fence, and only when the visible position
+       or raster completeness changes. A scroll mutation alone is not proof
+       that the PSP actually showed the moved frame. */
+    BrowserProvisionalViewport viewport;
+    if (shown && cooperate->preview_receipts < 8u
+        && psp_input_script_running() && cooperate->engine != NULL
+        && browser_engine_provisional_viewport(cooperate->engine, &viewport)
+        && viewport.pixels == pixels
+        && (cooperate->preview_receipts == 0u
+            || viewport.scroll_y != cooperate->preview_receipt_y
+            || viewport.complete != cooperate->preview_receipt_complete)) {
+        cooperate->preview_receipts++;
+        cooperate->preview_receipt_y = viewport.scroll_y;
+        cooperate->preview_receipt_complete = viewport.complete;
+        printf("tilefinch-preview-published: at-us=%llu y=%d complete=%u\n",
+               (unsigned long long) presented_us,
+               viewport.scroll_y, viewport.complete ? 1u : 0u);
+    }
+#endif
     return shown;
 }
 
@@ -1903,6 +1960,9 @@ static void psp_work_cooperate_begin_internal(
        fence, and only its CAS owner may release it. */
     psp_navigation_cooperate.provisional_present_requested = 0;
     psp_navigation_cooperate.provisional_scroll_requests = 0;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    psp_navigation_cooperate.preview_receipts = 0u;
+#endif
     psp_navigation_cooperate.page_frame = NULL;
     psp_navigation_cooperate.provisional_fill_us = 0;
     psp_navigation_cooperate.forwarded_head = 0;

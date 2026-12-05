@@ -123,26 +123,93 @@ static bool navigation_urls_share_document(const char *left,
     return strcmp(current_url, target_url) == 0;
 }
 
-const char *navigation_active_document_url(
-    const NavigationSession *session)
+const char *navigation_document_url_for_entry(
+    const NavigationSession *session, const NavigationEntry *entry)
 {
     if (session == NULL) return NULL;
-    const NavigationEntry *current = navigation_current(session);
     if (!session->page.loaded || session->page.document_url[0] == '\0')
-        return current == NULL ? NULL : current->url;
-    /* Same-document history entries are the active URL, including their
-       fragment. A cross-document redirect keeps the requested entry URL for
-       traversal, but the committed effective URL is the principal. */
-    if (current != NULL
-        && navigation_urls_share_document(
-               current->url, session->page.document_url)) {
-        return current->url;
-    }
+        return entry == NULL ? NULL : entry->url;
+    if (navigation_entry_is_same_document(session, entry))
+        return navigation_entry_effective_url(entry);
     return session->page.document_url;
 }
 
-static bool navigation_urls_are_distinct_same_request(const char *left,
-                                                       const char *right)
+const char *navigation_active_document_url(const NavigationSession *session)
+{
+    return navigation_document_url_for_entry(session, navigation_current(session));
+}
+
+bool navigation_entry_is_same_document(
+    const NavigationSession *session, const NavigationEntry *entry)
+{
+    return session != NULL && session->page.loaded && entry != NULL
+        && entry->history_document_id != 0
+        && entry->history_document_id == session->page.history_document_id;
+}
+
+void navigation_claim_detached_view(NavigationSession *session, NavigationEntry *entry)
+{
+    if (session == NULL || entry == NULL || !entry->view_detached) return;
+    budget_free(session->budget, entry->detached_view_url);
+    entry->detached_view_url = NULL;
+    entry->view_detached = false;
+    entry->focus_kind = 0;
+    entry->focus_index = entry->focus_identity = 0;
+    entry->basic_view = entry->basic_focus_visible = false;
+    if (entry->control_count) memset(entry->controls, 0, sizeof(entry->controls));
+    entry->control_count = 0;
+}
+
+void navigation_bind_history_document(NavigationSession *session)
+{
+    if (session == NULL || !session->page.loaded || session->history_count == 0
+        || session->history_index >= session->history_count) return;
+    NavigationPage *page = &session->page;
+    NavigationEntry *entry = &session->history[session->history_index];
+    const char *previous = navigation_entry_effective_url(entry);
+    if (entry->history_document_id != 0 && strcmp(previous, page->document_url) == 0) {
+        /* Recreating this entry at the same effective URL restores its
+           lineage. Its real fragment siblings need not fetch again. */
+        page->history_document_id = entry->history_document_id;
+        if (entry->view_detached && navigation_urls_share_document(
+                navigation_entry_view_url(entry), page->document_url)) {
+            budget_free(session->budget, entry->detached_view_url);
+            entry->detached_view_url = NULL;
+            entry->view_detached = false;
+        }
+        return;
+    }
+    bool alias = strcmp(entry->url, page->document_url) != 0;
+    char *effective = alias
+        ? bounded_copy(session->budget, page->document_url, NAVIGATION_URL_LIMIT) : NULL;
+    bool admitted = !alias || effective != NULL;
+    bool same_owner = navigation_urls_share_document(
+        navigation_entry_view_url(entry), page->document_url);
+    if (admitted && same_owner && entry->view_detached) {
+        /* This really is the saved owner again. The restore already applied
+           its scroll (including any new geometry clamp). */
+        budget_free(session->budget, entry->detached_view_url);
+        entry->detached_view_url = NULL;
+        entry->view_detached = false;
+    } else if (!admitted || !same_owner) {
+        if (!entry->view_detached && (entry->basic_view || entry->control_count != 0
+                || entry->scroll_y != 0 || entry->focus_kind != 0)) {
+            entry->view_detached = true;
+            entry->detached_scroll_y = entry->scroll_y;
+            entry->detached_view_url = entry->effective_url;
+            entry->effective_url = NULL;
+        }
+        if (!same_owner && !navigation_urls_share_document(previous, page->document_url))
+            (void) navigation_set_scroll(session, 0);
+    }
+    budget_free(session->budget, entry->effective_url);
+    entry->effective_url = effective;
+    /* On refusal the saved owner remains detached, not relabeled with the
+       request address. The committed page still knows where it landed. */
+    entry->history_document_id = admitted ? page->history_document_id : 0;
+}
+
+static bool navigation_urls_are_fragment_traversal(const char *left, const char *right)
 {
     char current_url[NAVIGATION_URL_LIMIT];
     char target_url[NAVIGATION_URL_LIMIT];
@@ -158,7 +225,7 @@ bool navigation_url_is_same_document(
 {
     const char *current_url = navigation_active_document_url(session);
     return current_url != NULL && url != NULL
-        && navigation_urls_are_distinct_same_request(current_url, url);
+        && navigation_urls_are_fragment_traversal(current_url, url);
 }
 
 void navigation_clear_history(NavigationSession *session)
@@ -166,6 +233,12 @@ void navigation_clear_history(NavigationSession *session)
     for (size_t index = 0; index < session->history_count; index++)
         entry_destroy(session->budget, &session->history[index]);
     session->history_count = session->history_index = 0;
+}
+
+static bool history_record_url_valid(const char *url)
+{
+    return url != NULL && url[0] != '\0'
+        && strnlen(url, NAVIGATION_URL_LIMIT) < NAVIGATION_URL_LIMIT;
 }
 
 bool navigation_replace_history(
@@ -179,12 +252,13 @@ bool navigation_replace_history(
     NavigationEntry staged[64] = {{0}};
     for (size_t index = 0; index < count; index++) {
         const NavigationHistoryRecord *source = &records[index];
-        if (source->url == NULL || source->url[0] == '\0'
+        if (!history_record_url_valid(source->url)
+            || (source->effective_url != NULL && !history_record_url_valid(source->effective_url))
+            || (source->view_detached && source->detached_view_url != NULL
+                && !history_record_url_valid(source->detached_view_url))
             || source->title == NULL
             || source->control_count > NAVIGATION_HISTORY_CONTROL_LIMIT
             || (source->control_count != 0 && source->controls == NULL)
-            || strnlen(source->url, NAVIGATION_URL_LIMIT)
-                   >= NAVIGATION_URL_LIMIT
             || strnlen(source->title, NAVIGATION_TITLE_LIMIT)
                    >= NAVIGATION_TITLE_LIMIT) {
             for (size_t retained = 0; retained < index; retained++)
@@ -195,21 +269,39 @@ bool navigation_replace_history(
             session->budget, source->url, NAVIGATION_URL_LIMIT);
         staged[index].title = bounded_copy(
             session->budget, source->title, NAVIGATION_TITLE_LIMIT);
-        if (staged[index].url == NULL || staged[index].title == NULL) {
+        if (source->effective_url != NULL)
+            staged[index].effective_url = bounded_copy(
+                session->budget, source->effective_url, NAVIGATION_URL_LIMIT);
+        if (source->view_detached && source->detached_view_url != NULL)
+            staged[index].detached_view_url = bounded_copy(
+                session->budget, source->detached_view_url, NAVIGATION_URL_LIMIT);
+        if (staged[index].url == NULL || staged[index].title == NULL
+            || (source->effective_url != NULL && staged[index].effective_url == NULL)
+            || (source->view_detached && source->detached_view_url != NULL
+                && staged[index].detached_view_url == NULL)) {
             for (size_t retained = 0; retained <= index; retained++)
                 entry_destroy(session->budget, &staged[retained]);
             return false;
         }
         staged[index].scroll_y =
             source->scroll_y < 0 ? 0 : source->scroll_y;
+        staged[index].view_detached = source->view_detached;
+        staged[index].detached_scroll_y =
+            source->detached_scroll_y < 0 ? 0 : source->detached_scroll_y;
         staged[index].focus_kind = source->focus_kind;
         staged[index].focus_index = source->focus_index;
         staged[index].focus_identity = source->focus_identity;
+        staged[index].basic_view = source->basic_view;
+        staged[index].basic_focus_visible = source->basic_focus_visible;
         staged[index].control_count = source->control_count;
         if (source->control_count != 0)
             memcpy(staged[index].controls, source->controls,
                    source->control_count * sizeof(*source->controls));
     }
+    if (session->page.loaded
+        && strcmp(navigation_entry_effective_url(&staged[current_index]),
+                  session->page.document_url) == 0)
+        staged[current_index].history_document_id = session->page.history_document_id;
     navigation_clear_history(session);
     memcpy(session->history, staged, count * sizeof(*staged));
     session->history_count = count;
@@ -239,7 +331,8 @@ bool navigation_commit_same_document_url(NavigationSession *session,
     /* Allocate and publish native history first. A broken page realm cannot
        turn a fragment link into a network request or dead control; URL
        reflection/hashchange is advisory after the native commit. */
-    if (!history_push(session, url, session->page.document.title)) return false;
+    if (!history_push(session, url, session->page.document.title,
+                      session->page.history_document_id)) return false;
     /* Another URL of this document: forget the kept declarations. */
     media_declared_video_cache_destroy(&session->page.document);
     if (session->page.runtime != NULL) {
@@ -268,9 +361,9 @@ bool navigation_restore_same_document_url(NavigationSession *session,
                                           const char *old_url)
 {
     const NavigationEntry *current = navigation_current(session);
-    if (session == NULL || url == NULL || old_url == NULL || current == NULL
-        || strcmp(current->url, url) != 0
-        || !navigation_urls_are_distinct_same_request(old_url, url)) {
+    if (!navigation_entry_is_same_document(session, current)
+        || url == NULL || old_url == NULL
+        || strcmp(navigation_document_url_for_entry(session, current), url) != 0) {
         return false;
     }
     char observed_old_base[NAVIGATION_URL_LIMIT];
@@ -391,10 +484,14 @@ static lxb_dom_node_t *navigation_fragment_target(
         }
     }
     char extracted_identifier[NAVIGATION_URL_LIMIT];
-    static const char prefix[] = "tilefinch-extracted-";
+    static const char prefix[] = READER_EXTRACTED_ANCHOR_PREFIX;
     size_t prefix_length = sizeof(prefix) - 1u;
     bool try_extracted = extracted_root != NULL
         && length < sizeof(extracted_identifier) - prefix_length;
+    bool basic_main = try_extracted
+        && session->page.reader_root_kind == READER_PAGE_BASIC
+        && length == sizeof(READER_BASIC_MAIN_FRAGMENT) - 1u
+        && memcmp(identifier, READER_BASIC_MAIN_FRAGMENT, length) == 0;
     if (try_extracted) {
         memcpy(extracted_identifier, prefix, prefix_length);
         memcpy(extracted_identifier + prefix_length, identifier, length);
@@ -403,11 +500,13 @@ static lxb_dom_node_t *navigation_fragment_target(
     /* Prefer either extracted anchor form before the hidden raw source tree.
        Basic/Reader keeps authored href fragments stable and prefixes only
        clone targets, including legacy <a name> anchors. */
-    unsigned pass_count = try_extracted ? 4u : 2u;
+    unsigned pass_count = (try_extracted ? 4u : 2u) + (basic_main ? 1u : 0u);
     for (unsigned pass = 0; pass < pass_count; pass++) {
-        bool extracted_pass = try_extracted && pass < 2u;
-        bool legacy_name = try_extracted ? (pass == 1u || pass == 3u)
-                                         : pass == 1u;
+        bool native_main = basic_main && pass == 0;
+        unsigned normal_pass = pass - (basic_main && !native_main ? 1u : 0u);
+        bool extracted_pass = try_extracted && normal_pass < 2u;
+        bool legacy_name = try_extracted ? (normal_pass == 1u || normal_pass == 3u)
+                                         : normal_pass == 1u;
         const char *wanted = extracted_pass
             ? extracted_identifier : identifier;
         size_t wanted_length = extracted_pass
@@ -428,6 +527,8 @@ static lxb_dom_node_t *navigation_fragment_target(
             bool matched = candidate != NULL
                 && candidate_length == wanted_length
                 && memcmp(candidate, wanted, wanted_length) == 0;
+            if (native_main)
+                matched = document_attribute(node, READER_BASIC_MAIN_MARKER, NULL) != NULL;
             /* Extracted passes are restricted to the exact native root that
                matches the body's active presentation marker. This provenance
                makes its neutral markers and empty legacy anchors safe

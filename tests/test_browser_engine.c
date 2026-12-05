@@ -345,8 +345,64 @@ static bool capture_provisional_present(
 #include "suites/browser_engine_teardown.inc"
 #include "suites/browser_engine_dynamic_map.inc"
 
+static int test_page_arrow_default_action(void)
+{
+    static const char html[] =
+        "<!doctype html><style>button{width:70px;height:30px}</style>"
+        "<button id=a>A</button><button id=b>B</button>"
+        "<script>const events=[];"
+        "for (const type of ['keydown','keyup','keypress']) "
+        "document.addEventListener(type,e=>{"
+        "if(e.isTrusted)events.push([type,e.key,e.code,e.keyCode,e.target.id].join(':'));"
+        "if(type==='keydown'&&events.length===1)e.preventDefault();"
+        "if(type==='keyup')e.preventDefault();"
+        "});</script>";
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    CHECK(browser_config_apply_psp_app_defaults(&config));
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://controls.test/", html, sizeof(html) - 1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(browser_engine_focus_move(engine, true));
+    CHECK(bounded_focus_engine_focused(engine, "a"));
+    PspUiState ui;
+    psp_ui_init(&ui);
+    CHECK(!ui.page_arrow_keys);
+    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(bounded_focus_engine_focused(engine, "b"));
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "pocSummary=String(events.length)", "<default-focus>", &result)
+        && strcmp(result.summary, "0") == 0);
+    CHECK(browser_engine_focus_move(engine, false));
+    CHECK(bounded_focus_engine_focused(engine, "a"));
+    ui.page_arrow_keys = true;
+    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(bounded_focus_engine_focused(engine, "a"));
+    /* keyup cancellation is not a cancellation of the focus default. */
+    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(bounded_focus_engine_focused(engine, "b"));
+    ui.page_arrow_keys = false;
+    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_LEFT));
+    CHECK(bounded_focus_engine_focused(engine, "a"));
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "pocSummary=events.join('/')", "<arrow-events>", &result));
+    CHECK(strcmp(result.summary,
+        "keydown:ArrowRight:ArrowRight:39:a/keyup:ArrowRight:ArrowRight:39:a/"
+        "keydown:ArrowRight:ArrowRight:39:a/keyup:ArrowRight:ArrowRight:39:a") == 0);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--page-arrows-only") == 0)
+        return test_page_arrow_default_action();
     if (argc == 2 && strcmp(argv[1], "--canvas-limits-only") == 0)
         return test_embedder_canvas_2d_limits(false)
             || test_embedder_canvas_2d_limits(true);
@@ -377,12 +433,37 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "--grid-columns-only") == 0)
         return test_computed_grid_columns();
+    if (argc == 2 && strcmp(argv[1], "--basic-positions-only") == 0)
+        return test_basic_view_keeps_both_positions();
+    if (argc == 2 && strcmp(argv[1], "--basic-ux-only") == 0)
+        return test_basic_view_focus_reads_visible_controls_in_order()
+            || test_basic_view_skip_to_retained_main()
+            || test_basic_view_shows_only_working_labelled_actions()
+            || test_basic_view_cross_document(false, false, false)
+            || test_basic_view_cross_document(true, true, false)
+            || test_basic_view_cross_document(false, true, true)
+            || test_basic_history_changed_document()
+            || test_basic_view_script_shell_notice();
+    if (argc == 2 && strcmp(argv[1], "--basic-history-change-only") == 0)
+        return test_basic_history_changed_document();
+    if (argc == 2 && strcmp(argv[1], "--basic-history-band-only") == 0)
+        return test_basic_history_publishes_exact_band();
+    if (argc == 2 && strcmp(argv[1], "--basic-skip-only") == 0)
+        return test_basic_view_skip_to_retained_main();
+    if (argc == 2 && strcmp(argv[1], "--basic-actions-only") == 0)
+        return test_basic_view_shows_only_working_labelled_actions();
     if (argc == 2 && strcmp(argv[1], "--basic-recovery-only") == 0) {
         CHECK(test_basic_view_admission_and_presentation() == 0);
         CHECK(test_basic_view_recovery_memory_limited_with_navigation() == 0);
         CHECK(test_basic_view_recovery_live_realm_oom() == 0);
         CHECK(test_basic_view_recovery_compile_refusal() == 0);
         CHECK(test_basic_view_recovery_large_and_hidden_pages() == 0);
+        CHECK(test_basic_view_reclaims_script_heap() == 0);
+        CHECK(test_reader_switch_reuses_page_stylesheet_responses(true) == 0);
+        CHECK(test_basic_view_publishes_exact_first_band() == 0);
+        CHECK(test_basic_view_matches_nearest_nonfixed_reading_anchor() == 0);
+        CHECK(test_basic_view_restores_only_matching_focus() == 0);
+        CHECK(test_basic_view_keeps_both_positions() == 0);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--history-form-only") == 0) {
@@ -396,7 +477,10 @@ int main(int argc, char **argv)
             || test_native_form_submission_large_bodies()
             || test_form_submitter_overrides();
     if (argc == 2 && strcmp(argv[1], "--history-step-only") == 0)
-        return test_native_history_step_cancels_idle_work();
+        return test_native_history_step_cancels_idle_work()
+            || test_native_history_after_cooperative_completion(0u)
+            || test_native_history_after_cooperative_completion(1u)
+            || test_native_history_after_cooperative_completion(2u);
     if (argc == 2 && strcmp(argv[1], "--page-media-only") == 0)
         return test_page_video_activation()
             || test_page_video_cors_settings()
@@ -658,6 +742,7 @@ int main(int argc, char **argv)
         "/tests/fixtures/http-pointer-search", "https://search-journey.test/",
         0, true, "psp", false) == 0);
     CHECK(test_loading_interaction_journey() == 0);
+    CHECK(test_page_arrow_default_action() == 0);
     CHECK(test_dynamic_map_surface() == 0);
     CHECK(test_pointer_transparent_map_layer() == 0);
     CHECK(test_text_content_does_not_retain_scratch() == 0);
@@ -716,6 +801,9 @@ int main(int argc, char **argv)
     CHECK(test_history_restores_bounded_form_state() == 0);
     CHECK(test_history_disclosures_leave_room_for_form_state() == 0);
     CHECK(test_native_history_step_cancels_idle_work() == 0);
+    CHECK(test_native_history_after_cooperative_completion(0u) == 0);
+    CHECK(test_native_history_after_cooperative_completion(1u) == 0);
+    CHECK(test_native_history_after_cooperative_completion(2u) == 0);
     CHECK(test_idle_step_order() == 0);
     CHECK(test_script_limit_derivation() == 0);
     CHECK(test_frontend_page_queries_copy_engine_state() == 0);
@@ -846,7 +934,8 @@ int main(int argc, char **argv)
     CHECK(test_handoff_chain_facts() == 0);
     CHECK(test_worker_path_response_cookies() == 0);
     CHECK(test_reader_presentation_adapter() == 0);
-    CHECK(test_reader_switch_reuses_page_stylesheet_responses() == 0);
+    CHECK(test_reader_switch_reuses_page_stylesheet_responses(false) == 0);
+    CHECK(test_reader_switch_reuses_page_stylesheet_responses(true) == 0);
     CHECK(test_blank_reader_frontend_recovery() == 0);
     CHECK(test_declared_media_card_recovery() == 0);
     CHECK(test_focus_page_media() == 0);
@@ -856,6 +945,14 @@ int main(int argc, char **argv)
     CHECK(test_basic_view_recovery_compile_refusal() == 0);
     CHECK(test_basic_view_recovery_large_and_hidden_pages() == 0);
     CHECK(test_basic_view_reclaims_script_heap() == 0);
+    CHECK(test_basic_view_publishes_exact_first_band() == 0);
+    CHECK(test_basic_history_publishes_exact_band() == 0);
+    CHECK(test_basic_view_focus_reads_visible_controls_in_order() == 0);
+    CHECK(test_basic_view_skip_to_retained_main() == 0);
+    CHECK(test_basic_view_shows_only_working_labelled_actions() == 0);
+    CHECK(test_basic_view_matches_nearest_nonfixed_reading_anchor() == 0);
+    CHECK(test_basic_view_restores_only_matching_focus() == 0);
+    CHECK(test_basic_view_keeps_both_positions() == 0);
     CHECK(test_basic_view_native_root_provenance() == 0);
     CHECK(test_basic_view_handle_capacity_is_transactional() == 0);
     CHECK(test_basic_view_bypasses_author_delegated_actions() == 0);

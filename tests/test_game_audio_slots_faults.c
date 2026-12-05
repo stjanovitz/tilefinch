@@ -24,7 +24,7 @@ static unsigned case_ordinal;
     }                                                                        \
 } while (0)
 
-enum { INSTALL_ADMISSIONS = 58, PUBLISH_ADMISSIONS = 14 };
+enum { INSTALL_ADMISSIONS = 61, PUBLISH_ADMISSIONS = 14 };
 static const char *const constructor_names[] = {
     "AudioParam", "AudioNode", "GainNode", "StereoPannerNode",
     "OscillatorNode", "AudioBufferSourceNode", "AudioDestinationNode",
@@ -281,7 +281,8 @@ int main(void)
     allocation_trial(2); /* Destination AudioSlotNodeRef, after context ownership. */
     clear_faults();
     script_runtime_configure_deterministic_replay(false, 0);
-    puts("game audio slots faults: 48 install + 12 publication + 2 allocation refusals; "
-         "rollback, fresh retries and zero Budget ownership passed");
+    printf("game audio slots faults: %u install + %u publication + 2 allocation refusals; "
+           "rollback, fresh retries and zero Budget ownership passed\n",
+           (unsigned) INSTALL_ADMISSIONS, (unsigned) PUBLISH_ADMISSIONS);
     return 0;
 }

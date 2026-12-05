@@ -238,7 +238,8 @@ static bool json_scan_scalar(JsonCursor *json)
    recursion, so the depth bound costs no C stack. */
 #define JSON_SCAN_STACK_LIMIT 256u
 
-bool json_scan_skip_value(JsonCursor *json, unsigned depth)
+static bool json_scan_skip_value_impl(
+    JsonCursor *json, unsigned depth, bool assignment)
 {
     char closers[JSON_SCAN_STACK_LIMIT];
     size_t open = 0;
@@ -266,6 +267,10 @@ bool json_scan_skip_value(JsonCursor *json, unsigned depth)
             }
         } else if (first == '"') {
             if (!json_scan_skip_string(json)) return false;
+        } else if (assignment && first == 'u') {
+            if (!json_scan_literal(json, "undefined", 9u)
+                || (json->at != json->end
+                    && !json_scan_is_delimiter(*json->at))) return false;
         } else if (!json_scan_scalar(json)) {
             return false;
         }
@@ -289,6 +294,16 @@ bool json_scan_skip_value(JsonCursor *json, unsigned depth)
             break;
         }
     }
+}
+
+bool json_scan_skip_value(JsonCursor *json, unsigned depth)
+{
+    return json_scan_skip_value_impl(json, depth, false);
+}
+
+bool json_scan_skip_assignment_value(JsonCursor *json, unsigned depth)
+{
+    return json_scan_skip_value_impl(json, depth, true);
 }
 
 bool json_scan_value_span(JsonCursor *json, unsigned depth, JsonCursor *span)

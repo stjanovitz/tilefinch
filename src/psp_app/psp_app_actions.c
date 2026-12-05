@@ -26,10 +26,6 @@ static void psp_app_toggle_basic_view(
     }
     bool old_mode = app->process->presentation.ui.basic_mode;
     bool enable = !old_mode;
-    char basic_anchor[BROWSER_TEXT_ANCHOR_LIMIT + 1u];
-    int basic_anchor_y = 0;
-    bool have_basic_anchor = browser_engine_capture_text_anchor(
-        engine, basic_anchor, &basic_anchor_y);
     ReaderDocumentAnalysis basic_analysis = {0};
     if (enable && !browser_engine_prepare_basic_view(
             engine, &basic_analysis)) {
@@ -53,9 +49,6 @@ static void psp_app_toggle_basic_view(
             240);
         return;
     }
-    if (have_basic_anchor)
-        (void) browser_engine_restore_text_anchor(
-            engine, basic_anchor, basic_anchor_y);
     /* The view's preparation stopped the page's scripts to make room
        (browser_engine_prepare_basic_view): turning Basic view off again
        does not bring them back, so say so. */
@@ -224,7 +217,8 @@ static void psp_app_dispatch_focus_action(
                 direction = CONTROLLER_FOCUS_LEFT;
             else if (intent->action == PSP_UI_ACTION_FOCUS_RIGHT)
                 direction = CONTROLLER_FOCUS_RIGHT;
-            changed = browser_engine_focus_direction(engine, direction);
+            changed = psp_ui_dispatch_directional_input(
+                engine, &app->process->presentation.ui, direction);
             break;
         }
     }

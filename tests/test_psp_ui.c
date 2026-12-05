@@ -2432,6 +2432,90 @@ static bool test_battery_clock_policy(void)
     return true;
 }
 
+static bool test_page_arrow_keys_setting(void)
+{
+    PspUiState ui;
+    psp_ui_init(&ui);
+    CHECK(!ui.page_arrow_keys);
+    ui.screen = PSP_UI_SCREEN_OPTIONS;
+    ui.options_group_selection = 1u;
+    PspUiInput input = {.pressed = PSP_UI_BUTTON_CONFIRM};
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.screen == PSP_UI_SCREEN_OPTION_ITEMS);
+    /* Browsing opens on Keyboard. Back through Hibernate, Restore,
+       History and Home to reach Arrow keys at the end of the group. */
+    input.pressed = PSP_UI_BUTTON_UP;
+    for (unsigned step = 0; step < 5u; step++)
+        CHECK(psp_ui_update(&ui, &input).setting.id == PSP_UI_SETTING_NONE);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    PspUiIntent intent = psp_ui_update(&ui, &input);
+    CHECK(ui.page_arrow_keys && intent.setting.id == PSP_UI_SETTING_PAGE_ARROW_KEYS
+          && intent.setting.value.boolean);
+    intent = psp_ui_update(&ui, &input);
+    CHECK(!ui.page_arrow_keys && intent.setting.id == PSP_UI_SETTING_PAGE_ARROW_KEYS
+          && !intent.setting.value.boolean);
+    return true;
+}
+
+static bool test_screen_timeout_setting(void)
+{
+    PspUiState ui;
+    psp_ui_init(&ui);
+    CHECK(ui.screen_timeout_mode == BROWSER_SCREEN_TIMEOUT_SMART);
+    ui.screen = PSP_UI_SCREEN_OPTIONS;
+    ui.options_group_selection = 4u;
+    PspUiInput input = {.pressed = PSP_UI_BUTTON_CONFIRM};
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.screen == PSP_UI_SCREEN_OPTION_ITEMS);
+    /* Device & storage's last row is immediately before the first. */
+    input.pressed = PSP_UI_BUTTON_UP;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    for (unsigned step = 1u; step <= BROWSER_SCREEN_TIMEOUT_MODE_COUNT; step++) {
+        PspUiIntent intent = psp_ui_update(&ui, &input);
+        unsigned mode = step % BROWSER_SCREEN_TIMEOUT_MODE_COUNT;
+        CHECK(ui.screen_timeout_mode == mode
+              && intent.setting.id == PSP_UI_SETTING_SCREEN_TIMEOUT
+              && intent.setting.value.unsigned_value == mode);
+    }
+    input.pressed = PSP_UI_BUTTON_LEFT;
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.screen_timeout_mode == BROWSER_SCREEN_TIMEOUT_ALWAYS_ON);
+
+    uint64_t next = 0;
+    const uint64_t start = 40u;
+    const uint64_t interval = PSP_DISPLAY_KEEP_AWAKE_INTERVAL_US;
+    const BrowserScreenTimeoutMode smart = BROWSER_SCREEN_TIMEOUT_SMART;
+    const BrowserScreenTimeoutMode system = BROWSER_SCREEN_TIMEOUT_SYSTEM;
+    const BrowserScreenTimeoutMode always = BROWSER_SCREEN_TIMEOUT_ALWAYS_ON;
+    CHECK(!psp_display_keep_awake_due(&next, start, smart, false) && next == 0);
+    CHECK(!psp_display_keep_awake_due(&next, start, system, true) && next == 0);
+    CHECK(psp_display_keep_awake_due(&next, start, smart, true));
+    CHECK(!psp_display_keep_awake_due(&next, start + interval - 1u, smart, true));
+    CHECK(psp_display_keep_awake_due(&next, start + interval, smart, true));
+    CHECK(!psp_display_keep_awake_due(&next, start + interval + 1u, smart, false)
+          && next == 0);
+    /* A pause or exit hands control back; resuming starts a fresh interval. */
+    CHECK(psp_display_keep_awake_due(&next, start + interval + 2u, smart, true));
+    CHECK(!psp_display_keep_awake_due(&next, start + interval + 3u, system, true)
+          && next == 0);
+    CHECK(psp_display_keep_awake_due(&next, start + interval + 4u, always, false));
+    CHECK(!psp_display_keep_awake_due(&next, start + interval + 5u, always, false));
+    /* Foreground wait loops share the frame deadline. Exercise a page
+       dialog past the shortest system backlight timeout, including ordinary
+       waits that must not keep the display awake in the other modes. */
+    uint64_t now = start + interval + 4u;
+    for (unsigned second = 1u; second <= 125u; second++) {
+        now += interval;
+        CHECK(!psp_display_keep_awake_due(&next, now - 1u, always, false));
+        CHECK(psp_display_keep_awake_due(&next, now, always, false));
+    }
+    CHECK(!psp_display_keep_awake_due(&next, now + 1u, always, false));
+    CHECK(!psp_display_keep_awake_due(&next, now + interval, smart, false));
+    CHECK(!psp_display_keep_awake_due(&next, now + interval, system, false));
+    return true;
+}
+
 /*
  * The status line is static UI-side state, so it is asserted through the
  * pixels it produces: a HOME composite is the only observer there is.
@@ -10379,6 +10463,8 @@ int main(void)
         || !test_focus_hold_repeat()
         || !test_page_dark_transform()
         || !test_battery_clock_policy()
+        || !test_screen_timeout_setting()
+        || !test_page_arrow_keys_setting()
         || !test_device_status_clamp_and_clock_format()
         || !test_wifi_status_bars()
         || !test_legacy_collection_url_classification()

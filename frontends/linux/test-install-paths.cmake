@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.21)
+include("${CMAKE_CURRENT_LIST_DIR}/install-paths.cmake")
+
+function(check_path directory destination full origin expected)
+    set("CMAKE_INSTALL_${directory}" "${destination}")
+    set("CMAKE_INSTALL_FULL_${directory}" "${full}")
+    tilefinch_desktop_install_path(actual "${directory}" "${origin}")
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "${directory} at '${destination}': got '${actual}', expected '${expected}'")
+    endif()
+endfunction()
+
+set(CMAKE_INSTALL_FULL_BINDIR "/opt/tf/bin")
+check_path(DATADIR "share" "/opt/tf/share" "" "../share")
+check_path(DATADIR "/opt/tf-assets" "/opt/tf-assets" "" "/opt/tf-assets")
+check_path(LIBDIR "lib/multiarch" "/opt/tf/lib/multiarch" "$ORIGIN/" "$ORIGIN/../lib/multiarch")
+check_path(LIBDIR "/opt/tf-lib" "/opt/tf-lib" "$ORIGIN/" "/opt/tf-lib")
+check_path(LIBDIR "bin" "/opt/tf/bin" "$ORIGIN/" "$ORIGIN/.")

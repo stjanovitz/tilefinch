@@ -581,6 +581,10 @@ typedef enum {
     ATTRIBUTE_DASH
 } AttributeOperator;
 
+_Static_assert(STYLE_ATTRIBUTE_TEST_EXACT == ATTRIBUTE_EXACT + 1u
+    && STYLE_ATTRIBUTE_TEST_WORD == ATTRIBUTE_WORD + 1u,
+    "attribute-test forms must agree with selector operators");
+
 /* The one attribute-value comparison shared by the string matcher and the
    compiled attribute instructions. `wanted` is the decoded selector value. */
 static bool attribute_value_matches(AttributeOperator operator,

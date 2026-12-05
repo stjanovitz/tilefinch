@@ -49,6 +49,8 @@ typedef struct {
     uint64_t focus_identity;
     NavigationHistoryControl controls[NAVIGATION_HISTORY_CONTROL_LIMIT];
     size_t control_count;
+    bool basic_view;
+    bool basic_focus_visible;
 } BrowserHistoryView;
 
 typedef struct {
@@ -79,9 +81,12 @@ typedef struct {
     uint64_t generation;
     bool previous_backing_valid;
     bool hooks_installed;
+    /* Active restore and retained job identity have different lifetimes. */
     bool history_move;
+    bool history_traversal;
     bool history_forward;
     bool record_history;
+    bool rebind_reload;
     bool provider_faces_pending;
     /* A load that handed over to a site adapter: its chain and last status,
        for the sign-in trail (browser_engine_handoff_chain). */
@@ -240,6 +245,8 @@ typedef struct {
 } BrowserEngineEmbedHop;
 
 struct BrowserEngine {
+    BrowserBasicHistoryStyle basic_history_style;
+    void *basic_history_style_opaque;
     BrowserConfig config;
     Budget budget;
     /* The last script form submission's body when it outgrew
@@ -358,6 +365,22 @@ struct BrowserEngine {
     size_t blank_reader_recovery_first_runtime_tick;
     uint64_t basic_view_recovery_generation;
     size_t basic_view_recovery_first_runtime_tick;
+    /* At most two positions for the current document/history entry. Node
+       addresses are lookup keys only, never retained DOM ownership. */
+    struct {
+        uint64_t generation;
+        uint64_t url;
+        size_t history_index;
+        struct BrowserBasicPosition {
+            uintptr_t focus;
+            int scroll_px;
+            int scroll_css;
+            int scale_numerator;
+            int scale_denominator;
+            bool focus_visible;
+            bool valid;
+        } view[2], arrival;
+    } basic_position;
     uint64_t declared_media_recovery_generation;
     size_t declared_media_recovery_first_runtime_tick;
     lxb_dom_node_t *declared_media_card;
@@ -1469,8 +1492,8 @@ static void browser_engine_abort_candidate_shell(void *opaque)
     engine->candidate_shell_prepared = false;
 }
 
-/* Form/focus history state belongs to one document request. Fragment-only
-   entries share that document; redirects and even same-origin path changes do
+/* Form/focus history state belongs to one effective document. Fragment-only
+   entries share that document; redirects to a different path or origin do
    not. Normalize before removing the fragment so equivalent URL spelling does
    not accidentally disable legitimate same-document restoration. */
 static bool browser_engine_history_url_matches_document(
@@ -1509,17 +1532,11 @@ static bool browser_engine_restore_candidate_controls(
     } else if (work->history_move) {
         const NavigationEntry *target = navigation_current(
             &engine->navigation);
-        if (target != NULL
-            && browser_engine_history_url_matches_document(
-                   target->url, candidate->page.document_url)) {
-            if (!browser_engine_restore_controls(
+        if (browser_engine_history_url_matches_document(
+                navigation_entry_view_url(target), candidate->page.document_url)) {
+            if (!work->restore.basic_view && !browser_engine_restore_controls(
                 candidate, work->restore.controls,
                 work->restore.control_count)) return false;
-        } else {
-            /* The response redirected or otherwise committed a different
-               document.  Ordinal control state belongs to the requested
-               history document and must never populate an unrelated form. */
-            work->restore.control_count = 0u;
         }
     }
     return true;
@@ -2675,6 +2692,14 @@ static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
     if (succeeded) {
         browser_engine_census_page_fonts(engine);
         (void) browser_engine_navigation_restore_view(engine, work);
+        /* A refused control relayout can retire the just-loaded document. */
+        succeeded = engine->navigation.page.loaded;
+        if (succeeded && (work->history_move
+            || (work->rebind_reload
+                && work->previous_history_index == engine->navigation.history_index)))
+            navigation_bind_history_document(&engine->navigation);
+    }
+    if (succeeded) {
         if (!work->history_move && !user_scrolled_preview)
             browser_engine_apply_initial_navigation_view(
                 engine, provisional_focus == NULL);
@@ -2764,6 +2789,10 @@ static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
     }
     browser_engine_end_reading_hint(engine, work->metrics.elapsed_us);
     browser_engine_reset_provisional_viewport(engine);
+    /* Keep the terminal receipt, not the active restore. The next action
+       may be a synchronous local Back, with no new job to reset this slot. */
+    work->history_move = false;
+    work->restore.control_count = 0u;
     return work->status;
 }
 
@@ -2787,6 +2816,12 @@ static bool browser_engine_begin_navigation_request(
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-start",
             "browser navigation job cannot be started");
     }
+    /* Reload replaces an incumbent that already owns the selected entry.
+       Decide before the load changes document identity, and bind only on
+       successful commit. An unrelated unrecorded load never inherits it. */
+    bool rebind_reload = !record_history && strcmp(method, "GET") == 0
+        && browser_engine_reload_owns_current_entry(engine, url);
+    size_t reload_history_index = engine->navigation.history_index;
     browser_engine_store_current_focus(engine);
     if (!browser_engine_store_current_controls(engine) && protect_draft
         && !tilefinch_platform_confirm_draft_loss()) {
@@ -2846,12 +2881,14 @@ static bool browser_engine_begin_navigation_request(
         .failure_subsystem = TILEFINCH_SUBSYSTEM_NETWORK,
         .failure_code = TILEFINCH_DIAGNOSTIC_NETWORK_FAILED,
         .budget_failures_mark = engine->budget.failure_count,
+        .previous_history_index = reload_history_index,
         .previous_backing = engine->backing,
         .previous_backing_valid =
             document_backing_valid(&engine->backing),
         .started_us =
             tilefinch_platform_monotonic_time_us(),
-        .record_history = record_history
+        .record_history = record_history,
+        .rebind_reload = rebind_reload
     };
     engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_OK;
     snprintf(work->url, sizeof(work->url), "%s", url);
@@ -3119,7 +3156,7 @@ bool browser_engine_begin_navigation_action(
 
 typedef struct {
     size_t previous_index;
-    bool draft_refused;
+    bool draft_refused, same_document;
     char previous_url[NAVIGATION_URL_LIMIT];
     char url[NAVIGATION_URL_LIMIT];
     BrowserHistoryView view;
@@ -3141,15 +3178,18 @@ static bool browser_engine_prepare_history(BrowserEngine *engine, bool forward,
     bool moved = forward ? navigation_forward(&engine->navigation, &entry)
                          : navigation_back(&engine->navigation, &entry);
     if (!moved || entry == NULL) return false;
-    if (!draft_complete
-        && !navigation_url_is_same_document(&engine->navigation, restore->previous_url)
+    restore->same_document = navigation_entry_is_same_document(&engine->navigation, entry);
+    if (!draft_complete && !restore->same_document
         && !tilefinch_platform_confirm_draft_loss()) {
         restore->draft_refused = true;
         browser_engine_rollback_same_document_cursor(engine, forward);
         return false;
     }
-    snprintf(restore->url, sizeof(restore->url), "%s", entry->url);
-    browser_engine_history_view_from_entry(&restore->view, entry);
+    snprintf(restore->url, sizeof(restore->url), "%s", restore->same_document
+        ? navigation_document_url_for_entry(&engine->navigation, entry) : entry->url);
+    if (restore->same_document && entry->view_detached)
+        restore->view = (BrowserHistoryView) {.scroll_y = entry->scroll_y};
+    else browser_engine_history_view_from_entry(&restore->view, entry);
     return true;
 }
 
@@ -3181,6 +3221,21 @@ static BrowserHistoryRestoreStatus browser_engine_restore_history_document(
     return HISTORY_RESTORE_OK;
 }
 
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+static bool browser_validation_basic_history_raw_previews;
+static bool browser_validation_basic_history_full_layout;
+
+void browser_engine_validation_basic_history_raw_previews(bool enabled)
+{
+    browser_validation_basic_history_raw_previews = enabled;
+}
+
+void browser_engine_validation_basic_history_full_layout(bool enabled)
+{
+    browser_validation_basic_history_full_layout = enabled;
+}
+#endif
+
 bool browser_engine_begin_navigation_history(
     BrowserEngine *engine, bool forward, size_t maximum_bytes,
     long timeout_ms)
@@ -3202,10 +3257,8 @@ bool browser_engine_begin_navigation_history(
                 : forward ? "no forward history entry is available" : "no back history entry is available");
     }
     size_t previous_index = restore.previous_index;
-    const char *previous_url = restore.previous_url;
     const char *url = restore.url;
-    if (navigation_url_is_same_document(
-            &engine->navigation, previous_url)) {
+    if (restore.same_document) {
         BrowserEngineNavigationWork *work = &engine->navigation_work;
         *work = (BrowserEngineNavigationWork) {
             .status = BROWSER_NAVIGATION_JOB_SUCCEEDED,
@@ -3213,6 +3266,7 @@ bool browser_engine_begin_navigation_history(
             .restore = restore.view,
             .started_us = tilefinch_platform_monotonic_time_us(),
             .history_move = true,
+            .history_traversal = true,
             .history_forward = forward
         };
         snprintf(work->url, sizeof(work->url), "%s", url);
@@ -3228,6 +3282,8 @@ bool browser_engine_begin_navigation_history(
                                 : BROWSER_NAVIGATION_JOB_FAILED;
         work->metrics.status = work->status;
         work->metrics.completion_per_mille = restored ? 1000u : 0u;
+        work->history_move = false;
+        work->restore.control_count = 0u;
         if (restored) clear_error(engine);
         return restored;
     }
@@ -3247,6 +3303,8 @@ bool browser_engine_begin_navigation_history(
     target_entry->focus_index = view->focus_index;
     target_entry->focus_identity = view->focus_identity;
     target_entry->control_count = view->control_count;
+    target_entry->basic_view = view->basic_view;
+    target_entry->basic_focus_visible = view->basic_focus_visible;
     memcpy(target_entry->controls, view->controls,
            view->control_count * sizeof(*view->controls));
     if (!began) {
@@ -3255,9 +3313,17 @@ bool browser_engine_begin_navigation_history(
     }
     BrowserEngineNavigationWork *work = &engine->navigation_work;
     work->history_move = true;
+    work->history_traversal = true;
     work->history_forward = forward;
     work->previous_history_index = previous_index;
     work->restore = *view;
+    /* The compositor cannot present the unextracted document at the saved
+       Basic scroll and focus. Prefer building work that restore can use. */
+    if (view->basic_view
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+        && !browser_validation_basic_history_raw_previews
+#endif
+    ) navigation_load_prepare_basic_history(work->load);
     return true;
 }
 
@@ -3272,7 +3338,7 @@ static BrowserNavigationJobStatus browser_engine_google_fallback(
     char url[NAVIGATION_URL_LIMIT];
     if (finished != BROWSER_NAVIGATION_JOB_FAILED
         || !site_identity_take_google_fallback(url, sizeof(url))
-        || engine->navigation_work.history_move
+        || engine->navigation_work.history_traversal
         || !site_adapter_handles_navigation("GET", url)) return finished;
     bool record_history = engine->navigation_work.record_history;
     engine->navigation.pending_navigation_referer[0] = '\0';
@@ -3691,7 +3757,7 @@ BrowserNavigationReturnTarget browser_engine_last_navigation_return_target(
         return BROWSER_NAVIGATION_RETURN_NONE;
     }
     const BrowserEngineNavigationWork *work = &engine->navigation_work;
-    if (work->history_move) {
+    if (work->history_traversal) {
         if (work->history_forward) {
             return engine->navigation.history_index > 0u
                 ? BROWSER_NAVIGATION_RETURN_BACK
@@ -3968,16 +4034,22 @@ bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
     if (engine == NULL || browser_engine_navigation_pending(engine)
         || engine->navigation_work.history_move) return false;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
-    if (entry == NULL
-        || !browser_engine_history_url_matches_document(entry->url, url)
-        || browser_engine_history_url_matches_document(
-            entry->url, navigation_active_document_url(&engine->navigation)))
-        return browser_engine_commit_html(engine, url, html, html_length, false);
+    bool bind_entry = entry != NULL
+        && browser_engine_history_url_matches_document(entry->url, url);
+    bool restore_view = bind_entry
+        && !navigation_entry_is_same_document(&engine->navigation, entry);
     BrowserEngineNavigationWork *work = &engine->navigation_work;
-    work->history_move = true;
-    browser_engine_history_view_from_entry(&work->restore, entry);
+    if (restore_view) {
+        work->history_move = true;
+        browser_engine_history_view_from_entry(&work->restore, entry);
+    }
     bool loaded = browser_engine_commit_html(engine, url, html, html_length, false);
-    if (loaded) (void) browser_engine_navigation_restore_view(engine, work);
+    if (loaded && restore_view) {
+        (void) browser_engine_navigation_restore_view(engine, work);
+        loaded = engine->navigation.page.loaded;
+    }
+    if (loaded && bind_entry)
+        navigation_bind_history_document(&engine->navigation);
     work->history_move = false;
     work->restore.control_count = 0;
     return loaded;
@@ -4121,6 +4193,10 @@ static bool browser_engine_load_url_with_options(
         browser_engine_store_current_focus(engine);
         browser_engine_store_current_controls(engine);
     }
+    bool rebind_reload = engine != NULL && !record_history
+        && !engine->navigation_work.history_move
+        && browser_engine_reload_owns_current_entry(engine, url);
+    size_t reload_history_index = engine->navigation.history_index;
     size_t saved_maximum = engine->config.maximum_document_bytes;
     long saved_timeout = engine->config.navigation_timeout_ms;
     engine->config.maximum_document_bytes = maximum_bytes;
@@ -4149,6 +4225,8 @@ static bool browser_engine_load_url_with_options(
             load.adapter_name, "bounded site-adapter page committed",
             load.adapter_source_bytes, load.adapter_result_count);
     }
+    if (loaded && rebind_reload && reload_history_index == engine->navigation.history_index)
+        navigation_bind_history_document(&engine->navigation);
     /* Scripted form default actions (including small edge verification
        forms) are navigations, not telemetry. Follow a bounded chain after
        each committed document while the source DOM is still alive. */
@@ -4198,10 +4276,8 @@ bool browser_engine_history_move(BrowserEngine *engine, bool forward)
                                                   : "no history entry is available");
     }
     size_t previous_index = restore.previous_index;
-    const char *previous_url = restore.previous_url;
     const char *url = restore.url;
-    if (navigation_url_is_same_document(
-            &engine->navigation, previous_url)) {
+    if (restore.same_document) {
         BrowserHistoryRestoreStatus result =
             browser_engine_restore_history_document(engine, forward, &restore);
         if (result == HISTORY_RESTORE_SETTLE_FAILED) {
@@ -4223,6 +4299,8 @@ bool browser_engine_history_move(BrowserEngine *engine, bool forward)
     bool loaded = browser_engine_load_url(engine, url, false);
     /* Like the cooperative path, restore while the move is still marked. */
     bool restored = loaded && browser_engine_navigation_restore_view(engine, work);
+    if (restored && engine->navigation.page.loaded)
+        navigation_bind_history_document(&engine->navigation);
     work->history_move = false;
     work->restore.control_count = 0u;
     if (!loaded) {
@@ -4257,7 +4335,7 @@ bool browser_engine_history_step(
        begin_navigation_history. Protect the same draft before moving it. */
     browser_engine_store_current_focus(engine);
     if (!browser_engine_store_current_controls(engine)
-        && !navigation_url_is_same_document(navigation, url)
+        && !navigation_entry_is_same_document(navigation, target)
         && !tilefinch_platform_confirm_draft_loss())
         return false;
     /* An idle step must never run against the moved cursor before the
@@ -4340,10 +4418,13 @@ bool browser_engine_set_tab_restore(BrowserEngine *engine,
     if (engine == NULL) return false;
     budget_free(&engine->budget, engine->tab_restore);
     engine->tab_restore = NULL;
-    if (record == NULL || record->control_count == 0) return true;
-    if (record->url == NULL || record->controls == NULL
+    /* Basic controls belong to the projected tree, which does not exist in
+       the raw replacement candidate. Apply them only after selecting Basic. */
+    if (record == NULL || record->basic_view || record->control_count == 0) return true;
+    const char *owner = navigation_record_view_url(record);
+    if (owner == NULL || record->controls == NULL
         || record->control_count > NAVIGATION_HISTORY_CONTROL_LIMIT) return false;
-    size_t length = strnlen(record->url, NAVIGATION_URL_LIMIT);
+    size_t length = strnlen(owner, NAVIGATION_URL_LIMIT);
     if (length == NAVIGATION_URL_LIMIT) return false;
     size_t controls = record->control_count * sizeof(*record->controls);
     BrowserTabRestore *tab = budget_malloc_category(&engine->budget,
@@ -4351,7 +4432,7 @@ bool browser_engine_set_tab_restore(BrowserEngine *engine,
     if (tab == NULL) return false;
     tab->count = record->control_count;
     memcpy(tab->controls, record->controls, controls);
-    memcpy((char *) (tab->controls + tab->count), record->url, length + 1u);
+    memcpy((char *) (tab->controls + tab->count), owner, length + 1u);
     engine->tab_restore = tab;
     return true;
 }
@@ -4381,6 +4462,35 @@ bool browser_engine_restore_view(
 {
     return browser_engine_restore_view_with_identity(
         engine, scroll_y, focus_kind, focus_index, 0);
+}
+
+bool browser_engine_restore_tab_view(
+    BrowserEngine *engine, const NavigationHistoryRecord *record)
+{
+    if (record == NULL || !browser_engine_input_ready(engine)) return false;
+    NavigationSession *nav = &engine->navigation;
+    const char *owner = navigation_record_view_url(record);
+    if (!browser_engine_history_url_matches_document(owner, nav->page.document_url)) {
+        bool same_landing = record->view_detached && browser_engine_history_url_matches_document(
+            record->effective_url == NULL ? record->url : record->effective_url,
+            nav->page.document_url);
+        navigation_bind_history_document(nav);
+        return !same_landing || browser_engine_restore_view(engine, record->scroll_y, 0, 0);
+    }
+    int scroll = record->view_detached ? record->detached_scroll_y : record->scroll_y;
+    if (!record->basic_view) {
+        navigation_bind_history_document(nav);
+        return browser_engine_restore_view_with_identity(
+            engine, scroll, record->focus_kind, record->focus_index, record->focus_identity);
+    }
+    NavigationHistoryRecord view = *record;
+    view.url = owner;
+    view.scroll_y = scroll;
+    browser_engine_cancel_idle_work(engine);
+    if (!browser_engine_apply_saved_view(engine, &view)
+        || !browser_engine_apply_focus_paint(engine)) return false;
+    navigation_bind_history_document(nav);
+    return browser_engine_capture_history_controls(engine);
 }
 
 bool browser_engine_restore_view_with_identity(
@@ -4501,9 +4611,15 @@ bool browser_engine_focus_move(BrowserEngine *engine, bool forward)
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_for_focus_move(
             engine, true, forward, CONTROLLER_FOCUS_DOWN)) return false;
-    return browser_engine_finish_focus_input(
-        engine, forward ? controller_focus_next(&engine->controller)
-                        : controller_focus_previous(&engine->controller));
+    bool moved = forward ? controller_focus_next(&engine->controller)
+                         : controller_focus_previous(&engine->controller);
+    if (!moved && engine->navigation.page.basic_presentation
+        && engine->navigation.page.layout_provisional
+        && browser_engine_complete_layout(engine, NULL, 0u)) {
+        moved = forward ? controller_focus_next(&engine->controller)
+                        : controller_focus_previous(&engine->controller);
+    }
+    return browser_engine_finish_focus_input(engine, moved);
 }
 
 bool browser_engine_focus_direction(BrowserEngine *engine,
@@ -4516,6 +4632,18 @@ bool browser_engine_focus_direction(BrowserEngine *engine,
             engine, false, false, direction)) return false;
     return browser_engine_finish_focus_input(
         engine, controller_focus_direction(&engine->controller, direction));
+}
+
+bool browser_engine_press_arrow(BrowserEngine *engine,
+                                ControllerFocusDirection direction)
+{
+    if (!browser_engine_input_ready(engine)
+        || direction < CONTROLLER_FOCUS_UP
+        || direction > CONTROLLER_FOCUS_RIGHT) return false;
+    browser_engine_cancel_idle_work(engine);
+    if (navigation_dispatch_page_arrow(&engine->navigation, (int) direction))
+        return browser_engine_finish_focus_input(engine, true);
+    return browser_engine_focus_direction(engine, direction);
 }
 
 bool browser_engine_focus_at(BrowserEngine *engine, int x, int y)
@@ -4729,6 +4857,12 @@ bool browser_engine_scroll_to_edge(BrowserEngine *engine, bool bottom)
     if (!browser_engine_input_ready(engine)) return false;
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
+    /* An explicit End command means the document's end, not merely the
+       last readable screen the new Basic presentation has built so far. */
+    if (bottom && engine->navigation.page.basic_presentation
+        && engine->navigation.page.layout_provisional
+        && (!browser_engine_complete_layout(engine, NULL, 0u)
+            || engine->navigation.page.layout_provisional)) return false;
     return browser_engine_finish_input(
         engine, bottom
             ? controller_scroll_to_bottom(
@@ -5883,6 +6017,13 @@ browser_idle_layout_completion(BrowserEngine *engine, BrowserIdleTurn *turn)
         }
         return browser_idle_stop(turn, true);
     }
+    /* A just-restored band is readable while it settles. Keep optional
+       font/image publications behind its short completion grace period. */
+    if (!browser_engine_navigation_pending(engine)
+        && engine->navigation.page.layout_provisional
+        && engine->navigation.page.layout_completion_retry_us != 0
+        && engine->navigation.page.layout_completion_failures == 0)
+        return browser_idle_stop(turn, true);
     return BROWSER_IDLE_CONTINUE;
 }
 
@@ -6561,6 +6702,7 @@ bool browser_engine_view_snapshot(
     snapshot->maximum_scroll_y = viewport_max_scroll_css(
         &navigation->viewport, navigation->page.layout.height);
     snapshot->loading = browser_engine_navigation_pending(engine);
+    snapshot->basic_view = navigation->page.basic_presentation;
     snapshot->navigation_generation = navigation->generation;
     snapshot->tls_verify_result = navigation->last_tls_verify_result;
     snapshot->tls_verify_result_available =
@@ -6618,6 +6760,12 @@ static const NavigationSession *browser_engine_active_navigation(
     return engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
             || !engine->navigation_ready
         ? NULL : &engine->navigation;
+}
+
+bool browser_engine_basic_view_active(const BrowserEngine *engine)
+{
+    const NavigationSession *navigation = browser_engine_active_navigation(engine);
+    return navigation != NULL && navigation->page.basic_presentation;
 }
 
 uint64_t browser_engine_page_generation(const BrowserEngine *engine)
@@ -6745,6 +6893,25 @@ bool browser_engine_page_document_url(
         return false;
     }
     return true;
+}
+
+bool browser_engine_committed_location(
+    const BrowserEngine *engine, char *url, size_t url_capacity)
+{
+    if (url == NULL || url_capacity == 0) return false;
+    url[0] = '\0';
+    const NavigationSession *navigation = browser_engine_active_navigation(engine);
+    if (navigation == NULL || !navigation->page.loaded) return false;
+    const BrowserEngineNavigationWork *work = &engine->navigation_work;
+    const NavigationEntry *entry = navigation_current(navigation);
+    if (work->status == BROWSER_NAVIGATION_JOB_PENDING && work->history_move) {
+        /* The history target owns the cursor during the load, not the DOM. */
+        entry = work->previous_history_index < navigation->history_count
+            ? &navigation->history[work->previous_history_index] : NULL;
+    }
+    const char *location = navigation_document_url_for_entry(navigation, entry);
+    return location != NULL && location[0] != '\0'
+        && browser_engine_copy_entry_text(url, url_capacity, location);
 }
 
 const struct TilefinchContentSecurityPolicy *
@@ -6877,25 +7044,135 @@ bool browser_engine_set_user_css(
     return navigation_set_user_css(&engine->navigation, css, length);
 }
 
+#include "browser_engine/basic_position.inc"
+
+static bool browser_engine_basic_switch_tree(
+    NavigationPage *page, bool basic, lxb_dom_node_t **changed);
+static void browser_engine_basic_rollback_tree(
+    NavigationPage *page, bool basic, lxb_dom_node_t *changed);
+
+/* The source images have already been sized by the authoritative author
+   layout. This proof concerns only the native Basic projection. A fresh
+   document can move or replace the saved link, so an early band is enough
+   only when it contains the exact old ordinal, identity and reading screen. */
+static bool browser_engine_basic_history_band_exact(
+    BrowserEngine *engine, const BrowserHistoryView *view)
+{
+    NavigationSession *nav = &engine->navigation;
+    const LayoutDocument *layout = &nav->page.layout;
+    int64_t bottom = (int64_t) view->scroll_y + nav->viewport.css_height;
+    if (view->scroll_y < 0 || bottom > layout->content_limit_y
+        || (layout->preview_moved && bottom > layout->preview_moved_top))
+        return false;
+    if (view->focus_kind == CONTROLLER_FOCUS_NONE) return true;
+    size_t raw = SIZE_MAX;
+    lxb_dom_node_t *node = browser_engine_semantic_focus(
+        engine, view->focus_kind, view->focus_index, &raw);
+    if (node == NULL || browser_engine_focus_identity(nav, view->focus_kind, raw)
+        != view->focus_identity) return false;
+    /* Links need not have boxes of their own. The recorded link/control
+       arrays have the same cut certificate as block boxes. */
+    int y, height;
+    if (view->focus_kind == CONTROLLER_FOCUS_LINK) {
+        if (raw >= layout->preview_cut_link_count) return false;
+        y = layout->links[raw].y;
+        height = layout->links[raw].height;
+    } else {
+        if (raw >= layout->preview_cut_control_count) return false;
+        y = layout->controls[raw].y;
+        height = layout->controls[raw].height;
+    }
+    return height > 0 && y < bottom && (int64_t) y + height > view->scroll_y;
+}
+
 static bool browser_engine_apply_presentation_transaction(
     BrowserEngine *engine, const char *css, size_t length, bool zoom,
-    unsigned zoom_percent)
+    unsigned zoom_percent, bool basic)
 {
+    bool restoring_basic = engine != NULL && basic
+        && engine->navigation_work.history_move
+        && engine->navigation_work.restore.basic_view
+        && engine->navigation_work.load == NULL
+        && engine->navigation_work.adapter == NULL;
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready || (css == NULL && length != 0)
-        || browser_engine_navigation_pending(engine)
+        || (!restoring_basic && browser_engine_navigation_pending(engine))
         || engine->candidate_shell_prepared
         || engine->candidate_render.budget != NULL) {
         return false;
     }
     NavigationSession *navigation = &engine->navigation;
+    bool changing_basic = basic != navigation->page.basic_presentation;
     lxb_dom_node_t *focused_node = engine->controller_ready
         ? controller_focused_node(&engine->controller) : NULL;
-    NavigationUserCssTransaction *transaction = zoom
+    BrowserBasicSwitchPosition position = {0};
+    if (changing_basic && !restoring_basic)
+        position = browser_engine_basic_position_capture(engine);
+    lxb_dom_node_t *changed_tree = NULL;
+    if (changing_basic && !browser_engine_basic_switch_tree(
+            &navigation->page, basic, &changed_tree)) return false;
+    /* A native, unchanged reading position can use a certified first band.
+       Otherwise the complete native-sheet path also avoids author CSS. */
+    const BrowserHistoryView *restore = &engine->navigation_work.restore;
+    const NavigationEntry *history = restoring_basic
+        ? navigation_current(navigation) : NULL;
+    bool history_band = history != NULL && changing_basic
+        && navigation->page.runtime == NULL
+        && history->scroll_y == restore->scroll_y
+        /* Disclosures are read from the whole DOM. A changed disclosure
+           goes through the full relayout before focus is restored. */
+        && (restore->control_count == 0
+            || (restore->control_count == 1
+                && restore->controls[0].value_length
+                    == NAVIGATION_HISTORY_CONTROL_DISCLOSURES))
+        && (restore->focus_kind == CONTROLLER_FOCUS_NONE
+            || (restore->basic_focus_visible && restore->focus_identity != 0))
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+        && !browser_validation_basic_history_full_layout
+#endif
+#ifndef TILEFINCH_NO_TRACE
+        && getenv("TILEFINCH_DISABLE_FAST_BASIC_HISTORY") == NULL
+#endif
+        ;
+    bool allow_preview = history_band || (!restoring_basic && (changing_basic
+        ? (!position.source.focus_visible || position.unchanged_since_arrival)
+            && (position.prior.focus == 0 || position.prior.focus_visible)
+            && position.prior.scroll_px < 4 * navigation->viewport.device_height
+        : focused_node == NULL));
+    NavigationUserCssTransaction *transaction = basic
+        ? navigation_apply_basic_presentation_begin(navigation, css, length,
+                                                     allow_preview, history_band)
+        : zoom
         ? navigation_apply_presentation_begin(
               navigation, css, length, zoom_percent)
         : navigation_apply_user_css_begin(navigation, css, length);
-    if (transaction == NULL) return false;
+    if (transaction != NULL && history_band
+        && navigation->page.layout_provisional
+        && !browser_engine_basic_history_band_exact(engine, restore)) {
+        /* Do not keep a throwaway band alongside the complete candidate.
+           The raw transaction is intact and nothing has been published. */
+        (void) navigation_apply_user_css_rollback(navigation, transaction);
+        transaction = navigation_apply_basic_presentation_begin(
+            navigation, css, length, false, false);
+    }
+    if (transaction == NULL) {
+        browser_engine_basic_rollback_tree(&navigation->page, basic, changed_tree);
+        return false;
+    }
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    if (restoring_basic) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "tilefinch-basic-history-band: eligible=%u limit=%d "
+                 "nodes=%u saved=%d raw=%d controls=%u visible=%u focus=%d",
+                 history_band ? 1u : 0u, navigation->page.layout.content_limit_y,
+                 (unsigned) navigation->page.reader_analysis.extracted_nodes,
+                 restore->scroll_y, history == NULL ? 0 : history->scroll_y,
+                 (unsigned) restore->control_count, restore->basic_focus_visible,
+                 restore->focus_kind);
+        tilefinch_platform_log_message(line);
+    }
+#endif
 
     /* Build the replacement controller/tile cache while the incumbent shell
        and the transaction's old layout remain owned. A real Budget refusal
@@ -6903,16 +7180,25 @@ static bool browser_engine_apply_presentation_transaction(
        no allocation and the already-painted incumbent remains usable. */
     if (!browser_engine_prepare_candidate_shell(engine, navigation)) {
         browser_engine_abort_candidate_shell(engine);
+        browser_engine_basic_rollback_tree(&navigation->page, basic, changed_tree);
         (void) navigation_apply_user_css_rollback(
             navigation, transaction);
         return false;
     }
-    if (focused_node != NULL) {
+    if (!changing_basic && focused_node != NULL) {
         (void) controller_restore_focus_node(
             &engine->candidate_controller, focused_node);
     }
     browser_engine_commit_candidate_shell(engine);
     navigation_apply_user_css_commit(navigation, transaction);
+    if (changed_tree != NULL) {
+        PocDocument *document = &navigation->page.document;
+        if (!document_refresh(document)) document_note_connected_mutation(document);
+        navigation->page.layout.image_content_generation = document->content_generation;
+        (void) navigation_accept_native_resource_fingerprint(navigation);
+    }
+    if (changing_basic && !restoring_basic)
+        browser_engine_basic_position_restore(engine, basic, &position);
     clear_error(engine);
     return true;
 }
@@ -6921,7 +7207,7 @@ bool browser_engine_apply_user_css(
     BrowserEngine *engine, const char *css, size_t length)
 {
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, false, 0u);
+        engine, css, length, false, 0u, false);
 }
 
 bool browser_engine_set_page_zoom(BrowserEngine *engine, unsigned percent)
@@ -6969,7 +7255,7 @@ bool browser_engine_apply_presentation(
                                              length, zoom_percent))
         return navigation_set_page_zoom(&engine->navigation, zoom_percent);
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, true, zoom_percent);
+        engine, css, length, true, zoom_percent, false);
 }
 
 #include "browser_engine/reader_recovery.inc"

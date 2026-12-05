@@ -6,6 +6,7 @@
  * cooperate and text-entry machinery.
  */
 #include "psp_app_internal.h"
+#include "tilefinch/media_failure_message.h"
 
 /* Resolves the press. Returns false when it was consumed without an
    action to route (a status was shown, focus moved or text entry ran). */
@@ -224,6 +225,14 @@ void psp_app_route_controller_action(
         || action->type
              == CONTROLLER_ACTION_FORM_SUBMIT;
     if (action->type == CONTROLLER_ACTION_MEDIA) {
+        if (action->media_kind == MEDIA_DISCOVERY_DRM) {
+            char notice[PSP_UI_STATUS_CAPACITY];
+            snprintf(notice, sizeof(notice), "%s\n%s",
+                     media_failure_headline(MEDIA_FAILURE_COPY_PROTECTED),
+                     media_failure_detail_text(MEDIA_FAILURE_DETAIL_DRM));
+            psp_ui_show_status_ms(&app->process->presentation.ui, notice, 4500u);
+            return;
+        }
         if (browser_session_captive_portal_active(
                 app->browser->session)) {
             psp_ui_show_status(

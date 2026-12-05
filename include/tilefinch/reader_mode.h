@@ -39,6 +39,8 @@ typedef struct {
     /* browser_engine_prepare_basic_view stopped the page's scripts to
        make room for this view (its reclaim); never stored. */
     bool scripts_stopped;
+    /* Basic kept only a little text and no form after script failure. */
+    bool script_shell;
 } ReaderDocumentAnalysis;
 
 /* The floor of an extracted view's bounds (Reader and Basic, see
@@ -46,6 +48,10 @@ typedef struct {
    markup bytes, however little memory is left; free memory raises both. */
 #define READER_EXTRACT_NODE_FLOOR 512u
 #define READER_EXTRACT_BYTE_FLOOR (256u * 1024u)
+#define READER_EXTRACTED_ANCHOR_PREFIX "tilefinch-extracted-"
+#define READER_BASIC_MAIN_FRAGMENT "tilefinch-basic-main"
+#define READER_BASIC_MAIN_MARKER "data-tilefinch-basic-main"
+#define READER_BASIC_SKIP_MARKER "data-tilefinch-basic-skip"
 /* The node bound a preparation started now would get from BUDGET's free
    room: from the floor up to its 8,192-node ceiling. */
 #define READER_EXTRACT_NODE_CEILING_PUBLIC 8192u
@@ -106,6 +112,12 @@ bool reader_document_prepare_complete_with_stylesheet(
    expanding to their intrinsic size when layout wrappers are flattened.
    The caller must not supply a layout with unpublished DOM mutations. */
 bool reader_document_prepare_basic_complete_with_layout(
+    PocDocument *document, const Stylesheet *stylesheet,
+    const struct LayoutDocument *layout, ReaderDocumentAnalysis *analysis);
+/* Same admission, except a shortened candidate returns analysis only. Its
+   caller can reclaim script memory and retry without invalidating layout
+   geometry or publishing a temporary DOM subtree. */
+bool reader_document_prepare_basic_for_reclaim(
     PocDocument *document, const Stylesheet *stylesheet,
     const struct LayoutDocument *layout, ReaderDocumentAnalysis *analysis);
 

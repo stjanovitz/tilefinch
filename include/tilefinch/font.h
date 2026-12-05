@@ -254,6 +254,8 @@ const FontFace *font_context_face(
 bool font_face_load_encoded(FontFace *face, Budget *budget,
                             const unsigned char *data, size_t length,
                             size_t maximum_backend_bytes);
+/* A bounded variable-weight view sharing the face's decoded storage. */
+const FontFace *font_face_at_weight(const FontFace *face, unsigned weight);
 void font_face_destroy(FontFace *face);
 void web_font_set_destroy(WebFontSet *fonts);
 int font_text_width(const FontFace *face, const char *text, size_t length,
@@ -330,6 +332,11 @@ bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
                                     int pixel_height_fixed, bool bold,
                                     unsigned humanist_profile,
                                     FontGlyph *glyph);
+/* Paint-only web-font origin in quarter pixels; has no effect on advances. */
+bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
+                                  int pixel_height_fixed, bool bold,
+                                  unsigned humanist_profile, unsigned x_phase,
+                                  FontGlyph *glyph);
 void font_glyph_destroy(const FontFace *face, FontGlyph *glyph);
 size_t font_utf8_next(const char *text, size_t remaining,
                       unsigned *codepoint);

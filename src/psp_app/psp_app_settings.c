@@ -1853,6 +1853,18 @@ void psp_app_apply_setting(
     case PSP_UI_SETTING_WEB_FONTS:
         psp_setting_web_fonts(app, frame, intent);
         break;
+    case PSP_UI_SETTING_SCREEN_TIMEOUT: {
+        BrowserProfile *profile = app->browser->profile;
+        unsigned mode = intent->setting.value.unsigned_value;
+        if (mode < BROWSER_SCREEN_TIMEOUT_MODE_COUNT
+            && browser_profile_set_screen_timeout(
+                profile, (BrowserScreenTimeoutMode) mode))
+            psp_profile_store_mark_dirty(
+                &app->browser->profile_store, frame->ui_sample_us);
+        app->process->presentation.ui.screen_timeout_mode =
+            (unsigned) browser_profile_screen_timeout(profile);
+        break;
+    }
     case PSP_UI_SETTING_BROWSER_UI_SCALE:
         psp_setting_browser_ui_scale(app, frame, intent);
         break;

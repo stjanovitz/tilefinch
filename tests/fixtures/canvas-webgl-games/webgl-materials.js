@@ -378,6 +378,28 @@ void main() {
     [0, 255, 0]);
   near("points-center-again", drawAndRead(points, pointBase, gl.POINTS, 1, 8, 8),
     [0, 255, 0]);
+  /* A sixteen-pixel sprite minifies a 64-row texture even with an identity
+     UV transform. The pixel centres fall between alternating texels when
+     sampled linearly, so the wrong filter cannot pass unnoticed. */
+  const tallTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tallTexture);
+  const stripe = new Uint8Array(64 * 4);
+  for (let y = 0; y < 64; y++)
+    stripe.set(y & 1 ? [0, 0, 255, 255] : [255, 0, 0, 255], y * 4);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 64, 0, gl.RGBA,
+    gl.UNSIGNED_BYTE, stripe);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const stripePoint = {...pointBase, diffuse: [1, 1, 1], size: 8};
+  const nearest = drawAndRead(points, stripePoint, gl.POINTS, 1, 8, 8);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  near("points-minify-filter", drawAndRead(points, stripePoint,
+    gl.POINTS, 1, 8, 8), nearest);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  near("points-linear-control", drawAndRead(points, stripePoint,
+    gl.POINTS, 1, 8, 8), [128, 0, 128]);
+  gl.deleteTexture(tallTexture);
+  gl.bindTexture(gl.TEXTURE_2D, white);
   release();
 
   /* A point textured from a vertex attribute (not gl_PointCoord) takes

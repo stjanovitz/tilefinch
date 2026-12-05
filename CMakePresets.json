@@ -36,6 +36,15 @@
       }
     },
     {
+      "name": "desktop",
+      "displayName": "Tilefinch SDL desktop (macOS and Linux)",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-preset-desktop",
+      "cacheVariables": {
+        "TILEFINCH_BUILD_SDL_FRONTEND": "ON"
+      }
+    },
+    {
       "name": "psp",
       "displayName": "PSP cross-compile with live networking (export PSPDEV first)",
       "inherits": "tilefinch-base",
@@ -137,6 +146,12 @@
       "jobs": 0
     },
     {
+      "name": "desktop",
+      "configurePreset": "desktop",
+      "targets": ["tilefinch-desktop"],
+      "jobs": 0
+    },
+    {
       "name": "release-lto",
       "configurePreset": "release-lto",
       "jobs": 0
@@ -189,6 +204,12 @@
       "configurePreset": "release",
       "output": { "outputOnFailure": true },
       "execution": { "jobs": 8 }
+    },
+    {
+      "name": "desktop",
+      "configurePreset": "desktop",
+      "filter": { "include": { "label": "^desktop$" } },
+      "output": { "outputOnFailure": true }
     },
     {
       "name": "sanitize",

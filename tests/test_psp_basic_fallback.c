@@ -232,6 +232,11 @@ static int test_heavy_notice_order(void)
 
 int main(void)
 {
+    const ReaderDocumentAnalysis shell = {.script_shell = true};
+    CHECK(strcmp(psp_basic_view_toggle_status(true, &shell),
+                  "BASIC VIEW ON\nSOME CONTENT MAY BE MISSING") == 0);
+    CHECK(strcmp(psp_basic_view_toggle_status(true, NULL), "BASIC VIEW ON") == 0);
+    CHECK(strcmp(psp_basic_view_toggle_status(false, &shell), "BASIC VIEW OFF") == 0);
     CHECK(test_presentation_sheets_fit_frontend_buffer() == 0);
     CHECK(test_decisions_per_setting() == 0);
     CHECK(test_post_commit_failure_recheck() == 0);

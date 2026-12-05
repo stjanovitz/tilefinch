@@ -77,3 +77,9 @@ history entry as the HTML Standard's history handling says.
 - `location.reload()` and a fragment-only `replace()` keep the entry they are
   on, and `history.replaceState()` renames the current entry in place without
   loading anything.
+
+History entries record which ones share a document in RAM. Back and Forward
+reuse the live page only for entries in that group; similar URLs alone do
+not prove that two visits shared a document. A redirected history load
+keeps the original request URL for future fetches and reports the effective
+URL, including any fragment supplied by the server.

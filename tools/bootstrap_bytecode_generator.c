@@ -15,6 +15,12 @@
 #define tilefinch_process_id getpid
 #endif
 
+/* Strict C11 builds do not always expose the POSIX path limit. The
+   generator already rejects any path that does not fit these buffers. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 typedef struct {
     const char *source_symbol;
     const char *file_name;

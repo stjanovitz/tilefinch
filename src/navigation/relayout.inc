@@ -874,10 +874,12 @@ static bool navigation_build_provisional_layout_limit(
         /* Keep the previous page's extent, and always leave two screens
            of placeholder to scroll into: reaching them extends the layout
            (a page committed provisionally has no earlier extent). */
-        int ahead = layout->content_limit_y
-            + 2 * session->viewport.css_height;
-        if (keep_height < ahead) keep_height = ahead;
-        if (layout->height < keep_height) layout->height = keep_height;
+        if (!session->page.basic_presentation) {
+            int ahead = layout->content_limit_y
+                + 2 * session->viewport.css_height;
+            if (keep_height < ahead) keep_height = ahead;
+            if (layout->height < keep_height) layout->height = keep_height;
+        }
     }
     return true;
 }
@@ -1245,7 +1247,9 @@ static bool navigation_layout_provisional(const NavigationSession *session)
 bool navigation_layout_completion_pending(const NavigationSession *session)
 {
     return navigation_layout_provisional(session)
-        && navigation_now_us() >= session->page.layout_completion_retry_us;
+        && (navigation_now_us() >= session->page.layout_completion_retry_us
+            || (session->page.layout_completion_failures == 0
+                && navigation_layout_completion_awaited(session)));
 }
 
 bool navigation_layout_completion_awaited(const NavigationSession *session)
@@ -2481,7 +2485,8 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
             NavigationUserCssTransaction *transaction =
                 navigation_apply_presentation_css_begin(
                     session, session->user_css, session->user_css_length,
-                    false, NULL, session->page_zoom_percent);
+                    false, NULL, session->page_zoom_percent,
+                    NAVIGATION_PRESENTATION_AUTHOR);
             if (transaction != NULL)
                 navigation_apply_user_css_commit(session, transaction);
             break;
@@ -3487,6 +3492,9 @@ struct NavigationUserCssTransaction {
     ViewportContext previous_viewport;
     unsigned previous_page_zoom_percent;
     size_t previous_incremental_relayouts;
+    uint64_t previous_layout_completion_retry_us;
+    int previous_layout_prefetch_start;
+    uint8_t previous_layout_completion_failures;
     int previous_scroll;
     int previous_damage_left;
     int previous_damage_top;
@@ -3494,6 +3502,8 @@ struct NavigationUserCssTransaction {
     int previous_damage_bottom;
     bool previous_style_rebuild_required;
     bool previous_damage_valid;
+    bool previous_basic_presentation;
+    bool retains_author_resources;
     bool active;
 };
 
@@ -3519,8 +3529,9 @@ static void navigation_user_css_transaction_release(
 static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     NavigationSession *session, const char *css, size_t length,
     bool allow_author_fallback, const ViewportContext *viewport,
-    unsigned zoom_percent)
+    unsigned zoom_percent, NavigationPresentationMode mode)
 {
+    bool basic = mode != NAVIGATION_PRESENTATION_AUTHOR;
     if (session == NULL || session->budget == NULL || !session->page.loaded
         || (css == NULL && length != 0) || length > 128u * 1024u)
         return NULL;
@@ -3534,6 +3545,7 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
         session->budget, BUDGET_CATEGORY_STYLE, 1u, sizeof(*transaction));
     if (transaction == NULL) return NULL;
     transaction->session = session;
+    transaction->retains_author_resources = basic;
     char *copy = NULL;
     if (length != 0) {
         copy = budget_malloc(session->budget, length + 1u);
@@ -3553,10 +3565,10 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     /* Changing presentation is not a new navigation. Keep validated response
        bytes and redirect/referrer provenance even after the HTTP cache evicts
        them, without mutating the incumbent ledger needed by rollback. */
-    bool okay = !session->external_resources_enabled
+    bool okay = basic || !session->external_resources_enabled
         || stylesheet_document_resources_copy_for_rebuild(
                &next_resources, &session->page.stylesheet_resources);
-    if (okay) okay = session->external_resources_enabled
+    if (okay) okay = basic || session->external_resources_enabled
         ? stylesheet_build_context_deferred(
               &next_sheet, session->budget, &session->page.document,
               next_viewport)
@@ -3565,7 +3577,11 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
               next_viewport);
     const char *document_url = session->page.document_url[0] == '\0'
         ? NULL : session->page.document_url;
-    if (okay && session->external_resources_enabled) {
+    /* Basic displays a native semantic projection, not the author tree.
+       Keep the raw response ledger for leaving Basic, but don't parse any
+       of it simply to lay out the projection. */
+    if (basic) next_sheet.document_rules_deferred = false;
+    if (okay && !basic && session->external_resources_enabled) {
         okay = document_url != NULL
             && stylesheets_load_external_tracked_with_context(
                 &session->page.document, &next_sheet, session->budget,
@@ -3618,7 +3634,42 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
         stylesheet_share_unchanged_web_fonts(&next_sheet,
             session->page.stylesheet.web_fonts, session->maximum_font_face_backend_bytes);
     uint64_t started = navigation_now_us();
-    if (okay) {
+    const NavigationEntry *entry = navigation_current(session);
+    int old_scroll = entry == NULL ? 0 : entry->scroll_y;
+    /* The new presentation owns different geometry. Lay out through the
+       furthest plausible nearby text anchor plus two viewports of runway.
+       Deep or zoomed positions need the whole layout to preserve context. */
+    int screen = next_viewport->css_height;
+    bool history_band = mode == NAVIGATION_PRESENTATION_BASIC_HISTORY_BAND;
+    bool first_band = (mode == NAVIGATION_PRESENTATION_BASIC_BAND || history_band)
+        && viewport == NULL && screen > 0
+        && session->relayout_preview_threshold_us != UINT64_MAX
+        && old_scroll >= 0 && old_scroll < 4 * (int64_t) screen
+        && session->page.reader_analysis.extracted_nodes >= (history_band ? 512u : 1500u);
+    bool built = false;
+    if (okay && first_band) {
+        int64_t reach = old_scroll + (history_band ? 3 : 6) * (int64_t) screen;
+        bool truncated = false;
+        built = reach < INT_MAX && layout_build_context_preview(
+            &next_layout, session->budget, &session->page.document,
+            &next_sheet, session->fonts, session->images,
+            next_viewport, NULL, (int) reach, &truncated);
+        int64_t visible_end = old_scroll + (history_band ? 2 : 5) * (int64_t) screen;
+        if (built && truncated && next_layout.height >= visible_end
+            && (!next_layout.preview_moved
+                || next_layout.preview_moved_top >= visible_end)) {
+            /* Do not offer a scroll range containing only placeholders. */
+            next_layout.content_limit_y = next_layout.height;
+        } else if (!built || truncated) {
+            /* Never publish a band whose cut could move the reading screen.
+               An unavailable band is optional, but cancellation is final. */
+            okay = !next_layout.performance.cancelled;
+            layout_destroy(&next_layout);
+            memset(&next_layout, 0, sizeof(next_layout));
+            built = false;
+        }
+    }
+    if (okay && !built) {
         okay = layout_build_context_reuse(
             &next_layout, session->budget, &session->page.document,
             &next_sheet, session->fonts, session->images,
@@ -3634,11 +3685,13 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
         return NULL;
     }
 
-    const NavigationEntry *entry = navigation_current(session);
-    int old_scroll = entry == NULL ? 0 : entry->scroll_y;
     int viewport_offset = 0;
-    const DrawCommand *anchor = navigation_scroll_text_anchor(
-        &session->page.layout, old_scroll, &viewport_offset);
+    /* Plain CSS/zoom relayouts reuse text storage; switching to or from the
+       Basic projection does not. The browser matches visible positions
+       after commit, not arbitrary equal text addresses in the two trees. */
+    const DrawCommand *anchor = basic != session->page.basic_presentation
+        ? NULL : navigation_scroll_text_anchor(
+            &session->page.layout, old_scroll, &viewport_offset);
     /* A zoom change keeps the anchor at the same place on screen: carry
        its offset and the fallback scroll through device pixels. */
     int fallback_scroll = old_scroll;
@@ -3660,14 +3713,24 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
        and the reclaim hook cannot reach it here: free its style-attribute
        memo now (a rollback rebuilds it on first use). */
     (void) stylesheet_drop_inline_scans(&transaction->previous_stylesheet);
-    transaction->previous_resources = session->page.stylesheet_resources;
-    transaction->previous_external = session->page.external_stylesheets;
+    if (!basic) {
+        transaction->previous_resources = session->page.stylesheet_resources;
+        transaction->previous_external = session->page.external_stylesheets;
+        session->page.stylesheet_resources = next_resources;
+        session->page.external_stylesheets = next_external;
+    }
     transaction->previous_layout = session->page.layout;
     transaction->previous_layout_reuse = session->page.layout_reuse;
     transaction->previous_viewport = session->viewport;
     transaction->previous_page_zoom_percent = session->page_zoom_percent;
     transaction->previous_incremental_relayouts =
         session->incremental_relayouts;
+    transaction->previous_layout_completion_retry_us =
+        session->page.layout_completion_retry_us;
+    transaction->previous_layout_completion_failures =
+        session->page.layout_completion_failures;
+    transaction->previous_layout_prefetch_start = session->page.layout_prefetch_start;
+    transaction->previous_basic_presentation = session->page.basic_presentation;
     transaction->previous_scroll = old_scroll;
     transaction->previous_style_rebuild_required =
         session->style_rebuild_required;
@@ -3679,9 +3742,10 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     transaction->active = true;
     session->page.layout_reuse = NULL;
     session->page.layout = next_layout;
+    session->page.basic_presentation = basic;
+    session->page.layout_completion_retry_us = 0;
+    session->page.layout_completion_failures = 0;
     session->page.stylesheet = next_sheet;
-    session->page.stylesheet_resources = next_resources;
-    session->page.external_stylesheets = next_external;
     session->user_css = copy;
     session->user_css_length = length;
     if (viewport != NULL) {
@@ -3709,6 +3773,15 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
             session->page.runtime, &session->page.stylesheet);
     (void) navigation_set_scroll(session, anchored_scroll);
     navigation_attach_layout(session);
+    if (next_layout.content_limit_y != 0) {
+        session->performance.provisional_relayouts++;
+        /* Give the restored screen and its first scroll a chance to show
+           before starting the optional completion. Near the frontier the
+           reader can ask for more immediately instead. */
+        if (history_band)
+            session->page.layout_completion_retry_us =
+                navigation_now_us() + UINT64_C(300000);
+    }
     navigation_clamp_scroll_to_layout(session);
     return transaction;
 }
@@ -3717,7 +3790,8 @@ NavigationUserCssTransaction *navigation_apply_user_css_begin(
     NavigationSession *session, const char *css, size_t length)
 {
     return session == NULL ? NULL : navigation_apply_presentation_css_begin(
-        session, css, length, true, NULL, session->page_zoom_percent);
+        session, css, length, true, NULL, session->page_zoom_percent,
+        NAVIGATION_PRESENTATION_AUTHOR);
 }
 
 static bool navigation_viewport_scale_equal(const ViewportContext *a,
@@ -3728,9 +3802,9 @@ static bool navigation_viewport_scale_equal(const ViewportContext *a,
         && a->scale_denominator == b->scale_denominator;
 }
 
-NavigationUserCssTransaction *navigation_apply_presentation_begin(
+static NavigationUserCssTransaction *navigation_apply_zoomed_presentation_begin(
     NavigationSession *session, const char *css, size_t length,
-    unsigned zoom_percent)
+    unsigned zoom_percent, NavigationPresentationMode mode)
 {
     if (session == NULL || !viewport_page_zoom_valid(zoom_percent)
         || !session->page.loaded) return NULL;
@@ -3748,7 +3822,27 @@ NavigationUserCssTransaction *navigation_apply_presentation_begin(
         && (length == 0 || (css != NULL
             && !memcmp(css, session->user_css, length)));
     return navigation_apply_presentation_css_begin(
-        session, css, length, !same_css, same ? NULL : &next, zoom_percent);
+        session, css, length, !same_css, same ? NULL : &next, zoom_percent,
+        mode);
+}
+
+NavigationUserCssTransaction *navigation_apply_presentation_begin(
+    NavigationSession *session, const char *css, size_t length,
+    unsigned zoom_percent)
+{
+    return navigation_apply_zoomed_presentation_begin(
+        session, css, length, zoom_percent, NAVIGATION_PRESENTATION_AUTHOR);
+}
+
+NavigationUserCssTransaction *navigation_apply_basic_presentation_begin(
+    NavigationSession *session, const char *css, size_t length,
+    bool allow_preview, bool history_band)
+{
+    return navigation_apply_zoomed_presentation_begin(
+        session, css, length, VIEWPORT_PAGE_ZOOM_DEFAULT,
+        !allow_preview ? NAVIGATION_PRESENTATION_BASIC
+            : history_band ? NAVIGATION_PRESENTATION_BASIC_HISTORY_BAND
+                           : NAVIGATION_PRESENTATION_BASIC_BAND);
 }
 
 bool navigation_presentation_unchanged(const NavigationSession *session,
@@ -3776,6 +3870,17 @@ void navigation_apply_user_css_commit(
     if (!navigation_viewport_scale_equal(
             &session->viewport, &transaction->previous_viewport))
         script_runtime_notify_viewport_changed(session->page.runtime);
+    if (session->page.basic_presentation
+        && !transaction->previous_basic_presentation) {
+        /* The old author sheet is discarded by a successful Basic switch.
+           Lend it to the existing single-entry cache instead, so a later
+           Back can reuse it only after checking the fresh source inputs. */
+        if (session->page.runtime == NULL)
+            navigation_compiled_stylesheet_cache_store_sheet(
+                session, &session->page, &transaction->previous_stylesheet);
+        session->page.compiled_stylesheet_cacheable = false;
+        session->page.compiled_stylesheet_head_valid = false;
+    }
     navigation_user_css_transaction_release(session, transaction, true);
 }
 
@@ -3786,8 +3891,11 @@ bool navigation_apply_user_css_rollback(
         || transaction->session != session) return false;
     layout_destroy(&session->page.layout);
     stylesheet_destroy(&session->page.stylesheet);
-    stylesheet_document_resources_destroy(
-        &session->page.stylesheet_resources);
+    if (!transaction->retains_author_resources) {
+        stylesheet_document_resources_destroy(&session->page.stylesheet_resources);
+        session->page.stylesheet_resources = transaction->previous_resources;
+        session->page.external_stylesheets = transaction->previous_external;
+    }
     layout_reuse_cache_destroy(session->page.layout_reuse);
     budget_free(session->budget, session->user_css);
     session->user_css = transaction->previous_user_css;
@@ -3803,9 +3911,8 @@ bool navigation_apply_user_css_rollback(
                 session->viewport.device_height);
     }
     session->page.stylesheet = transaction->previous_stylesheet;
-    session->page.stylesheet_resources = transaction->previous_resources;
-    session->page.external_stylesheets = transaction->previous_external;
     session->page.layout = transaction->previous_layout;
+    session->page.basic_presentation = transaction->previous_basic_presentation;
     session->page.layout_reuse = transaction->previous_layout_reuse;
     session->incremental_relayouts =
         transaction->previous_incremental_relayouts;
@@ -3821,6 +3928,10 @@ bool navigation_apply_user_css_rollback(
             session->page.runtime, &session->page.stylesheet);
     }
     navigation_attach_layout(session);
+    session->page.layout_completion_retry_us =
+        transaction->previous_layout_completion_retry_us;
+    session->page.layout_completion_failures = transaction->previous_layout_completion_failures;
+    session->page.layout_prefetch_start = transaction->previous_layout_prefetch_start;
     /* The incumbent layout never changed while it was held by the
        transaction, so its saved scroll position is already valid for that
        exact layout. Restore it after rebinding the runtime and do not clamp

@@ -1,4 +1,5 @@
 #include "js_runtime_internal.h"
+#include "tilefinch/pixel_math.h"
 
 #include <limits.h>
 #include <math.h>
@@ -93,6 +94,7 @@ static bool webgl_temporal_matrix_same(const float left[16],
    serializes bounded draws here. Untrusted values are revalidated at this
    boundary before either the host rasterizer or PSP GE sees them. */
 #define WEBGL_COMMAND_WORDS 96u
+#define WEBGL_STENCIL_WORDS 7u
 #define WEBGL_TEXTURE_WORDS 9u
 #define WEBGL_WIRE_HEADER_WORDS 4u
 #define WEBGL_COMMAND_WIRE_MAGIC UINT32_C(0x54465743)
@@ -506,13 +508,17 @@ enum {
     WEBGL_UNSIGNED_SHORT = 0x1403,
     WEBGL_FLOAT = 0x1406,
     WEBGL_DEPTH_BUFFER_BIT = 0x0100,
+    WEBGL_STENCIL_BUFFER_BIT = 0x0400,
     WEBGL_COLOR_BUFFER_BIT = 0x4000,
     WEBGL_SRC_COLOR = 0x0300,
     WEBGL_ONE_MINUS_SRC_COLOR = 0x0301,
     WEBGL_SRC_ALPHA = 0x0302,
     WEBGL_ONE_MINUS_SRC_ALPHA = 0x0303,
+    WEBGL_DST_ALPHA = 0x0304,
+    WEBGL_ONE_MINUS_DST_ALPHA = 0x0305,
     WEBGL_DST_COLOR = 0x0306,
     WEBGL_ONE_MINUS_DST_COLOR = 0x0307,
+    WEBGL_SRC_ALPHA_SATURATE = 0x0308,
     WEBGL_ONE = 1,
     WEBGL_ZERO = 0
 };
@@ -601,6 +607,7 @@ typedef struct {
     int magnification_filter;
     bool repeat_s;
     bool repeat_t;
+    bool premultiply_on_sample;
 } WebglTexture;
 
 /* A software-raster vertex. clip is the homogeneous clip-space position;
@@ -859,7 +866,7 @@ static bool webgl_textures_read(const uint8_t *values, size_t value_count,
                                 const WebglSource *sources,
                                 size_t source_count,
                                 WebglTexture textures[WEBGL_TEXTURE_LIMIT],
-                                size_t *texture_count)
+                                size_t *texture_count, bool software)
 {
     if (value_count % WEBGL_TEXTURE_WORDS != 0u
         || value_count / WEBGL_TEXTURE_WORDS > WEBGL_TEXTURE_LIMIT) {
@@ -867,19 +874,21 @@ static bool webgl_textures_read(const uint8_t *values, size_t value_count,
     }
     *texture_count = value_count / WEBGL_TEXTURE_WORDS;
     size_t retained = 0;
+    const int dimension = software ? JS_SOFTWARE_TEXTURE_MAX_DIMENSION : 512;
+    const size_t byte_limit = software ? JS_SOFTWARE_TEXTURE_MAX_BYTES : 416u * 1024u;
     for (size_t i = 0; i < *texture_count; i++) {
         size_t at = i * WEBGL_TEXTURE_WORDS;
         int identifier = 0, generation = 0, width = 0, height = 0;
         int source = 0, minimum = 0, magnification = 0;
-        int repeat_s = 0, repeat_t = 0;
+        int repeat_s = 0, t_flags = 0;
         if (!webgl_integer_in_range(webgl_wire_i32(values, at), 1, INT_MAX,
                                   &identifier)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 1u),
                                      1, INT_MAX, &generation)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 2u),
-                                     1, 512, &width)
+                                     1, dimension, &width)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 3u),
-                                     1, 512, &height)
+                                     1, dimension, &height)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 4u),
                                      0, (int) source_count - 1, &source)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 5u),
@@ -889,11 +898,10 @@ static bool webgl_textures_read(const uint8_t *values, size_t value_count,
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 7u),
                                      0, 1, &repeat_s)
             || !webgl_integer_in_range(webgl_wire_i32(values, at + 8u),
-                                     0, 1, &repeat_t)) return false;
+                                     0, software ? 3 : 1, &t_flags)) return false;
         size_t pixels = (size_t) width * (size_t) height;
         if (pixels > SIZE_MAX / 4u || pixels * 4u > sources[source].length
-            || retained > 416u * 1024u
-            || pixels * 4u > 416u * 1024u - retained) return false;
+            || pixels * 4u > byte_limit - retained) return false;
         retained += pixels * 4u;
         textures[i] = (WebglTexture) {
             .identifier = (uint32_t) identifier,
@@ -904,7 +912,8 @@ static bool webgl_textures_read(const uint8_t *values, size_t value_count,
             .minimum_filter = minimum,
             .magnification_filter = magnification,
             .repeat_s = repeat_s != 0,
-            .repeat_t = repeat_t != 0
+            .repeat_t = (t_flags & 1) != 0,
+            .premultiply_on_sample = (t_flags & 2) != 0
         };
     }
     return true;
@@ -987,6 +996,13 @@ static uint32_t webgl_color_modulate(uint32_t color, const float tint[4])
 static uint8_t webgl_color_byte(float value)
 {
     return webgl_channel_byte(value * 255.0f + 0.5f);
+}
+
+/* Same result as fmaxf(0, fminf(value, high)), including a NaN going
+   to high. The PSP libc calls are expensive inside the fragment loop. */
+static inline float webgl_clamp_unsigned(float value, float high)
+{
+    return value < high ? (value > 0.0f ? value : 0.0f) : high;
 }
 
 static bool webgl_attribute_view(
@@ -1855,6 +1871,13 @@ static bool webgl_decode_vertex(const WebglDecodedDraw *draw,
     return true;
 }
 
+static bool webgl_software_blend_factor_valid(int factor, bool source)
+{
+    return webgl_blend_factor_valid(factor, source)
+        || factor == WEBGL_DST_ALPHA || factor == WEBGL_ONE_MINUS_DST_ALPHA
+        || (source && factor == WEBGL_SRC_ALPHA_SATURATE);
+}
+
 static bool webgl_blend_factors(const uint8_t *command, bool blend,
                                 int *source, int *destination)
 {
@@ -1874,13 +1897,16 @@ static bool webgl_blend_factors(const uint8_t *command, bool blend,
    channel of the fragment and the drawing buffer, in [0, 1]. */
 static float webgl_blend_weight(int factor, size_t channel,
                                 float source_alpha, float source,
-                                float destination)
+                                float destination_alpha, float destination)
 {
     switch (factor) {
     case WEBGL_ZERO: return 0.0f;
     case WEBGL_ONE: return 1.0f;
     case WEBGL_SRC_ALPHA: return source_alpha;
     case WEBGL_ONE_MINUS_SRC_ALPHA: return 1.0f - source_alpha;
+    case WEBGL_DST_ALPHA: return destination_alpha;
+    case WEBGL_ONE_MINUS_DST_ALPHA: return 1.0f - destination_alpha;
+    case WEBGL_SRC_ALPHA_SATURATE: return fminf(source_alpha, 1.0f - destination_alpha);
     case WEBGL_SRC_COLOR: return source;
     case WEBGL_ONE_MINUS_SRC_COLOR: return 1.0f - source;
     case WEBGL_DST_COLOR: return destination;
@@ -1899,22 +1925,23 @@ static float webgl_blend_weight(int factor, size_t channel,
 static void webgl_pixel(uint8_t *surface, int width, int height, int x, int y,
                         float red, float green, float blue, float alpha,
                         int blend, int source_factor,
-                        int destination_factor)
+                        int destination_factor, unsigned color_mask, bool opaque)
 {
-    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    if (color_mask == 0u || x < 0 || y < 0 || x >= width || y >= height)
+        return;
     size_t at = ((size_t) y * (size_t) width + (size_t) x) * 4u;
-    float source_alpha = fmaxf(0.0f, fminf(1.0f, alpha / 255.0f));
+    float source_alpha = webgl_clamp_unsigned(alpha / 255.0f, 1.0f);
     if (blend == WEBGL_BLEND_MIN || blend == WEBGL_BLEND_MAX) {
         const float source[3] = {red, green, blue};
         for (size_t channel = 0; channel < 3u; channel++) {
             /* The fragment's colour as an unblended draw writes it. */
+            if ((color_mask & (1u << channel)) == 0u) continue;
             uint8_t value = webgl_channel_byte(source[channel]);
             uint8_t retained = surface[at + channel];
             surface[at + channel] = blend == WEBGL_BLEND_MIN
                 ? (value < retained ? value : retained)
                 : (value > retained ? value : retained);
         }
-        surface[at + 3u] = 255u;
     } else if (blend != WEBGL_BLEND_OFF) {
         /* The source and destination signs of the equation. */
         float source_sign = blend == WEBGL_BLEND_REVERSE_SUBTRACT
@@ -1922,27 +1949,28 @@ static void webgl_pixel(uint8_t *surface, int width, int height, int x, int y,
         float destination_sign = blend == WEBGL_BLEND_SUBTRACT
             ? -1.0f : 1.0f;
         const float source[3] = {red, green, blue};
+        float destination_alpha = opaque ? 1.0f : surface[at + 3u] / 255.0f;
         for (size_t channel = 0; channel < 3u; channel++) {
-            float value = fmaxf(0.0f, fminf(255.0f, source[channel]));
+            float value = webgl_clamp_unsigned(source[channel], 255.0f);
+            if ((color_mask & (1u << channel)) == 0u) continue;
             float retained = (float) surface[at + channel];
             float source_weight = webgl_blend_weight(
                 source_factor, channel, source_alpha, value / 255.0f,
-                retained / 255.0f);
+                destination_alpha, retained / 255.0f);
             float destination_weight = webgl_blend_weight(
                 destination_factor, channel, source_alpha, value / 255.0f,
-                retained / 255.0f);
+                destination_alpha, retained / 255.0f);
             surface[at + channel] = webgl_channel_byte(
                 source_sign * source[channel] * source_weight
                     + destination_sign * retained * destination_weight
                     + 0.5f);
         }
-        surface[at + 3u] = 255u;
     } else {
-        surface[at] = webgl_channel_byte(red);
-        surface[at + 1u] = webgl_channel_byte(green);
-        surface[at + 2u] = webgl_channel_byte(blue);
-        surface[at + 3u] = 255u;
+        if (color_mask & 1u) surface[at] = webgl_channel_byte(red);
+        if (color_mask & 2u) surface[at + 1u] = webgl_channel_byte(green);
+        if (color_mask & 4u) surface[at + 2u] = webgl_channel_byte(blue);
     }
+    if (opaque) surface[at + 3u] = 255u;
 }
 
 typedef struct {
@@ -1961,10 +1989,45 @@ typedef struct {
     int cull_face;
     int front_face;
     int blend;
+    int alpha_blend;
+    int alpha_source;
+    int alpha_destination;
     bool depth;
     bool cull;
+    bool depth_write;
+    bool transparent;
+    bool premultiplied_over;
+    unsigned color_mask;
+    uint8_t *stencil;
+    uint32_t stencil_face[2];
+    uint32_t stencil_masks[2];
     const WebglMaterial *material;
 } WebglRasterState;
+
+static void webgl_raster_pixel(uint8_t *surface, int width, int height,
+                               int x, int y, float red, float green, float blue,
+                               float alpha, const WebglRasterState *state)
+{
+    webgl_pixel(surface, width, height, x, y, red, green, blue, alpha,
+                state->blend, state->source_factor, state->destination_factor,
+                state->color_mask & 7u, !state->transparent);
+    if (!state->transparent || (state->color_mask & 8u) == 0u
+        || x < 0 || y < 0 || x >= width || y >= height) return;
+    uint8_t *a = surface + ((size_t) y * (size_t) width + (size_t) x) * 4u + 3u;
+    float s = webgl_clamp_unsigned(alpha, 255.0f), d = *a;
+    int equation = state->alpha_blend;
+    if (equation == WEBGL_BLEND_OFF) *a = webgl_channel_byte(s);
+    else if (equation == WEBGL_BLEND_MIN || equation == WEBGL_BLEND_MAX)
+        *a = webgl_channel_byte(equation == WEBGL_BLEND_MIN ? fminf(s, d) : fmaxf(s, d));
+    else {
+        float src = webgl_blend_weight(state->alpha_source, 0, s / 255.0f,
+                                       s / 255.0f, d / 255.0f, d / 255.0f);
+        float dst = webgl_blend_weight(state->alpha_destination, 0, s / 255.0f,
+                                       s / 255.0f, d / 255.0f, d / 255.0f);
+        *a = webgl_channel_byte((equation == WEBGL_BLEND_REVERSE_SUBTRACT ? -s : s) * src
+                      + (equation == WEBGL_BLEND_SUBTRACT ? -d : d) * dst + 0.5f);
+    }
+}
 
 /* Resolve a partially covered edge sample without allocating a multisample
    framebuffer.  Coverage is distinct from authored alpha: when blending is
@@ -1976,9 +2039,20 @@ static void webgl_pixel_coverage(
     const WebglRasterState *state, float coverage)
 {
     if (coverage >= 0.999f) {
-        webgl_pixel(surface, width, height, x, y,
-                    red, green, blue, alpha, state->blend,
-                    state->source_factor, state->destination_factor);
+        /* Triangle coordinates were already clipped. A full-mask source-
+           over draw uses the same factors for every channel. */
+        if (state->premultiplied_over) {
+            uint8_t *pixel = surface + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+            float keep = 1.0f - webgl_clamp_unsigned(alpha / 255.0f, 1.0f);
+            pixel[0] = webgl_channel_byte(red + pixel[0] * keep + 0.5f);
+            pixel[1] = webgl_channel_byte(green + pixel[1] * keep + 0.5f);
+            pixel[2] = webgl_channel_byte(blue + pixel[2] * keep + 0.5f);
+            pixel[3] = state->transparent ? webgl_channel_byte(
+                webgl_clamp_unsigned(alpha, 255.0f) + pixel[3] * keep + 0.5f) : 255u;
+            return;
+        }
+        webgl_raster_pixel(surface, width, height, x, y,
+                           red, green, blue, alpha, state);
         return;
     }
     /* MIN/MAX, subtract and colour-factor draws keep only the pixels they
@@ -1989,7 +2063,8 @@ static void webgl_pixel_coverage(
     if (!state->blend) {
         webgl_pixel(surface, width, height, x, y,
                     red, green, blue, coverage * 255.0f, true,
-                    WEBGL_SRC_ALPHA, WEBGL_ONE_MINUS_SRC_ALPHA);
+                    WEBGL_SRC_ALPHA, WEBGL_ONE_MINUS_SRC_ALPHA,
+                    state->color_mask, true);
         return;
     }
     if (state->source_factor == WEBGL_ONE) {
@@ -1999,7 +2074,8 @@ static void webgl_pixel_coverage(
     }
     webgl_pixel(surface, width, height, x, y,
                 red, green, blue, alpha * coverage, true,
-                state->source_factor, state->destination_factor);
+                state->source_factor, state->destination_factor,
+                state->color_mask, true);
 }
 
 static bool webgl_scissor_decode(const uint8_t *command, int surface_height,
@@ -2046,7 +2122,7 @@ static bool webgl_scissor_contains(const WebglScissorBounds *bounds,
 
 static bool webgl_raster_state_decode(const uint8_t *command,
                                       int surface_height,
-                                      WebglRasterState *state)
+                                      WebglRasterState *state, bool transparent)
 {
     if (state == NULL) return false;
     int blend = 0, depth = 0, cull = 0;
@@ -2059,9 +2135,17 @@ static bool webgl_raster_state_decode(const uint8_t *command,
                                    &depth)
         || !webgl_integer_in_range(webgl_wire_i32(command, 29u), 0, 1,
                                    &cull)
-        || !webgl_blend_factors(command, blend != 0,
+        || (!transparent && !webgl_blend_factors(command, blend != 0,
                                 &state->source_factor,
-                                &state->destination_factor)) return false;
+                                &state->destination_factor))) return false;
+    state->transparent = transparent;
+    if (transparent && blend != 0) {
+        state->source_factor = webgl_wire_i32(command, 31u);
+        state->destination_factor = webgl_wire_i32(command, 32u);
+        if (!webgl_software_blend_factor_valid(state->source_factor, true)
+            || !webgl_software_blend_factor_valid(state->destination_factor, false))
+            return false;
+    }
     state->blend = blend;
     state->depth = depth != 0;
     state->cull = cull != 0;
@@ -2078,34 +2162,149 @@ static bool webgl_raster_state_decode(const uint8_t *command,
     return true;
 }
 
+#define WEBGL_NEAREST 0x2600
+#define WEBGL_TEXEL_ONE 65536
+
+static inline unsigned webgl_texel_channel(const uint8_t *pixel,
+                                            unsigned channel, bool premultiply)
+{
+    unsigned value = pixel[channel];
+    return premultiply && channel != 3u
+        ? tilefinch_div255_u16(value * pixel[3] + 127u) : value;
+}
+
+static inline int webgl_texel_address(int index, int size, bool repeat)
+{
+    if (index < 0) return repeat ? size - 1 : 0;
+    if (index >= size) return repeat ? 0 : size - 1;
+    return index;
+}
+
+/* Coordinates in Q16 texels, shared by the scalar and affine span paths.
+   The fractional weights have eight bits and are rounded once after both
+   axes. For a borrowed premultiplied bitmap, premultiply each tap, not
+   the interpolated result (which would fringe across transparent edges). */
+static void webgl_sample_linear(const WebglTexture *texture,
+                                 const uint8_t *bytes, int u, int v,
+                                 uint8_t output[4])
+{
+    u -= WEBGL_TEXEL_ONE / 2;
+    v -= WEBGL_TEXEL_ONE / 2;
+    int x = u < 0 ? -1 : u / WEBGL_TEXEL_ONE;
+    int y = v < 0 ? -1 : v / WEBGL_TEXEL_ONE;
+    unsigned wx = (unsigned)(u - x * WEBGL_TEXEL_ONE + 128) >> 8;
+    unsigned wy = (unsigned)(v - y * WEBGL_TEXEL_ONE + 128) >> 8;
+    int x1 = webgl_texel_address(x + 1, texture->width, texture->repeat_s);
+    int y1 = webgl_texel_address(y + 1, texture->height, texture->repeat_t);
+    x = webgl_texel_address(x, texture->width, texture->repeat_s);
+    y = webgl_texel_address(y, texture->height, texture->repeat_t);
+    size_t stride = (size_t)texture->width * 4u;
+    const uint8_t *row = bytes + (size_t)y * stride;
+    const uint8_t *next = bytes + (size_t)y1 * stride;
+    const uint8_t *a = row + (size_t)x * 4u, *b = row + (size_t)x1 * 4u;
+    const uint8_t *c = next + (size_t)x * 4u, *d = next + (size_t)x1 * 4u;
+    bool premultiply = texture->premultiply_on_sample;
+    for (unsigned k = 0u; k < 4u; k++) {
+        unsigned top = webgl_texel_channel(a, k, premultiply) * (256u - wx)
+            + webgl_texel_channel(b, k, premultiply) * wx;
+        unsigned bottom = webgl_texel_channel(c, k, premultiply) * (256u - wx)
+            + webgl_texel_channel(d, k, premultiply) * wx;
+        output[k] = (uint8_t)((top * (256u - wy) + bottom * wy + 32768u) >> 16);
+    }
+}
+
 static void webgl_sample_texture(const WebglTexture *texture,
                                  const WebglSource *sources,
-                                 float u, float v, uint8_t output[4])
+                                 float u, float v, bool linear, uint8_t output[4])
 {
     if (texture == NULL) {
         memset(output, 255, 4u);
         return;
     }
     if (texture->repeat_s) u -= floorf(u);
-    else u = fmaxf(0.0f, fminf(1.0f, u));
     if (texture->repeat_t) v -= floorf(v);
-    else v = fmaxf(0.0f, fminf(1.0f, v));
+    u = webgl_clamp_unsigned(u, 1.0f);
+    v = webgl_clamp_unsigned(v, 1.0f);
     /* Row 0 of the uploaded data is v = 0, as in WebGL (UNPACK_FLIP_Y is
        applied at upload). Sampling (1 - v) drew every texture upside down;
        Chromium and the PSP GE path both sample v directly. */
-    int x = (int) floorf(u * (float) texture->width);
-    int y = (int) floorf(v * (float) texture->height);
+    /* Both coordinates are now nonnegative, so truncation is floor. */
+    int x = (int) (u * (float) texture->width);
+    int y = (int) (v * (float) texture->height);
+    if (linear) {
+        webgl_sample_linear(texture, sources[texture->source].bytes,
+            (int)(u * (float)(texture->width * WEBGL_TEXEL_ONE) + 0.5f),
+            (int)(v * (float)(texture->height * WEBGL_TEXEL_ONE) + 0.5f),
+            output);
+        return;
+    }
     if (x >= texture->width) x = texture->width - 1;
     if (y >= texture->height) y = texture->height - 1;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
     size_t at = ((size_t) y * (size_t) texture->width + (size_t) x) * 4u;
-    memcpy(output, sources[texture->source].bytes + at, 4u);
+    const uint8_t *pixel = sources[texture->source].bytes + at;
+    for (unsigned c = 0; c < 4u; c++) output[c] = pixel[c];
+    if (texture->premultiply_on_sample && output[3] != 255u)
+        for (unsigned c = 0; c < 3u; c++)
+            output[c] = (uint8_t)((output[c] * output[3] + 127u) / 255u);
 }
 
 static bool webgl_depth_test_write(uint16_t *depth, int width, int height,
                                    int x, int y, float value, bool write,
                                    const WebglRasterState *state);
+
+static bool webgl_stencil_compare(unsigned func, unsigned reference,
+                                   unsigned retained)
+{
+    switch (func) {
+        case 0: return false;
+        case 1: return reference < retained;
+        case 2: return reference == retained;
+        case 3: return reference <= retained;
+        case 4: return reference > retained;
+        case 5: return reference != retained;
+        case 6: return reference >= retained;
+        default: return true;
+    }
+}
+
+/* Pick the face before winding normalization. Lines and points always use
+   the front state. Neither a stencil fail nor a depth fail writes color. */
+static bool webgl_fragment_test(uint16_t *depth, int width, int height,
+    int x, int y, float z, bool write, bool front, const WebglRasterState *state)
+{
+    if (state->stencil == NULL)
+        return webgl_depth_test_write(
+            depth, width, height, x, y, z, write && state->depth_write, state);
+    if (x < 0 || y < 0 || x >= width || y >= height) return false;
+    size_t at = (size_t) y * (size_t) width + (size_t) x;
+    unsigned face = front ? 0u : 1u;
+    unsigned packed = state->stencil_face[face];
+    unsigned masks = state->stencil_masks[face];
+    unsigned ref = masks & 255u, compare = (masks >> 8) & 255u;
+    unsigned write_mask = masks >> 16;
+    unsigned old = state->stencil[at];
+    bool passes_stencil = webgl_stencil_compare(
+        packed & 7u, ref & compare, old & compare);
+    bool passes_depth = passes_stencil && webgl_depth_test_write(
+        depth, width, height, x, y, z, write && state->depth_write, state);
+    if (write && write_mask != 0u) {
+        unsigned shift = !passes_stencil ? 3u : passes_depth ? 9u : 6u;
+        unsigned value = old;
+        switch ((packed >> shift) & 7u) {
+            case 1: value = 0; break;
+            case 2: value = ref; break;
+            case 3: if (old < 255u) value++; break;
+            case 4: if (old > 0u) value--; break;
+            case 5: value = ~old; break;
+            case 6: value++; break;
+            case 7: value--; break;
+            default: break;
+        }
+        state->stencil[at] = (uint8_t)
+            ((old & ~write_mask) | (value & write_mask));
+    }
+    return passes_depth;
+}
 
 /* Triangle setup is in 1/16-pixel fixed point with exact integer edge
    functions and the top-left fill rule. Triangles that share an edge share
@@ -2146,6 +2345,35 @@ static int64_t webgl_floor_div(int64_t value, int64_t divisor)
     int64_t quotient = value / divisor;
     return quotient - (value % divisor != 0 && value < 0 ? 1 : 0);
 }
+
+static bool webgl_unit_white(const WebglVertex *vertex)
+{
+    return vertex->inverse_w == 1.0f && vertex->red == 255.0f
+        && vertex->green == 255.0f && vertex->blue == 255.0f
+        && vertex->alpha == 255.0f;
+}
+
+typedef struct {
+    float du_dx, dv_dx, dq_dx;
+    float du_dy, dv_dy, dq_dy;
+} WebglTextureGradient;
+
+static bool webgl_texture_linear(const WebglTexture *texture,
+    const WebglTextureGradient *g, float u, float v, float q)
+{
+    /* Norm of the larger texel-space derivative, compared to one texel.
+       For perspective divide the homogeneous derivative by q after
+       subtracting the change in reciprocal W (quotient rule). */
+    float ux = (g->du_dx - u * g->dq_dx) * (float) texture->width;
+    float vx = (g->dv_dx - v * g->dq_dx) * (float) texture->height;
+    float uy = (g->du_dy - u * g->dq_dy) * (float) texture->width;
+    float vy = (g->dv_dy - v * g->dq_dy) * (float) texture->height;
+    bool minify = ux * ux + vx * vx > q * q || uy * uy + vy * vy > q * q;
+    return (minify ? texture->minimum_filter : texture->magnification_filter)
+        != WEBGL_NEAREST;
+}
+
+#include "webgl_affine_span.inc"
 
 static bool webgl_raster_triangle(uint8_t *surface, int width, int height,
                                   uint16_t *depth,
@@ -2213,7 +2441,44 @@ static bool webgl_raster_triangle(uint8_t *surface, int width, int height,
     webgl_edge_setup(&edges[0], bx, by, cx, cy, origin_x, origin_y);
     webgl_edge_setup(&edges[1], cx, cy, ax, ay, origin_x, origin_y);
     webgl_edge_setup(&edges[2], ax, ay, bx, by, origin_x, origin_y);
-    float inverse_area = 1.0f / (float) area;
+    bool narrow_area = area <= INT32_MAX;
+    float inverse_area = 1.0f / (narrow_area ? (float) (int32_t) area : (float) area);
+    bool white_over = !antialias && state->premultiplied_over && webgl_unit_white(a)
+        && webgl_unit_white(b) && webgl_unit_white(c);
+    bool byte_over = white_over && state->material == NULL;
+    /* A vertex program or texture transform is already baked into the
+       decoded vertices. Only these terms need the full fragment shader. */
+    uint32_t material_flags = state->material == NULL ? 0u : state->material->flags;
+    bool fragment_terms = (material_flags & (WEBGL_MATERIAL_SPECULAR
+        | WEBGL_MATERIAL_FOG | WEBGL_MATERIAL_ALPHA_TEST)) != 0u;
+    bool linear = texture != NULL && texture->magnification_filter != WEBGL_NEAREST;
+    bool varying_filter = false;
+    WebglTextureGradient gradient = {0};
+    if (texture != NULL && texture->minimum_filter != texture->magnification_filter) {
+        const WebglVertex *vertices[] = {a, b, c};
+        for (unsigned k = 0; k < 3u; k++) {
+            const WebglVertex *vertex = vertices[k];
+            float dx = (float)edges[k].step_x * inverse_area * vertex->inverse_w;
+            float dy = (float)edges[k].step_y * inverse_area * vertex->inverse_w;
+            gradient.du_dx += dx * vertex->u;
+            gradient.dv_dx += dx * vertex->v;
+            gradient.dq_dx += dx;
+            gradient.du_dy += dy * vertex->u;
+            gradient.dv_dy += dy * vertex->v;
+            gradient.dq_dy += dy;
+        }
+        if (a->inverse_w == b->inverse_w && a->inverse_w == c->inverse_w) {
+            gradient.dq_dx = gradient.dq_dy = 0.0f;
+            linear = webgl_texture_linear(texture, &gradient, 0.0f, 0.0f,
+                                           a->inverse_w);
+        } else varying_filter = true;
+    }
+    if (white_over && !fragment_terms && narrow_area
+        && webgl_raster_affine_span(surface, width, (int)left, (int)top,
+                (int)right, (int)bottom, a, b, c, edges, (int32_t)area,
+                inverse_area, state, texture, sources, linear)) {
+        return true;
+    }
     for (int y = (int) top; y < (int) bottom; y++) {
         int64_t ea = edges[0].row, eb = edges[1].row, ec = edges[2].row;
         for (int x = (int) left; x < (int) right; x++,
@@ -2230,9 +2495,11 @@ static bool webgl_raster_triangle(uint8_t *surface, int width, int height,
             bool centre = ea + edges[0].bias >= 0
                 && eb + edges[1].bias >= 0 && ec + edges[2].bias >= 0;
             if (centre) {
-                wa = (float) ea * inverse_area;
-                wb = (float) eb * inverse_area;
-                wc = (float) ec * inverse_area;
+                /* Inside the triangle the three nonnegative edges sum to
+                   area. Allegrex converts 32-bit integers in hardware. */
+                wa = (narrow_area ? (float) (int32_t) ea : (float) ea) * inverse_area;
+                wb = (narrow_area ? (float) (int32_t) eb : (float) eb) * inverse_area;
+                wc = (narrow_area ? (float) (int32_t) ec : (float) ec) * inverse_area;
             } else {
                 if (!antialias) continue;
                 int64_t sum_a = 0, sum_b = 0, sum_c = 0;
@@ -2260,10 +2527,17 @@ static bool webgl_raster_triangle(uint8_t *surface, int width, int height,
             float pb = wb * b->inverse_w / perspective_sum;
             float pc = wc * c->inverse_w / perspective_sum;
             uint8_t sample[4];
+            if (state->material == NULL && (state->stencil != NULL || state->depth)
+                && !webgl_fragment_test(depth, width, height, x, y,
+                    wa * a->z + wb * b->z + wc * c->z, centre, front, state))
+                continue;
+            float u = pa * a->u + pb * b->u + pc * c->u;
+            float v = pa * a->v + pb * b->v + pc * c->v;
+            bool use_linear = varying_filter
+                ? webgl_texture_linear(texture, &gradient, u, v, perspective_sum)
+                : linear;
+            webgl_sample_texture(texture, sources, u, v, use_linear, sample);
             if (state->material != NULL) {
-                webgl_sample_texture(texture, sources,
-                    pa * a->u + pb * b->u + pc * c->u,
-                    pa * a->v + pb * b->v + pc * c->v, sample);
                 float shaded[4] = {
                     (pa * a->red + pb * b->red + pc * c->red) * sample[0] / 255.0f,
                     (pa * a->green + pb * b->green + pc * c->green) * sample[1] / 255.0f,
@@ -2275,21 +2549,23 @@ static bool webgl_raster_triangle(uint8_t *surface, int width, int height,
                         + pc * c->specular[k];
                 if (!webgl_material_shade(state->material, specular,
                         pa * a->fog + pb * b->fog + pc * c->fog, shaded)
-                    || !webgl_depth_test_write(
+                    || !webgl_fragment_test(
                         depth, width, height, x, y,
-                        wa * a->z + wb * b->z + wc * c->z, centre, state))
+                        wa * a->z + wb * b->z + wc * c->z, centre, front, state))
                     continue;
                 webgl_pixel_coverage(surface, width, height, x, y,
                     shaded[0], shaded[1], shaded[2], shaded[3], state, coverage);
                 continue;
             }
-            if (!webgl_depth_test_write(
-                    depth, width, height, x, y,
-                    wa * a->z + wb * b->z + wc * c->z, centre, state))
+            if (byte_over) {
+                /* The unit-W white interpolation only contributed rounding
+                   noise. An 8-bit source-over result has denominator 255,
+                   at least 1/510 away from a half-integer; the float error
+                   of these normalized weights is less than that. */
+                uint8_t *dst = surface + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+                webgl_white_over(dst, sample, state->transparent);
                 continue;
-            webgl_sample_texture(texture, sources,
-                pa * a->u + pb * b->u + pc * c->u,
-                pa * a->v + pb * b->v + pc * c->v, sample);
+            }
             webgl_pixel_coverage(surface, width, height, x, y,
                 (pa * a->red + pb * b->red + pc * c->red) * sample[0] / 255.0f,
                 (pa * a->green + pb * b->green + pc * c->green) * sample[1] / 255.0f,
@@ -2449,12 +2725,12 @@ static bool webgl_raster_line(uint8_t *surface, uint16_t *depth,
         if (!webgl_material_shade(state->material, specular,
                                   left * a->fog + right * b->fog, shaded))
             continue;
-        if (!webgl_depth_test_write(
+        if (!webgl_fragment_test(
                 depth, width, height, x, y,
-                (1.0f - ratio) * a->z + ratio * b->z, true, state)) continue;
-        webgl_pixel(surface, width, height, x, y,
-                    shaded[0], shaded[1], shaded[2], shaded[3], state->blend,
-                    state->source_factor, state->destination_factor);
+                (1.0f - ratio) * a->z + ratio * b->z, true, true, state))
+            continue;
+        webgl_raster_pixel(surface, width, height, x, y,
+                           shaded[0], shaded[1], shaded[2], shaded[3], state);
     }
     return true;
 }
@@ -2482,9 +2758,20 @@ static bool webgl_raster_point(uint8_t *surface, uint16_t *depth,
         return false;
     *work += (size_t) extent * (size_t) extent;
     bool coord = (material->flags & WEBGL_MATERIAL_POINT_COORD) != 0u;
+    bool linear = texture != NULL && texture->magnification_filter != WEBGL_NEAREST;
+    if (coord && texture != NULL
+        && texture->minimum_filter != texture->magnification_filter) {
+        WebglTextureGradient gradient = {.du_dx = 1.0f, .dv_dy = 1.0f};
+        if ((material->flags & WEBGL_MATERIAL_TEXTURE_TRANSFORM) != 0u) {
+            const float *m = material->texture_transform;
+            gradient.du_dx = m[0]; gradient.dv_dx = m[3];
+            gradient.du_dy = m[1]; gradient.dv_dy = m[4];
+        }
+        linear = webgl_texture_linear(texture, &gradient, 0.0f, 0.0f, size);
+    }
     uint8_t point_sample[4] = {255, 255, 255, 255};
     if (!coord) webgl_sample_texture(texture, sources, point->u, point->v,
-                                     point_sample);
+                                     linear, point_sample);
     for (int y = y0; y < y0 + extent; y++) {
         for (int x = x0; x < x0 + extent; x++) {
             if (x < 0 || y < 0 || x >= width || y >= height
@@ -2502,7 +2789,7 @@ static bool webgl_raster_point(uint8_t *surface, uint16_t *depth,
                     u = m[0] * s + m[1] * t + m[2];
                     v = m[3] * s + m[4] * t + m[5];
                 }
-                webgl_sample_texture(texture, sources, u, v, sample);
+                webgl_sample_texture(texture, sources, u, v, linear, sample);
             }
             float shaded[4] = {
                 point->red * sample[0] / 255.0f,
@@ -2512,11 +2799,10 @@ static bool webgl_raster_point(uint8_t *surface, uint16_t *depth,
             };
             if (!webgl_material_shade(material, point->specular, point->fog,
                                       shaded)
-                || !webgl_depth_test_write(depth, width, height, x, y,
-                                           point->z, true, state)) continue;
-            webgl_pixel(surface, width, height, x, y, shaded[0], shaded[1],
-                        shaded[2], shaded[3], state->blend,
-                        state->source_factor, state->destination_factor);
+                || !webgl_fragment_test(depth, width, height, x, y,
+                                        point->z, true, true, state)) continue;
+            webgl_raster_pixel(surface, width, height, x, y,
+                               shaded[0], shaded[1], shaded[2], shaded[3], state);
         }
     }
     return true;
@@ -2534,18 +2820,28 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
                                   const WebglTexture *textures,
                                   size_t texture_count, bool antialias,
                                   const uint8_t *materials,
-                                  size_t material_count)
+                                  size_t material_count, uint8_t *stencil,
+                                  const uint8_t *stencil_packets, bool transparent,
+                                  size_t maximum_draw_vertices)
 {
     size_t work = 0;
-    WebglVertex *decoded = budget_malloc_category(
-        budget, BUDGET_CATEGORY_RENDER,
-        WEBGL_VERTEX_LIMIT * sizeof(*decoded));
-    if (decoded == NULL) return false;
+    WebglVertex *decoded = NULL;
+    if (maximum_draw_vertices != 0u) {
+        decoded = budget_malloc_category(budget, BUDGET_CATEGORY_RENDER,
+            maximum_draw_vertices * sizeof(*decoded));
+        if (decoded == NULL) return false;
+    }
     bool rendered = true;
     for (size_t command_index = 0; command_index < command_count;
          command_index++) {
         const uint8_t *command = commands
             + command_index * WEBGL_COMMAND_WORDS * sizeof(uint32_t);
+        const uint8_t *packet = stencil_packets == NULL ? NULL
+            : stencil_packets + command_index * WEBGL_STENCIL_WORDS
+              * sizeof(uint32_t);
+        uint32_t state = packet == NULL ? 0x3eu : webgl_wire_u32(packet, 0u);
+        unsigned color_mask = (state >> 1) & (transparent ? 15u : 7u);
+        bool depth_write = (state & 32u) != 0u;
         int kind = 0;
         if (!webgl_integer_in_range(webgl_wire_i32(command, 0u), 0, 1, &kind))
             { rendered = false; break; }
@@ -2557,7 +2853,7 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
                 || !webgl_scissor_decode(command, height, &scissor)) {
                 rendered = false; break;
             }
-            if ((mask & WEBGL_COLOR_BUFFER_BIT) != 0) {
+            if ((mask & WEBGL_COLOR_BUFFER_BIT) != 0 && color_mask != 0u) {
                 uint8_t color[4];
                 for (int component = 0; component < 4; component++) {
                     float raw = webgl_wire_float(
@@ -2565,24 +2861,36 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
                     if (!isfinite(raw)) { rendered = false; break; }
                     color[component] = webgl_color_byte((float) raw);
                 }
-                color[3] = 255u;
+                if (!transparent) color[3] = 255u;
                 if (!rendered) break;
                 if ((size_t) width * (size_t) height
                     > WEBGL_RASTER_WORK_LIMIT - work) {
                     budget_free(budget, decoded); return true;
                 }
                 work += (size_t) width * (size_t) height;
-                for (int y = 0; y < height; y++) {
-                    for (int x = 0; x < width; x++) {
-                        if (!webgl_scissor_contains(&scissor, x, y))
-                            continue;
-                        memcpy(surface + ((size_t) y * (size_t) width
-                                          + (size_t) x) * 4u,
-                               color, sizeof(color));
+                if (!scissor.enabled && color_mask == (transparent ? 15u : 7u)
+                    && color[0] == color[1] && color[0] == color[2] && color[0] == color[3]) {
+                    memset(surface, color[0], (size_t)width * (size_t)height * 4u);
+                } else {
+                    for (int y = 0; y < height; y++) {
+                        for (int x = 0; x < width; x++) {
+                            if (!webgl_scissor_contains(&scissor, x, y))
+                                continue;
+                            uint8_t *pixel = surface + ((size_t) y * (size_t) width
+                                                        + (size_t) x) * 4u;
+                            if (color_mask == (transparent ? 15u : 7u))
+                                memcpy(pixel, color, sizeof(color));
+                            else {
+                                for (unsigned c = 0; c < 4u; c++)
+                                    if (color_mask & (1u << c)) pixel[c] = color[c];
+                                if (!transparent) pixel[3] = 255u;
+                            }
+                        }
                     }
                 }
             }
-            if ((mask & WEBGL_DEPTH_BUFFER_BIT) != 0 && depth != NULL) {
+            if ((mask & WEBGL_DEPTH_BUFFER_BIT) != 0 && depth != NULL
+                && depth_write) {
                 float raw = webgl_wire_float(command, 6u);
                 if (!isfinite(raw)) { rendered = false; break; }
                 uint16_t value = raw <= 0.0f ? UINT16_MAX : raw >= 1.0f ? 0u
@@ -2592,10 +2900,36 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
                     budget_free(budget, decoded); return true;
                 }
                 work += (size_t) width * (size_t) height;
-                for (int y = 0; y < height; y++) {
-                    for (int x = 0; x < width; x++) {
-                        if (webgl_scissor_contains(&scissor, x, y))
-                            depth[(size_t) y * (size_t) width + (size_t) x] = value;
+                if (!scissor.enabled && (value == 0u || value == UINT16_MAX)) {
+                    memset(depth, (int)(value & 255u), (size_t)width * (size_t)height * sizeof(*depth));
+                } else {
+                    for (int y = 0; y < height; y++) {
+                        for (int x = 0; x < width; x++) {
+                            if (webgl_scissor_contains(&scissor, x, y))
+                                depth[(size_t) y * (size_t) width + (size_t) x] = value;
+                        }
+                    }
+                }
+            }
+            if ((mask & WEBGL_STENCIL_BUFFER_BIT) != 0 && stencil != NULL) {
+                unsigned write_mask = (webgl_wire_u32(packet, 2u) >> 16) & 255u;
+                unsigned clear = ((state >> 8) & 255u) & write_mask;
+                size_t pixels = (size_t) width * (size_t) height;
+                if (write_mask != 0u) {
+                    if (pixels > WEBGL_RASTER_WORK_LIMIT - work) {
+                        budget_free(budget, decoded); return true;
+                    }
+                    work += pixels;
+                    if (write_mask == 255u && !scissor.enabled)
+                        memset(stencil, (int) clear, pixels);
+                    else for (int y = 0; y < height; y++) {
+                        for (int x = 0; x < width; x++) {
+                            if (!webgl_scissor_contains(&scissor, x, y))
+                                continue;
+                            uint8_t *pixel = stencil
+                                + (size_t) y * (size_t) width + (size_t) x;
+                            *pixel = (uint8_t) ((*pixel & ~write_mask) | clear);
+                        }
                     }
                 }
             }
@@ -2605,7 +2939,7 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
         if (!webgl_integer_in_range(webgl_wire_i32(command, 1u), WEBGL_POINTS,
                                   WEBGL_TRIANGLE_FAN, &mode)
             || !webgl_integer_in_range(webgl_wire_i32(command, 3u), 0,
-                                     WEBGL_VERTEX_LIMIT, &count)
+                                     (int) maximum_draw_vertices, &count)
             || !webgl_integer_in_range(webgl_wire_i32(command, 26u), -1,
                                      (int) texture_count - 1,
                                      &texture_index)) { rendered = false; break; }
@@ -2615,7 +2949,7 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
         bool material_present = false;
         if (!webgl_decode_draw(command, sources, source_count,
                                width, height, &base_draw)
-            || !webgl_raster_state_decode(command, height, &raster_state)
+            || !webgl_raster_state_decode(command, height, &raster_state, transparent)
             || !webgl_material_decode(command, command_index, materials,
                                       material_count, sources, source_count,
                                       &material, &material_present)) {
@@ -2625,6 +2959,40 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
         if (material_present
             && !webgl_program_bounded(&material, count,
                                       base_draw.instance_count)) continue;
+        raster_state.color_mask = color_mask;
+        raster_state.depth_write = depth_write;
+        if (transparent && raster_state.blend != WEBGL_BLEND_OFF) {
+            raster_state.alpha_blend = (state >> 16) & 7u;
+            raster_state.alpha_source = webgl_wire_i32(packet, 5u);
+            raster_state.alpha_destination = webgl_wire_i32(packet, 6u);
+            if (raster_state.alpha_blend < WEBGL_BLEND_ADD
+                || raster_state.alpha_blend > WEBGL_BLEND_REVERSE_SUBTRACT
+                || !webgl_software_blend_factor_valid(raster_state.alpha_source, true)
+                || !webgl_software_blend_factor_valid(raster_state.alpha_destination, false)) {
+                rendered = false;
+                break;
+            }
+        }
+        raster_state.premultiplied_over = color_mask == (transparent ? 15u : 7u)
+            && raster_state.blend == WEBGL_BLEND_ADD
+            && raster_state.source_factor == WEBGL_ONE
+            && raster_state.destination_factor == WEBGL_ONE_MINUS_SRC_ALPHA
+            && (!transparent || (raster_state.alpha_blend == WEBGL_BLEND_ADD
+                && raster_state.alpha_source == WEBGL_ONE
+                && raster_state.alpha_destination == WEBGL_ONE_MINUS_SRC_ALPHA));
+        if (packet != NULL && (state & 1u) != 0u) {
+            if (!webgl_integer_in_range(webgl_wire_i32(command, 34u),
+                                        0x0900, 0x0901,
+                                        &raster_state.front_face)) {
+                rendered = false;
+                break;
+            }
+            raster_state.stencil = stencil;
+            raster_state.stencil_face[0] = webgl_wire_u32(packet, 1u);
+            raster_state.stencil_face[1] = webgl_wire_u32(packet, 3u);
+            raster_state.stencil_masks[0] = webgl_wire_u32(packet, 2u) & 0xffffffu;
+            raster_state.stencil_masks[1] = webgl_wire_u32(packet, 4u) & 0xffffffu;
+        }
         if (material_present) {
             base_draw.material = &material;
             raster_state.material = &material;
@@ -2672,15 +3040,13 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
                 int pixel_y = (int) decoded[i].y;
                 if (!webgl_scissor_contains(
                         &raster_state.scissor, pixel_x, pixel_y)) continue;
-                if (!webgl_depth_test_write(
+                if (!webgl_fragment_test(
                         depth, width, height, pixel_x, pixel_y,
-                        decoded[i].z, true, &raster_state)) continue;
-                webgl_pixel(
+                        decoded[i].z, true, true, &raster_state)) continue;
+                webgl_raster_pixel(
                     surface, width, height, pixel_x, pixel_y,
                     decoded[i].red, decoded[i].green,
-                    decoded[i].blue, decoded[i].alpha, raster_state.blend,
-                    raster_state.source_factor,
-                    raster_state.destination_factor);
+                    decoded[i].blue, decoded[i].alpha, &raster_state);
             }
             } else if (mode == WEBGL_LINES || mode == WEBGL_LINE_STRIP
                        || mode == WEBGL_LINE_LOOP) {
@@ -5308,6 +5674,52 @@ JSValue js_webgl_index_maximum(JSContext *context, JSValueConst this_value,
     return JS_NewInt32(context, (int32_t) maximum);
 }
 
+/* Convert one packed RGBA upload. For ImageBitmap, the caller passes its
+   private writable copy as both views and keeps bitmap rounding. The
+   ordinary upload truncates in a separate snapshot. */
+JSValue js_webgl_premultiply_upload(JSContext *context, JSValueConst this_value,
+                                   int argc, JSValueConst *argv)
+{
+    (void)this_value;
+    if (argc < 2) return JS_FALSE;
+    bool bitmap = argc >= 3 && JS_IsBool(argv[2]) && JS_ToBool(context, argv[2]);
+    const uint8_t *input = NULL, *output = NULL;
+    size_t input_length = 0, bytes = 0;
+    JSValue input_buffer = JS_UNDEFINED, output_buffer = JS_UNDEFINED;
+    WebglJsReadResult read = webgl_typed_values(
+        context, argv[1], 1u, &output, &bytes, &output_buffer);
+    if (read != WEBGL_JS_READ_OK)
+        return read == WEBGL_JS_READ_EXCEPTION ? JS_EXCEPTION : JS_FALSE;
+    if (bytes == 0u || (bytes & 3u) != 0u || bytes > 4u * 1024u * 1024u) {
+        JS_FreeValue(context, output_buffer);
+        return JS_FALSE;
+    }
+    read = webgl_typed_values(
+        context, argv[0], 1u, &input, &input_length, &input_buffer);
+    bool valid = read == WEBGL_JS_READ_OK && input_length >= bytes;
+    /* Only allow identical, in-place bitmap views, never partial overlap. */
+    if (valid) {
+        uintptr_t from = (uintptr_t)input, to = (uintptr_t)output;
+        valid = from == to ? bitmap && bytes == input_length
+            : from < to ? to - from >= bytes : from - to >= bytes;
+    }
+    if (valid) {
+        uint8_t *dest = (uint8_t *)output;
+        unsigned bias = bitmap ? 127u : 0u;
+        for (size_t i = 0; i < bytes; i += 4u) {
+            unsigned alpha = input[i + 3u];
+            if (input == output && alpha == 255u) continue;
+            dest[i] = (uint8_t)tilefinch_div255_u16(input[i] * alpha + bias);
+            dest[i + 1u] = (uint8_t)tilefinch_div255_u16(input[i + 1u] * alpha + bias);
+            dest[i + 2u] = (uint8_t)tilefinch_div255_u16(input[i + 2u] * alpha + bias);
+            dest[i + 3u] = (uint8_t)alpha;
+        }
+    }
+    if (read == WEBGL_JS_READ_OK) JS_FreeValue(context, input_buffer);
+    JS_FreeValue(context, output_buffer);
+    return read == WEBGL_JS_READ_EXCEPTION ? JS_EXCEPTION : JS_NewBool(context, valid);
+}
+
 JSValue js_webgl_finite_float32(JSContext *context,
                                 JSValueConst this_value,
                                 int argc, JSValueConst *argv)
@@ -5442,9 +5854,10 @@ JSValue js_webgl_render(JSContext *context, JSValueConst this_value,
         && JS_ToBool(context, argv[7]) > 0;
     /* More of this frame follows in the same task (webgl.js _flush). */
     bool frame_open = argc >= 10 && JS_ToBool(context, argv[9]) > 0;
-#if !defined(__PSP__)
-    (void) preserve_drawing_buffer;
-#endif
+    bool reset_drawing_buffer = argc >= 12 && JS_ToBool(context, argv[11]) > 0;
+    int32_t alpha_mode = 0;
+    if (argc >= 13 && JS_ToInt32(context, &alpha_mode, argv[12]) < 0)
+        return JS_EXCEPTION;
     /* The source list is the last author-visible read: every raw buffer
        pointer below is resolved after it and used without calling back into
        JavaScript, so a getter cannot detach a buffer still in use. */
@@ -5533,11 +5946,32 @@ JSValue js_webgl_render(JSContext *context, JSValueConst this_value,
         return JS_NewInt32(context, 0);
     }
     texture_values += WEBGL_WIRE_HEADER_WORDS * sizeof(uint32_t);
+    const uint8_t *stencil_packets = NULL;
+    size_t stencil_word_count = 0;
+    JSValue stencil_buffer = JS_UNDEFINED;
+    if (argc >= 11 && !JS_IsNull(argv[10]) && !JS_IsUndefined(argv[10])) {
+        WebglJsReadResult stencil_read = webgl_typed_values(
+            context, argv[10], sizeof(uint32_t), &stencil_packets,
+            &stencil_word_count, &stencil_buffer);
+        if (stencil_read != WEBGL_JS_READ_OK
+            || (stencil_word_count != command_count * WEBGL_STENCIL_WORDS
+                && stencil_word_count != WEBGL_COMMAND_LIMIT * WEBGL_STENCIL_WORDS)) {
+            JS_FreeValue(context, stencil_buffer);
+            JS_FreeValue(context, texture_buffer);
+            JS_FreeValue(context, material_buffer);
+            webgl_sources_release(context, sources, source_count);
+            JS_FreeValue(context, command_buffer);
+            return stencil_read == WEBGL_JS_READ_EXCEPTION
+                ? JS_EXCEPTION : JS_NewInt32(context, 0);
+        }
+    }
+    if (stencil_packets == NULL || (alpha_mode != 1 && alpha_mode != 2))
+        alpha_mode = 0;
     WebglTexture textures[WEBGL_TEXTURE_LIMIT];
     bool valid = webgl_textures_read(
         texture_values, texture_count * WEBGL_TEXTURE_WORDS,
         sources, source_count,
-        textures, &texture_count);
+        textures, &texture_count, stencil_packets != NULL);
     /* Resolve only after every potentially coercive JavaScript operation. */
     lxb_dom_node_t *node = valid ? webgl_resolve_canvas(bridge, handle) : NULL;
     uint8_t *surface = NULL;
@@ -5549,6 +5983,12 @@ JSValue js_webgl_render(JSContext *context, JSValueConst this_value,
               bridge->canvas_2d.maximum_publication_bytes);
     bool rendered = prepared != IMAGE_CANVAS_COMMIT_REFUSED && surface != NULL;
     bool needs_depth = false;
+    size_t maximum_draw_vertices = 0u;
+#if defined(__PSP__)
+    bool software = stencil_packets != NULL;
+#else
+    bool software = true;
+#endif
     for (size_t i = 0; rendered && i < command_count; i++) {
         const uint8_t *command = command_values
             + i * WEBGL_COMMAND_WORDS * sizeof(uint32_t);
@@ -5561,45 +6001,80 @@ JSValue js_webgl_render(JSContext *context, JSValueConst this_value,
                                     0, INT_MAX, &mask)
             && (mask & WEBGL_DEPTH_BUFFER_BIT) != 0;
         if (draw || clear) needs_depth = true;
+        if (software && webgl_wire_i32(command, 0u) == 1) {
+            int32_t count = webgl_wire_i32(command, 3u);
+            if (count < 0 || (uint32_t) count > WEBGL_VERTEX_LIMIT) {
+                rendered = false;
+                break;
+            }
+            if ((size_t) count > maximum_draw_vertices)
+                maximum_draw_vertices = (size_t) count;
+        }
     }
     uint16_t *depth = NULL;
-    if (rendered && needs_depth) rendered = images_prepare_canvas_depth(
-        bridge->images, bridge->budget, node, width, height, &depth);
+    uint8_t *stencil = NULL;
+    bool previously_painted = rendered && stencil_packets != NULL
+        && images_canvas_webgl_begin(bridge->images, node,
+                                     !preserve_drawing_buffer);
+    bool discard_stencil_frame = stencil_packets != NULL
+        && (reset_drawing_buffer || previously_painted
+            || prepared == IMAGE_CANVAS_COMMIT_CREATED
+            || prepared == IMAGE_CANVAS_COMMIT_RESIZED);
+    if (rendered && (needs_depth || stencil_packets != NULL))
+        rendered = images_prepare_canvas_attachments(
+            bridge->images, bridge->budget, node, width, height,
+            needs_depth ? &depth : NULL,
+            stencil_packets != NULL ? &stencil : NULL, discard_stencil_frame);
     /* Before the drawing buffer takes part of a frame: painters keep
        showing the last complete one until the frame's last flush. */
     if (rendered && frame_open)
         images_canvas_frame_hold(bridge->images, bridge->budget, node);
     if (rendered) {
 #if defined(__PSP__)
-        bool native_authoritative = false;
-        rendered = webgl_render_ge(
-            bridge, handle, surface, depth, width, height, command_values,
-            command_count, sources, source_count,
-            textures, texture_count, antialias, preserve_drawing_buffer,
-            material_values, material_count, &native_authoritative);
-        if (rendered && native_authoritative) {
-            void *edram = sceGeEdramGetAddr();
-            rendered = edram != NULL && images_set_canvas_native_surface(
-                bridge->images, node,
-                (const uint8_t *) edram + WEBGL_GE_COLOR_OFFSET,
-                PSP_DISPLAY_STRIDE * 4u,
-                psp_display_edram_content_epoch());
-        }
-#else
-        rendered = webgl_render_software(
-            bridge->budget, surface, depth, width, height, command_values,
-            command_count, sources, source_count,
-            textures, texture_count, antialias,
-            material_values, material_count);
+        if (stencil == NULL) {
+            bool native_authoritative = false;
+            rendered = webgl_render_ge(
+                bridge, handle, surface, depth, width, height, command_values,
+                command_count, sources, source_count,
+                textures, texture_count, antialias, preserve_drawing_buffer,
+                material_values, material_count, &native_authoritative);
+            if (rendered && native_authoritative) {
+                void *edram = sceGeEdramGetAddr();
+                rendered = edram != NULL && images_set_canvas_native_surface(
+                    bridge->images, node,
+                    (const uint8_t *) edram + WEBGL_GE_COLOR_OFFSET,
+                    PSP_DISPLAY_STRIDE * 4u,
+                    psp_display_edram_content_epoch());
+            }
+        } else
 #endif
+        {
+            /* Stencil and published alpha are independent. The GE's single
+               shared byte cannot satisfy both with the existing presentation
+               path. Opt-in stencil contexts use the bounded software lane. */
+            if (discard_stencil_frame) {
+                size_t pixels = (size_t) width * (size_t) height;
+                memset(surface, 0, pixels * 4u);
+                if (alpha_mode == 0)
+                    for (size_t i = 3u; i < pixels * 4u; i += 4u) surface[i] = 255u;
+            }
+            rendered = webgl_render_software(
+                bridge->budget, surface, depth, width, height, command_values,
+                command_count, sources, source_count,
+                textures, texture_count, antialias && stencil == NULL,
+                material_values, material_count, stencil, stencil_packets,
+                alpha_mode != 0, maximum_draw_vertices);
+        }
     }
+    JS_FreeValue(context, stencil_buffer);
     JS_FreeValue(context, texture_buffer);
     JS_FreeValue(context, material_buffer);
     webgl_sources_release(context, sources, source_count);
     JS_FreeValue(context, command_buffer);
     if (!rendered) return JS_NewInt32(context, 0);
     if (!frame_open) (void) images_canvas_frame_publish(bridge->images, node);
-    (void) images_set_canvas_opaque(bridge->images, node, true);
+    (void) images_set_webgl_canvas_alpha(bridge->images, node,
+                                         alpha_mode == 0, alpha_mode == 2);
     if (bridge_node_is_connected(node)) js_rt_bridge_note_canvas_mutation(
         bridge, node, prepared == IMAGE_CANVAS_COMMIT_UPDATED);
     return JS_NewInt32(context, 1);
@@ -5644,8 +6119,26 @@ JSValue js_webgl_snapshot(JSContext *context, JSValueConst this_value,
        run page code that can grow the image table under `image`. */
     int width = image->width, height = image->height;
     size_t length = (size_t) width * (size_t) height * 4u;
-    JSValue pixels = JS_NewArrayBufferCopy(context, image->pixels, length);
+    bool discarded = image->canvas_webgl_discard == IMAGE_WEBGL_BUFFER_DISCARDED;
+    bool opaque = image->canvas_opaque, premultiplied = image->canvas_premultiplied;
+    /* Passing NULL creates a zero-filled buffer. Leave the compositor's
+       last completed image intact, just as readPixels() does. */
+    JSValue pixels = JS_NewArrayBufferCopy(context,
+        discarded ? NULL : image->pixels, length);
     if (JS_IsException(pixels)) return pixels;
+    /* Canvas 2D consumers use straight RGBA; WebGL readPixels separately
+       reads the untouched drawing buffer. */
+    if ((discarded && opaque) || (!discarded && premultiplied)) {
+        size_t copied = 0;
+        uint8_t *destination = JS_GetArrayBuffer(context, &copied, pixels);
+        for (size_t at = 0; destination && at < copied; at += 4u) {
+            if (discarded) { destination[at + 3u] = 255u; continue; }
+            unsigned alpha = destination[at + 3u];
+            if (alpha == 255u) continue;
+            for (size_t c = 0; c < 3u; c++)
+                destination[at + c] = tilefinch_unpremultiply_u8(destination[at + c], alpha);
+        }
+    }
     JSValue result = JS_NewObject(context);
     if (JS_IsException(result)) {
         JS_FreeValue(context, pixels);
@@ -5734,11 +6227,16 @@ JSValue js_webgl_read_pixels(JSContext *context, JSValueConst this_value,
             size_t destination_x = (size_t) (left - x);
             size_t source_y = (size_t) (image->height - 1 - framebuffer_y);
             size_t copy_pixels = (size_t) (right - left);
-            memcpy(storage + offset + (size_t) row * row_stride
-                       + destination_x * 4u,
-                   image->pixels + (source_y * (size_t) image->width
-                                     + (size_t) left) * 4u,
-                   copy_pixels * 4u);
+            uint8_t *destination = storage + offset
+                + (size_t) row * row_stride + destination_x * 4u;
+            if (image->canvas_webgl_discard == IMAGE_WEBGL_BUFFER_DISCARDED) {
+                memset(destination, 0, copy_pixels * 4u);
+                if (image->canvas_opaque)
+                    for (size_t i = 3u; i < copy_pixels * 4u; i += 4u)
+                        destination[i] = 255u;
+            } else memcpy(destination,
+                image->pixels + (source_y * (size_t) image->width
+                                 + (size_t) left) * 4u, copy_pixels * 4u);
         }
     }
     JS_FreeValue(context, buffer);

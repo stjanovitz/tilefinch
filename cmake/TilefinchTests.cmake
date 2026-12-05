@@ -353,6 +353,11 @@ if(PSP_BROWSER_BUILD_TESTS)
                 LABELS "tilefinch;unit;memory;tooling" TIMEOUT 60)
             set_tests_properties(tilefinch-site-census-tests PROPERTIES
                 LABELS "tilefinch;unit;tooling" TIMEOUT 120)
+            add_test(NAME tilefinch-psplink-basic-view-tooling-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psplink_basic_view.py)
+            set_tests_properties(tilefinch-psplink-basic-view-tooling-tests PROPERTIES
+                LABELS "tilefinch;unit;navigation;tooling" TIMEOUT 30)
             add_test(NAME tilefinch-declarative-refresh-lab-tests
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_declarative_refresh_lab.py
@@ -1114,6 +1119,8 @@ if(PSP_BROWSER_BUILD_TESTS)
     # Contents links and Find laid out only through their target.
     add_test(NAME tilefinch-layout-jump-tests COMMAND tilefinch-browser-engine-tests --layout-jump-only)
     set_tests_properties(tilefinch-layout-jump-tests PROPERTIES LABELS "tilefinch;unit;layout;navigation" TIMEOUT 60)
+    add_test(NAME tilefinch-basic-view-journey COMMAND tilefinch-browser-engine-tests --basic-ux-only)
+    set_tests_properties(tilefinch-basic-view-journey PROPERTIES LABELS "tilefinch;journey;navigation" TIMEOUT 30)
 
     # Cross-boot TLS session store (docs/engineering/PSP_TRANSPORT.md).
     # Pure data plus file I/O; does
@@ -1506,7 +1513,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-game-audio-mix-tests
         tests/test_game_audio_mix.c)
-    target_link_libraries(tilefinch-game-audio-mix-tests PRIVATE tilefinch_core)
+    target_link_libraries(tilefinch-game-audio-mix-tests PRIVATE tilefinch_core Threads::Threads)
     # Host replay/renderer for recorded game-audio command logs (music
     # previews and tilefinch-treadline-music-render-tests).
     tilefinch_add_test_binary(tilefinch-game-audio-render tests/game_audio_render.c)

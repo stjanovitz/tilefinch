@@ -448,6 +448,7 @@ void stylesheet_drop_rule_index(Stylesheet *sheet)
     sheet->rule_index_ready = false;
     sheet->rule_index_attempted = false;
     sheet->rule_ancestor_filter_active = false;
+    sheet->rule_subject_attribute_filter_active = false;
     sheet->rule_index_scoped_split = false;
     stylesheet_release_shadow_carriers(sheet);
 }
@@ -1911,6 +1912,64 @@ static uint8_t style_attribute_alternatives(const StyleRule *rule)
     return 0;
 }
 
+/* The attribute opening the subject compound is required even for a rule
+   that must use the string matcher. Do not look within functional pseudos
+   or at another compound. Qualified, escaped and synthetic names are left
+   entirely to the matcher. */
+static const char *style_rule_leading_attribute(const StyleRule *rule,
+    size_t *name_length, const char **test, size_t *test_length)
+{
+    const char *compound = NULL;
+    size_t length = 0;
+    if (!style_rule_matcher_compound(rule, &compound, &length)
+        || length < 3u || compound[0] != '[') return NULL;
+    size_t close = identity_test_close(compound, length, 0);
+    if (close == length) return NULL;
+    size_t at = 1;
+    while (at < close && isspace((unsigned char) compound[at])) at++;
+    size_t start = at;
+    while (at < close && (unsigned char) compound[at] < 0x80u
+           && selector_attribute_name_byte(
+            (unsigned char) compound[at])) at++;
+    size_t end = at;
+    while (at < close && isspace((unsigned char) compound[at])) at++;
+    if (end == start || end - start > 63u
+        || (at != close && compound[at] != '='
+            && !(at + 1u < close && compound[at + 1u] == '='
+                && strchr("~|^$*", compound[at]) != NULL))
+        || span_case_equal(compound + start, end - start, STYLE_FOCUS_MARKER))
+        return NULL;
+    *name_length = end - start;
+    if (test != NULL) *test = compound + 1;
+    if (test_length != NULL) *test_length = close - 1;
+    return compound + start;
+}
+
+static bool style_rule_subject_attribute_bloom(
+    const StyleRule *rule, StyleTokenBloom *bloom)
+{
+    size_t length, test_length;
+    const char *test;
+    const char *name = style_rule_leading_attribute(rule, &length, &test, &test_length);
+    if (name == NULL) return false;
+    char value[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    size_t value_length = 0;
+    unsigned form = 0;
+    bool parsed = style_attribute_identity_test_parse(test, test_length, &form,
+                                                       value, &value_length);
+    StyleTokenBloom required;
+    if (parsed && form == STYLE_ATTRIBUTE_TEST_EXACT && value_length <= 128u) {
+        required = style_attribute_exact_bloom(name, length, value, value_length);
+    } else if (parsed && form == STYLE_ATTRIBUTE_TEST_WORD
+               && span_case_equal(name, length, "class")) {
+        required = style_compound_token_bloom(STYLE_SELECTOR_CLASS, value, value_length);
+    } else {
+        required = style_compound_token_bloom(STYLE_SELECTOR_ATTRIBUTE_NAME, name, length);
+    }
+    style_token_bloom_merge(bloom, required);
+    return true;
+}
+
 static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
 {
     if (sheet == NULL || sheet->budget == NULL || sheet->count == 0
@@ -1926,12 +1985,18 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
     bool useful = false;
     bool relational_refused = false;
     bool ancestors_useful = false;
+    bool attributes_useful = false;
     for (size_t i = 0; i < sheet->count; i++) {
         filters[i] = (StyleRuleFilter) {
             .attribute_alternatives = style_attribute_alternatives(&sheet->rules[i]),
             .compound = style_rule_compound_bloom(sheet, i),
             .ancestors = style_rule_ancestor_bloom(sheet, i)
         };
+        if (sheet->count >= 128u && !sheet->rules[i].has_fast_key
+            && style_rule_subject_attribute_bloom(&sheet->rules[i], &filters[i].compound)) {
+            filters[i].subject_attributes = true;
+            attributes_useful = true;
+        }
         StyleRequiredTokens required = {0};
         style_rule_functional_ancestor_tokens(&sheet->rules[i], &required);
         style_token_bloom_merge(&filters[i].ancestors, required.bloom);
@@ -2019,6 +2084,7 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
     }
     sheet->rule_filters = filters;
     sheet->rule_ancestor_filter_active = ancestors_useful;
+    sheet->rule_subject_attribute_filter_active = attributes_useful;
     sheet->rule_index_bytes += sheet->count * sizeof(*filters);
     sheet->rule_index_bytes += sheet->rule_relational_token_capacity
                               * sizeof(*sheet->rule_relational_tokens);

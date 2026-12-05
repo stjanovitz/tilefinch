@@ -62,17 +62,20 @@ static uint64_t browser_engine_focus_identity(
     const char *value = document_attribute(node, "id", &length);
     char resolved[NAVIGATION_URL_LIMIT];
     unsigned discriminator = 1;
+    const char *href = NULL;
+    if (kind == CONTROLLER_FOCUS_LINK
+        && (length == 0 || value == NULL || navigation->page.basic_presentation)) {
+        /* Hydration can change the spelling without changing the link. */
+        href = layout->links[raw_index].url;
+        const char *base = navigation->page.resource_base_url[0]
+            ? navigation->page.resource_base_url : navigation->page.document_url;
+        if (href != NULL && fetch_resolve_url(base, href, resolved, sizeof(resolved)))
+            href = resolved;
+    }
     if (value == NULL || length == 0) {
         discriminator = kind == CONTROLLER_FOCUS_LINK ? 2 : 3;
         if (kind == CONTROLLER_FOCUS_LINK) {
-            /* Hydration can change href spelling without changing its
-               destination. Resolve only the focused/common-ordinal item;
-               other candidates are visited only after that match fails. */
-            value = layout->links[raw_index].url;
-            const char *base = navigation->page.resource_base_url[0]
-                ? navigation->page.resource_base_url : navigation->page.document_url;
-            if (value != NULL && fetch_resolve_url(base, value, resolved, sizeof(resolved)))
-                value = resolved;
+            value = href;
             length = value == NULL ? 0 : strnlen(value, NAVIGATION_URL_LIMIT);
         } else value = document_attribute(node, "name", &length);
     }
@@ -80,6 +83,15 @@ static uint64_t browser_engine_focus_identity(
     uint64_t hash = UINT64_C(14695981039346656037) ^ discriminator;
     for (size_t i = 0; i < length; i++)
         hash = (hash ^ (unsigned char) value[i]) * UINT64_C(1099511628211);
+    if (discriminator == 1 && href != NULL) {
+        /* A list can reuse a card's ID for a different story. It is not
+           safe to arm that link just because the slot's ID is unchanged. */
+        length = strnlen(href, NAVIGATION_URL_LIMIT);
+        if (length == NAVIGATION_URL_LIMIT) return 0;
+        hash *= UINT64_C(1099511628211);
+        for (size_t i = 0; i < length; i++)
+            hash = (hash ^ (unsigned char) href[i]) * UINT64_C(1099511628211);
+    }
     return hash ? hash : 1;
 }
 
@@ -118,7 +130,17 @@ static lxb_dom_node_t *browser_engine_history_focus(
     const BrowserEngine *engine, int kind, size_t ordinal, uint64_t identity)
 {
     lxb_dom_node_t *matched = browser_engine_match_history_focus(engine, kind, ordinal, identity);
-    return matched != NULL ? matched : browser_engine_semantic_focus(engine, kind, ordinal, NULL);
+    if (matched != NULL || engine->navigation.page.basic_presentation)
+        return matched;
+    return browser_engine_semantic_focus(engine, kind, ordinal, NULL);
+}
+
+static bool browser_engine_history_focus_visible(const BrowserEngine *engine, int top)
+{
+    int y = 0, height = 0;
+    return controller_focused_rect(&engine->controller, NULL, &y, NULL, &height)
+        && height > 0 && (int64_t)y + height > top
+        && (int64_t)y < (int64_t)top + engine->navigation.viewport.css_height;
 }
 
 /* Copies the restorable view of a history entry, the one place its
@@ -126,10 +148,12 @@ static lxb_dom_node_t *browser_engine_history_focus(
 static void browser_engine_history_view_from_entry(
     BrowserHistoryView *view, const NavigationEntry *entry)
 {
-    view->scroll_y = entry->scroll_y;
+    view->scroll_y = entry->view_detached ? entry->detached_scroll_y : entry->scroll_y;
     view->focus_kind = entry->focus_kind;
     view->focus_index = entry->focus_index;
     view->focus_identity = entry->focus_identity;
+    view->basic_view = entry->basic_view;
+    view->basic_focus_visible = entry->basic_focus_visible;
     view->control_count = entry->control_count;
     if (view->control_count > NAVIGATION_HISTORY_CONTROL_LIMIT)
         view->control_count = NAVIGATION_HISTORY_CONTROL_LIMIT;
@@ -137,27 +161,75 @@ static void browser_engine_history_view_from_entry(
            view->control_count * sizeof(*view->controls));
 }
 
-/* Applies a committed history document's saved focus, then its scroll.
-   Returns whether the scroll position was applied. */
-static bool browser_engine_navigation_restore_view(
-    BrowserEngine *engine, const BrowserEngineNavigationWork *work)
+void browser_engine_set_basic_history_style(
+    BrowserEngine *engine, BrowserBasicHistoryStyle apply, void *opaque)
 {
-    if (engine == NULL || work == NULL || !work->history_move) return false;
+    if (engine == NULL) return;
+    engine->basic_history_style = apply;
+    engine->basic_history_style_opaque = apply == NULL ? NULL : opaque;
+}
+
+static bool browser_engine_restore_default_basic_style(
+    BrowserEngine *engine, const char *url)
+{
+    char css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
+    return site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                  css, sizeof(css), adapter, sizeof(adapter))
+        && browser_engine_apply_basic_presentation(engine, css, strlen(css));
+}
+
+/* Applies a committed history document's saved presentation, focus and
+   scroll. A usable raw commit is also success when Basic cannot reopen. */
+static bool browser_engine_apply_saved_view(
+    BrowserEngine *engine, const NavigationHistoryRecord *view)
+{
+    /* Even an ordinary focus ordinal or scroll belongs to the old
+       document, not to a redirector's new destination. */
+    if (!browser_engine_history_url_matches_document(
+            view->url, engine->navigation.page.document_url)) return true;
+    if (view->basic_view) {
+        /* On refused extraction keep the valid raw page; never apply the
+           extracted tree's ordinal or draft to its different controls. */
+        if (!browser_engine_prepare_basic_view(engine, NULL)) return true;
+        const char *url = engine->navigation.page.document_url;
+        if (!(engine->basic_history_style != NULL
+              ? engine->basic_history_style(engine, url, engine->basic_history_style_opaque)
+              : browser_engine_restore_default_basic_style(engine, url))
+            || !browser_engine_activate_basic_view(engine)) return true;
+        /* A disclosure or selection restore may rebuild Basic layout. The
+           controller and cache must observe that before resolving focus. */
+        bool controls = view->control_count == 0
+            || browser_engine_restore_controls(&engine->navigation,
+                view->controls, view->control_count);
+        if (!engine->navigation.page.loaded) {
+            browser_engine_reset_shell(engine);
+            return false;
+        }
+        (void) controller_rebind_focus(&engine->controller);
+        if (!browser_engine_apply_layout_damage(engine) || !controls) return true;
+    }
     lxb_dom_node_t *focus = browser_engine_history_focus(
-        engine, work->restore.focus_kind, work->restore.focus_index,
-        work->restore.focus_identity);
-    if (focus != NULL) (void) controller_focus_node(&engine->controller, focus);
+        engine, view->focus_kind, view->focus_index, view->focus_identity);
+    if (focus != NULL && controller_focus_node(&engine->controller, focus)
+        && view->basic_focus_visible
+        && engine->navigation.page.basic_presentation
+        && !browser_engine_history_focus_visible(engine, view->scroll_y)) {
+        /* The page reordered or reflowed the same target out of the saved
+           viewport. Keep its reveal, but never move the reader merely
+           because their original focus was already off screen. */
+        return true;
+    }
     /* A native result can move out of the saved viewport in a fresh search
        response. Keep the controller's reveal in that case; the old scroll
        still wins for unchanged ordering and for ordinarily restored pages. */
-    if (focus != NULL && work->restore.focus_kind == CONTROLLER_FOCUS_LINK
+    if (focus != NULL && view->focus_kind == CONTROLLER_FOCUS_LINK
         && engine->navigation.page.runtime == NULL
         && youtube_lite_route(engine->navigation.page.document_url) == YOUTUBE_LITE_ROUTE_SEARCH
-        && browser_engine_focus_ordinal(engine) != work->restore.focus_index) {
+        && browser_engine_focus_ordinal(engine) != view->focus_index) {
         size_t length = 0;
         const char *id = document_attribute(focus, "id", &length);
         int y = 0, height = 0;
-        int scroll = work->restore.scroll_y;
+        int scroll = view->scroll_y;
         if (id != NULL && length > sizeof("yt-result-") - 1u
             && !memcmp(id, "yt-result-", sizeof("yt-result-") - 1u)
             && controller_focused_rect(&engine->controller, NULL, &y, NULL, &height)
@@ -167,11 +239,33 @@ static bool browser_engine_navigation_restore_view(
     }
     /* Focus notifications may relayout or reveal. History owns the exact
        viewport, so apply its saved position after those side effects. */
-    return navigation_set_scroll(
-        &engine->navigation, work->restore.scroll_y);
+    int scroll = view->scroll_y;
+    if (view->basic_view) {
+        int maximum = viewport_max_scroll_css(&engine->navigation.viewport,
+            engine->navigation.page.layout.height);
+        if (scroll > maximum) scroll = maximum;
+    }
+    return navigation_set_scroll(&engine->navigation, scroll);
 }
 
-static NavigationEntry *browser_engine_restorable_entry(BrowserEngine *engine)
+static bool browser_engine_navigation_restore_view(
+    BrowserEngine *engine, const BrowserEngineNavigationWork *work)
+{
+    if (engine == NULL || work == NULL || !work->history_move) return false;
+    const BrowserHistoryView *view = &work->restore;
+    NavigationHistoryRecord record = {
+        .url = navigation_entry_view_url(navigation_current(&engine->navigation)),
+        .scroll_y = view->scroll_y, .focus_kind = view->focus_kind,
+        .focus_index = view->focus_index, .focus_identity = view->focus_identity,
+        .controls = view->controls, .control_count = view->control_count,
+        .basic_view = view->basic_view, .basic_focus_visible = view->basic_focus_visible
+    };
+    return browser_engine_apply_saved_view(engine, &record);
+}
+
+static bool browser_engine_live_text_draft(const BrowserEngine *engine);
+
+static NavigationEntry *browser_engine_owned_history_entry(BrowserEngine *engine)
 {
     NavigationEntry *entry = engine != NULL
         && engine->navigation.history_count != 0
@@ -179,23 +273,45 @@ static NavigationEntry *browser_engine_restorable_entry(BrowserEngine *engine)
         ? &engine->navigation.history[engine->navigation.history_index]
         : NULL;
     if (entry == NULL
+        || !navigation_entry_is_same_document(&engine->navigation, entry)
         || !browser_engine_history_url_matches_document(
-               entry->url, engine->navigation.page.document_url)) {
-        /* A redirected document does not own the traversed entry's saved
-           controls or focus. Apply this also to ordinary input completion. */
+               navigation_entry_effective_url(entry), engine->navigation.page.document_url)) {
+        /* The same URL is not proof that the live document owns this entry.
+           A revalidated redirect can own a draft at its effective URL. */
         return NULL;
+    }
+    if (entry->view_detached) {
+        /* Do not sacrifice an old owner's reading position, Basic view
+           or form to an incidental focus move on a landing page. */
+        bool saved = entry->basic_view || entry->control_count != 0
+            || entry->detached_scroll_y != 0 || entry->focus_kind != CONTROLLER_FOCUS_NONE;
+        if (saved && !engine->navigation.page.basic_presentation
+            && !browser_engine_live_text_draft(engine)) return NULL;
+        navigation_claim_detached_view(&engine->navigation, entry);
     }
     return entry;
 }
 
+static bool browser_engine_reload_owns_current_entry(BrowserEngine *engine, const char *url)
+{
+    const NavigationEntry *entry = navigation_current(&engine->navigation);
+    /* Reload may use the selected entry's requested address (PSP) or the
+       active document address. Only the live owner may replace that entry. */
+    return navigation_entry_is_same_document(&engine->navigation, entry)
+        && (browser_engine_history_url_matches_document(url, entry->url)
+            || browser_engine_history_url_matches_document(url, engine->navigation.page.document_url));
+}
+
 static void browser_engine_store_current_focus(BrowserEngine *engine)
 {
-    NavigationEntry *entry = browser_engine_restorable_entry(engine);
+    NavigationEntry *entry = browser_engine_owned_history_entry(engine);
     if (entry == NULL) return;
     entry->focus_kind = (int) engine->controller.focus_kind;
     entry->focus_index = browser_engine_focus_ordinal(engine);
     entry->focus_identity = browser_engine_focus_identity(
         &engine->navigation, entry->focus_kind, engine->controller.focus_index);
+    entry->basic_focus_visible = engine->navigation.page.basic_presentation
+        && browser_engine_history_focus_visible(engine, entry->scroll_y);
 }
 
 static lxb_dom_node_t *browser_engine_history_walk_next(
@@ -281,8 +397,10 @@ static size_t browser_engine_history_unique_control(
 
 static bool browser_engine_store_current_controls(BrowserEngine *engine)
 {
-    NavigationEntry *entry = browser_engine_restorable_entry(engine);
-    if (entry == NULL) return true;
+    NavigationEntry *entry = browser_engine_owned_history_entry(engine);
+    if (entry == NULL)
+        return engine == NULL || !browser_engine_live_text_draft(engine);
+    entry->basic_view = engine->navigation.page.basic_presentation;
     entry->control_count = 0u;
     /* Disclosure visibility determines all subsequent control ordinals, so
        it is recorded first: one record whose bits are the open states by
@@ -322,13 +440,19 @@ static bool browser_engine_store_current_controls(BrowserEngine *engine)
         if (node == NULL || browser_engine_history_sensitive_control(node)) continue;
         size_t value_length = 0u;
         char selected[128];
-        size_t option_count = controller_select_history_edited(node, selected, sizeof(selected));
+        uint64_t choice = entry->basic_view ? controller_select_history_choice(node) : 0u;
+        size_t option_count = entry->basic_view ? 0u
+            : controller_select_history_edited(node, selected, sizeof(selected));
+        bool choice_changed = choice != 0 || option_count != 0;
         bool text_changed = document_control_value_changed(node);
-        if (!text_changed && option_count == 0) continue;
+        if (!text_changed && !choice_changed) continue;
         bool draft = document_control_user_draft(node);
-        if ((draft || option_count != 0) == (pass != 0u)) continue;
+        if ((draft || choice_changed) == (pass != 0u)) continue;
         const char *value = document_control_value(node, &value_length);
-        if (option_count != 0) {
+        if (choice != 0) {
+            value = (const char *) &choice;
+            value_length = sizeof(choice);
+        } else if (option_count != 0) {
             value = selected;
             value_length = option_count;
         }
@@ -344,8 +468,9 @@ static bool browser_engine_store_current_controls(BrowserEngine *engine)
             &entry->controls[entry->control_count++];
         saved->identity = identity;
         saved->control_index = (uint16_t) index;
-        saved->value_length = (uint16_t) value_length | (option_count ? NAVIGATION_HISTORY_CONTROL_OPTIONS
-            : draft ? NAVIGATION_HISTORY_CONTROL_USER : 0u);
+        saved->value_length = choice != 0 ? NAVIGATION_HISTORY_CONTROL_CHOICE
+            : (uint16_t) value_length | (option_count ? NAVIGATION_HISTORY_CONTROL_OPTIONS
+                                      : draft ? NAVIGATION_HISTORY_CONTROL_USER : 0u);
         if (value_length != 0u)
             memcpy(saved->value, value, value_length);
         if (value_length < sizeof(saved->value)) saved->value[value_length] = '\0';
@@ -401,7 +526,13 @@ static bool browser_engine_restore_controls(
             continue;
         lxb_dom_node_t *node = navigation->page.layout.controls[matched].node;
         if (node != NULL && !browser_engine_history_sensitive_control(node)) {
-            if (saved->value_length & NAVIGATION_HISTORY_CONTROL_OPTIONS) {
+            if (saved->value_length == NAVIGATION_HISTORY_CONTROL_CHOICE) {
+                uint64_t choice;
+                memcpy(&choice, saved->value, sizeof(choice));
+                size_t restored = controller_select_restore_choice(node, choice);
+                if (restored == SIZE_MAX) return false;
+                selected |= restored != 0;
+            } else if (saved->value_length & NAVIGATION_HISTORY_CONTROL_OPTIONS) {
                 char state[128];
                 memcpy(state, saved->value, sizeof(state));
                 size_t restored = controller_select_history(node, state,

@@ -14,6 +14,7 @@ globalThis.__tilefinchInstallWorker = (
   /* dom.js's private share, for the timer cancel, the crypto-scope stop
      and, once IndexedDB loads, a worker's own IndexedDB factory. */
   share,
+  fontShorthandValid,
 ) => {
   const { stopCryptoScope, cancelTimer } = share;
   /* Dispatch passes Event's phase numbers (1 capturing, 2 at target,
@@ -26,7 +27,7 @@ globalThis.__tilefinchInstallWorker = (
      errors, promises and platform objects with the constructors
      hardening.js captured. */
   const { defineProperty, getOwnPropertyDescriptor, ownKeys,
-    Error, TypeError, RangeError, DOMException, Promise, Map, Set,
+    Error, TypeError, RangeError, DOMException, Promise, promiseThen, Map, Set,
     Proxy, Array, URL, Headers, Response, Blob, TextEncoder, TextDecoder,
     URLSearchParams, AbortController, Request,
     /* The lifetime and fetch controllers below are the browser's own: they
@@ -186,6 +187,8 @@ globalThis.__tilefinchInstallWorker = (
     const {Event,EventTarget}=globalThis.__tilefinchWorkerEventInterfaces;
     delete globalThis.__tilefinchWorkerEventInterfaces;
     const {TypeError,RangeError,DOMException,Promise}=globalThis;
+    const fontSyntax=globalThis.__tilefinchWorkerFontShorthand;
+    delete globalThis.__tilefinchWorkerFontShorthand;
     const root=globalThis,proto=Object.getPrototypeOf(root),
       hasInstance=Function.prototype[Symbol.hasInstance],
       names=['AnimationEvent','XMLHttpRequest','XMLHttpRequestEventTarget',
@@ -271,6 +274,49 @@ globalThis.__tilefinchInstallWorker = (
               writable:false,configurable:false});
       };
     for(const name of names)install(name);
+    // Like document.fonts, expose the collection independently of whether
+    // this realm can construct/load author fonts. No document is needed.
+    let fontSet;
+    const fontToken={}, fontReady=new WeakMap(),
+      requireFonts=value=>{
+        if(!fontReady.has(value))throw new TypeError('Illegal invocation');
+        return fontReady.get(value);
+      },
+      parseFont=font=>{
+        if(!fontSyntax(String(font)))
+          throw new DOMException('Could not parse font','SyntaxError');
+      };
+    class FontFaceSet extends EventTarget{
+      constructor(token){
+        if(token!==fontToken)throw new TypeError('Illegal constructor');
+        super();fontReady.set(this,Promise.resolve(this));
+      }
+      get ready(){return requireFonts(this)}
+      get status(){requireFonts(this);return 'loaded'}
+      get size(){requireFonts(this);return 0}
+      add(){requireFonts(this);throw new TypeError('Argument 1 is not a FontFace')}
+      delete(){requireFonts(this);return false}
+      has(){requireFonts(this);return false}
+      clear(){requireFonts(this)}
+      check(font){requireFonts(this);parseFont(font);return true}
+      load(font){
+        try{requireFonts(this);parseFont(font);return Promise.resolve([])}
+        catch(error){return Promise.reject(error)}
+      }
+      forEach(callback){
+        requireFonts(this);
+        if(typeof callback!=='function')throw new TypeError('Not a function');
+      }
+      values(){requireFonts(this);return [].values()}
+    }
+    Object.defineProperty(FontFaceSet.prototype,Symbol.toStringTag,
+      {value:'FontFaceSet',configurable:true});
+    FontFaceSet.prototype.keys=FontFaceSet.prototype.entries=
+      FontFaceSet.prototype[Symbol.iterator]=FontFaceSet.prototype.values;
+    Object.defineProperty(root,'FontFaceSet',
+      {value:FontFaceSet,writable:true,configurable:true});
+    Object.defineProperty(root,'fonts',
+      {get:()=>fontSet||(fontSet=new FontFaceSet(fontToken)),configurable:true});
     install('ImageData',OwnerImageData=>class ImageData{
       constructor(...args){
         /* Share the bounded canvas validator/allocation, but expose a local
@@ -1138,6 +1184,7 @@ globalThis.__tilefinchInstallWorker = (
     markNative(descriptor?.get);
     markNative(descriptor?.set);
   }
+  const startupMessageLimit = 32;
   let activeWorkers = 0, nextWorkerId = 1;
   const workerProgressClock = createWorkerPerformance(),
     workerProgress = {
@@ -1291,6 +1338,7 @@ globalThis.__tilefinchInstallWorker = (
           id: nextWorkerId++,
           active: true,
           startTimer: 0,
+          startupInbound: [],
           handlers: newHandlerSlots(),
           scopeHandlers: newHandlerSlots(),
           timers: new Set(),
@@ -2573,6 +2621,7 @@ globalThis.__tilefinchInstallWorker = (
       };
       scope.__tilefinchWorkerScriptURL = workerURL;
       scope.__tilefinchWorkerEventInterfaces = eventInterfaces;
+      scope.__tilefinchWorkerFontShorthand = fontShorthandValid;
       state.realm = createWorkerRealmNative(
         scope, DedicatedWorkerGlobalScope.prototype,
         workerRealmConstructorInit);
@@ -2586,6 +2635,7 @@ globalThis.__tilefinchInstallWorker = (
       delete scope.__tilefinchGPUBridge;
       delete scope.__tilefinchRegisterWorkerIDBRequest;
       delete scope.__tilefinchWorkerScriptURL;
+      delete scope.__tilefinchWorkerFontShorthand;
       delete scope.__tilefinchImportScripts;
       delete scope.__tilefinchWorkerType;
       delete scope.__tilefinchScheduleWorkerTask;
@@ -2619,10 +2669,31 @@ globalThis.__tilefinchInstallWorker = (
                 workerURL, 3,
               ),
             );
-            runWorkerNative(
+            const result = runWorkerNative(
               state.realm, source, workerURL,
               workerType === "module" ? 1 : 0,
               workerType === "module" ? workerCredentials : "same-origin");
+            // The listener can already be installed ahead of top-level
+            // await (and may supply what the module is awaiting).
+            const inbox = state.startupInbound;
+            state.startupInbound = null;
+            if (state.active && inbox) {
+              // Cancel still-queued reservations before draining so already
+              // parked entries do not fall behind younger reservations.
+              for (const entry of inbox) if (entry.task) cancelTimer(entry.task);
+              for (const entry of inbox) {
+                if (scheduleTask(entry.deliver)) continue;
+                workerProgress.inboundDropped++;
+                reportWorkerError(this, new DOMException(
+                  "Worker message task quota exceeded", "QuotaExceededError"), workerURL);
+              }
+            }
+            /* The completion of an ES module, including top-level await,
+               is its evaluation promise, not a successful compile. */
+            return workerType === "module" ? result : undefined;
+          },
+          workerStarted = () => {
+            if (!state.active) return;
             workerProgress.startCompletions++;
             workerProgress.lastId = state.id;
             workerProgress.lastTaskMs = workerProgressClock.now();
@@ -2630,6 +2701,13 @@ globalThis.__tilefinchInstallWorker = (
           failWorkerStart = (error) => {
             if (!state.active) return;
             workerProgress.startFailures++;
+            if (state.startupInbound) {
+              workerProgress.inboundDropped += state.startupInbound.length;
+              for (const entry of state.startupInbound)
+                if (entry.task) cancelTimer(entry.task);
+              state.startupInbound = null;
+            }
+            // Keep replies already queued by a worker-global error handler.
             reportWorkerError(this, error, workerURL);
           };
         /* Snapshot a retained Blob before revokeObjectURL can remove its URL.
@@ -2647,10 +2725,11 @@ globalThis.__tilefinchInstallWorker = (
             });
           try {
             if (retainedSource !== null) {
-              evaluateWorkerSource(retainedSource);
+              promiseThen(Promise.resolve(evaluateWorkerSource(retainedSource)),
+                workerStarted, failWorkerStart);
               return;
             }
-            fetchWorkerScript(workerURL, {
+            const evaluatedScript = fetchWorkerScript(workerURL, {
               mode: workerType === "module" ? "cors" : "same-origin",
               credentials: workerType === "module"
                 ? workerCredentials : "same-origin",
@@ -2660,7 +2739,8 @@ globalThis.__tilefinchInstallWorker = (
                 throw new DOMException(
                   "Worker script could not be loaded", "NetworkError");
               return response.text();
-            }).then(evaluateWorkerSource, failWorkerStart);
+            }).then(evaluateWorkerSource);
+            promiseThen(evaluatedScript, workerStarted, failWorkerStart);
           } catch (error) {
             failWorkerStart(error);
           }
@@ -2728,7 +2808,7 @@ globalThis.__tilefinchInstallWorker = (
          calls still see the retired state and do no serialization. */
       const ports = [], cloneIntrinsics = state.cloneIntrinsics;
       let copied;
-      const queued = scheduleTask(() => {
+      const deliver = () => {
         if (!state.active || state.closing) {
           workerProgress.inboundDropped++;
           return;
@@ -2757,7 +2837,17 @@ globalThis.__tilefinchInstallWorker = (
           finish();
           throw error;
         }
-      });
+      };
+      const inbox = state.startupInbound;
+      let entry = null;
+      if (inbox && inbox.length < startupMessageLimit) {
+        entry = { deliver, task: 0 };
+        // Reserve the scheduler slot before detaching transferables, just
+        // like ordinary delivery. Yielding during startup parks the entry.
+        entry.task = scheduleTask(() => { entry.task = 0; });
+        if (entry.task) inbox.push(entry);
+      }
+      const queued = inbox ? entry?.task : scheduleTask(deliver);
       if (!queued) {
         workerProgress.inboundDropped++;
         throw new DOMException(
@@ -2774,6 +2864,10 @@ globalThis.__tilefinchInstallWorker = (
         copied = cloneWorkerValue(value, cloneIntrinsics, transfer, ports);
       } catch (error) {
         cancelTimer(queued);
+        if (inbox) {
+          const index = inbox.indexOf(entry);
+          if (index >= 0) inbox.splice(index, 1);
+        }
         throw error;
       } finally {
         state.cloneDepth--;
@@ -2811,6 +2905,12 @@ globalThis.__tilefinchInstallWorker = (
         at: workerProgressClock.now(),
       });
     state.active = false;
+    if (state.startupInbound) {
+      workerProgress.inboundDropped += state.startupInbound.length;
+      for (const entry of state.startupInbound) if (entry.task) cancelTimer(entry.task);
+      state.startupInbound.length = 0;
+      state.startupInbound = null;
+    }
     for (const observer of state.performanceObservers || []) {
       const observerState = workerPerformanceObserverStates.get(observer);
       if (!observerState) continue;

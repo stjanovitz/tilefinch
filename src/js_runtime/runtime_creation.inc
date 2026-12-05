@@ -684,6 +684,7 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"SourceBuffer", LAZY_BOOTSTRAP_CAPABILITIES, LAZY_BOOTSTRAP_GLOBAL},
     {"SourceBufferList", LAZY_BOOTSTRAP_CAPABILITIES,
      LAZY_BOOTSTRAP_GLOBAL},
+    {"FontFace", LAZY_BOOTSTRAP_CAPABILITIES, LAZY_BOOTSTRAP_GLOBAL},
     {"FontFaceSet", LAZY_BOOTSTRAP_CAPABILITIES, LAZY_BOOTSTRAP_GLOBAL},
     {"fonts", LAZY_BOOTSTRAP_CAPABILITIES,
      LAZY_BOOTSTRAP_DOCUMENT_PROTOTYPE},
@@ -1247,6 +1248,10 @@ static const JsRtNative runtime_canvas_private_natives[] = {
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasBitmapSurface", js_canvas_bitmap_surface, 2,
       JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchCanvasBitmapImage", js_canvas_bitmap_image, 2,
+      JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchCanvasRasterBitmap", js_canvas_raster_bitmap, 20,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasOriginClean", js_canvas_origin_clean, 1,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasRasterPattern", js_canvas_raster_pattern, 11,
@@ -1538,6 +1543,8 @@ static bool runtime_load_lazy_bootstrap_module(
         JSValue destroy_realm = JS_NewCFunction(
             runtime->context, js_runtime_destroy_worker_realm,
             "__tilefinchDestroyWorkerRealm", 1);
+        JSValue font_shorthand = JS_NewCFunction(
+            runtime->context, js_font_shorthand_valid, "parseFont", 1);
         char creator_origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT] = "null";
         if (runtime->bridge.opaque_origin
             || runtime->bridge.document_url == NULL
@@ -1568,18 +1575,19 @@ static bool runtime_load_lazy_bootstrap_module(
             && !JS_IsException(trace_worker_message)
             && !JS_IsException(create_realm)
             && !JS_IsException(destroy_realm)
+            && !JS_IsException(font_shorthand)
             && !JS_IsException(creator_origin_value)
             && !JS_IsException(creator_secure_context)
             && !JS_IsException(creator_url_value);
         if (installed) {
-            JSValue arguments[9] = {
+            JSValue arguments[10] = {
                 run_worker, trace_worker_message, create_realm,
                 destroy_realm, creator_origin_value,
                 creator_secure_context, creator_url_value,
-                runtime->host_trusted_event, runtime->dom_share};
+                runtime->host_trusted_event, runtime->dom_share, font_shorthand};
             JSValue result = JS_Call(
                 runtime->context, installer, JS_UNDEFINED,
-                9, arguments);
+                10, arguments);
             installed = !JS_IsException(result);
             JS_FreeValue(runtime->context, result);
         }
@@ -1587,6 +1595,7 @@ static bool runtime_load_lazy_bootstrap_module(
         JS_FreeValue(runtime->context, creator_secure_context);
         JS_FreeValue(runtime->context, creator_origin_value);
         JS_FreeValue(runtime->context, destroy_realm);
+        JS_FreeValue(runtime->context, font_shorthand);
         JS_FreeValue(runtime->context, create_realm);
         JS_FreeValue(runtime->context, trace_worker_message);
         JS_FreeValue(runtime->context, run_worker);
@@ -1601,13 +1610,25 @@ static bool runtime_load_lazy_bootstrap_module(
             "<browser-wasm-lazy>", &browser_bootstrap_wasm_bytecode,
             false, trace, &total_us, &compile_us);
     } else if (feature == LAZY_BOOTSTRAP_CAPABILITIES) {
-        evaluated = runtime_evaluate_bootstrap_profiled(
+        JSValue global = JS_GetGlobalObject(runtime->context);
+        const JsRtNative font = {"__tilefinchCanvasAuthorFont",
+            js_canvas_author_font, 1, JS_RT_NATIVE_TRANSIENT};
+        bool font_ready = !JS_IsException(global)
+            && js_rt_install_natives(runtime->context, global, &font, 1);
+        if (font_ready) evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                          browser_bootstrap_capabilities,
                          browser_bootstrap_capabilities_bytecode),
             "<browser-capabilities-lazy>",
             &browser_bootstrap_capabilities_bytecode,
             false, trace, &total_us, &compile_us);
+        if (!JS_IsException(global)) {
+            JSAtom atom = JS_NewAtom(runtime->context, font.name);
+            if (atom != JS_ATOM_NULL)
+                (void) JS_DeleteProperty(runtime->context, global, atom, 0);
+            JS_FreeAtom(runtime->context, atom);
+        }
+        JS_FreeValue(runtime->context, global);
     } else if (feature == LAZY_BOOTSTRAP_INTL) {
         /* Hand intl.js the time zone Date's local time uses through a
            temporary global, deleted as soon as the module has captured it.
@@ -2212,10 +2233,17 @@ static JSValue runtime_ensure_lazy_bootstrap(
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     if (runtime == NULL) return JS_ThrowInternalError(context, "%s", failure);
+    bool has_callback = argc > 0 && JS_IsFunction(context, argv[0]);
+    /* A warm query does not define any interfaces. Reopening the marking
+       window would snapshot and rescan them on every such call (including
+       Canvas dimension accesses). Keep the window for first use and for
+       callbacks that can install additional browser objects. */
+    if (!has_callback && runtime->lazy_bootstrap_state[feature] == 2)
+        return JS_TRUE;
     bool window = runtime_platform_window_open(runtime);
     bool loaded = runtime_load_lazy_bootstrap(runtime, feature);
     JSValue result = JS_TRUE;
-    if (loaded && argc > 0 && JS_IsFunction(context, argv[0]))
+    if (loaded && has_callback)
         result = JS_Call(context, argv[0], JS_UNDEFINED, 0, NULL);
     runtime_platform_window_close(runtime, window, loaded);
     if (!loaded) return JS_ThrowInternalError(context, "%s", failure);
@@ -2877,6 +2905,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchCanvasImageSource", js_canvas_image_source, 1, 0 },
     { "__tilefinchWebGLRender", js_webgl_render, 8, 0 },
     { "__tilefinchWebGLIndexMaximum", js_webgl_index_maximum, 4, 0 },
+    { "__tilefinchWebGLPremultiplyUpload", js_webgl_premultiply_upload, 3, 0 },
     { "__tilefinchWebGLFiniteFloat32", js_webgl_finite_float32, 2, 0 },
     { "__tilefinchWebGLCombineMatrix4", js_webgl_combine_matrix4, 3, 0 },
     { "__tilefinchWebGLReadPixels", js_webgl_read_pixels, 7, 0 },
@@ -3507,6 +3536,8 @@ static bool runtime_create_bind_bridge(
         host->bridge.session_storage_scope = options->session->session_storage_scope;
     host->bridge.expect_navigation_layout = options->expect_navigation_layout;
     host->bridge.fonts = options->fonts;
+    script_runtime_set_canvas_author_font_policy(host,
+        options->canvas_author_fonts_allowed, options->canvas_author_fonts_opaque);
     host->bridge.document_url = host->document_url;
     host->bridge.top_level_url = host->top_level_url;
     host->bridge.document_base_dirty = true;

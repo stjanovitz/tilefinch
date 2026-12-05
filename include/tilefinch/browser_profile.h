@@ -168,6 +168,14 @@ typedef enum {
     BROWSER_VIDEO_SCALING_SHARP = 1
 } BrowserVideoScaling;
 
+/* Zero so a fresh or older profile uses the Smart default. */
+typedef enum {
+    BROWSER_SCREEN_TIMEOUT_SMART = 0,
+    BROWSER_SCREEN_TIMEOUT_SYSTEM,
+    BROWSER_SCREEN_TIMEOUT_ALWAYS_ON,
+    BROWSER_SCREEN_TIMEOUT_MODE_COUNT
+} BrowserScreenTimeoutMode;
+
 typedef enum {
     BROWSER_TEXT_ENTRY_OSK = 0,
     BROWSER_TEXT_ENTRY_DANZEFF
@@ -292,6 +300,8 @@ bool browser_profile_experimental_voice_input(
     const BrowserProfile *profile);
 bool browser_profile_adaptive_voice_memory(const BrowserProfile *profile);
 bool browser_profile_analog_cursor_enabled(const BrowserProfile *profile);
+bool browser_profile_page_arrow_keys(const BrowserProfile *profile);
+void browser_profile_set_page_arrow_keys(BrowserProfile *profile, bool enabled);
 unsigned browser_profile_persistent_cache_mb(
     const BrowserProfile *profile);
 unsigned browser_profile_live_cache_kib(
@@ -382,6 +392,8 @@ bool browser_profile_youtube_audio_only(
 BrowserVideoScaling browser_profile_video_scaling(
     const BrowserProfile *profile);
 bool browser_profile_rotate_hint_always(const BrowserProfile *profile);
+BrowserScreenTimeoutMode browser_profile_screen_timeout(
+    const BrowserProfile *profile);
 /* Hold the presentation clock briefly at playback start until the existing
    bounded HTTP windows contain a useful prefix. Enabled by default. */
 bool browser_profile_video_startup_buffering(
@@ -531,6 +543,8 @@ bool browser_profile_set_chrome_theme_file(
 void browser_profile_set_video_scaling(
     BrowserProfile *profile, BrowserVideoScaling scaling);
 void browser_profile_set_rotate_hint_always(BrowserProfile *profile, bool always);
+bool browser_profile_set_screen_timeout(
+    BrowserProfile *profile, BrowserScreenTimeoutMode mode);
 void browser_profile_set_youtube_quality(
     BrowserProfile *profile, BrowserYoutubeQuality quality);
 void browser_profile_set_video_language(

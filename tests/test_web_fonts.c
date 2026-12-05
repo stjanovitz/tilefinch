@@ -1870,6 +1870,94 @@ static bool test_web_font_raster_retention(Budget *budget,
     return true;
 }
 
+static bool test_tiny_web_font_coverage(Budget *budget,
+    const unsigned char *encoded, size_t encoded_length,
+    size_t maximum_backend_bytes)
+{
+    const size_t retained = budget->current;
+    WebFontSet fonts = {0};
+    FontSet fallback = {0};
+    CHECK(font_face_load_encoded(&fonts.families[0].regular, budget,
+                                encoded, encoded_length, maximum_backend_bytes));
+    FontFamily family;
+    CHECK(font_family_web(0, FONT_SANS, &family));
+    enum { W = 64, H = 32 };
+    DrawCommand text = {.type = DRAW_TEXT, .text = "EDGE 89",
+        .text_length = 7, .x = 3, .y = 3, .width = W - 6, .height = H - 6,
+        .opacity_scale = 256};
+    draw_command_set_text_font_family(&text, family);
+    LayoutDocument layout = {.budget = budget, .commands = &text, .count = 1,
+        .width = W, .height = H, .fonts = &fallback, .web_fonts = &fonts,
+        .page_background = 0xffffff};
+    static const struct { int size; bool keep_coverage; } cases[] = {
+        {6 * 64, true}, {8 * 64, true}, {8 * 64 + 32, false}, {16 * 64, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        draw_command_set_text_font_size_fixed(&text, cases[i].size);
+        uint16_t frames[2][W * H];
+        for (unsigned raw = 0; raw < 2; raw++) {
+            TileCache cache;
+            CHECK(tile_cache_init(&cache, budget, &layout, 1));
+            /* The provisional path supplies an unfiltered glyph oracle. */
+            tile_cache_set_fast_text_raster(&cache, raw != 0);
+            CHECK(tile_cache_set_frame(&cache, frames[raw], W * H)
+                && tile_cache_render_frame(&cache, 0, W, H, NULL));
+            tile_cache_destroy(&cache);
+        }
+        size_t ink = 0;
+        for (size_t at = 0; at < W * H; at++) ink += frames[0][at] != UINT16_MAX;
+        CHECK(ink > 0);
+        bool same = memcmp(frames[0], frames[1], sizeof(frames[0])) == 0;
+        CHECK(same == cases[i].keep_coverage);
+    }
+    web_font_set_destroy(&fonts);
+    CHECK(budget->current == retained);
+    return true;
+}
+
+static bool test_tiny_web_font_phases(Budget *budget,
+    const unsigned char *encoded, size_t encoded_length,
+    size_t maximum_backend_bytes)
+{
+    const size_t retained = budget->current;
+    WebFontSet fonts = {0};
+    FontSet fallback = {0};
+    CHECK(font_face_load_encoded(&fonts.families[0].regular, budget,
+                                encoded, encoded_length, maximum_backend_bytes));
+    FontFamily family;
+    CHECK(font_family_web(0, FONT_SANS, &family));
+    enum { W = 32, ROW = 14, ROWS = 4, H = ROW * ROWS };
+    DrawCommand labels[ROWS];
+    uint16_t pixels[H][W];
+    /* First and third share phase zero. Second has the same whole-pixel
+       origin, but distinct coverage. Fourth rounds up to the next pixel. */
+    static const int phase_positions[ROWS] = {4 * 64, 4 * 64 + 16, 4 * 64, 4 * 64 + 63};
+    for (int i = 0; i < ROWS; i++) {
+        labels[i] = (DrawCommand){.type = DRAW_TEXT, .text = "E", .text_length = 1,
+            .y = i * ROW, .width = 12, .height = ROW, .opacity_scale = 256};
+        draw_command_set_text_font_family(&labels[i], family);
+        draw_command_set_text_font_size_fixed(&labels[i], 6 * 64);
+        draw_command_set_text_x_fixed(&labels[i], phase_positions[i]);
+    }
+    LayoutDocument layout = {.budget = budget, .commands = labels, .count = ROWS,
+        .width = W, .height = H, .fonts = &fallback, .web_fonts = &fonts,
+        .page_background = 0xffffff};
+    TileCache cache;
+    CHECK(tile_cache_init(&cache, budget, &layout, 1));
+    CHECK(tile_cache_set_frame(&cache, &pixels[0][0], W * H)
+        && tile_cache_render_frame(&cache, 0, W, H, NULL));
+    CHECK(memcmp(&pixels[0], &pixels[ROW], ROW * sizeof(pixels[0])) != 0);
+    CHECK(memcmp(&pixels[0], &pixels[2 * ROW], ROW * sizeof(pixels[0])) == 0);
+    for (int y = 0; y < ROW; y++)
+        CHECK(memcmp(&pixels[y][0], &pixels[y + 3 * ROW][1],
+                     (W - 1) * sizeof(pixels[0][0])) == 0);
+    CHECK(cache.glyph_cache_misses == 2 && cache.glyph_cache_hits >= 2);
+    tile_cache_destroy(&cache);
+    web_font_set_destroy(&fonts);
+    CHECK(budget->current == retained);
+    return true;
+}
+
 static bool font_probes_equal(const FontProbe *left, const FontProbe *right)
 {
     return left->width == right->width
@@ -2125,6 +2213,10 @@ static bool test_bounded_font_loader(void)
     font_glyph_destroy(&face, &glyph);
     CHECK(test_web_glyph_coverage(&face, bytes, length));
     CHECK(test_web_font_raster_retention(&budget, bytes, length,
+        maximum_backend_bytes));
+    CHECK(test_tiny_web_font_coverage(&budget, bytes, length,
+        maximum_backend_bytes));
+    CHECK(test_tiny_web_font_phases(&budget, bytes, length,
         maximum_backend_bytes));
     font_face_destroy(&face);
     font_face_destroy(&face);

@@ -130,6 +130,27 @@ static bool run_webgl_budget_refusal_ownership(void)
           && images.canvas_depth[0].values == NULL
           && images.canvas_depth[1].values == NULL);
     budget_clear_failure_injection(&budget);
+    uint8_t *stencil = NULL;
+    CHECK(images_prepare_canvas_attachments(
+              &images, &budget, canvas, 8, 8, NULL, &stencil, false)
+          && stencil != NULL && stencil[63] == 0);
+    stencil[12] = 17;
+    size_t stencil_owned = budget.current;
+    budget_inject_failure_after(&budget, 0);
+    CHECK(!images_prepare_canvas_attachments(
+              &images, &budget, canvas, 8, 8, &depth, NULL, false)
+          && depth == NULL && budget.current == stencil_owned && stencil[12] == 17);
+    budget_clear_failure_injection(&budget);
+    CHECK(images_prepare_canvas_attachments(
+              &images, &budget, canvas, 8, 8, &depth, &stencil, false)
+          && depth != NULL && depth[63] == 0
+          && stencil != NULL && stencil[12] == 17);
+    depth[63] = UINT16_MAX;
+    size_t both_owned = budget.current;
+    CHECK(images_prepare_canvas_attachments(
+              &images, &budget, canvas, 8, 8, NULL, &stencil, true)
+          && stencil != NULL && stencil[12] == 0
+          && depth[63] == 0 && budget.current == both_owned);
     CHECK(images_release_canvas(&images, &budget, canvas)
           && images.count == 0);
     images_destroy(&images);
@@ -871,6 +892,63 @@ static bool run_fixture(const char *name, const char *expected,
     document_destroy(&document);
     CHECK(budget.current == 0
           && budget_active_allocations(&budget, NULL) == 0);
+    return true;
+}
+
+static bool run_bitmap_page_reserve(void)
+{
+    static const char html[] = "<!doctype html><body></body>";
+    static const char request[] =
+        "createImageBitmap(pixels,{resizeWidth:576,resizeHeight:576,"
+        "resizeQuality:'pixelated'}).then(b=>{pocSummary=b.width===576?"
+        "'ADMITTED':'RESCALED';b.close()},e=>{pocSummary=e.name});";
+    Budget budget;
+    budget_init(&budget, 12u * MIB);
+    budget_install_lexbor(&budget);
+    PocDocument document;
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    ScriptResult result;
+    ScriptRuntime *runtime = script_runtime_create(
+        &document, &budget, 8u * MIB, 8000, "https://graphics.test/", &result);
+    CHECK(runtime != NULL && result.success);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.pixels=new ImageData(2,2);void createImageBitmap",
+        "<bitmap-prewarm>", &result));
+    const size_t free_bytes = budget_remaining(&budget);
+    const size_t remaining = 3u * MIB;
+    CHECK(free_bytes > remaining);
+    void *reservation = budget_malloc(&budget, free_bytes - remaining);
+    CHECK(reservation != NULL);
+    size_t failures = budget.failure_count;
+    CHECK(script_runtime_evaluate_diagnostic(runtime, request,
+                                              "<bitmap-pressure>", &result));
+    CHECK(strcmp(result.summary, "QuotaExceededError") == 0
+          && budget.failure_count == failures);
+    budget_free(&budget, reservation);
+    CHECK(script_runtime_evaluate_diagnostic(runtime, request,
+                                              "<bitmap-retry>", &result));
+    CHECK(strcmp(result.summary, "ADMITTED") == 0);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.gl=document.createElement('canvas').getContext('webgl',{stencil:true});"
+        "gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());"
+        "createImageBitmap(pixels,{resizeWidth:576,resizeHeight:576}).then(b=>"
+        "{globalThis.largeBitmap=b;pocSummary='BITMAP-READY'})",
+        "<bitmap-upload-prewarm>", &result));
+    CHECK(strcmp(result.summary, "BITMAP-READY") == 0);
+    const size_t upload_free = budget_remaining(&budget);
+    CHECK(upload_free > remaining);
+    reservation = budget_malloc(&budget, upload_free - remaining);
+    CHECK(reservation != NULL);
+    failures = budget.failure_count;
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,largeBitmap);"
+        "pocSummary=gl.getError()===gl.NO_ERROR?'SHARED':'REFUSED';",
+        "<bitmap-upload-pressure>", &result));
+    CHECK(strcmp(result.summary, "SHARED") == 0 && budget.failure_count == failures);
+    budget_free(&budget, reservation);
+    script_runtime_destroy(runtime);
+    document_destroy(&document);
+    CHECK(budget.current == 0);
     return true;
 }
 
@@ -2059,12 +2137,142 @@ static bool run_native_realm_script(const char *html, const char *script,
                                     prepare, NULL, NULL);
 }
 
+static bool inspect_small_webgl_scratch(PocDocument *document,
+    const ImageResources *images, void *data)
+{
+    (void) document;
+    BudgetCategoryStats render = images->budget->categories[BUDGET_CATEGORY_RENDER];
+    const size_t maximum_allocations = *(const size_t *) data;
+    printf("small WebGL packet: render allocations=%zu, peak=%zu bytes\n",
+           render.allocation_count, render.peak);
+    CHECK(render.allocation_count <= maximum_allocations);
+    CHECK(render.peak < 4096u);
+    return true;
+}
+
+static bool run_small_webgl_scratch(void)
+{
+    static const char html[] =
+        "<!doctype html><canvas id=c width=8 height=8></canvas>";
+    static const char clear[] =
+        "const g=c.getContext('webgl',{stencil:true,depth:false});"
+        "g.clear(g.COLOR_BUFFER_BIT);g.finish();"
+        "pocSummary=g.getError()?'FAIL':'CLEAR';";
+    static const char draw[] =
+        "const g=c.getContext('webgl',{stencil:true,depth:false});"
+        "const p=g.createProgram();"
+        "for(const [kind,code] of [[g.VERTEX_SHADER,"
+        "'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'],"
+        "[g.FRAGMENT_SHADER,'void main(){gl_FragColor=vec4(1.);}']]){"
+        "const s=g.createShader(kind);g.shaderSource(s,code);g.compileShader(s);"
+        "g.attachShader(p,s);}g.linkProgram(p);g.useProgram(p);"
+        "g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());"
+        "g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);"
+        "const a=g.getAttribLocation(p,'a');"
+        "g.enableVertexAttribArray(a);g.vertexAttribPointer(a,2,g.FLOAT,false,0,0);"
+        "g.drawArrays(g.TRIANGLES,0,3);g.finish();"
+        "pocSummary=g.getError()?'FAIL':'DRAW';";
+    size_t clear_allocations = 1u, draw_allocations = 2u;
+    return run_native_realm_inspect(html, clear, "<stencil-clear-scratch>",
+               "CLEAR", false, NULL, inspect_small_webgl_scratch, &clear_allocations)
+        && run_native_realm_inspect(html, draw, "<stencil-draw-scratch>",
+               "DRAW", false, NULL, inspect_small_webgl_scratch, &draw_allocations);
+}
+
+static bool run_webgl_paint_boundary(void)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}</style>"
+        "<canvas id=c width=8 height=8></canvas>";
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    CHECK(browser_config_apply_psp_memory_profile(
+        &config, BROWSER_PSP_MEMORY_REALISTIC));
+    config.javascript.enabled = true;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL);
+    CHECK(browser_engine_commit_html(
+        engine, "https://games.test/paint", html, sizeof(html) - 1u, true));
+    ScriptRuntime *runtime = browser_engine_navigation(engine)->page.runtime;
+    CHECK(runtime != NULL);
+    ScriptResult result;
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "const g=c.getContext('webgl',{stencil:true,alpha:true});"
+        "const p=new Uint8Array(4);const read=()=>{"
+        "g.readPixels(4,4,1,1,g.RGBA,g.UNSIGNED_BYTE,p);return String(p)};"
+        "const cp=document.createElement('canvas').getContext('2d');"
+        "const snapshot=()=>{cp.clearRect(0,0,8,8);cp.drawImage(c,0,0);"
+        "return String(cp.getImageData(4,4,1,1).data)};"
+        "g.clearColor(1,0,0,1);g.clear(g.COLOR_BUFFER_BIT);"
+        "pocSummary=read()+';'+snapshot();", "<before-paint>", &result));
+    CHECK(strcmp(result.summary, "255,0,0,255;255,0,0,255") == 0);
+    bool changed = false;
+    CHECK(browser_engine_advance_runtime(engine, 16, 64, &changed));
+    CHECK(browser_engine_render_frame(engine, NULL));
+    CHECK(script_runtime_evaluate_diagnostic(runtime, "pocSummary=read()+';'+snapshot();",
+        "<after-paint>", &result));
+    CHECK(strcmp(result.summary, "0,0,0,0;0,0,0,0") == 0);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "g.enable(g.SCISSOR_TEST);g.scissor(0,0,1,1);"
+        "g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);pocSummary=read();",
+        "<after-discard-scissored-draw>", &result));
+    CHECK(strcmp(result.summary, "0,0,0,0") == 0);
+    browser_engine_destroy(engine);
+    return true;
+}
+
 static bool run_native_buffer_detach(void)
 {
     return run_native_realm_script(
         "<!doctype html><html><body></body></html>",
         native_buffer_detach_script, "<native-detach>",
         "NATIVE-DETACH-PASS", NULL);
+}
+
+static const char canvas_integer_blit_script[] =
+    "(()=>{const W=256,H=256,f64=a=>new Float64Array(a),"
+    "seed=new Uint8ClampedArray(W*H*4),source=seed.slice();"
+    "for(let y=0;y<H;y++)for(let x=0;x<W;x++){const p=(y*W+x)*4;"
+    "source.set([(x*13+y*67)&255,(x+y)&255,(x-y)&255,x],p);"
+    "seed.set([(x*37+y*17)&255,(x^y)&255,(x*53-y)&255,y],p);}"
+    "const draw=(dst,src,op,t,clip,one,rect)=>{const a=rect||[0,0,W,H,0,0,W,H];"
+    "return one?__tilefinchCanvasRasterImage(dst,W,H,src,W,H,...a,"
+    "false,1,op,f64(t),f64(clip),f64([])):__tilefinchCanvasRasterImageBatch("
+    "dst,W,H,[src],f64([0,W,H,...a,0,1,op,...t,...clip]));};"
+    "const fails=[];"
+    "for(const [op,tx,ty,clip,rect,alias] of ["
+    "[17,0,0,[0,0,W,H]],[1,0,0,[0,0,W,H]],"
+    "[17,-8,17,[4,8,200,205],[7,10,217,200,-4,-26,217,200]],"
+    "[1,11,-4,[4,8,200,205],[7,9,217,211,0,3,217,211]],"
+    "[17,0,0,[1,0,W,H],null,true]])for(const one of [false,true]){"
+    "const fast=alias?new Uint8ClampedArray(seed.length+1):seed.slice();"
+    "if(alias)fast.set(seed);const ref=fast.slice();"
+    "const input=buf=>alias?buf.subarray(0,seed.length):source;"
+    "const output=buf=>alias?buf.subarray(1):buf;"
+    /* Shifting by a quarter pixel cannot change nearest sampling or
+       coverage at pixel centres for these 1:1 integer rectangles. It
+       forces the affine reference path, including for aliased views. */
+    "const a=draw(output(fast),input(fast),op,[1,0,0,1,tx,ty],clip,one,rect),"
+    "b=draw(output(ref),input(ref),op,[1,0,0,1,tx+0.25,ty+0.25],clip,one,rect);"
+    "if(a!==1||b!==1)fails.push('return:'+a+':'+b);"
+    "const diff=fast.findIndex((v,i)=>v!==ref[i]);"
+    "if(diff!==-1)fails.push('pixel:'+op+':'+one+':'+diff);"
+    "}globalThis.pocSummary=fails.length?'INTEGER-BLIT-FAIL:'+fails.join(',')"
+    ":'INTEGER-BLIT-PASS';})()";
+
+static bool run_canvas_integer_blit(void)
+{
+    script_runtime_canvas_image_measure(false, true);
+    bool ok = run_native_realm_script(
+        "<!doctype html><html><body></body></html>", canvas_integer_blit_script,
+        "<integer-blit>", "INTEGER-BLIT-PASS", NULL);
+    ScriptCanvasImageMetrics m = script_runtime_canvas_image_metrics();
+    script_runtime_canvas_image_measure(false, false);
+    CHECK(ok);
+    CHECK(m.integer_commands == 10u && m.integer_pixels > 400000u
+          && m.commands == 20u && m.batches == 10u && m.singles == 10u);
+    return true;
 }
 
 /* Natives that build a result object must not run page code while they do
@@ -2219,15 +2427,61 @@ static const char canvas_origin_clean_script[] =
     "globalThis.pocSummary=fails.length===0?'ORIGIN-CLEAN-PASS'"
     ":'ORIGIN-CLEAN-FAIL:'+fails.join(',');})()";
 
+static const char canvas_coercion_taint_script[] =
+    /* Argument conversion can run script after source lookup. The second
+       origin check must see the newly tainted canvas, and the draw must
+       name the new native store, not the old script-owned buffer. */
+    "(()=>{const fails=[],x=document.getElementById('x');"
+    "const make=()=>{const c=document.createElement('canvas');c.width=4;"
+    "c.height=4;document.body.appendChild(c);return c};"
+    "const threw=f=>{try{f();return false}catch(e){return e.name==='SecurityError'}};"
+    "const unclean=v=>v===null||(v.sameOrigin===false&&!('pixels' in v));"
+    "make().getContext('2d');const probe=globalThis.__tilefinchCanvasDiagnostics;"
+    "for(const reference of [true,false]){"
+    "if(probe)probe.referenceImageSource=reference;"
+    "const s=make(),cs=s.getContext('2d'),dest=make(),cd=dest.getContext('2d');"
+    "dest.id='coercion-'+reference;"
+    "cs.fillStyle='#118833';cs.fillRect(0,0,4,4);"
+    "cd.drawImage(s,{valueOf(){cs.drawImage(x,0,0);"
+    "__tilefinchFlushCanvasSurfaces();return 0}},0);"
+    "if(!threw(()=>cd.getImageData(0,0,1,1)))fails.push('coercion-taint:'+reference);"
+    "__tilefinchFlushCanvasSurfaces();__tilefinchFlushCanvasSurfaces();"
+    "if(!unclean(__tilefinchCanvasImageSource(dest.__handle)))"
+    "fails.push('coercion-surface:'+reference);"
+    "if(probe)probe.referenceImageSource=false;"
+    "}"
+    "globalThis.pocSummary=fails.length===0?'COERCION-TAINT-PASS'"
+    ":'COERCION-TAINT-FAIL:'+fails.join(',');})()";
+
+static bool inspect_coercion_canvas(PocDocument *document,
+                                  const ImageResources *images, void *data)
+{
+    (void) data;
+    lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
+    const char *ids[] = {"coercion-true", "coercion-false"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        lxb_dom_node_t *node = find_element_id(root, ids[i]);
+        CHECK(node != NULL);
+        const ImageResource *image = images_find_node(images, node);
+        CHECK(image != NULL && image->pixels != NULL
+              && image->width == 4 && image->height == 4);
+        for (size_t at = 0; at < 64u; at++)
+            CHECK(image->pixels[at] == (at % 4u == 3u ? 255u : 0x5au));
+    }
+    return true;
+}
+
 static bool run_canvas_origin_clean(void)
 {
-    return run_native_realm_script(
-        "<!doctype html><html><body>"
+    static const char html[] = "<!doctype html><html><body>"
         "<img id=x src=\"https://other.test/x.png\" width=4 height=4>"
         "<img id=y src=\"https://games.test/y.png\" width=4 height=4>"
-        "</body></html>",
-        canvas_origin_clean_script, "<origin-clean>",
-        "ORIGIN-CLEAN-PASS", prepare_origin_images);
+        "</body></html>";
+    CHECK(run_native_realm_script(html, canvas_origin_clean_script,
+        "<origin-clean>", "ORIGIN-CLEAN-PASS", prepare_origin_images));
+    return run_native_realm_inspect(html, canvas_coercion_taint_script,
+        "<coercion-taint>", "COERCION-TAINT-PASS", false, prepare_origin_images,
+        inspect_coercion_canvas, NULL);
 }
 
 /* NB-04, tainted canvases: a canvas that drew cross-origin pixels keeps
@@ -2314,6 +2568,258 @@ static const char taint_scene_html[] =
     "<!doctype html><html><body>"
     "<img id=x src=\"https://other.test/x.png\" width=16 height=16>"
     "</body></html>";
+
+static bool run_author_canvas_font(void)
+{
+    static const char html[] = "<!doctype html><body></body>";
+    static const char prefix[] = "(async()=>{const hex='";
+    static const char suffix[] = "';const bytes=new Uint8Array(hex.length/2);"
+        "for(let i=0;i<bytes.length;i++)bytes[i]=parseInt(hex.slice(i*2,i*2+2),16);"
+        "const fs=document.fonts,initial=fs.ready;"
+        "const face=new FontFace('Canvas Fixture',bytes);fs.add(face);"
+        "const active=fs.ready;let ready=false;active.then(()=>{ready=true});"
+        "if(active===initial||active!==fs.ready||fs.status!=='loading')throw Error('font set did not enter loading');"
+        "await Promise.resolve();if(ready)throw Error('fonts.ready resolved before load');"
+        "await face.loaded;if(await active!==fs||fs.status!=='loaded')throw Error('font set did not settle');"
+        "const broken=new FontFace('Invalid Fixture',new Uint8Array(16));"
+        "const error=broken.loaded.catch(e=>e.name);fs.add(broken);"
+        "const failed=fs.ready;if(failed===active||fs.status!=='loading')throw Error('font set did not rearm');"
+        "if(await error!=='NetworkError'||await failed!==fs)throw Error('failed load stranded fonts.ready');"
+        "fs.delete(broken);"
+        "const unobserved=new FontFace('Unobserved Fixture','invalid source');"
+        "fs.add(unobserved);const before=fs.ready;"
+        "try{await fs.load('24px Unobserved Fixture')}catch(e){"
+        "if(e.name!=='NetworkError')throw e;}"
+        "if(fs.ready===before||await fs.ready!==fs)throw Error('unobserved font load did not rearm ready');"
+        "fs.delete(unobserved);const finished=fs.ready;fs.add(unobserved);"
+        "if(fs.ready!==finished)throw Error('adding a settled face rearmed ready');"
+        "fs.delete(unobserved);"
+        "const bold=new FontFace('Canvas Fixture','invalid source',{weight:'700'});"
+        "const italic=new FontFace('Canvas Fixture','invalid source',{style:'italic'});"
+        "fs.add(bold);fs.add(italic);"
+        "if(!fs.check('400 24px Canvas Fixture'))throw Error('regular check selected an unused face');"
+        "if(fs.check('700 24px Canvas Fixture')||"
+        "fs.check('italic 24px Canvas Fixture'))throw Error('check ignored the requested face');"
+        "const loaded=await fs.load('400 24px Canvas Fixture');"
+        "if(loaded.length!==1||loaded[0]!==face||bold.status!=='unloaded'||italic.status!=='unloaded')"
+        "throw Error('regular load selected an unused face');"
+        "fs.delete(bold);fs.delete(italic);"
+        "const c=document.createElement('canvas').getContext('2d');"
+        "c.font='24px sans-serif';const fallback=c.measureText('MMMM iiii').width;"
+        "c.font='24px Canvas Fixture';const author=c.measureText('MMMM iiii').width;"
+        "const paint=general=>{const canvas=document.createElement('canvas');"
+        "canvas.width=60;canvas.height=42;const x=canvas.getContext('2d');"
+        "if(general){x.moveTo(0,0);x.lineTo(25,0);x.lineTo(60,0);"
+        "x.lineTo(60,42);x.lineTo(0,42);x.closePath();x.clip();}"
+        "x.font='24px Canvas Fixture';x.setTransform(1.5,0,0,1.25,-2.125,1.25);"
+        "x.fillStyle='#427c10';x.fillText('SW',0.25,22,26);"
+        "x.fillStyle='#ae43d0';x.fillText('S',7.4,18);"
+        "return x.getImageData(0,0,60,42).data;};"
+        "const mapped=paint(false),scalar=paint(true);"
+        "const same=mapped.some((v,i)=>(i&3)===3&&v>0&&v<255)"
+        "&&mapped.every((v,i)=>v===scalar[i]);"
+        "document.fonts.delete(face);const after=c.measureText('MMMM iiii').width;"
+        "pocSummary=(same&&author!==fallback&&after===fallback&&face.status==='loaded')"
+        "?'AUTHOR-FONT-OK':`FONT-FAIL ${fallback}/${author}/${after} paint=${same}`;"
+        "})().catch(e=>{pocSummary=String(e)});";
+    static const char policy_suffix[] = "';const bytes=new Uint8Array(hex.length/2);"
+        "for(let i=0;i<bytes.length;i++)bytes[i]=parseInt(hex.slice(i*2,i*2+2),16);"
+        "const face=new FontFace('Policy Fixture',bytes);document.fonts.add(face);"
+        "try{await face.loaded;pocSummary='LOADED'}catch(e){pocSummary=e.name}"
+        "globalThis.fontPolicyProbe=()=>new FontFace('Fresh Fixture',bytes);"
+        "globalThis.fontPolicyMeasure=()=>{const c=document.createElement('canvas').getContext('2d');"
+        "c.font='24px sans-serif';const fallback=c.measureText('MMMM iiii').width;"
+        "c.font='24px Policy Fixture';return c.measureText('MMMM iiii').width===fallback};"
+        "})();";
+    FILE *font = fopen(TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Latin.ttf", "rb");
+    CHECK(font != NULL);
+    const size_t maximum = 128u * 1024u;
+    char *source = malloc(sizeof(prefix) + maximum * 2u
+        + sizeof(suffix) + sizeof(policy_suffix));
+    if (source == NULL) { fclose(font); return false; }
+    memcpy(source, prefix, sizeof(prefix) - 1u);
+    char *out = source + sizeof(prefix) - 1u;
+    const char digits[] = "0123456789abcdef";
+    for (size_t at = 0; at < maximum; at++) {
+        int byte = fgetc(font);
+        if (byte == EOF) break;
+        *out++ = digits[(unsigned) byte >> 4u];
+        *out++ = digits[(unsigned) byte & 15u];
+    }
+    bool complete = feof(font) != 0 && ferror(font) == 0;
+    fclose(font);
+    memcpy(out, suffix, sizeof(suffix));
+    bool ok = complete && run_native_realm_script(html, source,
+        "<author-canvas-font>", "AUTHOR-FONT-OK", NULL);
+    if (ok) {
+        memcpy(out, policy_suffix, sizeof(policy_suffix));
+        BrowserConfig config;
+        browser_config_init(&config, NULL);
+        config.javascript.enabled = true;
+        CHECK(browser_config_apply_psp_memory_profile(
+            &config, BROWSER_PSP_MEMORY_REALISTIC));
+        config.resources.web_font_mode = WEB_FONTS_ON;
+        char error[256] = {0};
+        BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+        CHECK(engine != NULL);
+        CHECK(browser_engine_commit_html(engine, "https://games.test/fonts",
+            html, sizeof(html) - 1u, true));
+        ScriptRuntime *runtime = browser_engine_navigation(engine)->page.runtime;
+        CHECK(runtime != NULL);
+        ScriptResult result;
+        CHECK(script_runtime_evaluate_diagnostic(runtime, source,
+            "<author-font-on>", &result) && strcmp(result.summary, "LOADED") == 0);
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "pocSummary=String(fontPolicyMeasure());", "<author-font-measure>", &result)
+            && strcmp(result.summary, "false") == 0);
+        CHECK(browser_engine_set_web_font_mode(engine, WEB_FONTS_SMART));
+        NavigationSession *nav = browser_engine_navigation(engine);
+        CHECK(!nav->page.web_font_pressure_fallback);
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "pocSummary=String(fontPolicyMeasure());", "<author-font-smart>", &result)
+            && strcmp(result.summary, "false") == 0);
+        /* Model a completed pressure fallback after optional storage was
+           returned, so the live reserve test alone would now admit fonts. */
+        nav->page.web_font_pressure_fallback = true;
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "const p=fontPolicyProbe();p.loaded.then(()=>{pocSummary='UNEXPECTED'},"
+            "e=>{pocSummary=e.name+':'+fontPolicyMeasure()});", "<author-font-smart-latched>", &result)
+            && strcmp(result.summary, "NetworkError:true") == 0);
+        CHECK(browser_engine_commit_html(engine, "https://games.test/fonts-revisit",
+            html, sizeof(html) - 1u, true));
+        runtime = nav->page.runtime;
+        CHECK(!nav->page.web_font_pressure_fallback && runtime != NULL
+            && script_runtime_evaluate_diagnostic(runtime, source,
+                "<author-font-smart-revisit>", &result) && strcmp(result.summary, "LOADED") == 0);
+        CHECK(browser_engine_set_web_font_mode(engine, WEB_FONTS_OFF));
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "const b=fontPolicyProbe();b.loaded.then(()=>{pocSummary='UNEXPECTED'},"
+            "e=>{pocSummary=e.name+':'+fontPolicyMeasure()});", "<author-font-off>", &result)
+            && strcmp(result.summary, "NetworkError:true") == 0);
+        /* A fresh document must use the same setting; with its FontFace
+           registered from the beginning, no previously decoded data exists. */
+        CHECK(browser_engine_commit_html(engine, "https://games.test/fonts-off",
+            html, sizeof(html) - 1u, true));
+        runtime = browser_engine_navigation(engine)->page.runtime;
+        CHECK(runtime != NULL && script_runtime_evaluate_diagnostic(runtime,
+            source, "<new-page-author-font-off>", &result)
+            && strcmp(result.summary, "NetworkError") == 0);
+        browser_engine_destroy(engine);
+    }
+    free(source);
+    return ok;
+}
+
+#include "suites/variable_font_fixture.inc"
+
+static bool run_weighted_canvas_font(void)
+{
+    static const char prefix[] = "(async()=>{const hex='";
+    static const char suffix[] = "';const bytes=new Uint8Array(hex.length/2);"
+        "for(let i=0;i<bytes.length;i++)bytes[i]=parseInt(hex.slice(i*2,i*2+2),16);"
+        "const add=async weight=>{const face=new FontFace('Weighted Fixture',bytes,{weight});"
+        "await face.loaded;document.fonts.add(face);return face};"
+        "const face=await add('400 700');const canvas=document.createElement('canvas');"
+        "canvas.width=96;canvas.height=40;const c=canvas.getContext('2d');"
+        "const draw=weight=>{c.clearRect(0,0,96,40);c.font=weight+' 32px Weighted Fixture';"
+        "const width=c.measureText('AV').width;c.fillText('AV',0,30);"
+        "const pixels=c.getImageData(0,0,96,40).data;let ink=0;"
+        "for(let i=3;i<pixels.length;i+=4)ink+=pixels[i];return [width,ink]};"
+        "const [regular,lightInk]=draw(400),[semibold,mediumInk]=draw(600),"
+        "[heavy,heavyInk]=draw(700);document.fonts.delete(face);"
+        "await add('700');await add('600');const [matched,matchedInk]=draw(500);"
+        "pocSummary=heavy>regular&&heavyInk>lightInk&&matched===semibold&&matchedInk===mediumInk"
+        "?'WEIGHTS-OK':`WEIGHTS-FAIL ${regular}/${semibold}/${heavy}/${matched} "
+        "${lightInk}/${mediumInk}/${heavyInk}/${matchedInk}`;"
+        "})().catch(e=>{pocSummary=String(e)});";
+    char source[sizeof(prefix) + sizeof(variable_font_fixture) * 2u + sizeof(suffix)];
+    memcpy(source, prefix, sizeof(prefix) - 1u);
+    char *out = source + sizeof(prefix) - 1u;
+    const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(variable_font_fixture); i++) {
+        unsigned byte = variable_font_fixture[i];
+        *out++ = digits[byte >> 4u];
+        *out++ = digits[byte & 15u];
+    }
+    memcpy(out, suffix, sizeof(suffix));
+    return run_native_realm_script("<!doctype html><body></body>", source,
+        "<weighted-canvas-font>", "WEIGHTS-OK", NULL);
+}
+
+static bool run_bitmap_texture_origin(void)
+{
+    static const char upload[] =
+        "createImageBitmap(document.getElementById('x')).then(bitmap=>{"
+        "const canvas=document.createElement('canvas');"
+        "canvas.width=canvas.height=8;document.body.appendChild(canvas);"
+        "const gl=canvas.getContext('webgl',{stencil:true});"
+        "gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());let error='';"
+        "gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,16,16,0,gl.RGBA,gl.UNSIGNED_BYTE,null);"
+        "try{gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap)}"
+        "catch(e){error=e.name}"
+        "const update=document.createElement('canvas');update.width=update.height=16;"
+        "update.getContext('2d').drawImage(document.getElementById('x'),0,0);"
+        "let subError='';"
+        "try{gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,update)}"
+        "catch(e){subError=e.name}"
+        "pocSummary=(globalThis.__tilefinchCanvasUploads===undefined&&"
+        "gl.getError()===gl.NO_ERROR&&error===subError)?(error||'ADMITTED'):'UPLOAD-FAILED';"
+        "bitmap.close();});";
+    taint_scene_cross_origin = false;
+    CHECK(run_native_realm_script(taint_scene_html, upload,
+        "<clean-bitmap-texture>", "ADMITTED", prepare_taint_image));
+    taint_scene_cross_origin = true;
+    CHECK(run_native_realm_script(taint_scene_html, upload,
+        "<unclean-bitmap-texture>", "SecurityError", prepare_taint_image));
+    return true;
+}
+
+static bool prepare_reduced_svg(PocDocument *document, ImageResources *images,
+                               Budget *budget)
+{
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>"
+        "<rect width='16' height='16' fill='#00ff00'/></svg>";
+    taint_scene_cross_origin = false;
+    CHECK(prepare_taint_image(document, images, budget));
+    ImageResource *image = &images->items[images->count - 1u];
+    image->encoded = budget_malloc(budget, sizeof(svg));
+    CHECK(image->encoded != NULL);
+    memcpy(image->encoded, svg, sizeof(svg));
+    image->owns_encoded = true;
+    image->encoded_length = sizeof(svg) - 1u;
+    image->width = image->height = 8;
+    image->full_width = image->full_height = 16;
+    image->retarget_flags = IMAGE_RETARGET_VECTOR;
+    return true;
+}
+
+static bool inspect_reduced_svg(PocDocument *document,
+                               const ImageResources *images, void *opaque)
+{
+    (void) opaque;
+    const ImageResource *image = images_find_node(images, find_element_id(
+        lxb_dom_interface_node(document->html), "x"));
+    CHECK(image != NULL && image->width == 8 && image->height == 8
+          && !(image->retarget_flags & IMAGE_RETARGET_PINNED));
+    return true;
+}
+
+static bool run_bitmap_reduced_svg(void)
+{
+    static const char script[] =
+        "(async()=>{const img=document.getElementById('x');"
+        "const bitmap=await createImageBitmap(img);"
+        "const canvas=document.createElement('canvas');canvas.width=16;"
+        "canvas.height=16;const c=canvas.getContext('2d');c.drawImage(bitmap,0,0);"
+        "const pixel=c.getImageData(15,15,1,1).data.join(',');"
+        "pocSummary=bitmap.width===16&&bitmap.height===16&&pixel==='0,255,0,255'"
+        "?'SVG-BITMAP-OK':`${bitmap.width}x${bitmap.height}: ${pixel}`;"
+        "bitmap.close();})().catch(e=>{pocSummary=String(e)});";
+    return run_native_realm_inspect(taint_scene_html, script,
+        "<reduced-svg-bitmap>", "SVG-BITMAP-OK", false,
+        prepare_reduced_svg, inspect_reduced_svg, NULL);
+}
 
 /* The scene (optionally behind the hostile prelude), with #x cross-origin
    or not; its committed surfaces land in `surfaces`. */
@@ -6169,12 +6675,21 @@ int main(int argc, char **argv)
         return run_native_result_builders() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--canvas-origin-clean") == 0)
         return run_canvas_origin_clean() ? 0 : 1;
+    if (argc == 2 && strcmp(argv[1], "--canvas-image-dispatch") == 0)
+        return run_fixture("canvas-image-dispatch.js", "CANVAS-DISPATCH-PASS",
+                           false, false) ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--canvas-png-bytes") == 0)
         return run_canvas_png_bytes() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--canvas-taint-scene") == 0)
         return run_canvas_taint_scene() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--canvas-taint-hostile") == 0)
         return run_canvas_taint_hostile() ? 0 : 1;
+    if (argc == 2 && strcmp(argv[1], "--webgl-paint-and-scratch") == 0)
+        return run_webgl_paint_boundary() && run_small_webgl_scratch() ? 0 : 1;
+    if (argc == 2 && strcmp(argv[1], "--webgl-scratch") == 0)
+        return run_small_webgl_scratch() ? 0 : 1;
+    if (argc == 2 && strcmp(argv[1], "--canvas-author-font") == 0)
+        return run_author_canvas_font() ? 0 : 1;
     /* Run one fixture alone, e.g. --fixture webgl-seams.js WEBGL-SEAMS-PASS. */
     if (argc == 4 && strcmp(argv[1], "--fixture") == 0)
         return run_fixture(argv[2], argv[3], false, false) ? 0 : 1;
@@ -6257,6 +6772,8 @@ int main(int argc, char **argv)
     if (!run_webgl_antialias_edge_policy()) return 1;
     puts("test: refused WebGL color/depth preparation leaves Budget ownership");
     if (!run_webgl_budget_refusal_ownership()) return 1;
+    puts("test: clipped and blended integer image blits match affine pixels");
+    if (!run_canvas_integer_blit()) return 1;
     puts("test: raster natives never touch a buffer an argument detached");
     if (!run_native_buffer_detach()) return 1;
     puts("test: canvas and WebGL natives build results without page code");
@@ -6282,6 +6799,34 @@ int main(int argc, char **argv)
     puts("test: curated Canvas drawing and bounds conformance");
     if (!run_fixture(
             "canvas-conformance.js", "CANVAS-CONFORMANCE-PASS", false, false))
+        return 1;
+    puts("test: direct image dispatch preserves clipped and transformed pixels");
+    if (!run_fixture("canvas-image-dispatch.js", "CANVAS-DISPATCH-PASS", false, false))
+        return 1;
+    puts("test: bounded WebGL stencil masking, depth failure, and resize");
+    if (!run_fixture("webgl-stencil.js", "WEBGL-STENCIL-PASS", false, false))
+        return 1;
+    if (!run_fixture("webgl-task-boundary.js", "WEBGL-TASK-PASS", false, false))
+        return 1;
+    if (!run_fixture("webgl-atlas-generations.js", "WEBGL-ATLAS-PASS", false, false))
+        return 1;
+    if (!run_webgl_paint_boundary() || !run_small_webgl_scratch()) return 1;
+    if (!run_fixture("webgl-transparent-stencil.js",
+                     "WEBGL-TRANSPARENT-STENCIL-PASS", false, false))
+        return 1;
+    puts("test: budgeted exact ImageBitmap and software texture upload");
+    if (!run_fixture("webgl-bitmap-upload.js", "WEBGL-BITMAP-PASS", false, false))
+        return 1;
+    if (!run_bitmap_page_reserve()) return 1;
+    if (!run_bitmap_texture_origin()) return 1;
+    if (!run_bitmap_reduced_svg()) return 1;
+    if (!run_author_canvas_font()) return 1;
+    if (!run_weighted_canvas_font()) return 1;
+    puts("test: explicit context loss frees capability-probe slots");
+    if (!run_fixture("webgl-loss-extension.js", "WEBGL-LOSS-PASS", false, false))
+        return 1;
+    puts("test: GLSL ES aliases and bounded affine sprite transforms");
+    if (!run_fixture("webgl-affine-shader.js", "WEBGL-AFFINE-PASS", false, false))
         return 1;
     puts("test: curated WebGL object, error, draw, and bounds conformance");
     if (!run_fixture(

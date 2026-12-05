@@ -54,6 +54,9 @@ bool json_scan_skip_string(JsonCursor *json);
 /* Validates and steps over one value at the cursor (after whitespace),
    nesting at most `depth` levels. */
 bool json_scan_skip_value(JsonCursor *json, unsigned depth);
+/* Opt-in for a JS data assignment that is JSON except for undefined
+   leaves. This does not evaluate script or relax the JSON entry points. */
+bool json_scan_skip_assignment_value(JsonCursor *json, unsigned depth);
 
 /* The bytes of the value at the cursor (after whitespace), from its first
    byte to just past its last, validated as json_scan_skip_value does; the

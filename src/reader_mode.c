@@ -75,7 +75,6 @@
 #define READER_BASIC_SELECT_SCAN_LIMIT 1024u
 #define READER_NODE_WORK_SLICE 128u
 #define READER_ANCHOR_VALUE_LIMIT 192u
-#define READER_EXTRACTED_ANCHOR_PREFIX "tilefinch-extracted-"
 #define READER_INVALID_INDEX UINT16_MAX
 
 enum {
@@ -165,6 +164,10 @@ typedef struct {
     bool truncated;
     bool tail_mode;
     bool basic_mode;
+    bool basic_main;
+    bool basic_has_main_shortcut;
+    const char *basic_first_fragment;
+    size_t basic_first_fragment_length;
     bool bounded_out;
     /* Basic only: inline content (text, an image or a control) sits on the
        current line since the last block boundary, and a flattened block
@@ -1152,6 +1155,24 @@ static bool reader_attribute_equals_ci_trimmed(
         && strncasecmp(value, wanted, wanted_length) == 0;
 }
 
+static bool reader_basic_outside_chrome(lxb_dom_node_t *node)
+{
+    /* The shortcut must never point inside collapsed navigation or an
+       authored disclosure. Ordinary HTML gives a page one main landmark. */
+    size_t depth = 0;
+    lxb_dom_node_t *at = node->parent;
+    for (; at != NULL && depth++ < READER_EXTRACT_DEPTH_LIMIT; at = at->parent) {
+        if (document_node_is_tag(at, LXB_TAG_BODY)) return true;
+        if (document_node_is_tag(at, LXB_TAG_DETAILS)
+            || document_node_is_tag(at, LXB_TAG_NAV)
+            || document_node_is_tag(at, LXB_TAG_HEADER)
+            || reader_attribute_equals_ci_trimmed(at, "role", "navigation")
+            || reader_attribute_equals_ci_trimmed(at, "role", "banner")
+            || reader_attribute_equals_ci_trimmed(at, "role", "doc-toc")) return false;
+    }
+    return false;
+}
+
 static bool reader_basic_descends_from(lxb_dom_node_t *node,
                                        lxb_dom_node_t *ancestor,
                                        bool *bounded_out)
@@ -1323,7 +1344,11 @@ static bool reader_basic_form_admitted(lxb_dom_node_t *form,
         node = reader_next_within(node, form);
     }
     if (query == NULL) {
-        if (node != NULL && bounded_out != NULL) *bounded_out = true;
+        /* A declared search must not silently disappear. A large generic
+           filter with no recognized query can stay inert: the extractor
+           still keeps its prose and links, and reports dropped controls. */
+        if (form_is_search && node != NULL && bounded_out != NULL)
+            *bounded_out = true;
         return false;
     }
     bool label_scan_bounded = false;
@@ -1337,6 +1362,10 @@ static bool reader_basic_form_admitted(lxb_dom_node_t *form,
     }
     size_t id_length = 0;
     const char *id = document_attribute(query, "id", &id_length);
+    /* No label outside the field's ancestors can target a missing ID.
+       Refusing the view at the label-scan cap would lose unrelated links
+       and prose even though this form was already known to be inert. */
+    if (id == NULL || id_length == 0u) return false;
     node = form->first_child;
     visited = 0;
     for (; node != NULL && visited++ < READER_BASIC_FORM_SCAN_LIMIT;) {
@@ -1511,6 +1540,25 @@ static bool reader_extract_prefixed_anchor_attribute(
 static bool reader_extract_href(ReaderExtractBuffer *output,
                                 lxb_dom_node_t *node)
 {
+    if (output->basic_mode) {
+        size_t length = 0;
+        const char *href = document_attribute(node, "href", &length);
+        if (href == NULL) return true;
+        while (length != 0u && isspace((unsigned char) *href)) {
+            href++;
+            length--;
+        }
+        while (length != 0u && isspace((unsigned char) href[length - 1u]))
+            length--;
+        /* An empty href or a bare hash is commonly a script-only action.
+           Keep the label/children, not a selectable trip to the same page.
+           Named fragments and genuine link destinations remain intact. */
+        if ((output->document->base_href_snapshot == NULL
+             && (length == 0u || (length == 1u && href[0] == '#')))
+            || (length >= sizeof("javascript:") - 1u
+                && strncasecmp(href, "javascript:", sizeof("javascript:") - 1u) == 0))
+            return true;
+    }
     /* Keep the authored URL in history. While an extracted presentation is
        active the native fragment resolver prefers the prefixed clone target,
        then falls back to the raw id/name. */
@@ -1578,6 +1626,37 @@ static bool reader_text_has_content(const char *text, size_t length)
     for (size_t i = 0; i < length; i++)
         if (!isspace((unsigned char) text[i])) return true;
     return false;
+}
+
+static bool reader_extract_basic_submit_caption(ReaderExtractBuffer *output,
+                                                  lxb_dom_node_t *node)
+{
+    size_t length = 0;
+    const char *label = document_attribute(node, "aria-label", &length);
+    if (length > READER_LABEL_LIMIT || !reader_text_has_content(label, length))
+        label = document_attribute(node, "title", &length);
+    if (length > READER_LABEL_LIMIT || !reader_text_has_content(label, length)) {
+        label = "Submit";
+        lxb_dom_node_t *form = node->parent;
+        for (size_t depth = 0; form != NULL && depth < READER_EXTRACT_DEPTH_LIMIT;
+             depth++, form = form->parent) {
+            if (!document_node_is_tag(form, LXB_TAG_FORM)) continue;
+            if (reader_attribute_equals_ci_trimmed(form, "role", "search"))
+                label = "Search";
+            break;
+        }
+        length = strlen(label);
+    }
+    size_t before = output->length;
+    if (reader_extract_escaped(output, label, length, false, NULL)) {
+        output->nodes++;
+        return true;
+    }
+    if (!output->truncated) return false;
+    /* Optional cosmetic text must never withdraw an admitted form. */
+    reader_extract_rewind(output, before);
+    output->truncated = false;
+    return true;
 }
 
 static bool reader_flattened_block_wrapper(lxb_dom_node_t *node)
@@ -1965,13 +2044,38 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             || document_node_is_tag(node, LXB_TAG_TBODY) || document_node_is_tag(node, LXB_TAG_TFOOT))
             tag = NULL;
     }
+    bool contents = output->basic_mode
+        && reader_attribute_equals_ci_trimmed(node, "role", "doc-toc");
     bool folded_navigation = output->basic_mode && !in_admitted_form
         && (document_node_is_tag(node, LXB_TAG_NAV)
+            || contents
             || reader_header_is_link_masthead(node)
             || reader_basic_navigation_header(node)
             || reader_attribute_equals_ci_trimmed(node, "role", "navigation")
             || reader_attribute_equals_ci_trimmed(node, "role", "banner"));
     if (folded_navigation) tag = "nav";
+    bool main_checkpoint = output->basic_main;
+    bool shortcut_checkpoint = output->basic_has_main_shortcut;
+    bool mark_main = output->basic_mode && !main_checkpoint
+        && !folded_navigation && !in_admitted_form && output->link_depth == 0u
+        && (output->nodes >= 3u || output->visible_text_bytes >= 64u)
+        && (document_node_is_tag(node, LXB_TAG_MAIN)
+            || reader_attribute_equals_ci_trimmed(node, "role", "main"))
+        && reader_basic_outside_chrome(node);
+    if (mark_main) tag = "main";
+    size_t submit_value_length = 0;
+    const char *submit_value = NULL;
+    bool empty_submit_input = false;
+    if (output->basic_mode && tag != NULL && strcmp(tag, "input") == 0
+        && reader_attribute_equals_ci_trimmed(node, "type", "submit")) {
+        submit_value = document_control_value(node, &submit_value_length);
+        if (submit_value == NULL)
+            submit_value = document_attribute(node, "value", &submit_value_length);
+        empty_submit_input = submit_value != NULL
+            && !reader_text_has_content(submit_value, submit_value_length);
+        /* Separate the display label from the submitted value. */
+        if (empty_submit_input) tag = "button";
+    }
     const char *image_source = NULL;
     size_t image_source_length = 0;
     if (tag != NULL && strcmp(tag, "img") == 0) {
@@ -2016,6 +2120,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
     bool break_pending_checkpoint = output->break_pending;
     bool basic_lines = output->basic_mode && !in_admitted_form;
     bool block_tag = emitted && reader_basic_block_tag(tag);
+    bool inert_button = output->basic_mode && !emitted
+        && document_node_is_tag(node, LXB_TAG_BUTTON);
     if (basic_lines && emitted) {
         if (block_tag) {
             output->line_open = false;
@@ -2032,7 +2138,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
     /* Independent adjacent links must remain separate after their layout
        wrappers disappear. Do not insert spaces between ordinary inline
        spans: authors also use those to split a single word. */
-    if (emitted && strcmp(tag, "a") == 0 && reader_previous_ends_link(node)
+    if ((inert_button || (emitted && strcmp(tag, "a") == 0
+                         && reader_previous_ends_link(node)))
         && !reader_extract_separator(output)) goto append_failed;
     if (separated_wrapper && basic_lines && output->line_open) {
         if (!reader_basic_line_break(output)) goto append_failed;
@@ -2049,7 +2156,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             && label_length <= READER_LABEL_LIMIT) {
             if (!reader_extract_escaped(output, label, label_length, false, NULL))
                 goto append_failed;
-        } else if (!reader_extract_literal(output, "Navigation"))
+        } else if (!reader_extract_literal(output, contents ? "Contents" : "Site menu"))
             goto append_failed;
         if (!reader_extract_literal(output, "</summary>")) goto append_failed;
         output->nodes += 2u;
@@ -2077,9 +2184,15 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         live_control_value = document_control_value(
             node, &live_control_value_length);
     }
+    size_t main_marker_at = 0;
     if (emitted) {
         if (!reader_extract_append(output, "<", 1u)
             || !reader_extract_literal(output, tag)) goto append_failed;
+        if (mark_main) {
+            main_marker_at = output->length;
+            if (!reader_extract_literal(output, " " READER_BASIC_MAIN_MARKER))
+                goto append_failed;
+        }
         if (!reader_extract_attribute(output, node, "lang")
             || !reader_extract_attribute(output, node, "dir"))
             goto append_failed;
@@ -2100,6 +2213,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
                 node, "href", &href_length);
             if (retained_anchor_identity
                 && (href == NULL || href_length == 0u)
+                && (!output->basic_mode || node->first_child == NULL)
                 && !reader_extract_literal(
                        output, " data-tilefinch-reader-anchor")) {
                 goto append_failed;
@@ -2198,8 +2312,12 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
                    || strcmp(tag, "textarea") == 0
                    || strcmp(tag, "button") == 0) {
             if (!reader_extract_attribute(output, node, "name")
-                || !reader_extract_attribute(output, node, "value")
-                || !reader_extract_attribute(output, node, "type")
+                || (empty_submit_input
+                    ? (!reader_extract_value_attribute(output, "value",
+                          submit_value, submit_value_length)
+                       || !reader_extract_literal(output, " type=\"submit\""))
+                    : (!reader_extract_attribute(output, node, "value")
+                       || !reader_extract_attribute(output, node, "type")))
                 || !reader_extract_attribute(output, node, "placeholder")
                 || !reader_extract_attribute(output, node, "aria-label")
                 || (strcmp(tag, "textarea") == 0
@@ -2223,6 +2341,16 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         output->nodes++;
     }
     bool link_opened = output->basic_mode && emitted && strcmp(tag, "a") == 0;
+    if (mark_main) {
+        size_t id_length = 0;
+        const char *id = document_attribute(node, "id", &id_length);
+        output->basic_main = true;
+        output->basic_has_main_shortcut = output->document->base_href_snapshot == NULL
+            && id != NULL && id_length != 0u
+            && output->basic_first_fragment != NULL
+            && output->basic_first_fragment_length == id_length
+            && memcmp(output->basic_first_fragment, id, id_length) == 0;
+    }
     if (link_opened) output->link_depth++;
     bool meaningful = emitted
         && (strcmp(tag, "img") == 0 || strcmp(tag, "video") == 0
@@ -2231,6 +2359,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             || strcmp(tag, "textarea") == 0
             || strcmp(tag, "button") == 0);
     bool child_in_admitted_form = admitted_form;
+    uint32_t text_before_children = output->visible_text_bytes;
     if (output->basic_mode && admitted_form
         && (!control_admitted || !basic_control_safe)
         && (document_node_is_tag(node, LXB_TAG_SELECT)
@@ -2281,6 +2410,19 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         }
     }
     if (link_opened) output->link_depth--;
+    if (output->basic_mode && emitted && strcmp(tag, "button") == 0
+        && !output->truncated && output->nodes < output->node_limit
+        && output->visible_text_bytes == text_before_children
+        && !reader_extract_basic_submit_caption(output, node)) return false;
+    if (mark_main && !meaningful) {
+        /* A later retained landmark can still win. Do not leave a marker
+           for an empty wrapper earlier in the serialized document. */
+        memset(output->data + main_marker_at, ' ', sizeof(" " READER_BASIC_MAIN_MARKER) - 1u);
+        output->basic_main = main_checkpoint;
+        output->basic_has_main_shortcut = shortcut_checkpoint;
+    }
+    if (inert_button && meaningful && !output->truncated
+        && !reader_extract_separator(output)) goto append_failed;
     /* Replaced content and controls are inline content of the line. */
     if (basic_lines && emitted && !block_tag
         && (strcmp(tag, "img") == 0 || strcmp(tag, "video") == 0
@@ -2297,6 +2439,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         output->retained_forms = forms_checkpoint;
         output->retained_controls = controls_checkpoint;
         output->kept_visible_controls = kept_visible_checkpoint;
+        output->basic_main = main_checkpoint;
+        output->basic_has_main_shortcut = shortcut_checkpoint;
         output->line_open = line_open_checkpoint;
         output->break_pending = break_pending_checkpoint;
         return true;
@@ -2333,6 +2477,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         reader_extract_rewind(output, checkpoint);
         output->nodes = nodes_checkpoint;
         output->mapped_anchors = anchors_checkpoint;
+        output->basic_main = main_checkpoint;
+        output->basic_has_main_shortcut = shortcut_checkpoint;
         output->line_open = line_open_checkpoint;
         output->break_pending = break_pending_checkpoint;
         return true;
@@ -2341,6 +2487,16 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         && !reader_extract_separator(output)) goto append_failed;
     if (separated_wrapper && basic_lines && meaningful && output->line_open)
         output->break_pending = true;
+    if (link_opened && meaningful && nodes_checkpoint <= 12u
+        && output->basic_first_fragment == NULL
+        && !output->basic_main && reader_basic_outside_chrome(node)) {
+        size_t n = 0;
+        const char *href = document_attribute(node, "href", &n);
+        if (href != NULL && n > 1u && href[0] == '#') {
+            output->basic_first_fragment = href + 1;
+            output->basic_first_fragment_length = n - 1u;
+        }
+    }
     if (meaningful_content != NULL) *meaningful_content = meaningful;
     return true;
 
@@ -2349,6 +2505,8 @@ append_failed:
     reader_extract_rewind(output, checkpoint);
     output->nodes = nodes_checkpoint;
     output->mapped_anchors = anchors_checkpoint;
+    output->basic_main = main_checkpoint;
+    output->basic_has_main_shortcut = shortcut_checkpoint;
     output->line_open = line_open_checkpoint;
     output->break_pending = break_pending_checkpoint;
     return true;
@@ -3693,7 +3851,8 @@ void reader_document_discard_exact_prepared_view(
 static bool reader_document_prepare_basic_internal(
     PocDocument *document, const Stylesheet *stylesheet,
     const LayoutDocument *source_layout,
-    ReaderDocumentAnalysis *analysis, bool install, bool require_complete)
+    ReaderDocumentAnalysis *analysis, bool require_complete,
+    bool defer_shortened_view)
 {
     if (analysis == NULL) return false;
     *analysis = (ReaderDocumentAnalysis) { .prepared = true };
@@ -3718,8 +3877,9 @@ static bool reader_document_prepare_basic_internal(
         media_declared_video_or_embed_cached(document);
     bool synthesize_declared_video = declared_video != NULL
         && !reader_document_has_video_element(document);
-    bool okay = reader_extract_literal(
-        &output, "<header><strong>Basic view</strong></header>");
+    static const char header[] = "<header><strong>Basic view</strong>";
+    bool okay = reader_extract_literal(&output, header)
+        && reader_extract_literal(&output, "</header>");
     if (okay && synthesize_declared_video)
         okay = reader_extract_declared_video(&output, declared_video);
     bool meaningful = synthesize_declared_video;
@@ -3731,6 +3891,25 @@ static bool reader_document_prepare_basic_internal(
         meaningful = meaningful || child_meaningful;
     }
     reader_image_style_chain_release(&output);
+    /* Insert the native shortcut only when a target survived extraction.
+       The prefix is fixed; use existing capacity, never grow or shorten a
+       view to add an optional affordance under pressure. */
+    static const char shortcut[] =
+        " &nbsp; <a " READER_BASIC_SKIP_MARKER " href=\"#" READER_BASIC_MAIN_FRAGMENT
+        "\">Skip to main content</a>";
+    size_t shortcut_bytes = sizeof(shortcut) - 1u;
+    if (okay && output.basic_main && !output.basic_has_main_shortcut
+        && output.nodes < output.node_limit
+        && shortcut_bytes < output.capacity - output.length
+        && output.length < output.content_limit
+        && shortcut_bytes < output.content_limit - output.length) {
+        size_t at = sizeof(header) - 1u;
+        memmove(output.data + at + shortcut_bytes, output.data + at,
+                output.length - at + 1u);
+        memcpy(output.data + at, shortcut, shortcut_bytes);
+        output.length += shortcut_bytes;
+        output.nodes++;
+    }
     /* A view the bound cut short leaves out the controls after the cut,
        and those of a form it withdrew (reader_extract_node): count them as
        dropped too, so a caller that needs every control
@@ -3781,7 +3960,7 @@ static bool reader_document_prepare_basic_internal(
         if (!okay) analysis->bounded_out = true;
         return okay;
     }
-    if (!install) {
+    if (defer_shortened_view && output.truncated) {
         budget_free(document->budget, output.data);
         return true;
     }
@@ -3834,6 +4013,14 @@ bool reader_document_prepare_basic_complete_with_layout(
        mutation. Complete admission can therefore validate and commit that
        same buffer once, rather than repeating the entire source traversal. */
     return reader_document_prepare_basic_internal(
+        document, stylesheet, layout, analysis, true, false);
+}
+
+bool reader_document_prepare_basic_for_reclaim(
+    PocDocument *document, const Stylesheet *stylesheet,
+    const LayoutDocument *layout, ReaderDocumentAnalysis *analysis)
+{
+    return reader_document_prepare_basic_internal(
         document, stylesheet, layout, analysis, true, true);
 }
 
@@ -3884,7 +4071,7 @@ bool reader_document_prepare_basic_with_stylesheet(
     ReaderDocumentAnalysis *analysis)
 {
     return reader_document_prepare_basic_internal(
-        document, stylesheet, NULL, analysis, true, false);
+        document, stylesheet, NULL, analysis, false, false);
 }
 
 bool reader_document_prepare_basic_complete_with_stylesheet(

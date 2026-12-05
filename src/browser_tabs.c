@@ -16,14 +16,32 @@ typedef struct {
 
 struct BrowserTabControls {
     size_t capacity;
+    size_t url_bytes;
     size_t counts[BROWSER_TAB_HISTORY_LIMIT];
     size_t offsets[BROWSER_TAB_HISTORY_LIMIT];
+    size_t effective[BROWSER_TAB_HISTORY_LIMIT];
+    size_t detached[BROWSER_TAB_HISTORY_LIMIT];
     NavigationHistoryControl values[];
 };
 
-static size_t tab_controls_bytes(size_t capacity)
+static size_t tab_controls_bytes(size_t capacity, size_t url_bytes)
 {
-    return sizeof(BrowserTabControls) + capacity * sizeof(NavigationHistoryControl);
+    return sizeof(BrowserTabControls) + capacity * sizeof(NavigationHistoryControl) + url_bytes;
+}
+
+static const char *tab_alias(const BrowserTabControls *controls, size_t offset)
+{
+    return offset == 0 ? NULL : (const char *)(controls->values + controls->capacity) + offset - 1u;
+}
+
+static size_t tab_copy_alias(BrowserTabControls *controls, size_t *used, const char *url)
+{
+    if (url == NULL) return 0;
+    size_t length = strlen(url) + 1u;
+    memcpy((char *)(controls->values + controls->capacity) + *used, url, length);
+    size_t offset = *used + 1u;
+    *used += length;
+    return offset;
 }
 
 struct BrowserTabs {
@@ -215,13 +233,27 @@ bool browser_tabs_capture_active(
     if (navigation->history_index < start
         || navigation->history_index - start >= count) return false;
     size_t counts[BROWSER_TAB_HISTORY_LIMIT] = {0};
-    size_t total = 0;
+    const char *effective[BROWSER_TAB_HISTORY_LIMIT] = {0};
+    size_t total = 0, url_bytes = 0;
     for (size_t index = 0; index < count; index++) {
         const NavigationEntry *source = &navigation->history[start + index];
         if (!tab_url_valid(source->url) || source->title == NULL
             || source->control_count > NAVIGATION_HISTORY_CONTROL_LIMIT) return false;
-        /* Ordinary disclosure markup alone does not require a live tab. */
-        if (source->control_count != 1u
+        effective[index] = source->effective_url;
+        /* A refused live alias copy does not change the page's real address. */
+        if (source->view_detached && start + index == navigation->history_index
+            && source->history_document_id == 0 && navigation->page.loaded
+            && strcmp(source->url, navigation->page.document_url) != 0)
+            effective[index] = navigation->page.document_url;
+        if ((effective[index] != NULL && !tab_url_valid(effective[index]))
+            || (source->detached_view_url != NULL && !tab_url_valid(source->detached_view_url)))
+            return false;
+        if (effective[index] != NULL) url_bytes += strlen(effective[index]) + 1u;
+        if (source->detached_view_url != NULL)
+            url_bytes += strlen(source->detached_view_url) + 1u;
+        /* A Basic disclosure can determine the saved link's visibility and
+           scroll. In an ordinary view it need not keep the tab live. */
+        if (source->basic_view || source->control_count != 1u
             || source->controls[0].value_length != NAVIGATION_HISTORY_CONTROL_DISCLOSURES)
             counts[index] = source->control_count;
         total += counts[index];
@@ -229,14 +261,16 @@ bool browser_tabs_capture_active(
 
     BrowserTabSnapshot *snapshot = slot->snapshot;
     BrowserTabControls *controls = snapshot->controls;
-    if (total != 0 && (controls == NULL || controls->capacity != total)) {
+    if ((total != 0 || url_bytes != 0) && (controls == NULL
+            || controls->capacity != total || controls->url_bytes != url_bytes)) {
         BrowserTabControls *replacement = budget_calloc_category(
-            tabs->budget, BUDGET_CATEGORY_SESSION, 1u, tab_controls_bytes(total));
+            tabs->budget, BUDGET_CATEGORY_SESSION, 1u, tab_controls_bytes(total, url_bytes));
         if (replacement == NULL) return false;
         budget_free(tabs->budget, controls);
         controls = replacement;
         controls->capacity = total;
-    } else if (total == 0) {
+        controls->url_bytes = url_bytes;
+    } else if (total == 0 && url_bytes == 0) {
         budget_free(tabs->budget, controls);
         controls = NULL;
     }
@@ -244,14 +278,20 @@ bool browser_tabs_capture_active(
     snapshot->controls = controls;
     snapshot->history_count = count;
     snapshot->history_index = navigation->history_index - start;
-    size_t offset = 0;
+    size_t offset = 0, url_offset = 0;
     for (size_t index = 0; index < count; index++) {
         const NavigationEntry *source = &navigation->history[start + index];
-        tab_entry_set(
-            &snapshot->history[index], source->url, source->title,
-            source->scroll_y, source->focus_kind, source->focus_index);
-        snapshot->history[index].focus_identity = source->focus_identity;
+        BrowserTabHistoryEntry *entry = &snapshot->history[index];
+        tab_entry_set(entry, source->url, source->title, source->scroll_y,
+                      source->focus_kind, source->focus_index);
+        entry->focus_identity = source->focus_identity;
+        entry->basic_view = source->basic_view;
+        entry->basic_focus_visible = source->basic_focus_visible;
+        entry->view_detached = source->view_detached;
+        entry->detached_scroll_y = source->detached_scroll_y;
         if (controls != NULL) {
+            controls->effective[index] = tab_copy_alias(controls, &url_offset, effective[index]);
+            controls->detached[index] = tab_copy_alias(controls, &url_offset, source->detached_view_url);
             controls->counts[index] = counts[index];
             controls->offsets[index] = offset;
             memcpy(controls->values + offset, source->controls,
@@ -325,25 +365,31 @@ static bool tab_snapshot_encode(
                         (uint32_t) snapshot->history_index)) return false;
     for (size_t index = 0; index < snapshot->history_count; index++) {
         const BrowserTabHistoryEntry *entry = &snapshot->history[index];
-        size_t url_length = strnlen(entry->url, sizeof(entry->url));
+        bool omit_view = entry->basic_view || entry->view_detached;
+        /* Keep the disk format unchanged: one visible address, no detached
+           owner or its view. Only the RAM snapshot can hold both. */
+        const char *url = snapshot->controls == NULL ? NULL
+            : tab_alias(snapshot->controls, snapshot->controls->effective[index]);
+        if (url == NULL) url = entry->url;
+        size_t url_length = strnlen(url, sizeof(entry->url));
         size_t title_length = strnlen(entry->title, sizeof(entry->title));
         if (url_length == 0 || url_length >= sizeof(entry->url)
             || title_length >= sizeof(entry->title)
             || entry->focus_index > UINT32_MAX
             || url_length > UINT32_MAX || title_length > UINT32_MAX
             || !tab_put_u32(data, capacity, &used,
-                            (uint32_t) entry->scroll_y)
+                            omit_view ? 0u : (uint32_t) entry->scroll_y)
             || !tab_put_u32(data, capacity, &used,
-                            (uint32_t) (int32_t) entry->focus_kind)
+                            omit_view ? 0u : (uint32_t) (int32_t) entry->focus_kind)
             || !tab_put_u32(data, capacity, &used,
-                            (uint32_t) entry->focus_index)
+                            omit_view ? 0u : (uint32_t) entry->focus_index)
             || !tab_put_u32(data, capacity, &used,
                             (uint32_t) url_length)
             || !tab_put_u32(data, capacity, &used,
                             (uint32_t) title_length)
             || used > capacity
             || url_length > capacity - used) return false;
-        memcpy(data + used, entry->url, url_length);
+        memcpy(data + used, url, url_length);
         used += url_length;
         if (title_length > capacity - used) return false;
         memcpy(data + used, entry->title, title_length);
@@ -445,8 +491,11 @@ bool browser_tabs_hibernate(
         || index >= tabs->count || index == tabs->active_index
         || tabs->slots[index].snapshot == NULL
         /* Form state is never serialized. Keep this bounded snapshot live. */
-        || tabs->slots[index].snapshot->controls != NULL
         || tabs->slots[index].hibernated) return false;
+    const BrowserTabSnapshot *snapshot = tabs->slots[index].snapshot;
+    if (snapshot->controls != NULL && snapshot->controls->capacity != 0) return false;
+    for (size_t at = 0; at < snapshot->history_count; at++)
+        if (snapshot->history[at].basic_view || snapshot->history[at].view_detached) return false;
     for (size_t at = 0; at < tabs->count; at++)
         if (tabs->slots[at].hibernated) return false;
     unsigned char *payload = tab_payload_create(tabs);
@@ -486,6 +535,7 @@ bool browser_tabs_hibernate(
     budget_free(tabs->budget, payload);
     if (!okay) return false;
     BrowserTabSlot *slot = &tabs->slots[index];
+    budget_free(tabs->budget, slot->snapshot->controls);
     budget_free(tabs->budget, slot->snapshot);
     slot->snapshot = NULL;
     slot->hibernated = true;
@@ -792,7 +842,7 @@ size_t browser_tabs_resident_bytes(const BrowserTabs *tabs)
         if (snapshot != NULL) {
             bytes += sizeof(BrowserTabSnapshot);
             if (snapshot->controls != NULL)
-                bytes += tab_controls_bytes(snapshot->controls->capacity);
+                bytes += tab_controls_bytes(snapshot->controls->capacity, snapshot->controls->url_bytes);
         }
     }
     return bytes;
@@ -871,12 +921,19 @@ bool browser_tabs_update_active_document(
     if (tab->history_count == 0
         || tab->history_index >= tab->history_count) return false;
     BrowserTabHistoryEntry *entry = &tab->history[tab->history_index];
-    if (strcmp(entry->url, url) != 0) {
+    if (strcmp(entry->url, url) != 0 || entry->view_detached
+        || (tab->controls != NULL && tab->controls->effective[tab->history_index] != 0)) {
         snprintf(entry->url, sizeof(entry->url), "%s", url);
         entry->scroll_y = entry->focus_kind = 0;
         entry->focus_index = entry->focus_identity = 0;
-        if (tab->controls != NULL)
+        entry->basic_view = entry->basic_focus_visible = false;
+        entry->view_detached = false;
+        entry->detached_scroll_y = 0;
+        if (tab->controls != NULL) {
             tab->controls->counts[tab->history_index] = 0;
+            tab->controls->effective[tab->history_index] = 0;
+            tab->controls->detached[tab->history_index] = 0;
+        }
     }
     snprintf(entry->title, sizeof(entry->title), "%s", title);
     tab_slot_title_from_snapshot(slot);
@@ -915,13 +972,21 @@ bool browser_tab_history_records(
         records[index] = (NavigationHistoryRecord) {
             .url = tab->history[index].url,
             .title = tab->history[index].title,
+            .effective_url = tab->controls == NULL ? NULL
+                : tab_alias(tab->controls, tab->controls->effective[index]),
+            .detached_view_url = tab->controls == NULL ? NULL
+                : tab_alias(tab->controls, tab->controls->detached[index]),
+            .view_detached = tab->history[index].view_detached,
+            .detached_scroll_y = tab->history[index].detached_scroll_y,
             .scroll_y = tab->history[index].scroll_y,
             .focus_kind = tab->history[index].focus_kind,
             .focus_index = tab->history[index].focus_index,
             .focus_identity = tab->history[index].focus_identity,
             .controls = tab->controls == NULL ? NULL
                 : tab->controls->values + tab->controls->offsets[index],
-            .control_count = tab->controls == NULL ? 0 : tab->controls->counts[index]
+            .control_count = tab->controls == NULL ? 0 : tab->controls->counts[index],
+            .basic_view = tab->history[index].basic_view,
+            .basic_focus_visible = tab->history[index].basic_focus_visible
         };
     }
     if (count != NULL) *count = tab->history_count;
@@ -933,5 +998,6 @@ size_t browser_tabs_owned_bytes(void)
 {
     return sizeof(BrowserTabs)
         + BROWSER_TAB_LIMIT * (sizeof(BrowserTabSnapshot) + tab_controls_bytes(
-              BROWSER_TAB_HISTORY_LIMIT * NAVIGATION_HISTORY_CONTROL_LIMIT));
+              BROWSER_TAB_HISTORY_LIMIT * NAVIGATION_HISTORY_CONTROL_LIMIT,
+              2u * BROWSER_TAB_HISTORY_LIMIT * NAVIGATION_URL_LIMIT));
 }

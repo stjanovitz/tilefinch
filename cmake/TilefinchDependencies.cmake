@@ -260,6 +260,8 @@ set(PSP_BROWSER_NANOSVG_ROWS_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-raster-row-bounds.patch")
 set(PSP_BROWSER_NANOSVG_STYLE_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-style-declaration-end.patch")
+set(PSP_BROWSER_NANOSVG_COLOR_PATCH
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-css-paint-color.patch")
 set(PSP_BROWSER_POCKETSPHINX_SOURCE_DIR "" CACHE PATH
     "Optional prepared PocketSphinx 5.1.1 source tree for PSP voice input")
 option(PSP_BROWSER_PACKED_VOICE_LEXICON
@@ -723,6 +725,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # not pull in their declaration; leave the vendored source and its
     # PSP PGO/cache fingerprint unchanged for this build-only adaptation.
     target_compile_options(qjs PRIVATE -include limits.h)
+    # The standalone bootstrap generator links the VM directly. On Linux
+    # its math functions are not provided by libc as they are on macOS.
+    target_link_libraries(qjs PUBLIC m)
 endif()
 if(PSP)
     # The PSP presets are MinSizeRel (-Os); the JavaScript engine alone
@@ -1148,7 +1153,7 @@ set(nanosvg_patches
     "${PSP_BROWSER_NANOSVG_DIVISIONS_PATCH}" "${PSP_BROWSER_NANOSVG_ALLOCATION_PATCH}"
     "${PSP_BROWSER_NANOSVG_COVERAGE_PATCH}"
     "${PSP_BROWSER_NANOSVG_NUMBER_PATCH}" "${PSP_BROWSER_NANOSVG_ROWS_PATCH}"
-    "${PSP_BROWSER_NANOSVG_STYLE_PATCH}")
+    "${PSP_BROWSER_NANOSVG_STYLE_PATCH}" "${PSP_BROWSER_NANOSVG_COLOR_PATCH}")
 # The NanoSVG patches form a chain (the row-bounds patch rewrites the
 # bounded-fixed-edges limit), so they go to cmake/apply_patch.cmake as one
 # ordered list: an earlier patch the tree has no record of is checked with

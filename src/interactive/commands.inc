@@ -382,7 +382,8 @@ static bool loop_history(BrowserEngine *engine,
 {
     if (engine != NULL) {
         if (!browser_engine_history_move(engine, forward)
-            || !apply_user_css(navigation, user_css)) return false;
+            || (!navigation->page.basic_presentation
+                && !apply_user_css(navigation, user_css))) return false;
         return controller_configure_viewport(controller, 272, 16);
     }
     const NavigationEntry *entry = NULL;
@@ -430,6 +431,7 @@ static const LabCommand lab_commands[] = {
     {"down", LAB_INPUT | LAB_PRIVATE, NULL},
     {"dpad-up", LAB_INPUT, NULL},
     {"dpad-down", LAB_INPUT, NULL},
+    {"page-arrow", LAB_INPUT, "page-arrow up|down|left|right"},
     {"page-up", LAB_INPUT | LAB_PRIVATE, "page-up|page-down"},
     {"page-down", LAB_INPUT | LAB_PRIVATE, NULL},
     {"top", LAB_INPUT | LAB_PRIVATE, "top|bottom"},
@@ -472,6 +474,8 @@ static const LabCommand lab_commands[] = {
     {"backspace", LAB_INPUT, "backspace"},
     {"profile", 0u, "profile [LABEL]"},
     {"work", 0u, "work [LABEL]"},
+    {"canvas-blit", LAB_PRIVATE, "canvas-blit reference|fast|stats"},
+    {"canvas-linear", 0u, "canvas-linear reference|fast"},
     {"census", 0u, "census"},
     {"memory-report", 0u, "memory-report [PHASE]"},
     {"js", 0u, "js EXPRESSION"},
@@ -502,7 +506,8 @@ static const LabCommand lab_commands[] = {
     {"page-zoom", LAB_INPUT, "page-zoom PERCENT"},
     {"reader-on", LAB_INPUT, "reader-on|reader-off"},
     {"reader-off", LAB_INPUT, NULL},
-    {"basic-on", LAB_INPUT, "basic-on"},
+    {"basic-on", LAB_INPUT, "basic-on|basic-off"},
+    {"basic-off", LAB_INPUT, NULL},
     {"go", LAB_INPUT, "go URL"},
     {"reload", LAB_INPUT | LAB_PRIVATE, "reload"},
     {"back", LAB_INPUT | LAB_PRIVATE, "back|circle"},
@@ -1663,6 +1668,13 @@ static bool lab_embed_hop_step(const LabCommandContext *context,
     return true;
 }
 
+static void lab_report_media_protected(void)
+{
+    printf("loop-page-media blocked=\"%s\" detail=\"%s\"\n",
+           media_failure_headline(MEDIA_FAILURE_COPY_PROTECTED),
+           media_failure_detail_text(MEDIA_FAILURE_DETAIL_DRM));
+}
+
 /* Media commands: the page's media element and the interactive player. False when LINE is not one of them
    (or lacks its required argument), so the loop's ladder goes on. */
 static bool lab_cmd_media(const LabCommandContext *context,
@@ -1723,7 +1735,9 @@ static bool lab_cmd_media(const LabCommandContext *context,
             printf("loop-page-media-focused found=%s url=\"%s\"%s\n",
                    *ok ? "yes" : "no", *ok ? scratch->action.url : "",
                    *ok && scratch->action.embed_hop ? " hop=yes" : "");
-        if (*ok && scratch->action.embed_hop) {
+        if (*ok && scratch->action.media_kind == MEDIA_DISCOVERY_DRM) {
+            lab_report_media_protected();
+        } else if (*ok && scratch->action.embed_hop) {
             *ok = lab_embed_hop_begin(context, &scratch->action);
         } else if (*ok && route) {
             *ok = lab_page_media_route(
@@ -2084,6 +2098,7 @@ static bool run_command_loop(FILE *commands, bool interactive,
     size_t frame_number = 0;
     bool steady = false;
     bool reader_active = false;
+    bool basic_active = false;
     size_t steady_min = 0, steady_max = 0, steady_samples = 0;
     snprintf(scratch->path, sizeof(scratch->path),
              "%s/frame-%04zu.ppm", output_dir,
@@ -2300,6 +2315,15 @@ static bool run_command_loop(FILE *commands, bool interactive,
             ok = (strcmp(line, "dpad-down") != 0
                   || host_platform_button(TILEFINCH_PLATFORM_BUTTON_DOWN))
                  && browser_engine_scroll_step(engine, 1, held);
+        } else if (strcmp(line, "page-arrow") == 0) {
+            static const char *const arrows[] = {"up", "down", "left", "right"};
+            ok = false;
+            for (size_t at = 0; argument != NULL && at < 4u; at++) {
+                if (strcmp(argument, arrows[at]) != 0) continue;
+                ok = browser_engine_press_arrow(
+                    engine, (ControllerFocusDirection) at);
+                break;
+            }
         } else if (strcmp(line, "scroll-by") == 0) {
             char *end = NULL;
             long delta = argument == NULL ? 0 : strtol(argument, &end, 10);
@@ -2597,6 +2621,21 @@ static bool run_command_loop(FILE *commands, bool interactive,
             tilefinch_work_print(argument == NULL ? "lab" : argument,
                                  navigation);
             ok = true;
+        } else if (strcmp(line, "canvas-linear") == 0 && argument != NULL) {
+            ok = strcmp(argument, "reference") == 0 || strcmp(argument, "fast") == 0;
+            if (ok) tile_cache_validation_canvas_linear(strcmp(argument, "fast") == 0);
+        } else if (strcmp(line, "canvas-blit") == 0 && argument != NULL) {
+            ok = strcmp(argument, "reference") == 0 || strcmp(argument, "fast") == 0;
+            if (ok) script_runtime_canvas_image_measure(strcmp(argument, "reference") == 0, true);
+            if (strcmp(argument, "stats") == 0) {
+                ScriptCanvasImageMetrics m = script_runtime_canvas_image_metrics();
+                printf("canvas-blit batch-us=%llu single-us=%llu batches=%zu singles=%zu "
+                       "draws=%zu work=%zu fast-draws=%zu fast-pixels=%zu\n",
+                    (unsigned long long) (m.batch_ns / 1000u),
+                    (unsigned long long) (m.single_ns / 1000u), m.batches,
+                    m.singles, m.commands, m.raster_work, m.integer_commands, m.integer_pixels);
+                ok = true;
+            }
         } else if (strcmp(line, "backspace") == 0) {
             ok = browser_engine_backspace(engine);
         } else if (strcmp(line, "js") == 0 && argument != NULL) {
@@ -2858,26 +2897,30 @@ static bool run_command_loop(FILE *commands, bool interactive,
                        scroll_after, have_anchor ? anchor_before : "",
                        after_anchor ? anchor_after : "");
             }
-        } else if (strcmp(line, "basic-on") == 0) {
-            /* Manual Basic view, as Page tools -> Basic view does it. */
+        } else if (strcmp(line, "basic-on") == 0
+                   || strcmp(line, "basic-off") == 0) {
+            bool enable = strcmp(line, "basic-on") == 0;
             ReaderDocumentAnalysis analysis = {0};
             const NavigationEntry *entry = navigation_current(navigation);
+            int before = entry == NULL ? 0 : entry->scroll_y;
             const char *basic_url = entry == NULL
                 ? navigation->page.document_url : entry->url;
             char basic_css[SITE_ADAPTER_READER_CSS_LIMIT];
             char adapter[32];
             uint64_t basic_started = tilefinch_platform_monotonic_time_us();
-            bool prepared = !reader_active
+            bool prepared = enable && !reader_active && !basic_active
                 && browser_engine_prepare_basic_view(engine, &analysis);
             uint64_t basic_prepared = tilefinch_platform_monotonic_time_us();
-            ok = prepared
+            ok = enable ? prepared
                 && site_adapter_reader_css(
                     basic_url, SITE_ADAPTER_READER_FONT_SANS, 100u,
                     basic_css, sizeof(basic_css), adapter, sizeof(adapter))
-                && browser_engine_apply_user_css(
+                && browser_engine_apply_basic_presentation(
                     engine, basic_css, strlen(basic_css))
-                && browser_engine_activate_basic_view(engine);
-            printf("loop-basic prepared=%s activated=%s visited=%u "
+                && browser_engine_activate_basic_view(engine)
+                : basic_active && browser_engine_apply_user_css(
+                    engine, user_css, user_css == NULL ? 0 : strlen(user_css));
+            if (enable) printf("loop-basic prepared=%s activated=%s visited=%u "
                    "nodes=%u bytes=%u forms=%u dropped=%u truncated=%s "
                    "bounded=%s prepare-us=%llu text=%u\n",
                    prepared ? "yes" : "no", ok ? "yes" : "no",
@@ -2891,8 +2934,13 @@ static bool run_command_loop(FILE *commands, bool interactive,
                    (unsigned long long) (basic_prepared - basic_started),
                    (unsigned) analysis.visible_text_bytes);
             if (ok) {
-                reader_active = true;
+                basic_active = enable;
                 browser_engine_set_reader_candidate_mode(engine, false);
+                entry = navigation_current(navigation);
+                printf("loop-basic-position mode=%s before=%d after=%d focus=%s\n",
+                       enable ? "basic" : "raw", before,
+                       entry == NULL ? 0 : entry->scroll_y,
+                       controller_focused_node(controller) != NULL ? "set" : "none");
             }
         } else if (strcmp(line, "go") == 0 && argument != NULL) {
             /* Site-census ledger: split the records by visit. */
@@ -2949,7 +2997,11 @@ static bool run_command_loop(FILE *commands, bool interactive,
                 : (strcmp(line, "activate") == 0
                    || host_platform_button(TILEFINCH_PLATFORM_BUTTON_CROSS))
                   && browser_engine_activate(engine, &scratch->action);
-            if (!media_activation && ok
+            if (!media_activation && ok && scratch->action.type
+                    == CONTROLLER_ACTION_MEDIA
+                && scratch->action.media_kind == MEDIA_DISCOVERY_DRM) {
+                lab_report_media_protected();
+            } else if (!media_activation && ok
                 && scratch->action.type == CONTROLLER_ACTION_MEDIA) {
                 /* The native route's candidates, in the order it tries
                    them. The host player opens only the first. */
@@ -3152,7 +3204,10 @@ static bool run_command_loop(FILE *commands, bool interactive,
             reset_cache = true;
         }
         uint64_t dispatch_finished = interaction_now_us();
-        if (navigation->loads_committed != loads_before) reset_cache = true;
+        if (navigation->loads_committed != loads_before) {
+            reset_cache = true;
+            basic_active = navigation->page.basic_presentation;
+        }
         if (!reset_cache
             && navigation->incremental_relayouts != relayouts_before) {
             ok = browser_engine_apply_layout_damage(engine);

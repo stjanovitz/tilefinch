@@ -1,6 +1,6 @@
 find_package(SDL3 3.2 CONFIG REQUIRED)
 
-set(demo "${CMAKE_CURRENT_SOURCE_DIR}/../core-embedder/demo.html")
+set(demo "${PROJECT_SOURCE_DIR}/examples/core-embedder/demo.html")
 set(fonts)
 foreach(face SANS SERIF SANS_ITALIC SANS_BOLD SERIF_BOLD METRIC_SANS METRIC_SANS_BOLD)
     set(font "${PSP_BROWSER_${face}_FONT}")
@@ -10,24 +10,26 @@ foreach(face SANS SERIF SANS_ITALIC SANS_BOLD SERIF_BOLD METRIC_SANS METRIC_SANS
 endforeach()
 list(APPEND fonts "${PROJECT_SOURCE_DIR}/fonts/LICENSE-DejaVu.txt"
                   "${PROJECT_SOURCE_DIR}/fonts/LICENSE-TilefinchSans.txt")
-add_executable(tilefinch-desktop MACOSX_BUNDLE main.c)
-target_link_libraries(tilefinch-desktop PRIVATE tilefinch_core SDL3::SDL3)
+add_executable(tilefinch-desktop desktop/main.c)
+target_link_libraries(tilefinch-desktop PRIVATE Tilefinch::Embed tilefinch_core SDL3::SDL3)
+target_include_directories(tilefinch-desktop PRIVATE "${PROJECT_SOURCE_DIR}/embed")
 target_compile_definitions(tilefinch-desktop PRIVATE ${font_names})
-set_target_properties(tilefinch-desktop PROPERTIES
-    MACOSX_BUNDLE_BUNDLE_NAME "Tilefinch Desktop"
-    MACOSX_BUNDLE_GUI_IDENTIFIER "org.tilefinch.desktop.prototype")
 if(APPLE)
-    target_sources(tilefinch-desktop PRIVATE "${demo}" ${fonts})
-    set_source_files_properties("${demo}" PROPERTIES
-        MACOSX_PACKAGE_LOCATION Resources)
-    set_source_files_properties(${fonts} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/fonts)
+    include(macos/package.cmake)
 else()
-    add_custom_command(TARGET tilefinch-desktop POST_BUILD COMMAND "${CMAKE_COMMAND}"
-        -E copy_if_different "${demo}" "$<TARGET_FILE_DIR:tilefinch-desktop>/demo.html")
-    add_custom_command(TARGET tilefinch-desktop POST_BUILD
+    # Assets can change without any C source changing. Stage them even when
+    # the executable is already up to date; don't relink just to copy them.
+    add_custom_target(tilefinch-desktop-assets
         COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:tilefinch-desktop>/fonts"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${demo}"
+                "$<TARGET_FILE_DIR:tilefinch-desktop>/demo.html"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${fonts}
-                "$<TARGET_FILE_DIR:tilefinch-desktop>/fonts" VERBATIM)
+                "$<TARGET_FILE_DIR:tilefinch-desktop>/fonts"
+        DEPENDS "${demo}" ${fonts} VERBATIM)
+    add_dependencies(tilefinch-desktop tilefinch-desktop-assets)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        include(linux/package.cmake)
+    endif()
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(tilefinch-desktop PRIVATE -Wall -Wextra -Wpedantic)
@@ -43,8 +45,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         tilefinch-sdl-desktop-blank-tests tilefinch-sdl-desktop-high-memory-tests PROPERTIES
         ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software"
         LABELS "tilefinch;desktop" TIMEOUT 10)
+    if(APPLE)
+        set(desktop_smoke_demo "$<TARGET_BUNDLE_CONTENT_DIR:tilefinch-desktop>/Resources/demo.html")
+    else()
+        set(desktop_smoke_demo "$<TARGET_FILE_DIR:tilefinch-desktop>/demo.html")
+    endif()
     add_test(NAME tilefinch-sdl-desktop-tests COMMAND tilefinch-desktop
-        --fixture "${demo}" --smoke "${CMAKE_CURRENT_BINARY_DIR}/smoke.txt")
+        --fixture "${desktop_smoke_demo}" --smoke "${CMAKE_CURRENT_BINARY_DIR}/smoke.txt")
     set_tests_properties(tilefinch-sdl-desktop-tests PROPERTIES
         ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software"
         LABELS "tilefinch;desktop" TIMEOUT 10)
@@ -54,6 +61,20 @@ if(PSP_BROWSER_BUILD_TESTS)
         WILL_FAIL TRUE LABELS "tilefinch;desktop" TIMEOUT 10
         ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
     if(PSP_BROWSER_ENABLE_FETCH_TRACE)
+        set(autofocus_trace "${CMAKE_CURRENT_BINARY_DIR}/autofocus-trace")
+        set(autofocus_page "<!doctype html><input id=field autofocus readonly><script>setTimeout(function(){document.getElementById('field').removeAttribute('readonly');},250);</script>")
+        string(LENGTH "${autofocus_page}" autofocus_length)
+        file(GENERATE OUTPUT "${autofocus_trace}/trace.meta" CONTENT
+            "psp-http-trace-clock=1\norigin-ms=1700000000000\ncapture-complete=yes\nrecord-count=1\n")
+        file(GENERATE OUTPUT "${autofocus_trace}/0000.body" CONTENT "${autofocus_page}")
+        file(GENERATE OUTPUT "${autofocus_trace}/0000.meta" CONTENT
+            "psp-http-trace=1\nmethod=GET\nurl=https://async-engine.test/page\nsuccess=1\nstatus=200\nlength=${autofocus_length}\neffective-url=https://async-engine.test/page\ncontent-type=text/html\nset-cookie-count=0\n")
+        add_test(NAME tilefinch-sdl-desktop-autofocus-tests COMMAND tilefinch-desktop
+            --trace "${autofocus_trace}" --smoke "${CMAKE_CURRENT_BINARY_DIR}/autofocus-smoke.txt"
+            --expect-autofocus)
+        set_tests_properties(tilefinch-sdl-desktop-autofocus-tests PROPERTIES
+            ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software"
+            LABELS "tilefinch;desktop" TIMEOUT 10)
         add_test(NAME tilefinch-sdl-desktop-home-history-tests COMMAND tilefinch-desktop
             --smoke "${CMAKE_CURRENT_BINARY_DIR}/home-history-smoke.txt"
             --trace "${PROJECT_SOURCE_DIR}/tests/fixtures/http-browser-engine-async")

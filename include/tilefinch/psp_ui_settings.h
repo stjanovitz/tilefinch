@@ -39,6 +39,15 @@ const PspBoolSetting *psp_bool_setting_find(PspUiSettingId id);
 /* Walk the table, e.g. from tests. */
 const PspBoolSetting *psp_bool_settings(size_t *count);
 
+/* Only committed-page D-pad input uses this policy; native menus, loading
+   previews and Gamepad capture keep their own routing. */
+static inline bool psp_ui_dispatch_directional_input(
+    BrowserEngine *engine, const PspUiState *ui, ControllerFocusDirection direction)
+{
+    return ui->page_arrow_keys ? browser_engine_press_arrow(engine, direction)
+                               : browser_engine_focus_direction(engine, direction);
+}
+
 /*
  * The failure policy for a setting with a profile half and an engine half:
  *

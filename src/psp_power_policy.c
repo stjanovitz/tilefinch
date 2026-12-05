@@ -51,3 +51,17 @@ bool psp_power_policy_update(
     policy->quiet_ms += elapsed_ms;
     return false;
 }
+
+bool psp_display_keep_awake_due(
+    uint64_t *next_tick_us, uint64_t now_us,
+    BrowserScreenTimeoutMode mode, bool video_playing)
+{
+    if (mode != BROWSER_SCREEN_TIMEOUT_ALWAYS_ON
+        && !(mode == BROWSER_SCREEN_TIMEOUT_SMART && video_playing)) {
+        *next_tick_us = 0;
+        return false;
+    }
+    if (now_us < *next_tick_us) return false;
+    *next_tick_us = now_us + PSP_DISPLAY_KEEP_AWAKE_INTERVAL_US;
+    return true;
+}

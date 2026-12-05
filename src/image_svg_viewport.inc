@@ -45,6 +45,8 @@ typedef struct {
     int align_x, align_y, align_type;
 } SvgViewportState;
 
+typedef struct SvgShadowScan SvgShadowScan;
+
 typedef struct {
     NSVGparser *parser;
     SvgViewportState states[SVG_VIEWPORT_DEPTH_LIMIT];
@@ -61,6 +63,7 @@ typedef struct {
     uint32_t discarded_ids[8];
     NSVGparser *clip_parser;
     SvgClipDefinition *definitions;
+    SvgShadowScan *shadows;
     SvgClipBinding *bindings;
     size_t binding_count, binding_capacity, binding_cursor;
     float root_transform[6];
@@ -308,6 +311,8 @@ static bool svg_clip_local_id(const char *value, char id[64])
     return true;
 }
 
+#include "image_svg_shadows.inc"
+
 static void svg_viewport_start(void *opaque, const char *name,
                                 const char **attributes)
 {
@@ -376,6 +381,7 @@ static void svg_viewport_start(void *opaque, const char *name,
         nsvg__startElement(parser, "g", attributes);
         return;
     }
+    svg_shadow_scan(context, name, attributes);
     NSVGparser *p = context->parser;
     NSVGshape *tail = p->shapesTail;
     float parent_transform[6];
@@ -403,6 +409,7 @@ static void svg_viewport_start(void *opaque, const char *name,
     svg_viewport_start_native(context, name, attributes);
     if (context->failed) return;
     NSVGshape *first = tail != NULL ? tail->next : p->image->shapes;
+    svg_shadow_bind(context, first);
     const char *overflow = svg_clip_attribute(attributes, "overflow");
     if (nested && (overflow == NULL || strncmp(overflow, "visible", 7) != 0)) {
         SvgClipUse *use = svg_clip_use(context, clip);
@@ -460,6 +467,7 @@ static void svg_viewport_end(void *opaque, const char *name)
     SvgViewportParser *context = opaque;
     if (context->failed) return;
     if (context->element_depth == 0) { context->failed = true; return; }
+    svg_shadow_end(context);
     if (context->discard_depth != 0) {
         if (context->element_depth == context->discard_depth)
             context->discard_depth = 0;

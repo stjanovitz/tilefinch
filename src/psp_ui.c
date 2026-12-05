@@ -106,9 +106,9 @@ _Static_assert(TILEFINCH_UI_LANGUAGE_COUNT <= 16,
 /* A video still opening after this long says so beside its Cancel. */
 #define UI_MEDIA_SLOW_LOAD_MS 10000u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
-#define UI_OPTIONS_ITEM_COUNT 56u
+#define UI_OPTIONS_ITEM_COUNT 58u
 #else
-#define UI_OPTIONS_ITEM_COUNT 54u
+#define UI_OPTIONS_ITEM_COUNT 56u
 #endif
 #define UI_SITE_DATA_VISIBLE_LINES 8u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
@@ -316,9 +316,13 @@ typedef enum {
     UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS,
     UI_OPTION_YOUTUBE_CHANNEL_BANNERS,
     UI_OPTION_PAGE_ZOOM,
-    UI_OPTION_PAYWALL_SCRIPTS
+    UI_OPTION_PAYWALL_SCRIPTS,
+    UI_OPTION_SCREEN_TIMEOUT,
+    UI_OPTION_PAGE_ARROW_KEYS
 } UiOptionId;
 
+_Static_assert(BROWSER_SCREEN_TIMEOUT_MODE_COUNT <= 4,
+               "screen timeout mode no longer fits PspUiState");
 _Static_assert(BROWSER_VIDEO_LANGUAGE_COUNT <= 16,
                "video language no longer fits PspUiState");
 _Static_assert(BROWSER_SUBTITLE_LANGUAGE_COUNT <= 16,
@@ -392,8 +396,10 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     UI_OPTION_PAYWALL_SCRIPTS,
     /* Shown right after YouTube results (see below). */
     UI_OPTION_YOUTUBE_CHANNEL_BANNERS,
-    /* Last index; shown right after the page text size (see below). */
-    UI_OPTION_PAGE_ZOOM
+    /* Shown right after the page text size (see below). */
+    UI_OPTION_PAGE_ZOOM,
+    UI_OPTION_SCREEN_TIMEOUT,
+    UI_OPTION_PAGE_ARROW_KEYS
 };
 
 static UiOptionId ui_option_id(size_t selection)
@@ -402,20 +408,21 @@ static UiOptionId ui_option_id(size_t selection)
         selection < UI_OPTIONS_ITEM_COUNT ? selection : 0u];
 }
 
-/* Rows are listed in index order except the two appended last (so existing
+/* Rows are listed in index order except two appended rows (so existing
    indices stay stable): Page zoom, shown right after the page text size,
    and Channel banners, shown right after YouTube results. Maps a display
    position to an option index and back. */
 #define UI_OPTION_FONT_INDEX 1u
 #define UI_OPTION_RESULTS_INDEX 20u
-#define UI_OPTION_ZOOM_INDEX (UI_OPTIONS_ITEM_COUNT - 1u)
-#define UI_OPTION_BANNERS_INDEX (UI_OPTIONS_ITEM_COUNT - 2u)
+#define UI_OPTION_ZOOM_INDEX (UI_OPTIONS_ITEM_COUNT - 3u)
+#define UI_OPTION_BANNERS_INDEX (UI_OPTIONS_ITEM_COUNT - 4u)
 _Static_assert(UI_OPTION_FONT_INDEX < UI_OPTION_RESULTS_INDEX
                && UI_OPTION_RESULTS_INDEX + 1u < UI_OPTION_BANNERS_INDEX,
                "Page zoom and Channel banners move up the list");
 
 static size_t ui_option_at_display(size_t position)
 {
+    if (position > UI_OPTION_ZOOM_INDEX) return position;
     if (position <= UI_OPTION_FONT_INDEX) return position;
     if (position == UI_OPTION_FONT_INDEX + 1u) return UI_OPTION_ZOOM_INDEX;
     if (position <= UI_OPTION_RESULTS_INDEX + 1u) return position - 1u;
@@ -426,6 +433,7 @@ static size_t ui_option_at_display(size_t position)
 
 static size_t ui_option_display_position(size_t selection)
 {
+    if (selection > UI_OPTION_ZOOM_INDEX) return selection;
     if (selection <= UI_OPTION_FONT_INDEX) return selection;
     if (selection == UI_OPTION_ZOOM_INDEX) return UI_OPTION_FONT_INDEX + 1u;
     if (selection <= UI_OPTION_RESULTS_INDEX) return selection + 1u;
@@ -563,9 +571,13 @@ static const UiOptionDesc ui_option_descs[] = {
         "Session-only counts; QR excludes browsing logs", 4},
     [UI_OPTION_YOUTUBE_CHANNEL_BANNERS] = {"Channel banners",
         "Hide skips loading each channel's banner image", 2},
+    [UI_OPTION_SCREEN_TIMEOUT] = {"Screen timeout",
+        "Smart keeps the screen on during video", 4},
+    [UI_OPTION_PAGE_ARROW_KEYS] = {"Arrow keys",
+        "Send D-pad presses to web pages", 1},
 };
 _Static_assert(sizeof(ui_option_descs) / sizeof(ui_option_descs[0])
-                   == (size_t) UI_OPTION_PAYWALL_SCRIPTS + 1u,
+                   == (size_t) UI_OPTION_PAGE_ARROW_KEYS + 1u,
                "every UiOptionId needs a UiOptionDesc");
 
 static const UiOptionDesc *ui_option_desc(UiOptionId option)
@@ -1910,6 +1922,49 @@ static size_t ui_text_walk_glyph(
    baseline. Only a run this close to the bottom edge is measured. */
 #define UI_TEXT_TALLEST_GLYPH 16
 
+/* Controller outlines are built into chrome and need no optional glyphs. */
+#define UI_TRIANGLE_SYMBOL "\xe2\x96\xb3"
+
+static int ui_button_symbol_side(unsigned codepoint, int scale)
+{
+    /* Give the open Triangle an extra pixel; the closed Square has more ink. */
+    if (codepoint == 0x25b3u) return scale >= 2 ? 13 : 9;
+    return codepoint == 0x25a1u ? (scale >= 2 ? 12 : 8) : 0;
+}
+
+static inline void draw_triangle_edge_pixel(uint16_t *pixels, int width, int x,
+                                            uint16_t color, unsigned coverage)
+{
+    if ((unsigned) x < (unsigned) width)
+        pixels[x] = blend565(color, pixels[x], coverage);
+}
+
+static void draw_triangle_outline(uint16_t *pixels, int width, int height, int stride,
+                                  int x, int y, int side, uint16_t color)
+{
+    fill_rect(pixels, width, height, stride, (UiRect) {x, y + side - 1, side, 1}, color, 4);
+    int center = ui_mirrored((UiRect) {x, y, side, side}).x + side / 2;
+    /* Each diagonal advances half a pixel per row. Split its coverage
+       between the two neighboring pixels, leaving the flat base crisp. */
+    for (int row = 0; row < side - 1; row++) {
+        if ((unsigned) (y + row) >= (unsigned) height) continue;
+        uint16_t *line = pixels + (size_t) (y + row) * (size_t) stride;
+        if (row == 0) {
+            draw_triangle_edge_pixel(line, width, center, color, 6);
+            continue;
+        }
+        int reach = row / 2;
+        unsigned outer = (row & 1) != 0 ? 6u : 2u;
+        unsigned inner = UI_BLEND_PARTS - outer;
+        draw_triangle_edge_pixel(line, width, center - reach, color,
+                                 reach != 0 ? inner : 2u * inner);
+        if (reach != 0)
+            draw_triangle_edge_pixel(line, width, center + reach, color, inner);
+        draw_triangle_edge_pixel(line, width, center - reach - 1, color, outer);
+        draw_triangle_edge_pixel(line, width, center + reach + 1, color, outer);
+    }
+}
+
 /*
  * How far a run must rise for every glyph box to stay on the surface. A pack
  * with baseline metrics keeps its descent in the cell, reaching lower than the
@@ -1933,7 +1988,7 @@ static TILEFINCH_OUT_OF_LINE int ui_text_bottom_lift(
                                &codepoint, &consumed) == 0
             || consumed > visible - at) break;
         at += consumed;
-        if (codepoint == 0x25a1u) continue;
+        if (ui_button_symbol_side(codepoint, scale) != 0) continue;
         const FontGlyph *glyph = chrome_font_glyph(codepoint, scale, bold, NULL);
         if (glyph != NULL && baseline + glyph->y_offset + glyph->height > bottom)
             bottom = baseline + glyph->y_offset + glyph->height;
@@ -1986,16 +2041,13 @@ static int draw_text_physical(
            glyph it can serve. A preferred face is a fallback, not a reason
            to bypass the cache: doing so made ASCII media titles such as
            "Retrying at 240p" fall back to the blocky boot bitmap. */
-        /* The staged Latin subset has no U+25A1. Draw the controller's
-           Square symbol with the existing outline primitive, even during
-           boot or font loading; never depend on an optional language pack. */
-        bool square_button = codepoint == 0x25a1u;
-        if (!square_button)
+        int symbol_side = ui_button_symbol_side(codepoint, scale);
+        if (symbol_side == 0) {
             glyph = chrome_font_glyph(codepoint, scale, chrome_bold, NULL);
-        if (!square_button && glyph == NULL && font != NULL)
-            glyph = preferred_face_glyph(font, codepoint, scale);
-        int square_side = scale >= 2 ? 11 : 7;
-        int advance = square_button ? square_side + 2
+            if (glyph == NULL && font != NULL)
+                glyph = preferred_face_glyph(font, codepoint, scale);
+        }
+        int advance = symbol_side != 0 ? symbol_side + 2
             : glyph != NULL ? glyph->advance : 6 * scale;
         if (advance < 0) advance = 0;
         bool more = byte_at < bytes;
@@ -2004,12 +2056,18 @@ static int draw_text_physical(
             ellipsis = true;
             break;
         }
-        if (square_button) {
-            outline_rect(pixels, width, height, stride,
-                         (UiRect) { x, y + 2, square_side, square_side }, color, 1);
+        if (symbol_side != 0) {
+            /* Enlarge the Triangle around the original visual center. */
+            int symbol_y = y + (codepoint == 0x25b3u ? 1 : 2);
+            if (codepoint == 0x25a1u)
+                outline_rect(pixels, width, height, stride,
+                             (UiRect) {x, symbol_y, symbol_side, symbol_side}, color, 1);
+            else
+                draw_triangle_outline(pixels, width, height, stride,
+                                      x, symbol_y, symbol_side, color);
 #ifdef TILEFINCH_UI_TEXT_OBSERVER
-            if (x + square_side > ink_right) ink_right = x + square_side;
-            if (y + 2 + square_side > ink_bottom) ink_bottom = y + 2 + square_side;
+            if (x + symbol_side > ink_right) ink_right = x + symbol_side;
+            if (symbol_y + symbol_side > ink_bottom) ink_bottom = symbol_y + symbol_side;
 #endif
         } else if (glyph != NULL) {
             int baseline = y + baseline_offset;
@@ -2300,7 +2358,8 @@ static int draw_file_name_text(
 /* The advance the chrome painter gives one glyph (or opaque cluster key). */
 static int chrome_glyph_advance(unsigned codepoint, int scale, bool bold)
 {
-    if (codepoint == 0x25a1u) return scale >= 2 ? 13 : 9;
+    int symbol_side = ui_button_symbol_side(codepoint, scale);
+    if (symbol_side != 0) return symbol_side + 2;
     bool known_missing = false;
     const FontGlyph *glyph = chrome_font_glyph(
         codepoint, scale, bold, &known_missing);
@@ -5477,6 +5536,11 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                     intent.setting.value.boolean =
                         ui->analog_cursor_enabled;
                     break;
+                case UI_OPTION_PAGE_ARROW_KEYS:
+                    ui->page_arrow_keys = !ui->page_arrow_keys;
+                    intent.setting.id = PSP_UI_SETTING_PAGE_ARROW_KEYS;
+                    intent.setting.value.boolean = ui->page_arrow_keys;
+                    break;
                 case UI_OPTION_JAVASCRIPT:
                     ui->javascript_enabled = !ui->javascript_enabled;
                     intent.setting.id = PSP_UI_SETTING_JAVASCRIPT;
@@ -5658,6 +5722,13 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                         PSP_UI_SETTING_CONTENT_BLOCKER_PAYWALL_SCRIPTS;
                     intent.setting.value.boolean =
                         ui->content_blocker_paywall_scripts;
+                    break;
+                case UI_OPTION_SCREEN_TIMEOUT:
+                    ui->screen_timeout_mode =
+                        (ui->screen_timeout_mode + BROWSER_SCREEN_TIMEOUT_MODE_COUNT
+                         + direction) % BROWSER_SCREEN_TIMEOUT_MODE_COUNT;
+                    intent.setting.id = PSP_UI_SETTING_SCREEN_TIMEOUT;
+                    intent.setting.value.unsigned_value = ui->screen_timeout_mode;
                     break;
                 case UI_OPTION_COSMETIC_HIDING:
                     ui->content_blocker_cosmetic_hiding =
@@ -6294,6 +6365,28 @@ static void draw_scrollbar(const PspUiState *ui, uint16_t *pixels, int width,
                     2, accent, 4);
 }
 
+static void draw_battery_status(uint16_t *pixels, int width, int height, int stride,
+                                UiRect body, uint16_t outline, uint16_t accent)
+{
+    int center_x = body.x + body.width / 2;
+    int center_y = body.y + body.height / 2;
+    outline_rect(pixels, width, height, stride, body, outline, 1);
+    fill_rect(pixels, width, height, stride,
+              (UiRect) {body.x + body.width, center_y - 1, 2, 3}, outline, 4);
+    int fill = (body.width - 4) * (int) device_status.battery_percent / 100;
+    if (fill > 0)
+        fill_rect(pixels, width, height, stride,
+                  (UiRect) {body.x + 2, body.y + 2, fill, body.height - 4},
+                  device_status.battery_percent <= 15u ? PSP_THEME_WARN : accent, 4);
+    if (device_status.charging) {
+        /* Align to the battery body, not to a font's baseline or bearings. */
+        fill_rect(pixels, width, height, stride,
+                  (UiRect) {center_x - 2, center_y, 5, 1}, PSP_THEME_TEXT, 4);
+        fill_rect(pixels, width, height, stride,
+                  (UiRect) {center_x, center_y - 2, 1, 5}, PSP_THEME_TEXT, 4);
+    }
+}
+
 static void draw_top_bar(const PspUiState *ui, uint16_t *pixels, int width,
                          int height, int stride, uint16_t panel,
                          uint16_t accent, uint16_t text, uint16_t muted)
@@ -6367,26 +6460,15 @@ static void draw_top_bar(const PspUiState *ui, uint16_t *pixels, int width,
             address_right - 5, PSP_THEME_TEXT_MUTED, 1, NULL, false);
 
     if (device_status.valid) {
+        const int clock_y = 14;
         draw_text_right_aligned(pixels, width, height, stride,
-                                clock_right, 14, device_status.clock,
+                                clock_right, clock_y, device_status.clock,
                                 sizeof(device_status.clock) - 1u,
                                 muted, 1, false);
-        UiRect battery = {width - 27, 13, 17, 9};
-        outline_rect(pixels, width, height, stride, battery, muted, 1);
-        fill_rect(pixels, width, height, stride,
-                  (UiRect) {battery.x + battery.width, battery.y + 3, 2, 3},
-                  muted, 4);
-        int fill = 13 * (int) device_status.battery_percent / 100;
-        uint16_t battery_color = device_status.battery_percent <= 15u
-            ? PSP_THEME_WARN : accent;
-        if (fill > 0)
-            fill_rect(pixels, width, height, stride,
-                      (UiRect) {battery.x + 2, battery.y + 2, fill, 5},
-                      battery_color, 4);
-        if (device_status.charging)
-            draw_text_bold(pixels, width, height, stride,
-                           battery.x + 5, battery.y - 1, "+", 1,
-                           PSP_THEME_TEXT, 1);
+        /* The chrome face's numerals sit below the text origin. Align the
+           battery's center to their visible ink rather than to that origin. */
+        draw_battery_status(pixels, width, height, stride,
+                            (UiRect) {width - 27, clock_y + 1, 17, 9}, muted, accent);
     }
 
 }
@@ -6474,7 +6556,7 @@ static void draw_bottom_bar(const PspUiState *ui, uint16_t *pixels, int width,
     const UiLegendPair pairs[] = {
         {"X", ui->focus_editable ? "Edit" : "Open", 4u},
         {"O", "Back", 3u},
-        {"TRI", "Bar", 0u},
+        {UI_TRIANGLE_SYMBOL, "Bar", 0u},
         {"START", ui->focus_editable ? "Enter" : "Search", 2u},
         {"\xe2\x96\xa1", "Reload", 1u}
     };
@@ -8074,6 +8156,15 @@ static TILEFINCH_OUT_OF_LINE void ui_option_row_presentation(
         case UI_OPTION_PAYWALL_SCRIPTS:
             *value = ui->content_blocker_paywall_scripts ? "Block" : "Allow";
             break;
+        case UI_OPTION_SCREEN_TIMEOUT:
+            *value = ui->screen_timeout_mode == BROWSER_SCREEN_TIMEOUT_SYSTEM
+                ? "Follow system"
+                : (ui->screen_timeout_mode == BROWSER_SCREEN_TIMEOUT_ALWAYS_ON
+                    ? "Always on" : "Smart");
+            break;
+        case UI_OPTION_PAGE_ARROW_KEYS:
+            *value = ui->page_arrow_keys ? "On" : "Off";
+            break;
         case UI_OPTION_COOKIE_BANNERS:
             *value = !ui_content_blocker_site_available(ui)
                 ? "N/A" : (ui->cookie_banner_hidden ? "Hidden" : "Shown");
@@ -9469,21 +9560,8 @@ static void draw_surface_status(
         pixels, width, height, stride, clock_anchor, 3,
         device_status.clock, sizeof(device_status.clock) - 1u,
         ui_fade_step(PSP_THEME_TEXT_BODY, fade), 1, false);
-    outline_rect(pixels, width, height, stride, battery,
-                 ui_fade_step(PSP_THEME_TEXT_MUTED, fade), 1);
-    fill_rect(pixels, width, height, stride,
-              (UiRect) {battery.x + battery.width, battery.y + 3, 2, 3},
-              ui_fade_step(PSP_THEME_TEXT_MUTED, fade), 4);
-    int fill = 13 * (int) device_status.battery_percent / 100;
-    if (fill > 0)
-        fill_rect(pixels, width, height, stride,
-                  (UiRect) {battery.x + 2, battery.y + 2, fill, 5},
-                  device_status.battery_percent <= 15u
-                      ? PSP_THEME_WARN : accent, 4);
-    if (device_status.charging)
-        draw_text_bold(pixels, width, height, stride,
-                       battery.x + 5, battery.y - 2, "+", 1,
-                       PSP_THEME_TEXT, 1);
+    draw_battery_status(pixels, width, height, stride, battery,
+                        ui_fade_step(PSP_THEME_TEXT_MUTED, fade), accent);
 }
 
 static void draw_surface_hint(
@@ -13414,6 +13492,33 @@ static void draw_media_control_bar_ground(
  * the time row: the D-pad's 10-second seek, Square's captions and Circle.
  * The bar keeps its height; `left` is where the time text ends.
  */
+/* The immutable catalogs carry TRI as a controller token. Substitute only
+   that standalone token after translation; the wording and order stay as
+   authored, including for right-to-left layouts. Both are three bytes. */
+static const char *media_triangle_hint(
+    const char *text, char buffer[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 1u])
+{
+    for (const char *at = text; (at = strstr(at, "TRI")) != NULL; at += 3) {
+        if ((at != text && at[-1] != ' ') || (at[3] != ' ' && at[3] != '\0')) continue;
+        size_t bytes = strlen(text);
+        if (bytes > TILEFINCH_UI_TRANSLATION_VALUE_BYTES) break;
+        memcpy(buffer, text, bytes + 1u);
+        memcpy(buffer + (at - text), UI_TRIANGLE_SYMBOL, 3u);
+        return buffer;
+    }
+    return text;
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_media_button_hint(
+                                   uint16_t *pixels, int width, int height, int stride,
+                                   int left, int y, const char *text, int right,
+                                   uint16_t color, int scale)
+{
+    char hint[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 1u];
+    draw_fitted_ui_text(pixels, width, height, stride, left, y,
+                        media_triangle_hint(text, hint), right, color, scale, false);
+}
+
 static void draw_media_secondary_hint(
     const PspUiMediaState *media, uint16_t *pixels,
     int width, int height, int stride, int left, int right, int y,
@@ -13589,12 +13694,12 @@ static __attribute__((noinline)) void draw_media_audio_bar(
         PSP_THEME_TEXT, 2, false);
     draw_media_secondary_hint(media, pixels, width, height, stride,
                               time_end, right, y, PSP_THEME_TEXT_MUTED);
-    draw_fitted_ui_text(pixels, width, height, stride, left, height - 31 + offset,
+    draw_media_button_hint(pixels, width, height, stride, left, height - 31 + offset,
               tilefinch_ui_text(tracks_available
                   ? (media->playing ? "X PAUSE  TRI TRACKS"
                                     : "X PLAY  TRI TRACKS")
                   : (media->playing ? "X PAUSE" : "X PLAY")),
-              right, PSP_THEME_TEXT_MUTED, width < 360 ? 1 : 2, false);
+              right, PSP_THEME_TEXT_MUTED, width < 360 ? 1 : 2);
 }
 
 static void draw_media_control_bar(
@@ -13635,13 +13740,13 @@ static void draw_media_control_bar(
         draw_media_secondary_hint(media, pixels, width, height, stride,
                                   live_end, right, height - 53 + offset,
                                   muted);
-        draw_fitted_ui_text(pixels, width, height, stride, left, height - 31 + offset,
+        draw_media_button_hint(pixels, width, height, stride, left, height - 31 + offset,
                   tilefinch_ui_text(tracks_available
                       ? (media->playing
                           ? "X PAUSE  TRI TRACKS"
                           : "X PLAY  TRI TRACKS")
                       : (media->playing ? "X PAUSE" : "X PLAY")),
-                  right, muted, width < 360 ? 1 : 2, false);
+                  right, muted, width < 360 ? 1 : 2);
         if (media_rotation_hint(media))
             draw_fitted_ui_text(pixels, width, height, stride, left, height - 13,
                       tilefinch_ui_text("SELECT ROTATE"), right, muted, 1, false);
@@ -13704,7 +13809,7 @@ static void draw_media_control_bar(
         legend, right, text, 2, false);
     draw_media_secondary_hint(media, pixels, width, height, stride,
                               time_end, right, height - 53 + offset, muted);
-    draw_fitted_ui_text(pixels, width, height, stride, left, height - 31 + offset,
+    draw_media_button_hint(pixels, width, height, stride, left, height - 31 + offset,
               tilefinch_ui_text(media->seek_preview_active
                   ? "X GO   O CANCEL"
                   : media->presentation != NULL && media->presentation->queue_active
@@ -13716,7 +13821,7 @@ static void draw_media_control_bar(
                       : (media->playing
                           ? "STICK/L/R SEEK  X PAUSE"
                           : "STICK/L/R SEEK  X PLAY")),
-              right, muted, width < 360 ? 1 : 2, false);
+              right, muted, width < 360 ? 1 : 2);
     if (media_rotation_hint(media))
         draw_fitted_ui_text(pixels, width, height, stride, left, height - 13,
                   tilefinch_ui_text("SELECT ROTATE"), right, muted, 1, false);
@@ -14306,10 +14411,11 @@ static int media_menu_mirror_axis(UiRect box)
 static void draw_media_queue_toggle(const PspUiMediaPresentation *p,
     uint16_t *pixels, int width, int height, int stride, UiRect box)
 {
-    draw_text(pixels, width, height, stride, box.x + 16, box.y + box.height - 15,
-        "□", 1, PSP_THEME_TEXT_MUTED, 1);
-    draw_fitted_ui_text(pixels, width, height, stride, box.x + 30,
-        box.y + box.height - 15,
+    int y = box.y + box.height - 15;
+    int button_end = draw_text(pixels, width, height, stride,
+        box.x + 16, y, "□", 1, PSP_THEME_TEXT_MUTED, 1);
+    draw_fitted_ui_text(pixels, width, height, stride,
+        button_end + UI_LEGEND_INNER_GAP, y,
         tilefinch_ui_text(p->automatic_next ? "Automatic next: On" : "Automatic next: Off"),
         box.x + box.width - 16, PSP_THEME_TEXT_MUTED, 1, false);
 }
@@ -14890,33 +14996,36 @@ void psp_ui_media_composite_layers(
                 back.x + (back.width - back_width) / 2,
                 back.y + (back.height - 18) / 2, back_label,
                 TILEFINCH_UI_TRANSLATION_BYTES, text, 2);
-            /* The code for bug reports, small in the corner; the recovery
-               hint keeps the row to its left. */
-            int hint_right = message.x + message.width - 18;
+            bool queue_recovery = media->presentation != NULL
+                && media->presentation->queue_active && media->presentation->queue_next
+                && !media->presentation->queue_failed;
+            bool quality_recovery = !media->retry_unavailable
+                && (media->audio_only_recovery_available
+                    || media->lower_quality_recovery_available);
+            /* The recovery shortcuts need the whole row for longer
+               translations. When present, put the report code above the
+               action chips, below the explanatory line. */
+            int hint_inset = width < 360 && (queue_recovery || quality_recovery) ? 6 : 18;
+            int hint_right = message.x + message.width - hint_inset;
             if (code != NULL && code[0] != '\0') {
                 draw_text_right_aligned(
                     pixels, width, height, stride, hint_right,
-                    message.y + 112, code, 23, PSP_THEME_TEXT_FAINT, 1,
-                    false);
-                hint_right -= chrome_text_width_bytes(
-                    code, strlen(code), 1, false) + UI_LEGEND_PAIR_GAP;
+                    message.y + (queue_recovery || quality_recovery ? 54 : 112),
+                    code, 23, PSP_THEME_TEXT_FAINT, 1, false);
             }
-            if (media->presentation != NULL && media->presentation->queue_active
-                && media->presentation->queue_next && !media->presentation->queue_failed) {
-                draw_fitted_ui_text(pixels, width, height, stride,
-                    message.x + 18, message.y + 112,
+            if (queue_recovery) {
+                draw_media_button_hint(pixels, width, height, stride,
+                    message.x + hint_inset, message.y + 112,
                     ui_text_or_legacy("R Skip   TRI Queue",
                                       "R Skip   Triangle Queue"),
-                    hint_right, muted, 1, false);
-            } else if (!media->retry_unavailable
-                && (media->audio_only_recovery_available
-                    || media->lower_quality_recovery_available)) {
+                    hint_right, muted, 1);
+            } else if (quality_recovery) {
                 /* Named the way every other player hint names the buttons;
                    "Audio-only" is the catalog's shared word. */
                 char audio[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16];
                 char recovery[sizeof(audio) + 24];
                 const char *audio_pieces[] = {
-                    "TRI", " ", tilefinch_ui_text("Audio-only")};
+                    UI_TRIANGLE_SYMBOL, " ", tilefinch_ui_text("Audio-only")};
                 psp_ui_join_reading_order(audio, sizeof(audio),
                                           audio_pieces, 3u);
                 const char *lower = "\xe2\x96\xa1 240p";
@@ -14931,7 +15040,7 @@ void psp_ui_media_composite_layers(
                 }
                 draw_fitted_ui_text(
                     pixels, width, height, stride,
-                    message.x + 18, message.y + 112, recovery,
+                    message.x + hint_inset, message.y + 112, recovery,
                     hint_right, muted, 1, false);
             }
         }

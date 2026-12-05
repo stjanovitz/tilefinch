@@ -23,6 +23,7 @@ struct PspLoop {
     bool loaded;
     bool restoring_last_page;
     bool initial_error_page;
+    bool keyboard_background_network;
     /* Launcher trial of a freshly installed slot, confirmed on first use. */
     TilefinchUpdateState trial_health_state;
     TilefinchUpdateSlot running_slot;

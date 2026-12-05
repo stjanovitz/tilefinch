@@ -827,6 +827,7 @@ void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
     BrowserViewSnapshot view;
     if (ui == NULL || !browser_engine_view_snapshot(engine, &view)) return;
     psp_ui_set_page(ui, view.title, view.url, view.secure);
+    if (!view.loading) ui->basic_mode = view.basic_view;
     /* Try full page belongs to the page presented in Basic view by
        default; any other page shown since (an offline or native page, a
        restored tab) does not offer it. */

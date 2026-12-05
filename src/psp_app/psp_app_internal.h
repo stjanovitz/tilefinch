@@ -395,6 +395,11 @@ typedef struct {
     unsigned supervised;
     volatile unsigned presenting;
     volatile unsigned provisional_present_requested;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    unsigned preview_receipts;
+    int preview_receipt_y;
+    bool preview_receipt_complete;
+#endif
     /* Page presses not yet applied to the load preview, signed. */
     volatile int provisional_scroll_requests;
     /* The load preview frame last presented, which periodic supervisor
@@ -490,6 +495,11 @@ void psp_present_boot_surface(
 void psp_present_boot_entrance(
     unsigned frame, const char *stage, const PspUiState *home);
 void psp_refresh_page_color_mode(PspUiState *ui);
+/* One display timer for the browser owner, including its foreground waits. */
+void psp_display_timer_update(
+    const PspUiState *ui, uint64_t now_us, bool video_playing);
+void psp_display_timer_wait(const PspUiState *ui);
+void psp_display_timer_reset(void);
 bool psp_request_policy_clock(
     void *context, unsigned cpu_mhz, unsigned bus_mhz,
     uint64_t *request_us);
@@ -1481,6 +1491,8 @@ bool psp_app_site_storage_poll(PspApp *app);
    view and the sheet as they were and returns false. */
 bool psp_app_set_basic_view(PspApp *app, const char *url, bool enable,
                             bool *page_dirty);
+bool psp_app_restore_basic_history_style(
+    BrowserEngine *engine, const char *url, void *opaque);
 /* A bot wall whose page paints nothing (navigation_bot_wall) keeps its
    notice up instead of leaving the reader a blank page: while the notice is
    still the toast on screen it is extended before it runs out. Once the
@@ -1540,7 +1552,7 @@ bool psp_input_script_report_pending(void);
 void psp_input_script_interrupt_by_user(void);
 bool psp_input_script_frame(
     PspUiInput *input, bool ready, bool page_ready);
-void psp_webgl_measurement_mark(const char *mark);
+void psp_webgl_measurement_mark(const char *mark, bool owner);
 void psp_webgl_measurement_main_frame(void);
 bool psp_input_script_busy_frame(PspUiInput *input);
 uint64_t psp_input_script_request_time(uint64_t sampled_us);

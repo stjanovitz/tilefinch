@@ -528,6 +528,7 @@ static void psp_network_lifecycle_drive_demand_recovery(
     while (psp_network_lifecycle_needs_demand_recovery(lifecycle)) {
         psp_log_heartbeat();
         sceDisplayWaitVblankStart();
+        psp_display_timer_wait(ui);
         SceCtrlData pad = {0};
         if (psp_navigation_cancel_requested()
             || (sceCtrlPeekBufferPositive(&pad, 1) > 0
@@ -731,6 +732,7 @@ static bool psp_connect_network_prepared(PspNetwork *network, int profile_index,
     for (;;) {
         psp_log_heartbeat();
         sceDisplayWaitVblankStart();
+        psp_display_timer_wait(ui);
         SceCtrlData pad = {0};
         if (psp_navigation_cancel_requested()
             || (sceCtrlPeekBufferPositive(&pad, 1) > 0

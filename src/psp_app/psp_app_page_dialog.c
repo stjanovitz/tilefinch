@@ -250,6 +250,7 @@ static bool psp_show_modal(const TilefinchPageDialogRequest *request,
         unsigned ledger = work_ledger_enter(WORK_LEDGER_SLEEP);
         sceDisplayWaitVblankStart();
         work_ledger_leave(ledger);
+        psp_display_timer_wait(base);
         step = page_dialog_modal_step(
             &modal, psp_page_dialog_sample(&raw), psp_page_dialog_now_ms());
         if (step == PAGE_DIALOG_MODAL_WAIT)

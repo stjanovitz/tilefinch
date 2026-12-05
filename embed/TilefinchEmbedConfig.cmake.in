@@ -1,0 +1,23 @@
+@PACKAGE_INIT@
+
+if(NOT TARGET Tilefinch::Embed)
+    file(GLOB _tilefinch_embed_locations "${CMAKE_CURRENT_LIST_DIR}/TilefinchEmbedLocation-*.cmake")
+    if(NOT _tilefinch_embed_locations)
+        set(TilefinchEmbed_FOUND FALSE)
+        set(TilefinchEmbed_NOT_FOUND_MESSAGE "No installed Tilefinch embedding library configurations")
+        return()
+    endif()
+    set_and_check(_tilefinch_embed_include "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+    set_and_check(_tilefinch_embed_libdir "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+    add_library(Tilefinch::Embed SHARED IMPORTED)
+    set_property(TARGET Tilefinch::Embed PROPERTY
+        INTERFACE_INCLUDE_DIRECTORIES "${_tilefinch_embed_include}")
+    foreach(_tilefinch_embed_location IN LISTS _tilefinch_embed_locations)
+        include("${_tilefinch_embed_location}")
+    endforeach()
+    unset(_tilefinch_embed_location)
+    unset(_tilefinch_embed_locations)
+    unset(_tilefinch_embed_include)
+    unset(_tilefinch_embed_libdir)
+    unset(_tilefinch_embed_library)
+endif()

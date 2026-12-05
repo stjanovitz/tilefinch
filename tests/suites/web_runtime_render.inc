@@ -17,9 +17,12 @@ static int test_canvas_setup_publication(void)
     size_t admitted = 0, fallback = 0;
     Budget budget;
     budget_init(&budget, 4 * MIB);
-    for (unsigned fixture = 0; fixture < 64; fixture++) {
+    for (unsigned fixture = 0; fixture < 128; fixture++) {
+        bool linear = (fixture & 64u) != 0;
         int sw = widths[fixture & 3u], sh = heights[fixture & 3u];
-        int dw = sw / 2 * 3, dh = sh == 180 ? H : sh + sh / 2;
+        if (linear && (fixture & 4u)) sw--;
+        int dw = linear ? sw : sw / 2 * 3;
+        int dh = linear && !(fixture & 16u) ? sh : sh == 180 ? H : sh + sh / 2;
         int x = fixture & 4u ? 1 : 0;
         int scroll = fixture & 8u ? 7 : 0;
         int y = scroll + (fixture & 16u ? 1 : 0);
@@ -86,6 +89,7 @@ static int test_canvas_setup_publication(void)
                 }
             }
         }
+        unsigned linear_before = tilefinch_test_faults()->canvas_linear_rows;
         CHECK(tile_cache_sync_canvas_paint(&cache, x, y, x + dw, y + dh));
         CHECK(tile_cache_render_canvas_frame_fast(&cache, scroll, W, H)
               == RENDER_CANVAS_FRAME_COMPLETE);
@@ -105,8 +109,20 @@ static int test_canvas_setup_publication(void)
             }
             return 1;
         }
-        bool setup = !unaligned && x % 2 == 0 && x + dw <= W && y - scroll + dh <= H;
+        bool setup = !linear && !unaligned && x % 2 == 0
+            && x + dw <= W && y - scroll + dh <= H;
         CHECK(cache.canvas_setup_frames == (setup ? 1u : 0u));
+        CHECK((tilefinch_test_faults()->canvas_linear_rows > linear_before) == linear);
+        if (linear) {
+            /* Compare the old scaler and direct rows over identical data,
+               including canaries, clipping, offsets and padded input. */
+            tile_cache_validation_canvas_linear(false);
+            bool painted = tile_cache_sync_canvas_paint(&cache, x, y, x + dw, y + dh)
+                && tile_cache_render_canvas_frame_fast(&cache, scroll, W, H)
+                    == RENDER_CANVAS_FRAME_COMPLETE;
+            tile_cache_validation_canvas_linear(true);
+            CHECK(painted && memcmp(frame, expected, sizeof(frame)) == 0);
+        }
         admitted += setup; fallback += !setup;
         /* Revoking native authority selects the canonical packed source,
            without retaining or materializing the borrowed native pointer. */

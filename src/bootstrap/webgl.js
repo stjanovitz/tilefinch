@@ -16,6 +16,31 @@
      without reserved hooks takes plain globals. */
   const publish = claimHooks?.()
     || ((name, value) => { globalThis[name] = value; });
+  const canvasUploads = publish.canvasUploads;
+  const webglRender = publish.webglRender ?? globalThis.__tilefinchWebGLRender;
+  const premultiplyUpload = publish.webglPremultiply;
+  /* Public texture and queue objects carry only a token for large shared
+     ImageBitmap pixels. Resolve it into a private list at the native call. */
+  let borrowedPixels;
+  /* Bitmap storage remains straight RGBA for Canvas2D. Only WebGL's upload
+     view is premultiplied; modify copies, never a borrowed bitmap. */
+  const premultiplyBitmapPixels = (pixels) => {
+    if (premultiplyUpload?.(pixels, pixels, true)) return pixels;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const alpha = pixels[i + 3];
+      if (alpha === 255) continue;
+      for (let c = 0; c < 3; c++) pixels[i + c] = (pixels[i + c] * alpha + 127) / 255;
+    }
+    return pixels;
+  };
+  const textureElementSnapshot = (source) => {
+    const snapshot = source instanceof HTMLCanvasElement
+      ? globalThis.__tilefinchCanvasReadbackState?.(source)
+      : source?.__handle ? __tilefinchCanvasImageSource(source.__handle) : null;
+    if (!snapshot || snapshot.sameOrigin === false || snapshot.originClean === false)
+      throw new DOMException("The image is not origin-clean", "SecurityError");
+    return snapshot;
+  };
   /* The interface objects, constants included, come from
      webgl-interfaces.js, which the host loads first: page-visible names
      exist before WebGL is used, and contexts and objects made here are
@@ -41,16 +66,21 @@
   const MAX_CONTEXTS = 2,
     MAX_BUFFER_BYTES = 512 * 1024,
     MAX_TEXTURE_BYTES = 416 * 1024,
+    MAX_SOFTWARE_TEXTURE_BYTES = 4 * 1024 * 1024,
+    MAX_SOFTWARE_TEXTURE_DIMENSION = 1024,
     MAX_BUFFER_OBJECTS = 24,
-    MAX_TEXTURE_OBJECTS = 8,
+    MAX_PACKET_TEXTURES = 8,
+    // Software sprites retain many small glyph textures, but can still
+    // submit them in the same bounded eight-texture packets. Their pixels
+    // share the existing byte limit; only the object count differs.
+    MAX_SOFTWARE_TEXTURE_OBJECTS = 128,
     MAX_SHADER_OBJECTS = 16,
     MAX_PROGRAM_OBJECTS = 8,
     MAX_VERTEX_ARRAY_OBJECTS = 8,
     MAX_FRAMEBUFFER_OBJECTS = 4,
     MAX_RENDERBUFFER_OBJECTS = 4,
-    /* One payload per admitted buffer and texture is the exact native cap.
-       Changing either object limit requires re-measuring the PSP bridge. */
-    MAX_NATIVE_SOURCES = MAX_BUFFER_OBJECTS + MAX_TEXTURE_OBJECTS,
+    /* Keep the PSP bridge's per-packet source and texture limits fixed. */
+    MAX_NATIVE_SOURCES = MAX_BUFFER_OBJECTS + MAX_PACKET_TEXTURES,
     /* three.js r128's expanded built-in shaders reach ~52 KiB. */
     MAX_SHADER_BYTES = 64 * 1024,
     MAX_INTERFACE_DECLARATIONS = 24,
@@ -90,6 +120,8 @@
     CAP_DEPTH_TEST = 1 << 2,
     CAP_DITHER = 1 << 3,
     CAP_SCISSOR_TEST = 1 << 4,
+    CAP_STENCIL_TEST = 1 << 5,
+    STENCIL_WORDS = 7,
     /* Command word 27 carries the blend equation: 0 blending off, then
        FUNC_ADD, EXT_blend_minmax's MIN_EXT and MAX_EXT, FUNC_SUBTRACT and
        FUNC_REVERSE_SUBTRACT. */
@@ -138,6 +170,7 @@
       sourcePacketIndexHits: 0,
       sourcePacketIndexMisses: 0,
       //#if TEST_PROBES
+      referenceStencilWire: false,
       /* The draw-phase profiler (test-probe realms only): the lab and the
          qualification fixtures switch it on through the published object
          below. */
@@ -173,9 +206,15 @@
       if (capability === constants.DEPTH_TEST) return CAP_DEPTH_TEST;
       if (capability === constants.DITHER) return CAP_DITHER;
       if (capability === constants.SCISSOR_TEST) return CAP_SCISSOR_TEST;
+      if (capability === constants.STENCIL_TEST) return CAP_STENCIL_TEST;
       return 0;
     },
     toWebGLInt32 = (value) => Number(value) | 0,
+    stencilOps = [constants.KEEP, constants.ZERO, constants.REPLACE,
+      constants.INCR, constants.DECR, constants.INVERT,
+      constants.INCR_WRAP, constants.DECR_WRAP],
+    defaultStencilFace = () => [constants.ALWAYS, 0, 0xffffffff, 0xffffffff,
+      constants.KEEP, constants.KEEP, constants.KEEP],
     /* Exactly the same retained uniform value: 0 and -0 differ. */
     sameMaterialValue = (a, b) => a === b && (a !== 0 || 1 / a === 1 / b),
     /* Whether a material record key holds exactly `value` at `at`. */
@@ -563,15 +602,15 @@
         const context = typeof reference?.deref === "function"
           ? reference.deref() : reference;
         if (!context || !context.canvas) continue;
-        retained.push(reference);
         if (context._nativeReleasePending)
           context._releaseNativeSurface();
-        if (context._restorePending && context._restoreAuthorized
+        if (context._restorePending && context._restoreAuthorized && !context._manualLoss
             && !context._lossDispatching) context._restoreAfterLoss();
         /* A canceled loss reserves its existing slot until restoration.  A
            terminally lost object remains reachable through its canvas but no
            longer consumes one of the realm's two active-context slots. */
         if (context._lost && !context._restorePending) continue;
+        retained.push(reference);
         active.push(context);
       }
       liveContexts.length = 0;
@@ -879,6 +918,7 @@
       const defines = new Map(), lines = text.split("\n"), out = [],
         stack = [], fail = (message, line) => ({ error:
           `preprocessor line ${line + 1}: ${message}` });
+      defines.set("GL_ES", { params: null, body: "1" });
       let expansions = 0, bytes = 0;
       const identifier = /[A-Za-z_]\w*/y;
       const expand = (source, hidden, depth) => {
@@ -1695,7 +1735,14 @@
               discards.push({ guards: ctx.guards.slice(), cond: c });
               return;
             }
-            fail(`'if' depends on per-${stage === "vertex" ? "vertex" : "pixel"} data`);
+            // The only position branch admitted here can replace clip-space
+            // XY. buildPlan still requires an exact recognized snap formula.
+            const first = tokens[thenStart] === "{" ? thenStart + 1 : thenStart;
+            if (stage !== "vertex" || tokens[first] !== "gl_Position"
+                || tokens[first + 1] !== "." || tokens[first + 2] !== "xy"
+                || tokens[first + 3] !== "=" || tokens[ctx.i] === "else"
+                || tokens.slice(first, thenEnd).filter(x => x === ";").length !== 1)
+              fail(`'if' depends on per-${stage === "vertex" ? "vertex" : "pixel"} data`);
           }
           let elseStart = -1, elseEnd = -1;
           if (tokens[ctx.i] === "else") { ctx.i++; elseStart = ctx.i; skipStatement(ctx); elseEnd = ctx.i; }
@@ -1844,7 +1891,8 @@
     const buildPlan = (analysis, shaderName) => {
       const warnings = [], vout = analysis.vertex.outputs, fout = analysis.fragment.outputs;
       const vglobals = analysis.vs.globals, fglobals = analysis.fs.globals;
-      const position = vout.get("gl_Position"), fragColor = fout.get("gl_FragColor");
+      let position = vout.get("gl_Position");
+      const fragColor = fout.get("gl_FragColor");
       if (!position || position.k === "undef") fail("gl_Position is not written");
       if (!fragColor || fragColor.k === "undef") fail("gl_FragColor is not written");
       const used = { attributes: new Set(), uniforms: new Map() };
@@ -1878,7 +1926,39 @@
         const m = matrices(n.a), rest = m && chain(n.b);
         return rest ? { matrices: [...m, ...rest.matrices], attribute: rest.attribute } : null;
       };
-      const clip = chain(position);
+      if (position.k === "sel" && position.a.k === "merge"
+          && position.a.s === "xy" && position.a.a === position.b) {
+        const op = (n, o) => n?.k === "op" && n.o === o;
+        const n = position.a.v;
+        // floor((xy * .5 + .5) * size + .5) / size * 2 - 1.
+        // The fixed-function rasterizer keeps subpixel coordinates instead.
+        const q = n?.a?.a, f = q?.a, plus = f?.args?.[0],
+          scaled = plus?.a, offset = scaled?.a, half = offset?.a, orig = half?.a;
+        if (op(n, "-") && isNum(n.b, 1) && op(n.a, "*") && isNum(n.a.b, 2)
+            && op(q, "/") && f?.k === "call" && f.f === "floor"
+            && op(plus, "+") && isNum(plus.b, .5)
+            && op(scaled, "*") && show(scaled.b) === show(q.b) && uniformOnly(q.b)
+            && op(offset, "+") && isNum(offset.b, .5)
+            && op(half, "*") && isNum(half.b, .5)
+            && ((orig?.k === "swz" && orig.s === "xy" && orig.a === position.b)
+              || (position.b.k === "ctor" && position.b.args[0]?.t === "vec2"
+                  && orig === position.b.args[0]))) {
+          warnings.push("vertex: pixel snapping is drawn at subpixel coordinates");
+          position = position.b;
+        }
+      }
+      const affine = (n) => {
+        if (n.k !== "ctor" || n.t !== "vec4" || n.args.length !== 3
+            || !isNum(n.args[1], 0) || !isNum(n.args[2], 1)) return null;
+        const [xy] = n.args, mul = xy.a, coord = mul?.b;
+        if (xy.k !== "swz" || xy.s !== "xy" || mul?.k !== "op" || mul.o !== "*"
+            || mul.a.t !== "mat3" || !uniformOnly(mul.a)
+            || coord?.k !== "ctor" || coord.t !== "vec3" || coord.args.length !== 2
+            || coord.args[0].k !== "attr" || coord.args[0].t !== "vec2"
+            || !isNum(coord.args[1], 1)) return null;
+        return { matrices: [], attribute: coord.args[0].name, affine: mul.a };
+      };
+      const clip = chain(position) || affine(position);
       if (!clip) fail("gl_Position is not a matrix chain applied to the position attribute");
       if (clip.matrices.length > 4) fail("position transform exceeds four matrices");
       used.attributes.add(clip.attribute);
@@ -1905,7 +1985,8 @@
         && (() => { const c = chain(n.a.a); return c && c.attribute === clip.attribute
           && (c.matrices.length === 0 ? false : suffix(c.matrices)); })();
       const plan = { warnings, used, projection: [], modelView: clip.matrices,
-        position: clip.attribute, matrices: clip.matrices };
+        position: clip.attribute, matrices: clip.matrices, affine: clip.affine };
+      if (clip.affine) noteUniforms(clip.affine);
       if (eyeSplit > 0) {
         plan.projection = clip.matrices.slice(0, eyeSplit);
         plan.modelView = clip.matrices.slice(eyeSplit);
@@ -2920,15 +3001,15 @@
       this.canvas = canvas;
       this._attributes = {
         /* PSP 8888 alpha is the GE stencil plane. Keep the page canvas
-           explicitly opaque instead of exposing a transparent-buffer claim
-           the fixed-function backend cannot preserve across every draw. */
-        alpha: false,
+           opaque on the fixed-function backend. Stencil contexts already
+           use a separate software plane and can honor explicit alpha. */
+        alpha: !!attributes?.stencil && attributes?.alpha === true,
         depth: attributes?.depth !== false,
-        stencil: false,
+        stencil: !!attributes?.stencil,
         /* Full framebuffer multisampling does not fit the PSP budget.  An
            explicit request enables Tilefinch's bounded edge-coverage path;
            keep the default off so existing pages retain their measured cost. */
-        antialias: attributes?.antialias === true,
+        antialias: !attributes?.stencil && attributes?.antialias === true,
         premultipliedAlpha: attributes?.premultipliedAlpha !== false,
         preserveDrawingBuffer: attributes?.preserveDrawingBuffer === true,
         powerPreference: "low-power",
@@ -2951,6 +3032,9 @@
       this._texture = null; this._program = null;
       this._enabledMask = CAP_DITHER;
       this._clearColor = new Float32Array(4); this._clearDepth = 1;
+      this._stencilWire = this._attributes.stencil
+        ? new Uint32Array(MAX_DRAWS * STENCIL_WORDS) : null;
+      if (this._stencilWire) this._resetStencilState();
       this._viewport = new Int32Array(
         [0, 0, this.drawingBufferWidth, this.drawingBufferHeight]);
       this._scissor = new Int32Array(
@@ -3025,7 +3109,7 @@
       this._commandWireTemplateIds = new Uint32Array(MAX_DRAWS);
       this._commandWireTemplateRevisions = new Uint32Array(MAX_DRAWS);
       this._textureWireBuffer = new ArrayBuffer(
-        (WIRE_HEADER_WORDS + MAX_TEXTURE_OBJECTS * TEXTURE_WORDS) * 4);
+        (WIRE_HEADER_WORDS + MAX_PACKET_TEXTURES * TEXTURE_WORDS) * 4);
       this._textureWireU32 = new Uint32Array(this._textureWireBuffer);
       this._textureWireI32 = new Int32Array(this._textureWireBuffer);
       this._resources = new Set();
@@ -3048,9 +3132,10 @@
       if (!owned(this, value, Type)) { this._setError(constants.INVALID_OPERATION); return false; }
       return value;
     }
-    _lose(reason) {
+    _lose(reason, manual = false) {
       if (this._lost) return;
-      this._lost = true; this._restorePending = true;
+      this._lost = true; this._restorePending = !manual;
+      this._manualLoss = manual;
       this._restoreAuthorized = false; this._lossDispatching = true;
       this._resetCommandQueue();
       this._invalidateCommandWireTemplates();
@@ -3084,16 +3169,17 @@
       this._contextLostPending = true;
       diagnostics.lostContexts++; diagnostics.nativeFailures++;
       this._nativeReleasePending = !this._releaseNativeSurface();
-      const event = new WebGLContextEvent("webglcontextlost", {
-        __proto__: null, cancelable: true, statusMessage: reason || "" });
-      const canceled = this.canvas?.dispatchEvent(event) === false;
-      this._lossDispatching = false;
-      if (!canceled) {
-        this._restorePending = false;
-        return;
-      }
-      this._restoreAuthorized = true;
-      queueMicrotask(() => this._restoreAfterLoss());
+      const dispatchLoss = () => {
+        const event = new WebGLContextEvent("webglcontextlost", {
+          __proto__: null, cancelable: true, statusMessage: reason || "" });
+        const canceled = this.canvas?.dispatchEvent(event) === false;
+        this._lossDispatching = false;
+        this._restoreAuthorized = canceled;
+        if (!canceled) this._restorePending = false;
+        else if (!manual) queueMicrotask(() => this._restoreAfterLoss());
+      };
+      if (manual) queueMicrotask(dispatchLoss);
+      else dispatchLoss();
     }
     _releaseNativeSurface() {
       const canvas = this.canvas;
@@ -3111,7 +3197,7 @@
       if (!this._restoreAuthorized || this._lossDispatching) return;
       if (this._nativeReleasePending && !this._releaseNativeSurface()) return;
       this._restorePending = false; this._restoreAuthorized = false;
-      this._lost = false;
+      this._lost = false; this._manualLoss = false;
       this._nextId = 1; this._errors = 0;
       this._bufferBytes = 0; this._textureBytes = 0;
       this._bufferCount = 0; this._textureCount = 0;
@@ -3128,6 +3214,7 @@
       this._nextCommandTemplateId = 1;
       this._invalidateCommandWireTemplates();
       this._clearColor.fill(0); this._clearDepth = 1;
+      if (this._stencilFront) this._resetStencilState();
       this._depthFunc = constants.LESS;
       this._blendColor.fill(0);
       this._resetBlendFactors();
@@ -3149,7 +3236,7 @@
       queueMicrotask(this._flushMicrotask);
     }
     _beginRepeatedCommandCapture() {
-      if (this._lost || this._repeatedCommandCapture
+      if (this._lost || this._stencilWire || this._repeatedCommandCapture
           || this._commands.length || this._tailCommands.length) return false;
       this._repeatedCommandCapture = { records: [], failed: false };
       return true;
@@ -3536,16 +3623,62 @@
       destination.kind = kind;
       return destination;
     }
+    /* Stencil contexts have an optional sidecar to the existing command
+       packets. Snapshot at enqueue, including when a draw must wait in the
+       ordered tail. Non-stencil contexts keep their existing packet size. */
+    _packStencil(destination, at) {
+      let cacheEnabled = true;
+      //#if TEST_PROBES
+      cacheEnabled = !diagnostics.referenceStencilWire;
+      //#endif
+      const target = destination, offset = at;
+      let cached = cacheEnabled ? this._stencilCache : null;
+      if (cached === undefined) {
+        try { cached = this._stencilCache = new Uint32Array(STENCIL_WORDS); }
+        catch (_) { cached = this._stencilCache = null; }
+      }
+      if (cached) {
+        if (!this._stencilDirty) {
+          target.set(cached, offset);
+          return;
+        }
+        destination = cached;
+        at = 0;
+      }
+      const alpha = this._attributes.alpha;
+      destination[at] = this._colorWriteMask << 1
+        | (this._depthWrite ? 32 : 0)
+        | ((this._enabledMask & CAP_STENCIL_TEST) !== 0 ? 1 : 0)
+        | ((this._clearStencil & 255) << 8)
+        | (alpha ? BLEND_WIRE[this._blendEquationAlpha] << 16 : 0);
+      for (const face of [this._stencilFront, this._stencilBack]) {
+        at++;
+        destination[at++] = (face[0] - constants.NEVER)
+          | (stencilOps.indexOf(face[4]) << 3)
+          | (stencilOps.indexOf(face[5]) << 6)
+          | (stencilOps.indexOf(face[6]) << 9);
+        destination[at] = (face[1] & 255) | ((face[2] & 255) << 8)
+          | ((face[3] & 255) << 16);
+      }
+      if (alpha) {
+        destination[at + 1] = this._blendFactorWire(this._blendSrcAlpha, true);
+        destination[at + 2] = this._blendFactorWire(this._blendDstAlpha, true);
+      }
+      if (cached) {
+        this._stencilDirty = false;
+        target.set(destination, offset);
+      }
+    }
+    _snapshotStencil(command) {
+      if (this._stencilWire)
+        this._packStencil(command.stencil ||= new Uint32Array(STENCIL_WORDS), 0);
+    }
     _queueFits(commands, queuedVertices, queuedSources, queuedTextures,
                candidateSources, texture, vertices) {
-      /* The complete context already admits at most 24 buffer payloads and
-         eight texture payloads. Buffer/texture mutations force an ordered
-         flush before replacing their storage, so one batch cannot observe
-         more identities than that exact 32-source native boundary. Avoid a
-         second Set walk for every draw; _sourceIndex still deduplicates the
-         actual wire sources and the native bridge validates the final cap.
-         A non-null source list is reserved for the validation/deferred seam,
-         which can inject identities that are not retained WebGL objects. */
+      /* Buffer/texture mutations flush before replacing storage. The
+         ordinary context cannot exceed the source boundary; the software
+         context can retain more textures and counts just those used in
+         this packet. Explicit source lists support the deferred test seam. */
       let addedSources = 0;
       if (candidateSources !== null) {
         for (let at = 0; at < candidateSources.length; at++) {
@@ -3559,12 +3692,12 @@
           if (!repeated) addedSources++;
         }
       }
-      const addedTexture = candidateSources !== null && texture
+      const addedTexture = (candidateSources !== null || this._stencilWire) && texture
         && !queuedTextures.has(texture) ? 1 : 0;
       return commands.length < MAX_DRAWS
         && vertices <= MAX_VERTICES - queuedVertices
         && addedSources <= MAX_NATIVE_SOURCES - queuedSources.size
-        && addedTexture <= MAX_TEXTURE_OBJECTS - queuedTextures.size;
+        && addedTexture <= MAX_PACKET_TEXTURES - queuedTextures.size;
     }
     _selectCommandTail(candidateSources, texture, vertices) {
       let tail = this._tailCommands.length !== 0;
@@ -3592,12 +3725,12 @@
     }
     _retainCommandInputs(tail, candidateSources, texture, vertices) {
       if (candidateSources !== null) {
-        const queuedSources = tail ? this._tailSources : this._queuedSources,
-          queuedTextures = tail ? this._tailTextures : this._queuedTextures;
+        const queuedSources = tail ? this._tailSources : this._queuedSources;
         for (const source of candidateSources)
           if (source) queuedSources.add(source);
-        if (texture) queuedTextures.add(texture);
       }
+      if (texture && (candidateSources !== null || this._stencilWire))
+        (tail ? this._tailTextures : this._queuedTextures).add(texture);
       if (tail) this._tailVertices += vertices;
       else this._queuedVertices += vertices;
     }
@@ -3627,6 +3760,7 @@
         retainedCommand.clearDepth = command.clearDepth ?? command.depth;
         retainedCommand.scissorEnabled = !!command.scissorEnabled;
         retainedCommand.scissor.set(command.scissor || [0, 0, 0, 0]);
+        this._snapshotStencil(retainedCommand);
       }
       if (tail) {
         commands.push(retainedCommand);
@@ -3654,6 +3788,7 @@
         command.scissorEnabled =
           (this._enabledMask & CAP_SCISSOR_TEST) !== 0;
         command.scissor.set(this._deviceScissor);
+        this._snapshotStencil(command);
         this._tailCommands.push(command);
         return true;
       }
@@ -3663,6 +3798,8 @@
         wireI32 = this._commandWireI32,
         wireF32 = this._commandWireF32;
       this._commands.push(null);
+      if (this._stencilWire)
+        this._packStencil(this._stencilWire, commandAt * STENCIL_WORDS);
       this._invalidateCommandWireTemplate(commandAt);
       wireI32[base] = 0;
       wireU32[base + 1] = mask;
@@ -3712,16 +3849,16 @@
       if (!texture) return -1;
       let index = textures.indexOf(texture);
       if (index < 0) {
-        if (textures.length < MAX_TEXTURE_OBJECTS) {
+        if (textures.length < MAX_PACKET_TEXTURES) {
           index = textures.length;
           textures.push(texture);
         } else {
           index = -1;
-          for (let at = 0; at < MAX_TEXTURE_OBJECTS; at++)
+          for (let at = 0; at < MAX_PACKET_TEXTURES; at++)
             if (!(this._flushTextureUsedMask & (1 << at))) {
               index = at; break;
             }
-          if (index < 0) return MAX_TEXTURE_OBJECTS;
+          if (index < 0) return MAX_PACKET_TEXTURES;
           textures[index] = texture;
         }
       }
@@ -3730,6 +3867,8 @@
     }
     _packCommand(command, commandAt) {
       this._invalidateCommandWireTemplate(commandAt);
+      if (this._stencilWire)
+        this._stencilWire.set(command.stencil, commandAt * STENCIL_WORDS);
       const sources = this._flushSources,
         textures = this._flushTextures,
         wireU32 = this._commandWireU32,
@@ -3831,14 +3970,14 @@
       wireU32[2] = first; wireU32[3] = count;
       wireU32[4] = index ? 1 : 0;
       wireI32[5] = -1; wireI32[6] = index?.type || 0;
-      wireU32[7] = index?.offset || 0;
       writeTemplateAttribute(wireI32, wireU32, 8, position);
       writeTemplateAttribute(wireI32, wireU32, 14, color);
       writeTemplateAttribute(wireI32, wireU32, 20, texcoord);
       wireI32[26] = -1;
       wireU32[27] = (this._enabledMask & CAP_BLEND) !== 0
         ? BLEND_WIRE[this._blendEquation] : 0;
-      wireU32[28] = (this._enabledMask & CAP_DEPTH_TEST) !== 0 ? 1 : 0;
+      wireU32[28] = (this._enabledMask & CAP_DEPTH_TEST) !== 0
+        && (!this._stencilWire || this._attributes.depth) ? 1 : 0;
       wireU32[29] = (this._enabledMask & CAP_CULL_FACE) !== 0 ? 1 : 0;
       wireI32[30] = this._depthFunc;
       wireI32[31] = this._blendSrcWire; wireI32[32] = this._blendDstWire;
@@ -3887,7 +4026,10 @@
       const directCurrent = candidateSources === null
         && this._tailCommands.length === 0
         && this._commands.length < MAX_DRAWS
-        && vertices <= MAX_VERTICES - this._queuedVertices;
+        && vertices <= MAX_VERTICES - this._queuedVertices
+        && (!this._stencilWire || !textureSnapshot ||
+            this._queuedTextures.size < MAX_PACKET_TEXTURES ||
+            this._queuedTextures.has(textureSnapshot));
       const tail = directCurrent ? false : this._selectCommandTail(
         candidateSources, textureSnapshot, vertices);
       //#if TEST_PROBES
@@ -3941,7 +4083,8 @@
           command._instanceTransformStorage, instanceTransform);
         command.blend = (this._enabledMask & CAP_BLEND) !== 0
           ? BLEND_WIRE[this._blendEquation] : 0;
-        command.depth = (this._enabledMask & CAP_DEPTH_TEST) !== 0;
+        command.depth = (this._enabledMask & CAP_DEPTH_TEST) !== 0
+          && (!this._stencilWire || this._attributes.depth);
         command.cull = (this._enabledMask & CAP_CULL_FACE) !== 0;
         command.depthFunc = this._depthFunc;
         command.blendSrc = this._blendSrcWire;
@@ -3951,6 +4094,7 @@
         command.scissorEnabled =
           (this._enabledMask & CAP_SCISSOR_TEST) !== 0;
         command.scissor.set(this._deviceScissor);
+        this._snapshotStencil(command);
         this._tailCommands.push(command);
         this._retainCommandInputs(
           true, candidateSources, textureSnapshot, vertices);
@@ -3968,6 +4112,8 @@
         wireI32 = this._commandWireI32,
         wireF32 = this._commandWireF32;
       this._commands.push(null);
+      if (this._stencilWire)
+        this._packStencil(this._stencilWire, commandAt * STENCIL_WORDS);
       if (!this._drawTemplateStateMatches(drawPlan)) {
         diagnostics.commandTemplateMisses++;
         this._prepareDrawTemplate(
@@ -4050,10 +4196,10 @@
         ? color.buffer?._generation || 0 : 0;
       wireI32[base + 74] = texcoord?.enabled
         ? texcoord.buffer?._generation || 0 : 0;
-      /* Repeated-list execution patches the live slot's bounded draw count.
-         An ordinary frame may then hit the same retained plan/template slot,
-         so restore this per-draw value just as we do the instance count. */
+      /* Count and offset belong to each draw, not to its vertex-range proof.
+         Repeated-list execution can also have patched this slot's count. */
       wireU32[base + 3] = count;
+      wireU32[base + 7] = index?.offset || 0;
       wireU32[base + 76] = instanceCount;
       wireU32[base + 95] = material ? commandAt + 1 : 0;
       if (material) this._writeMaterial(commandAt, material, normal, sources);
@@ -4098,9 +4244,11 @@
         profileAt = now;
       }
       //#endif
-      if (candidateSources === null) this._queuedVertices += vertices;
-      else this._retainCommandInputs(
-        false, candidateSources, textureSnapshot, vertices);
+      if (candidateSources === null) {
+        this._queuedVertices += vertices;
+        if (this._stencilWire && textureSnapshot)
+          this._queuedTextures.add(textureSnapshot);
+      } else this._retainCommandInputs(false, candidateSources, textureSnapshot, vertices);
       if (this._repeatedCommandCapture) {
         if (textureSnapshot !== null || material
             || drawPlan.commandPacketEpoch !== this._sourcePacketEpoch) {
@@ -4190,7 +4338,7 @@
         textureWire[base + 7] =
           texture._wrapS === constants.REPEAT ? 1 : 0;
         textureWire[base + 8] =
-          texture._wrapT === constants.REPEAT ? 1 : 0;
+          (texture._wrapT === constants.REPEAT ? 1 : 0) + (texture._premultiply ? 2 : 0);
       }
       const canvas = this.canvas;
       if (!canvas) {
@@ -4203,10 +4351,20 @@
         materialWire[0] = MATERIAL_WIRE_MAGIC; materialWire[1] = WIRE_VERSION;
         materialWire[2] = MATERIAL_WORDS; materialWire[3] = this._commands.length;
       }
-      const outcome = __tilefinchWebGLRender(
-        canvas.__handle, width, height, wireU32, sources,
+      let nativeSources = sources;
+      if (this._stencilWire && borrowedPixels && sources.length <= MAX_NATIVE_SOURCES) {
+        nativeSources = { __proto__: null, length: sources.length };
+        for (let at = 0; at < nativeSources.length; at++) {
+          const source = sources[at];
+          nativeSources[at] = borrowedPixels.get(source) ?? source;
+        }
+      }
+      const outcome = webglRender(
+        canvas.__handle, width, height, wireU32, nativeSources,
         this._textureWireU32, this._attributes.antialias,
         this._attributes.preserveDrawingBuffer, materialWire, !frameEnd,
+        this._stencilWire, !!this._resetDrawingBuffer,
+        this._attributes.alpha ? (this._attributes.premultipliedAlpha ? 2 : 1) : 0,
       );
       if (outcome === 2) {
         diagnostics.deferredFlushes++;
@@ -4220,11 +4378,12 @@
         return FLUSH_FAILED;
       }
       diagnostics.flushes++; this._surfaceReady = true;
+      this._resetDrawingBuffer = false;
       this._frameOpen = !frameEnd;
       return FLUSH_OK;
     }
-    /* frameEnd: the end of a task (the flush microtask), where the drawing
-       buffer holds a complete frame. */
+    /* Finish an available batch for paint. Other jobs in this task can
+       still draw into the same buffer before the compositor samples it. */
     _flush(frameEnd = false) {
       if (!this._commands.length && this._tailCommands.length)
         this._promoteTailQueue();
@@ -4292,7 +4451,8 @@
       this._deviceScissor.set(this._viewport);
       this._viewportRevision++; this._scissorRevision++;
       this._surfaceReady = false; this._frameOpen = false;
-      this.clear(constants.COLOR_BUFFER_BIT |
+      this._resetDrawingBuffer = !!this._stencilWire;
+      this.clear(this._stencilWire ? 0 : constants.COLOR_BUFFER_BIT |
         (this._attributes.depth ? constants.DEPTH_BUFFER_BIT : 0));
     }
     getContextAttributes() { return { ...this._attributes }; }
@@ -4632,6 +4792,7 @@
         this._materialMatrixScratch = new Float32Array(32);
       }
       program._translation = translation; program._linked = true;
+      program._affineMatrixInputs = null;
       program._materialCache = null; program._materialInputs = null;
       program._materialInputNames = null; program._materialInputIndex = null;
       if (translation.material) {
@@ -4655,6 +4816,11 @@
             : Array.isArray(node) ? node : Object.values(node);
           for (const value of values) visit(value, depth + 1);
         };
+        if (plan.affine) {
+          visit(plan.affine, 0);
+          program._affineMatrixInputs = new Set(
+            [...read].map(name => name.replace(/\[\d+\]$/, "")));
+        }
         for (const [key, value] of Object.entries(plan))
           if (key !== "used" && key !== "warnings") visit(value, 0);
         program._materialInputs = new Set();
@@ -4783,9 +4949,10 @@
       if (program._uniformStateRevision === 0)
         program._uniformStateRevision = 1;
       /* A material's per-draw record is reused until a uniform it evaluates
-         is set to another value (the next draw then looks for a kept record
-         of the values); position matrices are recombined on every draw. */
+         changes. Affine positions can read scalar/vector inputs too. */
       const cache = program._materialCache;
+      if (!unchanged && program._affineMatrixInputs?.has(name))
+        program._matrixRevision++;
       if (!unchanged && cache && (name === undefined
           || program._materialInputs.has(name))) {
         if (cache.valid || cache.hint < 0)
@@ -4881,7 +5048,8 @@
         retained[index] = Number(value[index]);
       this._touchProgramUniformState(location._program, location._name,
         unchanged);
-      if (acceptedType === "mat4") location._program._matrixRevision++;
+      if (acceptedType === "mat4")
+        location._program._matrixRevision++;
     }
     _uniformArray(location, value, count, acceptedType) {
       if (location._program !== this._program
@@ -5059,7 +5227,8 @@
     }
     createTexture() {
       if (this._lost) return null;
-      if (this._textureCount >= MAX_TEXTURE_OBJECTS) { this._setError(constants.OUT_OF_MEMORY); return null; }
+      const limit = this._attributes.stencil ? MAX_SOFTWARE_TEXTURE_OBJECTS : MAX_PACKET_TEXTURES;
+      if (this._textureCount >= limit) { this._setError(constants.OUT_OF_MEMORY); return null; }
       const texture = make.WebGLTexture(this, this._nextId++);
       this._textureCount++; this._resources.add(texture); return texture;
     }
@@ -5142,18 +5311,34 @@
           this._setError(constants.INVALID_VALUE);
       } else this._setError(constants.INVALID_ENUM);
     }
-    _rgbaPixels(width, height, format, type, source, tightlyPacked = false) {
+    _rgbaPixels(width, height, format, type, source, tightlyPacked = false,
+                ownedSnapshot = false, fromBitmap = false) {
+      const limit = this._attributes.stencil ? MAX_SOFTWARE_TEXTURE_DIMENSION : 512;
       if (type !== constants.UNSIGNED_BYTE
           || !Number.isInteger(width) || !Number.isInteger(height)
           || width < 0 || height < 0
-          || width > 512 || height > 512 || width * height > 131072)
+          || width > limit || height > limit
+          || (!this._attributes.stencil && width * height > 131072))
         return null;
       const components = format === constants.RGBA ? 4
         : format === constants.RGB ? 3
         : [constants.ALPHA, constants.LUMINANCE].includes(format) ? 1
         : format === constants.LUMINANCE_ALPHA ? 2 : 0;
       if (!components) return null;
-      const rowBytes = width * components,
+      if (source == null && format === constants.RGBA)
+        return new Uint8Array(width * height * 4);
+      // ImageBitmap's orientation and premultiplication are set at creation.
+      const flipY = !fromBitmap && this._flipY,
+        premultiply = !fromBitmap && this._premultiply;
+      if (fromBitmap) {
+        if (format === constants.RGBA) return source;
+        if (format !== constants.RGB) return null;
+        for (let i = 3; i < source.length; i += 4) source[i] = 255;
+        return source;
+      }
+      // Element snapshots are straight RGBA even for a narrower GL format.
+      const inputComponents = ownedSnapshot ? 4 : components,
+        rowBytes = width * inputComponents,
         rowStride = source == null || tightlyPacked ? rowBytes
           : Math.ceil(rowBytes / this._unpackAlignment) * this._unpackAlignment,
         requiredInput = height === 0 ? 0 : rowStride * (height - 1) + rowBytes;
@@ -5162,43 +5347,50 @@
           ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength) : null;
       if (!input || input.byteLength < requiredInput) return null;
       const outputBytes = width * height * 4;
-      if (format === constants.RGBA && !this._premultiply) {
-        if (rowStride === rowBytes && !this._flipY)
-          return input.slice(0, outputBytes);
+      if (format === constants.RGBA && !premultiply) {
+        if (rowStride === rowBytes && !flipY)
+          return ownedSnapshot ? input : input.slice(0, outputBytes);
         const output = new Uint8Array(outputBytes);
         for (let y = 0; y < height; y++) {
-          const sourceY = this._flipY ? height - 1 - y : y;
+          const sourceY = flipY ? height - 1 - y : y;
           output.set(input.subarray(sourceY * rowStride,
             sourceY * rowStride + rowBytes), y * rowBytes);
         }
         return output;
       }
       const output = new Uint8Array(outputBytes);
+      // Sprite renderers upload straight RGBA from newly
+      // painted canvases. Convert the whole bounded snapshot without a VM
+      // loop per pixel, keeping WebGL's existing truncation (not rounding).
+      if (format === constants.RGBA && premultiply && !flipY
+          && rowStride === rowBytes && premultiplyUpload?.(input, output)) return output;
       for (let y = 0; y < height; y++) {
-        const sourceY = this._flipY ? height - 1 - y : y,
+        const sourceY = flipY ? height - 1 - y : y,
           sourceRow = sourceY * rowStride, outputRow = y * width * 4;
         if (format === constants.RGB) {
           for (let x = 0; x < width; x++) {
-            const inputAt = sourceRow + x * 3, outputAt = outputRow + x * 4;
-            output[outputAt] = input[inputAt];
-            output[outputAt + 1] = input[inputAt + 1];
-            output[outputAt + 2] = input[inputAt + 2]; output[outputAt + 3] = 255;
+            const inputAt = sourceRow + x * inputComponents, outputAt = outputRow + x * 4,
+              alpha = ownedSnapshot && premultiply ? input[inputAt + 3] / 255 : 1;
+            output[outputAt] = input[inputAt] * alpha;
+            output[outputAt + 1] = input[inputAt + 1] * alpha;
+            output[outputAt + 2] = input[inputAt + 2] * alpha; output[outputAt + 3] = 255;
           }
         } else if (format === constants.ALPHA) {
           for (let x = 0; x < width; x++) {
             const outputAt = outputRow + x * 4;
-            output[outputAt + 3] = input[sourceRow + x];
+            output[outputAt + 3] = input[sourceRow + x * inputComponents + (ownedSnapshot ? 3 : 0)];
           }
         } else if (format === constants.LUMINANCE) {
           for (let x = 0; x < width; x++) {
-            const value = input[sourceRow + x], outputAt = outputRow + x * 4;
+            const inputAt = sourceRow + x * inputComponents, outputAt = outputRow + x * 4,
+              value = ownedSnapshot && premultiply ? input[inputAt] * input[inputAt + 3] / 255 : input[inputAt];
             output[outputAt] = value; output[outputAt + 1] = value;
             output[outputAt + 2] = value; output[outputAt + 3] = 255;
           }
         } else if (format === constants.LUMINANCE_ALPHA) {
           for (let x = 0; x < width; x++) {
-            const inputAt = sourceRow + x * 2, outputAt = outputRow + x * 4,
-              alpha = input[inputAt + 1], luminance = this._premultiply
+            const inputAt = sourceRow + x * inputComponents, outputAt = outputRow + x * 4,
+              alpha = input[inputAt + (ownedSnapshot ? 3 : 1)], luminance = premultiply
                 ? input[inputAt] * alpha / 255 : input[inputAt];
             output[outputAt] = luminance; output[outputAt + 1] = luminance;
             output[outputAt + 2] = luminance; output[outputAt + 3] = alpha;
@@ -5223,28 +5415,62 @@
       const flushOutcome = this._flushForMutation();
       if (flushOutcome === FLUSH_FAILED) return;
       let width, height, border = 0, format, type, source;
+      let bitmap = null, ownedSnapshot = false;
       if (args.length === 6) [width, height, border, format, type, source] = args;
       else if (args.length === 3) {
         [format, type, source] = args;
-        const snapshot = source instanceof HTMLCanvasElement
-          ? globalThis.__tilefinchCanvasReadbackState?.(source)
-          : source?.__handle ? __tilefinchCanvasImageSource(source.__handle) : null;
-        if (!snapshot || snapshot.sameOrigin === false ||
-            snapshot.originClean === false)
-          throw new DOMException("The image is not origin-clean", "SecurityError");
+        bitmap = canvasUploads?.bitmap(source);
+        const snapshot = bitmap || textureElementSnapshot(source);
         width = Number(snapshot.width); height = Number(snapshot.height);
-        source = new Uint8Array(snapshot.pixels);
+        if (!bitmap) {
+          source = new Uint8Array(snapshot.pixels);
+          ownedSnapshot = true;
+        }
       } else { this._setError(constants.INVALID_VALUE); return; }
       width = Number(width); height = Number(height);
       if (border !== 0 || internalFormat !== format) { this._setError(constants.INVALID_VALUE); return; }
-      const pixels = this._rgbaPixels(
-        width, height, format, type, source, args.length === 3);
+      const software = this._attributes.stencil,
+        dim = software ? MAX_SOFTWARE_TEXTURE_DIMENSION : 512;
+      if (!Number.isInteger(width) || !Number.isInteger(height) ||
+          width < 0 || height < 0 || width > dim || height > dim ||
+          (!software && width * height > 131072)) {
+        this._setError(constants.INVALID_VALUE); return;
+      }
+      const retained = this._textureBytes - (this._texture._pixels?.byteLength || 0),
+        requested = width * height * 4;
+      const shareBitmap = software && bitmap && format === constants.RGBA
+        && type === constants.UNSIGNED_BYTE && requested > MAX_TEXTURE_BYTES
+        && typeof globalThis.__tilefinchCreatePrivateWeakMap === "function";
+      if (requested > (software ? MAX_SOFTWARE_TEXTURE_BYTES : MAX_TEXTURE_BYTES) - retained ||
+          (software && !shareBitmap && retained + requested > MAX_TEXTURE_BYTES &&
+            requested > (canvasUploads?.allowance() ?? 0))) {
+        this._setError(constants.OUT_OF_MEMORY); return;
+      }
+      let pixels;
+      let premultiplyOnSample = false;
+      if (bitmap) {
+        if (type !== constants.UNSIGNED_BYTE ||
+            (format !== constants.RGBA && format !== constants.RGB)) {
+          this._setError(constants.INVALID_VALUE); return;
+        }
+        if (shareBitmap) {
+          borrowedPixels ||= globalThis.__tilefinchCreatePrivateWeakMap();
+          pixels = freeze({ __proto__: null, byteLength: requested });
+          borrowedPixels.set(pixels, canvasUploads.bitmap(source, "borrow"));
+          premultiplyOnSample = bitmap.premultiply;
+        } else {
+          source = canvasUploads.bitmap(source, true);
+          if (bitmap.premultiply) premultiplyBitmapPixels(source);
+          ownedSnapshot = true;
+        }
+      }
+      pixels ??= this._rgbaPixels(
+        width, height, format, type, source, args.length === 3, ownedSnapshot, !!bitmap);
       if (!pixels) { this._setError(constants.INVALID_VALUE); return; }
-      const retained = this._textureBytes - (this._texture._pixels?.byteLength || 0);
-      if (pixels.byteLength > MAX_TEXTURE_BYTES - retained) { this._setError(constants.OUT_OF_MEMORY); return; }
       this._textureBytes = retained + pixels.byteLength;
       if (flushOutcome === FLUSH_OK) this._invalidateSourcePacket();
       this._texture._width = width; this._texture._height = height;
+      this._texture._premultiply = premultiplyOnSample;
       this._texture._pixels = pixels; this._texture._generation++;
       this._texture._commandSnapshot = null;
       diagnostics.uploadedTextureBytes += pixels.byteLength;
@@ -5256,21 +5482,54 @@
       const flushOutcome = this._flushForMutation();
       if (flushOutcome === FLUSH_FAILED) return;
       let width, height, format, type, source;
+      let bitmap = null, snapshot = null;
       if (args.length === 5) [width, height, format, type, source] = args;
+      else if (args.length === 3) {
+        [format, type, source] = args;
+        bitmap = canvasUploads?.bitmap(source);
+        if (type !== constants.UNSIGNED_BYTE ||
+            (bitmap && format !== constants.RGBA && format !== constants.RGB)) {
+          this._setError(constants.INVALID_VALUE); return;
+        }
+        snapshot = bitmap ? null : textureElementSnapshot(source);
+        ({width, height} = bitmap || snapshot);
+      }
       else { this._setError(constants.INVALID_VALUE); return; }
       x = Number(x); y = Number(y);
       width = Number(width); height = Number(height);
-      const pixels = this._rgbaPixels(width, height, format, type, source);
       if (!Number.isInteger(x) || !Number.isInteger(y)
-          || !pixels || x < 0 || y < 0 || x + width > this._texture._width
-          || y + height > this._texture._height) { this._setError(constants.INVALID_VALUE); return; }
-      if (flushOutcome === FLUSH_DEFERRED) {
+          || !Number.isInteger(width) || !Number.isInteger(height)
+          || x < 0 || y < 0 || width < 0 || height < 0
+          || width > this._texture._width - x || height > this._texture._height - y) {
+        this._setError(constants.INVALID_VALUE); return;
+      }
+      const shared = this._stencilWire && borrowedPixels?.get(this._texture._pixels);
+      if (this._attributes.stencil && this._textureBytes > MAX_TEXTURE_BYTES) {
+        const scratch = width * height * 4 + (shared || flushOutcome === FLUSH_DEFERRED
+          ? this._texture._pixels.byteLength : 0);
+        if (scratch > (canvasUploads?.allowance() ?? 0)) {
+          this._setError(constants.OUT_OF_MEMORY); return;
+        }
+      }
+      if (bitmap) {
+        source = canvasUploads.bitmap(source, true);
+        if (bitmap.premultiply) premultiplyBitmapPixels(source);
+      } else if (snapshot) source = new Uint8Array(snapshot.pixels);
+      const pixels = this._rgbaPixels(width, height, format, type, source,
+        !!(bitmap || snapshot), !!(bitmap || snapshot), !!bitmap);
+      if (!pixels) { this._setError(constants.INVALID_VALUE); return; }
+      if (shared) {
+        this._texture._pixels = new Uint8Array(shared);
+        if (this._texture._premultiply) premultiplyBitmapPixels(this._texture._pixels);
+        this._texture._premultiply = false;
+      } else if (flushOutcome === FLUSH_DEFERRED) {
         this._texture._pixels = this._texture._pixels.slice();
       }
       for (let row = 0; row < height; row++)
         this._texture._pixels.set(pixels.subarray(row * width * 4, (row + 1) * width * 4),
           ((y + row) * this._texture._width + x) * 4);
       this._texture._generation++; this._texture._commandSnapshot = null;
+      if (flushOutcome === FLUSH_OK) this._invalidateSourcePacket();
       diagnostics.uploadedTextureBytes += pixels.byteLength;
     }
     /* Mipmaps are not built (level 0 only, see texParameteri). */
@@ -5311,6 +5570,8 @@
       if (mask & ~(constants.COLOR_BUFFER_BIT | constants.DEPTH_BUFFER_BIT | constants.STENCIL_BUFFER_BIT)) {
         this._setError(constants.INVALID_VALUE); return;
       }
+      if (this._stencilWire && !this._attributes.depth)
+        mask &= ~constants.DEPTH_BUFFER_BIT;
       if (!this._enqueueClear(mask)) return;
       this._schedule();
     }
@@ -5321,6 +5582,7 @@
       const bit = this._capability(capability);
       if (!bit) this._setError(constants.INVALID_ENUM);
       else if (!(this._enabledMask & bit)) {
+        if (bit === CAP_STENCIL_TEST) this._stencilDirty = true;
         this._enabledMask |= bit;
         this._rasterStateKey = this._computeRasterStateKey();
         this._touchRepeatedCommandState();
@@ -5330,6 +5592,7 @@
       const bit = this._capability(capability);
       if (!bit) this._setError(constants.INVALID_ENUM);
       else if (this._enabledMask & bit) {
+        if (bit === CAP_STENCIL_TEST) this._stencilDirty = true;
         this._enabledMask &= ~bit;
         this._rasterStateKey = this._computeRasterStateKey();
         this._touchRepeatedCommandState();
@@ -5343,6 +5606,7 @@
       return (this._enabledMask & bit) !== 0;
     }
     _resetBlendFactors() {
+      this._stencilDirty = true;
       this._blendSrc = this._blendSrcAlpha = constants.ONE;
       this._blendDst = this._blendDstAlpha = constants.ZERO;
       this._blendSrcWire = constants.ONE; this._blendDstWire = constants.ZERO;
@@ -5352,17 +5616,26 @@
        ONE_MINUS_DST_ALPHA and SRC_ALPHA_SATURATE (min(As, 1 - Ad) for the
        colour channels) as ZERO. A constant factor is blendColor(), or one
        minus it, rounded to a byte per channel: a GE fixed colour. */
-    _blendFactorWire(factor) {
-      if (factor === constants.DST_ALPHA) return constants.ONE;
-      if (factor === constants.ONE_MINUS_DST_ALPHA
-          || factor === constants.SRC_ALPHA_SATURATE) return constants.ZERO;
+    _blendFactorWire(factor, alphaChannel = false) {
+      if (alphaChannel) {
+        if (factor === constants.SRC_COLOR || factor === constants.ONE_MINUS_SRC_COLOR)
+          factor += constants.SRC_ALPHA - constants.SRC_COLOR;
+        if (factor === constants.DST_COLOR || factor === constants.ONE_MINUS_DST_COLOR)
+          factor += constants.DST_ALPHA - constants.DST_COLOR;
+        if (factor === constants.SRC_ALPHA_SATURATE) return constants.ONE;
+      }
+      if (!this._attributes.alpha) {
+        if (factor === constants.DST_ALPHA) return constants.ONE;
+        if (factor === constants.ONE_MINUS_DST_ALPHA
+            || factor === constants.SRC_ALPHA_SATURATE) return constants.ZERO;
+      }
       if (factor < constants.CONSTANT_COLOR) return factor;
       const color = this._blendColor,
         inverse = factor === constants.ONE_MINUS_CONSTANT_COLOR
           || factor === constants.ONE_MINUS_CONSTANT_ALPHA;
       let word = BLEND_FIXED;
       for (let k = 0; k < 3; k++) {
-        const value = factor >= constants.CONSTANT_ALPHA ? color[3] : color[k];
+        const value = alphaChannel || factor >= constants.CONSTANT_ALPHA ? color[3] : color[k];
         word |= Math.round((inverse ? 1 - value : value) * 255) << (8 * k);
       }
       return word;
@@ -5403,12 +5676,10 @@
           && constant(sourceRGB) !== constant(destinationRGB)) {
         this._setError(constants.INVALID_OPERATION); return;
       }
-      /* The PSP GE has one factor pair for all four channels. The drawing
-         buffer is opaque (alpha: false), so the alpha factors never reach
-         the screen: they are kept and reported, and the colour factors
-         apply to all four channels, which keeps the common (SRC_ALPHA,
-         ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA) transparency shape
-         drawing as WebGL does. */
+      /* Only the transparent software lane consumes the separate alpha
+         factors. Opaque drawing buffers continue to report the state. */
+      if (this._blendSrcAlpha !== sourceAlpha || this._blendDstAlpha !== destinationAlpha)
+        this._stencilDirty = true;
       this._blendSrcAlpha = sourceAlpha; this._blendDstAlpha = destinationAlpha;
       this._blendSrc = sourceRGB; this._blendDst = destinationRGB;
       this._updateBlendWire();
@@ -5428,6 +5699,7 @@
          shows alpha, so the RGB equation applies to all four channels.
          FUNC_SUBTRACT and FUNC_REVERSE_SUBTRACT use the blend factors;
          MIN_EXT and MAX_EXT ignore them, as in WebGL. */
+      if (this._blendEquationAlpha !== alpha) this._stencilDirty = true;
       this._blendEquationAlpha = alpha;
       if (this._blendEquation !== rgb) {
         this._blendEquation = rgb;
@@ -5498,27 +5770,104 @@
       }
     }
     colorMask(red, green, blue, alpha) {
-      /* The initial bounded GE path has one opaque color plane. Refuse a
-         non-default mask instead of silently drawing channels WebGL asked us
-         to preserve. */
-      if (![red, green, blue, alpha].every(Boolean))
+      if (this._stencilWire) {
+        const mask = Number(!!red) | (Number(!!green) << 1)
+          | (Number(!!blue) << 2) | (Number(!!alpha) << 3);
+        if (this._colorWriteMask !== mask) this._stencilDirty = true;
+        this._colorWriteMask = mask;
+      } else if (![red, green, blue, alpha].every(Boolean))
         this._setError(constants.INVALID_OPERATION);
     }
     depthMask(value) {
-      if (!Boolean(value)) this._setError(constants.INVALID_OPERATION);
+      if (this._stencilWire) {
+        if (this._depthWrite !== !!value) this._stencilDirty = true;
+        this._depthWrite = !!value;
+      }
+      else if (!Boolean(value)) this._setError(constants.INVALID_OPERATION);
     }
-    /* The context has no stencil buffer (stencil: false), so WebGL's
-       stencil state is retained and the stencil test always passes. */
-    stencilMask(mask) { this._stencilMask = toWebGLInt32(mask); }
-    stencilMaskSeparate(face, mask) { this._stencilMask = toWebGLInt32(mask); }
-    stencilFunc() {} stencilFuncSeparate() {} stencilOp() {} stencilOpSeparate() {}
-    clearStencil(value) { this._clearStencil = toWebGLInt32(value); }
+    _resetStencilState() {
+      this._stencilDirty = true;
+      this._stencilFront = defaultStencilFace();
+      this._stencilBack = defaultStencilFace();
+      this._clearStencil = 0; this._colorWriteMask = 15; this._depthWrite = true;
+    }
+    _stencilFace(face) {
+      if (face === constants.FRONT || face === constants.FRONT_AND_BACK)
+        return this._stencilFront ||= defaultStencilFace();
+      if (face === constants.BACK)
+        return this._stencilBack ||= defaultStencilFace();
+      this._setError(constants.INVALID_ENUM); return null;
+    }
+    stencilMask(mask) { this.stencilMaskSeparate(constants.FRONT_AND_BACK, mask); }
+    stencilMaskSeparate(face, mask) {
+      const at = this._stencilFace(face);
+      if (at) {
+        const next = Number(mask) >>> 0;
+        if (at[3] !== next || (face === constants.FRONT_AND_BACK
+            && this._stencilBack?.[3] !== next)) this._stencilDirty = true;
+        at[3] = next;
+      }
+      if (face === constants.FRONT_AND_BACK)
+        (this._stencilBack ||= defaultStencilFace())[3] = at[3];
+    }
+    stencilFunc(func, ref, mask) {
+      this.stencilFuncSeparate(constants.FRONT_AND_BACK, func, ref, mask);
+    }
+    stencilFuncSeparate(face, func, ref, mask) {
+      if (!Number.isInteger(func) || func < constants.NEVER
+          || func > constants.ALWAYS) {
+        this._setError(constants.INVALID_ENUM); return;
+      }
+      const at = this._stencilFace(face);
+      if (!at) return;
+      const nextRef = Math.max(0, Math.min(255, toWebGLInt32(ref))),
+        nextMask = Number(mask) >>> 0, back = this._stencilBack;
+      if (at[0] !== func || at[1] !== nextRef || at[2] !== nextMask ||
+          (face === constants.FRONT_AND_BACK && (back?.[0] !== func
+            || back?.[1] !== nextRef || back?.[2] !== nextMask)))
+        this._stencilDirty = true;
+      at[0] = func;
+      at[1] = nextRef;
+      at[2] = nextMask;
+      if (face === constants.FRONT_AND_BACK) {
+        const back = this._stencilBack ||= defaultStencilFace();
+        back[0] = at[0]; back[1] = at[1]; back[2] = at[2];
+      }
+    }
+    stencilOp(fail, zfail, zpass) {
+      this.stencilOpSeparate(constants.FRONT_AND_BACK, fail, zfail, zpass);
+    }
+    stencilOpSeparate(face, fail, zfail, zpass) {
+      if (!stencilOps.includes(fail) || !stencilOps.includes(zfail)
+          || !stencilOps.includes(zpass)) {
+        this._setError(constants.INVALID_ENUM); return;
+      }
+      const at = this._stencilFace(face);
+      if (!at) return;
+      if (at[4] !== fail || at[5] !== zfail || at[6] !== zpass ||
+          (face === constants.FRONT_AND_BACK &&
+            (this._stencilBack?.[4] !== fail || this._stencilBack?.[5] !== zfail
+              || this._stencilBack?.[6] !== zpass))) this._stencilDirty = true;
+      at[4] = fail; at[5] = zfail; at[6] = zpass;
+      if (face === constants.FRONT_AND_BACK) {
+        const back = this._stencilBack ||= defaultStencilFace();
+        back[4] = fail; back[5] = zfail; back[6] = zpass;
+      }
+    }
+    clearStencil(value) {
+      const next = toWebGLInt32(value);
+      if (this._clearStencil !== next) this._stencilDirty = true;
+      this._clearStencil = next;
+    }
     /* Clamped to [0, 1], as in WebGL 1; constant factors read it. */
     blendColor(red, green, blue, alpha) {
       const values = [red, green, blue, alpha];
       for (let k = 0; k < 4; k++) {
         const value = Number(values[k]);
-        this._blendColor[k] = value > 0 ? (value < 1 ? value : 1) : 0;
+        const clamped = value > 0 ? (value < 1 ? value : 1) : 0;
+        if (k === 3 && this._blendColor[3] !== Math.fround(clamped))
+          this._stencilDirty = true;
+        this._blendColor[k] = clamped;
       }
       this._updateBlendWire();
     }
@@ -5601,7 +5950,23 @@
         return true;
       }
       const translation = program._translation,
-        nativeCombined = typeof nativeCombineMatrix4 === "function"
+        affine = translation.material?.affine;
+      if (affine) {
+        let matrix;
+        try {
+          matrix = shaderSemantics.evaluate(affine,
+            name => program._uniformValues.get(name));
+        } catch (_) { return false; }
+        if (matrix?.length !== 9 || !matrix.every(Number.isFinite)) return false;
+        const out = program._combinedMatrix;
+        out.fill(0); out[10] = out[15] = 1;
+        out[0] = matrix[0]; out[1] = matrix[1];
+        out[4] = matrix[3]; out[5] = matrix[4];
+        out[12] = matrix[6]; out[13] = matrix[7];
+        program._combinedMatrixRevision = program._matrixRevision;
+        return true;
+      }
+      const nativeCombined = typeof nativeCombineMatrix4 === "function"
           && nativeCombineMatrix4(
             program._combinedMatrix, program._matrixPack,
             program._matrixCount),
@@ -6053,6 +6418,13 @@
           ? constants.OUT_OF_MEMORY : constants.INVALID_VALUE); return;
       }
       if (!count || !instanceCount) return;
+      if (this._stencilWire && (this._enabledMask & CAP_STENCIL_TEST)) {
+        const front = this._stencilFront, back = this._stencilBack;
+        if (front[1] !== back[1] || front[2] !== back[2]
+            || front[3] !== back[3]) {
+          this._setError(constants.INVALID_OPERATION); return;
+        }
+      }
       const program = this._program,
         translation = program._translation,
         shadingSteps = translation.material?.program?.steps || 0,
@@ -6077,10 +6449,8 @@
           + " of at most " + partLimit + " vertices");
         this._setError(constants.OUT_OF_MEMORY); return;
       }
-      const vertexState = this._vertexArray?._state
-          || this._defaultVertexArrayState,
-        previousPlan = vertexState.drawPlan;
-      let cachedPlan = previousPlan;
+      const vertexState = this._vertexArray?._state || this._defaultVertexArrayState;
+      let cachedPlan = vertexState.drawPlan;
       let position, color, texcoord, instanceMatrix, instanceColor,
         instanceTransform, normal = null;
       const cacheHit = cachedPlan
@@ -6088,11 +6458,13 @@
         && cachedPlan.linkRevision === program._linkRevision
         && cachedPlan.revision === vertexState.revision
         && cachedPlan.mode === mode && cachedPlan.first === first
-        && cachedPlan.count === count
-        && cachedPlan.indexId === (index?.id || 0)
-        && cachedPlan.indexType === (index?.type || 0)
-        && cachedPlan.indexOffset === (index?.offset || 0)
-        && cachedPlan.indexMaximum === (index?.maximum || 0)
+        /* Indexed draws have already checked the live index range. Their
+           attribute proof covers every vertex from zero through the admitted
+           maximum, regardless of where the indices begin in the buffer. */
+        && (index ? cachedPlan.indexId === index.id
+            && cachedPlan.indexType === index.type
+            && index.maximum <= cachedPlan.indexMaximum
+          : cachedPlan.indexId === 0 && cachedPlan.count === count)
         && cachedPlan.bufferStorageRevision === this._bufferStorageRevision
         && instanceCount <= cachedPlan.maximumInstanceCount;
       if (cacheHit) {
@@ -6159,7 +6531,6 @@
           ownerState: vertexState,
           revision: vertexState.revision, mode, first, count,
           indexId: index?.id || 0, indexType: index?.type || 0,
-          indexOffset: index?.offset || 0,
           indexMaximum: index?.maximum || 0,
           bufferStorageRevision: this._bufferStorageRevision,
           position, color, texcoord, instanceMatrix, instanceColor,
@@ -6215,6 +6586,7 @@
             _mag: selectedTexture._mag,
             _wrapS: selectedTexture._wrapS,
             _wrapT: selectedTexture._wrapT,
+            _premultiply: selectedTexture._premultiply,
           };
         }
         textureSnapshot = selectedTexture._commandSnapshot;
@@ -6347,12 +6719,42 @@
         this._setError(constants.INVALID_OPERATION);
     }
     getParameter(parameter) {
+      if (parameter === constants.STENCIL_BITS) return this._stencilWire ? 8 : 0;
+      if (parameter === constants.STENCIL_CLEAR_VALUE)
+        return this._clearStencil || 0;
+      if (parameter === constants.DEPTH_WRITEMASK)
+        return !this._stencilWire || this._depthWrite;
+      if (parameter === constants.COLOR_WRITEMASK) {
+        const mask = this._stencilWire ? this._colorWriteMask : 15;
+        return [!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8)];
+      }
+      let face, index;
+      switch (parameter) {
+        case constants.STENCIL_FUNC: index = 0; break;
+        case constants.STENCIL_REF: index = 1; break;
+        case constants.STENCIL_VALUE_MASK: index = 2; break;
+        case constants.STENCIL_WRITEMASK: index = 3; break;
+        case constants.STENCIL_FAIL: index = 4; break;
+        case constants.STENCIL_PASS_DEPTH_FAIL: index = 5; break;
+        case constants.STENCIL_PASS_DEPTH_PASS: index = 6; break;
+        case constants.STENCIL_BACK_FUNC: index = 0; face = true; break;
+        case constants.STENCIL_BACK_REF: index = 1; face = true; break;
+        case constants.STENCIL_BACK_VALUE_MASK: index = 2; face = true; break;
+        case constants.STENCIL_BACK_WRITEMASK: index = 3; face = true; break;
+        case constants.STENCIL_BACK_FAIL: index = 4; face = true; break;
+        case constants.STENCIL_BACK_PASS_DEPTH_FAIL: index = 5; face = true; break;
+        case constants.STENCIL_BACK_PASS_DEPTH_PASS: index = 6; face = true; break;
+      }
+      if (index !== undefined)
+        return ((face ? this._stencilBack : this._stencilFront)
+          || defaultStencilFace())[index];
       const values = {
         [constants.VENDOR]: "Tilefinch",
-        [constants.RENDERER]: "Tilefinch PSP GE (bounded)",
+        [constants.RENDERER]: this._stencilWire ? "Tilefinch software stencil"
+          : "Tilefinch PSP GE (bounded)",
         [constants.VERSION]: "WebGL 1.0 Tilefinch",
         [constants.SHADING_LANGUAGE_VERSION]: "WebGL GLSL ES 1.0 (fixed-function subset)",
-        [constants.MAX_TEXTURE_SIZE]: 512,
+        [constants.MAX_TEXTURE_SIZE]: this._attributes.stencil ? MAX_SOFTWARE_TEXTURE_DIMENSION : 512,
         [constants.MAX_VERTEX_ATTRIBS]: 8,
         [constants.MAX_TEXTURE_IMAGE_UNITS]: 1,
         [constants.MAX_COMBINED_TEXTURE_IMAGE_UNITS]: 1,
@@ -6392,11 +6794,33 @@
     }
     getShaderPrecisionFormat() { return make.WebGLShaderPrecisionFormat(127, 127, 23); }
     getSupportedExtensions() {
-      return ["ANGLE_instanced_arrays", "EXT_blend_minmax",
-        "OES_vertex_array_object", "TILEFINCH_repeated_frame_commands"];
+      const names = ["ANGLE_instanced_arrays", "EXT_blend_minmax",
+        "OES_vertex_array_object", "WEBGL_lose_context"];
+      if (!this._stencilWire) names.push("TILEFINCH_repeated_frame_commands");
+      return names;
     }
     getExtension(name) {
       name = String(name).toLowerCase();
+      if (name === "webgl_lose_context" || name === "webkit_webgl_lose_context"
+          || name === "moz_webgl_lose_context") {
+        return this._loseContextExtension ||= {
+          loseContext: () => {
+            if (this._lost) this._setError(constants.INVALID_OPERATION);
+            else this._lose("context lost by WEBGL_lose_context", true);
+          },
+          restoreContext: () => {
+            if (!this._lost || !this._manualLoss || !this._restoreAuthorized ||
+                this._lossDispatching || this._restorePending || !this.canvas ||
+                activeContexts().length >= MAX_CONTEXTS) {
+              this._setError(constants.INVALID_OPERATION);
+              return;
+            }
+            this._restorePending = true;
+            liveContexts.push(typeof WeakRef === "function" ? new WeakRef(this) : this);
+            queueMicrotask(() => this._restoreAfterLoss());
+          },
+        };
+      }
       if (name === "angle_instanced_arrays") {
         if (!this._instancedExtension)
           this._instancedExtension = new AngleInstancedArrays(this);
@@ -6410,6 +6834,7 @@
         return this._vertexArrayExtension;
       }
       if (name === "tilefinch_repeated_frame_commands") {
+        if (this._stencilWire) return null;
         if (!this._repeatedFrameExtension)
           this._repeatedFrameExtension =
             new TilefinchRepeatedFrameCommands(this);

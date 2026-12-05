@@ -3076,7 +3076,7 @@ static bool tile_cache_prewarm_text_glyph(TileCache *cache,
     bool smoothed = false;
     const FontGlyph *glyph = glyph_cache_acquire(
         cache, state.text.face, codepoint, pixel_height_fixed,
-        state.text.synthetic_bold, state.humanist_profile,
+        state.text.synthetic_bold, state.humanist_profile, 0,
         &temporary, &smoothed);
     (void) smoothed;
     font_glyph_destroy(state.text.face, &temporary);

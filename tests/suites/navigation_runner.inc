@@ -258,6 +258,8 @@ int main(int argc, char **argv)
         RUN_TEST(test_retarget_generation_keeps_tiles_and_fixed_layer);
         RUN_TEST(test_svg_retarget_rasterizes_at_painted_size);
         RUN_TEST(test_svg_oversize_initial_raster_preserves_intrinsic_size);
+        RUN_TEST(test_svg_display_p3_colors);
+        RUN_TEST(test_svg_shadow_filters);
         RUN_TEST(test_svg_nesting_limits_are_limits);
         RUN_TEST(test_far_svg_background_allocates_no_surface_until_approached);
         RUN_TEST(test_far_svg_background_renders_once_scrolled_to);
@@ -326,6 +328,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_retarget_releases_each_cached_pixel_lease);
     RUN_TEST(test_svg_retarget_rasterizes_at_painted_size);
     RUN_TEST(test_svg_oversize_initial_raster_preserves_intrinsic_size);
+    RUN_TEST(test_svg_display_p3_colors);
+    RUN_TEST(test_svg_shadow_filters);
     RUN_TEST(test_svg_nesting_limits_are_limits);
     RUN_TEST(test_far_svg_background_allocates_no_surface_until_approached);
     RUN_TEST(test_far_svg_background_renders_once_scrolled_to);

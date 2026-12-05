@@ -1254,6 +1254,7 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
     images_canvas_held_release(images, budget, node);
     existing->canvas_frame_open = false;
     existing->canvas_frame_published = false;
+    existing->canvas_webgl_discard = IMAGE_WEBGL_RETAIN_BUFFER;
     existing->canvas_held_frame = NULL;
     if (old_bytes <= images->stats.decoded_bytes) {
         images->stats.decoded_bytes -= old_bytes;
@@ -1278,13 +1279,23 @@ bool images_prepare_canvas_depth(ImageResources *images, Budget *budget,
                                  lxb_dom_node_t *node, int width, int height,
                                  uint16_t **depth_values)
 {
+    return images_prepare_canvas_attachments(
+        images, budget, node, width, height, depth_values, NULL, false);
+}
+
+bool images_prepare_canvas_attachments(ImageResources *images, Budget *budget,
+    lxb_dom_node_t *node, int width, int height, uint16_t **depth_values,
+    uint8_t **stencil_values, bool discard_previous)
+{
     if (depth_values != NULL) *depth_values = NULL;
+    if (stencil_values != NULL) *stencil_values = NULL;
     if (images == NULL || budget == NULL || node == NULL
-        || depth_values == NULL || width <= 0 || height <= 0
+        || (depth_values == NULL && stencil_values == NULL)
+        || width <= 0 || height <= 0
         || (size_t) width > SIZE_MAX / (size_t) height
-        || (size_t) width * (size_t) height > SIZE_MAX / sizeof(uint16_t)
+        || (size_t) width * (size_t) height > SIZE_MAX / 3u
         || (images->budget != NULL && images->budget != budget)) return false;
-    size_t bytes = (size_t) width * (size_t) height * sizeof(uint16_t);
+    size_t pixels = (size_t) width * (size_t) height;
     size_t selected = 2u;
     for (size_t i = 0; i < 2u; i++) {
         if (images->canvas_depth[i].node == node) {
@@ -1295,23 +1306,36 @@ bool images_prepare_canvas_depth(ImageResources *images, Budget *budget,
             selected = i;
     }
     if (selected == 2u) return false;
-    if (images->canvas_depth[selected].values != NULL
-        && images->canvas_depth[selected].width == width
-        && images->canvas_depth[selected].height == height) {
-        *depth_values = images->canvas_depth[selected].values;
-        return true;
-    }
-    uint16_t *replacement = budget_malloc_category(
-        budget, BUDGET_CATEGORY_RENDER, bytes);
-    if (replacement == NULL) return false;
-    memset(replacement, 0, bytes);
-    budget_free(budget, images->canvas_depth[selected].values);
-    images->canvas_depth[selected].node = node;
-    images->canvas_depth[selected].values = replacement;
-    images->canvas_depth[selected].width = width;
-    images->canvas_depth[selected].height = height;
-    images->budget = budget;
-    *depth_values = replacement;
+    bool same_size = images->canvas_depth[selected].width == width
+        && images->canvas_depth[selected].height == height;
+    bool had_depth = same_size && images->canvas_depth[selected].has_depth;
+    bool had_stencil = same_size && images->canvas_depth[selected].has_stencil;
+    bool depth = had_depth || depth_values != NULL;
+    bool stencil = had_stencil || stencil_values != NULL;
+    size_t depth_bytes = depth ? pixels * sizeof(uint16_t) : 0u;
+    size_t bytes = depth_bytes + (stencil ? pixels : 0u);
+    uint8_t *old = images->canvas_depth[selected].values;
+    uint8_t *data = old;
+    if (old == NULL || had_depth != depth || had_stencil != stencil) {
+        data = budget_malloc_category(budget, BUDGET_CATEGORY_RENDER, bytes);
+        if (data == NULL) return false;
+        memset(data, 0, bytes);
+        if (!discard_previous) {
+            if (had_depth) memcpy(data, old, depth_bytes);
+            if (had_stencil) memcpy(data + depth_bytes,
+                old + (had_depth ? depth_bytes : 0u), pixels);
+        }
+        budget_free(budget, old);
+        images->canvas_depth[selected].node = node;
+        images->canvas_depth[selected].values = data;
+        images->canvas_depth[selected].width = width;
+        images->canvas_depth[selected].height = height;
+        images->canvas_depth[selected].has_depth = depth;
+        images->canvas_depth[selected].has_stencil = stencil;
+        images->budget = budget;
+    } else if (discard_previous) memset(data, 0, bytes);
+    if (depth_values != NULL) *depth_values = (uint16_t *) data;
+    if (stencil_values != NULL) *stencil_values = data + depth_bytes;
     return true;
 }
 
@@ -1491,8 +1515,9 @@ ImageCanvasCommitResult images_commit_canvas_surface(
         dirty_left, dirty_top, dirty_right, dirty_bottom, NULL);
 }
 
-bool images_set_canvas_opaque(ImageResources *images,
-                              lxb_dom_node_t *node, bool opaque)
+bool images_set_webgl_canvas_alpha(ImageResources *images,
+                                   lxb_dom_node_t *node, bool opaque,
+                                   bool premultiplied)
 {
     if (images == NULL || node == NULL) return false;
     for (size_t i = 0; i < images->count; i++) {
@@ -1500,6 +1525,7 @@ bool images_set_canvas_opaque(ImageResources *images,
         if (resource->node != node || !resource->is_canvas
             || resource->is_mask || resource->is_background) continue;
         resource->canvas_opaque = opaque;
+        resource->canvas_premultiplied = premultiplied;
         resource->canvas_translucent_pixel = 0;
         return true;
     }
@@ -1595,6 +1621,17 @@ static ImageResource *images_find_canvas(ImageResources *images,
             return item;
     }
     return NULL;
+}
+
+bool images_canvas_webgl_begin(ImageResources *images, lxb_dom_node_t *node,
+                               bool discard_after_paint)
+{
+    ImageResource *image = images_find_canvas(images, node);
+    if (image == NULL) return false;
+    bool discard = image->canvas_webgl_discard == IMAGE_WEBGL_BUFFER_DISCARDED;
+    image->canvas_webgl_discard = discard_after_paint
+        ? IMAGE_WEBGL_DISCARD_ON_PAINT : IMAGE_WEBGL_RETAIN_BUFFER;
+    return discard;
 }
 
 void images_canvas_frame_hold(ImageResources *images, Budget *budget,

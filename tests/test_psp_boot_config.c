@@ -448,6 +448,12 @@ static int test_final_line_without_newline(void)
                            "validation_game_audio_reference=2\n") == 0);
     CHECK(!psp_boot_config_load(&config, path, capture_warning, &warning));
     CHECK(!psp_boot_config_validation_preconnect_disabled());
+    CHECK(!psp_boot_config_validation_keyboard_warmup_disabled());
+    CHECK(write_text(path, "validation_keyboard_warmup=0\n") == 0
+          && psp_boot_config_load(&config, path, capture_warning, &warning)
+          && psp_boot_config_validation_keyboard_warmup_disabled());
+    psp_boot_config_disable_automation(&config);
+    CHECK(!psp_boot_config_validation_keyboard_warmup_disabled());
     /* And the style rule index's tree-group A/B switch. */
     warning = (WarningCapture) {0};
     CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());

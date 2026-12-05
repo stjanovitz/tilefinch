@@ -1,0 +1,42 @@
+diff --git a/src/nanosvg.h b/src/nanosvg.h
+--- a/src/nanosvg.h
++++ b/src/nanosvg.h
+@@ -1951,6 +1951,11 @@ static int nsvg__parseAttr(NSVGparser* p, const char* name, const char* value)
+ 		} else if (strncmp(value, "url(", 4) == 0) {
+ 			attr->hasFill = 2;
+ 			nsvg__parseUrl(attr->fillGradient, value);
++		} else if (strncmp(value, "color(", 6) == 0) {
++#ifdef NANOSVG_CSS_PAINT_COLOR
++			if (NANOSVG_CSS_PAINT_COLOR(value, &attr->fillColor))
++				attr->hasFill = 1;
++#endif
+ 		} else {
+ 			attr->hasFill = 1;
+ 			attr->fillColor = nsvg__parseColor(value);
+@@ -1965,6 +1970,11 @@ static int nsvg__parseAttr(NSVGparser* p, const char* name, const char* value)
+ 		} else if (strncmp(value, "url(", 4) == 0) {
+ 			attr->hasStroke = 2;
+ 			nsvg__parseUrl(attr->strokeGradient, value);
++		} else if (strncmp(value, "color(", 6) == 0) {
++#ifdef NANOSVG_CSS_PAINT_COLOR
++			if (NANOSVG_CSS_PAINT_COLOR(value, &attr->strokeColor))
++				attr->hasStroke = 1;
++#endif
+ 		} else {
+ 			attr->hasStroke = 1;
+ 			attr->strokeColor = nsvg__parseColor(value);
+@@ -1991,7 +2001,13 @@ static int nsvg__parseAttr(NSVGparser* p, const char* name, const char* value)
+ 		nsvg__parseTransform(xform, value);
+ 		nsvg__xformPremultiply(attr->xform, xform);
+ 	} else if (strcmp(name, "stop-color") == 0) {
+-		attr->stopColor = nsvg__parseColor(value);
++		if (strncmp(value, "color(", 6) == 0) {
++#ifdef NANOSVG_CSS_PAINT_COLOR
++			(void)NANOSVG_CSS_PAINT_COLOR(value, &attr->stopColor);
++#endif
++		} else {
++			attr->stopColor = nsvg__parseColor(value);
++		}
+ 	} else if (strcmp(name, "stop-opacity") == 0) {
+ 		attr->stopOpacity = nsvg__parseOpacity(value);
+ 	} else if (strcmp(name, "offset") == 0) {

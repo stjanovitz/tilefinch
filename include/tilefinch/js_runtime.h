@@ -623,6 +623,18 @@ bool script_runtime_webgl_native_counters(
     ScriptWebglNativeMetrics *metrics);
 void script_runtime_webgl_native_metrics_reset(void);
 
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+/* Validation only. Batch timing covers resolution/validation of each draw
+   and raster work, not the surrounding JS or framebuffer publication. */
+typedef struct {
+    uint64_t batch_ns, single_ns;
+    size_t batches, singles, commands, raster_work;
+    size_t integer_commands, integer_pixels;
+} ScriptCanvasImageMetrics;
+void script_runtime_canvas_image_measure(bool reference, bool active);
+ScriptCanvasImageMetrics script_runtime_canvas_image_metrics(void);
+#endif
+
 /* Validation-only event-loop phase census. The timer-callback interval
    includes author JavaScript, command serialization and any synchronous
    native calls made by that callback. Comparing it with the WebGL native
@@ -1334,6 +1346,10 @@ typedef struct {
        valid for standalone/test runtimes and retains the bounded metric
        fallback in the JavaScript facade. */
     const FontSet *fonts;
+    /* Borrowed policy for author-supplied Canvas fonts. NULL keeps the
+       standalone realm's default. Rechecked before fetch, decode and use. */
+    bool (*canvas_author_fonts_allowed)(const void *opaque);
+    const void *canvas_author_fonts_opaque;
     /* Immutable top-level document URL for network partitioning. Child
        runtimes receive their embedder's top-level URL, not their own URL. */
     const char *top_level_url;
@@ -1398,6 +1414,8 @@ typedef struct {
        (a frame's, set with script_runtime_set_window_name). */
     ScriptWindowName *window_name;
 } ScriptRuntimeOptions;
+void script_runtime_set_canvas_author_font_policy(
+    ScriptRuntime *runtime, bool (*allowed)(const void *), const void *opaque);
 
 /* Lab-only repeatability hook. It affects JavaScript entropy sources for
    subsequently-created runtimes; production/live callers leave it disabled.
@@ -2403,7 +2421,8 @@ bool script_runtime_dispatch_activation_node(ScriptRuntime *runtime,
    input); 0 a click alone (implicit submission's default button); 6 an
    Enter press around a keyboard-style click (X on a highlighted element);
    7 an Enter keydown and keypress, 8 its keyup, around a default the
-   caller performs. Returns false for a cancelled phase. */
+   caller performs; 9 a directional key tap, with the direction (up, down,
+   left, right) in client_x. Cancellation is recorded in ScriptResult. */
 bool script_runtime_dispatch_pointer_node(
     ScriptRuntime *runtime, lxb_dom_node_t *node, unsigned phase,
     int client_x, int client_y, int offset_x, int offset_y,

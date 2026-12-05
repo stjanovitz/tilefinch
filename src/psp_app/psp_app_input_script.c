@@ -446,7 +446,7 @@ bool psp_input_script_frame(
     }
     psp_webgl_measurement_main_frame();
     psp_webgl_measurement_mark(
-        psp_input_script_mark(&psp_input_script));
+        psp_input_script_mark(&psp_input_script), true);
     psp_input_script_latch_live_capture_mark();
     return driving;
 }
@@ -476,7 +476,7 @@ bool psp_input_script_busy_frame(PspUiInput *input)
         }
     }
     psp_webgl_measurement_mark(
-        psp_input_script_mark(&psp_input_script));
+        psp_input_script_mark(&psp_input_script), false);
     psp_input_script_latch_live_capture_mark();
     return driving;
 }

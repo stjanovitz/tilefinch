@@ -2,9 +2,9 @@
 
 `src/public_suffix_dafsa.inc` is an ASCII/punycode DAFSA generated from the
 [Public Suffix List](https://publicsuffix.org/) at commit
-`adbe358022d5d7024cbdfbbaa3c5e3f2ceac834c` (2026-12-03), checked
-against the official published list. The pinned source list's SHA-256 is
-`8f457a7bd9e14ea194cc77cab569a37508efbeca6e29736dca85ce881f70dee2`.
+`ac5bc7fb4ad642a1911190bed1d4d059e7db1ed0` (2026-12-04), downloaded from
+the official published list. The source list's SHA-256 is
+`6453d03fd10fc2eff28442cb5dd72371111d173f61c2eb618d23c5a080d630a0`.
 
 Generation command, using libpsl commit
 `3e02f2cd038209e873c970709a9eeeead4d70afa`:
@@ -14,7 +14,7 @@ python3 src/psl-make-dafsa --encoding=ascii --output-format=cxx \
   list/public_suffix_list.dat suffixes_ascii_dafsa.h
 ```
 
-The checked-in graph is 54,642 bytes in the linked image, needs no heap, and
+The checked-in graph is 54,694 bytes in the linked image, needs no heap, and
 contains both ICANN and PRIVATE rules. Tilefinch accepts only ASCII-serialized
 URL hosts, so the graph contains punycode rules but omits duplicate UTF-8
 spellings. Refresh the snapshot as a security maintenance task when the PSL

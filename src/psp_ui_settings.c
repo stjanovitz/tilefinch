@@ -26,6 +26,7 @@ PSP_UI_BOOL_MIRROR(youtube_audio_only)
 PSP_UI_BOOL_MIRROR(video_startup_buffering)
 PSP_UI_BOOL_MIRROR(resume_offline_downloads)
 PSP_UI_BOOL_MIRROR(analog_cursor_enabled)
+PSP_UI_BOOL_MIRROR(page_arrow_keys)
 PSP_UI_BOOL_MIRROR(youtube_topics)
 
 /* The chrome stores the inverse: offers are on unless switched off. */
@@ -146,6 +147,15 @@ static const PspBoolSetting psp_bool_setting_table[] = {
         .on_status = "ANALOG CURSOR ON",
         .off_status = "ANALOG SCROLLING ON",
         .status_frames = 180
+    },
+    {
+        .id = PSP_UI_SETTING_PAGE_ARROW_KEYS,
+        .profile_get = browser_profile_page_arrow_keys,
+        .profile_set = browser_profile_set_page_arrow_keys,
+        .ui_set = psp_ui_mirror_page_arrow_keys,
+        .on_status = "On",
+        .off_status = "Off",
+        .status_frames = 150
     },
     {
         .id = PSP_UI_SETTING_YOUTUBE_TOPICS,
@@ -482,6 +492,8 @@ void psp_app_ui_sync_from_profile(
         browser_profile_keep_compiled_scripts(profile);
     ui->save_diagnostic_reports =
         browser_profile_save_diagnostic_reports(profile);
+    ui->screen_timeout_mode =
+        (unsigned) browser_profile_screen_timeout(profile);
     ui->wifi_diagnostics = browser_profile_wifi_diagnostics(profile);
     ui->youtube_login_policy = (uint8_t)
         browser_profile_youtube_login_policy(profile);

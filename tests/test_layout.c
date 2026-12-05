@@ -685,20 +685,77 @@ static int test_grid_positioned_lines_past_tracks(void)
         "#far{position:absolute;grid-column:50 / 55;top:0;left:0;right:0;"
         "height:5px}"
         "#near{position:absolute;grid-column:2 / 4;top:0;left:0;right:0;"
-        "height:5px}</style>"
+        "height:5px}"
+        "#center,#inset{position:absolute;justify-self:center;top:5px;"
+        "width:40px;height:5px}#center{grid-column:1 / 2}#inset{left:5px}</style>"
         "<div class=g><i></i><i style='grid-column:60'></i>"
-        "<b id=far></b><b id=near></b></div>";
+        "<b id=far></b><b id=near></b><b id=center></b><b id=inset></b></div>";
     static const GridTrackExpectation expected[] = {
         { "far", 0, 0, 240 },
         { "near", 60, 0, 120 },
+        { "center", 100, 5, 40 },
+        { "inset", 5, 5, 40 },
     };
     CHECK(check_grid_track_page(page, 480, expected,
                                 sizeof(expected) / sizeof(expected[0])) == 0);
     return 0;
 }
 
+static int test_column_flex_minimum_height(void)
+{
+    const char *page =
+        "<!doctype html><style>body{margin:0}"
+        ".shell{display:flex;flex-direction:column;min-height:200px;gap:5px}"
+        ".pane{flex:1 1 0px;display:flex;flex-direction:column}"
+        ".fixed{height:30px;flex:none}.board{flex:1 1 0px;min-height:0}"
+        ".percent{height:50%;flex:none}.tall{height:240px;flex:none}"
+        ".row{display:flex;flex-grow:1}.measured{flex:none;min-height:30px}"
+        ".measured i{display:block;height:10px}"
+        ".mount{height:100%;width:100%;position:relative;display:flex;"
+        "align-items:center;justify-content:center}"
+        ".overlay{position:absolute;width:20px;height:120%}"
+        "</style><div class=shell><main class=pane id=pane><div class=fixed></div>"
+        "<div class=board id=board></div></main></div>"
+        "<div class=shell><div class=percent id=percent></div>"
+        "<div class=tall id=tall></div></div>"
+        "<div class=shell><div class=pane><div class=row><div class=pane>"
+        "<div class=measured><i></i><i></i></div><div class=board id=panel>"
+        "<div class=mount><div class=overlay id=overlay></div></div></div>"
+        "<div class=measured id=footer><i></i><i></i></div></div></div></div></div>";
+    Budget budget;
+    budget_init(&budget, 4u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, &budget, page, strlen(page), 17)
+        && stylesheet_build(&sheet, &budget, &document, 200)
+        && layout_build(&layout, &budget, &document, &sheet, NULL, NULL, 200));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    const LayoutNodeBox *pane = layout_box_for_node(&layout, find_id(root, "pane"));
+    const LayoutNodeBox *board = layout_box_for_node(&layout, find_id(root, "board"));
+    const LayoutNodeBox *percent = layout_box_for_node(&layout, find_id(root, "percent"));
+    const LayoutNodeBox *tall = layout_box_for_node(&layout, find_id(root, "tall"));
+    CHECK(pane && pane->height == 200);
+    CHECK(board && board->y == 30 && board->height == 170);
+    CHECK(percent && percent->height == 0);
+    CHECK(tall && tall->y == 205 && tall->height == 240);
+    const LayoutNodeBox *panel = layout_box_for_node(&layout, find_id(root, "panel"));
+    const LayoutNodeBox *overlay = layout_box_for_node(&layout, find_id(root, "overlay"));
+    const LayoutNodeBox *footer = layout_box_for_node(&layout, find_id(root, "footer"));
+    CHECK(panel && panel->y == 475 && panel->height == 140);
+    CHECK(overlay && overlay->x == 90 && overlay->y == 461 && overlay->height == 168);
+    CHECK(footer && footer->y == 615 && footer->height == 30);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_column_flex_scroller_height(void)
 {
+    CHECK(test_column_flex_minimum_height() == 0);
     for (unsigned nested = 0; nested < 3; nested++) {
         if (nested == 0) {
             const char *page =
@@ -785,7 +842,9 @@ static int test_individual_calc_translate(void)
             "<!doctype html><style>body{margin:0}"
             "#pill{position:fixed;left:50%;top:20px;width:140px;height:40px;"
             "--shift:calc(calc(1 / 2 * 100%) * -1);translate:var(--shift) 0}"
-            "</style><div id=pill>Pill</div>";
+            "#marker{position:absolute;left:100px;top:20px;width:20px;height:20px;"
+            "transform:translate(50%,-50%) rotate(0) skewX(0) skewY(0) scaleX(1) scaleY(1)}"
+            "</style><div id=pill>Pill</div><div id=marker></div>";
     Budget budget;
     budget_init(&budget, 4u * MIB);
     CHECK(budget_install_lexbor(&budget));
@@ -799,6 +858,9 @@ static int test_individual_calc_translate(void)
             find_id(lxb_dom_interface_node(document.html), "pill"));
     CHECK(pill != NULL && pill->x == 170 && pill->y == 0 && pill->width == 140
             && layout.fixed_count == 1 && layout.fixed_ranges[0].inset == 20);
+    const LayoutNodeBox *marker = layout_box_for_node(&layout,
+        find_id(lxb_dom_interface_node(document.html), "marker"));
+    CHECK(marker && marker->x == 110 && marker->y == 10);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);

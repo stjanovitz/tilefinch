@@ -64,7 +64,8 @@ explicit gates rather than part of every edit.
 
 | Configure preset | Directory | Type | Purpose |
 |---|---|---|---|
-| `release` | `build-preset-release` | Release | the canonical host gate and the tree every example uses |
+| `release` | `build-preset-release` | Release | the canonical host gate |
+| `desktop` | `build-preset-desktop` | Release | the opt-in [macOS and Linux SDL frontend](../frontends/README.md) and its smoke tests |
 | `release-lto` | `build-preset-release-lto` | Release + LTO | optimized host build with link-time optimization |
 | `sanitize` | `build-preset-sanitize` | Debug, ASan + UBSan | sanitizer gate |
 | `hostile` | `build-preset-hostile` | as `sanitize` | the hostile-input parser harness only |

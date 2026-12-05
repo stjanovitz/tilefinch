@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.56 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.57 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -48,7 +48,7 @@ if(NOT TILEFINCH_ALLOW_BUILD_DIR
     endif()
 endif()
 
-set(TILEFINCH_RELEASE_SEQUENCE "59" CACHE STRING
+set(TILEFINCH_RELEASE_SEQUENCE "60" CACHE STRING
     "Monotonic signed release sequence compiled into this build")
 set(TILEFINCH_UPDATE_ROOT_V1 "" CACHE FILEPATH
     "Public binary Tilefinch root-v1 metadata embedded into updater builds")
@@ -135,14 +135,20 @@ include(cmake/TilefinchTests.cmake)
 
 option(TILEFINCH_BUILD_CORE_EMBEDDER
     "Build the experimental headless core embedding example" OFF)
+option(TILEFINCH_BUILD_SDL_FRONTEND
+    "Build the experimental SDL3 desktop frontend" OFF)
+option(TILEFINCH_BUILD_EMBED_API
+    "Build and install the experimental host embedding API" OFF)
+if(NOT PSP AND (TILEFINCH_BUILD_EMBED_API OR TILEFINCH_BUILD_SDL_FRONTEND))
+    add_subdirectory(embed)
+endif()
+
 if(TILEFINCH_BUILD_CORE_EMBEDDER AND NOT PSP)
     add_subdirectory(examples/core-embedder)
 endif()
 
-option(TILEFINCH_BUILD_SDL_FRONTEND
-    "Build the experimental SDL3 desktop frontend" OFF)
 if(TILEFINCH_BUILD_SDL_FRONTEND AND NOT PSP)
-    add_subdirectory(examples/sdl-desktop)
+    add_subdirectory(frontends)
 endif()
 
 option(TILEFINCH_BUILD_FUZZERS

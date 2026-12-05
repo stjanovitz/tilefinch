@@ -2070,6 +2070,7 @@ static bool test_basic_navigation_and_link_boundaries(void)
         "<main><p><span>word</span><span>piece</span> "
         "<a href='/four'>Four</a><a href='/five'>Five</a> "
         "<b><a href='/six'>Six</a></b><a href='/seven'>Seven</a></p>"
+        "<p><button>Subscribe</button><button>Sign in</button></p>"
         "<select><option>UNUSABLE OPTION</option></select>"
         "<form role='search' action='/search'><input name='q'><select name='kind'>"
         "<option value='all'>All</option></select></form></main></body>";
@@ -2091,6 +2092,7 @@ static bool test_basic_navigation_and_link_boundaries(void)
           && subtree_text_contains_words(root, "One Two")
           && subtree_text_contains_words(root, "wordpiece Four Five")
           && subtree_text_contains_words(root, "Six Seven")
+          && subtree_text_contains_words(root, "Subscribe Sign in")
           && !subtree_contains_text(root, "UNUSABLE OPTION")
           && count_named_within(root, "select") == 1u
           && count_named_within(root, "option") == 1u
@@ -2541,6 +2543,48 @@ static bool test_basic_view_form_scan_bound_is_transactional(void)
     return true;
 }
 
+static bool test_basic_ignores_unlabeled_query_without_an_id(void)
+{
+    char html[16384];
+    size_t used = 0u;
+    CHECK(append_text(html, sizeof(html), &used,
+          "<!doctype html><body><h1>Listings</h1><form>"
+          "<input name='filter'>"));
+    /* A wrapping or inline label would have admitted the field; without
+       an ID, a label elsewhere cannot target it. Nothing in the long tail
+       can turn this filter into a Basic search form. */
+    for (size_t i = 0; i < 220u; i++)
+        CHECK(append_text(html, sizeof(html), &used, "<span></span>"));
+    CHECK(append_text(html, sizeof(html), &used,
+          "</form><form><div>"));
+    for (size_t i = 0; i < 220u; i++)
+        CHECK(append_text(html, sizeof(html), &used, "<i></i>"));
+    CHECK(append_text(html, sizeof(html), &used,
+          "<input name='late-filter'></div></form>"
+          "<ul><li><a href='/listing'>A useful listing</a></li></ul>"
+          "<form role='search' action='/find'><input type='search' name='q'>"
+          "<button>Search</button></form></body>"));
+    Budget budget;
+    budget_init(&budget, 32u * 1024u * 1024u);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    ReaderDocumentAnalysis analysis = {0};
+    CHECK(document_parse(&document, &budget, html, used, 113u)
+          && stylesheet_build(&stylesheet, &budget, &document, 480)
+          && reader_document_prepare_basic_complete_with_stylesheet(
+                 &document, &stylesheet, &analysis)
+          && analysis.kind == READER_PAGE_BASIC && !analysis.bounded_out
+          && analysis.retained_forms == 1u && analysis.dropped_controls == 2u);
+    lxb_dom_node_t *root = find_direct_reader_root(&document);
+    CHECK(root != NULL && find_named_within(root, "a") != NULL);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    CHECK(budget_uninstall_lexbor(&budget) && budget.current == 0u
+          && budget_categories_reconcile(&budget));
+    return true;
+}
+
 static bool build_basic_select_fixture(char *html, size_t capacity,
                                        size_t option_count, size_t *used)
 {
@@ -2917,6 +2961,7 @@ int main(void)
         || !test_basic_view_bounds_emitted_not_inspected_nodes()
         || !test_basic_view_complete_bound_is_transactional()
         || !test_basic_view_form_scan_bound_is_transactional()
+        || !test_basic_ignores_unlabeled_query_without_an_id()
         || !test_basic_select_option_bound_is_transactional()
         || !test_basic_structural_extraction_is_cooperative_once()
         || !test_basic_table_classification_cancellation()

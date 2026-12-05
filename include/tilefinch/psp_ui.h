@@ -921,8 +921,10 @@ typedef struct {
        icon-only control has. It hides with the bars' own idle timer. The
        byte's last spare bit. */
     uint8_t focus_hint_visible : 1;
-    /* Uses alignment padding before the cursor coordinates. */
-    bool save_playback_positions;
+    /* These preferences use existing padding before the cursor coordinates. */
+    uint8_t save_playback_positions : 1;
+    uint8_t screen_timeout_mode : 2;
+    uint8_t page_arrow_keys : 1;
     int cursor_x_milli;
     int cursor_y_milli;
     char url[PSP_UI_URL_CAPACITY];

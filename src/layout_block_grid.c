@@ -2418,6 +2418,26 @@ bool layout_block_grid_section(LayoutContext *context,
                     flex_order_plan_destroy(grid_order);
                     return false;
                 }
+                /* With auto inline insets the static-position rectangle
+                   is the grid's content box, not the inset containing
+                   area derived from the item's grid lines (Grid §10.2). */
+                if (!positioned_item->style.has_left
+                    && !positioned_item->style.has_right
+                    && computed_style_justify_self(&positioned_item->style)
+                        == ALIGN_SELF_CENTER) {
+                    const LayoutNodeBox *box = layout_box_for_node(
+                        context->layout, positioned_item->node);
+                    if (box != NULL) {
+                        resolve_margin(context->sheet, &positioned_item->style, area_width);
+                        int free = content_width - box->width
+                            + positioned_item->style.margin.left
+                            - positioned_item->style.margin.right;
+                        int dx = layout_subtract_coordinate(
+                            layout_add_coordinate(content_x, free / 2), box->x);
+                        if (dx != 0) translate_node_subtree(
+                            context->layout, positioned_item->node, dx, 0);
+                    }
+                }
             }
         }
         budget_free(context->layout->budget, row_tables);

@@ -51,6 +51,7 @@ typedef struct MediaDiscoveryContext {
     bool token_delimited[MEDIA_IDENTITY_TOKEN_LIMIT];
     size_t token_count;
     lxb_dom_node_t *container;
+    const char *base_url; /* The same resolution base used for playback. */
 } MediaDiscoveryContext;
 
 /* Where a reference sits: inside the activated player's container, or in
@@ -579,6 +580,7 @@ static void media_context_init(
     const char *page_url, lxb_dom_node_t *anchor)
 {
     memset(context, 0, sizeof(*context));
+    context->base_url = page_url;
     if (page_url != NULL)
         media_identity_add_url(context, page_url, strlen(page_url), true);
     if (anchor != NULL) {
@@ -1255,10 +1257,26 @@ typedef struct {
     bool found;
 } MediaScriptReference;
 
+/* Retain only fingerprints of proven protected references. A second
+   script can repeat a locked URL without repeating its key-system label. */
+#define MEDIA_PROTECTED_REFERENCE_LIMIT 8u
+typedef struct {
+    bool found;
+    bool saturated;
+    size_t locked_count;
+    uint64_t locked[MEDIA_PROTECTED_REFERENCE_LIMIT];
+    MediaScriptReference clear;
+} MediaProtection;
+
+static void media_scan_protection(
+    MediaProtection *protection, const MediaDiscoveryContext *context,
+    const char *text, size_t length, bool assignment);
+
 typedef struct {
     MediaScriptReference primary;
     MediaScriptReference streaming;
     const MediaDiscoveryContext *context;
+    MediaProtection *protection;
     /* The script element's own site, and its key chain. */
     MediaReferenceSite site;
     MediaKeyChain chain;
@@ -1521,7 +1539,7 @@ static lxb_dom_node_t *media_walk_next(
    which a short tail of code keeps out of the data-script pass. Such a
    script is read past the per-script cap, within the shared text budget,
    since its player state often sits deep in the literal. */
-static bool media_script_assignment_led(const char *text, size_t length)
+static size_t media_script_assignment_literal(const char *text, size_t length)
 {
     static const char *const prefixes[] = {"var ", "let ", "const "};
     size_t at = 0;
@@ -1538,13 +1556,12 @@ static bool media_script_assignment_led(const char *text, size_t length)
     while (at < length && at - name < MEDIA_SCRIPT_KEY_LIMIT * 2u
            && (isalnum((unsigned char) text[at]) || text[at] == '_'
                || text[at] == '$' || text[at] == '.')) at++;
-    if (at == name || isdigit((unsigned char) text[name])) return false;
+    if (at == name || isdigit((unsigned char) text[name])) return 0u;
     while (at < length && isspace((unsigned char) text[at])) at++;
-    if (at >= length || text[at] != '=') return false;
+    if (at >= length || text[at] != '=') return 0u;
     at++;
-    if (at < length && text[at] == '=') return false;
     while (at < length && isspace((unsigned char) text[at])) at++;
-    return at < length && (text[at] == '{' || text[at] == '[');
+    return at < length && (text[at] == '{' || text[at] == '[') ? at : 0u;
 }
 
 /* Walks the executable inline scripts in document order within the text
@@ -1573,8 +1590,9 @@ static size_t media_scan_executable_scripts(
             size_t length = 0;
             const char *text = document_text_data(child, &length);
             if (text == NULL || length == 0) continue;
-            if (script_bytes == 0u
-                && media_script_assignment_led(text, length))
+            size_t literal = script_bytes == 0u
+                ? media_script_assignment_literal(text, length) : 0u;
+            if (literal != 0u)
                 script_limit = SIZE_MAX;
             size_t admitted = length;
             if (admitted > budget - bytes) admitted = budget - bytes;
@@ -1585,8 +1603,14 @@ static size_t media_scan_executable_scripts(
                     data_script = media_script_is_data(node, NULL) ? 1 : 0;
                     scan->site = media_element_site(scan->context, node);
                 }
-                if (data_script == 0)
+                if (data_script == 0) {
                     media_scan_script_text(scan, text, admitted);
+                    if (literal != 0u && literal < admitted
+                        && !scan->site.marked)
+                        media_scan_protection(
+                            scan->protection, scan->context, text + literal,
+                            admitted - literal, true);
+                }
             }
             bytes += admitted;
             script_bytes += admitted;
@@ -1681,7 +1705,17 @@ typedef struct {
     size_t best_count;
     MediaRenditionPick stream;
     bool have_stream;
+    MediaProtection *protection;
+    bool find_clear;
+    bool assignment;
 } MediaRenditionWalk;
+
+static bool media_rendition_skip(
+    const MediaRenditionWalk *walk, JsonCursor *json, unsigned depth)
+{
+    return walk->assignment ? json_scan_skip_assignment_value(json, depth)
+                            : json_scan_skip_value(json, depth);
+}
 
 static int media_rendition_field(const char *key)
 {
@@ -1773,9 +1807,45 @@ static void media_rendition_keep(
     walk->best_count++;
 }
 
+static uint64_t media_rendition_fingerprint(
+    const MediaRenditionWalk *walk, size_t begin, size_t end)
+{
+    char decoded[NAVIGATION_URL_LIMIT], resolved[NAVIGATION_URL_LIMIT];
+    if (media_copy_json_string(decoded, sizeof(decoded), walk->source, begin, end) == 0u
+        || !tilefinch_url_resolve(walk->context->base_url, decoded,
+                                resolved, sizeof(resolved))) return 0u;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    /* The fragment never reaches the media server; keep the path and query. */
+    for (const char *at = resolved; *at != '\0' && *at != '#'; at++)
+        hash = (hash ^ (uint8_t) *at) * UINT64_C(1099511628211);
+    return hash == 0u ? 1u : hash;
+}
+
+static bool media_protected_reference_known(const MediaProtection *state,
+                                             uint64_t fingerprint)
+{
+    for (size_t i = 0; i < state->locked_count; i++)
+        if (state->locked[i] == fingerprint) return true;
+    return false;
+}
+
+static void media_protected_reference_add(MediaProtection *state,
+                                          uint64_t fingerprint)
+{
+    state->found = true;
+    if (fingerprint == 0u || state->saturated) {
+        state->saturated = true;
+    } else if (!media_protected_reference_known(state, fingerprint)) {
+        if (state->locked_count == MEDIA_PROTECTED_REFERENCE_LIMIT)
+            state->saturated = true;
+        else state->locked[state->locked_count++] = fingerprint;
+    }
+}
+
 static void media_rendition_offer(
     MediaRenditionWalk *walk, size_t begin, size_t end,
-    MediaDiscoveryKind kind, unsigned quality, bool marked, int identity)
+    MediaDiscoveryKind kind, unsigned quality, bool marked, int identity,
+    bool protected)
 {
     const char *raw = walk->source + begin;
     size_t raw_length = end - begin;
@@ -1802,6 +1872,17 @@ static void media_rendition_offer(
             || media_path_has_thumbnail_size(
                    raw + path_begin, path_end - path_begin)
     };
+    if (walk->protection != NULL) {
+        if (!pick.own || identity < 0 || pick.marked) return;
+        if (protected && !walk->find_clear)
+            media_protected_reference_add(walk->protection,
+                media_rendition_fingerprint(walk, begin, end));
+        if (protected || !walk->find_clear) return;
+        uint64_t fingerprint = media_rendition_fingerprint(walk, begin, end);
+        if (fingerprint == 0u
+            || media_protected_reference_known(walk->protection, fingerprint))
+            return;
+    }
     media_rendition_keep(walk, &pick);
 }
 
@@ -1825,8 +1906,12 @@ static bool media_value_is_identity(
 /* For the object at the cursor: 1 when one of its scalar members equals an
    ID of the page (an identity key's own value when it has one), -1 when
    it has an identity key naming something else, else 0. */
+static const char *const media_drm_systems[] = {
+    "fairplay", "playready", "widevine"
+};
+
 static int media_rendition_object_identity(
-    const MediaRenditionWalk *walk, JsonCursor json)
+    const MediaRenditionWalk *walk, JsonCursor json, bool *protected)
 {
     if (walk->context->token_count == 0u) return 0;
     json.at++;
@@ -1847,9 +1932,17 @@ static int media_rendition_object_identity(
         if (json.at >= json.end) return 0;
         bool string = *json.at == '"';
         const char *value = json.at + (string ? 1 : 0);
-        if (!json_scan_skip_value(&json, MEDIA_STRUCTURED_JSON_DEPTH_LIMIT))
+        if (!media_rendition_skip(walk, &json,
+                                  MEDIA_STRUCTURED_JSON_DEPTH_LIMIT))
             return 0;
         size_t length = (size_t) (json.at - value) - (string ? 1u : 0u);
+        if (walk->protection != NULL && string && length <= 96u
+            && (media_rendition_field(key) == MEDIA_RENDITION_FORMAT
+                || strcasecmp(key, "keySystem") == 0
+                || strcasecmp(key, "drm") == 0)
+            && media_text_has_word(value, length, false,
+                                   MEDIA_WORD_LIST(media_drm_systems)))
+            *protected = true;
         bool scalar = string || (*value != '{' && *value != '[');
         bool id_key = media_text_has_word(
             key, strlen(key), true, MEDIA_WORD_LIST(media_identity_key_words));
@@ -1869,13 +1962,13 @@ static int media_rendition_object_identity(
 
 static bool media_rendition_value(
     MediaRenditionWalk *walk, JsonCursor *json, unsigned depth,
-    unsigned quality, bool marked, int identity);
+    unsigned quality, bool marked, int identity, bool protected);
 
 /* The object at the cursor ('{'); its references are offered once all its
    members are read, since a quality or format key may follow the URL. */
 static bool media_rendition_object(
     MediaRenditionWalk *walk, JsonCursor *json, unsigned depth,
-    unsigned quality, bool marked, int identity)
+    unsigned quality, bool marked, int identity, bool protected)
 {
     size_t url_begin[MEDIA_RENDITION_URLS], url_end[MEDIA_RENDITION_URLS];
     MediaDiscoveryKind url_kind[MEDIA_RENDITION_URLS];
@@ -1884,10 +1977,11 @@ static bool media_rendition_object(
     size_t urls = 0;
     unsigned own_quality = 0;
     MediaDiscoveryKind format = MEDIA_DISCOVERY_NONE;
-    if (MEDIA_RENDITION_DEPTH - depth < MEDIA_RENDITION_IDENTITY_LEVELS) {
+    if (walk->protection != NULL
+        || MEDIA_RENDITION_DEPTH - depth < MEDIA_RENDITION_IDENTITY_LEVELS) {
         /* An item naming another video stops what it inherits; the
            response itself is judged by its address first. */
-        int found = media_rendition_object_identity(walk, *json);
+        int found = media_rendition_object_identity(walk, *json, &protected);
         if (found > 0
             || (found < 0 && depth != MEDIA_RENDITION_DEPTH))
             identity = found;
@@ -1913,20 +2007,22 @@ static bool media_rendition_object(
         char first = *json->at;
         if (media_key_text_excluded(key, key_length)) {
             /* An ad's or a promotion's renditions are none of the page's. */
-            if (!json_scan_skip_value(json, MEDIA_STRUCTURED_JSON_DEPTH_LIMIT))
+            if (!media_rendition_skip(walk, json,
+                                      MEDIA_STRUCTURED_JSON_DEPTH_LIMIT))
                 return false;
         } else if (first == '{' || first == '[') {
             unsigned named = media_candidate_quality_label(key, key_length);
             if (!media_rendition_value(
                     walk, json, depth - 1u, named != 0u ? named : quality,
-                    marked || media_text_marked(key, key_length), identity))
+                    marked || media_text_marked(key, key_length), identity,
+                    protected))
                 return false;
         } else {
             bool string = first == '"';
             size_t begin = (size_t) (json->at - walk->source)
                 + (string ? 1u : 0u);
             if (string ? !json_scan_skip_string(json)
-                       : !json_scan_skip_value(json, 1u)) return false;
+                       : !media_rendition_skip(walk, json, 1u)) return false;
             size_t end = (size_t) (json->at - walk->source)
                 - (string ? 1u : 0u);
             int field = media_rendition_field(key);
@@ -1967,22 +2063,23 @@ static bool media_rendition_object(
         media_rendition_offer(
             walk, url_begin[i], url_end[i],
             url_kind[i] != MEDIA_DISCOVERY_NONE ? url_kind[i] : format,
-            quality, marked || url_marked[i], identity);
+            quality, marked || url_marked[i], identity, protected);
     return true;
 }
 
 static bool media_rendition_value(
     MediaRenditionWalk *walk, JsonCursor *json, unsigned depth,
-    unsigned quality, bool marked, int identity)
+    unsigned quality, bool marked, int identity, bool protected)
 {
     json_scan_space(json);
     if (json->at >= json->end) return false;
     if (depth == 0u)
-        return json_scan_skip_value(json, MEDIA_STRUCTURED_JSON_DEPTH_LIMIT);
+        return media_rendition_skip(walk, json,
+                                    MEDIA_STRUCTURED_JSON_DEPTH_LIMIT);
     if (*json->at == '{')
         return media_rendition_object(
-            walk, json, depth, quality, marked, identity);
-    if (*json->at != '[') return json_scan_skip_value(json, 1u);
+            walk, json, depth, quality, marked, identity, protected);
+    if (*json->at != '[') return media_rendition_skip(walk, json, 1u);
     json->at++;
     json_scan_space(json);
     if (json->at < json->end && *json->at == ']') {
@@ -1991,13 +2088,104 @@ static bool media_rendition_value(
     }
     for (;;) {
         if (!media_rendition_value(
-                walk, json, depth - 1u, quality, marked, identity))
+                walk, json, depth - 1u, quality, marked, identity, protected))
             return false;
         json_scan_space(json);
         if (json->at >= json->end) return false;
         char next = *json->at++;
         if (next == ']') return true;
         if (next != ',') return false;
+    }
+}
+
+/* The common path only parses a protection tree when there is a marker. */
+static void media_scan_protection(
+    MediaProtection *protection, const MediaDiscoveryContext *context,
+    const char *text, size_t length, bool assignment)
+{
+    if (protection == NULL || context == NULL || context->token_count == 0u)
+        return;
+    const char *end = text + length;
+    for (const char *at = text; at < end; at++) {
+        int first = *at | 32;
+        if (first != 'f' && first != 'p' && first != 'w') continue;
+        if ((size_t) (end - at) < 8u
+            || (strncasecmp(at, "fairplay", 8u) != 0
+                && ((size_t) (end - at) < 9u
+                    || strncasecmp(at, "playready", 9u) != 0)
+                && strncasecmp(at, "widevine", 8u) != 0))
+            continue;
+        MediaProtection captured = {0};
+        MediaRenditionWalk walk = {
+            .context = context, .source = text, .protection = &captured,
+            .assignment = assignment
+        };
+        JsonCursor json = {text, end};
+        if (media_rendition_value(
+                &walk, &json, MEDIA_RENDITION_DEPTH, 0u, false, 0, false)
+            && captured.found) {
+            protection->found = true;
+            protection->saturated |= captured.saturated;
+            for (size_t i = 0; i < captured.locked_count; i++)
+                media_protected_reference_add(protection, captured.locked[i]);
+        }
+        return;
+    }
+}
+
+/* Only after finding actual protection, revisit the same bounded script
+   input without requiring every manifest to contain a DRM system name.
+   The structured walk still proves identity and excludes marked previews. */
+static void media_find_clear_rendition(
+    lxb_dom_node_t *root, const MediaDiscoveryContext *context,
+    MediaProtection *protection)
+{
+    if (protection->saturated) return;
+    size_t budget = MEDIA_DISCOVERY_TEXT_LIMIT;
+    for (unsigned pass = 0u; pass < 2u && budget != 0u; pass++) {
+        size_t nodes = 0u;
+        for (lxb_dom_node_t *node = root;
+             node != NULL && nodes < MEDIA_DISCOVERY_NODE_LIMIT && budget != 0u;
+             node = media_walk_next(root, node), nodes++) {
+            if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
+                || !document_element_name_is(node, "script")) continue;
+            bool data = media_script_is_data(node, NULL);
+            if (pass == 0u ? !data : data || !media_script_is_executable(node))
+                continue;
+            bool marked = media_element_site(context, node).marked;
+            size_t script_left = data ? SIZE_MAX : MEDIA_SCRIPT_SCAN_PER_SCRIPT_LIMIT;
+            for (lxb_dom_node_t *child = node->first_child;
+                 child != NULL && budget != 0u && script_left != 0u;
+                 child = child->next) {
+                size_t length = 0u;
+                const char *text = document_text_data(child, &length);
+                if (text == NULL || length == 0u) continue;
+                size_t literal = media_script_assignment_literal(text, length);
+                if (!data && literal != 0u) script_left = SIZE_MAX;
+                size_t admitted = length < budget ? length : budget;
+                if (admitted > script_left) admitted = script_left;
+                budget -= admitted;
+                script_left -= admitted;
+                if (marked || literal >= admitted || (!data && literal == 0u))
+                    continue;
+                text += literal;
+                MediaRenditionWalk walk = {
+                    .context = context, .source = text, .protection = protection,
+                    .find_clear = true, .assignment = literal != 0u
+                };
+                JsonCursor json = {text, text + admitted - literal};
+                if (!media_rendition_value(
+                      &walk, &json, MEDIA_RENDITION_DEPTH, 0u, false, 0, false)
+                    || walk.best_count == 0u) continue;
+                const MediaRenditionPick *pick = &walk.best[0];
+                size_t needed = media_decode_json_string(
+                    NULL, 0u, text, pick->begin, pick->end);
+                if (needed != 0u)
+                    media_script_offer(&protection->clear, text, pick->begin,
+                        pick->end, needed, MEDIA_AFFINITY_OWN, pick->kind,
+                        pick->quality);
+            }
+        }
     }
 }
 
@@ -2144,6 +2332,7 @@ static bool media_discover_candidates(
         .streaming = want_streaming ? &streaming : NULL,
         .context = context
     };
+    MediaProtection protection = {.clear.capacity = url_capacity};
     MediaStructuredVideoIndex video_index = {0};
     lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
     size_t bytes = 0, nodes = 0;
@@ -2177,6 +2366,12 @@ static bool media_discover_candidates(
             size_t remaining = MEDIA_DISCOVERY_TEXT_LIMIT - bytes;
             size_t admitted = length < remaining ? length : remaining;
             media_scan_text(&best, text, admitted, script_site);
+            if (context != NULL && !script_site.marked) {
+                size_t literal = media_script_assignment_literal(text, admitted);
+                media_scan_protection(
+                    &protection, context, text + literal, admitted - literal,
+                    literal != 0u);
+            }
             (void) media_scan_structured_json(
                 text, admitted, NULL, &video_index);
             bytes += admitted;
@@ -2238,7 +2433,8 @@ static bool media_discover_candidates(
         MediaScriptScan scripts = {
             .primary = {.capacity = url_capacity},
             .streaming = {.capacity = want_streaming ? streaming_capacity : 0},
-            .context = context
+            .context = context,
+            .protection = &protection
         };
         bytes += media_scan_executable_scripts(
             root, &scripts, MEDIA_DISCOVERY_TEXT_LIMIT - bytes);
@@ -2256,6 +2452,22 @@ static bool media_discover_candidates(
                 || scripts.streaming.affinity > streaming.affinity)
             && media_script_copy(&scripts.streaming, streaming_url))
             streaming.found = true;
+    }
+    if (protection.found) {
+        /* A protected primary is not replaced by a loose trailer or
+           related-video reference; prefer a clear rendition of that item. */
+        if (want_streaming) streaming_url[0] = '\0';
+        media_find_clear_rendition(root, context, &protection);
+        if (protection.clear.found
+            && media_script_copy(&protection.clear, url)) {
+            best.kind = protection.clear.kind;
+            best.quality = protection.clear.quality;
+        } else {
+            url[0] = '\0';
+            best.kind = MEDIA_DISCOVERY_DRM;
+            best.quality = 0u;
+        }
+        best.found = true;
     }
     /* Only a different reference is worth reporting. */
     if (want_streaming && best.found && best.kind == MEDIA_DISCOVERY_HLS)
@@ -3299,7 +3511,7 @@ void media_json_response_remember(
     };
     JsonCursor json = {body, body + length};
     (void) media_rendition_value(
-        &walk, &json, MEDIA_RENDITION_DEPTH, 0u, marked, own ? 1 : 0);
+        &walk, &json, MEDIA_RENDITION_DEPTH, 0u, marked, own ? 1 : 0, false);
     for (size_t i = 0; i < walk.best_count; i++) {
         const MediaRenditionPick *pick = &walk.best[i];
         media_json_keep(document, body + pick->begin, pick->end - pick->begin,

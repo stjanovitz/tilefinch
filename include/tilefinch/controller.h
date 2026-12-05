@@ -288,6 +288,10 @@ size_t controller_select_history(lxb_dom_node_t *select, char *state,
 /* Read only an explicitly modified selection, not authored defaults. */
 size_t controller_select_history_edited(lxb_dom_node_t *select, char *state,
                                        size_t length);
+/* Basic retains single-select forms. Remember the edited option's value,
+   not its position; ambiguous or removed values leave authored selection. */
+uint64_t controller_select_history_choice(lxb_dom_node_t *select);
+size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice);
 /* The same current owning form used for native submission. */
 lxb_dom_node_t *controller_control_form_owner(lxb_dom_node_t *node);
 

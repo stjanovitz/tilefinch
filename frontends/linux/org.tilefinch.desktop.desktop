@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Tilefinch Desktop
+Comment=Experimental Tilefinch browser frontend
+Exec=tilefinch-desktop
+Terminal=false
+Categories=Network;WebBrowser;

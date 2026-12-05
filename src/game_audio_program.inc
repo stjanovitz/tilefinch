@@ -554,7 +554,8 @@ static float game_audio_lane_at(const GameAudioLane *lane, int32_t rel)
    4 gain lane slots (8 bits each, slot + 1); 5 pitch lane | detune lane
    << 8 | pre-filter mask << 16 | filter type << 24; 6 filter lane slots;
    7-10 filter values; 11 tap gain (float); 12 analyser slot + 1 | tap
-   lanes << 8 | tap after filter << 12 | muted << 13 | source silent << 14. */
+   lanes << 8 | tap after filter << 12 | muted << 13 | source silent << 14
+   | panned << 15 | pan lane << 16; 13 fixed pan (float). */
 static GameAudioAnalyser *game_audio_analyser(TilefinchGameAudio *audio, uint32_t handle,
                                               size_t *index)
 {
@@ -586,14 +587,16 @@ static bool game_audio_program_encode(TilefinchGameAudio *audio,
 {
     if (!isfinite(p->gain_left) || !isfinite(p->gain_right) || !isfinite(p->pitch)
         || !isfinite(p->detune) || !isfinite(p->tap_gain)
+        || (p->panned && (!isfinite(p->pan) || p->pan < -1 || p->pan > 1))
         || p->filter > TILEFINCH_GAME_AUDIO_FILTER_ALLPASS)
         return false;
-    uint32_t slots[4] = {0}, filter_slots[4] = {0}, pitch = 0, detune = 0;
+    uint32_t slots[4] = {0}, filter_slots[4] = {0}, pitch = 0, detune = 0, pan = 0;
     *mask = 0u;
     for (size_t at = 0; at < TILEFINCH_GAME_AUDIO_PROGRAM_GAIN_LANES; at++)
         if (!game_audio_lane_slot(audio, p->gain_lanes[at], &slots[at], mask)) return false;
     if (!game_audio_lane_slot(audio, p->pitch_lane, &pitch, mask)
-        || !game_audio_lane_slot(audio, p->detune_lane, &detune, mask)) return false;
+        || !game_audio_lane_slot(audio, p->detune_lane, &detune, mask)
+        || (p->panned && !game_audio_lane_slot(audio, p->pan_lane, &pan, mask))) return false;
     for (size_t at = 0; at < 4u; at++) {
         if (!isfinite(p->filter_values[at])) return false;
         if (p->filter != TILEFINCH_GAME_AUDIO_FILTER_NONE
@@ -621,7 +624,9 @@ static bool game_audio_program_encode(TilefinchGameAudio *audio,
     words[11] = game_audio_float_bits((float) p->tap_gain);
     words[12] = analyser | ((uint32_t) (p->tap_lanes & 15u) << 8)
         | (p->tap_after_filter ? 1u << 12 : 0u) | (p->muted ? 1u << 13 : 0u)
-        | (p->source_silent ? 1u << 14 : 0u);
+        | (p->source_silent ? 1u << 14 : 0u) | (p->panned ? 1u << 15 : 0u)
+        | (pan << 16);
+    words[13] = game_audio_float_bits((float) p->pan);
     return true;
 }
 
@@ -678,6 +683,9 @@ static bool game_audio_program_sync(GameAudioVoice *voice)
     next.tap_after_filter = ((words[12] >> 12) & 1u) != 0u;
     next.muted = ((words[12] >> 13) & 1u) != 0u;
     next.source_silent = ((words[12] >> 14) & 1u) != 0u;
+    next.panned = ((words[12] >> 15) & 1u) != 0u;
+    next.pan_lane = (uint8_t) (words[12] >> 16);
+    next.pan = game_audio_bits_float(words[13]);
     if (next.filter != state->filter) memset(&voice->filter_state, 0, sizeof(voice->filter_state));
     *state = next;
     atomic_store_explicit(&voice->program_ack, generation, memory_order_release);
@@ -824,6 +832,46 @@ static int32_t game_audio_lane_rel(const GameAudioLane *lane, uint32_t context_f
 }
 
 /* Returns false when the voice completed within the block. */
+/* angle is the first quadrant, scaled to the oscillator's quarter-wave
+   table. Interpolate so slow sweeps don't step at table boundaries. */
+static float game_audio_pan_sine(float angle)
+{
+    unsigned point = (unsigned) angle;
+    if (point == 64u) return 1.0f;
+    float a = (float) game_audio_sine_quarter[point];
+    float b = (float) game_audio_sine_quarter[point + 1u];
+    return (a + (b - a) * (angle - (float) point)) * (1.0f / 32767.0f);
+}
+
+static void game_audio_program_pan(float *left, float *right, const float *values,
+                                   float fixed, size_t n, bool stereo)
+{
+    float previous = 2.0f, l = 0.0f, r = 0.0f;
+    for (size_t f = 0; f < n; f++) {
+        float pan = values ? values[f] : fixed;
+        /* Timeline interpolation can round slightly outside nominal bounds. */
+        if (!(pan > -1.0f)) pan = -1.0f;
+        else if (pan > 1.0f) pan = 1.0f;
+        if (pan != previous) {
+            float angle = stereo ? (pan <= 0.0f ? (pan + 1.0f) : pan) * 64.0f
+                                 : (pan + 1.0f) * 32.0f;
+            l = game_audio_pan_sine(64.0f - angle);
+            r = game_audio_pan_sine(angle);
+            previous = pan;
+        }
+        if (!stereo) {
+            right[f] = left[f] * r;
+            left[f] *= l;
+        } else if (pan <= 0.0f) {
+            left[f] += right[f] * l;
+            right[f] *= r;
+        } else {
+            right[f] += left[f] * r;
+            left[f] *= l;
+        }
+    }
+}
+
 static bool game_audio_program_mix_voice(
     TilefinchGameAudio *audio, GameAudioVoice *voice, uint32_t block_start,
     size_t frames, uint32_t stop_frame, float *sum)
@@ -1030,6 +1078,16 @@ static bool game_audio_program_mix_voice(
     if (p->muted || (voice->kind == 2u
                      && !atomic_load_explicit(&audio->stream_audible, memory_order_relaxed)))
         return alive;
+    if (p->panned) {
+        const GameAudioLane *pan = game_audio_mixer_lane(audio, p->pan_lane);
+        if (pan != NULL)
+            game_audio_lane_render(pan, game_audio_lane_rel(pan, context_frame), n,
+                                   scratch->lane);
+        if (pan != NULL || !stereo || p->pan != 0.0f)
+            game_audio_program_pan(left, right, pan != NULL ? scratch->lane : NULL,
+                                   p->pan, n, stereo);
+        stereo = true;
+    }
     float *out = sum + begin * 2u;
     for (size_t f = 0; f < n; f++) {
         out[f * 2u] += left[f] * p->gain_left;
@@ -1044,11 +1102,12 @@ static const int32_t *game_audio_program_mix(
     TilefinchGameAudio *audio, size_t frames, uint32_t block_start,
     const bool *program, bool *alive, bool *completed, const uint32_t *stop_frames)
 {
-    GameAudioProgramScratch *scratch = audio->scratch;
     bool any = false;
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_VOICE_LIMIT; i++)
         any |= program[i] && alive[i];
-    if (!any || scratch == NULL) return NULL;
+    if (!any) return NULL;
+    /* The acquire of a voice's program mode also publishes its scratch. */
+    GameAudioProgramScratch *scratch = audio->scratch;
     memset(scratch->sum, 0, frames * 2u * sizeof(float));
     scratch->tapped = 0u;
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_VOICE_LIMIT; i++) {
@@ -1089,7 +1148,7 @@ static bool game_audio_program_has_lanes(const TilefinchGameAudioProgram *p)
         if (p->gain_lanes[at] != 0u) return true;
     return p->pitch_lane != 0u || p->detune_lane != 0u
         || p->filter != TILEFINCH_GAME_AUDIO_FILTER_NONE
-        || p->analyser != 0u || p->muted || p->source_silent;
+        || p->analyser != 0u || p->muted || p->source_silent || p->panned;
 }
 
 static double game_audio_program_rate(const TilefinchGameAudioProgram *p)
@@ -1100,6 +1159,12 @@ static double game_audio_program_rate(const TilefinchGameAudioProgram *p)
 static bool game_audio_scratch(TilefinchGameAudio *audio)
 {
     if (audio->scratch != NULL) return true;
+#ifndef __PSP__
+    if (tilefinch_test_faults()->refuse_next_audio_mixer_scratch) {
+        tilefinch_test_faults()->refuse_next_audio_mixer_scratch = false;
+        return false;
+    }
+#endif
     audio->scratch = budget_calloc_category(audio->budget, BUDGET_CATEGORY_JAVASCRIPT, 1,
                                             sizeof(*audio->scratch));
     return audio->scratch != NULL;
@@ -1175,43 +1240,76 @@ bool tilefinch_game_audio_start_program(
         anchor, &staged, voice_handle);
 }
 
-bool tilefinch_game_audio_set_program(TilefinchGameAudio *audio, uint32_t voice_handle,
-                                      const TilefinchGameAudioProgram *program)
+static bool game_audio_set_programs(TilefinchGameAudio *audio, const uint32_t *handles,
+                                   const TilefinchGameAudioProgram *programs,
+                                   size_t count, bool skip_finished)
 {
-    GameAudioVoice *voice = game_audio_voice(audio, voice_handle);
-    if (voice == NULL || program == NULL) return false;
-    uint32_t state = atomic_load_explicit(&voice->active, memory_order_acquire);
-    if (state == 0u || state == 5u) return false;
+    if (count == 0u) return true;
+    if (audio == NULL || handles == NULL || programs == NULL
+        || count > TILEFINCH_GAME_AUDIO_VOICE_LIMIT) return false;
+    struct {
+        GameAudioVoice *voice;
+        uint32_t words[GAME_AUDIO_PROGRAM_WORDS], mask, gains, step;
+        bool legacy, promote;
+    } staged[TILEFINCH_GAME_AUDIO_VOICE_LIMIT] = {0};
+    bool needs_scratch = false;
     game_audio_collect(audio);
-    uint32_t words[GAME_AUDIO_PROGRAM_WORDS], mask = 0;
-    if (!game_audio_program_encode(audio, program, words, &mask)) return false;
-    double rate = game_audio_program_rate(program);
-    if (atomic_load_explicit(&voice->program_mode, memory_order_acquire) == 0u) {
-        bool simple = !game_audio_program_has_lanes(program)
-            && game_audio_valid_gain(program->gain_left)
-            && game_audio_valid_gain(program->gain_right);
-        if (simple && voice->kind == 1u) {
-            uint32_t step = 0;
-            if (game_audio_oscillator_step(rate, &step)) {
-                atomic_store_explicit(&voice->gains_q8,
-                    game_audio_gains_q8(program->gain_left, program->gain_right),
-                    memory_order_release);
-                atomic_store_explicit(&voice->step_fraction, step, memory_order_release);
-                return true;
-            }
-        } else if (simple && rate == voice->legacy_rate) {
-            atomic_store_explicit(&voice->gains_q8,
-                game_audio_gains_q8(program->gain_left, program->gain_right),
-                memory_order_release);
-            return true;
+    for (size_t i = 0; i < count; i++) {
+        /* Every update is classified against a voice's original mode.
+           A second update for the same voice could undo that assumption. */
+        for (size_t j = 0; j < i; j++)
+            if (handles[j] == handles[i]) return false;
+        GameAudioVoice *voice = game_audio_voice(audio, handles[i]);
+        uint32_t state = voice != NULL
+            ? atomic_load_explicit(&voice->active, memory_order_acquire) : 0u;
+        if (state == 0u || state == 5u) {
+            if (!skip_finished) return false;
+            continue;
         }
-        if (!game_audio_scratch(audio)) return false;
-        game_audio_program_store(voice, words, mask);
-        game_audio_voice_program_mode(voice);
-        return true;
+        const TilefinchGameAudioProgram *p = &programs[i];
+        if (!game_audio_program_encode(audio, p, staged[i].words, &staged[i].mask))
+            return false;
+        staged[i].voice = voice;
+        if (atomic_load_explicit(&voice->program_mode, memory_order_acquire) != 0u)
+            continue;
+        double rate = game_audio_program_rate(p);
+        bool simple = !game_audio_program_has_lanes(p)
+            && game_audio_valid_gain(p->gain_left) && game_audio_valid_gain(p->gain_right);
+        if (simple && (voice->kind == 1u
+              ? game_audio_oscillator_step(rate, &staged[i].step)
+              : rate == voice->legacy_rate)) {
+            staged[i].legacy = true;
+            staged[i].gains = game_audio_gains_q8(p->gain_left, p->gain_right);
+        } else {
+            staged[i].promote = needs_scratch = true;
+        }
     }
-    game_audio_program_store(voice, words, mask);
+    if (needs_scratch && !game_audio_scratch(audio)) return false;
+    for (size_t i = 0; i < count; i++) {
+        GameAudioVoice *voice = staged[i].voice;
+        if (voice == NULL) continue;
+        if (staged[i].legacy) {
+            atomic_store_explicit(&voice->gains_q8, staged[i].gains, memory_order_release);
+            if (staged[i].step != 0u)
+                atomic_store_explicit(&voice->step_fraction, staged[i].step, memory_order_release);
+        } else {
+            game_audio_program_store(voice, staged[i].words, staged[i].mask);
+            if (staged[i].promote) game_audio_voice_program_mode(voice);
+        }
+    }
     return true;
+}
+
+bool tilefinch_game_audio_set_program(TilefinchGameAudio *audio, uint32_t voice_handle,
+                                     const TilefinchGameAudioProgram *program)
+{
+    return game_audio_set_programs(audio, &voice_handle, program, 1u, false);
+}
+
+bool tilefinch_game_audio_set_programs(TilefinchGameAudio *audio, const uint32_t *handles,
+                                      const TilefinchGameAudioProgram *programs, size_t count)
+{
+    return game_audio_set_programs(audio, handles, programs, count, true);
 }
 
 /* ---------------------------------------------------------- float buffers */

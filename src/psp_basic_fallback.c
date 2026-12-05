@@ -378,6 +378,8 @@ const char *psp_basic_view_toggle_status(
     bool enable, const ReaderDocumentAnalysis *analysis)
 {
     if (!enable) return "BASIC VIEW OFF";
+    if (analysis != NULL && analysis->script_shell)
+        return "BASIC VIEW ON\nSOME CONTENT MAY BE MISSING";
     return analysis != NULL && analysis->scripts_stopped
         ? "BASIC VIEW ON\nPAGE SCRIPTS STOPPED" : "BASIC VIEW ON";
 }

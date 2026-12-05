@@ -14,7 +14,10 @@ typedef enum {
     MEDIA_DISCOVERY_WEBM,
     /* An audio-only file: .m4a, or .mp3 (the audio open routes it by what
        it answers, media_http_probe_route_audio). */
-    MEDIA_DISCOVERY_AUDIO_MP4
+    MEDIA_DISCOVERY_AUDIO_MP4,
+    /* An activation matched only protected renditions for the page's
+       video. No URL or native player session accompanies this result. */
+    MEDIA_DISCOVERY_DRM
 } MediaDiscoveryKind;
 
 #define MEDIA_STRUCTURED_AUDIO_CANDIDATE_LIMIT 12u
@@ -134,7 +137,9 @@ bool media_discover_document_candidate(
    script opens by assigning a literal) are read too, and so are the
    rendition lists in the JSON responses the page's scripts fetched (see
    media_json_response_remember), which rank as the player's own data.
-   page_url and anchor (the activated <video>) may be NULL. */
+   A page-owned declaration containing only DRM-protected renditions
+   reports MEDIA_DISCOVERY_DRM and leaves both addresses empty. page_url
+   and anchor (the activated <video>) may be NULL. */
 bool media_discover_document_candidates(
     const PocDocument *document, const char *page_url,
     lxb_dom_node_t *anchor, char *url, size_t url_capacity,

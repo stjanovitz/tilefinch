@@ -450,28 +450,27 @@ static bool navigation_compiled_stylesheet_cache_take_head(
     return true;
 }
 
-static void navigation_compiled_stylesheet_cache_store(
-    NavigationSession *session, NavigationPage *page)
+static void navigation_compiled_stylesheet_cache_store_sheet(
+    NavigationSession *session, NavigationPage *page, Stylesheet *sheet)
 {
-    if (session == NULL || page == NULL) return;
+    if (session == NULL || page == NULL || sheet == NULL) return;
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_COMPILED_STYLESHEET_CACHE") != NULL) {
         return;
     }
 #endif
     if (!page->compiled_stylesheet_cacheable
-        || page->stylesheet.budget == NULL
-        || page->stylesheet.api_registrations != NULL
+        || sheet->budget == NULL
+        || sheet->api_registrations != NULL
         || page->external_stylesheets.skipped_pressure != 0) {
         session->performance.compiled_stylesheet_cache_unmarked_skips++;
         return;
     }
-    if (page->stylesheet.build_generation
-        != page->compiled_stylesheet_build_generation) {
+    if (sheet->build_generation != page->compiled_stylesheet_build_generation) {
         session->performance.compiled_stylesheet_cache_generation_skips++;
         return;
     }
-    size_t retained = stylesheet_retained_bytes(&page->stylesheet);
+    size_t retained = stylesheet_retained_bytes(sheet);
     if (retained == 0
         || retained > NAVIGATION_COMPILED_STYLESHEET_CACHE_MAX_BYTES) {
         session->performance.compiled_stylesheet_cache_size_skips++;
@@ -488,9 +487,10 @@ static void navigation_compiled_stylesheet_cache_store(
        its borrowed bridge pointer first so teardown can never observe the
        zeroed NavigationPage field if runtime destruction later grows a
        callback-cleanup path. */
-    script_runtime_set_stylesheet(page->runtime, NULL);
-    stylesheet_prepare_for_document_reuse(&page->stylesheet);
-    session->compiled_stylesheet_cache = page->stylesheet;
+    if (sheet == &page->stylesheet)
+        script_runtime_set_stylesheet(page->runtime, NULL);
+    stylesheet_prepare_for_document_reuse(sheet);
+    session->compiled_stylesheet_cache = *sheet;
     session->compiled_stylesheet_cache_external_stats =
         page->external_stylesheets;
     session->compiled_stylesheet_cache_fingerprint =
@@ -511,7 +511,15 @@ static void navigation_compiled_stylesheet_cache_store(
         page->compiled_stylesheet_head_key;
     session->performance.compiled_stylesheet_cache_retained_bytes = retained;
     session->performance.compiled_stylesheet_cache_stores++;
-    memset(&page->stylesheet, 0, sizeof(page->stylesheet));
+    memset(sheet, 0, sizeof(*sheet));
+}
+
+static void navigation_compiled_stylesheet_cache_store(
+    NavigationSession *session, NavigationPage *page)
+{
+    if (page != NULL)
+        navigation_compiled_stylesheet_cache_store_sheet(
+            session, page, &page->stylesheet);
 }
 
 static bool navigation_build_stylesheet(NavigationSession *session)
@@ -869,6 +877,17 @@ size_t navigation_script_heap_limit(const NavigationSession *session,
         ? NAVIGATION_MANAGED_CHALLENGE_JS_HEAP_BYTES : limit;
 }
 
+static size_t navigation_web_font_reserve(const NavigationSession *session);
+
+static bool navigation_canvas_author_fonts_allowed(const void *opaque)
+{
+    const NavigationSession *session = opaque;
+    return session->web_fonts_enabled && session->web_font_mode != WEB_FONTS_OFF
+        && (session->web_font_mode != WEB_FONTS_SMART
+            || (!session->page.web_font_pressure_fallback
+                && budget_remaining(session->budget) >= navigation_web_font_reserve(session)));
+}
+
 static ScriptRuntime *navigation_create_runtime(
     NavigationSession *session, PocDocument *document, const char *url,
     const char *document_referrer, uint64_t navigation_started_us,
@@ -903,6 +922,8 @@ static ScriptRuntime *navigation_create_runtime(
     ScriptRuntimeOptions options = {
         .session = session->browser_session,
         .fonts = fonts,
+        .canvas_author_fonts_allowed = navigation_canvas_author_fonts_allowed,
+        .canvas_author_fonts_opaque = session,
         .top_level_url = document_scope == SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME
             ? session->page.document_url : url,
         .fetch_scheduler_domain = fetch_domain,
@@ -1912,6 +1933,8 @@ static void navigation_record_soft_script_error(
 
 static void entry_destroy(Budget *budget, NavigationEntry *entry)
 {
+    budget_free(budget, entry->detached_view_url);
+    budget_free(budget, entry->effective_url);
     budget_free(budget, entry->title);
     budget_free(budget, entry->url);
     memset(entry, 0, sizeof(*entry));

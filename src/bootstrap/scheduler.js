@@ -1038,6 +1038,12 @@
      as a phone keyboard does, key "Unidentified" with keyCode 229; their
      delete is Backspace. */
   const ENTER_KEY = { key: "Enter", code: "Enter", keyCode: 13 },
+    ARROW_KEYS = [
+      { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+      { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+      { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+      { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+    ],
     VIRTUAL_KEY = { key: "Unidentified", code: "", keyCode: 229 },
     BACKSPACE_KEY = { key: "Backspace", code: "Backspace", keyCode: 8 },
     { HTMLInputElement, HTMLTextAreaElement } = globalThis,
@@ -1218,6 +1224,16 @@
     buttons = 0,
   ) => {
     phase = Number(phase) | 0;
+    if (phase === 9) {
+      const key = ARROW_KEYS[clientX];
+      if (!key) return true;
+      const active = activeElement();
+      const target = active?.isConnected ? active : bodyTarget();
+      const accepted = fireKey(target, "keydown", key);
+      const released = activeElement();
+      fireKey(released?.isConnected ? released : bodyTarget(), "keyup", key);
+      return accepted;
+    }
     let target = trustedWrap(Number(handle));
     if (pointerCaptureTarget && phase >= 1 && phase <= 4)
       target = pointerCaptureTarget;

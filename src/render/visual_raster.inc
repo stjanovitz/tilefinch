@@ -167,11 +167,12 @@ static const unsigned char *decoded_image_pixels(
     *temporary = NULL;
     /* A WebGL frame still being drawn is never shown: its last complete
        frame is, or nothing before the first (images_canvas_frame_hold). */
-    if (image->is_canvas && image->canvas_frame_open)
-        return image->canvas_held_frame;
-    if (image->is_canvas && image->canvas_native.authoritative)
-        (void) image_resource_materialize_native_canvas(
-            (ImageResource *) image);
+    if (image->is_canvas) {
+        if (image->canvas_frame_open) return image->canvas_held_frame;
+        if (image->canvas_native.authoritative)
+            (void) image_resource_materialize_native_canvas((ImageResource *) image);
+        if (image->pixels != NULL) image_canvas_sampled_for_paint(image);
+    }
     if (image->pixels != NULL) return image->pixels;
     const void *identity = image_resource_backing_identity(image);
     if (identity == NULL) identity = image;
@@ -435,6 +436,16 @@ static const unsigned char *scaled_image_reduced(
 static ScaleStepper image_linear_stepper(int position, int source, int target);
 static void image_linear_pixel(const unsigned char *pixels, int width,
     int height, int fx, int fy, unsigned char output[4]);
+
+static uint32_t image_pixel_color(const ImageResource *image,
+                                 const unsigned char *pixel)
+{
+    if (image->canvas_premultiplied && pixel[3] != 255u && pixel[3] != 0u)
+        return (tilefinch_unpremultiply_u8(pixel[0], pixel[3]) << 16)
+            | (tilefinch_unpremultiply_u8(pixel[1], pixel[3]) << 8)
+            | tilefinch_unpremultiply_u8(pixel[2], pixel[3]);
+    return ((uint32_t) pixel[0] << 16) | ((uint32_t) pixel[1] << 8) | pixel[2];
+}
 
 static const unsigned char *image_pixels_for_command(
     TileCache *cache, const ImageResource *image, const DrawCommand *command,
@@ -923,8 +934,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
                        + (size_t) source_x) * 4u;
                 uint32_t color = image->is_mask
                     ? command->color
-                    : (((uint32_t) pixel[0] << 16)
-                       | ((uint32_t) pixel[1] << 8) | pixel[2]);
+                    : image_pixel_color(image, pixel);
                 unsigned alpha = (unsigned) pixel[3]
                     * command->opacity_scale / 256u;
                 if (mask_gradient != NULL && mask_gradient->setup != NULL) {
@@ -1132,8 +1142,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
                        + (size_t) source_x) * 4u;
                 uint32_t color = image->is_mask
                                  ? command->color
-                                 : (((uint32_t) pixel[0] << 16)
-                                    | ((uint32_t) pixel[1] << 8) | pixel[2]);
+                                 : image_pixel_color(image, pixel);
                 unsigned alpha = (unsigned) pixel[3]
                     * command->opacity_scale / 256u;
                 if (mask_gradient != NULL && mask_gradient->setup != NULL) {
@@ -1166,6 +1175,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
     ScaleStepper linear_y = {0};
     if (linear) linear_y = image_linear_stepper(y0 - draw_y, source_height, draw_height);
     bool row_spans = !linear && source_width == draw_width && !image->is_mask
+        && !image->canvas_premultiplied
         && command->opacity_scale == 256u && mask_gradient == NULL
         && target->filter_code == STYLE_FILTER_NONE && !target->forced_dark
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
@@ -1244,8 +1254,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
             }
             uint32_t color = image->is_mask
                              ? command->color
-                             : (((uint32_t) pixel[0] << 16)
-                                | ((uint32_t) pixel[1] << 8) | pixel[2]);
+                             : image_pixel_color(image, pixel);
             unsigned alpha = (unsigned) pixel[3] * command->opacity_scale
                              / 256u;
             if (mask_gradient != NULL && mask_gradient->setup != NULL) {

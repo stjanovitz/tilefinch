@@ -377,6 +377,20 @@ bool navigation_dispatch_node_pointer(
     return finished;
 }
 
+bool navigation_dispatch_page_arrow(NavigationSession *session, int arrow)
+{
+    if (session == NULL || session->page.runtime == NULL
+        || !session->page.loaded || arrow < 0 || arrow > 3) return false;
+    if (!script_runtime_dispatch_pointer_node(
+            session->page.runtime, NULL, 9u, arrow, 0, 0, 0, 0,
+            &session->page.script_result)) {
+        (void) navigation_settle_failed_dispatch(session);
+        return true;
+    }
+    bool cancelled = session->page.script_result.last_event_cancelled;
+    return !navigation_settle_dispatched_event(session) || cancelled;
+}
+
 bool navigation_dispatch_node_input_event(NavigationSession *session,
                                           lxb_dom_node_t *node,
                                           const char *event_type,

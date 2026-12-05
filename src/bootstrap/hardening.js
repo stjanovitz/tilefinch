@@ -195,6 +195,16 @@
      with these, never with a page's patch of them. */
   const controllerPrototype = globalThis.AbortController.prototype;
   captured.abortController = Function.call.bind(controllerPrototype.abort);
+  captured.fetch = globalThis.fetch;
+  const nativeWebglRender = globalThis.__tilefinchWebGLRender;
+  const nativeWebglPremultiply = globalThis.__tilefinchWebGLPremultiplyUpload;
+  deleteProperty(globalThis, "__tilefinchWebGLPremultiplyUpload");
+  const bitmapFinalization = typeof FinalizationRegistry === "function" ? {
+    __proto__: null,
+    FinalizationRegistry,
+    registerFinalizer: Function.call.bind(FinalizationRegistry.prototype.register),
+    unregisterFinalizer: Function.call.bind(FinalizationRegistry.prototype.unregister),
+  } : null;
   captured.controllerSignal = Function.call.bind(
     getDescriptor(controllerPrototype, "signal").get);
   captured.signalReason = Function.call.bind(
@@ -216,6 +226,7 @@
      hooks), so a page can neither call the setter nor read the hooks. */
   const lazyLoading = globalThis.__tilefinchLazyLoading,
     sinks = { __proto__: null,
+      __tilefinchCanvasUploads: (value) => { canvasUploads = value; },
       __tilefinchNodeIteratorHooks: globalThis.__tilefinchSetNodeIteratorHooks,
       __tilefinchIndexedDBKeySizeReader: globalThis.__tilefinchSetIndexedDBKeySizeReader,
       __tilefinchDOMAttributesFactory: globalThis.__tilefinchSetDOMAttributesFactory,
@@ -226,6 +237,7 @@
         late.GPU = hooks.GPU;
         late.WGSLLanguageFeatures = hooks.WGSLLanguageFeatures;
       })(globalThis.__tilefinchSetGPUHooks) };
+  let canvasUploads;
   deleteProperty(globalThis, "__tilefinchLazyLoading");
   deleteProperty(globalThis, "__tilefinchSetNodeIteratorHooks");
   deleteProperty(globalThis, "__tilefinchSetDOMAttributesFactory");
@@ -235,13 +247,14 @@
     const hooks = { __proto__: null }, owner = { __proto__: null },
       features = [
         [0, "CanvasAttributeChanged", "CanvasConnected", "CanvasDimension",
-          "CanvasReadbackState", "FlushCanvasSurfaces", "SetCanvasDimension"],
+          "CanvasReadbackState", "CanvasUploads", "FlushCanvasSurfaces", "SetCanvasDimension"],
         [1, "AbortIndexedDBForWorker", "IndexedDBKeySizeReader"],
         [2, "BeginMotionObservation", "MotionRecheck", "MotionTreeChanged",
           "TransitionsDirty", "WatchTransitions"],
         [5, "CreateWebGLContext", "FlushWebGLSurfaces", "WebGLConnected",
           "WebGLMethods", "WebGLReadback", "WebGLResize"],
         [7, "CloneWasmModule"],
+        [8, "CanvasAuthorFontMatch"],
         [11, "NodeIteratorHooks"],
         [19, "WebGLInterfaces"],
         [23, "DOMAttributesFactory"],
@@ -263,13 +276,24 @@
       }
     captured.claimHooks = () => {
       const feature = lazyLoading();
-      return feature < 0 ? null : (name, value) => {
+      if (feature < 0) return null;
+      const publish = (name, value) => {
         if (owner[name] === feature && hooks[name] === undefined
             && lazyLoading(feature)) {
           hooks[name] = value;
           sinks[name]?.(value);
         }
       };
+      /* WebGL gets the private bitmap reader once, during its load. Do not
+         publish a page-callable hook that exposes a bitmap's live storage. */
+      if (feature === 5) {
+        defineProperty(publish, "canvasUploads", { __proto__: null, value: canvasUploads });
+        defineProperty(publish, "webglRender", { __proto__: null, value: nativeWebglRender });
+        defineProperty(publish, "webglPremultiply", { __proto__: null, value: nativeWebglPremultiply });
+      }
+      if (feature === 0 && bitmapFinalization)
+        defineProperty(publish, "bitmapFinalization", { __proto__: null, value: bitmapFinalization });
+      return publish;
     };
   }
   defineProperty(globalThis, "__tilefinchEventInterfaces", {

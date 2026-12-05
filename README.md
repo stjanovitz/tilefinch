@@ -152,7 +152,7 @@ instructions rather than reporting a generic video failure.
 
 | Button | Action |
 |---|---|
-| D-pad | Move focus between links and controls (hold to repeat) |
+| D-pad | Move focus between links and controls (hold to repeat); enable **Arrow keys** in Browsing & input for keyboard-driven pages |
 | Analog stick | Move the page cursor; hold it against the top or bottom edge to scroll (Settings can switch to direct scrolling) |
 | Cross | Activate the focused item, or click under the cursor |
 | Circle | Back, or cancel the current load |
@@ -333,6 +333,11 @@ The desktop lab builds and tests the same engine on your computer.
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#quick-start) has the build steps
 and the full workflow; read [CONTRIBUTING.md](CONTRIBUTING.md) before sending
 changes.
+
+The optional [macOS and Linux desktop frontends](frontends/README.md) run
+the same experimental windowed UI and browser engine for interactive testing.
+New host frontends can start with the
+[installable C embedding API](examples/embed-sdk/README.md).
 
 ## How it works
 

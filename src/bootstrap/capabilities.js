@@ -2,8 +2,12 @@
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { defineProperty, Error, TypeError, Promise } =
+  const { defineProperty, Error, TypeError, Promise, promiseThen, Set, URL,
+    ArrayBuffer, Uint8Array, fetch: fontFetch, claimHooks } =
     globalThis.__tilefinchEventInterfaces;
+  const publish = claimHooks?.();
+  const authorFont = globalThis.__tilefinchCanvasAuthorFont;
+  delete globalThis.__tilefinchCanvasAuthorFont;
   const createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap;
   if (typeof createPrivateWeakMap !== "function")
     throw new Error("Private runtime storage is unavailable");
@@ -233,14 +237,14 @@
   globalThis.SourceBuffer = SourceBuffer;
   globalThis.SourceBufferList = SourceBufferList;
 
-  /* document.fonts. Pages cannot create FontFace objects here, so every
-     document's set is empty and settled: ready is resolved, check() is true
-     (no face in the set needs loading) and load() resolves with no faces.
-     Page @font-face rules still load natively; they are just not exposed as
-     FontFace objects. The loading events never fire. */
+  /* Page @font-face rules still load through the style sheet. Script-created
+     faces own a bounded native font and are available to Canvas text after
+     registering with document.fonts. */
   const fontSetToken = {},
     fontSets = createPrivateWeakMap(),
     fontSetSlots = createPrivateWeakMap(),
+    faceSlots = createPrivateWeakMap(),
+    fontByteLimit = 256 * 1024,
     /* The cascade's own font shorthand grammar. */
     fontShorthandValid = globalThis.__tilefinchFontShorthandValid;
   const requireFontSet = (value) => {
@@ -249,46 +253,245 @@
     return slots;
   };
   const parseFont = (font) => {
-    if (!fontShorthandValid(String(font)))
+    const shorthand = String(font);
+    if (!fontShorthandValid(shorthand))
       throw new DOMException("Could not parse font", "SyntaxError");
+    return shorthand;
+  };
+  const requireFace = (face) => {
+    const slots = faceSlots.get(face);
+    if (!slots) throw new TypeError("Argument is not a FontFace");
+    return slots;
+  };
+  const fontFailure = () => new DOMException("Could not load font", "NetworkError");
+  let pendingFonts = 0, fontLoadSerial = 0;
+  let fontSettlement = null, notifyFontSettlement = null;
+  const fontSettled = () => {
+    if (!notifyFontSettlement) return;
+    const notify = notifyFontSettlement;
+    fontSettlement = notifyFontSettlement = null;
+    notify();
+  };
+  class FontFace {
+    constructor(family, source, descriptors = {}) {
+      if (arguments.length < 2) throw new TypeError("FontFace requires a family and source");
+      family = String(family).trim();
+      if (!family || family.length > 128) throw new DOMException("Invalid font family", "SyntaxError");
+      const slots = { family, style: String(descriptors?.style ?? "normal"),
+        weight: String(descriptors?.weight ?? "normal"), status: "unloaded",
+        native: null, promise: null, source: null, url: null, loadSerial: 0 };
+      slots.promise = new Promise((resolve, reject) => {
+        slots.resolve = resolve; slots.reject = reject;
+      });
+      if (typeof source === "string") {
+        const match = source.length <= 2048 &&
+          /^\s*url\(\s*(?:"([^"]+)"|'([^']+)'|([^\s()"']+))\s*\)(?:\s+format\([^()]+\))?\s*$/i.exec(source);
+        if (match) {
+          try { slots.url = new URL(match[1] || match[2] || match[3], document.baseURI).href; }
+          catch (_) {}
+        }
+      } else if ((source instanceof ArrayBuffer || ArrayBuffer.isView(source))
+          && authorFont()) {
+        const bytes = source instanceof ArrayBuffer ? new Uint8Array(source)
+          : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        if (bytes.byteLength <= fontByteLimit) slots.source = new Uint8Array(bytes).buffer;
+      }
+      faceSlots.set(this, slots);
+      if (typeof source !== "string") this.load();
+    }
+    get status() { return requireFace(this).status; }
+    get loaded() { return requireFace(this).promise; }
+    get family() { return requireFace(this).family; }
+    set family(value) { requireFace(this).family = String(value).trim().slice(0, 128); }
+    get weight() { return requireFace(this).weight; }
+    set weight(value) { requireFace(this).weight = String(value).slice(0, 32); }
+    get style() { return requireFace(this).style; }
+    set style(value) { requireFace(this).style = String(value).slice(0, 32); }
+    load() {
+      const slots = requireFace(this);
+      if (slots.status !== "unloaded") return slots.promise;
+      slots.status = "loading";
+      slots.loadSerial = ++fontLoadSerial;
+      if (pendingFonts >= 4) {
+        slots.status = "error";
+        slots.source = null;
+        slots.reject(fontFailure());
+        return slots.promise;
+      }
+      pendingFonts++;
+      const bytes = promiseThen(Promise.resolve(), async () => {
+        if (slots.source) return slots.source;
+        if (!slots.url || !authorFont(slots.url)) throw fontFailure();
+        const response = await fontFetch(slots.url, { redirect: "error" });
+        if (!response.ok || Number(response.headers.get("content-length")) > fontByteLimit)
+          throw fontFailure();
+        const body = await response.arrayBuffer();
+        if (body.byteLength > fontByteLimit) throw fontFailure();
+        return body;
+      });
+      const decoded = promiseThen(bytes, (data) => {
+        const native = authorFont(data);
+        if (!native) throw fontFailure();
+        slots.native = native;
+        return this;
+      });
+      promiseThen(decoded, (face) => {
+        pendingFonts--; slots.source = null; slots.status = "loaded";
+        slots.resolve(face); fontSettled();
+      }, (error) => {
+        pendingFonts--; slots.source = null; slots.status = "error";
+        slots.reject(error); fontSettled();
+      });
+      return slots.promise;
+    }
+  }
+  const canvasFontWeight = value => value?.toLowerCase() === "bold" ? 700
+    : Math.max(1, Math.min(1000, Math.round(Number(value)) || 400));
+  const matchingFaces = (faces, font, canvas = false) => {
+    const matches = [];
+    if (!faces.size) return matches;
+    const family = /\d(?:px|pt|em|rem|%)(?:\/\S+)?\s+([^,]+)/i.exec(font)?.[1]
+      ?.trim().replace(/^['"]|['"]$/g, "").toLowerCase();
+    if (!family) return matches;
+    let desired = 0, italic = false, bestRank = Infinity;
+    for (const face of faces) {
+      const slot = requireFace(face);
+      if ((canvas && !slot.native) || slot.family.toLowerCase() !== family) continue;
+      if (!desired) {
+        const prefix = font.split(/(?:^|\s)\d+(?:\.\d+)?(?:px|pt|em|rem|%)/i, 1)[0];
+        desired = canvasFontWeight(/(?:^|\s)(bold|\d{1,4}(?:\.\d+)?)(?=\s|$)/i.exec(prefix)?.[1]);
+        italic = /\b(?:italic|oblique)\b/i.test(prefix);
+      }
+      const words = slot.weight.trim().toLowerCase().split(/\s+/, 2),
+        low = canvasFontWeight(words[0]), high = words.length < 2 ? low : canvasFontWeight(words[1]),
+        weight = Math.max(low, Math.min(high, desired));
+      const delta = weight - desired;
+      // CSS Fonts weight search: 400..500 prefers up through 500, then down.
+      const rank = (italic === /\b(?:italic|oblique)\b/i.test(slot.style) ? 0 : 4000)
+        + (desired >= 400 && desired <= 500
+          ? delta < 0 ? 1000 - delta : weight <= 500 ? delta : 2000 + delta
+          : desired < 400
+            ? delta <= 0 ? -delta : 1000 + delta
+            : delta >= 0 ? delta : 1000 - delta);
+      if (rank < bestRank) {
+        matches.length = 0;
+        bestRank = rank;
+      } else if (rank !== bestRank || canvas) continue;
+      matches.push({face, weight});
+      if (canvas && rank === 0) break;
+    }
+    return matches;
+  };
+  const updateFontSetReady = (set, slots) => {
+    let loading = false;
+    let newest = slots.seenLoad;
+    for (const face of slots.faces) {
+      const font = requireFace(face);
+      if (font.status === "loading") loading = true;
+      if (font.loadSerial > newest && font.loadSerial !== slots.existingLoads.get(face))
+        newest = font.loadSerial;
+    }
+    const started = newest !== slots.seenLoad;
+    slots.seenLoad = newest;
+    if (!loading) {
+      if (slots.resolveReady) {
+        const resolve = slots.resolveReady;
+        slots.resolveReady = null;
+        resolve(set);
+      } else if (started) {
+        /* A member started and settled between observations. No listener
+           or additional promise had to keep the set alive during the load. */
+        slots.ready = Promise.resolve(set);
+      }
+      return false;
+    }
+    if (!slots.resolveReady)
+      slots.ready = new Promise(resolve => { slots.resolveReady = resolve; });
+    if (!slots.watching) {
+      /* One observer per interested set, independent of how often a page
+         polls ready or removes/re-adds a still-pending face. */
+      slots.watching = true;
+      fontSettlement ??= new Promise(resolve => { notifyFontSettlement = resolve; });
+      promiseThen(fontSettlement, () => {
+        slots.watching = false;
+        updateFontSetReady(set, slots);
+      });
+    }
+    return true;
   };
   class FontFaceSet extends EventTarget {
     constructor(token) {
       if (token !== fontSetToken) throw new TypeError("Illegal constructor");
       super();
-      const slots = { loading: null, loadingdone: null, loadingerror: null };
+      const slots = { loading: null, loadingdone: null, loadingerror: null,
+        faces: new Set(), existingLoads: createPrivateWeakMap(), seenLoad: 0,
+        resolveReady: null, watching: false };
       fontSetSlots.set(this, slots);
       slots.ready = Promise.resolve(this);
     }
-    get ready() { return requireFontSet(this).ready; }
-    get status() { requireFontSet(this); return "loaded"; }
-    get size() { requireFontSet(this); return 0; }
-    add(face) {
-      requireFontSet(this);
-      throw new TypeError("Argument 1 is not a FontFace");
+    get ready() {
+      const slots = requireFontSet(this);
+      updateFontSetReady(this, slots);
+      return slots.ready;
     }
-    delete(face) { requireFontSet(this); return false; }
-    has(face) { requireFontSet(this); return false; }
-    clear() { requireFontSet(this); }
-    check(font, text) { requireFontSet(this); parseFont(font); return true; }
+    get status() {
+      return updateFontSetReady(this, requireFontSet(this)) ? "loading" : "loaded";
+    }
+    get size() { return requireFontSet(this).faces.size; }
+    add(face) {
+      const slots = requireFontSet(this), faces = slots.faces;
+      const font = requireFace(face);
+      if (!faces.has(face)) {
+        if (faces.size >= 16)
+          throw new DOMException("Font set limit exceeded", "QuotaExceededError");
+        slots.existingLoads.set(face, font.status === "loading" ? 0 : font.loadSerial);
+        faces.add(face);
+      }
+      updateFontSetReady(this, slots);
+      return this;
+    }
+    delete(face) {
+      const slots = requireFontSet(this);
+      if (!slots.faces.has(face)) return false;
+      updateFontSetReady(this, slots);
+      slots.faces.delete(face);
+      slots.existingLoads.delete(face);
+      updateFontSetReady(this, slots);
+      return true;
+    }
+    has(face) { return requireFontSet(this).faces.has(face); }
+    clear() {
+      const slots = requireFontSet(this);
+      if (slots.faces.size) updateFontSetReady(this, slots);
+      for (const face of slots.faces) slots.existingLoads.delete(face);
+      slots.faces.clear();
+      updateFontSetReady(this, slots);
+    }
+    check(font, text) {
+      const faces = requireFontSet(this).faces;
+      return matchingFaces(faces, parseFont(font))
+        .every(match => requireFace(match.face).status === "loaded");
+    }
     load(font) {
+      let slots;
       try {
-        requireFontSet(this);
-        parseFont(font);
+        slots = requireFontSet(this);
+        font = parseFont(font);
       } catch (error) {
         return Promise.reject(error);
       }
-      return Promise.resolve([]);
+      return Promise.all(matchingFaces(slots.faces, font).map(match => match.face.load()));
     }
     forEach(callback, thisArg) {
-      requireFontSet(this);
+      const faces = requireFontSet(this).faces;
       if (typeof callback !== "function")
         throw new TypeError("callback is not a function");
+      for (const face of faces) callback.call(thisArg, face, face, this);
     }
-    values() { requireFontSet(this); return [].values(); }
+    values() { return requireFontSet(this).faces.values(); }
+    entries() { return requireFontSet(this).faces.entries(); }
   }
   FontFaceSet.prototype.keys = FontFaceSet.prototype.values;
-  FontFaceSet.prototype.entries = FontFaceSet.prototype.values;
   FontFaceSet.prototype[Symbol.iterator] = FontFaceSet.prototype.values;
   for (const type of ["loading", "loadingdone", "loadingerror"])
     defineProperty(FontFaceSet.prototype, "on" + type, {
@@ -311,6 +514,13 @@
         return set;
       },
     });
+  publish?.("__tilefinchCanvasAuthorFontMatch", (document, font) => {
+    const set = fontSets.get(document);
+    if (!set) return null;
+    const best = matchingFaces(requireFontSet(set).faces, String(font), true)[0];
+    return best && authorFont()
+      ? { __proto__: null, face: requireFace(best.face).native, weight: best.weight } : null;
+  });
 
   /* Event Timing's interface, for feature detection. Tilefinch records no
      event or first-input entries, so PerformanceObserver.supportedEntryTypes
@@ -334,13 +544,14 @@
     });
   PerformanceEventTiming.prototype.toJSON = noEventTiming;
   for (const [constructor, tag] of [
-    [FontFaceSet, "FontFaceSet"],
+    [FontFace, "FontFace"], [FontFaceSet, "FontFaceSet"],
     [PerformanceEventTiming, "PerformanceEventTiming"],
   ])
     defineProperty(constructor.prototype, Symbol.toStringTag, {
       configurable: true,
       value: tag,
     });
+  globalThis.FontFace = FontFace;
   globalThis.FontFaceSet = FontFaceSet;
   globalThis.PerformanceEventTiming = PerformanceEventTiming;
 })();

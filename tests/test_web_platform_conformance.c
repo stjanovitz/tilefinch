@@ -1591,6 +1591,32 @@ static int test_worker_references(void)
     return 0;
 }
 
+static int test_worker_startup_messages(void)
+{
+    static const char probe[] =
+        "let good=false,failed=false;const finish=()=>{if(good&&failed)"
+        "pocSummary='WORKER-STARTUP-OK'};"
+        "const src=`const values=[];let resolve;"
+        "const ready=new Promise(r=>resolve=r);"
+        "onmessage=e=>{values.push(e.data);if(values.length===2)resolve()};"
+        "await ready;const readySet=await fonts.ready;"
+        "postMessage([values.join(),typeof document,fonts instanceof FontFaceSet,"
+        "readySet===self.fonts,fonts.check('16px sans-serif')].join('|'));`;"
+        "const url=URL.createObjectURL(new Blob([src]));"
+        "const worker=new Worker(url,{type:'module'});"
+        "worker.onmessage=e=>{good=e.data==='one,two|undefined|true|true|true';"
+        "worker.terminate();URL.revokeObjectURL(url);finish()};"
+        "worker.postMessage('one');worker.postMessage('two');"
+        "const badURL=URL.createObjectURL(new Blob([\"await Promise.resolve();"
+        "throw Error('startup rejected')\"]));"
+        "const bad=new Worker(badURL,{type:'module'});"
+        "bad.onerror=e=>{e.preventDefault();failed=e.message==='startup rejected';"
+        "bad.terminate();URL.revokeObjectURL(badURL);finish()};";
+    puts("test: queued worker startup messages and module rejection delivery");
+    CHECK(run_probe("worker-startup-messages", probe, "WORKER-STARTUP-OK"));
+    return 0;
+}
+
 /* ---- postMessage needs its message argument ---- */
 
 /* WebIDL: postMessage() with no arguments throws TypeError on the window,
@@ -2174,6 +2200,7 @@ int main(int argc, char **argv)
     failures += test_rejection_events_after_full_queue();
     failures += test_window_handlers();
     failures += test_worker_references();
+    failures += test_worker_startup_messages();
     failures += test_post_message_arity();
     failures += test_required_arguments();
     failures += test_missing_argument_types();

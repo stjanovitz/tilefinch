@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "tilefinch/psp_network.h"
 
 /*
  * Pure outer lifecycle model for the PSP networking stack.
@@ -238,6 +239,8 @@ PspNetworkSupervisorDecision psp_network_supervisor_transition(
 uint32_t psp_network_supervisor_violations(
     const PspNetworkSupervisor *machine);
 unsigned psp_network_supervisor_pump_units(PspNetworkPumpUrgency urgency);
+bool psp_network_supervisor_keyboard_warmup(
+    const PspNetworkSupervisor *machine, PspNetworkStatus status);
 const char *psp_network_supervisor_state_name(
     PspNetworkSupervisorState state);
 

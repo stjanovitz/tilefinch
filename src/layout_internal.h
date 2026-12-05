@@ -2074,7 +2074,7 @@ void layout_stretch_grid_item(LayoutContext *context, const FlatItem *item,
                               int target_height);
 void layout_shrink_grid_scroller(LayoutContext *context, const FlatItem *item,
                                  int target_height, bool percent_of_area);
-int layout_fit_column_scroller(LayoutContext *context, lxb_dom_node_t *node,
+int layout_fit_column_grower(LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const FlexOrderPlan *order, int width, int height);
 bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
                                 int width, int *basis);

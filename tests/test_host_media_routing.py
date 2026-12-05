@@ -23,6 +23,7 @@ lab = Path(sys.argv[1]).resolve()
 root = Path(__file__).resolve().parents[1]
 clip = (root / 'tests/fixtures/psp-media/main-640x360.mp4').read_bytes()
 OFFLINE_JSON = b'[{"error":"Can not find channel"}]'
+protected_requests = threading.Event()
 
 def media_playlist(port):
     return ('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n'
@@ -59,7 +60,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_port
         path = self.path.split('?')[0]
-        if path.startswith('/watch/'):
+        if path == '/protected/13579':
+            clear = ' src="/media/chanmovie"' if '?clear=1' in self.path else ''
+            self.answer(200, 'text/html', (
+                '<!doctype html><title>Movie</title><body>'
+                '<video id=movie controls width=320 height=180%s></video>'
+                '<script>window.config={"renditions":['
+                '{"type":"hls_fairplay","manifest":{"url":'
+                '"/protected/never-request.m3u8"}}],"id":"13579"};'
+                '</script></body>' % clear).encode())
+        elif path == '/protected/never-request.m3u8':
+            protected_requests.set()
+            self.answer(500, 'text/plain', b'unexpected request')
+        elif path.startswith('/watch/'):
             name = path[len('/watch/'):]
             self.answer(200, 'text/html', (
                 '<!doctype html><title>Watch</title>'
@@ -209,6 +222,20 @@ try:
         assert 'loop-embed-hop status=unavailable' not in output, output
         print('an extensionless playlist (whole, or ranged as text/plain or '
               'octet-stream) routes to HLS and an MP4 to MP4')
+
+        blocked = 'THIS VIDEO IS COPY-PROTECTED'
+        output = run_lab(work, base + '/protected/13579',
+                         'focus-id movie\ncross\nquit\n', javascript=True)
+        assert blocked in output, output
+        assert "PSP can't play DRM videos" in output, output
+        assert 'media-candidate order=0' not in output, output
+        output = run_lab(work, base + '/protected/13579?clear=1',
+                         'focus-id movie\ncross\nquit\n', javascript=True)
+        assert blocked not in output, output
+        assert 'media-candidate order=0' in output, output
+        assert not protected_requests.is_set()
+        print('Play explains protected video without fetching its stream; '
+              'a clear authored source still opens')
 finally:
     server.shutdown()
     server.server_close()

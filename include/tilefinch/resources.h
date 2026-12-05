@@ -277,10 +277,10 @@ typedef struct ImageResource {
        surface path as images, but are never refetched or colour-remapped. */
     bool is_canvas;
     /* Every pixel's alpha is 255, so publication never rescans the RGBA
-       surface per frame. WebGL advertises alpha:false and both native
-       backends force every resolved pixel opaque; a 2D commit keeps the bit
-       exact by scanning only what it changed (images_commit_canvas_surface). */
+       surface per frame. Opaque WebGL forces every resolved pixel opaque;
+       a 2D commit keeps the bit exact by scanning only what it changed. */
     bool canvas_opaque;
+    bool canvas_premultiplied;
     /* 2D only, while canvas_opaque is false: 1 + the index of a pixel known
        to be translucent, or 0 when none is known. A commit that leaves that
        pixel alone needs no scan to stay translucent. */
@@ -298,6 +298,10 @@ typedef struct ImageResource {
        frame has been completed yet). The storage is ImageResources'. */
     bool canvas_frame_open;
     bool canvas_frame_published;
+    /* Non-preserved software WebGL: 1 awaits paint, 2 is cleared for
+       subsequent drawing/readback. The last painted pixels stay available
+       to the compositor until the next complete frame. */
+    uint8_t canvas_webgl_discard;
     /* A source mutation retired this IMG request. Its old pixels may still
        paint, but don't complete the new request until publication. */
     bool request_replaced;
@@ -493,9 +497,11 @@ typedef struct ImageResources {
     size_t capacity;
     struct {
         lxb_dom_node_t *node;
-        uint16_t *values;
+        void *values;
         int width;
         int height;
+        bool has_depth;
+        bool has_stencil;
     } canvas_depth[2];
     /* The last complete WebGL frame per canvas (canvas_held_frame), kept
        for reuse while the canvas lives. */
@@ -1299,8 +1305,14 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
 bool images_prepare_canvas_depth(ImageResources *images, Budget *budget,
                                  lxb_dom_node_t *node, int width, int height,
                                  uint16_t **depth_values);
-bool images_set_canvas_opaque(ImageResources *images,
-                              lxb_dom_node_t *node, bool opaque);
+/* Optional single-sample stencil is a byte per pixel, only for a context
+   that requested it. Keep either plane on a same-size partial submission. */
+bool images_prepare_canvas_attachments(ImageResources *images, Budget *budget,
+    lxb_dom_node_t *node, int width, int height, uint16_t **depth_values,
+    uint8_t **stencil_values, bool discard_previous);
+bool images_set_webgl_canvas_alpha(ImageResources *images,
+                                   lxb_dom_node_t *node, bool opaque,
+                                   bool premultiplied);
 #if !defined(__PSP__)
 /* Alpha bytes 2D canvas commits have read since the process started. */
 size_t images_test_canvas_alpha_scan_pixels(void);
@@ -1330,6 +1342,19 @@ void images_canvas_frame_hold(ImageResources *images, Budget *budget,
 /* True when the canvas had a frame open. */
 bool images_canvas_frame_publish(ImageResources *images,
                                  lxb_dom_node_t *node);
+enum {
+    IMAGE_WEBGL_RETAIN_BUFFER,
+    IMAGE_WEBGL_DISCARD_ON_PAINT,
+    IMAGE_WEBGL_BUFFER_DISCARDED
+};
+bool images_canvas_webgl_begin(ImageResources *images, lxb_dom_node_t *node,
+                               bool discard_after_paint);
+static inline void image_canvas_sampled_for_paint(const ImageResource *image)
+{
+    if (image->canvas_webgl_discard == IMAGE_WEBGL_DISCARD_ON_PAINT
+        && !image->canvas_frame_open)
+        ((ImageResource *) image)->canvas_webgl_discard = IMAGE_WEBGL_BUFFER_DISCARDED;
+}
 /* Deterministically retire one canvas's page-owned color/depth storage.
    Used by WebGL context loss so a terminal context cannot retain one of the
    two bounded depth slots until whole-page teardown. */

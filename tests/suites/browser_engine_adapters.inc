@@ -1491,6 +1491,8 @@ static int test_cooperative_site_adapter_navigation(void)
         BrowserNavigationJobMetrics repeat_job = {0};
         BrowserEngineMetrics repeat_engine = {0};
         CHECK(status == BROWSER_NAVIGATION_JOB_SUCCEEDED
+              && navigation_entry_is_same_document(browser_engine_navigation(engine),
+                     navigation_current(browser_engine_navigation(engine)))
               && browser_engine_navigation_job_metrics(engine, &repeat_job)
               && browser_engine_metrics(engine, &repeat_engine)
               && repeat_engine.allocation_failures == 0
@@ -4012,7 +4014,7 @@ static const DrawCommand *test_reader_text_command(
     return NULL;
 }
 
-static int test_reader_switch_reuses_page_stylesheet_responses(void)
+static int test_reader_switch_reuses_page_stylesheet_responses(bool basic)
 {
     BrowserDeviceProfile profile;
     browser_device_profile_psp3000(&profile);
@@ -4073,13 +4075,29 @@ static int test_reader_switch_reuses_page_stylesheet_responses(void)
         error, sizeof(error)));
     char css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
     ReaderDocumentAnalysis analysis = {0};
-    CHECK(browser_engine_prepare_reader(engine, &analysis));
+    CHECK(basic ? browser_engine_prepare_basic_view(engine, &analysis)
+                : browser_engine_prepare_reader(engine, &analysis));
     CHECK(site_adapter_reader_css("https://presentation.test/article",
             SITE_ADAPTER_READER_FONT_SANS, 100u, css, sizeof(css),
             adapter, sizeof(adapter)));
-    CHECK(browser_engine_apply_user_css(engine, css, strlen(css)));
-    CHECK(navigation->page.external_stylesheets.retained_body_hits == 1u);
-    CHECK(browser_engine_activate_reader_view(engine));
+    if (basic) {
+        StylesheetDocumentResource *items = navigation->page.stylesheet_resources.items;
+        DrawCommand *command = navigation->page.layout.commands;
+        browser_engine_test_refuse_next_render_shell_init();
+        CHECK(!browser_engine_apply_basic_presentation(engine, css, strlen(css))
+              && navigation->page.stylesheet_resources.items == items
+              && navigation->page.layout.commands == command
+              && !navigation->page.basic_presentation
+              && navigation->page.runtime != NULL);
+        CHECK(browser_engine_apply_basic_presentation(engine, css, strlen(css))
+              && navigation->page.stylesheet_resources.items == items
+              && navigation->page.external_stylesheets.retained_body_hits == 0u
+              && browser_engine_activate_basic_view(engine));
+    } else {
+        CHECK(browser_engine_apply_user_css(engine, css, strlen(css))
+              && navigation->page.external_stylesheets.retained_body_hits == 1u
+              && browser_engine_activate_reader_view(engine));
+    }
     CHECK(browser_engine_render_frame(engine, NULL));
     BrowserSharedBody *retained = navigation->page.stylesheet_resources.items[0].body;
     size_t owned = browser_engine_budget(engine)->current;
@@ -4089,7 +4107,7 @@ static int test_reader_switch_reuses_page_stylesheet_responses(void)
         && navigation->page.stylesheet_resources.items[0].body == retained
         && navigation->page.stylesheet_resources.items[0].rules_applied);
     CHECK(browser_engine_apply_user_css(engine, "", 0u)
-        && navigation->page.external_stylesheets.retained_body_hits == 2u
+        && navigation->page.external_stylesheets.retained_body_hits == (basic ? 1u : 2u)
         && navigation->page.stylesheet_resources.items[0].body == retained
         && strcmp(navigation->page.stylesheet_resources.items[0].response_url,
                   "https://presentation.test/cdn/style.css") == 0);
@@ -5419,7 +5437,10 @@ static int test_declared_media_card_recovery(void)
        Play opens the declared stream. The author element, activated, also
        skips its blob: source for the declared stream. */
     static const char healthy_mse[] =
-        "<!doctype html><body><a href=/home>Home</a>"
+        "<!doctype html><meta property=video:duration content=3661>"
+        "<style>body{margin:0}header{position:fixed;"
+        "inset:0 0 auto;height:64px;background:#101830;z-index:10}</style>"
+        "<body><header></header><a href=/home>Home</a>"
         "<div class=player><video id=author "
         "src='blob:https://card.example.test/0f3c'></video></div>"
         "<script type=application/ld+json>"
@@ -5450,6 +5471,18 @@ static int test_declared_media_card_recovery(void)
           && node == document_body_node(&navigation->page.document)->first_child
           && marker != NULL && marker_length == sizeof("synthetic") - 1u
           && memcmp(marker, "synthetic", marker_length) == 0);
+    const LayoutNodeBox *card_box = layout_box_for_node(
+        &navigation->page.layout, node);
+    CHECK(card_box != NULL && card_box->y >= 72
+          && card_box->height <= navigation->viewport.css_height / 2);
+    ComputedStyle card_style = style_for_node(
+        &navigation->page.stylesheet, node, NULL);
+    CHECK(card_style.object_fit == LAYOUT_IMAGE_FIT_CONTAIN);
+    size_t duration_length = 0u;
+    const char *duration = document_attribute(
+        node, "data-tilefinch-media-duration", &duration_length);
+    CHECK(duration != NULL && duration_length == 7u
+          && memcmp(duration, "1:01:01", duration_length) == 0);
     ControllerAction action = {0};
     BrowserController *card_controller = browser_engine_controller(engine);
     CHECK(card_controller->focus_kind == CONTROLLER_FOCUS_NONE
@@ -5954,15 +5987,17 @@ static int test_basic_view_admission_and_presentation(void)
           && browser_engine_apply_user_css(engine, css, strlen(css)));
     navigation = browser_engine_navigation(engine);
     bool authored_fragment = false;
+    size_t authored_link_regions = 0;
     for (size_t i = 0; i < navigation->page.layout.link_count; i++) {
         const char *url = navigation->page.layout.links[i].url;
+        if (url != NULL && strcmp(url, "#" READER_BASIC_MAIN_FRAGMENT) != 0)
+            authored_link_regions++;
         if (url != NULL && strstr(url, "#details") != NULL
             && strstr(url, "tilefinch-extracted-") == NULL) {
             authored_fragment = true;
         }
     }
-    CHECK(navigation->page.layout.link_count >= 1u
-          && navigation->page.layout.link_count <= raw_links);
+    CHECK(authored_link_regions >= 1u && authored_link_regions <= raw_links);
     CHECK(navigation->page.layout.control_count >= 2u
           && navigation->page.layout.control_count < raw_controls);
     CHECK(authored_fragment);
@@ -6720,7 +6755,9 @@ static int test_basic_view_reclaims_script_heap(void)
     char *page = malloc(capacity);
     CHECK(page != NULL);
     size_t length = (size_t) snprintf(
-        page, capacity, "<!doctype html><body><h1>Front page</h1>");
+        page, capacity, "<!doctype html><style>.small{width:32px;height:24px}"
+        "</style><body><h1>Front page</h1>"
+        "<img id=icon class=small src='icon.png' width=240 height=180>");
     for (unsigned i = 0; i < PARAGRAPHS; i++)
         length += (size_t) snprintf(page + length, capacity - length,
                                     "<p>Story summary %u.</p>", i);
@@ -6749,6 +6786,32 @@ static int test_basic_view_reclaims_script_heap(void)
         CHECK(false);
     }
     ReaderDocumentAnalysis analysis = {0};
+    /* A recovery offer may inspect a shortened view, but should not install
+       or stop scripts until the switch is accepted. */
+    bool originally_limited = navigation->page.script_memory_limited;
+    bool originally_degraded = navigation->page.script_degradation_observed;
+    navigation->page.script_memory_limited = true;
+    navigation->page.script_degradation_observed = true;
+    browser_engine_test_set_recovery_elapsed_us(UINT64_MAX);
+    uint64_t document_before = navigation->page.document.content_generation;
+    BrowserBasicViewRecovery recovery =
+        browser_engine_prepare_basic_view_recovery(engine, &analysis);
+    for (unsigned i = 0; i < 16u && recovery == BROWSER_BASIC_VIEW_RECOVERY_DEFERRED; i++) {
+        (void) browser_engine_advance_runtime(engine, 1u, 4u, NULL);
+        navigation->page.script_memory_limited = true;
+        document_before = navigation->page.document.content_generation;
+        recovery = browser_engine_prepare_basic_view_recovery(engine, &analysis);
+    }
+    browser_engine_test_set_recovery_elapsed_us(0u);
+    navigation->page.script_memory_limited = originally_limited;
+    navigation->page.script_degradation_observed = originally_degraded;
+    if (recovery != BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE)
+        fprintf(stderr, "deferred Basic fixture: recovery=%d kind=%d nodes=%u\n",
+                (int) recovery, (int) analysis.kind, analysis.extracted_nodes);
+    CHECK(recovery == BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE
+          && analysis.extraction_truncated && navigation->page.reader_root == NULL
+          && navigation->page.document.content_generation == document_before
+          && navigation->page.runtime != NULL);
     CHECK(browser_engine_prepare_basic_view(engine, &analysis)
           && analysis.kind == READER_PAGE_BASIC);
     if (analysis.extraction_truncated
@@ -6762,6 +6825,17 @@ static int test_basic_view_reclaims_script_heap(void)
        memory: no "ran out of memory" note follows the site. */
     CHECK(navigation->page.runtime == NULL
           && !browser_engine_page_scripts_stopped_for_memory(engine));
+    /* The truncated first pass must not invalidate the source geometry
+       before retrying. A late/missing compact thumbnail stays compact. */
+    lxb_dom_node_t *root = navigation->page.reader_root;
+    CHECK(root != NULL);
+    lxb_dom_node_t *image = root->first_child;
+    while (image != NULL && !document_node_is_tag(image, LXB_TAG_IMG))
+        image = image->next;
+    size_t style_length = 0;
+    const char *style = document_attribute(image, "style", &style_length);
+    CHECK(style != NULL && style_length == sizeof("width:32px!important") - 1u
+          && memcmp(style, "width:32px!important", style_length) == 0);
     /* The caller is told, so the reader hears the scripts stopped
        (psp_basic_view_toggle_status); a later preparation of the stored
        view stopped nothing. */
@@ -6777,6 +6851,957 @@ static int test_basic_view_reclaims_script_heap(void)
     CHECK(budget != NULL && browser_engine_shutdown(engine)
           && budget->current == 0u
           && budget_active_allocations(budget, NULL) == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_publishes_exact_first_band(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 32u * MIB;
+    config.tile_capacity = 8u;
+    config.resources.enabled = false;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/long";
+    const size_t capacity = 128u * 1024u;
+    char *html = malloc(capacity);
+    CHECK(engine != NULL && html != NULL);
+    size_t used = (size_t) snprintf(html, capacity,
+        "<!doctype html><body><article><h1>Visible opening</h1>");
+    for (unsigned i = 0; i < 1850u; i++)
+        used += (size_t) snprintf(html + used, capacity - used,
+                                  "<p>Paragraph %u in the article.</p>", i);
+    used += (size_t) snprintf(html + used, capacity - used,
+                              "<p>ENDING_MARKER</p></article></body>");
+    CHECK(used < capacity && browser_engine_commit_html(engine, url, html, used, true));
+    free(html);
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(browser_engine_prepare_basic_view(engine, NULL)
+          && site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                     css, sizeof(css), adapter, sizeof(adapter))
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine)
+          && nav->page.layout_provisional
+          && nav->page.layout.height == nav->page.layout.content_limit_y
+          && test_reader_text_command(&nav->page.layout, "ENDING_MARKER") == NULL
+          && browser_engine_render_frame(engine, NULL));
+    size_t pixels = 0;
+    const uint16_t *frame = browser_engine_framebuffer(engine, &pixels);
+    CHECK(frame != NULL && pixels != 0);
+    uint64_t first = frame_checksum(frame, pixels);
+    for (unsigned step = 0; step < 16u && nav->page.layout_provisional; step++) {
+        bool changed = false;
+        CHECK(browser_engine_run_idle_work(engine, &changed));
+    }
+    CHECK(!nav->page.layout_provisional
+          && test_reader_text_command(&nav->page.layout, "ENDING_MARKER") != NULL
+          && browser_engine_render_frame(engine, NULL));
+    frame = browser_engine_framebuffer(engine, &pixels);
+    CHECK(frame != NULL && frame_checksum(frame, pixels) == first);
+    CHECK(browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && nav->page.layout_provisional
+          && browser_engine_scroll_to_edge(engine, true)
+          && !nav->page.layout_provisional
+          && navigation_current(nav)->scroll_y > 0
+          && test_reader_text_command(&nav->page.layout, "ENDING_MARKER") != NULL);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_focus_reads_visible_controls_in_order(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.resources.enabled = false;
+    config.tile_capacity = 0u;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/focus";
+    static const char page[] =
+        "<!doctype html><nav><a id=sections href=/sections>Sections</a></nav>"
+        "<form role=search action=/find><input id=query type=search name=q "
+        "aria-label='Search'></form>"
+        "<p><a id=first href=/article>First story</a></p>"
+        "<p><a id=wrapped href=/more>A long link that wraps around the screen "
+        "and is still only one stop when moving in either direction</a></p>"
+        "<p><a id=last href=/last>Last story</a></p>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine, url, page,
+              sizeof(page) - 1u, true) && browser_engine_prepare_basic_view(engine, NULL)
+          && site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                     css, sizeof(css), name, sizeof(name))
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    BrowserController *controller = browser_engine_controller(engine);
+    CHECK(browser_engine_focus_move(engine, true));
+    lxb_dom_node_t *summary = controller_focused_node(controller);
+    CHECK(summary != NULL && document_node_is_tag(summary, LXB_TAG_SUMMARY));
+    ControllerAction action = {0};
+    CHECK(browser_engine_activate(engine, &action) && action.type == CONTROLLER_ACTION_CONTROL
+          && document_attribute(summary->parent, "open", NULL) != NULL
+          && controller_focused_node(controller) == summary);
+    static const char *const ids[] = {
+        READER_EXTRACTED_ANCHOR_PREFIX "sections",
+        READER_EXTRACTED_ANCHOR_PREFIX "query",
+        READER_EXTRACTED_ANCHOR_PREFIX "first",
+        READER_EXTRACTED_ANCHOR_PREFIX "wrapped",
+        READER_EXTRACTED_ANCHOR_PREFIX "last",
+        READER_EXTRACTED_ANCHOR_PREFIX "wrapped",
+        READER_EXTRACTED_ANCHOR_PREFIX "first",
+        READER_EXTRACTED_ANCHOR_PREFIX "query"
+    };
+    for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        CHECK(browser_engine_focus_move(engine, i < 5u));
+        const char *id = document_attribute(
+            controller_focused_node(controller), "id", NULL);
+        CHECK(id != NULL && strcmp(id, ids[i]) == 0);
+    }
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_skip_to_retained_main(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.resources.enabled = false;
+    config.tile_capacity = 0u;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/main";
+    static const char page[] =
+        "<!doctype html><head><base href='https://other.example.test/'></head>"
+        "<nav><a href=/menu>Contact</a></nav>"
+        "<p>Newsdesk introduction.</p><p>Links to other sections.</p>"
+        "<p>Other related pages.</p><p>Other regions.</p>"
+        "<div role=main id=story><h1>Main story</h1>"
+        "<p>Lead reporting and supporting context.</p>"
+        "<p>Details that remain long enough to scroll through.</p>"
+        "<p>Another paragraph of details.</p>"
+        "<p>Third paragraph with a few more words.</p>"
+        "<p>Fourth paragraph with additional information.</p>"
+        "<p>Fifth paragraph with more news context.</p>"
+        "<p>Sixth paragraph with the end of the report.</p>"
+        "<a href=#story>Author section link</a></div>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine, url, page,
+              sizeof(page) - 1u, true) && browser_engine_prepare_basic_view(engine, NULL)
+          && site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                     css, sizeof(css), name, sizeof(name))
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine)
+          && browser_engine_focus_move(engine, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    BrowserController *controller = browser_engine_controller(engine);
+    lxb_dom_node_t *skip = controller_focused_node(controller);
+    ControllerAction action = {0};
+    CHECK(skip != NULL && document_node_is_tag(skip, LXB_TAG_A));
+    const char *href = document_attribute(skip, "href", NULL);
+    CHECK(href != NULL && strcmp(href, "#" READER_BASIC_MAIN_FRAGMENT) == 0);
+    lxb_dom_node_t *main = test_reader_find_id(
+        nav->page.reader_root, READER_EXTRACTED_ANCHOR_PREFIX "story");
+    CHECK(main != NULL && document_attribute(main, READER_BASIC_MAIN_MARKER, NULL) != NULL);
+    const LayoutNodeBox *box = layout_box_for_node(&nav->page.layout, main);
+    CHECK(box != NULL && box->y > 100);
+    int limit = viewport_max_scroll_css(&nav->viewport, nav->page.layout.height);
+    int expected = box->y < limit ? box->y : limit;
+    CHECK(browser_engine_activate(engine, &action));
+    CHECK(action.type == CONTROLLER_ACTION_CONTROL
+          && !browser_engine_navigation_pending(engine));
+    CHECK(expected > 0 && navigation_current(nav)->scroll_y == expected);
+    int main_scroll = navigation_current(nav)->scroll_y;
+    CHECK(navigation_scroll_to_fragment(nav, "https://reading.example.test/main#story")
+          && navigation_current(nav)->scroll_y == main_scroll);
+    CHECK(browser_engine_begin_navigation_history(engine, false, 1u * MIB, 1000)
+          && !browser_engine_navigation_pending(engine)
+          && navigation_current(nav)->scroll_y == 0
+          && controller_focused_node(controller) == skip);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_shows_only_working_labelled_actions(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.resources.enabled = false;
+    config.tile_capacity = 0u;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/actions";
+    static const char page[] =
+        "<!doctype html><p><a id=dead href=' # '>Scripted category</a> "
+        "<a id=real href=#story>Jump to story</a></p>"
+        "<form role=search action=/find>"
+        "<input type=search name=q aria-label=Search value=news>"
+        "<button type=submit name=which value=author title=Locate></button>"
+        "<input type=submit name=which value='' aria-label=Discover>"
+        "</form><p id=story>Article text.</p>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine, url, page,
+              sizeof(page) - 1u, true) && browser_engine_prepare_basic_view(engine, NULL)
+          && site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                     css, sizeof(css), name, sizeof(name))
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    BrowserController *controller = browser_engine_controller(engine);
+    CHECK(test_reader_text_command(&nav->page.layout, "Scripted") != NULL
+          && test_reader_text_command(&nav->page.layout, "Locate") != NULL
+          && test_reader_text_command(&nav->page.layout, "Discover") != NULL);
+    CHECK(browser_engine_focus_move(engine, true));
+    const char *href = document_attribute(controller_focused_node(controller), "href", NULL);
+    CHECK(href != NULL && strcmp(href, "#story") == 0);
+    CHECK(browser_engine_focus_move(engine, true) && browser_engine_focus_move(engine, true));
+    ControllerAction action = {0};
+    CHECK(browser_engine_activate(engine, &action)
+          && action.type == CONTROLLER_ACTION_FORM_SUBMIT
+          && strcmp(action.url,
+                   "https://reading.example.test/find?q=news&which=author") == 0);
+    CHECK(browser_engine_focus_move(engine, true)
+          && browser_engine_activate(engine, &action)
+          && action.type == CONTROLLER_ACTION_FORM_SUBMIT
+          && strcmp(action.url, "https://reading.example.test/find?q=news&which=") == 0);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_matches_nearest_nonfixed_reading_anchor(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.tile_capacity = 0u;
+    char error[128] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] =
+        "<!doctype html><body style='height:3300px'>"
+        "<div style='position:fixed;top:320px'>Nearby report</div>"
+        "<p style='position:absolute;top:300px'>Nearby report</p>"
+        "<p style='position:absolute;top:800px'>Nearby report</p>"
+        "<p style='position:absolute;top:2900px'>Footer section</p></body>";
+    CHECK(engine != NULL && browser_engine_commit_html(
+              engine, "https://reading.example.test/", page, sizeof(page) - 1u, true));
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    CHECK(navigation_set_scroll(navigation, 215)
+          && browser_engine_restore_text_anchor(engine, "Nearby report", 325));
+    const NavigationEntry *entry = navigation_current(navigation);
+    CHECK(entry != NULL && entry->scroll_y >= 300 && entry->scroll_y < 320);
+    int scroll = entry->scroll_y;
+    CHECK(!browser_engine_restore_text_anchor(engine, "Footer section", 325)
+          && entry->scroll_y == scroll);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine)
+          && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_restores_only_matching_focus(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.tile_capacity = 0u;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/";
+    static const char page[] =
+        "<!doctype html><body><p><a id=target href=/article>Read article</a></p>"
+        "<a href=/duplicate>First</a> <a href=/duplicate>Second</a> "
+        "<a href=/duplicate>Second</a></body>";
+    CHECK(engine != NULL && browser_engine_commit_html(
+              engine, url, page, sizeof(page) - 1u, true));
+    BrowserController *controller = browser_engine_controller(engine);
+    CHECK(browser_engine_focus_move(engine, true));
+    lxb_dom_node_t *original = controller_focused_node(controller);
+    CHECK(original != NULL);
+    BrowserBasicViewFocus saved = browser_engine_capture_basic_focus(engine, false);
+    CHECK(saved.identity != 0 && browser_engine_prepare_basic_view(engine, NULL)
+          && site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                     css, sizeof(css), name, sizeof(name))
+          && browser_engine_apply_user_css(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    CHECK(browser_engine_restore_basic_focus(engine, true, saved));
+    lxb_dom_node_t *copy = controller_focused_node(controller);
+    CHECK(copy != NULL && copy != original
+          && strcmp(document_attribute(copy, "id", NULL),
+                    READER_EXTRACTED_ANCHOR_PREFIX "target") == 0);
+    BrowserBasicViewFocus back_focus = browser_engine_capture_basic_focus(engine, true);
+    CHECK(browser_engine_focus_move(engine, true));
+    BrowserBasicViewFocus repeated = browser_engine_capture_basic_focus(engine, true);
+    CHECK(browser_engine_focus_move(engine, true));
+    BrowserBasicViewFocus ambiguous = browser_engine_capture_basic_focus(engine, true);
+    CHECK(ambiguous.action != 0 && browser_engine_apply_user_css(engine, "", 0u)
+          && browser_engine_restore_basic_focus(engine, false, repeated)
+          && !browser_engine_restore_basic_focus(engine, false, ambiguous)
+          && browser_engine_restore_basic_focus(engine, false, back_focus)
+          && controller_focused_node(controller) == original);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_basic_view_keeps_both_positions(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.tile_capacity = 8u;
+    char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char url[] = "https://reading.example.test/";
+    static const char page[] =
+        "<!doctype html><style>body{margin:0} nav{margin-top:380px}"
+        "body>article:last-child{margin-top:1200px}"
+        "main[hidden]{display:block!important;position:fixed;top:0}</style>"
+        "<nav aria-label='Site sections'><a id=folded href=/sections>Site sections</a></nav>"
+        "<article><h1>A narrative kept in both views</h1>"
+        "<p>Readable story text and supporting details of the article.</p>"
+        "<form role=search action=/lookup>"
+        "<input type=search name=q aria-label='Search stories'></form></article>";
+    CHECK(engine != NULL && browser_engine_commit_html(
+              engine, url, page, sizeof(page) - 1u, true));
+    CHECK(site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                  css, sizeof(css), name, sizeof(name)));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    BrowserController *controller = browser_engine_controller(engine);
+    CHECK(browser_engine_focus_move(engine, true));
+    lxb_dom_node_t *raw = controller_focused_node(controller);
+    CHECK(raw != NULL && navigation_set_scroll(nav, 347)
+          && browser_engine_render_frame(engine, NULL));
+    size_t pixels;
+    const uint16_t *frame = browser_engine_framebuffer(engine, &pixels);
+    CHECK(frame != NULL);
+    uint64_t raw_frame = frame_checksum(frame, pixels);
+    CHECK(browser_engine_prepare_basic_view(engine, NULL));
+    browser_engine_test_refuse_next_render_shell_init();
+    CHECK(!browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && navigation_current(nav)->scroll_y == 347
+          && controller_focused_node(controller) == raw);
+    CHECK(browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    lxb_dom_node_t *root = nav->page.reader_root;
+    CHECK(root != NULL && root->parent != NULL);
+    browser_engine_test_refuse_next_render_shell_init();
+    CHECK(!browser_engine_apply_user_css(engine, "", 0u)
+          && nav->page.basic_presentation && root->parent != NULL);
+    /* The link is inside a closed disclosure in Basic. Do not substitute
+       its summary or activate anything. Returning unchanged gets it back. */
+    CHECK(controller_focused_node(controller) == NULL
+          && browser_engine_apply_user_css(engine, "", 0u)
+          && navigation_current(nav)->scroll_y == 347
+          && controller_focused_node(controller) == raw
+          && root->parent == NULL
+          && browser_engine_render_frame(engine, NULL));
+    frame = browser_engine_framebuffer(engine, &pixels);
+    CHECK(frame != NULL && frame_checksum(frame, pixels) == raw_frame);
+    CHECK(browser_engine_prepare_basic_view(engine, NULL) && root->parent == NULL);
+    browser_engine_test_refuse_next_render_shell_init();
+    CHECK(!browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && root->parent == NULL && controller_focused_node(controller) == raw);
+    /* A new document must not recover a prior page's checkpoint. */
+    uint64_t old_generation = nav->generation;
+    CHECK(browser_engine_commit_html(engine, url, page, sizeof(page) - 1u, false)
+          && nav->generation != old_generation && navigation_set_scroll(nav, 0));
+    CHECK(browser_engine_prepare_basic_view(engine, NULL)
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine)
+          && browser_engine_apply_user_css(engine, "", 0u)
+          && navigation_current(nav)->scroll_y == 0
+          && controller_focused_node(controller) == NULL);
+    /* The same field without an ID survives a projection that rewrites
+       form markup. A named field plus its GET form action is sufficient
+       only when it identifies one laid-out control. */
+    CHECK(nav->page.layout.control_count == 1u);
+    lxb_dom_node_t *search = nav->page.layout.controls[0].node;
+    CHECK(browser_engine_focus_node(engine, search)
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    lxb_dom_node_t *projected = controller_focused_node(controller);
+    CHECK(projected != NULL && projected != search
+          && document_attribute(projected, "id", NULL) == NULL
+          && strcmp(document_attribute(projected, "name", NULL), "q") == 0
+          && browser_engine_apply_user_css(engine, "", 0u)
+          && controller_focused_node(controller) == search);
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(budget != NULL && browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* Cross-document release journeys, using the same URL and method for every
+   replayed response. Neither needs live Wi-Fi or an account. */
+static bool test_basic_history_pump(BrowserEngine *engine, bool forward);
+
+static int test_basic_view_cross_document(bool form, bool cooperative, bool has_visual)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.progressive_first_paint = cooperative;
+    config.resources.enabled = cooperative;
+    char error[256] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char home[] = "https://history-form.test/search";
+    static const char headline[] = "https://history-form.test/article";
+    static const char results[] = "https://history-form.test/results?q=portable";
+#define BASIC_JOURNEY_PARAGRAPH "<p>More local reporting and background from the newsroom.</p>"
+#define BASIC_JOURNEY_BLOCK BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH \
+    BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH \
+    BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH
+    static const char text[] =
+        "<!doctype html><html><head><title>Stories</title></head><body>"
+        "<main><h1>Today's stories</h1>"
+        "<p>Local headlines, interviews, and background from the newsroom.</p>"
+        "<p>Reporters share the context behind the news today.</p>"
+        "<p>Our latest reporting includes interviews and eyewitness accounts.</p>"
+        "<p>Read more from the newsroom in the feature below.</p>"
+        BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH
+        BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH BASIC_JOURNEY_PARAGRAPH
+        "<article><h2>In the news</h2><a id=story href=/article>Read the story</a>"
+        "<p>Updates from the newsroom appear throughout the day.</p></article>"
+        "<form role=search action=/results><label for=query>Search stories</label>"
+        "<input id=query type=search name=q><button id=submit>Find stories</button></form>"
+        "<h2>Earlier stories</h2><p>News from the local area and beyond.</p>"
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        BASIC_JOURNEY_BLOCK BASIC_JOURNEY_BLOCK
+        "</main></body></html>";
+#undef BASIC_JOURNEY_BLOCK
+#undef BASIC_JOURNEY_PARAGRAPH
+    static const char destination[] =
+        "<!doctype html><main><h1>Destination document</h1>"
+        "<p>The destination has its own page and navigation.</p></main>";
+    static const char visual[] = "<svg width='32' height='32' viewBox='0 0 32 32'>"
+        "<rect width='32' height='32' fill='red'/></svg>";
+    char source[sizeof(text) + sizeof(visual)];
+    size_t source_length = sizeof(text) - 1u;
+    memcpy(source, text, sizeof(text));
+    if (has_visual) {
+        /* A deeply placed image-producing element must invalidate the
+           prefix proof, even though it cannot appear on the first screen. */
+        const char *end = "</main></body></html>";
+        size_t at = source_length - strlen(end);
+        memcpy(source + at, visual, sizeof(visual) - 1u);
+        memcpy(source + at + sizeof(visual) - 1u, end, strlen(end) + 1u);
+        source_length += sizeof(visual) - 1u;
+    }
+    CHECK(engine != NULL && browser_engine_commit_html(
+        engine, home, source, source_length, true));
+    CHECK(site_adapter_reader_css(home, SITE_ADAPTER_READER_FONT_SANS, 100u,
+                                  css, sizeof(css), name, sizeof(name)));
+    CHECK(browser_engine_prepare_basic_view(engine, NULL)
+        && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+        && browser_engine_activate_basic_view(engine));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    BrowserController *controller = browser_engine_controller(engine);
+    lxb_dom_node_t *focus = NULL;
+    if (form) {
+        lxb_dom_node_t *query = actionable_find_id(&nav->page.document, READER_EXTRACTED_ANCHOR_PREFIX "query");
+        CHECK(query != NULL && browser_engine_focus_node(engine, query)
+            && browser_engine_replace_text(engine, "portable", 8u));
+        focus = actionable_find_id(&nav->page.document, READER_EXTRACTED_ANCHOR_PREFIX "submit");
+    } else {
+        focus = actionable_find_id(&nav->page.document, READER_EXTRACTED_ANCHOR_PREFIX "story");
+    }
+    CHECK(focus != NULL && browser_engine_focus_node(engine, focus));
+    CHECK(navigation_set_scroll(nav, 70));
+    const int scroll = navigation_current(nav)->scroll_y;
+    CHECK(scroll > 0);
+    size_t pixel_count = 0;
+    CHECK(browser_engine_render_frame(engine, NULL));
+    const uint16_t *pixels = browser_engine_framebuffer(engine, &pixel_count);
+    CHECK(pixels != NULL && pixel_count != 0);
+    const uint64_t before = frame_checksum(pixels, pixel_count);
+    ControllerAction action = {0};
+    CHECK(browser_engine_activate(engine, &action)
+        && action.type == (form ? CONTROLLER_ACTION_FORM_SUBMIT : CONTROLLER_ACTION_NAVIGATE)
+        && strcmp(action.url, form ? results : headline) == 0);
+
+    char fixture[128];
+    CHECK(write_document_replay(fixture, action.url, destination,
+        sizeof(destination) - 1u, 200, ""));
+    CHECK(fetch_trace_replay_begin(fixture, error, sizeof(error)));
+    CHECK(browser_engine_execute_action(engine, &action, 256u * 1024u, 2000));
+    fetch_trace_end();
+    remove_large_youtube_replay(fixture);
+    CHECK(!nav->page.basic_presentation && strcmp(nav->page.document_url, action.url) == 0);
+    /* Like PSP chrome, supply ordinary user layout rules without images.
+       Their presence alone must not defeat the text-only proof. */
+    static const char normal_css[] = "body{margin:12px;color:#252525}";
+    CHECK(browser_engine_apply_user_css(engine, normal_css, sizeof(normal_css) - 1u));
+    CHECK(write_history_form_replay(fixture, source, source_length, home)
+        && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+    if (cooperative) {
+        size_t old_bands = nav->performance.provisional_relayouts;
+        navigation_set_stream_delivery(nav, 512, 0, 0, 0, 0, 0);
+        CHECK(browser_engine_begin_navigation_history(engine, false, 256u * 1024u, 2000));
+        for (unsigned i = 0; i < 1000u && browser_engine_navigation_pending(engine); i++)
+            (void) browser_engine_pump_navigation(engine, NULL);
+        BrowserNavigationJobMetrics metrics = {0};
+        CHECK(browser_engine_navigation_status(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED
+            && browser_engine_navigation_job_metrics(engine, &metrics)
+            && metrics.provisional_first_present_us == 0u);
+        /* The stream is large enough to build raw previews. None can be
+           published when the restored viewport belongs to Basic view. */
+        CHECK(nav->performance.streaming_preview_attempts == 0u);
+        /* This plain text source needs no settled image widths. It can
+           rebuild just a usable raw prefix before extracting all of Basic. */
+        if (has_visual) {
+            CHECK(nav->performance.provisional_relayouts == old_bands);
+            CHECK(nav->page.images.stats.work_units != 0u);
+        } else {
+            CHECK(nav->performance.provisional_relayouts > old_bands);
+            CHECK(nav->page.images.stats.work_units == 0u);
+        }
+    } else {
+        CHECK(browser_engine_history_move(engine, false));
+    }
+    fetch_trace_end();
+    remove_large_youtube_replay(fixture);
+    CHECK(nav->page.basic_presentation && strcmp(nav->page.document_url, home) == 0);
+    focus = actionable_find_id(&nav->page.document,
+        form ? READER_EXTRACTED_ANCHOR_PREFIX "submit" : READER_EXTRACTED_ANCHOR_PREFIX "story");
+    CHECK(focus != NULL && controller_focused_node(controller) == focus
+        && navigation_current(nav)->scroll_y == scroll);
+    CHECK(browser_engine_render_frame(engine, NULL));
+    pixels = browser_engine_framebuffer(engine, &pixel_count);
+    CHECK(pixels != NULL && frame_checksum(pixels, pixel_count) == before);
+    if (form) {
+        size_t length = 0;
+        lxb_dom_node_t *query = actionable_find_id(&nav->page.document, READER_EXTRACTED_ANCHOR_PREFIX "query");
+        const char *value = query == NULL ? NULL : document_control_value(query, &length);
+        CHECK(value != NULL && length == 8u && memcmp(value, "portable", 8u) == 0
+            && document_control_user_draft(query));
+    }
+    if (!has_visual) {
+        if (!form) {
+            char *start = strstr(source, "<form"), *end = strstr(source, "</form>");
+            CHECK(start != NULL && end != NULL && start < end);
+            end += sizeof("</form>") - 1u;
+            memmove(start, end, strlen(end) + 1u);
+            source_length -= (size_t)(end - start);
+        }
+
+        /* A new response at a different URL must not inherit Basic mode
+           or its private draft, even if its markup is an exact match. */
+        CHECK(browser_engine_commit_html(engine, results, destination,
+            sizeof(destination) - 1u, true));
+        CHECK(write_history_form_replay(fixture, source, source_length,
+            "https://other-origin.test/search")
+            && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+        CHECK(browser_engine_history_move(engine, false));
+        fetch_trace_end();
+        remove_large_youtube_replay(fixture);
+        lxb_dom_node_t *query = actionable_find_id(&nav->page.document, "query");
+        CHECK(!nav->page.basic_presentation && (!form
+            || (query != NULL && !document_control_user_draft(query))));
+
+        /* The history request still names home, but this document now owns
+           the entry. A second visit to the same destination must restore
+           its view; a third destination with identical markup must not. */
+        static const char same[] = "https://other-origin.test/search";
+        CHECK(browser_engine_prepare_basic_view(engine, NULL)
+            && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+            && browser_engine_activate_basic_view(engine));
+        const char *target_id = form ? READER_EXTRACTED_ANCHOR_PREFIX "query"
+            : READER_EXTRACTED_ANCHOR_PREFIX "story";
+        lxb_dom_node_t *target = actionable_find_id(&nav->page.document, target_id);
+        CHECK(target != NULL && browser_engine_focus_node(engine, target));
+        if (form) CHECK(browser_engine_replace_text(engine, "redirect draft", 14u));
+        for (unsigned visit = 0; visit < 3u; ++visit) {
+            bool original_owner = visit != 1;
+            CHECK(browser_engine_commit_html(engine, results, destination,
+                sizeof(destination) - 1u, true));
+            CHECK(write_history_form_replay(fixture, source, source_length,
+                original_owner ? same : "https://other-origin.test/another")
+                && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+            bool returned = visit == 2 ? browser_engine_history_move(engine, false)
+                : test_basic_history_pump(engine, false);
+            fetch_trace_end();
+            remove_large_youtube_replay(fixture);
+            CHECK(returned);
+            const NavigationEntry *entry = navigation_current(nav);
+            CHECK(entry != NULL && strcmp(entry->url, home) == 0
+                && entry->effective_url != NULL
+                && !strcmp(entry->effective_url, nav->page.document_url));
+            CHECK(nav->page.basic_presentation == original_owner);
+            target = actionable_find_id(&nav->page.document,
+                original_owner ? target_id : form ? "query" : "story");
+            CHECK(target != NULL);
+            if (form) CHECK(document_control_user_draft(target) == original_owner);
+            if (original_owner) {
+                CHECK(controller_focused_node(controller) == target);
+                if (form) {
+                    size_t length = 0;
+                    const char *value = document_control_value(target, &length);
+                    CHECK(value != NULL && length == 14u && !memcmp(value, "redirect draft", 14u));
+                } else CHECK(!entry->control_count);
+            } else {
+                CHECK(entry->view_detached && !strcmp(navigation_entry_view_url(entry), same)
+                    && entry->scroll_y == 0 && controller_focused_node(controller) == NULL);
+                CHECK(browser_engine_focus_node(engine, target));
+            }
+        }
+    }
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(browser_engine_shutdown(engine) && budget->current == 0u);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static bool test_basic_history_pump(BrowserEngine *engine, bool forward)
+{
+    if (!browser_engine_begin_navigation_history(engine, forward,
+            256u * 1024u, 2000)) return false;
+    for (unsigned step = 0; step < 1000u
+         && browser_engine_navigation_pending(engine); step++)
+        (void) browser_engine_pump_navigation(engine, NULL);
+    return browser_engine_navigation_status(engine)
+        == BROWSER_NAVIGATION_JOB_SUCCEEDED;
+}
+
+static uint64_t basic_history_content_checksum(const uint16_t *pixels)
+{
+    /* The scrollbar occupies the last eight columns and intentionally
+       reflects the shorter extent until the rest of the page is ready. */
+    uint64_t checksum = 0;
+    for (size_t row = 0; row < 272u; ++row)
+        checksum = checksum * 31u + frame_checksum(pixels + row * 480u, 472u);
+    return checksum;
+}
+
+static int test_basic_history_publishes_exact_band(void)
+{
+    static const char home[] = "https://reading.example.test/images";
+    static const char article[] = "https://reading.example.test/article";
+    static const char start[] = "<!doctype html><main><h1>Headlines</h1>";
+    static const char head[] =
+        "<style>.illustration { width:32px; height:20px }</style>";
+    static const char changed_head[] =
+        "<style>.illustration { width:64px; height:20px }</style>";
+    static const char story[] = "<p><a id=story href=/article>Selected story</a></p>";
+    static const char paragraph[] =
+        "<p>One more headline and its summary for the reading layout.</p>";
+    static const char picture[] =
+        "<div style='height:30px'>Illustration follows</div>"
+        "<svg width=15 height=15><rect width=15 height=15 fill='blue'/></svg>"
+        "<img class=illustration src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22"
+        "%20width=%2220%22%20height=%2210%22%3E%3Crect%20width=%2220%22%20height=%2210%22"
+        "%20fill=%22red%22/%3E%3C/svg%3E' alt='Headline photo' width=180 height=90>";
+    static const char end[] = "<p>ENDING_MARKER</p></main>";
+    static const char destination[] = "<!doctype html><title>Article</title><p>Article</p>";
+    char html[72 * 1024];
+    for (unsigned moved = 0; moved < 2u; moved++) {
+        BrowserDeviceProfile profile;
+        browser_device_profile_psp3000(&profile);
+        BrowserConfig config;
+        browser_config_init(&config, &profile);
+        config.javascript.enabled = false;
+        config.resources.enabled = true;
+        config.tile_capacity = 8u;
+        config.memory_limit = 16u * MIB;
+        char error[128] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
+        BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+        CHECK(engine != NULL && site_adapter_reader_css(home,
+            SITE_ADAPTER_READER_FONT_SANS, 100u, css, sizeof(css), adapter, sizeof(adapter)));
+        size_t bytes = 0;
+        for (unsigned fresh = 0; fresh < 2u; fresh++) {
+            bytes = (size_t) snprintf(html, sizeof(html), "%s%s%s%s", start,
+                fresh && moved ? changed_head : head, fresh && moved ? "" : story, picture);
+            for (unsigned i = 0; i < 600u; i++) {
+                memcpy(html + bytes, paragraph, sizeof(paragraph) - 1u);
+                bytes += sizeof(paragraph) - 1u;
+                if (i == 120u && fresh && moved) {
+                    memcpy(html + bytes, story, sizeof(story) - 1u);
+                    bytes += sizeof(story) - 1u;
+                }
+            }
+            memcpy(html + bytes, end, sizeof(end));
+            bytes += sizeof(end) - 1u;
+            if (fresh) break;
+            char first_trace[128];
+            CHECK(write_document_replay(first_trace, home, html, bytes, 200, "")
+                  && fetch_trace_replay_begin(first_trace, error, sizeof(error)));
+            bool loaded = browser_engine_load_url(engine, home, true);
+            fetch_trace_end();
+            remove_large_youtube_replay(first_trace);
+            NavigationSession *nav = browser_engine_navigation(engine);
+            CHECK(loaded && nav->page.compiled_stylesheet_cacheable
+                  && browser_engine_prepare_basic_view(engine, NULL)
+                  && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+                  && browser_engine_activate_basic_view(engine));
+            CHECK(nav->compiled_stylesheet_cache_ready
+                  && !nav->page.compiled_stylesheet_cacheable);
+            lxb_dom_node_t *target = actionable_find_id(&nav->page.document,
+                READER_EXTRACTED_ANCHOR_PREFIX "story");
+            CHECK(target != NULL && browser_engine_focus_node(engine, target)
+                  && browser_engine_set_user_css(engine, "", 0u)
+                  && browser_engine_commit_html(engine, article, destination,
+                      sizeof(destination) - 1u, true));
+        }
+        char fixture[128];
+        CHECK(write_document_replay(fixture, home, html, bytes, 200, "")
+              && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+        bool returned = test_basic_history_pump(engine, false);
+        fetch_trace_end();
+        remove_large_youtube_replay(fixture);
+        NavigationSession *nav = browser_engine_navigation(engine);
+        lxb_dom_node_t *target = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "story");
+        CHECK(returned && nav->page.basic_presentation && target != NULL);
+        CHECK(controller_focused_node(browser_engine_controller(engine)) == target);
+        CHECK(nav->page.layout_provisional == (moved == 0u));
+        CHECK(nav->page.images.stats.loaded >= 2u);
+        CHECK(nav->performance.compiled_stylesheet_cache_hits == (moved ? 0u : 1u));
+        bool illustration_sized = false;
+        for (size_t i = 0; i < nav->page.layout.count; i++) {
+            const DrawCommand *draw = &nav->page.layout.commands[i];
+            if (draw->type == DRAW_IMAGE && draw->image != NULL
+                && draw->image->source_width == 20) {
+                CHECK(draw->width == (moved ? 64 : 32));
+                illustration_sized = true;
+            }
+        }
+        CHECK(illustration_sized);
+        if (!moved) {
+            CHECK(browser_engine_render_frame(engine, NULL));
+            size_t count = 0;
+            const uint16_t *frame = browser_engine_framebuffer(engine, &count);
+            CHECK(frame != NULL && count == 480u * 272u);
+            CHECK(nav->page.layout_completion_retry_us != 0);
+            uint64_t first = basic_history_content_checksum(frame);
+            int top = navigation_current(nav)->scroll_y;
+            CHECK(browser_engine_scroll_page(engine, 1)
+                  && navigation_current(nav)->scroll_y > top
+                  && nav->page.layout_provisional
+                  && browser_engine_render_frame(engine, NULL));
+            uint64_t down = basic_history_content_checksum(frame);
+            CHECK(down != first);
+            int next = navigation_current(nav)->scroll_y;
+            /* Force completion via a native action, not an idle turn that
+               could also publish a new image and invalidate the comparison. */
+            CHECK(browser_engine_scroll_to_edge(engine, true)
+                  && !nav->page.layout_provisional);
+            CHECK(navigation_set_scroll(nav, next)
+                  && browser_engine_render_frame(engine, NULL));
+            CHECK(basic_history_content_checksum(frame) == down);
+            CHECK(navigation_set_scroll(nav, top)
+                  && browser_engine_render_frame(engine, NULL));
+            CHECK(basic_history_content_checksum(frame) == first);
+        }
+        Budget *budget = browser_engine_budget(engine);
+        CHECK(browser_engine_shutdown(engine) && budget->current == 0u);
+        browser_engine_destroy(engine);
+    }
+    return 0;
+}
+
+static int test_basic_history_changed_document(void)
+{
+    static const char home[] = "https://history-form.test/search";
+    static const char article[] = "https://history-form.test/article";
+#define BASIC_CHANGED_HEAD "<!doctype html><main><h1>Local stories</h1>" \
+    "<p>The newsroom covers local issues, interviews, announcements and events.</p>"
+#define BASIC_CHANGED_SEARCH "<form role=search action=/results><label for=query>Search</label>" \
+    "<input id=query type=search name=q>"
+#define BASIC_CHANGED_SELECT "<label for=area>Area</label><select id=area name=area>"
+#define BASIC_CHANGED_FIND "</select><button type=submit>Find</button></form>"
+#define BASIC_CHANGED_PAD "<p>More local coverage with reporting from the newsroom and later updates.</p>"
+    static const char original[] = BASIC_CHANGED_HEAD BASIC_CHANGED_SEARCH
+        BASIC_CHANGED_SELECT "<option value=local selected>Local</option>"
+        "<option value=national>National</option>" BASIC_CHANGED_FIND
+        "<p><a id=target href=/article>Selected story</a></p>"
+        "<p><a id=another href=/other>Another story</a></p></main>";
+    static const char moved[] = BASIC_CHANGED_HEAD
+        "<p><a id=another href=/other>Another story</a></p>"
+        BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD
+        BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD
+        BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD
+        BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD BASIC_CHANGED_PAD
+        "<p><a id=target href=/article>Selected story moved down</a></p>"
+        BASIC_CHANGED_SEARCH BASIC_CHANGED_SELECT "<option>national</option>"
+        "<option value=local selected>Local</option>" BASIC_CHANGED_FIND "</main>";
+    static const char removed[] = BASIC_CHANGED_HEAD
+        "<p><a id=unrelated href=/different>Different story</a></p>"
+        "<p><a id=another href=/other>Another story</a></p>"
+        BASIC_CHANGED_SEARCH BASIC_CHANGED_SELECT "<option value=local selected>Local</option>"
+        "<option value=unrelated>Different area</option>" BASIC_CHANGED_FIND "</main>";
+    static const char replaced[] = BASIC_CHANGED_HEAD
+        "<p><a id=target href=/different>Different story</a></p>"
+        "<p><a id=another href=/other>Another story</a></p>"
+        "<form role=search action=/different-results><label for=query>Search</label>"
+        "<input id=query type=search name=q value=authored>"
+        "<button type=submit>Find</button></form></main>";
+    static const char ambiguous[] = BASIC_CHANGED_HEAD
+        "<p><a id=another href=/other>Another story</a></p>"
+        BASIC_CHANGED_SEARCH BASIC_CHANGED_SELECT "<option value=local selected>Local</option>"
+        "<option value=national>National by name</option>"
+        "<option>national</option>" BASIC_CHANGED_FIND "</main>";
+    static const char destination[] = BASIC_CHANGED_HEAD
+        "<p><a id=readmore href=/more>Read more reports</a></p>"
+        BASIC_CHANGED_PAD BASIC_CHANGED_PAD "</main>";
+#undef BASIC_CHANGED_PAD
+#undef BASIC_CHANGED_FIND
+#undef BASIC_CHANGED_SELECT
+#undef BASIC_CHANGED_SEARCH
+#undef BASIC_CHANGED_HEAD
+    const char *const responses[] = {moved, removed, replaced, ambiguous};
+    for (size_t c = 0; c < sizeof(responses) / sizeof(*responses); c++) {
+        BrowserDeviceProfile profile;
+        browser_device_profile_psp3000(&profile);
+        BrowserConfig config;
+        browser_config_init(&config, &profile);
+        config.memory_limit = 16u * MIB;
+        char error[256] = {0}, css[SITE_ADAPTER_READER_CSS_LIMIT], name[32];
+        BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+        CHECK(engine != NULL && site_adapter_reader_css(home,
+            SITE_ADAPTER_READER_FONT_SANS, 100u, css, sizeof(css), name, sizeof(name)));
+        CHECK(browser_engine_commit_html(engine, home, original, sizeof(original) - 1u, true)
+            && browser_engine_prepare_basic_view(engine, NULL)
+            && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+            && browser_engine_activate_basic_view(engine));
+        NavigationSession *nav = browser_engine_navigation(engine);
+        BrowserController *controller = browser_engine_controller(engine);
+        lxb_dom_node_t *query = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "query");
+        lxb_dom_node_t *target = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "target");
+        lxb_dom_node_t *area = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "area");
+        char edited[] = "01";
+        CHECK(area != NULL && controller_select_history(area, edited, 2u, true) == 2u);
+        CHECK(query != NULL && target != NULL && browser_engine_focus_node(engine, query)
+            && browser_engine_replace_text(engine, "portable", 8u)
+            && browser_engine_focus_node(engine, target));
+        int old_scroll = navigation_current(nav)->scroll_y;
+        CHECK(browser_engine_commit_html(engine, article,
+            destination, sizeof(destination) - 1u, true)
+            && browser_engine_prepare_basic_view(engine, NULL)
+            && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+            && browser_engine_activate_basic_view(engine));
+        lxb_dom_node_t *more = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "readmore");
+        CHECK(more != NULL && browser_engine_focus_node(engine, more));
+        char fixture[128];
+        CHECK(write_history_form_replay(fixture, responses[c], strlen(responses[c]), home)
+            && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+        bool returned = test_basic_history_pump(engine, false);
+        fetch_trace_end();
+        remove_large_youtube_replay(fixture);
+        CHECK(returned && nav->page.basic_presentation);
+        if (c == 0u) {
+            target = actionable_find_id(&nav->page.document,
+                READER_EXTRACTED_ANCHOR_PREFIX "target");
+            int y = 0, height = 0;
+            const NavigationEntry *entry = navigation_current(nav);
+            CHECK(target != NULL && controller_focused_node(controller) == target
+                && controller_focused_rect(controller, NULL, &y, NULL, &height)
+                && y >= old_scroll + nav->viewport.css_height
+                && y < entry->scroll_y + nav->viewport.css_height
+                && y + height > entry->scroll_y);
+        } else {
+            /* Do not arm a different target at the old ordinal or ID. The
+               next deliberate focus action starts from the reading view. */
+            CHECK(controller_focused_node(controller) == NULL
+                && browser_engine_focus_move(engine, true));
+        }
+        query = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "query");
+        CHECK(query != NULL);
+        size_t length = 0;
+        const char *value = c == 2u ? document_attribute(query, "value", &length)
+                                   : document_control_value(query, &length);
+        const char *expected = c == 2u ? "authored" : "portable";
+        CHECK(value != NULL && length == 8u && !memcmp(value, expected, length)
+            && document_control_user_draft(query) == (c != 2u));
+        if (c != 2u) {
+            area = actionable_find_id(&nav->page.document,
+                READER_EXTRACTED_ANCHOR_PREFIX "area");
+            char options[3];
+            size_t option_count = c == 3u ? 3u : 2u;
+            /* Reordering keeps National by value. Removing it leaves the
+               new authored default rather than selecting an unrelated item. */
+            CHECK(area != NULL
+                && controller_select_history(area, options, option_count, false) == option_count
+                && options[0] == '1' && options[1] == '0'
+                && (option_count == 2u || options[2] == '0'));
+        }
+        CHECK(write_document_replay(fixture, article, destination,
+                sizeof(destination) - 1u, 200, "")
+            && fetch_trace_replay_begin(fixture, error, sizeof(error)));
+        bool went_forward = test_basic_history_pump(engine, true);
+        fetch_trace_end();
+        remove_large_youtube_replay(fixture);
+        more = actionable_find_id(&nav->page.document,
+            READER_EXTRACTED_ANCHOR_PREFIX "readmore");
+        CHECK(went_forward && nav->page.basic_presentation && more != NULL
+            && controller_focused_node(controller) == more);
+        Budget *budget = browser_engine_budget(engine);
+        CHECK(browser_engine_shutdown(engine) && budget->current == 0u);
+        browser_engine_destroy(engine);
+    }
+    return 0;
+}
+
+static int test_basic_view_script_shell_notice(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    char error[128];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL);
+    static const char shell[] =
+        "<!doctype html><main><h1>Browse articles</h1>"
+        "<p>Start from the topic index.</p><a href=/index>Topic index</a></main>";
+    static const char failure[] = "<script>throw Error('fixture setup failed');</script>";
+    char failed[sizeof(shell) + sizeof(failure)];
+    snprintf(failed, sizeof(failed), "%s%s", shell, failure);
+    const char *pages[] = {shell, failed};
+    for (unsigned i = 0; i < 2u; ++i) {
+        ReaderDocumentAnalysis analysis = {0};
+        CHECK(browser_engine_commit_html(engine, "https://shell.test/", pages[i],
+            strlen(pages[i]), true)
+            && browser_engine_prepare_basic_view(engine, &analysis)
+            && analysis.script_shell == (i == 1u));
+    }
+    CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;
 }

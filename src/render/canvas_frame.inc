@@ -12,6 +12,36 @@ typedef struct {
     int clip_bottom;
 } CanvasFastFrameCandidate;
 
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+static bool canvas_linear_conversion = true;
+
+void tile_cache_validation_canvas_linear(bool enabled)
+{
+    canvas_linear_conversion = enabled;
+}
+#endif
+
+/* These pixels feed the RAM page frame, which uses red in the high
+   five bits even on the PSP. Match the generic row's truncation. */
+static inline __attribute__((always_inline)) uint16_t canvas_linear_pixel(
+    const unsigned char *rgba)
+{
+    return (uint16_t) (((uint16_t) (rgba[0] & 0xf8u) << 8)
+        | ((uint16_t) (rgba[1] & 0xfcu) << 3) | ((uint16_t) rgba[2] >> 3));
+}
+
+static void canvas_linear_row(uint16_t *out, const unsigned char *source,
+                              size_t count)
+{
+    for (; count >= 4u; count -= 4u, out += 4, source += 16) {
+        out[0] = canvas_linear_pixel(source);
+        out[1] = canvas_linear_pixel(source + 4);
+        out[2] = canvas_linear_pixel(source + 8);
+        out[3] = canvas_linear_pixel(source + 12);
+    }
+    for (; count != 0; count--, source += 4) *out++ = canvas_linear_pixel(source);
+}
+
 static inline uint32_t canvas_fast_rgb565(uint32_t pixel)
 {
 #if defined(_MIPS_ARCH_ALLEGREX)
@@ -1197,6 +1227,7 @@ static void rasterize_opaque_canvas_fast(
         source_pixels = native_pixels;
         source_stride = native_stride;
     }
+    image_canvas_sampled_for_paint(image);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     memset(&metrics->canvas_fast_conversion, 0,
            sizeof(metrics->canvas_fast_conversion));
@@ -1220,6 +1251,11 @@ static void rasterize_opaque_canvas_fast(
     if (command->width <= 0 || command->height <= 0) return;
     int x0, y0, x1, y1;
     raster_command_bounds(target, command, &x0, &y0, &x1, &y1);
+    const bool linear = command->width == image->width
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+        && canvas_linear_conversion
+#endif
+        ;
     ScaleStepper source_y = scale_stepper(
         y0 - command->y, image->height, command->height);
     int previous_source_y = -1;
@@ -1253,10 +1289,28 @@ static void rasterize_opaque_canvas_fast(
             scale_stepper_advance(&source_y);
             continue;
         }
-        ScaleStepper source_x = scale_stepper(
-            span_x0 - command->x, image->width, command->width);
         const unsigned char *source_row = source_pixels
             + (size_t) source_y.value * source_stride;
+        if (linear) {
+            /* The existing clipped span has already been admitted, and x
+               now maps directly to the source. Leave y stepping and previous
+               row reuse unchanged for vertically scaled/rounded canvases. */
+            canvas_linear_row(target->pixels + destination,
+                source_row + (size_t) (span_x0 - command->x) * 4u, span_pixels);
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+            metrics->canvas_fast_conversion.kernel_rows++;
+            metrics->canvas_fast_conversion.source_pixels += (uint32_t) span_pixels;
+#endif
+#ifndef __PSP__
+            tilefinch_test_faults()->canvas_linear_rows++;
+#endif
+            previous_source_y = source_y.value;
+            previous_span_x0 = span_x0;
+            previous_span_x1 = span_x1;
+            previous_destination = destination;
+            scale_stepper_advance(&source_y);
+            continue;
+        }
         /* A 320-wide drawing buffer scaled across the PSP's 480 columns is
            the common game path.  Its exact nearest-neighbour mapping repeats
            each even source pixel twice and each odd source pixel once.  Use
@@ -1301,6 +1355,8 @@ static void rasterize_opaque_canvas_fast(
             scale_stepper_advance(&source_y);
             continue;
         }
+        ScaleStepper source_x = scale_stepper(
+            span_x0 - command->x, image->width, command->width);
         int previous_source_x = -1;
         uint16_t converted = 0;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -1313,10 +1369,7 @@ static void rasterize_opaque_canvas_fast(
 #endif
                 const unsigned char *pixel = source_row
                     + (size_t) source_x.value * 4u;
-                converted = (uint16_t) (
-                    ((uint16_t) (pixel[0] & 0xf8u) << 8)
-                    | ((uint16_t) (pixel[1] & 0xfcu) << 3)
-                    | ((uint16_t) pixel[2] >> 3));
+                converted = canvas_linear_pixel(pixel);
                 previous_source_x = source_x.value;
             }
             target->pixels[destination] = converted;

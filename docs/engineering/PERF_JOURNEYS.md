@@ -55,6 +55,17 @@ It needs the validation build (`build-preset-psp-validation`) and PPSSPP,
 exactly as `scripts/run-ppsspp-input-script.sh` does. Each run's artifacts
 are kept in `build-preset-psp-validation/perf-journeys-latest/<journey>/`.
 
+For physical article-loading probes using PSPLink, pair the scripted press
+timestamp with `tilefinch-preview-published`. This bounded validation record
+is emitted only when a provisional frame actually publishes at a new scroll
+position or changes raster completeness. `complete=0` can show movement with
+placeholder tiles; `complete=1` proves the new viewport finished painting.
+The load report separately records first text and document commit. Its
+load-scroll move counter describes position changes, not scanout; settled
+scrolls have their own `tilefinch-scroll-feedback` record. Keep USB replay
+read time separate from layout/raster attribution and label these runs as
+offline replay, not live-network timing.
+
 - `benchmarks/perf-journeys.tsv` lists the journeys: the scenario, start URL,
   trace (pinned by SHA-256) and data seed. Optional columns:
   - `boot`: extra validation `boot.cfg` keys, separated by `;`.

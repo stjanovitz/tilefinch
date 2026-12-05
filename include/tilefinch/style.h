@@ -2650,6 +2650,7 @@ typedef struct {
     bool rule_index_ready;
     bool rule_index_attempted;
     bool rule_ancestor_filter_active;
+    bool rule_subject_attribute_filter_active;
     bool selector_program_ready;
     bool selector_program_attempted;
     bool custom_rule_index_ready;

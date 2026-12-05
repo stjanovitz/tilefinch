@@ -30,6 +30,7 @@
 #include "tilefinch/glyph_component.h"
 #include "tilefinch/host_media.h"
 #include "tilefinch/media_candidates.h"
+#include "tilefinch/media_failure_message.h"
 #ifdef TILEFINCH_HAVE_MEDIA_REPLAY_CHECK
 #include "tilefinch/media_replay_check.h"
 #endif
@@ -2083,9 +2084,12 @@ int main(int argc, char **argv)
                     recovery_css_length += cookie_css_length;
                 }
             }
-            bool applied = css_ready
-                && browser_engine_apply_user_css(
-                    engine, recovery_css, recovery_css_length);
+            bool applied = css_ready && (basic
+                ? browser_engine_prepare_basic_view(engine, &recovery)
+                    && browser_engine_apply_basic_presentation(
+                        engine, recovery_css, recovery_css_length)
+                : browser_engine_apply_user_css(
+                    engine, recovery_css, recovery_css_length));
             bool activated = applied
                 && (basic ? browser_engine_activate_basic_view(engine)
                           : browser_engine_activate_reader_view(engine));

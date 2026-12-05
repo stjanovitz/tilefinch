@@ -14,6 +14,14 @@
 #define TILEFINCH_GAME_AUDIO_CURVE_POINT_LIMIT 64u
 #define TILEFINCH_GAME_AUDIO_PCM_BYTE_LIMIT (512u * 1024u)
 #define TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES 512u
+#define TILEFINCH_GAME_AUDIO_OUTPUT_RATE 44100u
+
+/* Last accepted output block, in the platform monotonic clock domain.
+   This estimates the PSP channel cursor, not the physical DAC clock. */
+typedef struct {
+    uint64_t render_ns, first_sample_ns;
+    uint32_t latency_ns;
+} TilefinchGameAudioOutputTiming;
 #define TILEFINCH_GAME_AUDIO_SCHEDULE_LIMIT_SECONDS 10.0
 /* Automated AudioParams, engine-wide. A lane exists only once a parameter
    has been automated, and returns when its node is collected. */
@@ -176,6 +184,9 @@ bool tilefinch_game_audio_decode_wav(
     TilefinchGameAudioBufferInfo *info);
 bool tilefinch_game_audio_resume(TilefinchGameAudio *audio);
 void tilefinch_game_audio_suspend(TilefinchGameAudio *audio);
+/* False until a device block has been accepted and its cursor sampled. */
+bool tilefinch_game_audio_output_timing(const TilefinchGameAudio *audio,
+                                       TilefinchGameAudioOutputTiming *timing);
 bool tilefinch_game_audio_start(
     TilefinchGameAudio *audio, uint32_t handle, double offset_seconds,
     double duration_seconds, double playback_rate, double gain_left,
@@ -258,8 +269,8 @@ void tilefinch_game_audio_filter_coefficients(uint8_t type, float frequency,
 
 /*
  * A voice's parameter program: what its source passes through on the way to
- * the destination. Unautomated gains and the panner fold into the static
- * left/right gains; each automated parameter names its lane (0 = none, use
+ * the destination. Unautomated gains fold into the static left/right
+ * gains; each automated parameter names its lane (0 = none, use
  * the static value). pitch is the oscillator frequency in Hz, or a buffer
  * source's playbackRate; detune is in cents.
  */
@@ -269,6 +280,9 @@ typedef struct {
     uint8_t pre_filter; /* bit i: gain_lanes[i] precedes the filter */
     double pitch, detune;
     uint32_t pitch_lane, detune_lane;
+    double pan;
+    uint32_t pan_lane;
+    bool panned; /* Use the stereo panner even when its lane has settled. */
     uint8_t filter;     /* TilefinchGameAudioFilterType */
     double filter_values[4];
     uint32_t filter_lanes[4];
@@ -306,6 +320,11 @@ bool tilefinch_game_audio_start_program(
 bool tilefinch_game_audio_set_program(
     TilefinchGameAudio *audio, uint32_t voice_handle,
     const TilefinchGameAudioProgram *program);
+/* An engine-thread graph update: validate and reserve before publishing any
+   voice changes. Duplicate handles reject the batch; finished voices are skipped. */
+bool tilefinch_game_audio_set_programs(
+    TilefinchGameAudio *audio, const uint32_t *voice_handles,
+    const TilefinchGameAudioProgram *programs, size_t count);
 
 /*
  * Microphone stream voices (MediaStreamAudioSourceNode). The browser thread

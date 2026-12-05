@@ -346,9 +346,10 @@ void navigation_cancel(NavigationSession *session, uint64_t generation)
 }
 
 static bool history_push(NavigationSession *session, const char *url,
-                         const char *title)
+                         const char *title, uint64_t document_id)
 {
     NavigationEntry entry = {0};
+    entry.history_document_id = document_id;
     entry.url = bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
     entry.title = bounded_copy(session->budget, title,
                                NAVIGATION_TITLE_LIMIT);
@@ -388,12 +389,14 @@ static bool history_push(NavigationSession *session, const char *url,
    entry: no scroll, focus or form state). Allocates first, so a refusal
    leaves history untouched. */
 static bool history_replace_current(NavigationSession *session,
-                                    const char *url, const char *title)
+                                    const char *url, const char *title,
+                                    uint64_t document_id)
 {
     if (session->history_count == 0
         || session->history_index >= session->history_count)
-        return history_push(session, url, title);
+        return history_push(session, url, title, document_id);
     NavigationEntry entry = {0};
+    entry.history_document_id = document_id;
     entry.url = bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
     entry.title = bounded_copy(session->budget, title,
                                NAVIGATION_TITLE_LIMIT);
@@ -787,6 +790,8 @@ typedef struct {
     NavigationParserRefusalReason pending_parser_refusal;
     /* When the load preview is (re)built and how deep (preview_policy.h). */
     PreviewPolicy preview_policy;
+    bool suppress_streaming_preview;
+    bool basic_history_target;
     /* The last decision held an extension back for its rest: a pump that
        feeds nothing asks again, since the rest can end while no bytes
        arrive (a slow server, a parser waiting for a script). */

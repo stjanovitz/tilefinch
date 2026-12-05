@@ -105,6 +105,12 @@ static void modal_end(PspTextInputService *service, bool begun)
         service->modal_end(service->modal_user, begun);
 }
 
+static inline void text_input_idle(
+    const PspTextInputService *service, bool keyboard)
+{
+    if (service->idle != NULL) service->idle(service->idle_user, keyboard);
+}
+
 static void show_status(
     PspTextInputService *service, const uint16_t *frame,
     PspUiState *ui, const char *status)
@@ -254,7 +260,10 @@ static bool open_keyboard(
         }
         switch (status) {
             case PSP_UTILITY_DIALOG_VISIBLE:
-                if (!shutdown_requested) sceUtilityOskUpdate(1);
+                if (!shutdown_requested) {
+                    sceUtilityOskUpdate(1);
+                    text_input_idle(service, true);
+                }
                 break;
             case PSP_UTILITY_DIALOG_QUIT:
                 if (!shutdown_requested) {
@@ -392,6 +401,7 @@ static bool open_danzeff_keyboard(
         psp_log_set_stage("text-entry");
         text_input_wait_vblank();
         if (text_input_poll(service, &pad) <= 0) continue;
+        if (pad.Buttons == 0) text_input_idle(service, true);
         unsigned pressed = pad.Buttons & ~previous_buttons;
         previous_buttons = pad.Buttons;
         unsigned next_cell = danzeff_input_cell(pad.Lx, pad.Ly);
@@ -567,6 +577,7 @@ static unsigned wait_for_choice(
         if (text_input_cancel_requested(service)) return 0;
         psp_log_heartbeat();
         text_input_wait_vblank();
+        text_input_idle(service, false);
         (void) sceCtrlPeekBufferPositive(&pad, 1);
     } while (pad.Buttons & accepted);
 
@@ -575,6 +586,7 @@ static unsigned wait_for_choice(
         if (text_input_cancel_requested(service)) return 0;
         psp_log_heartbeat();
         text_input_wait_vblank();
+        text_input_idle(service, false);
         if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) continue;
         unsigned pressed = pad.Buttons & ~previous;
         previous = pad.Buttons;

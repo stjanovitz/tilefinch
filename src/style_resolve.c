@@ -1315,6 +1315,7 @@ typedef struct {
     size_t list_count;
     StyleTokenBloom compound_bloom;
     StyleTokenBloom ancestor_bloom;
+    bool attribute_bloom_ready;
     bool ancestor_bloom_ready;
     bool ready;
 } StyleRuleIndexPlan;
@@ -1356,6 +1357,38 @@ static StyleTokenBloom style_match_subject_bloom(
         }
     }
     return bloom;
+}
+
+static bool style_subject_attribute_bloom(lxb_dom_node_t *node,
+                                          StyleTokenBloom *bloom)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || node->ns != LXB_NS_HTML) return false;
+    StyleTokenBloom attrs = style_token_bloom_empty();
+    unsigned count = 0;
+    for (const lxb_dom_attr_t *attr = lxb_dom_interface_element(node)->first_attr;
+         attr != NULL; attr = attr->next) {
+        /* Foreign/qualified lookup and wide elements use the exact matcher. */
+        if (++count > 16u || attr->node.prefix != 0
+            || (attr->node.ns != 0 && attr->node.ns != LXB_NS_HTML))
+            return false;
+        size_t length = 0;
+        const char *name = (const char *) lxb_dom_attr_local_name(
+            (lxb_dom_attr_t *) attr, &length);
+        if (name == NULL || length > 63u) return false;
+        style_token_bloom_merge(&attrs, style_compound_token_bloom(
+            STYLE_SELECTOR_ATTRIBUTE_NAME, name, length));
+        size_t value_length = 0;
+        const char *value = (const char *) lxb_dom_attr_value(
+            (lxb_dom_attr_t *) attr, &value_length);
+        /* The compiled selector cannot test an exact value this long. */
+        if (value_length <= 128u)
+            style_token_bloom_merge(&attrs, style_attribute_exact_bloom(
+                name, length, value == NULL ? "" : value,
+                value == NULL ? 0u : value_length));
+    }
+    style_token_bloom_merge(bloom, attrs);
+    return true;
 }
 
 static size_t style_ancestor_cache_slot(const lxb_dom_node_t *node)
@@ -1840,6 +1873,9 @@ static StyleRuleIndexPlan style_rule_index_plan(
         return plan;
     }
     plan.compound_bloom = style_match_subject_bloom(subject);
+    if (sheet->rule_subject_attribute_filter_active)
+        plan.attribute_bloom_ready = style_subject_attribute_bloom(
+            subject->node, &plan.compound_bloom);
     size_t candidate_upper_bound = plan.list_count;
     for (size_t i = 0; i < plan.count; i++) {
         size_t range_count = plan.ranges[i].end - plan.ranges[i].begin;
@@ -2215,9 +2251,10 @@ static void style_apply_matching_ordered_range(const Stylesheet *sheet,
             if (!(alternatives & attribute_bits)) continue;
         }
         if (sheet->rule_filters != NULL
-            && style_token_bloom_missing(
-                sheet->rule_filters[candidate].compound,
-                plan->compound_bloom)) {
+            && (!sheet->rule_filters[candidate].subject_attributes
+                || plan->attribute_bloom_ready)
+            && style_token_bloom_missing(sheet->rule_filters[candidate].compound,
+                                        plan->compound_bloom)) {
 #ifndef TILEFINCH_NO_TRACE
             mutable_sheet->rule_compound_filter_rejections++;
 #endif
@@ -4048,7 +4085,9 @@ static bool style_plan_has_discovery_rule(const Stylesheet *sheet,
             if (!sheet->rule_filters[index].discovery) continue;
             const StyleRule *rule = &sheet->rules[index];
             if (rule->pseudo != pseudo) continue;
-            if (style_token_bloom_missing(
+            if ((!sheet->rule_filters[index].subject_attributes
+                    || plan->attribute_bloom_ready)
+                && style_token_bloom_missing(
                     sheet->rule_filters[index].compound, plan->compound_bloom))
                 continue;
             if (plan->ancestor_bloom_ready

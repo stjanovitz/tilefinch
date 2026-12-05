@@ -488,6 +488,20 @@ static bool test_demand_scaled_pump_policy(void)
     CHECK(psp_network_supervisor_pump_units(PSP_NETWORK_PUMP_SUSPEND)
           > psp_network_supervisor_pump_units(PSP_NETWORK_PUMP_DEMAND));
     CHECK(psp_network_supervisor_pump_units(PSP_NETWORK_PUMP_SUSPEND) <= 32);
+    PspNetworkSupervisor machine = psp_network_supervisor_initial();
+    for (int state = PSP_NETWORK_SUPERVISOR_OFF;
+         state < PSP_NETWORK_SUPERVISOR_STATE_COUNT; state++) {
+        machine.state = (PspNetworkSupervisorState) state;
+        machine.target.cause = PSP_NETWORK_TARGET_CAUSE_BOOT;
+        for (int phase = PSP_NETWORK_IDLE; phase < PSP_NETWORK_STATUS_COUNT; phase++) {
+            bool cheap = phase >= PSP_NETWORK_INITIALIZING_CORE
+                && phase <= PSP_NETWORK_WAITING_FOR_IP;
+            CHECK(psp_network_supervisor_keyboard_warmup(&machine, (PspNetworkStatus) phase)
+                  == (cheap && state == PSP_NETWORK_SUPERVISOR_STARTING));
+        }
+        machine.target.cause = PSP_NETWORK_TARGET_CAUSE_NAVIGATION;
+        CHECK(!psp_network_supervisor_keyboard_warmup(&machine, PSP_NETWORK_WAITING_FOR_IP));
+    }
     return true;
 }
 

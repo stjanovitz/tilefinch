@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 
 /* Compile the same mixer with a test-only reference switch. No reference
@@ -9,6 +10,108 @@
 #include "../src/game_audio.c"
 
 static uint32_t random_state = 0x6578419u;
+
+static void *publish_timing_records(void *opaque)
+{
+    TilefinchGameAudio *audio = opaque;
+    for (uint32_t i = 1; i <= 30000u; i++) {
+        /* Both halves of both timestamps and the latency depend on i. */
+        uint64_t render = ((uint64_t) i << 32) | (UINT32_MAX - i);
+        game_audio_publish_timing(audio, render, render + 7u, render + 7u + 2u * i, 512);
+    }
+    return NULL;
+}
+
+static void assert_timing_record(const TilefinchGameAudioOutputTiming *timing)
+{
+    uint32_t i = (uint32_t) (timing->render_ns >> 32);
+    assert(i >= 1u && i <= 30000u);
+    assert((uint32_t) timing->render_ns == UINT32_MAX - i);
+    assert(timing->latency_ns == 2u * i);
+    assert(timing->first_sample_ns == timing->render_ns + 7u + 2u * i);
+}
+
+static void test_output_timing(void)
+{
+    Budget budget;
+    budget_init(&budget, 1024u * 1024u);
+    TilefinchGameAudio *audio = tilefinch_game_audio_create(&budget);
+    assert(audio != NULL);
+    TilefinchGameAudioOutputTiming timing;
+    assert(!tilefinch_game_audio_output_timing(audio, &timing));
+    const uint64_t render = (UINT64_C(17) << 32) + 5;
+    const uint64_t submit = render + 100000, accepted = submit + 10000000;
+    game_audio_publish_timing(audio, render, submit, accepted, -1);
+    assert(!tilefinch_game_audio_output_timing(audio, &timing));
+    game_audio_publish_timing(audio, render, submit, accepted, 256);
+    assert(tilefinch_game_audio_output_timing(audio, &timing));
+    assert(timing.render_ns == render && timing.first_sample_ns == accepted - 5804988u);
+    assert(timing.latency_ns == timing.first_sample_ns - submit);
+    /* Implausible cursor samples and a backwards clock cannot replace it. */
+    game_audio_publish_timing(audio, render + 1, submit, accepted, 513);
+    game_audio_publish_timing(audio, render + 2, submit, submit - 1, 512);
+    assert(tilefinch_game_audio_output_timing(audio, &timing));
+    assert(timing.render_ns == render);
+    /* A noisy cursor cannot place a block before submission. */
+    game_audio_publish_timing(audio, render, submit, submit + 100, 0);
+    assert(tilefinch_game_audio_output_timing(audio, &timing));
+    assert(timing.first_sample_ns == submit && timing.latency_ns == 0u);
+    /* Leave an in-progress sequence visible: none of its words may escape.
+       Exercise the publication across sequence wrap as well. */
+    atomic_store(&audio->timing_sequence, UINT32_MAX);
+    assert(!tilefinch_game_audio_output_timing(audio, &timing));
+    atomic_store(&audio->timing_sequence, UINT32_MAX - 1u);
+    game_audio_publish_timing(audio, render, submit, submit + 100, 0);
+    assert(atomic_load(&audio->timing_sequence) == 2u);
+    atomic_store(&audio->timing_sequence, 0u);
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, publish_timing_records, audio) == 0);
+    for (unsigned read = 0; read < 30000u; read++)
+        if (tilefinch_game_audio_output_timing(audio, &timing))
+            assert_timing_record(&timing);
+    assert(pthread_join(writer, NULL) == 0);
+    assert(tilefinch_game_audio_output_timing(audio, &timing));
+    assert_timing_record(&timing);
+    tilefinch_game_audio_destroy(audio);
+    assert(budget.current == 0);
+}
+
+static void test_program_batch_refusal(void)
+{
+    Budget budget;
+    budget_init(&budget, 1024u * 1024u);
+    TilefinchGameAudio *audio = tilefinch_game_audio_create(&budget);
+    assert(audio != NULL);
+    uint32_t voices[2], lane;
+    for (unsigned i = 0; i < 2u; i++)
+        assert(tilefinch_game_audio_start_oscillator(audio,
+            TILEFINCH_GAME_AUDIO_OSCILLATOR_SQUARE, 440.0, 1, 1, 0, &voices[i]));
+    assert(tilefinch_game_audio_lane_create(audio, 1.0, 0.0, 4.0, &lane));
+    const TilefinchGameAudioProgram programs[] = {
+        {.pitch = 440.0, .gain_left = 0.0, .gain_right = 1.0},
+        {.pitch = 440.0, .gain_left = 1.0, .gain_right = 1.0, .gain_lanes = {lane}},
+    };
+    GameAudioVoice *first = game_audio_voice(audio, voices[0]);
+    GameAudioVoice *second = game_audio_voice(audio, voices[1]);
+    uint32_t original_gains = atomic_load(&first->gains_q8);
+    /* A promotion followed by a legacy gain update to the same voice
+       must not be admitted as two independent writes. */
+    const uint32_t duplicate_handles[] = {voices[0], voices[0]};
+    const TilefinchGameAudioProgram duplicate_programs[] = {programs[1], programs[0]};
+    assert(!tilefinch_game_audio_set_programs(audio, duplicate_handles, duplicate_programs, 2));
+    assert(atomic_load(&first->program_mode) == 0u && audio->scratch == NULL);
+    assert(atomic_load(&first->gains_q8) == original_gains);
+    budget_inject_failure_after(&budget, 0);
+    assert(!tilefinch_game_audio_set_programs(audio, voices, programs, 2));
+    budget_clear_failure_injection(&budget);
+    assert(atomic_load(&first->gains_q8) == original_gains);
+    assert(atomic_load(&second->program_mode) == 0u && audio->scratch == NULL);
+    assert(tilefinch_game_audio_set_programs(audio, voices, programs, 2));
+    assert(atomic_load(&first->gains_q8) == game_audio_gains_q8(0, 1));
+    assert(atomic_load(&second->program_mode) == 1u);
+    tilefinch_game_audio_destroy(audio);
+    assert(budget.current == 0);
+}
 static uint32_t random_word(void)
 {
     random_state ^= random_state << 13;
@@ -351,6 +454,8 @@ static void test_unsigned_eight_bit_wav(void)
 
 int main(void)
 {
+    test_output_timing();
+    test_program_batch_refusal();
     test_unsigned_eight_bit_wav();
     test_sequential_curve_state();
     test_silent_loop_bulk_advance();

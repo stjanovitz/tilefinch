@@ -1,6 +1,7 @@
 #include "image_svg_decode_internal.h"
 #include "diagnostic_trace.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/style.h"
 #include "tilefinch_test_faults.h"
 
 #include <float.h>
@@ -117,6 +118,18 @@ static void svg_free(void *pointer)
     budget_free(svg_budget, pointer);
 }
 
+/* Keep the preceding SVG paint if an optional modern colour declaration
+   can't be represented by NanoSVG's RGB + separate opacity fields. */
+static bool svg_css_paint_color(const char *value, unsigned *output)
+{
+    uint32_t rgb;
+    uint8_t alpha;
+    if (!style_color_parse(value, strlen(value), &rgb, &alpha) || alpha != 255u)
+        return false;
+    *output = ((rgb >> 16) & 255u) | (rgb & 0xff00u) | ((rgb & 255u) << 16);
+    return true;
+}
+
 #define malloc(size) svg_malloc(size)
 #define realloc(pointer, size) svg_realloc((pointer), (size))
 #define free(pointer) svg_free(pointer)
@@ -128,7 +141,9 @@ static void svg_free(void *pointer)
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #endif
 #define NANOSVG_IMPLEMENTATION
+#define NANOSVG_CSS_PAINT_COLOR(value, output) svg_css_paint_color(value, output)
 #include <nanosvg.h>
+#undef NANOSVG_CSS_PAINT_COLOR
 #define NANOSVG_RASTER_SHAPE(shape, w, h, scale) svg_raster_shape(shape, w, h, scale)
 #define NANOSVG_RASTER_COVERAGE(r, coverage, first, last, row) \
     svg_raster_coverage(r, coverage, first, last, row)
@@ -207,6 +222,8 @@ static unsigned char *svg_rasterize(Budget *budget,
         nsvgRasterize(rasterizer, svg, 0.0f, 0.0f, scale, pixels,
                       output_width, output_height, output_width * 4);
         nsvgDeleteRasterizer(rasterizer);
+        if (context != NULL && context->shadows != NULL && !svg_allocation_failed)
+            svg_shadow_paint(context, svg, pixels, output_width, output_height, scale);
     }
     svg_profile_add(&svg_profile.raster_us, raster_started);
     if (raster_started != 0) svg_profile.rasters++;

@@ -304,7 +304,11 @@ typedef struct {
 #define DOM_BRIDGE_CANVAS_TAINT_LIMIT 64u
 /* Native stores of ImageBitmaps that are not origin-clean; canvas.js keeps
    at most this many bitmaps alive. */
-#define DOM_BRIDGE_CANVAS_BITMAP_LIMIT 8u
+#define DOM_BRIDGE_CANVAS_BITMAP_LIMIT 16u
+#define JS_BITMAP_MAX_BYTES (2u * 1024u * 1024u)
+#define JS_SOFTWARE_TEXTURE_MAX_DIMENSION 1024u
+#define JS_SOFTWARE_TEXTURE_MAX_BYTES (4u * 1024u * 1024u)
+#define JS_RASTER_PAGE_RESERVE (2u * 1024u * 1024u)
 #define DOM_BRIDGE_SHADOW_ROOT_BASE 64u
 #define BRIDGE_NODE_NATIVE_PIN 0x01u
 #define BRIDGE_NODE_LIVE_WRAPPER 0x02u
@@ -1211,6 +1215,9 @@ typedef struct DomBridge {
        DOM_BRIDGE_CANVAS_BITMAP_LIMIT bitmaps. */
     DomBridgeCanvasStore *canvas_taints;
     size_t canvas_taint_count;
+    size_t canvas_author_font_count;
+    bool (*canvas_author_fonts_allowed)(const void *);
+    const void *canvas_author_fonts_opaque;
     size_t canvas_taint_capacity;
     int32_t canvas_bitmap_next_id;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -2520,6 +2527,12 @@ JSValue js_canvas_native_surface(JSContext *context, JSValueConst this_value,
                                  int argc, JSValueConst *argv);
 JSValue js_canvas_bitmap_surface(JSContext *context, JSValueConst this_value,
                                  int argc, JSValueConst *argv);
+JSValue js_canvas_bitmap_image(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv);
+JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv);
+JSValue js_canvas_raster_bitmap(JSContext *context, JSValueConst this_value,
+                                int argc, JSValueConst *argv);
 JSValue js_canvas_origin_clean(JSContext *context, JSValueConst this_value,
                                int argc, JSValueConst *argv);
 JSValue js_canvas_raster_pattern(JSContext *context, JSValueConst this_value,
@@ -2537,6 +2550,8 @@ JSValue js_webgl_render(JSContext *context,
 JSValue js_webgl_index_maximum(JSContext *context,
                                JSValueConst this_value,
                                int argc, JSValueConst *argv);
+JSValue js_webgl_premultiply_upload(JSContext *context, JSValueConst this_value,
+                                   int argc, JSValueConst *argv);
 JSValue js_webgl_finite_float32(JSContext *context,
                                 JSValueConst this_value,
                                 int argc, JSValueConst *argv);

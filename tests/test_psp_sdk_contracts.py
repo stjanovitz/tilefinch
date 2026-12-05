@@ -2223,9 +2223,9 @@ int main(void) {
             encoding="utf-8")
         # The Canvas 2D envelope and safe dynamic batches are exercised by
         # test_embedder_canvas_2d_limits (tilefinch-browser-engine-tests).
+        # Bitmap size/pressure admission is exercised by
+        # tilefinch-canvas-webgl-conformance-tests rather than token pins.
         for token in (
-            "imageBitmapByteLimit = 1024 * 1024",
-            "imageBitmapCountLimit = 8",
             "state.paintCommands.length >= 16",
             "pendingCommits.length < 8",
             "this._commands.length < 256",
@@ -2244,7 +2244,7 @@ int main(void) {
             "MAX_BUFFER_BYTES = 512 * 1024",
             "MAX_TEXTURE_BYTES = 416 * 1024",
             "MAX_BUFFER_OBJECTS = 24",
-            "MAX_TEXTURE_OBJECTS = 8",
+            "MAX_PACKET_TEXTURES = 8",
             "MAX_SHADER_OBJECTS = 16",
             "MAX_PROGRAM_OBJECTS = 8",
             "MAX_VERTEX_ARRAY_OBJECTS = 8",

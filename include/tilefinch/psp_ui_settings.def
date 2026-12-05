@@ -91,3 +91,6 @@ PSP_UI_SETTING(CONTENT_BLOCKER_PAYWALL_SCRIPTS, "content-blocker-paywall-scripts
 /* unsigned_value is a MediaCapturePermission (Ask, Allow, Block) for the
    current page's origin, remembered in the profile; Ask forgets it. */
 PSP_UI_SETTING(MICROPHONE_SITE, "microphone-site")
+/* unsigned_value: a BrowserScreenTimeoutMode. */
+PSP_UI_SETTING(SCREEN_TIMEOUT, "screen-timeout")
+PSP_UI_SETTING(PAGE_ARROW_KEYS, "page-arrow-keys")

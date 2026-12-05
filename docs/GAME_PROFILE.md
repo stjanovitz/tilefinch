@@ -45,6 +45,28 @@ companion, `limits.webgl.effective_vertices_per_draw` and
 Qualification is unchanged: describe a game as **Tilefinch Game Profile v1.2
 compatible** after the same checklist, run on a build that implements v1.2.
 
+### Web Audio additions after the v1.2 baseline
+
+Use feature detection for the new `AudioContext` timing members. The released
+v1.2 manifest still describes the baseline, including its immediate-only pan.
+
+- `getOutputTimestamp()` returns the context time (seconds) and the estimated
+  channel playback time (milliseconds in the `performance.now()` time
+  domain) for the first sample of a recent accepted PSP audio block. It
+  starts at `{contextTime: 0, performanceTime: 0}` and does not extrapolate
+  during silence or suspension. The lab's manual mixer has no device clock.
+- `baseLatency` reports one render block (512 samples at 44.1 kHz).
+  `outputLatency` estimates the delay from submitting a block to the PSP
+  audio channel to the channel reaching its first sample. It is zero until
+  available; it does not measure the analog speaker or headphone path.
+  `currentTime` still follows the scheduling clock. Do not derive latency
+  by subtracting the output timestamp from `currentTime`.
+- `StereoPannerNode.pan` can use the existing sample-by-sample automation
+  timeline. A scheduled panner must be the only panner on its source path.
+  It uses equal-power mono panning and stereo crossfeed, including after
+  its automation settles. A single panner uses the same stereo crossfeed
+  for static values, while immediate-only mono pan keeps the fast static path.
+
 ## Game Profile v1.1
 
 The current Tilefinch build implements **Game Profile v1.1**, whose
@@ -433,14 +455,24 @@ stays zero while the other is still capped). A canvas that drew a
 cross-origin image keeps the same backing in native memory instead, under
 the same limits and QuickJS budget (see
 [SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer retains at
-most four native presentation snapshots and 1 MiB across them. Eight
-`ImageBitmap` objects may retain at most 1 MiB in aggregate; their pixels
-stay in the QuickJS budget, preserve the canvas origin-clean state, and add
-no canvas backing store, and closing or collecting one returns its
-allowance. `HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
+most four native presentation snapshots and 1 MiB across them. Up to 16
+`ImageBitmap` objects may retain 4 MiB in aggregate, with a 2 MiB limit per
+origin-clean bitmap. Larger requests must fit the page budget without borrowing
+its last 2 MiB. Bitmap pixels preserve the canvas origin-clean state; closing
+or collecting a bitmap returns its allowance. Explicit resize requests are
+honored, but bitmaps are never silently shrunk. The ordinary canvas size
+limits are unchanged. `HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
 most 256 commands. Native batches admit 64 rectangles, 16 images, or 16
 path/text paint operations at once; excess work is flushed or refused without
 unbounded growth.
+
+Script-created `FontFace` objects can load a single bounded URL or byte source.
+Registering a loaded face in `document.fonts` makes it available to Canvas
+text. This path is limited to four decoded faces (256 KiB maximum per face); it
+does not install a CSS `@font-face` rule. URL loads enforce both `font-src`
+and Fetch's request policy, and currently do not follow HTTP redirects.
+Workers have an independent `self.fonts` collection, but do not load faces
+or render offscreen canvases through this path.
 
 The JavaScript RGBA backing and native presentation snapshot deliberately have
 separate ownership. Do not assume that drawing-only canvases consume only
@@ -460,7 +492,7 @@ Hard per-realm or per-submission limits are:
 |---|---:|
 | contexts | 2 |
 | buffer objects / retained bytes | 24 / 512 KiB total |
-| texture objects / retained pixel bytes | 8 / 416 KiB total |
+| texture objects / retained pixel bytes | 8 / 416 KiB normally; up to 4 MiB in the stencil software path, subject to page budget |
 | shader objects / source | 16 / 16 KiB each |
 | program objects | 8 |
 | vertex-array objects | 8 |

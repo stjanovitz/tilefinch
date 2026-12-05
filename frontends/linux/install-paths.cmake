@@ -1,0 +1,13 @@
+function(tilefinch_desktop_install_path output directory origin)
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_${directory}}")
+        set(path "${CMAKE_INSTALL_FULL_${directory}}")
+    else()
+        file(RELATIVE_PATH path "${CMAKE_INSTALL_FULL_BINDIR}"
+            "${CMAKE_INSTALL_FULL_${directory}}")
+        if(path STREQUAL "")
+            set(path ".")
+        endif()
+        string(PREPEND path "${origin}")
+    endif()
+    set("${output}" "${path}" PARENT_SCOPE)
+endfunction()

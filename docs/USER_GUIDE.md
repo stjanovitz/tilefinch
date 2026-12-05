@@ -94,6 +94,18 @@ the page keeps its zoom and the status line shows **PAGE ZOOM UNAVAILABLE**.
 Reader mode and Basic view are not zoomed; there the text-size row, named
 **Extracted text**, sizes their text.
 
+## PSP screen timeout
+
+**Menu → Settings → Device & storage → Screen timeout** controls when
+Tilefinch keeps the backlight on:
+
+- **Smart** (default): keep it on during video playback. Paused video,
+  audio-only playback, and browsing follow the system timer.
+- **Follow system:** always use the PSP's normal backlight timeout.
+- **Always on:** keep the backlight on while Tilefinch is running.
+
+This does not change the PSP's saved power settings or disable standby.
+
 ## Website fonts
 
 **Menu → Settings → Appearance → Website fonts** has three choices:
@@ -517,6 +529,11 @@ Besides the selected language, Tilefinch attaches up to two other installed
 packs when a page needs them.
 
 ## Games and page controls
+
+For games and pages that expect a keyboard, turn on **Menu → Settings →
+Browsing & input → Arrow keys**. The D-pad sends arrow keys to the page
+first. If the page doesn't handle the key, the browser moves focus as usual.
+This is off by default and doesn't change native menus or video controls.
 
 For a Canvas game, hold **Start + Select** together until **Page controls
 on** appears. The D-pad, analog stick, face buttons, shoulder buttons, Start,

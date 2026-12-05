@@ -252,10 +252,12 @@ static int test_committed_tab_restore_boundaries(void)
     CHECK(browser_tabs_count(tabs) == 2 && browser_tabs_active_index(tabs) == 1
         && browser_tabs_tab(tabs, 0)->history_count == 2
         && !strcmp(browser_tabs_tab(tabs, 0)->history[0].url, first)
-        && !strcmp(browser_tabs_active(tabs)->history[0].url, redirected));
+        && !strcmp(browser_tabs_active(tabs)->history[0].url, second));
     CHECK(browser_engine_frontend_snapshot(engine, &view)
           && view.navigation->history_count == 1
-          && !strcmp(navigation_current(view.navigation)->url, redirected));
+          && !strcmp(navigation_current(view.navigation)->url, second)
+          && !strcmp(navigation_entry_effective_url(navigation_current(view.navigation)),
+                     redirected));
     CHECK(unlink(session) == 0);
     browser_tabs_destroy(tabs);
     CHECK(browser_engine_shutdown(engine) && budget->current == 0);
@@ -880,6 +882,137 @@ static int test_recovered_history_keeps_an_entry(void)
     return 0;
 }
 
+static int test_basic_tab_restores_its_own_view(void)
+{
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    config.memory_limit = 8u * 1024u * 1024u;
+    config.javascript.enabled = config.resources.enabled = config.fonts.enabled = false;
+    BrowserEngine *engine = browser_engine_create(&config, NULL, 0);
+    CHECK(engine != NULL);
+    static const char url[] = "https://tabs.example/basic";
+    static const char other_url[] = "https://tabs.example/other";
+    static const char redirect_url[] = "https://tabs.example/redirect";
+    static const char other[] = "<title>Other tab</title><p>Other page</p>";
+    static const char opening[] = "<!doctype html><main><h1>Article</h1>"
+        "<p>A readable article with an ordinary search form and a related link.</p>"
+        "<form role=search action='/search'><input id=note type=search name=q value=original></form>";
+    char html[4096];
+    size_t bytes = sizeof(opening) - 1u;
+    memcpy(html, opening, bytes);
+    for (size_t p = 0; p < 28u; p++) {
+        static const char paragraph[] = "<p>One more paragraph on this article.</p>";
+        memcpy(html + bytes, paragraph, sizeof(paragraph) - 1u);
+        bytes += sizeof(paragraph) - 1u;
+    }
+    static const char ending[] = "<a id=chapter href='/next'>Next chapter</a></main>";
+    memcpy(html + bytes, ending, sizeof(ending));
+    bytes += sizeof(ending) - 1u;
+    CHECK(browser_engine_commit_html(engine, url, html, bytes, true));
+    char css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
+    CHECK(site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
+          css, sizeof(css), adapter, sizeof(adapter))
+          && browser_engine_prepare_basic_view(engine, NULL)
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine));
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    const LayoutDocument *layout = &navigation->page.layout;
+    size_t input = 0;
+    while (input < layout->control_count
+          && !document_node_is_tag(layout->controls[input].node, LXB_TAG_INPUT)) input++;
+    CHECK(input < layout->control_count
+          && browser_engine_focus_node(engine, layout->controls[input].node)
+          && browser_engine_replace_text(engine, "retained", 8u)
+          && layout->link_count > 0u
+          && browser_engine_focus_node(engine, layout->links[0].node));
+    int saved_scroll = navigation_current(navigation)->scroll_y;
+    CHECK(saved_scroll > 0);
+    Budget *budget = browser_engine_budget(engine);
+    BrowserTabs *tabs = browser_tabs_create(budget, navigation);
+    CHECK(tabs != NULL);
+    PspTabTransition transition = {0};
+    char target[NAVIGATION_URL_LIMIT];
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_NEW_TAB, 0,
+          other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, target, other, sizeof(other) - 1u, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL));
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 0,
+          other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, target, html, bytes, false)
+          && !navigation->page.basic_presentation
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL));
+    CHECK(navigation->page.basic_presentation);
+    BrowserFrontendSnapshot snapshot;
+    CHECK(browser_engine_frontend_snapshot(engine, &snapshot)
+          && navigation_current(navigation)->scroll_y == saved_scroll
+          && snapshot.controller->focus_kind == CONTROLLER_FOCUS_LINK
+          && !strcmp(layout->links[snapshot.controller->focus_index].url, "/next"));
+    CHECK(input < layout->control_count
+          && browser_engine_focus_node(engine, layout->controls[input].node));
+    char value[32];
+    CHECK(browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "retained"));
+    CHECK(browser_engine_focus_node(engine, layout->links[0].node)
+          && browser_engine_history_restore_scroll(engine, saved_scroll));
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 1,
+          other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, target, other, sizeof(other) - 1u, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL));
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 0,
+          other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, redirect_url, html, bytes, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL)
+          && !navigation->page.basic_presentation
+          && focus_control_id(engine, "note")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "original"));
+    /* Leave the changed landing in the history and reload both tabs.
+       Back in this tab must still request the original address and resume
+       its saved Basic article, focus, viewport and private draft. */
+    CHECK(browser_engine_commit_html(engine, other_url, other, sizeof(other) - 1u, true));
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 1,
+        other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD);
+    CHECK(browser_engine_commit_html(engine, target, other, sizeof(other) - 1u, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL));
+    CHECK(psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 0,
+        other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD);
+    CHECK(browser_engine_commit_html(engine, target, other, sizeof(other) - 1u, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL));
+    CHECK(go_back(engine, url, html));
+    CHECK(navigation->page.basic_presentation);
+    CHECK(browser_engine_frontend_snapshot(engine, &snapshot)
+          && snapshot.controller->focus_kind == CONTROLLER_FOCUS_LINK);
+    CHECK(navigation_current(navigation)->scroll_y == saved_scroll);
+    CHECK(focus_control_id(engine, READER_EXTRACTED_ANCHOR_PREFIX "note")
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && !strcmp(value, "retained"));
+    CHECK(browser_engine_commit_html(engine, redirect_url, html, bytes, true));
+    /* A Basic tab with no edits has no allocated control records. It still
+       owns its focused link and the viewport of the extracted article. */
+    CHECK(browser_engine_prepare_basic_view(engine, NULL)
+          && browser_engine_apply_basic_presentation(engine, css, strlen(css))
+          && browser_engine_activate_basic_view(engine)
+          && layout->link_count > 0u
+          && browser_engine_focus_node(engine, layout->links[0].node));
+    saved_scroll = navigation_current(navigation)->scroll_y;
+    CHECK(saved_scroll > 0
+          && psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 1,
+             other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, target, other, sizeof(other) - 1u, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL)
+          && psp_tabs_request(tabs, engine, true, PSP_UI_ACTION_SWITCH_TAB, 0,
+             other_url, NULL, &transition, target) == PSP_TAB_REQUEST_LOAD
+          && browser_engine_commit_html(engine, target, html, bytes, false)
+          && psp_tabs_finish(tabs, engine, &transition, true, false, NULL)
+          && browser_engine_frontend_snapshot(engine, &snapshot)
+          && snapshot.controller->focus_kind == CONTROLLER_FOCUS_LINK
+          && navigation_current(navigation)->scroll_y == saved_scroll);
+    browser_tabs_destroy(tabs);
+    CHECK(browser_engine_shutdown(engine) && budget->current == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--selection-only"))
@@ -892,6 +1025,8 @@ int main(int argc, char **argv)
         return test_script_filled_field_is_not_a_draft();
     if (argc == 2 && !strcmp(argv[1], "--draft-slots-only"))
         return test_user_drafts_take_history_slots_first();
+    if (argc == 2 && !strcmp(argv[1], "--basic-only"))
+        return test_basic_tab_restores_its_own_view();
     if (test_native_surface_capture() || test_retained_tab_selection_and_failure()
         || test_session_storage_follows_tab_identity()
         || test_committed_tab_restore_boundaries()
@@ -899,7 +1034,8 @@ int main(int argc, char **argv)
         || test_script_filled_field_is_not_a_draft()
         || test_user_drafts_take_history_slots_first()
         || test_tab_refusals_precede_the_draft_question()
-        || test_recovered_history_keeps_an_entry()) return 1;
+        || test_recovered_history_keeps_an_entry()
+        || test_basic_tab_restores_its_own_view()) return 1;
     puts("tab lifecycle tests passed");
     return 0;
 }

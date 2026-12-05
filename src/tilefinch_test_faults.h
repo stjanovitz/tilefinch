@@ -27,6 +27,7 @@ typedef struct {
     unsigned audio_slot_allocation_fail_at;
     unsigned audio_slot_install_fail_at;
     unsigned audio_slot_publish_fail_at;
+    bool refuse_next_audio_mixer_scratch;
     /* Run the host watchdog on a virtual clock: when nonzero, each poll of
        an entry (the VM's interrupt and each callback checkpoint) moves the
        entry's time on by this many milliseconds, from the moment it was
@@ -183,6 +184,7 @@ typedef struct {
     /* Host work observation: translucent blend plans the retained canvas
        overlay builds (one per overlay change). Reset by the test. */
     unsigned canvas_overlay_blend_plans;
+    unsigned canvas_linear_rows;
     /* While nonzero, fill every new budget_malloc payload with this byte,
        as reused heap memory would hold, so a field read before it is
        written gives the same wrong value on every run. budget_calloc still
