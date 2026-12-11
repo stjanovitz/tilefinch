@@ -1,8 +1,23 @@
-#include "tilefinch/update.h"
+#include "update_manifest_internal.h"
 
 #include <string.h>
 
 #include "tilefinch/sha256.h"
+
+#include "update_legacy_stable.inc"
+
+static bool legacy_stable_envelope(const uint8_t *bytes, size_t length)
+{
+    TilefinchSha256 hash;
+    uint8_t digest[32];
+    tilefinch_sha256_init(&hash);
+    if (!tilefinch_sha256_update(&hash, bytes, length)
+        || !tilefinch_sha256_final(&hash, digest)) return false;
+    for (size_t i = 0; i < sizeof(update_legacy_stable) / sizeof(update_legacy_stable[0]); i++)
+        if (memcmp(update_legacy_stable[i], digest, sizeof(digest)) == 0)
+            return true;
+    return false;
+}
 
 typedef struct {
     const uint8_t *bytes;
@@ -218,6 +233,42 @@ static bool inert_utf8(const uint8_t *bytes, size_t length)
     return true;
 }
 
+static bool parse_browser_target(TilefinchUpdateManifest *manifest)
+{
+    static const char prefix[] = "Update target ";
+    static const struct {
+        const char *name;
+        TilefinchUpdateTarget target;
+    } targets[] = {
+        {"stable", TILEFINCH_UPDATE_TARGET_STABLE},
+        {"beta", TILEFINCH_UPDATE_TARGET_BETA},
+        {"developer", TILEFINCH_UPDATE_TARGET_DEVELOPER}
+    };
+    /* Absence is distinct from a present but invalid target. Only the
+       verifier can authorize an absent target as a grandfathered release. */
+    if (manifest->notes_length < sizeof(prefix) - 1u
+        || memcmp(manifest->notes, prefix, sizeof(prefix) - 1u) != 0)
+        return true;
+    for (size_t index = 0; index < sizeof(targets) / sizeof(targets[0]); index++) {
+        size_t name_length = strlen(targets[index].name);
+        size_t field_length = sizeof(prefix) - 1u + name_length + 2u;
+        if (manifest->notes_length < field_length
+            || memcmp(manifest->notes + sizeof(prefix) - 1u,
+                      targets[index].name, name_length) != 0
+            || manifest->notes[field_length - 2u] != ';'
+            || manifest->notes[field_length - 1u] != ' ') {
+            continue;
+        }
+        manifest->target = targets[index].target;
+        memmove(manifest->notes, manifest->notes + field_length,
+                manifest->notes_length - field_length);
+        manifest->notes_length -= field_length;
+        manifest->notes[manifest->notes_length] = '\0';
+        return true;
+    }
+    return false;
+}
+
 static TilefinchUpdateStatus parse_manifest(
     const uint8_t *bytes, size_t length, uint16_t expected_package_format,
     TilefinchUpdateManifest *manifest)
@@ -309,6 +360,12 @@ static TilefinchUpdateStatus parse_manifest(
             parsed.notes[parsed.notes_length] = '\0';
         }
     }
+    /* Keeping this field inside signed notes preserves protocol-1 readers.
+       Missing roles are dealt with by the consuming authorization path. */
+    if (package_format == TILEFINCH_UPDATE_PACKAGE_TFUP
+        && !parse_browser_target(&parsed)) {
+        return TILEFINCH_UPDATE_WRONG_TARGET;
+    }
     if (cursor.at != cursor.length) return TILEFINCH_UPDATE_TRAILING_BYTES;
     *manifest = parsed;
     return TILEFINCH_UPDATE_OK;
@@ -397,11 +454,16 @@ static TilefinchUpdateStatus verify_envelope_kind(
     const TilefinchUpdateVerifyOptions *options,
     TilefinchUpdateVerifiedEnvelope *verified,
     const uint8_t magic[8], const char *domain,
-    uint16_t package_format)
+    uint16_t package_format, bool legacy_stage)
 {
     if (bytes == NULL || options == NULL || verified == NULL
         || options->embedded_root == NULL
-        || options->crypto.verify == NULL) {
+        || options->crypto.verify == NULL
+        || (package_format == TILEFINCH_UPDATE_PACKAGE_TFUP && !legacy_stage
+            && options->expected_target != TILEFINCH_UPDATE_TARGET_STABLE
+            && options->expected_target != TILEFINCH_UPDATE_TARGET_BETA)
+        || (package_format != TILEFINCH_UPDATE_PACKAGE_TFUP
+            && options->expected_target != TILEFINCH_UPDATE_TARGET_NONE)) {
         return TILEFINCH_UPDATE_INVALID_ARGUMENT;
     }
     if (length > TILEFINCH_UPDATE_MAX_ENVELOPE_BYTES)
@@ -456,6 +518,18 @@ static TilefinchUpdateStatus verify_envelope_kind(
        unsigned Developer candidate without changing the on-disk schema. */
     if (manifest.release_sequence == TILEFINCH_UPDATE_DEVELOPER_SEQUENCE)
         return TILEFINCH_UPDATE_LIMIT;
+    if (package_format == TILEFINCH_UPDATE_PACKAGE_TFUP) {
+        if (manifest.target == TILEFINCH_UPDATE_TARGET_DEVELOPER)
+            return TILEFINCH_UPDATE_WRONG_TARGET;
+        if (!legacy_stage) {
+            if (manifest.target == TILEFINCH_UPDATE_TARGET_NONE
+                && options->expected_target == TILEFINCH_UPDATE_TARGET_STABLE
+                && legacy_stable_envelope(bytes, length))
+                manifest.target = TILEFINCH_UPDATE_TARGET_STABLE;
+            if (manifest.target != options->expected_target)
+                return TILEFINCH_UPDATE_WRONG_TARGET;
+        }
+    }
     if (options->expected_tag != NULL
         && strcmp(manifest.tag, options->expected_tag) != 0)
         return TILEFINCH_UPDATE_BAD_STRING;
@@ -499,7 +573,18 @@ TilefinchUpdateStatus tilefinch_update_verify_envelope(
     };
     return verify_envelope_kind(
         bytes, length, options, verified, magic,
-        "tilefinch:update-manifest:v1", TILEFINCH_UPDATE_PACKAGE_TFUP);
+        "tilefinch:update-manifest:v1", TILEFINCH_UPDATE_PACKAGE_TFUP, false);
+}
+
+TilefinchUpdateStatus tilefinch_update_verify_staged_envelope(
+    const uint8_t *bytes, size_t length,
+    const TilefinchUpdateVerifyOptions *options,
+    TilefinchUpdateVerifiedEnvelope *verified)
+{
+    static const uint8_t magic[8] = {'T', 'F', 'U', 'M', 'v', '1', 0, 0};
+    return verify_envelope_kind(
+        bytes, length, options, verified, magic,
+        "tilefinch:update-manifest:v1", TILEFINCH_UPDATE_PACKAGE_TFUP, true);
 }
 
 TilefinchUpdateStatus tilefinch_update_verify_voice_envelope(
@@ -513,7 +598,7 @@ TilefinchUpdateStatus tilefinch_update_verify_voice_envelope(
     return verify_envelope_kind(
         bytes, length, options, verified, magic,
         "tilefinch:voice-component-manifest:v1",
-        TILEFINCH_UPDATE_PACKAGE_VOICE);
+        TILEFINCH_UPDATE_PACKAGE_VOICE, false);
 }
 
 TilefinchUpdateStatus tilefinch_update_verify_glyph_envelope(
@@ -527,12 +612,12 @@ TilefinchUpdateStatus tilefinch_update_verify_glyph_envelope(
     return verify_envelope_kind(
         bytes, length, options, verified, magic,
         "tilefinch:glyph-component-manifest:v1",
-        TILEFINCH_UPDATE_PACKAGE_GLYPH);
+        TILEFINCH_UPDATE_PACKAGE_GLYPH, false);
 }
 
-TilefinchUpdateStatus tilefinch_update_parse_developer_envelope(
+static TilefinchUpdateStatus parse_developer_envelope(
     const uint8_t *bytes, size_t length, uint16_t launcher_protocol,
-    TilefinchUpdateVerifiedEnvelope *verified)
+    TilefinchUpdateVerifiedEnvelope *verified, bool legacy_stage)
 {
     static const uint8_t magic[8] = {
         'T', 'F', 'U', 'M', 'v', '1', 0, 0
@@ -570,6 +655,9 @@ TilefinchUpdateStatus tilefinch_update_parse_developer_envelope(
         manifest_bytes, manifest_length, TILEFINCH_UPDATE_PACKAGE_TFUP,
         &parsed.manifest);
     if (status != TILEFINCH_UPDATE_OK) return status;
+    if (parsed.manifest.target != TILEFINCH_UPDATE_TARGET_DEVELOPER
+        && !(legacy_stage && parsed.manifest.target == TILEFINCH_UPDATE_TARGET_NONE))
+        return TILEFINCH_UPDATE_WRONG_TARGET;
     if (parsed.manifest.minimum_launcher_protocol > launcher_protocol)
         return TILEFINCH_UPDATE_LAUNCHER_TOO_OLD;
     if (!update_digest(
@@ -581,6 +669,20 @@ TilefinchUpdateStatus tilefinch_update_parse_developer_envelope(
     return TILEFINCH_UPDATE_OK;
 }
 
+TilefinchUpdateStatus tilefinch_update_parse_developer_envelope(
+    const uint8_t *bytes, size_t length, uint16_t launcher_protocol,
+    TilefinchUpdateVerifiedEnvelope *verified)
+{
+    return parse_developer_envelope(bytes, length, launcher_protocol, verified, false);
+}
+
+TilefinchUpdateStatus tilefinch_update_parse_staged_developer_envelope(
+    const uint8_t *bytes, size_t length, uint16_t launcher_protocol,
+    TilefinchUpdateVerifiedEnvelope *verified)
+{
+    return parse_developer_envelope(bytes, length, launcher_protocol, verified, true);
+}
+
 const char *tilefinch_update_status_name(TilefinchUpdateStatus status)
 {
     static const char *const names[] = {
@@ -588,8 +690,9 @@ const char *tilefinch_update_status_name(TilefinchUpdateStatus status)
         "unsupported-schema", "limit", "trailing-bytes", "bad-string",
         "bad-key", "duplicate-key", "bad-signature", "threshold",
         "root-chain", "expired", "clock-unavailable", "wrong-platform",
-        "launcher-too-old", "downgrade", "equivocation", "package-mismatch",
-        "bad-path", "duplicate-path", "io", "no-space", "cancelled"
+        "wrong-target", "launcher-too-old", "downgrade", "equivocation",
+        "package-mismatch", "bad-path", "duplicate-path", "io", "no-space",
+        "cancelled"
     };
     return (unsigned) status < sizeof(names) / sizeof(names[0])
         ? names[status] : "unknown";

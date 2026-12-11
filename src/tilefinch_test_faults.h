@@ -13,6 +13,7 @@
 #ifndef __PSP__
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
     TILEFINCH_REPLACE_NO_PROCESS_CUT,
@@ -220,6 +221,8 @@ typedef struct {
         bool cookie_present;
         /* The request's Cookie header, cut to fit. */
         char cookie[192];
+        /* Replay-only fingerprint of a channel header, never its value. */
+        uint64_t youtube_page_id_hash;
         unsigned fetch_site; /* 0 unknown, 1 none, 2 origin, 3 site, 4 cross-site. */
     } replayed_requests[16];
     unsigned replayed_request_count;

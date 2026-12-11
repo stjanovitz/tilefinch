@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" width="900" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Tilefinch controls on a PSP-3000</title>
+  <desc id="desc">Outline of a handheld seen from the front with callouts: L pages up, R pages down, the D-pad moves focus, the analog stick moves the cursor and scrolls at the edges, Triangle shows or hides the browser chrome, Circle goes back or cancels a load, Cross activates or clicks, Square reloads, Select opens the menu and Start opens the address and search bar.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .name { font-size: 14px; font-weight: 600; }
+    .act { font-size: 12.5px; fill: #424a53; }
+    .lead { fill: none; stroke: #57606a; stroke-width: 1.2; }
+    .dot { fill: #57606a; }
+    .part { fill: #eaeef2; stroke: #1f2328; stroke-width: 1.6; }
+    .btn { fill: #ffffff; stroke: #1f2328; stroke-width: 1.6; }
+    .sym { fill: none; stroke: #1f2328; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+
+  <!-- Light card so the drawing stays readable on dark pages -->
+  <rect x="1" y="1" width="898" height="418" rx="18" fill="#f6f8fa" stroke="#d0d7de" stroke-width="2"/>
+  <text x="450" y="34" text-anchor="middle" class="name" style="font-size:16px">Tilefinch controls</text>
+
+  <!-- Shoulder buttons -->
+  <path d="M262.1 147.1 A96 96 0 0 1 321.6 119.4" fill="none" stroke="#1f2328" stroke-width="7" stroke-linecap="round"/>
+  <path d="M578.4 119.4 A96 96 0 0 1 637.9 147.1" fill="none" stroke="#1f2328" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- Body and screen -->
+  <rect x="240" y="125" width="420" height="180" rx="90" fill="#ffffff" stroke="#1f2328" stroke-width="2"/>
+  <rect x="352" y="160" width="196" height="111" rx="4" fill="#2f3742" stroke="#1f2328" stroke-width="1.6"/>
+
+  <!-- D-pad -->
+  <path class="part" d="M293 158 h14 v15 h15 v14 h-15 v15 h-14 v-15 h-15 v-14 h15 z"/>
+
+  <!-- Analog stick -->
+  <circle class="part" cx="292" cy="258" r="15"/>
+  <circle cx="292" cy="258" r="8" fill="#c9d1d9" stroke="#1f2328" stroke-width="1.2"/>
+
+  <!-- Face buttons: Triangle, Circle, Cross, Square -->
+  <circle class="btn" cx="602" cy="164" r="10"/>
+  <path class="sym" d="M602 158.5 L607.5 168 L596.5 168 Z"/>
+  <circle class="btn" cx="628" cy="190" r="10"/>
+  <circle class="sym" cx="628" cy="190" r="5"/>
+  <circle class="btn" cx="602" cy="216" r="10"/>
+  <path class="sym" d="M597.5 211.5 L606.5 220.5 M606.5 211.5 L597.5 220.5"/>
+  <circle class="btn" cx="576" cy="190" r="10"/>
+  <rect class="sym" x="571.5" y="185.5" width="9" height="9"/>
+
+  <!-- Select and Start -->
+  <rect class="part" x="490" y="285" width="20" height="8" rx="4"/>
+  <rect class="part" x="522" y="285" width="20" height="8" rx="4"/>
+
+  <!-- Left callouts -->
+  <polyline class="lead" points="282,128 252,74 232,74"/>
+  <circle class="dot" cx="282" cy="128" r="2.5"/>
+  <text x="222" y="70" text-anchor="end" class="name">L</text>
+  <text x="222" y="88" text-anchor="end" class="act">Page up</text>
+
+  <polyline class="lead" points="278,180 232,180"/>
+  <circle class="dot" cx="278" cy="180" r="2.5"/>
+  <text x="222" y="176" text-anchor="end" class="name">D-pad</text>
+  <text x="222" y="194" text-anchor="end" class="act">Move focus between</text>
+  <text x="222" y="210" text-anchor="end" class="act">links and controls</text>
+
+  <polyline class="lead" points="277,258 232,258"/>
+  <circle class="dot" cx="277" cy="258" r="2.5"/>
+  <text x="222" y="254" text-anchor="end" class="name">Analog stick</text>
+  <text x="222" y="272" text-anchor="end" class="act">Move the cursor; hold at</text>
+  <text x="222" y="288" text-anchor="end" class="act">the top or bottom to scroll</text>
+
+  <polyline class="lead" points="500,293 500,345 232,345"/>
+  <circle class="dot" cx="500" cy="293" r="2.5"/>
+  <text x="222" y="341" text-anchor="end" class="name">Select</text>
+  <text x="222" y="359" text-anchor="end" class="act">Menu</text>
+
+  <polyline class="lead" points="532,293 532,385 232,385"/>
+  <circle class="dot" cx="532" cy="293" r="2.5"/>
+  <text x="222" y="381" text-anchor="end" class="name">Start</text>
+  <text x="222" y="399" text-anchor="end" class="act">Address and search bar</text>
+
+  <!-- Right callouts -->
+  <polyline class="lead" points="618,128 648,70 668,70"/>
+  <circle class="dot" cx="618" cy="128" r="2.5"/>
+  <text x="678" y="70" class="name">R</text>
+  <text x="678" y="88" class="act">Page down</text>
+
+  <polyline class="lead" points="612,164 650,164 668,128"/>
+  <circle class="dot" cx="612" cy="164" r="2.5"/>
+  <text x="678" y="128" class="name">Triangle</text>
+  <text x="678" y="146" class="act">Show or hide the</text>
+  <text x="678" y="162" class="act">browser chrome</text>
+
+  <polyline class="lead" points="638,190 668,191"/>
+  <circle class="dot" cx="638" cy="190" r="2.5"/>
+  <text x="678" y="195" class="name">Circle</text>
+  <text x="678" y="213" class="act">Back, or cancel a load</text>
+
+  <polyline class="lead" points="612,216 645,216 668,246"/>
+  <circle class="dot" cx="612" cy="216" r="2.5"/>
+  <text x="678" y="250" class="name">Cross</text>
+  <text x="678" y="268" class="act">Activate the focused item,</text>
+  <text x="678" y="284" class="act">or click under the cursor</text>
+
+  <polyline class="lead" points="576,200 576,322 668,322"/>
+  <circle class="dot" cx="576" cy="200" r="2.5"/>
+  <text x="678" y="326" class="name">Square</text>
+  <text x="678" y="344" class="act">Reload</text>
+</svg>

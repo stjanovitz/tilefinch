@@ -193,6 +193,7 @@ typedef struct {
     const char *base_url;
     const char *document_url;
     const char *referrer_policy;
+    bool initiator_opaque;
     size_t maximum_count;
     size_t maximum_total_encoded_bytes;
     size_t maximum_single_encoded_bytes;
@@ -263,6 +264,18 @@ typedef struct {
     bool share_svg_rasters;
 } ImageLoadContext;
 
+static bool image_resources_bind_request_authority(
+    ImageResources *images, bool initiator_opaque)
+{
+    if (images == NULL) return false;
+    if (images->request_authority_bound) {
+        return images->initiator_opaque == initiator_opaque;
+    }
+    images->initiator_opaque = initiator_opaque;
+    images->request_authority_bound = true;
+    return true;
+}
+
 static bool image_count_exhausted(const ImageLoadContext *context)
 {
     const ExternalImageStats *stats = &context->images->stats;
@@ -271,8 +284,8 @@ static bool image_count_exhausted(const ImageLoadContext *context)
     return stats->attempted - exempt >= context->maximum_count;
 }
 
-static bool image_response_cross_origin(const char *document_url,
-                                        const char *response_url)
+static bool image_response_cross_origin(
+    const TilefinchResourceGrant *grant, const char *response_url)
 {
     TilefinchUrl response;
     if (response_url != NULL
@@ -283,8 +296,11 @@ static bool image_response_cross_origin(const char *document_url,
        network responses can carry cross-origin authenticated pixels. */
     if (response.scheme != TILEFINCH_URL_SCHEME_HTTP
         && response.scheme != TILEFINCH_URL_SCHEME_HTTPS) return false;
-    return document_url == NULL
-        || !tilefinch_url_same_origin(document_url, response_url);
+    /* The immutable response grant already incorporates opaque initiators,
+       redirects, CORS, and CORP. Never reconstruct origin-clean authority
+       from nominal URLs after that boundary has authorized the bytes. */
+    return grant == NULL || grant->destination != TILEFINCH_DESTINATION_IMAGE
+        || !grant->cors_validated;
 }
 
 struct ImagePriorityLoadJob {
@@ -318,7 +334,8 @@ static TilefinchRequestContext image_request_context(
         .method = "GET",
         .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
         .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
-        .destination = TILEFINCH_DESTINATION_IMAGE
+        .destination = TILEFINCH_DESTINATION_IMAGE,
+        .initiator_opaque = context != NULL && context->initiator_opaque
     };
 }
 
@@ -2079,8 +2096,10 @@ static const ImageResource *image_preview_svg_lender(
     return NULL;
 }
 
-static bool load_inline_svg_source(ImageLoadContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *style, const FetchResult *sprite)
+static bool load_inline_svg_source(
+    ImageLoadContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const FetchResult *sprite,
+    const TilefinchResourceGrant *sprite_grant)
 {
     ImageResources *images = context->images;
     size_t href_length = 0;
@@ -2127,7 +2146,7 @@ static bool load_inline_svg_source(ImageLoadContext *context, lxb_dom_node_t *no
         alias.node = node;
         alias.source_hash = source_hash;
         alias.cross_origin |= sprite != NULL && image_response_cross_origin(
-            context->document_url, sprite->effective_url);
+            sprite_grant, sprite->effective_url);
         alias.is_mask = false;
         alias.is_background = false;
         alias.pseudo = PSEUDO_NONE;
@@ -2139,7 +2158,7 @@ static bool load_inline_svg_source(ImageLoadContext *context, lxb_dom_node_t *no
     }
     ImageResource role = {.node = node, .source_hash = source_hash,
         .cross_origin = sprite != NULL && image_response_cross_origin(
-            context->document_url, sprite->effective_url)};
+            sprite_grant, sprite->effective_url)};
     int borrowed = image_refresh_borrow(context, &role, hash);
     if (borrowed != 0) {
         budget_free(context->budget, source.data);
@@ -2223,7 +2242,7 @@ static bool load_inline_svg_source(ImageLoadContext *context, lxb_dom_node_t *no
         .node = node, .url_hash = hash, .source_hash = source_hash, .pixels = pixels,
         .pixel_body = lent_body,
         .cross_origin = sprite != NULL && image_response_cross_origin(
-            context->document_url, sprite->effective_url),
+            sprite_grant, sprite->effective_url),
         .source_width = width, .source_height = height,
         .width = width, .height = height, .owns_pixels = true,
         .shared_svg_raster = lent_body != NULL
@@ -2273,7 +2292,7 @@ static bool load_inline_svg_source(ImageLoadContext *context, lxb_dom_node_t *no
 static bool load_inline_svg(ImageLoadContext *context, lxb_dom_node_t *node,
                             const ComputedStyle *style)
 {
-    return load_inline_svg_source(context, node, style, NULL);
+    return load_inline_svg_source(context, node, style, NULL, NULL);
 }
 
 /* One already-authorized response supplies every matching symbol, rather than
@@ -2281,7 +2300,8 @@ static bool load_inline_svg(ImageLoadContext *context, lxb_dom_node_t *node,
    first. Only small extracted symbols survive; the full sprite is not cached.
    Per-image/raster/page ceilings and teardown ownership remain authoritative. */
 static bool load_external_svg_siblings(ImageLoadContext *context,
-    lxb_dom_node_t *primary, const FetchResult *sprite)
+    lxb_dom_node_t *primary, const FetchResult *sprite,
+    const TilefinchResourceGrant *sprite_grant)
 {
     size_t primary_length = 0;
     const char *primary_href = inline_svg_external_use_href(primary, &primary_length);
@@ -2314,7 +2334,8 @@ static bool load_external_svg_siblings(ImageLoadContext *context,
             indexed = true;
         }
         context->external_svg_symbols = &index;
-        okay = load_inline_svg_source(context, node, NULL, sprite);
+        okay = load_inline_svg_source(
+            context, node, NULL, sprite, sprite_grant);
         context->external_svg_symbols = NULL;
         if (!okay) break;
     }
@@ -3220,7 +3241,7 @@ static ImageDecodedCacheResult image_adopt_decoded_cache(
         .height = decoded.height,
         .no_natural_size = decoded.no_natural_size,
         .cross_origin = image_response_cross_origin(
-            context->document_url,
+            cached->resource_grant_valid ? &cached->resource_grant : NULL,
             browser_cache_entry_response_url(cached)),
         .is_mask = primary.is_mask,
         .is_background = primary.is_background,
@@ -3846,7 +3867,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
                               .width = width,
                               .height = height,
                               .cross_origin = image_response_cross_origin(
-                                  context->document_url,
+                                  &resource_grant,
                                   fetched->effective_url),
                               .is_mask = primary.is_mask,
                               .is_background = primary.is_background,
@@ -4071,7 +4092,8 @@ static bool finish_image_fetch(ImageLoadContext *context,
             return false;
         }
     }
-    if (external_use && !load_external_svg_siblings(context, primary.node, fetched)) {
+    if (external_use && !load_external_svg_siblings(
+            context, primary.node, fetched, &resource_grant)) {
         fetch_result_destroy(fetched);
         return false;
     }
@@ -5708,6 +5730,9 @@ static bool images_load_external_impl(
         || maximum_single_encoded_bytes == 0 || maximum_decoded_bytes == 0
         || timeout_ms <= 0
         || !images_decode_worker_wait_cancelled(budget)) return false;
+    if (!images->request_authority_bound) {
+        (void) image_resources_bind_request_authority(images, false);
+    }
 #ifndef __PSP__
     if (tilefinch_test_faults()->refuse_next_image_load_setup) {
         tilefinch_test_faults()->refuse_next_image_load_setup = false;
@@ -5748,10 +5773,16 @@ static bool images_load_external_impl(
     if (images->budget == NULL) {
         ImageLayoutBoxes *boxes = images->layout_boxes;
         const ImageResources *preview_rasters = images->preview_rasters;
+        const char *top_level_url = images->top_level_url;
+        bool initiator_opaque = images->initiator_opaque;
+        bool request_authority_bound = images->request_authority_bound;
         memset(images, 0, sizeof(*images));
         images->budget = budget;
         images->layout_boxes = boxes;
         images->preview_rasters = preview_rasters;
+        images->top_level_url = top_level_url;
+        images->initiator_opaque = initiator_opaque;
+        images->request_authority_bound = request_authority_bound;
     } else if (images->budget != budget) {
         if (owns_scheduler) fetch_scheduler_destroy(scheduler);
         return false;
@@ -5775,6 +5806,7 @@ static bool images_load_external_impl(
         .base_url = base_url,
         .document_url = document_url,
         .referrer_policy = referrer_policy,
+        .initiator_opaque = images->initiator_opaque,
         .maximum_count = maximum_count,
         .maximum_total_encoded_bytes = maximum_total_encoded_bytes,
         .maximum_single_encoded_bytes = maximum_single_encoded_bytes,
@@ -5965,6 +5997,27 @@ bool images_load_external(const PocDocument *document, Stylesheet *stylesheet,
         maximum_decoded_bytes, timeout_ms, scheduler, session,
         NULL, NULL, 0, false, NULL, 0, NULL);
     if (images != NULL) images->priority_staged = false;
+    return loaded;
+}
+
+bool images_load_external_with_origin_context(
+    const PocDocument *document, Stylesheet *stylesheet,
+    ImageResources *images, Budget *budget, const char *base_url,
+    const char *document_url, const char *referrer_policy,
+    bool initiator_opaque, size_t maximum_count,
+    size_t maximum_total_encoded_bytes,
+    size_t maximum_single_encoded_bytes, size_t maximum_decoded_bytes,
+    long timeout_ms, FetchScheduler *scheduler, BrowserSession *session)
+{
+    if (!image_resources_bind_request_authority(
+            images, initiator_opaque)) return false;
+    bool loaded = images_load_external_impl(
+        document, stylesheet, images, NULL, 0, NULL, 0, true, false,
+        false, budget, base_url, document_url, referrer_policy, maximum_count,
+        maximum_total_encoded_bytes, maximum_single_encoded_bytes,
+        maximum_decoded_bytes, timeout_ms, scheduler, session,
+        NULL, NULL, 0, false, NULL, 0, NULL);
+    images->priority_staged = false;
     return loaded;
 }
 
@@ -6182,8 +6235,13 @@ bool images_rebuild_external_reusing_rasters(
 {
     if (images == NULL || budget == NULL
         || (images->budget != NULL && images->budget != budget)) return false;
-    ImageResources replacement = {.budget = budget,
-                                  .layout_boxes = images->layout_boxes};
+    ImageResources replacement = {
+        .budget = budget,
+        .layout_boxes = images->layout_boxes,
+        .top_level_url = images->top_level_url,
+        .initiator_opaque = images->initiator_opaque,
+        .request_authority_bound = images->request_authority_bound
+    };
     const ImageResources *lenders = images->count == 0 ? NULL : images;
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_SVG_REFRESH_REUSE") != NULL) lenders = NULL;
@@ -6809,7 +6867,10 @@ bool images_refresh_external_nodes_reusing_layout_styles(
     ImageResources replacement = {
         .budget = budget,
         .stats = images->stats,
-        .priority_staged = true
+        .priority_staged = true,
+        .top_level_url = images->top_level_url,
+        .initiator_opaque = images->initiator_opaque,
+        .request_authority_bound = images->request_authority_bound
     };
     memcpy(replacement.svg_limit_recalls, images->svg_limit_recalls,
            sizeof(replacement.svg_limit_recalls));
@@ -6982,6 +7043,7 @@ bool images_rasterize_inline_svgs(
         .base_url = "",
         .document_url = "",
         .referrer_policy = "",
+        .initiator_opaque = images->initiator_opaque,
         .maximum_count = MAX_IMAGE_FETCH_ATTEMPTS,
         .maximum_total_encoded_bytes = maximum_decoded_bytes,
         .maximum_single_encoded_bytes = maximum_decoded_bytes,
@@ -7116,6 +7178,9 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
         || timeout_ms <= 0 || scheduler == NULL || image_decode_busy()) {
         return NULL;
     }
+    if (!images->request_authority_bound) {
+        (void) image_resources_bind_request_authority(images, false);
+    }
     for (size_t at = 0; at < target_count; at++) {
         if (targets[at].node == NULL
             || (targets[at].kind != IMAGE_PRIORITY_KIND_DOCUMENT
@@ -7158,6 +7223,7 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
         .base_url = base_url,
         .document_url = document_url,
         .referrer_policy = referrer_policy,
+        .initiator_opaque = images->initiator_opaque,
         .maximum_count = maximum_count,
         .maximum_total_encoded_bytes = maximum_total_encoded_bytes,
         .maximum_single_encoded_bytes = maximum_single_encoded_bytes,

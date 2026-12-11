@@ -2879,6 +2879,14 @@ static bool trace_replay_response(Budget *budget, const char *method,
         faults->replayed_requests[slot].fetch_site = site == NULL ? 0u
             : !strcmp(site, "none") ? 1u : !strcmp(site, "same-origin") ? 2u
             : !strcmp(site, "same-site") ? 3u : !strcmp(site, "cross-site") ? 4u : 0u;
+        faults->replayed_requests[slot].youtube_page_id_hash = 0u;
+        const char *headers = request == NULL ? NULL : request->extra_headers;
+        const char *page_id = headers == NULL ? NULL : strstr(headers, "\nX-Goog-PageId: ");
+        if (page_id != NULL) {
+            page_id += sizeof("\nX-Goog-PageId: ") - 1u;
+            faults->replayed_requests[slot].youtube_page_id_hash = trace_hash_bytes(
+                UINT64_C(14695981039346656037), page_id, strcspn(page_id, "\r\n"));
+        }
     }
 #endif
     TraceReplayScratch *scratch = budget_malloc(budget, sizeof(*scratch));

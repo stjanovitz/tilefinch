@@ -998,6 +998,21 @@ static bool test_input_mapping_and_menu(void)
           && ui.experimental_options_selection == 0
           && ui.overlay_motion == 1u
           && intent.voice_component_probe_requested);
+    CHECK(!ui.youtube_channel_switching);
+    input.pressed = PSP_UI_BUTTON_UP;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.youtube_channel_switching
+          && intent.setting.id == PSP_UI_SETTING_YOUTUBE_CHANNEL_SWITCHING
+          && intent.setting.value.boolean);
+    intent = psp_ui_update(&ui, &input);
+    CHECK(!ui.youtube_channel_switching
+          && intent.setting.id == PSP_UI_SETTING_YOUTUBE_CHANNEL_SWITCHING
+          && !intent.setting.value.boolean);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.experimental_options_selection == 0u);
     psp_ui_set_voice_component(
         &ui, PSP_UI_VOICE_COMPONENT_NOT_INSTALLED, -1);
     input.pressed = PSP_UI_BUTTON_CONFIRM;
@@ -9250,18 +9265,25 @@ static bool test_boot_and_clock_refresh_keep_engine_value(void)
 
     /* Every engine half refuses: the profile and the chrome take the
        engine's values, quietly. Dark contradicts a light engine. */
+    size_t count;
+    const PspBoolSetting *settings = psp_bool_settings(&count);
+    unsigned refusals = 1u; /* Night mode plus the engine-backed rows. */
+    for (size_t i = 0; i < count; i++) refusals += settings[i].engine_set != NULL;
     browser_profile_set_youtube_compact_results(profile, false);
     browser_profile_set_youtube_topics(profile, false);
+    browser_profile_set_youtube_channel_switching(profile, true);
     browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = true;
-    CHECK(psp_engine_settings_boot(profile, NULL, &ui) == 4u);
+    CHECK(psp_engine_settings_boot(profile, NULL, &ui) == refusals);
     CHECK(browser_profile_youtube_compact_results(profile)
           && browser_profile_youtube_topics(profile)
           && ui.youtube_compact_results && ui.youtube_topics
           && browser_profile_youtube_channel_banners(profile)
           && ui.youtube_channel_banners
+          && !browser_profile_youtube_channel_switching(profile)
+          && !ui.youtube_channel_switching
           && browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_LIGHT
           && ui.color_mode == BROWSER_COLOR_MODE_LIGHT && !ui.page_dark
           && ui.status[0] == '\0' && ui.toast_frames == 0u);
@@ -9271,7 +9293,7 @@ static bool test_boot_and_clock_refresh_keep_engine_value(void)
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = true;
-    CHECK(psp_engine_settings_boot(profile, NULL, &ui) == 4u);
+    CHECK(psp_engine_settings_boot(profile, NULL, &ui) == refusals);
     CHECK(browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_AUTO
           && ui.color_mode == BROWSER_COLOR_MODE_AUTO && !ui.page_dark
           && ui.status[0] == '\0');

@@ -3374,6 +3374,162 @@ static bool test_cors_stylesheet_reuses_document_preload(void)
     return ok && clean;
 }
 
+/* A sandboxed direct child keeps its nominal URL for resolving and
+   referrers, but that URL must not become request or canvas authority. The
+   same-host style and image therefore emit cross-site metadata, bypass the
+   tuple-origin resource cache, and leave network pixels origin-unclean. */
+static bool test_opaque_origin_resource_authority(void)
+{
+    static const char document_url[] = "https://opaque.example/frame";
+    static const char top_level_url[] = "https://top.example/page";
+    static const char stylesheet_url[] = "https://opaque.example/frame.css";
+    static const char image_url[] = "https://opaque.example/private.svg";
+    static const char css[] = "#target{color:#123456}";
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>"
+        "<rect width='1' height='1' fill='#123456'/></svg>";
+    static const char html[] =
+        "<!doctype html><link rel=stylesheet href=/frame.css>"
+        "<body id=target><img src=/private.svg></body>";
+    static const char image_accept[] =
+#if defined(TILEFINCH_DISABLE_GIF)
+        "image/png,image/jpeg,image/webp,image/svg+xml,image/*;q=0.8,"
+        "*/*;q=0.5";
+#else
+        "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,"
+        "image/*;q=0.8,*/*;q=0.5";
+#endif
+    static const StylesheetReplayRecord replay[] = {
+        {
+            .url = stylesheet_url,
+            .body = css,
+            .effective_url = stylesheet_url,
+            .request_referer = document_url,
+            .request_sec_fetch_site = "cross-site",
+            .request_credential_origin = document_url,
+            .request_initiator_url = document_url,
+            .request_referrer_source = document_url,
+            .request_referrer_policy = "unsafe-url",
+            .response_cache_control = "max-age=3600",
+            .status = 200
+        },
+        {
+            .url = image_url,
+            .body = svg,
+            .effective_url = image_url,
+            .content_type = "image/svg+xml",
+            .request_accept = image_accept,
+            .request_sec_fetch_dest = "image",
+            .request_sec_fetch_mode = "no-cors",
+            .request_referer = document_url,
+            .request_sec_fetch_site = "cross-site",
+            .request_credential_origin = document_url,
+            .request_initiator_url = document_url,
+            .request_referrer_source = document_url,
+            .request_referrer_policy = "unsafe-url",
+            .response_cache_control = "max-age=3600",
+            .status = 200,
+            .request_send_low_client_hints = true
+        }
+    };
+    char replay_directory[128] = {0};
+    bool replay_written = write_stylesheet_replay(
+        replay_directory, replay, sizeof(replay) / sizeof(replay[0]));
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    BrowserSession session = {0};
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    StylesheetDocumentResources resources = {
+        .top_level_url = top_level_url
+    };
+    ImageResources images = {.top_level_url = top_level_url};
+    ExternalStylesheetStats stylesheet_stats = {0};
+    FetchTraceReplayStats replay_stats = {0};
+    bool replaying = false;
+    char replay_error[256] = {0};
+    bool ok = replay_written && installed
+        && browser_session_init(&session, &budget, 512u * 1024u)
+        && document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+        && stylesheet_build(&stylesheet, &budget, &document, 480);
+    if (ok) {
+        replaying = fetch_trace_replay_begin(
+            replay_directory, replay_error, sizeof(replay_error));
+        ok = replaying
+            && stylesheets_load_external_tracked_with_origin_context(
+                &document, &stylesheet, &budget, document_url, document_url,
+                "unsafe-url", true, 4, 4096, 4096, 1000, NULL, &session,
+                &resources, &stylesheet_stats)
+            && images_load_external_with_origin_context(
+                &document, &stylesheet, &images, &budget, document_url,
+                document_url, "unsafe-url", true, 4, 4096, 4096, 4096,
+                1000, NULL, &session)
+            && fetch_trace_replay_stats(&replay_stats);
+    }
+    lxb_dom_node_t *target = document.html == NULL ? NULL : find_element_id(
+        lxb_dom_interface_node(document.html), "target");
+    ComputedStyle style = target == NULL ? (ComputedStyle) {0}
+        : style_for_node(&stylesheet, target, NULL);
+    TilefinchRequestContext nominal_style = {
+        .target_url = stylesheet_url,
+        .initiator_url = document_url,
+        .top_level_url = top_level_url,
+        .method = "GET",
+        .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
+        .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
+        .destination = TILEFINCH_DESTINATION_STYLE
+    };
+    TilefinchRequestContext nominal_image = nominal_style;
+    nominal_image.target_url = image_url;
+    nominal_image.destination = TILEFINCH_DESTINATION_IMAGE;
+    const BrowserCacheEntry *cached = NULL;
+    bool no_nominal_cache = ok
+        && browser_session_cache_match_resource(
+               &session, stylesheet_url, &nominal_style,
+               tilefinch_platform_monotonic_time_ns(), &cached)
+               == BROWSER_CACHE_MISS
+        && cached == NULL
+        && browser_session_cache_match_resource(
+               &session, image_url, &nominal_image,
+               tilefinch_platform_monotonic_time_ns(), &cached)
+               == BROWSER_CACHE_MISS
+        && cached == NULL;
+    ok = no_nominal_cache
+        && resources.request_authority_bound && resources.initiator_opaque
+        && images.request_authority_bound && images.initiator_opaque
+        && stylesheet_stats.loaded == 1 && style.color == 0x123456
+        && images.stats.loaded == 1 && images.count == 1
+        && images.items[0].cross_origin
+        && replay_stats.request_count == 2
+        && replay_stats.matched_request_count == 2
+        && replay_stats.served_request_count == 2
+        && replay_stats.request_shape_mismatch_count == 0;
+    if (!ok) {
+        fprintf(stderr,
+                "opaque resources replay='%s' style=%zu/%06x image=%zu/%zu/"
+                "%d authority=%d/%d cache=%d requests=%zu/%zu mismatch=%zu\n",
+                replay_error, stylesheet_stats.loaded, (unsigned) style.color,
+                images.stats.loaded, images.count,
+                images.count == 0 ? 0 : images.items[0].cross_origin,
+                resources.initiator_opaque, images.initiator_opaque,
+                no_nominal_cache, replay_stats.request_count,
+                replay_stats.matched_request_count,
+                replay_stats.request_shape_mismatch_count);
+    }
+    if (replaying) fetch_trace_end();
+    images_destroy(&images);
+    stylesheet_document_resources_destroy(&resources);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    browser_session_destroy(&session);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    if (replay_written) remove_stylesheet_replay(
+        replay_directory, sizeof(replay) / sizeof(replay[0]));
+    return ok && clean;
+}
+
 static bool test_stylesheet_pressure_omits_optional_sheet(void)
 {
     static const char html[] =
@@ -5764,6 +5920,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_blocker_bypasses_fresh_cached_stylesheet);
     RUN_TEST(test_cors_stylesheet_uses_partitioned_resource_cache);
     RUN_TEST(test_cors_stylesheet_reuses_document_preload);
+    RUN_TEST(test_opaque_origin_resource_authority);
     RUN_TEST(test_stylesheet_pressure_omits_optional_sheet);
     RUN_TEST(test_pressure_partial_sheet_preserves_later_byte_quota);
     RUN_TEST(test_stylesheet_cost_estimate_bounds_parsed_cost);

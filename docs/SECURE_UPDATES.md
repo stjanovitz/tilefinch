@@ -44,8 +44,11 @@ build; neither reads a configurable URL. Every candidate is rejected unless
 its root chain replays from the embedded anchor and its manifest meets the
 release threshold, and the signed manifest is what authorizes the package's
 exact size and SHA-256, then every extracted file's exact path, size, offset
-and digest. A failure on the selected channel stays a failure: there is no
-fallback to another channel, and none to an unsigned path.
+and digest. New manifests name exactly one browser target. Verification
+requires it to equal the Stable or Beta role selected locally before the
+request. Previously published Stable envelopes have a bounded migration
+exception described below. A failure on the selected channel stays a
+failure: there is no fallback to another channel or to an unsigned path.
 
 **An older release requires an explicit local selection.** Ordinary update
 checks retain the monotonic sequence floor and reject downgrades. Selecting a
@@ -72,19 +75,29 @@ and never leaves the signed path.
 it before writing; an unusable value found in a hand-edited file is treated as
 absent -- logged, ignored, channel hidden -- and the browser boots normally.
 
-## Known limitation: channel separation is endpoint-only
+## Cryptographic channel separation
 
-Which channel a candidate belongs to is decided by the endpoint it came from,
-not by anything inside the signed metadata. Stable and Beta therefore differ
-only in the fixed URL each fetches, and a signed manifest is not itself bound
-to a channel. An actor able to publish a correctly signed release to the Beta
-endpoint could publish the same bytes at the Stable one, and the device could
-not tell the two apart from the metadata. This does not admit unsigned code
-or remotely selected downgrades -- signatures and the ordinary sequence and
-equivocation checks are unchanged -- and it does not touch Developer, whose
-payload is unsigned by construction and reachable only through the two local
-opt-ins above. Closing it needs a channel field in the signed manifest, a
-release-cut format change.
+New browser manifests carry a mandatory `stable`, `beta`, or `developer` target in
+their authenticated bytes. Stable and Beta clients compare that value with the
+locally selected channel after signature verification and before offering or
+downloading the package. Metadata copied between their distribution endpoints
+therefore fails with `wrong-target`, even when its release signature, expiry,
+sequence, and package digest are otherwise valid.
+
+The installer repeats the comparison at its handoff boundary and writes the
+locally selected target plus the signed manifest digest to the slot's `TARGET`
+marker. Before a trial, the launcher reads that marker as its expected role,
+re-verifies the signed manifest, and requires both values and the digest to
+match. Developer uses the same marker and exact-role check while retaining its
+explicitly unsigned trust policy. Optional components have independent
+manifest domains and do not use browser targets.
+
+Stable also accepts the exact, already-published v0.1.0–v0.1.57 envelopes
+that predate this field. Their public release asset SHA-256 digests are
+frozen in the browser. An entry supplies only the missing Stable role:
+the original signature, root, expiry, selected tag, and sequence checks
+still apply. Beta does not accept unbound metadata, and adding a newer
+asset or tag to GitHub does not extend the frozen list.
 
 ## Security objective
 
@@ -159,6 +172,9 @@ the chosen version named; checking it fetches
 `releases/download/v<version>/tilefinch-update-v1.tfum`. Old metadata must
 still be within its signed expiry window. An expired historical release is
 reported as expired rather than silently weakening freshness checks.
+Historical metadata must carry the signed `stable` target or match an
+exact envelope on the frozen Stable migration list. This does not renew
+expired releases or relax tag or signature checks.
 
 Installation remains an A/B trial. Shared profile data is not rolled back,
 and the newer slot remains the previous slot until the older build proves
@@ -422,6 +438,15 @@ notes_length:u16be
 notes_utf8[]              at most 512 bytes
 ```
 
+For browser package format 1, `notes_utf8` begins with bounded machine fields:
+`Decoder ABI N; rebuild if different. Update target ROLE; `, followed by the
+display notes. `ROLE` is exactly `stable`, `beta`, or `developer`; the parser
+removes both prefixes before display and rejects an unknown target. Encoding
+the field in the existing signed notes bytes keeps protocol-1 envelope
+parsing compatible. New downloaded browser metadata needs a target, apart from
+the exact Stable envelopes listed above. Voice and glyph component manifests
+do not carry this prefix.
+
 The signature digest is:
 
 ```text
@@ -609,7 +634,8 @@ the same path, signature check, free-space preflight and promotion as
 `slot.tfum` is not a TFUP payload: putting the envelope inside the package
 whose hash its own manifest signs would be circular. After package and
 per-file verification, the installer writes the already verified envelope as
-`slot.tfum`, then writes `READY` last.
+`slot.tfum`, writes the locally selected role and manifest digest as `TARGET`,
+then writes `READY` last.
 
 The canonical TFUP v1 wire layout is:
 
@@ -693,8 +719,9 @@ While slot A is active:
    retained package table to the installer; a standalone install re-verifies
    the complete package here.
 5. Extract into `slot-b.tmp`, verifying every allowed file.
-6. Write `slot.tfum`, the package table, an unsigned `DEVELOPER` marker when
-   applicable, and a manifest-hash `READY` marker last.
+6. Write `slot.tfum`, the package table, a target-and-manifest-hash `TARGET`
+   marker, an unsigned `DEVELOPER` marker when applicable, and a manifest-hash
+   `READY` marker last.
 7. Synchronize the directory/device.
 8. If the journal labels B as the previous slot (or as an earlier staged
    candidate), first write a record that no longer names it.
@@ -752,8 +779,16 @@ generation; in particular the started-trial record, and with it the recovery
 screen after a hung trial, is only as durable as the driver makes it.
 
 Before first execution, the launcher independently verifies the pending slot's
-complete root chain, signed manifest, and files. It records that a trial is
-starting and then loads the slot. The browser marks itself healthy after
+complete root chain, signed manifest, target marker, and files. The role and
+manifest digest must match the installer-written marker. A slot staged by an
+older updater may have no `TARGET`. The launcher can still start or retry it
+only if its exact candidate sequence and package digest match the existing
+pending journal and all previous signature, expiry, `READY`, and file checks
+pass. For an older explicitly unsigned Developer trial, the journal must use
+the Developer sentinel and the `DEVELOPER` receipt must also match. A present
+but malformed or unreadable `TARGET` is not eligible for the fallback.
+It records that a trial is starting and then loads the slot. The
+browser marks itself healthy after
 stable chrome is presented and the main loop has either accepted one user
 input or remained responsive, presenting and heartbeating, for ten seconds.
 This keeps the vulnerable power-loss window modest without declaring health
@@ -852,7 +887,7 @@ python3 tools/tilefinch_update_tool.py pack \
 python3 tools/tilefinch_update_tool.py manifest \
   --package tilefinch-psp.tfup --root-version 1 --sequence 47 \
   --expires 2000000000 --version 1.2.3 --tag v1.2.3 \
-  --asset tilefinch-psp.tfup --decoder-abi 3 \
+  --asset tilefinch-psp.tfup --decoder-abi 3 --target stable \
   --notes release-notes.txt \
   --output manifest.tfum-body
 python3 tools/tilefinch_update_tool.py envelope \
@@ -863,10 +898,12 @@ python3 tools/tilefinch_update_tool.py envelope \
 `--notes` names a file whose bytes become the signed notes, not literal
 text. The notes are at most 512 inert UTF-8 bytes: the tool rejects any byte
 below 0x20 and 0x7F, so a newline fails, and for a browser manifest the limit
-includes the `Decoder ABI N; rebuild if different. ` prefix the tool adds.
+includes both the `Decoder ABI N; rebuild if different. ` and
+`Update target ROLE; ` prefixes the tool adds.
 
-For an unsigned contributor build, use the same bounded `pack` and `manifest`
-steps, then deliberately omit all key operations:
+For an unsigned contributor build, use the same bounded `pack` step and create
+the browser manifest with `--target developer`, then deliberately omit all key
+operations:
 
 ```sh
 python3 tools/tilefinch_update_tool.py developer-envelope \
@@ -899,7 +936,8 @@ selected Developer channel.
 
 `release-slot` contains only the signed slot allowlist, beginning with the
 browser `EBOOT.PBP`; it does not contain launcher, user data, `slot.tfum`,
-`slot.tfut`, or `READY`. The envelope command normalizes signatures to low-S.
+`slot.tfut`, `TARGET`, or `READY`. The envelope command normalizes signatures
+to low-S.
 For a rotated root, supply each ordered `--root-update` artifact. Upload the
 TFUP and fixed-name TFUM assets to the same immutable public GitHub release
 whose signed tag and asset names appear in the manifest.
@@ -940,9 +978,10 @@ which demonstrates that the remaining threshold can authorize the next root.
 
 Host fuzzing and fault injection must cover malformed lengths, overflow,
 duplicate threshold keys, invalid/high-S signatures, wrong platform, expired
-or stale sequences, same-sequence/different-hash metadata, cleartext and
-off-host redirects, truncated packages, malicious paths, ENOSPC at every
-write, and termination after every close, sync, rename, and state transition.
+or stale sequences, wrong or missing browser targets,
+same-sequence/different-hash metadata, cleartext and off-host redirects,
+truncated packages, malicious paths, ENOSPC at every write, and termination
+after every close, sync, rename, and state transition.
 It must also cover a missing/corrupt root-chain member, exceeding the root
 rotation cap, loss or corruption of launcher arguments, power-off before trial
 health, retrying a retained candidate, and proving that merely viewed metadata

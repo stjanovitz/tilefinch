@@ -513,11 +513,14 @@ int main(int argc, char **argv)
             || test_youtube_page_builder();
     if (argc == 2 && strcmp(argv[1], "--youtube-login-journey") == 0)
         return test_youtube_login_journey() || test_youtube_personalized_home()
+            || test_youtube_channel_picker()
             || test_youtube_rating_status_confirmation() || test_youtube_like_action()
             || test_youtube_like_canonical_link()
             || test_youtube_library_actions() || test_youtube_library_native_action();
     if (argc == 2 && strcmp(argv[1], "--youtube-watch-timestamps") == 0)
         return test_youtube_watch_timestamps();
+    if (argc == 2 && strcmp(argv[1], "--youtube-channel-picker") == 0)
+        return test_youtube_channel_picker();
     if (argc == 2 && strcmp(argv[1], "--youtube-navigation-journey") == 0)
         return test_youtube_header_refresh_keeps_recommendation_focus()
             || test_youtube_refresh_does_not_own_a_later_search_edit()
@@ -902,6 +905,7 @@ int main(int argc, char **argv)
     CHECK(test_settings_failure_policy_with_engine() == 0);
     CHECK(test_settings_boot_and_refresh_with_engine() == 0);
     CHECK(test_youtube_personalized_home() == 0);
+    CHECK(test_youtube_channel_picker() == 0);
     CHECK(test_youtube_resume_metadata() == 0);
     CHECK(test_youtube_recent_history() == 0);
     CHECK(test_youtube_rating_status_confirmation() == 0);

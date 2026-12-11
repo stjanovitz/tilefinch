@@ -1,4 +1,4 @@
-# Tilefinch Game Profile v1
+# Tilefinch Game Profile
 
 For web game developers. The Tilefinch Game Profile is the authoring contract
 for small web games that should run predictably on a Sony PSP. It is not a
@@ -7,11 +7,50 @@ standards subset Tilefinch can reliably provide, the hard ceilings enforced by
 the browser, and the patterns that preserve input latency on a 333 MHz, 32-bit
 machine.
 
-The machine-readable companion is
-[`tilefinch-game-profile-v1.json`](tilefinch-game-profile-v1.json). Its integer
-values are bytes, pixels, counts, or microseconds as named. Authors should use
-feature detection and queried WebGL limits at runtime; the JSON is for build
-tools, coding agents, and preflight checks, not page fingerprinting.
+## How to read this guide
+
+- **The current version is v1.2.** [Game Profile v1.2](#game-profile-v12)
+  lists what v1.2 adds to v1.1. The two subsections after it describe what
+  the current build adds beyond the v1.2 baseline, which a game should
+  feature-detect.
+- **[Game Profile v1.1](#game-profile-v11) is a frozen released text.** It
+  stays exactly as released, including its Web Audio contract, which v1.2
+  keeps. Read it for detail, not for what is new.
+- **The practical sections start at
+  [Quick-start recipe](#quick-start-recipe).** Then read the
+  [Reliable API subset](#reliable-api-subset) for the APIs and hard limits,
+  and [Performance recipes](#performance-recipes) for keeping input latency
+  low. The packaging, fallback and qualification sections finish the
+  contract.
+- **The JSON companions are machine-readable.**
+  [`tilefinch-game-profile-v1.2.json`](tilefinch-game-profile-v1.2.json)
+  describes the current version; the released
+  [`tilefinch-game-profile-v1.1.json`](tilefinch-game-profile-v1.1.json) and
+  [`tilefinch-game-profile-v1.json`](tilefinch-game-profile-v1.json) are
+  unchanged. Their integer values are bytes, pixels, counts, or microseconds
+  as named. Authors should use feature detection and queried WebGL limits at
+  runtime; the JSON is for build tools, coding agents, and preflight checks,
+  not page fingerprinting.
+
+## Contents
+
+- [Game Profile v1.2](#game-profile-v12), with the
+  [Web Audio](#web-audio-additions-after-the-v12-baseline) and
+  [canvas, WebGL and input](#canvas-webgl-and-input-additions-after-the-v12-baseline)
+  additions after it
+- [Game Profile v1.1](#game-profile-v11) (released text)
+- [What compatibility means](#what-compatibility-means)
+- [Quick-start recipe](#quick-start-recipe)
+- [Target and budgets](#target-and-budgets)
+- [Reliable API subset](#reliable-api-subset): [Canvas 2D](#canvas-2d),
+  [WebGL 1](#webgl-1),
+  [input, fullscreen, and visibility](#input-fullscreen-and-visibility),
+  [Web Audio](#web-audio), [storage](#storage)
+- [Lifecycle contract](#lifecycle-contract)
+- [Performance recipes](#performance-recipes)
+- [Offline packaging](#offline-packaging)
+- [Progressive fallback](#progressive-fallback)
+- [Qualification checklist](#qualification-checklist)
 
 ## Game Profile v1.2
 
@@ -66,6 +105,44 @@ v1.2 manifest still describes the baseline, including its immediate-only pan.
   It uses equal-power mono panning and stereo crossfeed, including after
   its automation settles. A single panner uses the same stereo crossfeed
   for static values, while immediate-only mono pan keeps the fast static path.
+
+### Canvas, WebGL and input additions after the v1.2 baseline
+
+Use feature detection for these too. The released v1.2 manifest still
+describes the baseline, in which stencil is outside the profile and the
+stencil setters are accepted with no effect.
+
+- **More canvas bitmaps.** Up to 16 live `ImageBitmap` objects and 4 MiB
+  across them, still at most 2 MiB per bitmap. A bitmap past the v1.2
+  guarantee of 8 bitmaps and 1 MiB, or one larger than an ordinary canvas
+  backing, must fit the page budget without borrowing its last 2 MiB;
+  otherwise `createImageBitmap()` rejects with `QuotaExceededError`.
+- **Software stencil context.** Requesting `{stencil: true}` from
+  `getContext("webgl", ...)` adds an 8-bit stencil plane to the default
+  framebuffer. That context draws with the bounded software rasterizer,
+  on the PSP too, so it suits modest canvases and scenes. It adds one byte
+  per drawing-buffer pixel and has no antialiasing or repeated-frame command
+  lists. In it, an explicit `alpha: true` also gives a transparent drawing
+  buffer. User-created framebuffer attachments are still unsupported.
+  Contexts that do not request stencil keep the ordinary path and its
+  limits.
+- **Textures in a stencil context.** A stencil context admits 128 live
+  texture objects instead of 8, textures up to 1024 pixels on a side
+  (`MAX_TEXTURE_SIZE` reports 1024), and up to 4 MiB of retained texture
+  pixels instead of 416 KiB, subject to heap availability and a 2 MiB
+  page-budget reserve. One native submission still takes at most eight
+  textures, and the drawing-buffer limit is unchanged.
+- **Arrow keys.** When the user turns on **Menu → Settings → Browsing &
+  input → Arrow keys**, each D-pad step outside Page controls sends a
+  trusted `keydown` for `ArrowUp`, `ArrowDown`, `ArrowLeft` or `ArrowRight`
+  to the focused element, or to `body` when nothing is focused, then a
+  `keyup` to whatever is focused after the `keydown`. Cancelling the
+  `keydown` keeps the browser from moving focus; otherwise focus moves as
+  usual. The setting is off by default and applies to every site, and a
+  page cannot turn it on. Do not rely on it: make the game playable with
+  the Gamepad API through Page controls
+  ([Input, fullscreen, and visibility](#input-fullscreen-and-visibility)),
+  with focusable menus before capture.
 
 ## Game Profile v1.1
 
@@ -455,10 +532,11 @@ stays zero while the other is still capped). A canvas that drew a
 cross-origin image keeps the same backing in native memory instead, under
 the same limits and QuickJS budget (see
 [SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer retains at
-most four native presentation snapshots and 1 MiB across them. Up to 16
-`ImageBitmap` objects may retain 4 MiB in aggregate, with a 2 MiB limit per
-origin-clean bitmap. Larger requests must fit the page budget without borrowing
-its last 2 MiB. Bitmap pixels preserve the canvas origin-clean state; closing
+most four native presentation snapshots and 1 MiB across them. The profile
+guarantees 8 live `ImageBitmap` objects and 1 MiB across them, and no bitmap
+may exceed 2 MiB; the current build allows more (see
+[canvas, WebGL and input additions](#canvas-webgl-and-input-additions-after-the-v12-baseline)).
+Bitmap pixels preserve the canvas origin-clean state; closing
 or collecting a bitmap returns its allowance. Explicit resize requests are
 honored, but bitmaps are never silently shrunk. The ordinary canvas size
 limits are unchanged. `HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
@@ -484,7 +562,8 @@ canvas-to-canvas readback in the frame loop.
 Tilefinch exposes WebGL 1 with a bounded fixed-function-compatible shader
 translator. The practical path is indexed triangles or small point/line work,
 vertex color or one 2D texture, and direct matrix transforms. The supported
-extensions are `ANGLE_instanced_arrays` and `OES_vertex_array_object`.
+extensions are `ANGLE_instanced_arrays` and `OES_vertex_array_object`, plus
+`EXT_blend_minmax` from v1.2.
 
 Hard per-realm or per-submission limits are:
 
@@ -492,13 +571,13 @@ Hard per-realm or per-submission limits are:
 |---|---:|
 | contexts | 2 |
 | buffer objects / retained bytes | 24 / 512 KiB total |
-| texture objects / retained pixel bytes | 8 / 416 KiB normally; up to 4 MiB in the stencil software path, subject to page budget |
+| texture objects / retained pixel bytes | 8 / 416 KiB total |
 | shader objects / source | 16 / 16 KiB each |
 | program objects | 8 |
 | vertex-array objects | 8 |
 | framebuffer / renderbuffer objects | 4 / 4 |
 | draws per native submission | 64 |
-| effective vertices per draw | 4,096 |
+| effective vertices per draw | 4,096 (larger draws are split since v1.2) |
 | instances per draw | 64 |
 | payload sources | 32 (24 buffers plus 8 textures) |
 | texture size | 512×512, still subject to retained-byte limits |
@@ -509,7 +588,10 @@ Hard per-realm or per-submission limits are:
 
 Shader loops, derivatives, `discard`, arbitrary fragment programs, mipmaps,
 stencil, general framebuffer attachments, and unrestricted blend/write-mask
-state are outside v1. New textures intentionally use `LINEAR` and
+state are outside v1. The current build's opt-in stencil context, with its
+larger texture allowance, is described in
+[canvas, WebGL and input additions](#canvas-webgl-and-input-additions-after-the-v12-baseline).
+New textures intentionally use `LINEAR` and
 `CLAMP_TO_EDGE`; query the context rather than assuming desktop WebGL defaults.
 Unsupported shader shapes and excess resources report ordinary WebGL failure
 or bounded context loss so the surrounding page can remain useful.

@@ -118,7 +118,8 @@ int main(void)
         .now_unix = proof_now,
         .clock_valid = true,
         .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
-        .installed_sequence_valid = false
+        .installed_sequence_valid = false,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE
     };
     TilefinchUpdateVerifiedEnvelope verified = {0};
     CHECK(tilefinch_update_verify_envelope(

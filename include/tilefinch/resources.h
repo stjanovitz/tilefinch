@@ -80,6 +80,11 @@ typedef struct {
     /* The top-level page's URL when this is a child frame's ledger, the
        site its requests' cookies are judged by; NULL: the document's own. */
     const char *top_level_url;
+    /* The document origin's type is authority, not something recoverable
+       from document_url. Once bound, every retained response and failure
+       in this ledger belongs to the same opaque or tuple-origin principal. */
+    bool initiator_opaque;
+    bool request_authority_bound;
     StylesheetDocumentResource items[STYLESHEET_DOCUMENT_RESOURCE_LIMIT];
     /* Completion belongs to the link, not just its shared response URL:
        media and integrity can admit one preload while refusing another. */
@@ -603,6 +608,10 @@ typedef struct ImageResources {
     /* As StylesheetDocumentResources' top_level_url, for a child frame's
        table. */
     const char *top_level_url;
+    /* Bound request authority for every network-backed surface in this
+       table. Opaque origins retain their nominal URL only for resolution. */
+    bool initiator_opaque;
+    bool request_authority_bound;
 } ImageResources;
 
 /* A layout's element boxes lent to image loading (tilefinch/layout.h). */
@@ -752,6 +761,16 @@ bool stylesheets_load_external_tracked_with_context(
     size_t maximum_total_bytes, size_t maximum_single_bytes,
     long timeout_ms, FetchScheduler *scheduler, BrowserSession *session,
     StylesheetDocumentResources *resources,
+    ExternalStylesheetStats *stats);
+/* The direct-child variant preserves a sandboxed document's unique opaque
+   origin while retaining its nominal URL for resolution and referrers. */
+bool stylesheets_load_external_tracked_with_origin_context(
+    const PocDocument *document, Stylesheet *sheet, Budget *budget,
+    const char *base_url, const char *document_url,
+    const char *document_referrer_policy, bool initiator_opaque,
+    size_t maximum_count, size_t maximum_total_bytes,
+    size_t maximum_single_bytes, long timeout_ms, FetchScheduler *scheduler,
+    BrowserSession *session, StylesheetDocumentResources *resources,
     ExternalStylesheetStats *stats);
 /* A sliced stylesheet pass: with `deferral` (minimum_bytes nonzero) the
    loaders below parse no external sheet of at least minimum_bytes (and
@@ -931,6 +950,16 @@ bool images_load_external(const PocDocument *document, Stylesheet *stylesheet,
                           size_t maximum_decoded_bytes,
                           long timeout_ms, FetchScheduler *scheduler,
                           BrowserSession *session);
+/* The direct-child variant carries sandbox origin authority through fetch,
+   response grants, caches, and the resulting canvas origin-clean state. */
+bool images_load_external_with_origin_context(
+    const PocDocument *document, Stylesheet *stylesheet,
+    ImageResources *images, Budget *budget, const char *base_url,
+    const char *document_url, const char *referrer_policy,
+    bool initiator_opaque, size_t maximum_count,
+    size_t maximum_total_encoded_bytes,
+    size_t maximum_single_encoded_bytes, size_t maximum_decoded_bytes,
+    long timeout_ms, FetchScheduler *scheduler, BrowserSession *session);
 /* Shares the retained computed-style cache used by provisional and
    authoritative layout. Image discovery can therefore consume preview work
    and seed the final layout instead of resolving the same cascade twice.

@@ -170,6 +170,8 @@ static int test_engine_lifecycle(void)
                  == BROWSER_PSP_RECOMMENDED_CONTENT_LIMIT
           && profile.minimum_non_page_reserve
                  == BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE
+          && profile.minimum_non_page_reserve
+                 >= BROWSER_PSP_TLS_SESSION_STORE_RESERVE_BYTES
           && profile.maximum_tile_capacity == 24);
 
     BrowserConfig config;

@@ -50,6 +50,18 @@ static bool psp_update_hash_is_nonzero(const uint8_t digest[32])
     return aggregate != 0;
 }
 
+static TilefinchUpdateTarget psp_update_session_target(
+    BrowserUpdateChannel channel)
+{
+    if (channel == BROWSER_UPDATE_CHANNEL_STABLE)
+        return TILEFINCH_UPDATE_TARGET_STABLE;
+    if (channel == BROWSER_UPDATE_CHANNEL_BETA)
+        return TILEFINCH_UPDATE_TARGET_BETA;
+    if (channel == BROWSER_UPDATE_CHANNEL_DEVELOPER)
+        return TILEFINCH_UPDATE_TARGET_DEVELOPER;
+    return TILEFINCH_UPDATE_TARGET_NONE;
+}
+
 static bool psp_update_release_tag_is_valid(const char *tag)
 {
     if (tag == NULL || tag[0] != 'v') return false;
@@ -422,6 +434,7 @@ bool psp_update_session_initialize(
         .trust = developer_unsigned
             ? TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED
             : TILEFINCH_UPDATE_TRUST_SIGNED,
+        .expected_target = psp_update_session_target(update->channel),
         .package_part_path = update->package_path
     };
     update->client = tilefinch_update_client_create(budget, &options);
@@ -625,6 +638,7 @@ static bool psp_update_session_begin_install(
         .trust = update->channel == BROWSER_UPDATE_CHANNEL_DEVELOPER
             ? TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED
             : TILEFINCH_UPDATE_TRUST_SIGNED,
+        .expected_target = psp_update_session_target(update->channel),
         .allow_downgrade = update->allow_downgrade,
         .download_proof = have_download_proof ? &download_proof : NULL,
         .prepare_startup = true

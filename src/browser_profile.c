@@ -94,6 +94,7 @@ struct BrowserProfile {
     bool youtube_compact_results;
     /* Stored inverted so a profile without the record shows banners. */
     bool youtube_channel_banners_hidden;
+    bool youtube_channel_switching;
     bool youtube_audio_only;
     bool resume_offline_downloads;
     bool save_playback_positions;
@@ -679,6 +680,7 @@ typedef enum {
     PROFILE_BOOL_STORAGE_OFFERS,
     PROFILE_BOOL_RESUME,
     PROFILE_BOOL_PAGE_ARROW_KEYS,
+    PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING,
     PROFILE_BOOL_COUNT
 } ProfileBoolId;
 
@@ -713,7 +715,9 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
     [PROFILE_BOOL_RESUME] =
         PROFILE_BOOL_RECORD("RESUME", save_playback_positions, EXACT_ONE),
     [PROFILE_BOOL_PAGE_ARROW_KEYS] =
-        PROFILE_BOOL_RECORD("PAGEARROWS", page_arrow_keys, DIGIT)
+        PROFILE_BOOL_RECORD("PAGEARROWS", page_arrow_keys, DIGIT),
+    [PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING] =
+        PROFILE_BOOL_RECORD("YTCHSWITCH", youtube_channel_switching, DIGIT)
 };
 #undef PROFILE_BOOL_RECORD
 
@@ -905,6 +909,9 @@ static bool profile_serialize(ProfileWriter *writer,
     if (ok && profile->page_arrow_keys)
         ok = profile_write_booleans(writer, profile,
             PROFILE_BOOL_PAGE_ARROW_KEYS, PROFILE_BOOL_PAGE_ARROW_KEYS);
+    if (ok && profile->youtube_channel_switching)
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING, PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING);
     if (ok) {
         /* Append-only; Ask is the safe default for old profiles. */
         ok = profile_writef(writer, "YTLOGIN\t%u\n", (unsigned) profile->youtube_login_policy);
@@ -2119,6 +2126,11 @@ bool browser_profile_youtube_channel_banners(const BrowserProfile *profile)
     return profile == NULL || !profile->youtube_channel_banners_hidden;
 }
 
+bool browser_profile_youtube_channel_switching(const BrowserProfile *profile)
+{
+    return profile != NULL && profile->youtube_channel_switching;
+}
+
 bool browser_profile_youtube_audio_only(const BrowserProfile *profile)
 {
     return profile != NULL && profile->youtube_audio_only;
@@ -2833,6 +2845,11 @@ void browser_profile_set_youtube_channel_banners(
     BrowserProfile *profile, bool shown)
 {
     if (profile != NULL) profile->youtube_channel_banners_hidden = !shown;
+}
+
+void browser_profile_set_youtube_channel_switching(BrowserProfile *profile, bool enabled)
+{
+    if (profile != NULL) profile->youtube_channel_switching = enabled;
 }
 
 void browser_profile_set_youtube_audio_only(

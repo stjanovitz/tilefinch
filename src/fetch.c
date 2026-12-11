@@ -479,6 +479,9 @@ static size_t fetch_ca_read_size, fetch_ca_read_offset;
 static char fetch_tls_session_store_file[1024];
 static atomic_bool fetch_tls_session_persistence = ATOMIC_VAR_INIT(true);
 #if defined(TILEFINCH_PSP_OWNED_TRANSPORT)
+/* Fixed process storage covered by BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE.
+   Remote tickets never grow the general heap after page admission. */
+static TlsSessionStoreStorage fetch_tls_session_storage;
 static TlsSessionStore *fetch_tls_session_memory;
 static bool fetch_tls_session_load_attempted;
 static bool fetch_tls_session_dirty;

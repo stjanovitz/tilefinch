@@ -22,9 +22,9 @@ static const unsigned char tls_store_magic[8] = {
 };
 
 typedef struct {
-    char *key;
+    size_t key_offset;
     size_t key_length;
-    unsigned char *blob;
+    size_t blob_offset;
     size_t blob_length;
     int64_t valid_until;
     int32_t ietf_tls_id;
@@ -34,7 +34,13 @@ typedef struct {
 struct TlsSessionStore {
     TlsStoreEntry entries[TLS_SESSION_STORE_MAX_ENTRIES];
     size_t count;
+    size_t arena_used;
+    int heap_owned;
+    unsigned char arena[TLS_SESSION_STORE_MAX_FILE_BYTES];
 };
+
+_Static_assert(sizeof(TlsSessionStore) <= TLS_SESSION_STORE_STORAGE_BYTES,
+               "TLS session store exceeds its fixed storage reservation");
 
 static uint32_t hash_update(uint32_t hash, const void *data, size_t length)
 {
@@ -75,21 +81,43 @@ static uint64_t get_u64(const unsigned char input[8])
 
 TlsSessionStore *tls_session_store_create(void)
 {
-    return calloc(1, sizeof(TlsSessionStore));
+    TlsSessionStore *store = calloc(1, sizeof(*store));
+    if (store != NULL) store->heap_owned = 1;
+    return store;
 }
 
-static void entry_clear(TlsStoreEntry *entry)
+TlsSessionStore *tls_session_store_create_in(TlsSessionStoreStorage *storage)
 {
-    free(entry->key);
-    free(entry->blob);
-    memset(entry, 0, sizeof(*entry));
+    if (storage == NULL) return NULL;
+    memset(storage, 0, sizeof(*storage));
+    return (TlsSessionStore *) (void *) storage->bytes;
+}
+
+static const char *entry_key(const TlsSessionStore *store,
+                             const TlsStoreEntry *entry)
+{
+    return (const char *) store->arena + entry->key_offset;
+}
+
+static const unsigned char *entry_blob(const TlsSessionStore *store,
+                                       const TlsStoreEntry *entry)
+{
+    return store->arena + entry->blob_offset;
+}
+
+static void store_clear(TlsSessionStore *store)
+{
+    int heap_owned = store->heap_owned;
+    memset(store, 0, sizeof(*store));
+    store->heap_owned = heap_owned;
 }
 
 void tls_session_store_free(TlsSessionStore *store)
 {
     if (store == NULL) return;
-    for (size_t i = 0; i < store->count; i++) entry_clear(&store->entries[i]);
-    free(store);
+    int heap_owned = store->heap_owned;
+    memset(store, 0, sizeof(*store));
+    if (heap_owned) free(store);
 }
 
 size_t tls_session_store_count(const TlsSessionStore *store)
@@ -109,7 +137,20 @@ static int entry_live(int64_t valid_until, int64_t now)
 
 static void store_remove_at(TlsSessionStore *store, size_t index)
 {
-    entry_clear(&store->entries[index]);
+    const TlsStoreEntry removed = store->entries[index];
+    size_t first = removed.key_offset;
+    size_t bytes = removed.key_length + 1u + removed.blob_length;
+    size_t following = store->arena_used - first - bytes;
+    memmove(store->arena + first, store->arena + first + bytes, following);
+    store->arena_used -= bytes;
+    memset(store->arena + store->arena_used, 0, bytes);
+    for (size_t i = 0; i < store->count; i++) {
+        if (i == index) continue;
+        if (store->entries[i].key_offset > first)
+            store->entries[i].key_offset -= bytes;
+        if (store->entries[i].blob_offset > first)
+            store->entries[i].blob_offset -= bytes;
+    }
     for (size_t i = index + 1; i < store->count; i++) {
         store->entries[i - 1] = store->entries[i];
     }
@@ -126,7 +167,8 @@ static size_t distinct_hosts(const TlsSessionStore *store, const char *key,
         int seen = 0;
         for (size_t j = 0; j < i; j++) {
             if (store->entries[j].key_length == store->entries[i].key_length
-                && memcmp(store->entries[j].key, store->entries[i].key,
+                && memcmp(entry_key(store, &store->entries[j]),
+                          entry_key(store, &store->entries[i]),
                           store->entries[i].key_length) == 0) {
                 seen = 1;
                 break;
@@ -134,7 +176,8 @@ static size_t distinct_hosts(const TlsSessionStore *store, const char *key,
         }
         if (!seen) hosts++;
         if (store->entries[i].key_length == key_length
-            && memcmp(store->entries[i].key, key, key_length) == 0) {
+            && memcmp(entry_key(store, &store->entries[i]),
+                      key, key_length) == 0) {
             *key_present = 1;
         }
     }
@@ -148,7 +191,8 @@ static size_t lru_in_group(const TlsSessionStore *store, const char *key,
     size_t best = (size_t) -1;
     for (size_t i = 0; i < store->count; i++) {
         if (store->entries[i].key_length != key_length
-            || memcmp(store->entries[i].key, key, key_length) != 0) continue;
+            || memcmp(entry_key(store, &store->entries[i]),
+                      key, key_length) != 0) continue;
         if (best == (size_t) -1
             || store->entries[i].last_use < store->entries[best].last_use) {
             best = i;
@@ -177,10 +221,11 @@ static void evict_lru_host(TlsSessionStore *store)
     if (victim == (size_t) -1) return;
     char key[TLS_SESSION_STORE_MAX_KEY_BYTES];
     size_t key_length = store->entries[victim].key_length;
-    memcpy(key, store->entries[victim].key, key_length);
+    memcpy(key, entry_key(store, &store->entries[victim]), key_length);
     for (size_t i = 0; i < store->count;) {
         if (store->entries[i].key_length == key_length
-            && memcmp(store->entries[i].key, key, key_length) == 0) {
+            && memcmp(entry_key(store, &store->entries[i]),
+                      key, key_length) == 0) {
             store_remove_at(store, i);
         } else {
             i++;
@@ -214,8 +259,10 @@ int tls_session_store_contains(const TlsSessionStore *store, const char *key,
         const TlsStoreEntry *entry = &store->entries[i];
         if (entry->key_length == key_length
             && entry->blob_length == blob_length
-            && memcmp(entry->key, key, key_length) == 0
-            && memcmp(entry->blob, blob, blob_length) == 0) return 1;
+            && memcmp(entry_key(store, entry), key, key_length) == 0
+            && memcmp(entry_blob(store, entry), blob, blob_length) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -244,7 +291,8 @@ int tls_session_store_add(TlsSessionStore *store, const char *key,
         size_t group = 0;
         for (size_t i = 0; i < store->count; i++) {
             if (store->entries[i].key_length == key_length
-                && memcmp(store->entries[i].key, key, key_length) == 0) {
+                && memcmp(entry_key(store, &store->entries[i]),
+                          key, key_length) == 0) {
                 group++;
             }
         }
@@ -261,31 +309,29 @@ int tls_session_store_add(TlsSessionStore *store, const char *key,
         if (victim == (size_t) -1) return 0;
         store_remove_at(store, victim);
     }
+    size_t serialized = entry_serialized_bytes(key_length, blob_length);
     while (store->count > 0
-           && store_serialized_bytes(store)
-                  + entry_serialized_bytes(key_length, blob_length)
-              > TLS_SESSION_STORE_MAX_FILE_BYTES) {
+           && serialized
+                  > TLS_SESSION_STORE_MAX_FILE_BYTES
+                      - store_serialized_bytes(store)) {
         size_t victim = lru_global(store);
         if (victim == (size_t) -1) break;
         store_remove_at(store, victim);
     }
 
+    size_t arena_bytes = key_length + 1u + blob_length;
+    if (arena_bytes > sizeof(store->arena) - store->arena_used) return 0;
     TlsStoreEntry *slot = &store->entries[store->count];
-    slot->key = malloc(key_length + 1);
-    slot->blob = malloc(blob_length);
-    if (slot->key == NULL || slot->blob == NULL) {
-        free(slot->key);
-        free(slot->blob);
-        memset(slot, 0, sizeof(*slot));
-        return 0;
-    }
-    memcpy(slot->key, key, key_length + 1);
+    slot->key_offset = store->arena_used;
+    memcpy(store->arena + slot->key_offset, key, key_length + 1u);
     slot->key_length = key_length;
-    memcpy(slot->blob, blob, blob_length);
+    slot->blob_offset = slot->key_offset + key_length + 1u;
+    memcpy(store->arena + slot->blob_offset, blob, blob_length);
     slot->blob_length = blob_length;
     slot->valid_until = valid_until;
     slot->ietf_tls_id = ietf_tls_id;
     slot->last_use = last_use;
+    store->arena_used += arena_bytes;
     store->count++;
     return 1;
 }
@@ -312,8 +358,8 @@ size_t tls_session_store_for_each(const TlsSessionStore *store, int64_t now,
     }
     for (size_t i = 0; i < count; i++) {
         const TlsStoreEntry *entry = &store->entries[order[i]];
-        callback(context, entry->key, entry->blob, entry->blob_length,
-                 entry->ietf_tls_id);
+        callback(context, entry_key(store, entry), entry_blob(store, entry),
+                 entry->blob_length, entry->ietf_tls_id);
     }
     return count;
 }
@@ -363,9 +409,10 @@ static int emit_payload(FILE *file, const TlsSessionStore *store,
         const TlsStoreEntry *entry = &store->entries[i];
         if (!entry_live(entry->valid_until, now)) continue;
         emit_u32(file, hash, (uint32_t) entry->key_length, &ok);
-        emit_bytes(file, hash, entry->key, entry->key_length, &ok);
+        emit_bytes(file, hash, entry_key(store, entry), entry->key_length, &ok);
         emit_u32(file, hash, (uint32_t) entry->blob_length, &ok);
-        emit_bytes(file, hash, entry->blob, entry->blob_length, &ok);
+        emit_bytes(file, hash, entry_blob(store, entry), entry->blob_length,
+                   &ok);
         emit_u64(file, hash, (uint64_t) entry->valid_until, &ok);
         emit_u32(file, hash, (uint32_t) entry->ietf_tls_id, &ok);
         emit_u64(file, hash, entry->last_use, &ok);
@@ -416,11 +463,24 @@ int tls_session_store_save(const TlsSessionStore *store, const char *path,
         ? 0 : -1;
 }
 
-static TlsSessionStore *load_one(const char *path, uint32_t crypto_pin,
-                                 int64_t now)
+static int read_hashed(FILE *file, void *output, size_t length,
+                       size_t *remaining, uint32_t *hash)
 {
+    if (length > *remaining
+        || (length != 0 && fread(output, 1, length, file) != length)) {
+        return 0;
+    }
+    *remaining -= length;
+    *hash = hash_update(*hash, output, length);
+    return 1;
+}
+
+static int load_one(TlsSessionStore *store, const char *path,
+                    uint32_t crypto_pin, int64_t now)
+{
+    store_clear(store);
     FILE *file = fopen(path, "rb");
-    if (file == NULL) return NULL;
+    if (file == NULL) return 0;
     unsigned char header[TLS_STORE_HEADER_BYTES];
     if (fread(header, 1, sizeof(header), file) != sizeof(header)
         || memcmp(header, tls_store_magic, sizeof(tls_store_magic)) != 0
@@ -428,7 +488,7 @@ static TlsSessionStore *load_one(const char *path, uint32_t crypto_pin,
         || get_u32(header + 12) != TLS_STORE_HEADER_BYTES
         || get_u32(header + 16) != crypto_pin) {
         fclose(file);
-        return NULL;
+        return 0;
     }
     uint32_t entry_count = get_u32(header + 20);
     uint32_t payload_bytes = get_u32(header + 24);
@@ -437,90 +497,101 @@ static TlsSessionStore *load_one(const char *path, uint32_t crypto_pin,
         || payload_bytes
                > TLS_SESSION_STORE_MAX_FILE_BYTES - TLS_STORE_HEADER_BYTES) {
         fclose(file);
-        return NULL;
-    }
-    unsigned char *payload = payload_bytes == 0 ? NULL : malloc(payload_bytes);
-    if (payload_bytes != 0 && payload == NULL) {
-        fclose(file);
-        return NULL;
-    }
-    if (payload_bytes != 0
-        && fread(payload, 1, payload_bytes, file) != payload_bytes) {
-        free(payload);
-        fclose(file);
-        return NULL;
-    }
-    int trailing = fgetc(file);
-    int stream_ok = !ferror(file);
-    fclose(file);
-    if (!stream_ok || trailing != EOF
-        || hash_update(UINT32_C(2166136261), payload, payload_bytes)
-               != expected_hash) {
-        free(payload);
-        return NULL;
+        return 0;
     }
 
-    TlsSessionStore *store = tls_session_store_create();
-    if (store == NULL) {
-        free(payload);
-        return NULL;
-    }
-    size_t offset = 0;
-    size_t parsed = 0;
+    size_t remaining = payload_bytes;
+    uint32_t hash = UINT32_C(2166136261);
     int ok = 1;
-    while (ok && offset < payload_bytes) {
-        if (payload_bytes - offset < 4u) { ok = 0; break; }
-        uint32_t key_length = get_u32(payload + offset);
-        offset += 4u;
+    char key[TLS_SESSION_STORE_MAX_KEY_BYTES + 1u];
+    unsigned char blob[TLS_SESSION_STORE_MAX_ENTRY_BYTES];
+    unsigned char encoded[8];
+    for (uint32_t parsed = 0; parsed < entry_count && ok; parsed++) {
+        if (!read_hashed(file, encoded, 4u, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
+        uint32_t key_length = get_u32(encoded);
         if (key_length == 0 || key_length > TLS_SESSION_STORE_MAX_KEY_BYTES
-            || payload_bytes - offset < key_length) { ok = 0; break; }
-        const char *key = (const char *) payload + offset;
+            || !read_hashed(file, key, key_length, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
         if (memchr(key, '\0', key_length) != NULL) { ok = 0; break; }
-        offset += key_length;
-        if (payload_bytes - offset < 4u) { ok = 0; break; }
-        uint32_t blob_length = get_u32(payload + offset);
-        offset += 4u;
+        key[key_length] = '\0';
+        if (!read_hashed(file, encoded, 4u, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
+        uint32_t blob_length = get_u32(encoded);
         if (blob_length == 0
             || blob_length > TLS_SESSION_STORE_MAX_ENTRY_BYTES
-            || payload_bytes - offset < blob_length) { ok = 0; break; }
-        const unsigned char *blob = payload + offset;
-        offset += blob_length;
-        if (payload_bytes - offset < 8u + 4u + 8u) { ok = 0; break; }
-        int64_t valid_until = (int64_t) get_u64(payload + offset);
-        offset += 8u;
-        int32_t ietf_tls_id = (int32_t) get_u32(payload + offset);
-        offset += 4u;
-        uint64_t last_use = get_u64(payload + offset);
-        offset += 8u;
-        parsed++;
-        char key_copy[TLS_SESSION_STORE_MAX_KEY_BYTES + 1];
-        memcpy(key_copy, key, key_length);
-        key_copy[key_length] = '\0';
-        (void) tls_session_store_add(store, key_copy, blob, blob_length,
+            || !read_hashed(file, blob, blob_length, &remaining, &hash)
+            || !read_hashed(file, encoded, 8u, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
+        int64_t valid_until = (int64_t) get_u64(encoded);
+        if (!read_hashed(file, encoded, 4u, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
+        int32_t ietf_tls_id = (int32_t) get_u32(encoded);
+        if (!read_hashed(file, encoded, 8u, &remaining, &hash)) {
+            ok = 0;
+            break;
+        }
+        uint64_t last_use = get_u64(encoded);
+        (void) tls_session_store_add(store, key, blob, blob_length,
                                      valid_until, ietf_tls_id, now, last_use);
     }
-    free(payload);
-    if (!ok || offset != payload_bytes || parsed != entry_count) {
-        tls_session_store_free(store);
+    int trailing = ok && remaining == 0 ? fgetc(file) : 0;
+    int stream_ok = !ferror(file);
+    fclose(file);
+    if (!ok || remaining != 0 || !stream_ok || trailing != EOF
+        || hash != expected_hash) {
+        store_clear(store);
+        return 0;
+    }
+    return 1;
+}
+
+static TlsSessionStore *load_with_store(TlsSessionStore *store,
+                                        const char *path,
+                                        uint32_t crypto_pin, int64_t now)
+{
+    char backup[TLS_STORE_PATH_BYTES];
+    if (!make_path(path, ".bak", backup)) {
+        store_clear(store);
         return NULL;
     }
-    return store;
+    if (load_one(store, path, crypto_pin, now)) return store;
+    if (load_one(store, backup, crypto_pin, now)) {
+        /* Do not let a known-torn primary replace the recovered generation on
+         * the next save's rotation. */
+        (void) remove(path);
+        return store;
+    }
+    return NULL;
 }
 
 TlsSessionStore *tls_session_store_load(const char *path, uint32_t crypto_pin,
                                         int64_t now)
 {
-    char backup[TLS_STORE_PATH_BYTES];
-    if (!make_path(path, ".bak", backup)) return NULL;
-    TlsSessionStore *store = load_one(path, crypto_pin, now);
-    if (store != NULL) return store;
-    store = load_one(backup, crypto_pin, now);
-    if (store != NULL) {
-        /* Do not let a known-torn primary replace the recovered generation on
-         * the next save's rotation. */
-        (void) remove(path);
-    }
-    return store;
+    TlsSessionStore *store = tls_session_store_create();
+    if (store == NULL) return NULL;
+    if (load_with_store(store, path, crypto_pin, now) != NULL) return store;
+    tls_session_store_free(store);
+    return NULL;
+}
+
+TlsSessionStore *tls_session_store_load_in(TlsSessionStoreStorage *storage,
+                                           const char *path,
+                                           uint32_t crypto_pin, int64_t now)
+{
+    TlsSessionStore *store = tls_session_store_create_in(storage);
+    if (store == NULL) return NULL;
+    return load_with_store(store, path, crypto_pin, now);
 }
 
 int tls_session_store_remove(const char *path)

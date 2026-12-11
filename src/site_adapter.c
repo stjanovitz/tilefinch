@@ -128,7 +128,8 @@ static bool youtube_take(
         .html_length = youtube.html_length,
         .source_bytes = youtube.source_bytes,
         .result_count = youtube.result_count,
-        .status_code = youtube.status_code
+        .status_code = youtube.status_code,
+        .youtube_channel = youtube.channel
     };
     snprintf(document->adapter, sizeof(document->adapter), "%s",
              "youtube-lite");

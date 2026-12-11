@@ -94,3 +94,4 @@ PSP_UI_SETTING(MICROPHONE_SITE, "microphone-site")
 /* unsigned_value: a BrowserScreenTimeoutMode. */
 PSP_UI_SETTING(SCREEN_TIMEOUT, "screen-timeout")
 PSP_UI_SETTING(PAGE_ARROW_KEYS, "page-arrow-keys")
+PSP_UI_SETTING(YOUTUBE_CHANNEL_SWITCHING, "youtube-channel-switching")

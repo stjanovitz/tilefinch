@@ -10,8 +10,9 @@ and maintainers. Tilefinch's documentation has three layers:
    [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md); in this directory, the
    [user guide](USER_GUIDE.md) (tabs, typing, Reader mode and Basic view,
    saving, video and YouTube, language packs, games, page messages, the
-   microphone, heavy pages, per-site controls) and
-   [licensing, attribution, and independence](LICENSING.md).
+   microphone, heavy pages, per-site controls),
+   [privacy](PRIVACY.md) (what Tilefinch sends and keeps, and how to clear
+   it), and [licensing, attribution, and independence](LICENSING.md).
 2. **Current reference contracts in this directory** — the authoritative
    architecture, security, storage, update, and feature behavior.
 3. **Engineering manuals and lab procedures in

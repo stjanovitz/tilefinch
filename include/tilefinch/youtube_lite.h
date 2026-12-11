@@ -32,6 +32,7 @@
 /* The native page that asks before Sign out: a local Home page, built with
    no request, whose Sign out control is the only one bound to the command. */
 #define YOUTUBE_LITE_SIGNOUT_CONFIRM_URL "https://www.youtube.com/?tilefinch_signout=1"
+#define YOUTUBE_LITE_CHANNELS_URL "https://www.youtube.com/?tilefinch_channels=1"
 
 /* Same-document fragments of the provider's native controls. The page
    generator links its controls to them, and BrowserEngine handles an
@@ -51,7 +52,8 @@ typedef enum {
     YOUTUBE_LITE_ROUTE_PLAYLISTS,
     YOUTUBE_LITE_ROUTE_PLAYLIST,
     /* The signed-in account's watch history, /feed/history. */
-    YOUTUBE_LITE_ROUTE_HISTORY
+    YOUTUBE_LITE_ROUTE_HISTORY,
+    YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS
 } YoutubeLiteRoute;
 
 #define YOUTUBE_PLAYLIST_TITLE_BYTES 128u
@@ -77,6 +79,7 @@ typedef struct {
     char server[64];
     char cf_mitigated[32];
     YoutubePlaylistPage *playlist; /* Budget-owned, playlist routes only. */
+    BrowserYoutubeChannel channel; /* Verified selection, applied only at commit. */
 } YoutubeLiteDocument;
 
 /* Native, bounded playlist facts; no page script or DOM marker is trusted.
@@ -279,8 +282,11 @@ uint64_t youtube_lite_feed_authenticated_identity(const YoutubeLiteFeedJob *);
 uint64_t youtube_lite_feed_rejected_identity(const YoutubeLiteFeedJob *);
 /* Rebuild only the native header, retaining the owned serialized main body. */
 bool youtube_lite_home_rebuild_header(Budget *, bool signed_in, bool compact,
+    bool channel_switching,
     const char *body_markup, size_t body_length, YoutubeLiteDocument *);
 bool youtube_lite_session_signed_in(BrowserSession *session);
+bool youtube_lite_commit_channel(BrowserSession *, const BrowserYoutubeChannel *);
+void youtube_lite_set_channel_switching(BrowserSession *, bool enabled);
 /* Opaque RAM-only identity for native login transitions. Never log it. */
 uint64_t youtube_lite_session_login_identity(BrowserSession *session);
 /* Registers the account cookies YouTube needs to authenticate, so an

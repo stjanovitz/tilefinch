@@ -2,11 +2,11 @@
  * Host-side tests for the cross-boot TLS session store
  * (docs/engineering/PSP_TRANSPORT.md, src/tls_session_store.c).
  *
- * Exercises the file round-trip, the corruption -> miss discipline, LRU
- * eviction under the host cap, expiry and far-future (wrong-RTC) pruning with
- * an injected clock, the over-cap skip, and the store-format-version and
- * crypto-pin mismatch gates. Curl and Mbed TLS are deliberately not linked:
- * the store is pure data plus file I/O.
+ * Exercises the fixed arena and file round-trip, the corruption -> miss
+ * discipline, LRU eviction under the host cap, expiry and far-future
+ * (wrong-RTC) pruning with an injected clock, the over-cap skip, and the
+ * store-format-version and crypto-pin mismatch gates. Curl and Mbed TLS are
+ * deliberately not linked: the store is pure data plus file I/O.
  */
 
 #include "tilefinch/tls_session_store.h"
@@ -69,17 +69,19 @@ static void capture_import(void *context, const char *key,
 /* Round-trip: add, save, load, and the blob survives byte-for-byte. */
 static int test_round_trip(void)
 {
+    static TlsSessionStoreStorage storage;
     unsigned char blob[] = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x7F};
-    TlsSessionStore *store = tls_session_store_create();
-    CHECK(store != NULL);
+    TlsSessionStore *store = tls_session_store_create_in(&storage);
+    CHECK(store != NULL && (void *) store == (void *) storage.bytes);
     CHECK(tls_session_store_add(store, "example.com:443:G", blob, sizeof(blob),
                                 2000, 772 /* TLS1.3 */, 1000, 1) == 1);
     CHECK(tls_session_store_count(store) == 1);
     CHECK(tls_session_store_save(store, g_path, PIN, 1000) == 0);
     tls_session_store_free(store);
 
-    TlsSessionStore *loaded = tls_session_store_load(g_path, PIN, 1000);
-    CHECK(loaded != NULL);
+    TlsSessionStore *loaded = tls_session_store_load_in(
+        &storage, g_path, PIN, 1000);
+    CHECK(loaded != NULL && (void *) loaded == (void *) storage.bytes);
     CHECK(tls_session_store_count(loaded) == 1);
     ImportCapture capture = {0};
     CHECK(tls_session_store_for_each(loaded, 1000, capture_import, &capture)

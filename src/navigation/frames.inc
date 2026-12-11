@@ -1468,9 +1468,9 @@ static bool navigation_frame_build_style(
             session->page.document_url;
         styled = stylesheet_build_context_deferred(
                 sheet, session->budget, &frame->document, viewport)
-            && stylesheets_load_external_tracked_with_context(
+            && stylesheets_load_external_tracked_with_origin_context(
                 &frame->document, sheet, session->budget, base_url,
-                frame->url, frame->referrer_policy,
+                frame->url, frame->referrer_policy, frame->opaque_origin,
                 session->maximum_stylesheets,
                 session->maximum_stylesheet_bytes,
                 session->maximum_stylesheet_file_bytes,
@@ -1505,9 +1505,10 @@ static bool navigation_frame_build_style(
             i = (size_t) -1;
         }
         frame->images.top_level_url = session->page.document_url;
-        (void) images_load_external(
+        (void) images_load_external_with_origin_context(
             &frame->document, sheet, &frame->images, session->budget,
             base_url, frame->url, frame->referrer_policy,
+            frame->opaque_origin,
             session->maximum_images, session->maximum_image_bytes,
             session->maximum_image_file_bytes,
             session->maximum_decoded_image_bytes,

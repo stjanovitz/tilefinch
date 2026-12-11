@@ -40,6 +40,13 @@
 #define TLS_SESSION_STORE_MAX_KEY_BYTES 512u
 /* Whole-file ceiling including header. */
 #define TLS_SESSION_STORE_MAX_FILE_BYTES (64u * 1024u)
+/*
+ * Storage for the process-lifetime in-memory generation. The implementation
+ * keeps keys and ticket blobs in one compact arena rather than allocating
+ * attacker-influenced entries individually. This bound includes entry
+ * metadata as well as the complete 64 KiB serialized ceiling.
+ */
+#define TLS_SESSION_STORE_STORAGE_BYTES (68u * 1024u)
 /* An entry whose valid_until is more than this far in the future is refused:
  * a legitimate ticket cannot outlive RFC 8446's 7-day cap, so a larger value
  * is a wrong (far-future) RTC at export time. */
@@ -47,8 +54,17 @@
 
 typedef struct TlsSessionStore TlsSessionStore;
 
+typedef union {
+    max_align_t alignment;
+    unsigned char bytes[TLS_SESSION_STORE_STORAGE_BYTES];
+} TlsSessionStoreStorage;
+
 /* An empty in-memory store, or NULL on allocation failure. */
 TlsSessionStore *tls_session_store_create(void);
+/* Initialize an empty store in caller-owned fixed storage. The returned
+ * pointer remains valid until tls_session_store_free(), which clears but does
+ * not release caller-owned storage. */
+TlsSessionStore *tls_session_store_create_in(TlsSessionStoreStorage *storage);
 void tls_session_store_free(TlsSessionStore *store);
 
 size_t tls_session_store_count(const TlsSessionStore *store);
@@ -88,6 +104,11 @@ size_t tls_session_store_for_each(const TlsSessionStore *store, int64_t now,
  */
 TlsSessionStore *tls_session_store_load(const char *path, uint32_t crypto_pin,
                                         int64_t now);
+/* The fixed-storage form of tls_session_store_load(). Records are parsed
+ * incrementally into the store, without a second full-payload allocation. */
+TlsSessionStore *tls_session_store_load_in(TlsSessionStoreStorage *storage,
+                                           const char *path,
+                                           uint32_t crypto_pin, int64_t now);
 
 /*
  * Persist `store` to `path` (+`.bak`) via tmp + backup-rotation + rename with

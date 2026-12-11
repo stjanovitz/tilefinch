@@ -42,6 +42,7 @@ struct TilefinchUpdateClient {
     bool signed_endpoint_override;
     bool allow_downgrade;
     TilefinchUpdateTrust trust;
+    TilefinchUpdateTarget expected_target;
     TilefinchUpdateArtifact artifact;
     uint64_t request_id;
     bool request_is_download;
@@ -250,6 +251,15 @@ TilefinchUpdateClient *tilefinch_update_client_create(
         || options->artifact > TILEFINCH_UPDATE_ARTIFACT_GLYPH_COMPONENT
         || (options->artifact != TILEFINCH_UPDATE_ARTIFACT_BROWSER
             && options->trust != TILEFINCH_UPDATE_TRUST_SIGNED)
+        || (options->artifact == TILEFINCH_UPDATE_ARTIFACT_BROWSER
+            ? (options->trust == TILEFINCH_UPDATE_TRUST_SIGNED
+                   ? (options->expected_target
+                          != TILEFINCH_UPDATE_TARGET_STABLE
+                      && options->expected_target
+                          != TILEFINCH_UPDATE_TARGET_BETA)
+                   : options->expected_target
+                         != TILEFINCH_UPDATE_TARGET_DEVELOPER)
+            : options->expected_target != TILEFINCH_UPDATE_TARGET_NONE)
         || (options->artifact == TILEFINCH_UPDATE_ARTIFACT_GLYPH_COMPONENT
             && !update_identifier(options->metadata_asset, 96))
         || (options->trust == TILEFINCH_UPDATE_TRUST_SIGNED
@@ -287,6 +297,7 @@ TilefinchUpdateClient *tilefinch_update_client_create(
     if (options->embedded_root != NULL)
         client->embedded_root = *options->embedded_root;
     client->trust = options->trust;
+    client->expected_target = options->expected_target;
     client->artifact = options->artifact;
     if (options->metadata_asset != NULL)
         snprintf(client->metadata_asset, sizeof(client->metadata_asset),
@@ -678,6 +689,7 @@ static void update_classify_envelope(TilefinchUpdateClient *client)
             .installed_sequence = client->installed_sequence,
             .installed_sequence_valid = client->installed_sequence_valid,
             .installed_pair_valid = client->installed_pair_valid,
+            .expected_target = client->expected_target,
             .expected_tag = client->release_tag[0] == '\0'
                 ? NULL : client->release_tag,
             .allow_downgrade = client->allow_downgrade

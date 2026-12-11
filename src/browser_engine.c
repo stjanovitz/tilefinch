@@ -484,6 +484,7 @@ static void browser_engine_youtube_search_edited(BrowserEngine *engine);
 static void browser_engine_youtube_on_navigation_begin(
     BrowserEngine *engine, const char *url, bool signin_recovery);
 static const char *browser_engine_youtube_commit_url(const char *url);
+static void browser_engine_clear_youtube_work(BrowserEngine *engine);
 static void browser_engine_youtube_on_commit(BrowserEngine *engine,
                                              bool committed);
 static void browser_engine_youtube_note_landing(
@@ -3380,6 +3381,7 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
             && site_adapter_load_take_document(work->adapter, &document);
         const char *commit_url =
             acquired ? browser_engine_youtube_commit_url(work->url) : work->url;
+        if (document.youtube_channel.login != 0) commit_url = "https://www.youtube.com/";
         if (commit_url != work->url)
             snprintf(work->url, sizeof(work->url), "%s", commit_url);
         uint64_t parse_before = engine->navigation.performance.parse_us;
@@ -3395,6 +3397,8 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
             engine->config.device.navigation_viewport_width,
             engine->fonts_ready ? &engine->fonts : NULL, NULL,
             work->record_history);
+        if (committed && youtube_lite_commit_channel(&engine->session, &document.youtube_channel))
+            browser_engine_clear_youtube_work(engine);
         browser_engine_youtube_on_commit(engine, committed);
         uint64_t commit_finished_us = acquired
             ? tilefinch_platform_monotonic_time_us() : 0;
@@ -4058,6 +4062,7 @@ bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
 typedef struct {
     const char *url;
     bool record_history;
+    bool adapter_user_activated;
     bool used_site_adapter;
     size_t adapter_source_bytes;
     size_t adapter_result_count;
@@ -4078,7 +4083,7 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
             .youtube_hide_channel_banners = !engine->youtube.channel_banners,
             .navigation_initiator = engine->navigation.page.loaded
                 ? engine->navigation.page.document_url : NULL,
-            .navigation_user_activated = engine->navigation.pending_navigation_user_activated
+            .navigation_user_activated = load->adapter_user_activated
         };
         uint64_t started_ns = tilefinch_platform_monotonic_time_ns();
         bool acquired = site_adapter_load_sync(
@@ -4113,11 +4118,14 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
                  document.adapter);
         bool committed = navigation_commit_static_html(
             &engine->navigation, generation,
-            browser_engine_youtube_commit_url(load->url),
+            document.youtube_channel.login != 0 ? "https://www.youtube.com/"
+                : browser_engine_youtube_commit_url(load->url),
             document.html, document.html_length,
             engine->config.device.navigation_viewport_width,
             engine->fonts_ready ? &engine->fonts : NULL, NULL,
             load->record_history);
+        if (committed && youtube_lite_commit_channel(&engine->session, &document.youtube_channel))
+            browser_engine_clear_youtube_work(engine);
         browser_engine_youtube_on_commit(engine, committed);
         site_adapter_document_destroy(&document);
         return committed;
@@ -4181,7 +4189,11 @@ static bool browser_engine_load_url_with_options(
     browser_engine_embed_hop_navigation(engine, NULL);
     BrowserEngineUrlLoad load = {
         .url = url,
-        .record_history = record_history
+        .record_history = record_history,
+        /* The explicit controller path supplies attribution. A subsequent
+           typed/reloaded URL must not inherit that controller gesture. */
+        .adapter_user_activated = !capture_view && engine != NULL
+            && engine->navigation.pending_navigation_user_activated
     };
     /* A synchronous URL load is the embedder's (typed, reloaded, a lab
        command): the refresh loop guard starts over. */

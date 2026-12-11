@@ -5,6 +5,7 @@
 #include "psp_app_internal.h"
 #include "../psp_multiplayer.h"
 #include "tilefinch/psp_entropy.h"
+#include "tilefinch/youtube_lite.h"
 
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
 #include "../psp_network_workers.inc"
@@ -1033,6 +1034,8 @@ static bool psp_ensure_network_for_navigation_prepared(
     PspLocalRoute route = psp_local_route_classify(url);
     if (route.kind == PSP_LOCAL_ROUTE_NATIVE_HOME
         || route.profile_page != PSP_PROFILE_PAGE_NONE) return true;
+    if ((ui == NULL || !ui->youtube_channel_switching)
+        && youtube_lite_route(url) == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS) return true;
     if (!site_adapter_navigation_requires_network(method, url)) return true;
     /* Association is part of this navigation's loading experience. Show the
        accepted destination throughout it instead of the incumbent address. */

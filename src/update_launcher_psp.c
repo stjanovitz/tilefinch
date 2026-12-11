@@ -560,20 +560,11 @@ static bool launcher_verify_pending(
         .allow_downgrade = state->candidate_downgrade,
         .trust = developer_unsigned
             ? TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED
-            : TILEFINCH_UPDATE_TRUST_SIGNED
+            : TILEFINCH_UPDATE_TRUST_SIGNED,
+        .pending_state = state
     };
-    TilefinchUpdateVerifiedEnvelope verified;
     TilefinchUpdateStatus result = tilefinch_update_verify_slot(
-        slot_dir, &options, &verified);
-    if (result == TILEFINCH_UPDATE_OK
-        && ((!developer_unsigned
-             && verified.manifest.release_sequence
-                    != state->candidate_sequence)
-            || memcmp(
-                   verified.manifest.package_sha256,
-                   state->candidate_sha256, 32) != 0)) {
-        result = TILEFINCH_UPDATE_PACKAGE_MISMATCH;
-    }
+        slot_dir, &options, NULL);
     if (status != NULL) *status = result;
     return result == TILEFINCH_UPDATE_OK;
 }

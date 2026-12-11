@@ -27,6 +27,7 @@
 #include "tilefinch/work_ledger.h"
 #include "tilefinch/url.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/youtube_lite.h"
 
 #include <stdarg.h>
 #ifdef TILEFINCH_HAVE_PSP_VOICE
@@ -6843,6 +6844,8 @@ int main(int argc, char *argv[])
         && !native_home_boot
         && !psp_offline_url(startup_url)
         && psp_profile_page_kind(startup_url) == PSP_PROFILE_PAGE_NONE
+        && (browser_profile_youtube_channel_switching(browser.profile)
+            || youtube_lite_route(startup_url) != YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS)
         && site_adapter_navigation_requires_network(
                "GET", startup_url)) {
         psp_log_set_phase(PSP_LOG_PHASE_NETWORK);

@@ -1097,7 +1097,8 @@ static bool test_more_chrome_language(PspUiState *ui, TilefinchGlyphProvider *pr
             ui->adaptive_voice_memory = remove;
             ui->update_channel = phase % 3u;
             ui->developer_update_available = remove;
-            for (unsigned row = 0; row < 6u; row++) {
+            ui->youtube_channel_switching = remove;
+            for (unsigned row = 0; row < 7u; row++) {
                 ui->experimental_options_selection = (uint8_t) row;
                 CHECK(paint(ui, provider));
                 CHECK(has_run(tilefinch_ui_text("Experimental")));
@@ -1127,6 +1128,9 @@ static bool test_more_chrome_language(PspUiState *ui, TilefinchGlyphProvider *pr
                 const char *url[] = {tilefinch_ui_text("Developer URL"), "  ",
                     tilefinch_ui_text(remove ? "Edit" : "Set"), "..."};
                 CHECK(has_row("Developer URL") && shown_joined(url, 4u));
+                const char *channels[] = {"YouTube channel switching", "  ",
+                    tilefinch_ui_text(remove ? "On" : "Off")};
+                CHECK(shown_joined(channels, 3u));
                 const char *hint = row == 5u ? "X Edit URL   O Back" : "X Select   O Back";
                 if (row == 1u)
                     hint = remove ? "X Remove model   O Cancel"

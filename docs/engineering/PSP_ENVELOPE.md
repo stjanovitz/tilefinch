@@ -79,7 +79,9 @@ At stable-page and teardown checkpoints:
 Process-lifetime state is separately bounded and exposed in engine metrics.
 The CA bundle, TLS library internals, PSP network stack, firmware modules,
 thread stacks, and the engine control block are not misreported as page-owned
-bytes.
+bytes. The cross-boot TLS ticket store has one 68 KiB fixed arena inside the
+minimum 8 MiB non-page reserve; remote sessions cannot grow general heap after
+a page has been admitted.
 
 ## Pressure behavior
 

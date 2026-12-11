@@ -15,6 +15,7 @@
 #include "tilefinch/render.h"
 #include "tilefinch/reader_mode.h"
 #include "tilefinch/session.h"
+#include "tilefinch/tls_session_store.h"
 
 #define BROWSER_ENGINE_PROFILE_NAME_LIMIT 32
 #define BROWSER_ENGINE_PATH_LIMIT 512
@@ -22,7 +23,14 @@
    default for embedders; the PSP app runs BROWSER_PSP_APP_MEMORY_LIMIT_MB. */
 #define BROWSER_PSP_RECOMMENDED_CONTENT_LIMIT (24u * 1024u * 1024u)
 #define BROWSER_PSP_STRICT_CONTENT_LIMIT (16u * 1024u * 1024u)
+/* The process-global TLS ticket arena is a fixed part of this non-page
+   reserve, so remote sessions cannot consume page-admissible heap. */
+#define BROWSER_PSP_TLS_SESSION_STORE_RESERVE_BYTES \
+    TLS_SESSION_STORE_STORAGE_BYTES
 #define BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE (8u * 1024u * 1024u)
+_Static_assert(BROWSER_PSP_TLS_SESSION_STORE_RESERVE_BYTES
+                   <= BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE,
+               "TLS session arena must fit the PSP non-page reserve");
 /* The strict profile's installed-app QuickJS heap floor (the app's is
    BROWSER_PSP_APP_INSTALLED_APP_HEAP_MB; see docs/GAME_PROFILE.md,
    "Installed-app heap"). */
@@ -1088,6 +1096,8 @@ bool browser_engine_youtube_compact_results(const BrowserEngine *engine);
 bool browser_engine_set_youtube_channel_banners(
     BrowserEngine *engine, bool shown);
 bool browser_engine_youtube_channel_banners(const BrowserEngine *engine);
+bool browser_engine_set_youtube_channel_switching(BrowserEngine *engine, bool enabled);
+bool browser_engine_youtube_channel_switching(const BrowserEngine *engine);
 bool browser_engine_youtube_topics(const BrowserEngine *engine);
 typedef enum {
     BROWSER_YOUTUBE_FEED_IDLE = 0,

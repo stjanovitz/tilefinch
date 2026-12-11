@@ -703,6 +703,7 @@ typedef struct {
     unsigned youtube_240p : 1;
     unsigned youtube_compact_results : 1;
     unsigned youtube_channel_banners : 1;
+    unsigned youtube_channel_switching : 1;
     unsigned youtube_audio_only : 1;
     unsigned subtitle_size : 1;
     unsigned subtitle_background : 1;

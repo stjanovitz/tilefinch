@@ -450,7 +450,7 @@ class ResourceTests(unittest.TestCase):
         keys = {row[0] for row in generator.read_rows(generator.ACTIVE_VERSION, languages)}
         source = "".join((ROOT / name).read_text() for name in (
             "src/youtube_lite.c", "src/youtube_library.inc", "src/youtube_related.inc",
-            "src/youtube_channel.inc", "src/youtube_navigation.inc"))
+            "src/youtube_channel.inc", "src/youtube_channel_picker.inc", "src/youtube_navigation.inc"))
         # Only inspect C literals, not the explanatory template comment.
         tokens = re.findall(r'''"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|/\*[\s\S]*?\*/|//[^\n]*''', source)
         labels = {label for token in tokens if token.startswith('"')

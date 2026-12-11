@@ -47,6 +47,7 @@ typedef struct {
     char adapter[32];
     char server[64];
     char cf_mitigated[32];
+    BrowserYoutubeChannel youtube_channel;
 } SiteAdapterDocument;
 
 typedef struct {

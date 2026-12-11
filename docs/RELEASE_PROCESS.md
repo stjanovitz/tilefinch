@@ -254,7 +254,8 @@ credentials, which the build environment must never hold:
 1. **Sign the update package** on the offline signing machine following
    the "Build and release workflow" in SECURE_UPDATES.md: independently
    verify the TFUP digest against `SHA256SUMS.txt`, produce the manifest
-   with the same version, tag, asset name, and sequence the script used,
+   with the same version, tag, asset name, and sequence the script used and
+   `--target stable` (or `--target beta` for the Beta feed),
    choose an expiry, and produce `tilefinch-update-v1.tfum` with the
    offline release key. The tool normalizes signatures to low-S.
 2. **Tag** the release commit (`git tag -a v<version>`) and push the tag.
@@ -372,8 +373,8 @@ end-to-end on the host before anything is published. To rehearse:
    SECURE_UPDATES.md ("Build and release workflow"), plus one envelope for
    the same manifest signed by a freshly generated throwaway P-256 key
    (`openssl ecparam -name prime256v1 -genkey -noout -out wrong-key.pem`).
-   The rehearsal manifest uses `--sequence 2` against an assumed installed
-   sequence of 1.
+   The rehearsal manifest uses `--target stable --sequence 2` against an
+   assumed installed sequence of 1.
 3. Run the test with the artifact paths:
 
 ```sh

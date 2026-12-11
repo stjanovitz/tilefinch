@@ -22,6 +22,7 @@ PSP_UI_BOOL_MIRROR(color_emoji)
 PSP_UI_BOOL_MIRROR(rotate_hint_always)
 PSP_UI_BOOL_MIRROR(youtube_compact_results)
 PSP_UI_BOOL_MIRROR(youtube_channel_banners)
+PSP_UI_BOOL_MIRROR(youtube_channel_switching)
 PSP_UI_BOOL_MIRROR(youtube_audio_only)
 PSP_UI_BOOL_MIRROR(video_startup_buffering)
 PSP_UI_BOOL_MIRROR(resume_offline_downloads)
@@ -111,6 +112,17 @@ static const PspBoolSetting psp_bool_setting_table[] = {
         .on_status = "CHANNEL BANNERS SHOWN - RELOAD TO APPLY",
         .off_status = "CHANNEL BANNERS HIDDEN - RELOAD TO APPLY",
         .status_frames = 240
+    },
+    {
+        .id = PSP_UI_SETTING_YOUTUBE_CHANNEL_SWITCHING,
+        .profile_get = browser_profile_youtube_channel_switching,
+        .profile_set = browser_profile_set_youtube_channel_switching,
+        .ui_set = psp_ui_mirror_youtube_channel_switching,
+        .engine_set = browser_engine_set_youtube_channel_switching,
+        .engine_get = browser_engine_youtube_channel_switching,
+        .on_status = "On",
+        .off_status = "Off",
+        .status_frames = 180
     },
     {
         .id = PSP_UI_SETTING_YOUTUBE_AUDIO_ONLY,

@@ -264,6 +264,25 @@ bool browser_engine_youtube_channel_banners(const BrowserEngine *engine)
     return engine == NULL || engine->youtube.channel_banners;
 }
 
+bool browser_engine_youtube_channel_switching(const BrowserEngine *engine)
+{
+    return engine != NULL && engine->session.youtube_channel_switching;
+}
+
+bool browser_engine_set_youtube_channel_switching(BrowserEngine *engine, bool enabled)
+{
+    if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE) return false;
+    if (engine->session.youtube_channel_switching != enabled) {
+        youtube_lite_set_channel_switching(&engine->session, enabled);
+        if (engine->navigation_work.status == BROWSER_NAVIGATION_JOB_PENDING
+            && youtube_lite_route(engine->navigation_work.url) != YOUTUBE_LITE_ROUTE_NONE)
+            browser_engine_cancel_navigation(engine, "YouTube channel switching setting changed");
+        browser_engine_clear_youtube_work(engine);
+    }
+    clear_error(engine);
+    return true;
+}
+
 bool browser_engine_youtube_topics(const BrowserEngine *engine)
 {
     return engine == NULL || engine->youtube.topics;
@@ -621,6 +640,7 @@ static void browser_engine_note_youtube_signin_navigation(BrowserEngine *engine,
         engine->youtube.signin_state = YOUTUBE_SIGNIN_HANDOFF;
     } else if (strcmp(url, youtube_signin_entry) == 0
         || strcmp(url, YOUTUBE_LITE_ACCOUNT_CHOOSER_URL) == 0) {
+        engine->session.youtube_channel = (BrowserYoutubeChannel) {0};
         engine->youtube.signin_retries = 0;
         engine->youtube.signin_state = YOUTUBE_SIGNIN_ACCOUNT;
         engine->youtube.login_events |= BROWSER_YOUTUBE_LOGIN_STARTED;
@@ -708,6 +728,7 @@ static bool browser_engine_youtube_signout_command(BrowserEngine *engine,
         || controller_focused_node(&engine->controller) != engine->youtube.signout_node)
         return false;
     browser_engine_clear_youtube_work(engine);
+    engine->session.youtube_channel = (BrowserYoutubeChannel) {0};
     (void) browser_session_cookie_clear_domain(&engine->session, "https://youtube.com/");
     (void) browser_session_cookie_clear_named(&engine->session, "https://google.com/",
                                               browser_engine_google_signin_cookie);
@@ -948,7 +969,8 @@ static bool browser_engine_refresh_youtube_header(BrowserEngine *engine, bool *v
     const char *body_class = document_attribute(document_body_node(&engine->navigation.page.document), "class", &class_length);
     bool compact = body_class != NULL && class_length == 15u && memcmp(body_class, "compact-results", 15u) == 0;
     bool published = document_body_snapshot_capture(&engine->navigation.page.document, &body)
-        && youtube_lite_home_rebuild_header(&engine->budget, signed_in, compact, body.markup, body.length, &document)
+        && youtube_lite_home_rebuild_header(&engine->budget, signed_in, compact,
+            engine->session.youtube_channel_switching, body.markup, body.length, &document)
         && browser_engine_publish_youtube_home(engine, &document, true);
     youtube_lite_document_destroy(&document);
     document_body_snapshot_destroy(&body);

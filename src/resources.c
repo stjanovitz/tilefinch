@@ -196,6 +196,7 @@ typedef struct {
     const char *base_url;
     const char *document_url;
     const char *document_referrer_policy;
+    bool initiator_opaque;
     const TilefinchContentSecurityPolicy *content_security_policy;
     size_t maximum_count;
     size_t maximum_total_bytes;
@@ -242,6 +243,18 @@ typedef struct {
     bool parsed_ir_disabled;
 #endif
 } ResourceContext;
+
+static bool stylesheet_resources_bind_request_authority(
+    StylesheetDocumentResources *resources, bool initiator_opaque)
+{
+    if (resources == NULL) return true;
+    if (resources->request_authority_bound) {
+        return resources->initiator_opaque == initiator_opaque;
+    }
+    resources->initiator_opaque = initiator_opaque;
+    resources->request_authority_bound = true;
+    return true;
+}
 
 #ifndef TILEFINCH_NO_TRACE
 static void resource_context_read_switches(ResourceContext *context)
@@ -1160,7 +1173,8 @@ static TilefinchRequestContext stylesheet_request_context(
         .mode = cors ? TILEFINCH_REQUEST_MODE_CORS
                      : TILEFINCH_REQUEST_MODE_NO_CORS,
         .credentials = credentials,
-        .destination = TILEFINCH_DESTINATION_STYLE
+        .destination = TILEFINCH_DESTINATION_STYLE,
+        .initiator_opaque = context != NULL && context->initiator_opaque
     };
 }
 
@@ -3458,6 +3472,11 @@ static bool stylesheets_append_ordered_suffix_impl(
         || maximum_total_bytes == 0 || maximum_single_bytes == 0
         || timeout_ms <= 0 || scheduler == NULL || stats == NULL
         || (resources != NULL && resources->budget != budget)) return false;
+    bool initiator_opaque = resources != NULL
+        && resources->request_authority_bound
+        && resources->initiator_opaque;
+    if (!stylesheet_resources_bind_request_authority(
+            resources, initiator_opaque)) return false;
     /* A sliced pass keeps one rule batch open from the pass that deferred a
        parse until its caller ends it, so the cascade is ordered and indexed
        once for the whole sheet. */
@@ -3470,6 +3489,7 @@ static bool stylesheets_append_ordered_suffix_impl(
         .base_url = base_url,
         .document_url = document_url,
         .document_referrer_policy = normalized_document_policy,
+        .initiator_opaque = initiator_opaque,
         .content_security_policy = content_security_policy,
         .maximum_count = maximum_count,
         .maximum_total_bytes = maximum_total_bytes,
@@ -3554,7 +3574,8 @@ static bool stylesheets_append_ordered_suffix_impl(
 static bool stylesheets_load_external_impl(
     const PocDocument *document, Stylesheet *sheet, Budget *budget,
     const char *base_url, const char *document_url,
-    const char *document_referrer_policy, size_t maximum_count,
+    const char *document_referrer_policy, bool initiator_opaque,
+    size_t maximum_count,
     size_t maximum_total_bytes, size_t maximum_single_bytes,
     long timeout_ms, FetchScheduler *scheduler, BrowserSession *session,
     StylesheetDocumentResources *resources,
@@ -3569,11 +3590,30 @@ bool stylesheets_load_external_tracked_with_context(
     StylesheetDocumentResources *resources,
     ExternalStylesheetStats *stats)
 {
+    bool initiator_opaque = resources != NULL
+        && resources->request_authority_bound
+        && resources->initiator_opaque;
     return stylesheets_load_external_impl(
         document, sheet, budget, base_url, document_url,
-        document_referrer_policy, maximum_count, maximum_total_bytes,
-        maximum_single_bytes, timeout_ms, scheduler, session, resources,
-        stats, NULL);
+        document_referrer_policy, initiator_opaque, maximum_count,
+        maximum_total_bytes, maximum_single_bytes, timeout_ms, scheduler,
+        session, resources, stats, NULL);
+}
+
+bool stylesheets_load_external_tracked_with_origin_context(
+    const PocDocument *document, Stylesheet *sheet, Budget *budget,
+    const char *base_url, const char *document_url,
+    const char *document_referrer_policy, bool initiator_opaque,
+    size_t maximum_count, size_t maximum_total_bytes,
+    size_t maximum_single_bytes, long timeout_ms, FetchScheduler *scheduler,
+    BrowserSession *session, StylesheetDocumentResources *resources,
+    ExternalStylesheetStats *stats)
+{
+    return stylesheets_load_external_impl(
+        document, sheet, budget, base_url, document_url,
+        document_referrer_policy, initiator_opaque, maximum_count,
+        maximum_total_bytes, maximum_single_bytes, timeout_ms, scheduler,
+        session, resources, stats, NULL);
 }
 
 bool stylesheets_load_external_sliced(
@@ -3586,17 +3626,21 @@ bool stylesheets_load_external_sliced(
     ExternalStylesheetStats *stats, StylesheetParseDeferral *deferral)
 {
     if (deferral == NULL || deferral->parse != NULL) return false;
+    bool initiator_opaque = resources != NULL
+        && resources->request_authority_bound
+        && resources->initiator_opaque;
     return stylesheets_load_external_impl(
         document, sheet, budget, base_url, document_url,
-        document_referrer_policy, maximum_count, maximum_total_bytes,
-        maximum_single_bytes, timeout_ms, scheduler, session, resources,
-        stats, deferral);
+        document_referrer_policy, initiator_opaque, maximum_count,
+        maximum_total_bytes, maximum_single_bytes, timeout_ms, scheduler,
+        session, resources, stats, deferral);
 }
 
 static bool stylesheets_load_external_impl(
     const PocDocument *document, Stylesheet *sheet, Budget *budget,
     const char *base_url, const char *document_url,
-    const char *document_referrer_policy, size_t maximum_count,
+    const char *document_referrer_policy, bool initiator_opaque,
+    size_t maximum_count,
     size_t maximum_total_bytes, size_t maximum_single_bytes,
     long timeout_ms, FetchScheduler *scheduler, BrowserSession *session,
     StylesheetDocumentResources *resources,
@@ -3615,6 +3659,8 @@ static bool stylesheets_load_external_impl(
         || timeout_ms <= 0
         || (resources != NULL && resources->budget != NULL
             && resources->budget != budget)) return false;
+    if (!stylesheet_resources_bind_request_authority(
+            resources, initiator_opaque)) return false;
     memset(stats, 0, sizeof(*stats));
     if (resources != NULL && resources->budget == NULL) {
         resources->budget = budget;
@@ -3662,6 +3708,7 @@ static bool stylesheets_load_external_impl(
         .base_url = base_url,
         .document_url = document_url,
         .document_referrer_policy = normalized_document_policy,
+        .initiator_opaque = initiator_opaque,
         .content_security_policy = &document->content_security_policy,
         .maximum_count = maximum_count,
         .maximum_total_bytes = maximum_total_bytes,
@@ -3860,9 +3907,16 @@ bool stylesheet_document_resources_retain(
         || !stylesheet_referrer_policy_valid(response_referrer_policy)) {
         return false;
     }
+    bool initiator_opaque = resource_grant != NULL
+        ? resource_grant->initiator_opaque
+        : resources->request_authority_bound
+            && resources->initiator_opaque;
+    if (!stylesheet_resources_bind_request_authority(
+            resources, initiator_opaque)) return false;
     ResourceContext context = {
         .budget = resources->budget,
-        .document_resources = resources
+        .document_resources = resources,
+        .initiator_opaque = initiator_opaque
     };
     StylesheetResponseProvenance provenance = {
         .response_url = response_url,

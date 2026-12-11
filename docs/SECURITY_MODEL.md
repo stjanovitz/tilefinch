@@ -25,7 +25,8 @@ globally or for the current site. These controls improve compatibility and
 recovery but do not turn the shared process into a security sandbox. The
 sections below define the precise request, redirect, cookie, CSP, SRI,
 iframe, cache-provenance, and exception rules, along with the boundaries
-Tilefinch does not claim to cross.
+Tilefinch does not claim to cross. [Privacy](PRIVACY.md) summarizes, for PSP
+owners, what Tilefinch sends and stores and the settings that control it.
 
 ## Canonical HTTP(S) URLs
 
@@ -460,7 +461,8 @@ device secret with which to authenticate them. Their checksums detect damage,
 not deliberate tampering. Treat everything below as readable, and replaceable,
 by anyone who holds the stick; disable or clear persistent site data, and turn
 **TLS ticket saving** off, when that physical attacker is in scope.
-[STORAGE.md](STORAGE.md) is the home for the file layout.
+[STORAGE.md](STORAGE.md) is the home for the file layout, and
+[PRIVACY.md](PRIVACY.md) explains these choices to PSP owners.
 
 The optional HTTP cache and `localStorage` persistence settings are off by
 default, and a disabled category is not read during boot. Their separately

@@ -75,7 +75,8 @@ class UpdateReplayRouteTests(unittest.TestCase):
             "--root-version", "1", "--sequence", "49", "--expires",
             "2000000000", "--version", "0.1.48-route", "--tag",
             "v0.1.48-route", "--asset", "tilefinch-update-v1.tfup",
-            "--notes", work / "notes.txt", "--decoder-abi", "5", "--output",
+            "--notes", work / "notes.txt", "--decoder-abi", "5",
+            "--target", "stable", "--output",
             work / "manifest.bin")
         run(sys.executable, TOOL, "envelope", "--manifest",
             work / "manifest.bin", "--release-key", work / "release.pem",
@@ -125,7 +126,9 @@ class UpdateReplayRouteTests(unittest.TestCase):
         }
         applied = {(p.relative_to(install / "slot-b").as_posix()): p
                    for p in (install / "slot-b").rglob("*") if p.is_file()}
-        self.assertEqual(set(applied), set(expected) | {"READY", "slot.tfut", "slot.tfum"})
+        self.assertEqual(set(applied), set(expected) | {"READY", "TARGET", "slot.tfut", "slot.tfum"})
+        self.assertEqual(applied["TARGET"].read_bytes(),
+                         b"\x01" + applied["READY"].read_bytes())
         self.assertEqual(applied["slot.tfum"].read_bytes(), self.metadata.read_bytes())
         for name, original in expected.items():
             self.assertEqual(applied[name].read_bytes(), original.read_bytes(), name)

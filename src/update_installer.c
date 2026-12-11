@@ -35,6 +35,7 @@ struct TilefinchUpdateInstallJob {
     TilefinchUpdateSlot inactive_slot;
     TilefinchUpdateSlot running_slot;
     TilefinchUpdateTrust trust;
+    TilefinchUpdateTarget expected_target;
     bool allow_downgrade;
     TilefinchUpdateState state;
     TilefinchUpdateFaultHook fault;
@@ -238,6 +239,12 @@ TilefinchUpdateInstallJob *tilefinch_update_install_create(
         || options->inactive_slot == options->current_state.active_slot
         || options->inactive_slot == options->running_slot
         || options->trust > TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED
+        || (options->trust == TILEFINCH_UPDATE_TRUST_SIGNED
+            ? (options->expected_target != TILEFINCH_UPDATE_TARGET_STABLE
+               && options->expected_target != TILEFINCH_UPDATE_TARGET_BETA)
+            : options->expected_target
+                  != TILEFINCH_UPDATE_TARGET_DEVELOPER)
+        || options->manifest->target != options->expected_target
         || (options->allow_downgrade
             && (options->trust != TILEFINCH_UPDATE_TRUST_SIGNED
                 || options->manifest->release_sequence
@@ -280,6 +287,7 @@ TilefinchUpdateInstallJob *tilefinch_update_install_create(
     memcpy(job->manifest_digest, options->manifest_digest, 32);
     job->inactive_slot = options->inactive_slot;
     job->trust = options->trust;
+    job->expected_target = options->expected_target;
     job->allow_downgrade = options->allow_downgrade;
     job->prepare_startup = options->prepare_startup;
     job->state = options->current_state;
@@ -455,6 +463,23 @@ static bool install_write_metadata(TilefinchUpdateInstallJob *job)
     ok = ok
         && install_sync_file(file);
     if (ok && install_fault(job, "after-sync-slot-table")) ok = false;
+    if (file != NULL && fclose(file) != 0) ok = false;
+    if (!ok) return false;
+    if (!tilefinch_component_store_join(
+            job->temporary_path, "TARGET", path, sizeof(path))
+        || install_fault(job, "before-write-target-marker")) {
+        return false;
+    }
+    uint8_t target_marker[33] = {(uint8_t) job->expected_target};
+    memcpy(target_marker + 1u, job->manifest_digest, 32);
+    file = fopen(path, "wb");
+    ok = file != NULL
+        && fwrite(target_marker, 1, sizeof(target_marker), file)
+               == sizeof(target_marker);
+    if (ok && install_fault(job, "after-write-target-marker")) ok = false;
+    if (ok && install_fault(job, "before-sync-target-marker")) ok = false;
+    ok = ok && install_sync_file(file);
+    if (ok && install_fault(job, "after-sync-target-marker")) ok = false;
     if (file != NULL && fclose(file) != 0) ok = false;
     if (!ok) return false;
     if (job->trust == TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED) {

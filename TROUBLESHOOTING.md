@@ -318,6 +318,8 @@ Everything you own is in `PSP/GAME/TILEFINCH/data/`:
 
 Other cookies are kept in RAM only and are gone when the PSP powers off. The
 `slot-a/` and `slot-b/` directories are the program itself.
+[Privacy](docs/PRIVACY.md) explains what each kind of data is for and which
+settings keep it off the Memory Stick.
 [docs/STORAGE.md](docs/STORAGE.md) is the full engineering map: every file,
 its size limit, and how much free space each feature needs.
 

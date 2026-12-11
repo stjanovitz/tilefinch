@@ -28,7 +28,7 @@ ChatGPT is a trademark of OpenAI; YouTube is a trademark of Google LLC.
 These names and screenshots identify browser compatibility only. Tilefinch
 is not affiliated with, sponsored by, or endorsed by OpenAI or Google.
 
-The Wikipedia screenshots show the English article
+The Wikipedia screenshot shows the English article
 ["PlayStation Portable"](https://en.wikipedia.org/wiki/PlayStation_Portable).
 Wikipedia text is licensed
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Wikipedia
@@ -42,3 +42,6 @@ Commons Attribution, with attribution to Blender Foundation and
 [studio.blender.org](https://studio.blender.org/). These captures add Tilefinch's
 interface over the imagery; see the project's
 [licensing and attribution information](https://studio.blender.org/projects/sprite-fright/pages/about/).
+
+The controls diagram (`psp-controls.svg`) is an original outline drawing made
+for this project. It is not Sony artwork and carries no Sony logos or marks.

@@ -31,6 +31,15 @@ typedef enum {
     TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED = 1
 } TilefinchUpdateTrust;
 
+/* Browser release roles are selected locally and carried inside the signed
+   manifest. Optional components do not use a browser release target. */
+typedef enum {
+    TILEFINCH_UPDATE_TARGET_NONE = 0,
+    TILEFINCH_UPDATE_TARGET_STABLE = 1,
+    TILEFINCH_UPDATE_TARGET_BETA = 2,
+    TILEFINCH_UPDATE_TARGET_DEVELOPER = 3
+} TilefinchUpdateTarget;
+
 typedef enum {
     TILEFINCH_UPDATE_OK = 0,
     TILEFINCH_UPDATE_INVALID_ARGUMENT,
@@ -48,6 +57,7 @@ typedef enum {
     TILEFINCH_UPDATE_EXPIRED,
     TILEFINCH_UPDATE_CLOCK_UNAVAILABLE,
     TILEFINCH_UPDATE_WRONG_PLATFORM,
+    TILEFINCH_UPDATE_WRONG_TARGET,
     TILEFINCH_UPDATE_LAUNCHER_TOO_OLD,
     TILEFINCH_UPDATE_DOWNGRADE,
     TILEFINCH_UPDATE_EQUIVOCATION,
@@ -83,6 +93,8 @@ typedef struct {
     uint16_t package_format;
     uint64_t package_size;
     uint8_t package_sha256[32];
+    /* Mandatory for browser packages; encoded in the signed notes prefix. */
+    TilefinchUpdateTarget target;
     char version[32];
     char tag[64];
     char asset[96];
@@ -113,6 +125,9 @@ typedef struct {
     uint8_t installed_package_sha256[32];
     bool installed_sequence_valid;
     bool installed_pair_valid;
+    /* Mandatory for browser envelopes. Stable and Beta require an exact
+       match with the role carried in the signed manifest. */
+    TilefinchUpdateTarget expected_target;
     /* Optional distribution tag selected locally by the user. A valid
        signature is still rejected when its manifest names another tag. */
     const char *expected_tag;
@@ -303,6 +318,10 @@ typedef struct {
     bool installed_pair_valid;
     bool allow_downgrade;
     TilefinchUpdateTrust trust;
+    TilefinchUpdateTarget expected_target;
+    /* Launcher only: the already approved pending slot's journal record.
+       A target-free pre-transition slot requires this exact candidate pair. */
+    const TilefinchUpdateState *pending_state;
 } TilefinchUpdateSlotVerifyOptions;
 
 TilefinchUpdateStatus tilefinch_update_verify_slot(
@@ -349,6 +368,9 @@ typedef struct {
     bool package_relative_to_metadata;
     bool allow_downgrade;
     TilefinchUpdateTrust trust;
+    /* Browser clients must name their locally selected target. Components
+       retain TARGET_NONE. */
+    TilefinchUpdateTarget expected_target;
     const char *package_part_path;
     /* Required for glyph components; for example
        tilefinch-glyph-ja-v1.tfgm. The client validates this as a bounded
@@ -454,6 +476,7 @@ typedef struct {
        before it removes or renames anything and stops if it changed. */
     TilefinchUpdateState current_state;
     TilefinchUpdateTrust trust;
+    TilefinchUpdateTarget expected_target;
     bool allow_downgrade;
     /* Optional bounded derived-module preparation. Wire format is unchanged;
        older clients still install the same authoritative EBOOT.PBP. */

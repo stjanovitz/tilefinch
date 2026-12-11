@@ -210,14 +210,16 @@ static TlsSessionStore *fetch_tls_session_memory_ensure(void)
     if (!fetch_tls_session_load_attempted) {
         fetch_tls_session_load_attempted = true;
         if (fetch_tls_session_store_file[0] != '\0') {
-            fetch_tls_session_memory = tls_session_store_load(
+            fetch_tls_session_memory = tls_session_store_load_in(
+                &fetch_tls_session_storage,
                 fetch_tls_session_store_file,
                 (uint32_t) MBEDTLS_VERSION_NUMBER,
                 fetch_tls_now_seconds());
         }
     }
     if (fetch_tls_session_memory == NULL)
-        fetch_tls_session_memory = tls_session_store_create();
+        fetch_tls_session_memory = tls_session_store_create_in(
+            &fetch_tls_session_storage);
     return fetch_tls_session_memory;
 }
 

@@ -1,17 +1,46 @@
 # Using Tilefinch
 
 This guide is for PSP owners. It covers everyday use beyond the basics in the
-[README](../README.md): tabs, bookmarks and history, typing, finding text,
-text size and page zoom, Reader mode and Basic view, saving and downloads, video and YouTube, language
-packs, games and page controls, screenshots, scrolling, reading a page while
-it loads, what happens when a page will not load, faster revisits, and the per-site
-controls. The button map is in the README's
-[Controls](../README.md#controls) table.
+[README](../README.md). The button map is in the README's
+[Controls](../README.md#controls) table, and [Privacy](PRIVACY.md) covers
+what Tilefinch sends and keeps.
 
 Menu paths start from the menu that Select opens: **Menu → Page tools → Find
 in page** means press Select, choose **Page tools**, then **Find in page**.
 
-## Tabs, bookmarks and history
+## Contents
+
+- [Getting around](#getting-around): [tabs, bookmarks and
+  history](#tabs-bookmarks-and-history), [typing](#typing),
+  [finding text](#finding-text), [scrolling](#scrolling), and
+  [reading while a page loads](#while-a-page-loads).
+- [Reading](#reading): [text size and page zoom](#text-size-and-page-zoom),
+  [website fonts](#website-fonts), [Reader mode](#reader-mode), and
+  [Reader mode vs Basic view](#reader-mode-vs-basic-view).
+- [Saving and downloads](#saving-and-downloads): articles, offline apps,
+  files, videos and homebrew.
+- [Video, audio and YouTube](#video-audio-and-youtube): the
+  [native video player](#native-video-player),
+  [which videos play](#which-videos-play),
+  [page audio and internet radio](#page-audio-and-internet-radio), and
+  [YouTube](#youtube).
+- [Other languages and language packs](#other-languages-and-language-packs):
+  the interface language, page text, and the missing-pack notice.
+- [Games and page controls](#games-and-page-controls): arrow keys, Page
+  controls, fullscreen, game audio and multiplayer.
+- [Device and settings](#device-and-settings):
+  [screen timeout](#psp-screen-timeout), [screenshots](#screenshots),
+  [microphone](#microphone), [per-site controls](#per-site-controls), and
+  [Keep compiled scripts](#faster-revisits-keep-compiled-scripts).
+- [When things go wrong](#when-things-go-wrong):
+  [when a page will not load](#when-a-page-will-not-load),
+  [heavy pages](#heavy-pages),
+  [pages that move on by themselves](#pages-that-move-on-by-themselves), and
+  [messages from a page](#messages-from-a-page).
+
+## Getting around
+
+### Tabs, bookmarks and history
 
 - **Tabs.** **Menu → Tabs** lists your open tabs, up to five. Choose
   **+ New tab** to open another, press Cross to switch to the selected tab,
@@ -19,13 +48,7 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
   cache where possible. **Menu → Settings → Browsing & input → Restore page**
   reopens your tabs after you exit normally, and **Hibernate tab** moves one
   inactive tab's record to the Memory Stick to free RAM; that tab is marked
-  `[Z]`. Tilefinch keeps small edits to recognizable text fields in memory
-  when you switch tabs or return with Back. These drafts don't survive a
-  restart, and password and file fields aren't saved. A tab with a draft
-  stays in memory instead of hibernating. If the edits can't fit and you
-  follow a link, use Back, or switch tabs, Tilefinch asks first. Press
-  **Circle** to stay and keep typing, or **Cross** to leave without saving
-  the edits that didn't fit. Submitting the form doesn't need this confirmation.
+  `[Z]`.
 - **Bookmarks.** **Menu → Page tools → Add/remove bookmark** bookmarks the
   current page, or removes its bookmark, and the status line confirms it.
   **Menu → Library** lists your bookmarks under **Bookmarks**.
@@ -34,13 +57,21 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
   most recent addresses, lists them under **Menu → Library → History**, and
   offers them as address-bar suggestions.
 
+Tilefinch keeps small edits to recognizable text fields in memory when you
+switch tabs or return with Back. These drafts don't survive a restart, and
+password and file fields aren't saved. A tab with a draft stays in memory
+instead of hibernating. If the edits can't fit and you follow a link, use
+Back, or switch tabs, Tilefinch asks first: press **Circle** to stay and keep
+typing, or **Cross** to leave without saving the edits that didn't fit.
+Submitting the form doesn't need this confirmation.
+
 The Library (its screen is headed **COLLECTIONS**) has five sections:
 **Saved**, **Bookmarks**, **History**, **Downloads** and **Shots**
 (screenshots). L/R switches between them. In languages whose section names
 do not all fit on the row, the row shows the current section with its
 neighbours, and an arrow at either end marks more sections that way.
 
-## Typing
+### Typing
 
 Pressing Start or activating a text field opens the selected keyboard. The
 PSP system keyboard is the default; **Menu → Settings → Browsing & input →
@@ -60,17 +91,40 @@ a password, accepting only fills in the field: press Start on the focused
 field to send the form (in Danzeff, R+Start accepts and sends at once). A
 multi-line text box is never sent this way.
 
-Address completion stays on the PSP. URL history contributes only when you
-have turned history on.
-
-## Finding text
+### Finding text
 
 **Menu → Page tools → Find in page** takes a search term from the keyboard.
 D-pad Up/Down then move between highlighted matches (hold to repeat), L/R
 scroll the page, Cross or Start edits the term, and Circle closes Find.
 Find highlights at most 256 matches.
 
-## Text size and page zoom
+### Scrolling
+
+L and R move a page up and down by a screen, less a few lines of overlap
+and less any header or footer the page keeps fixed on screen. When the bars
+a page keeps fixed at the top and bottom would together cover more than
+half the screen, the top ones stay at the top of the page and scroll away
+with it instead, and L and R move a full screen less the overlap. A fixed
+footer stays on screen unless it alone covers more than half.
+
+Some pages keep their content in a scrolling box under their header instead
+of scrolling as a whole. When the page itself cannot move any further, L and
+R and the analog stick scroll the box that fills most of the screen. To
+scroll a smaller box, point the cursor at it first.
+
+### While a page loads
+
+A page appears while it is still loading, as soon as its first screen has
+something to show, and the rest fills in as it arrives. When that first
+screen holds only a header whose pictures are still being drawn, with the
+first text further down, the bottom of the screen says **PREVIEW READY  R TO
+READ**: R pages down to the text while the page keeps loading. The note goes
+away once the screen shows text or a picture, when you press R or Circle,
+and when the page finishes loading or you go to another page.
+
+## Reading
+
+### Text size and page zoom
 
 Two rows in **Menu → Settings → Appearance** fit more of a page on the
 screen. Press Left or Right on a row to change it.
@@ -94,19 +148,7 @@ the page keeps its zoom and the status line shows **PAGE ZOOM UNAVAILABLE**.
 Reader mode and Basic view are not zoomed; there the text-size row, named
 **Extracted text**, sizes their text.
 
-## PSP screen timeout
-
-**Menu → Settings → Device & storage → Screen timeout** controls when
-Tilefinch keeps the backlight on:
-
-- **Smart** (default): keep it on during video playback. Paused video,
-  audio-only playback, and browsing follow the system timer.
-- **Follow system:** always use the PSP's normal backlight timeout.
-- **Always on:** keep the backlight on while Tilefinch is running.
-
-This does not change the PSP's saved power settings or disable standby.
-
-## Website fonts
+### Website fonts
 
 **Menu → Settings → Appearance → Website fonts** has three choices:
 
@@ -121,7 +163,7 @@ current page without downloading the page again. If memory runs short while
 the fonts change, the current page stays readable. Language and emoji packs
 are independent.
 
-## Reader mode
+### Reader mode
 
 **Menu → Page tools → Reader mode** hides an article's surrounding navigation
 and sidebars, uses the full screen width, and increases line spacing.
@@ -148,7 +190,7 @@ JavaScript again.
 [The Reader mode reference](READER_MODE.md) describes exactly what Reader mode
 does and does not do.
 
-## Reader mode vs Basic view
+### Reader mode vs Basic view
 
 Both show a simplified copy of the page, without its scripts or site styling.
 They solve different problems:
@@ -218,7 +260,9 @@ saved items.
 [The offline library reference](OFFLINE_LIBRARY.md) has the formats and
 limits.
 
-## Native video player
+## Video, audio and YouTube
+
+### Native video player
 
 YouTube results and compatible page videos open in the same native player.
 A video card without a picture of its own may show the linked article's
@@ -275,6 +319,16 @@ the page. If nothing playable turns up, Tilefinch says so and goes back.
 YouTube Shorts links open in the same player when a compatible stream is
 available.
 
+### Which videos play
+
+Official builds use the PSP's firmware decoder. It plays 240p and 360p MP4
+video in H.264 Baseline or Main profile, and 240p HLS streams with AAC-LC
+audio, including YouTube live streams and premieres. The
+[optional H.264 High decoder](../README.md#optional-h264-high-decoder), which
+you build and install yourself, adds 240p H.264 High, and 240p Baseline or
+Main streams that the firmware refuses because they use more than 3
+reference frames or B-frame pyramids.
+
 ### Page audio and internet radio
 
 Audio a page plays (`<audio>` elements and scripts) opens in the same player:
@@ -299,13 +353,13 @@ site is not asked again until you exit or change it under **Permissions &
 controls → Unencrypted audio**. While such a station plays, the listening
 screen marks it **Not encrypted** beside the server's name.
 
-## YouTube
+### YouTube
 
 YouTube opens in Tilefinch's own lightweight YouTube pages, not the full
 YouTube site, including when another service redirects there. Videos play
-in the native player above.
+in the [native video player](#native-video-player).
 
-### Home, search and sign-in
+#### Home, search and sign-in
 
 The YouTube homepage shows its search box first, without waiting for a feed.
 Signed out, the homepage is just the header and the search box.
@@ -321,10 +375,10 @@ Video → YouTube results** switches between **Compact** and **Detailed**
 is reloaded and is kept from then on.
 
 Search results offer a collapsible **Filters** control, one short line under
-the heading, for upload date, duration and relevance/popularity ordering. Select a row to cycle its
-choices, then **Apply filters**. The collapsed heading summarizes the active
-choices; **Filters: Off** clears them while keeping the search text, and
-**Load more results** keeps them.
+the heading, for upload date, duration and relevance/popularity ordering.
+Select a row to cycle its choices, then **Apply filters**. The collapsed
+heading summarizes the active choices; **Filters: Off** clears them while
+keeping the search text, and **Load more results** keeps them.
 
 Search results, channel pages and feeds mark a live stream with a red
 **LIVE** label in place of its length, with the number watching, and a
@@ -332,10 +386,10 @@ scheduled stream or premiere with YouTube's **Upcoming** label and its start
 time. Selecting an upcoming stream opens its page rather than playing it.
 
 **Sign in** in the homepage header opens Google's sign-in page, which takes
-noticeably longer than other pages to settle. Once signed
-in, recommendations replace the generic topics, and **Subscriptions** opens
-your subscription feed. A status line shows when suggestions are reloading.
-If you have moved down into the page, new results wait behind **Refresh
+noticeably longer than other pages to settle. Once signed in,
+recommendations replace the generic topics, and **Subscriptions** opens your
+subscription feed. A status line shows when suggestions are reloading. If
+you have moved down into the page, new results wait behind **Refresh
 suggestions** rather than changing beneath your selection; otherwise they
 appear automatically. When your most recent YouTube history entry is not
 already suggested, a **Recently watched** card shows it, with a resume link
@@ -351,20 +405,29 @@ YouTube keeps working without an account.
 
 In the signed-in header, **Account** opens a small panel for feed navigation,
 switching accounts, **Watch Later**, **History**, **Playlists** and **Sign
-out**; select **Account** again to close it. History lists recently watched videos with
-their resume positions, a page at a time with **Load more**.
+out**; select **Account** again to close it. History lists recently watched
+videos with their resume positions, a page at a time with **Load more**.
+
+By default, **Account → Switch account** opens Google's account chooser.
+To test switching channels on the same Google login, turn on **YouTube
+channel switching** in **Settings → Advanced & experimental**, then reopen
+YouTube. **Account → Switch account** now lists your channels and marks the
+active one. **Switch account (Google)** still changes Google logins. Turning
+the experiment off clears the channel choice without signing out; reopen
+YouTube to see the ordinary account menu again. Channel choices are not
+saved across restarts and do not change your YouTube default.
 
 **Sign out** first asks whether to sign out of YouTube and your Google
 account on this PSP, with **Cancel** selected; **Cancel** returns to the
 YouTube homepage and Circle to the page you came from. Choosing **Sign out**
 removes this browser's YouTube cookies and personalized pages, and any saved
 YouTube login on the Memory Stick, then returns to the search homepage and
-says **SIGNED OUT**. It also ends the Google account sign-in
-that YouTube's sign-in left in this browser, so the next **Sign in** asks
-for the account again. It does not delete other site data or sign the
-account out on other devices.
+says **SIGNED OUT**. It also ends the Google account sign-in that YouTube's
+sign-in left in this browser, so the next **Sign in** asks for the account
+again. It does not delete other site data or sign the account out on other
+devices.
 
-### Videos and channels
+#### Videos and channels
 
 A video's page plays it from its thumbnail. Below it, the action row starts
 with the channel name, which opens the channel, and always includes **Save
@@ -373,10 +436,8 @@ Watch Later and **Save to playlist**, and its **Account** menu holds
 **Unsubscribe**, Unlike and **Remove from Watch Later**; signed out, it
 offers **Sign in**. The bottom hint bar names the focused icon's action;
 when the bars have hidden themselves, moving to another icon brings the hint
-bar back until the controls go idle again.
-
-The player's buttons are those of the
-[native video player](#native-video-player), and its hints list them.
+bar back until the controls go idle again. The player's buttons are those
+of the [native video player](#native-video-player), and its hints list them.
 
 When YouTube declares chapters, a collapsible **Chapters** list starts the
 video at the selected timestamp. **Up next** lists up to 12 suggestions,
@@ -405,7 +466,7 @@ Subscribing, Watch Later and playlist edits show success only after YouTube
 confirms them; a failed confirmation offers a manual retry. Navigating away
 cancels pending edits.
 
-### Playlists and the queue
+#### Playlists and the queue
 
 Playlist pages load their entries a page at a time with **Load more**;
 playlists you can edit also offer **Remove**. Choose **Play all** to start
@@ -414,13 +475,12 @@ playlist order (including repeated videos).
 
 **While a playlist plays, L/R select the previous and next video** instead
 of seeking; the stick and Left/Right (10 seconds a press) still seek within
-a video, and Circle closes playback. Triangle
-opens **Queue**, which shows the playing video and its playlist position
-above the next five entries, with the next video selected. Square turns
-**Automatic next** on or off (it starts Off). L/R switch to the other player
-menus, and Circle returns to playback. After the final video, Queue offers
-replaying it, returning to the previous video, or going back to the
-playlist.
+a video, and Circle closes playback. Triangle opens **Queue**, which shows
+the playing video and its playlist position above the next five entries,
+with the next video selected. Square turns **Automatic next** on or off (it
+starts Off). L/R switch to the other player menus, and Circle returns to
+playback. After the final video, Queue offers replaying it, returning to the
+previous video, or going back to the playlist.
 
 A video that fails offers **Retry**, R to **Skip**, or Circle to **Cancel**
 when those actions are available; Tilefinch never skips a failed video by
@@ -428,7 +488,7 @@ itself. Circle returns to the playlist page as you left it, with its scroll,
 focus and entered text. No queue or playlist position is saved to the Memory
 Stick.
 
-### Saving your login
+#### Saving your login
 
 After a new login is confirmed, a prompt asks whether to save it and whether
 to ask next time. **Not now; ask next time** is selected by default.
@@ -438,13 +498,16 @@ RAM and removes an existing saved login. Change the choice under **Menu →
 Settings → Video → Save YouTube login**. Saving requires **Cookies &
 storage** to be enabled.
 
-A saved login is YouTube's session cookies, not your password, stored
-unencrypted in `data/youtube-login.bin`; anyone with the Memory Stick may be
-able to use it. Save only on a Memory Stick you trust. If saving fails, the
-current session keeps working. When YouTube no longer accepts a saved login,
-the browser removes it and says **SIGNED OUT BY YOUTUBE**.
+Anyone holding the Memory Stick may be able to use a saved login, so save
+it only on a Memory Stick you trust;
+[A saved YouTube login](PRIVACY.md#a-saved-youtube-login) explains why. If
+saving fails, the current session keeps working. When YouTube no longer
+accepts a saved login, the browser removes it and says **SIGNED OUT BY
+YOUTUBE**.
 
 ## Other languages and language packs
+
+### Interface language
 
 For the browser interface, open **Menu → Settings → Appearance → Language &
 emoji → Interface language**. Choose with Left/Right and press Cross to
@@ -452,26 +515,29 @@ install; press Cross again while it installs to cancel. English, Spanish,
 French, German, Japanese, Russian, Ukrainian, Simplified Chinese, Korean,
 Hindi, Arabic, Portuguese, Bengali, Assamese and Hebrew are available. The
 Hebrew translation, and some labels in the other languages, have not yet
-been reviewed by native speakers. Languages
-that need extra glyphs also download their font pack. Restart to apply. This
-is separate from page fonts and preferred audio/subtitle languages; it does
-not translate websites or games. Advanced messages not yet translated stay
-in English. Translations and signed glyph packs are downloaded from
+been reviewed by native speakers. Languages that need extra glyphs also
+download their font pack. Restart to apply. This is separate from page fonts
+and preferred audio/subtitle languages; it does not translate websites or
+games. Advanced messages not yet translated stay in English. Translations
+and signed glyph packs are downloaded from
 [tilefinch-models](https://github.com/stjanovitz/tilefinch-models).
 
 In Arabic and Hebrew, the menu, tabs, Settings lists and the player's menu
-rows are mirrored: each row's name starts at the right, with its setting or arrow at
-the left. The bars, HOME and Collections keep their layout, and the player's
-tabs keep their order for **L** and **R**. Page titles and file names, in any
-interface language, start at the side their own language starts from, so an
-Arabic or Hebrew title sits at the right of its row and `video.mp4` at the
-left. A file name too long for its row keeps its extension.
+rows are mirrored: each row's name starts at the right, with its setting or
+arrow at the left. The bars, HOME and Collections keep their layout, and the
+player's tabs keep their order for **L** and **R**. Page titles and file
+names, in any interface language, start at the side their own language
+starts from, so an Arabic or Hebrew title sits at the right of its row and
+`video.mp4` at the left. A file name too long for its row keeps its
+extension.
 
 If the selected language's file or font pack is missing or damaged, the menus
 fall back to English. Once per start, an English notice names the language
 and what it needs; Cross opens Interface language on that language, where one
 more Cross downloads it, and Circle dismisses the notice until the next
 start.
+
+### Page text and language packs
 
 The built-in fonts cover Latin text, and a small built-in fallback draws
 Chinese, Japanese and Korean characters and emoji. Other scripts need an
@@ -482,7 +548,11 @@ Traditional Chinese and Korean glyphs. A color-emoji pack (about 5 MB) is
 also available. Without a pack, those words show as blank cells, or as boxes
 in bold text. Hindi, Bengali and Assamese use pre-shaped common syllables;
 unusual conjuncts outside the pack's inventory may use separate fallback
-cells. Arabic and Hebrew pages are laid out right to left.
+cells. Arabic and Hebrew pages are laid out right to left. Besides the
+selected language, Tilefinch attaches up to two other installed packs when a
+page needs them.
+
+### When a page needs a pack
 
 When a page you are reading uses one of these scripts and its pack is not
 installed, a notice appears above the bottom bar, for example
@@ -510,30 +580,30 @@ language names), and only when the fonts really lack those letters. It also
 appears in Reader mode and Basic view, which use the same fonts. A button
 pressed in its first half second still goes to the page.
 
-You can also manage packs yourself in **Menu → Settings → Appearance →
-Language & emoji**:
+### Managing packs yourself
 
-- choose the **Language**, then select **Language pack** and press Cross
-  (**X Download pack**). The menu downloads at once, without the size
-  question. After any install the selected language and color-emoji packs
-  are back straight away, with no restart. If a download or install fails,
-  a notice names the cause, such as the server's HTTP status (`HTTP 404`),
-  **NOT ENOUGH MEMORY FOR FONT PACK** or **FONT PACK FOLDER COULD NOT BE
-  CREATED**, and the row offers **Try again**;
+**Menu → Settings → Appearance → Language & emoji** also manages packs:
+
+- choose the language on **Page glyphs**, then select **Language pack** and
+  press Cross (**X Download pack**). The menu downloads at once, without the
+  size question. After any install the selected language and color-emoji
+  packs are back straight away, with no restart. If a download or install
+  fails, a notice names the cause, such as the server's HTTP status
+  (`HTTP 404`), **NOT ENOUGH MEMORY FOR FONT PACK** or **FONT PACK FOLDER
+  COULD NOT BE CREATED**, and the row offers **Try again**;
 - Square removes an installed pack;
 - **Offer language packs** turns the notice off (**Off**) or back on
   (**Ask**, the default);
 - **Reset declined offers** forgets every **Don't ask again** answer.
 
-Besides the selected language, Tilefinch attaches up to two other installed
-packs when a page needs them.
-
 ## Games and page controls
 
-For games and pages that expect a keyboard, turn on **Menu → Settings →
-Browsing & input → Arrow keys**. The D-pad sends arrow keys to the page
-first. If the page doesn't handle the key, the browser moves focus as usual.
-This is off by default and doesn't change native menus or video controls.
+The D-pad moves focus between a page's links and controls. For games and
+pages that expect a keyboard, turn on **Menu → Settings → Browsing & input →
+Arrow keys**. The D-pad then sends arrow keys to the page first, and if the
+page doesn't handle a key, the browser moves focus as usual. The setting is
+off by default, applies to every site, and doesn't change native menus or
+video controls. A page cannot turn it on itself.
 
 For a Canvas game, hold **Start + Select** together until **Page controls
 on** appears. The D-pad, analog stick, face buttons, shoulder buttons, Start,
@@ -559,7 +629,21 @@ Game authors should start with
 resource, lifecycle, packaging, and qualification contract, and then read the
 [WebGL guide](WEBGL.md) for renderer details.
 
-## Screenshots
+## Device and settings
+
+### PSP screen timeout
+
+**Menu → Settings → Device & storage → Screen timeout** controls when
+Tilefinch keeps the backlight on:
+
+- **Smart** (default): keep it on during video playback. Paused video,
+  audio-only playback, and browsing follow the system timer.
+- **Follow system:** always use the PSP's normal backlight timeout.
+- **Always on:** keep the backlight on while Tilefinch is running.
+
+This does not change the PSP's saved power settings or disable standby.
+
+### Screenshots
 
 **Menu → Page tools → Save screenshot** saves what is on screen as a PNG in
 `data/screenshots/`. It is written a little at a time, so saving does not
@@ -567,39 +651,7 @@ freeze navigation, and the completion message names the new file. **Menu →
 Library → Shots** lists the newest 32 with their sizes. Delete old ones over
 USB when space runs low.
 
-## Pages that move on by themselves
-
-Some pages forward you elsewhere after a moment, or reload themselves every
-few minutes, without needing JavaScript (a link redirector's "Continue" page
-is a common one). Tilefinch follows these with JavaScript on or off, and Back
-skips the page that forwarded you, as it does for a page whose script
-replaced itself with another. Typing into a box on the page, or opening
-another page, stops a pending refresh.
-
-A page that only reloads itself does so while you leave it alone. Once you
-have pressed any button on it, Tilefinch does not pull the page out from under
-you: the status line shows **PAGE WANTS TO RELOAD  SQUARE RELOADS**, and
-Square reloads it when you are ready. A page that sends you somewhere else is
-still followed.
-
-A page that keeps refreshing while you do nothing is stopped after five
-refreshes and stays on screen, and the status line shows
-**AUTO-REFRESH STOPPED**; press any button and the next page may refresh
-again.
-
-## Messages from a page
-
-A page can stop and ask you something: an alert, an OK/Cancel question, or a
-line of text to type. It appears in a plain box under **Page message** with
-the site's address, so you can tell it is the page talking and not
-Tilefinch. Cross answers OK (for a text question, Cross opens the keyboard
-and Start answers OK), Circle cancels, and Triangle leaves the page. From a
-page's second
-message on, Square stops that page showing any more until it is loaded
-again. A page that keeps asking without you clicking or typing on it gets no
-more than three messages, and none while it is in the background.
-
-## Microphone
+### Microphone
 
 A secure (HTTPS) page can ask to use the PSP's microphone (the one built
 into a PSP-3000 or PSP Go, or a headset microphone), for example to show
@@ -622,14 +674,12 @@ site, which is the one that gets the answer.
 
 While a page listens, a red microphone shows at the top right of the screen,
 over the page, the menus and full screen alike; a page cannot cover or hide
-it.
-**Menu → Page tools → Stop microphone** stops listening (the row appears
+it. **Menu → Page tools → Stop microphone** stops listening (the row appears
 only while the microphone is on). Listening also stops when you leave or
 reload the page, close it, open the system keyboard or voice typing, open a
 video or audio in the player, change the site's answer, or put the PSP to
-sleep. What the microphone hears goes only to the page that asked;
-Tilefinch keeps no more than the last second of it in memory while it
-listens and never saves any of it to the Memory Stick.
+sleep. [Microphone and voice](PRIVACY.md#microphone-and-voice) says what
+happens to what it hears.
 
 A page may also play what the microphone hears, for example as a karaoke or
 voice effect. You hear it only through headphones: with the PSP's own
@@ -644,30 +694,65 @@ Tilefinch remembers the answers of up to 16 sites, and only the site's
 address and the answer; when that is full, **Always allow** is greyed out
 and **Block** refuses only this time.
 
-## Scrolling
+### Per-site controls
 
-L and R move a page up and down by a screen, less a few lines of overlap
-and less any header or footer the page keeps fixed on screen. When the bars
-a page keeps fixed at the top and bottom would together cover more than
-half the screen, the top ones stay at the top of the page and scroll away
-with it instead, and L and R move a full screen less the overlap. A fixed
-footer stays on screen unless it alone covers more than half. Some pages
-keep their content in a scrolling box under their header instead of
-scrolling as a whole. When the page itself cannot move any further, L and R
-and the analog stick scroll the box that fills most of the screen. To
-scroll a smaller box, point the cursor at it first.
+**Menu → Page tools → Site information** shows the current connection, its
+certificate issuer and the site's cookie and storage use. From there you can
+open the site's **Site storage**, which shows whether that storage is in RAM
+or on the Memory Stick, clear the site's data, or reset all of its
+exceptions, and **Permissions & controls** holds the switches below. A switch
+that cannot change on the current page says why when you press Cross.
 
-## While a page loads
+- **JavaScript.** Wikipedia opens with page JavaScript off by default because
+  browsing is more responsive that way; search, article links, and scrolling
+  work without it. Turning it on under **Permissions & controls →
+  JavaScript** applies to Wikipedia's language subdomains too, and **Reset
+  permissions** restores the default. Other sites are unaffected.
+- **Ad blocking.** Basic blocking and conservative cosmetic hiding are on by
+  default. Basic refuses third-party ad hosts and the tag-manager and A/B
+  testing scripts that are large and slow pages down while they load.
+  **Menu → Settings → Privacy & security → Content blocker** chooses Off,
+  Basic, or Custom; **Hide page ads** controls only the cosmetic hiding; and
+  **Paywall scripts → Block** makes Basic refuse paywall and subscription
+  scripts too (they are allowed by default). **Permissions & controls →
+  Content blocking** turns blocking off for the current site, and **Blocked
+  here** shows how many requests were blocked while the page loaded. Custom
+  reads `data/adblock.txt`, and **Load allowlist** imports extra site
+  exceptions from `data/adblock-allow.txt`, up to 32 sites in all.
+  [The content-blocking reference](CONTENT_BLOCKING.md) lists the built-in
+  hosts and selectors, the accepted custom syntax, and the limits.
+- **Cookie notices.** Common consent overlays are hidden by default without
+  clicking Accept or writing consent cookies. **Permissions & controls →
+  Cookie notices** shows them again for the current site, independently of
+  ad blocking.
+- **Unencrypted audio.** **Ask** (the default) asks before a radio station
+  on this secure site plays over plain HTTP; **Allow** and **Block** answer
+  for it. The choice covers only this site's audio and lasts until you exit
+  Tilefinch ([Page audio and internet radio](#page-audio-and-internet-radio)).
+- **Microphone.** **Ask** (the default), **Allow** or **Block** for the
+  site's microphone requests; see [Microphone](#microphone).
 
-A page appears while it is still loading, as soon as its first screen has
-something to show, and the rest fills in as it arrives. When that first
-screen holds only a header whose pictures are still being drawn, with the
-first text further down, the bottom of the screen says **PREVIEW READY  R TO
-READ**: R pages down to the text while the page keeps loading. The note goes
-away once the screen shows text or a picture, when you press R or Circle,
-and when the page finishes loading or you go to another page.
+### Faster revisits: Keep compiled scripts
 
-## When a page will not load
+Most of the time a script-heavy page takes to load on the PSP goes into
+compiling its JavaScript. Tilefinch keeps compiled scripts in RAM for the
+session, so going back to a page is faster until you exit. **Menu → Settings
+→ Device & storage → Site data & storage → Keep compiled scripts** also keeps
+them on the Memory Stick, so pages you visited before restarting Tilefinch
+start faster too. It is **Off** by default because it uses Memory Stick
+space (at most 8 MB, shown on the row while it is on) and writes to the
+stick while you read a page. **Clear compiled scripts** below it empties
+it, and turning the option off removes its files. **Clear HTTP caches**
+empties it too, and **Clear data for this site** removes that site's
+compiled scripts. [Memory Stick storage](STORAGE.md#keep-compiled-scripts-persistent-tier-off-by-default)
+explains what it keeps, how each entry is checked before use, and why it is
+off by default. If a site misbehaves after it updates, clear the compiled
+scripts or turn the option off
+([Troubleshooting](../TROUBLESHOOTING.md#a-site-misbehaves-after-it-updates)).
+
+## When things go wrong
+
+### When a page will not load
 
 Tilefinch keeps the last usable page on screen and offers the recovery
 choices that fit the failure: retry, Basic view, Reader mode, Wi-Fi sign-in,
@@ -679,7 +764,7 @@ and loads it once more without its JavaScript. Neither appears when
 gets the same sheet titled "Too heavy for the PSP", without Retry (see
 [Heavy pages](#heavy-pages)).
 
-## Heavy pages
+### Heavy pages
 
 Some sites are large apps that load megabytes of script before they show
 anything, and the PSP takes a long time to start them. Tilefinch weighs each
@@ -768,58 +853,33 @@ rest of the page's scripts keep running. If large sites stay empty with a
 script error, see
 [A site misbehaves because of its scripts](../TROUBLESHOOTING.md#a-site-misbehaves-because-of-its-scripts).
 
-## Faster revisits: Keep compiled scripts
+### Pages that move on by themselves
 
-Most of the time a script-heavy page takes to load on the PSP goes into
-compiling its JavaScript. Tilefinch keeps compiled scripts in RAM for the
-session, so going back to a page is faster until you exit. **Menu → Settings
-→ Device & storage → Site data & storage → Keep compiled scripts** also keeps
-them on the Memory Stick, so pages you visited before restarting Tilefinch
-start faster too. It is **Off** by default because it uses Memory Stick
-space (at most 8 MB, shown on the row while it is on) and writes to the
-stick while you read a page. **Clear compiled scripts** below it empties
-it, and turning the option off removes its files. **Clear HTTP caches**
-empties it too, and **Clear data for this site** removes that site's
-compiled scripts. [Memory Stick storage](STORAGE.md#keep-compiled-scripts-persistent-tier-off-by-default)
-explains what it keeps, how each entry is checked before use, and why it is
-off by default. If a site misbehaves after it updates, clear the compiled
-scripts or turn the option off
-([Troubleshooting](../TROUBLESHOOTING.md#a-site-misbehaves-after-it-updates)).
+Some pages forward you elsewhere after a moment, or reload themselves every
+few minutes, without needing JavaScript (a link redirector's "Continue" page
+is a common one). Tilefinch follows these with JavaScript on or off, and Back
+skips the page that forwarded you, as it does for a page whose script
+replaced itself with another. Typing into a box on the page, or opening
+another page, stops a pending refresh.
 
-## Per-site controls
+A page that only reloads itself does so while you leave it alone. Once you
+have pressed any button on it, Tilefinch does not pull the page out from under
+you: the status line shows **PAGE WANTS TO RELOAD  SQUARE RELOADS**, and
+Square reloads it when you are ready. A page that sends you somewhere else is
+still followed.
 
-**Menu → Page tools → Site information** shows the current connection, its
-certificate issuer and the site's cookie and storage use. From there you can
-open the site's **Site storage**, which shows whether that storage is in RAM
-or on the Memory Stick, clear the site's data, or reset all of its
-exceptions, and **Permissions & controls** holds the switches below. A switch
-that cannot change on the current page says why when you press Cross.
+A page that keeps refreshing while you do nothing is stopped after five
+refreshes and stays on screen, and the status line shows
+**AUTO-REFRESH STOPPED**; press any button and the next page may refresh
+again.
 
-- **JavaScript.** Wikipedia opens with page JavaScript off by default because
-  browsing is more responsive that way; search, article links, and scrolling
-  work without it. Turning it on under **Permissions & controls →
-  JavaScript** applies to Wikipedia's language subdomains too, and **Reset
-  permissions** restores the default. Other sites are unaffected.
-- **Ad blocking.** Basic blocking and conservative cosmetic hiding are on by
-  default. Basic refuses third-party ad hosts and the tag-manager and A/B
-  testing scripts that are large and slow pages down while they load.
-  **Menu → Settings → Privacy & security → Content blocker** chooses Off,
-  Basic, or Custom; **Hide page ads** controls only the cosmetic hiding; and
-  **Paywall scripts → Block** makes Basic refuse paywall and subscription
-  scripts too (they are allowed by default). **Permissions & controls →
-  Content blocking** turns blocking off for the current site, and **Blocked
-  here** shows how many requests were blocked while the page loaded. Custom
-  reads `data/adblock.txt`, and **Load allowlist** imports extra site
-  exceptions from `data/adblock-allow.txt`, up to 32 sites in all.
-  [The content-blocking reference](CONTENT_BLOCKING.md) lists the built-in
-  hosts and selectors, the accepted custom syntax, and the limits.
-- **Cookie notices.** Common consent overlays are hidden by default without
-  clicking Accept or writing consent cookies. **Permissions & controls →
-  Cookie notices** shows them again for the current site, independently of
-  ad blocking.
-- **Unencrypted audio.** **Ask** (the default) asks before a radio station
-  on this secure site plays over plain HTTP; **Allow** and **Block** answer
-  for it. The choice covers only this site's audio and lasts until you exit
-  Tilefinch ([Page audio and internet radio](#page-audio-and-internet-radio)).
-- **Microphone.** **Ask** (the default), **Allow** or **Block** for the
-  site's microphone requests; see [Microphone](#microphone).
+### Messages from a page
+
+A page can stop and ask you something: an alert, an OK/Cancel question, or a
+line of text to type. It appears in a plain box under **Page message** with
+the site's address, so you can tell it is the page talking and not
+Tilefinch. Cross answers OK (for a text question, Cross opens the keyboard
+and Start answers OK), Circle cancels, and Triangle leaves the page. From a
+page's second message on, Square stops that page showing any more until it
+is loaded again. A page that keeps asking without you clicking or typing on
+it gets no more than three messages, and none while it is in the background.

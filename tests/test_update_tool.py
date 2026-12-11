@@ -90,18 +90,27 @@ class UpdateToolTests(unittest.TestCase):
             notes = work / "notes.txt"
             notes.write_text("Security and stability update.", encoding="utf-8")
             manifest = work / "manifest.bin"
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.command(
+                    "manifest", "--package", package, "--root-version", 1,
+                    "--sequence", 2, "--expires", 2_000_000_000,
+                    "--version", "0.1.1", "--tag", "v0.1.1",
+                    "--asset", "tilefinch.tfup", "--notes", notes,
+                    "--decoder-abi", 3, "--output", manifest,
+                )
             self.command(
                 "manifest", "--package", package, "--root-version", 1,
                 "--sequence", 2, "--expires", 2_000_000_000,
                 "--version", "0.1.1", "--tag", "v0.1.1",
                 "--asset", "tilefinch.tfup", "--notes", notes,
-                "--decoder-abi", 3,
+                "--decoder-abi", 3, "--target", "stable",
                 "--output", manifest,
             )
             self.assertIn(
                 b"Decoder ABI 3; rebuild if different. ",
                 manifest.read_bytes(),
             )
+            self.assertIn(b"Update target stable; ", manifest.read_bytes())
             envelope = work / "tilefinch-update-v1.tfum"
             self.command(
                 "envelope", "--manifest", manifest,
@@ -195,16 +204,27 @@ class UpdateToolTests(unittest.TestCase):
                     "--output", work / "wrong-kind.tfvm",
                 )
 
+            developer_manifest = work / "developer-manifest.bin"
+            self.command(
+                "manifest", "--package", package, "--root-version", 1,
+                "--sequence", 2, "--expires", 2_000_000_000,
+                "--version", "0.1.1-dev", "--tag", "developer",
+                "--asset", "tilefinch.tfup", "--notes", notes,
+                "--decoder-abi", 3, "--target", "developer",
+                "--output", developer_manifest,
+            )
             developer_envelope = work / "developer-update.tfum"
             self.command(
-                "developer-envelope", "--manifest", manifest,
+                "developer-envelope", "--manifest", developer_manifest,
                 "--output", developer_envelope,
             )
             developer = developer_envelope.read_bytes()
             self.assertEqual(developer[:8], b"TFUMv1\0\0")
             self.assertEqual(developer[10], 0)  # no root rotations
             self.assertEqual(developer[-1], 0)  # no signatures
-            self.assertEqual(len(developer), 14 + len(manifest.read_bytes()))
+            self.assertEqual(
+                len(developer), 14 + len(developer_manifest.read_bytes())
+            )
 
 
 if __name__ == "__main__":

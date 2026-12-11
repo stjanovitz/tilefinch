@@ -319,6 +319,7 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
     bool action_query = job->action != YOUTUBE_LITE_ACTION_NONE
         && (!job->action_prepared || job->action_submitted);
     if (api) {
+        BrowserYoutubeChannel channel = lite_request_channel(job->session, &job->identity);
         int count = snprintf(endpoint, sizeof(endpoint),
             "https://m.youtube.com/youtubei/v1/%s?key=%s&prettyPrint=false",
             job->action != YOUTUBE_LITE_ACTION_NONE
@@ -355,8 +356,10 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
         okay = okay && count > 0 && (size_t) count < sizeof(payload);
         count = snprintf(body, sizeof(body),
             "{\"context\":{\"client\":{\"clientName\":\"MWEB\",\"clientVersion\":\"%s\","
-            "\"hl\":\"%s\",\"gl\":\"US\",\"visitorData\":%s}},%s}",
-            job->identity.client_version, lite_preferred_language(), okay ? visitor : "\"\"", payload);
+            "\"hl\":\"%s\",\"gl\":\"US\",\"visitorData\":%s}%s%s%s},%s}",
+            job->identity.client_version, lite_preferred_language(), okay ? visitor : "\"\"",
+            channel.page_id[0] ? ",\"user\":{\"onBehalfOfUser\":\"" : "",
+            channel.page_id, channel.page_id[0] ? "\"}" : "", payload);
         okay = okay && count > 0 && (size_t) count < sizeof(body);
         lite_secure_wipe(payload, sizeof(payload));
         size_t body_length = okay ? (size_t) count : 0u;
@@ -377,8 +380,9 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
         count = snprintf(headers, sizeof(headers),
             "X-YouTube-Client-Name: 2\nX-YouTube-Client-Version: %s"
             "\nAuthorization: %s\nX-Origin: https://m.youtube.com"
-            "\nX-Goog-AuthUser: %u\nX-Youtube-Bootstrap-Logged-In: true",
-            job->identity.client_version, authorization, job->identity.auth_user);
+            "\nX-Goog-AuthUser: %u\nX-Youtube-Bootstrap-Logged-In: true%s%s",
+            job->identity.client_version, authorization, channel.auth_user,
+            channel.page_id[0] ? "\nX-Goog-PageId: " : "", channel.page_id);
         okay = okay && count > 0 && (size_t) count < sizeof(headers);
         request = (FetchRequest) {.method = "POST", .body = body,
             .body_length = body_length, .content_type = "application/json",
@@ -937,7 +941,8 @@ static YoutubeLiteLoadStatus lite_feed_identity_pump(YoutubeLiteFeedJob *job)
     /* Account actions need the account index; every request signs with
        it when the page states one. */
     if (!lite_bootstrap_scan_pump(job->response.data, job->response.length,
-            &job->cursor, true, &job->identity, &job->account))
+            &job->cursor, true, &job->identity, &job->account,
+            job->session->youtube_channel_switching))
         return job->status;
     if (job->account.login_known && !job->account.logged_in) {
         job->rejected_identity = job->login_identity;
@@ -1030,7 +1035,10 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
         job->failure = YOUTUBE_FEED_FAILURE_BUILD;
         job->status = YOUTUBE_LITE_LOAD_FAILED;
     }
-    else job->phase = LITE_FEED_BUILD;
+    else {
+        job->build->html.channel_switching = job->session->youtube_channel_switching;
+        job->phase = LITE_FEED_BUILD;
+    }
     return job->status;
 }
 

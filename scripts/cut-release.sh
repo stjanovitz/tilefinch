@@ -386,7 +386,7 @@ cat <<EOF
        --package $tfup_name --root-version <N> \\
        --sequence $sequence --expires <unix-expiry> --version $version \\
        --tag v$version --asset $tfup_name \\
-       --decoder-abi $decoder_abi \\
+       --decoder-abi $decoder_abi --target stable \\
        --notes <release-notes-file> --output manifest.tfum-body
      python3 tools/tilefinch_update_tool.py envelope \\
        --manifest manifest.tfum-body --release-key <offline-release-key> \\

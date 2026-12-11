@@ -7871,8 +7871,8 @@ int main(void) {
         self.assertIn(
             "TILEFINCH_PSP_POWER_TEST_MENU",
             ui[max(0, row - 400):row])
+        self.assertIn("#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 8u", ui)
         self.assertIn("#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 7u", ui)
-        self.assertIn("#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 6u", ui)
         self.assertIn("PSP_MEDIA_WIDE_PROGRAM_CHOICE_COUNT", ui)
         self.assertIn("PSP_UI_ACTION_SET_VIDEO_DECODER", ui)
 

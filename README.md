@@ -7,8 +7,9 @@ running on the handheld itself.*
 **[Download the latest release](https://github.com/stjanovitz/tilefinch/releases/latest)**
 · [What's new](CHANGELOG.md) · [Install guide](#install)
 
-This page is for PSP owners. If you want to evaluate or work on the engine,
-skip to [How it works](#how-it-works).
+This page is for PSP owners. Developers can start at
+[How it works](#how-it-works), [Building from source](#building-from-source)
+and the [reading order](#reading-order).
 
 | Wikipedia | 360p video playback |
 |---|---|
@@ -33,19 +34,19 @@ coding agents are capable of. A web browser tests all three.
 
 | Feature | Support |
 |---|---|
-| **Web browsing** | Real HTTPS pages with JavaScript, WebAssembly and WebSockets, cookies, images, mobile layout, and TrueType text. No proxy or companion computer is involved. |
-| **Native media** | YouTube (through its lightweight provider) and compatible HTML `<video>`/`<audio>` elements open in one native player. Official builds use the PSP's firmware decoder for 240p/360p Baseline/Main MP4 and 240p HLS with AAC-LC, including YouTube live streams and premieres. Seeking, buffering status, preferred audio and subtitle languages, track selection, resumable downloads, and audio-only playback are built in. An optional, separately built decoder adds 240p H.264 High, and 240p Baseline/Main streams the firmware refuses (more than 3 reference frames, B-frame pyramids). |
-| **Tabs and navigation** | Five tabs, bookmarks, history, address and search suggestions, find in page, optional session restore, and optional one-tab hibernation. |
-| **Ad blocking** | Conservative request blocking and cosmetic hiding are on by default. Custom uBlock/EasyList-style rules and per-site exceptions are supported. |
-| **Cookie notices** | Common consent banners are hidden without clicking Accept or creating consent cookies; individual sites can be exempted. |
-| **Reader, Basic view and offline** | Reader mode reflows articles; Basic view rescues pages whose scripts fail, keeping their links, tables and simple search forms. Save articles, and install small manifest-backed web apps for offline use with their icon and the same-origin resources already loaded, then update, reinstall, or remove them. |
-| **Text entry** | The PSP system keyboard or the faster Danzeff radial keyboard, with completion from local bookmarks and history. |
-| **Games** | Canvas 2D and a WebGL 1 subset for charts and modest games, with `ImageBitmap` asset preparation, user-started Web Audio for effects, tones and filters, page fullscreen, and the standard Gamepad API mapped to the PSP's controls. The included [Treadline Arena](examples/treadline-arena/) is a 3D WebGL tank game with a campaign, bot battles, a Practice Range and adaptive music. |
-| **Appearance** | Automatic or forced page dark mode, dark and light browser chrome, downloadable color themes, page text scaling and page zoom, On/Smart/Off website fonts, translated browser menus, mixed right-to-left and left-to-right layout with Arabic-family shaping, and optional Japanese, Simplified and Traditional Chinese, Korean, Cyrillic, Extended Latin, Arabic, Hebrew, Devanagari (Hindi), Bengali–Assamese, and color-emoji glyph packs. |
-| **Native PSP interface** | An immediate home screen, the Library, clock, battery and Wi-Fi status, contextual controls, PNG screenshots, and diagnostics shown as photographable QR codes. |
+| **Web browsing** | Real HTTPS websites, including ones that need JavaScript, WebAssembly or WebSockets, with cookies, images, phone-sized layouts and TrueType text. The PSP does all the work; no proxy or companion computer is involved. |
+| **Video and audio** | YouTube, in Tilefinch's own lightweight YouTube pages, and many web videos play at 240p or 360p in a native player, including YouTube live streams and premieres. MP3 and AAC audio files and MP3 internet radio use the same player. Seeking, buffering status, your preferred audio and subtitle languages, track choice, resumable downloads and audio-only playback are built in. An optional decoder you build yourself plays some videos the PSP's own decoder refuses. [Which videos play](docs/USER_GUIDE.md#which-videos-play) has the details. |
+| **Tabs and navigation** | Five tabs, bookmarks, history, suggestions as you type an address or search, and find in page. Tilefinch can reopen your tabs at the next start, and can move one inactive tab to the Memory Stick to free memory. Both are optional. |
+| **Ad blocking** | A conservative ad blocker is on by default and hides the empty spaces ads leave. You can add your own uBlock/EasyList-style rules and turn blocking off for single sites. |
+| **Cookie notices** | Common cookie banners are hidden without clicking Accept or storing consent cookies. You can show them again on any site. |
+| **Reader, Basic view and offline** | Reader mode reflows an article to the full screen width without its menus and sidebars. Basic view rescues pages whose scripts fail, keeping their links, tables and simple search forms. Save articles to read offline. Small web apps that offer it can be installed for offline use, with their icon and the files they already loaded from their own site, then updated, reinstalled or removed. |
+| **Text entry** | The PSP's own keyboard or the faster Danzeff radial keyboard, with suggestions from your bookmarks and history. |
+| **Games** | Canvas 2D and part of WebGL 1 run charts and modest 2D and 3D games, with sound effects, tones and filters once you start play, fullscreen, and the PSP's buttons as a standard gamepad. The included [Treadline Arena](examples/treadline-arena/) is a 3D tank game with a campaign, bot battles, a Practice Range and adaptive music. |
+| **Appearance** | Automatic or forced dark mode for pages, dark and light browser menus, downloadable color themes, page text size and zoom, a choice of website fonts (On, Smart or Off), and translated menus. Right-to-left text mixes with left-to-right, and Arabic-script letters join. Optional glyph packs add Japanese, Simplified and Traditional Chinese, Korean, Cyrillic, Extended Latin, Arabic, Hebrew, Devanagari (Hindi), Bengali–Assamese and color emoji. |
+| **Native PSP interface** | A home screen that appears at once, the Library, clock, battery and Wi-Fi status, button hints for the current screen, PNG screenshots, and diagnostic reports shown as QR codes you can photograph. |
 | **Optional XMB redirect** | With ARK-4, Sony's Internet Browser icon can launch Tilefinch; holding L opens the original browser instead. |
-| **Updates** | Signed in-app updates with A/B slots, a trial boot, automatic rollback, explicit approval, and an optional picker for signed earlier versions. |
-| **Experimental voice search** | An optional downloadable model and on-demand speech engine. Off by default; currently slow and inaccurate. |
+| **Updates** | Signed updates from inside the app. A new version installs beside the old one, starts on trial, and rolls back by itself if it fails; nothing installs until you approve it. You can also pick an earlier signed version. |
+| **Experimental voice search** | An optional downloadable speech model for typing by voice. Off by default; slow and often wrong for now. |
 
 ## What you need
 
@@ -150,6 +151,8 @@ instructions rather than reporting a generic video failure.
 
 ## Controls
 
+![Front view of a PSP-3000 with labelled controls: L pages up and R pages down; the D-pad moves focus between links and controls; the analog stick moves the cursor and scrolls when held at the top or bottom; Triangle shows or hides the browser chrome; Circle goes back or cancels a load; Cross activates the focused item or clicks under the cursor; Square reloads; Select opens the menu; Start opens the address and search bar](docs/psp-controls.svg)
+
 | Button | Action |
 |---|---|
 | D-pad | Move focus between links and controls (hold to repeat); enable **Arrow keys** in Browsing & input for keyboard-driven pages |
@@ -230,47 +233,17 @@ have the details.
 ## Privacy
 
 - No telemetry, analytics, or accounts. Tilefinch sends nothing about you or
-  your browsing anywhere. Requests to YouTube carry the configured video
-  language (the PSP's language by default) so results and audio tracks can be
-  localized.
-- Everything the browser keeps stays on the PSP. Cookies live only in memory
-  and are gone at power-off, except a YouTube login you choose to save under
-  **Menu → Settings → Video → Save YouTube login**. History (off by default),
-  the cache, saved pages and videos, screenshots, and settings are on your
-  Memory Stick. **Menu → Settings → Device & storage → Site data & storage**
-  lists the sites holding data and clears one of them, or HTTP caches,
-  cookies, local storage, and session storage for every site.
-- Site storage (`localStorage`, `sessionStorage`, and the origin-private file
-  system) lives in RAM and is not written to the Memory Stick unless you
-  choose. When a site outgrows RAM, Tilefinch asks before keeping that site's
-  data on the Memory Stick, for this session or always, and shows how much it
-  needs. **Menu → Page tools → Site information → Permissions & controls →
-  Site storage** sets the choice per site, and Site data & storage sets it for
-  any listed site.
-- To reconnect faster, Tilefinch normally keeps the short-lived TLS resumption
-  tickets that servers issue, in `data/tls-sessions.bin`. They act as
-  credentials, so they stay on your Memory Stick, are sent only back to the
-  site that issued them, and are erased by **Site data & storage → Clear HTTP
-  caches**. **Menu → Settings → Privacy & security → TLS ticket saving** stops
-  keeping them between boots without disabling connection reuse within a
-  session.
-- The background update check contacts the GitHub releases API at most once
-  a week if enabled. It compares version numbers, sends nothing identifying
-  beyond an ordinary HTTPS request, and can be turned off. Downloads you
-  request—including updates, language packs and interface translations—also
-  contact their published download hosts.
-- **Menu → Help & diagnostics → Check Wi-Fi sign-in** makes one cookie-free
-  HTTP request to `connectivitycheck.gstatic.com`, only when you ask for it or
-  accept a sign-in suggestion. A detected sign-in page opens with temporary
-  cookies and storage that are deleted when it closes.
-- On the start page, resting on the built-in YouTube tile for about a third of
-  a second opens a connection to YouTube in the background, so the site is
-  ready when you press Cross. This happens only for that built-in tile, never
-  for a bookmark or an address a page supplied. It sends one bodyless request
-  with no cookies, credentials, or referrer and fetches no content until you
-  open the site. At most one such connection exists, and it closes as soon as
-  you move away or the PSP suspends.
-- Voice search runs entirely on the PSP; audio never leaves it.
+  your browsing anywhere.
+- Cookies live only in memory and are gone at power-off, except a YouTube
+  login you choose to save.
+- URL history is off by default, and everything the browser keeps stays on
+  your PSP. Site storage stays in RAM unless you agree to keep it on the
+  Memory Stick.
+- A weekly check for new release information is on by default; turn it off
+  under **Menu → Settings → Updates → Update check**.
+
+[Privacy](docs/PRIVACY.md) covers what Tilefinch sends, what it keeps, and
+how to clear it.
 
 ## Security
 
@@ -374,9 +347,11 @@ maps all of the documentation, including the engineering manuals in
 | **360p on a 480×272 screen** | 640×360 frames pass through video memory in two strips, and the PSP's graphics chip scales them with no per-pixel work on the CPU ([device envelope](docs/engineering/PSP_ENVELOPE.md)). |
 | **Explicit lifecycle ownership** | Media and networking are written as explicit state machines that tear down step by step, so memory is never freed while the firmware or a background worker can still use it ([architecture](docs/ARCHITECTURE.md)). |
 | **Security without pretending to sandbox** | HTTPS-first navigation, CORS, CSP, Subresource Integrity, protection for devices on your local network, cookie controls, and signed A/B updates, all within a documented single-process model ([security model](docs/SECURITY_MODEL.md)). |
-| **Hardware-aware gates** | Changes must pass the optimized desktop test suite, backed by sanitizer, hostile-input, Web Platform Test, fidelity, and PSP cross-build checks, plus limits on executable and hot-function size ([engineering guide](AGENTS.md)). |
+| **Hardware-aware gates** | Changes must pass the optimized desktop test suite, backed by sanitizer, hostile-input, Web Platform Test, fidelity, and PSP cross-build checks, plus limits on executable and hot-function size ([development workflow](docs/DEVELOPMENT.md)). |
 
-**Evaluating the engineering?** Read in this order:
+### Reading order
+
+To evaluate the engineering, read in this order:
 
 1. [ARCHITECTURE](docs/ARCHITECTURE.md): the system and its ownership rules.
 2. [SECURITY_MODEL](docs/SECURITY_MODEL.md): what fails closed, and which

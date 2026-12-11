@@ -332,6 +332,14 @@ typedef struct {
     bool valid;
 } BrowserSiteAdapterState;
 
+/* YouTube's channel within a Google login. A zero login means use the
+   server's default. RAM only; never included with saved login cookies. */
+typedef struct {
+    uint64_t login;
+    unsigned auth_user;
+    char page_id[32];
+} BrowserYoutubeChannel;
+
 typedef struct {
     char adapter[BROWSER_SITE_ADAPTER_DOCUMENT_CACHE_ADAPTER_LIMIT];
     char *key;
@@ -514,6 +522,8 @@ typedef struct BrowserSession {
     BrowserCookieEntry cookies[BROWSER_COOKIE_ENTRIES];
     BrowserCacheEntry cache[BROWSER_CACHE_ENTRIES];
     BrowserSiteAdapterState site_adapter_state;
+    BrowserYoutubeChannel youtube_channel;
+    bool youtube_channel_switching;
     BrowserSiteAdapterDocumentCacheEntry site_adapter_document_cache[
         BROWSER_SITE_ADAPTER_DOCUMENT_CACHE_ENTRIES];
     BrowserClientHintEntry client_hints[BROWSER_CLIENT_HINT_ORIGIN_LIMIT];

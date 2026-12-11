@@ -9392,6 +9392,11 @@ static int test_settings_boot_and_refresh_with_engine(void)
           && !browser_engine_youtube_channel_banners(engine)
           && !ui.youtube_channel_banners
           && ui.page_dark && ui.status[0] == '\0');
+    browser_profile_set_youtube_channel_switching(profile, true);
+    psp_app_ui_sync_from_profile(&ui, profile);
+    CHECK(psp_engine_settings_boot(profile, engine, &ui) == 0u
+          && browser_engine_youtube_channel_switching(engine)
+          && ui.youtube_channel_switching);
 
     /* The clock refresh: an accepted change repaints. */
     ui.page_dark = false;
@@ -9429,14 +9434,21 @@ static int test_settings_boot_and_refresh_with_engine(void)
     CHECK(browser_engine_shutdown(engine));
     browser_profile_set_youtube_compact_results(profile, false);
     browser_profile_set_youtube_topics(profile, true);
+    browser_profile_set_youtube_channel_switching(profile, true);
     browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_LIGHT);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = false;
-    CHECK(psp_engine_settings_boot(profile, engine, &ui) == 4u);
+    size_t count;
+    const PspBoolSetting *settings = psp_bool_settings(&count);
+    unsigned refusals = 1u;
+    for (size_t i = 0; i < count; i++) refusals += settings[i].engine_set != NULL;
+    CHECK(psp_engine_settings_boot(profile, engine, &ui) == refusals);
     CHECK(browser_profile_youtube_compact_results(profile)
           && !browser_profile_youtube_topics(profile)
           && ui.youtube_compact_results && !ui.youtube_topics
+          && !browser_profile_youtube_channel_switching(profile)
+          && !ui.youtube_channel_switching
           && browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_DARK
           && ui.color_mode == BROWSER_COLOR_MODE_DARK && ui.page_dark
           && ui.status[0] == '\0');
@@ -9502,6 +9514,147 @@ static bool youtube_header_baselines_match(BrowserEngine *engine)
     }
     /* YouTube, Account and Subscriptions; Sign out is in the panel. */
     return count == 3u;
+}
+
+static bool youtube_picker_activate(BrowserEngine *engine, const char *id,
+                                    ControllerAction *action)
+{
+    PocDocument *document = &browser_engine_navigation(engine)->page.document;
+    lxb_dom_node_t *node = test_reader_find_id(lxb_dom_interface_node(document->html), id);
+    return node != NULL && browser_engine_focus_node(engine, node)
+        && browser_engine_activate(engine, action);
+}
+
+static int test_youtube_channel_picker(void)
+{
+    static const char bootstrap[] = "<script>ytcfg.set({"
+        "\"INNERTUBE_API_KEY\":\"fixture-key\",\"INNERTUBE_CONTEXT_CLIENT_VERSION\":\"fixture-version\","
+        "\"INNERTUBE_CLIENT_NAME\":\"MWEB\",\"VISITOR_DATA\":\"fixture-visitor\","
+        "\"SESSION_INDEX\":2,\"DATASYNC_ID\":\"222||999\",\"LOGGED_IN\":true});</script>";
+    static const char list_url[] = "https://m.youtube.com/youtubei/v1/account/accounts_list"
+        "?key=fixture-key&prettyPrint=false";
+    static const char browse[] = "https://m.youtube.com/youtubei/v1/browse"
+        "?key=fixture-key&prettyPrint=false";
+#define PICKER_RESPONSE "{\"responseContext\":{\"mainAppWebResponseContext\":{\"loggedOut\":false}},\"items\":["
+#define PICKER_ROW(name, user, page, selected, disabled) \
+    "{\"accountItem\":{\"accountName\":{\"simpleText\":\"" name "\"}," \
+    "\"channelHandle\":{\"simpleText\":\"@test-" page "\"},\"isSelected\":" selected \
+    ",\"isDisabled\":" disabled ",\"serviceEndpoint\":{\"selectActiveIdentityEndpoint\":{\"supportedTokens\":[" \
+    "{\"accountSigninToken\":{\"signinUrl\":\"/signin?authuser=" user "&pageid=" page "\"}}]}}}}"
+    static const char before[] = ")]}'\n{\"code\":\"SUCCESS\",\"data\":" PICKER_RESPONSE
+        PICKER_ROW("First channel", "2", "111", "false", "false") ","
+        PICKER_ROW("Default channel", "2", "222", "true", "false") ","
+        PICKER_ROW("Third <channel>", "2", "333", "false", "false") ","
+        PICKER_ROW("Other login", "9", "444", "true", "false") ","
+        PICKER_ROW("Disabled channel", "2", "555", "false", "true") "]}}";
+    static const char after[] = PICKER_RESPONSE
+        PICKER_ROW("Default channel", "2", "222", "false", "false") ","
+        PICKER_ROW("Third <channel>", "2", "333", "true", "false") "]}";
+#undef PICKER_ROW
+#undef PICKER_RESPONSE
+    static const char playlist[] = "{\"contents\":[{\"playlistVideoRenderer\":{"
+        "\"videoId\":\"TFTEST00001\",\"title\":{\"simpleText\":\"Scoped Watch Later\"}}}]}";
+    BrowserDeviceProfile device;
+    browser_device_profile_psp3000(&device);
+    BrowserConfig config;
+    browser_config_init(&config, &device);
+    config.memory_limit = 16u * MIB;
+    config.tile_capacity = 8u;
+    config.resources.web_fonts_enabled = false;
+    for (unsigned lane = 0; lane < 6; lane++) {
+        char directory[128], error[256] = "";
+        const GoogleIdentityRecord records[] = {
+            {"https://m.youtube.com/", NULL, 200, "text/html", bootstrap, false, NULL},
+            {list_url, NULL, 200, "application/json", before, false, "POST"},
+            {list_url, NULL, 200, "application/json", lane == 1 ? before : after, false, "POST"},
+            {browse, NULL, 200, "application/json", playlist, false, "POST"},
+        };
+        size_t count = sizeof(records) / sizeof(records[0]);
+        CHECK(write_google_identity_replay(directory, records, count)
+              && fetch_trace_replay_begin(directory, error, sizeof(error)));
+        TilefinchTestFaults *faults = tilefinch_test_faults();
+        faults->replayed_request_count = 0u;
+        BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+        CHECK(engine != NULL);
+        BrowserSession *session = browser_engine_session(engine);
+        CHECK(!browser_engine_youtube_channel_switching(engine));
+        if (lane != 4) CHECK(browser_engine_set_youtube_channel_switching(engine, true));
+        CHECK(browser_session_cookie_set_http(session, "https://m.youtube.com/",
+            "SAPISID=mock-session; Secure; HttpOnly; Path=/"));
+        CHECK(browser_engine_load_url(engine, "https://www.youtube.com/", true)
+              && browser_engine_render_frame(engine, NULL));
+        ControllerAction action = {0};
+        CHECK(youtube_picker_activate(engine, "yt-account-action", &action)
+              && browser_engine_render_frame(engine, NULL)
+              && youtube_picker_activate(engine, "yt-channel-picker-open", &action)
+              && strcmp(action.url, lane == 4
+                    ? YOUTUBE_LITE_ACCOUNT_CHOOSER_URL : YOUTUBE_LITE_CHANNELS_URL) == 0);
+        if (lane == 4) {
+            CHECK(browser_engine_load_url(engine, YOUTUBE_LITE_CHANNELS_URL "&pick=1.2", true)
+                  && session->youtube_channel.login == 0 && faults->replayed_request_count == 0u);
+            browser_engine_destroy(engine);
+            fetch_trace_end();
+            remove_google_identity_replay(directory, count);
+            continue;
+        }
+        CHECK(browser_engine_begin_navigation_action(engine, &action, MIB, 8000)
+              && google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
+        NavigationSession *navigation = browser_engine_navigation(engine);
+        const char *html = document_body_text(&navigation->page.document);
+        CHECK(html != NULL && strstr(html, "Active: Default channel (@test-222)")
+              && strstr(html, "Third <channel> (@test-333)") && !strstr(html, "Other login")
+              && !strstr(html, "Disabled channel") && !strstr(html, "pageid="));
+        CHECK(faults->replayed_request_count == 2u
+              && faults->replayed_requests[1].youtube_page_id_hash == UINT64_C(0x6045b61827939035));
+        CHECK(browser_engine_render_frame(engine, NULL)
+              && youtube_picker_activate(engine, "yt-channel-2", &action)
+              && strstr(action.url, "&pick=") && !strstr(action.url, "pageid="));
+        if (lane == 2) {
+            CHECK(browser_engine_load_url(engine, action.url, true));
+            CHECK(session->youtube_channel.login == 0 && faults->replayed_request_count == 2u);
+        } else {
+            CHECK(browser_engine_begin_navigation_action(engine, &action, MIB, 8000));
+            if (lane == 3 || lane == 5) {
+                if (lane == 3) browser_engine_cancel_navigation(engine, "Test canceled selection");
+                else CHECK(browser_engine_set_youtube_channel_switching(engine, false));
+                /* Request admission may already have hit transport. Its
+                   read-only result must not be able to change the channel. */
+                CHECK(google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_CANCELLED
+                      && session->youtube_channel.login == 0);
+            } else {
+                CHECK(google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
+                CHECK(faults->replayed_request_count == 3u
+                      && faults->replayed_requests[2].youtube_page_id_hash == UINT64_C(0x5725041822460db0));
+                if (lane == 1) {
+                    CHECK(session->youtube_channel.login == 0
+                          && strstr(document_body_text(&navigation->page.document),
+                                    "Not confirmed."));
+                } else {
+                    CHECK(session->youtube_channel.login && session->youtube_channel.auth_user == 2
+                          && strcmp(session->youtube_channel.page_id, "333") == 0
+                          && strcmp(navigation->page.document_url, "https://www.youtube.com/") == 0);
+                    CHECK(browser_engine_load_url(engine, "https://www.youtube.com/playlist?list=WL", true));
+                    CHECK(strstr(document_body_text(&navigation->page.document), "Scoped Watch Later")
+                          && faults->replayed_request_count == 4u
+                          && faults->replayed_requests[3].youtube_page_id_hash == UINT64_C(0x5725041822460db0));
+                    CHECK(browser_engine_set_youtube_channel_switching(engine, false)
+                          && !browser_engine_youtube_channel_switching(engine)
+                          && session->youtube_channel.login == 0
+                          && youtube_lite_session_signed_in(session));
+                    CHECK(browser_engine_load_url(engine, "https://www.youtube.com/", true)
+                          && browser_engine_render_frame(engine, NULL)
+                          && youtube_picker_activate(engine, "yt-account-action", &action)
+                          && browser_engine_render_frame(engine, NULL)
+                          && youtube_picker_activate(engine, "yt-channel-picker-open", &action)
+                          && strcmp(action.url, YOUTUBE_LITE_ACCOUNT_CHOOSER_URL) == 0);
+                }
+            }
+        }
+        browser_engine_destroy(engine);
+        fetch_trace_end();
+        remove_google_identity_replay(directory, count);
+    }
+    return 0;
 }
 
 static int test_youtube_personalized_home(void)

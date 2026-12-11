@@ -428,6 +428,9 @@ extends resumption across process launches:
 
 - at most 16 hosts and two sessions per host;
 - at most 4 KiB per session and 64 KiB for the complete file;
+- one 68 KiB process arena, covered by the PSP non-page reserve; exported
+  keys and tickets never allocate additional process heap, and loading streams
+  one bounded record at a time instead of retaining a second complete payload;
 - versioned, checksummed records;
 - exact same-site keys and bounded future validity;
 - cleared together with HTTP cache data.

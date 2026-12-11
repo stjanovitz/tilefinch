@@ -126,7 +126,7 @@ python3 "$root/tools/tilefinch_update_tool.py" manifest \
     --root-version 1 --sequence 2 --expires 2000000000 \
     --version 0.1.1-e2e --tag v0.1.1-e2e \
     --asset tilefinch-update-v1.tfup --notes "$work/notes.txt" \
-    --decoder-abi "$decoder_abi" \
+    --decoder-abi "$decoder_abi" --target stable \
     --output "$work/manifest.bin"
 python3 "$root/tools/tilefinch_update_tool.py" envelope \
     --manifest "$work/manifest.bin" \

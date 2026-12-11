@@ -135,9 +135,58 @@ static bool sign_low_s(
     return ok;
 }
 
+#include "fixtures/legacy_stable_updates.inc"
+
+static int test_published_legacy_stable(void)
+{
+    TilefinchUpdateRoot root;
+    CHECK(tilefinch_update_parse_root(legacy_stable_root, sizeof(legacy_stable_root),
+                                    &root) == TILEFINCH_UPDATE_OK);
+    const struct {
+        const uint8_t *bytes;
+        size_t length;
+        const char *tag;
+    } releases[] = {
+        {legacy_stable_v0_1_56, sizeof(legacy_stable_v0_1_56), "v0.1.56"},
+        {legacy_stable_v0_1_57, sizeof(legacy_stable_v0_1_57), "v0.1.57"}
+    };
+    for (size_t i = 0; i < sizeof(releases) / sizeof(releases[0]); i++) {
+        TilefinchUpdateVerifiedEnvelope verified;
+        TilefinchUpdateVerifyOptions options = {
+            .embedded_root = &root, .crypto = tilefinch_update_default_crypto(),
+            .now_unix = UINT64_C(1796900000), .clock_valid = true,
+            .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
+            .expected_target = TILEFINCH_UPDATE_TARGET_STABLE
+        };
+        const uint8_t *bytes = releases[i].bytes;
+        size_t length = releases[i].length;
+        CHECK(tilefinch_update_verify_envelope(bytes, length, &options, &verified)
+              == TILEFINCH_UPDATE_OK);
+        CHECK(verified.manifest.target == TILEFINCH_UPDATE_TARGET_STABLE
+              && strcmp(verified.manifest.tag, releases[i].tag) == 0);
+        uint64_t expiry = verified.manifest.expires_unix;
+        options.expected_tag = releases[i].tag;
+        options.installed_sequence = verified.manifest.release_sequence + 1;
+        options.installed_sequence_valid = true;
+        CHECK(tilefinch_update_verify_envelope(bytes, length, &options, &verified)
+              == TILEFINCH_UPDATE_DOWNGRADE);
+        options.allow_downgrade = true;
+        CHECK(tilefinch_update_verify_envelope(bytes, length, &options, &verified)
+              == TILEFINCH_UPDATE_OK);
+        options.expected_target = TILEFINCH_UPDATE_TARGET_BETA;
+        CHECK(tilefinch_update_verify_envelope(bytes, length, &options, &verified)
+              == TILEFINCH_UPDATE_WRONG_TARGET);
+        options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
+        options.now_unix = expiry + 1;
+        CHECK(tilefinch_update_verify_envelope(bytes, length, &options, &verified)
+              == TILEFINCH_UPDATE_EXPIRED);
+    }
+    return 0;
+}
+
 static void build_manifest_for_package(
     Bytes *manifest, uint64_t release_sequence, uint64_t package_size,
-    const uint8_t package_hash[32])
+    const uint8_t package_hash[32], TilefinchUpdateTarget target)
 {
     append_u16(manifest, 1);
     append_u32(manifest, 1);
@@ -151,16 +200,26 @@ static void build_manifest_for_package(
     static const char version[] = "0.4.1";
     static const char tag[] = "v0.4.1";
     static const char asset[] = "tilefinch-psp.tfup";
-    static const char notes[] =
+    const char *notes =
         "Decoder ABI 3; rebuild if different. Safer, faster updates.";
+    if (target == TILEFINCH_UPDATE_TARGET_STABLE) {
+        notes = "Decoder ABI 3; rebuild if different. "
+            "Update target stable; Safer, faster updates.";
+    } else if (target == TILEFINCH_UPDATE_TARGET_BETA) {
+        notes = "Decoder ABI 3; rebuild if different. "
+            "Update target beta; Safer, faster updates.";
+    } else if (target == TILEFINCH_UPDATE_TARGET_DEVELOPER) {
+        notes = "Decoder ABI 3; rebuild if different. "
+            "Update target developer; Safer, faster updates.";
+    }
     append_u8(manifest, sizeof(version) - 1u);
     append(manifest, version, sizeof(version) - 1u);
     append_u8(manifest, sizeof(tag) - 1u);
     append(manifest, tag, sizeof(tag) - 1u);
     append_u8(manifest, sizeof(asset) - 1u);
     append(manifest, asset, sizeof(asset) - 1u);
-    append_u16(manifest, sizeof(notes) - 1u);
-    append(manifest, notes, sizeof(notes) - 1u);
+    append_u16(manifest, (uint16_t) strlen(notes));
+    append(manifest, notes, strlen(notes));
 }
 
 static void build_manifest(Bytes *manifest)
@@ -171,7 +230,8 @@ static void build_manifest(Bytes *manifest)
         0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
         0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
     };
-    build_manifest_for_package(manifest, 43, 12345, package_hash);
+    build_manifest_for_package(
+        manifest, 43, 12345, package_hash, TILEFINCH_UPDATE_TARGET_STABLE);
 }
 
 static void build_envelope(
@@ -277,7 +337,8 @@ static int test_envelope(void)
         .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
         .installed_sequence = 42,
         .installed_sequence_valid = true,
-        .installed_pair_valid = true
+        .installed_pair_valid = true,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE
     };
     memset(options.installed_package_sha256, 0xaa, 32);
     Bytes envelope = {0};
@@ -288,10 +349,43 @@ static int test_envelope(void)
               envelope.bytes, envelope.length, &options, &verified)
           == TILEFINCH_UPDATE_OK
           && verified.manifest.release_sequence == 43
+          && verified.manifest.target == TILEFINCH_UPDATE_TARGET_STABLE
           && strcmp(verified.manifest.version, "0.4.1") == 0
           && verified.manifest.optional_decoder_abi_valid
           && verified.manifest.optional_decoder_abi == 3u
           && strcmp(verified.manifest.notes, "Safer, faster updates.") == 0);
+    Bytes beta_manifest = {0}, beta_envelope = {0};
+    build_manifest_for_package(
+        &beta_manifest, 43, 12345, verified.manifest.package_sha256,
+        TILEFINCH_UPDATE_TARGET_BETA);
+    CHECK(domain_digest(
+              "tilefinch:update-manifest:v1",
+              beta_manifest.bytes, beta_manifest.length, digest)
+          && sign_low_s(release_key, digest, low, high));
+    build_envelope(
+        &beta_manifest, root.release_keys[0].id, low, &beta_envelope);
+    CHECK(tilefinch_update_verify_envelope(
+              beta_envelope.bytes, beta_envelope.length, &options, &verified)
+          == TILEFINCH_UPDATE_WRONG_TARGET);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_BETA;
+    CHECK(tilefinch_update_verify_envelope(
+              beta_envelope.bytes, beta_envelope.length, &options, &verified)
+          == TILEFINCH_UPDATE_OK
+          && verified.manifest.target == TILEFINCH_UPDATE_TARGET_BETA);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
+    Bytes legacy_manifest = {0}, legacy_envelope = {0};
+    build_manifest_for_package(
+        &legacy_manifest, 43, 12345, verified.manifest.package_sha256,
+        TILEFINCH_UPDATE_TARGET_NONE);
+    CHECK(domain_digest(
+              "tilefinch:update-manifest:v1",
+              legacy_manifest.bytes, legacy_manifest.length, digest)
+          && sign_low_s(release_key, digest, low, high));
+    build_envelope(
+        &legacy_manifest, root.release_keys[0].id, low, &legacy_envelope);
+    CHECK(tilefinch_update_verify_envelope(
+              legacy_envelope.bytes, legacy_envelope.length,
+              &options, &verified) == TILEFINCH_UPDATE_WRONG_TARGET);
     options.expected_tag = "v0.4.0";
     CHECK(tilefinch_update_verify_envelope(
               envelope.bytes, envelope.length, &options, &verified)
@@ -301,6 +395,7 @@ static int test_envelope(void)
               envelope.bytes, envelope.length, &options, &verified)
           == TILEFINCH_UPDATE_OK);
     options.expected_tag = NULL;
+    options.expected_target = TILEFINCH_UPDATE_TARGET_NONE;
     Bytes voice_manifest = manifest;
     voice_manifest.bytes[26] = 0;
     voice_manifest.bytes[27] = TILEFINCH_UPDATE_PACKAGE_VOICE;
@@ -315,10 +410,12 @@ static int test_envelope(void)
               voice_envelope.bytes, voice_envelope.length,
               &options, &verified) == TILEFINCH_UPDATE_OK
           && verified.manifest.package_format
-                 == TILEFINCH_UPDATE_PACKAGE_VOICE
-          && tilefinch_update_verify_envelope(
-                 voice_envelope.bytes, voice_envelope.length,
-                 &options, &verified) == TILEFINCH_UPDATE_BAD_MAGIC);
+                 == TILEFINCH_UPDATE_PACKAGE_VOICE);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
+    CHECK(tilefinch_update_verify_envelope(
+              voice_envelope.bytes, voice_envelope.length,
+              &options, &verified) == TILEFINCH_UPDATE_BAD_MAGIC);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_NONE;
     Bytes glyph_manifest = manifest;
     glyph_manifest.bytes[26] = 0;
     glyph_manifest.bytes[27] = TILEFINCH_UPDATE_PACKAGE_GLYPH;
@@ -337,8 +434,11 @@ static int test_envelope(void)
           && tilefinch_update_verify_voice_envelope(
                  glyph_envelope.bytes, glyph_envelope.length,
                  &options, &verified) == TILEFINCH_UPDATE_BAD_MAGIC);
-    Bytes developer = {0};
-    build_developer_envelope(&manifest, &developer);
+    Bytes developer_manifest = {0}, developer = {0};
+    build_manifest_for_package(
+        &developer_manifest, 43, 12345, verified.manifest.package_sha256,
+        TILEFINCH_UPDATE_TARGET_DEVELOPER);
+    build_developer_envelope(&developer_manifest, &developer);
     CHECK(tilefinch_update_parse_developer_envelope(
               developer.bytes, developer.length,
               TILEFINCH_UPDATE_LAUNCHER_PROTOCOL, &verified)
@@ -355,6 +455,7 @@ static int test_envelope(void)
               developer.bytes, developer.length,
               TILEFINCH_UPDATE_LAUNCHER_PROTOCOL, &verified)
           == TILEFINCH_UPDATE_BAD_SIGNATURE);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
     options.installed_sequence = 43;
     options.installed_pair_valid = false;
     CHECK(tilefinch_update_verify_envelope(
@@ -368,9 +469,11 @@ static int test_envelope(void)
     CHECK(tilefinch_update_verify_envelope(
               envelope.bytes, envelope.length, &options, &verified)
           == TILEFINCH_UPDATE_OK);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_NONE;
     CHECK(tilefinch_update_verify_voice_envelope(
               voice_envelope.bytes, voice_envelope.length,
               &options, &verified) == TILEFINCH_UPDATE_DOWNGRADE);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
     options.allow_downgrade = false;
     options.installed_sequence = 42;
     options.installed_pair_valid = true;
@@ -399,7 +502,8 @@ static int test_envelope(void)
     Bytes terminal_manifest = {0}, terminal_envelope = {0};
     build_manifest_for_package(
         &terminal_manifest, TILEFINCH_UPDATE_DEVELOPER_SEQUENCE,
-        12345, verified.manifest.package_sha256);
+        12345, verified.manifest.package_sha256,
+        TILEFINCH_UPDATE_TARGET_STABLE);
     CHECK(domain_digest(
               "tilefinch:update-manifest:v1",
               terminal_manifest.bytes, terminal_manifest.length, digest)
@@ -1077,7 +1181,8 @@ static bool installer_fault(void *opaque, const char *operation)
 static void cleanup_test_slot(const char *root, const char *slot)
 {
     static const char *const files[] = {
-        "fonts/ui.ttf", "EBOOT.PBP", "slot.tfum", "slot.tfut", "READY"
+        "fonts/ui.ttf", "EBOOT.PBP", "slot.tfum", "slot.tfut", "TARGET",
+        "READY"
     };
     char path[512];
     for (size_t index = 0; index < sizeof(files) / sizeof(files[0]); index++) {
@@ -1211,6 +1316,18 @@ static bool slot_b_untouched(const char *root)
         && stat(old, &info) != 0;
 }
 
+static bool write_slot_test_file(const char *slot_dir, const char *name,
+                                 const void *bytes, size_t length)
+{
+    char path[256];
+    int n = snprintf(path, sizeof(path), "%s/%s", slot_dir, name);
+    if (n <= 0 || (size_t) n >= sizeof(path)) return false;
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) return false;
+    bool ok = fwrite(bytes, 1, length, file) == length;
+    return fclose(file) == 0 && ok;
+}
+
 static int test_installer(void)
 {
     char root[] = "/tmp/tilefinch-update-install.XXXXXX";
@@ -1312,7 +1429,8 @@ static int test_installer(void)
               release_point, root_metadata.release_keys[0].id));
     Bytes manifest_bytes = {0};
     build_manifest_for_package(
-        &manifest_bytes, 43, package.length, package_hash);
+        &manifest_bytes, 43, package.length, package_hash,
+        TILEFINCH_UPDATE_TARGET_STABLE);
     uint8_t signed_digest[32], low_signature[64], high_signature[64];
     CHECK(domain_digest(
               "tilefinch:update-manifest:v1",
@@ -1331,7 +1449,8 @@ static int test_installer(void)
         .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
         .installed_sequence = 42,
         .installed_sequence_valid = true,
-        .installed_pair_valid = false
+        .installed_pair_valid = false,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE
     };
     TilefinchUpdateVerifiedEnvelope verified_envelope;
     CHECK(tilefinch_update_verify_envelope(
@@ -1352,9 +1471,17 @@ static int test_installer(void)
         .data_dir = data,
         .inactive_slot = TILEFINCH_UPDATE_SLOT_B,
         .current_state = state,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE,
         .allow_downgrade = true,
         .prepare_startup = true
     };
+    Budget target_mismatch_budget;
+    budget_init(&target_mismatch_budget, 1024 * 1024);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_BETA;
+    CHECK(tilefinch_update_install_create(
+              &target_mismatch_budget, &options) == NULL
+          && target_mismatch_budget.current == 0);
+    options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
 
     /* The sweep runs twice: on a device that accepts each Memory Stick sync,
        then on one that rejects every sync. Interruption at any point keeps
@@ -1572,11 +1699,17 @@ static int test_installer(void)
         .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
         .installed_sequence = 44,
         .installed_sequence_valid = true,
-        .installed_pair_valid = false
+        .installed_pair_valid = false,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE
     };
     char slot_dir[256];
     snprintf(slot_dir, sizeof(slot_dir), "%s/slot-b", root);
     TilefinchUpdateVerifiedEnvelope slot_verified;
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_BETA;
+    CHECK(tilefinch_update_verify_slot(
+              slot_dir, &slot_options, NULL)
+          == TILEFINCH_UPDATE_WRONG_TARGET);
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
     CHECK(tilefinch_update_verify_slot(
               slot_dir, &slot_options, NULL)
           == TILEFINCH_UPDATE_DOWNGRADE);
@@ -1584,7 +1717,51 @@ static int test_installer(void)
     CHECK(tilefinch_update_verify_slot(
               slot_dir, &slot_options, &slot_verified)
           == TILEFINCH_UPDATE_OK
-          && slot_verified.manifest.release_sequence == 43);
+          && slot_verified.manifest.release_sequence == 43
+          && slot_verified.manifest.target == TILEFINCH_UPDATE_TARGET_STABLE);
+
+    /* An older installer left READY and the package table, but no TARGET.
+       The launcher may reverify exactly the already journaled candidate. */
+    char target_path[272];
+    snprintf(target_path, sizeof(target_path), "%s/TARGET", slot_dir);
+    CHECK(remove(target_path) == 0);
+    /* Protocol-1 updaters can also stage a new signed envelope: they
+       preserve its bytes but never write TARGET. */
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_NONE;
+    slot_options.pending_state = &pending;
+    CHECK(tilefinch_update_verify_slot(slot_dir, &slot_options, &slot_verified)
+          == TILEFINCH_UPDATE_OK
+          && slot_verified.manifest.target == TILEFINCH_UPDATE_TARGET_STABLE);
+    Bytes old_manifest = {0}, old_envelope = {0};
+    build_manifest_for_package(&old_manifest, 43, package.length, package_hash,
+                               TILEFINCH_UPDATE_TARGET_NONE);
+    CHECK(domain_digest("tilefinch:update-manifest:v1", old_manifest.bytes,
+                        old_manifest.length, signed_digest)
+          && sign_low_s(release_key, signed_digest, low_signature, high_signature));
+    build_envelope(&old_manifest, root_metadata.release_keys[0].id,
+                   low_signature, &old_envelope);
+    CHECK(write_slot_test_file(slot_dir, "slot.tfum", old_envelope.bytes,
+                              old_envelope.length)
+          && write_slot_test_file(slot_dir, "READY", signed_digest, 32));
+    slot_options.pending_state = NULL;
+    CHECK(tilefinch_update_verify_slot(slot_dir, &slot_options, NULL)
+          == TILEFINCH_UPDATE_WRONG_TARGET);
+    slot_options.pending_state = &pending;
+    CHECK(tilefinch_update_verify_slot(slot_dir, &slot_options, &slot_verified)
+          == TILEFINCH_UPDATE_OK && slot_verified.manifest.release_sequence == 43);
+    CHECK(tilefinch_update_state_start_trial(&pending)
+          && tilefinch_update_state_retry_trial(&pending)
+          && pending.candidate_downgrade
+          && tilefinch_update_verify_slot(slot_dir, &slot_options, NULL)
+              == TILEFINCH_UPDATE_OK);
+    pending.candidate_sha256[0] ^= 1u;
+    CHECK(tilefinch_update_verify_slot(slot_dir, &slot_options, NULL)
+          == TILEFINCH_UPDATE_PACKAGE_MISMATCH);
+    pending.candidate_sha256[0] ^= 1u;
+    CHECK(write_slot_test_file(slot_dir, "TARGET", "bad", 3)
+          && tilefinch_update_verify_slot(slot_dir, &slot_options, NULL)
+              == TILEFINCH_UPDATE_WRONG_TARGET
+          && remove(target_path) == 0);
     slot_options.installed_sequence = 42;
     slot_options.allow_downgrade = false;
     file = fopen(installed, "ab");
@@ -1616,8 +1793,11 @@ static int test_installer(void)
     CHECK(file != NULL
           && fwrite(package.bytes, 1, package.length, file) == package.length
           && fclose(file) == 0);
-    Bytes developer_envelope = {0};
-    build_developer_envelope(&manifest_bytes, &developer_envelope);
+    Bytes developer_manifest = {0}, developer_envelope = {0};
+    build_manifest_for_package(
+        &developer_manifest, 43, package.length, package_hash,
+        TILEFINCH_UPDATE_TARGET_DEVELOPER);
+    build_developer_envelope(&developer_manifest, &developer_envelope);
     TilefinchUpdateVerifiedEnvelope developer_verified;
     CHECK(tilefinch_update_parse_developer_envelope(
               developer_envelope.bytes, developer_envelope.length,
@@ -1628,6 +1808,7 @@ static int test_installer(void)
     options.manifest = &developer_verified.manifest;
     options.manifest_digest = developer_verified.manifest_digest;
     options.trust = TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED;
+    options.expected_target = TILEFINCH_UPDATE_TARGET_DEVELOPER;
     options.allow_downgrade = false;
     budget_init(&budget, 1024 * 1024);
     job = tilefinch_update_install_create(&budget, &options);
@@ -1644,14 +1825,38 @@ static int test_installer(void)
           && tilefinch_update_slot_is_developer(slot_dir));
     slot_options.embedded_root = NULL;
     slot_options.trust = TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED;
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_DEVELOPER;
     CHECK(tilefinch_update_verify_slot(
               slot_dir, &slot_options, &slot_verified)
           == TILEFINCH_UPDATE_OK
+          && slot_verified.manifest.target == TILEFINCH_UPDATE_TARGET_DEVELOPER
           && memcmp(
                  slot_verified.manifest.package_sha256,
                  pending.candidate_sha256, 32) == 0);
+    /* Older, explicitly authorized Developer trials still require the
+       DEVELOPER receipt, READY, and the journal's verified package digest. */
+    old_manifest = (Bytes) {0};
+    old_envelope = (Bytes) {0};
+    build_manifest_for_package(&old_manifest, 43, package.length, package_hash,
+                               TILEFINCH_UPDATE_TARGET_NONE);
+    build_developer_envelope(&old_manifest, &old_envelope);
+    CHECK(tilefinch_update_parse_developer_envelope(
+              old_envelope.bytes, old_envelope.length,
+              TILEFINCH_UPDATE_LAUNCHER_PROTOCOL, &slot_verified)
+          == TILEFINCH_UPDATE_WRONG_TARGET);
+    CHECK(domain_digest("tilefinch:update-manifest:v1", old_manifest.bytes,
+                        old_manifest.length, signed_digest)
+          && write_slot_test_file(slot_dir, "slot.tfum", old_envelope.bytes,
+                                  old_envelope.length)
+          && write_slot_test_file(slot_dir, "READY", signed_digest, 32)
+          && write_slot_test_file(slot_dir, "DEVELOPER", signed_digest, 32)
+          && remove(target_path) == 0);
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_NONE;
+    CHECK(tilefinch_update_verify_slot(slot_dir, &slot_options, NULL)
+          == TILEFINCH_UPDATE_OK);
     slot_options.embedded_root = &root_metadata;
     slot_options.trust = TILEFINCH_UPDATE_TRUST_SIGNED;
+    slot_options.expected_target = TILEFINCH_UPDATE_TARGET_STABLE;
     CHECK(tilefinch_update_verify_slot(
               slot_dir, &slot_options, NULL) != TILEFINCH_UPDATE_OK);
     tilefinch_update_install_destroy(job);
@@ -1807,7 +2012,8 @@ static int test_installer(void)
 
     const char *files[] = {
         "slot-b/fonts/ui.ttf", "slot-b/EBOOT.PBP", "slot-b/slot.tfum",
-        "slot-b/slot.tfut", "slot-b/DEVELOPER", "slot-b/READY",
+        "slot-b/slot.tfut", "slot-b/TARGET", "slot-b/DEVELOPER",
+        "slot-b/READY",
         "data/update-state.0",
         "data/update-state.1", "package.part"
     };
@@ -1976,6 +2182,7 @@ int main(void)
     puts("test: a declined trial asks once, then the Update page decides");
     CHECK(test_retry_declined() == 0);
     puts("test: bounded installer stages and promotes the inactive slot");
+    CHECK(test_published_legacy_stable() == 0);
     CHECK(test_installer() == 0);
     puts("test: bounded GitHub release history parser");
     CHECK(test_release_history() == 0);

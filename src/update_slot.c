@@ -1,4 +1,4 @@
-#include "tilefinch/update.h"
+#include "update_manifest_internal.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -36,6 +36,20 @@ static bool slot_read_bounded(
     if (fclose(file) != 0) ok = false;
     if (ok && length != NULL) *length = count;
     return ok;
+}
+
+/* Missing is a historical layout. A present but unreadable, incomplete or
+   invalid marker is a failed current layout, never a compatibility fallback. */
+static int slot_read_target(const char *path, uint8_t marker[34])
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) return errno == ENOENT ? 0 : -1;
+    size_t count = fread(marker, 1, 34u, file);
+    bool ok = count == 33u && !ferror(file) && feof(file)
+        && marker[0] >= TILEFINCH_UPDATE_TARGET_STABLE
+        && marker[0] <= TILEFINCH_UPDATE_TARGET_DEVELOPER;
+    if (fclose(file) != 0) ok = false;
+    return ok ? 1 : -1;
 }
 
 static bool slot_hash_file(
@@ -82,6 +96,37 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
         return TILEFINCH_UPDATE_INVALID_ARGUMENT;
 
     char path[SLOT_PATH_LIMIT];
+    const TilefinchUpdateState *pending = options->pending_state;
+    bool developer = options->trust == TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED;
+    if (pending != NULL
+        && (pending->trial != TILEFINCH_UPDATE_TRIAL_PENDING
+            || (pending->pending_slot != TILEFINCH_UPDATE_SLOT_A
+                && pending->pending_slot != TILEFINCH_UPDATE_SLOT_B)
+            || pending->pending_slot == pending->active_slot
+            || pending->candidate_sequence == 0
+            || developer != (pending->candidate_sequence
+                              == TILEFINCH_UPDATE_DEVELOPER_SEQUENCE)))
+        return TILEFINCH_UPDATE_INVALID_ARGUMENT;
+    uint8_t target_marker[34];
+    if (!slot_path(path, sizeof(path), slot_dir, "TARGET"))
+        return TILEFINCH_UPDATE_BAD_PATH;
+    int marker = slot_read_target(path, target_marker);
+    if (marker < 0) return TILEFINCH_UPDATE_WRONG_TARGET;
+    bool legacy_stage = marker == 0;
+    TilefinchUpdateTarget target = options->expected_target;
+    if (legacy_stage) {
+        if (pending == NULL || target != TILEFINCH_UPDATE_TARGET_NONE)
+            return TILEFINCH_UPDATE_WRONG_TARGET;
+    } else {
+        if (target == TILEFINCH_UPDATE_TARGET_NONE && pending == NULL)
+            return TILEFINCH_UPDATE_INVALID_ARGUMENT;
+        if (target != TILEFINCH_UPDATE_TARGET_NONE
+            && target != (TilefinchUpdateTarget) target_marker[0])
+            return TILEFINCH_UPDATE_WRONG_TARGET;
+        target = (TilefinchUpdateTarget) target_marker[0];
+        if (developer != (target == TILEFINCH_UPDATE_TARGET_DEVELOPER))
+            return TILEFINCH_UPDATE_WRONG_TARGET;
+    }
     uint8_t envelope[TILEFINCH_UPDATE_MAX_ENVELOPE_BYTES + 1u];
     size_t envelope_length = 0;
     if (!slot_path(path, sizeof(path), slot_dir, "slot.tfum")
@@ -91,8 +136,9 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
 
     TilefinchUpdateVerifiedEnvelope candidate;
     TilefinchUpdateStatus status;
-    if (options->trust == TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED) {
-        status = tilefinch_update_parse_developer_envelope(
+    if (developer) {
+        status = (legacy_stage ? tilefinch_update_parse_staged_developer_envelope
+                               : tilefinch_update_parse_developer_envelope)(
             envelope, envelope_length, options->launcher_protocol,
             &candidate);
     } else {
@@ -105,6 +151,7 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
             .installed_sequence = options->installed_sequence,
             .installed_sequence_valid = options->installed_sequence_valid,
             .installed_pair_valid = options->installed_pair_valid,
+            .expected_target = target,
             .allow_downgrade = options->allow_downgrade
         };
         if (options->installed_package_sha256 != NULL) {
@@ -112,20 +159,29 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
                 verify_options.installed_package_sha256,
                 options->installed_package_sha256, 32);
         }
-        status = tilefinch_update_verify_envelope(
+        status = (legacy_stage ? tilefinch_update_verify_staged_envelope
+                               : tilefinch_update_verify_envelope)(
             envelope, envelope_length, &verify_options, &candidate);
     }
     if (status != TILEFINCH_UPDATE_OK) return status;
 
-    uint8_t developer[33];
+    if (!legacy_stage
+        && memcmp(target_marker + 1u, candidate.manifest_digest, 32) != 0)
+        return TILEFINCH_UPDATE_WRONG_TARGET;
+    if (pending != NULL
+        && ((!developer && pending->candidate_sequence != candidate.manifest.release_sequence)
+            || memcmp(pending->candidate_sha256, candidate.manifest.package_sha256, 32) != 0))
+        return TILEFINCH_UPDATE_PACKAGE_MISMATCH;
+
+    uint8_t developer_receipt[33];
     size_t developer_length = 0;
     bool developer_marker = slot_path(
             path, sizeof(path), slot_dir, "DEVELOPER")
         && slot_read_bounded(
-            path, developer, sizeof(developer), &developer_length);
-    if (options->trust == TILEFINCH_UPDATE_TRUST_DEVELOPER_UNSIGNED) {
+            path, developer_receipt, sizeof(developer_receipt), &developer_length);
+    if (developer) {
         if (!developer_marker || developer_length != 32
-            || memcmp(developer, candidate.manifest_digest, 32) != 0) {
+            || memcmp(developer_receipt, candidate.manifest_digest, 32) != 0) {
             return TILEFINCH_UPDATE_PACKAGE_MISMATCH;
         }
     } else if (developer_marker) {

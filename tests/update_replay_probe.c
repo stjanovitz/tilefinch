@@ -125,6 +125,7 @@ int main(int argc, char **argv)
         .metadata_url_override = argv[3],
         .package_relative_to_metadata = true,
         .trust = TILEFINCH_UPDATE_TRUST_SIGNED,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE,
         .package_part_path = part
     };
     TilefinchUpdateClient *client =
@@ -190,6 +191,7 @@ int main(int argc, char **argv)
         .running_slot = running,
         .current_state = state,
         .trust = TILEFINCH_UPDATE_TRUST_SIGNED,
+        .expected_target = TILEFINCH_UPDATE_TARGET_STABLE,
         .download_proof = have_proof ? &proof : NULL
     };
     job = tilefinch_update_install_create(&budget, &install);

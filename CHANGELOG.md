@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.58 — 2026-12-10
+
+- Improved update reliability and browser security.
+- Experimental, off by default: switch between YouTube channels on the same Google account.
+
 ## 0.1.57 — 2026-12-04
 
 - Screen timeout settings let the PSP keep its backlight on during video, always, or follow the system setting.
@@ -15,7 +20,6 @@ mechanics.
 - Back and Forward restore Basic view more quickly and keep your place, focus, and supported form edits across tab switches and redirects back to the same article.
 - Back from a saved video can return to the Library even after using Back on a web page earlier in the session.
 - WebGL games draw textured graphics and clear frame buffers more reliably. The browser and video player also show clearer controller icons.
-- The D-pad still moves focus by default. Turn on Arrow keys in Browsing & input for keyboard-driven pages and games.
 - Improved website-font fallback and protected-video messages.
 
 ## 0.1.56 — 2026-12-03

@@ -384,6 +384,7 @@ bool browser_profile_youtube_compact_results(
 /* Channel page banners; shown by default. Hidden, the banner is neither
    fetched nor decoded. */
 bool browser_profile_youtube_channel_banners(const BrowserProfile *profile);
+bool browser_profile_youtube_channel_switching(const BrowserProfile *profile);
 /* YouTube-only transport preference. When enabled, the resolver's adaptive
    AAC representation is opened without admitting or fetching its video
    companion. Disabled by default. */
@@ -561,6 +562,7 @@ void browser_profile_set_youtube_compact_results(
     BrowserProfile *profile, bool compact);
 void browser_profile_set_youtube_channel_banners(
     BrowserProfile *profile, bool shown);
+void browser_profile_set_youtube_channel_switching(BrowserProfile *profile, bool enabled);
 void browser_profile_set_youtube_audio_only(
     BrowserProfile *profile, bool enabled);
 void browser_profile_set_video_startup_buffering(

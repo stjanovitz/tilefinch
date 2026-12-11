@@ -115,10 +115,10 @@ _Static_assert(TILEFINCH_UI_LANGUAGE_COUNT <= 16,
 /* The decoder-program picker rides with the other validation-only diagnostic
    rows (Power test, Video test): a shipping build has no A/B to run and must
    not offer a knob whose non-default settings hardware has already rejected. */
-#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 7u
+#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 8u
 #define UI_EXPERIMENTAL_ROW_VIDEO_DECODER 6u
 #else
-#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 6u
+#define UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT 7u
 #endif
 #define UI_OPTIONS_VISIBLE_ROWS 7u
 #define UI_ROUTED_LIST_VISIBLE_ROWS 7u
@@ -5350,6 +5350,11 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
             } else if (ui->experimental_options_selection == 5
                        && (pressed & PSP_UI_BUTTON_CONFIRM)) {
                 intent.action = PSP_UI_ACTION_EDIT_DEVELOPER_URL;
+            } else if (ui->experimental_options_selection
+                       == UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT - 1u) {
+                ui->youtube_channel_switching = !ui->youtube_channel_switching;
+                intent.setting.id = PSP_UI_SETTING_YOUTUBE_CHANNEL_SWITCHING;
+                intent.setting.value.boolean = ui->youtube_channel_switching;
             }
             intent.visual_changed = true;
         }
@@ -8354,7 +8359,8 @@ static TILEFINCH_OUT_OF_LINE void draw_experimental_options(
        order. */
     enum { ROW_BYTES = 2u * TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16u };
     char voice[ROW_BYTES], model[ROW_BYTES], search[ROW_BYTES],
-        memory[ROW_BYTES], updates[ROW_BYTES], developer[ROW_BYTES];
+        memory[ROW_BYTES], updates[ROW_BYTES], developer[ROW_BYTES],
+        channels[ROW_BYTES];
     const char *voice_pieces[] = {
         tilefinch_ui_text("Voice input"), "  ",
         tilefinch_ui_text(ui->experimental_voice_input ? "On" : "Off")};
@@ -8418,18 +8424,23 @@ static TILEFINCH_OUT_OF_LINE void draw_experimental_options(
                        ui->experimental_decoder_choice
                        % PSP_MEDIA_WIDE_PROGRAM_CHOICE_COUNT));
 #endif
+    const char *channel_pieces[] = {
+        "YouTube channel switching", "  ",
+        tilefinch_ui_text(ui->youtube_channel_switching ? "On" : "Off")};
+    psp_ui_join_reading_order(channels, sizeof(channels), channel_pieces, 3u);
     const char *rows[UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT] = {
-        voice, model, search, memory, updates, developer
+        voice, model, search, memory, updates, developer,
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
-        , decoder
+        decoder,
 #endif
+        channels
     };
     for (size_t at = 0; at < UI_EXPERIMENTAL_OPTIONS_ITEM_COUNT; at++) {
-        int row_y = box.y + 55 + (int) at * 24;
+        int row_y = box.y + 55 + (int) at * 21;
         if (at == ui->experimental_options_selection) {
             fill_round_rect(
                 pixels, width, height, stride,
-                (UiRect) {box.x + 10, row_y - 5, box.width - 20, 22},
+                (UiRect) {box.x + 10, row_y - 5, box.width - 20, 20},
                 PSP_THEME_RADIUS_ROW, accent, 4);
         }
         draw_fitted_ui_text(

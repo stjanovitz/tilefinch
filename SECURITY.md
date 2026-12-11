@@ -5,7 +5,8 @@ mid-2000s handheld with no OS sandbox, no protected storage, and homebrew
 custom firmware. This page states plainly what the project's security
 machinery protects, what it does not, and how to report a problem. The
 engineering detail is in [docs/SECURE_UPDATES.md](docs/SECURE_UPDATES.md) and
-[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md).
+[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What Tilefinch sends and
+keeps about you is in [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## What is protected
 
