@@ -1765,12 +1765,12 @@ static void psp_app_dispatch_heavy_action(
         case PSP_UI_ACTION_TRY_FULL_PAGE:
         {
             /* The page opened in Basic view by default: load it once with
-               its scripts (psp_basic_default_*). */
+               its scripts (browser_basic_default_*). */
             char full_buffer[NAVIGATION_URL_LIMIT];
             const char *full_url = psp_app_current_url(
                 engine, full_buffer, sizeof(full_buffer));
             if (full_url == NULL) full_url = app->process->presentation.ui.url;
-            psp_basic_default_request_full_page(psp_app_basic_default(),
+            browser_basic_default_request_full_page(psp_app_basic_default(),
                                                 full_url);
             psp_app_reload(app, frame, engine_frame);
             frame->page_dirty = true;

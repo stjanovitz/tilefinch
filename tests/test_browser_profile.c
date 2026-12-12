@@ -1,4 +1,5 @@
 #include "tilefinch/browser_profile.h"
+#include "tilefinch/browser_policy.h"
 
 #include <stdio.h>
 #include <sys/stat.h>
@@ -60,6 +61,73 @@ static bool seal_profile(const char *path)
                  (unsigned) checksum) > 0;
     if (fclose(file) != 0) ok = false;
     return ok;
+}
+
+static int test_recovery_policy(BrowserProfile *profile, const char *path)
+{
+    BrowserDeviceProfile device;
+    browser_device_profile_psp3000(&device);
+    BrowserConfig config;
+    browser_config_init(&config, &device);
+    CHECK(browser_config_apply_psp_app_defaults(&config));
+    char error[256], url[128];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    const char html[] = "<p>Reading</p>";
+    const char page[] = "https://example.test/story";
+    const char fragment[] = "https://example.test/story#more";
+    CHECK(engine && browser_engine_commit_html(engine, page, html, sizeof(html)-1, true));
+    BrowserRecoveryTracker tracker = {0};
+    bool prior = browser_profile_restore_last_page(profile);
+    browser_profile_set_restore_last_page(profile, true);
+    browser_recovery_observe(&tracker, engine, 0);
+    NavigationSession *nav = browser_engine_navigation(engine);
+    uint64_t id = browser_engine_document_id(engine);
+    uint64_t attempt = navigation_begin(nav);
+    navigation_cancel(nav, attempt);
+    CHECK(id && browser_engine_document_entry(engine, url, sizeof(url)) == id
+          && !strcmp(url, page));
+    CHECK(!browser_engine_document_entry(engine, url, 2) && !url[0]);
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 100)
+          && !tracker.dirty);
+    CHECK(navigation_commit_same_document_url(nav, fragment));
+    CHECK(browser_engine_document_id(engine) == id);
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 200)
+          && tracker.dirty);
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 2000199)
+          && !file_present(path));
+    /* A failure consumes one attempt, not one attempt per frame. */
+    CHECK(!browser_recovery_poll(&tracker, profile, "", engine, 2000200)
+          && tracker.dirty && tracker.last_attempt_us == 2000200);
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 32000199)
+          && !file_present(path));
+    CHECK(browser_recovery_poll(&tracker, profile, path, engine, 32000200));
+    BrowserRecoveryCheckpoint checkpoint;
+    CHECK(browser_recovery_load(path, &checkpoint) && !strcmp(checkpoint.url, fragment));
+    BrowserBasicDefault basic = {0};
+    CHECK(browser_basic_default_presented(&basic, page, id)
+          && browser_basic_default_page_current(&basic, browser_engine_document_id(engine)));
+    CHECK(browser_engine_commit_html(engine, fragment, html, sizeof(html)-1, true));
+    CHECK(!browser_basic_default_page_current(&basic, browser_engine_document_id(engine)));
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 33000000)
+          && tracker.dirty);
+    browser_profile_set_restore_last_page(profile, false);
+    CHECK(browser_recovery_clear(path));
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 70000000)
+          && !tracker.dirty && !file_present(path));
+    /* Portal pages never displace normal recovery, even on the idle path. */
+    browser_profile_set_restore_last_page(profile, true);
+    BrowserSession *session = browser_engine_session(engine);
+    const char portal[] = "http://portal.example/sign-in";
+    CHECK(browser_session_captive_portal_begin(session, portal));
+    CHECK(browser_engine_commit_html(engine, portal, html, sizeof(html)-1, true));
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 71000000));
+    CHECK(!browser_recovery_poll(&tracker, profile, path, engine, 74000000)
+          && !browser_recovery_record_current(profile, path, engine)
+          && !file_present(path));
+    browser_session_captive_portal_end(session);
+    browser_profile_set_restore_last_page(profile, prior);
+    browser_engine_destroy(engine);
+    return 0;
 }
 
 /* The save accumulates the END footer while writing (it no longer reads
@@ -547,6 +615,14 @@ int main(void)
         profile, BROWSER_SUBTITLE_LANGUAGE_SAME_AS_AUDIO);
     browser_profile_set_alternate_language(
         profile, BROWSER_ALTERNATE_LANGUAGE_FRENCH);
+    YoutubeTrackPreferences audio, changed;
+    browser_default_track_preferences(profile, "ja", &audio);
+    CHECK(!strcmp(audio.audio_language, "es") && audio.caption_same_as_audio
+          && !strcmp(audio.alternate_language, "fr"));
+    changed = audio;
+    CHECK(youtube_track_preferences_equal(&audio, &changed));
+    changed.caption_same_as_audio = false;
+    CHECK(!youtube_track_preferences_equal(&audio, &changed));
     browser_profile_set_subtitle_size(
         profile, BROWSER_SUBTITLE_SIZE_SMALL);
     browser_profile_set_subtitle_background(
@@ -1415,6 +1491,15 @@ int main(void)
                  checkpoint.url,
                  "https://example.test/path?q=1") == 0
           && checkpoint.scroll_y == 1234);
+    char recovery_temporary[170], recovery_aside[170];
+    snprintf(recovery_temporary, sizeof(recovery_temporary), "%s.tmp", recovery_path);
+    snprintf(recovery_aside, sizeof(recovery_aside), "%s.old", recovery_path);
+    /* FAT stopped between moving the old record and installing its
+       replacement. The stage has never been committed. */
+    CHECK(rename(recovery_path, recovery_aside) == 0
+          && browser_recovery_save(recovery_temporary, "https://example.test/new", 7)
+          && browser_recovery_load(recovery_path, &checkpoint)
+          && checkpoint.scroll_y == 1234);
     FILE *corrupt = fopen(recovery_path, "wb");
     CHECK(corrupt != NULL
           && fputs(
@@ -1424,14 +1509,14 @@ int main(void)
           && fclose(corrupt) == 0);
     CHECK(!browser_recovery_load(recovery_path, &checkpoint)
           && checkpoint.url[0] == '\0');
-    char recovery_temporary[170], recovery_aside[170];
-    snprintf(recovery_temporary, sizeof(recovery_temporary), "%s.tmp", recovery_path);
-    snprintf(recovery_aside, sizeof(recovery_aside), "%s.old", recovery_path);
     CHECK(browser_recovery_save(recovery_temporary, "https://example.test/", 1)
           && browser_recovery_save(recovery_aside, "https://example.test/", 2)
           && browser_recovery_clear(recovery_path)
           && !file_present(recovery_temporary) && !file_present(recovery_aside)
           && browser_recovery_clear(recovery_path));
+    CHECK(!browser_recovery_load(recovery_path, &checkpoint)
+          && !browser_recovery_save(recovery_path, "https://tilefinch.local:443/home", 9));
+    CHECK(test_recovery_policy(profile, recovery_path) == 0);
 
     remove(path);
     CHECK(browser_profile_set_reader_site_always(

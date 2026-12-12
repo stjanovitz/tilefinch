@@ -467,8 +467,10 @@
           formAssociated,
           createUnupgraded: scoped?.createUnupgraded || null,
         };
-        if (formAssociated && !formAssociatedLocalNames.includes(localName))
+        if (formAssociated && !formAssociatedLocalNames.includes(localName)) {
           formAssociatedLocalNames.push(localName);
+          domShared.formDefinitionCount = formAssociatedLocalNames.length;
+        }
       } finally {
         if (scoped) scoped.definitionRunning = false;
         else definitionRunning = false;

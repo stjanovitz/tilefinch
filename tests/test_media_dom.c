@@ -1335,6 +1335,8 @@ int main(void)
         "for(const event of ['play','playing','pause','waiting',"
         "'loadedmetadata','timeupdate','seeked','ended','error'])"
         "media.addEventListener(event,()=>events.push(event));"
+        "media.addEventListener('timeupdate',()=>Promise.resolve().then("
+        "()=>events.push('job:'+media.currentTime)));"
         "media.src='https://media.example.test/movie.mp4';"
         "media.setAttribute('title','Night radio \\u00e9');"
         "globalThis.mediaProbe=media;globalThis.mediaEvents=events;"
@@ -1380,6 +1382,8 @@ int main(void)
         "&&mediaProbe.currentTime===2.75&&mediaProbe.duration===30"
         "&&!globalThis.mediaHijacked"
         "&&mediaEvents.includes('loadedmetadata')"
+        "&&mediaEvents.filter(x=>x==='timeupdate'||x.startsWith('job:'))"
+        ".join('/')==='timeupdate/job:2.5/timeupdate/job:2.75'"
         "&&mediaEvents.filter(x=>x==='playing').length===1"
         "&&mediaEvents.filter(x=>x==='seeked').length===0"
         "?'MEDIA-DOM-OK':'MEDIA-DOM-FAILED'";

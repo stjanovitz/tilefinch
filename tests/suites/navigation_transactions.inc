@@ -1181,6 +1181,163 @@ static bool frame_completion_oom_commit(NavigationSession *navigation,
 static const char frame_completion_child_html[] =
     "<!doctype html><body><p>Child document</p></body>";
 
+/* Script retirement leaves the page scheduler and static content alive.
+   An unclaimed response must not occupy a scheduler slot until navigation. */
+static bool test_frame_retirement_with_unclaimed_response(void)
+{
+    static const char html[] =
+        "<!doctype html><body><p>Survivor</p>"
+        "<iframe src='/loaded'></iframe><iframe src='/waiting'></iframe>";
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    NavigationFrame *loaded = &nav.page.frames[0];
+    NavigationFrame *waiting = &nav.page.frames[1];
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && nav.page.frame_count == 2u && nav.page.runtime != NULL;
+    if (ok) nav.images = &nav.page.images;
+    ok = ok && navigation_test_complete_frame(
+            &nav, loaded, 200, frame_completion_child_html,
+            sizeof(frame_completion_child_html) - 1u)
+        && loaded->loaded && loaded->presentation != NULL
+        && !waiting->retired && !waiting->fetch_pending;
+    FetchScheduler *scheduler = nav.page.resource_scheduler;
+    const FetchRequest request = {.method = "GET"};
+    uint64_t id = 0;
+    if (ok && scheduler != NULL) {
+        fetch_inject_failure_once(FETCH_INJECT_CANCELLED);
+        id = fetch_scheduler_enqueue(scheduler, waiting->url, &request, 1024, 100);
+        fetch_inject_failure_once(FETCH_INJECT_NONE);
+        waiting->fetch_request_id = id;
+        waiting->fetch_pending = id != 0;
+    }
+    bool queued = ok && fetch_scheduler_request_complete(scheduler, id);
+    if (queued) {
+        navigation_retire_current_page_scripts(&nav);
+        navigation_retire_current_page_scripts(&nav);
+    }
+    bool released = queued && !fetch_scheduler_request_complete(scheduler, id)
+        && waiting->retired && !waiting->fetch_pending
+        && waiting->parent_runtime == NULL;
+    bool kept = queued && loaded->loaded && !loaded->retired
+        && loaded->runtime == NULL && loaded->parent_runtime == NULL
+        && loaded->document.html != NULL && loaded->presentation != NULL
+        && navigation_advance_runtime(&nav, 16, 4)
+        && frame_oom_layout_has_text(&nav, "Survivor");
+    if (!released || !kept)
+        fprintf(stderr, "frame retirement: setup=%d frames=%zu loaded=%d "
+                "pending=%d queued=%d released=%d kept=%d\n",
+                ok, nav.page.frame_count, loaded->loaded,
+                waiting->fetch_pending, queued, released, kept);
+    bool clean = frame_oom_session_clean(&budget, &nav, ready, installed);
+    return released && kept && clean;
+}
+
+/* A refused fifth frame is not a failed network request. The same
+   source can start once an earlier element frees a slot. */
+static bool test_frame_source_waits_for_slot(void)
+{
+    static const char html[] =
+        "<!doctype html><body><div id=statusline></div>"
+        "<iframe id=first src='/a'></iframe><iframe src='/b'></iframe>"
+        "<iframe src='/c'></iframe><iframe src='/d'></iframe>"
+        "<iframe src='/waiting'></iframe>";
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    ScriptResult result = {0};
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && nav.page.frame_count == NAVIGATION_FRAME_LIMIT
+        && nav.frames_discovered == 5u
+        && script_runtime_evaluate_diagnostic(nav.page.runtime,
+            "document.getElementById('statusline').textContent='busy'",
+            "frame-wait", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && nav.frames_discovered == 5u
+        && script_runtime_evaluate_diagnostic(nav.page.runtime,
+            "document.getElementById('first').remove()", "frame-wait", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && !nav.page.frames[0].retired
+        && !strcmp(nav.page.frames[0].url, "https://frame-oom.test/waiting")
+        && nav.frames_discovered == 6u;
+    if (!ok)
+        fprintf(stderr, "frame wait: count=%zu failed=%zu attempts=%zu retired=%d\n",
+                nav.page.frame_count, nav.frames_failed, nav.frames_discovered,
+                nav.page.frames[0].retired);
+    return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
+}
+
+/* A rescan after an unrelated mutation is not a new request. Neither a
+   redirect nor a terminal failure changes the element's source. */
+static bool test_frame_source_lifetime(void)
+{
+    static const char html[] =
+        "<!doctype html><body><div id=statusline></div>"
+        "<iframe id=child src='/start'></iframe>";
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    NavigationFrame *frame = &nav.page.frames[0];
+    ScriptResult result = {0};
+    bool ok = ready && frame_completion_oom_commit(&nav, html, sizeof(html) - 1u,
+        "var f=document.getElementById('child'),"
+        "line=document.getElementById('statusline')");
+    if (ok) nav.images = &nav.page.images;
+    ok = ok && navigation_test_complete_frame(&nav, frame, 200,
+        frame_completion_child_html, sizeof(frame_completion_child_html) - 1u);
+    lxb_dom_node_t *node = frame->element;
+    ok = ok && images_find_node(&nav.page.images, node) != NULL;
+    /* A nested frame disappearing also changes only the pixels of the
+       outer snapshot. Its image record and its geometry do not move. */
+    nav.relayout_damage_valid = false;
+    bool repaint = ok && script_runtime_evaluate_diagnostic(frame->runtime,
+        "document.body.style.background='red'", "frame-pixels", &result)
+        && navigation_test_refresh_frame_presentation(&nav, frame)
+        && nav.relayout_damage_valid;
+    /* Simulate the effective URL committed by the redirecting transport. */
+    snprintf(frame->url, sizeof(frame->url), "https://frame-oom.test/final");
+    bool stable = ok && script_runtime_evaluate_diagnostic(nav.page.runtime,
+        "line.textContent='unrelated'", "frame-source", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && nav.frames_discovered == 1u && frame->loaded;
+    bool replaced = ok && script_runtime_evaluate_diagnostic(nav.page.runtime,
+        "f.src='about:blank'", "frame-source", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && frame->retired && images_find_node(&nav.page.images, node) == NULL;
+    bool failed = ok && script_runtime_evaluate_diagnostic(nav.page.runtime,
+        "f.src='/missing'", "frame-source", &result)
+        && navigation_advance_runtime(&nav, 16, 4) && !frame->retired
+        && script_runtime_evaluate_diagnostic(nav.page.runtime,
+            "var errors=0;f.onerror=()=>{line.textContent=String(++errors)}",
+            "frame-source", &result)
+        && navigation_test_complete_frame(&nav, frame, 404, "", 0);
+    size_t attempts = nav.frames_discovered;
+    bool quiet = failed && navigation_advance_runtime(&nav, 16, 4)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && frame->retired && nav.frames_discovered == attempts
+        && script_runtime_evaluate_diagnostic(nav.page.runtime,
+            "if(errors!==1)throw Error('error count')", "frame-source", &result);
+    bool retry = quiet && script_runtime_evaluate_diagnostic(nav.page.runtime,
+        "f.src='/missing'", "frame-source", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && nav.frames_discovered == attempts + 1u && !frame->retired;
+    if (!repaint || !stable || !replaced || !quiet || !retry)
+        fprintf(stderr, "frame source: setup=%d repaint=%d stable=%d cleared=%d failed=%d "
+                "quiet=%d retry=%d attempts=%zu/%zu\n",
+                ok, repaint, stable, replaced, failed, quiet, retry, attempts,
+                nav.frames_discovered);
+    bool clean = frame_oom_session_clean(&budget, &nav, ready, installed);
+    return repaint && stable && replaced && quiet && retry && clean;
+}
+
 static bool test_remote_frame_local_replacement(void)
 {
     static const char html[] =

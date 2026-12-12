@@ -8,7 +8,7 @@
 #include "tilefinch/browser_profile.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/navigation.h"
-#include "tilefinch/psp_basic_fallback.h"
+#include "tilefinch/browser_policy.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_ui_settings.h"
 
@@ -442,24 +442,24 @@ static int test_basic_default_flow(void)
 {
     /* Only Automatic opens a noted site in Basic view, and only when the
        profile allows its scripts. */
-    CHECK(psp_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, true,
-                                   true) == PSP_BASIC_DEFAULT_SCRIPT_MEMORY);
-    CHECK(psp_basic_default_reason(BROWSER_BASIC_FALLBACK_ASK, true, true)
-          == PSP_BASIC_DEFAULT_NONE);
-    CHECK(psp_basic_default_reason(BROWSER_BASIC_FALLBACK_OFF, true, true)
-          == PSP_BASIC_DEFAULT_NONE);
-    CHECK(psp_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, false,
-                                   true) == PSP_BASIC_DEFAULT_NONE);
-    CHECK(psp_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, true,
-                                   false) == PSP_BASIC_DEFAULT_NONE);
+    CHECK(browser_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, true,
+                                   true) == BROWSER_BASIC_DEFAULT_SCRIPT_MEMORY);
+    CHECK(browser_basic_default_reason(BROWSER_BASIC_FALLBACK_ASK, true, true)
+          == BROWSER_BASIC_DEFAULT_NONE);
+    CHECK(browser_basic_default_reason(BROWSER_BASIC_FALLBACK_OFF, true, true)
+          == BROWSER_BASIC_DEFAULT_NONE);
+    CHECK(browser_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, false,
+                                   true) == BROWSER_BASIC_DEFAULT_NONE);
+    CHECK(browser_basic_default_reason(BROWSER_BASIC_FALLBACK_AUTOMATIC, true,
+                                   false) == BROWSER_BASIC_DEFAULT_NONE);
     /* Automatic replaces the "Load without scripts?" offer; Ask and Off
        keep it. */
-    static const PspBasicDefault fresh = {0};
-    CHECK(!psp_basic_default_scripts_off_offer_allowed(
+    static const BrowserBasicDefault fresh = {0};
+    CHECK(!browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &fresh, NULL, ARTICLE_URL));
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_ASK, &fresh, NULL, ARTICLE_URL));
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_OFF, &fresh, NULL, ARTICLE_URL));
 
     browser_engine_test_set_recovery_time_us(UINT64_MAX);
@@ -472,79 +472,79 @@ static int test_basic_default_flow(void)
     browser_profile_set_history_enabled(profile, true);
     BrowserEngine *engine = create_engine();
     CHECK(engine != NULL);
-    PspBasicDefault state = {0};
+    BrowserBasicDefault state = {0};
     PspUiState ui;
     bool changed = true;
 
     /* The first visit: scripts on, they run out of memory, the site is
        noted (psp_app_heavy.c). */
-    CHECK(psp_basic_default_navigation(&state, profile, ARTICLE_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_navigation(&state, profile, ARTICLE_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(browser_engine_set_javascript_enabled(engine, true));
     CHECK(browser_engine_commit_html(engine, ARTICLE_URL, article,
                                      sizeof(article) - 1u, true));
-    CHECK(psp_basic_default_commit(&state, profile, ARTICLE_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_NONE && !changed);
+    CHECK(browser_basic_default_commit(&state, profile, ARTICLE_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_NONE && !changed);
     CHECK(browser_engine_page_scripts_stopped_for_memory(engine));
     page_ui(&ui, ARTICLE_URL, true);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
 
     /* The next page of the site loads without scripts and is presented
        in Basic view, whole. */
-    CHECK(!psp_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_BASIC_LOADING
-          && state.reason == PSP_BASIC_DEFAULT_SCRIPT_MEMORY);
+    CHECK(!browser_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_BASIC_LOADING
+          && state.reason == BROWSER_BASIC_DEFAULT_SCRIPT_MEMORY);
     CHECK(browser_engine_set_javascript_enabled(engine, false));
     CHECK(browser_engine_commit_html(engine, NEXT_URL, article,
                                      sizeof(article) - 1u, true));
-    CHECK(psp_basic_default_commit(&state, profile, NEXT_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC && !changed);
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_commit(&state, profile, NEXT_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC && !changed);
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(!browser_engine_page_scripts_stopped_for_memory(engine));
     ReaderDocumentAnalysis analysis = {0};
     CHECK(browser_engine_prepare_basic_view(engine, &analysis));
     CHECK(analysis.extracted_nodes != 0 && !analysis.extraction_truncated);
     CHECK(analysis.dropped_controls == 0
-          && psp_basic_default_presentable(&state, profile, NEXT_URL,
+          && browser_basic_default_presentable(&state, profile, NEXT_URL,
                                            &analysis));
     CHECK(browser_engine_activate_basic_view(engine));
     /* The note stays: every page of the site opens this way. */
     CHECK(browser_profile_site_script_memory_stopped(profile, NEXT_URL));
 
     /* A load that fails before its commit leaves nothing behind. */
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    psp_basic_default_failed(&state);
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
-    CHECK(psp_basic_default_commit(&state, profile, THIRD_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_NONE);
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    browser_basic_default_failed(&state);
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_commit(&state, profile, THIRD_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_NONE);
 
     /* Try full page is for that address only: going elsewhere drops it. */
-    psp_basic_default_request_full_page(&state, NEXT_URL);
-    CHECK(state.phase == PSP_BASIC_DEFAULT_FULL_REQUESTED);
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    psp_basic_default_failed(&state);
+    browser_basic_default_request_full_page(&state, NEXT_URL);
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_FULL_REQUESTED);
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    browser_basic_default_failed(&state);
     /* A request whose reload could not start stays for the next one; the
        fragment does not make it a different page. */
-    psp_basic_default_request_full_page(&state, NEXT_URL);
-    psp_basic_default_failed(&state);
-    CHECK(state.phase == PSP_BASIC_DEFAULT_FULL_REQUESTED);
-    CHECK(psp_basic_default_navigation(&state, profile, NEXT_URL "#top", "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_FULL_LOADING);
+    browser_basic_default_request_full_page(&state, NEXT_URL);
+    browser_basic_default_failed(&state);
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_FULL_REQUESTED);
+    CHECK(browser_basic_default_navigation(&state, profile, NEXT_URL "#top", "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_FULL_LOADING);
     CHECK(browser_engine_set_javascript_enabled(engine, true));
     CHECK(browser_engine_commit_html(engine, NEXT_URL, article,
                                      sizeof(article) - 1u, true));
     /* The full page committed: the site opens normally again... */
-    CHECK(psp_basic_default_commit(&state, profile, NEXT_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_FULL && changed);
+    CHECK(browser_basic_default_commit(&state, profile, NEXT_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_FULL && changed);
     CHECK(!browser_profile_site_script_memory_stopped(profile, NEXT_URL));
-    CHECK(psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    psp_basic_default_failed(&state);
+    CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    browser_basic_default_failed(&state);
     /* ...until its scripts run out of memory again, as they did here. */
     CHECK(browser_engine_page_scripts_stopped_for_memory(engine));
     page_ui(&ui, NEXT_URL, true);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    psp_basic_default_failed(&state);
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    browser_basic_default_failed(&state);
 
     /* Basic view is presented only when it keeps the page's controls: a
        converter whose amount field sits in a form Basic view cannot keep
@@ -558,55 +558,55 @@ static int test_basic_default_flow(void)
 #define CONVERTER_URL "https://www.rates-converter.test/convert"
     page_ui(&ui, CONVERTER_URL, true);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
-    CHECK(!psp_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
+    CHECK(!browser_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
     CHECK(browser_engine_set_javascript_enabled(engine, false));
     CHECK(browser_engine_commit_html(engine, CONVERTER_URL, converter,
                                      sizeof(converter) - 1u, true));
-    CHECK(psp_basic_default_commit(&state, profile, CONVERTER_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC);
+    CHECK(browser_basic_default_commit(&state, profile, CONVERTER_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC);
     memset(&analysis, 0, sizeof(analysis));
     CHECK(browser_engine_prepare_basic_view(engine, &analysis));
     if (analysis.dropped_controls != 2u)
         fprintf(stderr, "converter dropped=%u\n",
                 (unsigned) analysis.dropped_controls);
     CHECK(analysis.dropped_controls == 2u
-          && !psp_basic_default_presentable(&state, profile, CONVERTER_URL,
+          && !browser_basic_default_presentable(&state, profile, CONVERTER_URL,
                                             &analysis));
-    CHECK(!psp_basic_default_presentable(&state, profile, CONVERTER_URL,
+    CHECK(!browser_basic_default_presentable(&state, profile, CONVERTER_URL,
                                          NULL));
-    CHECK(!psp_basic_default_scripts_off_offer_allowed(
+    CHECK(!browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile, CONVERTER_URL));
-    CHECK(psp_basic_default_keep_full_page(&state, profile, CONVERTER_URL,
+    CHECK(browser_basic_default_keep_full_page(&state, profile, CONVERTER_URL,
                                            true));
-    CHECK(!psp_basic_default_keep_full_page(&state, profile,
+    CHECK(!browser_basic_default_keep_full_page(&state, profile,
                                             CONVERTER_URL "?again=1", true));
     CHECK(state.full_site_count == 1u);
     CHECK(browser_profile_site_loads_in_full(profile, CONVERTER_URL));
-    CHECK(psp_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile, CONVERTER_URL));
     CHECK(browser_profile_site_script_memory_stopped(profile, CONVERTER_URL));
     /* Other noted sites still open in Basic view; the list keeps the
        newest sites. */
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    psp_basic_default_failed(&state);
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    browser_basic_default_failed(&state);
     char site_url[96];
-    for (unsigned at = 0; at < PSP_BASIC_DEFAULT_FULL_SITE_LIMIT; at++) {
+    for (unsigned at = 0; at < BROWSER_BASIC_DEFAULT_FULL_SITE_LIMIT; at++) {
         snprintf(site_url, sizeof(site_url), "https://site%u.test/", at);
-        CHECK(!psp_basic_default_keep_full_page(&state, profile, site_url,
+        CHECK(!browser_basic_default_keep_full_page(&state, profile, site_url,
                                                 false));
     }
-    CHECK(state.full_site_count == PSP_BASIC_DEFAULT_FULL_SITE_LIMIT);
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(state.full_site_count == BROWSER_BASIC_DEFAULT_FULL_SITE_LIMIT);
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile,
         "https://site7.test/a"));
     /* The session list dropped the converter's site; the profile still
        remembers it loads in full. */
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile, CONVERTER_URL));
-    CHECK(psp_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, NULL, CONVERTER_URL)
           == false);
 
@@ -614,21 +614,21 @@ static int test_basic_default_flow(void)
        an ordinary script-free load, not Basic by default. */
     CHECK(browser_profile_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_ASK));
-    CHECK(psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(psp_scripts_off_offer_due(profile, &ui));
     CHECK(browser_profile_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_AUTOMATIC));
     browser_profile_set_javascript_enabled(profile, false);
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
-    CHECK(psp_basic_default_commit(&state, profile, THIRD_URL, &changed)
-          == PSP_BASIC_DEFAULT_COMMIT_NONE);
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_commit(&state, profile, THIRD_URL, &changed)
+          == BROWSER_BASIC_DEFAULT_COMMIT_NONE);
     browser_profile_set_javascript_enabled(profile, true);
     /* With URL history off no site is noted, so none opens this way. */
     browser_profile_set_history_enabled(profile, false);
-    CHECK(psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     browser_profile_destroy(profile);
     browser_engine_destroy(engine);
     return 0;
@@ -655,32 +655,32 @@ static int test_basic_default_guards(void)
     PspUiState ui;
     page_ui(&ui, ARTICLE_URL, true);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
-    PspBasicDefault state = {0};
+    BrowserBasicDefault state = {0};
 
     /* A form's POST result is the server's answer to it: it loads as the
        site's policy says, and leaves the state idle. */
-    CHECK(psp_basic_default_navigation(&state, profile, NEXT_URL, "POST"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
-    CHECK(psp_basic_default_navigation(&state, profile, NEXT_URL, "post"));
-    CHECK(!psp_basic_default_navigation(&state, profile, NEXT_URL, "get"));
-    CHECK(!psp_basic_default_navigation(&state, profile, NEXT_URL, NULL));
-    psp_basic_default_failed(&state);
+    CHECK(browser_basic_default_navigation(&state, profile, NEXT_URL, "POST"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_navigation(&state, profile, NEXT_URL, "post"));
+    CHECK(!browser_basic_default_navigation(&state, profile, NEXT_URL, "get"));
+    CHECK(!browser_basic_default_navigation(&state, profile, NEXT_URL, NULL));
+    browser_basic_default_failed(&state);
 
     /* The engine refuses: the state is as it was (a pending Try full page
        stays pending). */
-    psp_basic_default_request_full_page(&state, NEXT_URL);
-    CHECK(!psp_basic_default_begin(&state, profile, NULL, NEXT_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_FULL_REQUESTED);
-    psp_basic_default_failed(&state);
-    psp_basic_default_request_full_page(&state, NULL);
-    CHECK(!psp_basic_default_begin(&state, profile, NULL, THIRD_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    browser_basic_default_request_full_page(&state, NEXT_URL);
+    CHECK(!browser_basic_default_begin(&state, profile, NULL, NEXT_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_FULL_REQUESTED);
+    browser_basic_default_failed(&state);
+    browser_basic_default_request_full_page(&state, NULL);
+    CHECK(!browser_basic_default_begin(&state, profile, NULL, THIRD_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     /* A Basic start that then fails gives the engine the site's policy
        back: the next page's scripts run. */
-    CHECK(psp_basic_default_begin(&state, profile, engine, THIRD_URL, "GET")
-          && state.phase == PSP_BASIC_DEFAULT_BASIC_LOADING);
-    psp_basic_default_abandon(&state, profile, engine);
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_begin(&state, profile, engine, THIRD_URL, "GET")
+          && state.phase == BROWSER_BASIC_DEFAULT_BASIC_LOADING);
+    browser_basic_default_abandon(&state, profile, engine);
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(browser_engine_commit_html(engine, "https://small.example.test/",
                                      plain_script, sizeof(plain_script) - 1u,
                                      true));
@@ -698,59 +698,59 @@ static int test_basic_default_guards(void)
     shell.visible_text_bytes = 31u;
     ReaderDocumentAnalysis cut = article_view;
     cut.dropped_controls = 1u;
-    CHECK(!psp_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
-    CHECK(psp_basic_default_commit(&state, profile, NEXT_URL, NULL)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC);
-    CHECK(psp_basic_default_presentable(&state, profile, NEXT_URL,
+    CHECK(!browser_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
+    CHECK(browser_basic_default_commit(&state, profile, NEXT_URL, NULL)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC);
+    CHECK(browser_basic_default_presentable(&state, profile, NEXT_URL,
                                         &article_view));
-    CHECK(!psp_basic_default_presentable(&state, profile, NEXT_URL, &shell));
-    CHECK(!psp_basic_default_presentable(&state, profile, NEXT_URL, &cut));
+    CHECK(!browser_basic_default_presentable(&state, profile, NEXT_URL, &shell));
+    CHECK(!browser_basic_default_presentable(&state, profile, NEXT_URL, &cut));
 
     /* The notice takes X and O on the site's first page this session;
        later pages get the plain status. Try full page belongs to the page
        presented, not to one shown after it. */
-    CHECK(psp_basic_default_presented(&state, NEXT_URL));
-    CHECK(psp_basic_default_page_current(&state, NEXT_URL)
-          && psp_basic_default_page_current(&state, NEXT_URL "#comments")
-          && !psp_basic_default_page_current(&state, THIRD_URL));
-    CHECK(!psp_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
-    CHECK(psp_basic_default_commit(&state, profile, THIRD_URL, NULL)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC);
-    CHECK(!psp_basic_default_page_current(&state, NEXT_URL));
-    CHECK(!psp_basic_default_presented(&state, THIRD_URL));
-    CHECK(psp_basic_default_page_current(&state, THIRD_URL));
+    CHECK(browser_basic_default_presented(&state, NEXT_URL, 1));
+    CHECK(browser_basic_default_page_current(&state, 1)
+          && !browser_basic_default_page_current(&state, 0)
+          && !browser_basic_default_page_current(&state, 2));
+    CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
+    CHECK(browser_basic_default_commit(&state, profile, THIRD_URL, NULL)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC);
+    CHECK(!browser_basic_default_page_current(&state, 1));
+    CHECK(!browser_basic_default_presented(&state, THIRD_URL, 2));
+    CHECK(browser_basic_default_page_current(&state, 2));
     /* An ordinary commit presents nothing. */
-    CHECK(psp_basic_default_navigation(&state, profile,
+    CHECK(browser_basic_default_navigation(&state, profile,
                                        "https://elsewhere.test/", "GET"));
-    CHECK(psp_basic_default_commit(&state, profile, "https://elsewhere.test/",
-                                   NULL) == PSP_BASIC_DEFAULT_COMMIT_NONE);
-    CHECK(!psp_basic_default_page_current(&state, THIRD_URL));
+    CHECK(browser_basic_default_commit(&state, profile, "https://elsewhere.test/",
+                                   NULL) == BROWSER_BASIC_DEFAULT_COMMIT_NONE);
+    CHECK(!browser_basic_default_page_current(&state, 2));
 
     /* A site set to always open in Reader is left to Reader. */
-    CHECK(!psp_basic_default_reader_wins(profile, NEXT_URL, false));
-    CHECK(psp_basic_default_reader_wins(profile, NEXT_URL, true));
+    CHECK(!browser_basic_default_reader_wins(profile, NEXT_URL, false));
+    CHECK(browser_basic_default_reader_wins(profile, NEXT_URL, true));
     CHECK(browser_profile_set_reader_site_always(profile, NEXT_URL, true));
-    CHECK(psp_basic_default_reader_wins(profile, NEXT_URL, false));
+    CHECK(browser_basic_default_reader_wins(profile, NEXT_URL, false));
     CHECK(browser_profile_set_reader_site_always(profile, NEXT_URL, false));
 
     /* A redirect to another site lands on a page nobody noted: it loads
        with scripts, and the requested site, not the landing one, loads in
        full from now on, in this session and the next. */
-    CHECK(!psp_basic_default_navigation(&state, profile, ARTICLE_URL, "GET"));
-    CHECK(psp_basic_default_commit(&state, profile, REDIRECT_URL, NULL)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC);
-    CHECK(!psp_basic_default_presentable(&state, profile, REDIRECT_URL,
+    CHECK(!browser_basic_default_navigation(&state, profile, ARTICLE_URL, "GET"));
+    CHECK(browser_basic_default_commit(&state, profile, REDIRECT_URL, NULL)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC);
+    CHECK(!browser_basic_default_presentable(&state, profile, REDIRECT_URL,
                                          &article_view));
-    CHECK(psp_basic_default_keep_full_page(&state, profile, REDIRECT_URL,
+    CHECK(browser_basic_default_keep_full_page(&state, profile, REDIRECT_URL,
                                            true));
     CHECK(browser_profile_site_loads_in_full(profile, ARTICLE_URL)
           && !browser_profile_site_loads_in_full(profile, REDIRECT_URL));
-    CHECK(psp_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
-    CHECK(state.phase == PSP_BASIC_DEFAULT_IDLE);
-    CHECK(psp_basic_default_scripts_off_offer_allowed(
+    CHECK(browser_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
+    CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
+    CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile, NEXT_URL));
-    PspBasicDefault next_session = {0};
-    CHECK(psp_basic_default_navigation(&next_session, profile, NEXT_URL,
+    BrowserBasicDefault next_session = {0};
+    CHECK(browser_basic_default_navigation(&next_session, profile, NEXT_URL,
                                        "GET"));
     /* A redirect within the site, or to another noted site, is
        presented. */
@@ -758,12 +758,12 @@ static int test_basic_default_guards(void)
     CHECK(psp_scripts_off_note_stop(profile, &ui));
     page_ui(&ui, "https://www.rates-other.test/", true);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
-    CHECK(!psp_basic_default_navigation(&next_session, profile,
+    CHECK(!browser_basic_default_navigation(&next_session, profile,
                                         "https://www.rates-other.test/",
                                         "GET"));
-    CHECK(psp_basic_default_commit(&next_session, profile, REDIRECT_URL, NULL)
-          == PSP_BASIC_DEFAULT_COMMIT_BASIC);
-    CHECK(psp_basic_default_presentable(&next_session, profile, REDIRECT_URL,
+    CHECK(browser_basic_default_commit(&next_session, profile, REDIRECT_URL, NULL)
+          == BROWSER_BASIC_DEFAULT_COMMIT_BASIC);
+    CHECK(browser_basic_default_presentable(&next_session, profile, REDIRECT_URL,
                                         &article_view));
 
     /* The mark is saved with the profile, as SMEMFULL records, only with

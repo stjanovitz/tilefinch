@@ -222,6 +222,26 @@ Other JavaScript modes:
   of raw and full context creation, once and persistently, and checks that the
   runtime releases everything.
 
+### Iframe lifecycle
+
+Run these modes of `tilefinch-navigation-load-tests` separately. They
+exercise the [child document lifecycle](JS_RUNTIME.md#loaded-child-documents)
+without a live site.
+
+| Mode | Checks |
+|---|---|
+| `--frame-local-replacement-only` | Redirects, failed requests, explicit retries, slot reuse, snapshot repaint and cleanup when scripts stop |
+| `--stale-frame-only` | Activation and pointer input against stale snapshots, including a refused rebuild |
+| `--child-realm-oom-only` | Stopping only the exhausted child and preserving a child that handled a refusal |
+| `--frame-oom-cleanup-only` | Preserving the original failure during cleanup and distinguishing a script error from exhaustion |
+| `--frame-event-relayout-only` | Keeping the page after a frame event or reflected scroll needs a static relayout |
+
+For the large-script prompt, run the lab scenarios as well:
+
+```sh
+ctest --test-dir build-preset-release -R '^heavy-frame-script-' --output-on-failure
+```
+
 ## Memory pressure
 
 `tilefinch-memory-pressure-tests` sweeps initialization limits, HTML-fragment

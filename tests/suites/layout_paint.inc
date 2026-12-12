@@ -2354,7 +2354,7 @@ static int test_first_text_data_deep_walk(Budget *budget)
     return 0;
 }
 
-/* The option a single-choice select shows, the long way: its first
+/* The option a single-choice select shows, the long way: its last
    selected option in tree order, else its first option. */
 static lxb_dom_node_t *select_option_oracle(lxb_dom_node_t *select)
 {
@@ -2370,7 +2370,7 @@ static lxb_dom_node_t *select_option_oracle(lxb_dom_node_t *select)
                 ? length == 4 && memcmp(state, "true", 4) == 0
                 : lxb_dom_element_has_attribute(lxb_dom_interface_element(at),
                       (const lxb_char_t *) "selected", 8);
-            if (selected) return at;
+            if (selected) first = at;
         }
         if (at->first_child != NULL) { at = at->first_child; continue; }
         while (at != select && at->next == NULL) at = at->parent;
@@ -2382,7 +2382,7 @@ static lxb_dom_node_t *select_option_oracle(lxb_dom_node_t *select)
 
 /* Each option of a single-choice select asked which option the select
    shows by walking the whole select: a 4,000-entry list took 1.3 s on the
-   host. Every option still gets the answer the whole walk gives (first
+   host. Every option still gets the answer the whole walk gives (last
    selected, else first; optgroups, the internal selection attribute and
    several selected options included), and a list costs a few walks of
    itself, not one per option. */

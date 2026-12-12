@@ -22,7 +22,7 @@ void browser_engine_find_clear(BrowserEngine *engine)
 {
     if (engine == NULL) return;
     page_find_clear(&engine->find);
-    engine->find_navigation_generation = 0;
+    engine->find_page = 0;
     engine->find_layout_generation = 0;
 }
 
@@ -39,7 +39,7 @@ static bool browser_engine_find_rebuild(BrowserEngine *engine,
     if (!page_find_build(
             &engine->find, &engine->budget,
             &engine->navigation.page.layout, query)) return false;
-    engine->find_navigation_generation = engine->navigation.generation;
+    engine->find_page = engine->navigation.page.instance_id;
     engine->find_layout_generation = engine->navigation.incremental_relayouts;
     if (engine->find.match_count != 0)
         (void) page_find_select_nearest(&engine->find, nearest_y);
@@ -53,8 +53,8 @@ static bool browser_engine_find_refresh(BrowserEngine *engine)
 {
     if (engine == NULL || engine->find.query[0] == '\0') return false;
     if (!browser_engine_input_ready(engine)
-        || engine->find_navigation_generation
-               != engine->navigation.generation) {
+        || engine->find_page
+               != engine->navigation.page.instance_id) {
         browser_engine_find_clear(engine);
         return false;
     }
@@ -84,9 +84,20 @@ static bool browser_engine_find_jump(BrowserEngine *engine)
 {
     const PageFindMatch *match = page_find_selected(&engine->find);
     if (match == NULL) return false;
+    LayoutDocument *layout = &engine->navigation.page.layout;
+    int top = match->top;
+    PageFindRect rect;
+    if (layout->scroll_container_count && page_find_match_rects(
+            &engine->find, layout, engine->find.selected, &rect, 1)) {
+        layout_scroll_command_reveal(layout, rect.command_index,
+                                     rect.x, rect.y, rect.width, rect.height);
+        LayoutScrollPlacement at;
+        if (layout_command_scroll_placement(layout, rect.command_index, &at))
+            top = rect.y + at.dy;
+    }
     if (match->fixed) return true;
     int context = engine->navigation.viewport.css_height / 3;
-    int target = match->top > context ? match->top - context : 0;
+    int target = top > context ? top - context : 0;
     browser_engine_cancel_idle_work(engine);
     return navigation_set_scroll(&engine->navigation, target);
 }
@@ -245,7 +256,7 @@ bool browser_engine_find_begin(BrowserEngine *engine, const char *query,
     if (!page_find_build(
             &engine->find, &engine->budget,
             &engine->navigation.page.layout, query)) return false;
-    engine->find_navigation_generation = engine->navigation.generation;
+    engine->find_page = engine->navigation.page.instance_id;
     engine->find_layout_generation = engine->navigation.incremental_relayouts;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
     int scroll_y = entry == NULL ? 0 : entry->scroll_y;
@@ -429,7 +440,7 @@ static void browser_engine_paint_find_highlights(BrowserEngine *engine,
     for (size_t match_index = 0;
          match_index < engine->find.match_count; match_index++) {
         const PageFindMatch *match = &engine->find.matches[match_index];
-        if (!match->fixed
+        if (!match->fixed && !layout->scroll_container_count
             && (match->bottom < visible_top || match->top > visible_bottom))
             continue;
         PageFindRect rects[PAGE_FIND_RECT_LIMIT];
@@ -437,6 +448,21 @@ static void browser_engine_paint_find_highlights(BrowserEngine *engine,
             &engine->find, layout, match_index,
             rects, PAGE_FIND_RECT_LIMIT);
         for (size_t i = 0; i < count; i++) {
+            LayoutScrollPlacement at;
+            if (layout->scroll_container_count &&
+                layout_command_scroll_placement(layout, rects[i].command_index, &at)) {
+                int x = rects[i].x + at.dx, y = rects[i].y + at.dy;
+                int right = x + rects[i].width, bottom = y + rects[i].height;
+                if (x < at.clip_left) x = at.clip_left;
+                if (y < at.clip_top) y = at.clip_top;
+                if (right > at.clip_right) right = at.clip_right;
+                if (bottom > at.clip_bottom) bottom = at.clip_bottom;
+                if (right <= x || bottom <= y) continue;
+                rects[i].x = x;
+                rects[i].y = y;
+                rects[i].width = right - x;
+                rects[i].height = bottom - y;
+            }
             int css_y = rects[i].fixed ? rects[i].y
                                       : rects[i].y - scroll_y;
             int left = viewport_css_to_device(viewport, rects[i].x);

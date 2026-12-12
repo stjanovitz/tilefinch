@@ -485,6 +485,9 @@ static TlsSessionStoreStorage fetch_tls_session_storage;
 static TlsSessionStore *fetch_tls_session_memory;
 static bool fetch_tls_session_load_attempted;
 static bool fetch_tls_session_dirty;
+/* Clear retires the live share's tickets without freeing the worker's arena.
+   Only a fresh curl share can resume persistence. */
+static atomic_bool fetch_tls_share_retired = ATOMIC_VAR_INIT(false);
 static void fetch_tls_session_memory_reset(void);
 #endif
 
@@ -705,12 +708,7 @@ bool fetch_set_tls_session_persistence_enabled(bool enabled)
     atomic_store_explicit(
         &fetch_tls_session_persistence, enabled, memory_order_release);
 #if defined(TILEFINCH_PSP_OWNED_TRANSPORT)
-    /* Do not reset process-resident state here: the transport worker can be
-       inside import/export while Options is handled on the browser thread.
-       Suppressing future import/export/flush is enough, and removing the
-       durable generation does not touch worker-owned memory. */
-    if (!enabled && fetch_tls_session_store_file[0] != '\0')
-        return tls_session_store_remove(fetch_tls_session_store_file) == 0;
+    if (!enabled) return fetch_tls_session_store_clear();
 #else
     (void) enabled;
 #endif

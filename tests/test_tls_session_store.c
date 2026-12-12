@@ -10,6 +10,7 @@
  */
 
 #include "tilefinch/tls_session_store.h"
+#include "tilefinch/fetch.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -293,7 +294,9 @@ static int test_crypto_pin_mismatch_is_miss(void)
                                 5000, 772, 1000, 1) == 1);
     CHECK(tls_session_store_save(store, g_path, PIN, 1000) == 0);
     tls_session_store_free(store);
-    CHECK(tls_session_store_load(g_path, PIN, 1000) != NULL);
+    TlsSessionStore *current = tls_session_store_load(g_path, PIN, 1000);
+    CHECK(current != NULL);
+    tls_session_store_free(current);
     /* A different pin (e.g. an Mbed TLS upgrade) is a straight miss. */
     TlsSessionStore *other = tls_session_store_load(g_path, PIN + 1, 1000);
     CHECK(other == NULL);
@@ -329,6 +332,17 @@ static int test_missing_is_miss(void)
     cleanup();
     CHECK(tls_session_store_load(g_path, PIN, 1000) == NULL);
     CHECK(tls_session_store_remove(g_path) == 0);
+    TlsSessionStore *store = tls_session_store_create();
+    unsigned char blob[2] = {1, 2};
+    CHECK(store && tls_session_store_add(store, "a.example:443", blob,
+          sizeof(blob), 5000, 0, 1000, 1));
+    CHECK(tls_session_store_save(store, g_path, PIN, 1000) == 0);
+    tls_session_store_free(store);
+    CHECK(access(g_path, F_OK) == 0 && fetch_set_tls_session_store_path(g_path));
+    CHECK(fetch_tls_session_store_clear() && fetch_tls_session_store_flush()
+          && access(g_path, F_OK) != 0 && fetch_set_tls_session_store_path(NULL));
+    CHECK(fetch_set_tls_session_store_path("/dev/null/invalid")
+          && !fetch_tls_session_store_clear() && fetch_set_tls_session_store_path(NULL));
     return 0;
 }
 

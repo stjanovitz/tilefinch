@@ -49,10 +49,10 @@ typedef struct {
     uint32_t recompile_offer_id;
     uint32_t open_anyway_id;
     /* The installed app the current document was opened from: its source
-       URL and the navigation generation that committed it. Installing that
+       URL and the committed document identity. Installing that
        page again reuses the stored manifest metadata and icon. */
     char opened_app_url[OFFLINE_LIBRARY_URL_LIMIT];
-    uint64_t opened_app_generation;
+    uint64_t opened_app_document_id;
     /* The Memory cache limit an app preview raised to keep the files it
        downloaded again until the install; 0 when it raised none. Restored
        with the preparation. */

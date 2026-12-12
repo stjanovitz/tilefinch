@@ -831,9 +831,10 @@ void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
     /* Try full page belongs to the page presented in Basic view by
        default; any other page shown since (an offline or native page, a
        restored tab) does not offer it. */
+    const uint64_t document_id = browser_engine_document_id(engine);
     if (ui->basic_default_page
-        && !psp_basic_default_page_current(psp_app_basic_default(),
-                                           view.url))
+        && !browser_basic_default_page_current(psp_app_basic_default(),
+                                               document_id))
         ui->basic_default_page = 0u;
     ui->youtube_signin_continue = browser_engine_youtube_signin_continue_available(engine);
     ui->microphone_live = tilefinch_media_capture_live();
@@ -842,7 +843,7 @@ void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
     _Static_assert(sizeof(ui->focus_label) == sizeof(view.focus_label),
                    "focus labels must fit the native snapshot");
     (void) psp_ui_set_focus_target_label(ui, view.focus_label,
-        view.navigation_generation, view.focus_serial);
+        document_id, view.focus_serial);
     if (profile != NULL) {
         const BrowserSession *security_session =
             browser_engine_session_view(engine);

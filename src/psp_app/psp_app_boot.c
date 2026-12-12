@@ -736,7 +736,7 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
         psp_profile_record_current(
             browser->profile, &browser->profile_store, browser->engine,
             (uint64_t) sceKernelGetSystemTimeWide());
-        (void) psp_recovery_record_current(
+        (void) browser_recovery_record_current(
             browser->profile, process->storage.recovery, browser->engine);
     } else {
         if (restoring_last_page) {

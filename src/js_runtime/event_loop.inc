@@ -455,6 +455,7 @@ bool script_runtime_has_pending_author_work(ScriptRuntime *runtime)
             || runtime->pending_network_tasks != 0u
             || runtime->bridge.async_fetch_count != 0u
             || script_runtime_has_pending_startup_scripts(runtime)
+            || runtime->fullscreen_exit_pending
             || runtime->page_visibility_queue_count != 0u
             || runtime->viewport_resize_phase != 0u
             || js_rt_media_capture_event_pending(runtime));
@@ -838,6 +839,13 @@ static bool runtime_call_captured(ScriptRuntime *runtime,
     return true;
 }
 
+void script_runtime_watch_frame_sources(ScriptRuntime *runtime,
+                                        ScriptFrameSourceCallback callback)
+{
+    if (runtime != NULL && runtime->bridge.post_message != NULL)
+        runtime->bridge.frame_source_changed = callback;
+}
+
 bool script_runtime_configure_messaging(
     ScriptRuntime *runtime, bool child_context, bool parent_same_origin,
     bool child_opaque_origin, bool top_is_parent,
@@ -851,6 +859,7 @@ bool script_runtime_configure_messaging(
             == SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME) return false;
         runtime->bridge.post_message = callback;
         runtime->bridge.post_message_opaque = opaque;
+        runtime->bridge.frame_source_changed = NULL;
         return true;
     }
 
@@ -860,6 +869,7 @@ bool script_runtime_configure_messaging(
        new callback opaque callable by partially-installed author objects. */
     runtime->bridge.post_message = NULL;
     runtime->bridge.post_message_opaque = NULL;
+    runtime->bridge.frame_source_changed = NULL;
     runtime->bridge.opaque_origin = runtime->bridge.opaque_origin
                                     || child_opaque_origin;
     runtime->document_scope = SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME;
@@ -1001,6 +1011,29 @@ void script_runtime_relocate_messaging_opaque(ScriptRuntime *runtime,
     runtime->bridge.post_message_opaque = opaque;
 }
 
+typedef enum {
+    EVENT_COMPLETE,
+    EVENT_CALL_FAILED,
+    EVENT_JOBS_FAILED,
+    EVENT_REFRESH_FAILED
+} RuntimeEventCompletion;
+
+/* One synchronous host event, not one callback in a batched timer or
+   network turn. Release borrowed arguments before this checkpoint. The
+   job runner defers nested checkpoints to the outer JavaScript stack. */
+static RuntimeEventCompletion runtime_complete_event(
+    ScriptRuntime *runtime, bool called, uint64_t *jobs_us)
+{
+    RuntimeEventCompletion status = called ? EVENT_COMPLETE : EVENT_CALL_FAILED;
+    if (called && !js_rt_runtime_run_jobs(runtime))
+        status = EVENT_JOBS_FAILED;
+    if (jobs_us != NULL) *jobs_us = tilefinch_platform_monotonic_time_us();
+    if (status == EVENT_COMPLETE && !js_rt_runtime_refresh(runtime))
+        status = EVENT_REFRESH_FAILED;
+    runtime->result.success = status == EVENT_COMPLETE;
+    return status;
+}
+
 bool script_runtime_dispatch_message(ScriptRuntime *runtime,
                                      const char *json,
                                      const char *source_origin,
@@ -1085,11 +1118,9 @@ bool script_runtime_dispatch_message_with_keys(ScriptRuntime *runtime,
         JS_DetachArrayBuffer(context, buffer);
     JS_FreeValue(context, buffer);
     for (size_t i = 0; i < 4; i++) JS_FreeValue(context, arguments[i]);
-    if (ok) ok = js_rt_runtime_run_jobs(runtime);
-    if (ok) ok = js_rt_runtime_refresh(runtime);
-    runtime->result.success = ok;
+    RuntimeEventCompletion status = runtime_complete_event(runtime, ok, NULL);
     js_rt_runtime_update_result(runtime, result);
-    return ok;
+    return status == EVENT_COMPLETE;
 }
 
 bool script_runtime_set_frame_window_state(ScriptRuntime *runtime,
@@ -1775,8 +1806,8 @@ static bool runtime_pump_network(ScriptRuntime *runtime,
             && fetch_scheduler_pending(bridge->fetch_scheduler)
                    >= SCRIPT_DYNAMIC_INFLIGHT_REQUESTS) break;
         ScriptDynamicTask *next = NULL;
-        for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-            ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+        for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+            ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
             /* One whose preload is still in flight waits for it. */
             if (task->active && task->state == SCRIPT_DYNAMIC_QUEUED
                 && (next == NULL || task->sequence < next->sequence)
@@ -2077,9 +2108,9 @@ static bool runtime_pump_network(ScriptRuntime *runtime,
         author_tasks = 1;
         break;
     }
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
         if (!js_rt_dynamic_take_completion(
-                runtime, &bridge->dynamic_scripts[i])) return false;
+                runtime, js_rt_dynamic_slot(bridge, i))) return false;
     }
     if (author_tasks == 0 && completion_budget != 0) {
         size_t dynamic_tasks = 0;

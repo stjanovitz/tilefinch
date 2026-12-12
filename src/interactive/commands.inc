@@ -1907,7 +1907,7 @@ static bool lab_cmd_inspect(const LabCommandContext *context,
     } else if (strcmp(line, "basic-recovery") == 0) {
         /* The automatic Basic view fallback's two questions, as the PSP
            frontend asks them after a page turn: is the page due for another
-           look (psp_basic_fallback_recheck), and does it qualify now. The
+           look (browser_basic_fallback_recheck), and does it qualify now. The
            engine prepares the hidden tree but nothing is presented. */
         ReaderDocumentAnalysis analysis = {0};
         bool due = browser_engine_page_memory_recovery_due(context->engine);
@@ -2026,7 +2026,7 @@ static bool lab_cmd_inspect(const LabCommandContext *context,
 /* The PSP frontend asks for the declared media card at each commit, again
    after every runtime turn while the answer is deferred, and once more when
    the page's memory recovery falls due (psp_apply_reader_after_navigation,
-   psp_basic_fallback_recheck). tick and pump ask the same, so lab frames
+   browser_basic_fallback_recheck). tick and pump ask the same, so lab frames
    and census runs show the card the device shows. True when one was
    installed. */
 static struct {
@@ -2039,7 +2039,7 @@ static struct {
 static bool lab_media_card_step(BrowserEngine *engine)
 {
     if (!browser_engine_page_loaded(engine)) return false;
-    uint64_t generation = browser_engine_page_generation(engine);
+    uint64_t generation = browser_engine_document_id(engine);
     if (generation != lab_media_card.generation) {
         lab_media_card.generation = generation;
         lab_media_card.pending = true;

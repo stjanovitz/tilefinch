@@ -1063,11 +1063,11 @@
         &frame_fairness_navigation.page.frames[0];
     NavigationFrame *ready_frame =
         &frame_fairness_navigation.page.frames[1];
-    pending_frame->retired = false;
+    CHECK(test_frame_rebind(pending_frame, frame_fairness_navigation.page.runtime));
     pending_frame->loaded = false;
     pending_frame->fetch_pending = true;
     pending_frame->fetch_request_id = UINT64_C(99);
-    ready_frame->retired = false;
+    CHECK(test_frame_rebind(ready_frame, frame_fairness_navigation.page.runtime));
     CHECK(document_parse(
               &ready_frame->document, &budget, frame_fairness_child,
               sizeof(frame_fairness_child) - 1, 16));
@@ -1585,7 +1585,7 @@
           && queue_raw_frame_message(
               &frame_owner_navigation, owned_frame->runtime,
               owned_frame->parent_handle, owned_frame->lifecycle_generation,
-              0, frame_owner_navigation.generation, clone_bad_node,
+              0, frame_owner_navigation.page.instance_id, clone_bad_node,
               stray_key_byte, sizeof(stray_key_byte))
           && queue_raw_frame_message(
               &frame_owner_navigation, owned_frame->runtime,
@@ -1647,10 +1647,10 @@
           && frame_owner_navigation.page.messages[1].key_length != 0u);
     const size_t stale_drops_before =
         frame_owner_navigation.frame_messages_dropped;
-    frame_owner_navigation.generation++;
+    frame_owner_navigation.page.instance_id++;
     bool stale_advanced =
         navigation_advance_runtime(&frame_owner_navigation, 0, 8);
-    frame_owner_navigation.generation--;
+    frame_owner_navigation.page.instance_id--;
     CHECK(stale_advanced && frame_owner_navigation.page.message_count == 0u
           && frame_owner_navigation.frame_messages_dropped
                  == stale_drops_before + 2u
@@ -1663,8 +1663,11 @@
               "document.getElementById('owned').contentWindow.postMessage("
               "{event:'stale-key',key:__staleKey},'*')",
               "https://frame-owner.test/current-key-send.js",
-              &frame_owner_navigation.page.script_result)
-          && navigation_advance_runtime(&frame_owner_navigation, 0, 8)
+              &frame_owner_navigation.page.script_result));
+    /* Starting another request does not replace either document. */
+    uint64_t abandoned = navigation_begin(&frame_owner_navigation);
+    navigation_cancel(&frame_owner_navigation, abandoned);
+    CHECK(navigation_advance_runtime(&frame_owner_navigation, 0, 8)
           && navigation_advance_runtime(&frame_owner_navigation, 0, 8)
           && strcmp(owned_frame->script_result.summary,
                     "STALE-KEY:true") == 0);
@@ -2161,24 +2164,10 @@
           && nested_frame_navigation.page.frame_count == 1);
     NavigationFrame *outer_frame =
         &nested_frame_navigation.page.frames[0];
-    if (outer_frame->fetch_pending) {
-        CHECK(fetch_scheduler_cancel(
-                  nested_frame_navigation.page.resource_scheduler,
-                  outer_frame->fetch_request_id, "test supplies child")
-              && fetch_scheduler_discard(
-                  nested_frame_navigation.page.resource_scheduler,
-                  outer_frame->fetch_request_id));
-        outer_frame->fetch_pending = false;
-    }
-    if (outer_frame->retired) {
-        outer_frame->retired = false;
-        CHECK(script_runtime_set_frame_window_state(
-            nested_frame_navigation.page.runtime,
-            outer_frame->parent_handle, true, true, false,
-            "https://nested-frame.test/outer.html",
-            true,
-            &nested_frame_navigation.page.script_result));
-    }
+    CHECK(test_frame_supply_window(
+        &nested_frame_navigation, outer_frame, nested_frame_navigation.page.runtime,
+        &nested_frame_navigation.page.script_result,
+        "https://nested-frame.test/outer.html"));
     CHECK(outer_frame->parent_runtime
               == nested_frame_navigation.page.runtime
           && outer_frame->parent_frame_slot_plus_one == 0
@@ -2218,24 +2207,10 @@
           && nested_frame_navigation.page.frame_count == 2);
     NavigationFrame *inner_frame =
         &nested_frame_navigation.page.frames[1];
-    if (inner_frame->fetch_pending) {
-        CHECK(fetch_scheduler_cancel(
-                  nested_frame_navigation.page.resource_scheduler,
-                  inner_frame->fetch_request_id, "test supplies nested child")
-              && fetch_scheduler_discard(
-                  nested_frame_navigation.page.resource_scheduler,
-                  inner_frame->fetch_request_id));
-        inner_frame->fetch_pending = false;
-    }
-    if (inner_frame->retired) {
-        inner_frame->retired = false;
-        CHECK(script_runtime_set_frame_window_state(
-            outer_frame->runtime, inner_frame->parent_handle,
-            true, true, false,
-            "https://nested-frame.test/inner.html",
-            true,
-            &outer_frame->script_result));
-    }
+    CHECK(test_frame_supply_window(
+        &nested_frame_navigation, inner_frame, outer_frame->runtime,
+        &outer_frame->script_result,
+        "https://nested-frame.test/inner.html"));
     CHECK(inner_frame->parent_runtime == outer_frame->runtime
           && inner_frame->parent_frame_slot_plus_one == 1
           && document_parse(&inner_frame->document, &budget,
@@ -2338,23 +2313,10 @@
           && navigation_advance_runtime(&scale_frame_navigation, 1, 8)
           && scale_frame_navigation.page.frame_count == 1);
     NavigationFrame *scale_frame = &scale_frame_navigation.page.frames[0];
-    if (scale_frame->fetch_pending) {
-        CHECK(fetch_scheduler_cancel(
-                  scale_frame_navigation.page.resource_scheduler,
-                  scale_frame->fetch_request_id, "test supplies child")
-              && fetch_scheduler_discard(
-                  scale_frame_navigation.page.resource_scheduler,
-                  scale_frame->fetch_request_id));
-        scale_frame->fetch_pending = false;
-    }
-    if (scale_frame->retired) {
-        scale_frame->retired = false;
-        CHECK(script_runtime_set_frame_window_state(
-            scale_frame_navigation.page.runtime,
-            scale_frame->parent_handle, true, true, false,
-            "https://scale-frame.test/child.html", true,
-            &scale_frame_navigation.page.script_result));
-    }
+    CHECK(test_frame_supply_window(
+        &scale_frame_navigation, scale_frame, scale_frame_navigation.page.runtime,
+        &scale_frame_navigation.page.script_result,
+        "https://scale-frame.test/child.html"));
     CHECK(document_parse(&scale_frame->document, &budget, scale_child_page,
                          sizeof(scale_child_page) - 1, 16));
     scale_frame->runtime = script_runtime_create_deferred(
@@ -7595,6 +7557,7 @@
 
     /* Last: it installs its own budget for the parser. */
     CHECK(test_hidden_mutation_relayouts() == 0);
+    CHECK(test_image_marker_and_focus_reuse() == 0);
     CHECK(test_relayout_style_reuse() == 0);
     CHECK(test_relayout_structure_subjects() == 0);
     CHECK(test_relayout_identity_attribute_kinds() == 0);

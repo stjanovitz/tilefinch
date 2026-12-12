@@ -252,6 +252,15 @@ void youtube_lite_document_destroy(YoutubeLiteDocument *document);
 /* RAM-only personalized feeds. The job uses the ordinary cookie authority,
    performs no sign-in and is advanced only in bounded idle pumps. */
 typedef struct YoutubeLiteFeedJob YoutubeLiteFeedJob;
+/* Session-local binding, including the selection under a single login.
+   Never persist or include it in diagnostics. */
+typedef struct {
+    uint64_t login;
+    BrowserYoutubeChannel channel;
+    bool switching;
+} YoutubeLiteOwner;
+YoutubeLiteOwner youtube_lite_owner(BrowserSession *);
+bool youtube_lite_owner_current(BrowserSession *, const YoutubeLiteOwner *);
 typedef enum {
     YOUTUBE_FEED_FAILURE_NONE, YOUTUBE_FEED_FAILURE_TIMEOUT,
     YOUTUBE_FEED_FAILURE_CONFIGURATION, YOUTUBE_FEED_FAILURE_AUTHORIZATION,

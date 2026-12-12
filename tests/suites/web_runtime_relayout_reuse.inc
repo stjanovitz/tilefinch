@@ -16,6 +16,108 @@ static uint64_t relayout_reuse_fresh_signature(NavigationSession *session)
     return relayout_reuse_signature(&session->page.layout);
 }
 
+/* Try each dependency as the first marker in a fresh sheet. The memo
+   conservatively refuses *different* markers, even when really unused. */
+static int test_image_marker_dependencies(Budget *budget)
+{
+    static const char *const rules[] = {
+        "img.ready{height:40px}",
+        "img.r\\65 ady+span{color:blue}",
+        "img[class~=ready]+span{color:blue}",
+        "img[class*=ead]{height:40px}",
+        "img:not(.ready){display:none}",
+        "main:has(img.ready){display:none}",
+        ".ready+span{--ink:#123456}",
+        "img::before{content:attr(class)}"
+    };
+    static const char html[] = "<!doctype html><main><img><span>X</span></main>";
+    PocDocument document = {0};
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1, 13));
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+        Stylesheet sheet = {0};
+        uint32_t tokens[8];
+        size_t count;
+        CHECK(stylesheet_build(&sheet, budget, &document, 480)
+              && stylesheet_attribute_change_tokens(&sheet, "class", 5,
+                     NULL, 0, "ready", 5, tokens, 8, &count)
+              && stylesheet_unused_class_marker(&sheet, tokens, count));
+        CHECK(stylesheet_add_css(&sheet, rules[i], strlen(rules[i]))
+              && !stylesheet_unused_class_marker(&sheet, tokens, count)
+              && stylesheet_attribute_change_tokens(&sheet, "class", 5,
+                     NULL, 0, "ready", 5, tokens, 8, &count)
+              && !stylesheet_unused_class_marker(&sheet, tokens, count));
+        stylesheet_destroy(&sheet);
+    }
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+static int test_image_marker_and_focus_reuse(void)
+{
+    puts("test: image markers and focus in adjacent branches");
+    Budget budget;
+    budget_init(&budget, 24 * MIB);
+    budget_install_lexbor(&budget);
+    CHECK(test_image_marker_dependencies(&budget) == 0);
+    static const char page[] =
+        "<!doctype html><style>main:has(.present){color:#123456}"
+        "main:has(:active){display:none}main:has(:unknown-pseudo){display:none}"
+        "img.big{width:80px}img[class~=wide]+span{display:none}"
+        "main:has(img.dim){display:none}"
+        "img.flag+span{--ink:#445566}span{color:var(--ink,black)}"
+        "</style><body><main><p><a href=/one>ONE</a></p>"
+        "<aside><div><a href=/two>TWO</a></div></aside>"
+        "<img id=pic width=10 height=10><span>LABEL</span>"
+        "<img id=other width=10 height=10></main>";
+    static NavigationSession session;
+    CHECK(navigation_init(&session, &budget, 2));
+    navigation_enable_scripts(&session, 4 * MIB, 1000);
+    CHECK(navigation_commit_html(&session, navigation_begin(&session),
+              "https://markers.test/", page, sizeof(page) - 1,
+              480, NULL, NULL, true) && session.page.runtime != NULL);
+    BrowserController controller;
+    CHECK(controller_init(&controller, &session)
+          && controller_focus_next(&controller));
+    uint64_t walks = session.page.stylesheet.selector_relative_walks;
+    CHECK(controller_focus_next(&controller));
+    walks = session.page.stylesheet.selector_relative_walks - walks;
+    size_t skips = session.performance.semantic_relayout_skips;
+    uint64_t steady = relayout_reuse_signature(&session.page.layout);
+    CHECK(hidden_mutation_turn(&session,
+        "const pic1=document.getElementById('pic');"
+        "pic1.classList.add('ready');"
+        "document.getElementById('other').classList.add('ready')"));
+    bool skipped = session.performance.semantic_relayout_skips == skips + 1;
+    if (!skipped || walks > 2)
+        fprintf(stderr, "image skip=%d focus walks=%llu\n", (int)skipped,
+                (unsigned long long)walks);
+    CHECK(skipped && walks <= 2
+          && relayout_reuse_signature(&session.page.layout) == steady);
+    static const char *const changes[] = {
+        "pic1.classList.add('big')",
+        "pic1.classList.add('flag')",
+        "pic1.classList.add('wide')",
+        "pic1.classList.add('dim')",
+        "pic1.classList.remove('dim')",
+        "pic1.classList.remove('wide')",
+        "const css=document.createElement('style');"
+        "css.textContent='img.ready+span{display:none}';"
+        "document.head.appendChild(css)",
+        "pic1.classList.remove('ready')"
+    };
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        skips = session.performance.semantic_relayout_skips;
+        CHECK(hidden_mutation_turn(&session, changes[i])
+              && session.performance.semantic_relayout_skips == skips);
+        uint64_t after = relayout_reuse_signature(&session.page.layout);
+        CHECK(after == relayout_reuse_fresh_signature(&session));
+    }
+    navigation_destroy(&session);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 /* How the miss bounds below were chosen. Style entries are placed by
    node address in an 8-slot probe window, so the evictions a walk causes
    depend on where the allocator put the nodes, which changes from run to

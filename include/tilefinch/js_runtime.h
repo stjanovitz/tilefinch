@@ -124,7 +124,7 @@ bool script_execution_policy_for_profile(
    before it reclaims dead wrappers, so no page collects garbage for handles
    earlier than with a table allocated at that size. */
 #define SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL 1024u
-#define SCRIPT_DOM_HANDLE_SLOT_INITIAL_CHILD_FRAME 256u
+#define SCRIPT_DOM_HANDLE_SLOT_INITIAL_CHILD_FRAME 64u
 _Static_assert(DOCUMENT_CSSOM_SHEET_LIMIT == SCRIPT_DOM_HANDLE_SLOT_CAPACITY_MAX,
                "the CSSOM override cap matches the DOM handle bound");
 
@@ -2069,9 +2069,26 @@ bool script_runtime_commit_same_document(ScriptRuntime *runtime,
                                          const char *url,
                                          const char *old_url,
                                          ScriptResult *result);
+typedef enum {
+    SCRIPT_HISTORY_REPLACE, SCRIPT_HISTORY_PUSH, SCRIPT_HISTORY_MOVE
+} ScriptHistoryAction;
+typedef bool (*ScriptHistoryCallback)(void *opaque, ScriptHistoryAction action,
+                                      uint32_t position, const char *url, int *scroll_y);
+/* Resolve from the published native cursor. A NULL target only asks
+   for the length; URL storage is borrowed until the next mutation. */
+typedef struct {
+    uint32_t position;
+    const char *url;
+} ScriptHistoryTarget;
+typedef unsigned (*ScriptHistoryLookup)(void *opaque, int delta, ScriptHistoryTarget *target);
+void script_runtime_bind_history(ScriptRuntime *runtime,
+                                 ScriptHistoryCallback callback,
+                                 ScriptHistoryLookup lookup, void *opaque);
 bool script_runtime_restore_same_document(ScriptRuntime *runtime,
+                                          uint32_t position,
                                           const char *url,
                                           const char *old_url,
+                                          bool *restore_view,
                                           ScriptResult *result);
 ScriptRuntime *script_runtime_create_with_session(
     PocDocument *document, Budget *budget, size_t js_memory_limit,
@@ -2168,6 +2185,11 @@ bool script_runtime_configure_messaging(
     ScriptRuntime *runtime, bool child_context, bool parent_same_origin,
     bool child_opaque_origin, bool top_is_parent,
     ScriptPostMessageCallback callback, void *opaque);
+/* Notify the frame owner of source assignments, including a same-URL retry.
+   Shares the messaging owner's lifetime and relocation. No script dispatch. */
+typedef void (*ScriptFrameSourceCallback)(void *, ScriptRuntime *, long);
+void script_runtime_watch_frame_sources(ScriptRuntime *runtime,
+                                        ScriptFrameSourceCallback callback);
 /* Native loaders use this immutable realm property when deriving credentials
    and CORS origins for parser-inserted and module scripts. */
 bool script_runtime_origin_is_opaque(const ScriptRuntime *runtime);
@@ -2403,6 +2425,9 @@ bool script_runtime_set_page_visibility(ScriptRuntime *runtime, bool visible);
    fullscreen element detached by author mutation. */
 bool script_runtime_page_fullscreen_active(ScriptRuntime *runtime);
 bool script_runtime_exit_page_fullscreen(ScriptRuntime *runtime);
+/* Drop native ownership now; leave notification for a budgeted task.
+   No author callbacks in a platform suspend deadline or a state query. */
+void script_runtime_defer_page_fullscreen_exit(ScriptRuntime *runtime);
 /* Called once per Page controls entry. True when the native entry notice
    must be shown: always the first time in a document, and on later entries
    unless the claim asked for {notice: "once"}. Consumes that request. */

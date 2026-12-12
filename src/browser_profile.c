@@ -1,4 +1,5 @@
 #include "tilefinch/browser_profile.h"
+#include "tilefinch/internal_url.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/glyph_component_store.h"
 #include "tilefinch/ui_language.h"
@@ -370,9 +371,9 @@ static uint32_t profile_javascript_default_bit(const char *site)
     return strcmp(site, "wikipedia.org") == 0 ? UINT32_C(1) : 0;
 }
 
-static bool recovery_url_supported(const char *url)
+bool browser_recovery_url_supported(const char *url)
 {
-    return url != NULL
+    return url != NULL && !browser_internal_url(url)
         && (strncmp(url, "https://", 8) == 0
             || strncmp(url, "http://", 7) == 0)
         && strlen(url) < BROWSER_PROFILE_URL_LIMIT;
@@ -1063,10 +1064,8 @@ bool browser_profile_save_fingerprinted(
     if (profile == NULL || profile->unread != 0
         || path == NULL || path[0] == '\0') return false;
     char temporary[1200], backup[1200];
-    int length = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (length < 0 || (size_t) length >= sizeof(temporary)) return false;
-    length = snprintf(backup, sizeof(backup), "%s.bak", path);
-    if (length < 0 || (size_t) length >= sizeof(backup)) return false;
+    if (!tilefinch_platform_transaction_paths(
+            path, temporary, backup, sizeof(temporary))) return false;
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) return false;
     ProfileWriter writer;
@@ -1718,8 +1717,7 @@ static ProfileRead profile_load_internal(
 
 static bool profile_backup_path(char backup[1200], const char *path)
 {
-    int length = snprintf(backup, 1200, "%s.bak", path);
-    return length >= 0 && length < 1200;
+    return tilefinch_platform_transaction_paths(path, NULL, backup, 1200);
 }
 
 static bool profile_load_with_backup(
@@ -3656,12 +3654,11 @@ bool browser_recovery_save(
     const char *path, const char *url, int scroll_y)
 {
     if (path == NULL || path[0] == '\0'
-        || !recovery_url_supported(url)) return false;
+        || !browser_recovery_url_supported(url)) return false;
     if (scroll_y < 0) scroll_y = 0;
     char temporary[1200];
     char encoded[BROWSER_PROFILE_URL_LIMIT * 3u];
-    int length = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (length < 0 || (size_t) length >= sizeof(temporary)
+    if (!tilefinch_platform_transaction_paths(path, temporary, NULL, sizeof(temporary))
         || !profile_encode(url, encoded, sizeof(encoded))) return false;
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) return false;
@@ -3679,7 +3676,7 @@ bool browser_recovery_load(
     if (path == NULL || path[0] == '\0' || checkpoint == NULL)
         return false;
     memset(checkpoint, 0, sizeof(*checkpoint));
-    FILE *file = fopen(path, "rb");
+    FILE *file = tilefinch_platform_open_committed(path);
     if (file == NULL) return false;
     char header[64] = {0};
     char line[BROWSER_PROFILE_URL_LIMIT * 3u + 64u];
@@ -3710,7 +3707,7 @@ bool browser_recovery_load(
         || parsed_checksum > UINT32_MAX
         || !profile_decode(
                encoded, checkpoint->url, sizeof(checkpoint->url))
-        || !recovery_url_supported(checkpoint->url)) {
+        || !browser_recovery_url_supported(checkpoint->url)) {
         memset(checkpoint, 0, sizeof(*checkpoint));
         return false;
     }
@@ -3727,14 +3724,7 @@ bool browser_recovery_clear(const char *path)
 {
     if (path == NULL || path[0] == '\0') return false;
     char sidecar[1200];
-    static const char *const suffixes[] = {".tmp", ".old"};
-    bool cleared = remove(path) == 0 || errno == ENOENT;
-    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
-        int written = snprintf(sidecar, sizeof(sidecar), "%s%s", path, suffixes[i]);
-        if (written < 0 || (size_t) written >= sizeof(sidecar)) return false;
-        cleared = (remove(sidecar) == 0 || errno == ENOENT) && cleared;
-    }
-    return cleared;
+    return tilefinch_platform_clear_transaction(path, false, sidecar, sizeof(sidecar));
 }
 
 static bool profile_html_reserve(ProfileHtml *html, size_t addition)

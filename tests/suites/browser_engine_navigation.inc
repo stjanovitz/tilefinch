@@ -1319,7 +1319,8 @@ static int test_article_async_section_layout_pressure(bool refuse_retry)
     static const char head[] =
         "<!doctype html><meta name=viewport content='width=device-width'>"
         "<title>River journal</title><h1>River journal</h1>"
-        "<div style='height:120px'>Introduction</div>"
+        "<div id=panel style='height:120px;overflow:auto'>Introduction"
+        "<div style='height:400px'>Section index</div></div>"
         "<form method=post action='/notes'>"
         "<input id=q name=note aria-label='Note'><button id=send>Send</button>"
         "</form><p><a id=next href='/next'>Next chapter</a></p><article>";
@@ -1371,6 +1372,8 @@ static int test_article_async_section_layout_pressure(bool refuse_retry)
                 runnable.requests_in_flight, runnable.responses_ready,
                 nav->page.script_result.summary);
     CHECK(runnable.requests_in_flight == 1u && runnable.responses_ready == 0u);
+    lxb_dom_node_t *panel = test_reader_find_id(root, "panel");
+    CHECK(panel && layout_scroll_node(&nav->page.layout, panel, 0, 47));
     CHECK(browser_engine_insert_text(engine, "long", 4)
           && browser_engine_scroll_by(engine, 90)
           && browser_engine_render_frame(engine, NULL)
@@ -1422,11 +1425,23 @@ static int test_article_async_section_layout_pressure(bool refuse_retry)
           && replay.matched_request_count == 1u && replay.unmatched_request_count == 0u
           && nav->page.loaded && nav->page.runtime == (refuse_retry ? NULL : runtime)
           && provisional_commit_text(&nav->page.layout, "Estuary")
+          && layout_box_for_node(&nav->page.layout, panel) != NULL
+          && layout_box_for_node(&nav->page.layout, panel)->scroll_y == 47
           && navigation_current(nav)->scroll_y == scroll
           && controller_focused_node(browser_engine_controller(engine)) == field
           && browser_engine_render_frame(engine, NULL));
     frame = browser_engine_framebuffer(engine, &pixels);
     CHECK(frame != NULL && frame_checksum(frame, pixels) == before);
+
+    nav->style_rebuild_required = true;
+    size_t full = nav->performance.full_relayouts;
+    CHECK(navigation_relayout(nav));
+    CHECK(nav->performance.full_relayouts == full + 1u);
+    CHECK(layout_box_for_node(&nav->page.layout, panel) != NULL);
+    CHECK(layout_box_for_node(&nav->page.layout, panel)->scroll_y == 47);
+    CHECK(navigation_current(nav)->scroll_y == scroll);
+    CHECK(browser_engine_render_frame(engine, NULL));
+    CHECK(controller_focused_node(browser_engine_controller(engine)) == field);
 
     char value[32];
     ControllerAction action = {0};

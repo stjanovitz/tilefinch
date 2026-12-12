@@ -2173,6 +2173,11 @@ bool layout_node_scroll_placement(const LayoutDocument *layout,
                                   const LayoutScrollPlacementIndex *index,
                                   const lxb_dom_node_t *node,
                                   LayoutScrollPlacement *placement);
+/* Text can belong directly to a container, with no child layout box. */
+bool layout_scroll_command_reveal(LayoutDocument *layout, size_t command,
+                                  int x, int y, int width, int height);
+bool layout_command_scroll_placement(const LayoutDocument *layout, size_t command,
+                                     LayoutScrollPlacement *placement);
 /* The same placement, but clipped by every overflow clip around node that
    it does not escape, scrolling or not (what paint clips it to). */
 bool layout_node_overflow_placement(const LayoutDocument *layout,

@@ -2308,7 +2308,7 @@ static bool style_rules_same_priority(const StyleRule *a, const StyleRule *b)
     return a->origin == b->origin && a->important == b->important
         && a->specificity == b->specificity
         && (a->layer == b->layer
-            || (a->layer != UINT_MAX && b->layer != UINT_MAX
+            || (a->layer != UINT16_MAX && b->layer != UINT16_MAX
                 && (a->layer >> 8) == (b->layer >> 8)));
 }
 

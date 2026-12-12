@@ -606,39 +606,6 @@ ComputedStyle layout_style_for_node(LayoutContext *context,
     return style;
 }
 
-
-static lxb_dom_node_t *selected_option_node(lxb_dom_node_t *node,
-                                            lxb_dom_node_t **first)
-{
-    for (lxb_dom_node_t *child = node == NULL ? NULL : node->first_child;
-         child != NULL; child = child->next) {
-        if (document_node_is_tag(child, LXB_TAG_OPTION)) {
-            if (*first == NULL) *first = child;
-            size_t state_length = 0;
-            const char *state = document_attribute(
-                child, "data-tilefinch-option-selected", &state_length);
-            bool selected = state != NULL
-                ? state_length == 4 && memcmp(state, "true", 4) == 0
-                : lxb_dom_element_has_attribute(
-                      lxb_dom_interface_element(child),
-                      (const lxb_char_t *) "selected", 8);
-            if (selected) {
-                return child;
-            }
-        }
-        lxb_dom_node_t *selected = selected_option_node(child, first);
-        if (selected != NULL) return selected;
-    }
-    return NULL;
-}
-
-lxb_dom_node_t *select_display_option(lxb_dom_node_t *select)
-{
-    lxb_dom_node_t *first = NULL;
-    lxb_dom_node_t *selected = selected_option_node(select, &first);
-    return selected == NULL ? first : selected;
-}
-
 bool attribute_is(lxb_dom_node_t *node, const char *name,
                          const char *wanted)
 {
@@ -4079,6 +4046,30 @@ static bool layout_focus_text_painted(const DrawCommand *c,
                             == alpha_opacity_scale(other->color_alpha)));
 }
 
+/* After the display-list scan ruled out painted alt text and unowned
+   runs, an image link can have no ink at all. Do not extend that proof
+   to copied, transformed or elided words, even outside the link box. */
+static bool layout_focus_image_only(const StyleFocusColorTexts *texts)
+{
+    bool image = false;
+    size_t remaining = 256;
+    for (size_t i = 0; i < texts->text_count; i++) {
+        lxb_dom_node_t *node = texts->texts[i];
+        if (document_node_is_tag(node, LXB_TAG_IMG)) {
+            image = true;
+            continue;
+        }
+        size_t length = 0;
+        const char *s = layout_text_data(node, &length);
+        if (s == NULL || length > remaining) return false;
+        remaining -= length;
+        for (size_t j = 0; j < length; j++)
+            if (s[j] != ' ' && s[j] != '\n' && s[j] != '\r'
+                && s[j] != '\t' && s[j] != '\f') return false;
+    }
+    return image;
+}
+
 bool layout_apply_focus_color_paint(
     LayoutDocument *layout, lxb_dom_node_t *node,
     const ComputedStyle *style, const ComputedStyle *other,
@@ -4279,7 +4270,15 @@ bool layout_apply_focus_color_paint(
             c->opacity_scale = opacity;
         }
     }
-    if (bounds[0] > bounds[2] || bounds[1] > bounds[3]) return false;
+    if (bounds[0] > bounds[2] || bounds[1] > bounds[3]) {
+        if (!color || background || !layout_focus_image_only(texts)) return false;
+        for (size_t i = 0; i < layout->link_count; i++) {
+            const LinkRegion *link = &layout->links[i];
+            if (link->node == node)
+                layout_bounds_add(bounds, link->x, link->y, link->width, link->height);
+        }
+        if (bounds[0] > bounds[2] || bounds[1] > bounds[3]) return false;
+    }
     /* Glyph ink and decorations can reach just past a text run's box. */
     if (left != NULL) *left = bounds[0] > INT_MIN + 2 ? bounds[0] - 2 : bounds[0];
     if (top != NULL) *top = bounds[1] > INT_MIN + 2 ? bounds[1] - 2 : bounds[1];

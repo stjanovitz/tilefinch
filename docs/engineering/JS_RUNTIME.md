@@ -65,12 +65,12 @@ are the owner's objects.
 
 ### Loaded child documents
 
-A loaded child document is parsed, styled, laid out, and scripted as its own
-document (`SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME`) and shown in its parent as an
-opaque pixel snapshot at the iframe's box; the parent never reads the child's
-DOM. A child mutation marks the snapshot dirty for the owner tick to refresh
-(retrying after a refused allocation), and trusted input in a child notifies
-user activation on that realm and every ancestor before dispatch. A frame
+A fetched frame has its own document and layout. When scripts are allowed,
+they run in a child runtime (`SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME`). The parent
+paints an opaque snapshot at the iframe's box rather than laying out the
+child's DOM. A mutation marks the snapshot dirty. The owner refreshes it
+on a tick and retries if allocation fails. Trusted input in a child
+activates that realm and every ancestor before dispatch. A frame
 whose element has no box in its parent's complete layout (`display:none`, on
 it or an ancestor) is laid out at its default size, so its script sees the
 same viewport, but no pixels are drawn; the owner tick draws it once the
@@ -78,6 +78,37 @@ element has a box. A child realm returns its allocator's cached free blocks to
 the page after its bootstrap and again once its document has loaded, and, like
 every realm, allocates its mutation journal only at its first connected
 mutation.
+
+The parent tracks source attempts separately from the child's effective
+URL. Redirects change the URL used by the child, not the source the parent
+already requested. A failed request also counts as an attempt: changing
+an error label must not trigger the same request on the next DOM scan.
+Assigning `src` again, even to the same value, permits a new load. Removing
+the element or switching to local content clears the old attempt. A frame
+blocked only by the four-slot limit can retry when a slot becomes free.
+Discovery reconsiders one such frame per turn, even if the parent has
+not changed since the slot opened.
+
+Frame retirement distinguishes the document from its script runtime:
+
+- Detach and failed document completion retire the subtree, discard
+  outstanding responses and queued messages, and close the parent's
+  WindowProxy. Replacement retires the old subtree without closing the
+  replacement's proxy. The old snapshot lives in the parent image table:
+  remove it there and remap the remaining image commands, including any
+  borrowed by the render cache. A nested parent then needs a new snapshot.
+  Replacing pixels in place also requires marking the outer frame for
+  repaint: neither its image pointer nor its bounds need to change.
+- When only a child runs out of script memory, its descendants retire but
+  the child's document and presentation survive. When the page stops
+  scripts, all loaded frames stay readable and unfinished loads retire;
+  even completed responses must be discarded if nobody will take them.
+- At a large-script prompt, a child can release its document and replay the
+  response only if no script has completed. Otherwise it resumes in place
+  so earlier scripts do not repeat their effects.
+
+See [iframe lifecycle tests](HOST_TEST_MODES.md#iframe-lifecycle) for
+focused checks of these transitions.
 
 `postMessage` between documents sends the bounded structured-clone wire
 that `frame-clone.js` encodes. The native senders are captured by
@@ -98,8 +129,9 @@ An `<iframe>` that is not connected has no content navigable:
 connected `<iframe>` and `<frame>` is a child navigable, loaded or not:
 `window.length`, `window[i]`, and `window[name]` answer the same WindowProxy
 `contentWindow` returns, but a WindowProxy and its realm are created only
-when read, so hidden frames no script touches (such as consent-management
-locator frames) cost no realm.
+when read. This laziness applies to the parent's local frame API. A remote
+document can still have a separate script runtime even if the parent
+never reads its window or the element has no visible box.
 
 A same-origin frame evaluates in a persistent QuickJS context whose global
 `this` is the child WindowProxy, and QuickJS itself owns global and lexical
@@ -146,6 +178,10 @@ armed, the queued steps run at once, in order, and a new request is
 refused with `QuotaExceededError`, so no accepted request waits for a turn
 that never comes.
 
+The dynamic script queue is separate from timers. It allocates records in
+blocks of eight as needed, up to 64 per realm. A script can enqueue another
+script while it runs, so growing the queue must not move a live record.
+
 Each runtime advance moves the timer and animation-frame clock by the real
 time since the previous advance, at most one 16 ms tick, so a faster loop
 cannot run timers early and a long frame lets them fall behind instead of
@@ -155,12 +191,34 @@ I/O threads on the device; that yield is only an opt-in validation setting
 (boot key `page_task_yield=1`, read by `psp_loop_page_work_waiting` in
 `src/psp_script_main.c`).
 
+### Page scheduling and scrolling
+
+The page's `scheduler.postTask` and `scheduler.yield` share the ordinary
+timer quota. When a posted task is next, the scheduler chooses the most
+urgent ready posted task, preferring continuations within a priority.
+Delayed and aborted tasks cannot jump the queue. Ordinary timers, frames
+and the browser's reserved slots keep their existing rules. This is not a
+worker scheduler and does not expose dynamic priority controllers.
+
+Viewport and element scrolling coalesce `scrollend` after a quiet interval.
+Pages without listeners need no extra viewport timer. The document's event
+bubbles; the corresponding visual viewport has its own event. If ordinary
+timers fill the wheel, navigation keeps up to 64 refused traversal requests
+in order and scrolling retains the latest deadline per target (up to 128
+targets). Freeing capacity schedules work; it never runs page callbacks
+inside a timer cancellation. Neither uses the reserved browser timers.
+
 ### Animation frames and visibility
 
 Animation-frame callbacks run at most once per presented tick and skip
 elapsed frames rather than replaying a backlog. Native surfaces, the media
 player, and suspend drive Page Visibility at a task checkpoint, preserving a
 suspend/resume pair even when both edges arrive before JavaScript resumes.
+Suspend releases native fullscreen immediately. Its notification, like
+one caused by discovering a detached fullscreen target, takes a normal
+task slot before the next visibility change. It cannot dismiss a newer
+fullscreen activation. A user's explicit exit instead completes its event
+and settles the page before returning to input.
 
 ### Message ports
 
@@ -168,6 +226,50 @@ A `MessagePort` delivers one message per task through the listener microtask
 checkpoint and schedules the next only after that one finishes, which keeps an
 endpoint's messages in order even when a listener posts back synchronously.
 Author-dispatched events remain synchronous.
+
+## Same-document and drawing APIs
+
+The page's History API retains up to 64 same-document state snapshots per
+realm. Native navigation owns the reachable positions and scroll offsets.
+When those positions exceed the full history window, the live document
+retains compact records on either side. A step across the boundary reuses
+the incoming record for the outgoing position without allocating. These
+records don't duplicate form drafts and retire with the page; tab snapshots
+and cross-document history still use the ordinary window. Traversal is asynchronous,
+and pushing from an older entry discards its forward entries. This is not a
+second cross-document back/forward cache and does not persist page state.
+
+Single-select controls with native nodes resolve both the live choice and
+the reset default through the document module. JavaScript caches the result
+with the option list for the current DOM and selection versions. An explicit
+empty selection suppresses the default until reset.
+
+Range geometry reads the current layout's retained text runs. The bridge
+matches borrowed UTF-8 slices to the requested text node, converts UTF-16
+boundaries and measures partial runs with the layout face. It returns at
+most 256 rectangles from a walk of at most 512 nodes. This does not invent
+rectangles for transformed or generated text without a source mapping.
+
+`OffscreenCanvas` provides main-realm 2D drawing using a detached canvas,
+the existing canvas and bitmap quotas, origin checks, and PNG encoder.
+It supports drawing to another canvas, bitmap snapshots, and PNG export,
+not worker transfer, WebGL or transferring control of an HTML canvas.
+
+## Finishing a host event
+
+For a synchronous dispatch, release the callback arguments before
+`runtime_complete_event` runs the bounded microtask checkpoint and refreshes
+the mutated document. A nested dispatch leaves jobs to the outer JavaScript
+stack. A listener's return value alone cannot authorize a native default:
+the checkpoint and refresh must also succeed. Input, frame messages and
+media reports share this sequence, but a media report does not need a
+diagnostic snapshot. Timer and network batches retain their own checkpoints.
+
+For top-level input and media, `navigation_complete_dispatch` retires an
+unrefreshable document, or assesses memory once and settles any required
+layout before applying script scroll against the new bounds. A recovered
+static page is not permission to replay the event. A child activation
+instead publishes the child's presentation before delivering its messages.
 
 ## Input events
 
@@ -772,7 +874,7 @@ through the element. Nothing is held between collections.
 
 The sizes are defined, with their per-slot cost, beside
 `SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL` in `include/tilefinch/js_runtime.h`.
-A top-level document's table starts at 1,024 slots and a child frame's at 256,
+A top-level document's table starts at 1,024 slots and a child frame's at 64,
 and the table doubles when every slot is live. The strict profile stops at
 8,192 slots. The realistic profile grows whenever the Budget allows up to
 16,352 slots, then in 4,096-slot steps that are each admitted only while the

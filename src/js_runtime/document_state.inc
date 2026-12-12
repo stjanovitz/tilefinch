@@ -596,9 +596,13 @@ bool script_runtime_memory_split(const ScriptRuntime *runtime,
     for (size_t i = 0; i < SCRIPT_EVENT_SOURCE_LIMIT; i++)
         net += budget_allocation_charge(bridge->event_sources[i].pending,
                                         NULL);
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++)
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        const ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
+        if (i % SCRIPT_DYNAMIC_TASK_BLOCK == 0)
+            net += budget_allocation_charge(task, NULL);
         net += budget_allocation_charge(
-            bridge->dynamic_scripts[i].resource_loader_source, NULL);
+            task->resource_loader_source, NULL);
+    }
     split->net_buffer_bytes = net;
     split->classic_queue_count = runtime->bytecode_pending_count;
     split->classic_queue_source_bytes = runtime->bytecode_pending_bytes;
@@ -1406,20 +1410,32 @@ bool script_runtime_commit_same_document(ScriptRuntime *runtime,
 }
 
 bool script_runtime_restore_same_document(ScriptRuntime *runtime,
+                                          uint32_t position,
                                           const char *url,
                                           const char *old_url,
+                                          bool *restore_view,
                                           ScriptResult *result)
 {
     if (runtime == NULL || url == NULL || old_url == NULL) return false;
     if (!bridge_set_document_url(&runtime->bridge, url)) return false;
-    JSValue arguments[2] = {
+    JSValue arguments[3] = {
         JS_NewString(runtime->context, url),
-        JS_NewString(runtime->context, old_url)
+        JS_NewString(runtime->context, old_url),
+        JS_NewUint32(runtime->context, position)
     };
+    JSValue automatic = JS_UNDEFINED;
     bool restored = !JS_IsException(arguments[0])
         && !JS_IsException(arguments[1])
-        && runtime_call_host(runtime, SCRIPT_HOST_RESTORE_SAME_DOCUMENT, 2,
-                        arguments, NULL);
+        && runtime_call_host(runtime, SCRIPT_HOST_RESTORE_SAME_DOCUMENT, 3,
+                        arguments, &automatic);
+    if (restored && JS_IsBool(automatic) && !JS_ToBool(runtime->context, automatic)) {
+        /* The native cursor moved before dispatch. Publish the actual
+           viewport even if the handler left it exactly where it was. */
+        runtime->bridge.scroll_y = runtime->bridge.page_scroll_y;
+        runtime->bridge.scroll_requested = true;
+        *restore_view = false;
+    }
+    JS_FreeValue(runtime->context, automatic);
     JS_FreeValue(runtime->context, arguments[1]);
     JS_FreeValue(runtime->context, arguments[0]);
     /* popstate/hashchange delivery is likewise advisory after native history

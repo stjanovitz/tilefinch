@@ -1295,6 +1295,10 @@ bool images_replace_with_decoded_surface(ImageResources *images,
                                          lxb_dom_node_t *node,
                                          unsigned char *rgba_pixels,
                                          int width, int height);
+/* Retire only the iframe's adopted pixels. Apply the returned index map
+   to all layouts borrowing the table, as for images_evict_farthest. */
+bool images_remove_frame_snapshot(ImageResources *images,
+                                  const lxb_dom_node_t *node, uint8_t *remap);
 /* Reserve stable metadata slots before a committed layout borrows resource
    pointers. Later frame/canvas publication can then append without moving
    the table underneath that layout. */

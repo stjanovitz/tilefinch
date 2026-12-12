@@ -77,6 +77,7 @@
 /* Navigation remains one private translation unit so candidate/page state is
    never exported.  The ordered implementation seams mirror its lifecycle. */
 static void navigation_bind_node_retirement(NavigationSession *session);
+static void navigation_attach_history(NavigationSession *session);
 
 /* last_error stays a plain status: the frontends show it. The numbers go to
    the diagnostic record beside it. */
@@ -113,6 +114,16 @@ static void navigation_note_layout_failure(
 #include "navigation/mutation_classify.inc"
 #include "navigation/style_sources.inc"
 #include "navigation/layout_reuse.inc"
+/* A queued target belongs to this page. Validate its weak identity before
+   consulting the DOM, both during relayout and on every async resume. */
+static bool navigation_deferred_target_live(
+    const NavigationPage *page, const ImagePriorityTarget *target)
+{
+    return target->node != NULL && (target->weak_handle == 0
+        || (page->runtime != NULL && script_runtime_node_handle_resolve_connected(
+                page->runtime, target->weak_handle) == target->node));
+}
+
 #include "navigation/relayout.inc"
 #include "navigation/geometry_proof.inc"
 #include "navigation/deferred_images.inc"

@@ -1846,16 +1846,17 @@ typedef struct {
 typedef struct {
     const char *selector;
     uint32_t declaration_index;
-    unsigned origin;
-    unsigned layer;
     unsigned specificity;
     unsigned order;
+    /* One byte each for the rank and layer ID. UINT16_MAX is unlayered. */
+    uint16_t layer;
     uint16_t selector_length;
     uint16_t fast_key_offset;
     uint16_t rightmost_compound_offset;
     uint8_t fast_key_length;
-    uint8_t type;
-    uint8_t pseudo;
+    uint8_t type : 2;
+    uint8_t pseudo : 2;
+    uint8_t origin : 4;
     /* Slot zero is the document/inline context. External stylesheets retain
        a compact source slot in the existing tail padding so declarations
        reparsed after var() substitution keep the consuming sheet's URL and
@@ -3235,6 +3236,10 @@ uint64_t stylesheet_inline_custom_property_bits(const char *text,
    :has(), including a changed class/id token outside the relative selector.
    The caller supplies both values before mutating the DOM so removals are
    classified as precisely as additions. */
+/* True only for a single class marker proven invisible to the cascade. */
+bool stylesheet_unused_class_marker(const Stylesheet *sheet,
+                                    const uint32_t *tokens, size_t count);
+
 /* Hash of one class (`id` false) or id (`id` true) token, as used by the
    relational rule filters and by journaled attribute changes. */
 uint32_t stylesheet_identity_token_hash(bool id, const char *text,

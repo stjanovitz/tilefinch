@@ -196,6 +196,7 @@
   const controllerPrototype = globalThis.AbortController.prototype;
   captured.abortController = Function.call.bind(controllerPrototype.abort);
   captured.fetch = globalThis.fetch;
+  const createElement = document.createElement;
   const nativeWebglRender = globalThis.__tilefinchWebGLRender;
   const nativeWebglPremultiply = globalThis.__tilefinchWebGLPremultiplyUpload;
   deleteProperty(globalThis, "__tilefinchWebGLPremultiplyUpload");
@@ -291,6 +292,8 @@
         defineProperty(publish, "webglRender", { __proto__: null, value: nativeWebglRender });
         defineProperty(publish, "webglPremultiply", { __proto__: null, value: nativeWebglPremultiply });
       }
+      if (feature === 0)
+        defineProperty(publish, "createElement", { __proto__: null, value: createElement });
       if (feature === 0 && bitmapFinalization)
         defineProperty(publish, "bitmapFinalization", { __proto__: null, value: bitmapFinalization });
       return publish;

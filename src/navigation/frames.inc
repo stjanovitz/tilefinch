@@ -156,7 +156,7 @@ static bool navigation_queue_frame_message(void *opaque,
                         session, &session->page.frames[i]);
                     message->target_generation =
                         target_frame_handle == NAVIGATION_MESSAGE_TARGET_TOP
-                        || parent == NULL ? session->generation
+                        || parent == NULL ? session->page.instance_id
                                           : parent->lifecycle_generation;
                 }
                 if (session->page.frames[i].opaque_origin) {
@@ -183,7 +183,7 @@ static bool navigation_queue_frame_message(void *opaque,
         memset(message, 0, sizeof(*message));
         return false;
     } else {
-        message->source_generation = session->generation;
+        message->source_generation = session->page.instance_id;
     }
     message->target_frame_handle = target_frame_handle;
     if (target_frame_handle > 0) {
@@ -393,11 +393,15 @@ static NavigationFrame *frame_for_runtime(NavigationSession *session,
     return NULL;
 }
 
-static void navigation_drop_frame_messages(NavigationSession *session,
-                                           const NavigationFrame *frame);
-static void navigation_retire_frame_descendants(
-    NavigationSession *session, size_t ancestor_slot,
-    const char *reason);
+typedef enum {
+    FRAME_KEEP_PROXY,
+    FRAME_CLOSE_PROXY
+} FrameProxyAction;
+
+static bool navigation_retire_frame_tree(NavigationSession *session,
+                                         NavigationFrame *frame,
+                                         const char *reason,
+                                         FrameProxyAction proxy);
 
 static bool navigation_frame_presentation_dimensions(
     const NavigationSession *session, const NavigationFrame *frame,
@@ -455,14 +459,14 @@ static bool navigation_deliver_frame_messages(NavigationSession *session)
             /* Both ends of a private delivery must still name the queued
                documents, not a recycled browsing context or runtime. */
             lifecycle_valid = message.source == session->page.runtime
-                ? message.source_generation == session->generation
+                ? message.source_generation == session->page.instance_id
                 : source_frame != NULL
                     && source_frame->parent_handle == source_handle
                     && source_frame->lifecycle_generation
                            == message.source_generation;
             if (message.target_frame_handle <= 0) {
                 uint64_t current_generation = target_owner_frame == NULL
-                    ? session->generation
+                    ? session->page.instance_id
                     : target_owner_frame->lifecycle_generation;
                 lifecycle_valid = lifecycle_valid
                     && message.target_generation == current_generation;
@@ -566,34 +570,18 @@ static bool navigation_deliver_frame_messages(NavigationSession *session)
                renderer process. It must not turn a later postMessage into a
                top-level navigation failure or leave queued pointers to the
                realm which is about to be destroyed. */
-            size_t owner_slot = (size_t) (
-                target_owner_frame - session->page.frames);
-            navigation_retire_frame_descendants(
-                session, owner_slot, "ancestor iframe failed");
-            navigation_drop_frame_messages(session, target_owner_frame);
-            if (target_owner_frame->parent_runtime != NULL) {
-                (void) script_runtime_set_frame_window_state(
-                    target_owner_frame->parent_runtime,
-                    target_owner_frame->parent_handle, false, false, false,
-                    NULL, false, navigation_frame_parent_result(
-                              session, target_owner_frame));
-            }
+            ScriptRuntime *parent = target_owner_frame->parent_runtime;
             if (tilefinch_trace_js_roots()
                 && target_owner_frame->runtime != NULL) {
                 script_runtime_report_roots(
                     target_owner_frame->runtime, stderr, "frame-failed",
                     "child", target_owner_frame->parent_handle);
             }
-            navigation_frame_presentation_destroy(
-                session, target_owner_frame);
-            navigation_frame_drop_heavy_hold(target_owner_frame);
-            script_runtime_destroy(target_owner_frame->runtime);
-            target_owner_frame->runtime = NULL;
-            images_destroy(&target_owner_frame->images);
-            document_destroy(&target_owner_frame->document);
-            target_owner_frame->fetch_pending = false;
-            target_owner_frame->loaded = false;
-            target_owner_frame->retired = true;
+            if (!navigation_retire_frame_tree(
+                    session, target_owner_frame, "iframe failed",
+                    FRAME_CLOSE_PROXY)
+                && navigation_retire_failed_document_refresh(session, parent))
+                return false;
             session->frames_failed++;
             session->frame_messages_dropped++;
             delivered++;
@@ -696,45 +684,25 @@ static void navigation_drop_frame_messages(NavigationSession *session,
 
 static bool navigation_retire_detached_frames(NavigationSession *session)
 {
-    /* Parents are appended before descendants. Retire in reverse order so a
-       nested frame never resolves its element through an already-destroyed
-       parent runtime. */
+    /* Slots can be reused. Retire the whole subtree before destroying a
+       parent so a later slot never resolves through a dead runtime. */
     for (size_t cursor = session->page.frame_count; cursor != 0; cursor--) {
         size_t i = cursor - 1u;
         NavigationFrame *frame = &session->page.frames[i];
         if (frame->retired
             || navigation_frame_element_connected(session, frame)) continue;
-        navigation_retire_frame_descendants(
-            session, i, "ancestor iframe detached");
-        if (frame->fetch_pending) {
-            (void) fetch_scheduler_cancel(session->page.resource_scheduler,
-                                          frame->fetch_request_id,
-                                          "iframe detached");
-            (void) fetch_scheduler_discard(session->page.resource_scheduler,
-                                           frame->fetch_request_id);
-            frame->fetch_pending = false;
-        }
-        navigation_drop_frame_messages(session, frame);
-        if (frame->parent_runtime != NULL
-            && !script_runtime_set_frame_window_state(
-                frame->parent_runtime, frame->parent_handle, false, false,
-                false,
-                NULL, false, navigation_frame_parent_result(
-                          session, frame))) return false;
+        ScriptRuntime *parent = frame->parent_runtime;
         if (tilefinch_trace_js_roots()
             && frame->runtime != NULL) {
             script_runtime_report_roots(frame->runtime, stderr,
                                         "pre-detach", "child",
                                         frame->parent_handle);
         }
-        navigation_frame_presentation_destroy(session, frame);
-        navigation_frame_drop_heavy_hold(frame);
-        script_runtime_destroy(frame->runtime);
-        frame->runtime = NULL;
-        images_destroy(&frame->images);
-        document_destroy(&frame->document);
-        frame->loaded = false;
-        frame->retired = true;
+        if (!navigation_retire_frame_tree(
+                session, frame, "iframe detached", FRAME_CLOSE_PROXY)) {
+            (void) navigation_retire_failed_document_refresh(session, parent);
+            return false;
+        }
         session->frames_detached++;
     }
     return true;
@@ -767,29 +735,39 @@ static bool collect_iframes(ScriptRuntime *runtime, lxb_dom_node_t *node,
     return true;
 }
 
-static bool frame_element_was_discovered(const NavigationPage *page,
-                                         ScriptRuntime *runtime,
-                                         long handle)
+static NavigationFrameSource *navigation_frame_source(
+    NavigationPage *page, ScriptRuntime *owner, long handle)
 {
-    for (size_t i = 0; i < page->discovered_frame_element_count; i++) {
-        if (page->discovered_frame_runtimes[i] == runtime
-            && page->discovered_frame_handles[i] == handle) return true;
+    NavigationFrameSource *empty = NULL;
+    for (size_t i = 0; i < NAVIGATION_FRAME_DISCOVERY_LIMIT; i++) {
+        NavigationFrameSource *entry = &page->frame_sources[i];
+        if (entry->owner == owner && entry->handle == handle) return entry;
+        if (!entry->owner && !empty) empty = entry;
     }
-    return false;
+    return empty;
 }
 
-static bool remember_discovered_frame(NavigationPage *page,
-                                      ScriptRuntime *runtime,
-                                      long handle)
+static void navigation_frame_source_changed(void *opaque, ScriptRuntime *owner,
+                                            long handle)
 {
-    if (runtime == NULL || handle == 0
-        || frame_element_was_discovered(page, runtime, handle)) return false;
-    if (page->discovered_frame_element_count
-        >= NAVIGATION_FRAME_DISCOVERY_LIMIT) return false;
-    size_t slot = page->discovered_frame_element_count++;
-    page->discovered_frame_handles[slot] = handle;
-    page->discovered_frame_runtimes[slot] = runtime;
-    return true;
+    NavigationSession *session = opaque;
+    NavigationFrameSource *entry = navigation_frame_source(
+        &session->page, owner, handle);
+    if (entry && entry->owner) entry->state = FRAME_SOURCE_CHANGED;
+}
+
+/* Do not keep a dead realm's handle numbers across runtime address reuse.
+   While the owner lives, forget only elements no longer in its document. */
+static void navigation_prune_frame_sources(NavigationPage *page,
+                                           ScriptRuntime *owner, bool retiring)
+{
+    if (!owner) return;
+    for (size_t i = 0; i < NAVIGATION_FRAME_DISCOVERY_LIMIT; i++) {
+        NavigationFrameSource *entry = &page->frame_sources[i];
+        if (entry->owner == owner && (retiring
+                || !script_runtime_node_handle_resolve_connected(owner, entry->handle)))
+            *entry = (NavigationFrameSource){0};
+    }
 }
 
 static TilefinchRequestContext navigation_frame_request_context(
@@ -877,6 +855,25 @@ static bool navigation_frame_descends_from(
     return false;
 }
 
+/* A replacement owns the element's existing WindowProxy. Only a detach
+   or failure should close it, and a failed close must not leak the slot. */
+static bool navigation_retire_frame_slot(NavigationSession *session,
+                                         NavigationFrame *frame,
+                                         const char *reason,
+                                         FrameProxyAction proxy)
+{
+    navigation_prune_frame_sources(&session->page, frame->runtime, true);
+    navigation_frame_cancel_fetch(session, frame, reason);
+    navigation_drop_frame_messages(session, frame);
+    frame->retired = true;
+    bool ok = proxy == FRAME_KEEP_PROXY || frame->parent_runtime == NULL
+        || script_runtime_set_frame_window_state(
+            frame->parent_runtime, frame->parent_handle, false, false, false,
+            NULL, false, navigation_frame_parent_result(session, frame));
+    navigation_frame_dispose(session, frame);
+    return ok;
+}
+
 static void navigation_retire_frame_descendants(
     NavigationSession *session, size_t ancestor_slot,
     const char *reason)
@@ -888,52 +885,72 @@ static void navigation_retire_frame_descendants(
         if (candidate->retired || slot == ancestor_slot
             || !navigation_frame_descends_from(
                    session, candidate, ancestor_slot)) continue;
-        if (candidate->fetch_pending
-            && session->page.resource_scheduler != NULL) {
-            (void) fetch_scheduler_cancel(
-                session->page.resource_scheduler,
-                candidate->fetch_request_id,
-                reason == NULL ? "ancestor iframe retired" : reason);
-            (void) fetch_scheduler_discard(
-                session->page.resource_scheduler,
-                candidate->fetch_request_id);
-        }
-        navigation_drop_frame_messages(session, candidate);
-        navigation_frame_presentation_destroy(session, candidate);
-        navigation_frame_drop_heavy_hold(candidate);
-        script_runtime_destroy(candidate->runtime);
-        candidate->runtime = NULL;
-        images_destroy(&candidate->images);
-        document_destroy(&candidate->document);
-        candidate->fetch_pending = false;
-        candidate->loaded = false;
-        candidate->retired = true;
+        /* The parent realm is going away too: never call into it. */
+        (void) navigation_retire_frame_slot(
+            session, candidate, reason, FRAME_KEEP_PROXY);
     }
+}
+
+/* A repaint can replace the pixels in place. Comparing the old and new
+   DRAW_IMAGE pointers then cannot tell the renderer what changed. */
+static void navigation_damage_frame_snapshot(NavigationSession *session,
+                                             const ImageResource *image)
+{
+    if (image == NULL) return;
+    const LayoutDocument *layout = &session->page.layout;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *command = &layout->commands[i];
+        if (command->type != DRAW_IMAGE || command->image != image) continue;
+        damage_add(&session->relayout_damage_left, &session->relayout_damage_top,
+                   &session->relayout_damage_right, &session->relayout_damage_bottom,
+                   command);
+        session->relayout_damage_valid = true;
+    }
+}
+
+/* The visible pixels belong to the surviving parent, not the child being
+   destroyed. Remap all borrowed image commands before the next paint. */
+static void navigation_remove_frame_snapshot(NavigationSession *session,
+                                             NavigationFrame *frame)
+{
+    NavigationFrame *parent = navigation_frame_parent(session, frame);
+    ImageResources *images = navigation_frame_parent_images(session, frame);
+    size_t count = images->count;
+    const ImageResource *snapshot = images_find_node(images, frame->element);
+    if (!snapshot || !snapshot->adopted_surface) return;
+    uint8_t remap[IMAGE_TRACKED_NODE_LIMIT];
+    if (!images_remove_frame_snapshot(images, frame->element, remap)) return;
+    images_retarget_plan_discard(images);
+    if (parent) parent->presentation_dirty = true;
+    if (parent && !parent->presentation) return;
+    LayoutDocument *layout = parent ? &parent->presentation->layout
+                                    : &session->page.layout;
+    if (!parent) {
+        navigation_damage_frame_snapshot(session, snapshot);
+        session->canvas_paint_damage_pending = false;
+        session->incremental_relayouts++;
+        if (session->image_table_moved)
+            session->image_table_moved(session->image_table_moved_opaque,
+                session, (uintptr_t) images->items, count, remap);
+    }
+    (void) layout_remap_image_resources(layout, remap, count, images);
+    layout->image_resource_count = images->count;
+    script_runtime_set_layout(frame->parent_runtime, layout,
+        parent ? parent->presentation->height : session->viewport.css_height);
+}
+
+static bool navigation_retire_frame_tree(NavigationSession *session,
+                                         NavigationFrame *frame,
+                                         const char *reason,
+                                         FrameProxyAction proxy)
+{
+    navigation_retire_frame_descendants(
+        session, (size_t) (frame - session->page.frames), reason);
+    navigation_remove_frame_snapshot(session, frame);
+    return navigation_retire_frame_slot(session, frame, reason, proxy);
 }
 
 static bool navigation_relayout_static_fallback(NavigationSession *session);
-
-static void navigation_retire_unloaded_frame(NavigationSession *session,
-                                             NavigationFrame *frame,
-                                             const char *reason)
-{
-    if (frame->fetch_pending) {
-        (void) fetch_scheduler_cancel(session->page.resource_scheduler,
-                                      frame->fetch_request_id, reason);
-        (void) fetch_scheduler_discard(session->page.resource_scheduler,
-                                       frame->fetch_request_id);
-    }
-    navigation_drop_frame_messages(session, frame);
-    navigation_frame_presentation_destroy(session, frame);
-    navigation_frame_drop_heavy_hold(frame);
-    script_runtime_destroy(frame->runtime);
-    frame->runtime = NULL;
-    images_destroy(&frame->images);
-    document_destroy(&frame->document);
-    frame->fetch_pending = false;
-    frame->loaded = false;
-    frame->retired = true;
-}
 
 /* A child realm out of memory stops on its own, as a crashed renderer takes
    down only its frame. Each frame has its own QuickJS runtime, allocator
@@ -964,9 +981,8 @@ static NavigationScriptMemoryVerdict navigation_stop_exhausted_frame_realm(
     navigation_retire_frame_descendants(
         session, slot, "ancestor iframe stopped at its memory limit");
     navigation_drop_frame_messages(session, frame);
-    script_runtime_set_layout(frame->runtime, NULL, 0);
-    script_runtime_destroy(frame->runtime);
-    frame->runtime = NULL;
+    navigation_prune_frame_sources(&session->page, frame->runtime, true);
+    navigation_frame_stop_runtime(frame);
     frame->realm_memory_stopped = true;
     frame->script_result.success = false;
     snprintf(frame->script_result.summary,
@@ -1000,17 +1016,6 @@ static NavigationScriptMemoryVerdict navigation_retire_exhausted_page_realm(
     NavigationScriptMemoryVerdict verdict =
         navigation_assess_script_memory(session, where);
     if (verdict != NAVIGATION_SCRIPT_MEMORY_STOPPED) return verdict;
-    /* Frames that had not loaded can no longer start: the realm that owns
-       their elements' WindowProxies is gone, and the runtime pump that would
-       complete them stops with it. Release their fetches now instead of
-       leaving them pending for the page's lifetime. Loaded frames keep their
-       presentation, as after any other script OOM. */
-    for (size_t i = 0; i < session->page.frame_count; i++) {
-        NavigationFrame *frame = &session->page.frames[i];
-        if (!frame->retired && !frame->loaded)
-            navigation_retire_unloaded_frame(
-                session, frame, "page JavaScript stopped");
-    }
     /* A refused rebuild keeps the committed layout usable. */
     (void) navigation_relayout_static_fallback(session);
     return verdict;
@@ -1033,7 +1038,8 @@ static bool navigation_contain_frame_setup_failure(
                session, parent_runtime)) return false;
     session->frames_failed++;
     if (frame != NULL && !frame->retired)
-        navigation_retire_unloaded_frame(session, frame, "iframe setup failed");
+        (void) navigation_retire_frame_tree(
+            session, frame, "iframe setup failed", FRAME_KEEP_PROXY);
     if (parent_frame_slot_plus_one == 0
         && navigation_retire_exhausted_page_realm(session, "frame-setup")
                == NAVIGATION_SCRIPT_MEMORY_STOPPED) return true;
@@ -1121,6 +1127,7 @@ static bool navigation_load_frames_for_context(
         session->frames_failed++;
         return true;
     }
+    navigation_prune_frame_sources(&session->page, parent_runtime, false);
     if (count == 0) return true;
     bool realm_retired = false;
     if (parent_frame_slot_plus_one == 0
@@ -1130,24 +1137,15 @@ static bool navigation_load_frames_for_context(
         return navigation_contain_frame_setup_failure(
             session, parent_runtime, parent_frame_slot_plus_one, NULL);
     }
+    script_runtime_watch_frame_sources(parent_runtime, navigation_frame_source_changed);
     for (size_t i = 0; i < count; i++) {
         lxb_dom_node_t *node = script_runtime_node_handle_resolve_connected(
             parent_runtime, handles[i]);
         if (node == NULL) continue;
-        long parent_handle = script_runtime_node_handle(
-            parent_runtime, node);
-        NavigationFrame *frame = NULL;
-        for (size_t slot = 0; slot < session->page.frame_count; slot++) {
-            NavigationFrame *candidate = &session->page.frames[slot];
-            if (!candidate->retired
-                && candidate->parent_runtime == parent_runtime
-                && candidate->parent_handle == parent_handle) {
-                frame = candidate;
-                break;
-            }
-        }
-        bool known = frame_element_was_discovered(
-            &session->page, parent_runtime, handles[i]);
+        long parent_handle = handles[i];
+        NavigationFrame *frame = frame_for_handle(session, parent_runtime, parent_handle);
+        NavigationFrameSource *entry = navigation_frame_source(
+            &session->page, parent_runtime, parent_handle);
         size_t source_length = 0;
         const char *source = document_attribute(node, "src",
                                                 &source_length);
@@ -1163,12 +1161,10 @@ static bool navigation_load_frames_for_context(
                 && memcmp(source, "about:blank", 11u) == 0)
             || (source_length >= 5u && memcmp(source, "blob:", 5u) == 0);
         if (local) {
+            if (entry) *entry = (NavigationFrameSource){0};
             if (frame != NULL) {
-                navigation_retire_frame_descendants(
-                    session, (size_t) (frame - session->page.frames),
-                    "ancestor iframe became local");
-                navigation_retire_unloaded_frame(
-                    session, frame, "iframe became local");
+                (void) navigation_retire_frame_tree(
+                    session, frame, "iframe became local", FRAME_KEEP_PROXY);
             }
             continue;
         }
@@ -1177,6 +1173,11 @@ static bool navigation_load_frames_for_context(
             node, "sandbox", &sandbox_length);
         uint32_t sandbox_flags = tilefinch_frame_sandbox_parse(
             sandbox, sandbox_length, sandbox != NULL);
+        /* Redirects and retries change frame->url, never the element's
+           request. A failed load has no live frame but was attempted too. */
+        if (!entry || (entry->owner && entry->state != FRAME_SOURCE_CHANGED
+                       && (!frame || frame->sandbox_flags == sandbox_flags)))
+            continue;
         if (source_length >= NAVIGATION_URL_LIMIT) continue;
         char reference[NAVIGATION_URL_LIMIT];
         memcpy(reference, source, source_length);
@@ -1187,36 +1188,12 @@ static bool navigation_load_frames_for_context(
             session->frames_failed++;
             continue;
         }
-        if (frame != NULL && !frame->retired
-            && strcmp(frame->url, resolved_url) == 0
-            && frame->sandbox_flags == sandbox_flags) continue;
-        if (!known && !remember_discovered_frame(
-                &session->page, parent_runtime, handles[i])) {
-            continue;
-        }
+        *entry = (NavigationFrameSource){.owner = parent_runtime, .handle = parent_handle};
+        (void) script_runtime_node_handle(parent_runtime, node);
         session->frames_discovered++;
         if (frame != NULL && !frame->retired) {
-            size_t frame_slot = (size_t) (frame - session->page.frames);
-            navigation_retire_frame_descendants(
-                session, frame_slot, "ancestor iframe source changed");
-            if (frame->fetch_pending) {
-                (void) fetch_scheduler_cancel(
-                    session->page.resource_scheduler,
-                    frame->fetch_request_id, "iframe source changed");
-                (void) fetch_scheduler_discard(
-                    session->page.resource_scheduler,
-                    frame->fetch_request_id);
-            }
-            navigation_drop_frame_messages(session, frame);
-            navigation_frame_presentation_destroy(session, frame);
-            navigation_frame_drop_heavy_hold(frame);
-            script_runtime_destroy(frame->runtime);
-            images_destroy(&frame->images);
-            document_destroy(&frame->document);
-            frame->runtime = NULL;
-            frame->fetch_pending = false;
-            frame->loaded = false;
-            frame->retired = true;
+            (void) navigation_retire_frame_tree(
+                session, frame, "iframe source changed", FRAME_KEEP_PROXY);
         }
         if (frame == NULL) {
             for (size_t slot = 0; slot < session->page.frame_count; slot++) {
@@ -1229,6 +1206,7 @@ static bool navigation_load_frames_for_context(
         bool append_frame = frame == NULL;
         if (append_frame) {
             if (session->page.frame_count >= NAVIGATION_FRAME_LIMIT) {
+                entry->state = FRAME_SOURCE_WAITING_FOR_SLOT;
                 session->frames_failed++;
                 if (!navigation_dispatch_frame_setup_error(
                         session, parent_runtime,
@@ -1347,6 +1325,23 @@ static bool navigation_load_frames(NavigationSession *session,
 {
     if (session == NULL || session->page.runtime == NULL
         || parent_url == NULL) return true;
+    /* Detach and completion can free a slot after its owner's last scan.
+       Wake one capacity refusal per turn, never a completed request. */
+    if (session->page.frame_count == NAVIGATION_FRAME_LIMIT) {
+        for (size_t i = 0; i < NAVIGATION_FRAME_LIMIT; i++) {
+            if (!session->page.frames[i].retired) continue;
+            for (size_t j = 0; j < NAVIGATION_FRAME_DISCOVERY_LIMIT; j++) {
+                NavigationFrameSource *entry = &session->page.frame_sources[j];
+                if (entry->state != FRAME_SOURCE_WAITING_FOR_SLOT) continue;
+                entry->state = FRAME_SOURCE_CHANGED;
+                NavigationFrame *owner = frame_for_runtime(session, entry->owner);
+                if (owner) owner->discovery_generation = 0;
+                else session->page.frame_discovery_generation = 0;
+                break;
+            }
+            break;
+        }
+    }
     /* Discovery walks a whole document. Gate each context on its
        connected-mutation generation so a steady runtime tick that mutated
        nothing pays one comparison instead of a bounded DOM traversal per
@@ -1682,9 +1677,15 @@ static bool navigation_refresh_frame_presentation(
        A nested snapshot is then propagated outward one bounded frame at a
        time; the top-level page alone publishes final damage. */
     NavigationFrame *parent = navigation_frame_parent(session, frame);
-    return parent == NULL ? navigation_relayout(session)
-                          : navigation_refresh_frame_presentation_or_defer(
-                                session, parent);
+    if (parent)
+        return navigation_refresh_frame_presentation_or_defer(session, parent);
+    size_t generation = session->incremental_relayouts;
+    if (!navigation_relayout(session)) return false;
+    if (session->incremental_relayouts == generation)
+        session->incremental_relayouts++;
+    navigation_damage_frame_snapshot(
+        session, images_find_node(&session->page.images, frame->element));
+    return true;
 }
 
 /* A child mutation has already committed before its opaque snapshot is
@@ -1768,23 +1769,13 @@ static bool navigation_frame_hold_heavy(NavigationSession *session,
                                         NavigationFrame *frame,
                                         size_t held_bytes)
 {
-    if (!script_runtime_heavy_frame_replay_safe(frame->runtime)) {
-        frame->fetch_pending = false;
-        frame->loaded = false;
-        frame->heavy_held = true;
-        frame->heavy_held_bytes = held_bytes;
-        return true;
-    }
-    navigation_drop_frame_messages(session, frame);
-    navigation_frame_presentation_destroy(session, frame);
-    script_runtime_destroy(frame->runtime);
-    frame->runtime = NULL;
-    images_destroy(&frame->images);
-    document_destroy(&frame->document);
     frame->fetch_pending = false;
     frame->loaded = false;
     frame->heavy_held = true;
     frame->heavy_held_bytes = held_bytes;
+    if (!script_runtime_heavy_frame_replay_safe(frame->runtime)) return true;
+    navigation_drop_frame_messages(session, frame);
+    navigation_frame_release_document(session, frame);
     /* As at discovery: the container's browsing context has no document
        yet. */
     char parent_origin[NAVIGATION_URL_LIMIT] = {0};
@@ -1813,28 +1804,19 @@ static bool navigation_finish_frame(NavigationSession *session,
                                     NavigationFrame *frame, bool ok,
                                     bool parent_state_oom)
 {
+    navigation_frame_drop_heavy_hold(frame);
     if (!ok && navigation_retire_failed_document_refresh(
             session, frame->runtime)) return false;
     if (!ok) {
         session->frames_failed++;
-        navigation_drop_frame_messages(session, frame);
-        frame->fetch_pending = false;
-        frame->loaded = false;
-        frame->retired = true;
         ScriptRuntime *parent_runtime = frame->parent_runtime;
         size_t parent_slot_plus_one = frame->parent_frame_slot_plus_one;
         lxb_dom_node_t *element = frame->element;
         size_t before = script_runtime_heap_rejections(parent_runtime);
-        bool state_ok = script_runtime_set_frame_window_state(
-            parent_runtime, frame->parent_handle, false, false, false,
-            NULL, false, navigation_frame_parent_result(session, frame));
+        bool state_ok = navigation_retire_frame_tree(
+            session, frame, "iframe load failed", FRAME_CLOSE_PROXY);
         parent_state_oom |= !state_ok
             && script_runtime_heap_rejections(parent_runtime) > before;
-        navigation_frame_presentation_destroy(session, frame);
-        script_runtime_destroy(frame->runtime);
-        frame->runtime = NULL;
-        images_destroy(&frame->images);
-        document_destroy(&frame->document);
         if (!state_ok || parent_state_oom) {
             if (navigation_retire_failed_document_refresh(
                     session, parent_runtime)) return false;
@@ -2227,9 +2209,6 @@ static bool navigation_complete_frame_response(NavigationSession *session,
     if (!ok && frame->runtime != NULL && frame->heavy_response != NULL
         && script_runtime_heavy_frame_held(frame->runtime, &held_bytes))
         return navigation_frame_hold_heavy(session, frame, held_bytes);
-    FetchResult *kept_response = frame->heavy_response;
-    frame->heavy_response = NULL;
-    fetch_result_free(kept_response);
     return navigation_finish_frame(session, frame, ok, parent_state_oom);
 }
 
@@ -2307,9 +2286,6 @@ static bool navigation_resume_live_heavy_frame(NavigationSession *session,
             && script_runtime_finish_loading(frame->runtime,
                                              &frame->script_result);
     }
-    FetchResult *kept_response = frame->heavy_response;
-    frame->heavy_response = NULL;
-    fetch_result_free(kept_response);
     return navigation_finish_frame(session, frame, ok, false);
 }
 
@@ -2323,19 +2299,18 @@ static bool navigation_resume_heavy_frames(NavigationSession *session)
     for (size_t i = 0; i < session->page.frame_count; i++) {
         NavigationFrame *frame = &session->page.frames[i];
         if (!frame->heavy_held || frame->retired) continue;
-        FetchResult *response = frame->heavy_response;
-        frame->heavy_response = NULL;
         frame->heavy_held = false;
         frame->heavy_held_bytes = 0;
         if (frame->runtime != NULL) {
             /* The response is still owned by the frame until the resumed
                pass finishes; its cookies are never taken again. */
-            frame->heavy_response = response;
             if (!navigation_resume_live_heavy_frame(session, frame))
                 return false;
             if (session->page.runtime == NULL) return true;
             continue;
         }
+        FetchResult *response = frame->heavy_response;
+        frame->heavy_response = NULL;
         if (response == NULL) continue;
         frame->fetch_pending = true;
         bool completed = navigation_complete_frame_response(

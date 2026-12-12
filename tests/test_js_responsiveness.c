@@ -9643,6 +9643,8 @@ static int test_dom_handle_table_starts_small(void)
         CHECK(runtime != NULL);
         CHECK(result.dom_handle_slot_capacity == cases[c].initial
               && result.dom_handle_growths == 0);
+        if (cases[c].scope == SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME)
+            CHECK(result.dom_handle_slot_capacity <= 64u);
         /* Hold three tables' worth, then check the first handle still
            names its node: two doublings, handles unchanged. */
         char script[512];
@@ -9684,6 +9686,69 @@ static int test_dom_handle_table_starts_small(void)
         document_destroy(&document);
         CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     }
+    return 0;
+}
+
+static int test_lazy_browser_state(void)
+{
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document;
+    static const char html[] = "<!doctype html><body></body>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = script_runtime_create_with_session(
+        &document, &budget, 16u * MIB, 60000,
+        "https://lazy-script.test/", NULL, &result);
+    CHECK(runtime != NULL);
+    CHECK(script_runtime_evaluate_diagnostic(
+              runtime,
+              "(()=>{const m=Map,w=WeakMap,a=document.createElement('input'),"
+              "b=document.createElement('textarea');"
+              "try{globalThis.Map=globalThis.WeakMap=undefined;"
+              "a.value='';a.indeterminate=true;b.value='hello'}"
+              "finally{globalThis.Map=m;globalThis.WeakMap=w}"
+              "a.defaultValue='other';"
+              "globalThis.pocSummary=[a.value,a.indeterminate,b.value,"
+              "a.checkValidity()].join(',')})()",
+              "<form-first-edit>", &result)
+          && strcmp(result.summary, ",true,hello,true") == 0);
+    ScriptRuntimeMemorySplit before, queued;
+    CHECK(script_runtime_memory_split(runtime, &before)
+          && before.net_buffer_bytes == 0);
+    size_t limit = budget.limit;
+    budget.limit = budget.current;
+    CHECK(js_rt_dynamic_free_task(&runtime->bridge) == NULL
+          && runtime->bridge.dynamic_capacity == 0);
+    budget.limit = limit;
+    ScriptDynamicTask *first = js_rt_dynamic_free_task(&runtime->bridge);
+    CHECK(first != NULL && !first->active);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "for(let i=0;i<24;i++){const s=document.createElement('script');"
+        "s.src='/'+i+'.js';document.body.appendChild(s)}",
+        "<queue-dynamic>", &result));
+    CHECK(runtime->bridge.dynamic_script_count == 24u);
+    CHECK(first == js_rt_dynamic_slot(&runtime->bridge, 0) && first->active);
+    for (size_t i = 1; i < 24u; i++)
+        CHECK(js_rt_dynamic_slot(&runtime->bridge, i)->active
+              && js_rt_dynamic_slot(&runtime->bridge, i)->sequence > first->sequence);
+    CHECK(script_runtime_memory_split(runtime, &queued)
+          && queued.net_buffer_bytes >= 24u * sizeof(ScriptDynamicTask)
+          && queued.net_buffer_bytes
+                 < SCRIPT_DYNAMIC_TASK_LIMIT * sizeof(ScriptDynamicTask));
+    /* A refused extension preserves active records and can be retried. */
+    size_t capacity = runtime->bridge.dynamic_capacity;
+    CHECK(capacity == runtime->bridge.dynamic_script_count);
+    budget.limit = budget.current;
+    CHECK(js_rt_dynamic_free_task(&runtime->bridge) == NULL
+          && runtime->bridge.dynamic_capacity == capacity);
+    budget.limit = limit;
+    CHECK(js_rt_dynamic_free_task(&runtime->bridge) != NULL
+          && first == js_rt_dynamic_slot(&runtime->bridge, 0) && first->active);
+    script_runtime_destroy(runtime);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return 0;
 }
 
@@ -11050,6 +11115,7 @@ int main(int argc, char **argv)
     CHECK(test_dom_handle_table_scales_with_profile() == 0);
     CHECK(test_dom_handle_table_holds_component_pages() == 0);
     CHECK(test_dom_handle_release_connected_slots() == 0);
+    CHECK(test_lazy_browser_state() == 0);
     CHECK(test_dom_handle_table_starts_small() == 0);
     CHECK(test_mutation_journal_allocated_on_first_use() == 0);
     CHECK(test_stream_and_xhr_private_state_reclamation() == 0);
@@ -16837,6 +16903,36 @@ int main(int argc, char **argv)
                      "localStorage.setItem('keep','1');"
                      "localStorage.setItem('other','2')",
                      "<storage-seed>", &storage_result));
+        /* Keep the wide string live, but leave too little space for a
+           second UTF-8 copy. An impossible write must fail as quota, not
+           OOM, without replacing the existing value or redoing coercion. */
+        CHECK(script_runtime_evaluate_diagnostic(
+                  storage_runtime,
+                  "globalThis.tooWide='\\u4e00'.repeat(1048577)",
+                  "<storage-wide>", &storage_result));
+        size_t storage_live = budget_quickjs_pool_js_malloc_current(
+            storage_runtime->quickjs_pool);
+        size_t storage_refusals = script_runtime_heap_rejections(storage_runtime);
+        JS_SetMemoryLimit(storage_runtime->runtime, storage_live + MIB / 2);
+        CHECK(script_runtime_evaluate_diagnostic(
+                  storage_runtime,
+                  "(()=>{let order='';try{localStorage.setItem("
+                  "{toString(){order+='k';return 'keep'}},"
+                  "{toString(){order+='v';return tooWide}})}"
+                  "catch(e){pocSummary=order+','+e.name+','+"
+                  "localStorage.getItem('keep')}delete globalThis.tooWide})()",
+                  "<storage-over-quota>", &storage_result)
+              && strcmp(storage_result.summary, "kv,QuotaExceededError,1") == 0
+              && script_runtime_heap_rejections(storage_runtime)
+                     == storage_refusals);
+        JS_SetMemoryLimit(storage_runtime->runtime, 16u * MIB);
+        CHECK(script_runtime_evaluate_diagnostic(
+                  storage_runtime,
+                  "sessionStorage.keep='s';"
+                  "globalThis.pocSummary=localStorage.keep+','+sessionStorage.keep;"
+                  "delete sessionStorage.keep",
+                  "<storage-independent>", &storage_result)
+              && strcmp(storage_result.summary, "1,s") == 0);
         /* Refused: the call throws and the items stay. */
         tilefinch_test_faults()->fail_site_storage_appends = 1;
         CHECK(script_runtime_evaluate_diagnostic(

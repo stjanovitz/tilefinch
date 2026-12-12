@@ -36,7 +36,7 @@ static void playlist_host_close(PspMediaSession *m)
 
 static bool playlist_host_open(PspMediaSession *m, const char *url, uint64_t generation)
 {
-    if (generation != browser_engine_page_generation(m->platform.context)) return false;
+    if (generation != browser_engine_document_id(m->platform.context)) return false;
     m->resolver_job = youtube_resolve_job_begin(m->budget, m->session, url, 360, 30000, NULL, NULL);
     if (!m->resolver_job) return false;
     snprintf(m->source, sizeof(m->source), "%s", url);
@@ -129,7 +129,7 @@ static int test_youtube_interrupted_playlist(void)
         CHECK(browser_engine_view_snapshot(engine, &before) && before.has_focus
             && before.scroll_y > 0);
         lxb_dom_node_t *selected = controller_focused_node(browser_engine_controller(engine));
-        const uint64_t generation = browser_engine_page_generation(engine);
+        const uint64_t generation = browser_engine_document_id(engine);
         static PspMediaSession m;
         memset(&m, 0, sizeof(m));
         m.machine = psp_media_machine_initial();
@@ -139,6 +139,10 @@ static int test_youtube_interrupted_playlist(void)
         m.session = browser_engine_session(engine);
         m.platform.context = engine;
         CHECK(psp_media_open_playlist_route(&m, action.url, playlist_url, generation));
+        /* An abandoned navigation does not replace the playlist document. */
+        NavigationSession *live = browser_engine_navigation(engine);
+        uint64_t attempt = navigation_begin(live);
+        navigation_cancel(live, attempt);
         for (unsigned i = 0; i < 512 && !m.resolver_job; i++)
             (void)psp_media_playlist_tick(&m);
         CHECK(m.ui_presentation.queue_position == 10u);
@@ -197,7 +201,7 @@ static int test_youtube_interrupted_playlist(void)
             && !browser_engine_page_network_held(engine));
         CHECK(browser_engine_render_frame(engine, NULL)
             && browser_engine_view_snapshot(engine, &after));
-        CHECK(browser_engine_page_generation(engine) == generation
+        CHECK(browser_engine_document_id(engine) == generation
             && !strcmp(after.url, playlist_url));
         CHECK(after.scroll_y == before.scroll_y && after.has_focus
             && after.focus_x == before.focus_x && after.focus_y == before.focus_y

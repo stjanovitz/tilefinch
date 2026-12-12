@@ -102,14 +102,13 @@ static bool tab_url_valid(const char *text)
 
 static void tab_entry_set(
     BrowserTabHistoryEntry *entry, const char *url, const char *title,
-    int scroll_y, int focus_kind, size_t focus_index)
+    PageViewState view)
 {
     memset(entry, 0, sizeof(*entry));
     snprintf(entry->url, sizeof(entry->url), "%s", url);
     snprintf(entry->title, sizeof(entry->title), "%s", title);
-    entry->scroll_y = scroll_y < 0 ? 0 : scroll_y;
-    entry->focus_kind = focus_kind;
-    entry->focus_index = focus_index;
+    entry->view = view;
+    if (entry->scroll_y < 0) entry->scroll_y = 0;
 }
 
 static bool tab_reset(
@@ -120,7 +119,7 @@ static bool tab_reset(
         return false;
     }
     memset(tab, 0, sizeof(*tab));
-    tab_entry_set(&tab->history[0], url, title, 0, 0, 0);
+    tab_entry_set(&tab->history[0], url, title, (PageViewState){0});
     tab->history_count = 1;
     return true;
 }
@@ -282,11 +281,7 @@ bool browser_tabs_capture_active(
     for (size_t index = 0; index < count; index++) {
         const NavigationEntry *source = &navigation->history[start + index];
         BrowserTabHistoryEntry *entry = &snapshot->history[index];
-        tab_entry_set(entry, source->url, source->title, source->scroll_y,
-                      source->focus_kind, source->focus_index);
-        entry->focus_identity = source->focus_identity;
-        entry->basic_view = source->basic_view;
-        entry->basic_focus_visible = source->basic_focus_visible;
+        tab_entry_set(entry, source->url, source->title, source->view);
         entry->view_detached = source->view_detached;
         entry->detached_scroll_y = source->detached_scroll_y;
         if (controls != NULL) {
@@ -519,8 +514,7 @@ bool browser_tabs_hibernate(
         return false;
     }
     char temporary[1024];
-    int written = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (written < 0 || (size_t) written >= sizeof(temporary)) {
+    if (!tilefinch_platform_transaction_paths(path, temporary, NULL, sizeof(temporary))) {
         budget_free(tabs->budget, payload);
         return false;
     }
@@ -583,9 +577,8 @@ bool browser_tabs_save_session(
         || (tabs->session_unread != 0 && !tab_session_recheck(tabs, path)))
         return false;
     char temporary[1024], backup[1024];
-    int written = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (written < 0 || (size_t) written >= sizeof(temporary)
-        || !tab_session_backup_path(backup, path)) return false;
+    if (!tilefinch_platform_transaction_paths(
+            path, temporary, backup, sizeof(temporary))) return false;
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) return false;
     unsigned char *payload = tab_payload_create(tabs);
@@ -764,8 +757,7 @@ static TabSessionRestore tab_session_restore_file(BrowserTabs *tabs,
 
 static bool tab_session_backup_path(char backup[1024], const char *path)
 {
-    int written = snprintf(backup, 1024, "%s.bak", path);
-    return written >= 0 && written < 1024;
+    return tilefinch_platform_transaction_paths(path, NULL, backup, 1024);
 }
 
 bool browser_tabs_restore_session(BrowserTabs *tabs, const char *path)
@@ -793,13 +785,7 @@ bool browser_tabs_restore_session(BrowserTabs *tabs, const char *path)
 bool browser_tabs_clear_session(BrowserTabs *tabs, const char *path)
 {
     char sidecar[1024];
-    if (path == NULL || path[0] == '\0'
-        || !tab_session_backup_path(sidecar, path)) return false;
-    bool cleared = remove(path) == 0 || errno == ENOENT;
-    cleared = (remove(sidecar) == 0 || errno == ENOENT) && cleared;
-    int written = snprintf(sidecar, sizeof(sidecar), "%s.tmp", path);
-    if (written < 0 || (size_t) written >= sizeof(sidecar)) return false;
-    cleared = (remove(sidecar) == 0 || errno == ENOENT) && cleared;
+    bool cleared = tilefinch_platform_clear_transaction(path, true, sidecar, sizeof(sidecar));
     if (cleared && tabs != NULL) tabs->session_unread = 0;
     return cleared;
 }
@@ -924,9 +910,7 @@ bool browser_tabs_update_active_document(
     if (strcmp(entry->url, url) != 0 || entry->view_detached
         || (tab->controls != NULL && tab->controls->effective[tab->history_index] != 0)) {
         snprintf(entry->url, sizeof(entry->url), "%s", url);
-        entry->scroll_y = entry->focus_kind = 0;
-        entry->focus_index = entry->focus_identity = 0;
-        entry->basic_view = entry->basic_focus_visible = false;
+        entry->view = (PageViewState){0};
         entry->view_detached = false;
         entry->detached_scroll_y = 0;
         if (tab->controls != NULL) {
@@ -978,15 +962,10 @@ bool browser_tab_history_records(
                 : tab_alias(tab->controls, tab->controls->detached[index]),
             .view_detached = tab->history[index].view_detached,
             .detached_scroll_y = tab->history[index].detached_scroll_y,
-            .scroll_y = tab->history[index].scroll_y,
-            .focus_kind = tab->history[index].focus_kind,
-            .focus_index = tab->history[index].focus_index,
-            .focus_identity = tab->history[index].focus_identity,
+            .view = tab->history[index].view,
             .controls = tab->controls == NULL ? NULL
                 : tab->controls->values + tab->controls->offsets[index],
             .control_count = tab->controls == NULL ? 0 : tab->controls->counts[index],
-            .basic_view = tab->history[index].basic_view,
-            .basic_focus_visible = tab->history[index].basic_focus_visible
         };
     }
     if (count != NULL) *count = tab->history_count;

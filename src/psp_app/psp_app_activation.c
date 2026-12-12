@@ -253,19 +253,19 @@ void psp_app_route_controller_action(
                 "AUDIO HLS FORMAT COMING SOON", 180);
             return;
         }
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            engine, entry_buffer, sizeof(entry_buffer));
+        char entry_url[NAVIGATION_URL_LIMIT];
+        uint64_t document_id = browser_engine_document_entry(
+            engine, entry_url, sizeof(entry_url));
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
         if (!psp_action_network_ready(
                 app, "GET", action->url, engine_frame))
             return;
 #endif
-        bool opened = entry_url != NULL
+        bool opened = document_id != 0
             && (action->media_audio_only
                 ? psp_media_open_page_audio(
                       &app->browser->media, action->url, entry_url,
-                      browser_engine_page_generation(engine),
+                      document_id,
                       action->media_node_handle, action->media_mode,
                       action->media_credentials,
                       browser_engine_page_content_security_policy(engine),
@@ -274,7 +274,7 @@ void psp_app_route_controller_action(
                       &app->browser->media, action->url,
                       action->media_kind, action->body,
                       action->body_length, entry_url,
-                      browser_engine_page_generation(engine),
+                      document_id,
                       action->media_node_handle, action->media_mode,
                       action->media_credentials,
                       browser_engine_page_content_security_policy(engine)));
@@ -310,9 +310,9 @@ void psp_app_route_controller_action(
                 "MEDIA IS DISABLED DURING WI-FI SIGN-IN", 180);
             return;
         }
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            engine, entry_buffer, sizeof(entry_buffer));
+        char entry_url[NAVIGATION_URL_LIMIT];
+        uint64_t document_id = browser_engine_document_entry(
+            engine, entry_url, sizeof(entry_url));
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
         if (!psp_action_network_ready(
                 app, "GET", action->url, engine_frame))
@@ -326,25 +326,25 @@ void psp_app_route_controller_action(
         int youtube_quality = (int)
             browser_profile_youtube_quality(profile);
         YoutubeResolveJob **prepared_resolver =
-            entry_url == NULL ? NULL
+            document_id == 0 ? NULL
             : psp_youtube_preresolve_job_for_open(
                   &app->browser->youtube_preresolve,
                   action->url,
-                  browser_engine_page_generation(engine),
-                  youtube_quality, frame->ui_sample_us);
+                  document_id,
+                  youtube_quality, profile, frame->ui_sample_us);
         bool offered_prepared_resolver =
             prepared_resolver != NULL
             && *prepared_resolver != NULL;
         size_t queue_index; bool queue_all;
-        bool playlist = entry_url != NULL
+        bool playlist = document_id != 0
             && youtube_lite_route(entry_url) == YOUTUBE_LITE_ROUTE_PLAYLIST
             && youtube_lite_playlist_selection(action->url, &queue_index, &queue_all);
-        bool opened = entry_url != NULL && (playlist
+        bool opened = document_id != 0 && (playlist
             ? psp_media_open_playlist_route(&app->browser->media, action->url,
-                entry_url, browser_engine_page_generation(engine))
+                entry_url, document_id)
             : psp_media_open_provider_route_prepared(
                 &app->browser->media, action->url,
-                browser_engine_page_generation(engine),
+                document_id,
                 prepared_resolver));
         if (opened && offered_prepared_resolver
             && prepared_resolver != NULL

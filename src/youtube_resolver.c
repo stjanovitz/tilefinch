@@ -3007,6 +3007,20 @@ bool youtube_resolve_job_matches(
         && strcmp(job->video_id, video_id) == 0;
 }
 
+bool youtube_track_preferences_equal(
+    const YoutubeTrackPreferences *left,
+    const YoutubeTrackPreferences *right)
+{
+    return left != NULL && right != NULL
+        && strcmp(left->audio_language, right->audio_language) == 0
+        && strcmp(left->caption_language, right->caption_language) == 0
+        && strcmp(left->alternate_language, right->alternate_language) == 0
+        && strcmp(left->audio_track_id, right->audio_track_id) == 0
+        && strcmp(left->caption_track_id, right->caption_track_id) == 0
+        && left->prefer_original_audio == right->prefer_original_audio
+        && left->caption_same_as_audio == right->caption_same_as_audio;
+}
+
 bool youtube_resolve_job_matches_track_preferences(
     const YoutubeResolveJob *job,
     const YoutubeTrackPreferences *preferences)
@@ -3016,20 +3030,7 @@ bool youtube_resolve_job_matches_track_preferences(
         return false;
     if (safe.audio_language[0] == '\0')
         snprintf(safe.audio_language, sizeof(safe.audio_language), "%s", "en");
-    return strcmp(job->track_preferences.audio_language,
-                  safe.audio_language) == 0
-        && strcmp(job->track_preferences.caption_language,
-                  safe.caption_language) == 0
-        && strcmp(job->track_preferences.alternate_language,
-                  safe.alternate_language) == 0
-        && strcmp(job->track_preferences.audio_track_id,
-                  safe.audio_track_id) == 0
-        && strcmp(job->track_preferences.caption_track_id,
-                  safe.caption_track_id) == 0
-        && job->track_preferences.prefer_original_audio
-               == safe.prefer_original_audio
-        && job->track_preferences.caption_same_as_audio
-               == safe.caption_same_as_audio;
+    return youtube_track_preferences_equal(&job->track_preferences, &safe);
 }
 
 void youtube_resolve_job_cancel(YoutubeResolveJob *job, const char *reason)

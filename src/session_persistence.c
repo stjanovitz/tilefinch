@@ -397,14 +397,6 @@ static bool effective_limits(
                <= BROWSER_SITE_STORAGE_ITEMS;
 }
 
-static bool make_path(const char *path, const char *suffix,
-                      char output[PERSIST_PATH_BYTES])
-{
-    if (path == NULL || path[0] == '\0') return false;
-    int written = snprintf(output, PERSIST_PATH_BYTES, "%s%s", path, suffix);
-    return written > 0 && (size_t) written < PERSIST_PATH_BYTES;
-}
-
 static BrowserSessionPersistenceStatus build_plan(
     const BrowserSession *session, BrowserSessionPersistenceMask mask,
     const BrowserSessionPersistenceLimits *limits, PersistPlan *plan)
@@ -510,7 +502,7 @@ bool browser_session_persistence_can_save(const char *path, bool restore_unread)
 {
     if (!restore_unread) return true;
     char backup[PERSIST_PATH_BYTES];
-    return make_path(path, ".bak", backup) && persist_file_missing(path)
+    return tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup)) && persist_file_missing(path)
         && persist_file_missing(backup);
 }
 
@@ -549,8 +541,7 @@ BrowserSessionPersistenceStatus browser_session_persistence_save(
         || browser_session_captive_portal_active(session)
         || mask == 0 || (mask & ~BROWSER_SESSION_PERSIST_ALL) != 0
         || !effective_limits(requested_limits, &limits)
-        || !make_path(path, ".tmp", temporary)
-        || !make_path(path, ".bak", backup)) {
+        || !tilefinch_platform_transaction_paths(path, temporary, backup, sizeof(temporary))) {
         return BROWSER_SESSION_PERSISTENCE_INVALID_ARGUMENT;
     }
     PersistPlan plan;
@@ -977,7 +968,7 @@ BrowserSessionPersistenceLoad *browser_session_persistence_load_begin(
         || browser_session_captive_portal_active(session)
         || mask == 0 || (mask & ~BROWSER_SESSION_PERSIST_ALL) != 0
         || !effective_limits(requested_limits, &limits)
-        || !make_path(path, ".bak", backup)) return NULL;
+        || !tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))) return NULL;
     BrowserSessionPersistenceLoad *load = budget_calloc_category(
         session->budget, BUDGET_CATEGORY_SESSION, 1, sizeof(*load));
     if (load == NULL) return NULL;
@@ -1325,7 +1316,7 @@ BrowserSessionPersistenceStatus browser_session_persistence_load(
         || browser_session_captive_portal_active(session)
         || mask == 0 || (mask & ~BROWSER_SESSION_PERSIST_ALL) != 0
         || !effective_limits(requested_limits, &limits)
-        || !make_path(path, ".bak", backup)) {
+        || !tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))) {
         return BROWSER_SESSION_PERSISTENCE_INVALID_ARGUMENT;
     }
     BrowserSessionPersistenceLoad *load =
@@ -1366,17 +1357,11 @@ BrowserSessionPersistenceStatus browser_session_persistence_clear(
 BrowserSessionPersistenceStatus browser_session_persistence_remove(
     const char *path)
 {
-    char temporary[PERSIST_PATH_BYTES], backup[PERSIST_PATH_BYTES];
-    if (!make_path(path, ".tmp", temporary)
-        || !make_path(path, ".bak", backup)) {
+    char sidecar[PERSIST_PATH_BYTES];
+    if (!tilefinch_platform_transaction_paths(path, sidecar, NULL, sizeof(sidecar)))
         return BROWSER_SESSION_PERSISTENCE_INVALID_ARGUMENT;
-    }
-    const char *paths[] = {temporary, backup, path};
-    bool removed = true;
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        if (remove(paths[i]) != 0 && errno != ENOENT)
-            removed = false;
-    }
+    bool removed = tilefinch_platform_clear_transaction(
+        path, true, sidecar, sizeof(sidecar));
     return removed ? BROWSER_SESSION_PERSISTENCE_OK
                    : BROWSER_SESSION_PERSISTENCE_IO_ERROR;
 }

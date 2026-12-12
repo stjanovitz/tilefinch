@@ -909,7 +909,8 @@ bool browser_engine_capture_text_anchor(
 bool browser_engine_restore_text_anchor(
     BrowserEngine *engine, const char *anchor, int nearest_y);
 /* Same-document Basic-view toggle only. An unambiguous surviving ID,
-   link, or named form field keeps focus without dispatching author events. */
+   link, or named form field keeps focus without dispatching author events.
+   generation identifies the committed DOM, not a navigation request. */
 typedef struct {
     uint64_t generation;
     uint64_t identity;
@@ -1235,10 +1236,17 @@ bool browser_engine_view_snapshot(
     const BrowserEngine *engine, BrowserViewSnapshot *snapshot);
 
 /*
- * Scalar per-frame facts, cheaper than copying a BrowserViewSnapshot. Both
- * read zero/false when the engine has no active navigation session.
+ * Scalar per-frame facts, cheaper than copying a BrowserViewSnapshot.
+ * page_generation tracks navigation requests (including failed attempts).
+ * document_id tracks the committed DOM, including in-place replacements,
+ * and is zero when no document is loaded. Both are engine-local.
  */
 uint64_t browser_engine_page_generation(const BrowserEngine *engine);
+uint64_t browser_engine_document_id(const BrowserEngine *engine);
+/* Copy the entry URL only when it belongs to the committed DOM. Returns
+   that document's ID, or zero with empty output (including on truncation). */
+uint64_t browser_engine_document_entry(const BrowserEngine *engine,
+                                       char *url, size_t capacity);
 bool browser_engine_page_loaded(const BrowserEngine *engine);
 /* The current page's scripts were refused or retired for memory: its realm
    hit the script memory limit, a host compile was refused for memory before

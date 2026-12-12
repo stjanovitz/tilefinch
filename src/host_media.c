@@ -52,7 +52,7 @@ struct HostMediaPlayer {
     unsigned char *audio_buffer;
     size_t audio_buffer_bytes;
     lxb_dom_node_t *node;
-    uint64_t generation;
+    uint64_t document_id;
     int stream_index;
     int audio_stream_index;
     int output_width;
@@ -1160,7 +1160,7 @@ static bool media_attach_video(HostMediaPlayer *player,
     player->surface_adopted = true;
     player->node = node;
     player->native_player = create_native;
-    player->generation = navigation->generation;
+    player->document_id = navigation->page.instance_id;
     navigation->images = &navigation->page.images;
     layout_reuse_cache_update_images(
         navigation->page.layout_reuse, &navigation->page.images);
@@ -1200,7 +1200,7 @@ bool host_media_reattach_native_player(HostMediaPlayer *player,
 {
     if (player == NULL || navigation == NULL || !player->native_player
         || !player->surface_adopted
-        || player->generation == navigation->generation
+        || !navigation->page.loaded || player->document_id == navigation->page.instance_id
         || player->output_width <= 0 || player->output_height <= 0
         || (size_t) player->output_width
            > SIZE_MAX / (size_t) player->output_height
@@ -1222,7 +1222,7 @@ bool host_media_reattach_native_player(HostMediaPlayer *player,
     player->pixels = NULL;
     player->node = NULL;
     player->surface_adopted = false;
-    player->generation = 0;
+    player->document_id = 0;
     unsigned char *pixels = budget_malloc_category(
         player->budget, BUDGET_CATEGORY_RESOURCE, surface_bytes);
     if (pixels == NULL) {
@@ -1273,7 +1273,8 @@ bool host_media_is_attached(const HostMediaPlayer *player,
                             const NavigationSession *navigation)
 {
     if (player == NULL || navigation == NULL || !player->surface_adopted
-        || player->generation != navigation->generation) return false;
+        || !navigation->page.loaded || player->document_id != navigation->page.instance_id)
+        return false;
     const ImageResource *surface = images_find_node(
         &navigation->page.images, player->node);
     return surface != NULL && surface->pixels == player->pixels;

@@ -162,6 +162,18 @@ typedef struct {
 #endif
 } NavigationFrame;
 
+/* An attempted source belongs to the element, not to its loaded document.
+   It survives a failed request but not removal or an explicit source edit. */
+typedef struct {
+    ScriptRuntime *owner;
+    long handle;
+    enum {
+        FRAME_SOURCE_ATTEMPTED,
+        FRAME_SOURCE_CHANGED,
+        FRAME_SOURCE_WAITING_FOR_SLOT
+    } state;
+} NavigationFrameSource;
+
 typedef struct {
     ScriptRuntime *source;
     uint64_t sequence;
@@ -218,12 +230,35 @@ typedef struct {
     size_t limit;
 } NavigationLayoutFailure;
 
+/* A view is a value, never a DOM pointer or a form draft. The ordinal is
+   semantic (not an inline fragment index). Only RAM keeps the identity
+   and Basic hints. Keep the existing flat C field names on public records
+   as aliases of the same storage (C11 common initial sequence). */
+#define TILEFINCH_PAGE_VIEW_FIELDS \
+    uint64_t focus_identity;       \
+    size_t focus_index;            \
+    int scroll_y;                  \
+    int focus_kind;                \
+    bool basic_view;               \
+    bool basic_focus_visible
+typedef struct { TILEFINCH_PAGE_VIEW_FIELDS; } PageViewState;
+
+/* While detached, the landing keeps only its scroll. The saved focus,
+   presentation and private controls still belong to the original owner. */
+static inline PageViewState navigation_owner_view(
+    PageViewState view, bool detached, int detached_scroll_y)
+{
+    if (detached) view.scroll_y = detached_scroll_y;
+    return view;
+}
+
 typedef struct {
     char *url;
     char *title;
     /* RAM-only lineage. A history reload can change the effective location
        without changing the request URL saved for future traversals. */
     uint64_t history_document_id;
+    uint32_t script_history_position;
     char *effective_url;
     /* A redirect can temporarily separate the one saved view (including
        a private draft) from the last effective document. While detached,
@@ -231,17 +266,9 @@ typedef struct {
     char *detached_view_url;
     int detached_scroll_y;
     bool view_detached;
-    int scroll_y;
-    int focus_kind;
-    /* Semantic ordinal within focus_kind; independent of inline fragments. */
-    size_t focus_index;
-    /* RAM-only identity; no href, input value or credentials are retained. */
-    uint64_t focus_identity;
+    union { PageViewState view; struct { TILEFINCH_PAGE_VIEW_FIELDS; }; };
     NavigationHistoryControl controls[NAVIGATION_HISTORY_CONTROL_LIMIT];
     size_t control_count;
-    /* RAM only: the controls, focus and scroll describe the Basic tree. */
-    bool basic_view;
-    bool basic_focus_visible;
 } NavigationEntry;
 
 static inline const char *navigation_entry_effective_url(const NavigationEntry *entry)
@@ -263,14 +290,9 @@ typedef struct {
     const char *detached_view_url;
     int detached_scroll_y;
     bool view_detached;
-    int scroll_y;
-    int focus_kind;
-    size_t focus_index;
-    uint64_t focus_identity;
+    union { PageViewState view; struct { TILEFINCH_PAGE_VIEW_FIELDS; }; };
     const NavigationHistoryControl *controls;
     size_t control_count;
-    bool basic_view;
-    bool basic_focus_visible;
 } NavigationHistoryRecord;
 
 static inline const char *navigation_record_view_url(const NavigationHistoryRecord *record)
@@ -412,6 +434,13 @@ typedef struct {
        and fonts without depending on a history entry being present. */
     char document_url[NAVIGATION_URL_LIMIT];
     uint64_t history_document_id;
+    /* Session-local owner for work on this concrete DOM. Request generation
+       advances even on cancellation; history IDs can be restored on reload. */
+    uint64_t instance_id;
+    /* Successful same-document URL changes do not replace the DOM. */
+    uint32_t url_revision;
+    /* Live same-document positions outside the full history window. */
+    struct NavigationPosition *earlier, *later;
     ScriptRuntime *runtime;
     ScriptResult script_result;
     /* Current-document fact. Session script counters are diagnostic totals
@@ -552,10 +581,7 @@ typedef struct {
        walked. Node count catches parser-appended frames. */
     uint64_t frame_discovery_generation;
     size_t frame_discovery_node_count;
-    long discovered_frame_handles[NAVIGATION_FRAME_DISCOVERY_LIMIT];
-    ScriptRuntime *discovered_frame_runtimes[
-        NAVIGATION_FRAME_DISCOVERY_LIMIT];
-    size_t discovered_frame_element_count;
+    NavigationFrameSource frame_sources[NAVIGATION_FRAME_DISCOVERY_LIMIT];
     NavigationStylesheetEventRecord stylesheet_events[
         NAVIGATION_STYLESHEET_EVENT_LIMIT];
     size_t stylesheet_event_count;
@@ -1595,6 +1621,14 @@ bool navigation_apply_user_css_rollback(
    it deliberately advances the mutation fingerprint without fetching. */
 bool navigation_accept_native_resource_fingerprint(
     NavigationSession *session);
+/* A reversible native DOM edit with no pending author mutations. Accept
+   the prepared layout only if its visual shell is ready. On refusal the
+   caller undoes the edit; the previous layout remains installed. */
+bool navigation_relayout_native_edit(NavigationSession *session,
+    bool (*accept)(void *, const LayoutDocument *), void *opaque);
+/* Rebind incumbent display lists after append-only image table growth. */
+void navigation_rebind_appended_images(NavigationSession *session,
+    uintptr_t previous_base, size_t previous_count);
 void navigation_enable_frame_capability_trace(NavigationSession *session,
                                               bool enabled);
 void navigation_enable_page_capability_trace(NavigationSession *session,
@@ -1751,6 +1785,7 @@ const LayoutDocument *navigation_load_retained_preview(
 bool navigation_load_resolve_preview_link(
     NavigationLoad *load, const char *href, size_t length,
     char *url, size_t capacity, bool *same_document);
+const char *navigation_neighbor_url(const NavigationSession *session, bool forward);
 bool navigation_back(NavigationSession *session, const NavigationEntry **entry);
 bool navigation_forward(NavigationSession *session,
                         const NavigationEntry **entry);
@@ -1829,6 +1864,9 @@ void navigation_clear_history(NavigationSession *session);
 bool navigation_replace_history(
     NavigationSession *session, const NavigationHistoryRecord *records,
     size_t count, size_t current_index);
+/* Equal after normalization and stripping fragments. This is an address
+   comparison, not proof of a shared live document. */
+bool navigation_urls_share_document(const char *left, const char *right);
 /* True only when url differs from the active document at most by fragment. */
 bool navigation_url_is_same_document(
     const NavigationSession *session, const char *url);
@@ -1836,7 +1874,8 @@ bool navigation_commit_same_document_url(NavigationSession *session,
                                          const char *url);
 bool navigation_restore_same_document_url(NavigationSession *session,
                                           const char *url,
-                                          const char *old_url);
+                                          const char *old_url,
+                                          bool *restore_view);
 /* Consumes synchronous hashchange/popstate scroll and mutation requests using
    the ordinary bounded relayout path. The already-published native
    URL/history remains authoritative when settlement is refused. */
@@ -1926,6 +1965,9 @@ typedef struct {
     /* The refresh found nothing to replace: the image table is as a forced
        geometry layout saw it. */
     bool image_table_unchanged;
+    /* Only this plan permits a journal proof to keep published geometry.
+       A conservative scan still needs a nonvisual or unchanged-tree proof. */
+    bool can_keep_geometry;
     /* A focus-only journal on a page with a script realm: lay out the
        viewport plus two screens and leave the rest to idle completion
        (navigation_relayout_incremental checks the result's region and
@@ -2084,6 +2126,10 @@ bool navigation_dispatch_node_pointer(
     unsigned buttons);
 /* True when keydown cancelled the navigation default or the page retired. */
 bool navigation_dispatch_page_arrow(NavigationSession *session, int arrow);
+bool navigation_exit_page_fullscreen(NavigationSession *session);
+bool navigation_update_media_state(
+    NavigationSession *session, int64_t node_handle, ScriptMediaState state,
+    double current_time, double duration);
 bool navigation_dispatch_node_input_event(NavigationSession *session,
                                           lxb_dom_node_t *node,
                                           const char *event_type,

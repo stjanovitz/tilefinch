@@ -685,6 +685,7 @@ bool browser_profile_resume(
  * an HTTP(S) URL and clamped scroll offset; page, form, DOM, and JS state
  * never enter the file.
  */
+bool browser_recovery_url_supported(const char *url);
 bool browser_recovery_save(
     const char *path, const char *url, int scroll_y);
 bool browser_recovery_load(

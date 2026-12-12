@@ -23,90 +23,109 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     HTMLOptGroupElement,
     domException,
     MapType,
-    WeakMapType,
+    ownKeys,
+    descriptor,
     ProxyType,
     objectCreate,
     defineProperty,
     defineProperties,
-    freeze,
     DateType,
   }) {
     /* Loaded after the page may have replaced these globals: build
        errors, promises and platform objects with the constructors
        hardening.js captured. */
     const { TypeError } = globalThis.__tilefinchEventInterfaces;
-    /* RadioNodeList: the controls sharing one name, whose value is the
-       checked radio button's. */
-    const radioNodeList = (controls) => {
-      const list = controls.slice(),
-        radios = () => list.filter((control) =>
-          control instanceof HTMLInputElement &&
-          controlType(control) === "radio");
-      defineProperties(list, {
-        item: { value: (index) => list[Number(index)] ?? null },
-        value: {
-          get() {
-            return radios().find((control) => control.checked)?.value ?? "";
-          },
+    /* Hold the form and key, not a stale list of detached nodes. The
+       native structural version covers tree changes and name/id/form/type. */
+    const lists = createPrivateSlot(),
+      isIndex = key => typeof key === "string" && String(key >>> 0) === key &&
+        key !== "4294967295",
+      controls = form => formControlEntry(form)?.values ?? formControls(form),
+      groups = form => {
+        const entry = formControlEntry(form);
+        if (entry?.names) return entry.names;
+        const names = new MapType();
+        for (const control of entry?.values ?? formControls(form)) {
+          for (const name of [control.id, control.getAttribute?.("name")]) {
+            if (!name) continue;
+            const group = names.get(name);
+            if (!group) names.set(name, [control]);
+            else if (group[group.length - 1] !== control) group.push(control);
+          }
+        }
+        if (entry) entry.names = names;
+        return names;
+      },
+      named = (form, name) => {
+        const group = groups(form).get(name);
+        if (!group || group.length === 1) return group?.[0];
+        return group.live ??= liveList(form, name);
+      },
+      liveList = (form, name) => {
+        const all = name === undefined, target = [],
+          values = all ? () => controls(form) : () => groups(form).get(name) ?? [],
+          namedKey = key => all && typeof key === "string" && !(key in target)
+            && !isIndex(key),
+          radio = predicate => values().find(control =>
+            control instanceof HTMLInputElement && controlType(control) === "radio"
+            && predicate(control));
+        defineProperty(target, "item", {
+          value: index => values()[Number(index) >>> 0] ?? null,
+        });
+        if (all) defineProperty(target, "namedItem", {
+          value: key => named(form, String(key)) ?? null,
+        });
+        else defineProperty(target, "value", {
+          get() { return radio(control => control.checked)?.value ?? ""; },
           set(value) {
             value = String(value);
-            const chosen = radios().find((control) => control.value === value);
+            const chosen = radio(control => control.value === value);
             if (chosen) chosen.checked = true;
           },
-        },
-      });
-      return freeze(list);
-    },
-    /* HTMLFormControlsCollection's named properties: each id and name of a
-       listed control, as that control or, when several share it, as a
-       RadioNodeList. A name write moves the structural version (native), so
-       a cached list never answers for a renamed control. */
-    controlNames = (values) => {
-      const groups = new MapType();
-      for (const control of values)
-        for (const name of [control.id, control.getAttribute?.("name")]) {
-          if (!name) continue;
-          const group = groups.get(name);
-          if (!group) groups.set(name, [control]);
-          else if (!group.includes(control)) group.push(control);
-        }
-      const names = new MapType();
-      for (const [name, group] of groups)
-        names.set(name, group.length === 1 ? group[0] : radioNodeList(group));
-      return names;
-    },
-    /* The list form.elements hands the page: the cached controls with their
-       names stamped on as own, non-enumerable properties that never shadow
-       the list's members (length, item, Array methods) or its indices. Built
-       once per cached list, only when the page asks. */
-    publishedNames = new WeakMapType(),
-    publishedFormControls = (form) => {
-      const entry = formControlEntry(form);
-      if (entry?.published) return entry.published;
-      const list = entry ? entry.values.slice() : formControls(form),
-        names = controlNames(list);
-      for (const [name, control] of names)
-        if (!(name in list) && String(name >>> 0) !== name)
-          defineProperty(list, name, { value: control });
-      defineProperty(list, "item", {
-        value: (index) => list[Number(index)] ?? null,
-      });
-      defineProperty(list, "namedItem", {
-        value: (name) => names.get(String(name)) ?? null,
-      });
-      freeze(list);
-      publishedNames.set(list, names);
-      if (entry) entry.published = list;
-      return list;
-    },
-    /* form[name] and form[index]: the form's named and indexed properties,
-       for string keys nothing on the element or its prototypes defines
-       (platform.js filters the rest). */
-    formNamedProperty = (form, key) => {
-      const list = publishedFormControls(form);
-      if (String(key >>> 0) === key) return list[key];
-      return publishedNames.get(list)?.get(key);
-    };
+        });
+        return new ProxyType(target, {
+          get(object, key) {
+            if (key === "length" || isIndex(key)) return values()[key];
+            return namedKey(key) ? named(form, key) : object[key];
+          },
+          has(object, key) {
+            if (isIndex(key)) return Number(key) < values().length;
+            return key in object || (namedKey(key) && groups(form).has(key));
+          },
+          set(object, key, value) {
+            if (all || key !== "value") return false;
+            object.value = value;
+            return true;
+          },
+          deleteProperty: () => false,
+          defineProperty: () => false,
+          preventExtensions: () => false,
+          ownKeys(object) {
+            const keys = ownKeys(object), count = values().length;
+            for (let i = 0; i < count; i++) keys.push(String(i));
+            if (all) for (const key of groups(form).keys())
+              if (namedKey(key)) keys.push(key);
+            return keys;
+          },
+          getOwnPropertyDescriptor(object, key) {
+            if (key in object) {
+              const prop = descriptor(object, key);
+              if (key === "length") prop.value = values().length;
+              return prop;
+            }
+            const index = isIndex(key),
+              value = index ? values()[key] : namedKey(key) ? named(form, key) : undefined;
+            if (value !== undefined) return {value, configurable:true, enumerable:index};
+          },
+        });
+      },
+      publishedFormControls = form => {
+        let list = lists.get(form);
+        if (!list) lists.set(form, list = liveList(form));
+        return list;
+      },
+      formNamedProperty = (form, key) =>
+        isIndex(key) ? controls(form)[key] : named(form, key);
     /* HTMLSelectElement.add and HTMLOptionsCollection.add. */
     const addOption = (select, element, before = null) => {
         if (
@@ -157,6 +176,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           throw new TypeError("HTMLOptionsCollection members must be options");
         const options = selectionOf(select).options,
           gap = index - options.length;
+        if (gap > 100000) return;
         if (gap >= 0) {
           if (gap > 0) appendBlankOptions(select, gap);
           select.appendChild(value);
@@ -178,13 +198,13 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         let collection = optionsCollections.get(select);
         if (collection) return collection;
         const values = () => selectionOf(select).options,
-          isIndex = (key) => typeof key === "string" && String(key >>> 0) === key,
           target = objectCreate(optionsCollectionPrototype);
         defineProperties(target, {
           item: { value: (index) => values()[Number(index) >>> 0] ?? null },
           namedItem: {
             value: (name) => {
               name = String(name);
+              if (!name) return null;
               return values().find(
                 (option) => option.id === name || option.getAttribute("name") === name,
               ) ?? null;
@@ -199,6 +219,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             if (key === "length") return values().length;
             if (key === "selectedIndex") return selectedIndexOf(select);
             if (isIndex(key)) return values()[Number(key)];
+            if (typeof key === "string" && !(key in object))
+              return object.namedItem(key) ?? undefined;
             return object[key];
           },
           set(object, key, value) {
@@ -211,7 +233,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           has(object, key) {
             if (key === "length" || key === "selectedIndex") return true;
             if (isIndex(key)) return Number(key) < values().length;
-            return key in object;
+            return key in object || (typeof key === "string" && !!object.namedItem(key));
           },
         });
         optionsCollections.set(select, collection);

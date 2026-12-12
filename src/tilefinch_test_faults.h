@@ -152,6 +152,8 @@ typedef struct {
     /* Fail the Nth record-header read (1-based) of the next site-storage
        log load as a read error, not a torn tail. Consumed once. */
     unsigned fail_site_storage_load_read_at;
+    unsigned fail_site_storage_open_at;
+    unsigned fail_site_compactions;
     /* Fail the Nth site-data retirement unlink, once, before touching disk. */
     unsigned fail_site_storage_remove_at;
     /* Fail this many glyph-pack block reads as card read errors. */

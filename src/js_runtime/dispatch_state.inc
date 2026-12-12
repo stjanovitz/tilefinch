@@ -27,16 +27,72 @@ static void runtime_trace_dispatch(const char *event, unsigned phase,
 #endif
 }
 
-/* Whether a listener cancelled an event is known only once the bootstrap
-   call returns. Until then it reads as cancelled, so a dispatch that never
-   finished (a refused allocation then a failure the realm survives, which
-   navigation reports as delivered) fails closed: no form submission, no
-   followed link, no edit, instead of the previous event's answer. */
+/* Default actions must fail closed on handle or argument refusal, callback
+   failure, and failure to settle the listener's mutations. Navigation can
+   recover a refused task and still report a usable page. */
 static void runtime_begin_cancelable_dispatch(ScriptRuntime *runtime,
                                               ScriptResult *result)
 {
     runtime->result.last_event_cancelled = true;
     if (result != NULL) result->last_event_cancelled = true;
+}
+
+/* Takes ownership of all arguments. Only activation and submit dispatch
+   control the controller's native fallback; other events (including nested
+   loads) must not reset their admission fact or advance its counter. */
+static bool runtime_dispatch_cancelable(
+    ScriptRuntime *runtime, ScriptHostCallback callback, int argc,
+    JSValue *arguments, ScriptResult *result, const char *trace_event,
+    unsigned phase)
+{
+    JSContext *context = runtime->context;
+    bool ready = true;
+    for (int i = 0; i < argc; i++) {
+        if (JS_IsException(arguments[i])) {
+            js_rt_record_exception(context, &runtime->result);
+            ready = false;
+            break;
+        }
+    }
+    if (ready && (callback == SCRIPT_HOST_DISPATCH_ACTIVATION_HANDLE
+                  || callback == SCRIPT_HOST_DISPATCH_SUBMIT_HANDLE)) {
+        runtime->result.event_dispatch_entered = true;
+        if (result != NULL) result->event_dispatch_entered = true;
+        js_rt_saturating_add_size(&runtime->result.event_dispatches_entered, 1u);
+    }
+    bool trace = trace_event != NULL && runtime_trace_dispatch_enabled();
+    uint64_t begin = trace ? tilefinch_platform_monotonic_time_us() : 0;
+    JSValue returned = JS_UNDEFINED;
+    bool called = ready && runtime_call_host(
+        runtime, callback, argc, arguments, &returned);
+    uint64_t call = trace ? tilefinch_platform_monotonic_time_us() : 0;
+#ifndef TILEFINCH_NO_TRACE
+    int64_t handle = 0;
+    bool trace_failure = callback == SCRIPT_HOST_DISPATCH_HANDLE
+        && tilefinch_trace_script_failures();
+    if (trace_failure) (void) JS_ToInt64(context, &handle, arguments[0]);
+#endif
+    for (int i = 0; i < argc; i++) JS_FreeValue(context, arguments[i]);
+    bool allowed = called && JS_ToBool(context, returned) > 0;
+    JS_FreeValue(context, returned);
+
+    uint64_t jobs;
+    RuntimeEventCompletion status = runtime_complete_event(
+        runtime, called, trace ? &jobs : NULL);
+    if (trace) runtime_trace_dispatch(trace_event, phase, begin, call, jobs,
+                                     tilefinch_platform_monotonic_time_us());
+#ifndef TILEFINCH_NO_TRACE
+    if (trace_failure && status != EVENT_COMPLETE) {
+        const char *failure = status == EVENT_CALL_FAILED ? "call"
+            : status == EVENT_JOBS_FAILED ? "jobs" : "refresh";
+        fprintf(stderr, "tilefinch-dispatch-node: failure=%s handle=%lld "
+                "event=%s error=\"%s\"\n",
+                failure, (long long) handle, trace_event, runtime->result.error);
+    }
+#endif
+    runtime->result.last_event_cancelled = !allowed || status != EVENT_COMPLETE;
+    js_rt_runtime_update_frame_result(runtime, result);
+    return status == EVENT_COMPLETE;
 }
 
 bool script_runtime_dispatch(ScriptRuntime *runtime, const char *selector,
@@ -49,21 +105,9 @@ bool script_runtime_dispatch(ScriptRuntime *runtime, const char *selector,
         JS_NewString(runtime->context, selector == NULL ? "" : selector),
         JS_NewString(runtime->context, event_type)
     };
-    JSValue returned = JS_UNDEFINED;
-    bool ok = runtime_call_captured(
-        runtime, runtime->host_callbacks[SCRIPT_HOST_DISPATCH_AT],
-        "__tilefinchDispatchAt", 2,
-        arguments, &returned);
-    JS_FreeValue(runtime->context, arguments[1]);
-    JS_FreeValue(runtime->context, arguments[0]);
-    if (ok) runtime->result.last_event_cancelled =
-        JS_ToBool(runtime->context, returned) <= 0;
-    JS_FreeValue(runtime->context, returned);
-    if (ok) ok = js_rt_runtime_run_jobs(runtime);
-    if (ok) ok = js_rt_runtime_refresh(runtime);
-    runtime->result.success = ok;
-    js_rt_runtime_update_frame_result(runtime, result);
-    return ok;
+    return runtime_dispatch_cancelable(
+        runtime, SCRIPT_HOST_DISPATCH_AT, 2, arguments,
+        result, NULL, 0);
 }
 
 /* A page that loads a tag manager or an A/B testing client often waits on
@@ -178,44 +222,9 @@ bool script_runtime_dispatch_node(ScriptRuntime *runtime,
         JS_NewInt64(runtime->context, handle),
         JS_NewString(runtime->context, event_type)
     };
-    JSValue returned = JS_UNDEFINED;
-    bool trace_dispatch = runtime_trace_dispatch_enabled();
-    uint64_t dispatch_begin = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    bool ok = runtime_call_captured(
-        runtime, runtime->host_callbacks[SCRIPT_HOST_DISPATCH_HANDLE],
-        "__tilefinchDispatchHandle", 2,
-        arguments, &returned);
-    uint64_t dispatch_call = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    const char *failure = ok ? NULL : "call";
-    JS_FreeValue(runtime->context, arguments[1]);
-    JS_FreeValue(runtime->context, arguments[0]);
-    if (ok) runtime->result.last_event_cancelled =
-        JS_ToBool(runtime->context, returned) <= 0;
-    JS_FreeValue(runtime->context, returned);
-    if (ok && !js_rt_runtime_run_jobs(runtime)) {
-        ok = false;
-        failure = "jobs";
-    }
-    uint64_t dispatch_jobs = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    if (ok && !js_rt_runtime_refresh(runtime)) {
-        ok = false;
-        failure = "refresh";
-    }
-    if (trace_dispatch) runtime_trace_dispatch(event_type, 0,
-        dispatch_begin, dispatch_call, dispatch_jobs,
-        tilefinch_platform_monotonic_time_us());
-    if (!ok && trace_failure) {
-        fprintf(stderr, "tilefinch-dispatch-node: failure=%s handle=%lld "
-                "event=%s error=\"%s\"\n",
-                failure == NULL ? "unknown" : failure,
-                (long long) handle, event_type, runtime->result.error);
-    }
-    runtime->result.success = ok;
-    js_rt_runtime_update_frame_result(runtime, result);
-    return ok;
+    return runtime_dispatch_cancelable(
+        runtime, SCRIPT_HOST_DISPATCH_HANDLE, 2, arguments,
+        result, event_type, 0);
 }
 
 /* X on a highlighted element: the Enter press around its keyboard-style
@@ -301,7 +310,6 @@ bool script_runtime_dispatch_pointer_node(
         JS_NewInt32(runtime->context, offset_y),
         JS_NewInt32(runtime->context, (int32_t) buttons)
     };
-    JSValue returned = JS_UNDEFINED;
     /* A real directional keydown (9) is input, as is an Enter keydown.
        The matching release is dispatched inside that same directional tap. */
     bool trusted_activation = phase == 0u || phase == 2u || phase == 5u
@@ -311,35 +319,9 @@ bool script_runtime_dispatch_pointer_node(
         if (phase != 9u)
             runtime_note_activation_target(&runtime->bridge, node, phase != 5u);
     }
-    runtime->result.event_dispatch_entered = true;
-    if (result != NULL) result->event_dispatch_entered = true;
-    js_rt_saturating_add_size(
-        &runtime->result.event_dispatches_entered, 1u);
-    bool trace_dispatch = runtime_trace_dispatch_enabled();
-    uint64_t pointer_begin_us = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    bool ok = runtime_call_captured(
-        runtime,
-        runtime->host_callbacks[SCRIPT_HOST_DISPATCH_ACTIVATION_HANDLE],
-        "__tilefinchDispatchActivationHandle", 7, arguments, &returned);
-    for (size_t i = 0; i < 7; i++)
-        JS_FreeValue(runtime->context, arguments[i]);
-    if (ok) runtime->result.last_event_cancelled =
-        JS_ToBool(runtime->context, returned) <= 0;
-    JS_FreeValue(runtime->context, returned);
-    uint64_t pointer_call_us = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    if (ok) ok = js_rt_runtime_run_jobs(runtime);
-    uint64_t pointer_jobs_us = trace_dispatch
-        ? tilefinch_platform_monotonic_time_us() : 0;
-    if (ok) ok = js_rt_runtime_refresh(runtime);
-    if (trace_dispatch)
-        runtime_trace_dispatch("pointer", phase, pointer_begin_us,
-            pointer_call_us, pointer_jobs_us,
-            tilefinch_platform_monotonic_time_us());
-    runtime->result.success = ok;
-    js_rt_runtime_update_frame_result(runtime, result);
-    return ok;
+    return runtime_dispatch_cancelable(
+        runtime, SCRIPT_HOST_DISPATCH_ACTIVATION_HANDLE, 7, arguments,
+        result, "pointer", phase);
 }
 
 void script_runtime_notify_user_activation(ScriptRuntime *runtime)
@@ -348,33 +330,19 @@ void script_runtime_notify_user_activation(ScriptRuntime *runtime)
         js_rt_bridge_notify_user_activation(&runtime->bridge);
 }
 
-static bool runtime_clear_page_fullscreen(ScriptRuntime *runtime,
-                                          bool dispatch_event)
+static void runtime_release_page_fullscreen(ScriptRuntime *runtime)
 {
-    if (runtime == NULL) return false;
-    bool had_fullscreen = runtime->bridge.fullscreen_node_handle != 0;
     runtime->bridge.fullscreen_node_handle = 0;
-    if (runtime->bridge.stylesheet != NULL) {
+    if (runtime->bridge.stylesheet != NULL)
         ((Stylesheet *) runtime->bridge.stylesheet)->fullscreen_node = NULL;
-    }
-    if (had_fullscreen) runtime->relayout_dirty = true;
-    if (!had_fullscreen || !dispatch_event || runtime->context == NULL
-        || !JS_IsFunction(
-               runtime->context,
-               runtime->host_callbacks[SCRIPT_HOST_EXIT_FULLSCREEN])) {
-        return had_fullscreen;
-    }
-    JSValue returned = JS_Call(
-        runtime->context,
-        runtime->host_callbacks[SCRIPT_HOST_EXIT_FULLSCREEN],
-        JS_UNDEFINED, 0, NULL);
-    bool ok = !JS_IsException(returned);
-    if (!ok) {
-        JSValue exception = JS_GetException(runtime->context);
-        JS_FreeValue(runtime->context, exception);
-    }
-    JS_FreeValue(runtime->context, returned);
-    return ok;
+    runtime->relayout_dirty = true;
+}
+
+void script_runtime_defer_page_fullscreen_exit(ScriptRuntime *runtime)
+{
+    if (runtime == NULL || runtime->bridge.fullscreen_node_handle == 0) return;
+    runtime_release_page_fullscreen(runtime);
+    runtime->fullscreen_exit_pending = true;
 }
 
 bool script_runtime_page_fullscreen_active(ScriptRuntime *runtime)
@@ -385,7 +353,7 @@ bool script_runtime_page_fullscreen_active(ScriptRuntime *runtime)
     if (!js_rt_bridge_node_slot_for_handle(
             &runtime->bridge, runtime->bridge.fullscreen_node_handle, &slot)
         || !bridge_node_is_connected(runtime->bridge.nodes[slot])) {
-        (void) runtime_clear_page_fullscreen(runtime, true);
+        script_runtime_defer_page_fullscreen_exit(runtime);
         return false;
     }
     return true;
@@ -405,7 +373,14 @@ bool script_runtime_exit_page_fullscreen(ScriptRuntime *runtime)
 {
     if (runtime == NULL) return false;
     if (runtime->bridge.fullscreen_node_handle == 0) return true;
-    return runtime_clear_page_fullscreen(runtime, true);
+    runtime_release_page_fullscreen(runtime);
+    runtime->fullscreen_exit_pending = false;
+    js_rt_runtime_arm_watchdog(runtime);
+    bool called = runtime_call_host(
+        runtime, SCRIPT_HOST_EXIT_FULLSCREEN, 0, NULL, NULL);
+    RuntimeEventCompletion status = runtime_complete_event(runtime, called, NULL);
+    js_rt_runtime_finish_slice_state(runtime);
+    return status == EVENT_COMPLETE;
 }
 
 bool script_runtime_set_page_visibility(ScriptRuntime *runtime, bool visible)
@@ -475,20 +450,9 @@ bool script_runtime_dispatch_input_node(ScriptRuntime *runtime,
         current_value == NULL
             ? JS_NULL : JS_NewString(runtime->context, current_value)
     };
-    JSValue returned = JS_UNDEFINED;
-    bool ok = runtime_call_captured(
-        runtime,
-        runtime->host_callbacks[SCRIPT_HOST_DISPATCH_INPUT_HANDLE],
-        "__tilefinchDispatchInputHandle", 5, arguments, &returned);
-    for (size_t i = 0; i < 5; i++) JS_FreeValue(runtime->context, arguments[i]);
-    if (ok) runtime->result.last_event_cancelled =
-        JS_ToBool(runtime->context, returned) <= 0;
-    JS_FreeValue(runtime->context, returned);
-    if (ok) ok = js_rt_runtime_run_jobs(runtime);
-    if (ok) ok = js_rt_runtime_refresh(runtime);
-    runtime->result.success = ok;
-    js_rt_runtime_update_frame_result(runtime, result);
-    return ok;
+    return runtime_dispatch_cancelable(
+        runtime, SCRIPT_HOST_DISPATCH_INPUT_HANDLE, 5, arguments,
+        result, NULL, 0);
 }
 
 bool script_runtime_dispatch_submit_node(ScriptRuntime *runtime,
@@ -511,32 +475,9 @@ bool script_runtime_dispatch_submit_node(ScriptRuntime *runtime,
         JS_NewInt64(runtime->context, form_handle),
         JS_NewInt64(runtime->context, submitter_handle)
     };
-    JSValue returned = JS_UNDEFINED;
-    runtime->result.event_dispatch_entered = true;
-    if (result != NULL) result->event_dispatch_entered = true;
-    js_rt_saturating_add_size(
-        &runtime->result.event_dispatches_entered, 1u);
-    bool trace_dispatch = runtime_trace_dispatch_enabled();
-    uint64_t begin = trace_dispatch ? tilefinch_platform_monotonic_time_us() : 0;
-    bool ok = runtime_call_captured(
-        runtime,
-        runtime->host_callbacks[SCRIPT_HOST_DISPATCH_SUBMIT_HANDLE],
-        "__tilefinchDispatchSubmitHandle", 2, arguments, &returned);
-    JS_FreeValue(runtime->context, arguments[1]);
-    JS_FreeValue(runtime->context, arguments[0]);
-    if (ok) runtime->result.last_event_cancelled =
-        JS_ToBool(runtime->context, returned) <= 0;
-    JS_FreeValue(runtime->context, returned);
-    uint64_t call = trace_dispatch ? tilefinch_platform_monotonic_time_us() : 0;
-    if (ok) ok = js_rt_runtime_run_jobs(runtime);
-    uint64_t jobs = trace_dispatch ? tilefinch_platform_monotonic_time_us() : 0;
-    if (ok) ok = js_rt_runtime_refresh(runtime);
-    if (trace_dispatch)
-        runtime_trace_dispatch("submit", 0, begin, call, jobs,
-            tilefinch_platform_monotonic_time_us());
-    runtime->result.success = ok;
-    js_rt_runtime_update_frame_result(runtime, result);
-    return ok;
+    return runtime_dispatch_cancelable(
+        runtime, SCRIPT_HOST_DISPATCH_SUBMIT_HANDLE, 2, arguments,
+        result, "submit", 0);
 }
 
 bool script_runtime_consume_relayout(ScriptRuntime *runtime)
@@ -722,16 +663,10 @@ static const char media_update_bootstrap[] =
     "node.dispatchEvent(new Event('seeked'));"
     "return true}})";
 
-bool script_runtime_update_media_state(
+static bool runtime_call_media_update(
     ScriptRuntime *runtime, int64_t node_handle, ScriptMediaState state,
     double current_time, double duration)
 {
-    if (runtime == NULL || runtime->context == NULL || node_handle <= 0)
-        return false;
-    size_t slot = 0;
-    if (!js_rt_bridge_node_slot_for_handle(
-            &runtime->bridge, node_handle, &slot)) return false;
-    js_rt_runtime_arm_watchdog(runtime);
     JSContext *context = runtime->context;
     if (!JS_IsFunction(context, runtime->media_update)) {
         JSValue factory = JS_Eval(
@@ -740,8 +675,7 @@ bool script_runtime_update_media_state(
             "<browser-media-update>",
             JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED);
         if (JS_IsException(factory)) {
-            JSValue exception = JS_GetException(context);
-            JS_FreeValue(context, exception);
+            js_rt_record_exception(context, &runtime->result);
             JS_FreeValue(context, factory);
             return false;
         }
@@ -774,12 +708,31 @@ bool script_runtime_update_media_state(
         runtime, runtime->media_update, "media state dispatch",
         4, arguments, NULL);
     for (size_t i = 0; i < 4; i++) JS_FreeValue(context, arguments[i]);
+    return ok;
+}
+
+bool script_runtime_update_media_state(
+    ScriptRuntime *runtime, int64_t node_handle, ScriptMediaState state,
+    double current_time, double duration)
+{
+    if (runtime == NULL || runtime->context == NULL || node_handle <= 0)
+        return false;
+    size_t slot = 0;
+    if (!js_rt_bridge_node_slot_for_handle(
+            &runtime->bridge, node_handle, &slot)) return false;
+    js_rt_runtime_arm_watchdog(runtime);
+    bool called = runtime_call_media_update(
+        runtime, node_handle, state, current_time, duration);
     if (state == SCRIPT_MEDIA_STATE_ENDED
         || state == SCRIPT_MEDIA_STATE_ERROR) {
         bridge_release_native_node_pin(
             &runtime->bridge, node_handle);
     }
-    return ok;
+    /* A media report is a task too. Its promises must see this position,
+       not the next report's. No telemetry snapshot on the player path. */
+    RuntimeEventCompletion status = runtime_complete_event(runtime, called, NULL);
+    js_rt_runtime_finish_slice_state(runtime);
+    return status == EVENT_COMPLETE;
 }
 
 bool script_runtime_consume_scroll(ScriptRuntime *runtime, int *scroll_y)

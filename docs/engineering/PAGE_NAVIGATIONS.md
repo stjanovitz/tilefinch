@@ -83,3 +83,24 @@ reuse the live page only for entries in that group; similar URLs alone do
 not prove that two visits shared a document. A redirected history load
 keeps the original request URL for future fetches and reports the effective
 URL, including any fragment supplied by the server.
+
+## Restoring a page view
+
+History, compact same-document positions and tab snapshots share
+`PageViewState`: scroll, semantic focus and Basic presentation hints.
+Before moving the cursor, the engine checks ownership once for focus and
+the private control records. Those records are separate: they are never
+in compact positions or session files. A live traversal keeps the live
+form. A reload restores ordinary controls on the matching candidate, or
+Basic controls only after the Basic tree exists. A different redirect
+destination can keep its own scroll without inheriting the saved draft.
+
+On a live traversal, the browser and script history paths both let
+`popstate` and `hashchange` run before restoring a position. A listener
+that replaces the entry, even with the same URL, takes over the view;
+manual scroll restoration also leaves the page in control. Otherwise
+the engine resolves focus before applying scroll against the new layout.
+Switching presentations in place additionally keeps two local checkpoints
+for the current entry, so a link folded away in Basic can return in normal
+view. Those checkpoints are keyed by logical position, not by a slot in
+the sliding history window.

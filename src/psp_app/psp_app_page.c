@@ -292,27 +292,27 @@ void psp_report_job_failure(
 }
 
 /* Opening in Basic view by default and "Try full page"
-   (psp_basic_fallback.h): one state for the browser, moved by every
+   (browser_policy.h): one state for the browser, moved by every
    navigation start below and by the commit and failure handlers. */
-static PspBasicDefault psp_basic_default_state_storage;
+static BrowserBasicDefault browser_basic_default_state_storage;
 
-PspBasicDefault *psp_app_basic_default(void)
+BrowserBasicDefault *psp_app_basic_default(void)
 {
-    return &psp_basic_default_state_storage;
+    return &browser_basic_default_state_storage;
 }
 
 bool psp_navigation_begin_javascript(BrowserEngine *engine,
                                      const BrowserProfile *profile,
                                      const char *url, const char *method)
 {
-    return psp_basic_default_begin(&psp_basic_default_state_storage,
+    return browser_basic_default_begin(&browser_basic_default_state_storage,
                                    profile, engine, url, method);
 }
 
 void psp_navigation_abandon_javascript(BrowserEngine *engine,
                                        const BrowserProfile *profile)
 {
-    psp_basic_default_abandon(&psp_basic_default_state_storage, profile,
+    browser_basic_default_abandon(&browser_basic_default_state_storage, profile,
                               engine);
 }
 
@@ -416,10 +416,10 @@ bool psp_replace_focused_text(
     }
     char current[PSP_TEXT_INPUT_CAPACITY + 1] = {0};
     char replacement[PSP_TEXT_INPUT_CAPACITY + 1] = {0};
-    size_t current_length = 0;
-    (void) browser_engine_text_value(
-        engine, current, sizeof(current), &current_length);
-    (void) current_length;
+    if (!browser_engine_text_value(engine, current, sizeof(current), NULL)) {
+        psp_ui_show_status(ui, "FIELD IS NO LONGER AVAILABLE", 180);
+        return false;
+    }
     PspTextInputRequest request = {
         .description = "ENTER TEXT",
         .initial = current,
@@ -1018,25 +1018,6 @@ void psp_profile_record_current(
         psp_profile_store_mark_dirty(store, now_us);
 }
 
-bool psp_recovery_record_current(
-    const BrowserProfile *profile, const char *path,
-    const BrowserEngine *engine)
-{
-    if (!browser_profile_restore_last_page(profile)
-        || path == NULL) return false;
-    char url[NAVIGATION_URL_LIMIT];
-    int scroll_y = 0;
-    if (!browser_engine_current_entry(engine, url, sizeof(url), &scroll_y)
-        || psp_ui_internal_url(url)) {
-        return false;
-    }
-    bool saved = browser_recovery_save(
-        path, url, scroll_y);
-    if (!saved) {
-        printf("tilefinch-recovery: save failed\n");
-    }
-    return saved;
-}
 
 bool psp_profile_open_page_history(
     BrowserEngine *engine, PspUiState *ui, BrowserProfile *profile,

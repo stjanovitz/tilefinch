@@ -32,6 +32,8 @@
 # units held 2, 3 and 2; comments and headers held none) and added the alias
 # count at 19. Tab transitions now capture through the engine facade instead
 # of passing borrowed NavigationSession pointers, lowering the alias count to 17.
+# Committed document queries and page readiness remove the last direct
+# current-entry read and three more mutable session aliases.
 #
 #   cmake -DTILEFINCH_SOURCE_DIR=<repo> -P CheckPspFrontendEngineAccess.cmake
 #
@@ -126,16 +128,16 @@ function(check_frontend_engine_access label limit pattern advice)
         "PSP frontend ${label}: ${access_count}/${limit} (migration target 0)")
 endfunction()
 
-check_frontend_engine_access("engine-internals accessor calls" 13
+check_frontend_engine_access("engine-internals accessor calls" 10
     "browser_engine_(navigation|controller|session)(_view)?[ 	]*\\("
     "Add or use a BrowserEngine facade call instead of borrowing the engine's session or controller.")
-check_frontend_engine_access("NavigationSession alias reads" 103
+check_frontend_engine_access("NavigationSession alias reads" 102
     "(->|\\.)navigation->"
     "Copy the fact into a snapshot or facade query instead of reading the live NavigationSession.")
-check_frontend_engine_access("navigation_current() calls" 1
+check_frontend_engine_access("navigation_current() calls" 0
     "(^|[^A-Za-z0-9_])navigation_current[ 	]*\\("
     "Use a facade query for the current entry instead.")
-check_frontend_engine_access("NavigationSession pointer declarations" 17
+check_frontend_engine_access("NavigationSession pointer declarations" 14
     "(^|[^A-Za-z0-9_])NavigationSession[ 	\n]*\\*"
     "A local NavigationSession alias reads the live session out of sight of the other counts; copy the fact into a snapshot or facade query instead.")
 

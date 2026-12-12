@@ -237,12 +237,24 @@ bool tilefinch_platform_media_capture_input_free(void);
    Without BACKUP, an atomic replace is tried first; only on a destination
    collision (and when TEMPORARY and PATH are files) is PATH moved to PATH.old and the rename
    retried. A failed retry moves PATH back; a power loss in that window
-   leaves PATH.old (removed by the next replace) and TEMPORARY.
+   can leave PATH.old and TEMPORARY. A later rotation reuses PATH.old.
 
    TEMPORARY is never removed: on failure the caller decides whether it is
    discarded or kept for recovery. */
 bool tilefinch_platform_replace_file(const char *temporary, const char *path,
                                      const char *backup);
+/* Build the conventional .tmp and .bak names in equally sized buffers.
+   Either output may be omitted. No filesystem work on a path refusal. */
+bool tilefinch_platform_transaction_paths(const char *path, char *temporary,
+                                         char *backup, size_t capacity);
+/* For records published without a persistent backup only: on a missing
+   primary, read the last committed FAT generation, never the stage. Caller
+   still validates the record. Do not use for credentials or versioned stores. */
+FILE *tilefinch_platform_open_committed(const char *path);
+/* Remove the stage, matching rotation (.bak if retained, otherwise .old)
+   and primary, attempting every name even on partial failure. */
+bool tilefinch_platform_clear_transaction(const char *path, bool retained_backup,
+                                         char *scratch, size_t capacity);
 /* Publish without ever creating an aside or backup. If the filesystem
    cannot replace an existing name, retire it before installing the stage.
    The old file may be lost on failure; the caller owns stage cleanup. */

@@ -799,11 +799,10 @@ static unsigned scroll_escape_span(const LayoutNodeBox *box)
 
 enum { SCROLL_ANCESTOR_LIMIT = 256 };
 
-bool layout_scroll_rect_reveal(LayoutDocument *layout, lxb_dom_node_t *node,
+static bool scroll_reveal_from(LayoutDocument *layout, lxb_dom_node_t *parent,
+                               const LayoutNodeBox *target,
                                int x, int y, int width, int height)
 {
-    if (layout == NULL || node == NULL) return false;
-    const LayoutNodeBox *target = layout_box_for_node(layout, node);
     unsigned skip = scroll_escape_span(target);
     bool changed = false;
     /* Inner containers move first, as scrollIntoView({block:"nearest"})
@@ -812,7 +811,7 @@ bool layout_scroll_rect_reveal(LayoutDocument *layout, lxb_dom_node_t *node,
        the containers inside it (already adjusted) now present it. */
     int inner_dx = 0, inner_dy = 0;
     unsigned steps = 0;
-    for (lxb_dom_node_t *at = node->parent;
+    for (lxb_dom_node_t *at = parent;
          at != NULL && steps < SCROLL_ANCESTOR_LIMIT;
          at = at->parent, steps++) {
         size_t box_index = scroll_box_index(layout, at);
@@ -884,6 +883,36 @@ bool layout_scroll_rect_reveal(LayoutDocument *layout, lxb_dom_node_t *node,
     return changed;
 }
 
+bool layout_scroll_rect_reveal(LayoutDocument *layout, lxb_dom_node_t *node,
+                               int x, int y, int width, int height)
+{
+    return layout && node && scroll_reveal_from(layout, node->parent,
+        layout_box_for_node(layout, node), x, y, width, height);
+}
+
+static lxb_dom_node_t *scroll_command_parent(const LayoutDocument *layout, size_t command)
+{
+    const LayoutNodeBox *inner = NULL;
+    for (size_t i = 0; i < layout->scroll_container_count; i++) {
+        size_t index = layout->scroll_containers[i].node_box_index;
+        if (index >= layout->node_box_count) continue;
+        const LayoutNodeBox *box = &layout->node_boxes[index];
+        if (command < box->scroll_command_start || command >= box->scroll_command_end
+            || layout_positioned_command_escapes_clip(layout, command, box)) continue;
+        if (!inner || (box->scroll_command_start >= inner->scroll_command_start
+                    && box->scroll_command_end <= inner->scroll_command_end))
+            inner = box;
+    }
+    return inner ? inner->node : NULL;
+}
+
+bool layout_scroll_command_reveal(LayoutDocument *layout, size_t command,
+                                  int x, int y, int width, int height)
+{
+    return layout && command < layout->count && scroll_reveal_from(layout,
+        scroll_command_parent(layout, command), NULL, x, y, width, height);
+}
+
 bool layout_scroll_node_reveal(LayoutDocument *layout,
                                lxb_dom_node_t *node)
 {
@@ -923,7 +952,7 @@ static const LayoutNodeBox *scroll_layout_box(const void *layout,
 }
 
 static bool scroll_placement_walk(LayoutBoxLookup lookup, const void *boxes,
-                                  const lxb_dom_node_t *node,
+                                  const lxb_dom_node_t *node, bool include_self,
                                   bool overflow_clips,
                                   const lxb_dom_node_t *root,
                                   const LayoutObserverMargin *margin,
@@ -936,10 +965,10 @@ static bool scroll_placement_walk(LayoutBoxLookup lookup, const void *boxes,
     size_t applied_count = 0;
     bool enclosed = false;
     int dx = 0, dy = 0;
-    unsigned skip = scroll_escape_span(lookup(boxes, node));
+    unsigned skip = include_self ? 0 : scroll_escape_span(lookup(boxes, node));
     unsigned steps = 0;
     bool below_root = true, in_root = root == NULL;
-    for (const lxb_dom_node_t *at = node->parent;
+    for (const lxb_dom_node_t *at = include_self ? node : node->parent;
          at != NULL && steps < SCROLL_ANCESTOR_LIMIT;
          at = at->parent, steps++) {
         const LayoutNodeBox *box = lookup(boxes, at);
@@ -1035,7 +1064,21 @@ bool layout_node_scroll_placement(const LayoutDocument *layout,
         }
         if (!enclosed) return false;
     }
-    return scroll_placement_walk(scroll_layout_box, layout, node, false, NULL, NULL,
+    return scroll_placement_walk(scroll_layout_box, layout, node, false, false, NULL, NULL,
+                                 placement);
+}
+
+bool layout_command_scroll_placement(const LayoutDocument *layout, size_t command,
+                                     LayoutScrollPlacement *placement)
+{
+    if (!placement || !layout || command >= layout->count) return false;
+    const lxb_dom_node_t *parent = scroll_command_parent(layout, command);
+    if (!parent) return false;
+    *placement = (LayoutScrollPlacement) {
+        .clip_left = INT_MIN / 2, .clip_top = INT_MIN / 2,
+        .clip_right = INT_MAX / 2, .clip_bottom = INT_MAX / 2
+    };
+    return scroll_placement_walk(scroll_layout_box, layout, parent, true, false, NULL, NULL,
                                  placement);
 }
 
@@ -1049,7 +1092,7 @@ bool layout_node_overflow_placement(const LayoutDocument *layout,
         .clip_right = INT_MAX / 2, .clip_bottom = INT_MAX / 2
     };
     if (layout == NULL || node == NULL) return false;
-    return scroll_placement_walk(scroll_layout_box, layout, node, true, NULL, NULL,
+    return scroll_placement_walk(scroll_layout_box, layout, node, false, true, NULL, NULL,
                                  placement);
 }
 
@@ -1063,7 +1106,7 @@ bool layout_node_observer_placement(const LayoutDocument *layout,
         .clip_left = INT_MIN / 2, .clip_top = INT_MIN / 2,
         .clip_right = INT_MAX / 2, .clip_bottom = INT_MAX / 2
     };
-    return scroll_placement_walk(scroll_layout_box, layout, node, true, root, margin,
+    return scroll_placement_walk(scroll_layout_box, layout, node, false, true, root, margin,
                                  placement);
 }
 
@@ -1078,7 +1121,7 @@ bool layout_boxes_overflow_placement(LayoutBoxLookup lookup,
         .clip_right = INT_MAX / 2, .clip_bottom = INT_MAX / 2
     };
     if (lookup == NULL || node == NULL) return false;
-    return scroll_placement_walk(lookup, boxes, node, true, NULL, NULL, placement);
+    return scroll_placement_walk(lookup, boxes, node, false, true, NULL, NULL, placement);
 }
 
 LayoutCursor layout_cursor_for_node(const Stylesheet *stylesheet,

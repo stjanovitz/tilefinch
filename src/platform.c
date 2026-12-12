@@ -113,18 +113,61 @@ static void replace_process_cut(TilefinchReplaceProcessCut cut)
 }
 #endif
 
+static bool transaction_path(const char *path, char *out, size_t capacity,
+                             const char *suffix)
+{
+    int n = snprintf(out, capacity, "%s%s", path, suffix);
+    return n > 0 && (size_t) n < capacity;
+}
+
+bool tilefinch_platform_transaction_paths(const char *path, char *temporary,
+                                         char *backup, size_t capacity)
+{
+    return path != NULL && *path && capacity != 0 && temporary != backup
+        && (!temporary || transaction_path(path, temporary, capacity, ".tmp"))
+        && (!backup || transaction_path(path, backup, capacity, ".bak"));
+}
+
+bool tilefinch_platform_clear_transaction(const char *path, bool retained_backup,
+                                         char *scratch, size_t capacity)
+{
+    if (!tilefinch_platform_transaction_paths(path, scratch, NULL, capacity))
+        return false;
+    bool ok = remove(scratch) == 0 || errno == ENOENT;
+    if (!transaction_path(path, scratch, capacity, retained_backup ? ".bak" : ".old"))
+        return false;
+    if (remove(scratch) != 0 && errno != ENOENT) ok = false;
+    if (remove(path) != 0 && errno != ENOENT) ok = false;
+    return ok;
+}
+
+FILE *tilefinch_platform_open_committed(const char *path)
+{
+    if (!path || !*path) { errno = EINVAL; return NULL; }
+    FILE *file = fopen(path, "rb");
+    if (file != NULL || errno != ENOENT) return file;
+    char aside[1280];
+    if (!transaction_path(path, aside, sizeof(aside), ".old")) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    return fopen(aside, "rb");
+}
+
 bool tilefinch_platform_replace_file(const char *temporary, const char *path,
                                      const char *backup)
 {
-    if (temporary == NULL || path == NULL) return false;
+    if (!temporary || !*temporary || !path || !*path || !strcmp(temporary, path)
+        || (backup && (!*backup || !strcmp(path, backup)
+                       || !strcmp(temporary, backup)))) return false;
     char aside[1280];
     const bool keep = backup != NULL;
     if (!keep) {
         /* A single rename is the fast path and needs no rollback. */
         if (rename_over(temporary, path) == 0) return true;
         if (errno != EEXIST) return false;
-        int n = snprintf(aside, sizeof(aside), "%s.old", path);
-        if (n <= 0 || (size_t)n >= sizeof(aside)) return false;
+        if (!transaction_path(path, aside, sizeof(aside), ".old")
+            || !strcmp(temporary, aside)) return false;
         backup = aside;
     }
     /* Never rotate a generation on behalf of a missing or non-regular
@@ -172,7 +215,9 @@ bool tilefinch_platform_replace_file(const char *temporary, const char *path,
 bool tilefinch_platform_replace_file_no_copy(const char *temporary,
                                              const char *path)
 {
-    if (temporary == NULL || path == NULL) return false;
+    struct stat status;
+    if (!temporary || !*temporary || !path || !*path || !strcmp(temporary, path)
+        || stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
     if (rename_over(temporary, path) == 0) return true;
     if (errno != EEXIST || unlink(path) != 0) return false;
 #ifndef __PSP__

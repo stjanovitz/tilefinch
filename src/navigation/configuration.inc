@@ -345,8 +345,19 @@ void navigation_cancel(NavigationSession *session, uint64_t generation)
     session->loads_cancelled++;
 }
 
-static bool history_push(NavigationSession *session, const char *url,
-                         const char *title, uint64_t document_id)
+static void history_pack(NavigationPosition *slot, NavigationEntry *entry,
+                         NavigationPosition *next)
+{
+    *slot = (NavigationPosition) {
+        .next = next, .url = entry->url, .title = entry->title,
+        .effective_url = entry->effective_url,
+        .position = entry->script_history_position, .view = entry->view
+    };
+    entry->url = entry->title = entry->effective_url = NULL;
+}
+
+static bool history_push_entry(NavigationSession *session, const char *url,
+                               const char *title, uint64_t document_id, bool live)
 {
     NavigationEntry entry = {0};
     entry.history_document_id = document_id;
@@ -357,6 +368,40 @@ static bool history_push(NavigationSession *session, const char *url,
         entry_destroy(session->budget, &entry);
         return false;
     }
+    NavigationPage *page = &session->page;
+    if (live && session->history_index + 1 == session->history_capacity
+        && session->history_capacity < 64
+        && navigation_entry_is_same_document(session, session->history)) {
+        /* Retain a full window only when all its entries belong to this
+           realm. Never move a detached redirect owner's private draft. */
+        for (size_t i = 0; i < session->history_count; i++) {
+            if (!navigation_entry_is_same_document(session, &session->history[i])
+                || session->history[i].view_detached) {
+                entry_destroy(session->budget, &entry);
+                return false;
+            }
+        }
+        NavigationPosition **tail = &page->earlier;
+        size_t count = session->history_count;
+        while (*tail && ++count < 64) tail = &(*tail)->next;
+        NavigationPosition *slot = *tail;
+        if (slot) {
+            *tail = NULL;
+            budget_free(session->budget, slot->url);
+            budget_free(session->budget, slot->title);
+            budget_free(session->budget, slot->effective_url);
+        } else {
+            slot = budget_malloc_category(session->budget, BUDGET_CATEGORY_NAVIGATION,
+                                          sizeof(*slot));
+            if (!slot) {
+                entry_destroy(session->budget, &entry);
+                return false;
+            }
+        }
+        history_pack(slot, session->history, page->earlier);
+        page->earlier = slot;
+    }
+    if (live) positions_clear(session->budget, &page->later);
     /* Allocate the complete candidate before pruning forward history or
        evicting the oldest entry.  Allocation failure must leave the visible
        history cursor and every existing entry untouched. */
@@ -383,6 +428,19 @@ static bool history_push(NavigationSession *session, const char *url,
     session->history_index = session->history_count;
     session->history_count++;
     return true;
+}
+
+static bool history_push(NavigationSession *session, const char *url,
+                         const char *title, uint64_t document_id)
+{
+    return history_push_entry(session, url, title, document_id, false);
+}
+
+static bool history_push_live(NavigationSession *session, const char *url)
+{
+    return history_push_entry(session, url, session->page.document.title,
+                              session->page.history_document_id,
+                              session->page.runtime != NULL);
 }
 
 /* historyHandling "replace": the current entry becomes url/title (a fresh

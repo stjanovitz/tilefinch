@@ -89,7 +89,7 @@
     /* dom.js's; a page can replace the global, not this prototype. */
     trustedEventTargetPrototype = EventTarget.prototype,
     TrustedUint8Array = Uint8Array;
-  const TrustedMap = Map,
+  const TrustedMap = Map, TrustedWeakMap = WeakMap,
     trustedMapGet = Function.call.bind(Map.prototype.get),
     trustedMapSet = Function.call.bind(Map.prototype.set),
     trustedMapHas = Function.call.bind(Map.prototype.has),
@@ -146,6 +146,7 @@
     ),
     trustedWeakMapGet = Function.call.bind(WeakMap.prototype.get),
     trustedWeakMapSet = Function.call.bind(WeakMap.prototype.set),
+    trustedWeakMapDelete = Function.call.bind(WeakMap.prototype.delete),
     trustedWeakSetHas = Function.call.bind(WeakSet.prototype.has),
     trustedWeakSetAdd = Function.call.bind(WeakSet.prototype.add),
     trustedWeakSetDelete = Function.call.bind(WeakSet.prototype.delete),
@@ -2184,7 +2185,7 @@
        version to key one on. */
     formControlEntry = (form) => {
       const version = nativeDomVersion?.(true),
-        custom = __tilefinchRealmGlobal.__tilefinchFormAssociatedSelector?.() || "";
+        custom = domShared.formDefinitionCount;
       if (typeof version !== "number" || version < 0) return null;
       const cached = formControlCache.get(form);
       if (cached && cached.version === version && cached.custom === custom)
@@ -2193,7 +2194,7 @@
         version,
         custom,
         values: Object.freeze(formControls(form)),
-        published: null,
+        names: null,
       };
       formControlCache.set(form, entry);
       return entry;
@@ -2293,37 +2294,34 @@
      deletes a node's entries when the native node itself is released, which
      bounds every table by the page's live nodes. Script-side (detached
      document) controls have no handle and live in a WeakMap instead. */
-  const controlStateTable = () => ({ handles: new Map(), objects: new WeakMap() }),
-    controlStateHas = (table, control) => {
-      const handle = control?.__handle;
-      return handle !== undefined
-        ? table.handles.has(handle)
-        : table.objects.has(control);
-    },
+  /* Reads, resets and node retirement must not allocate either side.
+     Capture constructors at bootstrap, not on the first author edit. */
+  const controlStateTable = () => ({ handles: null, objects: null }),
     /* Stored values are never undefined, so a miss reads as undefined. */
     controlStateGet = (table, control) => {
       const handle = control?.__handle;
       return handle !== undefined
-        ? table.handles.get(handle)
-        : table.objects.get(control);
+        ? (table.handles ? trustedMapGet(table.handles, handle) : undefined)
+        : (table.objects ? trustedWeakMapGet(table.objects, control) : undefined);
     },
+    controlStateHas = (table, control) => controlStateGet(table, control) !== undefined,
     controlStateSet = (table, control, value) => {
       const handle = control?.__handle;
       if (handle !== undefined) {
         /* The control's slot outlives its wrapper while this names it. */
         __tilefinchKeepNodeHandle(handle);
-        table.handles.set(handle, value);
-      } else table.objects.set(control, value);
+        trustedMapSet(table.handles ??= new TrustedMap(), handle, value);
+      } else trustedWeakMapSet(table.objects ??= new TrustedWeakMap(), control, value);
       return value;
     },
     controlStateDelete = (table, control) => {
       const handle = control?.__handle;
-      return handle !== undefined
-        ? table.handles.delete(handle)
-        : table.objects.delete(control);
+      if (handle !== undefined) {
+        if (table.handles) trustedMapDelete(table.handles, handle);
+      } else if (table.objects) trustedWeakMapDelete(table.objects, control);
     },
     /* Runs inside native node retirement: captured intrinsic only. */
-    controlStateRetire = (table, handle) => trustedMapDelete(table.handles, handle),
+    controlStateRetire = (table, handle) => table.handles && trustedMapDelete(table.handles, handle),
     selectList = (values) => {
       Object.defineProperty(values, "item", {
         value: (index) => values[Number(index)] ?? null,
@@ -2346,27 +2344,36 @@
             ),
       ),
     optionOwner = (option) => option.closest("select"),
-    optionSelectedState = controlStateTable(),
-    rawOptionSelected = (option) => {
-      const dirty = controlStateGet(optionSelectedState, option);
-      return dirty !== undefined ? dirty : option.hasAttribute("selected");
+    /* Share selectedness with controller activation and history restore. */
+    optionState = option => option.__handle === undefined
+      ? option.getAttribute(optionMarker) : nativeGetAttribute(option.__handle, optionMarker),
+    rawOptionSelected = option => {
+      const dirty = optionState(option);
+      return dirty == null ? option.hasAttribute("selected") : dirty === "true";
     },
     optionDisabledForSelection = (option) => {
       if (option.hasAttribute("disabled")) return true;
       const group = option.parentElement;
       return group?.localName === "optgroup" && group.hasAttribute("disabled");
     },
-    defaultSelectedOption = (select, options) =>
-      Number(select.getAttribute("size")) > 1 ? null
-        : options.find(option => !optionDisabledForSelection(option)),
+    nativeSelectChoice = __tilefinchRealmGlobal.__tilefinchSelectChoice,
+    singleChoice = (select, options, reset) => {
+      if (select.__handle !== undefined) {
+        const handle = nativeSelectChoice(select.__handle, reset);
+        return handle == null ? null : wrap(handle);
+      }
+      // Wrapper-only trees have no native option nodes yet.
+      const explicit = options.filter(reset
+        ? option => option.hasAttribute("selected") : rawOptionSelected);
+      if (explicit.length) return explicit[explicit.length - 1];
+      if (!reset && options.some(option => optionState(option) != null)) return null;
+      return parseInt(select.getAttribute("size"), 10) > 1 ? null
+        : options.find(option => !optionDisabledForSelection(option));
+    },
     computeSelectedOptions = (select, options) => {
       if (select.multiple) return options.filter(rawOptionSelected);
-      const explicit = options.filter(rawOptionSelected);
-      if (explicit.length) return [explicit[explicit.length - 1]];
-      if (options.some(option => controlStateHas(optionSelectedState, option)))
-        return [];
-      const fallback = defaultSelectedOption(select, options);
-      return fallback ? [fallback] : [];
+      const selected = singleChoice(select, options, false);
+      return selected ? [selected] : [];
     };
   /* One select's options and selection, reused while neither the DOM (the
      native version moves with every script mutation and parser growth) nor
@@ -2451,7 +2458,7 @@
      state moved). */
   const markOptionSelected = (option, selected) => {
     selectionEpoch++;
-    controlStateSet(optionSelectedState, option, selected);
+
     const marker = selected ? "true" : "false";
     if (option.__handle === undefined) {
       option.setAttribute(optionMarker, marker);
@@ -2469,9 +2476,10 @@
   __tilefinchRealmGlobal.__tilefinchSetOptionSelected = (option, selected) => {
     selected = !!selected;
     const select = optionOwner(option);
-    if (selected && select instanceof HTMLSelectElement && !select.multiple)
-      for (const peer of selectedOptionSet(select))
-        if (peer !== option) markOptionSelected(peer, false);
+    if (select instanceof HTMLSelectElement && !select.multiple &&
+        (selected || selectedOptionSet(select)[0] === option))
+      for (const peer of selectionOf(select).options)
+        if (peer !== option && rawOptionSelected(peer)) markOptionSelected(peer, false);
     markOptionSelected(option, selected);
     if (select instanceof HTMLSelectElement) syncSelectedContent(select);
   };
@@ -2510,6 +2518,7 @@
           },
           namedItem(name) {
             name = String(name);
+            if (!name) return null;
             return (
               values().find(
                 (option) => option.id === name || option.name === name,
@@ -2543,9 +2552,11 @@
       return selected ? selection.options.indexOf(selected) : -1;
     },
     setSelectedIndex = (select, value) => {
-      const chosen = selectOptions(select)[Number(value)] || null;
-      for (const peer of selectedOptionSet(select))
-        if (peer !== chosen) markOptionSelected(peer, false);
+      const index = Number(value) | 0, {options, selected} = selectionOf(select),
+        chosen = options[index] || null;
+      for (const peer of options)
+        if (peer !== chosen && (peer === selected[0] || rawOptionSelected(peer)))
+          markOptionSelected(peer, false);
       if (chosen) markOptionSelected(chosen, true);
       syncSelectedContent(select);
     };
@@ -2568,13 +2579,13 @@
       HTMLOptGroupElement,
       domException: (message, name) => new DOMException(message, name),
       MapType: Map,
-      WeakMapType: WeakMap,
+      ownKeys: Reflect.ownKeys,
+      descriptor: Object.getOwnPropertyDescriptor,
       ProxyType: Proxy,
       DateType: Date,
       objectCreate: Object.create,
       defineProperty: Object.defineProperty,
       defineProperties: Object.defineProperties,
-      freeze: Object.freeze,
     },
     ensureFormsBootstrap = __tilefinchRealmGlobal.__tilefinchEnsureFormsBootstrap;
   let formCollectionMembers = null;
@@ -2635,6 +2646,7 @@
   };
   HTMLSelectElement.prototype.namedItem = function namedItem(name) {
     name = String(name);
+    if (!name) return null;
     return (
       selectOptions(this).find(
         (option) => option.id === name || option.name === name,
@@ -2981,7 +2993,6 @@
     nativeCheckedState = __tilefinchRealmGlobal.__tilefinchControlChecked;
   delete __tilefinchRealmGlobal.__tilefinchControlChecked;
   __tilefinchRealmGlobal.__tilefinchRegisterNativeNodeStateCleanup?.((handle) => {
-    controlStateRetire(optionSelectedState, handle);
     controlStateRetire(textareaValues, handle);
     controlStateRetire(inputValues, handle);
     controlStateRetire(userEditedValues, handle);
@@ -3043,10 +3054,45 @@
       const state = checkedState(input);
       return state < 0 ? input.hasAttribute("checked") : (state & 1) !== 0;
     },
+    /* Index names once per validation/reset, never across calls. Recheck
+       structural version after author callbacks (including invalid). */
+    withRadioBatch = (form, run) => {
+      const outer = radioBatch;
+      radioBatch = { form };
+      try { return run(); } finally { radioBatch = outer; }
+    },
     radioPeers = function* (input) {
       const name = input.name, root = input.getRootNode();
       if (!name || root === input) return;
-      const owner = nativeFormOwner(input), peers = root?.querySelectorAll("input");
+      const owner = nativeFormOwner(input),
+        batch = radioBatch && owner === radioBatch.form ? radioBatch : null,
+        version = batch && nativeDomVersion?.(true);
+      let peers;
+      if (typeof version === "number" && version >= 0) {
+        if (batch.version !== version || batch.root !== root) {
+          peers = root.querySelectorAll("input");
+          if (peers.length <= 2048) {
+            const groups = new TrustedMap();
+            for (const peer of peers) {
+              if (!(peer instanceof HTMLInputElement) ||
+                  __tilefinchControlType(peer) !== "radio" ||
+                  nativeFormOwner(peer) !== owner) continue;
+              const key = peer.name, group = trustedMapGet(groups, key);
+              if (group) group.push(peer);
+              else trustedMapSet(groups, key, [peer]);
+            }
+            batch.groups = groups;
+            batch.root = root;
+            batch.version = version;
+          }
+        }
+        if (batch.version === version && batch.root === root) {
+          const group = trustedMapGet(batch.groups, name);
+          if (group) for (const peer of group) if (peer !== input) yield peer;
+          return;
+        }
+      }
+      peers ??= root?.querySelectorAll("input");
       for (let index = 0; peers && index < peers.length; index++) {
         const peer = peers[index];
         if (peer !== input && peer instanceof HTMLInputElement &&
@@ -3095,6 +3141,7 @@
       }
       return states;
     };
+  let radioBatch = null;
   domShared.setChecked = setChecked;
   domShared.isChecked = isChecked;
   domShared.restoreChoices = restoreChoices;
@@ -3547,18 +3594,20 @@
     encoding: formEnctype,
   });
   HTMLFormElement.prototype.checkValidity = function checkValidity() {
-    let valid = true;
-    for (const control of formControls(this)) {
-      const internals =
-        __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control);
-      if (
-        (typeof control.checkValidity === "function" &&
-          !control.checkValidity()) ||
-        (internals && !internals.checkValidity())
-      )
-        valid = false;
-    }
-    return valid;
+    return withRadioBatch(this, () => {
+      let valid = true;
+      for (const control of formControls(this)) {
+        const internals =
+          __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control);
+        if (
+          (typeof control.checkValidity === "function" &&
+            !control.checkValidity()) ||
+          (internals && !internals.checkValidity())
+        )
+          valid = false;
+      }
+      return valid;
+    });
   };
   HTMLFormElement.prototype.reportValidity =
     HTMLFormElement.prototype.checkValidity;
@@ -3576,13 +3625,10 @@
       } else if (control instanceof HTMLTextAreaElement)
         control.value = control.defaultValue;
       else if (control instanceof HTMLSelectElement) {
-        const options = selectOptions(control);
+        const options = selectOptions(control), multiple = control.multiple,
+          chosen = multiple ? null : singleChoice(control, options, true);
         for (const option of options)
-          markOptionSelected(option, option.hasAttribute("selected"));
-        if (!control.multiple && !selectedOptionSet(control).length) {
-          const fallback = defaultSelectedOption(control, options);
-          if (fallback) markOptionSelected(fallback, true);
-        }
+          markOptionSelected(option, multiple ? option.hasAttribute("selected") : option === chosen);
         syncSelectedContent(control);
       } else if (control instanceof HTMLOutputElement) {
         control.value = control.defaultValue;
@@ -3616,7 +3662,7 @@
     if (trustedWeakSetHas(activeFormResets, form)) return false;
     trustedWeakSetAdd(activeFormResets, form);
     try {
-      return performFormReset(form, deferCustomCallbacks);
+      return withRadioBatch(form, () => performFormReset(form, deferCustomCallbacks));
     } finally {
       trustedWeakSetDelete(activeFormResets, form);
     }
@@ -5649,13 +5695,20 @@
     },
   });
   document.hasFocus = { hasFocus: () => true }.hasFocus;
-  let selectionBackward = false;
+  let selectionBackward = false, selection = null;
+  const Selection = __tilefinchRealmGlobal.Selection = function Selection() {
+    throw new TypeError("Illegal constructor");
+  };
+  Object.defineProperty(Selection.prototype, Symbol.toStringTag, {
+    configurable: true, value: "Selection",
+  });
   const setSelection = (range, backward = false) => {
     selection._range = range;
     selectionBackward = backward;
     selectionChanged();
   };
-  const selection = {
+  const currentSelection = () => selection ||= {
+    __proto__: Selection.prototype,
     _range: null,
     get rangeCount() {
       return this._range ? 1 : 0;
@@ -5770,10 +5823,9 @@
     Object.setPrototypeOf(object, constructor.prototype);
     __tilefinchRealmGlobal[name] = constructor;
   };
-  exposeInterface("Selection", selection);
   /* Window and Document each expose their own getSelection function. */
-  __tilefinchRealmGlobal.getSelection = { getSelection: () => selection }.getSelection;
-  document.getSelection = { getSelection: () => selection }.getSelection;
+  __tilefinchRealmGlobal.getSelection = { getSelection: () => currentSelection() }.getSelection;
+  document.getSelection = { getSelection: () => currentSelection() }.getSelection;
   Object.setPrototypeOf(document, HTMLDocument.prototype);
   document.createElement = (tag) => {
     tag = String(tag);
@@ -6322,6 +6374,7 @@
       explicitPassive = typeof options === "object" ? options?.passive : undefined,
       signal = typeof options === "object" ? options?.signal : null;
     if (!listenerCallable(callback)) return;
+    if (key === "scrollend") domShared.observesScrollEnd = true;
     if (signal !== null && signal !== undefined) {
       const inspectSignal = __tilefinchRealmGlobal.__tilefinchAbortSignalBrand;
       if (typeof inspectSignal !== "function")
@@ -7427,60 +7480,121 @@
     domShared,
   });
   delete __tilefinchRealmGlobal.__tilefinchInstallFrames;
-  let historyState = null,
-    historyLength = 1;
-  __tilefinchRealmGlobal.history = {
-    get state() {
+  /* The native history has at most 64 entries. URL alone does not identify
+     a state: a page can push the same URL repeatedly. Keep a pristine clone
+     per entry and a separate, lazily materialized value for the current one. */
+  const setHistoryURL = __tilefinchRealmGlobal.__tilefinchSetDocumentURL,
+    historyTarget = __tilefinchRealmGlobal.__tilefinchHistoryTarget,
+    copyState = value => value !== null && (typeof value === "object" ||
+        typeof value === "function" || typeof value === "symbol")
+      ? cloneWorkerValue(value) : value;
+  // Native history decides reachability and order. The realm owns only
+  // pristine snapshots, indexed by position (equal URLs are commonplace).
+  // Before publication, pending edits are still private to this realm.
+  let restoration = "auto", current = {url:location.href, data:null, position:0},
+    historyState = null, stateReady = true;
+  const snapshots = {__proto__:null, 0:current};
+  const readState = () => {
+      if (!stateReady) {
+        historyState = copyState(current.data);
+        stateReady = true;
+      }
       return historyState;
     },
-    get length() {
-      return historyLength;
-    },
-    scrollRestoration: "auto",
-    replaceState(state, title, url = undefined) {
-      /* Serialize before changing the URL or replacing the retained state.
-         A failed clone must leave the current entry completely untouched. */
-      if (state !== null && (typeof state === "object" ||
-          typeof state === "function" || typeof state === "symbol"))
-        state = cloneWorkerValue(state);
-      if (url !== undefined && url !== null) {
-        const next = new TilefinchURL(url, location.href);
-        if (
-          next._origin !== location.origin ||
-          !__tilefinchSetDocumentURL(next._href)
-        )
-          throw new Error("SecurityError");
-        setSynchronizedLocation(next._href);
+    writeHistory = (state, url, push, native = false) => {
+      const data = copyState(state);
+      const href = url == null || url === "" ? location.href
+        : new TilefinchURL(url, location.href)._href;
+      const cursor = historyTarget(0),
+        position = (cursor == null ? current.position + Number(push)
+          : cursor + Number(push && !native)) >>> 0,
+        slot = position & 63, old = snapshots[slot],
+        item = {data, url:href, position};
+      // Allocate the slot before moving native history. No author hooks
+      // run between staging and publication, even on a poisoned Array.
+      snapshots[slot] = item;
+      try {
+        if (!native && !setHistoryURL(href, push ? 1 : 0, position))
+          throw new DOMException("Cannot update history", "SecurityError");
+      } catch (error) {
+        snapshots[slot] = old;
+        throw error;
       }
-      historyState = state;
+      if (push && old?.position === position) {
+        for (let i = 1; i < 64; i++) {
+          const next = (position + i) >>> 0;
+          if (snapshots[next & 63]?.position === next) snapshots[next & 63] = null;
+        }
+      }
+      current = item;
+      stateReady = false;
+      historyState = null;
+      setSynchronizedLocation(href);
     },
-    pushState(state, title, url = undefined) {
-      this.replaceState(state, title, url);
-      historyLength++;
+    notifyHash = (oldURL, newURL) => {
+      const fragment = url => {
+        const i = trustedStringIndexOf(url, "#");
+        return i < 0 ? "" : trustedStringSlice(url, i);
+      };
+      if (fragment(oldURL) !== fragment(newURL))
+        dispatchWindowEvent(newEvent("hashchange", {oldURL,newURL}, "HashChangeEvent"));
     },
-    back() {},
-    forward() {},
-    go(delta = 0) {},
+    restoreHistory = (url, oldURL, position) => {
+      const saved = snapshots[position & 63];
+      current = saved?.position === position && saved.url === url
+        ? saved : {position, url, data:null};
+      const restored = current;
+      stateReady = false;
+      historyState = null;
+      setSynchronizedLocation(url);
+      dispatchWindowEvent(newEvent("popstate", {state:readState()}, "PopStateEvent"));
+      notifyHash(oldURL, url);
+      // A listener may replace even a same-URL entry. Neither native
+      // Back nor history.go should then apply the departed view.
+      return restored === current && restoration !== "manual";
+    },
+    goHistory = delta => {
+      delta = Number(delta) | 0;
+      if (!delta) return location.reload();
+      domShared.scheduleTraversal(() => {
+        const target = historyTarget(delta);
+        if (target === null) return;
+        const position = target ? target[1] : (current.position + delta) >>> 0,
+          staged = snapshots[position & 63];
+        if (!target && staged?.position !== position) return;
+        const url = target ? target[0] : staged.url, oldURL = location.href,
+          top = setHistoryURL(url, 2, position, restoration === "manual");
+        if (top === false) return;
+        if (restoreHistory(url, oldURL, position))
+          domShared.applyHistoryScroll(top);
+      });
+    };
+  __tilefinchRealmGlobal.history = {
+    get state() { return readState(); },
+    get length() {
+      const count = historyTarget();
+      if (count) return count;
+      let staged = 0;
+      for (let i = 0; i < 64; i++) if (snapshots[i]) staged++;
+      return staged;
+    },
+    get scrollRestoration() { return restoration; },
+    set scrollRestoration(value) {
+      value = String(value);
+      if (value === "auto" || value === "manual") restoration = value;
+    },
+    replaceState(state, title, url = undefined) { writeHistory(state, url, false); },
+    pushState(state, title, url = undefined) { writeHistory(state, url, true); },
+    back() { goHistory(-1); },
+    forward() { goHistory(1); },
+    go(delta = 0) { goHistory(delta); },
   };
   exposeInterface("History", __tilefinchRealmGlobal.history);
   __tilefinchRealmGlobal.__tilefinchCommitSameDocument = (url, oldURL) => {
-    setSynchronizedLocation(url);
-    historyLength++;
-    dispatchWindowEvent(newEvent("hashchange", {
-      oldURL: String(oldURL),
-      newURL: location.href,
-    }, "HashChangeEvent"));
+    writeHistory(null, url, true, true);
+    notifyHash(oldURL, url);
   };
-  __tilefinchRealmGlobal.__tilefinchRestoreSameDocument = (url, oldURL) => {
-    setSynchronizedLocation(url);
-    dispatchWindowEvent(
-      newEvent("popstate", { state: historyState },
-        "PopStateEvent"));
-    dispatchWindowEvent(newEvent("hashchange", {
-      oldURL: String(oldURL),
-      newURL: location.href,
-    }, "HashChangeEvent"));
-  };
+  __tilefinchRealmGlobal.__tilefinchRestoreSameDocument = restoreHistory;
   /* Handler attributes register through the bootstrap's own listener
      methods, never a page's replacement of them. */
   const trustedAddEventListener = Function.call.bind(

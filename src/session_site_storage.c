@@ -52,6 +52,9 @@
    page that rewrites everything once: dead then falls short of half by the
    header bytes.) */
 #define STICK_COMPACT_DEAD_BYTES (256u * 1024u)
+/* Bound replay independently of live data. Leave room for a removal for
+   each live key even when a full card prevents a temporary rewrite. */
+#define STICK_SET_LIMIT (2u * BROWSER_SITE_STORAGE_STICK_SITE_BYTES)
 #define STICK_LOAD_COMPACT_DEAD_BYTES (64u * 1024u)
 #define STICK_SESSION_MARKER "session-files"
 #define SCRATCH_RETAINED_BYTES (16u * 1024u)
@@ -104,6 +107,7 @@ typedef struct {
     uint64_t file_stamp;
     FILE *file;
     uint8_t disk_version;
+    uint8_t compact_delay;
     bool used;
     bool loaded;            /* stick tier: the index is resident */
     bool offer_pending;     /* requested and not yet answered */
@@ -474,7 +478,8 @@ static bool stick_write_header(FILE *file, const char *origin, uint8_t version,
 }
 
 typedef enum {
-    STICK_LOG_MISSING = 0,   /* could not be opened */
+    STICK_LOG_MISSING = 0,
+    STICK_LOG_UNAVAILABLE,   /* never replace or retire on I/O failure */
     STICK_LOG_INVALID,       /* opened, but no intact header */
     STICK_LOG_FOREIGN,       /* an intact header naming another origin */
     STICK_LOG_NEWER,         /* a later release's format */
@@ -642,6 +647,12 @@ static const unsigned char *item_value(BrowserSession *session,
 static bool stick_compact(BrowserSession *session,
                           struct BrowserSiteStore *store, size_t index)
 {
+#ifndef __PSP__
+    if (tilefinch_test_faults()->fail_site_compactions) {
+        tilefinch_test_faults()->fail_site_compactions--;
+        return false;
+    }
+#endif
     SiteRecord *site = &store->sites[index];
     char path[STICK_PATH_BYTES], temporary[STICK_PATH_BYTES];
     char backup[STICK_PATH_BYTES];
@@ -717,8 +728,22 @@ static bool stick_compact(BrowserSession *session,
     budget_free(session->budget, offsets);
     site->file_bytes = written;
     site->dead_bytes = 0;
+    site->compact_delay = 0;
     site->disk_version = version;
     return true;
+}
+
+static bool stick_try_compact(BrowserSession *session,
+                              struct BrowserSiteStore *store, size_t index)
+{
+    SiteRecord *site = &store->sites[index];
+    if (site->compact_delay) {
+        site->compact_delay--;
+        return false;
+    }
+    if (stick_compact(session, store, index)) return true;
+    site->compact_delay = 15;
+    return false;
 }
 
 static void stick_drop_site_items(BrowserSession *session,
@@ -737,13 +762,23 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
 {
     *opened = NULL;
     FILE *file = fopen(name, "r+b");
-    if (file == NULL) return STICK_LOG_MISSING;
-    *end = -1;
-    if (fseek(file, 0, SEEK_END) == 0) *end = ftell(file);
+#ifndef __PSP__
+    if (file && tilefinch_test_faults()->fail_site_storage_open_at
+        && !--tilefinch_test_faults()->fail_site_storage_open_at) {
+        fclose(file);
+        file = NULL;
+        errno = EMFILE;
+    }
+#endif
+    if (file == NULL) return errno == ENOENT ? STICK_LOG_MISSING : STICK_LOG_UNAVAILABLE;
+    if (fseek(file, 0, SEEK_END) != 0 || (*end = ftell(file)) < 0
+        || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return STICK_LOG_UNAVAILABLE;
+    }
     unsigned char header[STICK_HEADER_FIXED];
     char origin[BROWSER_ORIGIN_LIMIT];
     bool tagged = *end >= (long) STICK_HEADER_FIXED
-        && fseek(file, 0, SEEK_SET) == 0
         && fread(header, 1, sizeof(header), file) == sizeof(header)
         && memcmp(header, "TFSS", 4) == 0;
     if (tagged && header[4] > STICK_VERSION) {
@@ -761,8 +796,9 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
         }
     }
     if (!valid) {
+        bool error = ferror(file) != 0;
         fclose(file);
-        return STICK_LOG_INVALID;
+        return error ? STICK_LOG_UNAVAILABLE : STICK_LOG_INVALID;
     }
     *opened = file;
     if (version != NULL) *version = header[4];
@@ -771,7 +807,7 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
 
 /* An always-kept log is named by a 64-bit hash of its origin, so another
    origin's log can hold the name, and a later release may have written it
-   in a format this one cannot read. Neither may be truncated, replaced or
+   in a format this one cannot read. Neither may be truncated or
    replaced on this site's behalf, and only the user's own removal of this
    site's data may delete a newer one. Session logs are named by slot and
    die at exit, so whatever holds their names is dead data (MISSING). */
@@ -794,20 +830,21 @@ static bool stick_name_protected(const SiteRecord *site,
                                  const char *name)
 {
     StickLogState state = stick_name_state(site, tier, name);
-    return state == STICK_LOG_FOREIGN || state == STICK_LOG_NEWER;
+    return state == STICK_LOG_FOREIGN || state == STICK_LOG_NEWER
+        || state == STICK_LOG_UNAVAILABLE;
 }
 
-/* True when name is the site's log and every record in it, value
+/* Valid when name is the site's log and every record in it, value
    included, checks out to the end of the file: what a complete rewrite
    looks like, as opposed to a torn or damaged one. */
-static bool stick_log_intact(const char *name, const char *site_origin)
+static StickLogState stick_log_intact(const char *name, const char *site_origin)
 {
     FILE *file = NULL;
     long end = -1;
     size_t origin_length = 0;
     uint8_t version = 0;
     if (stick_open_log(name, site_origin, &file, &end, &origin_length, &version)
-        != STICK_LOG_VALID) return false;
+        != STICK_LOG_VALID) return STICK_LOG_UNAVAILABLE;
     size_t offset = STICK_HEADER_FIXED + origin_length;
     char key[BROWSER_OPFS_PATH_LIMIT];
     unsigned char chunk[1024];
@@ -838,8 +875,10 @@ static bool stick_log_intact(const char *name, const char *site_origin)
         intact = intact && checksum == get_u32(record + 16);
         offset += record_bytes(key_length, value_length);
     }
+    bool error = ferror(file) != 0;
     fclose(file);
-    return intact && (long) offset == end;
+    if (error) return STICK_LOG_UNAVAILABLE;
+    return intact && (long) offset == end ? STICK_LOG_VALID : STICK_LOG_INVALID;
 }
 
 /* Loads an always-kept site's index from its file on first use. */
@@ -874,6 +913,7 @@ static bool stick_load(BrowserSession *session,
         states[i] = stick_open_log(candidates[i], site->origin, &probe,
                                   &probe_end, &probe_origin, NULL);
         if (probe != NULL) fclose(probe);
+        if (states[i] == STICK_LOG_UNAVAILABLE) return false;
         if (states[i] == STICK_LOG_FOREIGN || states[i] == STICK_LOG_NEWER) {
             if (site->tier == BROWSER_SITE_STORAGE_STICK_ALWAYS)
                 return false;   /* not ours: leave every copy alone */
@@ -884,9 +924,10 @@ static bool stick_load(BrowserSession *session,
     if (states[2] == STICK_LOG_VALID) {
         size_t rewritten = states[0] == STICK_LOG_VALID ? 0
             : states[1] == STICK_LOG_VALID ? 1 : 3;
-        chosen = rewritten != 3
-                && stick_log_intact(candidates[rewritten], site->origin)
-            ? rewritten : 2;
+        StickLogState check = rewritten == 3 ? STICK_LOG_MISSING
+            : stick_log_intact(candidates[rewritten], site->origin);
+        if (check == STICK_LOG_UNAVAILABLE) return false;
+        chosen = check == STICK_LOG_VALID ? rewritten : 2;
     } else if (states[0] == STICK_LOG_VALID) {
         chosen = 0;
     } else if (states[1] == STICK_LOG_VALID) {
@@ -897,12 +938,12 @@ static bool stick_load(BrowserSession *session,
     size_t origin_length = 0;
     /* Into the log's name; a rename cannot replace a file on the PSP, so
        whatever holds the name and was not chosen goes first. */
-    if (chosen != 3 && chosen != 0 && states[0] != STICK_LOG_MISSING)
-        remove(path);
-    if (chosen != 3 && (chosen == 0 || rename(candidates[chosen], path) == 0))
-        (void) stick_open_log(path, site->origin, &file, &end,
-                              &origin_length, &site->disk_version);
-    if (file != NULL) {
+    if (chosen != 3) {
+        if (chosen != 0 && ((states[0] != STICK_LOG_MISSING && remove(path) != 0)
+            || rename(candidates[chosen], path) != 0)) return false;
+        if (stick_open_log(path, site->origin, &file, &end,
+                           &origin_length, &site->disk_version) != STICK_LOG_VALID)
+            return false;
         /* With the log in place, a leftover copy is redundant (or a torn
            or damaged rewrite): do not keep it on the stick. */
         remove(temporary);
@@ -950,8 +991,11 @@ static bool stick_load(BrowserSession *session,
             break;
         key[key_length] = '\0';
         size_t length = record_bytes(key_length, value_length);
-        if ((long) (offset + length) > end
-            || fseek(file, (long) (offset + length), SEEK_SET) != 0) break;
+        if (length > (size_t) end - offset) break;
+        if (fseek(file, (long) (offset + length), SEEK_SET) != 0) {
+            failed = true;
+            break;
+        }
         int existing = item_find_bytes(store, index, kind, 0, key, key_length);
         if (kind == ITEM_SESSION) {
             site->dead_bytes += length;
@@ -1027,7 +1071,7 @@ static bool stick_load(BrowserSession *session,
     if (session_records
         || (site->dead_bytes > STICK_LOAD_COMPACT_DEAD_BYTES
             && site->dead_bytes >= site->bytes))
-        (void) stick_compact(session, store, index);
+        (void) stick_try_compact(session, store, index);
     return true;
 }
 
@@ -1138,7 +1182,9 @@ static int stick_remove(const char *path)
 
 static bool stick_remove_owned(const SiteRecord *site, const char *path)
 {
-    return stick_name_state(site, site->tier, path) == STICK_LOG_FOREIGN
+    StickLogState state = stick_name_state(site, site->tier, path);
+    if (state == STICK_LOG_UNAVAILABLE) return false;
+    return state == STICK_LOG_FOREIGN
         || stick_remove(path) == 0 || errno == ENOENT;
 }
 
@@ -1253,7 +1299,8 @@ static bool origin_of(const char *url, char origin[BROWSER_ORIGIN_LIMIT])
         && tilefinch_url_origin(url, origin, BROWSER_ORIGIN_LIMIT);
 }
 
-/* The site for url, loaded, or -1. create acquires a record. */
+/* Only confirmed absence permits a no-op removal or an empty create. */
+enum { SITE_MISSING = -1, SITE_UNAVAILABLE = -2 };
 static int site_for(BrowserSession *session, const char *url, bool create)
 {
     char origin[BROWSER_ORIGIN_LIMIT];
@@ -1264,7 +1311,7 @@ static int site_for(BrowserSession *session, const char *url, bool create)
     int index = create ? site_acquire(store, origin)
                        : site_find(store, origin);
     if (index < 0) return -1;
-    if (!site_ready(session, store, (size_t) index)) return -1;
+    if (!site_ready(session, store, (size_t) index)) return SITE_UNAVAILABLE;
     return index;
 }
 
@@ -1291,6 +1338,10 @@ static bool item_set(BrowserSession *session, size_t index, uint8_t kind, uint32
     uint32_t checksum = 0;
     char *block = NULL;
     if (stick_tier(site)) {
+        size_t length = record_bytes(key_length, value_length);
+        if ((site->file_bytes > STICK_SET_LIMIT
+             || length > STICK_SET_LIMIT - site->file_bytes)
+            && !stick_try_compact(session, store, index)) return false;
         if (existing < 0
             && (block = memory_block(session, key, key_length, NULL, 0,
                                      false)) == NULL) return false;
@@ -1335,7 +1386,7 @@ static bool item_set(BrowserSession *session, size_t index, uint8_t kind, uint32
     /* After the write, so a pass that rewrites everything ends compacted. */
     if (stick_tier(site) && site->dead_bytes > STICK_COMPACT_DEAD_BYTES
         && site->dead_bytes >= site->bytes)
-        (void) stick_compact(session, store, index);
+        (void) stick_try_compact(session, store, index);
     return true;
 }
 
@@ -1517,7 +1568,7 @@ bool browser_session_storage_remove_scoped(
     if (session == NULL || !session->site_data_allowed || key == NULL)
         return false;
     int index = site_for(session, url, false);
-    if (index < 0) return true;
+    if (index < 0) return index == SITE_MISSING;
     int at = item_find_bytes(session->site_store, (size_t) index,
                              storage_kind(local), local ? 0 : scope, key, key_length);
     if (at < 0) return true;
@@ -1546,7 +1597,7 @@ bool browser_session_storage_clear_scoped(
 {
     if (session == NULL || !session->site_data_allowed) return false;
     int index = site_for(session, url, false);
-    if (index < 0) return true;
+    if (index < 0) return index == SITE_MISSING;
     struct BrowserSiteStore *store = session->site_store;
     bool cleared = true;
     for (size_t i = store->item_count; i-- > 0;)
@@ -1697,6 +1748,7 @@ static BrowserOpfsResult opfs_lookup(const BrowserSession *session,
     BrowserSession *mutable_session = (BrowserSession *) session;
     int site = -1;
     int at = opfs_find(mutable_session, url, path, &site);
+    if (site == SITE_UNAVAILABLE) return BROWSER_OPFS_UNAVAILABLE;
     if (at < 0) return BROWSER_OPFS_NOT_FOUND;
     if (view != NULL) {
         opfs_fill_view(mutable_session,
@@ -1734,6 +1786,7 @@ BrowserOpfsResult browser_session_opfs_create(
     }
     int site = -1;
     int existing = opfs_find(session, url, path, &site);
+    if (site == SITE_UNAVAILABLE) return BROWSER_OPFS_UNAVAILABLE;
     if (existing >= 0) {
         return opfs_kind(&session->site_store->items[existing]) == kind
             ? BROWSER_OPFS_OK : BROWSER_OPFS_TYPE_MISMATCH;
@@ -1748,7 +1801,7 @@ BrowserOpfsResult browser_session_opfs_create(
         if (session->site_store->items[parent_at].kind
             != ITEM_OPFS_DIRECTORY) return BROWSER_OPFS_TYPE_MISMATCH;
     }
-    site = site_for(session, url, true);
+    if (site == SITE_MISSING) site = site_for(session, url, true);
     if (site < 0) {
         store_trim(session);
         return BROWSER_OPFS_QUOTA_EXCEEDED;
@@ -1775,6 +1828,7 @@ BrowserOpfsResult browser_session_opfs_write(
     }
     int site = -1;
     int at = opfs_find(session, url, path, &site);
+    if (site == SITE_UNAVAILABLE) return BROWSER_OPFS_UNAVAILABLE;
     if (at < 0) return BROWSER_OPFS_NOT_FOUND;
     struct BrowserSiteStore *store = session->site_store;
     if (store->items[at].kind != ITEM_OPFS_FILE)
@@ -1934,6 +1988,7 @@ BrowserOpfsResult browser_session_opfs_remove(
         return BROWSER_OPFS_INVALID_PATH;
     int site = -1;
     int at = opfs_find(session, url, path, &site);
+    if (site == SITE_UNAVAILABLE) return BROWSER_OPFS_UNAVAILABLE;
     if (at < 0) return BROWSER_OPFS_NOT_FOUND;
     struct BrowserSiteStore *store = session->site_store;
     const char *origin = store->sites[site].origin;
@@ -1980,6 +2035,7 @@ BrowserOpfsResult browser_session_opfs_child(
         return BROWSER_OPFS_TYPE_MISMATCH;
     BrowserSession *mutable_session = (BrowserSession *) session;
     int site = site_for(mutable_session, url, false);
+    if (site == SITE_UNAVAILABLE) return BROWSER_OPFS_UNAVAILABLE;
     if (site < 0) return BROWSER_OPFS_NOT_FOUND;
     const struct BrowserSiteStore *store = session->site_store;
     size_t seen = 0;

@@ -19,10 +19,54 @@ points are compatibility wrappers around the same candidate-load machinery.
 Blocking convenience functions pump this same object to a terminal result;
 they do not implement a second navigation path.
 
+## Delayed work
+
+Choose the owner of delayed work by what invalidates it:
+
+| Work | Check before delivery |
+| --- | --- |
+| Navigation request | The request generation is still current and not cancelled. |
+| [Child document](JS_RUNTIME.md#loaded-child-documents) | Distinguish a new source assignment from a redirect or a rescan. A reused frame slot does not identify the previous document. |
+| Committed controls, queued activation, or a frame message carrying a key | The same page instance still owns the DOM. Also check the specific control, focus serial, or child frame lifecycle. |
+| Find, remembered Basic positions, and deferred Reader or media recovery | Use the committed document ID. Recheck the layout for Find, the history entry for Basic, and the content or node for recovery. |
+| Deferred images | Resolve the page's weak node handles before inspecting sources. A live node can still have a new source. |
+| Personalized feed or account action | Check the login and channel selection, including when a completed feed waits for Refresh. |
+
+Starting a request does not replace the incumbent. Conversely, publishing
+a replacement DOM can reuse a request generation, and a history traversal
+can restore a history identifier. Neither is a page instance identifier.
+Frontends use `browser_engine_page_generation()` for the request and
+`browser_engine_document_id()` for the committed DOM. If a media action
+also needs the entry URL, `browser_engine_document_entry()` returns the
+matching ID and copies that URL together. IDs are local to one engine.
+
+The core owns Basic view defaults, heavy-page notice order, last-page
+checkpoint policy, and provider focus and track selection
+(`browser_policy.h`, `browser_heavy_notice.h`). Frontends supply per-browser
+state, settings, a clock and storage paths. They present offers, handle input
+and schedule device work. Fragment and script history changes can update the
+recovery record without invalidating media or focus.
+
+## Same-page updates
+
+Presentation changes and reversible native edits keep the old layout until
+the replacement render state fits. Publish viewport changes and reset pending
+work only after acceptance.
+
+An author mutation, by contrast, may already have freed text borrowed by
+the old display list. Never restore that list on failure. A destructive
+rebuild carries a bounded checkpoint of scrolled containers through its
+memory retry, including a retry without scripts. Only surviving boxes
+receive offsets, clamped to their new extents.
+
 ## Streaming bounds
 
 - The decoded inbound parser buffer is capped at 64 KiB; ordinary delivery
   uses smaller chunks.
+- Fetches that buffer the whole response use a separate allocation.
+  It grows from 2 to 3 MiB before reaching 4 MiB, so a response just
+  over 2 MiB leaves more room for page work. The response byte limit
+  and parser buffer are unchanged.
 - Transactional navigation does not retain a second complete top-level HTML
   body. Capture mode tees chunks directly to the private trace writer.
 - Pump quotas bound callbacks, bytes, and elapsed time delivered to the

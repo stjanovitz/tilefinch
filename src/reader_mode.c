@@ -3913,7 +3913,7 @@ static bool reader_document_prepare_basic_internal(
     /* A view the bound cut short leaves out the controls after the cut,
        and those of a form it withdrew (reader_extract_node): count them as
        dropped too, so a caller that needs every control
-       (psp_basic_default_presentable) is not shown a view without them. */
+       (browser_basic_default_presentable) is not shown a view without them. */
     if (okay && output.truncated) {
         bool controls_bounded = false;
         uint32_t visible = reader_basic_visible_controls(body,

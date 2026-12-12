@@ -70,6 +70,9 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--frame-local-replacement-only") == 0) {
+        RUN_TEST(test_frame_retirement_with_unclaimed_response);
+        RUN_TEST(test_frame_source_lifetime);
+        RUN_TEST(test_frame_source_waits_for_slot);
         RUN_TEST(test_remote_frame_local_replacement);
         return 0;
     }
@@ -183,6 +186,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--paint-damage-only") == 0) {
+        RUN_TEST(test_relayout_plan_classifies_journal);
+        RUN_TEST(test_canvas_surface_survives_and_updates_without_relayout);
         RUN_TEST(test_relayout_damage_skips_unchanged_middle);
         RUN_TEST(test_relayout_damage_tracks_paint_only_fields);
         puts("retained paint damage tests passed");
@@ -206,7 +211,7 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "--frame-event-relayout-only") == 0) {
         RUN_TEST(test_frame_event_static_relayout_keeps_page);
-    RUN_TEST(test_scroll_reflection_static_relayout_keeps_page);
+        RUN_TEST(test_scroll_reflection_static_relayout_keeps_page);
         puts("frame event relayout tests passed");
         return 0;
     }
@@ -449,6 +454,9 @@ int main(int argc, char **argv)
     RUN_TEST(test_frame_window_setup_oom_commits_top_document);
     RUN_TEST(test_frame_error_event_oom_commits_top_document);
     RUN_TEST(test_frame_messaging_refusal_keeps_page_and_realm);
+    RUN_TEST(test_frame_retirement_with_unclaimed_response);
+    RUN_TEST(test_frame_source_lifetime);
+    RUN_TEST(test_frame_source_waits_for_slot);
     RUN_TEST(test_frame_completion_window_state_oom_keeps_page);
     RUN_TEST(test_remote_frame_local_replacement);
     RUN_TEST(test_challenge_frame_collects_idle_parent);

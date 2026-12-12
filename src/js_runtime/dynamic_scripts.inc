@@ -90,18 +90,24 @@ bool js_rt_script_element_parser_started(lxb_dom_node_t *node)
     return dynamic_script_type(node, NULL);
 }
 
-static ScriptDynamicTask *dynamic_free_task(DomBridge *bridge)
+ScriptDynamicTask *js_rt_dynamic_free_task(DomBridge *bridge)
 {
     if (bridge == NULL
         || bridge->dynamic_script_count >= SCRIPT_DYNAMIC_TASK_LIMIT) {
         return NULL;
     }
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        if (!bridge->dynamic_scripts[i].active) {
-            return &bridge->dynamic_scripts[i];
-        }
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
+        if (!task->active) return task;
     }
-    return NULL;
+    if (bridge->dynamic_capacity >= SCRIPT_DYNAMIC_TASK_LIMIT) return NULL;
+    ScriptDynamicTask *block = budget_calloc(
+        bridge->budget, SCRIPT_DYNAMIC_TASK_BLOCK, sizeof(*block));
+    if (block == NULL) return NULL;
+    bridge->dynamic_blocks[bridge->dynamic_capacity / SCRIPT_DYNAMIC_TASK_BLOCK]
+        = block;
+    bridge->dynamic_capacity += SCRIPT_DYNAMIC_TASK_BLOCK;
+    return block;
 }
 
 static void dynamic_record_quota_rejection(DomBridge *bridge)
@@ -300,7 +306,7 @@ static int dynamic_prepare_node(JSContext *context, lxb_dom_node_t *node)
     element->already_started = true;
 
     if (has_source_attribute) {
-        ScriptDynamicTask *task = dynamic_free_task(bridge);
+        ScriptDynamicTask *task = js_rt_dynamic_free_task(bridge);
         if (task == NULL) {
             dynamic_record_quota_rejection(bridge);
             return -1;
@@ -336,7 +342,7 @@ static int dynamic_prepare_node(JSContext *context, lxb_dom_node_t *node)
             &bridge->document->content_security_policy, node)) return 1;
 
     ScriptDynamicTask *module_task = module
-        ? dynamic_free_task(bridge) : NULL;
+        ? js_rt_dynamic_free_task(bridge) : NULL;
     if (module && module_task == NULL) {
         dynamic_record_quota_rejection(bridge);
         return -1;

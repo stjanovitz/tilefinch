@@ -18,13 +18,7 @@
 typedef struct {
     char url[NAVIGATION_URL_LIMIT];
     char title[NAVIGATION_TITLE_LIMIT];
-    int scroll_y;
-    int focus_kind;
-    size_t focus_index;
-    /* RAM-only; hibernation/session files deliberately omit these hints. */
-    uint64_t focus_identity;
-    bool basic_view;
-    bool basic_focus_visible;
+    union { PageViewState view; struct { TILEFINCH_PAGE_VIEW_FIELDS; }; };
     bool view_detached;
     int detached_scroll_y;
 } BrowserTabHistoryEntry;

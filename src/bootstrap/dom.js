@@ -401,12 +401,14 @@ const __tilefinchObject = (() => {
       return;
     }
     pendingElementScrolls = new Set([node]);
-    __tilefinchRealmGlobal.__tilefinchScheduleTask(() => {
+    domShared.scheduleElementScroll(() => {
       const pending = pendingElementScrolls;
       pendingElementScrolls = null;
-      for (const target of pending)
+      for (const target of pending) {
         dispatchNodeEvent(target, newEvent("scroll"));
-    }, 0);
+        domShared.scrollEnd(target);
+      }
+    });
   };
   __tilefinchRealmGlobal.__tilefinchTaskRealm = "top";
   let activeTaskKind = "bootstrap",
@@ -1829,6 +1831,7 @@ const __tilefinchObject = (() => {
      stopCryptoScope. They are no globals: a page that could call them
      could fill the reserved slots or end the browser's own work. */
   const domShared = {
+    markPlatformLayer,
     createPrivateSlot,
     reflectString,
     reflectBoolean,
@@ -2345,14 +2348,14 @@ const __tilefinchObject = (() => {
   }
   DOMRectList.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
   __tilefinchRealmGlobal.DOMRectList = DOMRectList;
-  const rectList = (rect, fields = null) => {
+  const rectList = (rect, fields = null, boxes = null) => {
     const list = Object.create(DOMRectList.prototype),
-      count = fields ? (fields.length - 12) / 4 : rect ? 1 : 0;
+      count = boxes ? boxes.length : fields ? (fields.length - 12) / 4 : rect ? 1 : 0;
     for (let i = 0; i < count; i++) {
       const at = 12 + 4 * (count - 1 - i);
       Object.defineProperty(list, i, {
         configurable: true, enumerable: true,
-        value: fields
+        value: boxes ? boxes[i] : fields
           ? new DOMRect(fields[at], fields[at + 1], fields[at + 2], fields[at + 3])
           : rect,
       });
@@ -2361,6 +2364,8 @@ const __tilefinchObject = (() => {
     return list;
   };
   domShared.rectList = rectList;
+  domShared.rangeText = (node, from, to) =>
+    __tilefinchGeometry(node.__handle, undefined, -5, from, to);
   let createLiveCollection;
   /* Lists read from the native DOM, memoized: `memoList(owner, read)`
      returns `read(owner)`'s result, reused for the same owner while the DOM
@@ -6998,6 +7003,8 @@ const __tilefinchObject = (() => {
             acceptsY ? nextTop : 0,
           );
           dispatchNodeEvent(this, newEvent("scroll"));
+          if (this.scrollTop !== startTop || this.scrollLeft !== startLeft)
+            domShared.scrollEnd(this);
         };
       smoothElementScrolls.delete(this);
       if (

@@ -203,19 +203,22 @@ static bool navigation_mutation_is_transient(
 static bool navigation_mutations_are_semantic_only(
     const NavigationSession *session, const ScriptMutationJournal *mutations)
 {
-    /* A required rebuild is never skipped: the flag would stay set, and
-       each later relayout would pause the image preloads again for it. */
-    if (session == NULL || mutations == NULL || mutations->count == 0
-        || session->style_rebuild_required
-        || mutations->overflowed || mutations->resource_rebuild_required
-        || mutations->image_resource_scan_required
-        || mutations->image_resource_refresh_required) {
-        return false;
-    }
+    /* The relayout plan has excluded pending rebuilds and incomplete journals. */
     bool head_checked = false;
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
         if (navigation_mutation_is_transient(mutations, i)) continue;
+        if (record->kind == SCRIPT_MUTATION_ATTRIBUTE
+            && record->node != NULL && node_name_is(record->node, "img")
+            && strcmp(record->attribute, "class") == 0
+            && !record->relational && !record->reuse_seen
+            && !mutations->conservative_resource_scan
+            && !mutations->retirement_unobserved
+            && !session->page.visual_image_publication_pending
+            && !session->page.read_sheet_settle.pending
+            && stylesheet_unused_class_marker(&session->page.stylesheet,
+                   script_mutation_record_tokens(mutations, record),
+                   record->changed_token_count)) continue;
         if (record->kind == SCRIPT_MUTATION_HEAD_SCRIPT) {
             /* A relational record is checked for its own node. */
             if ((!head_checked || record->relational)
@@ -235,9 +238,18 @@ static bool navigation_mutations_are_semantic_only(
     return true;
 }
 
+/* Only within one move. Both chains see the same DOM and the same actual
+   focus state; the two-state probes restore their overrides before return.
+   Never share a result from inside such a probe. */
+typedef struct {
+    lxb_dom_node_t *node;
+    ComputedStyle style;
+    bool ready;
+} NavigationFocusPrefix;
+
 static bool navigation_focus_parent_style(
     const Stylesheet *sheet, lxb_dom_node_t *node, ComputedStyle *parent,
-    bool *has_parent)
+    bool *has_parent, NavigationFocusPrefix *prefix)
 {
     if (sheet == NULL || node == NULL || parent == NULL
         || has_parent == NULL) return false;
@@ -248,8 +260,15 @@ static bool navigation_focus_parent_style(
         if (count == sizeof(ancestors) / sizeof(ancestors[0])) return false;
         ancestors[count++] = at;
     }
-    *parent = (ComputedStyle) {0};
     *has_parent = false;
+    if (prefix != NULL && prefix->ready) {
+        /* Still enforce the original depth limit on the full chain. */
+        while (count && ancestors[count - 1] != prefix->node) count--;
+        if (!count) return false;
+        count--;
+        *parent = prefix->style;
+        *has_parent = true;
+    }
     while (count != 0) {
         *parent = style_for_node(
             sheet, ancestors[--count], *has_parent ? parent : NULL);
@@ -264,6 +283,10 @@ static bool navigation_focus_parent_style(
             || (parent->has_transform && !translation_only)
             || parent->has_filter)
             return false;
+        if (prefix != NULL && ancestors[count] == prefix->node) {
+            prefix->style = *parent;
+            prefix->ready = true;
+        }
         *has_parent = true;
     }
     return true;
@@ -368,7 +391,7 @@ static bool navigation_focus_geometry_unchanged(
         if (parent_of == NULL || parent_of != record->node->parent) {
             parent_of = record->node->parent;
             if (!navigation_focus_parent_style(&session->page.stylesheet,
-                    record->node, &parent, &has_parent)) return false;
+                    record->node, &parent, &has_parent, NULL)) return false;
         }
         ComputedStyle normal, focused;
         StyleFocusPseudoTranslation translation;
@@ -388,18 +411,11 @@ static bool navigation_mutations_are_paint_only_focus(
     bool *border_paint, bool *local)
 {
     if (border_paint != NULL) *border_paint = false;
-    /* As for a semantic-only skip: a required rebuild is never skipped. */
-    if (session == NULL || mutations == NULL || mutations->count == 0
-        || session->style_rebuild_required
-        || mutations->count > NAVIGATION_FOCUS_PAINT_CANDIDATE_LIMIT
-        || mutations->overflowed || mutations->resource_rebuild_required
-        || mutations->image_resource_scan_required
-        || mutations->image_resource_refresh_required
-        || mutations->conservative_resource_scan) return false;
+    if (mutations->count > NAVIGATION_FOCUS_PAINT_CANDIDATE_LIMIT) return false;
     NavigationFocusPaintCandidate candidates[
         NAVIGATION_FOCUS_PAINT_CANDIDATE_LIMIT] = {0};
     lxb_dom_node_t *focused_node = NULL;
-    ComputedStyle focused_style = {0};
+    const ComputedStyle *focused_style = NULL;
     bool has_border_paint = false;
     bool paired = mutations->count == 2 && mutations->records[0].focus_edge
         && mutations->records[1].focus_edge
@@ -412,6 +428,13 @@ static bool navigation_mutations_are_paint_only_focus(
 #ifndef TILEFINCH_NO_TRACE
     paired = paired && getenv("TILEFINCH_DISABLE_PAIRED_FOCUS") == NULL;
 #endif
+    NavigationFocusPrefix prefix;
+    prefix.ready = false;
+    prefix.node = paired && mutations->records[0].node->parent
+                               != mutations->records[1].node->parent
+        ? document_common_ancestor(mutations->records[0].node->parent,
+                                   mutations->records[1].node->parent)
+        : NULL;
     /* The blurred and the focused control are usually siblings in one
        menu: resolve their shared ancestor chain once. */
     const lxb_dom_node_t *parent_of = NULL;
@@ -430,7 +453,7 @@ static bool navigation_mutations_are_paint_only_focus(
         if (!parent_known
              && !navigation_focus_parent_style(
                     &session->page.stylesheet, record->node,
-                    &parent, &has_parent)) return false;
+                    &parent, &has_parent, &prefix)) return false;
         /* The pseudo-aware proof includes the ordinary paint proof. Do not
            repeat its two marker toggles, style queries and dependency scans
            after a non-pseudo refusal (geometry, inherited state, z-order). */
@@ -468,11 +491,20 @@ static bool navigation_mutations_are_paint_only_focus(
             int left, top, right, bottom;
             if (!navigation_focus_paint_candidate(session, &candidates[i], true,
                     &left, &top, &right, &bottom)) return false;
-            has_border_paint = true;
+            /* A colour-only image link can have no painted text at all.
+               Keep inherited-style invalidation, but don't dirty its tiles. */
+            const NavigationFocusPaintCandidate *c = &candidates[i];
+            if (c->runs.complete && c->runs.count == 0
+                && c->normal.background == c->focused.background
+                && c->normal.background_alpha == c->focused.background_alpha
+                && !style_focus_pseudo_changes(&c->translation))
+                candidates[i].paint = false;
+            else
+                has_border_paint = true;
         }
         if (candidates[i].focused_now) {
             focused_node = record->node;
-            focused_style = candidates[i].focused;
+            focused_style = &candidates[i].focused;
         }
     }
     if (has_border_paint) {
@@ -529,23 +561,24 @@ static bool navigation_mutations_are_paint_only_focus(
             layout_reuse_cache_forget_focus_state(
                 session->page.layout_reuse, candidates[i].node);
     }
-    unsigned width = computed_style_outline_width(&focused_style);
-    unsigned line_style = computed_style_outline_style(&focused_style);
-    if (focused_node != NULL && width <= UINT8_MAX && line_style <= UINT8_MAX) {
+    if (focused_style == NULL) return true;
+    unsigned width = computed_style_outline_width(focused_style);
+    unsigned line_style = computed_style_outline_style(focused_style);
+    if (width <= UINT8_MAX && line_style <= UINT8_MAX) {
         bool current_color =
-            (focused_style.outline_state & STYLE_OUTLINE_CURRENT_COLOR) != 0;
+            (focused_style->outline_state & STYLE_OUTLINE_CURRENT_COLOR) != 0;
         session->focus_outline_cache_node = focused_node;
         session->focus_outline_cache_stylesheet_generation =
             session->page.stylesheet.build_generation;
         session->focus_outline_cache_relayout_generation =
             session->incremental_relayouts;
         session->focus_outline_cache_color =
-            current_color ? focused_style.color : focused_style.outline_color;
+            current_color ? focused_style->color : focused_style->outline_color;
         session->focus_outline_cache_offset =
-            computed_style_outline_offset(&focused_style);
+            computed_style_outline_offset(focused_style);
         session->focus_outline_cache_alpha =
             current_color
-              ? focused_style.color_alpha : focused_style.outline_alpha;
+              ? focused_style->color_alpha : focused_style->outline_alpha;
         session->focus_outline_cache_width = (uint8_t) width;
         session->focus_outline_cache_style = (uint8_t) line_style;
         /* Absence is a proved result too. Otherwise the controller repeats

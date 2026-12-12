@@ -13,6 +13,7 @@
 #include "tilefinch/user_agent.h"
 #include "tilefinch/youtube_lite.h"
 #include "tilefinch/youtube_resolver.h"
+#include "tilefinch/browser_policy.h"
 #include "tilefinch/psp_basic_fallback.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_ui_settings.h"
@@ -345,6 +346,115 @@ static bool capture_provisional_present(
 #include "suites/browser_engine_teardown.inc"
 #include "suites/browser_engine_dynamic_map.inc"
 
+static int test_event_completion(void)
+{
+    static const char html[] =
+        "<!doctype html><form id=f><input id=i><button id=b>Submit</button>"
+        "</form><div id=space style='height:2400px'>test</div><p>end</p>"
+        "<script>const log=[];"
+        "document.addEventListener('beforeinput',e=>{"
+        "log.push('input');e.preventDefault();Promise.resolve().then(()=>{"
+        "log.push('edit');document.getElementById('space').style.height='850px';"
+        "window.scrollTo(0,1300)})});"
+        "document.addEventListener('submit',e=>{"
+        "log.push('submit');e.preventDefault();Promise.resolve().then(()=>{"
+        "log.push('sent');window.scrollTo(0,120)})});"
+        "document.addEventListener('replace',()=>{"
+        "document.getElementById('space').innerHTML='<p>new</p>'});</script>";
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    CHECK(browser_config_apply_psp_app_defaults(&config));
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine && browser_engine_commit_html(engine,
+        "https://controls.test/", html, sizeof(html) - 1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    lxb_dom_node_t *input = actionable_find_id(&nav->page.document, "i");
+    lxb_dom_node_t *form = actionable_find_id(&nav->page.document, "f");
+    lxb_dom_node_t *button = actionable_find_id(&nav->page.document, "b");
+    CHECK(input && form && button && navigation_complete_layout_sync(nav));
+    CHECK(viewport_max_scroll_css(&nav->viewport, nav->page.layout.height) > 1300);
+    CHECK(navigation_dispatch_node_input_event(
+        nav, input, "beforeinput", "x", "insertText", ""));
+    CHECK(nav->page.script_result.last_event_cancelled);
+    int maximum = viewport_max_scroll_css(&nav->viewport, nav->page.layout.height);
+    int pending = 0;
+    CHECK(maximum > 120 && maximum < 1300);
+    CHECK(navigation_current(nav)->scroll_y == maximum);
+    CHECK(!script_runtime_consume_scroll(nav->page.runtime, &pending));
+    size_t entries = nav->page.script_result.event_dispatches_entered;
+    CHECK(navigation_dispatch_node_submit_event(nav, form, button));
+    CHECK(nav->page.script_result.last_event_cancelled
+          && nav->page.script_result.event_dispatch_entered
+          && nav->page.script_result.event_dispatches_entered == entries + 1);
+    CHECK(navigation_current(nav)->scroll_y == 120);
+    CHECK(!script_runtime_consume_scroll(nav->page.runtime, &pending));
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "pocSummary=log.join('/')", "<completion>", &result));
+    CHECK(strcmp(result.summary, "input/edit/submit/sent") == 0);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "let exits=0; document.getElementById('b').onclick=e=>{"
+        "e.preventDefault();e.target.requestFullscreen()};"
+        "document.addEventListener('fullscreenchange',()=>{"
+        "if(!document.fullscreenElement){++exits;"
+        "Promise.resolve().then(()=>window.scrollTo(0,70))}})",
+        "<fullscreen-events>", &result));
+    CHECK(navigation_dispatch_node_activation(nav, button)
+          && browser_engine_page_fullscreen_active(engine));
+    CHECK(browser_engine_exit_page_fullscreen(engine)
+          && !browser_engine_page_fullscreen_active(engine));
+    int exit_scroll = navigation_current(nav)->scroll_y;
+    CHECK(navigation_dispatch_node_activation(nav, button)
+          && browser_engine_page_fullscreen_active(engine));
+    CHECK(browser_engine_set_page_visibility(engine, false));
+    browser_engine_suspend_page_presentations(engine);
+    CHECK(!browser_engine_page_fullscreen_active(engine));
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "pocSummary=String(exits)", "<suspended>", &result));
+    CHECK(strcmp(result.summary, "1") == 0);
+    CHECK(browser_engine_set_page_visibility(engine, true));
+    for (int tick = 0; tick < 4; tick++)
+        CHECK(browser_engine_advance_runtime(engine, 16, 4, NULL));
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "pocSummary=String(exits)", "<resumed>", &result));
+    CHECK(strcmp(result.summary, "2") == 0);
+    CHECK(exit_scroll == 70);
+
+    /* A listener returning normally cannot authorize a default action if
+       its mutations could not be published. */
+    script_runtime_test_refuse_next_document_refresh();
+    CHECK(!script_runtime_dispatch_node(
+        nav->page.runtime, button, "replace", &result));
+    CHECK(!result.success && result.last_event_cancelled);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+
+    static const char media[] =
+        "<!doctype html><video id=v></video><div id=old>original</div>"
+        "<script>document.getElementById('v').addEventListener('playing',()=>"
+        "Promise.resolve().then(()=>{document.getElementById('old')"
+        ".innerHTML='<p>changed</p>'}));</script>";
+    engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine && browser_engine_commit_html(engine,
+        "https://controls.test/", media, sizeof(media) - 1, true));
+    nav = browser_engine_navigation(engine);
+    lxb_dom_node_t *video = actionable_find_id(&nav->page.document, "v");
+    CHECK(video != NULL);
+    long handle = script_runtime_node_handle(nav->page.runtime, video);
+    CHECK(handle > 0);
+    script_runtime_test_refuse_next_document_refresh();
+    CHECK(!browser_engine_update_media_state(
+        engine, handle, SCRIPT_MEDIA_STATE_PLAYING, 1, 30));
+    CHECK(!nav->page.loaded && nav->page.layout.count == 0
+          && strstr(nav->last_error, "refresh mutated DOM") != NULL);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 static int test_page_arrow_default_action(void)
 {
     static const char html[] =
@@ -401,6 +511,8 @@ static int test_page_arrow_default_action(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--event-completion-only") == 0)
+        return test_event_completion();
     if (argc == 2 && strcmp(argv[1], "--page-arrows-only") == 0)
         return test_page_arrow_default_action();
     if (argc == 2 && strcmp(argv[1], "--canvas-limits-only") == 0)
@@ -501,6 +613,8 @@ int main(int argc, char **argv)
         return test_empty_native_document();
     if (argc == 2 && strcmp(argv[1], "--media-room-only") == 0)
         return test_media_room_reclaims_page_memory();
+    if (argc == 2 && strcmp(argv[1], "--media-card-only") == 0)
+        return test_declared_media_card_recovery();
     if (argc == 2 && strcmp(argv[1], "--fixed-images-only") == 0)
         return test_fixed_image_publication();
     if (argc == 2 && strcmp(argv[1], "--fixed-image-repaint-only") == 0)
@@ -745,6 +859,7 @@ int main(int argc, char **argv)
         "/tests/fixtures/http-pointer-search", "https://search-journey.test/",
         0, true, "psp", false) == 0);
     CHECK(test_loading_interaction_journey() == 0);
+    CHECK(test_event_completion() == 0);
     CHECK(test_page_arrow_default_action() == 0);
     CHECK(test_dynamic_map_surface() == 0);
     CHECK(test_pointer_transparent_map_layer() == 0);

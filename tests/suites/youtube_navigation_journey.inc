@@ -1461,6 +1461,24 @@ static int test_youtube_filters_and_chapters(void)
         && browser_engine_controller(engine)->focus_kind == CONTROLLER_FOCUS_CONTROL
         && browser_engine_controller(engine)->focus_index == 0
         && navigation_current(nav)->scroll_y == 200);
+    /* A new first option must not steal the user's selection on Back. */
+    static const char before_sort[] =
+        "<select id=s><option value=a>A<option value=b>B</select>";
+    static const char after_sort[] =
+        "<select id=s><option value=b>B<option value=a>A</select>";
+    CHECK(browser_engine_commit_html(engine, "https://select-history.test/order",
+        before_sort, sizeof(before_sort)-1, true));
+    select = test_reader_find_id(lxb_dom_interface_node(nav->page.document.html), "s");
+    char second_choice[] = "01";
+    CHECK(controller_select_history(select, second_choice, 2, true) == 2
+          && browser_engine_commit_html(engine, "https://other-local.test/",
+              "<p>Other page", 13, true)
+          && navigation_back(nav, &local_entry)
+          && browser_engine_commit_history_html(engine, "https://select-history.test/order",
+              after_sort, sizeof(after_sort)-1));
+    select = test_reader_find_id(lxb_dom_interface_node(nav->page.document.html), "s");
+    CHECK(controller_select_history(select, observed, sizeof(observed), false) == 2
+          && !memcmp(observed, "10", 2));
     /* Hydration may insert links and serialize relative hrefs as absolute.
        Back must prefer the resolved destination to an old link ordinal. */
     static const char focus_original[] = "<a href='/first'>First</a>"

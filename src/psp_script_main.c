@@ -875,7 +875,7 @@ static TILEFINCH_OUT_OF_LINE void psp_navigation_present_failure(
         || views->navigation == NULL || interactive == NULL) return;
     /* A load opened in Basic view by default ran without page JavaScript
        and ended without a commit: the site's policy again. */
-    psp_basic_default_abandon(psp_app_basic_default(), browser->profile,
+    browser_basic_default_abandon(psp_app_basic_default(), browser->profile,
                               browser->engine);
     char media_audio_url[NAVIGATION_URL_LIMIT];
     if (browser_engine_take_media_audio_offer(
@@ -884,7 +884,7 @@ static TILEFINCH_OUT_OF_LINE void psp_navigation_present_failure(
            its own scheme decides the request policy (no mixed content). */
         if (!psp_media_open_page_audio(
                 &browser->media, media_audio_url, media_audio_url,
-                browser_engine_page_generation(browser->engine), 0,
+                browser_engine_document_id(browser->engine), 0,
                 TILEFINCH_REQUEST_MODE_NO_CORS,
                 TILEFINCH_CREDENTIALS_INCLUDE, NULL, true, false))
             psp_ui_show_status(&process->presentation.ui,
@@ -961,7 +961,7 @@ static TILEFINCH_OUT_OF_LINE void psp_navigation_present_failure(
         uint8_t actions = psp_basic_fallback_failure_actions(
             browser_profile_basic_fallback_mode(browser->profile), false,
             false,
-            psp_basic_fallback_navigation_reloadable(
+            browser_basic_fallback_navigation_reloadable(
                 browser_engine_last_http_status(browser->engine),
                 psp_ui_internal_url(interactive->lifecycle_retry_url)));
         if (wifi_sign_in) actions |= PSP_UI_FAILURE_WIFI;
@@ -1149,20 +1149,6 @@ void psp_present_heavy_recovery(PspApp *app, const char *loaded_url,
     psp_present_committed_recovery(app, loaded_url, detail, actions, true);
 }
 
-/* The Basic reload's commit, compared as request keys (normalized, without
-   the fragment). A redirect or a different navigation is not presented.
-   Out of line so its two key buffers leave the stack before the caller
-   goes on into Basic view preparation. */
-static TILEFINCH_OUT_OF_LINE bool psp_basic_reload_targets(const char *loaded, const char *wanted)
-{
-    char loaded_key[TILEFINCH_URL_SERIALIZED_LIMIT];
-    char wanted_key[TILEFINCH_URL_SERIALIZED_LIMIT];
-    if (loaded == NULL || wanted == NULL) return false;
-    if (tilefinch_url_request_key(loaded, loaded_key, sizeof(loaded_key))
-        && tilefinch_url_request_key(wanted, wanted_key, sizeof(wanted_key)))
-        return strcmp(loaded_key, wanted_key) == 0;
-    return strcmp(loaded, wanted) == 0;
-}
 
 static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
     PspApp *app, bool *page_dirty)
@@ -1187,7 +1173,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
         (void) browser_engine_set_javascript_enabled(
             engine, browser_profile_javascript_allowed_for_url(
                         profile, loaded_url));
-        if (psp_basic_reload_targets(
+        if (browser_basic_same_request(
                 loaded_url, app->interactive->basic_reload_url)
             && !ui->reader_mode && !ui->basic_mode) {
             app->interactive->blank_reader_recovery_pending = false;
@@ -1218,7 +1204,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
     if (media_card == BROWSER_DECLARED_MEDIA_CARD_DEFERRED) {
         app->interactive->blank_reader_recovery_pending = true;
         app->interactive->blank_reader_recovery_generation =
-            browser_engine_page_generation(engine);
+            browser_engine_document_id(engine);
         return;
     }
     const char *media_card_reason =
@@ -1242,20 +1228,20 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
        slot with a text-only tree that drops its safe GET controls. Manual and
        per-site Reader requests remain explicit and therefore win; the Basic
        view fallback setting decides between switching, asking and leaving
-       the page alone (psp_basic_fallback_*). */
+       the page alone (browser_basic_fallback_*). */
     BrowserBasicFallbackMode fallback =
         browser_profile_basic_fallback_mode(profile);
     BrowserBasicViewRecovery basic_recovery =
-        psp_basic_fallback_consulted(fallback, explicit_request)
+        browser_basic_fallback_consulted(fallback, explicit_request)
             ? browser_engine_prepare_basic_view_recovery(engine, &analysis)
             : BROWSER_BASIC_VIEW_RECOVERY_NONE;
-    switch (psp_basic_fallback_decide(fallback, basic_recovery)) {
-    case PSP_BASIC_FALLBACK_DEFER:
+    switch (browser_basic_fallback_decide(fallback, basic_recovery)) {
+    case BROWSER_BASIC_DECISION_DEFER:
         app->interactive->blank_reader_recovery_pending = true;
         app->interactive->blank_reader_recovery_generation =
-            browser_engine_page_generation(engine);
+            browser_engine_document_id(engine);
         return;
-    case PSP_BASIC_FALLBACK_SWITCH:
+    case BROWSER_BASIC_DECISION_SWITCH:
         app->interactive->blank_reader_recovery_pending = false;
         if (!psp_app_set_basic_view(app, loaded_url, true, page_dirty)) {
             psp_present_blank_reader_unavailable(
@@ -1272,13 +1258,13 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                (int) analysis.extraction_truncated);
 #endif
         return;
-    case PSP_BASIC_FALLBACK_ASK:
+    case BROWSER_BASIC_DECISION_ASK:
         app->interactive->blank_reader_recovery_pending = false;
         /* Once per page: a declined offer is not repeated. */
         if (app->interactive->basic_prompt_generation
-                != browser_engine_page_generation(engine)) {
+                != browser_engine_document_id(engine)) {
             app->interactive->basic_prompt_generation =
-                browser_engine_page_generation(engine);
+                browser_engine_document_id(engine);
             psp_present_committed_recovery(
                 app, loaded_url,
                 analysis.script_shell
@@ -1292,7 +1278,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
 #endif
         }
         return;
-    case PSP_BASIC_FALLBACK_UNAVAILABLE:
+    case BROWSER_BASIC_DECISION_UNAVAILABLE:
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-basic-recovery: available=no prepared=%d "
                "visited=%u nodes=%u bytes=%u forms=%u anchors=%u "
@@ -1306,7 +1292,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                (int) analysis.bounded_out);
 #endif
         break;
-    case PSP_BASIC_FALLBACK_KEEP_PAGE:
+    case BROWSER_BASIC_DECISION_KEEP_PAGE:
     default:
         break;
     }
@@ -1318,7 +1304,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
     if (degraded_recovery_deferred) {
         app->interactive->blank_reader_recovery_pending = true;
         app->interactive->blank_reader_recovery_generation =
-            browser_engine_page_generation(engine);
+            browser_engine_document_id(engine);
     } else {
         app->interactive->blank_reader_recovery_pending = false;
     }
@@ -1405,7 +1391,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
     if (page_dirty != NULL) *page_dirty = true;
 }
 
-/* A commit, through the Basic-by-default state (psp_basic_fallback.h):
+/* A commit, through the Basic-by-default state (browser_policy.h):
    true when it was presented in Basic view by default, or reloaded with
    scripts because Basic view would not keep the page, and the ordinary
    commit handling is skipped. *NOTICE is the notice the commit's status
@@ -1417,7 +1403,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
     BrowserEngine *engine = app->browser->engine;
     BrowserProfile *profile = app->browser->profile;
     PspUiState *ui = &app->process->presentation.ui;
-    PspBasicDefault *state = psp_app_basic_default();
+    BrowserBasicDefault *state = psp_app_basic_default();
     *notice = PSP_UI_COMMIT_NOTICE_NONE;
     ui->basic_default_page = 0u;
     char loaded_entry_buffer[NAVIGATION_URL_LIMIT];
@@ -1426,12 +1412,12 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
     const char *loaded_url = loaded_entry_url == NULL
         ? ui->url : loaded_entry_url;
     bool profile_changed = false;
-    PspBasicDefaultCommit commit = psp_basic_default_commit(
+    BrowserBasicDefaultCommit commit = browser_basic_default_commit(
         state, profile, loaded_url, &profile_changed);
     if (profile_changed)
         psp_profile_store_mark_dirty(&app->browser->profile_store,
                                      psp_time_us(NULL));
-    if (commit != PSP_BASIC_DEFAULT_COMMIT_BASIC) return false;
+    if (commit != BROWSER_BASIC_DEFAULT_COMMIT_BASIC) return false;
     /* The load ran without page JavaScript: later loads follow the site's
        policy again (each navigation start sets it). */
     (void) browser_engine_set_javascript_enabled(
@@ -1439,14 +1425,14 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
                                                            loaded_url));
     /* An explicit Reader request, or the site's "always Reader" choice,
        wins, as it does over the fallback. */
-    if (psp_basic_default_reader_wins(profile, loaded_url, ui->reader_mode))
+    if (browser_basic_default_reader_wins(profile, loaded_url, ui->reader_mode))
         return false;
     app->interactive->blank_reader_recovery_pending = false;
     ReaderDocumentAnalysis analysis = {0};
     bool prepared = ui->basic_mode
         || browser_engine_prepare_basic_view(engine, &analysis);
     bool presentable = ui->basic_mode
-        || (prepared && psp_basic_default_presentable(state, profile,
+        || (prepared && browser_basic_default_presentable(state, profile,
                                                        loaded_url, &analysis));
     bool shown = presentable
         && (ui->basic_mode
@@ -1464,7 +1450,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
            shell, a redirect to another site), or is unavailable: the site
            loads with its scripts, and keeps the "Load without scripts?"
            offer. A page that was the reason is remembered in the profile. */
-        if (psp_basic_default_keep_full_page(state, profile, loaded_url,
+        if (browser_basic_default_keep_full_page(state, profile, loaded_url,
                                              prepared && !presentable))
             psp_profile_store_mark_dirty(&app->browser->profile_store,
                                          psp_time_us(NULL));
@@ -1478,7 +1464,8 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
     ui->basic_default_page = 1u;
     /* X and O only the first time for the site this session: a later page
        loads fast and a press meant for it must not start the full page. */
-    *notice = psp_basic_default_presented(state, loaded_url)
+    *notice = browser_basic_default_presented(state, loaded_url,
+                                              browser_engine_document_id(engine))
         ? PSP_UI_COMMIT_NOTICE_BASIC_DEFAULT
         : PSP_UI_COMMIT_NOTICE_BASIC_DEFAULT_PASSIVE;
     return true;
@@ -1507,7 +1494,7 @@ static TILEFINCH_OUT_OF_LINE void psp_retry_deferred_blank_reader(
     if (app == NULL || app->interactive == NULL
         || !app->interactive->blank_reader_recovery_pending) return;
     (void) psp_engine_views_refresh(app->views, app->browser->engine);
-    if (browser_engine_page_generation(app->browser->engine)
+    if (browser_engine_document_id(app->browser->engine)
             != app->interactive->blank_reader_recovery_generation) {
         app->interactive->blank_reader_recovery_pending = false;
         return;
@@ -1534,13 +1521,11 @@ static TILEFINCH_OUT_OF_LINE void psp_retry_deferred_blank_reader(
 static TILEFINCH_OUT_OF_LINE bool psp_deferred_image_after_present(
     PspApp *app, bool render_job_pending, bool input_active)
 {
-    NavigationSession *navigation = app == NULL || app->browser == NULL
-        ? NULL : browser_engine_navigation(app->browser->engine);
     /* Readiness is local: there must be a committed page with a shell on
        screen. Whether this frame has room for the unit is the declared
        frame-pump policy's decision. */
     if (app == NULL || app->browser == NULL || app->process == NULL
-        || navigation == NULL || !navigation->page.loaded
+        || !browser_engine_page_loaded(app->browser->engine)
         || browser_engine_render_shell(app->browser->engine) == NULL
         || psp_ui_screen_is_native_surface(
                app->process->presentation.ui.screen)
@@ -1584,10 +1569,9 @@ static TILEFINCH_OUT_OF_LINE bool psp_schedule_page_render_work(
         || frame == NULL || render_job_pending == NULL
         || render_job_last_progress_us == NULL) return false;
     BrowserEngine *engine = app->browser->engine;
-    NavigationSession *navigation = browser_engine_navigation(engine);
     bool available = engine != NULL
         && !browser_engine_navigation_pending(engine)
-        && navigation != NULL && navigation->page.loaded
+        && browser_engine_page_loaded(engine)
         && browser_engine_render_shell(engine) != NULL
         && !psp_ui_screen_is_native_surface(
                app->process->presentation.ui.screen);
@@ -1658,9 +1642,8 @@ static TILEFINCH_OUT_OF_LINE void psp_reconcile_page_render_before_raster(
         || render_job_last_progress_us == NULL
         || !*render_job_pending) return;
     BrowserEngine *engine = app->browser->engine;
-    NavigationSession *navigation = browser_engine_navigation(engine);
     if (engine != NULL && !browser_engine_navigation_pending(engine)
-        && navigation != NULL && navigation->page.loaded
+        && browser_engine_page_loaded(engine)
         && browser_engine_render_shell(engine) != NULL
         && !psp_ui_screen_is_native_surface(
                app->process->presentation.ui.screen)) {
@@ -1924,9 +1907,9 @@ psp_advance_page_runtime_with_reader_recovery(
            fails or is retired later (memory, a refused frame step) is
            examined once more for this navigation. */
         const BrowserEngine *engine = app->browser->engine;
-        uint64_t generation = browser_engine_page_generation(engine);
+        uint64_t generation = browser_engine_document_id(engine);
         const PspUiState *ui = &app->process->presentation.ui;
-        if (psp_basic_fallback_recheck(
+        if (browser_basic_fallback_recheck(
                 browser_profile_basic_fallback_mode(app->browser->profile),
                 ui->basic_mode || ui->reader_mode,
                 app->interactive->blank_reader_recovery_pending, runtime_ok,
@@ -2102,7 +2085,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_update_page_gamepad(
         && !browser_engine_navigation_pending(app->browser->engine)
         && !(visual_changed && !ui->page_fullscreen)
         && browser_engine_page_gamepad_available(app->browser->engine);
-    uint64_t generation = browser_engine_page_generation(app->browser->engine);
+    uint64_t generation = browser_engine_document_id(app->browser->engine);
     TilefinchGamepadCaptureEvent event = page_requested
         ? tilefinch_gamepad_capture_request(
               capture, page_available, generation)
@@ -2231,7 +2214,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_storage_and_site_intent(
         process->presentation.ui.compiled_scripts_kib = 0;
         /* Resumption blobs are credentials, not an independent hidden
            cache. The user's cache-clear operation erases both stores. */
-        (void) fetch_tls_session_store_clear();
+        bool tickets_cleared = fetch_tls_session_store_clear();
         BrowserSessionPersistenceStatus status =
             process->persistent_site_data_available
                 ? browser_session_persistence_remove(
@@ -2239,7 +2222,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_storage_and_site_intent(
                 : BROWSER_SESSION_PERSISTENCE_OK;
         psp_ui_show_status(
             &process->presentation.ui,
-            status == BROWSER_SESSION_PERSISTENCE_OK
+            tickets_cleared && status == BROWSER_SESSION_PERSISTENCE_OK
                 ? "HTTP CACHES CLEARED"
                 : "CACHE FILE COULD NOT BE REMOVED",
             240);
@@ -2649,18 +2632,6 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_media_frame(
 static TILEFINCH_HOT_BOUNDARY unsigned psp_loop_render_job(
     PspLoop *loop, PspAppFrameState *frame);
 static TILEFINCH_HOT_BOUNDARY void psp_loop_track_recovery(PspLoop *loop);
-static TILEFINCH_OUT_OF_LINE void psp_loop_recovery_moved(
-    PspLoop *loop, uint64_t generation, int entry_scroll, bool changed,
-    uint64_t recovery_now_us);
-/* A dirty record still for two seconds, and 30 since the last save. */
-static inline bool psp_recovery_save_due(const PspRecoveryTracker *recovery,
-                                         uint64_t now_us)
-{
-    return recovery->dirty
-        && now_us - recovery->last_change_us >= UINT64_C(2000000)
-        && (recovery->last_save_us == 0
-            || now_us - recovery->last_save_us >= UINT64_C(30000000));
-}
 
 /* Only when their check says so, in frame order. */
 static TILEFINCH_OUT_OF_LINE void psp_loop_start_boot_navigation(
@@ -2865,12 +2836,8 @@ static TILEFINCH_HOT_BOUNDARY PspInteractiveResult psp_app_run_interactive(
 
     loop->blocker_navigation_baseline =
         startup_blocked_requests;
-    interactive->recovery = (PspRecoveryTracker) {
-        .observed_generation = browser_engine_page_generation(browser->engine),
-        .last_change_us = (uint64_t) sceKernelGetSystemTimeWide()
-    };
-    (void) browser_engine_current_entry(
-        browser->engine, NULL, 0u, &interactive->recovery.observed_scroll);
+    browser_recovery_observe(&interactive->recovery, browser->engine,
+                             (uint64_t) sceKernelGetSystemTimeWide());
     /* Automated PPSSPP smoke runs use the normal report and cleanup
        paths without requiring controller injection to leave the app. */
     if (process->config.exit_after_report != 0)
@@ -2931,13 +2898,13 @@ static TILEFINCH_HOT_BOUNDARY PspInteractiveResult psp_app_run_interactive(
        navigation gets: no declared media card until a memory recheck.
        Queue that pass for the first runtime turn, where the deferred
        recovery retry runs it and keeps asking while it defers. */
-    if (psp_basic_fallback_boot_page_examined(
+    if (browser_basic_fallback_boot_page_examined(
             loaded && !initial_error_page
                 && browser_engine_page_loaded(browser->engine),
             native_home_boot, psp_ui_internal_url(startup_url))) {
         interactive->blank_reader_recovery_pending = true;
         interactive->blank_reader_recovery_generation =
-            browser_engine_page_generation(browser->engine);
+            browser_engine_document_id(browser->engine);
     }
     while (!psp_exit_plan_requested(&interactive->exit)
            && !psp_home_exit_pending()) {
@@ -4028,7 +3995,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_loop_serve_lifecycle(
                     browser->tabs, process->storage.tab_session,
                     process->storage.tab_hibernation);
             bool recovery_saved =
-                psp_recovery_record_current(
+                browser_recovery_record_current(
                     browser->profile, process->storage.recovery, browser->engine);
             bool profile_saved =
                 psp_profile_store_flush(&browser->profile_store);
@@ -4602,18 +4569,10 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_finish_navigation(
             psp_profile_record_current(
                 browser->profile, &browser->profile_store,
                 browser->engine, frame->ui_sample_us);
-            if (psp_recovery_record_current(
-                browser->profile, process->storage.recovery,
-                browser->engine)) {
-                (void) browser_engine_current_entry(
-                    browser->engine, NULL, 0u,
-                    &interactive->recovery.observed_scroll);
-                interactive->recovery.observed_generation =
-                    browser_engine_page_generation(browser->engine);
-                interactive->recovery.last_change_us =
-                    (uint64_t) sceKernelGetSystemTimeWide();
-                interactive->recovery.dirty = false;
-            }
+            if (browser_recovery_record_current(
+                    browser->profile, process->storage.recovery, browser->engine))
+                browser_recovery_observe(&interactive->recovery, browser->engine,
+                                         (uint64_t) sceKernelGetSystemTimeWide());
         }
         char ready_status[PSP_UI_STATUS_CAPACITY];
         ReaderDocumentAnalysis analysis;
@@ -4894,63 +4853,11 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_pump_offline_download(
             240);
 }
 
-/* The recovery record follows the page and its scroll position, saved
-   once they have been still for two seconds and at most every 30. Each
-   frame reads only the generation and scroll; the URL is copied and
-   classified (psp_loop_recovery_moved) only when one of them moved or a
-   save is due. */
 static TILEFINCH_HOT_BOUNDARY void psp_loop_track_recovery(PspLoop *loop)
 {
-    PspRecoveryTracker *const recovery = &loop->app.interactive->recovery;
-    int entry_scroll = 0;
-    if (!browser_engine_current_entry(
-            loop->app.browser->engine, NULL, 0u, &entry_scroll)) return;
-    uint64_t generation =
-        browser_engine_page_generation(loop->app.browser->engine);
-    uint64_t recovery_now_us =
-        (uint64_t) sceKernelGetSystemTimeWide();
-    bool changed = generation != recovery->observed_generation
-        || entry_scroll != recovery->observed_scroll;
-    if (!changed && !psp_recovery_save_due(recovery, recovery_now_us))
-        return;
-    psp_loop_recovery_moved(loop, generation, entry_scroll, changed,
-                            recovery_now_us);
-}
-
-/* The page moved, or a save is due: copy and classify the URL. An
-   internal page is never recorded, so its generation and scroll are
-   simply observed, and any dirty state dropped: the next external page
-   is a new load (the page generation only grows), which marks the record
-   dirty again with a fresh timer, as before. */
-static TILEFINCH_OUT_OF_LINE void psp_loop_recovery_moved(
-    PspLoop *loop, uint64_t generation, int entry_scroll, bool changed,
-    uint64_t recovery_now_us)
-{
-    PspProcessResources *const process = loop->app.process;
-    PspBrowserResources *const browser = loop->app.browser;
-    PspRecoveryTracker *const recovery = &loop->app.interactive->recovery;
-    char entry_url[NAVIGATION_URL_LIMIT];
-    if (!browser_engine_current_entry(
-            browser->engine, entry_url, sizeof(entry_url), NULL)) return;
-    if (psp_ui_internal_url(entry_url)) {
-        recovery->observed_generation = generation;
-        recovery->observed_scroll = entry_scroll;
-        recovery->dirty = false;
-        return;
-    }
-    if (changed) {
-        recovery->dirty = true;
-        recovery->observed_generation = generation;
-        recovery->observed_scroll = entry_scroll;
-        recovery->last_change_us = recovery_now_us;
-    }
-    if (psp_recovery_save_due(recovery, recovery_now_us)
-        && psp_recovery_record_current(
-               browser->profile, process->storage.recovery, browser->engine)) {
-        recovery->last_change_us = recovery_now_us;
-        recovery->last_save_us = recovery_now_us;
-        recovery->dirty = false;
-    }
+    (void) browser_recovery_poll(&loop->app.interactive->recovery,
+        loop->app.browser->profile, loop->app.process->storage.recovery,
+        loop->app.browser->engine, (uint64_t) sceKernelGetSystemTimeWide());
 }
 
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
@@ -5041,23 +4948,21 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_media_frame(
     PspEngineViews *const engine_views = loop->app.views;
     MEDIA_SWDEC_CPU_BEGIN(MEDIA_SWDEC_CPU_ROUTE);
     char current_url[NAVIGATION_URL_LIMIT];
-    bool has_current_entry = browser_engine_current_entry(
-        browser->engine, current_url, sizeof(current_url), NULL);
+    uint64_t document_id = browser_engine_document_entry(
+        browser->engine, current_url, sizeof(current_url));
     /* Watch documents no longer autoplay: the thumbnail is the sole
        authored native-player target. The validation-only autoplay knob
        must therefore perform that activation explicitly instead of
        waiting for document route reconciliation to open media. Shipping
        configuration strips this knob before the interactive loop. */
     if (process->config.validation_media_play != 0
-        && has_current_entry
+        && document_id
         && browser->media.source[0] == '\0') {
         (void) psp_media_open_provider_route(
-            &browser->media, current_url,
-            browser_engine_page_generation(browser->engine));
+            &browser->media, current_url, document_id);
     }
     psp_media_prepare_route(
-        &browser->media, has_current_entry ? current_url : NULL,
-        browser_engine_page_generation(browser->engine));
+        &browser->media, document_id ? current_url : NULL, document_id);
     /* A visible player replaces the page as the visible surface, however
        it was opened (Cross on a card, page script, route). Stop the page's
        optional network work before the player's resolver asks for a
@@ -5216,10 +5121,11 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_apply_media_request(
 {
     PspBrowserResources *const browser = loop->app.browser;
     char dom_url[NAVIGATION_URL_LIMIT];
-    bool has_dom_entry = browser_engine_current_entry(
-        browser->engine, dom_url, sizeof(dom_url), NULL);
-    uint64_t dom_generation = browser_engine_page_generation(browser->engine);
+    uint64_t dom_generation = browser_engine_document_entry(
+        browser->engine, dom_url, sizeof(dom_url));
+    if (!dom_generation) return;
     bool same_page_media = browser->media.page_source
+        && browser->media.generation == dom_generation
         && browser->media.page_audio
                == dom_media_request->audio_only
         && browser->media.page_media_node_handle
@@ -5233,8 +5139,7 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_apply_media_request(
         MediaDiscoveryKind kind = media_discovery_reference_kind(
             dom_media_request->source,
             strlen(dom_media_request->source));
-        same_page_media = has_dom_entry
-            && (dom_media_request->audio_only
+        same_page_media = (dom_media_request->audio_only
                 ? kind != MEDIA_DISCOVERY_HLS
                   && psp_media_open_page_audio(
                       &browser->media, dom_media_request->source,
@@ -5889,7 +5794,7 @@ static TILEFINCH_COLD_PATH PspShutdownReport psp_browser_close(
             browser->tabs, process->storage.tab_session,
             process->storage.tab_hibernation);
     if (capture_exit_document)
-        (void) psp_recovery_record_current(
+        (void) browser_recovery_record_current(
             browser->profile, process->storage.recovery, browser->engine);
     if (media_resume_changed)
         psp_profile_store_mark_dirty(
@@ -7122,10 +7027,11 @@ report:
             psp_tabs_unread_notice(browser.profile, browser.tabs);
         if (unread_notice != NULL)
             psp_ui_show_status(&process.presentation.ui, unread_notice, 360);
-        const NavigationEntry *media_entry = navigation_current(engine_views.navigation);
+        char media_url[NAVIGATION_URL_LIMIT];
+        uint64_t document_id = browser_engine_document_entry(
+            browser.engine, media_url, sizeof(media_url));
         psp_media_prepare_route(
-            &browser.media, media_entry == NULL ? NULL : media_entry->url,
-            engine_views.navigation->generation);
+            &browser.media, document_id ? media_url : NULL, document_id);
         psp_boot_resume_download(browser.profile, &browser.offline_store,
                                   &process.presentation.ui);
         if (youtube_login_notice != NULL)

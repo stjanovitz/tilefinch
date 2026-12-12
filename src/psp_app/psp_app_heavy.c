@@ -4,7 +4,7 @@
 #include <string.h>
 
 #include "tilefinch/content_blocker.h"
-#include "tilefinch/psp_heavy_notice.h"
+#include "tilefinch/browser_heavy_notice.h"
 #include "tilefinch/platform.h"
 
 /*
@@ -167,7 +167,7 @@ bool psp_app_heavy_poll(PspApp *app)
     PspUiState *ui = &app->process->presentation.ui;
     BrowserEngine *engine = app->browser->engine;
     if (browser_engine_navigation_pending(engine)) return false;
-    uint64_t generation = browser_engine_page_generation(engine);
+    uint64_t generation = browser_engine_document_id(engine);
     /* An offer left unanswered (it ran out, or the reader went on to
        another page) is not shown for its site again this session. */
     psp_scripts_off_session_settle(
@@ -200,9 +200,9 @@ bool psp_app_heavy_poll(PspApp *app)
         && ui->screen == PSP_UI_SCREEN_PAGE) {
         interactive->scripts_off_offer_checked = true;
         /* Under Automatic the site opens in Basic view by default
-           instead (psp_basic_default_*). */
+           instead (browser_basic_default_*). */
         if (!interactive->script_memory_noted
-            && psp_basic_default_scripts_off_offer_allowed(
+            && browser_basic_default_scripts_off_offer_allowed(
                    browser_profile_basic_fallback_mode(profile),
                    psp_app_basic_default(), profile, ui->url)
             && psp_scripts_off_session_due(
@@ -241,7 +241,7 @@ bool psp_app_heavy_poll(PspApp *app)
     if (ui->screen != PSP_UI_SCREEN_PAGE
         && ui->screen != PSP_UI_SCREEN_HEAVY_OFFER) return false;
     uint64_t now_us = tilefinch_platform_monotonic_time_us();
-    PspHeavyNoticeInput input = {
+    BrowserHeavyNoticeInput input = {
         .offer_shown = interactive->heavy_offer_shown,
         .status_shown = interactive->heavy_status_shown,
         .low_memory_shown = interactive->heavy_low_memory_shown,
@@ -253,7 +253,7 @@ bool psp_app_heavy_poll(PspApp *app)
             ui->toast_kind == PSP_UI_TOAST_SCRIPTS_OFF_OFFER
             && ui->toast_frames != 0,
     };
-    if (psp_heavy_notice_done(&input)) return false;
+    if (browser_heavy_notice_done(&input)) return false;
     if (interactive->heavy_measure_countdown != 0) {
         interactive->heavy_measure_countdown--;
         return false;
@@ -294,13 +294,13 @@ bool psp_app_heavy_poll(PspApp *app)
         == SCRIPT_HEAVY_POLICY_RUN;
     char line[96];
     char site[CONTENT_BLOCKER_HOST_LIMIT];
-    switch (psp_heavy_notice_next(&input, &state,
+    switch (browser_heavy_notice_next(&input, &state,
                                   frames_known ? &frames : NULL)) {
-        case PSP_HEAVY_NOTICE_RUN_SILENTLY:
+        case BROWSER_HEAVY_NOTICE_RUN_SILENTLY:
             interactive->heavy_offer_shown = true;
             (void) browser_engine_answer_heavy_page(engine, true);
             return false;
-        case PSP_HEAVY_NOTICE_OFFER:
+        case BROWSER_HEAVY_NOTICE_OFFER:
             interactive->heavy_offer_shown = true;
             snprintf(interactive->heavy_offer_url,
                      sizeof(interactive->heavy_offer_url), "%s", ui->url);
@@ -308,24 +308,24 @@ bool psp_app_heavy_poll(PspApp *app)
                 ui, heavy_site_key(ui->url, site) ? site : ui->url,
                 state.script_bytes, state.estimate_ms);
             return true;
-        case PSP_HEAVY_NOTICE_OVER_REFUSE:
-        case PSP_HEAVY_NOTICE_OVER_REPLACES_OFFER:
+        case BROWSER_HEAVY_NOTICE_OVER_REFUSE:
+        case BROWSER_HEAVY_NOTICE_OVER_REPLACES_OFFER:
             interactive->heavy_offer_shown = true;
             (void) browser_engine_answer_heavy_page(engine, false);
             heavy_show_over(app, &state);
             return true;
-        case PSP_HEAVY_NOTICE_OVER:
+        case BROWSER_HEAVY_NOTICE_OVER:
             interactive->heavy_offer_shown = true;
             heavy_show_over(app, &state);
             return true;
-        case PSP_HEAVY_NOTICE_SETTING_REFUSED:
+        case BROWSER_HEAVY_NOTICE_SETTING_REFUSED:
             /* Heavy pages: Basic view refused the big scripts by itself. */
             interactive->heavy_offer_shown = true;
             psp_ui_show_status(ui, "LARGE APP NOT STARTED (HEAVY PAGES "
                                    "SETTING)",
                                PSP_HEAVY_STATUS_FRAMES);
             return true;
-        case PSP_HEAVY_NOTICE_FRAME_OFFER:
+        case BROWSER_HEAVY_NOTICE_FRAME_OFFER:
             /* The frame's own site and its held scripts' size; the page's
                bytes and estimate are not the frame's. */
             interactive->heavy_frame_offer_shown = true;
@@ -333,7 +333,7 @@ bool psp_app_heavy_poll(PspApp *app)
                 ui, heavy_site_key(frames.url, site) ? site : frames.url,
                 frames.waiting_bytes);
             return true;
-        case PSP_HEAVY_NOTICE_SCRIPTS_STATUS:
+        case BROWSER_HEAVY_NOTICE_SCRIPTS_STATUS:
             interactive->heavy_status_shown = true;
             heavy_format_status(line, sizeof(line), &state,
                                 state.page_class == SCRIPT_HEAVY_CLASS_SHELL
@@ -341,13 +341,13 @@ bool psp_app_heavy_poll(PspApp *app)
             psp_ui_show_heavy_scripts_status(ui, line,
                                              PSP_HEAVY_STATUS_FRAMES);
             return true;
-        case PSP_HEAVY_NOTICE_LOW_MEMORY:
+        case BROWSER_HEAVY_NOTICE_LOW_MEMORY:
             interactive->heavy_low_memory_shown = true;
             psp_ui_show_heavy_scripts_status(
                 ui, "PAGE SCRIPTS ARE RUNNING LOW ON MEMORY",
                 PSP_HEAVY_STATUS_FRAMES);
             return true;
-        case PSP_HEAVY_NOTICE_NONE:
+        case BROWSER_HEAVY_NOTICE_NONE:
         default:
             return false;
     }

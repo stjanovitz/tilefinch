@@ -518,8 +518,7 @@ bool psp_boot_config_load(
     if (psp_boot_config_load_one(config, path, warning, warning_context)
         == BOOT_CONFIG_LOADED) return true;
     char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
-    int written = snprintf(backup, sizeof(backup), "%s.bak", path);
-    return written > 0 && (size_t) written < sizeof(backup)
+    return tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))
         && psp_boot_config_load_one(
                config, backup, warning, warning_context)
                == BOOT_CONFIG_LOADED;
@@ -607,10 +606,8 @@ bool psp_boot_config_write_overrides(
     if (config == NULL || path == NULL || keys == 0u) return false;
     char temporary[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
     char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
-    int written = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (written <= 0 || (size_t) written >= sizeof(temporary)) return false;
-    written = snprintf(backup, sizeof(backup), "%s.bak", path);
-    if (written <= 0 || (size_t) written >= sizeof(backup)) return false;
+    if (!tilefinch_platform_transaction_paths(
+            path, temporary, backup, sizeof(temporary))) return false;
 
     /* Start from what the loader reads (psp_boot_config_load): the file,
        else its backup. One that is not there, or that the loader rejects,
@@ -1098,11 +1095,8 @@ PspBootConfigMigration psp_boot_config_migrate_file_kb(const char *path)
 
     char temporary[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
     char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
-    written = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
-    if (written <= 0 || (size_t) written >= sizeof(temporary))
-        return PSP_BOOT_CONFIG_MIGRATION_FAILED;
-    written = snprintf(backup, sizeof(backup), "%s.bak", path);
-    if (written <= 0 || (size_t) written >= sizeof(backup))
+    if (!tilefinch_platform_transaction_paths(
+            path, temporary, backup, sizeof(temporary)))
         return PSP_BOOT_CONFIG_MIGRATION_FAILED;
     FILE *out = fopen(temporary, "wb");
     if (out == NULL) return PSP_BOOT_CONFIG_MIGRATION_FAILED;

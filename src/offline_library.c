@@ -888,7 +888,7 @@ static bool offline_library_load_with_staged(
                 ".app-html.tmp", ".app-pack.tmp", ".app-icon.tmp",
                 ".video.part", ".video.mp4", ".audio.part", ".audio.mp4",
                 ".video.identity",
-                ".file.part", ".file.meta", ".file.meta.tmp"
+                ".file.part", ".file.meta", ".file.meta.tmp", ".file.meta.old"
             };
             bool recognized = false;
             for (size_t at = 0; at < sizeof(owned) / sizeof(owned[0]); at++)
@@ -2780,7 +2780,7 @@ bool offline_library_remove(OfflineLibrary *library, uint32_t id)
         ".app.html", ".app.pack", ".app.icon",
         ".app-html.tmp", ".app-pack.tmp", ".app-icon.tmp",
         ".video.mp4", ".audio.mp4", ".video.identity",
-        ".video.part", ".audio.part", ".file.part", ".file.meta", ".file.meta.tmp"
+        ".video.part", ".audio.part", ".file.part", ".file.meta", ".file.meta.tmp", ".file.meta.old"
     };
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     for (size_t at = 0; at < sizeof(suffixes) / sizeof(suffixes[0]); at++)

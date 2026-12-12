@@ -9049,15 +9049,13 @@ int main(void) {
             "browser_engine_prepare_focused_provider_media_thumbnail(",
             frontend)
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_THUMBNAIL", frontend)
-        self.assertIn("observed_focus_index", internal)
-        self.assertIn("observed_focus_kind", internal)
+        # test_cooperative_site_adapter_navigation covers target observation
+        # in suites/browser_engine_adapters.inc, including same-index repair.
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_DWELL", frontend)
         self.assertIn("youtube_resolve_job_pump(", frontend)
         self.assertIn("youtube_resolve_job_cancel(", frontend)
         self.assertNotIn("media_http_", frontend)
         self.assertNotIn("googlevideo", frontend.lower())
-        self.assertIn("observed_focus_moves", frontend)
-        self.assertIn("psp_youtube_focused_video_id(", frontend)
         self.assertIn(
             "psp_media_open_provider_route_prepared(", actions)
         self.assertIn("prepared_resolver_job = *prepared_resolver_job", session)
@@ -9337,7 +9335,7 @@ int main(void) {
             + (ROOT / "src/psp_app/psp_app_activation.c").read_text(
                 encoding="utf-8"))
         handoff = actions[
-            actions.index("bool opened = entry_url != NULL"):
+            actions.index("bool opened = document_id != 0"):
             actions.index("action->prefer_native_media = false;")]
         opened = handoff[handoff.index("if (opened) {"):]
         self.assertIn("browser_engine_hold_page_network(", opened)
@@ -10025,7 +10023,7 @@ int main(void) {
             main.index("#ifdef TILEFINCH_PSP_VALIDATION_LOG", main.index(
                 "psp_schedule_page_render_work("))]
         self.assertIn("!browser_engine_navigation_pending(engine)", helper)
-        self.assertIn("navigation->page.loaded", helper)
+        self.assertIn("browser_engine_page_loaded(engine)", helper)
         self.assertIn("browser_engine_render_shell(engine) != NULL", helper)
         self.assertIn("!psp_ui_screen_is_native_surface(", helper)
         self.assertIn("browser_engine_cancel_render_job(engine)", helper)
@@ -10040,7 +10038,7 @@ int main(void) {
         self.assertIn(
             "browser_engine_render_shell(app->browser->engine) == NULL",
             deferred)
-        self.assertIn("!navigation->page.loaded", deferred)
+        self.assertIn("!browser_engine_page_loaded(app->browser->engine)", deferred)
         self.assertIn("psp_ui_screen_is_native_surface(", deferred)
 
         raster_guard = main[
@@ -10050,7 +10048,7 @@ int main(void) {
                 "psp_reconcile_page_render_before_raster("))]
         self.assertIn("!*render_job_pending", raster_guard)
         self.assertIn("browser_engine_navigation_pending(engine)", raster_guard)
-        self.assertIn("navigation->page.loaded", raster_guard)
+        self.assertIn("browser_engine_page_loaded(engine)", raster_guard)
         self.assertIn("browser_engine_render_shell(engine) != NULL", raster_guard)
         self.assertIn("psp_ui_screen_is_native_surface(", raster_guard)
         self.assertIn("browser_engine_cancel_render_job(engine)", raster_guard)
@@ -10394,11 +10392,11 @@ int main(void) {
             "browser_engine_prepare_blank_reader_recovery")
         self.assertLess(basic_prepare, reader_prepare)
         # The Basic view fallback setting decides between switching, asking
-        # and keeping the page (psp_basic_fallback_*); the switch presents
+        # and keeping the page (browser_basic_fallback_*); the switch presents
         # through one activation helper.
-        self.assertIn("psp_basic_fallback_decide", blank_recovery)
-        self.assertIn("PSP_BASIC_FALLBACK_SWITCH", blank_recovery)
-        self.assertIn("PSP_BASIC_FALLBACK_ASK", blank_recovery)
+        self.assertIn("browser_basic_fallback_decide", blank_recovery)
+        self.assertIn("BROWSER_BASIC_DECISION_SWITCH", blank_recovery)
+        self.assertIn("BROWSER_BASIC_DECISION_ASK", blank_recovery)
         self.assertIn("psp_app_set_basic_view(app, loaded_url, true",
                       blank_recovery)
         page = (ROOT / "src/psp_app/psp_app_page.c").read_text(

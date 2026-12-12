@@ -767,10 +767,7 @@ bool layout_block_grid_section(LayoutContext *context,
             grid_resolve_item_placement(
                 context, node, style, &item->style);
             if (item->style.out_of_flow || item->style.fixed_position) {
-                if (item->style.out_of_flow
-                    && !item->style.fixed_position) {
-                    grid_positioned_children++;
-                }
+                grid_positioned_children++;
                 continue;
             }
             grid_children++;
@@ -1932,14 +1929,15 @@ bool layout_block_grid_section(LayoutContext *context,
                     int inline_free = assigned_cell_width - item_box->width
                         - aligned.margin.left - aligned.margin.right;
                     if (inline_auto_margin) {
-                        /* The block pass already consumed any margin space
-                           that fits its assigned width. Position from the
-                           area origin, rather than adding the offset twice. */
-                        int target = child_x + aligned.margin.left;
-                        if (inline_free > 0 && item->style.margin_left_auto)
-                            target += item->style.margin_right_auto
-                                ? inline_free / 2 : inline_free;
-                        dx = target - item_box->x;
+                        /* Only distribute the extra room beyond the block's
+                           assigned width. Rebuilding x from the area origin
+                           would undo relative offsets and transforms. */
+                        if (inline_free > 0 && item->style.margin_left_auto) {
+                            int used = inline_free - (assigned_cell_width - grid_child_width);
+                            if (used < 0) used = 0;
+                            dx = item->style.margin_right_auto
+                                ? inline_free / 2 - used / 2 : inline_free - used;
+                        }
                     } else if (inline_free > 0) {
                         /* start/end and the start fallback of stretch and
                            baseline follow the grid's inline direction. */
@@ -1950,10 +1948,8 @@ bool layout_block_grid_section(LayoutContext *context,
                         }
                     }
                     if (definite_cell_height) {
-                        int block_free =
-                            assigned_cell_height - item_box->height;
-                        if (block_auto_margin)
-                            block_free -= aligned.margin.top + aligned.margin.bottom;
+                        int block_free = assigned_cell_height - item_box->height
+                            - aligned.margin.top - aligned.margin.bottom;
                         if (block_free > 0) {
                             if (item_alignment == ALIGN_CENTER) {
                                 dy = block_free / 2;
@@ -1981,9 +1977,7 @@ bool layout_block_grid_section(LayoutContext *context,
                             .row = grid_row,
                             .span = item_placement.row_span,
                             .offset = item_box->y - row_top,
-                            .height = item_box->height
-                                + (block_auto_margin || item_placement.row_span == 1
-                                   ? aligned.margin.top + aligned.margin.bottom : 0),
+                            .height = item_box->height + aligned.margin.top + aligned.margin.bottom,
                             .center = item_alignment == ALIGN_CENTER
                         };
                     }
@@ -2350,9 +2344,27 @@ bool layout_block_grid_section(LayoutContext *context,
                                       positioned_item)) {
                 grid_resolve_item_placement(
                     context, node, style, &positioned_item->style);
-                if (!positioned_item->style.out_of_flow
-                    || positioned_item->style.fixed_position
+                if ((!positioned_item->style.out_of_flow
+                     && !positioned_item->style.fixed_position)
                     || positioned_item->anonymous_text) {
+                    continue;
+                }
+                /* Grid lines constrain only descendants whose containing
+                   block is this grid. Fixed children use the inherited
+                   viewport or transform, just as in ordinary block flow. */
+                if (positioned_item->style.fixed_position || descendant_positioned_box->node != node) {
+                    size_t start = context->layout->count;
+                    int bottom = grid_content_top;
+                    if (!layout_block(context, positioned_item->node,
+                            &positioned_item->parent_style, content_x, grid_content_top,
+                            content_width, child_containing_height, false,
+                            descendant_positioned_box, &bottom)
+                        || !layout_record_positioned_item_paint(context, &paint_scan,
+                                positioned_item, start)) {
+                        budget_free(context->layout->budget, row_tables);
+                        flex_order_plan_destroy(grid_order);
+                        return false;
+                    }
                     continue;
                 }
                 int area_x = content_x - style->padding.left;

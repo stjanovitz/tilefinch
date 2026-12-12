@@ -224,6 +224,9 @@ authoritative layout. Before the old graph is destroyed, the candidate also
 prepares its controller and tile shell. The final adoption only moves state
 that is already owned, so it cannot allocate.
 
+Bind [delayed work](engineering/STREAMING_NAVIGATION.md#delayed-work) to its
+document, not the latest navigation attempt.
+
 Reader presentation rides the same transaction: after admitted scripts
 settle, one bounded content-shape pass classifies the page and installs a
 hidden semantic extraction beside the untouched raw DOM, and Reader CSS
@@ -424,15 +427,13 @@ mutator. A page can own three kinds of realm; the last row is the
 |---|---|---|---|
 | same-origin nested frame | 16 contexts per parent runtime | a QuickJS context sharing the parent's heap and `Budget` | direct object access, as the platform requires |
 | dedicated Web Worker | 4 contexts per page runtime | its own context and global; structured clone across the boundary | messages queued as platform tasks |
-| loaded child document (`<iframe>` navigation) | 4 per page | its own `ScriptRuntime`, document, and image set | a generation-tagged, sequence-numbered message queue pumped by the owner |
+| loaded child document (`<iframe>` navigation) | 4 per page | its own document and images; a separate runtime for scripts | a generation-tagged, sequence-numbered message queue pumped by the owner |
 | shared worker | none: `SharedWorker` is a constructor shell that creates no realm | — | — (construction throws `NotSupportedError`) |
 
-A Web Worker is concurrency in the page's programming model, not in the
-engine: its messages cross a structured-clone boundary and run as tasks of
-the single event loop. A loaded child document is its own document, shown in
-its parent only as an opaque pixel snapshot, so the parent never reads the
-child's DOM. A same-origin frame's WindowProxy and realm are created only
-when script reads them, so frames no script touches cost no realm.
+Worker messages cross a structured-clone boundary and run on the same
+event loop. The parent's same-origin frame API creates contexts on demand.
+A [loaded child](engineering/JS_RUNTIME.md#loaded-child-documents) can run
+scripts while hidden; its parent displays an opaque snapshot, not its DOM.
 `SharedWorker` exists only so feature detection sees a current browser
 ([shared workers](engineering/JS_RUNTIME.md#shared-workers)).
 
@@ -724,9 +725,9 @@ visual line order, and logical-to-visual glyph sidecars that painting, links,
 controls, focus, and find all share
 ([Bidirectional page text](TEXT_BIDI.md)).
 
-Simple focus changes recolor a ring reserved in retained paint instead of
-laying the page out, within a fixed number of slots and with layer order and
-geometry fixed; anything else falls back to authoritative layout
+Simple focus changes can update a reserved ring or recolor existing text.
+If the browser cannot prove that geometry and layer order stay fixed, it
+lays out the page again
 ([retained focus paint](engineering/STYLE_INVALIDATION.md#retained-focus-paint)).
 
 Web content and native chrome are separate layers. The browser frame stays
@@ -1010,6 +1011,7 @@ document under its original URL. Precompiled scripts never replace their
 source as the authority, and there are no Service Workers, background
 execution, or offline-only authorization bypass
 ([Offline library](OFFLINE_LIBRARY.md)).
+
 
 The updater uses a stable launcher and A/B browser slots. A compact binary
 manifest signs the release sequence, exact file sizes, and digests, and the

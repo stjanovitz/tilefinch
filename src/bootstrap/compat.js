@@ -243,8 +243,8 @@
     };
   }
   const storageKinds = new WeakMap(),
-    storageFallback = [new Map(), new Map()],
     storageAvailable = globalThis.__tilefinchStorageAvailable(),
+    storageFallback = storageAvailable ? null : [new Map(), new Map()],
     storageLength = globalThis.__tilefinchStorageLength,
     storageKey = globalThis.__tilefinchStorageKey,
     storageGet = globalThis.__tilefinchStorageGet,
@@ -323,72 +323,75 @@
     writable: true,
     value: Storage,
   });
+  /* The traps operate on their target. Only the target and proxy carry
+     a storage kind; both stores can share the same handler. */
+  const storageHandler = {
+    get(storage, property, receiver) {
+      if (
+        typeof property !== "string" ||
+        Reflect.has(storage, property)
+      )
+        return Reflect.get(storage, property, receiver);
+      const value = storage.getItem(property);
+      return value === null ? undefined : value;
+    },
+    set(storage, property, value, receiver) {
+      if (
+        typeof property !== "string" ||
+        Reflect.has(storage, property)
+      )
+        return Reflect.set(storage, property, value, receiver);
+      storage.setItem(property, value);
+      return true;
+    },
+    deleteProperty(storage, property) {
+      if (
+        typeof property !== "string" ||
+        Reflect.has(storage, property)
+      )
+        return Reflect.deleteProperty(storage, property);
+      storage.removeItem(property);
+      return true;
+    },
+    defineProperty(storage, property, descriptor) {
+      if (
+        typeof property !== "string" ||
+        Reflect.has(storage, property)
+      )
+        return Reflect.defineProperty(storage, property, descriptor);
+      if ("get" in descriptor || "set" in descriptor)
+        return false;
+      storage.setItem(property, descriptor.value);
+      return true;
+    },
+    ownKeys(storage) {
+      const keys = Reflect.ownKeys(storage);
+      for (let index = 0; index < storage.length; index++) {
+        const key = storage.key(index);
+        if (key !== null && !keys.includes(key)) keys.push(key);
+      }
+      return keys;
+    },
+    getOwnPropertyDescriptor(storage, property) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(
+        storage,
+        property,
+      );
+      if (descriptor || typeof property !== "string") return descriptor;
+      const value = storage.getItem(property);
+      return value === null
+        ? undefined
+        : {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+          };
+    },
+  };
   function makeStorage(local) {
     const target = new Storage(local, storageKinds),
-      proxy = new Proxy(target, {
-      get(storage, property, receiver) {
-        if (
-          typeof property !== "string" ||
-          Reflect.has(storage, property)
-        )
-          return Reflect.get(storage, property, receiver);
-        const value = storage.getItem(property);
-        return value === null ? undefined : value;
-      },
-      set(storage, property, value, receiver) {
-        if (
-          typeof property !== "string" ||
-          Reflect.has(storage, property)
-        )
-          return Reflect.set(storage, property, value, receiver);
-        storage.setItem(property, value);
-        return true;
-      },
-      deleteProperty(storage, property) {
-        if (
-          typeof property !== "string" ||
-          Reflect.has(storage, property)
-        )
-          return Reflect.deleteProperty(storage, property);
-        storage.removeItem(property);
-        return true;
-      },
-      defineProperty(storage, property, descriptor) {
-        if (
-          typeof property !== "string" ||
-          Reflect.has(storage, property)
-        )
-          return Reflect.defineProperty(storage, property, descriptor);
-        if ("get" in descriptor || "set" in descriptor)
-          return false;
-        storage.setItem(property, descriptor.value);
-        return true;
-      },
-      ownKeys(storage) {
-        const keys = Reflect.ownKeys(storage);
-        for (let index = 0; index < storage.length; index++) {
-          const key = storage.key(index);
-          if (key !== null && !keys.includes(key)) keys.push(key);
-        }
-        return keys;
-      },
-      getOwnPropertyDescriptor(storage, property) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(
-          storage,
-          property,
-        );
-        if (descriptor || typeof property !== "string") return descriptor;
-        const value = storage.getItem(property);
-        return value === null
-          ? undefined
-          : {
-              configurable: true,
-              enumerable: true,
-              writable: true,
-              value,
-            };
-      },
-      });
+      proxy = new Proxy(target, storageHandler);
     storageKinds.set(proxy, !!local);
     return proxy;
   }
@@ -923,6 +926,9 @@
       super(type, options);
       this.oldState = String(options.oldState || "closed");
       this.newState = String(options.newState || "closed");
+      trustedDefineProperty(this, "source", {
+        __proto__: null, configurable: true, enumerable: true, value: options.source ?? null,
+      });
     }
   };
   globalThis.ProgressEvent = class ProgressEvent extends Event {
@@ -1549,6 +1555,15 @@
   HTMLElement.prototype.focus = focusElement;
   HTMLElement.prototype.blur = blurElement;
   Object.defineProperties(HTMLDialogElement.prototype, {
+    closedBy: {
+      configurable: true, enumerable: true,
+      get() {
+        const token = this.getAttribute("closedby")?.toLowerCase();
+        return token === "any" || token === "none" || token === "closerequest"
+          ? token : this.hasAttribute("data-tilefinch-modal") ? "closerequest" : "none";
+      },
+      set(value) { this.setAttribute("closedby", value); },
+    },
     open: {
       get() {
         return this.hasAttribute("open");
@@ -1719,6 +1734,10 @@
     )
       return null;
     const type = String(target.type || "text").toLowerCase();
+    if ((target instanceof HTMLButtonElement || type === "button") &&
+        (target.hasAttribute("popovertarget") || target.hasAttribute("commandfor")) &&
+        (type === "button" || (!target.form && !target.hasAttribute("type"))))
+      return {kind: "invoker", target};
     if (type === "reset")
       return { kind: "reset", target, changed: false, states: [] };
     if (native && target instanceof HTMLInputElement && type === "range") {
@@ -1757,6 +1776,10 @@
   };
   globalThis.__tilefinchFinishControlDefault = (state, accepted) => {
     if (!state) return false;
+    if (state.kind === "invoker") {
+      if (accepted && !state.target.disabled) invokeTarget(state.target);
+      return true;
+    }
     if (!accepted) {
       if (state.kind === "select") {
         /* Only the options the default moved: each write invalidates the
@@ -1794,7 +1817,7 @@
         : this.setAttribute("popover", String(value));
     },
   }, "popover"));
-  const setPopoverState = (target, open) => {
+  const setPopoverState = (target, open, source = null) => {
     if (!target.hasAttribute("popover"))
       throw new DOMException("Element is not a popover", "NotSupportedError");
     const current = target.hasAttribute("data-tilefinch-popover-open");
@@ -1804,6 +1827,7 @@
       before = trustedEvent(
         browserEvent(ToggleEventInterface, "beforetoggle", {
           cancelable: open,
+          source,
           oldState,
           newState,
         }),
@@ -1813,7 +1837,7 @@
     else target.removeAttribute("data-tilefinch-popover-open");
     dispatchNode(target,
       trustedEvent(
-        browserEvent(ToggleEventInterface, "toggle", { oldState, newState }),
+        browserEvent(ToggleEventInterface, "toggle", { oldState, newState, source }),
       ),
     );
     return open;
@@ -1830,6 +1854,82 @@
         ? !this.hasAttribute("data-tilefinch-popover-open")
         : !!force;
     return setPopoverState(this, open);
+  };
+  // Resolve ID references at activation, within the invoker's own tree.
+  const targetProperty = attribute => {
+    let assigned;
+    return {
+      enumerable: true, configurable: true,
+      get() {
+        const id = this.getAttribute(attribute), root = this.getRootNode();
+        if (id) return root.getElementById?.(id) ?? null;
+        const element = id === "" && assigned && trustedWeakMapGet(assigned, this);
+        return element && element.getRootNode() === root ? element : null;
+      },
+      set(element) {
+        if (element != null && !(element instanceof Element)) throw new TypeError("Element required");
+        assigned ||= new TrustedWeakMap();
+        if (element == null) {
+          trustedWeakMapDelete(assigned, this);
+          this.removeAttribute(attribute);
+        } else {
+          trustedWeakMapSet(assigned, this, element);
+          this.setAttribute(attribute, "");
+        }
+      },
+    };
+  };
+  const popoverProps = {
+    popoverTargetElement: targetProperty("popovertarget"),
+    popoverTargetAction: {
+      configurable: true, enumerable: true,
+      get() {
+        const action = this.getAttribute("popovertargetaction")?.toLowerCase();
+        return action === "show" || action === "hide" ? action : "toggle";
+      },
+      set(value) { this.setAttribute("popovertargetaction", value); },
+    },
+  };
+  Object.defineProperties(HTMLInputElement.prototype, popoverProps);
+  Object.defineProperties(HTMLButtonElement.prototype, popoverProps);
+  Object.defineProperties(HTMLButtonElement.prototype, {
+    commandForElement: targetProperty("commandfor"),
+    command: {
+      configurable: true, enumerable: true,
+      get() {
+        const value = this.getAttribute("command") || "";
+        if (value.startsWith("--")) return value;
+        return /^(show-modal|request-close|close|(show|hide|toggle)-popover)$/i.test(value)
+          ? value.toLowerCase() : "";
+      },
+      set(value) { this.setAttribute("command", value); },
+    },
+  });
+  const invokeTarget = button => {
+    const commandTarget = button instanceof HTMLButtonElement && button.commandForElement,
+      target = commandTarget || button.popoverTargetElement;
+    if (!target?.isConnected || !button.isConnected || target === button) return;
+    let action = button.popoverTargetAction;
+    if (commandTarget) {
+      const command = button.command;
+      if (!command) return;
+      const event = browserEvent(EventInterface, "command", {cancelable:true, composed:true});
+      trustedDefineProperty(event, "command", {__proto__: null, value: command});
+      trustedDefineProperty(event, "source", {__proto__: null, value: button});
+      if (!dispatchNode(target, trustedEvent(event)) || !target.isConnected) return;
+      if (command.startsWith("--")) return;
+      if (!command.endsWith("-popover")) {
+        if (!(target instanceof HTMLDialogElement)) return;
+        if (command === "show-modal" && !target.open) target.showModal();
+        else if (command === "close") closeDialog(target, button.value);
+        else if (command === "request-close") target.requestClose(button.value);
+        return;
+      }
+      action = command.slice(0, -8);
+    }
+    if (target.hasAttribute("popover"))
+      setPopoverState(target, action === "show" || (action === "toggle" &&
+        !target.hasAttribute("data-tilefinch-popover-open")), button);
   };
   let readDOMException;
   globalThis.DOMException = DOMException = class DOMException extends Error {
@@ -1906,582 +2006,639 @@
     Object.defineProperty(DOMException.prototype, name, { value: code });
   }
   {
-    const { Array, DOMRect, Element, document } = globalThis;
+    const { Array, DOMRect, Element, document } = globalThis,
+      rangeTag = Symbol.toStringTag;
     /* Past the limit the oldest ranges stop following mutations (their
        boundaries keep their last values) instead of a new one throwing. */
-    const liveRanges = [],
-      liveRangeLimit = 4096,
-      liveRangeDrop = 256,
-      indexOf = Function.call.bind(Array.prototype.indexOf),
+    const indexOf = Function.call.bind(Array.prototype.indexOf),
       push = Function.call.bind(Array.prototype.push),
       domPosition = Function.call.bind(Node.prototype.compareDocumentPosition),
       contains = Function.call.bind(Node.prototype.contains),
       has = Function.call.bind(Set.prototype.has),
       add = Function.call.bind(Set.prototype.add);
-    const visitRanges = (visit) => {
-      let kept = 0;
-      for (let i = 0; i < liveRanges.length; i++) {
-        const points = trustedWeakRefDeref(liveRanges[i]);
-        if (!points) continue;
-        liveRanges[kept++] = liveRanges[i];
-        if (visit) {
-          visit(points.start);
-          visit(points.end);
-        }
-      }
-      liveRanges.length = kept;
-      if (!kept)
-        domShared.rangeMutation = domShared.rangeSplit =
-          domShared.rangeMerge = domShared.rangeReplace = null;
-    };
-    /* textContent and innerHTML are about to replace every child of
-       `parent`: a boundary inside one moves to (parent, 0), without the
-       child lists MutationObservers need. */
-    const replaceRanges = (parent) => {
-      let last, inside;
-      visitRanges((point) => {
-        if (point.node !== parent) {
-          /* Boundaries share nodes: ask the DOM once per node. */
-          if (point.node !== last)
-            inside = contains(parent, last = point.node);
-          if (!inside) return;
-          point.node = parent;
-        }
-        point.offset = 0;
-      });
-    };
-    const adjustRanges = (target, type, added, removed, previous, next,
-                          oldValue, offset, count, length) => {
-      if (type === "characterData") {
-        count ??= oldValue?.length ?? 0;
-        length ??= target.data.length;
-        visitRanges((point) => {
-          if (point.node !== target || point.offset <= offset) return;
-          point.offset = point.offset <= offset + count
-            ? offset : point.offset + length - count;
-        });
-      } else if (type === "childList" && (added.length || removed.length)) {
-        let index, removedSet;
-        const mutationIndex = () => {
-          if (index !== undefined) return index;
-          const children = target.childNodes;
-          index = added.length ? indexOf(children, added[0]) : -1;
-          if (index < 0) {
-            index = next ? indexOf(children, next) : -1;
-            if (index < 0 && previous) index = indexOf(children, previous) + 1;
-            /* A move can already have reinserted the removed node in the
-               final list. Recover its removal position without that node. */
-            if (!added.length && removed.length === 1 && index > 0) {
-              const moved = indexOf(children, removed[0]);
-              if (moved >= 0 && moved < index) index--;
-            }
+    // Keep the mutation machinery and interface off pages with no ranges.
+    // Capture built-ins above, while the realm still owns the originals.
+    const markRange = domShared.markPlatformLayer;
+    delete domShared.markPlatformLayer;
+    let rangeInterface;
+    const loadRange = () => {
+      if (rangeInterface) return rangeInterface;
+      const liveRanges = [], liveRangeLimit = 4096, liveRangeDrop = 256;
+      const visitRanges = (visit) => {
+        let kept = 0;
+        for (let i = 0; i < liveRanges.length; i++) {
+          const points = trustedWeakRefDeref(liveRanges[i]);
+          if (!points) continue;
+          liveRanges[kept++] = liveRanges[i];
+          if (visit) {
+            visit(points.start);
+            visit(points.end);
           }
-          if (index < 0) index = 0;
-          return index;
-        };
-        let last, lastRemoved;
-        const wasRemoved = (node) => node === last ? lastRemoved
-          : (lastRemoved = removedFrom(last = node));
-        const removedFrom = (node) => {
-          if (removed.length === 1) return contains(removed[0], node);
-          if (!removedSet) {
-            removedSet = new Set();
-            for (let i = 0; i < removed.length; i++)
-              add(removedSet, removed[i]);
-          }
-          for (let at = node, depth = 0; at && depth < ancestorLimit;
-               at = at.parentNode, depth++)
-            if (has(removedSet, at)) return true;
-          return false;
-        };
-        visitRanges((point) => {
-          if (point.node !== target) {
-            if (removed.length && wasRemoved(point.node)) {
-              point.node = target;
-              point.offset = mutationIndex();
-            }
-          } else if (point.offset > 0) {
-            const at = mutationIndex();
-            if (point.offset > at) {
-              point.offset = Math.max(at, point.offset - removed.length);
-              if (point.offset > at) point.offset += added.length;
-            }
-          }
-        });
-      }
-    };
-    const splitRanges = (node, offset, tail, parent) => {
-      const index = indexOf(parent.childNodes, tail);
-      visitRanges((point) => {
-        if (point.node === node && point.offset > offset) {
-          point.node = tail;
-          point.offset -= offset;
-        } else if (point.node === parent && point.offset === index) {
-          point.offset++;
         }
-      });
-    };
-    const mergeRanges = (node, previous, offset, parent) => {
-      let index;
-      visitRanges((point) => {
-        if (point.node === node) {
-          point.node = previous;
-          point.offset += offset;
-        } else if (point.node === parent &&
-            point.offset === (index ??= indexOf(parent.childNodes, node))) {
-          point.node = previous;
-          point.offset = offset;
-        }
-      });
-    };
-    const nodeExtent = (node) => isCharacterDataNode(node)
-      ? node.data.length : node?.childNodes?.length || 0;
-    const boundedOffset = (node, value) => {
-      value = Number(value);
-      if (
-        !node ||
-        !Number.isInteger(value) ||
-        value < 0 ||
-        value > nodeExtent(node)
-      )
-        throw new DOMException("Invalid range offset", "IndexSizeError");
-      return value;
-    };
-    const ancestor = (left, right) => {
-      const seen = new Set();
-      for (
-        let at = left, steps = 0;
-        at && steps < ancestorLimit;
-        at = at.parentNode, steps++
-      )
-        seen.add(at);
-      for (
-        let at = right, steps = 0;
-        at && steps < ancestorLimit;
-        at = at.parentNode, steps++
-      )
-        if (seen.has(at)) return at;
-      return document;
-    };
-    /* Whether boundary point (node, offset) is after (other, otherOffset), or
-       in another tree (a range across trees collapses as if it were). */
-    const boundaryAfter = (node, offset, other, otherOffset) =>
-      node !== other &&
-        node.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_DISCONNECTED
-        ? true
-        : compareBoundaryPoints(node, offset, other, otherOffset) > 0;
-    const isTextNode = (node) =>
-      node?.nodeType === Node.TEXT_NODE ||
-      node?.nodeType === Node.CDATA_SECTION_NODE;
-    /* The next node in tree order after `node` and its descendants. */
-    const followingNode = (node) => {
-      for (let at = node, steps = 0; at && steps < ancestorLimit; steps++) {
-        if (at.nextSibling) return at.nextSibling;
-        at = at.parentNode;
-      }
-      return null;
-    };
-    /* DOM's boundary-point comparison: -1 before, 0 equal, 1 after. */
-    const compareBoundaryPoints = (node, offset, otherNode, otherOffset) => {
-      if (node === otherNode)
-        return offset === otherOffset ? 0 : offset < otherOffset ? -1 : 1;
-      const position = node.compareDocumentPosition(otherNode);
-      if (position & Node.DOCUMENT_POSITION_PRECEDING)
-        return -compareBoundaryPoints(otherNode, otherOffset, node, offset);
-      if (position & Node.DOCUMENT_POSITION_CONTAINED_BY) {
-        let child = otherNode;
-        for (let steps = 0; child && child.parentNode !== node &&
-             steps < ancestorLimit; steps++)
-          child = child.parentNode;
-        const index = Array.prototype.indexOf.call(node.childNodes, child);
-        return index < offset ? 1 : -1;
-      }
-      return -1;
-    };
-    /* The DOM standard's "extract" and "clone the contents" of a range.
-       Partially contained ancestors are cloned shallowly and filled from a
-       subrange; contained children are moved (or deep-cloned). chatgpt.com's
-       streaming renderer extracts ranges that start and end in different
-       elements to commit an answer's final text. */
-    const isCharacterDataNode = (node) =>
-        node?.nodeType === Node.TEXT_NODE ||
-        node?.nodeType === Node.CDATA_SECTION_NODE ||
-        node?.nodeType === Node.COMMENT_NODE ||
-        node?.nodeType === Node.PROCESSING_INSTRUCTION_NODE,
-      rangeNodeLength = (node) =>
-        isCharacterDataNode(node) ? node.data.length : node.childNodes.length,
-      inclusiveAncestor = (ancestorNode, node) =>
-        ancestorNode === node || !!ancestorNode?.contains?.(node),
-      rangeContents = (range, extract, depth) => {
-        if (depth > ancestorLimit)
-          throw new DOMException("Range is too deeply nested",
-                                 "NotSupportedError");
-        const start = range.startContainer, startOffset = range.startOffset,
-          end = range.endContainer, endOffset = range.endOffset,
-          owner = start.ownerDocument || document,
-          fragment = owner.createDocumentFragment();
-        if (range.collapsed) return fragment;
-        if (start === end && isCharacterDataNode(start)) {
-          const clone = start.cloneNode(false);
-          clone.data = start.data.substring(startOffset, endOffset);
-          fragment.appendChild(clone);
-          if (extract) start.deleteData(startOffset, endOffset - startOffset);
-          return fragment;
-        }
-        let common = start;
-        for (let steps = 0; !inclusiveAncestor(common, end); steps++) {
-          if (!common.parentNode || steps > ancestorLimit)
-            throw new DOMException("Range has no common ancestor",
-                                   "NotSupportedError");
-          common = common.parentNode;
-        }
-        const children = [...common.childNodes];
-        const firstPartial = inclusiveAncestor(start, end) ? null
-          : children.find((child) => inclusiveAncestor(child, start)) || null;
-        const lastPartial = inclusiveAncestor(end, start) ? null
-          : children.find((child) => inclusiveAncestor(child, end)) || null;
-        const contained = children.filter((child, index) =>
-          compareBoundaryPoints(common, index, start, startOffset) >= 0 &&
-          compareBoundaryPoints(common, index + 1, end, endOffset) <= 0 &&
-          child !== firstPartial && child !== lastPartial);
-        if (contained.some((child) => child.nodeType === Node.DOCUMENT_TYPE_NODE))
-          throw new DOMException("Range contains a doctype",
-                                 "HierarchyRequestError");
-        let newNode = start, newOffset = startOffset;
-        if (extract && !inclusiveAncestor(start, end)) {
-          let reference = start;
-          for (let steps = 0; reference.parentNode &&
-               !inclusiveAncestor(reference.parentNode, end) &&
-               steps < ancestorLimit; steps++)
-            reference = reference.parentNode;
-          newNode = reference.parentNode;
-          newOffset = Array.prototype.indexOf.call(newNode.childNodes,
-                                                   reference) + 1;
-        }
-        if (extract) {
-          range.setStart(newNode, newOffset);
-          range.setEnd(newNode, newOffset);
-        }
-        const partial = (child, fromStart) => {
-          if (isCharacterDataNode(child)) {
-            const clone = child.cloneNode(false);
-            if (fromStart) {
-              clone.data = start.data.substring(startOffset);
-              if (extract)
-                start.deleteData(startOffset, start.data.length - startOffset);
-            } else {
-              clone.data = end.data.substring(0, endOffset);
-              if (extract) end.deleteData(0, endOffset);
-            }
-            fragment.appendChild(clone);
-            return;
-          }
-          const clone = child.cloneNode(false), sub = new Range();
-          fragment.appendChild(clone);
-          if (fromStart) {
-            sub.setStart(start, startOffset);
-            sub.setEnd(child, rangeNodeLength(child));
-          } else {
-            sub.setStart(child, 0);
-            sub.setEnd(end, endOffset);
-          }
-          clone.appendChild(rangeContents(sub, extract, depth + 1));
-        };
-        if (firstPartial) partial(firstPartial, true);
-        for (const child of contained)
-          fragment.appendChild(extract ? child : child.cloneNode(true));
-        if (lastPartial) partial(lastPartial, false);
-        return fragment;
+        liveRanges.length = kept;
+        if (!kept)
+          domShared.rangeMutation = domShared.rangeSplit =
+            domShared.rangeMerge = domShared.rangeReplace = null;
       };
-    const Range = domShared.Range = __tilefinchRealmGlobal.Range = class Range {
-      #points;
-      constructor() {
-        if (liveRanges.length >= liveRangeLimit) visitRanges(null);
-        if (liveRanges.length >= liveRangeLimit) {
-          const kept = liveRanges.length - liveRangeDrop;
-          for (let i = 0; i < kept; i++)
-            liveRanges[i] = liveRanges[i + liveRangeDrop];
-          liveRanges.length = kept;
+      /* textContent and innerHTML are about to replace every child of
+         `parent`: a boundary inside one moves to (parent, 0), without the
+         child lists MutationObservers need. */
+      const replaceRanges = (parent) => {
+        let last, inside;
+        visitRanges((point) => {
+          if (point.node !== parent) {
+            /* Boundaries share nodes: ask the DOM once per node. */
+            if (point.node !== last)
+              inside = contains(parent, last = point.node);
+            if (!inside) return;
+            point.node = parent;
+          }
+          point.offset = 0;
+        });
+      };
+      const adjustRanges = (target, type, added, removed, previous, next,
+                            oldValue, offset, count, length) => {
+        if (type === "characterData") {
+          count ??= oldValue?.length ?? 0;
+          length ??= target.data.length;
+          visitRanges((point) => {
+            if (point.node !== target || point.offset <= offset) return;
+            point.offset = point.offset <= offset + count
+              ? offset : point.offset + length - count;
+          });
+        } else if (type === "childList" && (added.length || removed.length)) {
+          let index, removedSet;
+          const mutationIndex = () => {
+            if (index !== undefined) return index;
+            const children = target.childNodes;
+            index = added.length ? indexOf(children, added[0]) : -1;
+            if (index < 0) {
+              index = next ? indexOf(children, next) : -1;
+              if (index < 0 && previous) index = indexOf(children, previous) + 1;
+              /* A move can already have reinserted the removed node in the
+                 final list. Recover its removal position without that node. */
+              if (!added.length && removed.length === 1 && index > 0) {
+                const moved = indexOf(children, removed[0]);
+                if (moved >= 0 && moved < index) index--;
+              }
+            }
+            if (index < 0) index = 0;
+            return index;
+          };
+          let last, lastRemoved;
+          const wasRemoved = (node) => node === last ? lastRemoved
+            : (lastRemoved = removedFrom(last = node));
+          const removedFrom = (node) => {
+            if (removed.length === 1) return contains(removed[0], node);
+            if (!removedSet) {
+              removedSet = new Set();
+              for (let i = 0; i < removed.length; i++)
+                add(removedSet, removed[i]);
+            }
+            for (let at = node, depth = 0; at && depth < ancestorLimit;
+                 at = at.parentNode, depth++)
+              if (has(removedSet, at)) return true;
+            return false;
+          };
+          visitRanges((point) => {
+            if (point.node !== target) {
+              if (removed.length && wasRemoved(point.node)) {
+                point.node = target;
+                point.offset = mutationIndex();
+              }
+            } else if (point.offset > 0) {
+              const at = mutationIndex();
+              if (point.offset > at) {
+                point.offset = Math.max(at, point.offset - removed.length);
+                if (point.offset > at) point.offset += added.length;
+              }
+            }
+          });
         }
-        this.#points = {
-          start: { node: document, offset: 0 },
-          end: { node: document, offset: 0 },
-        };
-        push(liveRanges, new TrustedWeakRef(this.#points));
-        domShared.rangeMutation = adjustRanges;
-        domShared.rangeSplit = splitRanges;
-        domShared.rangeMerge = mergeRanges;
-        domShared.rangeReplace = replaceRanges;
-      }
-      get startContainer() { return this.#points.start.node; }
-      get startOffset() { return this.#points.start.offset; }
-      get endContainer() { return this.#points.end.node; }
-      get endOffset() { return this.#points.end.offset; }
-      #setStart(node, offset) {
-        this.#points.start.node = node;
-        this.#points.start.offset = offset;
-      }
-      #setEnd(node, offset) {
-        this.#points.end.node = node;
-        this.#points.end.offset = offset;
-      }
-      get collapsed() {
-        return (
-          this.startContainer === this.endContainer &&
-          this.startOffset === this.endOffset
-        );
-      }
-      get commonAncestorContainer() {
-        return ancestor(this.startContainer, this.endContainer);
-      }
-      /* A start after the end (or in another tree) collapses the range to
-         it, and an end before the start likewise. */
-      setStart(node, offset) {
-        offset = boundedOffset(node, offset);
-        this.#setStart(node, offset);
-        if (boundaryAfter(node, offset, this.endContainer, this.endOffset)) {
-          this.#setEnd(node, offset);
-        }
-      }
-      setEnd(node, offset) {
-        offset = boundedOffset(node, offset);
-        this.#setEnd(node, offset);
-        if (boundaryAfter(this.startContainer, this.startOffset, node, offset)) {
-          this.#setStart(node, offset);
-        }
-      }
-      setStartBefore(node) {
-        this.setStart(
-          node.parentNode,
-          Array.prototype.indexOf.call(node.parentNode.childNodes, node),
-        );
-      }
-      setStartAfter(node) {
-        this.setStart(
-          node.parentNode,
-          Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
-        );
-      }
-      setEndBefore(node) {
-        this.setEnd(
-          node.parentNode,
-          Array.prototype.indexOf.call(node.parentNode.childNodes, node),
-        );
-      }
-      setEndAfter(node) {
-        this.setEnd(
-          node.parentNode,
-          Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
-        );
-      }
-      collapse(toStart = false) {
-        if (toStart) {
-          this.#setEnd(this.startContainer, this.startOffset);
-        } else {
-          this.#setStart(this.endContainer, this.endOffset);
-        }
-      }
-      selectNodeContents(node) {
-        this.#setStart(node, 0);
-        this.#setEnd(node, nodeExtent(node));
-      }
-      cloneRange() {
-        const copy = new Range();
-        copy.#setStart(this.startContainer, this.startOffset);
-        copy.#setEnd(this.endContainer, this.endOffset);
-        return copy;
-      }
-      extractContents() {
-        return rangeContents(this, true, 0);
-      }
-      deleteContents() {
-        rangeContents(this, true, 0);
-      }
-      cloneContents() {
-        return rangeContents(this, false, 0);
-      }
-      /* DOM Parsing: parse with the start node (or its parent element) as
-         the fragment parser's context, <body> for none or <html>. Unlike
-         innerHTML, the scripts stay unstarted and script-inserted, so they
-         run, under CSP, once the fragment is connected. Reddit's bundles
-         build markup this way. */
-      createContextualFragment(markup) {
-        markup = String(markup);
-        const node = this.startContainer,
-          type = node?.nodeType,
-          owner =
-            type === Node.DOCUMENT_NODE ? node : node?.ownerDocument || document;
-        let element =
-          type === Node.ELEMENT_NODE
-            ? node
-            : type === Node.TEXT_NODE ||
-                type === Node.CDATA_SECTION_NODE ||
-                type === Node.COMMENT_NODE
-              ? node.parentElement
-              : null,
-          name = String(element?.localName || "").toLowerCase();
+      };
+      const splitRanges = (node, offset, tail, parent) => {
+        const index = indexOf(parent.childNodes, tail);
+        visitRanges((point) => {
+          if (point.node === node && point.offset > offset) {
+            point.node = tail;
+            point.offset -= offset;
+          } else if (point.node === parent && point.offset === index) {
+            point.offset++;
+          }
+        });
+      };
+      const mergeRanges = (node, previous, offset, parent) => {
+        let index;
+        visitRanges((point) => {
+          if (point.node === node) {
+            point.node = previous;
+            point.offset += offset;
+          } else if (point.node === parent &&
+              point.offset === (index ??= indexOf(parent.childNodes, node))) {
+            point.node = previous;
+            point.offset = offset;
+          }
+        });
+      };
+      const nodeExtent = (node) => isCharacterDataNode(node)
+        ? node.data.length : node?.childNodes?.length || 0;
+      const boundedOffset = (node, value) => {
+        value = Number(value);
         if (
-          !element ||
-          (name === "html" &&
-            element.namespaceURI === "http://www.w3.org/1999/xhtml")
+          !node ||
+          !Number.isInteger(value) ||
+          value < 0 ||
+          value > nodeExtent(node)
         )
-          name = "body";
-        if (owner !== document) {
-          /* A script-side DOMParser/createHTMLDocument document: its own
-             bounded innerHTML copy. XML fragment parsing is not provided. */
-          if (owner.contentType !== "text/html")
+          throw new DOMException("Invalid range offset", "IndexSizeError");
+        return value;
+      };
+      const ancestor = (left, right) => {
+        const seen = new Set();
+        for (
+          let at = left, steps = 0;
+          at && steps < ancestorLimit;
+          at = at.parentNode, steps++
+        )
+          seen.add(at);
+        for (
+          let at = right, steps = 0;
+          at && steps < ancestorLimit;
+          at = at.parentNode, steps++
+        )
+          if (seen.has(at)) return at;
+        return document;
+      };
+      /* Whether boundary point (node, offset) is after (other, otherOffset), or
+         in another tree (a range across trees collapses as if it were). */
+      const boundaryAfter = (node, offset, other, otherOffset) =>
+        node !== other &&
+          node.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_DISCONNECTED
+          ? true
+          : compareBoundaryPoints(node, offset, other, otherOffset) > 0;
+      const isTextNode = (node) =>
+        node?.nodeType === Node.TEXT_NODE ||
+        node?.nodeType === Node.CDATA_SECTION_NODE;
+      /* The next node in tree order after `node` and its descendants. */
+      const followingNode = (node) => {
+        for (let at = node, steps = 0; at && steps < ancestorLimit; steps++) {
+          if (at.nextSibling) return at.nextSibling;
+          at = at.parentNode;
+        }
+        return null;
+      };
+      /* DOM's boundary-point comparison: -1 before, 0 equal, 1 after. */
+      const compareBoundaryPoints = (node, offset, otherNode, otherOffset) => {
+        if (node === otherNode)
+          return offset === otherOffset ? 0 : offset < otherOffset ? -1 : 1;
+        const position = node.compareDocumentPosition(otherNode);
+        if (position & Node.DOCUMENT_POSITION_PRECEDING)
+          return -compareBoundaryPoints(otherNode, otherOffset, node, offset);
+        if (position & Node.DOCUMENT_POSITION_CONTAINED_BY) {
+          let child = otherNode;
+          for (let steps = 0; child && child.parentNode !== node &&
+               steps < ancestorLimit; steps++)
+            child = child.parentNode;
+          const index = Array.prototype.indexOf.call(node.childNodes, child);
+          return index < offset ? 1 : -1;
+        }
+        return -1;
+      };
+      /* The DOM standard's "extract" and "clone the contents" of a range.
+         Partially contained ancestors are cloned shallowly and filled from a
+         subrange; contained children are moved (or deep-cloned). chatgpt.com's
+         streaming renderer extracts ranges that start and end in different
+         elements to commit an answer's final text. */
+      const isCharacterDataNode = (node) =>
+          node?.nodeType === Node.TEXT_NODE ||
+          node?.nodeType === Node.CDATA_SECTION_NODE ||
+          node?.nodeType === Node.COMMENT_NODE ||
+          node?.nodeType === Node.PROCESSING_INSTRUCTION_NODE,
+        rangeNodeLength = (node) =>
+          isCharacterDataNode(node) ? node.data.length : node.childNodes.length,
+        inclusiveAncestor = (ancestorNode, node) =>
+          ancestorNode === node || !!ancestorNode?.contains?.(node),
+        rangeContents = (range, extract, depth) => {
+          if (depth > ancestorLimit)
+            throw new DOMException("Range is too deeply nested",
+                                   "NotSupportedError");
+          const start = range.startContainer, startOffset = range.startOffset,
+            end = range.endContainer, endOffset = range.endOffset,
+            owner = start.ownerDocument || document,
+            fragment = owner.createDocumentFragment();
+          if (range.collapsed) return fragment;
+          if (start === end && isCharacterDataNode(start)) {
+            const clone = start.cloneNode(false);
+            clone.data = start.data.substring(startOffset, endOffset);
+            fragment.appendChild(clone);
+            if (extract) start.deleteData(startOffset, endOffset - startOffset);
+            return fragment;
+          }
+          let common = start;
+          for (let steps = 0; !inclusiveAncestor(common, end); steps++) {
+            if (!common.parentNode || steps > ancestorLimit)
+              throw new DOMException("Range has no common ancestor",
+                                     "NotSupportedError");
+            common = common.parentNode;
+          }
+          const children = [...common.childNodes];
+          const firstPartial = inclusiveAncestor(start, end) ? null
+            : children.find((child) => inclusiveAncestor(child, start)) || null;
+          const lastPartial = inclusiveAncestor(end, start) ? null
+            : children.find((child) => inclusiveAncestor(child, end)) || null;
+          const contained = children.filter((child, index) =>
+            compareBoundaryPoints(common, index, start, startOffset) >= 0 &&
+            compareBoundaryPoints(common, index + 1, end, endOffset) <= 0 &&
+            child !== firstPartial && child !== lastPartial);
+          if (contained.some((child) => child.nodeType === Node.DOCUMENT_TYPE_NODE))
+            throw new DOMException("Range contains a doctype",
+                                   "HierarchyRequestError");
+          let newNode = start, newOffset = startOffset;
+          if (extract && !inclusiveAncestor(start, end)) {
+            let reference = start;
+            for (let steps = 0; reference.parentNode &&
+                 !inclusiveAncestor(reference.parentNode, end) &&
+                 steps < ancestorLimit; steps++)
+              reference = reference.parentNode;
+            newNode = reference.parentNode;
+            newOffset = Array.prototype.indexOf.call(newNode.childNodes,
+                                                     reference) + 1;
+          }
+          if (extract) {
+            range.setStart(newNode, newOffset);
+            range.setEnd(newNode, newOffset);
+          }
+          const partial = (child, fromStart) => {
+            if (isCharacterDataNode(child)) {
+              const clone = child.cloneNode(false);
+              if (fromStart) {
+                clone.data = start.data.substring(startOffset);
+                if (extract)
+                  start.deleteData(startOffset, start.data.length - startOffset);
+              } else {
+                clone.data = end.data.substring(0, endOffset);
+                if (extract) end.deleteData(0, endOffset);
+              }
+              fragment.appendChild(clone);
+              return;
+            }
+            const clone = child.cloneNode(false), sub = new Range();
+            fragment.appendChild(clone);
+            if (fromStart) {
+              sub.setStart(start, startOffset);
+              sub.setEnd(child, rangeNodeLength(child));
+            } else {
+              sub.setStart(child, 0);
+              sub.setEnd(end, endOffset);
+            }
+            clone.appendChild(rangeContents(sub, extract, depth + 1));
+          };
+          if (firstPartial) partial(firstPartial, true);
+          for (const child of contained)
+            fragment.appendChild(extract ? child : child.cloneNode(true));
+          if (lastPartial) partial(lastPartial, false);
+          return fragment;
+        };
+      const Range = class Range {
+        #points;
+        constructor() {
+          if (liveRanges.length >= liveRangeLimit) visitRanges(null);
+          if (liveRanges.length >= liveRangeLimit) {
+            const kept = liveRanges.length - liveRangeDrop;
+            for (let i = 0; i < kept; i++)
+              liveRanges[i] = liveRanges[i + liveRangeDrop];
+            liveRanges.length = kept;
+          }
+          this.#points = {
+            start: { node: document, offset: 0 },
+            end: { node: document, offset: 0 },
+          };
+          push(liveRanges, new TrustedWeakRef(this.#points));
+          domShared.rangeMutation = adjustRanges;
+          domShared.rangeSplit = splitRanges;
+          domShared.rangeMerge = mergeRanges;
+          domShared.rangeReplace = replaceRanges;
+        }
+        get startContainer() { return this.#points.start.node; }
+        get startOffset() { return this.#points.start.offset; }
+        get endContainer() { return this.#points.end.node; }
+        get endOffset() { return this.#points.end.offset; }
+        #setStart(node, offset) {
+          this.#points.start.node = node;
+          this.#points.start.offset = offset;
+        }
+        #setEnd(node, offset) {
+          this.#points.end.node = node;
+          this.#points.end.offset = offset;
+        }
+        get collapsed() {
+          return (
+            this.startContainer === this.endContainer &&
+            this.startOffset === this.endOffset
+          );
+        }
+        get commonAncestorContainer() {
+          return ancestor(this.startContainer, this.endContainer);
+        }
+        /* A start after the end (or in another tree) collapses the range to
+           it, and an end before the start likewise. */
+        setStart(node, offset) {
+          offset = boundedOffset(node, offset);
+          this.#setStart(node, offset);
+          if (boundaryAfter(node, offset, this.endContainer, this.endOffset)) {
+            this.#setEnd(node, offset);
+          }
+        }
+        setEnd(node, offset) {
+          offset = boundedOffset(node, offset);
+          this.#setEnd(node, offset);
+          if (boundaryAfter(this.startContainer, this.startOffset, node, offset)) {
+            this.#setStart(node, offset);
+          }
+        }
+        setStartBefore(node) {
+          this.setStart(
+            node.parentNode,
+            Array.prototype.indexOf.call(node.parentNode.childNodes, node),
+          );
+        }
+        setStartAfter(node) {
+          this.setStart(
+            node.parentNode,
+            Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
+          );
+        }
+        setEndBefore(node) {
+          this.setEnd(
+            node.parentNode,
+            Array.prototype.indexOf.call(node.parentNode.childNodes, node),
+          );
+        }
+        setEndAfter(node) {
+          this.setEnd(
+            node.parentNode,
+            Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
+          );
+        }
+        collapse(toStart = false) {
+          if (toStart) {
+            this.#setEnd(this.startContainer, this.startOffset);
+          } else {
+            this.#setStart(this.endContainer, this.endOffset);
+          }
+        }
+        selectNodeContents(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          this.#setStart(node, 0);
+          this.#setEnd(node, nodeExtent(node));
+        }
+        cloneRange() {
+          const copy = new Range();
+          copy.#setStart(this.startContainer, this.startOffset);
+          copy.#setEnd(this.endContainer, this.endOffset);
+          return copy;
+        }
+        extractContents() {
+          return rangeContents(this, true, 0);
+        }
+        deleteContents() {
+          rangeContents(this, true, 0);
+        }
+        cloneContents() {
+          return rangeContents(this, false, 0);
+        }
+        /* DOM Parsing: parse with the start node (or its parent element) as
+           the fragment parser's context, <body> for none or <html>. Unlike
+           innerHTML, the scripts stay unstarted and script-inserted, so they
+           run, under CSP, once the fragment is connected. Reddit's bundles
+           build markup this way. */
+        createContextualFragment(markup) {
+          markup = String(markup);
+          const node = this.startContainer,
+            type = node?.nodeType,
+            owner =
+              type === Node.DOCUMENT_NODE ? node : node?.ownerDocument || document;
+          let element =
+            type === Node.ELEMENT_NODE
+              ? node
+              : type === Node.TEXT_NODE ||
+                  type === Node.CDATA_SECTION_NODE ||
+                  type === Node.COMMENT_NODE
+                ? node.parentElement
+                : null,
+            name = String(element?.localName || "").toLowerCase();
+          if (
+            !element ||
+            (name === "html" &&
+              element.namespaceURI === "http://www.w3.org/1999/xhtml")
+          )
+            name = "body";
+          if (owner !== document) {
+            /* A script-side DOMParser/createHTMLDocument document: its own
+               bounded innerHTML copy. XML fragment parsing is not provided. */
+            if (owner.contentType !== "text/html")
+              throw new DOMException(
+                "XML fragment parsing is not supported",
+                "NotSupportedError",
+              );
+            const holder = owner.createElement(name),
+              result = owner.createDocumentFragment();
+            holder.innerHTML = markup;
+            for (const child of [...holder.childNodes]) result.appendChild(child);
+            return result;
+          }
+          const result = document.createDocumentFragment();
+          if (!__tilefinchSetInnerHTML(result.__handle, markup, name))
             throw new DOMException(
-              "XML fragment parsing is not supported",
+              "Contextual fragment exceeds bounded parsing",
               "NotSupportedError",
             );
-          const holder = owner.createElement(name),
-            result = owner.createDocumentFragment();
-          holder.innerHTML = markup;
-          for (const child of [...holder.childNodes]) result.appendChild(child);
           return result;
         }
-        const result = document.createDocumentFragment();
-        if (!__tilefinchSetInnerHTML(result.__handle, markup, name))
-          throw new DOMException(
-            "Contextual fragment exceeds bounded parsing",
-            "NotSupportedError",
-          );
-        return result;
-      }
-      selectNode(node) {
-        const parent = node?.parentNode;
-        if (!parent)
-          throw new DOMException("Node has no parent", "InvalidNodeTypeError");
-        const index = Array.prototype.indexOf.call(parent.childNodes, node);
-        this.#setStart(parent, index);
-        this.#setEnd(parent, index + 1);
-      }
-      compareBoundaryPoints(how, source) {
-        how = Number(how);
-        if (!(source instanceof Range)) throw new TypeError("Range required");
-        if (!(how >= 0 && how <= 3 && Number.isInteger(how)))
-          throw new DOMException("Invalid comparison", "NotSupportedError");
-        const ownEnd = how === 1 || how === 2,
-          sourceEnd = how === 2 || how === 3;
-        return compareBoundaryPoints(
-          ownEnd ? this.endContainer : this.startContainer,
-          ownEnd ? this.endOffset : this.startOffset,
-          sourceEnd ? source.endContainer : source.startContainer,
-          sourceEnd ? source.endOffset : source.startOffset,
-        );
-      }
-      comparePoint(node, offset) {
-        if (node?.getRootNode?.() !== this.startContainer.getRootNode?.())
-          throw new DOMException("Node is in another tree", "WrongDocumentError");
-        offset = boundedOffset(node, offset);
-        if (compareBoundaryPoints(node, offset, this.startContainer,
-                                  this.startOffset) < 0) return -1;
-        return compareBoundaryPoints(node, offset, this.endContainer,
-                                     this.endOffset) > 0 ? 1 : 0;
-      }
-      isPointInRange(node, offset) {
-        if (node?.getRootNode?.() !== this.startContainer.getRootNode?.())
-          return false;
-        return this.comparePoint(node, offset) === 0;
-      }
-      intersectsNode(node) {
-        if (!(node instanceof Node)) throw new TypeError("Node required");
-        if (domPosition(node, this.startContainer) &
-            Node.DOCUMENT_POSITION_DISCONNECTED) return false;
-        const parent = node.parentNode;
-        if (!parent) return true;
-        const offset = Array.prototype.indexOf.call(parent.childNodes, node);
-        return (
-          compareBoundaryPoints(parent, offset, this.endContainer,
-                                this.endOffset) < 0 &&
-          compareBoundaryPoints(parent, offset + 1, this.startContainer,
-                                this.startOffset) > 0
-        );
-      }
-      insertNode(node) {
-        if (!(node instanceof Node)) throw new TypeError("Node required");
-        const container = this.startContainer,
-          offset = this.startOffset,
-          split = isTextNode(container),
-          parent = split ? container.parentNode : container;
-        if (!parent || node === container ||
-            (!split && isCharacterDataNode(container)))
-          throw new DOMException("Invalid range insertion", "HierarchyRequestError");
-        let reference = split ? container : container.childNodes[offset] || null;
-        __tilefinchValidatePreInsert(parent, node, reference);
-        if (split) reference = container.splitText(offset);
-        if (node === reference) reference = node.nextSibling;
-        const count = node instanceof DocumentFragment ? node.childNodes.length : 1;
-        let end = reference
-          ? Array.prototype.indexOf.call(parent.childNodes, reference)
-          : parent.childNodes.length;
-        if (node.parentNode === parent &&
-            Array.prototype.indexOf.call(parent.childNodes, node) < end)
-          end--;
-        parent.insertBefore(node, reference);
-        if (this.collapsed)
-          this.#setEnd(parent, Math.min(end + count, parent.childNodes.length));
-      }
-      surroundContents(newParent) {
-        if (!(newParent instanceof Node)) throw new TypeError("Node required");
-        const common = this.commonAncestorContainer;
-        for (const endpoint of [this.startContainer, this.endContainer]) {
-          for (let at = endpoint, depth = 0; at && at !== common &&
-               depth < ancestorLimit; at = at.parentNode, depth++) {
-            if (!isTextNode(at))
-              throw new DOMException("Range partly contains a non-Text node",
-                                     "InvalidStateError");
-          }
+        selectNode(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const parent = node?.parentNode;
+          if (!parent)
+            throw new DOMException("Node has no parent", "InvalidNodeTypeError");
+          const index = Array.prototype.indexOf.call(parent.childNodes, node);
+          this.#setStart(parent, index);
+          this.#setEnd(parent, index + 1);
         }
-        if (newParent.nodeType === Node.DOCUMENT_NODE ||
-            newParent.nodeType === Node.DOCUMENT_TYPE_NODE ||
-            newParent.nodeType === Node.DOCUMENT_FRAGMENT_NODE)
-          throw new DOMException("Invalid range container", "InvalidNodeTypeError");
-        const fragment = this.extractContents();
-        if (newParent.firstChild) newParent.replaceChildren();
-        this.insertNode(newParent);
-        newParent.appendChild(fragment);
-        this.selectNode(newParent);
+        compareBoundaryPoints(how, source) {
+          how = Number(how);
+          if (!(source instanceof Range)) throw new TypeError("Range required");
+          if (!(how >= 0 && how <= 3 && Number.isInteger(how)))
+            throw new DOMException("Invalid comparison", "NotSupportedError");
+          const ownEnd = how === 1 || how === 2,
+            sourceEnd = how === 2 || how === 3;
+          return compareBoundaryPoints(
+            ownEnd ? this.endContainer : this.startContainer,
+            ownEnd ? this.endOffset : this.startOffset,
+            sourceEnd ? source.endContainer : source.startContainer,
+            sourceEnd ? source.endOffset : source.startOffset,
+          );
+        }
+        comparePoint(node, offset) {
+          if (node?.getRootNode?.() !== this.startContainer.getRootNode?.())
+            throw new DOMException("Node is in another tree", "WrongDocumentError");
+          offset = boundedOffset(node, offset);
+          if (compareBoundaryPoints(node, offset, this.startContainer,
+                                    this.startOffset) < 0) return -1;
+          return compareBoundaryPoints(node, offset, this.endContainer,
+                                       this.endOffset) > 0 ? 1 : 0;
+        }
+        isPointInRange(node, offset) {
+          if (node?.getRootNode?.() !== this.startContainer.getRootNode?.())
+            return false;
+          return this.comparePoint(node, offset) === 0;
+        }
+        intersectsNode(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          if (domPosition(node, this.startContainer) &
+              Node.DOCUMENT_POSITION_DISCONNECTED) return false;
+          const parent = node.parentNode;
+          if (!parent) return true;
+          const offset = Array.prototype.indexOf.call(parent.childNodes, node);
+          return (
+            compareBoundaryPoints(parent, offset, this.endContainer,
+                                  this.endOffset) < 0 &&
+            compareBoundaryPoints(parent, offset + 1, this.startContainer,
+                                  this.startOffset) > 0
+          );
+        }
+        insertNode(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const container = this.startContainer,
+            offset = this.startOffset,
+            split = isTextNode(container),
+            parent = split ? container.parentNode : container;
+          if (!parent || node === container ||
+              (!split && isCharacterDataNode(container)))
+            throw new DOMException("Invalid range insertion", "HierarchyRequestError");
+          let reference = split ? container : container.childNodes[offset] || null;
+          __tilefinchValidatePreInsert(parent, node, reference);
+          if (split) reference = container.splitText(offset);
+          if (node === reference) reference = node.nextSibling;
+          const count = node instanceof DocumentFragment ? node.childNodes.length : 1;
+          let end = reference
+            ? Array.prototype.indexOf.call(parent.childNodes, reference)
+            : parent.childNodes.length;
+          if (node.parentNode === parent &&
+              Array.prototype.indexOf.call(parent.childNodes, node) < end)
+            end--;
+          parent.insertBefore(node, reference);
+          if (this.collapsed)
+            this.#setEnd(parent, Math.min(end + count, parent.childNodes.length));
+        }
+        surroundContents(newParent) {
+          if (!(newParent instanceof Node)) throw new TypeError("Node required");
+          const common = this.commonAncestorContainer;
+          for (const endpoint of [this.startContainer, this.endContainer]) {
+            for (let at = endpoint, depth = 0; at && at !== common &&
+                 depth < ancestorLimit; at = at.parentNode, depth++) {
+              if (!isTextNode(at))
+                throw new DOMException("Range partly contains a non-Text node",
+                                       "InvalidStateError");
+            }
+          }
+          if (newParent.nodeType === Node.DOCUMENT_NODE ||
+              newParent.nodeType === Node.DOCUMENT_TYPE_NODE ||
+              newParent.nodeType === Node.DOCUMENT_FRAGMENT_NODE)
+            throw new DOMException("Invalid range container", "InvalidNodeTypeError");
+          const fragment = this.extractContents();
+          if (newParent.firstChild) newParent.replaceChildren();
+          this.insertNode(newParent);
+          newParent.appendChild(fragment);
+          this.selectNode(newParent);
+        }
+        /* The text of the Text nodes between the boundary points, with the
+           start and end Text nodes cut at their offsets. */
+        toString() {
+          const start = this.startContainer, end = this.endContainer,
+            startOffset = this.startOffset, endOffset = this.endOffset;
+          if (start === end && isTextNode(start))
+            return start.data.substring(startOffset, endOffset);
+          let text = isTextNode(start) ? start.data.substring(startOffset) : "",
+            at = isCharacterDataNode(start)
+              ? followingNode(start)
+              : start.childNodes[startOffset] ?? followingNode(start);
+          const stop = isCharacterDataNode(end)
+            ? end
+            : end.childNodes[endOffset] ?? followingNode(end);
+          for (; at && at !== stop; at = at.firstChild || followingNode(at))
+            if (isTextNode(at)) text += at.data;
+          if (isTextNode(end) && end !== start)
+            text += end.data.substring(0, endOffset);
+          return text;
+        }
+        getBoundingClientRect() {
+          const boxes = this.getClientRects();
+          if (!boxes.length) return new DOMRect();
+          let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+          for (const box of boxes) {
+            if (!box.width || !box.height) continue;
+            left = Math.min(left, box.left);
+            top = Math.min(top, box.top);
+            right = Math.max(right, box.right);
+            bottom = Math.max(bottom, box.bottom);
+          }
+          return left === Infinity ? boxes[0] : new DOMRect(left, top, right-left, bottom-top);
+        }
+        getClientRects() {
+          const start = this.startContainer, end = this.endContainer, boxes = [];
+          if (!start.isConnected || !end.isConnected) return domShared.rectList(null);
+          let at = isCharacterDataNode(start) ? start :
+            start.childNodes[this.startOffset] ?? followingNode(start);
+          const stop = isCharacterDataNode(end) ? followingNode(end) :
+            end.childNodes[this.endOffset] ?? followingNode(end);
+          for (let visits = 0; at && at !== stop && visits < 512 && boxes.length < 256; visits++) {
+            if (isTextNode(at)) {
+              const fields = domShared.rangeText(at, at === start ? this.startOffset : 0,
+                at === end ? this.endOffset : 0xffffffff);
+              for (let i = 0; fields && i < fields.length && boxes.length < 256; i += 4) {
+                const [x,y,w,h] = [fields[i], fields[i+1], fields[i+2], fields[i+3]],
+                  previous = boxes[boxes.length - 1];
+                if (previous && previous.y === y && previous.height === h &&
+                    x >= previous.right && x - previous.right <= h)
+                  previous.width = x + w - previous.x;
+                else boxes.push(new DOMRect(x,y,w,h));
+              }
+            } else if (at instanceof Element && !at.contains(end)) {
+              for (const rect of at.getClientRects())
+                if (boxes.length < 256) boxes.push(rect);
+            }
+            at = at.firstChild || followingNode(at);
+          }
+          return domShared.rectList(null, null, boxes);
+        }
+        detach() {}
+      };
+      trustedDefineProperty(Range.prototype, rangeTag, {
+        __proto__: null, configurable: true, value: "Range",
+      });
+      const names = ["START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"];
+      for (let value = 0; value < names.length; value++) {
+        const constant = { __proto__: null, value, enumerable: true };
+        trustedDefineProperty(Range, names[value], constant);
+        trustedDefineProperty(Range.prototype, names[value], constant);
       }
-      /* The text of the Text nodes between the boundary points, with the
-         start and end Text nodes cut at their offsets. */
-      toString() {
-        const start = this.startContainer, end = this.endContainer,
-          startOffset = this.startOffset, endOffset = this.endOffset;
-        if (start === end && isTextNode(start))
-          return start.data.substring(startOffset, endOffset);
-        let text = isTextNode(start) ? start.data.substring(startOffset) : "",
-          at = isCharacterDataNode(start)
-            ? followingNode(start)
-            : start.childNodes[startOffset] ?? followingNode(start);
-        const stop = isCharacterDataNode(end)
-          ? end
-          : end.childNodes[endOffset] ?? followingNode(end);
-        for (; at && at !== stop; at = at.firstChild || followingNode(at))
-          if (isTextNode(at)) text += at.data;
-        if (isTextNode(end) && end !== start)
-          text += end.data.substring(0, endOffset);
-        return text;
-      }
-      getBoundingClientRect() {
-        const node = this.commonAncestorContainer;
-        return node instanceof Element
-          ? node.getBoundingClientRect()
-          : node?.parentElement?.getBoundingClientRect() || new DOMRect();
-      }
-      getClientRects() {
-        const rect = this.getBoundingClientRect();
-        return domShared.rectList(rect.width && rect.height ? rect : null);
-      }
-      detach() {}
+      // The startup Web IDL walk skips accessor globals. Mark only our own
+      // class and operations, before they can be reached by page script.
+      const p = Range.prototype;
+      markRange?.(p, p.selectNode, p.selectNodeContents, p.setEnd,
+        p.setEndAfter, p.setEndBefore, p.setStart, p.setStartAfter,
+        p.setStartBefore);
+      return rangeInterface = Range;
     };
-    ["START_TO_START", "START_TO_END", "END_TO_END", "END_TO_START"].forEach(
-      (name, value) => {
-        const constant = { value, enumerable: true };
-        Object.defineProperty(Range, name, constant);
-        Object.defineProperty(Range.prototype, name, constant);
+    Object.defineProperty(domShared, "Range", {get: loadRange});
+    Object.defineProperty(__tilefinchRealmGlobal, "Range", {
+      configurable: true, get: loadRange,
+      set(value) {
+        trustedDefineProperty(this, "Range", {
+          __proto__: null, value, writable: true, configurable: true,
+        });
       },
-    );
+    });
   }
   {
     const sameNode = (left, right) =>
@@ -3260,7 +3417,7 @@
         Node,
         Document,
         ShadowRoot,
-        Range,
+        get Range() { return domShared.Range; },
         HTMLBodyElement,
         HTMLFrameSetElement,
         DOMException,

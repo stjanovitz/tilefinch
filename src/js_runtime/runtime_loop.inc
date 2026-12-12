@@ -842,10 +842,16 @@ static void runtime_apply_gc_slack(ScriptRuntime *runtime)
                       threshold > SIZE_MAX ? SIZE_MAX : (size_t) threshold);
 }
 
-static bool runtime_dispatch_page_visibility_edge(ScriptRuntime *runtime)
+static bool runtime_dispatch_presentation_edge(ScriptRuntime *runtime)
 {
-    if (runtime == NULL || runtime->page_visibility_queue_count == 0)
-        return true;
+    /* A suspend drops fullscreen before the queued visibility change.
+       Never apply an old exit to a subsequent activation. */
+    if (runtime->fullscreen_exit_pending) {
+        runtime->fullscreen_exit_pending = false;
+        return runtime->bridge.fullscreen_node_handle != 0
+            || runtime_call_host(runtime, SCRIPT_HOST_EXIT_FULLSCREEN,
+                                 0, NULL, NULL);
+    }
     uint8_t head = runtime->page_visibility_queue_head;
     bool visible = runtime->page_visibility_queue[head];
     runtime->page_visibility_queue_head = (uint8_t) ((head + 1u) % 2u);
@@ -1204,11 +1210,12 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
     }
     if (ok && !classic_continuation
         && !js_rt_runtime_checkpoint_pending(runtime)
-        && runtime->page_visibility_queue_count != 0
+        && (runtime->fullscreen_exit_pending
+            || runtime->page_visibility_queue_count != 0)
         && remaining != 0
         && runtime_task_slice_available(runtime, task_slice_started_ns,
                                         remaining, callback_budget)) {
-        ok = runtime_dispatch_page_visibility_edge(runtime);
+        ok = runtime_dispatch_presentation_edge(runtime);
         remaining--;
         if (ok) ok = js_rt_runtime_run_jobs(runtime);
     }

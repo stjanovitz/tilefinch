@@ -1795,6 +1795,22 @@ static int test_cooperative_site_adapter_navigation(void)
     CHECK(browser_engine_focused_provider_media_url(
               engine, focused_provider_url,
               sizeof(focused_provider_url)));
+    BrowserYoutubeFocus observed = {0};
+    char expected_id[YOUTUBE_VIDEO_ID_CAPACITY];
+    CHECK(youtube_watch_url_video_id(focused_provider_url, expected_id));
+    CHECK(browser_youtube_observe_focus(engine, &observed)
+          && !strcmp(observed.video_id, expected_id)
+          && !browser_youtube_observe_focus(engine, &observed));
+    /* In-place link changes and repaired focus can reuse a region index. */
+    observed.content_generation++;
+    CHECK(browser_youtube_observe_focus(engine, &observed)
+          && !strcmp(observed.video_id, expected_id));
+    observed.focus_index++;
+    CHECK(browser_youtube_observe_focus(engine, &observed));
+    observed.focus_kind = CONTROLLER_FOCUS_NONE;
+    CHECK(browser_youtube_observe_focus(engine, &observed));
+    observed.focus_moves++;
+    CHECK(browser_youtube_observe_focus(engine, &observed));
     ControllerAction compact_play = {0};
     CHECK(browser_engine_activate(engine, &compact_play)
           && compact_play.prefer_native_media
@@ -1805,6 +1821,9 @@ static int test_cooperative_site_adapter_navigation(void)
               engine, focused_provider_url,
               sizeof(focused_provider_url))
           && focused_provider_url[0] == '\0');
+    CHECK(browser_youtube_observe_focus(engine, &observed)
+          && !observed.video_id[0]
+          && !browser_youtube_observe_focus(engine, &observed));
     ControllerAction compact_details = {0};
     CHECK(browser_engine_activate(engine, &compact_details)
           && !compact_details.prefer_native_media
@@ -5475,6 +5494,11 @@ static int test_declared_media_card_recovery(void)
         &navigation->page.layout, node);
     CHECK(card_box != NULL && card_box->y >= 72
           && card_box->height <= navigation->viewport.css_height / 2);
+    uint64_t attempt = navigation_begin(navigation);
+    navigation_cancel(navigation, attempt);
+    CHECK(browser_engine_prepare_declared_media_card(engine)
+              == BROWSER_DECLARED_MEDIA_CARD_INSTALLED
+          && navigation->page.document.declared_video_card_node == node);
     ComputedStyle card_style = style_for_node(
         &navigation->page.stylesheet, node, NULL);
     CHECK(card_style.object_fit == LAYOUT_IMAGE_FIT_CONTAIN);
@@ -5706,6 +5730,25 @@ static int test_declared_media_card_recovery(void)
           && test_declared_media_card_node(rollback_document) == NULL
           && rollback_body->first_child == original_first);
 
+    /* Repeated author invalidation must not block other recovery forever.
+       A dirty sheet cannot be accepted as part of our reversible edit. */
+    CHECK(browser_engine_commit_html(
+        engine, "https://card.example.test/unsettled", rollback,
+        sizeof(rollback) - 1u, true));
+    CHECK(browser_engine_prepare_declared_media_card(engine)
+              == BROWSER_DECLARED_MEDIA_CARD_DEFERRED);
+    for (unsigned window = 0; window < 3; window++) {
+        for (unsigned tick = 0; tick < 13; tick++)
+            CHECK(browser_engine_advance_runtime(engine, 2u, 4u, NULL));
+        navigation->style_rebuild_required = true;
+        card = browser_engine_prepare_declared_media_card(engine);
+        CHECK(card == (window < 2 ? BROWSER_DECLARED_MEDIA_CARD_DEFERRED
+                                  : BROWSER_DECLARED_MEDIA_CARD_UNAVAILABLE));
+        CHECK(navigation->style_rebuild_required && navigation->page.loaded
+              && test_declared_media_card_node(&navigation->page.document) == NULL);
+        navigation->style_rebuild_required = false;
+    }
+
     static const char independent_settle[] =
         "<!doctype html><body><main><h1>Retained page</h1>"
         "<p>Useful server text remains available when the application bundle "
@@ -5879,6 +5922,7 @@ static int test_declared_media_card_recovery(void)
 
     static const char shell_refusal[] =
         "<!doctype html><body><article>Stable source</article>"
+        "<input id=draft><div style='height:800px'></div>"
         "<script type=application/ld+json>"
         "{\"@type\":\"VideoObject\","
         "\"contentUrl\":\"/shell-refusal-240.mp4\"}</script>"
@@ -5891,14 +5935,39 @@ static int test_declared_media_card_recovery(void)
     for (size_t tick = 0u; tick < 12u; tick++) {
         CHECK(browser_engine_advance_runtime(engine, 2u, 4u, NULL));
     }
+    navigation = browser_engine_navigation(engine);
+    lxb_dom_node_t *draft = test_reader_find_id(
+        lxb_dom_interface_node(navigation->page.document.html), "draft");
+    CHECK(draft && browser_engine_focus_node(engine, draft)
+          && browser_engine_insert_text(engine, "river", 5)
+          && browser_engine_scroll_by(engine, 56)
+          && browser_engine_render_frame(engine, NULL));
+    int saved_y = navigation_current(navigation)->scroll_y;
+    size_t relayouts = navigation->incremental_relayouts, pixel_count;
+    const uint16_t *pixels = browser_engine_framebuffer(engine, &pixel_count);
+    CHECK(pixels && pixel_count && saved_y > 0);
+    uint64_t checksum = frame_checksum(pixels, pixel_count);
     browser_engine_test_refuse_next_render_shell_init();
     card = browser_engine_prepare_declared_media_card(engine);
-    navigation = browser_engine_navigation(engine);
-    CHECK(card == BROWSER_DECLARED_MEDIA_CARD_UNAVAILABLE
-          && !navigation->page.loaded
-          && navigation->page.layout.count == 0u
-          && browser_engine_render_metrics_view(engine) == NULL
-          && !browser_engine_render_frame(engine, 0));
+    char value[16];
+    CHECK(card == BROWSER_DECLARED_MEDIA_CARD_DEFERRED
+          && navigation->page.loaded
+          && navigation->incremental_relayouts == relayouts
+          && test_declared_media_card_node(&navigation->page.document) == NULL
+          && navigation_current(navigation)->scroll_y == saved_y
+          && browser_engine_text_value(engine, value, sizeof(value), NULL)
+          && strcmp(value, "river") == 0
+          && browser_engine_render_frame(engine, NULL)
+          && frame_checksum(browser_engine_framebuffer(engine, NULL), pixel_count) == checksum);
+    for (unsigned i = 0; i < 16 && card == BROWSER_DECLARED_MEDIA_CARD_DEFERRED; i++) {
+        CHECK(browser_engine_advance_runtime(engine, 2u, 4u, NULL));
+        card = browser_engine_prepare_declared_media_card(engine);
+    }
+    CHECK(card == BROWSER_DECLARED_MEDIA_CARD_INSTALLED
+          && navigation->incremental_relayouts == relayouts + 1u
+          && browser_engine_render_frame(engine, NULL)
+          && controller_focused_node(browser_engine_controller(engine)) == draft
+          && browser_engine_insert_text(engine, "!", 1));
 
     Budget *budget = browser_engine_budget(engine);
     browser_engine_test_set_recovery_elapsed_us(0u);
@@ -7200,10 +7269,13 @@ static int test_basic_view_keeps_both_positions(void)
     CHECK(frame != NULL);
     uint64_t raw_frame = frame_checksum(frame, pixels);
     CHECK(browser_engine_prepare_basic_view(engine, NULL));
+    nav->page.visual_image_publication_pending = true;
+    nav->page.viewport_images_pending = false;
     browser_engine_test_refuse_next_render_shell_init();
     CHECK(!browser_engine_apply_basic_presentation(engine, css, strlen(css))
           && navigation_current(nav)->scroll_y == 347
           && controller_focused_node(controller) == raw);
+    CHECK(nav->page.visual_image_publication_pending && !nav->page.viewport_images_pending);
     CHECK(browser_engine_apply_basic_presentation(engine, css, strlen(css))
           && browser_engine_activate_basic_view(engine));
     lxb_dom_node_t *root = nav->page.reader_root;
@@ -7211,6 +7283,8 @@ static int test_basic_view_keeps_both_positions(void)
     browser_engine_test_refuse_next_render_shell_init();
     CHECK(!browser_engine_apply_user_css(engine, "", 0u)
           && nav->page.basic_presentation && root->parent != NULL);
+    uint64_t attempt = navigation_begin(nav);
+    navigation_cancel(nav, attempt);
     /* The link is inside a closed disclosure in Basic. Do not substitute
        its summary or activate anything. Returning unchanged gets it back. */
     CHECK(controller_focused_node(controller) == NULL
@@ -10420,8 +10494,9 @@ static int test_youtube_library_actions(void)
     for (unsigned action = 1u; action <= 4u; action++) {
         bool subscription = action >= 3u;
         bool desired = action == 1u || action == 3u;
-        for (unsigned lane = 0; lane < 15u; lane++) {
-            if (subscription && lane > 12u) continue;
+        for (unsigned lane = 0; lane < 16u; lane++) {
+            bool rotate_channel = lane == 15u;
+            if (subscription && lane > 12u && !rotate_channel) continue;
             uint64_t clock = 1000000u;
             TilefinchPlatformServices services = {
                 .context = &clock, .monotonic_time_us = test_youtube_account_clock
@@ -10489,7 +10564,8 @@ static int test_youtube_library_actions(void)
                 {.url=endpoint, .status=200, .content_type="text/html", .body=bootstrap},
                 {.url=subscription ? "https://m.youtube.com/youtubei/v1/browse?key=fixture-key&prettyPrint=false"
                     : "https://m.youtube.com/youtubei/v1/playlist/get_add_to_playlist?key=fixture-key&prettyPrint=false",
-                 .status=200, .content_type="application/json", .body=lane == 3u ? "{}" : before, .method="POST"},
+                 .status=200, .content_type="application/json", .body=lane == 3u ? "{}" : before, .method="POST",
+                 .set_cookie=rotate_channel ? "SAPISID=new-session; Secure; HttpOnly; Path=/" : NULL},
                 {.url=mutation, .status=200, .content_type="application/json", .body=mutation_state, .method="POST"},
                 {.url=subscription ? "https://m.youtube.com/youtubei/v1/browse?key=fixture-key&prettyPrint=false"
                     : "https://m.youtube.com/youtubei/v1/playlist/get_add_to_playlist?key=fixture-key&prettyPrint=false",
@@ -10513,6 +10589,12 @@ static int test_youtube_library_actions(void)
             CHECK(browser_session_init(&session, &budget, 512u * 1024u)
                 && browser_session_cookie_set_http(&session, "https://m.youtube.com/",
                     "SAPISID=mock-session; Secure; HttpOnly; Path=/"));
+            if (rotate_channel) {
+                youtube_lite_set_channel_switching(&session, true);
+                BrowserYoutubeChannel chosen = {.login = youtube_lite_session_login_identity(&session),
+                    .auth_user = 2, .page_id = "333"};
+                CHECK(youtube_lite_commit_channel(&session, &chosen));
+            }
             YoutubeLiteFeedJob *job = youtube_lite_account_action_begin(&budget, &session,
                 (YoutubeLiteAccountAction) action, subscription ? channel : "WL", "TFTEST00001",
                 !subscription && lane == 12u ? 600 : 20000);
@@ -10537,9 +10619,10 @@ static int test_youtube_library_actions(void)
             }
             bool success = lane == 0u || lane == 2u || lane == 6u || lane == 9u
                 || (!subscription && (lane == 7u || lane == 8u));
-            CHECK(status == (lane == 5u || (!subscription && lane == 11u) ? YOUTUBE_LITE_LOAD_CANCELLED
+            CHECK(status == (rotate_channel || lane == 5u || (!subscription && lane == 11u) ? YOUTUBE_LITE_LOAD_CANCELLED
                 : success ? YOUTUBE_LITE_LOAD_SUCCEEDED : YOUTUBE_LITE_LOAD_FAILED));
-            if (!subscription && lane >= 7u) {
+            if (rotate_channel) CHECK(tilefinch_test_faults()->replayed_request_count == 2u);
+            if (!rotate_channel && !subscription && lane >= 7u) {
                 CHECK(waited == (lane <= 12u));
                 CHECK(tilefinch_test_faults()->replayed_request_count == (lane == 7u || lane == 8u ? 5u
                     : lane == 9u ? 6u : lane == 10u ? 7u : 4u));
@@ -10550,7 +10633,7 @@ static int test_youtube_library_actions(void)
             }
             YoutubeLiteAccountDiagnostics diagnostics = {0};
             CHECK(youtube_lite_account_diagnostics(job, &diagnostics));
-            if (!subscription && lane >= 7u)
+            if (!rotate_channel && !subscription && lane >= 7u)
                 CHECK(diagnostics.rechecks == (lane == 7u || lane == 8u || lane == 11u || lane == 12u ? 1u
                     : lane == 9u ? 2u : lane == 10u ? 3u : 0u));
             if (success) {
@@ -10684,6 +10767,11 @@ static int test_youtube_like_action(void)
         CHECK(browser_engine_render_frame(engine, NULL));
         lxb_dom_node_t *like = test_reader_find_id(lxb_dom_interface_node(nav->page.document.html), "yt-like-action");
         CHECK(like != NULL && browser_engine_focus_node(engine, like));
+        if (lane == 0) {
+            /* A failed departure does not replace the native controls. */
+            uint64_t attempt = navigation_begin(nav);
+            navigation_cancel(nav, attempt);
+        }
         uint64_t generation = nav->generation;
         for (unsigned i = 0; i < 4u; i++) { bool changed = false; (void) browser_engine_run_idle_work(engine, &changed); }
         CHECK(browser_engine_youtube_like_state(engine) == BROWSER_YOUTUBE_FEED_IDLE);

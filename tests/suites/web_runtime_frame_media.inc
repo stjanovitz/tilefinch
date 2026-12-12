@@ -7,8 +7,39 @@
     "width=%2240%22 height=%2220%22><rect width=%2240%22 height=%2220%22 "  \
     "fill=%22%23" color "%22/></svg>"
 
-/* The test supplies the child document itself: the frame's own fetch is
-   cancelled and the child's realm is created over the parsed document. */
+/* Synthetic children can replace either a pending request or one that
+   already failed. Retirement drops both borrowed parent references. */
+static bool test_frame_rebind(NavigationFrame *frame, ScriptRuntime *parent)
+{
+    frame->element = script_runtime_node_handle_resolve_connected(
+        parent, frame->parent_handle);
+    if (frame->element == NULL) return false;
+    frame->parent_runtime = parent;
+    frame->retired = false;
+    return true;
+}
+
+static bool test_frame_supply_window(NavigationSession *navigation,
+                                     NavigationFrame *frame,
+                                     ScriptRuntime *parent,
+                                     ScriptResult *result, const char *url)
+{
+    if (frame->fetch_pending) {
+        (void) fetch_scheduler_cancel(navigation->page.resource_scheduler,
+                                      frame->fetch_request_id,
+                                      "test supplies child");
+        if (!fetch_scheduler_discard(navigation->page.resource_scheduler,
+                                     frame->fetch_request_id)) return false;
+        frame->fetch_pending = false;
+        frame->fetch_request_id = 0;
+    }
+    return !frame->retired
+        || (test_frame_rebind(frame, parent)
+            && script_runtime_set_frame_window_state(
+                parent, frame->parent_handle, true, true, false, url, true,
+                result));
+}
+
 static bool frame_media_supply_child(NavigationSession *navigation,
                                      Budget *budget, NavigationFrame *frame,
                                      const char *origin, const char *child,
@@ -16,22 +47,9 @@ static bool frame_media_supply_child(NavigationSession *navigation,
 {
     char url[128];
     snprintf(url, sizeof(url), "%schild.html", origin);
-    if (frame->fetch_pending) {
-        if (!fetch_scheduler_cancel(navigation->page.resource_scheduler,
-                                    frame->fetch_request_id,
-                                    "test supplies child")
-            || !fetch_scheduler_discard(navigation->page.resource_scheduler,
-                                        frame->fetch_request_id))
-            return false;
-        frame->fetch_pending = false;
-    }
-    if (frame->retired) {
-        frame->retired = false;
-        if (!script_runtime_set_frame_window_state(
-                navigation->page.runtime, frame->parent_handle, true, true,
-                false, url, true, &navigation->page.script_result))
-            return false;
-    }
+    if (!test_frame_supply_window(navigation, frame, navigation->page.runtime,
+                                  &navigation->page.script_result, url))
+        return false;
     if (!document_parse(&frame->document, budget, child, child_length, 16))
         return false;
     frame->runtime = script_runtime_create_deferred(

@@ -8,6 +8,19 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.59 — 2026-12-11
+
+- Kept secure WebSocket and HTTPS connections from sharing saved TLS sessions.
+- Made Back and Forward more reliable on pages that manage their own history, and improved scroll and focus restoration when navigating or switching tabs.
+- Protected long and formatted text when editing forms, and improved dropdown selection and form responsiveness.
+- Fixed Find in scrolling panels.
+- Improved wrapping, alignment and focus navigation on pages with flexible rows and grids.
+- Protected saved site data when storage is unavailable and fixed clearing cached connection data.
+- Kept YouTube controls working after cancelled navigation and prevented pending actions and recommendations from crossing channels.
+- Fixed pages missing style updates when a canvas repaints at the same time.
+- Fixed embedded pages reloading after redirects or errors, and old content staying visible after a frame was cleared or replaced.
+- Reduced memory use on pages with many styles or embedded documents, and avoided unnecessary repainting when focusing image links.
+
 ## 0.1.58 — 2026-12-10
 
 - Improved update reliability and browser security.

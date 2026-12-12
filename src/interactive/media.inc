@@ -123,7 +123,7 @@ static bool interactive_media_open(InteractiveMediaSession *media,
     media->budget = budget;
     media->native_player = native_player;
     media->open_failed = false;
-    media->generation = navigation->generation;
+    media->generation = navigation->page.instance_id;
     snprintf(media->source, sizeof(media->source), "%s", source);
     media->ui.visible = true;
     psp_ui_media_show_controls(&media->ui);
@@ -152,6 +152,7 @@ static void interactive_media_destroy(InteractiveMediaSession *media)
     media->source[0] = '\0';
     media->pending_open = false;
     media->open_failed = false;
+    media->suspended_for_internal_view = false;
     media->dom_node_handle = 0;
     media->generation = 0;
     media->native_player = false;
@@ -184,7 +185,7 @@ static bool interactive_media_sync_route(InteractiveMediaSession *media,
             return true;
         }
         if (media->source[0] != '\0'
-            && media->generation != navigation->generation) {
+            && media->generation != navigation->page.instance_id) {
             interactive_media_destroy(media);
         }
         return true;
@@ -197,7 +198,8 @@ static bool interactive_media_sync_route(InteractiveMediaSession *media,
             && youtube_watch_url_video_id(url, next_id)
             && strcmp(current_id, next_id) == 0) {
             char error[256] = {0};
-            if (!host_media_reattach_native_player(
+            if (!host_media_is_attached(media->player, navigation)
+                && !host_media_reattach_native_player(
                     media->player, navigation,
                     error, sizeof(error))) {
                 fprintf(stderr,
@@ -209,7 +211,7 @@ static bool interactive_media_sync_route(InteractiveMediaSession *media,
                 return true;
             }
             media->suspended_for_internal_view = false;
-            media->generation = navigation->generation;
+            media->generation = navigation->page.instance_id;
             media->ui.visible = true;
             psp_ui_media_show_controls(&media->ui);
             return interactive_media_sync_ui(media);
@@ -217,13 +219,13 @@ static bool interactive_media_sync_route(InteractiveMediaSession *media,
     }
 #endif
     if ((media->player != NULL || media->pending_open || media->open_failed)
-        && media->generation == navigation->generation
+        && media->generation == navigation->page.instance_id
         && strcmp(media->source, url) == 0) return true;
     interactive_media_destroy(media);
     media->pending_open = true;
     media->open_failed = false;
     media->native_player = true;
-    media->generation = navigation->generation;
+    media->generation = navigation->page.instance_id;
     snprintf(media->source, sizeof(media->source), "%s", url);
     psp_ui_media_set_resolving(&media->ui, "YouTube video");
     printf("native-media route=youtube state=resolving url=\"%s\"\n", url);
@@ -477,8 +479,8 @@ static bool interactive_media_advance(InteractiveMediaSession *media,
                     media, media->budget, navigation,
                     dom_request.source, false,
                     dom_error, sizeof(dom_error))) {
-                (void) script_runtime_update_media_state(
-                    navigation->page.runtime, dom_request.node_handle,
+                (void) navigation_update_media_state(
+                    navigation, dom_request.node_handle,
                     SCRIPT_MEDIA_STATE_ERROR, 0, 0);
                 fprintf(stderr, "DOM media open failed: %s\n", dom_error);
                 return true;
@@ -563,8 +565,8 @@ static bool interactive_media_advance(InteractiveMediaSession *media,
                 ? SCRIPT_MEDIA_STATE_ENDED
                 : (stats.playing ? SCRIPT_MEDIA_STATE_PLAYING
                                  : SCRIPT_MEDIA_STATE_PAUSED);
-            (void) script_runtime_update_media_state(
-                navigation->page.runtime, media->dom_node_handle, state,
+            (void) navigation_update_media_state(
+                navigation, media->dom_node_handle, state,
                 (double) stats.current_time_us / 1000000.0,
                 (double) stats.duration_us / 1000000.0);
         }

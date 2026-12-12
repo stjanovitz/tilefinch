@@ -184,19 +184,6 @@ static void psp_youtube_preresolve_clear_facts(
     preresolve->state = PSP_YOUTUBE_PRERESOLVE_IDLE;
 }
 
-static bool psp_youtube_track_preferences_equal(
-    const YoutubeTrackPreferences *left,
-    const YoutubeTrackPreferences *right)
-{
-    return left != NULL && right != NULL
-        && strcmp(left->audio_language, right->audio_language) == 0
-        && strcmp(left->caption_language, right->caption_language) == 0
-        && strcmp(left->alternate_language, right->alternate_language) == 0
-        && strcmp(left->audio_track_id, right->audio_track_id) == 0
-        && strcmp(left->caption_track_id, right->caption_track_id) == 0
-        && left->prefer_original_audio == right->prefer_original_audio
-        && left->caption_same_as_audio == right->caption_same_as_audio;
-}
 
 void psp_youtube_preresolve_reset(
     PspYoutubePreresolve *preresolve, const char *reason)
@@ -232,7 +219,7 @@ static bool psp_youtube_preresolve_same_candidate(
         && track_preferences != NULL
         && preresolve->generation == generation
         && preresolve->maximum_height == maximum_height
-        && psp_youtube_track_preferences_equal(
+        && youtube_track_preferences_equal(
                &preresolve->track_preferences, track_preferences)
         && strcmp(preresolve->video_id, video_id) == 0;
 }
@@ -404,17 +391,20 @@ void psp_youtube_preresolve_tick(
 
 YoutubeResolveJob **psp_youtube_preresolve_job_for_open(
     PspYoutubePreresolve *preresolve, const char *url,
-    uint64_t generation, int maximum_height, uint64_t now_us)
+    uint64_t generation, int maximum_height, const BrowserProfile *profile,
+    uint64_t now_us)
 {
+    if (!preresolve || !preresolve->job) return NULL;
+    YoutubeTrackPreferences current;
+    browser_default_track_preferences(profile, tilefinch_platform_preferred_language(),
+                                      &current);
     char video_id[YOUTUBE_VIDEO_ID_CAPACITY] = {0};
-    if (preresolve == NULL || preresolve->job == NULL
-        || preresolve->state == PSP_YOUTUBE_PRERESOLVE_FAILED
+    if (preresolve->state == PSP_YOUTUBE_PRERESOLVE_FAILED
         || !youtube_watch_url_video_id(url, video_id)
         || !psp_youtube_preresolve_same_candidate(
-               preresolve, video_id, generation, maximum_height,
-               &preresolve->track_preferences)
+               preresolve, video_id, generation, maximum_height, &current)
         || !youtube_resolve_job_matches_track_preferences(
-               preresolve->job, &preresolve->track_preferences)) {
+               preresolve->job, &current)) {
         return NULL;
     }
     if (preresolve->state != PSP_YOUTUBE_PRERESOLVE_READY
@@ -441,19 +431,6 @@ void psp_youtube_preresolve_note_taken(PspYoutubePreresolve *preresolve)
     preresolve->state = PSP_YOUTUBE_PRERESOLVE_CONSUMED;
 }
 
-/* Keep the URL copy and parse out of the per-frame wrapper's stack. This runs
-   only when the committed navigation or semantic focus identity changes. */
-__attribute__((noinline))
-static bool psp_youtube_focused_video_id(
-    const BrowserEngine *engine,
-    char video_id[YOUTUBE_VIDEO_ID_CAPACITY])
-{
-    char focused_url[256] = {0};
-    video_id[0] = '\0';
-    return browser_engine_focused_provider_media_url(
-               engine, focused_url, sizeof(focused_url))
-        && youtube_watch_url_video_id(focused_url, video_id);
-}
 
 /* The interactive loop calls this once per frame. Keep it out of line: the
    candidate observation and transport snapshot are cold unless focus rests
@@ -468,33 +445,10 @@ void psp_app_youtube_preresolve_tick(
         || app->process == NULL || frame == NULL || intent == NULL) return;
     PspYoutubePreresolve *preresolve =
         &app->browser->youtube_preresolve;
-    const BrowserController *controller = app->views->controller;
-    uint64_t generation = browser_engine_page_generation(app->browser->engine);
-    size_t focus_moves = controller == NULL ? 0 : controller->focus_moves;
-    size_t focus_index = controller == NULL ? 0 : controller->focus_index;
-    ControllerFocusKind focus_kind = controller == NULL
-        ? CONTROLLER_FOCUS_NONE : controller->focus_kind;
-    bool focus_changed = !preresolve->observation_valid
-        || preresolve->observed_generation != generation
-        || preresolve->observed_focus_moves != focus_moves
-        /* A thumbnail relayout can preserve the semantic target while
-           rebuilding region indices. Sample the actual controller identity
-           too, so a repaired or pointer-selected focus cannot leave the
-           resolver associated with the preceding row. */
-        || preresolve->observed_focus_index != focus_index
-        || preresolve->observed_focus_kind != focus_kind;
-    if (focus_changed) {
-        preresolve->observation_valid = true;
-        preresolve->observed_generation = generation;
-        preresolve->observed_focus_moves = focus_moves;
-        preresolve->observed_focus_index = focus_index;
-        preresolve->observed_focus_kind = focus_kind;
-        preresolve->observed_video_id[0] = '\0';
-        (void) psp_youtube_focused_video_id(
-            app->browser->engine, preresolve->observed_video_id);
-    }
-    bool focused_provider_result =
-        preresolve->observed_video_id[0] != '\0';
+    BrowserYoutubeFocus *focus = &preresolve->focus;
+    bool focus_changed = browser_youtube_observe_focus(app->browser->engine, focus);
+    uint64_t generation = focus->document_id;
+    bool focused_provider_result = focus->video_id[0] != '\0';
     bool thumbnail_settled = !focused_provider_result;
     if (focused_provider_result
         && (focus_changed
@@ -512,21 +466,16 @@ void psp_app_youtube_preresolve_tick(
             "tilefinch-youtube-preresolve: event=focus-sampled "
             "generation=%llu moves=%zu kind=%d index=%zu video=%s "
             "thumbnail=%s\n",
-            (unsigned long long) generation, focus_moves,
-            controller == NULL ? -1 : (int) controller->focus_kind,
-            controller == NULL ? 0u : controller->focus_index,
-            preresolve->observed_video_id[0] == '\0'
-                ? "none" : preresolve->observed_video_id,
+            (unsigned long long) generation, focus->focus_moves,
+            (int) focus->focus_kind, focus->focus_index,
+            focused_provider_result ? focus->video_id : "none",
             thumbnail_settled
                 ? "settled" : "pending");
     }
 #endif
-    char current_buffer[NAVIGATION_URL_LIMIT];
-    const char *current_url = psp_app_current_url(
-        app->browser->engine, current_buffer, sizeof(current_buffer));
     bool eligible = focused_provider_result
         && app->process->presentation.ui.screen == PSP_UI_SCREEN_PAGE
-        && current_url != NULL
+        && browser_engine_current_entry(app->browser->engine, NULL, 0u, NULL)
         && !browser_engine_navigation_pending(app->browser->engine)
         && !app->browser->media.ui.visible
         && !psp_media_open_work_pending(&app->browser->media)
@@ -552,8 +501,9 @@ void psp_app_youtube_preresolve_tick(
         | (render_job_pending ? FRAME_FACT_RENDER_JOB : 0u));
     bool transport_capacity = false;
     YoutubeTrackPreferences track_preferences = {0};
-    psp_media_default_track_preferences(
-        app->browser->profile, &track_preferences);
+    if (focused_provider_result)
+        browser_default_track_preferences(app->browser->profile,
+            tilefinch_platform_preferred_language(), &track_preferences);
     bool admission_due = eligible
         && thumbnail_settled
         && preresolve->state == PSP_YOUTUBE_PRERESOLVE_DWELL
@@ -578,7 +528,7 @@ void psp_app_youtube_preresolve_tick(
     psp_youtube_preresolve_tick(
         preresolve, app->browser->budget,
         app->browser->session,
-        focused_provider_result ? preresolve->observed_video_id : NULL,
+        focused_provider_result ? focus->video_id : NULL,
         generation,
         (int) browser_profile_youtube_quality(app->browser->profile),
         &track_preferences, frame->ui_sample_us,

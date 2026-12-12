@@ -11,9 +11,6 @@ typedef struct {
 
 static uint64_t browser_engine_basic_key(const char *key, size_t length);
 
-static bool browser_engine_basic_focus_visible(const BrowserEngine *engine,
-                                                int scroll);
-
 static struct BrowserBasicPosition browser_engine_basic_current_position(
     const BrowserEngine *engine, const NavigationEntry *entry)
 {
@@ -24,7 +21,7 @@ static struct BrowserBasicPosition browser_engine_basic_current_position(
         .scroll_css = entry->scroll_y,
         .scale_numerator = viewport->scale_numerator,
         .scale_denominator = viewport->scale_denominator,
-        .focus_visible = browser_engine_basic_focus_visible(engine, entry->scroll_y),
+        .focus_visible = browser_engine_history_focus_visible(engine, entry->scroll_y),
         .valid = true
     };
 }
@@ -35,15 +32,6 @@ static int browser_engine_basic_position_scroll(
     return position->scale_numerator == viewport->scale_numerator
         && position->scale_denominator == viewport->scale_denominator
         ? position->scroll_css : viewport_device_to_css(viewport, position->scroll_px);
-}
-
-static bool browser_engine_basic_focus_visible(const BrowserEngine *engine,
-                                                int scroll)
-{
-    int y, height;
-    return controller_focused_rect(&engine->controller, NULL, &y, NULL, &height)
-        && (int64_t) y + height > scroll
-        && y < (int64_t) scroll + engine->navigation.viewport.css_height;
 }
 
 static BrowserBasicSwitchPosition browser_engine_basic_position_capture(
@@ -58,8 +46,8 @@ static BrowserBasicSwitchPosition browser_engine_basic_position_capture(
     saved.url = browser_engine_basic_key(
         entry->url, strnlen(entry->url, NAVIGATION_URL_LIMIT));
     saved.same_entry = saved.url != 0
-        && engine->basic_position.generation == nav->generation
-        && engine->basic_position.history_index == nav->history_index
+        && engine->basic_position.page_id == nav->page.instance_id
+        && engine->basic_position.position == entry->script_history_position
         && engine->basic_position.url == saved.url;
     bool basic = nav->page.basic_presentation;
     if (saved.same_entry) saved.prior = engine->basic_position.view[!basic];
@@ -131,8 +119,8 @@ static void browser_engine_basic_position_restore(
     browser_engine_store_current_focus(engine);
     if (!saved->same_entry) memset(&engine->basic_position, 0,
                                    sizeof(engine->basic_position));
-    engine->basic_position.generation = nav->generation;
-    engine->basic_position.history_index = nav->history_index;
+    engine->basic_position.page_id = nav->page.instance_id;
+    engine->basic_position.position = entry->script_history_position;
     engine->basic_position.url = saved->url;
     engine->basic_position.view[!basic] = saved->source;
     engine->basic_position.arrival =

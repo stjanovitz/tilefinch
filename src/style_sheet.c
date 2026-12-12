@@ -394,12 +394,12 @@ static int compare_rules(const void *left, const void *right)
     if (a->important != b->important) return a->important ? 1 : -1;
     if (a->layer != b->layer) {
         if (!a->important) {
-            if (a->layer == UINT_MAX) return 1;
-            if (b->layer == UINT_MAX) return -1;
+            if (a->layer == UINT16_MAX) return 1;
+            if (b->layer == UINT16_MAX) return -1;
             return (a->layer >> 8) < (b->layer >> 8) ? -1 : 1;
         }
-        if (a->layer == UINT_MAX) return -1;
-        if (b->layer == UINT_MAX) return 1;
+        if (a->layer == UINT16_MAX) return -1;
+        if (b->layer == UINT16_MAX) return 1;
         return (a->layer >> 8) > (b->layer >> 8) ? -1 : 1;
     }
     if (a->specificity != b->specificity) return a->specificity < b->specificity ? -1 : 1;
@@ -1179,6 +1179,8 @@ struct StyleIdentityTests {
     uint64_t generation;
     size_t rules, custom_rules;
     bool complete;
+    bool marker_checked, marker_unused;
+    uint32_t marker;
     uint16_t count, capacity, pool_used, pool_capacity;
     StyleIdentityTestRow *rows;
     char *pool;
@@ -1350,6 +1352,7 @@ static const StyleIdentityTests *stylesheet_identity_tests(
     tests->rules = sheet->count;
     tests->custom_rules = sheet->custom_rule_count;
     tests->count = tests->pool_used = 0;
+    tests->marker_checked = false;
     tests->complete = true;
     bool ok = true;
     for (size_t i = 0; ok && tests->complete && i < sheet->count; i++) {
@@ -1705,6 +1708,53 @@ bool stylesheet_identity_scan(const Stylesheet *sheet,
                                             &scan->attributes_opaque, tests))
             return false;
     }
+    return true;
+}
+
+typedef struct {
+    uint32_t marker, wildcard;
+    bool read;
+} StyleMarkerProbe;
+
+static void style_note_marker(void *context, uint32_t token)
+{
+    StyleMarkerProbe *probe = context;
+    if (token == probe->marker || token == probe->wildcard)
+        probe->read = true;
+}
+
+bool stylesheet_unused_class_marker(const Stylesheet *sheet,
+                                    const uint32_t *tokens, size_t count)
+{
+    if (sheet == NULL || tokens == NULL || count != 2) return false;
+    uint32_t wildcard = stylesheet_identity_token_hash(false, "", 0);
+    if (tokens[1] != wildcard) return false;
+    StyleIdentityTests *tests = sheet->identity_tests;
+    if (tests == NULL || !tests->complete
+        || tests->generation != sheet->build_generation
+        || tests->rules != sheet->count
+        || tests->custom_rules != sheet->custom_rule_count) return false;
+    /* One scan per sheet generation, not per image or per distinct class.
+       A single added/removed token plus the class wildcard is the common
+       completion marker. Check all positions, including :has(), siblings,
+       pseudo-elements and custom properties. */
+    if (tests->marker_checked)
+        return tests->marker == tokens[0] && tests->marker_unused;
+    tests->marker_checked = true;
+    tests->marker_unused = false;
+    tests->marker = tokens[0];
+    if (stylesheet_declarations_read_attribute(sheet, "class", 5)) return false;
+    StyleMarkerProbe probe = {.marker = tokens[0], .wildcard = wildcard};
+    for (size_t i = 0; i < sheet->count + sheet->custom_rule_count; i++) {
+        const char *text = i < sheet->count ? sheet->rules[i].selector
+            : sheet->custom_rules[i - sheet->count].selector;
+        if (text == NULL) continue;
+        if (!style_selector_identity_tokens(text, strlen(text), 0, true,
+                                            style_note_marker, &probe,
+                                            NULL, tests) || probe.read)
+            return false;
+    }
+    tests->marker_unused = true;
     return true;
 }
 
@@ -3213,7 +3263,7 @@ static void stylesheet_refresh_layer_keys(Stylesheet *sheet)
     unsigned next_rank = 1;
     stylesheet_rank_layer_children(sheet, UINT8_MAX, &next_rank);
     for (size_t i = 0; i < sheet->count; i++) {
-        if (sheet->rules[i].layer == UINT_MAX) continue;
+        if (sheet->rules[i].layer == UINT16_MAX) continue;
         unsigned id = sheet->rules[i].layer & UINT8_MAX;
         if (id < sheet->layer_count) {
             sheet->rules[i].layer =

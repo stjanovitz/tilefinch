@@ -37,7 +37,9 @@
   delete globalThis.__tilefinchCanvasPngChecksum;
   /* Loaded after the page may have replaced the global: add members to,
      and recognise canvases by, the interface hardening.js captured. */
-  const { HTMLCanvasElement } = globalThis.__tilefinchEventInterfaces;
+  const { HTMLCanvasElement, EventTarget, apply } =
+    globalThis.__tilefinchEventInterfaces;
+  let offscreen;
   /* A canvas is origin-clean only while both the bootstrap's flag and the
      native registry agree. Tainting is one-way (HTML keeps the flag false
      across a bitmap reset) and moves the canvas's pixels into a native
@@ -496,7 +498,7 @@
         const tick = globalThis.__tilefinchNow;
         if (tick === undefined || state.sizeCheckedAt !== tick) {
           state.sizeCheckedAt = tick;
-          const size = dimensions(canvas);
+          const size = dimensions(state.canvas);
           if (size.width !== state.width || size.height !== state.height)
             resetState(state);
         }
@@ -1971,6 +1973,7 @@
        naming native pixels (a tainted canvas or a cross-origin image by
        handle, an unclean bitmap by store id). */
     bitmapSource = (source) => {
+      if (offscreen) source = offscreen.get(source) ?? source;
       if (source instanceof ImageBitmap) {
         const state = liveBitmapState(source);
         return { width: state.width, height: state.height,
@@ -2098,7 +2101,7 @@
 
   class CanvasRenderingContext2D {
     constructor(canvas) {
-      if (!(canvas instanceof HTMLCanvasElement))
+      if (!(canvas instanceof HTMLCanvasElement) && !offscreen?.get(canvas))
         throw new TypeError("CanvasRenderingContext2D requires a canvas");
       defineProperty(this, "canvas", {
         enumerable: true,
@@ -3006,6 +3009,7 @@
     }
     /* Web IDL length 3: the shortest overload (image, dx, dy). */
     drawImage(source, first, second) {
+      if (offscreen) source = offscreen.get(source) ?? source;
       //#if TEST_PROBES
       const imageArgsControl = canvasDiagnostics.imageArgumentsProfile,
         imageArgsSample = imageArgsControl && (imageArgsControl.calls++ & 7) === 0,
@@ -3260,6 +3264,7 @@
       return new CanvasGradient("conic", [startAngle, x, y]);
     }
     createPattern(source, repetition) {
+      if (offscreen) source = offscreen.get(source) ?? source;
       /* [LegacyNullToEmptyString]: null is the empty string, "repeat". */
       repetition = repetition == null || repetition === ""
         ? "repeat" : String(repetition);
@@ -3629,6 +3634,99 @@
       );
     }, 0);
   };
+  // Reuse a detached canvas's single backing store, including native taint
+  // tracking. Never admit an oversized bitmap and silently rescale it.
+  const offscreenSize = (width, height) => {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0)
+      throw new TypeError("Invalid canvas dimensions");
+    if (width > maximumDrawingWidth || height > maximumDrawingHeight ||
+        width * height > pixelLimit)
+      throw new DOMException("Canvas limit reached", "QuotaExceededError");
+  };
+  let offscreenConstructor;
+  defineProperty(globalThis, "OffscreenCanvas", {
+    __proto__: null, configurable: true,
+    set(value) {
+      defineProperty(this, "OffscreenCanvas", {
+        __proto__: null, configurable: true, writable: true, value,
+      });
+    },
+    get() {
+      return offscreenConstructor ||= class OffscreenCanvas extends EventTarget {
+        constructor(width, height) {
+          super();
+          width = Math.trunc(width);
+          height = Math.trunc(height);
+          offscreenSize(width, height);
+          const backing = apply(publish.createElement, document, ["canvas"]);
+          backing.width = width;
+          backing.height = height;
+          offscreen ||= globalThis.__tilefinchCreatePrivateWeakMap();
+          offscreen.set(this, backing);
+        }
+        get width() { return offscreen.get(this).width; }
+        get height() { return offscreen.get(this).height; }
+        set width(value) {
+          const backing = offscreen.get(this), width = Math.trunc(value);
+          offscreenSize(width, backing.height);
+          backing.width = width;
+        }
+        set height(value) {
+          const backing = offscreen.get(this), height = Math.trunc(value);
+          offscreenSize(backing.width, height);
+          backing.height = height;
+        }
+        getContext(type, options = undefined) {
+          if (String(type) !== "2d") return null;
+          const backing = offscreen.get(this);
+          let context = contexts.get(backing);
+          if (!context) {
+            const opaque = options?.alpha === false, state = stateFor(backing);
+            context = new CanvasRenderingContext2D(this);
+            states.set(this, state);
+            contexts.set(backing, context);
+            contextKinds.set(backing, "2d");
+            state.opaque = opaque;
+            if (opaque) ensureSurface(state);
+          }
+          return context;
+        }
+        transferToImageBitmap() {
+          const backing = offscreen.get(this), state = states.get(backing);
+          if (!state || !state.width || !state.height)
+            throw new DOMException("No drawable context", "InvalidStateError");
+          if (!ensureSurface(state))
+            throw new DOMException("Canvas limit reached", "QuotaExceededError");
+          const bitmap = createBitmap(backing, []);
+          // Replace pixels only after the snapshot succeeded. Drawing styles
+          // and transforms belong to the context, not the transferred image.
+          if (state.originClean) state.pixels.fill(0);
+          else {
+            nativeSurface(backing.__handle, 0, 0, null);
+            state.nativeStore = false;
+          }
+          if (state.opaque) {
+            state.pixels = null;
+            ensureSurface(state);
+          }
+          return bitmap;
+        }
+        convertToBlob() {
+          return new Promise(resolve => {
+            const backing = offscreen.get(this), state = canvasReadbackState(backing);
+            if (!canvasOriginClean(state))
+              throw new DOMException("Canvas is not origin-clean", "SecurityError");
+            if (!state.width || !state.height)
+              throw new DOMException("Empty canvas", "IndexSizeError");
+            const bytes = encodeCanvasPNG(backing);
+            if (!bytes.length || bytes.length > 256 * 1024)
+              throw new DOMException("PNG limit reached", "EncodingError");
+            resolve(new Blob([bytes], {type:"image/png"}));
+          });
+        }
+      };
+    },
+  });
   publish("__tilefinchCanvasAttributeChanged", (node, name) => {
     if (
       node instanceof HTMLCanvasElement &&

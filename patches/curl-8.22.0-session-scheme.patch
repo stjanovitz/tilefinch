@@ -1,0 +1,17 @@
+Backport curl 5d4eaac8f222643a1a59f3567e0 (CVE-2026-111950).
+8.22.0 has no KEY-V2 suffix. Use the scheme and KEY-V3 as upstream does,
+so persisted keys without a scheme are cache misses.
+
+diff --git a/lib/vtls/vtls_scache.c b/lib/vtls/vtls_scache.c
+--- a/lib/vtls/vtls_scache.c
++++ b/lib/vtls/vtls_scache.c
+@@ -238,7 +238,8 @@
+   *ppeer_key = NULL;
+   curlx_dyn_init(&buf, 10 * 1024);
+
+-  result = curlx_dyn_addf(&buf, "%s:%d",
++  result = curlx_dyn_addf(&buf, "%s:%s:%d:KEY-V3",
++                          peer->origin->scheme->name,
+                           peer->origin->hostname, peer->origin->port);
+   if(result)
+     goto out;

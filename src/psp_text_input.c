@@ -138,14 +138,14 @@ static size_t utf8_to_ucs2(
             codepoint |= ((unsigned char) input[in++] & 0x3fu) << 6;
             codepoint |= (unsigned char) input[in++] & 0x3fu;
         } else if (first >= 0x80u) {
-            codepoint = '?';
-            while (((unsigned char) input[in] & 0xc0u) == 0x80u) in++;
+            output[out] = 0;
+            return SIZE_MAX;
         }
         output[out++] = (unsigned short)
             (codepoint <= 0xffffu ? codepoint : '?');
     }
     output[out] = 0;
-    return out;
+    return input && input[in] ? SIZE_MAX : out;
 }
 
 static size_t ucs2_to_utf8(
@@ -157,14 +157,14 @@ static size_t ucs2_to_utf8(
     while (input != NULL && input[in] != 0) {
         unsigned value = input[in++];
         if (value < 0x80u) {
-            if (out + 1 >= capacity) break;
+            if (out + 1 >= capacity) return SIZE_MAX;
             output[out++] = (char) value;
         } else if (value < 0x800u) {
-            if (out + 2 >= capacity) break;
+            if (out + 2 >= capacity) return SIZE_MAX;
             output[out++] = (char) (0xc0u | (value >> 6));
             output[out++] = (char) (0x80u | (value & 0x3fu));
         } else {
-            if (out + 3 >= capacity) break;
+            if (out + 3 >= capacity || (value >= 0xd800 && value <= 0xdfff)) return SIZE_MAX;
             output[out++] = (char) (0xe0u | (value >> 12));
             output[out++] = (char) (0x80u | ((value >> 6) & 0x3fu));
             output[out++] = (char) (0x80u | (value & 0x3fu));
@@ -186,8 +186,8 @@ static bool open_keyboard(
     unsigned short output_ucs2[PSP_TEXT_INPUT_CAPACITY + 1] = {0};
     utf8_to_ucs2(description, description_ucs2,
                 sizeof(description_ucs2) / sizeof(description_ucs2[0]));
-    utf8_to_ucs2(initial, input_ucs2,
-                sizeof(input_ucs2) / sizeof(input_ucs2[0]));
+    if (utf8_to_ucs2(initial, input_ucs2,
+                sizeof(input_ucs2) / sizeof(input_ucs2[0])) == SIZE_MAX) return false;
 
     SceUtilityOskData data;
     memset(&data, 0, sizeof(data));
@@ -289,7 +289,7 @@ static bool open_keyboard(
     if (data.result == PSP_UTILITY_OSK_RESULT_UNCHANGED) {
         snprintf(output, capacity, "%s", initial == NULL ? "" : initial);
     } else {
-        ucs2_to_utf8(output_ucs2, output, capacity);
+        if (ucs2_to_utf8(output_ucs2, output, capacity) == SIZE_MAX) return false;
     }
     return true;
 }
@@ -738,6 +738,7 @@ static bool open_selected_keyboard(
     char *output, size_t capacity, bool *submit_requested)
 {
     if (submit_requested != NULL) *submit_requested = false;
+    if (request->initial && strlen(request->initial) >= capacity) return false;
     if (service->danzeff_enabled) {
         return open_danzeff_keyboard(
             service, frame, ui, request, select_initial,
@@ -799,6 +800,7 @@ static bool text_input_collect_voice(
                 service, frame, ui, &edited, false,
                 output, capacity, NULL);
         }
+        if (strlen(transcript) >= capacity) return false;
         snprintf(output, capacity, "%s", transcript);
         return true;
     }

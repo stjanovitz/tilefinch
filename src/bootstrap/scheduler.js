@@ -4,7 +4,7 @@
      and throws with stays the realm's own when a page replaces the
      global. */
   const { String, Number, Map, Set, Error, TypeError, RangeError,
-    DOMException } = globalThis;
+    DOMException, Promise: TaskPromise } = globalThis;
   /* WebIDL: postMessage's message argument is required. */
   const requireMessage = (count, owner) => {
     if (!count)
@@ -152,6 +152,7 @@
     retryingCapacity = true;
     try {
       retryMessageDrains();
+      if (deferredTraversal || deferredScroll || deferredEnds) retryNavigationTasks();
       const ready = __tilefinchTimerCapacity[4];
       __tilefinchTimerCapacity[4] = 0;
       for (let slot = 0; slot < 5; slot++)
@@ -311,6 +312,50 @@
   __tilefinchRealmGlobal.__tilefinchScheduleInterval = scheduleInterval;
   __tilefinchRealmGlobal.__tilefinchScheduleTask = (callback, delay = 0) =>
     schedule(callback, delay, false, EMPTY_TIMER_ARGS, "platform-task");
+  /* Use the existing bounded timer wheel. Priorities occupy private owner
+     codes 4..9, so Window.clearTimeout cannot cancel a pending promise. */
+  let taskScheduler;
+  Object.defineProperty(__tilefinchRealmGlobal, "scheduler", {
+    configurable: true, enumerable: true,
+    get() {
+      if (taskScheduler) return taskScheduler;
+      const post = (callback, options, continuation) => new TaskPromise((resolve, reject) => {
+        if (typeof callback !== "function") throw new TypeError("Task callback required");
+        const signal = options?.signal, requested = options?.priority,
+          priority = requested === undefined ? "user-visible" : String(requested),
+          rank = priority === "user-blocking" ? 4 : priority === "user-visible" ? 6 :
+            priority === "background" ? 8 : 0,
+          delay = Number(options?.delay ?? 0);
+        if (!rank || !Number.isFinite(delay) || delay < 0 || delay > 0xffffffff)
+          throw new TypeError("Invalid task options");
+        const owner = continuation ? (activeTimer?.kind === "posted-task"
+          ? activeTimer.owner & ~1 : 6) : rank + 1;
+        let id = 0;
+        const abort = () => {
+          if (id) clear(id, owner);
+          reject(signal.reason);
+        };
+        if (signal !== undefined &&
+            !__tilefinchRealmGlobal.__tilefinchAddAbortAlgorithm(signal, abort))
+          return abort();
+        const detach = () => {
+          if (signal !== undefined)
+            __tilefinchRealmGlobal.__tilefinchRemoveAbortAlgorithm(signal, abort);
+        };
+        try {
+          id = schedule(() => {
+            detach();
+            try { resolve(callback()); } catch (error) { reject(error); }
+          }, delay, false, EMPTY_TIMER_ARGS, "posted-task", false, owner);
+          if (!id) throw new DOMException("Task limit reached", "QuotaExceededError");
+        } finally { if (!id) detach(); }
+      });
+      return taskScheduler = {
+        postTask(callback, options = undefined) { return post(callback, options, false); },
+        yield() { return post(() => undefined, undefined, true); },
+      };
+    },
+  });
   __tilefinchRealmGlobal.__tilefinchScheduleOwnedTimer =
     (owner, callback, delay, repeat) => schedule(
       callback, delay, repeat, EMPTY_TIMER_ARGS, repeat ? "interval" : "timeout", false, owner);
@@ -322,6 +367,43 @@
      on the global, so a page cannot fill them and stall the clocks that
      need one (PBKDF2 slices, CSS transitions, motion lifecycles). */
   const domShared = __tilefinchRealmGlobal.__tilefinchDomShared;
+  /* A saturated author wheel must not silently discard Back or the
+     final scroll notification. Keep only refused work, not extra timers.
+     A free slot queues the callback; clearTimeout never runs it inline. */
+  let deferredTraversal, deferredScroll, deferredEnds = 0, ends;
+  // The DOM already coalesces every element into one pending drain.
+  // Losing its wakeup would also strand every subsequent scroll.
+  domShared.scheduleElementScroll = drain => {
+    if (!schedule(drain, 0, false, EMPTY_TIMER_ARGS, "platform-task"))
+      deferredScroll = drain;
+  };
+  domShared.scheduleTraversal = callback => {
+    if (!deferredTraversal &&
+        schedule(callback, 0, false, EMPTY_TIMER_ARGS, "platform-task")) return;
+    const queue = deferredTraversal ||= {__proto__:null, head:0, count:0};
+    if (queue.count < 64) queue[(queue.head + queue.count++) % 64] = callback;
+  };
+  function retryNavigationTasks() {
+    if (deferredScroll &&
+        schedule(deferredScroll, 0, false, EMPTY_TIMER_ARGS, "platform-task"))
+      deferredScroll = null;
+    const queue = deferredTraversal;
+    while (queue?.count && timers.length < limit) {
+      if (!schedule(queue[queue.head], 0, false, EMPTY_TIMER_ARGS, "platform-task")) return;
+      delete queue[queue.head];
+      queue.head = (queue.head + 1) % 64;
+      if (!--queue.count) deferredTraversal = null;
+    }
+    if (deferredEnds && timers.length < limit) {
+      for (const end of ends.values()) {
+        if (timers.length >= limit || !deferredEnds) break;
+        if (end.id) continue;
+        end.id = schedule(end.fire, end.due - currentSchedulerTime(), false,
+                          EMPTY_TIMER_ARGS, "platform-task");
+        if (end.id) deferredEnds--;
+      }
+    }
+  }
   domShared.cancelTimer = clear;
   domShared.scheduleReservedTask = (callback, delay) =>
     schedule(callback, delay, false, EMPTY_TIMER_ARGS, "platform-task", true);
@@ -752,6 +834,7 @@
         : Number(__tilefinchRealmGlobal.__tilefinchViewportScale) || 1,
       onresize: null,
       onscroll: null,
+      onscrollend: null,
       dispatchEvent(event) {
         return deliverViewportEvent(viewport, event);
       },
@@ -814,7 +897,28 @@
         },
       },
     });
+    domShared.applyHistoryScroll = apply;
     __tilefinchRealmGlobal.__tilefinchApplyPageScroll = apply;
+    domShared.scrollEnd = target => {
+      if (!domShared.observesScrollEnd && !viewport.onscrollend &&
+          !(target !== document && target.hasAttribute("onscrollend"))) return;
+      ends ||= new Map();
+      const previous = ends.get(target);
+      if (previous) {
+        ends.delete(target);
+        if (previous.id) clear(previous.id);
+        else deferredEnds--;
+      } else if (ends.size >= limit) return;
+      const fire = () => {
+        ends.delete(target);
+        const page = target === document;
+        browserDispatch(target, trusted(newEvent("scrollend", { bubbles: page })));
+        if (page) deliverViewportEvent(viewport, trusted(newEvent("scrollend")));
+      };
+      const id = schedule(fire, 80, false, EMPTY_TIMER_ARGS, "platform-task");
+      if (!id) deferredEnds++;
+      ends.set(target, {id, fire, due: id ? 0 : currentSchedulerTime() + 80});
+    };
     /* The native loop calls this only while HOST_SCROLL_PENDING is set. */
     __tilefinchRealmGlobal.__tilefinchFlushPageScroll = () => {
       if (!pending) return false;
@@ -824,6 +928,7 @@
          directly on Window skips document listeners used by sticky controls. */
       browserDispatch(document, trusted(newEvent("scroll", { bubbles: true })));
       deliverViewportEvent(viewport, trusted(newEvent("scroll")));
+      domShared.scrollEnd(document);
       return true;
     };
     const scrollTo = (xOrOptions = undefined, y = undefined) => {
@@ -889,12 +994,17 @@
          is, whatever the visibility, so the query waits for a due head. */
       if (!(timers[0]?.due <= now)) break;
       if (visible === undefined) visible = pageVisible();
-      const timerIndex = visible && !tasksOnly
+      let timerIndex = visible && !tasksOnly
           ? (timers[0]?.due <= now ? 0 : -1)
           : timers.findIndex((candidate) =>
             candidate.due <= now && candidate.kind !== "animation-frame" &&
             candidate.kind !== "render-observer" &&
             candidate.kind !== "render-fixup");
+      if (timerIndex >= 0 && timers[timerIndex].kind === "posted-task") {
+        for (let i = timerIndex + 1; i < timers.length && timers[i].due <= now; i++)
+          if (timers[i].kind === "posted-task" && timers[i].owner < timers[timerIndex].owner)
+            timerIndex = i;
+      }
       const timer = timerIndex < 0 ? null : timers[timerIndex];
       if (!timer || timer.due > now) break;
       timers.splice(timerIndex, 1);

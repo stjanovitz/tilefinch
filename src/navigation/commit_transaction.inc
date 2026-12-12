@@ -1418,6 +1418,9 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
     session->canvas_paint_damage_pending = false;
     memset(&session->page, 0, sizeof(session->page));
     session->page.history_document_id = txn->generation;
+    /* Available already to frame messages during construction. Uncommitted
+       work belongs to the candidate and is discarded on rollback. */
+    session->page.instance_id = (uint64_t) session->loads_committed + 1u;
     session->committed_scroll_reflection_pending = false;
     if (txn->streaming != NULL) {
         session->page.images = txn->streaming->canvas_images;
@@ -2947,6 +2950,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_publish(NavigationSession *session,
                  "history entry allocation failed");
         return false;
     }
+    if (txn->record_history || txn->replace_history) navigation_attach_history(session);
     return true;
 }
 

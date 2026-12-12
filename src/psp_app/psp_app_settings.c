@@ -1455,18 +1455,11 @@ static void psp_setting_restore_last_page(
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
         const BrowserEngine *engine = app->browser->engine;
-        bool saved = psp_recovery_record_current(
+        bool saved = browser_recovery_record_current(
             profile, recovery_path, engine);
-        int scroll_y = 0;
-        if (saved && browser_engine_current_entry(
-                engine, NULL, 0u, &scroll_y)) {
-            app->interactive->recovery.observed_scroll = scroll_y;
-            app->interactive->recovery.observed_generation =
-                browser_engine_page_generation(engine);
-            app->interactive->recovery.last_change_us =
-                psp_time_us(NULL);
-            app->interactive->recovery.dirty = false;
-        }
+        if (saved)
+            browser_recovery_observe(&app->interactive->recovery, engine,
+                                     psp_time_us(NULL));
         psp_ui_show_status(
             &app->process->presentation.ui, saved ? "LAST PAGE RESTORE ON"
                        : "RESTORE ON - SAVES NEXT PAGE",
@@ -1477,7 +1470,7 @@ static void psp_setting_restore_last_page(
             app->browser->tabs, tab_session_path);
         bool setting_saved = psp_profile_store_commit_edit(
             &app->browser->profile_store, frame->ui_sample_us);
-        app->interactive->recovery.dirty = false;
+        app->interactive->recovery = (BrowserRecoveryTracker){0};
         psp_ui_show_status(
             &app->process->presentation.ui,
             !recovery_cleared || !tabs_cleared

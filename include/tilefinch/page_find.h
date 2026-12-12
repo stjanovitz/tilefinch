@@ -32,6 +32,7 @@ typedef struct {
     int width;
     int height;
     bool fixed;
+    uint32_t command_index;
 } PageFindRect;
 
 typedef struct {
@@ -56,7 +57,9 @@ bool page_find_select_nearest(PageFindIndex *index, int document_y);
    may lie in text not laid out yet. Generated text is not seen, and the
    pieces are read as one run; the index built from the layout decides. */
 typedef struct PageFindTextScan {
-    size_t matched;
+    /* Zero-initialize once per query, not per text fragment. */
+    size_t matched, query_length;
+    uint8_t folded[PAGE_FIND_QUERY_LIMIT], prefix[PAGE_FIND_QUERY_LIMIT];
     bool previous_space;
 } PageFindTextScan;
 /* Whether the query ends in `text`, given the scan of the text before it. */

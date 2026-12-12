@@ -698,11 +698,6 @@ bool flat_iterator_next(FlatItemIterator *iterator, FlatItem *item)
     return false;
 }
 
-/* The top margin exposed by a borderless block may include the first
-   in-flow block descendant's margin.  Resolve that bounded chain before the
-   caller places the parent's border box; doing it only inside the parent
-   would leave the parent and first child at different y coordinates. */
-
 void flex_order_plan_destroy(FlexOrderPlan *plan)
 {
     if (plan == NULL) return;
@@ -711,6 +706,10 @@ void flex_order_plan_destroy(FlexOrderPlan *plan)
     }
     budget_free(plan->budget, plan->baselines);
     budget_free(plan->budget, plan->main_items);
+    budget_free(plan->budget, plan->ordered_nodes);
+    budget_free(plan->budget, plan->line_starts);
+    plan->ordered_nodes = NULL;
+    plan->line_starts = NULL;
     plan->main_items = NULL;
     plan->baselines = NULL;
     plan->baseline_count = 0;
@@ -740,8 +739,12 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
                      / sizeof(plan->inline_values[0]);
     FlexItemIterator scan;
     FlatItem item;
+    bool indexable = true;
+    size_t ends[FLEX_ORDER_VALUE_LIMIT];
     flex_iterator_init(&scan, context, container, style, plan);
     while (flex_iterator_next(&scan, &item)) {
+        if (item.generated_pseudo != PSEUDO_NONE || item.style.out_of_flow
+            || item.style.fixed_position) indexable = false;
         if (item.style.out_of_flow || item.style.fixed_position) continue;
         plan->item_count++;
         /* Rows borrow the iterator, not flex ordering. The count is enough. */
@@ -751,6 +754,7 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
             insert++;
         }
         if (insert < plan->count && plan->values[insert] == item.style.order) {
+            ends[insert]++;
             continue;
         }
         if (plan->count == FLEX_ORDER_VALUE_LIMIT) {
@@ -788,14 +792,42 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
             plan->capacity = capacity;
         }
         if (insert < plan->count) {
+            memmove(ends + insert + 1, ends + insert, (plan->count - insert) * sizeof(*ends));
             memmove(plan->values + insert + 1, plan->values + insert,
                     (plan->count - insert) * sizeof(*plan->values));
         }
+        ends[insert] = 1;
         plan->values[insert] = item.style.order;
         plan->count++;
     }
     plan->active = plan->count > 1
                    || (plan->count == 1 && plan->values[0] != 0);
+    /* Stable counting sort for multi-group lists. Store only node pointers;
+       generated items and a refused allocation retain the streaming path. */
+    if (indexable && plan->count > 1 && plan->item_count <= 2048) {
+        lxb_dom_node_t **nodes = budget_malloc_category(plan->budget,
+            BUDGET_CATEGORY_LAYOUT, plan->item_count * sizeof(*nodes));
+        if (nodes) {
+            size_t next[FLEX_ORDER_VALUE_LIMIT], total = 0;
+            for (size_t i = 0; i < plan->count; i++) {
+                next[i] = total;
+                total += ends[i];
+                ends[i] = total;
+            }
+            FlatItemIterator it;
+            flat_iterator_init(&it, context, container, style);
+            size_t n = 0;
+            while (flat_iterator_next(&it, &item)) {
+                size_t group = 0;
+                while (group < plan->count && plan->values[group] != item.style.order) group++;
+                if (group == plan->count || next[group] == ends[group]) break;
+                nodes[next[group]++] = item.node;
+                n++;
+            }
+            if (n == plan->item_count) plan->ordered_nodes = nodes;
+            else budget_free(plan->budget, nodes);
+        }
+    }
     return true;
 }
 
@@ -850,6 +882,13 @@ void flex_iterator_init(FlexItemIterator *iterator,
 __attribute__((noinline))
 bool flex_iterator_next(FlexItemIterator *iterator, FlatItem *item)
 {
+    if (iterator->plan && iterator->plan->ordered_nodes) {
+        if (iterator->order_index >= iterator->plan->item_count) return false;
+        iterator->source.cursor = iterator->plan->ordered_nodes[iterator->order_index++];
+        if (!flat_iterator_next(&iterator->source, item)) return false;
+        iterator->source.context->flex_iterator_yields++;
+        return true;
+    }
     if (iterator->plan == NULL || !iterator->plan->active) {
         bool found = flex_source_next(iterator, item);
         if (found) iterator->source.context->flex_iterator_yields++;
@@ -1126,11 +1165,8 @@ static int flex_measure_basis(LayoutContext *context, const FlatItem *item,
        zero-width items may consume no main-axis space; a text safety floor
        here silently shrinks their neighbours inside intrinsic containers. */
     if (basis < 0) basis = 0;
-    /* A definite flex base can legitimately overflow a smaller nowrap
-       container; flex shrink and the automatic minimum decide whether it may
-       contract. Wrapped lines do not run that container-wide shrink pass,
-       however, so retain the historical per-line bound there. Without it a
-       content-box `width:100%` item plus padding can overflow the viewport. */
+    /* The streaming fallback has no per-line shrink solver. Bound wrapped
+       bases there so width:100% plus padding cannot overflow the viewport. */
     if (clamp && (!explicit_size || item->parent_style.flex_wrap)
         && basis > content_width) basis = content_width;
     return basis;
@@ -1403,7 +1439,7 @@ int flex_child_row_minimum(LayoutContext *context,
 }
 
 /*
- * Measure one wrapped flex line without retaining a per-child side table.
+ * Reuse one bounded set of main sizes across all wrapped lines.
  * The caller starts this scan at the first in-flow item on the line, so each
  * item participates in one bounded look-ahead scan and one layout pass.
  */
@@ -1411,14 +1447,27 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
                                          FlexItemIterator *iterator,
                                          FlatItem *item,
                                          int content_width, int content_height,
-                                         int gap)
+                                         int gap, FlexMainItem *sizes, size_t capacity)
 {
     FlexLineMetrics metrics = {0};
+    lxb_dom_node_t *first = iterator->source.cursor;
+    size_t order = iterator->order_index;
+    unsigned phase = iterator->generated_phase;
     while (flex_iterator_next(iterator, item)) {
         if (item->style.out_of_flow || item->style.fixed_position) {
             continue;
         }
-        int basis = flex_child_basis(context, item, content_width, content_height);
+        int basis;
+        if (sizes && metrics.count < capacity) {
+            FlexMainItem *main = &sizes[metrics.count];
+            bool previous = context->intrinsic_pair_mode;
+            context->intrinsic_pair_mode = true;
+            flex_measure_row_main(context, item, main, content_width, content_height, false);
+            context->intrinsic_pair_mode = previous;
+            basis = flex_limit_main(main, main->basis);
+        } else {
+            basis = flex_child_basis(context, item, content_width, content_height);
+        }
         int occupied = metrics.basis;
         if (metrics.count != 0) {
             int gaps = layout_clamp_coordinate(
@@ -1427,12 +1476,29 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
         }
         if (metrics.count != 0
             && layout_add_coordinate(occupied, basis) > content_width) break;
+        if (sizes && metrics.count == capacity) {
+            /* The line itself exceeded the workspace. Restart it once
+               using the same streaming bases as the placement pass. */
+            sizes = NULL;
+            metrics = (FlexLineMetrics) {0};
+            iterator->source.cursor = first;
+            iterator->order_index = order;
+            iterator->generated_phase = phase;
+            continue;
+        }
         metrics.count++;
         metrics.basis = layout_add_coordinate(metrics.basis, basis);
         metrics.grow = layout_add_coordinate(
             metrics.grow, item->style.flex_grow);
         if (item->style.margin_left_auto) metrics.auto_main_margins++;
         if (item->style.margin_right_auto) metrics.auto_main_margins++;
+    }
+    if (sizes && metrics.count && metrics.count <= capacity) {
+        int gaps = layout_clamp_coordinate((int64_t) gap * (int64_t) (metrics.count - 1));
+        metrics.basis = flex_resolve_main(sizes, metrics.count,
+            layout_subtract_coordinate(content_width, gaps));
+        metrics.grow = 0;
+        metrics.resolved = true;
     }
     return metrics;
 }
@@ -1732,6 +1798,16 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     return true;
 }
 
+/* Layout already chose the line boundaries. A relative offset or transform
+   changes the visual origin, not the line to which an item belongs. */
+static bool flex_new_line(const FlexOrderPlan *plan, size_t index,
+                          int origin, int previous)
+{
+    if (plan->line_starts && index < plan->item_count)
+        return (plan->line_starts[index / 8] & (1u << (index % 8))) != 0;
+    return origin != previous;
+}
+
 int distribute_flex_rows(LayoutContext *context,
                                 lxb_dom_node_t *container,
                                 const ComputedStyle *style,
@@ -1751,12 +1827,14 @@ int distribute_flex_rows(LayoutContext *context,
     int line_origin = 0;
     int natural_top = 0;
     int natural_bottom = 0;
+    size_t index = 0;
     while (flex_iterator_next(&scan, &item)) {
         if (item.style.out_of_flow || item.style.fixed_position) continue;
+        size_t current = index++;
         int origin = 0, height = 0;
         if (!flex_item_cross_metrics(context->layout, &item,
                                      &origin, &height)) continue;
-        if (line_count == 0 || origin != line_origin) {
+        if (line_count == 0 || flex_new_line(order_plan, current, origin, line_origin)) {
             line_origin = origin;
             if (line_count == 0) natural_top = origin;
             line_count++;
@@ -1776,15 +1854,17 @@ int distribute_flex_rows(LayoutContext *context,
     size_t line_index = 0;
     bool have_line = false;
     line_origin = 0;
+    index = 0;
     while (flex_iterator_next(&place, &item)) {
         if (item.style.out_of_flow || item.style.fixed_position) continue;
+        size_t current = index++;
         int origin = 0, height = 0;
         if (!flex_item_cross_metrics(context->layout, &item,
                                      &origin, &height)) continue;
         if (!have_line) {
             line_origin = origin;
             have_line = true;
-        } else if (origin != line_origin) {
+        } else if (flex_new_line(order_plan, current, origin, line_origin)) {
             line_origin = origin;
             line_index++;
         }
@@ -1838,6 +1918,8 @@ void align_flex_row_items(LayoutContext *context,
     FlexItemIterator next_line;
     flex_iterator_init(&next_line, context, container, style, order_plan);
     size_t line_index = 0;
+    size_t index = 0;
+    int carry = 0;
     for (;;) {
         FlexItemIterator line_start = next_line;
         FlexItemIterator scan = line_start;
@@ -1852,11 +1934,13 @@ void align_flex_row_items(LayoutContext *context,
             FlexItemIterator before = scan;
             if (!flex_iterator_next(&scan, &item)) break;
             if (item.style.out_of_flow || item.style.fixed_position) continue;
+            size_t current = index++;
             int origin = 0, height = 0;
             if (!flex_item_cross_metrics(context->layout, &item,
                                          &origin, &height)) continue;
             if (line_items == 0) line_origin = origin;
-            else if (style->flex_wrap && origin != line_origin) {
+            else if (style->flex_wrap && flex_new_line(order_plan, current, origin, line_origin)) {
+                index--;
                 next_line = before;
                 boundary = true;
                 break;
@@ -1891,24 +1975,18 @@ void align_flex_row_items(LayoutContext *context,
             line_height += after - before;
         }
         int baseline_height = baseline_ascent + baseline_descent;
+        int shift = carry;
         if (baseline_height > line_height) {
-            int delta = baseline_height - line_height;
+            /* Shift each following item once, not the entire tail of the
+               container each time a line needs more descent. */
+            carry = layout_add_coordinate(carry, baseline_height - line_height);
             line_height = baseline_height;
-            if (boundary) {
-                FlexItemIterator shift = next_line;
-                FlatItem later;
-                while (flex_iterator_next(&shift, &later)) {
-                    if (later.style.out_of_flow
-                        || later.style.fixed_position) continue;
-                    translate_flex_item(context->layout, &later,
-                                           0, delta);
-                }
-            }
         }
         FlexItemIterator place = line_start;
         size_t placed = 0;
         while (placed < line_items && flex_iterator_next(&place, &item)) {
             if (item.style.out_of_flow || item.style.fixed_position) continue;
+            if (shift) translate_flex_item(context->layout, &item, 0, shift);
             int origin = 0, height = 0;
             if (!flex_item_cross_metrics(context->layout, &item,
                                          &origin, &height)) continue;

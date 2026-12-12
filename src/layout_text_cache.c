@@ -167,7 +167,7 @@ typedef struct {
 
 /* False when the run or an argument does not fit an entry. */
 static bool text_measure_key(
-    TextMeasureKey *key, const FontFace *face, FontFamily metric_family,
+    LayoutReuseCache *cache, TextMeasureKey *key, const FontFace *face, FontFamily metric_family,
     const char *text, size_t length, int font_size_fixed,
     bool synthetic_bold, bool metric_bold, int scale, int letter_spacing,
     TextTransformMode transform, bool kerning, bool shaped)
@@ -177,6 +177,12 @@ static bool text_measure_key(
         || letter_spacing < INT16_MIN || letter_spacing > INT16_MAX
         || scale < INT16_MIN || scale > INT16_MAX
         || (unsigned) metric_family > UINT8_MAX) return false;
+    /* A yielded table cannot return this page. Count the miss as
+       before, but skip two hashes and the exactness/admission checks. */
+    if (cache->text_measure_yielded) {
+        cache->stats.text_measure_misses++;
+        return false;
+    }
     uint8_t flags = (uint8_t) ((synthetic_bold ? TEXT_MEASURE_SYNTHETIC_BOLD : 0u)
         | (metric_bold ? TEXT_MEASURE_METRIC_BOLD : 0u)
         | (kerning ? TEXT_MEASURE_KERNING : 0u)
@@ -287,7 +293,7 @@ int layout_text_measure(LayoutReuseCache *cache, const FontFace *face,
 {
     TextMeasureKey key;
     if (cache == NULL || !text_measure_key(
-            &key, face, metric_family, text, length, font_size_fixed,
+            cache, &key, face, metric_family, text, length, font_size_fixed,
             synthetic_bold, metric_bold, scale, letter_spacing, transform,
             kerning, false)) {
         return measured_flow_text_width_fixed(
@@ -314,7 +320,7 @@ bool layout_text_measure_find_shaped(
 {
     TextMeasureKey key;
     return cache != NULL && width_fixed != NULL
-        && text_measure_key(&key, face, metric_family, text, length,
+        && text_measure_key(cache, &key, face, metric_family, text, length,
                             font_size_fixed, synthetic_bold, metric_bold, 0,
                             letter_spacing, transform, kerning, true)
         && text_measure_find(cache, &key, width_fixed);
@@ -328,8 +334,8 @@ void layout_text_measure_store_shaped(
     uint64_t generation)
 {
     TextMeasureKey key;
-    if (cache != NULL
-        && text_measure_key(&key, face, metric_family, text, length,
+    if (cache != NULL && !cache->text_measure_yielded
+        && text_measure_key(cache, &key, face, metric_family, text, length,
                             font_size_fixed, synthetic_bold, metric_bold, 0,
                             letter_spacing, transform, kerning, true))
         text_measure_store(cache, &key, width_fixed, generation);

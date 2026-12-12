@@ -198,6 +198,10 @@ static int test_replace_file_on_fat(void)
     CHECK(write_text(temporary, "three")
           && tilefinch_platform_replace_file(temporary, path, backup)
           && file_contains(path, "three") && file_contains(backup, "two"));
+    CHECK(!tilefinch_platform_replace_file_no_copy(temporary, path)
+          && file_contains(path, "three"));
+    CHECK(!tilefinch_platform_replace_file(path, path, backup)
+          && file_contains(path, "three") && file_contains(backup, "two"));
     /* No staged generation: neither the live file nor its verified backup
        is expendable. This applies to FAT and to replacing rename. */
     for (unsigned fat = 0; fat <= 1; fat++) {

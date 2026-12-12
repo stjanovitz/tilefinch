@@ -233,18 +233,6 @@ static bool style_node_effectively_disabled(lxb_dom_node_t *node)
     return false;
 }
 
-static bool select_option_is_selected(lxb_dom_node_t *option)
-{
-    size_t state_length = 0;
-    const char *state = document_attribute(
-        option, "data-tilefinch-option-selected", &state_length);
-    return state != NULL
-        ? state_length == 4 && memcmp(state, "true", 4) == 0
-        : lxb_dom_element_has_attribute(
-              lxb_dom_interface_element(option),
-              (const lxb_char_t *) "selected", 8);
-}
-
 /* The node before `at` in the pre-order of `root`'s subtree, or NULL at
    `root` itself. */
 static lxb_dom_node_t *select_previous_in_order(lxb_dom_node_t *root,
@@ -257,12 +245,9 @@ static lxb_dom_node_t *select_previous_in_order(lxb_dom_node_t *root,
     return at;
 }
 
-/* A single-choice <select> shows its first selected option, or its first
-   option when none is selected (tree order, optgroups included). Each option
-   asks only about the options before it: the nearest earlier option settles
-   an unselected one, and the nearest earlier selected option a selected
-   one, so a whole list costs about two walks of the select, not one per
-   option. Only the first option, unselected, looks at those after it. */
+/* Selected options need only look ahead to the next selected one.
+   Only the first enabled fallback candidate checks the full selection.
+   The disjoint backward and forward walks keep total work linear. */
 bool option_is_displayed_by_default(const Stylesheet *sheet,
                                     lxb_dom_node_t *option)
 {
@@ -277,29 +262,24 @@ bool option_is_displayed_by_default(const Stylesheet *sheet,
         return true;
     }
     (void) sheet;
-    bool selected = select_option_is_selected(option);
-    for (lxb_dom_node_t *at = select_previous_in_order(select, option);
-         at != NULL; at = select_previous_in_order(select, at)) {
-        STYLE_SELECTOR_COUNT(sheet, select_option_visits, 1);
-        if (!style_tag_is(at, "option")) continue;
-        /* An earlier option is shown instead of an unselected one; an
-           earlier selected option instead of a selected one. */
-        if (!selected || select_option_is_selected(at)) return false;
+    if (!document_option_selected(option)) {
+        if (!document_option_enabled(option)) return false;
+        for (lxb_dom_node_t *at = select_previous_in_order(select, option);
+             at != NULL; at = select_previous_in_order(select, at)) {
+            STYLE_SELECTOR_COUNT(sheet, select_option_visits, 1);
+            if (style_tag_is(at, "option") && document_option_enabled(at)) return false;
+        }
+        return document_selected_option(select) == option;
     }
-    if (selected) return true;
-    /* The first option, unselected: shown unless a later one is selected. */
-    lxb_dom_node_t *at = option;
-    for (;;) {
-        if (at->first_child != NULL) {
-            at = at->first_child;
-        } else {
+    for (lxb_dom_node_t *at = option;;) {
+        if (at->first_child != NULL) at = at->first_child;
+        else {
             while (at != select && at->next == NULL) at = at->parent;
             if (at == select) break;
             at = at->next;
         }
         STYLE_SELECTOR_COUNT(sheet, select_option_visits, 1);
-        if (style_tag_is(at, "option") && select_option_is_selected(at))
-            return false;
+        if (style_tag_is(at, "option") && document_option_selected(at)) return false;
     }
     return true;
 }
@@ -1400,6 +1380,18 @@ static bool relative_selector_list_matches(
 {
     if (functional_depth >= 8) return false;
     STYLE_SELECTOR_COUNT(sheet, selector_relative_queries, 1);
+    /* A single pseudo that the compound matcher never accepts cannot
+       justify walking a subtree. Do not prune alternatives of a list:
+       they share the same visit limit. */
+    if (length > 1 && text[0] == ':') {
+        size_t end = 1;
+        while (end < length && name_character(text[end])) end++;
+        if (end == length) {
+            StylePseudoKind kind = style_pseudo_kind(text + 1, length - 1);
+            if (kind == STYLE_PSEUDO_UNKNOWN || kind == STYLE_PSEUDO_INTERACTIVE)
+                return false;
+        }
+    }
     uint32_t hash = relative_selector_hash(text, length);
     StyleRelativeSelectorCacheEntry *cached =
         relative_selector_cache_entry(

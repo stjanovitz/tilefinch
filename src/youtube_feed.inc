@@ -45,7 +45,8 @@ struct YoutubeLiteFeedJob {
     bool action_readback;
     unsigned action_rechecks;
     uint64_t action_recheck_us;
-    uint64_t login_identity;
+    YoutubeLiteOwner owner;
+    bool channel_bound;
     bool compact;
     bool request_signed;
     bool request_admitted, configuration_valid, clock_available;
@@ -320,6 +321,18 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
         && (!job->action_prepared || job->action_submitted);
     if (api) {
         BrowserYoutubeChannel channel = lite_request_channel(job->session, &job->identity);
+        if (job->action != YOUTUBE_LITE_ACTION_NONE || job->like_video_id[0]) {
+            /* Preflight, mutation and readback must all target the same
+               channel, including after a cached bootstrap is refused. */
+            if (job->channel_bound &&
+                (channel.auth_user != job->owner.channel.auth_user
+                 || strcmp(channel.page_id, job->owner.channel.page_id) != 0)) {
+                job->failure = YOUTUBE_FEED_FAILURE_SESSION_CHANGED;
+                return false;
+            }
+            job->owner.channel = channel;
+            job->channel_bound = true;
+        }
         int count = snprintf(endpoint, sizeof(endpoint),
             "https://m.youtube.com/youtubei/v1/%s?key=%s&prettyPrint=false",
             job->action != YOUTUBE_LITE_ACTION_NONE
@@ -367,9 +380,6 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
         context.initiator_url = origin;
         job->configuration_valid = okay;
         job->clock_available = tilefinch_platform_wall_time_ns() != 0;
-        if (!job->history_request && job->action == YOUTUBE_LITE_ACTION_NONE
-            && job->like_video_id[0] == '\0')
-            job->login_identity = youtube_lite_session_login_identity(job->session);
         if (!okay) job->failure = YOUTUBE_FEED_FAILURE_CONFIGURATION;
         okay = okay && job->account.logged_in && lite_feed_authorization(job->session,
             &context, tilefinch_platform_wall_time_ns() / UINT64_C(1000000000),
@@ -431,7 +441,7 @@ static YoutubeLiteFeedJob *lite_feed_create(Budget *budget,
         YOUTUBE_LITE_MAXIMUM_SOURCE_BYTES, NULL, 0);
     if (job->scheduler != NULL)
         (void) fetch_scheduler_enable_background_transport(job->scheduler, true);
-    job->login_identity = youtube_lite_session_login_identity(session);
+    job->owner = youtube_lite_owner(session);
     if (job->scheduler == NULL) {
         youtube_lite_feed_destroy(job);
         return NULL;
@@ -945,7 +955,7 @@ static YoutubeLiteLoadStatus lite_feed_identity_pump(YoutubeLiteFeedJob *job)
             job->session->youtube_channel_switching))
         return job->status;
     if (job->account.login_known && !job->account.logged_in) {
-        job->rejected_identity = job->login_identity;
+        job->rejected_identity = job->owner.login;
         job->failure = YOUTUBE_FEED_FAILURE_AUTHENTICATION;
         job->status = YOUTUBE_LITE_LOAD_FAILED;
         return job->status;
@@ -1004,21 +1014,21 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
     if (!complete || !lite_feed_authenticated(&context)) {
         job->failure = complete ? YOUTUBE_FEED_FAILURE_AUTHENTICATION : YOUTUBE_FEED_FAILURE_JSON;
         if (complete && lite_feed_authentication(&context) < 0)
-            job->rejected_identity = job->login_identity;
+            job->rejected_identity = job->owner.login;
         job->status = YOUTUBE_LITE_LOAD_FAILED;
         return job->status;
     }
     /* Server proof belongs to the session that signed this request, not
        a replacement cookie jar. Even server rotation requires a fresh
        request before the replacement can be offered for persistence. */
-    if (job->login_identity == 0 || job->login_identity
+    if (job->owner.login == 0 || job->owner.login
         != youtube_lite_session_login_identity(job->session)) {
         job->failure = YOUTUBE_FEED_FAILURE_SESSION_CHANGED;
         job->status = YOUTUBE_LITE_LOAD_FAILED;
         return job->status;
     }
     job->api_authenticated = true;
-    job->authenticated_identity = job->login_identity;
+    job->authenticated_identity = job->owner.login;
     const char *url = job->subscriptions
         ? "https://www.youtube.com/?tilefinch_feed=subscriptions"
         : "https://www.youtube.com/?tilefinch_feed=recommended";
@@ -1042,30 +1052,45 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
     return job->status;
 }
 
+YoutubeLiteOwner youtube_lite_owner(BrowserSession *session)
+{
+    if (session == NULL) return (YoutubeLiteOwner) {0};
+    return (YoutubeLiteOwner) {
+        .login = youtube_lite_session_login_identity(session),
+        .channel = session->youtube_channel,
+        .switching = session->youtube_channel_switching};
+}
+
+bool youtube_lite_owner_current(BrowserSession *session, const YoutubeLiteOwner *owner)
+{
+    if (!session || !owner || owner->switching != session->youtube_channel_switching
+        || owner->login != youtube_lite_session_login_identity(session)) return false;
+    if (!owner->switching) return true;
+    const BrowserYoutubeChannel *selected = &session->youtube_channel;
+    if (selected->login != owner->channel.login) return false;
+    return !selected->login || (selected->login == owner->login
+        && selected->auth_user == owner->channel.auth_user
+        && strcmp(selected->page_id, owner->channel.page_id) == 0);
+}
+
 static YoutubeLiteLoadStatus lite_feed_pump_step(YoutubeLiteFeedJob *job,
                                                 const FetchPumpQuota *quota)
 {
     if (job->status != YOUTUBE_LITE_LOAD_PENDING) return job->status;
-    /* A mutation belongs to the session that initiated it. Check before
-       moving an admitted request onto the wire, signing after bootstrap,
-       or treating a response as confirmation. */
-    if ((job->action != YOUTUBE_LITE_ACTION_NONE || job->like_video_id[0] != '\0')
-        && (job->login_identity == 0 || job->login_identity
-            != youtube_lite_session_login_identity(job->session))) {
+    /* Check before dispatch, accepting cookies, signing, optional history,
+       and build slices. Only the sign-in bootstrap may start anonymously. */
+    bool mutation = job->action != YOUTUBE_LITE_ACTION_NONE || job->like_video_id[0];
+    if ((mutation && !job->owner.login)
+        || !youtube_lite_owner_current(job->session, &job->owner)) {
         if (job->request != 0) {
             (void) fetch_scheduler_cancel(job->scheduler, job->request, "YouTube session changed");
             job->request = 0;
         }
         job->failure = YOUTUBE_FEED_FAILURE_SESSION_CHANGED;
-        job->status = YOUTUBE_LITE_LOAD_CANCELLED;
-        return job->status;
-    }
-    /* Keep the session binding through optional history and construction,
-       not only at the first authenticated response. */
-    if (job->authenticated_identity != 0 && job->authenticated_identity
-        != youtube_lite_session_login_identity(job->session)) {
-        job->failure = YOUTUBE_FEED_FAILURE_SESSION_CHANGED;
-        job->status = YOUTUBE_LITE_LOAD_CANCELLED;
+        /* A feed that failed to prove the initiating login reports an
+           authentication-stage failure, not a cancelled background build. */
+        job->status = mutation || job->authenticated_identity != 0
+            ? YOUTUBE_LITE_LOAD_CANCELLED : YOUTUBE_LITE_LOAD_FAILED;
         return job->status;
     }
     uint64_t now = tilefinch_platform_monotonic_time_us();
@@ -1207,8 +1232,9 @@ static YoutubeLiteLoadStatus lite_feed_pump_step(YoutubeLiteFeedJob *job,
     lite_accept_cookies(job->session, &context, &job->response, job->target);
     /* Only cookies from this job's own accepted response may move its
        binding forward. The pump-entry guard runs before these are applied. */
-    if (job->action != YOUTUBE_LITE_ACTION_NONE || job->like_video_id[0] != '\0')
-        job->login_identity = youtube_lite_session_login_identity(job->session);
+    if ((!mutation && job->phase == LITE_FEED_BOOTSTRAP)
+        || (mutation && !job->owner.switching))
+        job->owner.login = youtube_lite_session_login_identity(job->session);
     if (job->phase == LITE_FEED_BOOTSTRAP) {
         job->account = (YoutubeLiteBootstrapAccount) {0};
         job->cursor = 0;
@@ -1278,7 +1304,8 @@ bool youtube_lite_feed_take_document(YoutubeLiteFeedJob *job,
                                     YoutubeLiteDocument *document)
 {
     if (job == NULL || document == NULL || job->status != YOUTUBE_LITE_LOAD_SUCCEEDED
-        || job->document.html == NULL) return false;
+        || job->document.html == NULL
+        || !youtube_lite_owner_current(job->session, &job->owner)) return false;
     *document = job->document;
     job->document = (YoutubeLiteDocument) {0};
     return true;

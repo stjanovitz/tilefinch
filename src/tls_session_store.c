@@ -364,14 +364,6 @@ size_t tls_session_store_for_each(const TlsSessionStore *store, int64_t now,
     return count;
 }
 
-static int make_path(const char *path, const char *suffix,
-                     char output[TLS_STORE_PATH_BYTES])
-{
-    if (path == NULL || path[0] == '\0') return 0;
-    int written = snprintf(output, TLS_STORE_PATH_BYTES, "%s%s", path, suffix);
-    return written > 0 && (size_t) written < TLS_STORE_PATH_BYTES;
-}
-
 static void emit_bytes(FILE *file, uint32_t *hash, const void *data,
                        size_t length, int *ok)
 {
@@ -426,8 +418,7 @@ int tls_session_store_save(const TlsSessionStore *store, const char *path,
                            uint32_t crypto_pin, int64_t now)
 {
     char temporary[TLS_STORE_PATH_BYTES], backup[TLS_STORE_PATH_BYTES];
-    if (store == NULL || !make_path(path, ".tmp", temporary)
-        || !make_path(path, ".bak", backup)) {
+    if (store == NULL || !tilefinch_platform_transaction_paths(path, temporary, backup, sizeof(temporary))) {
         return -1;
     }
     uint32_t hash = 0;
@@ -561,7 +552,7 @@ static TlsSessionStore *load_with_store(TlsSessionStore *store,
                                         uint32_t crypto_pin, int64_t now)
 {
     char backup[TLS_STORE_PATH_BYTES];
-    if (!make_path(path, ".bak", backup)) {
+    if (!tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))) {
         store_clear(store);
         return NULL;
     }
@@ -596,14 +587,6 @@ TlsSessionStore *tls_session_store_load_in(TlsSessionStoreStorage *storage,
 
 int tls_session_store_remove(const char *path)
 {
-    char temporary[TLS_STORE_PATH_BYTES], backup[TLS_STORE_PATH_BYTES];
-    if (!make_path(path, ".tmp", temporary) || !make_path(path, ".bak", backup)) {
-        return -1;
-    }
-    const char *paths[] = {temporary, backup, path};
-    int removed = 0;
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        if (remove(paths[i]) != 0 && errno != ENOENT) removed = -1;
-    }
-    return removed;
+    char sidecar[TLS_STORE_PATH_BYTES];
+    return tilefinch_platform_clear_transaction(path, true, sidecar, sizeof(sidecar)) ? 0 : -1;
 }

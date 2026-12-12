@@ -860,6 +860,28 @@ static bool test_relayout_plan_classifies_journal(void)
         .mutation_driven = true, .conservative_scan = true,
         .pause_image_preloads = true
     }, "conservative journal") && ok;
+    /* An itemized paint can keep geometry only with a complete journal
+       and no other work owed, independent of its record kinds. */
+    journal = (ScriptMutationJournal) {.count = 1};
+    journal.records[0].kind = SCRIPT_MUTATION_CANVAS;
+    plan = navigation_test_relayout_plan(&session, &journal, true);
+    if (!plan.can_keep_geometry) return false;
+    bool *veto[] = {
+        &session.style_rebuild_required, &session.page.read_sheet_settle.pending,
+        &journal.overflowed, &journal.retirement_unobserved,
+        &journal.resource_rebuild_required, &journal.stylesheet_rebuild_required,
+        &journal.image_rebuild_required, &journal.image_resource_scan_required,
+        &journal.image_resource_refresh_required
+    };
+    for (size_t i = 0; i < sizeof(veto) / sizeof(veto[0]); i++) {
+        *veto[i] = true;
+        plan = navigation_test_relayout_plan(&session, &journal, true);
+        *veto[i] = false;
+        if (plan.can_keep_geometry || plan.bounded_focus) {
+            fprintf(stderr, "relayout missed mandatory work %zu\n", i);
+            return false;
+        }
+    }
     return ok;
 }
 

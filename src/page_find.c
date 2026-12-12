@@ -97,6 +97,20 @@ static void find_match_vertical_bounds(const LayoutDocument *layout,
         match->top = match->bottom = 0;
 }
 
+static void find_prepare(const unsigned char *normalized, size_t query_length,
+                         uint8_t *folded, uint8_t *prefix)
+{
+    prefix[0] = 0;
+    for (size_t i = 0; i < query_length; i++)
+        folded[i] = find_fold(normalized[i]);
+    for (size_t i = 1, matched = 0; i < query_length; i++) {
+        while (matched != 0 && folded[i] != folded[matched])
+            matched = prefix[matched - 1u];
+        if (folded[i] == folded[matched]) matched++;
+        prefix[i] = (uint8_t) matched;
+    }
+}
+
 bool page_find_build(PageFindIndex *index, Budget *budget,
                      const LayoutDocument *layout, const char *query)
 {
@@ -116,15 +130,8 @@ bool page_find_build(PageFindIndex *index, Budget *budget,
     memcpy(index->query, normalized, query_length);
     index->query[query_length] = '\0';
 
-    uint8_t prefix[PAGE_FIND_QUERY_LIMIT] = {0};
-    for (size_t i = 0; i < query_length; i++)
-        folded[i] = find_fold(normalized[i]);
-    for (size_t i = 1, matched = 0; i < query_length; i++) {
-        while (matched != 0 && folded[i] != folded[matched])
-            matched = prefix[matched - 1u];
-        if (folded[i] == folded[matched]) matched++;
-        prefix[i] = (uint8_t) matched;
-    }
+    uint8_t prefix[PAGE_FIND_QUERY_LIMIT];
+    find_prepare(normalized, query_length, folded, prefix);
 
     PageFindPosition recent[PAGE_FIND_QUERY_LIMIT] = {{0}};
     size_t stream_offset = 0, matched = 0;
@@ -201,18 +208,14 @@ bool page_find_build(PageFindIndex *index, Budget *budget,
 bool page_find_text_scan(const char *query, PageFindTextScan *scan,
                          const char *text, size_t length)
 {
-    size_t query_length = query == NULL ? 0 : strlen(query);
-    if (query_length == 0 || query_length > PAGE_FIND_QUERY_LIMIT
-        || scan == NULL || text == NULL) return false;
-    uint8_t prefix[PAGE_FIND_QUERY_LIMIT] = {0};
-    for (size_t i = 1, matched = 0; i < query_length; i++) {
-        while (matched != 0 && find_fold((unsigned char) query[i])
-                                   != find_fold((unsigned char) query[matched]))
-            matched = prefix[matched - 1u];
-        if (find_fold((unsigned char) query[i])
-            == find_fold((unsigned char) query[matched])) matched++;
-        prefix[i] = (uint8_t) matched;
+    if (!query || !scan || !text) return false;
+    if (!scan->query_length) {
+        size_t length_bytes = strlen(query);
+        if (!length_bytes || length_bytes > PAGE_FIND_QUERY_LIMIT) return false;
+        find_prepare((const unsigned char *)query, length_bytes, scan->folded, scan->prefix);
+        scan->query_length = length_bytes;
     }
+    size_t query_length = scan->query_length;
     size_t matched = scan->matched < query_length ? scan->matched : 0;
     for (size_t at = 0; at < length;) {
         size_t consumed = 1;
@@ -223,10 +226,9 @@ bool page_find_text_scan(const char *query, PageFindTextScan *scan,
         at += consumed;
         if (is_space && scan->previous_space) continue;
         scan->previous_space = is_space;
-        while (matched != 0
-               && value != find_fold((unsigned char) query[matched]))
-            matched = prefix[matched - 1u];
-        if (value == find_fold((unsigned char) query[matched])) matched++;
+        while (matched != 0 && value != scan->folded[matched])
+            matched = scan->prefix[matched - 1u];
+        if (value == scan->folded[matched]) matched++;
         if (matched == query_length) {
             scan->matched = 0;
             return true;
@@ -347,6 +349,7 @@ size_t page_find_match_rects(const PageFindIndex *index,
                     : (right_wide < INT_MIN ? INT_MIN : (int) right_wide);
                 if (right <= left) right = left + 1;
                 PageFindRect rect = {
+                    .command_index = (uint32_t)at,
                     .x = left,
                     .y = command->y,
                     .width = right - left,
@@ -359,7 +362,8 @@ size_t page_find_match_rects(const PageFindIndex *index,
                     PageFindRect *previous = &rects[count - 1u];
                     int64_t previous_right = (int64_t) previous->x
                                              + previous->width;
-                    if (previous->y == rect.y
+                    if ((!layout->scroll_container_count || previous->command_index == at)
+                        && previous->y == rect.y
                         && previous->height == rect.height
                         && previous->fixed == rect.fixed
                         && (int64_t) rect.x >= previous_right
@@ -388,6 +392,7 @@ size_t page_find_match_rects(const PageFindIndex *index,
             : command->x + (int) last;
         if (right <= left) right = left + 1;
         PageFindRect rect = {
+            .command_index = (uint32_t)at,
             .x = left,
             .y = command->y,
             .width = right - left,
@@ -398,7 +403,8 @@ size_t page_find_match_rects(const PageFindIndex *index,
         if (count != 0) {
             PageFindRect *previous = &rects[count - 1u];
             int previous_right = previous->x + previous->width;
-            if (previous->y == rect.y && previous->height == rect.height
+            if ((!layout->scroll_container_count || previous->command_index == at)
+                && previous->y == rect.y && previous->height == rect.height
                 && previous->fixed == rect.fixed
                 && rect.x >= previous_right && rect.x - previous_right <= 2) {
                 previous->width = rect.x + rect.width - previous->x;

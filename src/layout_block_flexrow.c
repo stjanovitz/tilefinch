@@ -132,20 +132,23 @@ bool layout_block_flexrow_section(LayoutContext *context,
             return false;
         }
         size_t count = row_order->item_count;
-        if (!style->flex_wrap && !table_row && !css_table_row
-            && !anonymous_cell_row && count && count <= FLEX_MAIN_LIMIT) {
+        if (line_sized && count && count <= 8192)
+            row_order->line_starts = budget_calloc(row_order->budget, (count + 7u) / 8u, 1);
+        if (!table_row && !css_table_row && !anonymous_cell_row
+            && count && (line_sized || count <= FLEX_MAIN_LIMIT)) {
             row_order->main_items = budget_malloc_category(row_order->budget,
-                BUDGET_CATEGORY_LAYOUT, count * sizeof(*row_order->main_items));
-            planned = row_order->main_items != NULL;
+                BUDGET_CATEGORY_LAYOUT, (count < FLEX_MAIN_LIMIT ? count : FLEX_MAIN_LIMIT)
+                * sizeof(*row_order->main_items));
+            planned = !line_sized && row_order->main_items != NULL;
         }
         FlexItemIterator *iterator = &scratch->traversal.flex.iterator;
         FlatItem *item = &scratch->traversal.flex.item;
         flex_iterator_init(iterator, context, node, style, row_order);
-        /* The plan already counted in-flow cells. Only the table owns
-           their widths; re-scanning for flex growth both costs a walk
-           and applies a flex declaration to a non-flex item. */
-        if (table_row) flex_children = count;
-        while (!table_row && flex_iterator_next(iterator, item)) {
+        /* Tables have their own widths. Wrapping rows measure per line.
+           Recount only if too many order groups discarded the plan. */
+        bool counted = table_row || (line_sized && count);
+        if (counted) flex_children = count;
+        while (!counted && flex_iterator_next(iterator, item)) {
             if (item->style.out_of_flow || item->style.fixed_position) continue;
             flex_children++;
             if (css_table_row && !item->style.has_width) {
@@ -379,6 +382,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
         long long shrink_weight_seen = 0;
         bool first_flex_line = true;
         size_t main_index = 0;
+        size_t flow_index = 0;
         FlexItemIterator *iterator = &scratch->traversal.flex.iterator;
         FlexItemIterator *item_start =
             &scratch->traversal.flex.saved_iterator;
@@ -394,6 +398,8 @@ bool layout_block_flexrow_section(LayoutContext *context,
             }
             if (style->flex_wrap && !table_row
                 && line_items_remaining == 0) {
+                if (row_order->line_starts && flow_index < row_order->item_count)
+                    row_order->line_starts[flow_index / 8] |= 1u << (flow_index % 8);
                 /* A load preview stops at the first line that starts below
                    its depth limit: later lines cannot move earlier ones. */
                 if (!first_flex_line
@@ -403,7 +409,11 @@ bool layout_block_flexrow_section(LayoutContext *context,
                 FlexLineMetrics metrics = flex_line_metrics(
                     context, item_start,
                     &scratch->traversal.flex.lookahead_item,
-                    content_width, child_containing_height, style->gap);
+                    content_width, child_containing_height, style->gap,
+                    row_order->main_items, row_order->item_count < FLEX_MAIN_LIMIT
+                        ? row_order->item_count : FLEX_MAIN_LIMIT);
+                planned = metrics.resolved;
+                main_index = 0;
                 line_items_remaining = metrics.count;
                 int line_gaps = layout_clamp_coordinate(
                     (int64_t) style->gap
@@ -429,6 +439,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
                     cursor_x = layout_add_coordinate(cursor_x, layout_content_offset(
                         justify, line_remaining, (int) metrics.count, &flex_gap));
             }
+            flow_index++;
             bool auto_before = reverse_row
                                ? child_style->margin_right_auto
                                : child_style->margin_left_auto;

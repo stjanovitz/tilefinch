@@ -193,6 +193,11 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(!offline_download_manager_start(&manager, id));
     CHECK(offline_library_find(&library, id)->downloaded_bytes == offset);
     CHECK(rmdir(receipt) == 0 && rename(held, receipt) == 0);
+    /* Interruption after the FAT rotation must not turn a verified range
+       into an unconditional restart, nor may it trust the uncommitted temp. */
+    char aside[512];
+    CHECK(offline_library_item_path(&library, id, ".file.meta.old", aside, sizeof(aside))
+          && rename(receipt, aside) == 0);
     trace_effective_url = "https://cdn.example.test/get?file=a#second";
     char range[128]; snprintf(range, sizeof(range), "content-range: bytes %zu-262143/262144", offset);
     CHECK(trace(corpus, 262144, offset, 206, "\"one\"", range, true));
@@ -200,6 +205,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(offline_library_find(&library, id)->state == OFFLINE_ITEM_READY);
     CHECK(exact_file(&library, id, 262144));
     CHECK(offline_library_remove(&library, id));
+    CHECK(access(aside, F_OK) != 0);
 
     /* The same original URL and ETag are not proof that the same resource
        answered the range. Record different final redirect destinations. */

@@ -391,8 +391,16 @@ static int test_script_viewport_commit_and_rollback(void)
     CHECK(browser_engine_advance_runtime(engine, 16u, 8u, &changed));
     CHECK(script_expect(runtime, "edges.join(',')",
                          "promise,window:960,visual:960") == 0);
+    /* A rollback must not expose a candidate viewport to page setters, even
+       if reading the final value would appear to show the old viewport. */
+    CHECK(script_expect(runtime,
+        "(globalThis.widthWrites=0,globalThis.savedWidth=innerWidth,"
+        "Object.defineProperty(globalThis,'innerWidth',{configurable:true,"
+        "get(){return savedWidth},set(v){widthWrites++;savedWidth=v}}),true)",
+        "true") == 0);
     browser_engine_test_refuse_next_render_shell_init();
     CHECK(!browser_engine_apply_presentation(engine, "", 0u, 75u));
+    CHECK(script_expect(runtime, "widthWrites", "0") == 0);
     CHECK(script_expect(runtime, "[innerWidth,visualViewport.width,edges.length]",
                          "960,960,3") == 0);
     CHECK(browser_engine_advance_runtime(engine, 16u, 8u, &changed));

@@ -1287,6 +1287,59 @@ static bool opfs_holds(BrowserSession *session, const char *path,
            && (length == 0 || memcmp(view.data, expected, length) == 0);
 }
 
+static int test_storage_unavailable(void)
+{
+    Budget budget;
+    budget_init(&budget, 2u * MIB);
+    BrowserSession s;
+    TilefinchTestFaults *faults = tilefinch_test_faults();
+    for (int i = 0; i <= 4; i++) {
+        CHECK(browser_session_init(&s, &budget, 32768)
+              && browser_session_site_storage_configure(&s, directory)
+              && browser_session_site_storage_set_policy(&s, game, BROWSER_SITE_STORAGE_STICK));
+        if (!i) {
+            CHECK(browser_session_storage_set(&s, game, true, "key", "a", 1)
+                  && browser_session_opfs_create(&s, game, "/save", BROWSER_OPFS_FILE) == BROWSER_OPFS_OK
+                  && browser_session_opfs_write(&s, game, "/save",
+                         (const unsigned char *) "saveddata", 9) == BROWSER_OPFS_OK);
+        } else {
+            if (i <= 2) {
+                faults->fail_site_storage_open_at = i;
+                CHECK(!browser_session_storage_set(&s, game, true, "new", "b", 1));
+            } else if (i == 3) {
+                faults->fail_site_storage_load_read_at = 2;
+                CHECK(!browser_session_storage_clear(&s, game, true));
+                faults->fail_site_storage_load_read_at = 2;
+                CHECK(!browser_session_storage_remove(&s, game, true, "key"));
+                faults->fail_site_storage_load_read_at = 2;
+                CHECK(browser_session_opfs_stat(&s, game, "/save", NULL) == BROWSER_OPFS_UNAVAILABLE);
+                faults->fail_site_storage_load_read_at = 2;
+                CHECK(browser_session_opfs_create(&s, game, "/save", BROWSER_OPFS_FILE)
+                      == BROWSER_OPFS_UNAVAILABLE);
+            }
+            CHECK(browser_session_opfs_create(&s, game, "/save", BROWSER_OPFS_FILE) == BROWSER_OPFS_OK
+                  && opfs_holds(&s, "/save", "saveddata")
+                  && browser_session_storage_get(&s, game, true, "key", NULL, NULL));
+        }
+        if (i == 4) {
+            faults->fail_site_compactions = 100;
+            unsigned writes = 0;
+            while (writes < 60 && browser_session_storage_set(
+                       &s, game, true, "large", value, 256u * 1024u)) writes++;
+            CHECK(writes >= 3 && writes < 60 && faults->fail_site_compactions >= 95);
+            faults->fail_site_compactions = 0;
+            bool recovered = false;
+            for (unsigned retry = 0; retry < 32 && !recovered; retry++)
+                recovered = browser_session_storage_set(&s, game, true, "large", value, 256u * 1024u);
+            CHECK(recovered && opfs_holds(&s, "/save", "saveddata"));
+            CHECK(browser_session_site_storage_forget(&s, game));
+        }
+        browser_session_destroy(&s);
+        CHECK(!budget.current);
+    }
+    return 0;
+}
+
 static uint64_t opfs_generation(BrowserSession *session, const char *path)
 {
     BrowserOpfsView view;
@@ -1518,6 +1571,7 @@ int main(int argc, char **argv)
         return failed;
     }
     int failed = test_per_site_allowances()
+        || test_storage_unavailable()
         || test_memory_storage_refusal_rollback()
         || test_background_growth()
         || test_offer_and_session_grant()

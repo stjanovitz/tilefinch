@@ -329,6 +329,12 @@ if(PSP_BROWSER_BUILD_TESTS)
                     $<TARGET_FILE:psp-browser-interactive-lab>)
             set_tests_properties(tilefinch-form-state-regression-tests PROPERTIES
                 LABELS "tilefinch;unit;javascript;forms" TIMEOUT 30)
+            add_test(NAME tilefinch-web-platform-batches-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_platform_batches.py
+                    $<TARGET_FILE:psp-browser-interactive-lab>)
+            set_tests_properties(tilefinch-web-platform-batches-tests PROPERTIES
+                LABELS "tilefinch;unit;javascript;dom" TIMEOUT 60)
             add_test(NAME tilefinch-js-profile-accounting-tests
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_js_profile_accounting.py
@@ -2580,6 +2586,12 @@ if(PSP_BROWSER_BUILD_TESTS)
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             PREFIX "${CMAKE_CURRENT_BINARY_DIR}/host-ws-curl-build"
             INSTALL_DIR "${_ws_curl_prefix}"
+            PATCH_COMMAND
+                "${CMAKE_COMMAND}"
+                "-DPATCH_SOURCE_DIR=<SOURCE_DIR>"
+                "-DPATCH_FILE=${TILEFINCH_CURL_SCHEME_PATCH}"
+                "-DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patch.cmake"
             CMAKE_ARGS
                 "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
                 "-DCMAKE_BUILD_TYPE=Release"
@@ -2609,6 +2621,30 @@ if(PSP_BROWSER_BUILD_TESTS)
                 -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_SMB=ON
                 -DCURL_DISABLE_FILE=ON
             BUILD_BYPRODUCTS "${_ws_curl_library}")
+        ExternalProject_Add_Step(tilefinch_host_ws_curl patch-file
+            COMMAND "${CMAKE_COMMAND}" -E true
+            DEPENDS "${TILEFINCH_CURL_SCHEME_PATCH}"
+            DEPENDERS download
+            INDEPENDENT TRUE)
+        ExternalProject_Get_Property(tilefinch_host_ws_curl SOURCE_DIR BINARY_DIR)
+        tilefinch_add_test_binary(tilefinch-curl-session-key-tests
+            tests/test_curl_session_key.c)
+        add_dependencies(tilefinch-curl-session-key-tests tilefinch_host_ws_curl)
+        target_include_directories(tilefinch-curl-session-key-tests SYSTEM BEFORE
+            PRIVATE "${SOURCE_DIR}/include" "${BINARY_DIR}/lib" "${SOURCE_DIR}/lib"
+                    "${_ws_curl_prefix}/include")
+        target_compile_definitions(tilefinch-curl-session-key-tests PRIVATE
+            BUILDING_LIBCURL HAVE_CONFIG_H CURL_STATICLIB)
+        target_link_libraries(tilefinch-curl-session-key-tests PRIVATE
+            "${_ws_curl_library}" ${_ws_mbedtls_libraries} Threads::Threads)
+        if(APPLE)
+            target_link_libraries(tilefinch-curl-session-key-tests PRIVATE
+                "-framework SystemConfiguration" "-framework CoreFoundation"
+                "-framework CoreServices")
+        endif()
+        add_test(NAME tilefinch-curl-session-key-tests COMMAND tilefinch-curl-session-key-tests)
+        set_tests_properties(tilefinch-curl-session-key-tests PROPERTIES
+            LABELS "tilefinch;unit;network;tls" TIMEOUT 30)
         tilefinch_add_test_binary(tilefinch-websocket-loopback-tests
             tests/test_websocket_worker_loopback.c
             src/fetch_websocket_frames.c)

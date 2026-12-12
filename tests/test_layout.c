@@ -868,6 +868,97 @@ static int test_individual_calc_translate(void)
     return 0;
 }
 
+static int test_flex_row_work(void)
+{
+    Budget budget;
+    budget_init(&budget, 12u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    for (unsigned mode = 0; mode < 3; mode++) {
+        bool ordered = mode == 1;
+        bool overflow = mode == 2; /* A single line beyond FLEX_MAIN_LIMIT. */
+        char page[16384];
+        int len = snprintf(page, sizeof(page),
+            "<!doctype html><style>body{margin:0;display:flex;flex-wrap:wrap;"
+            "width:%dpx;align-items:baseline}div{flex:0 0 %dpx;height:40px;"
+            "min-width:0;box-sizing:border-box;line-height:20px}"
+            "div:nth-child(even){padding-top:15px}</style>", overflow ? 256 : 120,
+            overflow ? 1 : 60);
+        for (unsigned i = 0; i < 256; i++) {
+            CHECK(len > 0 && (size_t)len + 64 < sizeof(page));
+            len += snprintf(page + len, sizeof(page) - (size_t)len,
+                "<div id=i%u style='order:%u'>X</div>", i, ordered ? i % 32 : 0);
+        }
+        PocDocument doc = {0};
+        Stylesheet sheet = {0};
+        LayoutDocument layout = {0};
+        CHECK(document_parse(&doc, &budget, page, (size_t)len, 17)
+              && stylesheet_build(&sheet, &budget, &doc, 480)
+              && layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+        const LayoutNodeBox *last = layout_box_for_node(&layout,
+            find_id(lxb_dom_interface_node(doc.html), "i255"));
+        if (overflow) CHECK(last && last->x == 255 && last->y == 0);
+        else CHECK(last && last->x == 60 && last->y == 127 * (ordered ? 40 : 55));
+        CHECK(layout.performance.flat_iterator_yields < 256u * 20);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&doc);
+        CHECK(!budget.current);
+    }
+    CHECK(budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static int test_container_placement(void)
+{
+    static const char page[] = "<!doctype html><style>body{margin:0}"
+        ".outer{position:relative;width:300px;height:200px}"
+        ".abs{position:absolute;bottom:0;width:100%;height:50%}"
+        ".grid{display:grid;grid-template-columns:150px 150px}"
+        ".flex{display:flex;width:300px;flex-wrap:wrap;align-items:center}"
+        ".flex>*{height:20px;flex:1 1 100px}</style>"
+        "<div class=outer><div class=grid style='height:50px'>"
+        "<div class=abs id=g></div><a href='/a' style='position:fixed;top:0;left:0;width:100px;height:30px'>Continue</a>"
+        "</div><div style='display:flex;height:50px'><div class=abs id=f></div></div></div>"
+        "<div class=flex><div style='max-width:110px'></div><div id=grow></div></div>"
+        "<div class=flex style='justify-content:space-between'>"
+        "<div style='flex:.2 0 50px'></div><div id=part style='flex:.2 0 50px'></div></div>"
+        "<div class=flex><div id=offset style='position:relative;top:5px'></div>"
+        "<div id=tall style='height:80px'></div></div>"
+        "<div id=row class=grid style='grid-template-rows:100px;align-items:end'>"
+        "<div id=edge style='height:20px;margin:10px 0 20px auto;width:40px;position:relative;left:10px'></div></div>"
+        "<div class=flex style='flex-wrap:nowrap'><div style='max-width:110px'></div><div id=single></div></div>"
+        "<div class=flex style='width:84px'><span id=wide style='flex:0 0 40px'>LONGWORDLONGWORD</span>"
+        "<span id=next style='flex:0 0 40px'>X</span></div>";
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&doc, &budget, page, sizeof(page)-1, 17)
+          && stylesheet_build(&sheet, &budget, &doc, 480)
+          && layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+#define BOX(id) layout_box_for_node(&layout, find_id(lxb_dom_interface_node(doc.html), id))
+    CHECK(layout.link_count == 1 && layout.fixed_count == 1);
+    CHECK(BOX("g") && BOX("g")->height == 100 && BOX("g")->y == 100);
+    CHECK(BOX("f") && BOX("f")->height == 100 && BOX("f")->y == 100);
+    CHECK(BOX("grow") && BOX("grow")->width == 190 && BOX("grow")->x == 110);
+    CHECK(BOX("single") && BOX("single")->width == BOX("grow")->width
+          && BOX("single")->x == BOX("grow")->x);
+    CHECK(BOX("wide") && BOX("next") && BOX("wide")->width > 40
+          && BOX("next")->y > BOX("wide")->y);
+    CHECK(BOX("part") && BOX("part")->x == 210);
+    CHECK(BOX("offset") && BOX("tall") && BOX("offset")->y == BOX("tall")->y + 35);
+    CHECK(BOX("edge") && BOX("row") && BOX("edge")->y == BOX("row")->y + 60
+          && BOX("edge")->x == 120);
+#undef BOX
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(!budget.current && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_auto_grid_block_alignment(void)
 {
     for (unsigned end = 0; end < 2; end++) {
@@ -1477,6 +1568,8 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--corrections-only") == 0)
         return test_layout_corrections();
     CHECK(test_layout_corrections() == 0);
+    CHECK(test_container_placement() == 0);
+    CHECK(test_flex_row_work() == 0);
     CHECK(test_auto_grid_block_alignment() == 0);
     CHECK(test_oversized_style_cache_scan() == 0);
     CHECK(test_unpin_tall_fixed_stacks() == 0);

@@ -181,6 +181,9 @@ JSValue js_dom_parse_color(JSContext *context,
 #define SCRIPT_WORKER_REALM_INITIALIZER_MAX_BYTES (32u * 1024u)
 #define SCRIPT_LAZY_RESIDENT_BUNDLE_LIMIT 64u
 #define SCRIPT_DYNAMIC_TASK_LIMIT 64u
+#define SCRIPT_DYNAMIC_TASK_BLOCK 8u
+_Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
+               "dynamic script blocks must cover the queue exactly");
 #define SCRIPT_DYNAMIC_NODE_LIMIT 256u
 /* The script-clone census (clones of started scripts and their
    suppressed insertions) is a host-lab diagnostic; the shipping PSP build
@@ -702,6 +705,10 @@ typedef struct DomBridge {
        generation lets the Location facade detect and repair a callback/OOM
        split without allocating a URL string on ordinary property reads. */
     uint32_t document_url_revision;
+    ScriptHistoryCallback history_callback;
+    ScriptHistoryLookup history_lookup;
+    void *history_opaque;
+    struct ScriptHistoryPending *pending_history;
     char referrer_policy[128];
     /* The slot table: parallel arrays of node_capacity entries carved from
        one Budget block (bridge_node_table_resize), allocated at runtime
@@ -1004,6 +1011,7 @@ typedef struct DomBridge {
     ScriptRuntime *host;
     ScriptPostMessageCallback post_message;
     void *post_message_opaque;
+    ScriptFrameSourceCallback frame_source_changed;
     uint64_t performance_origin_ns;
     unsigned fetch_timeout_ms;
     bool deterministic_entropy;
@@ -1125,7 +1133,11 @@ typedef struct DomBridge {
     unsigned char *websocket_event_scratch;
     ScriptMultiplayer multiplayer;
     unsigned char *multiplayer_event_scratch;
-    ScriptDynamicTask dynamic_scripts[SCRIPT_DYNAMIC_TASK_LIMIT];
+    /* A running script can append another script. Grow without moving a
+       record held by the caller, and never scan unallocated slots. */
+    ScriptDynamicTask *dynamic_blocks[SCRIPT_DYNAMIC_TASK_LIMIT /
+                                      SCRIPT_DYNAMIC_TASK_BLOCK];
+    size_t dynamic_capacity;
     ScriptPreloadedScript preloaded_scripts[SCRIPT_PRELOADED_SCRIPT_LIMIT];
     /* Sum of the READY entries' lengths, at most
        SCRIPT_PRELOADED_SCRIPT_BYTE_LIMIT. */
@@ -1225,6 +1237,15 @@ typedef struct DomBridge {
     size_t webgl_native_frames;
 #endif
 } DomBridge;
+
+static inline ScriptDynamicTask *js_rt_dynamic_slot(const DomBridge *bridge,
+                                                   size_t index)
+{
+    return &bridge->dynamic_blocks[index / SCRIPT_DYNAMIC_TASK_BLOCK]
+                                  [index % SCRIPT_DYNAMIC_TASK_BLOCK];
+}
+
+ScriptDynamicTask *js_rt_dynamic_free_task(DomBridge *bridge);
 
 /* A slot's weak wrapper target as a value: the object, or undefined. */
 static inline JSValue js_rt_bridge_wrapper_ref(const DomBridge *bridge,
@@ -1783,6 +1804,7 @@ struct ScriptRuntime {
     TilefinchGamepadState gamepad_state;
     bool gamepad_state_valid;
     bool page_visibility_desired;
+    bool fullscreen_exit_pending;
     /* window.alert/confirm/prompt (page_dialogs.inc). The top-level realm
        owns its page load's policy; a child frame's realm shares the policy
        of dialog_parent, the parent realm navigation names when the frame
@@ -2972,6 +2994,8 @@ JSValue js_dom_set_control_value(JSContext *context,
 JSValue js_dom_control_checked(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv);
 JSValue js_dom_form_direction(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv);
+JSValue js_dom_select_choice(JSContext *context, JSValueConst this_value,
                              int argc, JSValueConst *argv);
 JSValue js_dom_parser_form_owner(JSContext *context,
                                  JSValueConst this_value,

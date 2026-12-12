@@ -1342,6 +1342,51 @@ static void align_positioned_flex_item(LayoutContext *context, const ComputedSty
 }
 
 __attribute__((noinline))
+static bool layout_positioned_flex_children(LayoutContext *context, const LayoutBlockFrame *frame)
+{
+    const ComputedStyle *style = frame->style;
+    lxb_dom_node_t *node = frame->node;
+    /* An out-of-flow flex child is laid out after the in-flow items have
+       established the container's used cross size.  Percentage heights
+       otherwise see an indefinite zero basis when the flex container's
+       height is auto, collapsing common full-bleed hero assets even
+       though their containing block has a definite used padding box. */
+    PositionedBox box = *frame->descendant_positioned_box;
+    /* The provisional box already includes the declared minimum. A
+       static row must not overwrite an ancestor's containing block. */
+    if (box.node == node && box.height_provisional) {
+        int used = layout_subtract_coordinate(frame->line->y, box.y);
+        if (used > box.height) box.height = used;
+        box.height_provisional = false;
+    }
+
+    FlatItemIterator *iterator = &frame->scratch->traversal.flat.iterator;
+    FlatItem *item = &frame->scratch->traversal.flat.item;
+    LayoutPositionedPaintScan paint_scan = {0};
+    flat_iterator_init(iterator, context, node, style);
+    while (flat_iterator_next(iterator, item)) {
+        if (item->anonymous_text
+            || !(item->style.out_of_flow || item->style.fixed_position)) {
+            continue;
+        }
+        int positioned_bottom = box.y;
+        size_t positioned_start = context->layout->count;
+        if (!layout_block(
+                context, item->node, &item->parent_style,
+                box.x, box.y,
+                box.width, box.height,
+                false, &box, &positioned_bottom)
+            || !layout_record_positioned_item_paint(context, &paint_scan,
+                    item, positioned_start)) {
+            return false;
+        }
+        if (!item->style.fixed_position)
+            align_positioned_flex_item(context, style, &box, item);
+    }
+    return true;
+}
+
+__attribute__((noinline))
 static bool layout_block_after_pseudo(LayoutContext *context, LayoutBlockFlowState *flow,
                                       CollapsedMargin *trailing, bool first, bool gap)
 {
@@ -3108,51 +3153,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         if (flex_row && !layout_block_flexrow_section(context, &frame)) {
             return false;
         }
-    }
-    if (flex_row && !replaced_content) {
-        /* An out-of-flow flex child is laid out after the in-flow items have
-           established the container's used cross size.  Percentage heights
-           otherwise see an indefinite zero basis when the flex container's
-           height is auto, collapsing common full-bleed hero assets even
-           though their containing block has a definite used padding box. */
-        PositionedBox used_positioned_box = *descendant_positioned_box;
-        int used_padding_bottom = line->y;
-        int declared_padding_bottom = layout_add_coordinate(
-            used_positioned_box.y,
-            declared_content_height + style->padding.top
-            + style->padding.bottom);
-        if (declared_padding_bottom > used_padding_bottom) {
-            used_padding_bottom = declared_padding_bottom;
-        }
-        used_positioned_box.height = layout_subtract_coordinate(
-            used_padding_bottom, used_positioned_box.y);
-        if (used_positioned_box.height < 0) used_positioned_box.height = 0;
-        if (used_positioned_box.node == node)
-            used_positioned_box.height_provisional = false;
-
-        FlatItemIterator *iterator = &scratch->traversal.flat.iterator;
-        FlatItem *item = &scratch->traversal.flat.item;
-        LayoutPositionedPaintScan paint_scan = {0};
-        flat_iterator_init(iterator, context, node, style);
-        while (flat_iterator_next(iterator, item)) {
-            if (item->anonymous_text
-                || !(item->style.out_of_flow || item->style.fixed_position)) {
-                continue;
-            }
-            int positioned_bottom = used_positioned_box.y;
-            size_t positioned_start = context->layout->count;
-            if (!layout_block(
-                    context, item->node, &item->parent_style,
-                    used_positioned_box.x, used_positioned_box.y,
-                    used_positioned_box.width, used_positioned_box.height,
-                    false, &used_positioned_box, &positioned_bottom)
-                || !layout_record_positioned_item_paint(context, &paint_scan,
-                        item, positioned_start)) {
-                return false;
-            }
-            if (!item->style.fixed_position)
-                align_positioned_flex_item(context, style, &used_positioned_box, item);
-        }
+        if (flex_row && !replaced_content && !layout_positioned_flex_children(context, &frame))
+            return false;
     }
     LayoutBlockFlowState flow = {
         .node = node,

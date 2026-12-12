@@ -304,7 +304,7 @@
   *libtilefinch_core.a:style_sheet.c.obj(.text.stylesheet_parse_style_element .text.stylesheet_parse_style_element.*)  /* stylesheet_parse_style_element 0.0864% */
   *libtilefinch_core.a:style_sheet.c.obj(.text.parse_css_range_nested .text.parse_css_range_nested.*)  /* parse_css_range_nested 0.1763% */
   *libtilefinch_core.a:style_sheet.c.obj(.text.find_matching_brace .text.find_matching_brace.*)  /* find_matching_brace 0.0896% */
-  *psp_app_youtube.c.obj(.text.psp_youtube_focused_video_id .text.psp_youtube_focused_video_id.*)  /* psp_youtube_focused_video_id 0.0452% */
+  *libtilefinch_core.a:browser_policy.c.obj(.text.browser_youtube_focused_video_id .text.browser_youtube_focused_video_id.*)  /* browser_youtube_focused_video_id 0.0452% */
   *libtilefinch_core.a:js_dom_bindings.c.obj(.text.bridge_release_dead_wrappers .text.bridge_release_dead_wrappers.*)  /* bridge_release_dead_wrappers 0.0452% */
   *libtilefinch_core.a:fetch.c.obj(.text.trace_open_body_hash_buffer .text.trace_open_body_hash_buffer.*)  /* trace_open_body_hash_buffer 0.0410% */
   *libtilefinch_core.a:fetch.c.obj(.text.fetch_request_validate_with_facts .text.fetch_request_validate_with_facts.*)  /* fetch_request_validate_with_facts 0.0877% */

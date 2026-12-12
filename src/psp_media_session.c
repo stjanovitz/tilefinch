@@ -1,4 +1,5 @@
 #include "tilefinch/psp_media_session.h"
+#include "tilefinch/browser_policy.h"
 #include "tilefinch/document.h"
 #include "tilefinch/psp_media_present.h"
 
@@ -323,39 +324,6 @@ BrowserYoutubeQuality psp_media_open_quality(PspMediaSession *media)
     return (BrowserYoutubeQuality) admitted;
 }
 
-void psp_media_default_track_preferences(
-    const BrowserProfile *profile, YoutubeTrackPreferences *preferences)
-{
-    if (preferences == NULL) return;
-    *preferences = (YoutubeTrackPreferences) {0};
-    BrowserVideoLanguage language = browser_profile_video_language(profile);
-    const char *system_language = tilefinch_platform_preferred_language();
-    preferences->prefer_original_audio =
-        language == BROWSER_VIDEO_LANGUAGE_ORIGINAL;
-    const char *tag = browser_video_language_tag(
-        language, system_language);
-    if (tag == NULL)
-        tag = browser_video_language_tag(
-            BROWSER_VIDEO_LANGUAGE_SYSTEM, system_language);
-    snprintf(preferences->audio_language,
-             sizeof(preferences->audio_language), "%s",
-             tag == NULL ? "en" : tag);
-    BrowserSubtitleLanguage subtitle =
-        browser_profile_subtitle_language(profile);
-    preferences->caption_same_as_audio =
-        subtitle == BROWSER_SUBTITLE_LANGUAGE_SAME_AS_AUDIO;
-    const char *caption_tag = browser_subtitle_language_tag(
-        subtitle, system_language, preferences->audio_language);
-    if (caption_tag != NULL)
-        snprintf(preferences->caption_language,
-                 sizeof(preferences->caption_language), "%s", caption_tag);
-    const char *alternate_tag = browser_alternate_language_tag(
-        browser_profile_alternate_language(profile));
-    if (alternate_tag != NULL)
-        snprintf(preferences->alternate_language,
-                 sizeof(preferences->alternate_language), "%s",
-                 alternate_tag);
-}
 
 size_t psp_media_startup_headroom_bytes(const PspMediaSession *media)
 {
@@ -1451,7 +1419,8 @@ void psp_media_init(
         &media->swdec, budget, media->platform.install_paths);
     media->requested_quality =
         browser_profile_youtube_quality(profile);
-    psp_media_default_track_preferences(profile, &media->track_preferences);
+    browser_default_track_preferences(profile, tilefinch_platform_preferred_language(),
+                                      &media->track_preferences);
     media->audio_only = false;
     psp_ui_media_init(&media->ui);
     psp_ui_media_bind_presentation(
@@ -1776,8 +1745,8 @@ static void psp_media_prepare_route_kind(
     media->generation = generation;
     psp_media_reset_resume_output(media);
     media->requested_quality = psp_media_open_quality(media);
-    psp_media_default_track_preferences(
-        media->profile, &media->track_preferences);
+    browser_default_track_preferences(
+        media->profile, tilefinch_platform_preferred_language(), &media->track_preferences);
     media->quality_fallback_attempted = false;
     psp_media_continuation_clear(&media->continuation);
     psp_media_target_clear(&media->pending_target);

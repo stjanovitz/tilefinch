@@ -13,9 +13,6 @@
    navigation_take_refresh_navigation. It replaces the current history
    entry. See docs/engineering/PAGE_NAVIGATIONS.md. */
 
-static bool navigation_urls_share_document(const char *left,
-                                            const char *right);
-
 static uint64_t navigation_refresh_url_hash(const char *url)
 {
     return fingerprint_bytes(UINT64_C(1469598103934665603), url,

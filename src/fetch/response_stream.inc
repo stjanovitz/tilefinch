@@ -225,6 +225,11 @@ static TlsSessionStore *fetch_tls_session_memory_ensure(void)
 
 static void fetch_tls_sessions_import(void)
 {
+    /* Called once on acquiring the first user, before any transfers. */
+    if (atomic_exchange(&fetch_tls_share_retired, false)) {
+        fetch_tls_session_memory_reset();
+        fetch_tls_session_load_attempted = true;
+    }
     if (!fetch_tls_session_persistence_enabled()
         || fetch_tls_session_store_file[0] == '\0') return;
     int64_t now = fetch_tls_now_seconds();
@@ -240,14 +245,15 @@ static void fetch_tls_sessions_import(void)
 
 bool fetch_prepare_tls_session_store(void)
 {
-    return !fetch_tls_session_persistence_enabled()
+    return atomic_load(&fetch_tls_share_retired)
+        || !fetch_tls_session_persistence_enabled()
         || fetch_tls_session_store_file[0] == '\0'
         || fetch_tls_session_memory_ensure() != NULL;
 }
 
 static size_t fetch_tls_sessions_export(void)
 {
-    if (!fetch_tls_session_persistence_enabled()
+    if (atomic_load(&fetch_tls_share_retired) || !fetch_tls_session_persistence_enabled()
         || fetch_tls_session_store_file[0] == '\0') return 0;
     CURL *easy = fetch_tls_share_attached_easy();
     if (easy == NULL) return 0;
@@ -313,6 +319,7 @@ void fetch_tls_session_census(void)
 
 bool fetch_tls_session_store_flush(void)
 {
+    if (atomic_load(&fetch_tls_share_retired)) return true;
     /* A live share holds sessions made since the last export (suspend runs
        with the transport worker still up). Take them first; the share lock
        makes this safe while the worker is using the share. */
@@ -338,18 +345,20 @@ bool fetch_tls_session_store_flush(void)
     return true;
 }
 
+#endif /* TILEFINCH_PSP_OWNED_TRANSPORT */
+
 bool fetch_tls_session_store_clear(void)
 {
-    fetch_tls_session_memory_reset();
+#if defined(TILEFINCH_PSP_OWNED_TRANSPORT)
+    atomic_store(&fetch_tls_share_retired, true);
+#endif
     return fetch_tls_session_store_file[0] == '\0'
         || tls_session_store_remove(fetch_tls_session_store_file) == 0;
 }
-#endif /* TILEFINCH_PSP_OWNED_TRANSPORT */
 
 #if !defined(TILEFINCH_PSP_OWNED_TRANSPORT)
 bool fetch_prepare_tls_session_store(void) { return true; }
 bool fetch_tls_session_store_flush(void) { return true; }
-bool fetch_tls_session_store_clear(void) { return true; }
 void fetch_tls_session_census(void) {}
 #endif
 
@@ -693,10 +702,15 @@ static bool buffered_deliver_chunk(WriteContext *context,
     if (required > result->capacity) {
         size_t capacity = result->capacity == 0 ? 4096 : result->capacity;
         while (capacity < required) {
-            size_t grown = capacity > (context->maximum_bytes + 1u) / 2u
-                ? context->maximum_bytes + 1u : capacity * 2u;
-            if (grown <= capacity) return false;
-            capacity = grown;
+            /* Split the 2 -> 4 MiB jump: an in-flight response should
+               not spend another 2 MiB just for its first byte over 2 MiB.
+               Resume the original ladder at 4 MiB. */
+            const size_t mib = 1024u * 1024u;
+            size_t step = (capacity == 2u * mib || capacity == 3u * mib)
+                ? mib : capacity;
+            size_t limit = context->maximum_bytes + 1u;
+            if (capacity >= limit) return false;
+            capacity = step > limit - capacity ? limit : capacity + step;
         }
         char *expanded = budget_realloc(result->budget, result->data,
                                         capacity);

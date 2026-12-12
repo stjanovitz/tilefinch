@@ -36,9 +36,11 @@ each file below names the one it uses.
   `<file>.old`, rename the tmp into place and remove `<file>.old`. If that
   second rename fails, `<file>.old` is moved back, so a failed write never
   costs the previous generation. A power cut between the two renames leaves
-  `<file>.old` and the completed `.tmp`, neither of which loaders read (the
-  next replace removes the `.old`); files using this discipline are
-  recreated with defaults after such a loss.
+  `<file>.old` and the completed `.tmp`. Last-page checkpoints and download
+  validators read the previous committed `.old` only when the primary is
+  absent. They still validate the record, never trust a stage and never
+  fall back past a corrupt or inaccessible primary. This rule does not
+  apply to credentials or the update journal.
 - **backup rotation** — write `<file>.tmp`, rotate `<file>` to `<file>.bak`
   (on FAT the rotation removes the older backup first and retries), rename the
   tmp into place, and roll the backup back if that rename fails. A power cut
@@ -121,6 +123,12 @@ background version checks leave them alone.
 | `themes/*.tfth` | user-provided (two examples ship with first installs) | ≤ 64 directory entries visited and ≤ 12 valid files retained per chooser scan; each file ≤ 2 KiB, ≤ 24 lines of 95 bytes | user-managed | read-only; the directory is scanned only in the chooser and only the selected file is read at boot |
 | `theme.tfth` | legacy user-provided theme | ≤ 2 KiB, ≤ 24 lines of 95 bytes | user-managed | read-only compatibility path for an older Custom selection |
 | `adblock.txt`, `adblock-allow.txt` | user-provided | read-only | user-managed | n/a |
+
+Last-page recovery observes the committed document, URL revision and scroll.
+After two seconds without change it attempts a checkpoint, waiting at least
+30 seconds between periodic attempts even on write failure. Explicit saves
+do not wait for that timer. Neither path records internal pages or a
+temporary Wi-Fi sign-in session.
 
 ### Compiled script caches
 
@@ -549,7 +557,7 @@ and never persisted.
 | `<id>.video.identity` | `offline_download.c` | 32 bytes | removed once the item is Ready; user delete; orphan sweep | SHA-256 of the encoded representation (provider object ID and revision, else the exact media URL); a resume appends only when it matches. A download without one (begun on 0.1.52) resumes when the index's lengths, itags and split flag match, and then gets one. A storage error checking the receipt or payload pauses without discarding the existing bytes |
 | `<id>-<stored name>` | `file_download.c` | ≤ 512 MiB each | explicit Delete | published only after a completed, flushed HTTPS stream; the stored name is printable ASCII (below) |
 | `<id>.file.gone` | `offline_library.c` | one filename | removed when Delete finishes, or by the next load's sweep | written and flushed before the index drops the item |
-| `<id>.file.part`, `<id>.file.meta` (+`.tmp`) | `file_download.c` | ≤ 512 MiB body + bounded URL/validator | explicit Delete; orphan metadata/partials swept | matching If-Range and Content-Range and the same final URL (including query, excluding fragment) required for append; no cookies/passwords |
+| `<id>.file.part`, `<id>.file.meta` (+`.tmp`, `.old`) | `file_download.c` | ≤ 512 MiB body + bounded URL/validator | explicit Delete; orphan metadata/partials swept | matching If-Range and Content-Range and the same final URL (including query, excluding fragment) required for append; no cookies/passwords |
 | `PSP/GAME/.tilefinch-unpack-<id>/` | `zip_install.c` | ≤ 256 MiB, 512 entries | cancelled/failed attempt cleanup; manual USB cleanup after power loss | created exclusively after native Install confirmation; complete CRC-checked tree renamed once |
 | `PSP/GAME/<app>/` | `zip_install.c` | ≤ 256 MiB installed data, 64 managed installations | confirmed Installed homebrew removal or manual USB cleanup | no overwrite, automatic execution, firmware changes or plugin activation; source ZIP retained |
 | `PSP/GAME/<app>/.tilefinch-homebrew` | `zip_install.c` | 80 bytes, or 208 with a title | successful app removal | checked folder name/local ID, no URL or credentials; independent of the ZIP's library record; kept through interrupted removal |
@@ -680,8 +688,8 @@ degrading when a pre-flight fails.
   remove-rename window leaves its complete `.tmp`, which the next start
   reads; packs written after the last index save are removed by the next
   sweep and compiled again.
-- **Lost if the cut lands in the remove-rename window**: `recovery.cfg`
-  (start page falls back to the homepage), `tab-hibernation.bin` (that
-  tab's history) and `data/update-declined` (the safe-start screen shows
-  once more). These are the tmp + remove + rename files above; they are
-  the only files on the stick without a recovery generation.
+- **Recovered from the previous committed file if present**: `recovery.cfg`
+  and the resumable download validator (`.file.meta`).
+- **Lost if the cut lands in the remove-rename window**:
+  `tab-hibernation.bin` (that tab's history) and `data/update-declined`
+  (the safe-start screen shows once more).

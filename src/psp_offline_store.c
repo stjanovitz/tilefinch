@@ -399,7 +399,8 @@ static const OfflineLibraryItem *offline_opened_app(
     const char *url)
 {
     if (store->opened_app_url[0] == '\0' || navigation == NULL
-        || navigation->generation != store->opened_app_generation
+        || !navigation->page.loaded
+        || navigation->page.instance_id != store->opened_app_document_id
         || strcmp(store->opened_app_url, url) != 0) return NULL;
     const OfflineLibraryItem *found = NULL;
     for (size_t at = 0; at < store->library.count; at++) {
@@ -944,13 +945,10 @@ static bool offline_open_app(
     bool opened = offline_commit(
         engine, item->source_url, html, length, record_history);
     browser_engine_arm_installed_app_heap(engine, false);
-    store->opened_app_url[0] = '\0';
     if (opened) {
-        NavigationSession *navigation = browser_engine_navigation(engine);
         snprintf(store->opened_app_url, sizeof(store->opened_app_url),
                  "%s", item->source_url);
-        store->opened_app_generation =
-            navigation == NULL ? 0u : navigation->generation;
+        store->opened_app_document_id = browser_engine_document_id(engine);
     }
     /* read_web_app has already authenticated the package and restored every
        indexed response before the document reaches this point.  A zero

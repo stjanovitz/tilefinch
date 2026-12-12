@@ -34,23 +34,62 @@ static bool navigation_test_consume_same_document_relayout_refusal(void)
 }
 #endif
 
+const char *navigation_neighbor_url(const NavigationSession *session, bool forward)
+{
+    if (!navigation_current(session)) return NULL;
+    size_t index = session->history_index;
+    if (forward ? index + 1 < session->history_count : index > 0)
+        return session->history[forward ? index + 1 : index - 1].url;
+    const NavigationPosition *next = forward ? session->page.later : session->page.earlier;
+    return next ? next->url : NULL;
+}
+
+/* Move the full window by one slot. Recycle the incoming record on
+   the opposite end, so traversal (and rollback) needs no allocation. */
+static void history_shift(NavigationSession *session, bool forward)
+{
+    NavigationPage *page = &session->page;
+    NavigationPosition **from = forward ? &page->later : &page->earlier;
+    NavigationPosition **to = forward ? &page->earlier : &page->later;
+    NavigationPosition *item = *from, saved = *item;
+    *from = saved.next;
+    NavigationEntry *first = session->history;
+    size_t last = session->history_count - 1;
+    history_pack(item, first + (forward ? 0 : last), *to);
+    *to = item;
+    memmove(first + !forward, first + forward, last * sizeof(*first));
+    NavigationEntry *entry = first + (forward ? last : 0);
+    memset(entry, 0, sizeof(*entry));
+    entry->history_document_id = page->history_document_id;
+    entry->url = saved.url;
+    entry->title = saved.title;
+    entry->effective_url = saved.effective_url;
+    entry->script_history_position = saved.position;
+    entry->view = saved.view;
+}
+
+static bool history_step(NavigationSession *session, bool forward,
+                         const NavigationEntry **entry)
+{
+    if (!navigation_neighbor_url(session, forward)) return false;
+    if (forward ? session->history_index + 1 == session->history_count
+                : session->history_index == 0)
+        history_shift(session, forward);
+    else if (forward) session->history_index++;
+    else session->history_index--;
+    if (entry) *entry = &session->history[session->history_index];
+    return true;
+}
+
 bool navigation_back(NavigationSession *session, const NavigationEntry **entry)
 {
-    if (session == NULL || session->history_count == 0
-        || session->history_index == 0) return false;
-    session->history_index--;
-    if (entry != NULL) *entry = &session->history[session->history_index];
-    return true;
+    return history_step(session, false, entry);
 }
 
 bool navigation_forward(NavigationSession *session,
                         const NavigationEntry **entry)
 {
-    if (session == NULL || session->history_count == 0
-        || session->history_index + 1 >= session->history_count) return false;
-    session->history_index++;
-    if (entry != NULL) *entry = &session->history[session->history_index];
-    return true;
+    return history_step(session, true, entry);
 }
 
 const NavigationEntry *navigation_current(const NavigationSession *session)
@@ -105,8 +144,7 @@ bool navigation_bot_wall(const NavigationSession *session,
     return true;
 }
 
-static bool navigation_urls_share_document(const char *left,
-                                            const char *right)
+bool navigation_urls_share_document(const char *left, const char *right)
 {
     char current_url[NAVIGATION_URL_LIMIT];
     char target_url[NAVIGATION_URL_LIMIT];
@@ -153,11 +191,113 @@ void navigation_claim_detached_view(NavigationSession *session, NavigationEntry 
     budget_free(session->budget, entry->detached_view_url);
     entry->detached_view_url = NULL;
     entry->view_detached = false;
-    entry->focus_kind = 0;
-    entry->focus_index = entry->focus_identity = 0;
-    entry->basic_view = entry->basic_focus_visible = false;
+    entry->view = (PageViewState) {.scroll_y = entry->scroll_y};
+    entry->detached_scroll_y = 0;
     if (entry->control_count) memset(entry->controls, 0, sizeof(entry->controls));
     entry->control_count = 0;
+}
+
+/* Confirm the complete target before moving: a refused traversal must
+   not publish even an intermediate URL or scroll position. */
+static bool history_seek(NavigationSession *session, uint32_t position,
+                         const char *url, int scroll_y)
+{
+    NavigationEntry *source = &session->history[session->history_index];
+    for (size_t i = 0; i < session->history_count; i++) {
+        NavigationEntry *entry = &session->history[i];
+        if (navigation_entry_is_same_document(session, entry)
+            && entry->script_history_position == position
+            && !strcmp(navigation_entry_effective_url(entry), url)) {
+            source->scroll_y = scroll_y;
+            session->history_index = i;
+            return true;
+        }
+    }
+    bool forward = position > source->script_history_position;
+    NavigationPosition *p = forward ? session->page.later : session->page.earlier;
+    for (unsigned steps = 1; p && steps <= 64; p = p->next, steps++) {
+        if (p->position != position || strcmp(p->effective_url ? p->effective_url : p->url, url))
+            continue;
+        source->scroll_y = scroll_y;
+        session->history_index = forward ? session->history_count - 1 : 0;
+        while (steps--) history_shift(session, forward);
+        return true;
+    }
+    return false;
+}
+
+/* Invoked only by the current top-level realm after publication. Never
+   recursively execute page code while changing the native cursor. */
+static bool navigation_script_history(void *opaque, ScriptHistoryAction action,
+                                      uint32_t position, const char *url, int *scroll_y)
+{
+    NavigationSession *session = opaque;
+    if (!navigation_entry_is_same_document(session, navigation_current(session))
+        || strlen(url) >= NAVIGATION_URL_LIMIT) return false;
+    NavigationEntry *current = &session->history[session->history_index];
+    char base[NAVIGATION_URL_LIMIT];
+    if (!navigation_document_resource_base(&session->page.document, url, base))
+        return false;
+    if (action == SCRIPT_HISTORY_PUSH) {
+        current->scroll_y = *scroll_y;
+        if (!history_push_live(session, url)) return false;
+        current = &session->history[session->history_index];
+        current->scroll_y = *scroll_y;
+    } else if (action == SCRIPT_HISTORY_MOVE) {
+        if (!history_seek(session, position, url, *scroll_y)) return false;
+        current = &session->history[session->history_index];
+        *scroll_y = current->scroll_y;
+    } else if (strcmp(navigation_entry_effective_url(current), url)) {
+        if (current->view_detached) return false;
+        char *copy = bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
+        if (!copy) return false;
+        budget_free(session->budget, current->url);
+        budget_free(session->budget, current->effective_url);
+        current->url = copy;
+        current->effective_url = NULL;
+    }
+    current->script_history_position = position;
+    if (strcmp(session->page.document_url, url)) session->page.url_revision++;
+    snprintf(session->page.document_url, sizeof(session->page.document_url), "%s", url);
+    snprintf(session->page.resource_base_url, sizeof(session->page.resource_base_url),
+             "%s", base);
+    return true;
+}
+
+static unsigned history_lookup(void *opaque, int delta, ScriptHistoryTarget *target)
+{
+    const NavigationSession *session = opaque;
+    if (!navigation_entry_is_same_document(session, navigation_current(session))) return 0;
+    if (!target) {
+        unsigned count = 0;
+        for (size_t i = 0; i < session->history_count; i++)
+            count += navigation_entry_is_same_document(session, &session->history[i]);
+        for (NavigationPosition *p = session->page.earlier; p; p = p->next) count++;
+        for (NavigationPosition *p = session->page.later; p; p = p->next) count++;
+        return count;
+    }
+    int index = (int)session->history_index + delta;
+    int count = (int)session->history_count;
+    if (index >= 0 && index < count) {
+        const NavigationEntry *entry = &session->history[index];
+        if (!navigation_entry_is_same_document(session, entry)) return 0;
+        target->position = entry->script_history_position;
+        target->url = navigation_entry_effective_url(entry);
+    } else {
+        NavigationPosition *p = index < 0 ? session->page.earlier : session->page.later;
+        int skip = index < 0 ? -index - 1 : index - count;
+        while (p && skip-- > 0) p = p->next;
+        if (!p) return 0;
+        target->position = p->position;
+        target->url = p->effective_url ? p->effective_url : p->url;
+    }
+    return 1;
+}
+
+static void navigation_attach_history(NavigationSession *session)
+{
+    script_runtime_bind_history(session->page.runtime, navigation_script_history,
+                                history_lookup, session);
 }
 
 void navigation_bind_history_document(NavigationSession *session)
@@ -171,6 +311,7 @@ void navigation_bind_history_document(NavigationSession *session)
         /* Recreating this entry at the same effective URL restores its
            lineage. Its real fragment siblings need not fetch again. */
         page->history_document_id = entry->history_document_id;
+        navigation_attach_history(session);
         if (entry->view_detached && navigation_urls_share_document(
                 navigation_entry_view_url(entry), page->document_url)) {
             budget_free(session->budget, entry->detached_view_url);
@@ -207,6 +348,7 @@ void navigation_bind_history_document(NavigationSession *session)
     /* On refusal the saved owner remains detached, not relabeled with the
        request address. The committed page still knows where it landed. */
     entry->history_document_id = admitted ? page->history_document_id : 0;
+    if (admitted) navigation_attach_history(session);
 }
 
 static bool navigation_urls_are_fragment_traversal(const char *left, const char *right)
@@ -230,6 +372,8 @@ bool navigation_url_is_same_document(
 
 void navigation_clear_history(NavigationSession *session)
 {
+    positions_clear(session->budget, &session->page.earlier);
+    positions_clear(session->budget, &session->page.later);
     for (size_t index = 0; index < session->history_count; index++)
         entry_destroy(session->budget, &session->history[index]);
     session->history_count = session->history_index = 0;
@@ -283,16 +427,11 @@ bool navigation_replace_history(
                 entry_destroy(session->budget, &staged[retained]);
             return false;
         }
-        staged[index].scroll_y =
-            source->scroll_y < 0 ? 0 : source->scroll_y;
+        staged[index].view = source->view;
+        if (staged[index].scroll_y < 0) staged[index].scroll_y = 0;
         staged[index].view_detached = source->view_detached;
         staged[index].detached_scroll_y =
             source->detached_scroll_y < 0 ? 0 : source->detached_scroll_y;
-        staged[index].focus_kind = source->focus_kind;
-        staged[index].focus_index = source->focus_index;
-        staged[index].focus_identity = source->focus_identity;
-        staged[index].basic_view = source->basic_view;
-        staged[index].basic_focus_visible = source->basic_focus_visible;
         staged[index].control_count = source->control_count;
         if (source->control_count != 0)
             memcpy(staged[index].controls, source->controls,
@@ -331,8 +470,10 @@ bool navigation_commit_same_document_url(NavigationSession *session,
     /* Allocate and publish native history first. A broken page realm cannot
        turn a fragment link into a network request or dead control; URL
        reflection/hashchange is advisory after the native commit. */
-    if (!history_push(session, url, session->page.document.title,
-                      session->page.history_document_id)) return false;
+    uint32_t position = current->script_history_position + 1;
+    if (!history_push_live(session, url)) return false;
+    session->history[session->history_index].script_history_position = position;
+    session->page.url_revision++;
     /* Another URL of this document: forget the kept declarations. */
     media_declared_video_cache_destroy(&session->page.document);
     if (session->page.runtime != NULL) {
@@ -348,7 +489,7 @@ bool navigation_commit_same_document_url(NavigationSession *session,
        rather than reporting a transactional failure after publication. */
     char post_callback_base[NAVIGATION_URL_LIMIT];
     if (navigation_document_resource_base(
-            &session->page.document, url, post_callback_base)) {
+            &session->page.document, navigation_active_document_url(session), post_callback_base)) {
         snprintf(next_base, sizeof(next_base), "%s", post_callback_base);
     }
     snprintf(session->page.resource_base_url,
@@ -358,8 +499,11 @@ bool navigation_commit_same_document_url(NavigationSession *session,
 
 bool navigation_restore_same_document_url(NavigationSession *session,
                                           const char *url,
-                                          const char *old_url)
+                                          const char *old_url,
+                                          bool *restore_view)
 {
+    if (!restore_view) return false;
+    *restore_view = true;
     const NavigationEntry *current = navigation_current(session);
     if (!navigation_entry_is_same_document(session, current)
         || url == NULL || old_url == NULL
@@ -374,16 +518,19 @@ bool navigation_restore_same_document_url(NavigationSession *session,
     char next_base[NAVIGATION_URL_LIMIT];
     if (!navigation_document_resource_base(
             &session->page.document, url, next_base)) return false;
+    session->page.url_revision++;
     media_declared_video_cache_destroy(&session->page.document);
+    snprintf(session->page.document_url, sizeof(session->page.document_url), "%s", url);
     if (session->page.runtime != NULL) {
+        /* The history callback can itself navigate. */
         (void) script_runtime_restore_same_document(
-            session->page.runtime, url, old_url,
-            &session->page.script_result);
+            session->page.runtime, current->script_history_position, url, old_url,
+            restore_view, &session->page.script_result);
     }
     /* popstate/hashchange can likewise replace or edit <base>. */
     char post_callback_base[NAVIGATION_URL_LIMIT];
     if (navigation_document_resource_base(
-            &session->page.document, url, post_callback_base)) {
+            &session->page.document, navigation_active_document_url(session), post_callback_base)) {
         snprintf(next_base, sizeof(next_base), "%s", post_callback_base);
     }
     snprintf(session->page.resource_base_url,

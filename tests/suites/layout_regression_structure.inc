@@ -766,7 +766,9 @@
         ".baseline-row>span,.baseline-row>a{display:block;width:70px}"
         ".baseline-large{font-size:24px}.baseline-small{font-size:12px}"
         ".baseline-wrap{display:flex;flex-wrap:wrap;width:84px;gap:4px;align-items:baseline}"
-        ".baseline-wrap>span{display:block;flex:0 0 40px}"
+        /* The labels are wider than 40px. Explicitly allow two on each
+           line so this tests baseline alignment, not the automatic minimum. */
+        ".baseline-wrap>span{display:block;flex:0 0 40px;min-width:0}"
         ".order-row{display:flex;width:200px}.order-row>span{display:block;width:40px;height:10px}"
         ".order-neg{order:-1}.order-zero{order:0}.order-two{order:2}"
         ".order-wrap{display:flex;flex-wrap:wrap;width:84px;gap:4px}"

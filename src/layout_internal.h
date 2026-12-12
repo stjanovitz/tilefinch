@@ -1407,6 +1407,8 @@ typedef struct {
     size_t baseline_count;
     FlexMainItem *main_items;
     size_t item_count;
+    lxb_dom_node_t **ordered_nodes;
+    uint8_t *line_starts;
 } FlexOrderPlan;
 
 typedef struct {
@@ -1531,6 +1533,7 @@ _Static_assert(sizeof(FloatExclusion) * ACTIVE_FLOAT_LIMIT
 typedef struct {
     size_t count;
     size_t auto_main_margins;
+    bool resolved;
     int basis;
     int grow;
 } FlexLineMetrics;
@@ -1697,7 +1700,7 @@ bool layout_insert_text_shadow_commands(
     LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text, size_t index, size_t *inserted);
 bool layout_intern_gradient(LayoutDocument *layout, const StyleGradient *gradient, size_t *slot);
-FlexLineMetrics flex_line_metrics(LayoutContext *context, FlexItemIterator *iterator, FlatItem *item, int content_width, int content_height, int gap);
+FlexLineMetrics flex_line_metrics(LayoutContext *context, FlexItemIterator *iterator, FlatItem *item, int content_width, int content_height, int gap, FlexMainItem *sizes, size_t capacity);
 GeneratedPseudoFlow generated_pseudo_flow( LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, PseudoElement pseudo, int width, int containing_height);
 bool add_fixed_range(LayoutDocument *layout, size_t start, size_t end, size_t link_start, size_t link_end, size_t control_start, size_t control_end, int origin_y, int height, int inset, bool from_bottom);
 /* Lays out a fixed stack covering most of the viewport as scrolling with
@@ -2043,7 +2046,7 @@ int root_scroll_height_after_clipping(LayoutDocument *layout, int minimum_height
 int style_content_height(const Stylesheet *sheet, const ComputedStyle *style, int width_reference, int containing_height);
 int style_minimum_width(const Stylesheet *sheet, const ComputedStyle *style, int containing_width);
 int style_pixel_height(const Stylesheet *sheet, const ComputedStyle *style, int reference);
-lxb_dom_node_t *select_display_option(lxb_dom_node_t *select);
+
 size_t table_cell_span(lxb_dom_node_t *cell);
 size_t table_cell_row_span(lxb_dom_node_t *cell);
 bool table_cell_row_span_placed(const LayoutContext *context,

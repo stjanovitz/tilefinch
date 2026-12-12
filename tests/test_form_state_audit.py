@@ -23,10 +23,243 @@ class WebStateTest(unittest.TestCase):
             "<!doctype html><meta charset=utf-8>" + body,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
-        output = re.search(r'^loop-js ok=yes value="(.*)" error=""$', result.stdout, re.M)
-        self.assertIsNotNone(output, result.stdout)
+        output = re.findall(r'^loop-js ok=yes value="(.*)" error=""$', result.stdout, re.M)
+        self.assertNotIn("loop-js ok=no", result.stdout)
+        self.assertTrue(output, result.stdout)
         self.assertIn("interactive teardown=0", result.stdout)
-        return json.loads(output[1])
+        return json.loads(output[-1])
+
+
+
+    def test_edit_preserves_rich_text_boundaries(self):
+        self.assertEqual(self.probe("document.getElementById('t').innerHTML",
+            '<div id=t contenteditable><p>A</p><p>B<br><b>C</b></p></div>',
+            commands='focus-id t\ntype !\nbackspace\ntype X\n'),
+            '<p>A</p><p>B<br><b>CX</b></p>')
+
+    def test_empty_rich_editor_keeps_placeholder_structure(self):
+        self.assertEqual(self.probe("document.getElementById('t').innerHTML",
+            '<div id=t contenteditable><p><br></p></div>',
+            commands='focus-id t\ntype Hello\n'), '<p>Hello<br></p>')
+
+    def test_select_label_matches_submission(self):
+        for attrs in [('disabled', ''), ('selected', 'selected')]:
+            page = ('<form><select name=q><option %s>Apples</option>'
+                    '<option %s>Bananas</option></select></form>' % attrs)
+            result = self.run_lab('find Bananas\nfind Apples\nquit\n', (), page)
+            self.assertEqual(re.findall(r'loop-find .*?matches=(\d+)', result.stdout),
+                             ['1', '0'], result.stdout[-900:])
+            self.assertEqual(self.probe("new FormData(document.forms[0]).get('q')",
+                                       page), "Bananas")
+
+    def test_select_size_matches_paint_and_reset(self):
+        for size, index in (("2px", -1), ("1.5", 1), (" +02", -1), ("-2", 1)):
+            with self.subTest(size=size):
+                page = (f'<form><select size="{size}" name=q>'
+                        '<optgroup disabled><option>Pears</option></optgroup>'
+                        '<option>Apples</option></select></form>')
+                display = self.run_lab('find Apples\nquit\n', (), page)
+                self.assertIn(f'matches={int(index == 1)} ', display.stdout)
+                self.assertEqual(self.probe("""(()=>{
+                  const f=document.forms[0],s=f.elements.q;
+                  const read=()=>[s.selectedIndex,new FormData(f).get('q')];
+                  const before=read(); s.selectedIndex=0; f.reset();
+                  return [before,read()]})()""", page),
+                  [[index, "Apples" if index == 1 else None]] * 2)
+
+    def test_radio_batch_invalidation(self):
+        self.assertEqual(self.probe("""
+          (()=>{const f=document.forms[0], a=f.elements[0], b=f.elements[1];
+            let seen=0;
+            a.oninvalid=()=>{b.name='new';b.required=true};
+            b.oninvalid=()=>seen++;
+            const valid=f.checkValidity();
+            b.name=a.name; a.defaultChecked=true; b.checked=true; f.reset();
+            return [valid,seen,a.checked,b.checked];})()
+        """, '<form><input required type=radio name=r><input type=radio name=r></form>'),
+            [False, 1, True, False])
+
+    def test_live_form_collections_and_reserved_names(self):
+        self.assertEqual(self.probe("""
+          (()=>{const f=document.forms[0], list=f.elements, g=list.namedItem('q');
+            const item=list.namedItem('item'), named=list.namedItem('namedItem');
+            f.firstChild.remove();
+            return [list===f.elements,list.length,g.length,g.item(0)===list[0],
+                    item===list.item(1),named===list[2]];})()
+        """, '<form><input name=q><input name=q><input name=item><input name=namedItem></form>'),
+            [True, 3, 1, True, True, True])
+
+    def test_select_explicit_empty(self):
+        self.assertEqual(self.probe("""
+          (()=>{const s=document.querySelector('select'); s.selectedIndex=-1;
+            return [s.selectedIndex,s.value,new FormData(s.form).has('q'),
+                    s.options.namedItem('')===null,s.options.b===s.options[1]];})()
+        """, '<form><select name=q><option selected>A</option><option id=b selected>B</option></select></form>'),
+            [-1, '', False, True, True])
+
+    def test_options_sparse_write_is_bounded(self):
+        self.assertEqual(self.probe("""
+          (()=>{const s=document.querySelector('select'), o=new Option('B');
+            s.options[100002]=o;
+            return [o.parentNode===null,s.length,s.value];})()
+        """, '<select><option>A</option></select>'), [True,1,'A'])
+
+    def test_native_back_distinguishes_identical_script_urls(self):
+        self.assertEqual(self.probe("""
+          [events, history.state,location.pathname,changes]
+        """, """<script>
+          var events=[],changes=0;
+          history.replaceState('one','','/one');
+          history.pushState('two','','/two');
+          history.pushState('three','','/two');
+          addEventListener('popstate',e=>events.push(e.state));
+          addEventListener('hashchange',()=>changes++);
+        </script>""",commands='back\nback\nforward\n'),
+          [['two','one','two'],'two','/two',0])
+
+    def test_history_traversal_and_pruning(self):
+        self.assertEqual(self.probe("""
+          [events, history.state,location.pathname,history.length,changes]
+        """, """<script>
+          var events=[],changes=0;
+          history.replaceState('initial','','/one');
+          history.pushState('two','','/two');
+          history.pushState('three','','/two#x');
+          addEventListener('hashchange',()=>changes++);
+          addEventListener('popstate',e=>{
+            events.push(e.state);
+            if(events.length===1) history.forward();
+            else if(events.length===2) history.go(-2);
+            else history.pushState('last','','/last');
+          });
+          history.back();
+        </script>""",commands='tick 8 16\n'),
+          [['two','three','initial'],'last','/last',2,3])
+
+    def test_history_deep_traversal_and_branch(self):
+        self.assertEqual(self.probe("[out,history.state,history.length]", """
+          <script>var out=[];
+          addEventListener('popstate', e=>{
+            out.push(e.state);
+            if(out.length===1)history.go(63);
+            if(out.length===2)history.go(-60);
+            if(out.length===3){history.pushState('fork','','#fork');history.forward()}
+          });
+          setTimeout(()=>{
+            for(let i=0;i<80;i++)history.pushState(i,'','#same');
+            history.go(-63);
+          },0)</script>""",commands='tick 16 16\n'), [[16,79,19],"fork",5])
+
+    def test_native_back_crosses_full_history_window(self):
+        self.assertEqual(self.probe("[out,history.state,history.length]", """
+          <script>var out=[];
+          history.replaceState(0,'','/0');
+          for(let i=1;i<=6;i++)history.pushState(i,'','/'+i);
+          addEventListener('popstate',e=>out.push(e.state));</script>""",
+          commands='back\n'*6+'forward\n'*6),
+          [[5,4,3,2,1,0,1,2,3,4,5,6],6,7])
+
+    def test_parser_history_keeps_positions_not_operation_log(self):
+        self.assertEqual(self.probe("[n,history.length,history.state,out]", """
+          <script>var out=[],n=0;
+          addEventListener('popstate',e=>out.push(e.state));
+          for(;n<80;n++){
+            history.pushState(null,'','#s'+n);
+            history.replaceState(n,'','#s'+n);
+          }
+          setTimeout(()=>history.go(-63),0);
+          </script>""", commands='tick 12 16\n'), [80,64,16,[16]])
+
+    def test_history_recovers_after_timer_pressure(self):
+        self.assertEqual(self.probe("[out,history.state]", """
+          <script>var out=[],ids=[];
+          history.replaceState(0,'');history.pushState(1,'');history.pushState(2,'');
+          addEventListener('popstate',e=>out.push(e.state));
+          for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+          history.back();history.back();history.forward();
+          ids.forEach(clearTimeout);out.push('sync');</script>""", commands='tick 12 16\n'),
+          [['sync',1,0,1],1])
+
+    def test_scrollend_recovers_after_timer_pressure(self):
+        self.assertEqual(self.probe("[out,scrollY]", """
+          <div style="height:3000px"></div><script>var ids=[],out=[];
+          document.addEventListener('scrollend',()=>out.push(scrollY));
+          for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+          scrollTo(0,50);scrollTo(0,100);</script>""",
+          commands='tick 12 16\njs (ids.forEach(clearTimeout),true)\ntick 12 16\n'),
+          [[100],100])
+
+    def test_element_scroll_drain_recovers_and_can_queue_again(self):
+        self.assertEqual(self.probe("out", """
+          <div id=panel style="height:50px;overflow:auto"><div style="height:600px">Text</div></div>
+          <script>var ids=[],out=[],p=document.getElementById("panel");
+          p.addEventListener('scroll',()=>out.push(p.scrollTop));
+          p.addEventListener('scrollend',()=>out.push(-p.scrollTop));
+          function fill(){
+            for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+            p.scrollTop=20;p.scrollTop=80;
+          }</script>""", commands='tick 3 16\njs fill()\ntick 6 16\n'
+          'js (ids.forEach(clearTimeout),true)\ntick 12 16\n'
+          'js (p.scrollTop=140)\ntick 12 16\n'), [80,-80,140,-140])
+
+    def test_history_does_not_reuse_mutated_state(self):
+        self.assertEqual(self.probe("""
+          [history.state.n,location.pathname,seen]
+        """, """<script>
+          var seen=0;
+          history.replaceState({n:1},'', '/start');
+          history.state.n=9;
+          history.pushState({n:2},'', '/second');
+          addEventListener('popstate',e=>seen=e.state.n);
+          history.back();
+        </script>""", commands='tick 4 16\n'), [1,'/start',1])
+
+    def test_history_restores_position_after_script_traversal(self):
+        self.assertEqual(self.probe("[scrollY,history.state]", """
+          <div style="height:2300px"></div><script>
+          setTimeout(()=>{
+            scrollTo(0,300);history.replaceState(1,'');
+            history.pushState(2,'','/two');scrollTo(0,800);history.back();
+          },0);
+          </script>""", commands='tick 5 16\n'), [300,1])
+
+    def test_history_manual_scroll_restoration(self):
+        self.assertEqual(self.probe("[scrollY,history.state]", """
+          <div style="height:2300px"></div><script>
+          history.scrollRestoration='manual';
+          setTimeout(()=>{
+            scrollTo(0,300);history.replaceState(1,'');
+            history.pushState(2,'','/two');scrollTo(0,800);history.back();
+          },0);
+          </script>""", commands='tick 5 16\n'), [800,1])
+
+    def test_browser_back_respects_the_view_after_popstate(self):
+        # A new entry can even reuse the same URL and physical history slot.
+        for setup, expected in (
+                ("", [300, 1]),
+                ("history.scrollRestoration='manual'", [800, 1]),
+                ("history.scrollRestoration='manual';onpopstate=()=>scrollTo(0,450)", [450, 1]),
+                ("onpopstate=()=>{history.pushState(3,'');scrollTo(0,530)}", [530, 3]),
+                ("onpopstate=()=>{history.replaceState(4,'');scrollTo(0,550)}", [550, 4]),
+                ("onpopstate=()=>document.querySelector('div').style.height='60px'", [0, 1])):
+            with self.subTest(setup=setup):
+                self.assertEqual(self.probe("[scrollY,history.state]", """
+                  <div style="height:2300px"></div><script>
+                  """ + setup + """;
+                  setTimeout(()=>{
+                    scrollTo(0,300);history.replaceState(1,'');
+                    history.pushState(2,'','/two');scrollTo(0,800);
+                  },0);
+                  </script>""", commands='tick 5 16\nback\ntick 3 16\n'), expected)
+
+    def test_find_scrolls_inner_panel(self):
+        self.assertEqual(self.probe("""
+          (()=>{const p=document.querySelector('#panel'), t=document.querySelector('#target');
+            return [p.scrollTop>0,t.getBoundingClientRect().bottom<=p.getBoundingClientRect().bottom,
+                    p.getBoundingClientRect().bottom>0];})()
+        """, '<div id=panel style="height:100px;overflow:auto"><div style="height:700px">A</div>'
+             '<p id=target>FindMyTarget</p><div style="height:500px"></div></div>',
+             commands='find FindMyTarget\ntick 2 16\n'), [True,True,True])
 
     def test_history_copies_state_before_atomic_commit(self):
         self.assertEqual(self.probe("""

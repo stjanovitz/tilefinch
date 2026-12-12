@@ -5744,7 +5744,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         return cssom_box_abandon(line, &cssom_inline);
     }
     if (select_control) {
-        lxb_dom_node_t *option = select_display_option(node);
+        lxb_dom_node_t *option = document_selected_option(node);
         if (option != NULL
             && !flow_inline(context, option, &style, line,
                             link_url, link_url_length, link_node))

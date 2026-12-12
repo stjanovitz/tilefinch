@@ -145,6 +145,9 @@ static int test_media_room_reclaims_page_memory(void)
     size_t count = 0;
     CHECK(browser_engine_framebuffer(engine, &count) != NULL
           && count == 480u * 272u);
+    NavigationSession *live = browser_engine_navigation(engine);
+    uint64_t attempt = navigation_begin(live);
+    navigation_cancel(live, attempt);
     CHECK(browser_engine_take_media_room_scripts_stopped(engine)
           && !browser_engine_take_media_room_scripts_stopped(engine));
     /* Nothing further to give: the next open is refused, not looped. */

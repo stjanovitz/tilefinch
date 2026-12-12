@@ -659,12 +659,17 @@ static void layout_reuse_images_changed_in_place(LayoutReuseCache *cache,
                 && seen->height == now.height
                 && seen->available == now.available) continue;
         }
+        /* Publish each changed slot as we compare it. Even a network
+           pump with no arriving images used to rewrite the whole table
+           and repeat every intrinsic-size and availability check. */
+        if (i < IMAGE_TRACKED_NODE_LIMIT) cache->images_seen[i] = now;
         if (layout_reuse_image_has_stable_geometry(image)) continue;
         if (layout_reuse_invalidate_image_node(cache, image->node)) {
             invalidated = true;
         }
     }
-    layout_reuse_images_snapshot(cache, images);
+    cache->images_seen_count = count < IMAGE_TRACKED_NODE_LIMIT
+        ? count : IMAGE_TRACKED_NODE_LIMIT;
     if (invalidated) cache->stats.scoped_invalidations++;
 }
 

@@ -621,6 +621,7 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"ImageData", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"ImageBitmap", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"createImageBitmap", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
+    {"OffscreenCanvas", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"Path2D", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"getContext", LAZY_BOOTSTRAP_CANVAS,
      LAZY_BOOTSTRAP_CANVAS_PROTOTYPE},
@@ -2829,14 +2830,20 @@ static const JsRtNative runtime_entry_natives[] = {
       JS_RT_NATIVE_TRANSIENT | JS_RT_NATIVE_UNPROFILED },
 };
 
-/* dom.js marks each native layer it builds with this (QuickJS
-   JS_MarkPlatformLayer) and deletes it before any page script runs. */
+/* dom.js marks native layers with this and removes it before page script.
+   A private lazy interface instead supplies its new prototype followed by
+   the operations whose Web IDL argument counts need marking. */
 static JSValue js_runtime_mark_platform_layer(
     JSContext *context, JSValueConst this_value, int argc,
     JSValueConst *argv)
 {
     (void) this_value;
-    if (argc > 0) JS_MarkPlatformLayer(context, argv[0]);
+    if (argc == 1) JS_MarkPlatformLayer(context, argv[0]);
+    if (argc > 1) {
+        JS_MarkPlatformInterface(context, argv[0], 0);
+        for (int i = 1; i < argc; i++)
+            (void) JS_SetRequiredArguments(context, argv[i]);
+    }
     return JS_UNDEFINED;
 }
 
@@ -2971,6 +2978,7 @@ static const JsRtNative runtime_natives_second[] = {
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchFormDirection", js_dom_form_direction, 1,
       JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchSelectChoice", js_dom_select_choice, 2, 0 },
     { "__tilefinchParserFormOwner", js_dom_parser_form_owner, 1, 0 },
     { "__tilefinchHasParserFormOwners", js_dom_has_parser_form_owners, 0, 0 },
     { "__tilefinchDomVersion", js_dom_version, 0, 0 },
@@ -3014,6 +3022,7 @@ static const JsRtNative runtime_natives_second[] = {
     { "__tilefinchDocumentDomainValid", js_document_domain_valid, 2, 0 },
     { "__tilefinchDocumentURLRevision", js_document_url_revision, 0, 0 },
     { "__tilefinchSetDocumentURL", js_set_document_url, 1, 0 },
+    { "__tilefinchHistoryTarget", js_history_target, 0, 0 },
 };
 
 static const JsRtNative runtime_natives_third[] = {
@@ -4249,8 +4258,6 @@ static const char *const runtime_required_arguments[] = {
     "EventTarget Document HTMLDivElement MediaQueryList visualViewport:"
         "addEventListener dispatchEvent removeEventListener",
     "DOMTokenList:contains replace toggle",
-    "Range:selectNode selectNodeContents setEnd setEndAfter setEndBefore "
-        "setStart setStartAfter setStartBefore",
     "XMLHttpRequest:getResponseHeader open setRequestHeader",
     "Crypto:getRandomValues",
     "Storage:getItem key removeItem setItem",

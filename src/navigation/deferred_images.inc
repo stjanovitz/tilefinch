@@ -810,15 +810,6 @@ static uint64_t navigation_deferred_image_distance(
     return 0;
 }
 
-static bool navigation_deferred_target_live(
-    NavigationPage *page, const ImagePriorityTarget *target)
-{
-    return target->weak_handle == 0
-        || (page->runtime != NULL
-            && script_runtime_node_handle_resolve_connected(
-                   page->runtime, target->weak_handle) == target->node);
-}
-
 /* A missing node box is not a visibility test (inline replaced elements
    need not have one). Resolve the bounded ancestor chain using the layout
    style cache instead, and never inspect a retired weak target. */
@@ -1192,10 +1183,10 @@ static bool navigation_publish_deferred_images(NavigationSession *session)
     return true;
 }
 
-static void navigation_rebind_appended_images(NavigationSession *session,
-                                             uintptr_t previous_base,
-                                             size_t previous_count)
+void navigation_rebind_appended_images(NavigationSession *session,
+    uintptr_t previous_base, size_t previous_count)
 {
+    if (session == NULL) return;
     if (previous_base == (uintptr_t) session->page.images.items
         && previous_count <= session->page.images.count) return;
     (void) layout_rebind_image_resources(&session->page.layout,

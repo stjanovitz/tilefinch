@@ -489,7 +489,9 @@ static bool load_validator(FileDownloadManager *manager)
     memset(manager->resource_digest, 0, sizeof(manager->resource_digest));
     char path[FILE_DOWNLOAD_PATH_LIMIT];
     if (!offline_library_item_path(manager->library, manager->id, ".file.meta", path, sizeof(path))) return false;
-    FILE *file = fopen(path, "rb");
+    /* The writer truncates a changed representation before publishing
+       its validator and appends no bytes until publication succeeds. */
+    FILE *file = tilefinch_platform_open_committed(path);
     if (file == NULL) return errno == ENOENT;
     char magic[16] = {0}, url[OFFLINE_LIBRARY_URL_LIMIT + 2u] = {0}, validator[FILE_VALIDATOR_LIMIT + 2u] = {0};
     /* Older receipts may identify only the path, even if the original

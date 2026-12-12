@@ -1416,7 +1416,7 @@ bool psp_present_internal(
         if (psp_present_canvas_engine != NULL)
             canvas_ge_presenter_set_page(
                 &psp_present_canvas_ge,
-                browser_engine_page_generation(psp_present_canvas_engine));
+                browser_engine_document_id(psp_present_canvas_engine));
         int ge_copied = (int) canvas_ge_presenter_publish(
             &psp_present_canvas_ge,
             psp_present_canvas_engine == NULL ? NULL

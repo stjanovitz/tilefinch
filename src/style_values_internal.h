@@ -438,16 +438,16 @@ _Static_assert(sizeof(StyleGridAreas) == 4355,
 
 /* ComputedStyle is retained per cached node; its packing is a PSP memory
    commitment (see the field comments in tilefinch/style.h). */
+_Static_assert(STYLE_LAYER_CAPACITY < UINT8_MAX && SELECTOR_ID < 4
+               && PSEUDO_COUNT <= 4, "check packed rule fields");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(ComputedStyle) == 376,
                "ComputedStyle packing changed; update the PSP budget notes");
-_Static_assert(sizeof(StyleRule) == 40,
-               "prepared selector metadata must remain in StyleRule padding");
+_Static_assert(sizeof(StyleRule) == 32, "check retained rule size");
 #else
 _Static_assert(sizeof(ComputedStyle) == 344,
                "ComputedStyle PSP packing changed; remeasure the style budget");
-_Static_assert(sizeof(StyleRule) == 36,
-               "prepared selector metadata must remain in StyleRule padding");
+_Static_assert(sizeof(StyleRule) == 28, "check retained rule size");
 #endif
 
 /* Cross-translation-unit prototypes.  These functions were file-local

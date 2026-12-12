@@ -251,7 +251,7 @@ void psp_report_job_failure(
     const char *error);
 /* Sets the page JavaScript policy on ENGINE for a top-level navigation
    to URL with METHOD, through the Basic-by-default state
-   (psp_basic_default_begin): off when the site opens in Basic view by
+   (browser_basic_default_begin): off when the site opens in Basic view by
    default. Every navigation start uses it; false when the engine refused,
    and the state is unchanged. A start that then fails calls
    psp_navigation_abandon_javascript. */
@@ -260,7 +260,7 @@ bool psp_navigation_begin_javascript(BrowserEngine *engine,
                                      const char *url, const char *method);
 void psp_navigation_abandon_javascript(BrowserEngine *engine,
                                        const BrowserProfile *profile);
-PspBasicDefault *psp_app_basic_default(void);
+BrowserBasicDefault *psp_app_basic_default(void);
 bool psp_begin_page_load(BrowserEngine *engine, PspUiState *ui,
                          const BrowserProfile *profile,
                          const uint16_t *frame,
@@ -301,9 +301,6 @@ void psp_report_budget_counters(const Budget *budget, const char *phase);
 void psp_profile_record_current(
     BrowserProfile *profile, PspProfileStore *store,
     const BrowserEngine *engine, uint64_t now_us);
-bool psp_recovery_record_current(
-    const BrowserProfile *profile, const char *path,
-    const BrowserEngine *engine);
 bool psp_profile_open_page(
     BrowserEngine *engine, PspUiState *ui, BrowserProfile *profile,
     PspProfilePageKind kind);
@@ -915,15 +912,6 @@ typedef struct {
     char youtube_login[PSP_STORAGE_PATH_CAPACITY];
 } PspStoragePaths;
 
-/* One operation record, rather than six pointers to main's locals. This is
-   persistent loop state, not lifecycle authority. */
-typedef struct {
-    int observed_scroll;
-    uint64_t observed_generation;
-    uint64_t last_change_us;
-    uint64_t last_save_us;
-    bool dirty;
-} PspRecoveryTracker;
 
 typedef struct {
     ScreenshotPngWriter writer;
@@ -975,9 +963,8 @@ typedef enum {
 typedef struct {
     YoutubeResolveJob *job;
     char video_id[YOUTUBE_VIDEO_ID_CAPACITY];
-    char observed_video_id[YOUTUBE_VIDEO_ID_CAPACITY];
+    BrowserYoutubeFocus focus;
     uint64_t generation;
-    uint64_t observed_generation;
     uint64_t focus_since_us;
     uint64_t started_us;
     uint64_t ready_us;
@@ -987,11 +974,7 @@ typedef struct {
     unsigned completions;
     unsigned cancellations;
     unsigned memory_deferrals;
-    size_t observed_focus_moves;
-    size_t observed_focus_index;
-    ControllerFocusKind observed_focus_kind;
     PspYoutubePreresolveState state;
-    bool observation_valid;
     /* Set by the tick that actually pumped the resolver, so its owner can
        record the consumed frame slice; cleared at the start of every tick. */
     bool pumped_this_tick;
@@ -1008,7 +991,8 @@ void psp_youtube_preresolve_tick(
     bool pump_allowed);
 YoutubeResolveJob **psp_youtube_preresolve_job_for_open(
     PspYoutubePreresolve *preresolve, const char *url,
-    uint64_t generation, int maximum_height, uint64_t now_us);
+    uint64_t generation, int maximum_height, const BrowserProfile *profile,
+    uint64_t now_us);
 void psp_youtube_preresolve_note_taken(PspYoutubePreresolve *preresolve);
 
 /* Process-lifetime storage and physical ownership facts. This record does not
@@ -1161,7 +1145,7 @@ typedef struct {
        restarted whenever that start time changes. */
     PspNavigationWatchdog navigation_watchdog;
     PspTabTransition tab_transition;
-    PspRecoveryTracker recovery;
+    BrowserRecoveryTracker recovery;
     PspExitPlan exit;
     PspSiteDataRestore site_data_restore;
     /* Declared admission state for this frame's optional pumps. */

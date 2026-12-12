@@ -423,8 +423,11 @@ tilefinch-entropy-capture: written path=host0:/entropy-1.tfer records=... droppe
 ### Connection and session reuse
 
 curl's shared connection and process-local TLS session caches are enabled for
-ordinary requests and media ranges. By default, a bounded cross-boot store
-extends resumption across process launches:
+ordinary requests and media ranges. The pinned curl backports the upstream
+scheme-aware TLS session key (CVE-2026-111950). HTTPS and WSS to the same
+host and port use distinct keys. Older, scheme-less entries miss and the
+client performs a normal handshake. The host key test uses the same patch.
+By default, a bounded cross-boot store extends resumption across process launches:
 
 - at most 16 hosts and two sessions per host;
 - at most 4 KiB per session and 64 KiB for the complete file;

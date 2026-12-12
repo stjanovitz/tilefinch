@@ -898,10 +898,28 @@
           && controller.focus_kind == CONTROLLER_FOCUS_CONTROL);
 
     edit_region = &interactive.page.layout.controls[0];
-    CHECK(controller_focus_at(&controller, edit_region->x, edit_region->y)
-          && controller_insert_text(&controller, "BC", 2));
+    CHECK(controller_focus_at(&controller, edit_region->x, edit_region->y));
     lxb_dom_node_t *edit_node = find_id(
         lxb_dom_interface_node(interactive.page.document.html), "edit");
+    /* Authored values can exceed the live edit limit. The live setter
+       itself refuses such writes, so exercise the actual markup source. */
+    char oversized[700], small[4] = "old";
+    memset(oversized, 'x', sizeof(oversized));
+    CHECK(edit_node && lxb_dom_element_set_attribute(lxb_dom_interface_element(edit_node),
+        (const lxb_char_t *)"value", 5, (const lxb_char_t *)oversized, sizeof(oversized)));
+    CHECK(!controller_backspace(&controller)
+          && !controller_insert_text(&controller, "y", 1)
+          && !controller_replace_text(&controller, "z", 1)
+          && !controller_text_value(&controller, small, sizeof(small), NULL)
+          && !strcmp(small, "old"));
+    size_t untouched_length = 0;
+    const char *untouched = document_attribute(edit_node, "value", &untouched_length);
+    CHECK(untouched && untouched_length == sizeof(oversized)
+          && !memcmp(untouched, oversized, sizeof(oversized))
+          && !document_control_value(edit_node, NULL));
+    CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(edit_node),
+        (const lxb_char_t *)"value", 5, (const lxb_char_t *)"A", 1));
+    CHECK(controller_insert_text(&controller, "BC", 2));
     size_t edit_value_length = 0;
     const char *edit_value = document_control_value(
         edit_node, &edit_value_length);
@@ -945,6 +963,14 @@
                               "TextEvent:Y:AB:true:true")
           && attribute_equals(runtime_status, "data-before",
                               "InputEvent:insertText:X:AB:true"));
+
+    CHECK(document_control_value_set(&interactive.page.document, edit_node,
+                                     oversized, 511)
+          && !controller_insert_text(&controller, "\xc3\xa9", 2)
+          && !controller_replace_text(&controller, oversized, sizeof(oversized)));
+    edit_value = document_control_value(edit_node, &edit_value_length);
+    CHECK(edit_value && edit_value_length == 511 && !memcmp(edit_value, oversized, 511)
+          && document_control_value_set(&interactive.page.document, edit_node, "AB", 2));
     char controller_value[8] = {0};
     size_t controller_value_length = 0;
     CHECK(controller_text_value(
@@ -3979,7 +4005,8 @@
             "<a id=four class=deco href=/four>Four</a></p>"
             "<p><a id=five href=/five>Five <img alt=ALT width=40 height=12></a>"
             " <a id=six href=/six>Six <img class=own alt=OWN width=40 height=12>"
-            "</a></p><div id=other style='height:300px'></div>";
+            "</a></p><a id=photo href=/photo> \n<img alt='' width=40 height=12> </a>"
+            "<div id=other style='height:300px'></div>";
         static NavigationSession session;
         CHECK(navigation_init(&session, &budget, 2));
         navigation_enable_scripts(&session, 4 * MIB, 1000);
@@ -3992,22 +4019,23 @@
         uint16_t *fast = budget_malloc(&budget, pixels * sizeof(*fast));
         uint16_t *full = budget_malloc(&budget, pixels * sizeof(*full));
         CHECK(fast != NULL && full != NULL);
-        static const char *const order[] = {"one", "two", "three", "one",
+        static const char *const order[] = {"photo", "one", "two", "three", "one",
                                             "four", "two", "five", "six",
-                                            "five", "one"};
+                                            "five", "one", "photo", "two"};
         /* The underline toggles a relayout (its runs widen across word
            spaces); the others recolour retained paint. An undecoded image's
            boxed alt text follows the link colour (five) or keeps its own
            (six) without borrowing a text node; it is recoloured or kept by
-           its img. */
-        static const int skips[] = {1, 1, 1, 1, 0, 0, 1, 1, 1, 1};
-        for (unsigned move = 0; move < 10; move++) {
+           its img. The first image-only move has no ink to repaint. */
+        static const int skips[] = {1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1};
+        for (unsigned move = 0; move < sizeof(order) / sizeof(order[0]); move++) {
             TileCache fast_cache = {0}, full_cache = {0};
             CHECK(tile_cache_init(&fast_cache, &budget, &session.page.layout, 8)
                   && tile_cache_set_frame(&fast_cache, fast, pixels)
                   && tile_cache_render_frame(&fast_cache, 0, 480, 272, NULL));
             size_t relayouts = session.incremental_relayouts;
             size_t paint_skips = session.performance.focus_paint_relayout_skips;
+            size_t generation = session.focus_paint_generation;
             tilefinch_test_faults()->focus_color_command_visits = 0;
             CHECK(controller_focus_node(&controller, find_id(root, order[move])));
             bool skipped = session.incremental_relayouts == relayouts;
@@ -4026,7 +4054,9 @@
                         visits, session.page.layout.count);
                 return 1;
             }
-            if (skipped) {
+            if (move == 0) {
+                CHECK(session.focus_paint_generation == generation);
+            } else if (skipped) {
                 CHECK(session.performance.focus_paint_relayout_skips
                           == paint_skips + 1u
                       && session.focus_paint_damage_valid

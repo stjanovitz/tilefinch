@@ -799,16 +799,18 @@ scripts build takes time on top):
   On a page that already shows its content, a status says a large page
   script was skipped and you keep reading.
 
-A frame inside a page, such as a bot check or an embedded player, is asked
-about by itself when it has a large script, whatever the rest of the page
-weighs, because such scripts often take far longer on the PSP than their
-size suggests. The question names the frame's site and its script's size,
-and comes after any question about the page itself. The frame stays empty
-while you decide. Cross starts it with the script; Circle (or Select) loads
-it without, so it shows what it would show without that script (a bot check
-then usually cannot be completed). You are asked at most once per page about
-its frames, and there is no "always" choice. The answer does not cover the
-page's own scripts or change the site's **Heavy pages** choice.
+An embedded frame, such as a bot check or video player, can pause for a
+large script even on a small page. After any prompt about the page itself,
+Tilefinch shows the frame's site and the script's size.
+
+- **Cross** lets the frame continue with the large script.
+- **Circle** or **Select** skips the large script. The frame can still
+  show other content, but a bot check may not work.
+
+Neither choice repeats scripts that already finished in the frame.
+Tilefinch asks once at most for all frames on the page. Your answer
+doesn't apply to the page's own scripts or change the site's **Heavy pages**
+setting.
 
 When a page's scripts stop because they ran out of memory, Tilefinch
 remembers the site (only its name, for the last 8 such sites) while **URL

@@ -275,6 +275,15 @@ static int test_layout_jump_find_beyond(void)
           && browser_engine_find_begin(engine, "paragraph 1", &reference));
     BrowserFindSnapshot full_count = reference;
     CHECK(!full_count.truncated && full_count.match_count > 2);
+    NavigationSession *live = browser_engine_navigation(engine);
+    uint64_t document_id = browser_engine_document_id(engine);
+    uint64_t attempt = navigation_begin(live);
+    navigation_cancel(live, attempt);
+    CHECK(document_id && browser_engine_document_id(engine) == document_id
+          && browser_engine_page_generation(engine) == attempt);
+    CHECK(browser_engine_find_snapshot(engine, &snapshot)
+          && snapshot.match_count == full_count.match_count
+          && snapshot.selected == full_count.selected);
     browser_engine_find_clear(engine);
     CHECK(browser_engine_find_begin(engine, deep, &reference)
           && reference.match_count == 1);

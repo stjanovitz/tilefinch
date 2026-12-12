@@ -129,6 +129,13 @@ static int test_retained_tab_selection_and_failure(void)
     CHECK(browser_engine_focus_at(engine,
         viewport_css_to_device(viewport, first->x + 1),
         viewport_css_to_device(viewport, first->y + 1)));
+    /* The controller can move after the last engine input checkpoint.
+       Capture its current target at departure, not the last input's. */
+    CHECK(controller_focus_node(browser_engine_controller(engine),
+                               view.navigation->page.layout.links[1].node)
+          && browser_engine_prepare_tab_departure(engine)
+          && browser_tabs_capture_active(tabs, view.navigation)
+          && browser_tabs_active(tabs)->history[0].view.focus_index == 1);
     browser_tabs_destroy(tabs);
     CHECK(browser_engine_shutdown(engine) && budget->current == 0);
     browser_engine_destroy(engine);

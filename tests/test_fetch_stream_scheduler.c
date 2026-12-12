@@ -1948,6 +1948,62 @@ static bool copy_file(const char *from, const char *to, const char *find,
     return fclose(out) == 0 && ok;
 }
 
+/* A 2.25 MiB response must fit with less than 4 MiB available. Exercise
+   delivery, not just the final size after the response becomes shared. */
+static bool test_buffered_growth_headroom(void)
+{
+    enum { MIB_BYTES = 1024u * 1024u, LENGTH = 9u * MIB_BYTES / 4u };
+    char directory[] = "/tmp/tilefinch-response-growth-XXXXXX";
+    if (mkdtemp(directory) == NULL) return false;
+    const char *files[] = {"trace.meta", "0000.meta", "0000.body"};
+    char path[128], from[256], error[256], replacement[48];
+    snprintf(replacement, sizeof(replacement), "length=%u", (unsigned) LENGTH);
+    bool ok = true;
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(path, sizeof(path), "%s/%s", directory, files[i]);
+        snprintf(from, sizeof(from), "%s/fixtures/http-stream/%s",
+                 TILEFINCH_TEST_SOURCE_DIR, files[i]);
+        ok = ok && copy_file(from, path, "length=383", replacement);
+    }
+    snprintf(path, sizeof(path), "%s/%s", directory, files[2]);
+    FILE *file = fopen(path, "wb");
+    unsigned char block[4096];
+    ok = ok && file != NULL;
+    for (unsigned i = 0; ok && i < LENGTH / sizeof(block); i++) {
+        memset(block, (int) (i % 251u), sizeof(block));
+        ok = fwrite(block, 1, sizeof(block), file) == sizeof(block);
+    }
+    if (file != NULL) ok = fclose(file) == 0 && ok;
+    Budget budget;
+    budget_init(&budget, 8u * MIB_BYTES);
+    FetchRequest req = request();
+    FetchResult result = {.budget = &budget};
+    ok = ok && fetch_trace_replay_begin(directory, error, sizeof(error));
+    FetchScheduler *scheduler = ok
+        ? fetch_scheduler_create(&budget, 1, 5u * MIB_BYTES) : NULL;
+    uint64_t id = scheduler == NULL ? 0 : fetch_scheduler_enqueue(
+        scheduler, "https://stream.test/document", &req, 5u * MIB_BYTES, 5000);
+    /* Isolate response headroom from the scheduler's own storage. */
+    budget.limit = budget.current + 7u * MIB_BYTES / 2u;
+    bool success = false;
+    for (unsigned pump = 0; id && pump < 1024; pump++) {
+        (void) fetch_scheduler_pump(scheduler, 1, 0);
+        if (fetch_scheduler_take(scheduler, id, &success, &result)) break;
+    }
+    ok = ok && success && result.length == LENGTH && result.data[LENGTH] == '\0';
+    for (unsigned i = 0; ok && i < LENGTH; i++)
+        ok = (unsigned char)result.data[i] == (i / sizeof(block)) % 251u;
+    fetch_result_destroy(&result);
+    fetch_scheduler_destroy(scheduler);
+    fetch_trace_end();
+    for (size_t i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", directory, files[i]);
+        (void) unlink(path);
+    }
+    (void) rmdir(directory);
+    return ok && budget.current == 0;
+}
+
 /* Pumps until the replayed document is taken; returns the pump count or 0. */
 static size_t pumps_until_taken(Budget *budget, const char *directory,
                                 uint64_t advance_us_per_pump)
@@ -2047,6 +2103,7 @@ int main(void)
         {"response-limit-attribution", test_response_limit_attribution},
         {"cancel-truncate", test_cancel_and_truncate},
         {"buffered-pump-quota", test_buffered_fetch_respects_pump_quota},
+        {"buffered-growth", test_buffered_growth_headroom},
         {"allocation-failure", test_allocation_failure},
         {"deferred-transport", test_deferred_transport_startup},
         {"secure-random-gate", test_secure_random_gate},

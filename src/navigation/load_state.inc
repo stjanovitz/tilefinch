@@ -1983,6 +1983,7 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
     budget_free(budget, candidate);
     load->candidate_session = NULL;
     navigation_page_relocate_runtime_storage(session);
+    if (load->record_history || load->replace_history) navigation_attach_history(session);
     /* The shell was staged against candidate's address. Publish the moved
        NavigationSession first, then let the no-fail commit callback repair
        its owner pointers before exposing the promoted shell. */

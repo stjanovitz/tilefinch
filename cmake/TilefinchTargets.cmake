@@ -130,7 +130,6 @@ endif()
 
 add_library(tilefinch_psp_ui STATIC
     src/psp_basic_fallback.c
-    src/psp_heavy_notice.c
     src/psp_local_route.c
     src/psp_reader_policy.c
     src/psp_youtube_login_consent.c

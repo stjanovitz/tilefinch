@@ -732,8 +732,8 @@ static size_t document_node_depth(const lxb_dom_node_t *node)
     return depth;
 }
 
-static lxb_dom_node_t *document_common_ancestor(lxb_dom_node_t *left,
-                                                lxb_dom_node_t *right)
+lxb_dom_node_t *document_common_ancestor(lxb_dom_node_t *left,
+                                         lxb_dom_node_t *right)
 {
     size_t left_depth = document_node_depth(left);
     size_t right_depth = document_node_depth(right);
@@ -5195,6 +5195,62 @@ int document_control_checked_state(lxb_dom_node_t *node)
 {
     const DocumentControlState *state = document_control_state_live(node);
     return state == NULL ? -1 : (int) state->checked_state - 1;
+}
+
+bool document_option_selected(lxb_dom_node_t *option)
+{
+    size_t length = 0;
+    const char *state = document_attribute(option, "data-tilefinch-option-selected", &length);
+    return state ? length == 4 && !memcmp(state, "true", 4)
+        : document_attribute(option, "selected", &length) != NULL;
+}
+
+bool document_option_enabled(lxb_dom_node_t *option)
+{
+    return !document_attribute(option, "disabled", NULL)
+        && !(document_node_is_tag(option->parent, LXB_TAG_OPTGROUP)
+             && document_attribute(option->parent, "disabled", NULL));
+}
+
+/* Reset reads the authored defaults, not the browser's dirty markers.
+   A live explicitly empty selection is distinct from no default. */
+static lxb_dom_node_t *select_choice(lxb_dom_node_t *select, bool reset)
+{
+    if (!document_node_is_tag(select, LXB_TAG_SELECT)) return NULL;
+    size_t length, visited = 0;
+    bool multiple = document_attribute(select, "multiple", &length) != NULL;
+    const char *size = document_attribute(select, "size", &length);
+    bool fallback = !multiple && !(size && strtol(size, NULL, 10) > 1);
+    lxb_dom_node_t *first = NULL, *selected = NULL;
+    for (lxb_dom_node_t *at = select->first_child; at && visited++ < 65536u;) {
+        if (document_node_is_tag(at, LXB_TAG_OPTION)) {
+            if (reset ? document_attribute(at, "selected", NULL) != NULL
+                      : document_option_selected(at)) {
+                if (multiple) return at;
+                selected = at;
+            }
+            if (!reset && document_attribute(at, "data-tilefinch-option-selected", &length))
+                fallback = false;
+            if (fallback && !first && document_option_enabled(at)) first = at;
+        } else if (at->first_child && !document_node_is_tag(at, LXB_TAG_SELECT)
+                   && !document_node_is_shadow_carrier(at)) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != select && !at->next) at = at->parent;
+        at = at == select ? NULL : at->next;
+    }
+    return selected ? selected : fallback ? first : NULL;
+}
+
+lxb_dom_node_t *document_selected_option(lxb_dom_node_t *select)
+{
+    return select_choice(select, false);
+}
+
+lxb_dom_node_t *document_default_option(lxb_dom_node_t *select)
+{
+    return select_choice(select, true);
 }
 
 bool document_control_checked(lxb_dom_node_t *node)

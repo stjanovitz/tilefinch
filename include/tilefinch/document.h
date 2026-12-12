@@ -886,6 +886,9 @@ const char *document_element_name(lxb_dom_node_t *node, size_t *length);
 bool document_element_name_is(lxb_dom_node_t *node, const char *wanted);
 bool document_element_name_is_ignoring_case(lxb_dom_node_t *node,
                                             const char *wanted);
+/* Nearest shared ancestor, including the nodes themselves, or NULL. */
+lxb_dom_node_t *document_common_ancestor(lxb_dom_node_t *left,
+                                         lxb_dom_node_t *right);
 /* An attribute's value, or NULL when the element has no such attribute.
    A valueless attribute (<script crossorigin>) has the empty value "", as
    the DOM defines it: lexbor stores no value for one, and treating that as
@@ -1002,6 +1005,10 @@ bool document_control_default_value(
    bit 0 is live checkedness and bit 1 is the dirty checkedness flag. */
 int document_control_checked_state(lxb_dom_node_t *node);
 bool document_control_checked(lxb_dom_node_t *node);
+bool document_option_selected(lxb_dom_node_t *option);
+bool document_option_enabled(lxb_dom_node_t *option);
+lxb_dom_node_t *document_default_option(lxb_dom_node_t *select);
+lxb_dom_node_t *document_selected_option(lxb_dom_node_t *select);
 bool document_control_checked_set(
     PocDocument *document, lxb_dom_node_t *node, int checked_state);
 bool document_control_resize_set(PocDocument *document, lxb_dom_node_t *node,

@@ -3179,8 +3179,8 @@ size_t js_rt_dynamic_requeue_fetching(DomBridge *bridge)
 {
     if (bridge == NULL) return 0;
     size_t requeued = 0;
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
         if (!task->active || task->state != SCRIPT_DYNAMIC_FETCHING
             || task->request_id == 0) continue;
         dynamic_task_cancel_request(bridge, task);
@@ -4830,8 +4830,8 @@ ScriptQuotaProgressResult script_runtime_script_quota_progress(
     if (runtime == NULL) return SCRIPT_QUOTA_PROGRESS_FAILED;
     DomBridge *bridge = &runtime->bridge;
     bool fetching = false;
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        const ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        const ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
         if (task->active && task->state == SCRIPT_DYNAMIC_FETCHING) {
             fetching = true;
             break;
@@ -4846,8 +4846,8 @@ ScriptQuotaProgressResult script_runtime_script_quota_progress(
         maximum_wait_ms > 4 ? 4 : maximum_wait_ms);
     bool settled = false;
     bool pending = false;
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
         if (!task->active || task->state != SCRIPT_DYNAMIC_FETCHING) continue;
         if (!js_rt_dynamic_take_completion(runtime, task)) {
             return SCRIPT_QUOTA_PROGRESS_FAILED;
@@ -5015,8 +5015,8 @@ static bool dynamic_ordered_blocked(const DomBridge *bridge,
     if (bridge == NULL || candidate == NULL || !candidate->ordered) {
         return false;
     }
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        const ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        const ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
         if (task->active && task->ordered
             && task->sequence < candidate->sequence) return true;
     }
@@ -5028,8 +5028,8 @@ bool js_rt_dynamic_classic_continuation_pending(
 {
     if (runtime == NULL) return false;
     const DomBridge *bridge = &runtime->bridge;
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-        const ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+    for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+        const ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
         if (task->active && task->success
             && task->state == SCRIPT_DYNAMIC_READY
             && task->resource_loader_plan.statement_count != 0
@@ -5052,8 +5052,8 @@ bool js_rt_dynamic_execute_ready(ScriptRuntime *runtime,
     size_t completed = 0;
     while (completed < maximum) {
         ScriptDynamicTask *selected = NULL;
-        for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
-            ScriptDynamicTask *task = &bridge->dynamic_scripts[i];
+        for (size_t i = 0; i < bridge->dynamic_capacity; i++) {
+            ScriptDynamicTask *task = js_rt_dynamic_slot(bridge, i);
             if (!task->active || task->state != SCRIPT_DYNAMIC_READY) {
                 continue;
             }

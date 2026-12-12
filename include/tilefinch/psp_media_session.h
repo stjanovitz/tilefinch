@@ -152,7 +152,7 @@ typedef struct {
      * the caller passed rather than on that invariant.
      */
     const TilefinchCancellation *open_cancellation;
-    uint64_t generation;
+    uint64_t generation; /* Backing document ID, not a navigation request. */
     uint64_t clock_us;
     /* The presentation gate (psp_media_presentation_gate.h). After a
        non-preview seek, frames before the floor are prerequisites and stay
@@ -279,7 +279,7 @@ typedef struct {
     bool offline_source;
     /* A provider result may open the native player without replacing the
        document underneath it. While this is set, the route is bound to the
-       navigation generation which launched it rather than to the current
+       committed document which launched it rather than to the current
        document URL. */
     bool provider_direct_route;
     /* A document-owned <video> route uses the same decoder/presenter as the
@@ -577,8 +577,6 @@ void psp_media_init(
     PspMediaSession *media, Budget *budget, BrowserSession *session,
     BrowserProfile *profile, const char *profile_path,
     const FontFace *title_font, const PspMediaSessionPlatform *platform);
-void psp_media_default_track_preferences(
-    const BrowserProfile *profile, YoutubeTrackPreferences *preferences);
 void psp_media_pipeline_destroy(PspMediaSession *media);
 bool psp_media_backend_stats_snapshot(
     PspMediaSession *media, MediaBackendStats *stats);

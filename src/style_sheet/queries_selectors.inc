@@ -1120,7 +1120,7 @@ static bool selector_to_rule(
     }
     base.selector_length = (uint16_t) length;
     base.origin = sheet->current_origin;
-    base.layer = sheet->current_layer;
+    base.layer = (uint16_t) sheet->current_layer;
     base.specificity = specificity;
     base.order = sheet->next_order++;
     if (!collect_custom_rules(sheet, selector, length, declarations,

@@ -6748,47 +6748,10 @@ static size_t images_mark_far_surfaces(
     return removed;
 }
 
-size_t images_evict_farthest(
-    ImageResources *images, const uint32_t *distances, size_t slots,
-    size_t maximum_total_encoded_bytes, size_t maximum_decoded_bytes,
-    uint8_t *remap, bool *released)
+static void images_remove_marked(ImageResources *images, const bool *marked,
+                                 uint8_t *remap, bool *released)
 {
-    if (released != NULL) *released = false;
-    if (images == NULL || distances == NULL || remap == NULL
-        || images->count > MAX_TRACKED_IMAGE_NODES) return 0;
-    uint8_t order[MAX_TRACKED_IMAGE_NODES];
-    bool marked[MAX_TRACKED_IMAGE_NODES] = {false};
-    size_t candidates = 0;
-    /* Stable insertion by descending distance: at most the table's size. */
-    for (size_t i = 0; i < images->count; i++) {
-        if (distances[i] == 0 || !image_resource_evictable(&images->items[i]))
-            continue;
-        size_t at = candidates++;
-        while (at != 0 && distances[order[at - 1u]] < distances[i]) {
-            order[at] = order[at - 1u];
-            at--;
-        }
-        order[at] = (uint8_t) i;
-    }
     ExternalImageStats *stats = &images->stats;
-    size_t removed = images_mark_far_surfaces(
-        images, distances, order, candidates, maximum_total_encoded_bytes,
-        maximum_decoded_bytes, marked);
-    /* A slot costs the same whichever entry gives it up, and an entry that
-       only shares a surface takes nothing away from another position. */
-    slots = removed < slots ? slots - removed : 0;
-    for (unsigned pass = 0; pass < 2u; pass++) {
-        for (size_t c = 0; c < candidates && slots != 0; c++) {
-            size_t at = order[c];
-            if (marked[at]
-                || (pass == 0u && image_owns_surface(&images->items[at])))
-                continue;
-            marked[at] = true;
-            removed++;
-            slots--;
-        }
-    }
-    if (removed == 0) return 0;
     for (size_t i = 0; i < images->count; i++) {
         if (!marked[i]) continue;
         ImageResource *item = &images->items[i];
@@ -6840,6 +6803,65 @@ size_t images_evict_farthest(
         if (!marked[i]) images->items[write++] = images->items[i];
     }
     images->count = write;
+}
+
+bool images_remove_frame_snapshot(ImageResources *images,
+                                  const lxb_dom_node_t *node, uint8_t *remap)
+{
+    if (!images || !node || !remap || images->count > MAX_TRACKED_IMAGE_NODES)
+        return false;
+    for (size_t i = 0; i < images->count; i++) {
+        const ImageResource *item = &images->items[i];
+        if (item->node != node || !item->adopted_surface || item->is_mask
+            || item->is_background || item->pseudo != PSEUDO_NONE) continue;
+        bool marked[MAX_TRACKED_IMAGE_NODES] = {false};
+        marked[i] = true;
+        images_remove_marked(images, marked, remap, NULL);
+        return true;
+    }
+    return false;
+}
+
+size_t images_evict_farthest(
+    ImageResources *images, const uint32_t *distances, size_t slots,
+    size_t maximum_total_encoded_bytes, size_t maximum_decoded_bytes,
+    uint8_t *remap, bool *released)
+{
+    if (released != NULL) *released = false;
+    if (images == NULL || distances == NULL || remap == NULL
+        || images->count > MAX_TRACKED_IMAGE_NODES) return 0;
+    uint8_t order[MAX_TRACKED_IMAGE_NODES];
+    bool marked[MAX_TRACKED_IMAGE_NODES] = {false};
+    size_t candidates = 0;
+    /* Stable insertion by descending distance: at most the table's size. */
+    for (size_t i = 0; i < images->count; i++) {
+        if (distances[i] == 0 || !image_resource_evictable(&images->items[i]))
+            continue;
+        size_t at = candidates++;
+        while (at != 0 && distances[order[at - 1u]] < distances[i]) {
+            order[at] = order[at - 1u];
+            at--;
+        }
+        order[at] = (uint8_t) i;
+    }
+    size_t removed = images_mark_far_surfaces(
+        images, distances, order, candidates, maximum_total_encoded_bytes,
+        maximum_decoded_bytes, marked);
+    /* A slot costs the same whichever entry gives it up, and an entry that
+       only shares a surface takes nothing away from another position. */
+    slots = removed < slots ? slots - removed : 0;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        for (size_t c = 0; c < candidates && slots != 0; c++) {
+            size_t at = order[c];
+            if (marked[at]
+                || (pass == 0u && image_owns_surface(&images->items[at])))
+                continue;
+            marked[at] = true;
+            removed++;
+            slots--;
+        }
+    }
+    if (removed != 0) images_remove_marked(images, marked, remap, released);
     return removed;
 }
 

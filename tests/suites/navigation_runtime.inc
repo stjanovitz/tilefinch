@@ -78,7 +78,8 @@ static bool test_canvas_surface_survives_and_updates_without_relayout(void)
         "<canvas id=chart width=4 height=2>Fallback chart</canvas><script>"
         "const c=document.getElementById('chart').getContext('2d');"
         "c.fillStyle='#ff0000';c.fillRect(0,0,4,2);"
-        "setTimeout(()=>{c.fillStyle='#0000ff';c.fillRect(2,0,2,2)},1)"
+        "setTimeout(()=>{c.fillStyle='#0000ff';c.fillRect(2,0,2,2)},1);"
+        "setTimeout(()=>c.fillRect(0,0,1,1),100)"
         "</script>";
     Budget budget;
     budget_init(&budget, 16 * MIB);
@@ -121,6 +122,7 @@ static bool test_canvas_surface_survives_and_updates_without_relayout(void)
         && canvas->pixels[2] == 0 && canvas->pixels[3] == 255
         && canvas->pixels[8] == 255 && canvas->pixels[10] == 0;
     size_t relayouts = navigation.incremental_relayouts;
+    size_t full_before_paint = navigation.performance.full_relayouts;
     size_t dom_mutations = navigation.page.script_result.dom_mutations;
     uint64_t content_generation = navigation.page.document.content_generation;
     bool advanced = initial && painted
@@ -133,8 +135,15 @@ static bool test_canvas_surface_survives_and_updates_without_relayout(void)
         && navigation.page.script_result.dom_mutations == dom_mutations
         && navigation.page.document.content_generation == content_generation
         && navigation.incremental_relayouts == relayouts + 1u
+        && navigation.performance.full_relayouts == full_before_paint
         && navigation.canvas_paint_damage_pending;
-    bool ok = committed && initial && painted && updated;
+    /* The same paint cannot consume a separately required cascade rebuild. */
+    navigation.style_rebuild_required = true;
+    bool rebuilt = updated && navigation_advance_runtime(&navigation, 120, 4)
+        && navigation.performance.full_relayouts == full_before_paint + 1u
+        && !navigation.style_rebuild_required && !navigation.canvas_paint_damage_pending;
+    canvas = navigation.page.images.count ? &navigation.page.images.items[0] : NULL;
+    bool ok = committed && initial && painted && updated && rebuilt;
     if (!ok) {
         lxb_dom_node_t *chart = test_find_id(
             lxb_dom_interface_node(navigation.page.document.html), "chart");

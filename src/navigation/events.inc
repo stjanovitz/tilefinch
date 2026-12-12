@@ -10,35 +10,23 @@ bool navigation_set_gamepad_state(
     return script_runtime_set_gamepad_state(session->page.runtime, state);
 }
 
-/* An input task is a task boundary (navigation_assess_script_memory): a
-   realm its listeners ran out of memory stops, and the page is laid out
-   without scripts. */
-static bool navigation_settle_dispatched_event(NavigationSession *session)
+/* Each top-level dispatch ends one task. A failed refresh retires the
+   borrowed layout; an allocation refusal can instead leave a usable
+   realm or a static page. Judge memory once, then settle DOM before scroll. */
+static bool navigation_complete_dispatch(NavigationSession *session,
+                                         bool dispatched)
 {
-    if (navigation_assess_script_memory(session, "input")
-            == NAVIGATION_SCRIPT_MEMORY_STOPPED) {
+    if (!dispatched && navigation_retire_failed_document_refresh(
+            session, session->page.runtime)) return false;
+    NavigationScriptMemoryVerdict memory =
+        navigation_assess_script_memory(session, "input");
+    if (memory == NAVIGATION_SCRIPT_MEMORY_STOPPED) {
         (void) navigation_relayout_static_fallback(session);
         return true;
     }
-    if (script_runtime_consume_relayout(session->page.runtime)
-        && !navigation_relayout(session)) return false;
-    (void) navigation_publish_script_scroll(session);
-    return true;
-}
-
-/* A dispatch that failed in a realm refused memory: stopped, or kept with
-   room and the failure its author code's. Either way the page goes on. */
-static bool navigation_settle_failed_dispatch(NavigationSession *session)
-{
-    if (navigation_retire_failed_document_refresh(
-            session, session->page.runtime)
-        || navigation_assess_script_memory(session, "input")
-               == NAVIGATION_SCRIPT_MEMORY_UNREFUSED) return false;
-    if (session->page.runtime == NULL) {
-        (void) navigation_relayout_static_fallback(session);
-        return true;
-    }
-    return navigation_settle_dispatched_event(session);
+    if (!dispatched && memory == NAVIGATION_SCRIPT_MEMORY_UNREFUSED)
+        return false;
+    return navigation_settle_same_document_events(session);
 }
 
 bool navigation_dispatch_event(NavigationSession *session,
@@ -47,10 +35,9 @@ bool navigation_dispatch_event(NavigationSession *session,
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded) return false;
-    if (!script_runtime_dispatch(session->page.runtime, selector, event_type,
-                                 &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
-    return navigation_settle_dispatched_event(session);
+    bool dispatched = script_runtime_dispatch(
+        session->page.runtime, selector, event_type, &session->page.script_result);
+    return navigation_complete_dispatch(session, dispatched);
 }
 
 bool navigation_dispatch_node_event(NavigationSession *session,
@@ -59,10 +46,9 @@ bool navigation_dispatch_node_event(NavigationSession *session,
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded || node == NULL) return false;
-    if (!script_runtime_dispatch_node(session->page.runtime, node, event_type,
-                                      &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
-    return navigation_settle_dispatched_event(session);
+    bool dispatched = script_runtime_dispatch_node(
+        session->page.runtime, node, event_type, &session->page.script_result);
+    return navigation_complete_dispatch(session, dispatched);
 }
 
 bool navigation_dispatch_node_activation(NavigationSession *session,
@@ -70,10 +56,9 @@ bool navigation_dispatch_node_activation(NavigationSession *session,
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded || node == NULL) return false;
-    if (!script_runtime_dispatch_activation_node(
-            session->page.runtime, node, &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
-    return navigation_settle_dispatched_event(session);
+    bool dispatched = script_runtime_dispatch_activation_node(
+        session->page.runtime, node, &session->page.script_result);
+    return navigation_complete_dispatch(session, dispatched);
 }
 
 static NavigationFrame *navigation_loaded_frame_for_element(
@@ -115,6 +100,20 @@ static void navigation_notify_frame_user_activation(
     }
 }
 
+/* A child publishes its own presentation before posting to the parent.
+   For a pointer sequence this boundary follows the final phase. */
+static bool navigation_complete_frame_activation(
+    NavigationSession *session, NavigationFrame *frame, bool trace)
+{
+    if (script_runtime_consume_relayout(frame->runtime)
+        && !navigation_refresh_frame_presentation_or_defer(session, frame))
+        return false;
+    bool delivered = navigation_deliver_frame_messages(session);
+    if (trace && !delivered)
+        fprintf(stderr, "frame-pointer-failure=message-delivery\n");
+    return delivered;
+}
+
 static bool navigation_finish_frame_activation(
     NavigationSession *session, NavigationFrame *frame,
     lxb_dom_node_t *target)
@@ -127,12 +126,7 @@ static bool navigation_finish_frame_activation(
             session, frame->runtime);
         return false;
     }
-    bool relayout = script_runtime_consume_relayout(frame->runtime);
-    if (relayout) {
-        if (!navigation_refresh_frame_presentation_or_defer(
-                session, frame)) return false;
-    }
-    return navigation_deliver_frame_messages(session);
+    return navigation_complete_frame_activation(session, frame, false);
 }
 
 static bool navigation_finish_frame_pointer_click(
@@ -176,15 +170,7 @@ static bool navigation_finish_frame_pointer_click(
             fprintf(stderr, "frame-pointer-phase=%u success\n", phases[i]);
     }
     script_runtime_node_handle_release(frame->runtime, target_handle);
-    bool relayout = script_runtime_consume_relayout(frame->runtime);
-    if (relayout) {
-        if (!navigation_refresh_frame_presentation_or_defer(
-                session, frame)) return false;
-    }
-    bool delivered = navigation_deliver_frame_messages(session);
-    if (trace && !delivered)
-        fprintf(stderr, "frame-pointer-failure=message-delivery\n");
-    return delivered;
+    return navigation_complete_frame_activation(session, frame, trace);
 }
 
 /* The layout a press may read. A snapshot can outlive nodes it names (children
@@ -356,14 +342,13 @@ bool navigation_dispatch_node_pointer(
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     uint64_t pointer_started = navigation_now_us();
 #endif
-    if (!script_runtime_dispatch_pointer_node(
+    bool dispatched = script_runtime_dispatch_pointer_node(
         session->page.runtime, node, phase, client_x, client_y,
-            offset_x, offset_y, buttons, &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
+        offset_x, offset_y, buttons, &session->page.script_result);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     uint64_t pointer_dispatched = navigation_now_us();
 #endif
-    bool finished = navigation_settle_dispatched_event(session);
+    bool finished = navigation_complete_dispatch(session, dispatched);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     if (phase == 5u) {
         char pointer_phases[160];
@@ -381,14 +366,33 @@ bool navigation_dispatch_page_arrow(NavigationSession *session, int arrow)
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded || arrow < 0 || arrow > 3) return false;
-    if (!script_runtime_dispatch_pointer_node(
-            session->page.runtime, NULL, 9u, arrow, 0, 0, 0, 0,
-            &session->page.script_result)) {
-        (void) navigation_settle_failed_dispatch(session);
-        return true;
-    }
+    bool dispatched = script_runtime_dispatch_pointer_node(
+        session->page.runtime, NULL, 9u, arrow, 0, 0, 0, 0,
+        &session->page.script_result);
     bool cancelled = session->page.script_result.last_event_cancelled;
-    return !navigation_settle_dispatched_event(session) || cancelled;
+    bool finished = navigation_complete_dispatch(session, dispatched);
+    return !dispatched || !finished || cancelled;
+}
+
+bool navigation_exit_page_fullscreen(NavigationSession *session)
+{
+    if (session == NULL || session->page.runtime == NULL
+        || !session->page.loaded) return false;
+    if (!script_runtime_page_fullscreen_active(session->page.runtime)) return true;
+    bool dispatched = script_runtime_exit_page_fullscreen(session->page.runtime);
+    return navigation_complete_dispatch(session, dispatched) && dispatched;
+}
+
+bool navigation_update_media_state(
+    NavigationSession *session, int64_t node_handle, ScriptMediaState state,
+    double current_time, double duration)
+{
+    if (session == NULL || session->page.runtime == NULL
+        || !session->page.loaded || node_handle <= 0) return false;
+    bool dispatched = script_runtime_update_media_state(
+        session->page.runtime, node_handle, state, current_time, duration);
+    /* A recovered page doesn't mean the player reported its state. */
+    return navigation_complete_dispatch(session, dispatched) && dispatched;
 }
 
 bool navigation_dispatch_node_input_event(NavigationSession *session,
@@ -400,18 +404,10 @@ bool navigation_dispatch_node_input_event(NavigationSession *session,
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded || node == NULL) return false;
-    if (!script_runtime_dispatch_input_node(
-            session->page.runtime, node, event_type, data, input_type,
-            current_value,
-            &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
-    if (navigation_assess_script_memory(session, "input")
-            == NAVIGATION_SCRIPT_MEMORY_STOPPED) {
-        (void) navigation_relayout_static_fallback(session);
-        return true;
-    }
-    return !script_runtime_consume_relayout(session->page.runtime)
-           || navigation_relayout(session);
+    bool dispatched = script_runtime_dispatch_input_node(
+        session->page.runtime, node, event_type, data, input_type,
+        current_value, &session->page.script_result);
+    return navigation_complete_dispatch(session, dispatched);
 }
 
 bool navigation_dispatch_node_submit_event(NavigationSession *session,
@@ -422,17 +418,10 @@ bool navigation_dispatch_node_submit_event(NavigationSession *session,
         || !session->page.loaded || form == NULL) {
         return false;
     }
-    if (!script_runtime_dispatch_submit_node(
-            session->page.runtime, form, submitter,
-            &session->page.script_result))
-        return navigation_settle_failed_dispatch(session);
-    if (navigation_assess_script_memory(session, "input")
-            == NAVIGATION_SCRIPT_MEMORY_STOPPED) {
-        (void) navigation_relayout_static_fallback(session);
-        return true;
-    }
-    return !script_runtime_consume_relayout(session->page.runtime)
-           || navigation_relayout(session);
+    bool dispatched = script_runtime_dispatch_submit_node(
+        session->page.runtime, form, submitter,
+        &session->page.script_result);
+    return navigation_complete_dispatch(session, dispatched);
 }
 
 bool navigation_evaluate_external_script(NavigationSession *session,

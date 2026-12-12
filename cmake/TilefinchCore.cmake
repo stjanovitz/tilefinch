@@ -1,6 +1,8 @@
 set(TILEFINCH_CORE_SOURCES
     src/browser_engine.c
     src/browser_profile.c
+    src/browser_policy.c
+    src/browser_heavy_notice.c
     src/browser_tabs.c
     src/budget.c
     src/frame_lite.c

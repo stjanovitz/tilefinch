@@ -581,7 +581,7 @@ BrowserBasicViewFocus browser_engine_capture_basic_focus(
     lxb_dom_node_t *node = controller_focused_node(&engine->controller);
     if (node == NULL) return (BrowserBasicViewFocus){0};
     return (BrowserBasicViewFocus) {
-        .generation = engine->navigation.generation,
+        .generation = engine->navigation.page.instance_id,
         .kind = kind,
         .identity = browser_engine_basic_focus_id(node, basic),
         .action = browser_engine_basic_action_key(node, kind),
@@ -595,7 +595,7 @@ bool browser_engine_restore_basic_focus(BrowserEngine *engine, bool basic,
 {
     if (!browser_engine_input_ready(engine)
         || (saved.identity == 0 && saved.action == 0)
-        || saved.generation != engine->navigation.generation) return false;
+        || saved.generation != engine->navigation.page.instance_id) return false;
     const LayoutDocument *layout = &engine->navigation.page.layout;
     size_t count = saved.kind == CONTROLLER_FOCUS_LINK ? layout->link_count
         : saved.kind == CONTROLLER_FOCUS_CONTROL ? layout->control_count : 0u;
@@ -851,6 +851,21 @@ static void browser_engine_remove_media_card(
     lxb_dom_node_destroy_deep(card);
 }
 
+static bool browser_engine_accept_media_layout(
+    void *opaque, const LayoutDocument *next)
+{
+    BrowserEngine *engine = opaque;
+    if (!engine->render_ready) return true;
+    if (browser_engine_test_consume_render_shell_refusal()
+        || !tile_cache_replace_layout(&engine->render, next)) return false;
+    /* Navigation immediately promotes next in place, without more
+       fallible work. Never retain a pointer to its stack staging area. */
+    engine->render.source_layout = &engine->navigation.page.layout;
+    if (!engine->render.owns_visual_layout)
+        engine->render.layout = engine->render.source_layout;
+    return true;
+}
+
 static bool browser_engine_commit_media_card(
     BrowserEngine *engine, lxb_dom_node_t *card,
     lxb_dom_node_t *wrapped_image)
@@ -861,10 +876,11 @@ static bool browser_engine_commit_media_card(
        The public marker remains useful for diagnostics and authored CSS, but
        is never an authority boundary. */
     document->declared_video_card_node = card;
-    bool shell_was_ready = engine->render_ready;
     bool document_refreshed = document_refresh(document);
     if (document_refreshed && wrapped_image == NULL) {
         lxb_dom_node_t *nodes[] = {card};
+        uintptr_t base = (uintptr_t) page->images.items;
+        size_t count = page->images.count;
         /* Poster refusal is soft: the browser-colored card and play glyph
            remain useful. A successful exact-node refresh is still charged to
            the ordinary page image budget and policy pipeline. */
@@ -880,16 +896,14 @@ static bool browser_engine_commit_media_card(
                 page->resource_scheduler,
                 engine->navigation.browser_session)) {
             engine->navigation.images = &page->images;
+            /* A new poster can move the table even if layout later fails. */
+            navigation_rebind_appended_images(&engine->navigation, base, count);
             layout_reuse_cache_update_images(
                 page->layout_reuse, &page->images);
         }
     }
-    bool fingerprint_accepted = document_refreshed
-        && navigation_accept_native_resource_fingerprint(
-               &engine->navigation);
-    bool layout_adopted = fingerprint_accepted
-        && navigation_relayout(&engine->navigation);
-    if (!layout_adopted) {
+    if (!document_refreshed || !navigation_relayout_native_edit(
+            &engine->navigation, browser_engine_accept_media_layout, engine)) {
         lxb_dom_node_t *nodes[] = {card};
         images_discard_nodes(&page->images, nodes, 1u,
                              engine->navigation.maximum_images);
@@ -901,25 +915,43 @@ static bool browser_engine_commit_media_card(
         (void) document_refresh(document);
         (void) navigation_accept_native_resource_fingerprint(
             &engine->navigation);
-        (void) navigation_relayout(&engine->navigation);
-        if (shell_was_ready)
-            (void) browser_engine_refresh_render_shell(engine);
         return false;
     }
-    if (shell_was_ready && !browser_engine_refresh_render_shell(engine)) {
-        /* The authoritative layout already contains card/node pointers. Never
-           destroy the card and then attempt a fallible replacement layout:
-           under the same pressure that refused the shell that would retain
-           stale DOM pointers. Retire the page as one ownership unit. */
-        engine->declared_media_card = NULL;
-        engine->declared_media_card_generation = 0u;
-        browser_engine_reset_shell(engine);
-        navigation_discard_current_page(&engine->navigation);
-        return false;
+    if (engine->render_ready) {
+        engine->render_shell_serial++;
+        engine->render_relayout_generation = engine->navigation.incremental_relayouts;
+        engine->render_focus_paint_generation = engine->navigation.focus_paint_generation;
     }
     if (engine->controller_ready)
         (void) controller_rebind_focus(&engine->controller);
     return true;
+}
+
+static BrowserDeclaredMediaCard browser_engine_media_card_refused(BrowserEngine *engine)
+{
+    /* Allocation, mutation-journal and shell preparation refusals are
+       transient.  Only a document-derived absence (such as no body)
+       may latch UNAVAILABLE for this content generation. A page still
+       loaded is asked again a bounded number of times, each after
+       another settle window: the frontend stops asking once it hears
+       UNAVAILABLE. */
+    engine->declared_media_reason = "refused";
+    if (engine->navigation.page.loaded) {
+        const uint64_t generation = engine->navigation.page.instance_id;
+        if (engine->declared_media_refusal_page != generation) {
+            engine->declared_media_refusal_page = generation;
+            engine->declared_media_refusals = 0u;
+        }
+        if (engine->declared_media_refusals
+                < BROWSER_MEDIA_CARD_REFUSAL_RETRIES) {
+            engine->declared_media_refusals++;
+            engine->declared_media_recovery_page = generation;
+            engine->declared_media_recovery_first_runtime_tick =
+                engine->navigation.page.script_result.runtime_ticks;
+            return BROWSER_DECLARED_MEDIA_CARD_DEFERRED;
+        }
+    }
+    return BROWSER_DECLARED_MEDIA_CARD_UNAVAILABLE;
 }
 
 BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
@@ -931,8 +963,8 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
         engine->declared_media_reason = "not-loaded";
         return BROWSER_DECLARED_MEDIA_CARD_NONE;
     }
-    if (engine->declared_media_card_generation
-            == engine->navigation.generation
+    if (engine->declared_media_card_page
+            == engine->navigation.page.instance_id
         && engine->navigation.page.document.declared_video_card_node
                == engine->declared_media_card
         && browser_engine_media_card_connected(
@@ -943,10 +975,10 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
         engine->navigation.page.document.declared_video_card_node = NULL;
     }
     engine->declared_media_card = NULL;
-    engine->declared_media_card_generation = 0u;
+    engine->declared_media_card_page = 0u;
     PocDocument *document = &engine->navigation.page.document;
-    if (engine->declared_media_outcome_generation
-            == engine->navigation.generation
+    if (engine->declared_media_outcome_page
+            == engine->navigation.page.instance_id
         && engine->declared_media_outcome_content_generation
                == document->content_generation
         && (engine->declared_media_outcome
@@ -962,16 +994,16 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
     bool degraded = browser_engine_has_script_degradation(&engine->navigation);
     if (!degraded && document->declared_video_cache == NULL) {
         engine->declared_media_reason = "no-declaration";
-        engine->declared_media_recovery_generation = 0u;
+        engine->declared_media_recovery_page = 0u;
         return BROWSER_DECLARED_MEDIA_CARD_NONE;
     }
     if (script_runtime_has_pending_author_work(
             engine->navigation.page.runtime)) {
-        const uint64_t generation = engine->navigation.generation;
+        const uint64_t generation = engine->navigation.page.instance_id;
         const size_t runtime_tick =
             engine->navigation.page.script_result.runtime_ticks;
-        if (engine->declared_media_recovery_generation != generation) {
-            engine->declared_media_recovery_generation = generation;
+        if (engine->declared_media_recovery_page != generation) {
+            engine->declared_media_recovery_page = generation;
             engine->declared_media_recovery_first_runtime_tick = runtime_tick;
             /* Basic and media-card recovery inspect the same unsettled page.
                Let the first observer seed both clocks so an undeclared page
@@ -979,8 +1011,8 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
                has no Basic recovery to seed: if it degrades later, that
                recovery's window starts then. */
             if (degraded
-                && engine->basic_view_recovery_generation != generation) {
-                engine->basic_view_recovery_generation = generation;
+                && engine->basic_view_recovery_page != generation) {
+                engine->basic_view_recovery_page = generation;
                 engine->basic_view_recovery_first_runtime_tick = runtime_tick;
             }
         }
@@ -998,6 +1030,7 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
     }
     if (!browser_engine_recovery_wall_settled(engine))
         return BROWSER_DECLARED_MEDIA_CARD_DEFERRED;
+
 
     /* Discovery and resolved-thumbnail walks are deliberately last. During
        the settle window this function is called once per dirty frame, so
@@ -1018,20 +1051,25 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
         engine->navigation.page.runtime);
     if (declared == NULL) {
         engine->declared_media_reason = "no-declaration";
-        engine->declared_media_outcome_generation =
-            engine->navigation.generation;
+        engine->declared_media_outcome_page =
+            engine->navigation.page.instance_id;
         engine->declared_media_outcome_content_generation =
             document->content_generation;
         engine->declared_media_outcome = BROWSER_DECLARED_MEDIA_CARD_NONE;
         return BROWSER_DECLARED_MEDIA_CARD_NONE;
     }
+    /* Only our own edit can be undone. Wait for normal layout, with the
+       same retry bound as a refused edit, even on a constantly dirty page. */
+    if (engine->navigation.style_rebuild_required
+        || script_runtime_has_pending_mutations(engine->navigation.page.runtime))
+        return browser_engine_media_card_refused(engine);
     bool author_video = false;
     lxb_dom_node_t *anchor = browser_engine_find_declared_media_anchor(
         engine, declared, stopped, &author_video);
     if (author_video) {
         engine->declared_media_reason = "author-media";
-        engine->declared_media_outcome_generation =
-            engine->navigation.generation;
+        engine->declared_media_outcome_page =
+            engine->navigation.page.instance_id;
         engine->declared_media_outcome_content_generation =
             document->content_generation;
         engine->declared_media_outcome = BROWSER_DECLARED_MEDIA_CARD_NONE;
@@ -1041,8 +1079,8 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
     lxb_dom_node_t *body = document_body_node(document);
     if (body == NULL) {
         engine->declared_media_reason = "no-body";
-        engine->declared_media_outcome_generation =
-            engine->navigation.generation;
+        engine->declared_media_outcome_page =
+            engine->navigation.page.instance_id;
         engine->declared_media_outcome_content_generation =
             document->content_generation;
         engine->declared_media_outcome = BROWSER_DECLARED_MEDIA_CARD_UNAVAILABLE;
@@ -1136,35 +1174,12 @@ BrowserDeclaredMediaCard browser_engine_prepare_declared_media_card(
     if (!okay && card != NULL)
         browser_engine_remove_media_card(card, anchor);
     document_allocation_owner_leave(document, previous);
-    if (!okay || !browser_engine_commit_media_card(engine, card, anchor)) {
-        /* Allocation, mutation-journal and shell preparation refusals are
-           transient.  Only a document-derived absence (such as no body)
-           may latch UNAVAILABLE for this content generation. A page still
-           loaded is asked again a bounded number of times, each after
-           another settle window: the frontend stops asking once it hears
-           UNAVAILABLE. */
-        engine->declared_media_reason = "refused";
-        if (engine->navigation.page.loaded) {
-            const uint64_t generation = engine->navigation.generation;
-            if (engine->declared_media_refusal_generation != generation) {
-                engine->declared_media_refusal_generation = generation;
-                engine->declared_media_refusals = 0u;
-            }
-            if (engine->declared_media_refusals
-                    < BROWSER_MEDIA_CARD_REFUSAL_RETRIES) {
-                engine->declared_media_refusals++;
-                engine->declared_media_recovery_generation = generation;
-                engine->declared_media_recovery_first_runtime_tick =
-                    engine->navigation.page.script_result.runtime_ticks;
-                return BROWSER_DECLARED_MEDIA_CARD_DEFERRED;
-            }
-        }
-        return BROWSER_DECLARED_MEDIA_CARD_UNAVAILABLE;
-    }
+    if (!okay || !browser_engine_commit_media_card(engine, card, anchor))
+        return browser_engine_media_card_refused(engine);
     engine->declared_media_reason = "installed";
     engine->declared_media_card = card;
-    engine->declared_media_card_generation = engine->navigation.generation;
-    engine->declared_media_outcome_generation = engine->navigation.generation;
+    engine->declared_media_card_page = engine->navigation.page.instance_id;
+    engine->declared_media_outcome_page = engine->navigation.page.instance_id;
     engine->declared_media_outcome_content_generation =
         document->content_generation;
     engine->declared_media_outcome = BROWSER_DECLARED_MEDIA_CARD_INSTALLED;
@@ -1179,16 +1194,16 @@ BrowserBlankReaderRecovery browser_engine_prepare_blank_reader_recovery(
         || !engine->navigation_ready
         || !browser_engine_page_is_visually_blank(engine)
         || !browser_engine_has_script_degradation(&engine->navigation)) {
-        if (engine != NULL) engine->blank_reader_recovery_generation = 0u;
+        if (engine != NULL) engine->blank_reader_recovery_page = 0u;
         return BROWSER_BLANK_READER_RECOVERY_NONE;
     }
     if (script_runtime_has_pending_author_work(
             engine->navigation.page.runtime)) {
-        const uint64_t generation = engine->navigation.generation;
+        const uint64_t generation = engine->navigation.page.instance_id;
         const size_t runtime_tick =
             engine->navigation.page.script_result.runtime_ticks;
-        if (engine->blank_reader_recovery_generation != generation) {
-            engine->blank_reader_recovery_generation = generation;
+        if (engine->blank_reader_recovery_page != generation) {
+            engine->blank_reader_recovery_page = generation;
             engine->blank_reader_recovery_first_runtime_tick = runtime_tick;
         }
         const size_t first_tick =
@@ -1206,7 +1221,7 @@ BrowserBlankReaderRecovery browser_engine_prepare_blank_reader_recovery(
        one complete window and only then begin the other. */
     if (!browser_engine_recovery_wall_settled(engine))
         return BROWSER_BLANK_READER_RECOVERY_DEFERRED;
-    engine->blank_reader_recovery_generation = 0u;
+    engine->blank_reader_recovery_page = 0u;
     ReaderDocumentAnalysis *stored =
         &engine->navigation.page.reader_analysis;
     if (!stored->prepared
@@ -1313,7 +1328,7 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
         || !browser_engine_has_script_degradation(&engine->navigation)
         || (!memory_limited && !browser_engine_page_is_visually_blank(engine)
             && browser_engine_has_visible_action_target(engine))) {
-        if (engine != NULL) engine->basic_view_recovery_generation = 0u;
+        if (engine != NULL) engine->basic_view_recovery_page = 0u;
         return BROWSER_BASIC_VIEW_RECOVERY_NONE;
     }
     ReaderDocumentAnalysis *stored =
@@ -1332,11 +1347,11 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
     }
     if (script_runtime_has_pending_author_work(
             engine->navigation.page.runtime)) {
-        const uint64_t generation = engine->navigation.generation;
+        const uint64_t generation = engine->navigation.page.instance_id;
         const size_t runtime_tick =
             engine->navigation.page.script_result.runtime_ticks;
-        if (engine->basic_view_recovery_generation != generation) {
-            engine->basic_view_recovery_generation = generation;
+        if (engine->basic_view_recovery_page != generation) {
+            engine->basic_view_recovery_page = generation;
             engine->basic_view_recovery_first_runtime_tick = runtime_tick;
         }
         size_t first_tick =
@@ -1348,7 +1363,7 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
     }
     if (!browser_engine_recovery_wall_settled(engine))
         return BROWSER_BASIC_VIEW_RECOVERY_DEFERRED;
-    engine->basic_view_recovery_generation = 0u;
+    engine->basic_view_recovery_page = 0u;
     if (!script_runtime_node_handle_capacity_available(
             engine->navigation.page.runtime)) {
         if (analysis != NULL) {

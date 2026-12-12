@@ -514,32 +514,40 @@ static int test_youtube_login_late_session_changes(void)
     BrowserConfig config; browser_config_init(&config, &device);
     config.memory_limit = 16u * MIB; config.resources.web_fonts_enabled = false;
     char error[256], report[2048];
-    for (unsigned lane = 0; lane < 2; lane++) {
+    for (unsigned lane = 0; lane < 4; lane++) {
+        bool waiting = (lane & 1) != 0, switch_channel = lane >= 2;
         CHECK(fetch_trace_replay_begin(TILEFINCH_TEST_SOURCE_DIR "/tests/fixtures/http-youtube-personalized",
             error, sizeof(error)));
         BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error)); CHECK(engine);
         browser_engine_set_youtube_signin_diagnostics(engine, true);
         BrowserSession *session = browser_engine_session(engine);
+        if (switch_channel) CHECK(browser_engine_set_youtube_channel_switching(engine, true));
         CHECK(browser_session_cookie_set_http(session, "https://m.youtube.com/",
             "SAPISID=synthetic-late-a; Secure; Domain=youtube.com; Path=/"));
         CHECK(browser_engine_load_url(engine, "https://www.youtube.com/", true)
             && browser_engine_render_frame(engine, NULL));
         NavigationSession *nav = browser_engine_navigation(engine);
-        if (lane == 1) CHECK(browser_engine_scroll_by(engine, 1));
+        if (waiting) CHECK(browser_engine_scroll_by(engine, 1));
         for (unsigned i = 0; i < 1024; i++) {
             bool changed = false; (void) browser_engine_run_idle_work(engine, &changed);
             if (changed) CHECK(browser_engine_render_frame(engine, NULL));
-            if (lane == 0 ? browser_engine_youtube_login_verified(engine)
+            if (!waiting ? browser_engine_youtube_login_verified(engine)
                 : browser_engine_youtube_feed_state(engine) == BROWSER_YOUTUBE_FEED_READY) break;
         }
         uint64_t offered_identity = browser_engine_youtube_login_identity(engine);
         CHECK(offered_identity != 0);
-        CHECK(lane != 1 || browser_engine_youtube_feed_state(engine) == BROWSER_YOUTUBE_FEED_READY);
+        CHECK(!waiting || browser_engine_youtube_feed_state(engine) == BROWSER_YOUTUBE_FEED_READY);
         CHECK(browser_engine_take_youtube_login_events(engine) == BROWSER_YOUTUBE_LOGIN_VERIFIED);
-        CHECK(browser_session_cookie_set_http(session, "https://m.youtube.com/",
-            "SAPISID=synthetic-late-b; Secure; Domain=youtube.com; Path=/"));
-        CHECK(browser_engine_youtube_login_identity(engine) == 0);
-        if (lane == 1) {
+        if (switch_channel) {
+            BrowserYoutubeChannel next = {.login=offered_identity, .auth_user=2, .page_id="333"};
+            CHECK(youtube_lite_commit_channel(session, &next));
+            CHECK(browser_engine_youtube_login_identity(engine) == offered_identity);
+        } else {
+            CHECK(browser_session_cookie_set_http(session, "https://m.youtube.com/",
+                "SAPISID=synthetic-late-b; Secure; Domain=youtube.com; Path=/"));
+            CHECK(browser_engine_youtube_login_identity(engine) == 0);
+        }
+        if (waiting) {
             lxb_dom_node_t *root = lxb_dom_interface_node(nav->page.document.html);
             CHECK(browser_engine_focus_node(engine, test_reader_find_id(root, "yt-feed-refresh")));
             ControllerAction action; CHECK(browser_engine_activate(engine, &action));

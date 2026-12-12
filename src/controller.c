@@ -5,6 +5,7 @@
 #include "tilefinch/media_candidates.h"
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/text_encoding.h"
 #include "tilefinch/url.h"
 #include "tilefinch_compiler.h"
 
@@ -17,6 +18,7 @@
 #include <strings.h>
 
 #include <lexbor/dom/interfaces/element.h>
+#include <lexbor/dom/interfaces/character_data.h>
 #include <lexbor/dom/interfaces/node.h>
 
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_NAVIGATION, (s))
@@ -367,35 +369,22 @@ static void serialize_form_select(lxb_dom_node_t *select,
                                    const char *name, size_t name_length,
                                    FormBodyWriter *writer)
 {
-    lxb_dom_node_t *first = NULL, *selected = NULL;
-    bool multiple = has_attribute(select, "multiple");
+    if (!has_attribute(select, "multiple")) {
+        lxb_dom_node_t *option = document_selected_option(select);
+        if (option && !node_effectively_disabled(option))
+            append_form_option(writer, option, name, name_length);
+        return;
+    }
     size_t visited = 0;
-    for (lxb_dom_node_t *at = select->first_child;
-         at != NULL && !writer->failed;
+    for (lxb_dom_node_t *at = select->first_child; at && !writer->failed;
          at = form_tree_next(at, select, document_element_name_is(at, "select"))) {
         if (visited++ == CONTROLLER_FORM_NODE_LIMIT) {
             writer->failed = true;
             return;
         }
-        if (document_element_name_is(at, "option")) {
-            bool disabled = node_effectively_disabled(at);
-            if (!disabled && first == NULL) first = at;
-            size_t state_length = 0;
-            const char *state = document_attribute(
-                at, "data-tilefinch-option-selected", &state_length);
-            bool option_selected = state != NULL
-                ? state_length == 4 && memcmp(state, "true", 4) == 0
-                : has_attribute(at, "selected");
-            if (!option_selected) continue;
-            if (multiple) {
-                if (!disabled) append_form_option(writer, at, name, name_length);
-            } else selected = at;
-        }
+        if (document_element_name_is(at, "option") && document_option_selected(at)
+            && !node_effectively_disabled(at)) append_form_option(writer, at, name, name_length);
     }
-    if (multiple || writer->failed) return;
-    lxb_dom_node_t *option = selected != NULL ? selected : first;
-    if (option != NULL && !node_effectively_disabled(option))
-        append_form_option(writer, option, name, name_length);
 }
 
 static lxb_dom_node_t *form_owner(lxb_dom_node_t *node);
@@ -3505,15 +3494,6 @@ static ControllerNativeDefaultResult controller_toggle_choice(
     return CONTROLLER_NATIVE_DEFAULT_FAILED;
 }
 
-static bool controller_option_selected(lxb_dom_node_t *option)
-{
-    size_t length = 0;
-    const char *state = document_attribute(
-        option, "data-tilefinch-option-selected", &length);
-    return state != NULL ? length == 4 && memcmp(state, "true", 4) == 0
-                         : has_attribute(option, "selected");
-}
-
 static size_t controller_select_options(lxb_dom_node_t *select,
                                        lxb_dom_node_t **options)
 {
@@ -3581,7 +3561,7 @@ static size_t controller_select_history_state(lxb_dom_node_t *select, char *stat
     if (!restore) {
         bool dirty = false;
         for (size_t at = 0; at < count; at++) {
-            state[at] = controller_option_selected(options[at]) ? '1' : '0';
+            state[at] = document_option_selected(options[at]) ? '1' : '0';
             dirty |= edited_only && has_attribute(options[at], "data-tilefinch-option-selected");
         }
         return !edited_only || dirty ? count : 0;
@@ -3593,7 +3573,7 @@ static size_t controller_select_history_state(lxb_dom_node_t *select, char *stat
         const char *marker = document_attribute(options[at], "data-tilefinch-option-selected", &n);
         if (marker != NULL && !((n == 4 && !memcmp(marker, "true", 4))
             || (n == 5 && !memcmp(marker, "false", 5)))) return SIZE_MAX;
-        changed |= controller_option_selected(options[at]) != (state[at] == '1');
+        changed |= document_option_selected(options[at]) != (state[at] == '1');
     }
     /* A successful history no-op must not allocate selectedness markers or
        force the caller to rebuild an already-correct label and focus map. */
@@ -3640,6 +3620,22 @@ static uint64_t controller_select_option_key(lxb_dom_node_t *option)
     return key ? key : 1u;
 }
 
+/* A multiple selection is a positional bitmap. Never replay it over a
+   different list of option values. */
+uint64_t controller_select_history_order(lxb_dom_node_t *select)
+{
+    lxb_dom_node_t *options[128];
+    size_t count = controller_select_options(select, options);
+    if (count == SIZE_MAX) return 0;
+    uint64_t order = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t key = controller_select_option_key(options[i]);
+        if (!key) return 0;
+        order = (order ^ key) * UINT64_C(1099511628211);
+    }
+    return order ? order : 1;
+}
+
 uint64_t controller_select_history_choice(lxb_dom_node_t *select)
 {
     if (!document_node_is_tag(select, LXB_TAG_SELECT)
@@ -3650,7 +3646,7 @@ uint64_t controller_select_history_choice(lxb_dom_node_t *select)
     uint64_t choice = 0;
     for (size_t at = 0; at < count; at++) {
         if (!has_attribute(options[at], "data-tilefinch-option-selected")
-            || !controller_option_selected(options[at])) continue;
+            || !document_option_selected(options[at])) continue;
         if (choice != 0) return 0;
         choice = controller_select_option_key(options[at]);
         if (choice == 0) return 0;
@@ -3676,7 +3672,7 @@ size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice)
     bool changed = false;
     for (size_t at = 0; at < count; at++) {
         state[at] = at == match ? '1' : '0';
-        changed |= controller_option_selected(options[at]) != (at == match);
+        changed |= document_option_selected(options[at]) != (at == match);
     }
     if (!changed) return 0;
     return controller_select_apply(options, count, state, previous) ? count : SIZE_MAX;
@@ -3688,22 +3684,11 @@ static ControllerNativeDefaultResult controller_advance_select(
     lxb_dom_node_t *options[128];
     size_t count = controller_select_options(select, options), selected = SIZE_MAX;
     if (count == SIZE_MAX) return CONTROLLER_NATIVE_DEFAULT_FAILED;
-    for (size_t at = 0; at < count; at++)
-        if (selected == SIZE_MAX && controller_option_selected(options[at])) selected = at;
     if (count == 0) return CONTROLLER_NATIVE_DEFAULT_NONE;
-    /* HTML's selectedness default is the first enabled option even when no
-       option carries an authored selected attribute. Activation advances
-       from that effective current option; it must not merely select it. */
-    if (selected == SIZE_MAX) {
-        for (size_t at = 0; at < count; at++) {
-            if (!node_effectively_disabled(options[at])) {
-                selected = at;
-                break;
-            }
-        }
-    }
-    if (selected == SIZE_MAX) return CONTROLLER_NATIVE_DEFAULT_NONE;
-    size_t next = selected;
+    lxb_dom_node_t *current = document_selected_option(select);
+    for (size_t at = 0; at < count; at++)
+        if (options[at] == current) selected = at;
+    size_t next = selected == SIZE_MAX ? count - 1 : selected;
     bool found = false;
     for (size_t checked = 0; checked < count; checked++) {
         next = (next + 1u) % count;
@@ -4714,6 +4699,55 @@ static void controller_abort_edit_events(BrowserController *controller)
         "inputabort", NULL, "", NULL);
 }
 
+/* A keyboard replacement describes the whole plain text. Only change a
+   single text run when the unchanged prefix and suffix prove the target.
+   Never flatten paragraphs, inline formatting or embedded controls. */
+static lxb_dom_node_t *editable_run(lxb_dom_node_t *root,
+                                    const char **value, size_t *length)
+{
+    if (!root->first_child) return root;
+    size_t visited = 0, total = 0, start = 0;
+    lxb_dom_node_t *target = NULL;
+    char old[CONTROLLER_EDIT_LIMIT + 1];
+    for (lxb_dom_node_t *at = root->first_child; at; at = form_tree_next(at, root, false)) {
+        if (++visited > CONTROLLER_FORM_NODE_LIMIT) return NULL;
+        if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
+        lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
+        if (text.length > CONTROLLER_EDIT_LIMIT - total) return NULL;
+        if (text.length) memcpy(old + total, text.data, text.length);
+        if (!target || (total <= *length && !memcmp(old, *value, total))) {
+            start = total;
+            target = at;
+        }
+        total += text.length;
+    }
+    if (!target) {
+        /* Empty editors often contain a paragraph with a placeholder
+           break. Insert before it rather than replacing the paragraph. */
+        target = root;
+        while (target->first_child) {
+            lxb_dom_node_t *child = target->first_child;
+            if (child->next || attribute_is(child, "contenteditable", "false")) return NULL;
+            if (document_node_is_tag(child, LXB_TAG_BR)) return child;
+            if (!document_node_is_tag(child, LXB_TAG_P)
+                && !document_node_is_tag(child, LXB_TAG_DIV)
+                && !document_node_is_tag(child, LXB_TAG_SPAN)) return NULL;
+            target = child;
+        }
+        return target;
+    }
+    size_t tail = total - start - lxb_dom_interface_character_data(target)->data.length;
+    if (tail > *length - start || memcmp(old + total - tail, *value + *length - tail, tail))
+        return NULL;
+    for (lxb_dom_node_t *at = target->parent; at != root; at = at->parent)
+        if (attribute_is(at, "contenteditable", "false")
+            || document_element_name_is(at, "script") || document_element_name_is(at, "style"))
+            return NULL;
+    *value += start;
+    *length -= start + tail;
+    return target;
+}
+
 static bool set_control_value(BrowserController *controller,
                               const char *value, size_t length,
                               const char *data, const char *input_type)
@@ -4759,6 +4793,15 @@ static bool set_control_value(BrowserController *controller,
             return true;
         }
     }
+    const char *run = value;
+    size_t run_length = length;
+    lxb_dom_node_t *target = control.type == CONTROL_EDITABLE
+        ? editable_run(control.node, &run, &run_length) : control.node;
+    if (!target || node_effectively_disabled(control.node)
+        || (control.type != CONTROL_EDITABLE && has_attribute(control.node, "readonly"))) {
+        if (control_handle != 0) controller_abort_edit_events(controller);
+        return false;
+    }
     bool retained_value = control.type == CONTROL_INPUT
         || control.type == CONTROL_TEXTAREA;
     DocumentControlValueSnapshot value_snapshot = {0};
@@ -4776,9 +4819,14 @@ static bool set_control_value(BrowserController *controller,
             &navigation->page.document, control.node, value, length,
             &value_snapshot)
             ? LXB_STATUS_OK : LXB_STATUS_ERROR;
+    } else if (document_node_is_tag(target, LXB_TAG_BR)) {
+        lxb_dom_text_t *text = lxb_dom_document_create_text_node(
+            target->owner_document, (const lxb_char_t *)run, run_length);
+        if (text) lxb_dom_node_insert_before(target, lxb_dom_interface_node(text));
+        else status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
     } else if (control.type == CONTROL_EDITABLE) {
         status = lxb_dom_node_text_content_set(
-            control.node, (const lxb_char_t *) value, length);
+            target, (const lxb_char_t *) run, run_length);
     }
     bool refreshed = status == LXB_STATUS_OK
         && document_refresh(&navigation->page.document);
@@ -4845,20 +4893,28 @@ static bool current_control_value(const BrowserController *controller,
         source = document_attribute(
             control->node, "value", &source_length);
     }
-    lxb_char_t *allocated = NULL;
-    if ((control->type == CONTROL_TEXTAREA && source == NULL)
+    if ((control->type == CONTROL_TEXTAREA && !source)
         || control->type == CONTROL_EDITABLE) {
-        allocated = lxb_dom_node_text_content(control->node, &source_length);
-        source = (const char *) allocated;
-    }
-    if (source == NULL) source_length = 0;
-    if (source_length > CONTROLLER_EDIT_LIMIT) source_length = CONTROLLER_EDIT_LIMIT;
-    if (source_length != 0) memcpy(output, source, source_length);
+        /* Don't allocate textContent for a large editor only to reject it. */
+        source_length = 0;
+        size_t visited = 0;
+        for (lxb_dom_node_t *at = control->node->first_child; at;
+             at = form_tree_next(at, control->node, false)) {
+            if (++visited > CONTROLLER_FORM_NODE_LIMIT) return false;
+            if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
+            lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
+            if (text.length > CONTROLLER_EDIT_LIMIT - source_length) return false;
+            if (!text.length) continue;
+            if (memchr(text.data, 0, text.length)) return false;
+            memcpy(output + source_length, text.data, text.length);
+            source_length += text.length;
+        }
+    } else if (source) {
+        if (source_length > CONTROLLER_EDIT_LIMIT || memchr(source, 0, source_length))
+            return false;
+        memcpy(output, source, source_length);
+    } else source_length = 0;
     output[source_length] = '\0';
-    if (allocated != NULL) {
-        lxb_dom_document_destroy_text(control->node->owner_document,
-                                      allocated);
-    }
     *length = source_length;
     return control->type == CONTROL_INPUT || control->type == CONTROL_TEXTAREA
            || control->type == CONTROL_EDITABLE;
@@ -4871,10 +4927,9 @@ bool controller_text_value(const BrowserController *controller,
     char value[CONTROLLER_EDIT_LIMIT + 1];
     size_t value_length = 0;
     if (!current_control_value(controller, value, &value_length)) return false;
-    size_t copied = value_length < capacity - 1 ? value_length : capacity - 1;
-    if (copied > 0) memcpy(output, value, copied);
-    output[copied] = '\0';
-    if (length != NULL) *length = copied;
+    if (value_length >= capacity) return false;
+    memcpy(output, value, value_length + 1);
+    if (length != NULL) *length = value_length;
     return true;
 }
 
@@ -4983,7 +5038,8 @@ bool controller_replace_text(BrowserController *controller,
     if (!current_control_value(controller, previous, &previous_length)) {
         return false;
     }
-    if (length > CONTROLLER_EDIT_LIMIT) length = CONTROLLER_EDIT_LIMIT;
+    if (length > CONTROLLER_EDIT_LIMIT || memchr(utf8, 0, length)
+        || !tilefinch_utf8_valid((const unsigned char *) utf8, length)) return false;
     char value[CONTROLLER_EDIT_LIMIT + 1];
     if (length > 0) memcpy(value, utf8, length);
     value[length] = '\0';
@@ -5013,9 +5069,8 @@ bool controller_insert_text(BrowserController *controller,
     char value[CONTROLLER_EDIT_LIMIT + 1];
     size_t current = 0;
     if (!current_control_value(controller, value, &current)) return false;
-    if (length > CONTROLLER_EDIT_LIMIT - current) {
-        length = CONTROLLER_EDIT_LIMIT - current;
-    }
+    if (length > CONTROLLER_EDIT_LIMIT - current || memchr(utf8, 0, length)
+        || !tilefinch_utf8_valid((const unsigned char *) utf8, length)) return false;
     memcpy(value + current, utf8, length);
     current += length;
     value[current] = '\0';

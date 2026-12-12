@@ -378,22 +378,17 @@ static bool intrinsic_cache_get(LayoutContext *context,
     /* A container-query pass cannot vouch for sizes measured under an
        earlier pass's container geometry. */
     if (context->reuse != NULL && !context->container_live) {
-        size_t reuse_home = intrinsic_cache_home(
-            node, limit, kind, ignore_own_width)
-            & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u);
-        for (size_t probe = 0; probe < LAYOUT_INTRINSIC_CACHE_PROBE_LIMIT;
-             probe++) {
-            LayoutIntrinsicCacheEntry *entry = &context->reuse->intrinsic[
-                (reuse_home + probe)
-                & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u)];
-            if (entry->node == node && entry->limit == limit
-                && entry->kind == kind
-                && entry->ignore_own_width == ignore_own_width) {
-                entry->stamp = ++context->reuse->clock;
-                context->reuse->stats.intrinsic_hits++;
-                *width = entry->width;
-                return true;
-            }
+        /* Keep associativity within a pass. Across passes, whole-page
+           scans displace most keys before their next use, so try one
+           exact-key slot rather than probing a second full window. */
+        const LayoutIntrinsicCacheEntry *entry = &context->reuse->intrinsic[
+            home & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u)];
+        if (entry->node == node && entry->limit == limit
+            && entry->kind == kind
+            && entry->ignore_own_width == ignore_own_width) {
+            context->reuse->stats.intrinsic_hits++;
+            *width = entry->width;
+            return true;
         }
         context->reuse->stats.intrinsic_misses++;
     }
@@ -437,37 +432,9 @@ static void intrinsic_cache_put(LayoutContext *context,
         .ignore_own_width = ignore_own_width,
         .stamp = ++context->intrinsic_cache_clock
     };
-    if (context->reuse != NULL) {
-        size_t reuse_home = home
-            & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u);
-        size_t reuse_replacement = reuse_home;
-        uint64_t reuse_oldest = UINT64_MAX;
-        for (size_t probe = 0; probe < LAYOUT_INTRINSIC_CACHE_PROBE_LIMIT;
-             probe++) {
-            size_t slot = (reuse_home + probe)
-                & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u);
-            LayoutIntrinsicCacheEntry *entry =
-                &context->reuse->intrinsic[slot];
-            if (entry->node == NULL || (entry->node == node
-                    && entry->limit == limit && entry->kind == kind
-                    && entry->ignore_own_width == ignore_own_width)) {
-                reuse_replacement = slot;
-                break;
-            }
-            if (entry->stamp < reuse_oldest) {
-                reuse_oldest = entry->stamp;
-                reuse_replacement = slot;
-            }
-        }
-        context->reuse->intrinsic[reuse_replacement] =
-            (LayoutIntrinsicCacheEntry) {
-                .node = node,
-                .limit = limit,
-                .width = width,
-                .kind = (uint8_t) kind,
-                .ignore_own_width = ignore_own_width,
-                .stamp = ++context->reuse->clock
-            };
+    if (context->reuse != NULL && !context->container_live) {
+        context->reuse->intrinsic[home & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u)]
+            = context->intrinsic_cache[replacement];
     }
 }
 

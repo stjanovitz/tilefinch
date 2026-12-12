@@ -1931,6 +1931,28 @@ static void navigation_record_soft_script_error(
     }
 }
 
+/* A live document needs a URL and viewport per position, not another
+   array of form drafts: its controls remain in the same DOM. The two
+   stacks and the full window together hold at most 64 positions. */
+typedef struct NavigationPosition {
+    struct NavigationPosition *next;
+    char *url, *title, *effective_url;
+    uint32_t position;
+    PageViewState view;
+} NavigationPosition;
+
+static void positions_clear(Budget *budget, NavigationPosition **stack)
+{
+    while (*stack) {
+        NavigationPosition *item = *stack;
+        *stack = item->next;
+        budget_free(budget, item->url);
+        budget_free(budget, item->title);
+        budget_free(budget, item->effective_url);
+        budget_free(budget, item);
+    }
+}
+
 static void entry_destroy(Budget *budget, NavigationEntry *entry)
 {
     budget_free(budget, entry->detached_view_url);
@@ -1988,6 +2010,58 @@ static void navigation_frame_drop_heavy_hold(NavigationFrame *frame)
     frame->heavy_held_bytes = 0;
 }
 
+/* A resource scheduler can outlive the realm. Even a completed response
+   still owns a slot until it is taken or explicitly discarded. */
+static void navigation_frame_cancel_fetch(NavigationSession *session,
+                                          NavigationFrame *frame,
+                                          const char *reason)
+{
+    if (!frame->fetch_pending) return;
+    (void) fetch_scheduler_cancel(session->page.resource_scheduler,
+                                  frame->fetch_request_id, reason);
+    (void) fetch_scheduler_discard(session->page.resource_scheduler,
+                                   frame->fetch_request_id);
+    frame->fetch_pending = false;
+    frame->fetch_request_id = 0;
+}
+
+/* Stop scripts without invalidating the readable document or its snapshot. */
+static void navigation_frame_stop_runtime(NavigationFrame *frame)
+{
+    if (frame->runtime == NULL) return;
+    script_runtime_set_layout(frame->runtime, NULL, 0);
+    script_runtime_destroy(frame->runtime);
+    frame->runtime = NULL;
+}
+
+/* Replayable heavy frames can discard the document but keep the response,
+   slot and parent association until the user answers. */
+static void navigation_frame_release_document(NavigationSession *session,
+                                              NavigationFrame *frame)
+{
+    navigation_frame_presentation_destroy(session, frame);
+    script_runtime_destroy(frame->runtime);
+    frame->runtime = NULL;
+    images_destroy(&frame->images);
+    document_destroy(&frame->document);
+    frame->presentation_dirty = false;
+    frame->loaded = false;
+}
+
+/* Callers drain messages and requests individually or with the whole page.
+   Keep numeric ancestry for the bounded descendant walk across reused slots. */
+static void navigation_frame_dispose(NavigationSession *session,
+                                     NavigationFrame *frame)
+{
+    navigation_frame_drop_heavy_hold(frame);
+    navigation_frame_release_document(session, frame);
+    frame->fetch_pending = false;
+    frame->fetch_request_id = 0;
+    frame->parent_runtime = NULL;
+    frame->element = NULL;
+    frame->retired = true;
+}
+
 static void page_destroy_value(NavigationSession *session,
                                NavigationPage *page)
 {
@@ -2000,13 +2074,10 @@ static void page_destroy_value(NavigationSession *session,
         work_units = SIZE_MAX;
     }
     navigation_clear_frame_messages(session, page, false);
+    positions_clear(session->budget, &page->earlier);
+    positions_clear(session->budget, &page->later);
     for (size_t i = 0; i < page->frame_count; i++) {
-        navigation_frame_presentation_destroy(
-            session, &page->frames[i]);
-        navigation_frame_drop_heavy_hold(&page->frames[i]);
-        script_runtime_destroy(page->frames[i].runtime);
-        images_destroy(&page->frames[i].images);
-        document_destroy(&page->frames[i].document);
+        navigation_frame_dispose(session, &page->frames[i]);
     }
     fonts_external_loader_cancel(
         &page->external_font_loader, page->resource_scheduler,
@@ -2188,16 +2259,23 @@ void navigation_retire_current_page_scripts(NavigationSession *session)
         page->image_continuation_pending = true;
         break;
     }
-    if (session->page.runtime != NULL)
-        script_runtime_destroy(session->page.runtime);
-    session->page.runtime = NULL;
-    for (size_t i = 0; i < session->page.frame_count; i++) {
-        /* A frame waiting for the page's frame answer never loads now:
-           its kept response goes with the realms. */
-        navigation_frame_drop_heavy_hold(&session->page.frames[i]);
-        script_runtime_destroy(session->page.frames[i].runtime);
-        session->page.frames[i].runtime = NULL;
+    /* No pump remains to finish a pending load. Freeze committed children
+       and retire everything else, regardless of why the page stopped. */
+    for (size_t i = 0; i < page->frame_count; i++) {
+        NavigationFrame *frame = &page->frames[i];
+        if (frame->retired) continue;
+        navigation_frame_cancel_fetch(session, frame, "page JavaScript stopped");
+        if (!frame->loaded) {
+            navigation_frame_dispose(session, frame);
+            continue;
+        }
+        navigation_frame_drop_heavy_hold(frame);
+        navigation_frame_stop_runtime(frame);
+        frame->parent_runtime = NULL;
     }
+    memset(page->frame_sources, 0, sizeof(page->frame_sources));
+    script_runtime_destroy(page->runtime);
+    page->runtime = NULL;
 }
 
 void navigation_retire_large_incumbent_realm(NavigationSession *session)

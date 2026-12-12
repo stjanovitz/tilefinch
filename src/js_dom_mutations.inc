@@ -679,6 +679,16 @@ static void bridge_mutated_summarized(
     /* Every script mutation, connected or not, invalidates DOM-derived
        caches kept in the realm (attribute lists). */
     bridge->dom_version++;
+    if (kind == SCRIPT_MUTATION_ATTRIBUTE && node != NULL
+        && node->local_name == LXB_TAG_IFRAME && attribute != NULL
+        && bridge->frame_source_changed != NULL
+        && ((attribute_length == 3 && !strncasecmp(attribute, "src", 3))
+            || (attribute_length == 6 && !strncasecmp(attribute, "srcdoc", 6)))) {
+        long handle = (long) js_rt_bridge_find_node_handle(bridge, node);
+        if (handle > 0)
+            bridge->frame_source_changed(bridge->post_message_opaque,
+                                         bridge->host, handle);
+    }
     if (bridge_mutation_moves_form_controls(kind, attribute,
                                             attribute_length))
         bridge->dom_structure_version++;

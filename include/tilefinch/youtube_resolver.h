@@ -242,6 +242,9 @@ bool youtube_resolve_job_metrics(
 bool youtube_resolve_job_matches(
     const YoutubeResolveJob *job, const char *watch_url,
     int maximum_height);
+/* Compare initialized preferences; job matching normalizes defaults first. */
+bool youtube_track_preferences_equal(const YoutubeTrackPreferences *left,
+                                     const YoutubeTrackPreferences *right);
 bool youtube_resolve_job_matches_track_preferences(
     const YoutubeResolveJob *job,
     const YoutubeTrackPreferences *preferences);

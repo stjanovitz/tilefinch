@@ -5010,6 +5010,18 @@ JSValue js_dom_form_direction(JSContext *context, JSValueConst this_value,
     return JS_FALSE;
 }
 
+JSValue js_dom_select_choice(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    lxb_dom_node_t *node = argc ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (!node) return JS_NULL;
+    lxb_dom_node_t *option = argc > 1 && JS_ToBool(context, argv[1])
+        ? document_default_option(node) : document_selected_option(node);
+    return option ? bridge_node_handle_value(context, bridge, option) : JS_NULL;
+}
+
 JSValue js_dom_parser_form_owner(JSContext *context,
                                  JSValueConst this_value,
                                  int argc, JSValueConst *argv)

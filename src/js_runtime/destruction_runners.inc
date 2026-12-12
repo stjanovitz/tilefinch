@@ -2,6 +2,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
 {
     if (runtime == NULL) return;
     Budget *budget = runtime->budget;
+    script_runtime_bind_history(runtime, NULL, NULL, NULL);
     budget_free(budget, runtime->bridge.heavy.frame_completed_scripts);
     runtime->bridge.heavy.frame_completed_scripts = NULL;
     if (runtime->document != NULL
@@ -61,11 +62,15 @@ void script_runtime_destroy(ScriptRuntime *runtime)
                 runtime->result.runtime_ticks,
                 runtime->result.timer_callbacks_run);
     }
-    for (size_t i = 0; i < SCRIPT_DYNAMIC_TASK_LIMIT; i++) {
+    for (size_t i = 0; i < runtime->bridge.dynamic_capacity; i++) {
         js_rt_dynamic_task_clear(&runtime->bridge,
-                           &runtime->bridge.dynamic_scripts[i],
-                           true, true);
+                                 js_rt_dynamic_slot(&runtime->bridge, i),
+                                 true, true);
     }
+    for (size_t i = 0; i < runtime->bridge.dynamic_capacity;
+         i += SCRIPT_DYNAMIC_TASK_BLOCK)
+        budget_free(runtime->bridge.budget, js_rt_dynamic_slot(&runtime->bridge, i));
+    runtime->bridge.dynamic_capacity = 0;
     budget_free(runtime->bridge.budget, runtime->bridge.media_source);
     runtime->bridge.media_source = NULL;
     budget_free(runtime->bridge.budget, runtime->bridge.activation_link_url);

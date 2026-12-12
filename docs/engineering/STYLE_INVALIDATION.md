@@ -17,6 +17,14 @@ and their cost). When it fills, the engine keeps up to 16 subtree roots
 (`SCRIPT_MUTATION_OVERFLOW_ROOT_LIMIT`) that hold the unrecorded changes and
 restyles those, falling back to a full reset only when a root cannot be named.
 
+The relayout plan decides whether the current geometry can stand **before**
+resource work changes any flags. Pending style or image work, incomplete
+journals and unobserved retirements rule out a paint-only shortcut and a
+viewport-only focus layout. An eligible journal still needs a proof: canvas
+damage, focus paint, nonvisual metadata, a net unchanged tree, or hidden
+content. Only the metadata and unchanged-tree checks can also discharge a
+conservative resource scan.
+
 ## Geometry reads within a turn
 
 A geometry read in the middle of a script turn applies the pending journal to
@@ -273,14 +281,20 @@ replay; allocation refusal declines it and leaves ordinary style resolution.
 
 ## Retained focus paint
 
-Simple focus changes update retained paint instead of laying the page out: up
-to 64 rounded controls reserve one inset-ring command during layout
-(`src/layout_block_decoration.c`) whose color, opacity, and thickness focus
-then changes in place with bounded damage, after a dry run proves every old
-and new focus target and with layer order and geometry fixed. Complex or
-changing shadows, background clipping, inherited or relational effects, and
-exhausted slots fall back to authoritative layout, and expanding a section is
-always a layout operation.
+During layout, up to 64 rounded controls can each reserve an inset ring
+(`src/layout_block_decoration.c`). Before changing a ring's color, opacity
+or thickness in place, the browser checks both the old and new focus
+targets. Geometry and layer order must stay fixed. Complex or changing
+shadows, background clipping, unsupported inherited or relational effects,
+and exhausted slots require layout. Expanding a section always does too.
+
+For a link whose focus style changes only the text color, the browser
+checks which text runs would change. A link containing only images and
+collapsible whitespace may have no text to repaint. In that case focus
+still moves and inherited styles are invalidated, but the color change
+doesn't dirty any tiles. An image showing its alternative text can have
+visible ink: that text follows the image's own color, which may be
+inherited from the link.
 
 ## Stylesheet input
 

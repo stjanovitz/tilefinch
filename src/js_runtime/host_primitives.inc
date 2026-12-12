@@ -896,6 +896,90 @@ static const char *const geometry_field_names[GEOMETRY_FIELD_COUNT] = {
     "scrollLeft", "scrollTop",
 };
 
+/* Range boundaries count UTF-16 code units; retained commands borrow
+   UTF-8 slices of the text node. Do not split a supplementary glyph. */
+static size_t range_text_boundary(const char *text, size_t length,
+                                  uint32_t units, bool end)
+{
+    size_t offset = 0;
+    while (units && offset < length) {
+        unsigned code;
+        size_t step = font_utf8_next(text + offset, length - offset, &code);
+        if (!step) break;
+        if (code > 0xffff && units == 1) return end ? offset + step : offset;
+        units -= code > 0xffff ? 2u : 1u;
+        offset += step;
+    }
+    return offset;
+}
+
+static int range_prefix(const LayoutDocument *layout, const DrawCommand *cmd,
+                        size_t bytes)
+{
+    if (!bytes) return 0;
+    if (bytes >= cmd->text_length) return cmd->width;
+    DrawTextFace face = draw_command_text_face(layout, cmd);
+    int64_t width = font_text_width_for_family_at_size_fixed_mode(
+        face.face, face.metric_family, cmd->text, bytes,
+        draw_command_text_font_size_fixed(cmd), face.synthetic_bold,
+        face.bold_face, !draw_command_text_kerning_none(cmd));
+    int spacing = draw_command_text_letter_spacing_fixed(cmd);
+    if (spacing) {
+        for (size_t i = 0; i < bytes; i++)
+            if (((unsigned char)cmd->text[i] & 0xc0) != 0x80) width += spacing;
+    }
+    width = (width + 32) / 64;
+    return width < 0 ? 0 : width > cmd->width ? cmd->width : (int)width;
+}
+
+static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
+                                lxb_dom_node_t *node, uint32_t from, uint32_t to,
+                                int dx, int dy, int scroll)
+{
+    if (!layout || !node || node->type != LXB_DOM_NODE_TYPE_TEXT || from > to)
+        return JS_NULL;
+    size_t length = 0;
+    const char *data = document_text_data(node, &length);
+    if (!data || !length) return JS_NULL;
+    const LayoutNodeBox *owner = NULL;
+    for (lxb_dom_node_t *p = node->parent; p && !owner; p = p->parent)
+        owner = layout_box_for_node(layout, p);
+    if (!owner) return JS_NULL;
+    size_t begin = range_text_boundary(data, length, from, false);
+    size_t end = from == to ? begin : range_text_boundary(data, length, to, true);
+    JSValue result = JS_NewArray(ctx);
+    if (JS_IsException(result)) return result;
+    uint32_t at = 0;
+    for (size_t i = owner->command_start;
+         i < owner->command_end && i < layout->count && at < 4 * 256; i++) {
+        const DrawCommand *cmd = &layout->commands[i];
+        if (cmd->type != DRAW_TEXT || !cmd->text_length ||
+            draw_command_is_text_shadow(cmd) || cmd->width < 0) continue;
+        uintptr_t offset = (uintptr_t)cmd->text - (uintptr_t)data;
+        if (offset > length || cmd->text_length > length - offset) continue;
+        size_t last = offset + cmd->text_length;
+        if (begin == end ? begin < offset || begin > last
+                         : begin >= last || end <= offset) continue;
+        int left = range_prefix(layout, cmd, begin > offset ? begin - offset : 0);
+        int right = range_prefix(layout, cmd, end - offset);
+        if (right < left) right = left;
+        int shift = draw_command_text_rtl(cmd) ? cmd->width - right : left;
+        bool fixed = layout->command_flags &&
+            (layout->command_flags[i] & LAYOUT_COMMAND_FIXED);
+        double rect[] = { (double)cmd->x + dx + shift,
+                          (double)cmd->y + (fixed ? scroll + (double)dy : dy),
+                          right - left, cmd->height };
+        for (unsigned j = 0; j < 4; j++) {
+            if (js_rt_define_index(ctx, result, at++, JS_NewFloat64(ctx, rect[j])) < 0) {
+                JS_FreeValue(ctx, result);
+                return JS_EXCEPTION;
+            }
+        }
+        if (begin == end) break;
+    }
+    return result;
+}
+
 static JSValue js_element_geometry(JSContext *context,
                                    JSValueConst this_value,
                                    int argc, JSValueConst *argv)
@@ -1083,6 +1167,15 @@ static JSValue js_element_geometry(JSContext *context,
                 layout, node, bridge->page_scroll_y, bridge->viewport_height);
     }
     y += viewport_dy;
+    if (mode == -5 && argc >= 5 && bridge) {
+        uint32_t from, to;
+        if (!JS_IsNumber(argv[3]) || !JS_IsNumber(argv[4])) return JS_NULL;
+        if (JS_ToUint32(context, &from, argv[3]) < 0 ||
+            JS_ToUint32(context, &to, argv[4]) < 0) return JS_EXCEPTION;
+        return range_text_rects(context, layout, node, from, to,
+                                x - (box ? box->x : 0), y - (box ? box->y : 0),
+                                bridge->page_scroll_y);
+    }
     LayoutNodeBox layout_box;
     if (untransformed && box != NULL && box != &inline_box) {
         layout_box_untransformed(layout, box, &layout_box);
@@ -1706,6 +1799,19 @@ static JSValue js_blob_fits(JSContext *context, JSValueConst this_value,
         context, size <= (double) script_runtime_heap_obtainable(runtime));
 }
 
+/* For strings, the UTF-16 length is a lower bound on the UTF-8 byte
+   count, including surrogate pairs. Never read an object's length. */
+static int js_string_exceeds_bytes(JSContext *context, JSValueConst string,
+                                   uint32_t maximum)
+{
+    JSValue length = JS_GetPropertyStr(context, string, "length");
+    uint32_t units;
+    if (JS_IsException(length)) return -1;
+    int result = JS_ToUint32(context, &units, length);
+    JS_FreeValue(context, length);
+    return result < 0 ? -1 : units > maximum;
+}
+
 static JSValue js_storage_set(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv)
 {
@@ -1715,6 +1821,15 @@ static JSValue js_storage_set(JSContext *context, JSValueConst this_value,
     if (bridge->session == NULL) return JS_TRUE;
     if (bridge->opaque_origin) return JS_FALSE;
     bool local = JS_ToBool(context, argv[0]) > 0;
+    /* Storage.setItem already coerced both arguments, in order. Don't
+       allocate up to three bytes per unit for a value no tier can take.
+       The native store still checks the exact encoded lengths below. */
+    if (JS_IsString(argv[1]) && JS_IsString(argv[2])) {
+        int over = js_string_exceeds_bytes(context, argv[1], BROWSER_KEY_LIMIT - 1u);
+        if (!over) over = js_string_exceeds_bytes(
+            context, argv[2], BROWSER_SITE_STORAGE_STICK_VALUE_BYTES);
+        if (over) return over < 0 ? JS_EXCEPTION : JS_FALSE;
+    }
     size_t key_length = 0;
     const char *key = JS_ToCStringLen(context, &key_length, argv[1]);
     size_t value_length = 0;
@@ -1963,7 +2078,91 @@ const char *js_rt_bridge_calculated_base_url(DomBridge *bridge)
     return bridge->calculated_base_url;
 }
 
-static bool bridge_set_document_url(DomBridge *bridge, const char *url)
+/* Parser-time scripts run before native history commits. Keep their edits
+   on the candidate realm; a failed navigation cannot edit its incumbent. */
+typedef struct ScriptHistoryPending {
+    struct ScriptHistoryPending *next;
+    ScriptHistoryAction action;
+    uint32_t position;
+    int scroll_y;
+    char url[];
+} ScriptHistoryPending;
+
+void script_runtime_bind_history(ScriptRuntime *runtime,
+                                 ScriptHistoryCallback callback,
+                                 ScriptHistoryLookup lookup, void *opaque)
+{
+    if (!runtime) return;
+    DomBridge *bridge = &runtime->bridge;
+    bridge->history_callback = callback;
+    bridge->history_lookup = lookup;
+    bridge->history_opaque = opaque;
+    while (bridge->pending_history) {
+        ScriptHistoryPending *item = bridge->pending_history;
+        bridge->pending_history = item->next;
+        if (callback && !callback(opaque, item->action, item->position, item->url,
+                                  &item->scroll_y))
+            callback = NULL;
+        budget_free(bridge->budget, item);
+    }
+}
+
+static bool bridge_history_edit(DomBridge *bridge, ScriptHistoryAction action,
+                                uint32_t position, const char *url)
+{
+    if (bridge->history_callback) {
+        int y = bridge->page_scroll_y;
+        if (!bridge->history_callback(bridge->history_opaque, action, position, url, &y))
+            return false;
+        if (action == SCRIPT_HISTORY_MOVE) {
+            bridge->page_scroll_y = bridge->scroll_y = y;
+            bridge->scroll_requested = true;
+        }
+        return true;
+    }
+    ScriptHistoryPending **slot = &bridge->pending_history, **last = NULL;
+    unsigned count = 0;
+    bool has_move = false;
+    while (*slot) {
+        if (++count > 64) return false;
+        has_move |= (*slot)->action == SCRIPT_HISTORY_MOVE;
+        last = slot;
+        slot = &(*slot)->next;
+    }
+    /* A parser may push and replace many times before publication. Fold
+       edits of the same pending position; a pure run of pushes retains
+       the newest 64, just like the live window. Never discard an edit
+       that a queued relative traversal may still depend on. */
+    ScriptHistoryPending *replaced = NULL;
+    if (action == SCRIPT_HISTORY_REPLACE && last
+        && (*last)->action != SCRIPT_HISTORY_MOVE && (*last)->position == position) {
+        replaced = *last;
+        action = replaced->action;
+        slot = last;
+    } else if (count == 64 && (action != SCRIPT_HISTORY_PUSH || has_move)) {
+        return false;
+    }
+    size_t n = strlen(url) + 1;
+    ScriptHistoryPending *item = budget_malloc_category(
+        bridge->budget, BUDGET_CATEGORY_NAVIGATION, sizeof(*item) + n);
+    if (!item) return false;
+    item->next = NULL;
+    item->action = action;
+    item->position = position;
+    item->scroll_y = replaced ? replaced->scroll_y : bridge->page_scroll_y;
+    memcpy(item->url, url, n);
+    if (replaced) budget_free(bridge->budget, replaced);
+    else if (count == 64) {
+        ScriptHistoryPending *oldest = bridge->pending_history;
+        bridge->pending_history = oldest->next;
+        budget_free(bridge->budget, oldest);
+    }
+    *slot = item;
+    return true;
+}
+
+static bool bridge_update_document_url(DomBridge *bridge, const char *url,
+                                       int action, uint32_t position)
 {
     if (bridge == NULL || bridge->document_url == NULL || url == NULL) {
         return false;
@@ -1978,6 +2177,8 @@ static bool bridge_set_document_url(DomBridge *bridge, const char *url)
        frozen URL; a document with no base will recalculate from the new URL
        after the dirty bit below is set. */
     if (js_rt_bridge_calculated_base_url(bridge) == NULL) return false;
+    if (action >= 0 && !bridge_history_edit(bridge, (ScriptHistoryAction)action,
+                                            position, normalized)) return false;
     /* pushState/replaceState to another URL: the page may now show another
        video, so declarations the old URL's markup made are forgotten. */
     if (strcmp(bridge->document_url, normalized) != 0)
@@ -1988,6 +2189,11 @@ static bool bridge_set_document_url(DomBridge *bridge, const char *url)
     if (bridge->document_url_revision == 0u)
         bridge->document_url_revision = 1u;
     return true;
+}
+
+static bool bridge_set_document_url(DomBridge *bridge, const char *url)
+{
+    return bridge_update_document_url(bridge, url, -1, 0);
 }
 
 static JSValue js_current_document_url(JSContext *context,
@@ -2102,6 +2308,32 @@ static JSValue js_document_base_uri(JSContext *context,
                         : JS_NewString(context, base);
 }
 
+static JSValue js_history_target(JSContext *ctx, JSValueConst self,
+                                 int argc, JSValueConst *argv)
+{
+    (void) self;
+    DomBridge *bridge = JS_GetContextOpaque(ctx);
+    if (!bridge || !bridge->history_lookup) return JS_UNDEFINED;
+    if (!argc) return JS_NewUint32(ctx,
+        bridge->history_lookup(bridge->history_opaque, 0, NULL));
+    int32_t delta;
+    if (!JS_IsNumber(argv[0]) || JS_ToInt32(ctx, &delta, argv[0]) < 0
+        || delta < -63 || delta > 63) return JS_NULL;
+    ScriptHistoryTarget target = {0};
+    bridge->history_lookup(bridge->history_opaque, delta, &target);
+    if (!target.url) return JS_NULL;
+    if (!delta) return JS_NewUint32(ctx, target.position);
+    JSValue pair = JS_NewArray(ctx);
+    if (JS_IsException(pair)) return pair;
+    JSValue url = JS_NewString(ctx, target.url);
+    if (JS_IsException(url) || js_rt_define_index(ctx, pair, 0, url) < 0
+        || js_rt_define_index(ctx, pair, 1, JS_NewUint32(ctx, target.position)) < 0) {
+        JS_FreeValue(ctx, pair);
+        return JS_EXCEPTION;
+    }
+    return pair;
+}
+
 static JSValue js_set_document_url(JSContext *context,
                                    JSValueConst this_value,
                                    int argc, JSValueConst *argv)
@@ -2111,9 +2343,18 @@ static JSValue js_set_document_url(JSContext *context,
     if (bridge == NULL || argc < 1) return JS_FALSE;
     const char *url = JS_ToCString(context, argv[0]);
     if (url == NULL) return JS_EXCEPTION;
-    bool updated = bridge_set_document_url(bridge, url);
+    uint32_t action = 0, position = 0;
+    int previous_y = bridge->page_scroll_y;
+    bool updated = (argc == 3 || argc == 4) && JS_IsNumber(argv[1]) && JS_IsNumber(argv[2])
+        && JS_ToUint32(context, &action, argv[1]) == 0 && action <= SCRIPT_HISTORY_MOVE
+        && JS_ToUint32(context, &position, argv[2]) == 0
+        && bridge_update_document_url(bridge, url, (int)action, position);
     JS_FreeCString(context, url);
-    return JS_NewBool(context, updated);
+    if (!updated) return JS_FALSE;
+    if (action == SCRIPT_HISTORY_MOVE && argc == 4 && JS_IsBool(argv[3])
+        && JS_ToBool(context, argv[3]))
+        bridge->page_scroll_y = bridge->scroll_y = previous_y;
+    return action == SCRIPT_HISTORY_MOVE ? JS_NewInt32(context, bridge->page_scroll_y) : JS_TRUE;
 }
 
 static bool fill_secure_random(uint8_t *data, size_t length)
@@ -2301,17 +2542,9 @@ static JSValue js_utf8_encode(JSContext *context,
     if (argc < 1 || !JS_IsString(argv[0]))
         return JS_ThrowTypeError(context, "well-formed string required");
     const uint32_t maximum = 256u * 1024u;
-    JSValue units_value = JS_GetPropertyStr(context, argv[0], "length");
-    uint32_t units = 0u;
-    if (JS_IsException(units_value)
-        || JS_ToUint32(context, &units, units_value) < 0) {
-        JS_FreeValue(context, units_value);
-        return JS_EXCEPTION;
-    }
-    JS_FreeValue(context, units_value);
-    /* Every UTF-16 code unit contributes at least one output byte, so reject
-       oversized strings before JS_ToCStringLen can allocate a UTF-8 copy. */
-    if (units > maximum)
+    int over = js_string_exceeds_bytes(context, argv[0], maximum);
+    if (over < 0) return JS_EXCEPTION;
+    if (over)
         return JS_ThrowRangeError(context,
                                   "encoded text exceeds bounded size");
     size_t length = 0u;

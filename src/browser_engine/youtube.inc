@@ -24,7 +24,7 @@ static void browser_engine_clear_youtube_work(BrowserEngine *engine)
     if (engine->youtube.like_state == BROWSER_YOUTUBE_FEED_LOADING)
         engine->youtube.like_state = BROWSER_YOUTUBE_FEED_FAILED;
     youtube_lite_document_destroy(&engine->youtube.feed_pending);
-    engine->youtube.feed_pending_identity = 0;
+    engine->youtube.feed_owner = (YoutubeLiteOwner) {0};
     if (engine->youtube.feed_state == BROWSER_YOUTUBE_FEED_LOADING
         || engine->youtube.feed_state == BROWSER_YOUTUBE_FEED_READY)
         engine->youtube.feed_state = BROWSER_YOUTUBE_FEED_FAILED;
@@ -34,7 +34,7 @@ static void browser_engine_youtube_browsing(BrowserEngine *engine, bool user_inp
 {
     if (youtube_lite_route(engine->navigation.page.document_url) != YOUTUBE_LITE_ROUTE_HOME)
         return;
-    engine->youtube.browsing_generation = engine->navigation.generation;
+    engine->youtube.browsing_page = engine->navigation.page.instance_id;
     engine->youtube.browsing = true;
     /* A later interaction supersedes confirmation; an already-scrolled
        viewport observed by the idle pump does not. */
@@ -115,7 +115,7 @@ static void browser_engine_bind_youtube_controls(BrowserEngine *engine)
     engine->youtube.signout_node = NULL;
     engine->youtube.account_header = false;
     engine->youtube.account_node_count = 0;
-    engine->youtube.like_node_generation = engine->navigation.generation;
+    engine->youtube.controls_page = engine->navigation.page.instance_id;
     if (youtube_lite_route(engine->navigation.page.document_url) == YOUTUBE_LITE_ROUTE_NONE)
         return;
     /* Bind the committed provider tree, including controls in disclosures.
@@ -278,6 +278,9 @@ bool browser_engine_set_youtube_channel_switching(BrowserEngine *engine, bool en
             && youtube_lite_route(engine->navigation_work.url) != YOUTUBE_LITE_ROUTE_NONE)
             browser_engine_cancel_navigation(engine, "YouTube channel switching setting changed");
         browser_engine_clear_youtube_work(engine);
+        engine->youtube.like_state = BROWSER_YOUTUBE_FEED_IDLE;
+        engine->youtube.like_owner = (YoutubeLiteOwner) {0};
+        engine->youtube.account_state = BROWSER_YOUTUBE_FEED_IDLE;
     }
     clear_error(engine);
     return true;
@@ -301,7 +304,7 @@ bool browser_engine_set_youtube_topics(BrowserEngine *engine, bool enabled)
     engine->youtube.topics = enabled;
 
     /* This preference controls anonymous topics, not personalized work. */
-    if (engine->youtube.feed_job != NULL || engine->youtube.feed_pending_identity != 0
+    if (engine->youtube.feed_job != NULL || engine->youtube.feed_owner.login != 0
         || browser_engine_youtube_signin_pending(engine)
         || youtube_lite_session_signed_in(&engine->session)) return true;
     if (enabled) {
@@ -682,7 +685,7 @@ static bool browser_engine_youtube_account_command(BrowserEngine *engine,
         valid = valid && value != NULL && length == 1u && value[0] >= '1' && value[0] <= '4';
         engine->youtube.account_action = valid
             ? (YoutubeLiteAccountAction) (value[0] - '0') : YOUTUBE_LITE_ACTION_NONE;
-        engine->youtube.account_generation = engine->navigation.generation;
+        engine->youtube.account_page = engine->navigation.page.instance_id;
         if (valid) engine->youtube.account_job = youtube_lite_account_action_begin(
             &engine->budget, &engine->session, engine->youtube.account_action,
             target, video, engine->config.navigation_timeout_ms);
@@ -743,12 +746,14 @@ static bool browser_engine_youtube_signout_command(BrowserEngine *engine,
 
 static void browser_engine_youtube_sync_like_owner(BrowserEngine *engine)
 {
-    if (engine->youtube.like_generation != engine->navigation.generation
+    if (engine->youtube.like_page != engine->navigation.page.instance_id
         || (engine->youtube.like_state == BROWSER_YOUTUBE_FEED_CURRENT
-            && engine->youtube.like_identity != youtube_lite_session_login_identity(&engine->session))) {
-        engine->youtube.like_generation = engine->navigation.generation;
+            && !youtube_lite_owner_current(&engine->session, &engine->youtube.like_owner))) {
+        youtube_lite_feed_destroy(engine->youtube.like_job);
+        engine->youtube.like_job = NULL;
+        engine->youtube.like_page = engine->navigation.page.instance_id;
         engine->youtube.like_state = BROWSER_YOUTUBE_FEED_IDLE;
-        engine->youtube.like_identity = 0;
+        engine->youtube.like_owner = (YoutubeLiteOwner) {0};
     }
 }
 
@@ -795,17 +800,17 @@ static bool browser_engine_youtube_unlike_command(BrowserEngine *engine,
         engine, action, engine->youtube.unlike_node);
 }
 
-static void browser_engine_youtube_sync_topics_generation(BrowserEngine *engine)
+static void browser_engine_youtube_sync_topics_owner(BrowserEngine *engine)
 {
-    uint64_t generation = engine->navigation.generation;
-    if (engine->youtube.topics_generation == generation) return;
+    uint64_t generation = engine->navigation.page.instance_id;
+    if (engine->youtube.topics_page == generation) return;
     browser_engine_clear_youtube_work(engine);
-    engine->youtube.topics_generation = generation;
+    engine->youtube.topics_page = generation;
     engine->youtube.topics_attempted = false;
     engine->youtube.refresh_confirmed = false;
     engine->youtube.feed_state = BROWSER_YOUTUBE_FEED_IDLE;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
-    engine->youtube.browsing = (engine->youtube.browsing_generation == generation
+    engine->youtube.browsing = (engine->youtube.browsing_page == generation
                                 && engine->youtube.browsing)
         || (entry != NULL && entry->scroll_y > 0)
         || browser_engine_youtube_result_focused(engine);
@@ -816,7 +821,7 @@ static bool browser_engine_youtube_refresh_command(BrowserEngine *engine,
 {
     /* Refresh can be pressed before the first idle turn. Establish its page
        owner before arming it so generation setup will not discard it. */
-    browser_engine_youtube_sync_topics_generation(engine);
+    browser_engine_youtube_sync_topics_owner(engine);
     engine->youtube.refresh_confirmed = true;
     engine->youtube.header_attempts = 0;
     if (engine->youtube.feed_pending.html == NULL && engine->youtube.feed_job == NULL
@@ -831,7 +836,7 @@ typedef struct {
     /* The page route the control lives on; YOUTUBE_LITE_ROUTE_NONE: any. */
     YoutubeLiteRoute route;
     /* Only on a script-free native provider page whose controls were bound
-       in the current navigation generation. */
+       to the current committed document. */
     bool native_controls;
     bool (*run)(BrowserEngine *engine, ControllerAction *action);
 } BrowserEngineYoutubeCommand;
@@ -872,7 +877,7 @@ static bool browser_engine_youtube_activate(BrowserEngine *engine,
             && youtube_lite_route(engine->navigation.page.document_url) != command->route)
         || (command->native_controls
             && (engine->navigation.page.runtime != NULL
-                || engine->youtube.like_node_generation != engine->navigation.generation))
+                || engine->youtube.controls_page != engine->navigation.page.instance_id))
         || !navigation_url_is_same_document(&engine->navigation, action->url)
         || !command->run(engine, action)) return false;
     *finished = browser_engine_finish_input(engine, true);
@@ -936,8 +941,8 @@ static bool browser_engine_publish_youtube_home(BrowserEngine *engine,
     (void) browser_engine_bind_current_full_document(engine);
     /* This publication is the same feed operation, not a fresh navigation
        that should cancel its in-flight job or restart discovery. */
-    engine->youtube.topics_generation = engine->navigation.generation;
-    engine->youtube.browsing_generation = engine->navigation.generation;
+    engine->youtube.topics_page = engine->navigation.page.instance_id;
+    engine->youtube.browsing_page = engine->navigation.page.instance_id;
     navigation_set_scroll(&engine->navigation, scroll);
     /* Header controls may disappear; never pick an unrelated link by
        position. Surviving recommendation cards need no DOM id: their exact
@@ -984,12 +989,8 @@ static bool browser_engine_refresh_youtube_header(BrowserEngine *engine, bool *v
 static bool browser_engine_run_youtube_topics(BrowserEngine *engine,
                                              bool *visual_changed)
 {
-    if (browser_engine_navigation_pending(engine)
-        || !engine->navigation.page.loaded
-        || youtube_lite_route(engine->navigation.page.document_url)
-               != YOUTUBE_LITE_ROUTE_HOME
-        || engine->render.frames_rendered == 0) return false;
-    browser_engine_youtube_sync_topics_generation(engine);
+    if (engine->render.frames_rendered == 0) return false;
+    browser_engine_youtube_sync_topics_owner(engine);
     /* The page that asks before Sign out is not a feed. */
     if (youtube_lite_signout_confirmation(engine->navigation.page.document_url))
         return false;
@@ -1092,7 +1093,10 @@ static bool browser_engine_run_youtube_topics(BrowserEngine *engine,
                                                    &engine->youtube.feed_pending));
         if (engine->youtube.feed_job != NULL)
             engine->youtube.feed_build_outcome = received ? 2u : 3u;
-        if (received) engine->youtube.feed_pending_identity = authenticated_identity;
+        /* take_document checked the session. Keep the same binding while
+           the reader browses existing results before accepting a refresh. */
+        if (received && authenticated_identity)
+            engine->youtube.feed_owner = youtube_lite_owner(&engine->session);
 #ifndef __PSP__
         engine->youtube.history_metadata = youtube_lite_feed_history_metadata(engine->youtube.feed_job);
 #endif
@@ -1108,10 +1112,11 @@ static bool browser_engine_run_youtube_topics(BrowserEngine *engine,
         }
     }
     const NavigationEntry *current = navigation_current(&engine->navigation);
-    if (engine->youtube.feed_pending_identity != 0 && engine->youtube.feed_pending_identity
-        != youtube_lite_session_login_identity(&engine->session)) {
+    if (engine->youtube.feed_owner.login != 0
+        && !youtube_lite_owner_current(&engine->session, &engine->youtube.feed_owner)) {
         youtube_lite_document_destroy(&engine->youtube.feed_pending);
-        engine->youtube.feed_pending_identity = 0;
+        engine->youtube.feed_owner = (YoutubeLiteOwner) {0};
+        engine->youtube.refresh_confirmed = false;
         engine->youtube.feed_state = BROWSER_YOUTUBE_FEED_FAILED;
         engine->youtube.feed_publication_outcome = 3;
         engine->youtube.signin_feed.failure = YOUTUBE_FEED_FAILURE_SESSION_CHANGED;
@@ -1129,7 +1134,7 @@ static bool browser_engine_run_youtube_topics(BrowserEngine *engine,
         engine->youtube.feed_state = committed ? BROWSER_YOUTUBE_FEED_CURRENT : BROWSER_YOUTUBE_FEED_FAILED;
         if (committed && visual_changed != NULL) *visual_changed = true;
         youtube_lite_document_destroy(document);
-        engine->youtube.feed_pending_identity = 0;
+        engine->youtube.feed_owner = (YoutubeLiteOwner) {0};
         engine->youtube.refresh_confirmed = false;
     }
     if (browser_engine_youtube_status_paint(engine) && visual_changed != NULL)
@@ -1139,11 +1144,10 @@ static bool browser_engine_run_youtube_topics(BrowserEngine *engine,
 
 static bool browser_engine_run_youtube_account(BrowserEngine *engine, bool *visual_changed)
 {
-    if (browser_engine_navigation_pending(engine) || !engine->navigation.page.loaded
-        || youtube_lite_route(engine->navigation.page.document_url) == YOUTUBE_LITE_ROUTE_NONE)
-        return false;
-    if (engine->youtube.account_generation != engine->navigation.generation) {
-        engine->youtube.account_generation = engine->navigation.generation;
+    if (engine->youtube.account_page != engine->navigation.page.instance_id) {
+        youtube_lite_feed_destroy(engine->youtube.account_job);
+        engine->youtube.account_job = NULL;
+        engine->youtube.account_page = engine->navigation.page.instance_id;
         engine->youtube.account_state = BROWSER_YOUTUBE_FEED_IDLE;
     }
     bool working = engine->youtube.account_job != NULL;
@@ -1182,9 +1186,6 @@ static bool browser_engine_run_youtube_account(BrowserEngine *engine, bool *visu
 
 static bool browser_engine_run_youtube_like(BrowserEngine *engine, bool *visual_changed)
 {
-    if (browser_engine_navigation_pending(engine) || !engine->navigation.page.loaded
-        || youtube_lite_route(engine->navigation.page.document_url) != YOUTUBE_LITE_ROUTE_WATCH)
-        return false;
     browser_engine_youtube_sync_like_owner(engine);
     bool working = engine->youtube.like_job != NULL;
     if (working) {
@@ -1198,8 +1199,8 @@ static bool browser_engine_run_youtube_like(BrowserEngine *engine, bool *visual_
 #endif
             engine->youtube.like_state = status == YOUTUBE_LITE_LOAD_SUCCEEDED
                 ? BROWSER_YOUTUBE_FEED_CURRENT : BROWSER_YOUTUBE_FEED_FAILED;
-            engine->youtube.like_identity = status == YOUTUBE_LITE_LOAD_SUCCEEDED
-                ? youtube_lite_session_login_identity(&engine->session) : 0;
+            engine->youtube.like_owner = status == YOUTUBE_LITE_LOAD_SUCCEEDED
+                ? youtube_lite_owner(&engine->session) : (YoutubeLiteOwner) {0};
             youtube_lite_feed_destroy(engine->youtube.like_job);
             engine->youtube.like_job = NULL;
         }
@@ -1297,10 +1298,17 @@ static void browser_engine_youtube_recovery_started(BrowserEngine *engine,
 static bool browser_engine_youtube_idle_pumps(BrowserEngine *engine,
                                               bool *visual_changed)
 {
-    bool topics_work = browser_engine_run_youtube_topics(engine, visual_changed);
-    topics_work |= browser_engine_run_youtube_like(engine, visual_changed);
-    topics_work |= browser_engine_run_youtube_account(engine, visual_changed);
-    return topics_work;
+    if (browser_engine_navigation_pending(engine) || !engine->navigation.page.loaded)
+        return false;
+    YoutubeLiteRoute route = youtube_lite_route(engine->navigation.page.document_url);
+    if (route == YOUTUBE_LITE_ROUTE_NONE) return false;
+    uint64_t generation = engine->navigation.generation;
+    bool working = route == YOUTUBE_LITE_ROUTE_HOME
+        ? browser_engine_run_youtube_topics(engine, visual_changed)
+        : route == YOUTUBE_LITE_ROUTE_WATCH && browser_engine_run_youtube_like(engine, visual_changed);
+    if (generation == engine->navigation.generation && !browser_engine_navigation_pending(engine))
+        working |= browser_engine_run_youtube_account(engine, visual_changed);
+    return working;
 }
 
 /* Facade hooks: the only provider touches in the generic navigation, commit,

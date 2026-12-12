@@ -1,5 +1,5 @@
 #include "tilefinch/psp_basic_fallback.h"
-#include "tilefinch/psp_heavy_notice.h"
+#include "tilefinch/browser_heavy_notice.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/site_adapter.h"
@@ -27,30 +27,30 @@ static int test_decisions_per_setting(void)
         BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE,
         BROWSER_BASIC_VIEW_RECOVERY_DEFERRED
     };
-    static const PspBasicFallbackDecision automatic[] = {
-        PSP_BASIC_FALLBACK_KEEP_PAGE, PSP_BASIC_FALLBACK_SWITCH,
-        PSP_BASIC_FALLBACK_UNAVAILABLE, PSP_BASIC_FALLBACK_DEFER
+    static const BrowserBasicFallbackDecision automatic[] = {
+        BROWSER_BASIC_DECISION_KEEP_PAGE, BROWSER_BASIC_DECISION_SWITCH,
+        BROWSER_BASIC_DECISION_UNAVAILABLE, BROWSER_BASIC_DECISION_DEFER
     };
-    static const PspBasicFallbackDecision ask[] = {
-        PSP_BASIC_FALLBACK_KEEP_PAGE, PSP_BASIC_FALLBACK_ASK,
-        PSP_BASIC_FALLBACK_UNAVAILABLE, PSP_BASIC_FALLBACK_DEFER
+    static const BrowserBasicFallbackDecision ask[] = {
+        BROWSER_BASIC_DECISION_KEEP_PAGE, BROWSER_BASIC_DECISION_ASK,
+        BROWSER_BASIC_DECISION_UNAVAILABLE, BROWSER_BASIC_DECISION_DEFER
     };
     for (size_t i = 0; i < 4u; i++) {
-        CHECK(psp_basic_fallback_decide(
+        CHECK(browser_basic_fallback_decide(
                   BROWSER_BASIC_FALLBACK_AUTOMATIC, answers[i])
               == automatic[i]);
-        CHECK(psp_basic_fallback_decide(BROWSER_BASIC_FALLBACK_ASK,
+        CHECK(browser_basic_fallback_decide(BROWSER_BASIC_FALLBACK_ASK,
                                         answers[i]) == ask[i]);
-        CHECK(psp_basic_fallback_decide(BROWSER_BASIC_FALLBACK_OFF,
+        CHECK(browser_basic_fallback_decide(BROWSER_BASIC_FALLBACK_OFF,
                                         answers[i])
-              == PSP_BASIC_FALLBACK_KEEP_PAGE);
+              == BROWSER_BASIC_DECISION_KEEP_PAGE);
     }
     /* Off never prepares a tree; an explicit Reader request owns the slot. */
-    CHECK(psp_basic_fallback_consulted(
+    CHECK(browser_basic_fallback_consulted(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, false));
-    CHECK(psp_basic_fallback_consulted(BROWSER_BASIC_FALLBACK_ASK, false));
-    CHECK(!psp_basic_fallback_consulted(BROWSER_BASIC_FALLBACK_OFF, false));
-    CHECK(!psp_basic_fallback_consulted(
+    CHECK(browser_basic_fallback_consulted(BROWSER_BASIC_FALLBACK_ASK, false));
+    CHECK(!browser_basic_fallback_consulted(BROWSER_BASIC_FALLBACK_OFF, false));
+    CHECK(!browser_basic_fallback_consulted(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, true));
     return 0;
 }
@@ -64,20 +64,20 @@ static int test_post_commit_failure_recheck(void)
         BROWSER_BASIC_FALLBACK_AUTOMATIC, BROWSER_BASIC_FALLBACK_ASK
     };
     for (size_t i = 0; i < 2u; i++) {
-        CHECK(psp_basic_fallback_recheck(on[i], false, false, false, false,
+        CHECK(browser_basic_fallback_recheck(on[i], false, false, false, false,
                                          false));
-        CHECK(psp_basic_fallback_recheck(on[i], false, false, true, true,
+        CHECK(browser_basic_fallback_recheck(on[i], false, false, true, true,
                                          false));
-        CHECK(!psp_basic_fallback_recheck(on[i], false, false, true, false,
+        CHECK(!browser_basic_fallback_recheck(on[i], false, false, true, false,
                                           false));
-        CHECK(!psp_basic_fallback_recheck(on[i], false, false, false, true,
+        CHECK(!browser_basic_fallback_recheck(on[i], false, false, false, true,
                                           true));
-        CHECK(!psp_basic_fallback_recheck(on[i], true, false, false, true,
+        CHECK(!browser_basic_fallback_recheck(on[i], true, false, false, true,
                                           false));
-        CHECK(!psp_basic_fallback_recheck(on[i], false, true, false, true,
+        CHECK(!browser_basic_fallback_recheck(on[i], false, true, false, true,
                                           false));
     }
-    CHECK(!psp_basic_fallback_recheck(BROWSER_BASIC_FALLBACK_OFF, false,
+    CHECK(!browser_basic_fallback_recheck(BROWSER_BASIC_FALLBACK_OFF, false,
                                       false, false, true, false));
     return 0;
 }
@@ -105,11 +105,11 @@ static int test_recovery_choices(void)
     CHECK(psp_basic_fallback_failure_actions(
               BROWSER_BASIC_FALLBACK_OFF, true, false, true) == 0u);
     /* Only a document that arrived can be retried script-free. */
-    CHECK(psp_basic_fallback_navigation_reloadable(200, false));
-    CHECK(!psp_basic_fallback_navigation_reloadable(0, false));
-    CHECK(!psp_basic_fallback_navigation_reloadable(404, false));
-    CHECK(!psp_basic_fallback_navigation_reloadable(503, false));
-    CHECK(!psp_basic_fallback_navigation_reloadable(200, true));
+    CHECK(browser_basic_fallback_navigation_reloadable(200, false));
+    CHECK(!browser_basic_fallback_navigation_reloadable(0, false));
+    CHECK(!browser_basic_fallback_navigation_reloadable(404, false));
+    CHECK(!browser_basic_fallback_navigation_reloadable(503, false));
+    CHECK(!browser_basic_fallback_navigation_reloadable(200, true));
     return 0;
 }
 
@@ -162,71 +162,71 @@ static int test_heavy_notice_order(void)
     frames.waiting_scripts = 1;
     frames.waiting_bytes = 270018;
     frames.asks = true;
-    PspHeavyNoticeInput input = {.on_page = true};
-    CHECK(!psp_heavy_notice_done(&input));
-    CHECK(psp_heavy_notice_next(&input, &over, &frames)
-          == PSP_HEAVY_NOTICE_OVER);
+    BrowserHeavyNoticeInput input = {.on_page = true};
+    CHECK(!browser_heavy_notice_done(&input));
+    CHECK(browser_heavy_notice_next(&input, &over, &frames)
+          == BROWSER_HEAVY_NOTICE_OVER);
     input.offer_shown = true;
     /* The recovery sheet is up: nothing over it. */
     input.on_page = false;
-    CHECK(psp_heavy_notice_next(&input, &over, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_next(&input, &over, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
     input.on_page = true;
-    CHECK(!psp_heavy_notice_done(&input));
-    CHECK(psp_heavy_notice_next(&input, &over, &frames)
-          == PSP_HEAVY_NOTICE_FRAME_OFFER);
+    CHECK(!browser_heavy_notice_done(&input));
+    CHECK(browser_heavy_notice_next(&input, &over, &frames)
+          == BROWSER_HEAVY_NOTICE_FRAME_OFFER);
     input.frame_offer_shown = true;
-    CHECK(psp_heavy_notice_done(&input));
-    CHECK(psp_heavy_notice_next(&input, &over, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_done(&input));
+    CHECK(browser_heavy_notice_next(&input, &over, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
 
     /* A held page asks first; its frame waits for the page to show. */
     ScriptHeavyState shell = {0};
     shell.page_class = SCRIPT_HEAVY_CLASS_SHELL;
     shell.waiting = true;
     shell.waiting_scripts = 1;
-    PspHeavyNoticeInput fresh = {.on_page = true};
-    CHECK(psp_heavy_notice_next(&fresh, &shell, &frames)
-          == PSP_HEAVY_NOTICE_OFFER);
+    BrowserHeavyNoticeInput fresh = {.on_page = true};
+    CHECK(browser_heavy_notice_next(&fresh, &shell, &frames)
+          == BROWSER_HEAVY_NOTICE_OFFER);
     fresh.offer_shown = true;
     fresh.on_page = false;
     fresh.on_offer = true;
-    CHECK(psp_heavy_notice_next(&fresh, &shell, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_next(&fresh, &shell, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
     /* The frame offer open: a page turning OVER does not replace it. */
     ScriptHeavyState shell_over = shell;
     shell_over.page_class = SCRIPT_HEAVY_CLASS_OVER;
     fresh.offer_is_frames = true;
-    CHECK(psp_heavy_notice_next(&fresh, &shell_over, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_next(&fresh, &shell_over, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
     fresh.offer_is_frames = false;
-    CHECK(psp_heavy_notice_next(&fresh, &shell_over, &frames)
-          == PSP_HEAVY_NOTICE_OVER_REPLACES_OFFER);
+    CHECK(browser_heavy_notice_next(&fresh, &shell_over, &frames)
+          == BROWSER_HEAVY_NOTICE_OVER_REPLACES_OFFER);
     fresh.on_offer = false;
     fresh.on_page = true;
     shell.answered = true;
     shell.allowed = true;
     shell.waiting = false;
-    CHECK(psp_heavy_notice_next(&fresh, &shell, &frames)
-          == PSP_HEAVY_NOTICE_FRAME_OFFER);
+    CHECK(browser_heavy_notice_next(&fresh, &shell, &frames)
+          == BROWSER_HEAVY_NOTICE_FRAME_OFFER);
     /* The scripts-off offer stands first. */
     fresh.scripts_off_offer_open = true;
-    CHECK(psp_heavy_notice_next(&fresh, &shell, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_next(&fresh, &shell, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
     fresh.scripts_off_offer_open = false;
 
     /* Frames that do not ask (answered, or the page's policy is not Ask)
        are not offered, and an allowed site runs its page silently. */
     frames.asks = false;
-    CHECK(psp_heavy_notice_next(&fresh, &shell, &frames)
-          == PSP_HEAVY_NOTICE_NONE);
-    CHECK(psp_heavy_notice_next(&fresh, &shell, NULL)
-          == PSP_HEAVY_NOTICE_NONE);
-    PspHeavyNoticeInput allowed = {.on_page = true, .site_runs = true};
+    CHECK(browser_heavy_notice_next(&fresh, &shell, &frames)
+          == BROWSER_HEAVY_NOTICE_NONE);
+    CHECK(browser_heavy_notice_next(&fresh, &shell, NULL)
+          == BROWSER_HEAVY_NOTICE_NONE);
+    BrowserHeavyNoticeInput allowed = {.on_page = true, .site_runs = true};
     shell.answered = false;
     shell.waiting = true;
-    CHECK(psp_heavy_notice_next(&allowed, &shell, NULL)
-          == PSP_HEAVY_NOTICE_RUN_SILENTLY);
+    CHECK(browser_heavy_notice_next(&allowed, &shell, NULL)
+          == BROWSER_HEAVY_NOTICE_RUN_SILENTLY);
     return 0;
 }
 
@@ -242,10 +242,10 @@ int main(void)
     CHECK(test_post_commit_failure_recheck() == 0);
     CHECK(test_recovery_choices() == 0);
     CHECK(test_heavy_notice_order() == 0);
-    CHECK(psp_basic_fallback_boot_page_examined(true, false, false)
-          && !psp_basic_fallback_boot_page_examined(false, false, false)
-          && !psp_basic_fallback_boot_page_examined(true, true, false)
-          && !psp_basic_fallback_boot_page_examined(true, false, true));
+    CHECK(browser_basic_fallback_boot_page_examined(true, false, false)
+          && !browser_basic_fallback_boot_page_examined(false, false, false)
+          && !browser_basic_fallback_boot_page_examined(true, true, false)
+          && !browser_basic_fallback_boot_page_examined(true, false, true));
     puts("psp-basic-fallback-tests: ok");
     return EXIT_SUCCESS;
 }
