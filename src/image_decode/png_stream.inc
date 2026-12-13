@@ -403,7 +403,7 @@ static ImagePngStreamResult image_decode_png_stream(
                     memmove(rows, rows + used, filled - used);
                     filled -= used;
                     if (y < format->height
-                        && !tilefinch_platform_cooperate(
+                        && !image_decode_progress(
                                "image-png-decode", (size_t) y)) {
                         *interrupted = true;
                         goto done;

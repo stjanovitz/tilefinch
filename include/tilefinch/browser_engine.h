@@ -1,15 +1,26 @@
 #ifndef TILEFINCH_BROWSER_ENGINE_H
 #define TILEFINCH_BROWSER_ENGINE_H
 
+#include "tilefinch/runtime_types.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "tilefinch/budget.h"
+#include "tilefinch/turn.h"
+
+typedef TilefinchNavigationPhase BrowserNavigationPhase;
+#define BROWSER_NAVIGATION_PHASE_CONNECTING TILEFINCH_NAVIGATION_PHASE_CONNECTING
+#define BROWSER_NAVIGATION_PHASE_RECEIVING TILEFINCH_NAVIGATION_PHASE_RECEIVING
+#define BROWSER_NAVIGATION_PHASE_RUNNING_SCRIPTS TILEFINCH_NAVIGATION_PHASE_RUNNING_SCRIPTS
+#define BROWSER_NAVIGATION_PHASE_FINISHING TILEFINCH_NAVIGATION_PHASE_FINISHING
 #include "tilefinch/content_blocker.h"
+#include "tilefinch/page_outline.h"
+#include "tilefinch/page_selection.h"
 #include "tilefinch/controller.h"
 #include "tilefinch/diagnostics.h"
 #include "tilefinch/document_backing.h"
+#include "tilefinch/feed_view.h"
 #include "tilefinch/font.h"
 #include "tilefinch/navigation.h"
 #include "tilefinch/render.h"
@@ -43,51 +54,7 @@ _Static_assert(BROWSER_PSP_TLS_SESSION_STORE_RESERVE_BYTES
    (BrowserConfig.classic_bytecode_cache_limit) are in session.h, whose
    browser_session_init applies the same default. */
 
-/* The PSP application's page configuration: the defaults of its boot.cfg
-   (src/psp_boot_config.c) and the fixed limits it gives the engine
-   (browser_config_apply_psp_app_defaults). This is the one source of truth
-   for the PSP app, the host lab's `--psp-profile realistic` and the
-   embedder's BROWSER_PSP_MEMORY_REALISTIC, so a lab replay admits what the
-   device admits. Page and voice work share the whole 32 MiB envelope. */
-#define BROWSER_PSP_APP_MEMORY_LIMIT_MB 32u
-#define BROWSER_PSP_APP_SCRIPT_HEAP_MB 5u
-#define BROWSER_PSP_APP_INSTALLED_APP_HEAP_MB 9u
-/* QuickJS boot allowance above the heap, returned after the post-boot
-   collection (TILEFINCH_JS_BOOT_WINDOW_KB). */
-#define BROWSER_PSP_APP_SCRIPT_BOOT_WINDOW_KB 4096u
-/* Sanity ceilings on page source, not size policy: a script is admitted
-   when its compile working set fits the realm's heap and growth while the
-   presentation reserve stays free (include/tilefinch/script_admission.h).
-   boot.cfg's file_kb can move the per-script ceiling; the realm clamps it
-   at SCRIPT_REALM_MAXIMUM_FILE_BYTES (8 MiB). */
-#define BROWSER_PSP_APP_SCRIPT_TOTAL_MB 16u
-#define BROWSER_PSP_APP_SCRIPT_FILE_KB 4096u
-#define BROWSER_PSP_APP_SCRIPT_COUNT 256u
-#define BROWSER_PSP_APP_SCRIPT_TIMEOUT_MS 60000u
-#define BROWSER_PSP_APP_GC_GROWTH_PERCENT 150u
-#define BROWSER_PSP_APP_JS_ARRAY_CAP_KB 4096u
-#define BROWSER_PSP_APP_HISTORY_CAPACITY 4u
-/* Installed games can retain source plus a source-bound, one-launch
-   compiler accelerator; Treadline's 603 KiB cold working set fits. */
-#define BROWSER_PSP_APP_SESSION_CACHE_BYTES (640u * 1024u)
-/* The runaway-response guard, not a page-size policy (a watch page's HTML
-   can approach 2 MiB). */
-#define BROWSER_PSP_APP_DOCUMENT_BYTES (8u * 1024u * 1024u)
-/* A page navigation's whole deadline, and each script and subresource
-   request's. */
-#define BROWSER_PSP_APP_NAVIGATION_TIMEOUT_MS 30000L
-#define BROWSER_PSP_APP_NETWORK_TIMEOUT_MS 15000L
-/* Match the existing bounded document ledger, including late component
-   chunks. These are request/input ceilings; parse admission still reserves
-   layout headroom inside the unchanged shared page Budget. */
-#define BROWSER_PSP_APP_STYLESHEETS 32u
-#define BROWSER_PSP_APP_STYLESHEET_BYTES (3u * 1024u * 1024u)
-#define BROWSER_PSP_APP_STYLESHEET_FILE_BYTES (768u * 1024u)
-#define BROWSER_PSP_APP_IMAGES 24u
-#define BROWSER_PSP_APP_IMAGE_BYTES (1536u * 1024u)
-#define BROWSER_PSP_APP_IMAGE_FILE_BYTES (512u * 1024u)
-#define BROWSER_PSP_APP_DECODED_IMAGE_BYTES (3u * 1024u * 1024u)
-
+#include "tilefinch/device_defaults.h"
 /* STRICT is an engineering pressure profile (16 MiB page, 4 MiB heap, 1 MiB
    of script source); REALISTIC is the PSP app's own configuration
    (browser_config_apply_psp_app_defaults). */
@@ -303,13 +270,6 @@ typedef struct {
     uint64_t framebuffer_ready_us;
 } BrowserEngineCreationMetrics;
 
-typedef struct {
-    size_t font_staging_bytes;
-    size_t javascript_bytes;
-    size_t session_cache_bytes;
-    size_t render_cache_bytes;
-    size_t total_bytes;
-} BrowserOptionalMemoryReclaim;
 
 typedef enum {
     BROWSER_OPTIONAL_RECLAIM_FONT_STAGING = 0,
@@ -340,13 +300,12 @@ typedef bool (*BrowserBasicHistoryStyle)(BrowserEngine *, const char *, void *);
 void browser_engine_set_basic_history_style(
     BrowserEngine *engine, BrowserBasicHistoryStyle apply, void *opaque);
 
-typedef enum {
-    BROWSER_NAVIGATION_JOB_IDLE = 0,
-    BROWSER_NAVIGATION_JOB_PENDING,
-    BROWSER_NAVIGATION_JOB_SUCCEEDED,
-    BROWSER_NAVIGATION_JOB_FAILED,
-    BROWSER_NAVIGATION_JOB_CANCELLED
-} BrowserNavigationJobStatus;
+typedef TilefinchNavigation BrowserNavigationJobStatus;
+#define BROWSER_NAVIGATION_JOB_IDLE TILEFINCH_NAV_IDLE
+#define BROWSER_NAVIGATION_JOB_PENDING TILEFINCH_NAV_LOADING
+#define BROWSER_NAVIGATION_JOB_SUCCEEDED TILEFINCH_NAV_SUCCEEDED
+#define BROWSER_NAVIGATION_JOB_FAILED TILEFINCH_NAV_FAILED
+#define BROWSER_NAVIGATION_JOB_CANCELLED TILEFINCH_NAV_CANCELLED
 
 typedef struct {
     NavigationLoadQuota load;
@@ -416,33 +375,30 @@ typedef struct {
     uint64_t reading_hint_cleared_us;
     size_t transform_slices;
     size_t transform_quota_overruns;
-    /* See YoutubeLiteLoadMetrics: the largest transform slice in bytes. */
+    /* Largest native adapter transform slice in bytes. */
     size_t maximum_transform_slice_bytes;
     size_t irreducible_unit_overruns;
 } BrowserNavigationJobMetrics;
 
-typedef struct {
-    const uint16_t *pixels;
-    size_t pixel_count;
-    int scroll_y;
-    int maximum_scroll_y;
-    /* Where the preview's laid-out content ends; below it, and in tiles
-       not yet rasterized, the frame shows a checkerboard. */
-    int content_end_y;
-    /* The pending document's viewport height in CSS pixels. */
-    int viewport_height;
-    /* Every visible tile is rasterized. */
-    bool complete;
-    bool ready;
-    /* The reader's screen of the preview shows no text or decoded image
-       but the preview holds some further down, and the reader has not
-       paged since: a frontend may say that a page press reaches it. */
-    bool reading_hint;
-} BrowserProvisionalViewport;
+typedef TilefinchPreview BrowserProvisionalViewport;
 
 void browser_device_profile_psp3000(BrowserDeviceProfile *profile);
+/* Low-level base for custom devices. NULL keeps the historical PSP geometry
+   and conservative limits, not the shipping application's settings. */
 void browser_config_init(BrowserConfig *config,
                          const BrowserDeviceProfile *profile);
+/* Fresh, independent configurations. Supply fonts, platform services and
+   explicit overrides afterwards. No device probing or allocation here. */
+bool browser_config_init_psp(BrowserConfig *config, BrowserPspMemoryProfile profile);
+enum {
+    BROWSER_VIEW_DEFAULT_WIDTH = 800, BROWSER_VIEW_DEFAULT_HEIGHT = 480,
+    BROWSER_VIEW_MIN_MIB = 16, BROWSER_VIEW_DEFAULT_MIB = 32,
+    BROWSER_VIEW_MAX_MIB = 512, BROWSER_VIEW_DOCUMENT_BYTES = 2 * 1024 * 1024
+};
+bool browser_config_init_embedded(BrowserConfig *config, int width, int height,
+                                  size_t memory_bytes, bool javascript);
+bool browser_config_init_desktop(BrowserConfig *config, size_t memory_bytes);
+/* Unlike the initializers, these apply only the named limits in place. */
 bool browser_config_apply_psp_memory_profile(
     BrowserConfig *config, BrowserPspMemoryProfile profile);
 /* The BROWSER_PSP_APP_* configuration with the realistic execution policy.
@@ -471,12 +427,19 @@ bool browser_config_validate(const BrowserConfig *config,
  * BrowserEngine is heap-resident so its fixed control block never consumes a
  * PSP thread stack.  The content budget begins after that fixed control block
  * and accounts for the framebuffer, session, page, fonts, and render caches.
- * Lexbor's allocator installation is process-global, so only one active
- * BrowserEngine may exist. A second create fails until the first engine has
- * shut down; shutdown releases that process-global ownership.
+ * Only one allocation owner may be active. Ordinary creates are exclusive;
+ * cooperative SDK views explicitly opt into one shared owner.
  */
 BrowserEngine *browser_engine_create(const BrowserConfig *config,
                                      char *error, size_t error_capacity);
+#ifndef __PSP__
+bool browser_engine_resize_view(BrowserEngine *engine, int width, int height);
+/* Adapter-only. Up to two owner-thread engines with one long-lived Budget. */
+BrowserEngine *browser_engine_create_profiled(const BrowserConfig *config, Budget *shared,
+    BrowserSession *profile, char *error, size_t capacity);
+BrowserEngine *browser_engine_create_shared(const BrowserConfig *config, Budget *shared,
+                                            char *error, size_t capacity);
+#endif
 bool browser_engine_shutdown(BrowserEngine *engine);
 void browser_engine_destroy(BrowserEngine *engine);
 
@@ -498,7 +461,8 @@ bool browser_engine_last_tls_verification_failed(
     const BrowserEngine *engine);
 /* Why the last load failed, from typed facts (a transport timeout, the
    document over its byte limit, no response, a refused allocation), for a
-   frontend's headline; the engine's sentence stays in last_error. OK while
+   frontend's headline; the engine's sentence stays in last_error. Declining
+   draft loss returns CANCELLED rather than a transport failure. OK while
    none has failed since the last load began. */
 TilefinchDiagnosticCode browser_engine_navigation_failure_code(
     const BrowserEngine *engine);
@@ -519,20 +483,6 @@ bool browser_engine_content_blocker_metrics(
 bool browser_engine_content_blocker_set_paywall_scripts(
     BrowserEngine *engine, bool blocked);
 
-/* What a pending navigation is doing, for the frontend's loading status:
-   no response yet; the document arriving; the page's scripts running once
-   it has arrived (or while the parser waits on them after the last byte);
-   the rest of the load (building, laying out, committing). Over one load
-   it goes CONNECTING, RECEIVING, then RUNNING_SCRIPTS once a script has
-   run; a load whose first script runs after its last byte shows
-   FINISHING before RUNNING_SCRIPTS. It never goes back to an earlier
-   network phase. */
-typedef enum {
-    BROWSER_NAVIGATION_PHASE_CONNECTING = 0,
-    BROWSER_NAVIGATION_PHASE_RECEIVING,
-    BROWSER_NAVIGATION_PHASE_RUNNING_SCRIPTS,
-    BROWSER_NAVIGATION_PHASE_FINISHING
-} BrowserNavigationPhase;
 BrowserNavigationPhase browser_navigation_job_phase(
     const BrowserNavigationJobMetrics *metrics);
 
@@ -560,6 +510,14 @@ bool browser_engine_load_url_with_limits(
  * Each pump performs at most one fetch/parser slice or one transactional
  * finalization phase.
  */
+/* Preference applies only to new user navigations, never traversal,
+   submissions, script redirects, or explicit Original page. */
+void browser_engine_prefer_feed(BrowserEngine *engine, bool prefer);
+const FeedChoices *browser_engine_feed_choices(BrowserEngine *engine);
+bool browser_engine_feed_active(const BrowserEngine *engine);
+const char *browser_engine_feed_original(const BrowserEngine *engine);
+bool browser_engine_open_feed(BrowserEngine *engine, size_t selection,
+                              size_t maximum_bytes, long timeout_ms);
 bool browser_engine_begin_navigation_url(
     BrowserEngine *engine, const char *url, size_t maximum_bytes,
     long timeout_ms, bool record_history);
@@ -703,17 +661,11 @@ bool browser_engine_provisional_raster_step(BrowserEngine *engine);
    page. */
 bool browser_engine_provisional_focus_direction(
     BrowserEngine *engine, ControllerFocusDirection direction);
-typedef enum {
-    BROWSER_PREVIEW_ACTIVATION_NONE = 0,
-    /* Nothing was focused; the press focused the first visible item. */
-    BROWSER_PREVIEW_ACTIVATION_FOCUSED,
-    /* A web link: *action navigates there. The caller cancels the pending
-       navigation before executing it. */
-    BROWSER_PREVIEW_ACTIVATION_NAVIGATE,
-    /* A control or same-page link: focused, and activated once the page
-       commits (browser_engine_take_deferred_activation). */
-    BROWSER_PREVIEW_ACTIVATION_DEFERRED
-} BrowserPreviewActivation;
+typedef TilefinchPreviewAction BrowserPreviewActivation;
+#define BROWSER_PREVIEW_ACTIVATION_NONE TILEFINCH_PREVIEW_NONE
+#define BROWSER_PREVIEW_ACTIVATION_FOCUSED TILEFINCH_PREVIEW_FOCUSED
+#define BROWSER_PREVIEW_ACTIVATION_NAVIGATE TILEFINCH_PREVIEW_NAVIGATE
+#define BROWSER_PREVIEW_ACTIVATION_DEFERRED TILEFINCH_PREVIEW_DEFERRED
 /* Activate the focused preview item, or the one under a device point. */
 BrowserPreviewActivation browser_engine_provisional_activate(
     BrowserEngine *engine, bool at_point, int device_x, int device_y,
@@ -723,7 +675,15 @@ BrowserPreviewActivation browser_engine_provisional_activate(
    The frontend then activates the focused item. */
 bool browser_engine_take_deferred_activation(BrowserEngine *engine);
 bool browser_engine_history_move(BrowserEngine *engine, bool forward);
+/* Pick from the resident tab history, not persistent URL history. Recheck
+   the displayed snapshot before classifying the selected destination. */
+int browser_engine_history_pick(const BrowserEngine *engine, unsigned row,
+                                char *url, size_t capacity, bool *same_document);
+const PageOutline *browser_engine_tab_history(BrowserEngine *engine);
+bool browser_engine_begin_history_by(BrowserEngine *engine, int delta,
+                                      size_t maximum_bytes, long timeout_ms);
 /*
+ * Low-level cursor API. Prefer browser_engine_open_local_history below.
  * History steps for pages the frontend renders itself (native or generated
  * pages with no server). The step moves the history cursor one entry without
  * loading anything, cancelling idle work first like every other cursor move,
@@ -733,10 +693,31 @@ bool browser_engine_history_move(BrowserEngine *engine, bool forward);
  * text does not fit. When the frontend then cannot open the page it rolls
  * the step back; after opening it, it restores the entry's saved scroll.
  */
-typedef struct {
-    char url[NAVIGATION_URL_LIMIT];
-    char title[NAVIGATION_TITLE_LIMIT];
-} BrowserHistoryEntryText;
+typedef TilefinchEntryText BrowserHistoryEntryText;
+/* Synchronous local traversal. expected_url is the caller's classified
+   copy. The opener must not push history or start a new navigation. Return
+   false without publishing on failure. Generated HTML restores its own
+   document view; use restore_scroll for page-only openers, not overlays. */
+typedef enum {
+    BROWSER_HISTORY_UNAVAILABLE,
+    BROWSER_HISTORY_DECLINED,
+    BROWSER_HISTORY_OPEN_FAILED,
+    BROWSER_HISTORY_OPENED
+} BrowserHistoryOutcome;
+typedef bool (*BrowserHistoryOpen)(BrowserEngine *engine, const char *url,
+                                   const char *title, void *context);
+BrowserHistoryOutcome browser_engine_open_local_history(
+    BrowserEngine *engine, bool forward, const char *expected_url,
+    bool restore_scroll, BrowserHistoryOpen open, void *context);
+BrowserHistoryOutcome browser_engine_open_local_by(
+    BrowserEngine *engine, int delta, const char *expected_url,
+    bool restore_scroll, BrowserHistoryOpen open, void *context);
+BrowserHistoryOutcome browser_engine_open_history_html(
+    BrowserEngine *engine, bool forward, const char *expected_url,
+    const char *html, size_t length);
+BrowserHistoryOutcome browser_engine_open_history_html_by(
+    BrowserEngine *engine, int delta, const char *expected_url,
+    const char *html, size_t length);
 bool browser_engine_history_step(
     BrowserEngine *engine, bool forward, BrowserHistoryEntryText *text,
     int *scroll_y);
@@ -750,6 +731,12 @@ bool browser_engine_replace_history(
    arm its exact target's RAM-only controls before any candidate can commit.
    Clear by passing NULL when the transition finishes or rolls back. */
 bool browser_engine_capture_history_controls(BrowserEngine *engine);
+/* Deferred native departure: check before initiating any navigation.
+   A replacing operation (notably closing a tab) loses even short drafts.
+   The approval is scoped to the immediate, non-reentrant resume only. */
+bool browser_engine_draft_at_risk(BrowserEngine *engine,
+    const ControllerAction *link, int history_delta, bool replacing);
+void browser_engine_confirmed_departure(BrowserEngine *engine, bool confirmed);
 /* Explicit tab switch only: ask before leaving an unretainable draft.
    Background snapshots use capture_history_controls and never prompt. */
 bool browser_engine_prepare_tab_departure(BrowserEngine *engine);
@@ -812,6 +799,18 @@ bool browser_engine_embed_hop_take_unavailable(BrowserEngine *engine,
  * Device-space scroll and pointer coordinates use the configured framebuffer
  * dimensions. Activation returns a navigation/form action for policy-aware
  * callers to inspect before passing it to browser_engine_execute_action(). */
+struct BrowserTabs;
+bool browser_engine_capture_tab(const BrowserEngine *engine, struct BrowserTabs *tabs);
+struct BrowserTabs *browser_engine_create_tabs(BrowserEngine *engine);
+bool browser_engine_restore_tab_entries(BrowserEngine *engine,
+    NavigationHistoryRecord *records, size_t count, size_t current);
+bool browser_engine_focus_kind(const BrowserEngine *engine, ControllerFocusKind *out);
+size_t browser_engine_activation_count(const BrowserEngine *engine);
+bool browser_engine_rebind_focus(BrowserEngine *engine);
+bool browser_engine_background_pending(const BrowserEngine *engine);
+bool browser_engine_same_document(const BrowserEngine *engine, const char *url);
+bool browser_engine_bot_wall(const BrowserEngine *engine, NavigationBotWall *wall);
+bool browser_engine_viewport(const BrowserEngine *engine, ViewportContext *out);
 bool browser_engine_focus_move(BrowserEngine *engine, bool forward);
 bool browser_engine_focus_direction(BrowserEngine *engine,
                                     ControllerFocusDirection direction);
@@ -825,6 +824,31 @@ bool browser_engine_pointer_event(BrowserEngine *engine,
                                   bool *page_changed);
 bool browser_engine_pointer_commit_click(BrowserEngine *engine);
 bool browser_engine_focus_node(BrowserEngine *engine, lxb_dom_node_t *node);
+/* Snapshot borrowed until the next request or release. Jumps reject a
+   different document, presentation or heading instead of using stale pixels. */
+const PageOutline *browser_engine_page_outline(BrowserEngine *engine);
+const PageToolsView *browser_engine_page_tools(BrowserEngine *engine, bool feeds);
+ReadingPosition browser_engine_reading_position(const BrowserEngine *engine);
+bool browser_engine_resume_reading(BrowserEngine *engine, ReadingPosition saved);
+/* The native picker pauses page work. Stale indices fail closed. */
+bool browser_engine_selection_begin(BrowserEngine *, PageSelection *, int screen_x, int screen_y);
+bool browser_engine_selection_move(BrowserEngine *, PageSelection *, PageSelectionMove);
+bool browser_engine_selection_current(const BrowserEngine *, const PageSelection *);
+/* The modal can paint at a different Y without navigating or sending page
+   scroll events. Render the regular frame again after a preview. */
+bool browser_engine_selection_render(BrowserEngine *, const PageSelection *);
+void browser_engine_release_outline(BrowserEngine *engine);
+bool browser_engine_jump_to_heading(BrowserEngine *engine, unsigned index);
+bool browser_engine_outline_can_back(const BrowserEngine *engine);
+bool browser_engine_outline_back(BrowserEngine *engine);
+
+/* Policy is consulted on the owner thread. The caller owns context until
+   it unregisters the policy or the engine shuts down. */
+void browser_engine_set_image_policy(BrowserEngine *engine,
+    bool (*automatic)(const void *, const char *), const void *context);
+bool browser_engine_images_on_demand(const BrowserEngine *engine);
+bool browser_engine_load_page_images(BrowserEngine *engine);
+
 bool browser_engine_scroll_by(BrowserEngine *engine, int delta_y);
 bool browser_engine_scroll_settle(BrowserEngine *engine);
 LayoutCursor browser_engine_pointer_cursor(const BrowserEngine *engine);
@@ -884,7 +908,7 @@ bool browser_engine_completion_raster_step(BrowserEngine *engine,
 bool browser_engine_completion_frame_pending(const BrowserEngine *engine);
 bool browser_engine_scroll_to_edge(BrowserEngine *engine, bool bottom);
 
-#define BROWSER_FIND_QUERY_LIMIT 96u
+#define BROWSER_FIND_QUERY_LIMIT TILEFINCH_FIND_QUERY_LIMIT
 #define BROWSER_TEXT_ANCHOR_LIMIT 64u
 typedef struct {
     char query[BROWSER_FIND_QUERY_LIMIT + 1u];
@@ -929,6 +953,10 @@ bool browser_engine_text_input_info(
     const BrowserEngine *engine, ControllerTextInputInfo *info);
 /* controller_keyboard_done_submits for the page's focused field. */
 bool browser_engine_keyboard_done_submits(const BrowserEngine *engine);
+#ifndef __PSP__
+bool browser_engine_edit_text(BrowserEngine *, const char *value, size_t length,
+                              const char *data, size_t bytes, bool composition);
+#endif
 bool browser_engine_replace_text(BrowserEngine *engine, const char *utf8,
                                  size_t length);
 bool browser_engine_insert_text(BrowserEngine *engine, const char *utf8,
@@ -976,6 +1004,20 @@ bool browser_engine_take_script_navigation(BrowserEngine *engine,
    once that the loop guard kept the page (NAVIGATION_REFRESH_CHAIN_LIMIT). */
 NavigationRefreshTake browser_engine_take_refresh_navigation(
     BrowserEngine *engine, char *url, size_t capacity);
+/* Select one deferred action for immediate dispatch, in browser order.
+   Form data may borrow engine storage; consume it before reentering the
+   engine. A URL carries the one-shot attribution for begin_navigation_url.
+   Neither refresh notice starts a load. */
+typedef TilefinchDeferredKind BrowserDeferredKind;
+typedef TilefinchDeferred BrowserDeferredNavigation;
+#define BROWSER_DEFERRED_NONE TILEFINCH_DEFERRED_NONE
+#define BROWSER_DEFERRED_FORM TILEFINCH_DEFERRED_FORM
+#define BROWSER_DEFERRED_URL TILEFINCH_DEFERRED_URL
+#define BROWSER_DEFERRED_REFRESH_STOPPED TILEFINCH_DEFERRED_REFRESH_STOPPED
+#define BROWSER_DEFERRED_REFRESH_OFFERED TILEFINCH_DEFERRED_REFRESH_OFFERED
+BrowserDeferredKind browser_engine_take_deferred_navigation(
+    BrowserEngine *engine, BrowserDeferredNavigation *out);
+
 /* A user input event (a button press): restarts the refresh loop guard's
    count of unattended refresh navigations. Editing a form field also
    cancels the page's pending refresh (browser_engine_insert_text,
@@ -996,15 +1038,6 @@ void browser_engine_restore_script_navigation_attribution(
     BrowserEngine *engine, const BrowserScriptNavigationAttribution *attribution);
 bool browser_engine_activate(BrowserEngine *engine,
                              ControllerAction *action);
-/* Known search-row metadata for this exact Details action, before fetching.
-   Copies plain text only; confers no authority to play or change an account. */
-bool browser_engine_youtube_details_summary(BrowserEngine *engine,
-    const ControllerAction *action, char *title, size_t title_capacity,
-    char *channel, size_t channel_capacity);
-/* Resolve Play on the native Details preview against both the pending
-   destination and the still-displayed result. Never fires page handlers. */
-bool browser_engine_youtube_preview_play(BrowserEngine *engine, ControllerAction *out);
-
 /* Read the focused built-in provider's direct-media target without firing
  * page handlers or changing focus. This is intentionally narrower than an
  * activation preview: callers may use it for bounded speculation, while the
@@ -1019,6 +1052,10 @@ bool browser_engine_prepare_focused_provider_media_thumbnail(
 /* Page media is consumed by a platform player rather than by navigation.
    The facade keeps DOM/CSP ownership on the engine side and exposes only an
    already-resolved, bounded request plus state feedback. */
+long browser_engine_file_target(const BrowserEngine *engine);
+bool browser_engine_selected_file(BrowserEngine *engine, long handle,
+    const char *name, const char *mime, const void *data, size_t length);
+
 bool browser_engine_consume_media_request(
     BrowserEngine *engine, ScriptMediaRequest *request);
 bool browser_engine_update_media_state(
@@ -1083,45 +1120,6 @@ uint16_t browser_engine_glyph_script_mask(const BrowserEngine *engine);
    offer; NULL while no page is active. */
 const DocumentGlyphCensus *browser_engine_glyph_census(
     const BrowserEngine *engine);
-/* Choose the generated YouTube search-result density. This is an engine
-   preference, not a query parameter exposed by the provider page. */
-bool browser_engine_set_youtube_compact_results(
-    BrowserEngine *engine, bool compact);
-/* Optional provider discovery runs after the local search page's first paint. */
-bool browser_engine_set_youtube_topics(BrowserEngine *engine, bool enabled);
-/* The YouTube preferences in effect. A missing engine reports a new
-   engine's values. */
-bool browser_engine_youtube_compact_results(const BrowserEngine *engine);
-/* Shown by default; hidden, a channel page names no banner image, so none is
-   fetched or decoded. Applies to the next channel page load. */
-bool browser_engine_set_youtube_channel_banners(
-    BrowserEngine *engine, bool shown);
-bool browser_engine_youtube_channel_banners(const BrowserEngine *engine);
-bool browser_engine_set_youtube_channel_switching(BrowserEngine *engine, bool enabled);
-bool browser_engine_youtube_channel_switching(const BrowserEngine *engine);
-bool browser_engine_youtube_topics(const BrowserEngine *engine);
-typedef enum {
-    BROWSER_YOUTUBE_FEED_IDLE = 0,
-    BROWSER_YOUTUBE_FEED_LOADING,
-    BROWSER_YOUTUBE_FEED_READY,
-    BROWSER_YOUTUBE_FEED_CURRENT,
-    BROWSER_YOUTUBE_FEED_FAILED,
-    BROWSER_YOUTUBE_FEED_SIGN_IN_REQUIRED
-} BrowserYoutubeFeedState;
-BrowserYoutubeFeedState browser_engine_youtube_feed_state(const BrowserEngine *engine);
-BrowserYoutubeFeedState browser_engine_youtube_like_state(const BrowserEngine *engine);
-BrowserYoutubeFeedState browser_engine_youtube_account_state(const BrowserEngine *engine);
-/* Selected operation; authoritative only when state is CURRENT. */
-bool browser_engine_youtube_like_selected(const BrowserEngine *engine);
-#ifndef __PSP__
-struct YoutubeLiteRatingDiagnostics;
-struct YoutubeLiteAccountDiagnostics;
-unsigned browser_engine_youtube_history_metadata(const BrowserEngine *engine);
-bool browser_engine_youtube_rating_diagnostics(const BrowserEngine *engine,
-    struct YoutubeLiteRatingDiagnostics *result);
-bool browser_engine_youtube_account_diagnostics(const BrowserEngine *engine,
-    struct YoutubeLiteAccountDiagnostics *result);
-#endif
 bool browser_engine_render_frame(BrowserEngine *engine,
                                  const char *optional_ppm_path);
 bool browser_engine_canvas_materialize(BrowserEngine *engine);
@@ -1155,6 +1153,21 @@ BrowserRenderJobStatus browser_engine_render_frame_bounded(
  * just-completed compositor may have updated the engine-owned candidate.
  */
 BrowserRenderJobStatus browser_engine_render_frame_bounded_cancelable(
+    BrowserEngine *engine, uint64_t budget_us, size_t maximum_units,
+    const TilefinchCancellation *cancellation);
+/* A page can owe a frame before tile preparation starts. Coalesce visual
+   changes until one scheduled frame finishes. A pending navigation suspends
+   the incumbent; hiding the page discards its request. The frontend still
+   chooses when to paint and owns presentation of completed frames. */
+typedef TilefinchSchedule BrowserPaintState;
+#define BROWSER_PAINT_UNAVAILABLE TILEFINCH_SCHEDULE_UNAVAILABLE
+#define BROWSER_PAINT_CLEAN TILEFINCH_SCHEDULE_CLEAN
+#define BROWSER_PAINT_SUSPENDED TILEFINCH_SCHEDULE_SUSPENDED
+#define BROWSER_PAINT_RUNNABLE TILEFINCH_SCHEDULE_RUNNABLE
+BrowserPaintState browser_engine_schedule_page_paint(
+    BrowserEngine *engine, bool visible, bool changed);
+bool browser_engine_page_paint_pending(const BrowserEngine *engine);
+BrowserRenderJobStatus browser_engine_paint_scheduled_page(
     BrowserEngine *engine, uint64_t budget_us, size_t maximum_units,
     const TilefinchCancellation *cancellation);
 void browser_engine_cancel_render_job(BrowserEngine *engine);
@@ -1201,36 +1214,7 @@ bool browser_engine_bind_document_backing(BrowserEngine *engine,
 const DocumentBacking *browser_engine_document_backing(
     const BrowserEngine *engine);
 
-/*
- * Stable read-only frontend view. Strings and geometry are copied so a UI
- * never retains engine-owned pointers across a navigation commit.
- */
-typedef struct {
-    char url[NAVIGATION_URL_LIMIT];
-    char title[256];
-    bool secure;
-    bool can_go_back;
-    bool can_go_forward;
-    bool has_focus;
-    bool focus_has_authored_outline;
-    /* Explicit accessible name/title, never form contents or a DOM pointer. */
-    char focus_label[64];
-    uint32_t focus_serial;
-    bool loading;
-    bool basic_view;
-    int scroll_y;
-    int maximum_scroll_y;
-    int focus_x;
-    int focus_y;
-    int focus_width;
-    int focus_height;
-    long tls_verify_result;
-    bool tls_verify_result_available;
-    bool tls_verification_failed;
-    char tls_version[16];
-    char tls_peer_issuer[TILEFINCH_TLS_PEER_ISSUER_LIMIT];
-    uint64_t navigation_generation;
-} BrowserViewSnapshot;
+typedef TilefinchPageSnapshot BrowserViewSnapshot;
 
 bool browser_engine_view_snapshot(
     const BrowserEngine *engine, BrowserViewSnapshot *snapshot);
@@ -1289,6 +1273,39 @@ bool browser_engine_history_peek(
    without an active navigation session. */
 bool browser_engine_page_document_url(
     const BrowserEngine *engine, char *url, size_t url_capacity);
+/* A target is a comparison token, not a DOM or pixel pointer. A later
+   action must resolve it again. No active navigation exposes the old page. */
+typedef TilefinchTargetKind BrowserTargetKind;
+#define BROWSER_TARGET_PAGE TILEFINCH_PAGE
+#define BROWSER_TARGET_LINK TILEFINCH_LINK
+#define BROWSER_TARGET_IMAGE TILEFINCH_IMAGE
+#define BROWSER_TARGET_TEXT TILEFINCH_TEXT
+#define BROWSER_TARGET_FIELD TILEFINCH_FIELD
+typedef enum {
+    BROWSER_ACTION_SHARE = 1, BROWSER_ACTION_COPY = 2, BROWSER_ACTION_OPEN_TAB = 4,
+    BROWSER_ACTION_SAVE = 8, BROWSER_ACTION_BOOKMARK = 16
+} BrowserTargetAction;
+typedef TilefinchContextTarget BrowserPageTarget;
+typedef TilefinchImageGallery BrowserImageGallery;
+
+/* Inspect a non-image hold without moving focus or dispatching events. */
+bool browser_engine_context_target(const BrowserEngine *, bool pointing, int x, int y,
+                                   BrowserPageTarget *);
+bool browser_engine_link_label(const BrowserEngine *, const BrowserPageTarget *, PageHeading *);
+/* The image query uses device coordinates when pointing, otherwise focus.
+   Page and focused link queries need no coordinates. */
+bool browser_engine_target(const BrowserEngine *engine, BrowserTargetKind kind,
+    bool pointing, int x, int y, BrowserPageTarget *out);
+unsigned browser_engine_target_url(const BrowserEngine *engine,
+    const BrowserPageTarget *target, char *url, size_t capacity);
+
+/* Gallery and pixels are synchronous inspection views only. Rebuild after
+   any engine mutation. No DOM pointer is accepted back from the frontend. */
+bool browser_engine_image_gallery(const BrowserEngine *engine,
+    const BrowserPageTarget *selected, BrowserImageGallery *out);
+const ImageResource *browser_engine_gallery_preview(const BrowserEngine *engine,
+    const BrowserImageGallery *gallery, unsigned index, BrowserPageTarget *target);
+size_t browser_engine_image_headroom(const BrowserEngine *engine);
 /* Effective location of the committed page, including a same-document
    fragment. A pending navigation must not change it. */
 bool browser_engine_committed_location(
@@ -1390,6 +1407,16 @@ unsigned browser_engine_page_zoom(const BrowserEngine *engine);
 bool browser_engine_apply_presentation(
     BrowserEngine *engine, const char *css, size_t length,
     unsigned zoom_percent);
+
+/* Stage a navigation's sheet or reapply an existing presentation without
+   changing mode. These do not claim ownership of a Reader projection. */
+bool browser_engine_set_reading_style(BrowserEngine *engine,
+    const BrowserReadingStyle *style, bool relayout);
+/* Prepare and activate one projection. A rejected controller or stylesheet
+   keeps the incumbent presentation. Analysis reports any script reclamation
+   that already happened during bounded Basic extraction. */
+bool browser_engine_change_reading_mode(BrowserEngine *engine,
+    const BrowserReadingStyle *style, ReaderDocumentAnalysis *analysis);
 /* Builds the native Basic presentation without rebuilding author CSS.
    Requires that prepare_basic_view established this page's exact root. */
 bool browser_engine_apply_basic_presentation(
@@ -1436,14 +1463,7 @@ bool browser_engine_activate_basic_view(BrowserEngine *engine);
    recovery. A viewport background by itself is blank; text, images, controls,
    links, or any additional painted layer are useful output. */
 bool browser_engine_page_is_visually_blank(const BrowserEngine *engine);
-typedef enum {
-    BROWSER_BLANK_READER_RECOVERY_NONE = 0,
-    BROWSER_BLANK_READER_RECOVERY_AVAILABLE,
-    BROWSER_BLANK_READER_RECOVERY_UNAVAILABLE,
-    /* A live author task can still reveal the page. Frontends should keep
-       the committed raw page and retry after the next ordinary runtime turn. */
-    BROWSER_BLANK_READER_RECOVERY_DEFERRED
-} BrowserBlankReaderRecovery;
+
 /* Recover a committed author page only when its settled layout paints no
    useful content or controls, the engine recorded concrete author-script
    degradation, and the bounded Reader extractor produces a semantic tree.
@@ -1455,12 +1475,7 @@ typedef enum {
    returns DEFERRED before Reader analysis or DOM mutation. */
 BrowserBlankReaderRecovery browser_engine_prepare_blank_reader_recovery(
     BrowserEngine *engine, ReaderDocumentAnalysis *analysis);
-typedef enum {
-    BROWSER_BASIC_VIEW_RECOVERY_NONE = 0,
-    BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE,
-    BROWSER_BASIC_VIEW_RECOVERY_UNAVAILABLE,
-    BROWSER_BASIC_VIEW_RECOVERY_DEFERRED
-} BrowserBasicViewRecovery;
+
 /* Offer Basic after author work settles and current-page
    degradation is proven: either memory prevented script initialization, or
    the page is blank/has no positive-size actionable region. Surviving header
@@ -1519,6 +1534,18 @@ void browser_engine_set_reader_candidate_mode(BrowserEngine *engine,
                                               bool enabled);
 bool browser_engine_reader_analysis(
     const BrowserEngine *engine, ReaderDocumentAnalysis *analysis);
+/* Temporarily move, never duplicate, an extracted page's private sheet
+   while its replacement loads. Finish even on rejection or cancellation. */
+typedef struct {
+    uint64_t document;
+    char *css;
+    size_t length;
+    unsigned zoom;
+} BrowserSuspendedStyle;
+bool browser_engine_reader_view_active(const BrowserEngine *engine);
+void browser_engine_suspend_style(BrowserEngine *engine, BrowserSuspendedStyle *saved,
+                                  unsigned normal_zoom);
+void browser_engine_finish_style(BrowserEngine *engine, BrowserSuspendedStyle *saved);
 bool browser_engine_basic_view_active(const BrowserEngine *engine);
 
 /*
@@ -1556,33 +1583,6 @@ const TileCache *browser_engine_render_metrics_view(
  */
 Budget *browser_engine_budget(BrowserEngine *engine);
 BrowserSession *browser_engine_session(BrowserEngine *engine);
-enum {
-    BROWSER_YOUTUBE_LOGIN_VERIFIED = 1u,
-    BROWSER_YOUTUBE_LOGIN_SIGNED_OUT = 2u,
-    BROWSER_YOUTUBE_LOGIN_FAILED = 4u,
-    BROWSER_YOUTUBE_LOGIN_RECOVERING = 8u,
-    BROWSER_YOUTUBE_LOGIN_STARTED = 16u,
-    BROWSER_YOUTUBE_LOGIN_REJECTED = 32u,
-    BROWSER_YOUTUBE_LOGIN_REFUSED = 64u
-};
-/* Native receipt after personalized API authentication, not DOM markers.
-   SIGNED_OUT also reports the provider rejecting the jar's account outside a
-   sign-in attempt, with REJECTED: either way a saved login for it must go,
-   and REJECTED says the user did not ask for it. REFUSED reports Google's
-   sign-in rejection page committing (site_identity_accounts_refusal): Google
-   will not sign this browser in, so the frontend says so once per landing. */
-unsigned browser_engine_take_youtube_login_events(BrowserEngine *engine);
-bool browser_engine_youtube_login_verified(const BrowserEngine *);
-/* Native consent binding only. Never export or log this opaque identity. */
-uint64_t browser_engine_youtube_login_identity(const BrowserEngine *);
-/* Explicit native continuation; never submits account fields or repeats a
-   single-use handoff. The caller navigates to the fixed provider destination. */
-bool browser_engine_youtube_signin_continue_available(const BrowserEngine *);
-const char *browser_engine_youtube_signin_continue_target(const BrowserEngine *);
-/* Session-only opt-in: no files, URLs, identifiers or arbitrary text. Off
-   clears the bounded report. The formatter accepts no author strings. */
-void browser_engine_set_youtube_signin_diagnostics(BrowserEngine *, bool enabled);
-bool browser_engine_youtube_signin_report(const BrowserEngine *, char *, size_t);
 const BrowserSession *browser_engine_session_view(const BrowserEngine *engine);
 
 /* Transitional mutable accessors retained for tests and unmigrated tools. */
@@ -1590,6 +1590,7 @@ NavigationSession *browser_engine_navigation(BrowserEngine *engine);
 BrowserController *browser_engine_controller(BrowserEngine *engine);
 /* One-shot native offer after a response interrupted document navigation.
    No file is saved by navigation itself. New navigation clears an old offer. */
+const char *browser_engine_download_offer(const BrowserEngine *engine);
 bool browser_engine_take_download_offer(BrowserEngine *engine,
     char *url, size_t url_capacity, char *filename, size_t filename_capacity);
 /* One-shot: a navigation answered MPEG audio (audio/mpeg), so its body was

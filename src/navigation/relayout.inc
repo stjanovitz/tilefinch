@@ -504,10 +504,7 @@ static void navigation_log_prepare_phases(
    job that has not finished rolls the table back to the job's last commit. */
 static void navigation_deferred_image_job_release(NavigationSession *session)
 {
-    images_priority_load_commit_progress(session->page.deferred_image_job);
-    images_priority_load_destroy(session->page.deferred_image_job);
-    session->page.deferred_image_job = NULL;
-    session->page.deferred_image_batch_count = 0;
+    navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
     session->page.deferred_image_publication_age = 0;
 }
 
@@ -2545,7 +2542,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
         rebuild_free = budget_remaining(session->budget);
     }
     if (session->reclaim_optional != NULL && rebuild_free < rebuild_reserve)
-        session->reclaim_optional(session->reclaim_optional_opaque);
+        session->reclaim_optional(session->reclaim_optional_opaque, false);
     int old_height = session->page.layout.height;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Full rebuild steps (fast relayouts print tilefinch-relayout-phases). */
@@ -2608,9 +2605,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
         /* The job borrows this image table. Retire it before a full
            resource rebuild replaces the table; the pending targets remain
            weak and will be re-admitted against the rebuilt stylesheet. */
-        images_priority_load_destroy(session->page.deferred_image_job);
-        session->page.deferred_image_job = NULL;
-        session->page.deferred_image_batch_count = 0;
+        navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
         session->page.deferred_image_publication_age = 0;
         lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
         size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
@@ -3513,6 +3508,7 @@ struct NavigationUserCssTransaction {
     bool previous_style_rebuild_required;
     bool previous_damage_valid;
     bool previous_basic_presentation;
+    bool previous_scripted;
     bool retains_author_resources;
     bool active;
 };
@@ -3741,6 +3737,7 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     transaction->previous_layout_provisional = session->page.layout_provisional;
     transaction->history_band = history_band;
     transaction->previous_basic_presentation = session->page.basic_presentation;
+    transaction->previous_scripted = session->page.runtime != NULL;
     transaction->anchored_scroll = anchored_scroll;
     transaction->previous_style_rebuild_required =
         session->style_rebuild_required;
@@ -3787,7 +3784,8 @@ NavigationUserCssTransaction *navigation_apply_user_css_begin(
 static bool navigation_viewport_scale_equal(const ViewportContext *a,
                                             const ViewportContext *b)
 {
-    return a->css_width == b->css_width && a->css_height == b->css_height
+    return a->device_width == b->device_width && a->device_height == b->device_height
+        && a->css_width == b->css_width && a->css_height == b->css_height
         && a->scale_numerator == b->scale_numerator
         && a->scale_denominator == b->scale_denominator;
 }
@@ -3815,6 +3813,20 @@ static NavigationUserCssTransaction *navigation_apply_zoomed_presentation_begin(
         session, css, length, !same_css, same ? NULL : &next, zoom_percent,
         mode);
 }
+
+#ifndef __PSP__
+NavigationUserCssTransaction *navigation_resize_begin(
+    NavigationSession *session, int width, int height)
+{
+    ViewportContext next;
+    if (!session->page.loaded || session->page.basic_presentation ||
+        !navigation_resolve_page_viewport(session, &session->page.document,
+            width, height, navigation_page_zoom(session), &next)) return NULL;
+    return navigation_apply_presentation_css_begin(session, session->user_css,
+        session->user_css_length, false, &next, navigation_page_zoom(session),
+        NAVIGATION_PRESENTATION_AUTHOR);
+}
+#endif
 
 NavigationUserCssTransaction *navigation_apply_presentation_begin(
     NavigationSession *session, const char *css, size_t length,
@@ -3884,7 +3896,9 @@ void navigation_apply_user_css_commit(
         /* The old author sheet is discarded by a successful Basic switch.
            Lend it to the existing single-entry cache instead, so a later
            Back can reuse it only after checking the fresh source inputs. */
-        if (session->page.runtime == NULL)
+        /* Activation can retire scripts immediately before commit. That
+           must not make a formerly scripted sheet eligible for reuse. */
+        if (!transaction->previous_scripted && session->page.runtime == NULL)
             navigation_compiled_stylesheet_cache_store_sheet(
                 session, &session->page, &transaction->previous_stylesheet);
         session->page.compiled_stylesheet_cacheable = false;

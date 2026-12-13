@@ -7,7 +7,7 @@
 
 #include "tilefinch/psp_media_presentation_gate.h"
 #include "tilefinch/psp_media_scrub.h"
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/cancellation.h"
 #include "tilefinch/content_security_policy.h"
@@ -18,16 +18,15 @@
 #include "tilefinch/media_file.h"
 #include "tilefinch/media_http.h"
 #include "tilefinch/media_mp4.h"
-#include "tilefinch/navigation.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/psp_media_present.h"
 #include "tilefinch/psp_media_hls.h"
 #include "tilefinch/psp_media_state.h"
 #include "tilefinch/psp_swdec_component.h"
 #include "tilefinch/psp_ui.h"
-#include "tilefinch/session.h"
+#include "tilefinch/youtube_adapter.h"
 #include "tilefinch/youtube_resolver.h"
-#include "tilefinch/youtube_subtitles.h"
+#include "tilefinch/webvtt.h"
 #include "tilefinch/youtube_playlist.h"
 
 typedef enum {
@@ -74,7 +73,7 @@ typedef struct {
         const char *url, long http_status, int native_result);
     const TilefinchInstallPaths *install_paths;
     /* Optional: when allocation refuses a software-decoder or HLS source
-       open, take the page's next memory step (browser_engine_make_media_room)
+       open, take the page's next memory step (tilefinch_media_make_room)
        and say
        whether one was taken, so the open is tried again. `*stage` starts
        at 0 for each open. */
@@ -95,8 +94,8 @@ typedef struct {
 
 typedef struct {
     Budget *budget;
-    BrowserSession *session;
-    BrowserProfile *profile;
+    TilefinchMediaAccess *access;
+    TilefinchSettings *profile;
     const char *profile_path;
     MediaHttpRange *range;
     MediaHttpRange *audio_range;
@@ -114,16 +113,17 @@ typedef struct {
     YoutubeStream stream;
     YoutubeTrackPreferences track_preferences;
     YoutubeCaptionCatalog *caption_catalog;
-    YoutubeSubtitleDocument *subtitles;
-    YoutubeSubtitleBuilder *subtitle_builder;
+    WebVttDocument *subtitles;
+    WebVttBuilder *subtitle_builder;
     uint64_t subtitle_request_id;
+    struct PageCaptions *page_captions;
     size_t subtitle_received_bytes;
     size_t subtitle_cue_cursor;
     const char *subtitle_shown_source;
     /* Scripts in the captions shown so far, which the page may not use. */
     uint16_t caption_glyph_scripts;
     bool subtitle_request_attempted;
-    YoutubeSubtitleRetry subtitle_extension_retry;
+    WebVttRetry subtitle_extension_retry;
     /* The initial resolver retains URLs only for the six presented tracks.
        A side resolver is a fail-soft fallback for a missing/expired catalog;
        it never owns or replaces the live A/V pipeline. */
@@ -319,7 +319,7 @@ typedef struct {
     FetchScheduler *page_media_probe_scheduler;
     uint64_t page_media_probe_request;
     uint64_t page_media_report_us;
-    char page_document_url[NAVIGATION_URL_LIMIT];
+    char page_document_url[TILEFINCH_URL_CAPACITY];
     /* The opening document's enforced CSP. Playback may outlive the page
        wrapper, and every redirect hop of a page media request is checked
        against media-src, so the session keeps one budget-owned copy. It is
@@ -480,7 +480,7 @@ typedef struct {
     uint64_t resume_output_us;
     bool resume_output_observed;
     bool resume_output_blocked;
-    char source[NAVIGATION_URL_LIMIT];
+    char source[TILEFINCH_URL_CAPACITY];
     char offline_video_path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     char offline_audio_path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     PspMediaJobPhase job_phase;
@@ -574,8 +574,8 @@ void psp_media_validation_set_full_audio_window(bool enabled);
 #endif
 
 void psp_media_init(
-    PspMediaSession *media, Budget *budget, BrowserSession *session,
-    BrowserProfile *profile, const char *profile_path,
+    PspMediaSession *media, TilefinchMediaAccess *access,
+    TilefinchSettings *profile, const char *profile_path,
     const FontFace *title_font, const PspMediaSessionPlatform *platform);
 void psp_media_pipeline_destroy(PspMediaSession *media);
 bool psp_media_backend_stats_snapshot(
@@ -640,11 +640,10 @@ bool psp_media_open_page_source(
     TilefinchCredentialsMode credentials,
     const TilefinchContentSecurityPolicy *content_security_policy,
     bool autoplay, bool reload_source);
-/* Names page media opened just now: the element's title attribute or, when
-   it has none, the page's title. Either may be NULL. */
-void psp_media_set_page_media_label(PspMediaSession *media,
-                                    const char *element_title,
-                                    const char *page_title);
+/* Snapshot the video element's tracks and label before a codec open can
+   reclaim scripts. Neither the engine nor the DOM node is retained. */
+void psp_media_set_page_metadata(PspMediaSession *media,
+    const char *element_title, const char *page_title);
 bool psp_media_open_page_audio(
     PspMediaSession *media, const char *source_url,
     const char *document_url, uint64_t generation,

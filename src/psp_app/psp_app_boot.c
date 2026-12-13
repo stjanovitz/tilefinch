@@ -52,25 +52,6 @@ static TILEFINCH_COLD_PATH void psp_storage_paths_init(
         storage->youtube_login, sizeof(storage->youtube_login));
 }
 
-/* The optional persistent module bytecode tier (off unless boot.cfg names
-   a directory). Kept out of main, whose size is an instruction-cache
-   ratchet. */
-__attribute__((noinline, cold))
-static void psp_apply_module_cache_config(const PspBootConfig *config,
-                                          BrowserConfig *engine_config)
-{
-    if (config->module_cache_dir[0] == '\0') return;
-    snprintf(engine_config->script_cache_dir,
-             sizeof(engine_config->script_cache_dir), "%s",
-             config->module_cache_dir);
-    engine_config->script_cache_write = config->module_cache_write == 1;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-script-cache: configured source=boot.cfg dir=%s "
-           "write=%d\n", engine_config->script_cache_dir,
-           engine_config->script_cache_write ? 1 : 0);
-#endif
-}
-
 /* Env-driven engine knobs (newlib setenv works in-process). Kept out of
    main, whose size is an instruction-cache ratchet. */
 __attribute__((noinline, cold))
@@ -306,7 +287,7 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_load_config(
 }
 
 TILEFINCH_COLD_PATH PspStartupFailure psp_boot_configure_engine(
-    PspProcessResources *process, BrowserConfig **engine_config_out)
+    PspProcessResources *process, TilefinchDeviceSetup **engine_config_out)
 {
     if (strcmp(process->config.trace, "none") == 0) {
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
@@ -390,59 +371,6 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_configure_engine(
 
     psp_log_set_phase(PSP_LOG_PHASE_ENGINE);
     psp_log_checkpoint("engine-config-begin");
-    BrowserDeviceProfile device_profile;
-    browser_device_profile_psp3000(&device_profile);
-    BrowserConfig *engine_config = calloc(1, sizeof(*engine_config));
-    if (engine_config == NULL) {
-        printf("tilefinch-psp-script: config allocation failed\n");
-        return psp_startup_failure(
-            "Browser configuration allocation failed",
-            "STARTUP FAILED: LOW MEMORY");
-    }
-    browser_config_init(engine_config, &device_profile);
-    /* The shared PSP app profile (also the lab's --psp-profile realistic);
-       boot.cfg values, whose defaults are the same constants, follow. */
-    (void) browser_config_apply_psp_app_defaults(engine_config);
-    engine_config->memory_limit = (size_t) process->config.limit_mb * MIB;
-    psp_apply_module_cache_config(&process->config, engine_config);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* Same native audio slots as shipping unless boot.cfg explicitly selects
-       the JS Web Audio reference for an A/B run. */
-    if (process->config.validation_game_audio_reference == 1)
-        engine_config->javascript.game_audio_internal_slots = false;
-#endif
-    engine_config->javascript.heap_limit = (size_t) process->config.heap_mb * MIB;
-    /* Installed apps get at least the ordinary heap. */
-    engine_config->javascript.installed_app_heap_limit =
-        (size_t) (process->config.app_heap_mb > process->config.heap_mb
-                      ? process->config.app_heap_mb
-                      : process->config.heap_mb) * MIB;
-    engine_config->javascript.runtime_timeout_ms =
-        (unsigned long) process->config.script_timeout_ms;
-    ScriptExecutionProfile execution_profile = SCRIPT_EXECUTION_PROFILE_LAB;
-    if (strcmp(process->config.profile, "strict") == 0) {
-        execution_profile = SCRIPT_EXECUTION_PROFILE_PSP_STRICT;
-    } else if (strcmp(process->config.profile, "realistic") == 0) {
-        execution_profile = SCRIPT_EXECUTION_PROFILE_PSP_REALISTIC;
-    }
-    size_t configured_script_file_bytes =
-        (size_t) process->config.file_kb * KIB;
-    if (!browser_config_apply_script_limits(
-            engine_config, execution_profile,
-            (size_t) process->config.count,
-            (size_t) process->config.total_mb * MIB,
-            configured_script_file_bytes)) {
-        printf("tilefinch-psp-script: execution policy failed\n");
-        return psp_startup_failure(
-            "JavaScript execution policy is unavailable",
-            "STARTUP FAILED: BROWSER POLICY");
-    }
-    if (engine_config->javascript.maximum_file_bytes
-            != configured_script_file_bytes) {
-        printf("tilefinch-psp-script: script-file-limit clamped=%zu/%zuB\n",
-               engine_config->javascript.maximum_file_bytes,
-               configured_script_file_bytes);
-    }
 
     char sans[300], serif[300], sans_italic[300], sans_bold[300];
     char serif_bold[300], metric_sans[300], metric_sans_bold[300];
@@ -465,20 +393,39 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_configure_engine(
     tilefinch_install_program_path(
         &process->install_paths, "fonts/TilefinchSans-Bold.ttf",
         metric_sans_bold, sizeof(metric_sans_bold));
-    if (!browser_config_set_font_paths(engine_config, sans, serif,
-                                       sans_italic, sans_bold, serif_bold,
-                                       metric_sans, metric_sans_bold,
-                                       1536 * KIB)) {
-        printf("tilefinch-psp-script: font configuration failed\n");
-        return psp_startup_failure(
-            "Font configuration failed",
-            "STARTUP FAILED: INSTALL FILES");
-    }
-    /* Native HOME uses the embedded chrome fallback. Page fonts are loaded
-       after its first frame, one bounded file at a time while association is
-       otherwise waiting on firmware. */
-    browser_config_set_staged_font_loading(engine_config, true);
-    *engine_config_out = engine_config;
+    const PspBootConfig *cfg = &process->config;
+    TilefinchDeviceOptions options = {
+        .policy = strcmp(cfg->profile, "strict") == 0 ? TILEFINCH_DEVICE_STRICT
+            : strcmp(cfg->profile, "realistic") == 0 ? TILEFINCH_DEVICE_REALISTIC
+            : TILEFINCH_DEVICE_LAB,
+        .memory_bytes = (size_t)cfg->limit_mb * MIB,
+        .heap_bytes = (size_t)cfg->heap_mb * MIB,
+        .app_heap_bytes = (size_t)cfg->app_heap_mb * MIB,
+        .scripts = (size_t)cfg->count,
+        .script_bytes = (size_t)cfg->total_mb * MIB,
+        .script_file_bytes = (size_t)cfg->file_kb * KIB,
+        .script_timeout_ms = (unsigned long)cfg->script_timeout_ms,
+        .cache_directory = cfg->module_cache_dir, .write_cache = cfg->module_cache_write == 1,
+        .sans = sans, .serif = serif, .italic = sans_italic, .bold = sans_bold,
+        .serif_bold = serif_bold, .metric = metric_sans, .metric_bold = metric_sans_bold
+    };
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    options.reference_audio = cfg->validation_game_audio_reference == 1;
+    if (*options.cache_directory)
+        printf("tilefinch-script-cache: configured source=boot.cfg dir=%s write=%d\n",
+               options.cache_directory, options.write_cache ? 1 : 0);
+#endif
+    size_t file_limit;
+    TilefinchSetupStatus result = tilefinch_prepare_device(&options, engine_config_out, &file_limit);
+    if (result == TILEFINCH_SETUP_MEMORY)
+        return psp_startup_failure("Browser configuration allocation failed", "STARTUP FAILED: LOW MEMORY");
+    if (result == TILEFINCH_SETUP_FONTS)
+        return psp_startup_failure("Font configuration failed", "STARTUP FAILED: INSTALL FILES");
+    if (result != TILEFINCH_SETUP_OK)
+        return psp_startup_failure("JavaScript execution policy is unavailable", "STARTUP FAILED: BROWSER POLICY");
+    if (file_limit != options.script_file_bytes)
+        printf("tilefinch-psp-script: script-file-limit clamped=%zu/%zuB\n",
+               file_limit, options.script_file_bytes);
     return psp_startup_failure(NULL, NULL);
 }
 
@@ -490,16 +437,16 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
        that one face before the first HOME frame so the visible UI never
        switches from bitmap fallback to scalable glyphs. Metric sans and all
        optional faces remain staged behind interaction/network work. */
-    if (!browser_engine_prepare_native_home_font(browser->engine)) {
+    if (!tilefinch_view_prepare_fonts(browser->view, TILEFINCH_FONT_HOME, NULL)) {
         printf("tilefinch-fonts: native-home face unavailable; "
                "using stable fallback\n");
     }
     psp_presentation_init(&process->presentation);
-    psp_presentation_bind_chrome_fonts(&process->presentation, browser->engine);
+    psp_presentation_bind_chrome_fonts(&process->presentation, browser->view);
     /* The client snapshots carry bounded manifest tables and would enlarge
        main's already-large stack frame enough to pessimize every frame-local
        access on Allegrex. The browser has exactly one optional-component
-       session, so give that singleton static storage instead. */
+       engine, so give that singleton static storage instead. */
     static PspVoiceComponentSession voice_component;
     browser->voice_component_session = &voice_component;
     static PspGlyphComponentSession glyph_component;
@@ -511,43 +458,45 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
        active only with the owned live-network transport; profile policy is
        applied below before the first network request. */
     (void) fetch_set_tls_session_store_path(process->storage.tls_sessions);
-    browser->profile = browser_profile_create(browser->budget);
+    browser->profile = tilefinch_view_open_profile(browser->view, NULL)
+        ? tilefinch_view_settings(browser->view) : NULL;
     if (browser->profile == NULL) {
         printf("tilefinch-profile: allocation failed\n");
         return psp_startup_failure(
             "Profile allocation failed",
             "STARTUP FAILED: LOW MEMORY");
     }
-    if (browser_profile_load_without_content_blocker_sites(
+    if (tilefinch_settings_load_without_content_blocker_sites(
             browser->profile, process->storage.profile))
         printf("tilefinch-profile: loaded\n");
-    (void) psp_web_font_setting_boot(browser->profile, browser->engine);
+    (void) tilefinch_view_use_image_preferences(browser->view);
+    (void) psp_web_font_setting_boot(browser->profile, browser->view);
     (void) psp_failure_report_configure(
-        browser_profile_save_diagnostic_reports(browser->profile), false);
+        tilefinch_settings_save_diagnostic_reports(browser->profile), false);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Automated device runs must never enter Sony's modal OSK: it outlives a
        stopped test process on some firmware and poisons the next PSPLink
        launch. This is an in-memory harness override; shipping profiles and
        the profile file on host0 remain unchanged. */
     if (process->config.input_script[0] != '\0') {
-        browser_profile_set_text_entry_mode(
+        tilefinch_settings_set_text_entry_mode(
             browser->profile, BROWSER_TEXT_ENTRY_DANZEFF);
         printf("tilefinch-input-script: text-entry=danzeff\n");
     }
 #endif
     bool tls_session_persistence =
-        browser_profile_tls_session_persistence(browser->profile);
+        tilefinch_settings_tls_session_persistence(browser->profile);
     (void) fetch_set_tls_session_persistence_enabled(
         tls_session_persistence);
     if (!psp_glyph_component_session_attach_selected(
             browser->glyph_component_session, browser->budget,
             &process->install_paths,
-            browser_profile_glyph_language(browser->profile),
+            tilefinch_settings_glyph_language(browser->profile),
             psp_ui_language_glyphs(browser->profile),
-            browser_profile_color_emoji(browser->profile))) {
+            tilefinch_settings_color_emoji(browser->profile))) {
         printf("tilefinch-glyph-component: selected packs unavailable\n");
     }
-    unsigned locale = browser_profile_ui_language(browser->profile);
+    unsigned locale = tilefinch_settings_ui_language(browser->profile);
     if (psp_ui_language_font_available(browser))
         browser->ui_translation = tilefinch_ui_translation_load(browser->budget,
             &process->install_paths, locale);
@@ -563,31 +512,23 @@ TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
     PspBootProfileState *state)
 {
     bool javascript_enabled =
-        browser_profile_javascript_enabled(browser->profile);
+        tilefinch_settings_javascript_enabled(browser->profile);
     bool site_data_allowed =
-        browser_profile_site_data_allowed(browser->profile);
-    browser_session_set_site_data_allowed(browser->session, site_data_allowed);
+        tilefinch_settings_site_data_allowed(browser->profile);
+    tilefinch_view_allow_site_data(browser->view, site_data_allowed);
     psp_profile_store_init(&browser->profile_store, browser->profile, process->storage.profile);
-    ContentBlockerMode content_blocker_mode =
-        browser_profile_content_blocker_mode(browser->profile);
-    if (!browser_engine_content_blocker_configure(
-            browser->engine, content_blocker_mode, process->storage.content_blocker)) {
-        content_blocker_mode = CONTENT_BLOCKER_BASIC;
-        (void) browser_engine_content_blocker_configure(
-            browser->engine, content_blocker_mode, NULL);
+    ContentBlockerMode content_blocker_mode = tilefinch_view_start_blocker(
+        browser->view, process->storage.content_blocker);
+    if (content_blocker_mode != tilefinch_settings_content_blocker_mode(browser->profile)) {
         printf(
             "tilefinch-content-blocker: custom list unavailable; "
             "using basic mode\n");
     }
-    (void) browser_engine_content_blocker_set_paywall_scripts(
-        browser->engine,
-        browser_profile_content_blocker_paywall_scripts(browser->profile));
-    if (!psp_content_blocker_apply_allowed_sites(browser->engine, browser->profile)) {
+    if (!tilefinch_view_sync_blocker_exceptions(browser->view)) {
         printf("tilefinch-content-blocker: allowlist unavailable\n");
     }
     ContentBlockerMetrics startup_blocker_metrics = {0};
-    if (browser_engine_content_blocker_metrics(
-            browser->engine, &startup_blocker_metrics)) {
+    if (tilefinch_view_blocker_stats(browser->view, &startup_blocker_metrics)) {
         printf(
             "tilefinch-content-blocker: mode=%u rules=%zu allow-rules=%zu "
             "ignored=%zu allowed-sites=%zu retained=%zu\n",
@@ -599,9 +540,9 @@ TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
             startup_blocker_metrics.retained_bytes);
     }
     unsigned persistent_cache_mb =
-        browser_profile_persistent_cache_mb(browser->profile);
+        tilefinch_settings_persistent_cache_mb(browser->profile);
     unsigned live_cache_kib =
-        browser_profile_live_cache_kib(browser->profile);
+        tilefinch_settings_live_cache_kib(browser->profile);
     process->persistent_site_data_available =
         strcmp(process->config.trace, "none") == 0;
     /* Before any localStorage snapshot loads, so a site kept on the
@@ -610,7 +551,7 @@ TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
     psp_app_script_cache_boot(process, browser);
     size_t live_cache_bytes = (size_t) live_cache_kib * KIB;
     bool live_cache_limit_set =
-        browser_session_cache_set_maximum_bytes(browser->session, live_cache_bytes);
+        tilefinch_view_cache_limit(browser->view, live_cache_bytes);
     if (!live_cache_limit_set) {
         printf("tilefinch-site-data: cache limit unavailable bytes=%zu\n",
                live_cache_bytes);
@@ -628,7 +569,7 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
     PspProcessResources *process, PspBrowserResources *browser,
     PspEngineViews *engine_views, const char *startup_url,
     bool native_home_boot, bool restoring_last_page,
-    const BrowserRecoveryCheckpoint *startup_recovery, const char *argv0)
+    const TilefinchRecoveryCheckpoint *startup_recovery, const char *argv0)
 {
     psp_log_set_phase(PSP_LOG_PHASE_NAVIGATION);
     psp_log_checkpoint("initial-navigation-begin");
@@ -646,9 +587,7 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
         /* Native HOME does not wait on a document. The empty committed page
            gives shell, tab, and history code a valid engine shape while HOME
            owns the first visible frame. Nothing here touches the network. */
-        loaded = browser_engine_commit_empty_document(
-            browser->engine, TILEFINCH_HOMEPAGE_URL, true)
-            && browser_engine_refresh_shell(browser->engine);
+        loaded = tilefinch_view_start_empty(browser->view, TILEFINCH_HOMEPAGE_URL);
         if (loaded) {
             psp_home_sync_ui(&process->presentation.ui, &process->presentation.home_surface, browser->profile, NULL, false);
             psp_ui_show_home(&process->presentation.ui);
@@ -660,19 +599,19 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
         }
     } else if (initial_profile_page != PSP_PROFILE_PAGE_NONE) {
         loaded = psp_profile_open_page(
-            browser->engine, &process->presentation.ui, browser->profile,
+            browser, &process->presentation.ui, browser->profile,
             initial_profile_page);
     } else if (psp_offline_url(startup_url)) {
         PspOfflineRouteResult offline_result =
             psp_offline_store_handle_url(
-                &browser->offline_store, browser->engine, browser->profile,
+                &browser->offline_store, browser->profile,
                 startup_url,
                 NULL, true);
         loaded = offline_result == PSP_OFFLINE_ROUTE_PAGE
             || offline_result == PSP_OFFLINE_ROUTE_STATE_CHANGED;
     } else {
         loaded = psp_run_initial_page_load(
-            browser->engine, &process->presentation.ui, engine_views->frame,
+            browser, &process->presentation.ui, engine_views->frame,
             startup_url, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS, argv0,
             PSP_VALIDATION_KNOB(process->config.dump_frame == 2),
             &initial_load_stopped);
@@ -683,17 +622,14 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
     psp_validation_preview_scroll =
         PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 2) ? 2u : 0u;
     __sync_synchronize();
-    bool initial_download_offer = !loaded && psp_offline_store_take_download_offer(
-        &browser->offline_store, browser->engine);
-    if (initial_download_offer) {
-        /* A binary startup URL has no incumbent page. Use the local library
-           beneath its confirmation, not a failed HTML view of the file. */
-        loaded = psp_offline_store_open_library(
-            &browser->offline_store, browser->engine, true);
-    }
+    bool initial_download_offer = !loaded && psp_offline_store_open_startup_download(
+        &browser->offline_store);
+    if (initial_download_offer) loaded = true;
     bool initial_error_page = false;
     uint64_t load_elapsed_ms =
         ((uint64_t) sceKernelGetSystemTimeWide() - load_started_us) / 1000u;
+    TilefinchLoadReport load;
+    (void) tilefinch_view_load_report(browser->view, &load);
     printf("tilefinch-psp-script: load %s elapsed=%llums http=%ld "
            "server=\"%.32s\" mitigated=\"%.16s\" error=\"%.300s\" "
            "full-relayouts=%llu images=%zu/%zu stream=%zuB/%zu "
@@ -701,26 +637,26 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
            "system-largest=%d\n",
            loaded ? "ok" : "failed",
            (unsigned long long) load_elapsed_ms,
-           engine_views->navigation->last_http_status, engine_views->navigation->last_server,
-           engine_views->navigation->last_cf_mitigated,
+           load.http_status, load.server,
+           load.cf_mitigated,
            initial_load_stopped ? "stopped by user"
-                                : engine_views->navigation->last_error,
-           (unsigned long long) engine_views->navigation->performance.full_relayouts,
-           engine_views->navigation->page.images.stats.loaded,
-           engine_views->navigation->page.images.stats.discovered,
-           engine_views->navigation->last_stream.bytes_received,
-           engine_views->navigation->last_stream.chunks_received,
-           engine_views->navigation->last_stream.peak_buffered_bytes,
-           engine_views->navigation->last_stream.cancelled ? 1 : 0,
-           engine_views->navigation->last_stream.truncated ? 1 : 0,
+                                : load.error,
+           (unsigned long long) load.full_relayouts,
+           load.images_loaded,
+           load.images_discovered,
+           load.bytes_received,
+           load.chunks_received,
+           load.peak_buffered_bytes,
+           load.cancelled ? 1 : 0,
+           load.truncated ? 1 : 0,
            sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
     psp_log_checkpoint(
         loaded ? "initial-navigation-complete"
                : "initial-navigation-failed");
     if (!loaded && !initial_load_stopped) {
         (void) psp_write_navigation_failure_report(
-            "initial-navigation", engine_views->navigation->last_error, startup_url,
-            engine_views->navigation);
+            "initial-navigation", load.error, startup_url,
+            browser->view);
     }
     psp_ui_set_loading(&process->presentation.ui, false, loaded ? 1000 : 0);
     if (loaded) {
@@ -729,18 +665,19 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
            standing in for "nothing open yet". */
         if (restoring_last_page && !native_home_boot
             && startup_recovery->scroll_y > 0) {
-            (void) browser_engine_scroll_by(
-                browser->engine, startup_recovery->scroll_y);
+            bool changed;
+            (void) tilefinch_view_request_scroll(browser->view, TILEFINCH_SCROLL_PIXELS,
+                startup_recovery->scroll_y, &changed);
             psp_ui_show_status(&process->presentation.ui, "LAST PAGE RESTORED", 180);
         }
         psp_profile_record_current(
-            browser->profile, &browser->profile_store, browser->engine,
+            browser->profile, &browser->profile_store, browser->view,
             (uint64_t) sceKernelGetSystemTimeWide());
-        (void) browser_recovery_record_current(
-            browser->profile, process->storage.recovery, browser->engine);
+        (void) tilefinch_view_checkpoint_recovery(
+            browser->view, process->storage.recovery, (uint64_t) sceKernelGetSystemTimeWide());
     } else {
         if (restoring_last_page) {
-            (void) browser_recovery_clear(process->storage.recovery);
+            (void) tilefinch_view_clear_recovery(browser->view, process->storage.recovery);
             printf("tilefinch-recovery: failed page cleared\n");
         }
         static const char failure_html[] =
@@ -779,13 +716,12 @@ TILEFINCH_COLD_PATH PspBootNavigation psp_boot_initial_navigation(
             initial_load_stopped ? stopped_html : failure_html;
         size_t fallback_length = initial_load_stopped
             ? sizeof(stopped_html) - 1u : sizeof(failure_html) - 1u;
-        initial_error_page = browser_engine_commit_html(
-            browser->engine, startup_url,
-            fallback_html, fallback_length, true)
-            && browser_engine_refresh_shell(browser->engine);
+        initial_error_page = tilefinch_view_commit_local_html(
+            browser->view, startup_url, fallback_html, fallback_length, true, false)
+            && tilefinch_view_refresh_page(browser->view, false);
         loaded = initial_error_page;
         if (initial_error_page) {
-            (void) psp_engine_views_refresh(engine_views, browser->engine);
+            (void) psp_engine_views_refresh(engine_views, browser->view);
             psp_ui_show_status(
                 &process->presentation.ui, initial_load_stopped
                     ? "PAGE LOAD STOPPED"

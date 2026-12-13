@@ -1,0 +1,90 @@
+--- a/stb_image.h
++++ b/stb_image.h
+@@ -3036,4 +3036,7 @@
+          int h = (z->img_comp[n].y+7) >> 3;
+          for (j=0; j < h; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (STBI_TILEFINCH_CANCEL()) return 0;
++#endif
+             for (i=0; i < w; ++i) {
+                int ha = z->img_comp[n].ha;
+@@ -3055,4 +3058,7 @@
+          STBI_SIMD_ALIGN(short, data[64]);
+          for (j=0; j < z->img_mcu_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (STBI_TILEFINCH_CANCEL()) return 0;
++#endif
+             for (i=0; i < z->img_mcu_x; ++i) {
+                // scan an interleaved mcu... process scan_n components in order
+@@ -3093,4 +3099,7 @@
+          int h = (z->img_comp[n].y+7) >> 3;
+          for (j=0; j < h; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (STBI_TILEFINCH_CANCEL()) return 0;
++#endif
+             for (i=0; i < w; ++i) {
+                short full[64], *data = stbi__jpeg_coeff_open(z, n, i, j, full);
+@@ -3116,4 +3125,7 @@
+          int i,j,k,x,y;
+          for (j=0; j < z->img_mcu_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (STBI_TILEFINCH_CANCEL()) return 0;
++#endif
+             for (i=0; i < z->img_mcu_x; ++i) {
+                // scan an interleaved mcu... process scan_n components in order
+@@ -3163,4 +3175,7 @@
+          int h = (z->img_comp[n].y+7) >> 3;
+          for (j=0; j < h; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (STBI_TILEFINCH_CANCEL()) return;
++#endif
+             for (i=0; i < w; ++i) {
+                STBI_SIMD_ALIGN(short, full[64]);
+@@ -3537,4 +3552,7 @@
+    if (j->progressive)
+       stbi__jpeg_finish(j);
++#ifdef STBI_TILEFINCH_CANCEL
++   if (STBI_TILEFINCH_CANCEL()) return 0;
++#endif
+    return 1;
+ }
+@@ -4018,4 +4036,7 @@
+       // now go ahead and resample
+       for (j=0; j < z->s->img_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++         if (!(j & 15) && STBI_TILEFINCH_CANCEL()) { STBI_FREE(output); stbi__cleanup_jpeg(z); return NULL; }
++#endif
+          stbi_uc *out = output + n * z->s->img_x * j;
+          for (k=0; k < decode_n; ++k) {
+@@ -5708,4 +5729,7 @@
+       if (info.bpp == 1) {
+          for (j=0; j < (int) s->img_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (!(j & 15) && STBI_TILEFINCH_CANCEL()) { STBI_FREE(out); return NULL; }
++#endif
+             int bit_offset = 7, v = stbi__get8(s);
+             for (i=0; i < (int) s->img_x; ++i) {
+@@ -5725,4 +5749,7 @@
+       } else {
+          for (j=0; j < (int) s->img_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++            if (!(j & 15) && STBI_TILEFINCH_CANCEL()) { STBI_FREE(out); return NULL; }
++#endif
+             for (i=0; i < (int) s->img_x; i += 2) {
+                int v=stbi__get8(s),v2=0;
+@@ -5770,4 +5797,7 @@
+       }
+       for (j=0; j < (int) s->img_y; ++j) {
++#ifdef STBI_TILEFINCH_CANCEL
++         if (!(j & 15) && STBI_TILEFINCH_CANCEL()) { STBI_FREE(out); return NULL; }
++#endif
+          if (easy) {
+             for (i=0; i < (int) s->img_x; ++i) {
+@@ -6813,4 +6843,7 @@
+          if (len == 0) {
+             len = stbi__get8(s); // start new block
++#ifdef STBI_TILEFINCH_CANCEL
++               if (STBI_TILEFINCH_CANCEL()) return NULL;
++#endif
+             if (len == 0)
+                return g->out;

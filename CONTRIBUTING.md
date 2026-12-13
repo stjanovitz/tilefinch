@@ -5,6 +5,68 @@ Tilefinch is a spare-time project, so reviews and replies may take a while,
 and development may pause between releases. This page is the short version;
 the detailed conventions are in the two documents below.
 
+## Licensing contributions
+
+Check [LICENSE](LICENSE) before you contribute. For project files, the
+path list and exceptions in Part A, section 1 determine which terms apply:
+
+- **Engine paths (Part A).** Agree to the engine contributor terms below.
+  This includes tests, documentation and build files in those paths, such
+  as `embed/test-view.c` and `src/bootstrap/README.md`.
+- **Other project files (Part B).** Contributions are MIT-licensed. For
+  example, changes confined to `frontends/`, `examples/`, `tests/` or
+  `docs/` do not need the engine agreement.
+- **Third-party material.** Changes to third-party files, including
+  patches, follow the license of the file changed.
+
+Keep upstream licenses and attributions intact. Name any third-party code
+in your pull request and confirm that you may contribute it.
+
+### Engine contributor terms
+
+These terms apply to each contribution you submit to the engine. The
+Licensors are Steven Janovitz and Twin Cedar Software LLC, as the license
+defines them.
+
+1. **You keep your copyright.** You remain the owner of your contribution
+   and may use it in any other way you like.
+2. **Copyright license.** You grant each Licensor a non-exclusive,
+   worldwide, royalty-free, irrevocable license to use, reproduce, modify,
+   distribute and sublicense your contribution, in source and binary form.
+   The Licensors may license it to others under Part A and under separate
+   commercial licenses.
+3. **Patent license.** You grant each Licensor, and everyone who receives
+   your contribution from them, a non-exclusive, worldwide, royalty-free,
+   irrevocable license to any patent claims you can license that your
+   contribution necessarily infringes, alone or combined with the engine
+   as it stood when you contributed.
+4. **No payment.** Contributing gives you no right to payment or to any
+   share of revenue, including revenue from commercial licenses.
+5. **Your right to contribute.** The contribution is your own work, or you
+   have named the parts that are not and have the right to submit them. If
+   an employer or client has rights in your work, you have their
+   permission to contribute it on these terms.
+
+### How to agree
+
+Each engine contributor must tick the box in the pull request or post
+this statement in a comment. Use the commit hash of the version of
+`CONTRIBUTING.md` you read on the target branch:
+
+> I agree to the engine contributor terms in CONTRIBUTING.md at
+> (terms commit hash) for these commits: (my commit hashes).
+
+If you add or rewrite commits, post the statement again for the new hashes.
+Maintainers: before merging or squashing, verify each contributor's
+agreement covers the final engine changes. Keep a private record of who
+agreed, the statement and its permalink, the terms revision, the covered
+commits and their mapping to the merged commit. The checkbox is a manual
+review step, not an automated check.
+
+Do not post confidential documents in a pull request or issue. To discuss
+the terms in private or ask about a commercial license, see
+<https://twincedarsoftware.com> for contact information.
+
 ## Setup and workflow
 
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers toolchain setup, CMake

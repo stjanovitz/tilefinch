@@ -5,8 +5,8 @@ development package (version 3.2 or newer) or pass
 `-DCMAKE_PREFIX_PATH=/path/to/sdl3-prefix` when configuring. The window uses
 whichever display drivers the selected SDL build provides.
 
-The optional install component places the executable in `bin`, the shared
-engine library in the configured library directory, and the fonts, licenses
+The optional install component places the executable in `bin`, `libtilefinch`
+in the configured library directory, and the fonts, licenses
 and demo in `share/tilefinch-desktop`. The launcher entry is in
 `share/applications`. Data and library paths are relative to the executable
 in ordinary prefix installs; launch does not depend on your current directory.

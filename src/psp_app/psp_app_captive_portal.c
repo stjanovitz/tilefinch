@@ -11,15 +11,13 @@ struct PspCaptivePortal {
     PspCaptivePortalPhase phase;
     uint64_t request_id;
     size_t body_length;
-    size_t previous_tab;
-    size_t portal_tab;
     unsigned probe_count;
     uint64_t started_us;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
 #endif
     unsigned char body[TILEFINCH_CAPTIVE_PORTAL_PROBE_BODY_LIMIT];
-    char original_url[NAVIGATION_URL_LIMIT];
-    char portal_url[NAVIGATION_URL_LIMIT];
+    char original_url[TILEFINCH_URL_CAPACITY];
+    char portal_url[TILEFINCH_URL_CAPACITY];
 };
 
 static bool portal_header_value(
@@ -116,19 +114,17 @@ bool psp_captive_portal_start(PspApp *app, PspAppFrameState *frame)
             "WI-FI SIGN-IN IS ALREADY OPEN", 180);
         return false;
     }
-    if (browser_engine_navigation_pending(app->browser->engine)) {
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) {
         psp_ui_show_status(
             &app->process->presentation.ui,
             "WAIT FOR THE PAGE TO FINISH, THEN RETRY", 180);
         return false;
     }
-    uint32_t active_download = 0;
     if (app->browser->media.ui.visible
         || psp_media_open_work_pending(&app->browser->media)
         || psp_update_session_active(&app->browser->update_session)
         || app->interactive->screenshot.writer.status == SCREENSHOT_PNG_PENDING
-        || offline_download_manager_active(
-               &app->browser->offline_store.download, &active_download)
+        || tilefinch_view_active_download(app->browser->view)
         || psp_voice_component_session_active(
                app->browser->voice_component_session)
         || psp_glyph_component_session_active(
@@ -155,10 +151,10 @@ bool psp_captive_portal_start(PspApp *app, PspAppFrameState *frame)
             "NOT ENOUGH MEMORY FOR WI-FI SIGN-IN", 240);
         return false;
     }
-    char entry_buffer[NAVIGATION_URL_LIMIT];
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
     const char *entry_url = app->views == NULL ? NULL
-        : psp_app_current_url(
-              app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        : tilefinch_view_current_url(
+              app->browser->view, entry_buffer, sizeof(entry_buffer));
     snprintf(portal->original_url, sizeof(portal->original_url), "%s",
              entry_url == NULL || entry_url[0] == '\0'
                  ? app->process->presentation.ui.url : entry_url);
@@ -181,57 +177,35 @@ bool psp_captive_portal_start(PspApp *app, PspAppFrameState *frame)
 static bool portal_open(PspApp *app, PspAppFrameState *frame,
                         PspCaptivePortal *portal, const char *url)
 {
-    BrowserSession *session = browser_engine_session(app->browser->engine);
-    BrowserTabs *tabs = app->browser->tabs;
-    if (session == NULL || tabs == NULL
-        || browser_tabs_count(tabs) >= BROWSER_TAB_LIMIT
-        || !browser_tabs_capture_active(tabs, app->views->navigation)) {
+    TilefinchView *tabs = app->browser->view;
+    if (tabs == NULL
+        || tilefinch_view_tab_list(tabs).count >= TILEFINCH_TAB_LIMIT
+        || !tilefinch_view_begin_temporary_tab(tabs, url, "Wi-Fi sign-in")) {
         psp_ui_show_status(
             &app->process->presentation.ui,
-            browser_tabs_count(tabs) >= BROWSER_TAB_LIMIT
+            tilefinch_view_tab_list(tabs).count >= TILEFINCH_TAB_LIMIT
                 ? "CLOSE A TAB FOR WI-FI SIGN-IN"
                 : "WI-FI SIGN-IN COULD NOT OPEN", 240);
         return false;
     }
-    portal->previous_tab = browser_tabs_active_index(tabs);
-    if (!browser_tabs_add(tabs, url, "Wi-Fi sign-in", &portal->portal_tab))
-        return false;
-    if (!browser_tabs_select(tabs, portal->portal_tab)) {
-        (void) browser_tabs_remove(tabs, portal->portal_tab);
-        (void) browser_tabs_select(tabs, portal->previous_tab);
-        return false;
-    }
-    (void) browser_engine_cancel_network_work(
-        app->browser->engine, "entering isolated captive portal");
-    if (!browser_session_captive_portal_begin(session, url)) {
-        (void) browser_tabs_remove(tabs, portal->portal_tab);
-        (void) browser_tabs_select(tabs, portal->previous_tab);
+    if (!tilefinch_view_open_portal(tabs, url)) {
+        tilefinch_view_drop_temporary_tab(tabs);
         return false;
     }
     if (url != portal->portal_url)
         snprintf(portal->portal_url, sizeof(portal->portal_url), "%s", url);
-    app->interactive->tab_transition = (PspTabTransition) {
-        .pending = true,
-        .added_target = true,
-        .previous_index = portal->previous_tab,
-        .target_index = portal->portal_tab,
-        .close_after_success = (size_t) -1
-    };
     app->process->presentation.ui.captive_portal_active = true;
     psp_tabs_sync_ui(
         &app->process->presentation.ui, tabs,
         &app->process->presentation.tab_view);
     if (!psp_begin_page_load(
-            app->browser->engine, &app->process->presentation.ui,
+            app->browser, &app->process->presentation.ui,
             app->browser->profile, app->views->frame,
             &app->process->text_input, url, true,
             PSP_CAPTIVE_PORTAL_PAGE_LIMIT,
             PSP_CAPTIVE_PORTAL_PAGE_TIMEOUT_MS)) {
-        browser_session_captive_portal_end(session);
-        (void) browser_tabs_remove(tabs, portal->portal_tab);
-        (void) browser_tabs_select(tabs, portal->previous_tab);
-        memset(&app->interactive->tab_transition, 0,
-               sizeof(app->interactive->tab_transition));
+        tilefinch_view_end_portal(tabs);
+        tilefinch_view_drop_temporary_tab(tabs);
         app->process->presentation.ui.captive_portal_active = false;
         return false;
     }
@@ -245,27 +219,25 @@ static bool portal_open(PspApp *app, PspAppFrameState *frame,
 static bool portal_return(PspApp *app, PspAppFrameState *frame,
                           PspCaptivePortal *portal)
 {
-    BrowserTabs *tabs = app->browser->tabs;
-    BrowserSession *session = browser_engine_session(app->browser->engine);
-    if (tabs == NULL || session == NULL) return false;
-    (void) browser_engine_cancel_network_work(
-        app->browser->engine, "leaving captive portal");
+    TilefinchView *tabs = app->browser->view;
+    if (tabs == NULL) return false;
+    (void) tilefinch_view_cancel_network(
+        app->browser->view, "leaving captive portal");
     /* Destroy the portal's document/runtime before restoring the ordinary
        cookie and storage tables. RETURN_PENDING deliberately spans one frame;
        without this scrub the old portal script could observe the restored
        session before the replacement navigation starts. */
     static const char closed[] =
         "<!doctype html><title>Wi-Fi sign-in closed</title>";
-    bool retired = browser_engine_commit_html(
-        app->browser->engine, TILEFINCH_HOMEPAGE_URL,
-        closed, sizeof(closed) - 1u, false);
+    bool retired = tilefinch_view_commit_local_html(
+        app->browser->view, TILEFINCH_HOMEPAGE_URL,
+        closed, sizeof(closed) - 1u, false, false);
     if (!retired) {
         BrowserOptionalMemoryReclaim reclaim = {0};
-        if (browser_engine_reclaim_optional_memory(
-                app->browser->engine, &reclaim)) {
-            retired = browser_engine_commit_html(
-                app->browser->engine, TILEFINCH_HOMEPAGE_URL,
-                closed, sizeof(closed) - 1u, false);
+        if (tilefinch_view_reclaim_now(app->browser->view, &reclaim)) {
+            retired = tilefinch_view_commit_local_html(
+                app->browser->view, TILEFINCH_HOMEPAGE_URL,
+                closed, sizeof(closed) - 1u, false, false);
         }
     }
     if (!retired) {
@@ -275,24 +247,16 @@ static bool portal_return(PspApp *app, PspAppFrameState *frame,
             "NOT ENOUGH MEMORY TO CLOSE WI-FI SIGN-IN", 240);
         return false;
     }
-    browser_session_captive_portal_end(session);
+    tilefinch_view_end_portal(tabs);
     app->process->presentation.ui.captive_portal_active = false;
-    if (!browser_tabs_select(tabs, portal->previous_tab)) return false;
-    app->interactive->tab_transition = (PspTabTransition) {
-        .pending = true,
-        .previous_index = portal->portal_tab,
-        .target_index = portal->previous_tab,
-        .close_after_success = portal->portal_tab
-    };
+    if (!tilefinch_view_return_temporary_tab(tabs)) return false;
     portal->phase = PSP_CAPTIVE_PORTAL_RETURN_PENDING;
     psp_tabs_sync_ui(
         &app->process->presentation.ui, tabs,
         &app->process->presentation.tab_view);
     if (portal->original_url[0] == '\0'
         || psp_ui_native_home_url(portal->original_url)) {
-        (void) browser_tabs_remove(tabs, portal->portal_tab);
-        memset(&app->interactive->tab_transition, 0,
-               sizeof(app->interactive->tab_transition));
+        tilefinch_view_drop_temporary_tab(tabs);
         psp_show_native_home(app);
         frame->page_dirty = true;
         portal_release(app);
@@ -305,22 +269,14 @@ static bool portal_return(PspApp *app, PspAppFrameState *frame,
 static bool portal_begin_return_navigation(
     PspApp *app, PspAppFrameState *frame, PspCaptivePortal *portal)
 {
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchView *tabs = app->browser->view;
     if (tabs == NULL) return false;
     if (!psp_begin_page_load(
-            app->browser->engine, &app->process->presentation.ui,
+            app->browser, &app->process->presentation.ui,
             app->browser->profile, app->views->frame,
             &app->process->text_input, portal->original_url, false,
-            app->browser->engine == NULL ? 0u
-                : browser_engine_config(app->browser->engine)
-                    ->maximum_document_bytes,
-            app->browser->engine == NULL ? 0L
-                : browser_engine_config(app->browser->engine)
-                    ->navigation_timeout_ms)) {
-        (void) browser_tabs_remove(tabs, portal->portal_tab);
-        (void) browser_tabs_select(tabs, portal->previous_tab);
-        memset(&app->interactive->tab_transition, 0,
-               sizeof(app->interactive->tab_transition));
+            0, 0)) {
+        tilefinch_view_drop_temporary_tab(tabs);
         /* The closing placeholder is not the restored tab's document.
            Keep its retained snapshot authoritative until it can be opened. */
         psp_show_native_home(app);
@@ -468,7 +424,7 @@ void psp_captive_portal_navigation_settled(
     if (portal == NULL) return;
     if (portal->phase == PSP_CAPTIVE_PORTAL_OPENING) {
         if (!succeeded) {
-            browser_session_captive_portal_end(app->browser->session);
+            tilefinch_view_end_portal(app->browser->view);
             app->process->presentation.ui.captive_portal_active = false;
             psp_ui_show_status(
                 &app->process->presentation.ui,
@@ -478,15 +434,12 @@ void psp_captive_portal_navigation_settled(
             portal_release(app);
             return;
         }
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         if (entry_url == NULL || entry_url[0] == '\0'
-            || (!browser_session_captive_portal_url_allowed(
-                    app->browser->session, entry_url)
-                && !browser_session_captive_portal_authorize_navigation(
-                    app->browser->session, portal->portal_url,
-                    entry_url))) {
+            || !tilefinch_view_portal_redirect(
+                app->browser->view, portal->portal_url, entry_url)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 "WI-FI SIGN-IN REDIRECT LIMIT REACHED", 240);
@@ -503,11 +456,7 @@ void psp_captive_portal_navigation_settled(
     }
     if (portal->phase == PSP_CAPTIVE_PORTAL_RETURNING) {
         if (!succeeded) {
-            if (portal->portal_tab < browser_tabs_count(app->browser->tabs))
-                (void) browser_tabs_remove(
-                    app->browser->tabs, portal->portal_tab);
-            (void) browser_tabs_select(
-                app->browser->tabs, portal->previous_tab);
+            tilefinch_view_drop_temporary_tab(app->browser->view);
             psp_show_native_home(app);
             frame->page_dirty = true;
         }
@@ -515,15 +464,12 @@ void psp_captive_portal_navigation_settled(
         return;
     }
     if (portal->phase == PSP_CAPTIVE_PORTAL_ACTIVE && succeeded) {
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         if (entry_url == NULL || entry_url[0] == '\0'
-            || (!browser_session_captive_portal_url_allowed(
-                    app->browser->session, entry_url)
-                && !browser_session_captive_portal_authorize_navigation(
-                    app->browser->session, portal->portal_url,
-                    entry_url))) {
+            || !tilefinch_view_portal_redirect(
+                app->browser->view, portal->portal_url, entry_url)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 "WI-FI SIGN-IN REDIRECT LIMIT REACHED", 240);
@@ -565,16 +511,10 @@ bool psp_captive_portal_destroy(PspApp *app)
     PspCaptivePortal *portal = app->interactive->captive_portal;
     bool capture_document = portal == NULL
         || portal->phase == PSP_CAPTIVE_PORTAL_PROBING;
-    if (app->browser != NULL && app->browser->session != NULL)
-        browser_session_captive_portal_end(app->browser->session);
-    if (portal != NULL && app->browser != NULL
-        && app->browser->tabs != NULL) {
-        capture_document = tilefinch_captive_portal_restore_tabs(
-            app->browser->tabs, portal->phase,
-            portal->portal_tab, portal->previous_tab);
-        memset(&app->interactive->tab_transition, 0,
-               sizeof(app->interactive->tab_transition));
-    }
+    if (app->browser != NULL && app->browser->view != NULL)
+        tilefinch_view_end_portal(app->browser->view);
+    if (!capture_document && app->browser)
+        tilefinch_view_drop_temporary_tab(app->browser->view);
     app->process->presentation.ui.captive_portal_active = false;
     portal_release(app);
     return capture_document;

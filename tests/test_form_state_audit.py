@@ -104,6 +104,131 @@ class WebStateTest(unittest.TestCase):
             return [o.parentNode===null,s.length,s.value];})()
         """, '<select><option>A</option></select>'), [True,1,'A'])
 
+    def test_navigation_native_back_and_forward(self):
+        self.assertEqual(self.probe("""
+          [out,n.currentEntry===two,n.canGoForward,n.canGoBack,
+           n.currentEntry.getState(),history.state,n.entries().length]
+        """, """<script>
+          history.replaceState('one','','/same'); history.pushState('two','','/same');
+          var n=navigation, two=n.currentEntry, out=[];
+          n.updateCurrentEntry({state:2}); history.pushState('three','','/same');
+          n.oncurrententrychange=e=>out.push(e.navigationType+e.from.index);
+          onpopstate=e=>out.push(e.state);
+        </script>""",commands='back\nback\nforward\n'),
+          [['traverse2','two','traverse1','one','traverse0','two'],True,True,True,2,'two',3])
+
+    def test_navigation_commit_and_intercept(self):
+        self.assertEqual(self.probe("[out,location.pathname,n.entries().length]", """
+          <script>
+          var n=navigation, out=[], start=n.currentEntry, s={page:1};
+          n.onnavigate=e=>{
+            out.push(e instanceof NavigateEvent,e.canIntercept,e.info,e.destination.getState().page);
+            e.intercept({handler:async()=>{out.push('handler');await 0;out.push('done')}});
+          };
+          n.oncurrententrychange=e=>out.push(e.from===start,e.navigationType);
+          n.onnavigatesuccess=()=>out.push('success');
+          var r=n.navigate('/article',{state:s,info:'go'}); s.page++;
+          r.committed.then(v=>out.push(v===n.currentEntry));
+          r.finished.then(v=>{v.getState().page=3;out.push(v.getState().page)});
+          </script>""",commands='tick 4 16\n'),
+          [[True,True,'go',1,True,'push','handler','done',True,'success',1],'/article',2])
+
+    def test_navigation_dispose_and_bounded_history(self):
+        self.assertEqual(self.probe("[out,history.length,n.entries().length]", """
+          <script>
+          var n=navigation,out=[],start=n.currentEntry;
+          start.ondispose=()=>out.push(start.index);
+          setTimeout(async()=>{
+            for(let i=0;i<65;i++)history.pushState(i,'','#same');
+            const a=n.entries(),old=n.currentEntry;
+            out.push(a.length,a[0].index,old.index,old.id!==a[0].id);
+            await n.traverseTo(a[0].key).finished;
+            out.push(history.state,n.canGoBack);
+            history.pushState(66,'','#fork');out.push(old.index,n.canGoForward);
+            const bad=n.traverseTo(old.key);
+            bad.committed.catch(e=>out.push(e.name));bad.finished.catch(e=>out.push(e.name));
+          },0);
+          </script>""",commands='tick 12 16\n'),
+          [[-1,64,0,63,True,1,False,-1,False,'InvalidStateError','InvalidStateError'],2,2])
+
+    def test_navigation_cancellation_and_error(self):
+        self.assertEqual(self.probe("[out,history.length,location.hash]", """
+          <script>var n=navigation,out=[];
+          n.addEventListener('navigate',e=>e.preventDefault(),{once:true});
+          const r=n.navigate('#cancel');
+          r.committed.catch(e=>out.push(e.name)); r.finished.catch(e=>out.push(e.name));
+          n.onnavigate=e=>e.intercept({handler(){throw Error('failed')}});
+          n.onnavigateerror=e=>out.push(e.error.message);
+          const next=n.navigate('#ok');
+          next.committed.then(v=>out.push(v===n.currentEntry));
+          next.finished.catch(e=>out.push(e.message));
+          </script>""",commands='tick 5 16\n'),
+          [['AbortError','AbortError',True,'failed','failed'],2,'#ok'])
+
+    def test_navigation_intercept_real_link(self):
+        self.assertEqual(self.probe("[out,location.pathname,n.entries().length]", """
+          <a id=route href="/route"><span>Next</span></a>
+          <script>var n=navigation,out=[];
+          n.onnavigate=e=>{
+            out.push(e.sourceElement?.id,e.userInitiated,e.navigationType);
+            e.intercept({handler:()=>out.push(location.pathname)});
+          };
+          </script>""",commands='focus-id route\ncross\ntick 3 16\n'),
+          [['route',True,'push','/route'],'/route',2])
+
+    def test_navigation_fragments_replace_and_reload(self):
+        self.assertEqual(self.probe("[out,location.hash,history.length]", """
+          <script>var n=navigation,out=[];
+          onhashchange=()=>out.push(location.hash);
+          n.onnavigate=e=>{
+            if(e.navigationType==='reload')e.intercept();
+          };
+          (async()=>{
+            let old=await n.navigate('#one',{state:1}).finished;
+            let now=await n.navigate('#two',{history:'replace',state:2}).finished;
+            out.push(old.key===now.key,old.id!==now.id,old.index,now.index);
+            let reloaded=await n.reload().finished;
+            out.push(reloaded===now,reloaded.getState());
+            await n.back().finished;
+            await n.forward().finished;
+            out.push(n.currentEntry===now);
+          })();
+          </script>""",commands='tick 10 16\n'),
+          [['#one','#two',True,True,-1,1,True,2,'','#two',True],'#two',2])
+
+    def test_navigation_fragment_state_inheritance(self):
+        self.assertEqual(self.probe("[out,location.hash,n.entries().length]", """
+          <a id=jump href="#first">Jump</a>
+          <script>var n=navigation,out=[];
+          n.updateCurrentEntry({state:'hello'});
+          n.onnavigate=e=>out.push(e.hashChange,e.destination.getState());
+          n.oncurrententrychange=()=>out.push(n.currentEntry.getState());
+          </script>""",commands='focus-id jump\ncross\nback\nforward\n'),
+          [[True,'hello','hello']*3,'#first',2])
+
+    def test_navigation_forbidden_history_has_no_event(self):
+        self.assertEqual(self.probe("""(()=>{
+          const n=navigation,out=[];
+          n.onnavigate=e=>{out.push(e.type);e.preventDefault()};
+          try{history.pushState(1,'','https://different.example/test')}
+          catch(e){out.push(e.name)}
+          return [out,history.length];})()"""),[['SecurityError'],1])
+
+    def test_navigation_superseded_and_detached(self):
+        self.assertEqual(self.probe("[out,location.hash,history.length]", """
+          <script>var n=navigation,out=[],resolveOld,signal;
+          n.addEventListener('navigate',e=>{
+            signal=e.signal;
+            e.intercept({handler:()=>new Promise(resolve=>resolveOld=resolve)});
+          },{once:true});
+          let old=n.navigate('/one');
+          old.finished.catch(e=>out.push(e.name));
+          n.onnavigatesuccess=()=>out.push('ok');
+          n.navigate('#two');
+          out.push(signal.aborted);resolveOld();
+          </script>""",commands='tick 4 16\n'),
+          [['ok',True,'AbortError'],'#two',3])
+
     def test_native_back_distinguishes_identical_script_urls(self):
         self.assertEqual(self.probe("""
           [events, history.state,location.pathname,changes]

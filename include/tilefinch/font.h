@@ -9,12 +9,7 @@
 
 typedef struct TilefinchGlyphProvider TilefinchGlyphProvider;
 
-typedef enum {
-    WEB_FONTS_ON = 0,
-    WEB_FONTS_SMART,
-    WEB_FONTS_OFF,
-    WEB_FONTS_MODE_COUNT
-} WebFontMode;
+#include "tilefinch/preference_types.h"
 
 /* Keep retained transform products from turning a single glyph into an
    unbounded stb_truetype raster job on the PSP.  This is deliberately above
@@ -65,7 +60,7 @@ _Static_assert(TILEFINCH_WEB_FONT_BASE
 _Static_assert(TILEFINCH_WEB_FONT_WEIGHT_LIMIT <= 8,
                "per-family face usage fits one byte");
 
-typedef struct {
+typedef struct FontFace {
     Budget *budget;
     unsigned char *data;
     size_t data_length;

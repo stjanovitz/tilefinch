@@ -1,7 +1,7 @@
 #include "tilefinch/offline_library.h"
 #include "tilefinch/file_download.h"
 #include "tilefinch/media_file.h"
-#include "tilefinch/psp_offline_store.h"
+#include "offline_store_fixture.h"
 
 #include "offline_library_fence_probe.h"
 
@@ -558,25 +558,25 @@ static int test_icon_refill_keeps_listed_icons(Budget *budget,
     snprintf(directory, sizeof(directory), "%s/icons", root);
     CHECK(mkdir(directory, 0700) == 0);
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, NULL, directory);
-    CHECK(offline_library_load(&store.library) && store.library.count == 0);
+    psp_offline_store_init(&store, NULL, budget, NULL, directory);
+    CHECK(offline_library_load(store.library) && store.library->count == 0);
     for (uint32_t id = 1; id <= OFFLINE_LIBRARY_ITEM_LIMIT; id++)
-        CHECK(put_icon_app(&store.library, id - 1u, id) == 0);
-    store.library.count = OFFLINE_LIBRARY_ITEM_LIMIT;
+        CHECK(put_icon_app(store.library, id - 1u, id) == 0);
+    store.library->count = OFFLINE_LIBRARY_ITEM_LIMIT;
     for (uint32_t id = 1; id <= OFFLINE_LIBRARY_ITEM_LIMIT; id++)
         CHECK(psp_offline_store_app_icon(&store, id) != NULL);
     /* Apps 1-6 removed (7-12 move up), apps 13-18 appended. */
     for (size_t at = 0; at < 6u; at++)
-        store.library.items[at] = store.library.items[at + 6u];
+        store.library->items[at] = store.library->items[at + 6u];
     for (uint32_t id = 13; id <= 18; id++)
-        CHECK(put_icon_app(&store.library, id - 7u, id) == 0);
+        CHECK(put_icon_app(store.library, id - 7u, id) == 0);
     const unsigned char *rows[OFFLINE_LIBRARY_ITEM_LIMIT];
-    for (size_t at = 0; at < store.library.count; at++)
+    for (size_t at = 0; at < store.library->count; at++)
         CHECK((rows[at] = psp_offline_store_app_icon(
-                   &store, store.library.items[at].id)) != NULL);
-    for (size_t at = 0; at < store.library.count; at++) {
+                   &store, store.library->items[at].id)) != NULL);
+    for (size_t at = 0; at < store.library->count; at++) {
         unsigned char expected[OFFLINE_LIBRARY_APP_ICON_LIMIT];
-        memset(expected, (int) store.library.items[at].id, sizeof(expected));
+        memset(expected, (int) store.library->items[at].id, sizeof(expected));
         CHECK(memcmp(rows[at], expected, sizeof(expected)) == 0);
     }
     psp_offline_store_destroy(&store);
@@ -757,7 +757,7 @@ int main(void)
           && offline_download_manager_adopt_resolved(&download, &stream));
     /* Saving an already downloading video reuses its library id. Repeating
        that action must not rewind the active lane into resolution. */
-    CHECK(offline_download_manager_pump(&download));
+    CHECK(offline_download_manager_pump_one(&download));
     FILE *active_output = download.output;
     uint64_t active_request = download.request_id;
     CHECK(download.phase == OFFLINE_DOWNLOAD_VIDEO && active_request != 0);
@@ -778,7 +778,7 @@ int main(void)
           && snapshot.available_bytes != 0);
     for (unsigned pump = 0; pump < 16
          && offline_download_manager_active(&download, NULL); pump++)
-        (void) offline_download_manager_pump(&download);
+        (void) offline_download_manager_pump_one(&download);
     CHECK(!offline_download_manager_active(&download, NULL)
           && offline_library_find(&library, video_id)->state
                  == OFFLINE_ITEM_READY
@@ -863,7 +863,7 @@ int main(void)
           && offline_library_item_path(
               &loaded, video_id, ".audio.mp4",
               audio_path, sizeof(audio_path)));
-    PspOfflineStore store = {.library = loaded};
+    PspOfflineStore store = {.library = &loaded};
     PspMediaOfflineSource offline_source = {0};
     char offline_url[128];
     snprintf(offline_url, sizeof(offline_url),

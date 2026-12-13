@@ -7,18 +7,7 @@
 
 #include "tilefinch/document.h"
 
-typedef enum {
-    MEDIA_DISCOVERY_NONE = 0,
-    MEDIA_DISCOVERY_MP4,
-    MEDIA_DISCOVERY_HLS,
-    MEDIA_DISCOVERY_WEBM,
-    /* An audio-only file: .m4a, or .mp3 (the audio open routes it by what
-       it answers, media_http_probe_route_audio). */
-    MEDIA_DISCOVERY_AUDIO_MP4,
-    /* An activation matched only protected renditions for the page's
-       video. No URL or native player session accompanies this result. */
-    MEDIA_DISCOVERY_DRM
-} MediaDiscoveryKind;
+#include "tilefinch/action_types.h"
 
 #define MEDIA_STRUCTURED_AUDIO_CANDIDATE_LIMIT 12u
 #define MEDIA_STRUCTURED_VIDEO_CANDIDATE_LIMIT 8u

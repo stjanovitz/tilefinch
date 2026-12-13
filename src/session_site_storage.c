@@ -1,4 +1,5 @@
 #include "session_site_storage.h"
+#include "store_io.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -458,7 +459,7 @@ static bool stick_mark_session_files(struct BrowserSiteStore *store)
     int written = snprintf(path, sizeof(path), "%s/%s", store->directory,
                            STICK_SESSION_MARKER);
     if (written <= 0 || (size_t) written >= sizeof(path)) return false;
-    FILE *marker = fopen(path, "wb");
+    FILE *marker = store_open(path, "wb");
     if (marker == NULL || fclose(marker) != 0) return false;
     store->session_marker = true;
     return true;
@@ -504,13 +505,13 @@ static bool stick_create(struct BrowserSiteStore *store, size_t index)
     stick_make_room(store, index);
     if (site->tier == BROWSER_SITE_STORAGE_STICK_SESSION
         && !stick_mark_session_files(store)) return false;
-    FILE *file = fopen(path, "w+b");
+    FILE *file = store_open(path, "w+b");
     if (file == NULL) return false;
     size_t written = 0;
     if (!stick_write_header(file, site->origin, STICK_VERSION_LEGACY, &written)
         || fflush(file) != 0) {
         fclose(file);
-        remove(path);
+        store_remove(path);
         return false;
     }
     site->file = file;
@@ -531,7 +532,7 @@ static FILE *stick_handle(struct BrowserSiteStore *store, size_t index)
             char path[STICK_PATH_BYTES];
             if (!stick_path(store, index, site->tier, path)) return NULL;
             stick_make_room(store, index);
-            site->file = fopen(path, "r+b");
+            site->file = store_open(path, "r+b");
         }
     }
     if (site->file != NULL) site->file_stamp = ++store->file_clock;
@@ -679,7 +680,7 @@ static bool stick_compact(BrowserSession *session,
                 || memchr(item->key, '\0', item->key_length) != NULL))
             version = STICK_VERSION;
     }
-    FILE *output = fopen(temporary, "w+b");
+    FILE *output = store_open(temporary, "w+b");
     size_t written = 0;
     bool ok = output != NULL
         && stick_write_header(output, site->origin, version, &written);
@@ -706,7 +707,7 @@ static bool stick_compact(BrowserSession *session,
     if (output != NULL && fclose(output) != 0) ok = false;
     clearerr(source);
     if (!ok) {
-        remove(temporary);
+        store_remove(temporary);
         budget_free(session->budget, offsets);
         return false;
     }
@@ -716,11 +717,11 @@ static bool stick_compact(BrowserSession *session,
            if even that failed, the complete rewrite stays for the next
            load beside .bak. */
         struct stat status;
-        if (stat(path, &status) == 0) remove(temporary);
+        if (store_stat(path, &status) == 0) store_remove(temporary);
         budget_free(session->budget, offsets);
         return false;
     }
-    remove(backup);
+    store_remove(backup);
     ordinal = 0;
     for (size_t i = 0; i < store->item_count; i++)
         if (store->items[i].site == index)
@@ -761,7 +762,7 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
                                     size_t *origin_length, uint8_t *version)
 {
     *opened = NULL;
-    FILE *file = fopen(name, "r+b");
+    FILE *file = store_open(name, "r+b");
 #ifndef __PSP__
     if (file && tilefinch_test_faults()->fail_site_storage_open_at
         && !--tilefinch_test_faults()->fail_site_storage_open_at) {
@@ -939,20 +940,20 @@ static bool stick_load(BrowserSession *session,
     /* Into the log's name; a rename cannot replace a file on the PSP, so
        whatever holds the name and was not chosen goes first. */
     if (chosen != 3) {
-        if (chosen != 0 && ((states[0] != STICK_LOG_MISSING && remove(path) != 0)
-            || rename(candidates[chosen], path) != 0)) return false;
+        if (chosen != 0 && ((states[0] != STICK_LOG_MISSING && store_remove(path) != 0)
+            || store_rename(candidates[chosen], path) != 0)) return false;
         if (stick_open_log(path, site->origin, &file, &end,
                            &origin_length, &site->disk_version) != STICK_LOG_VALID)
             return false;
         /* With the log in place, a leftover copy is redundant (or a torn
            or damaged rewrite): do not keep it on the stick. */
-        remove(temporary);
-        remove(backup);
+        store_remove(temporary);
+        store_remove(backup);
     } else {
         /* Nothing usable: drop what is not this site's log, but never a
            file that merely failed to open. */
         for (size_t i = 0; i < 3; i++)
-            if (states[i] == STICK_LOG_INVALID) remove(candidates[i]);
+            if (states[i] == STICK_LOG_INVALID) store_remove(candidates[i]);
         site->loaded = true;   /* nothing stored yet */
         return true;
     }
@@ -1122,7 +1123,7 @@ static bool site_move_to_stick(BrowserSession *session,
     if (!ok) {
         char path[STICK_PATH_BYTES];
         stick_close(site);
-        if (created && stick_path(store, index, tier, path)) remove(path);
+        if (created && stick_path(store, index, tier, path)) store_remove(path);
         site->tier = BROWSER_SITE_STORAGE_MEMORY;
         site->file_bytes = 0;
         budget_free(session->budget, offsets);
@@ -1161,8 +1162,8 @@ static bool site_retier(struct BrowserSiteStore *store, size_t index,
     if (tier == BROWSER_SITE_STORAGE_STICK_SESSION
         && !stick_mark_session_files(store)) return false;
     if (site->file_bytes != 0) {
-        remove(to);
-        if (rename(from, to) != 0) return false;
+        store_remove(to);
+        if (store_rename(from, to) != 0) return false;
     }
     site->tier = tier;
     return true;
@@ -1177,7 +1178,7 @@ static int stick_remove(const char *path)
         return -1;
     }
 #endif
-    return remove(path);
+    return store_remove(path);
 }
 
 static bool stick_remove_owned(const SiteRecord *site, const char *path)
@@ -2229,7 +2230,7 @@ static void info_fill(const struct BrowserSiteStore *store, size_t index,
     if (!site->loaded && store->configured) {
         char path[STICK_PATH_BYTES];
         FILE *file = stick_path(store, index, site->tier, path)
-            ? fopen(path, "rb") : NULL;
+            ? store_open(path, "rb") : NULL;
         if (file != NULL) {
             if (fseek(file, 0, SEEK_END) == 0) {
                 long end = ftell(file);
@@ -2303,7 +2304,7 @@ void browser_site_storage_remove_session_files(const char *directory)
     int written = snprintf(path, sizeof(path), "%s/%s", directory,
                            STICK_SESSION_MARKER);
     if (written <= 0 || (size_t) written >= sizeof(path)) return;
-    FILE *marker = fopen(path, "rb");
+    FILE *marker = store_open(path, "rb");
     if (marker == NULL) return;
     fclose(marker);
     bool removed = true;

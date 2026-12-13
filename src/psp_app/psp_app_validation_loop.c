@@ -10,6 +10,7 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_loop.h"
+#include "../../embed/view_internal.h"
 #include "tilefinch_compiler.h"
 #include "tilefinch/work_ledger.h"
 
@@ -91,7 +92,7 @@ psp_finish_media_stability(PspApp *app, uint64_t elapsed_us)
         "scale-max=%lluus ge-frames=%zu ge-submit-total=%lluus "
         "ge-sync-total=%lluus ge-sync-max=%lluus skipped=%zu\n",
         final_stats_ready ? 1 : 0, (unsigned long long) elapsed_us,
-        (unsigned) browser_profile_youtube_quality(app->browser->profile),
+        (unsigned) tilefinch_settings_youtube_quality(app->browser->profile),
         media->stream.width, media->stream.height, decoded, pipeline_skips,
         seek_preroll_skips,
         display_claims, displayed, display_drops, quiesce_drops,
@@ -452,9 +453,9 @@ static void psp_loop_ready_sample(void)
 {
     memset(&psp_frame_runtime, 0, sizeof(psp_frame_runtime));
     psp_loop_ready_valid = psp_loop_timing_browser != NULL
-        && psp_loop_timing_browser->engine != NULL
+        && tilefinch_view_engine(psp_loop_timing_browser->view) != NULL
         && browser_engine_runnable_state(
-               psp_loop_timing_browser->engine, &psp_loop_ready);
+               tilefinch_view_engine(psp_loop_timing_browser->view), &psp_loop_ready);
     if (psp_loop_ready_valid) {
         psp_loop_timing.timer_known = psp_loop_ready.timer_known;
         psp_loop_timing.timer_frame = psp_loop_ready.timer_frame_callback;
@@ -612,7 +613,6 @@ TILEFINCH_HOT_BOUNDARY bool psp_loop_scripted_input(
     PspProcessResources *const process = loop->app.process;
     PspBrowserResources *const browser = loop->app.browser;
     PspInteractiveState *const interactive = loop->app.interactive;
-    PspEngineViews *const engine_views = loop->app.views;
     /* The script is the sole controller source until a person
        touches the real pad. A physical press is an explicit handoff:
        stop every automatic driver and deliver that same press now.
@@ -634,14 +634,11 @@ TILEFINCH_HOT_BOUNDARY bool psp_loop_scripted_input(
         input->analog_x = 128;
         input->analog_y = 128;
     } else {
-        uint32_t scripted_download_id = 0;
         bool scripted_background_idle =
             interactive->screenshot.writer.status
                 != SCREENSHOT_PNG_PENDING
             && !psp_update_session_active(&browser->update_session)
-            && !offline_download_manager_active(
-                   &browser->offline_store.download,
-                   &scripted_download_id);
+            && !tilefinch_view_active_download(browser->view);
         bool supervisor_owns_script =
             psp_navigation_cooperate_supervised();
         bool scripted_media_ready = browser->media.ui.visible
@@ -651,15 +648,14 @@ TILEFINCH_HOT_BOUNDARY bool psp_loop_scripted_input(
         bool scripted_surface_ready =
             scripted_background_idle
             && !process->presentation.ui.loading
-            && !loop->render_job_pending
+            && !browser_engine_page_paint_pending(tilefinch_view_engine(browser->view))
             && (!browser->media.ui.visible || scripted_media_ready)
-            && !browser_engine_navigation_pending(browser->engine);
+            && !browser_engine_navigation_pending(tilefinch_view_engine(browser->view));
         bool scripted_page_ready = scripted_surface_ready
             && process->presentation.ui.base_screen == PSP_UI_SCREEN_PAGE
-            && browser_engine_page_loaded(browser->engine);
+            && browser_engine_page_loaded(tilefinch_view_engine(browser->view));
         bool scripted_ready = scripted_surface_ready
-            && !navigation_background_resources_pending(
-                   engine_views->navigation);
+            && !browser_engine_background_pending(tilefinch_view_engine(browser->view));
         if (supervisor_owns_script) {
             psp_log_set_stage("frame-supervised-script");
             memset(input, 0, sizeof(*input));
@@ -685,17 +681,16 @@ TILEFINCH_OUT_OF_LINE bool psp_loop_power_test_input(
     PspProcessResources *const process = loop->app.process;
     PspBrowserResources *const browser = loop->app.browser;
     PspInteractiveState *const interactive = loop->app.interactive;
-    PspEngineViews *const engine_views = loop->app.views;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     PspNetworkLifecycle *const network_lifecycle = loop->app.network_lifecycle;
 #endif
     bool power_auto_started_visual = false;
     bool power_auto_start_ready =
         interactive->power_auto_boot_pending
-        && !process->presentation.ui.loading && !loop->render_job_pending
+        && !process->presentation.ui.loading && !browser_engine_page_paint_pending(tilefinch_view_engine(browser->view))
         && !browser->media.ui.visible
-        && !browser_engine_navigation_pending(browser->engine)
-        && !navigation_background_resources_pending(engine_views->navigation)
+        && !browser_engine_navigation_pending(tilefinch_view_engine(browser->view))
+        && !browser_engine_background_pending(tilefinch_view_engine(browser->view))
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
         && !psp_network_lifecycle_warming(network_lifecycle)
 #endif
@@ -810,7 +805,6 @@ TILEFINCH_OUT_OF_LINE void psp_loop_count_validation_tick(PspLoop *loop)
     PspProcessResources *const process = loop->app.process;
     PspBrowserResources *const browser = loop->app.browser;
     PspInteractiveState *const interactive = loop->app.interactive;
-    PspEngineViews *const engine_views = loop->app.views;
     if (process->config.interactive_validation_ticks > 0
         && ++loop->interactive_validation_ticks
                >= process->config.interactive_validation_ticks) {
@@ -833,9 +827,9 @@ TILEFINCH_OUT_OF_LINE void psp_loop_count_validation_tick(PspLoop *loop)
         printf("tilefinch-validation: interactive-loops=%ld "
                "background-pending=%d render-pending=%d\n",
                loop->interactive_validation_ticks,
-               navigation_background_resources_pending(engine_views->navigation)
+               browser_engine_background_pending(tilefinch_view_engine(browser->view))
                    ? 1 : 0,
-               loop->render_job_pending ? 1 : 0);
+               browser_engine_page_paint_pending(tilefinch_view_engine(browser->view)) ? 1 : 0);
         psp_log_checkpoint("interactive-validation-complete");
         psp_exit_plan_request(
             &interactive->exit, PSP_EXIT_VALIDATION_COMPLETE);

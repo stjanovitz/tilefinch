@@ -2062,7 +2062,19 @@
       return this._files[Symbol.iterator]();
     }
   };
-  const inputFileLists = new WeakMap();
+  const inputFileLists = new WeakMap(),
+    NativeFileList = __tilefinchRealmGlobal.FileList;
+  /* Captured and removed before author code. Only a user-selected basename
+     and bounded bytes enter the realm, never a local path. */
+  __tilefinchRealmGlobal.__tilefinchSelectedFile = (handle, name, type, data) => {
+    const control = wrap(handle);
+    if (!control) return false;
+    const file = new TilefinchFile([data], name, { type });
+    trustedWeakMapSet(inputFileLists, control, new NativeFileList([file]));
+    browserDispatch(control, trustedEvent(newEvent("input", { bubbles: true, composed: true })));
+    browserDispatch(control, trustedEvent(newEvent("change", { bubbles: true })));
+    return true;
+  };
   Object.defineProperty(HTMLInputElement.prototype, "files", {
     configurable: true,
     get() {
@@ -4393,6 +4405,8 @@
        document replaces it. */
     navigateLocation = (href, replace) => {
       synchronizeLocation();
+      if (navigationHooks)
+        return navigationHooks.location(href, replace, false);
       if (
         href.includes("#") &&
         withoutFragment(href) === withoutFragment(locationURL._href)
@@ -4447,6 +4461,8 @@
       },
       reload() {
         synchronizeLocation();
+        if (navigationHooks)
+          return navigationHooks.location(locationURL._href, true, true);
         __tilefinchRequestNavigation(locationURL._href, true);
       },
       toString() {
@@ -7491,7 +7507,8 @@
   // Native history decides reachability and order. The realm owns only
   // pristine snapshots, indexed by position (equal URLs are commonplace).
   // Before publication, pending edits are still private to this realm.
-  let restoration = "auto", current = {url:location.href, data:null, position:0},
+  let navigationHooks, navigationFactory,
+    restoration = "auto", current = {__proto__:null,url:location.href, data:null, position:0},
     historyState = null, stateReady = true;
   const snapshots = {__proto__:null, 0:current};
   const readState = () => {
@@ -7501,15 +7518,22 @@
       }
       return historyState;
     },
-    writeHistory = (state, url, push, native = false) => {
+    writeHistory = (state, url, push, native = false, operation = null) => {
       const data = copyState(state);
       const href = url == null || url === "" ? location.href
         : new TilefinchURL(url, location.href)._href;
+      const from = current;
+      if (!native && !operation && navigationHooks) {
+        operation = navigationHooks.beforeHistory(href, push);
+        if (!operation) return;
+      }
       const cursor = historyTarget(0),
         position = (cursor == null ? current.position + Number(push)
           : cursor + Number(push && !native)) >>> 0,
         slot = position & 63, old = snapshots[slot],
-        item = {data, url:href, position};
+        item = {__proto__:null, data, url:href, position};
+      const disposed = navigationHooks ? {__proto__:null, count:0} : null;
+      if (disposed && old) disposed[disposed.count++] = old;
       // Allocate the slot before moving native history. No author hooks
       // run between staging and publication, even on a poisoned Array.
       snapshots[slot] = item;
@@ -7518,18 +7542,23 @@
           throw new DOMException("Cannot update history", "SecurityError");
       } catch (error) {
         snapshots[slot] = old;
+        if (operation) navigationHooks.fail(operation, error);
         throw error;
       }
       if (push && old?.position === position) {
         for (let i = 1; i < 64; i++) {
           const next = (position + i) >>> 0;
-          if (snapshots[next & 63]?.position === next) snapshots[next & 63] = null;
+          if (snapshots[next & 63]?.position === next) {
+            if (disposed) disposed[disposed.count++] = snapshots[next & 63];
+            snapshots[next & 63] = null;
+          }
         }
       }
       current = item;
       stateReady = false;
       historyState = null;
       setSynchronizedLocation(href);
+      navigationHooks?.commit(operation, from, push ? "push" : "replace", disposed);
     },
     notifyHash = (oldURL, newURL) => {
       const fragment = url => {
@@ -7539,35 +7568,54 @@
       if (fragment(oldURL) !== fragment(newURL))
         dispatchWindowEvent(newEvent("hashchange", {oldURL,newURL}, "HashChangeEvent"));
     },
-    restoreHistory = (url, oldURL, position) => {
+    restoreHistory = (url, oldURL, position, operation = null) => {
+      const from = current;
       const saved = snapshots[position & 63];
       current = saved?.position === position && saved.url === url
-        ? saved : {position, url, data:null};
+        ? saved : (snapshots[position & 63] = {__proto__:null,position, url, data:null});
       const restored = current;
       stateReady = false;
       historyState = null;
       setSynchronizedLocation(url);
-      dispatchWindowEvent(newEvent("popstate", {state:readState()}, "PopStateEvent"));
+      const state = readState();
+      navigationHooks?.commit(operation, from, "traverse");
+      dispatchWindowEvent(newEvent("popstate", {state}, "PopStateEvent"));
       notifyHash(oldURL, url);
       // A listener may replace even a same-URL entry. Neither native
       // Back nor history.go should then apply the departed view.
       return restored === current && restoration !== "manual";
     },
-    goHistory = delta => {
+    goHistory = (delta, request = null) => {
       delta = Number(delta) | 0;
       if (!delta) return location.reload();
-      domShared.scheduleTraversal(() => {
+      const queued = domShared.scheduleTraversal(() => {
+        if (request) {
+          delta = (request.item.position - current.position) | 0;
+          if (!delta && current === request.item)
+            return navigationHooks.alreadyCurrent(request);
+          if (!delta || snapshots[request.item.position & 63] !== request.item)
+            return navigationHooks.unavailable(request);
+        }
         const target = historyTarget(delta);
-        if (target === null) return;
+        if (target === null) return navigationHooks?.unavailable(request);
         const position = target ? target[1] : (current.position + delta) >>> 0,
           staged = snapshots[position & 63];
-        if (!target && staged?.position !== position) return;
-        const url = target ? target[0] : staged.url, oldURL = location.href,
-          top = setHistoryURL(url, 2, position, restoration === "manual");
-        if (top === false) return;
-        if (restoreHistory(url, oldURL, position))
+        if ((!target && staged?.position !== position) ||
+            (request && request.item !== staged))
+          return navigationHooks?.unavailable(request);
+        const url = target ? target[0] : staged.url, oldURL = location.href;
+        const operation = navigationHooks?.beforeTraversal(url, staged, request);
+        if (navigationHooks && !operation) return;
+        const top = setHistoryURL(url, 2, position, restoration === "manual");
+        if (top === false) {
+          if (operation) navigationHooks.fail(operation,
+            new DOMException("History entry unavailable", "InvalidStateError"));
+          return;
+        }
+        if (restoreHistory(url, oldURL, position, operation))
           domShared.applyHistoryScroll(top);
       });
+      if (!queued && request) navigationHooks.unavailable(request);
     };
   __tilefinchRealmGlobal.history = {
     get state() { return readState(); },
@@ -7595,6 +7643,44 @@
     notifyHash(oldURL, url);
   };
   __tilefinchRealmGlobal.__tilefinchRestoreSameDocument = restoreHistory;
+  /* The Navigation API projects the same ring. Do not copy URLs, allocate
+     wrappers or dispatch extra events on pages which never read it. */
+  const ensureNavigation = __tilefinchRealmGlobal.__tilefinchEnsureNavigationBootstrap,
+    requestNavigation = __tilefinchRealmGlobal.__tilefinchRequestNavigation,
+    getBaseURL = __tilefinchRealmGlobal.__tilefinchDocumentBaseURI,
+    findId = document.getElementById, scrollToElement = Element.prototype.scrollIntoView,
+    decodeFragment = decodeURIComponent,
+    navAttribute = Function.call.bind(Element.prototype.getAttribute);
+  __tilefinchRealmGlobal.__tilefinchSetNavigationFactory = create => {
+    navigationFactory = create;
+  };
+  for (const name of ["navigation", "Navigation", "NavigationHistoryEntry",
+      "NavigationDestination", "NavigateEvent", "NavigationCurrentEntryChangeEvent"]) {
+    Object.defineProperty(__tilefinchRealmGlobal, name, {
+      configurable:true, enumerable:name === "navigation",
+      get() {
+        if (!navigationHooks) ensureNavigation(() => {
+          navigationHooks = navigationFactory({
+            current:()=>current, snapshots, copyState, writeHistory, goHistory,
+            requestNavigation, notifyHash, browserDispatch, trustedEvent, newEvent,
+            getBaseURL, navAttribute, asciiLower, eventHandlerAttribute:domShared.eventHandlerAttribute,
+            indexOf:trustedStringIndexOf, slice:trustedStringSlice,
+            webString:trustedWebIDLString, opaque:()=>locationOpaqueOrigin,
+            scroll(fragment) {
+              if (!fragment) return domShared.applyHistoryScroll(0);
+              try { fragment = decodeFragment(fragment); } catch (_) {}
+              const target = trustedFunctionApply(findId, document, [fragment]);
+              if (target) trustedFunctionApply(scrollToElement, target, []);
+              else if (asciiLower(fragment) === "top") domShared.applyHistoryScroll(0);
+            },
+          });
+          domShared.navigateLink = navigationHooks.link;
+          navigationFactory = null;
+        });
+        return navigationHooks.interfaces[name];
+      },
+    });
+  }
   /* Handler attributes register through the bootstrap's own listener
      methods, never a page's replacement of them. */
   const trustedAddEventListener = Function.call.bind(

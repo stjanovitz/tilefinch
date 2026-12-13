@@ -65,7 +65,7 @@ static int test_youtube_login_unseeded_flow(void)
                 browser_engine_cancel_navigation(engine, "synthetic private cancellation");
             }
             bool changed = false;
-            if (lane == 6) tilefinch_test_faults()->refuse_youtube_signin_recovery = true;
+            if (lane == 6) tilefinch_test_faults()->refuse_provider_signin_recovery = true;
             (void) browser_engine_run_idle_work(engine, &changed);
             CHECK(browser_engine_navigation_pending(engine) == (lane == 1 || lane == 4 || lane == 7));
             CHECK(browser_engine_youtube_signin_report(engine, report, sizeof(report)));
@@ -305,8 +305,8 @@ static int test_youtube_login_display_failures(void)
         CHECK(browser_session_cookie_set_http(session, "https://m.youtube.com/",
             "SAPISID=synthetic-display-session; Domain=youtube.com; Secure; Path=/"));
         CHECK(browser_engine_render_frame(engine, NULL));
-        if (lane == 0) tilefinch_test_faults()->refuse_next_youtube_feed_build = true;
-        if (lane == 2) tilefinch_test_faults()->expire_youtube_history = true;
+        if (lane == 0) tilefinch_test_faults()->refuse_next_provider_feed_build = true;
+        if (lane == 2) tilefinch_test_faults()->expire_provider_history = true;
         if (lane == 3) CHECK(browser_engine_scroll_by(engine, 1));
         unsigned events = 0;
         bool done = false;
@@ -539,7 +539,7 @@ static int test_youtube_login_late_session_changes(void)
         CHECK(!waiting || browser_engine_youtube_feed_state(engine) == BROWSER_YOUTUBE_FEED_READY);
         CHECK(browser_engine_take_youtube_login_events(engine) == BROWSER_YOUTUBE_LOGIN_VERIFIED);
         if (switch_channel) {
-            BrowserYoutubeChannel next = {.login=offered_identity, .auth_user=2, .page_id="333"};
+            BrowserProviderChannel next = {.login=offered_identity, .auth_user=2, .page_id="333"};
             CHECK(youtube_lite_commit_channel(session, &next));
             CHECK(browser_engine_youtube_login_identity(engine) == offered_identity);
         } else {

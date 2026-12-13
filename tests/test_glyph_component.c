@@ -711,22 +711,22 @@ static bool test_release_artifacts(void)
     if (stage_root != NULL && stage_root[0] != '\0') {
         Budget profile_budget;
         budget_init(&profile_budget, 2u * 1024u * 1024u);
-        BrowserProfile *profile = browser_profile_create(&profile_budget);
+        TilefinchSettings *profile = browser_profile_create(&profile_budget);
         CHECK(profile != NULL);
-        browser_profile_set_glyph_language(
+        tilefinch_settings_set_glyph_language(
             profile, staged_language);
         if (staged_language == BROWSER_GLYPH_LANGUAGE_DEVANAGARI)
-            browser_profile_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_HINDI);
+            tilefinch_settings_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_HINDI);
         else if (staged_language == BROWSER_GLYPH_LANGUAGE_ARABIC)
-            browser_profile_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_ARABIC);
+            tilefinch_settings_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_ARABIC);
         else if (staged_language == BROWSER_GLYPH_LANGUAGE_HEBREW)
-            browser_profile_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_HEBREW);
+            tilefinch_settings_set_ui_language(profile, TILEFINCH_UI_LANGUAGE_HEBREW);
         else if (staged_language == BROWSER_GLYPH_LANGUAGE_BENGALI_ASSAMESE)
-            browser_profile_set_ui_language(profile,
+            tilefinch_settings_set_ui_language(profile,
                 stage_selection != NULL && strcmp(stage_selection, "assamese") == 0
                     ? TILEFINCH_UI_LANGUAGE_ASSAMESE
                     : TILEFINCH_UI_LANGUAGE_BENGALI);
-        browser_profile_set_color_emoji(profile, true);
+        tilefinch_settings_set_color_emoji(profile, true);
         const char *bookmark_title = staged_language
                 == BROWSER_GLYPH_LANGUAGE_CYRILLIC
             ? "Привет мир — Привіт, Україно — Tiếng Việt"
@@ -741,14 +741,14 @@ static bool test_release_artifacts(void)
             : staged_language == BROWSER_GLYPH_LANGUAGE_BENGALI_ASSAMESE
                 ? "বাংলা — অসমীয়া"
                 : "日本語  漢字  한국어  😀";
-        CHECK(browser_profile_add_bookmark(
+        CHECK(tilefinch_settings_add_bookmark(
             profile, "https://example.com/", bookmark_title));
         char profile_path[TILEFINCH_GLYPH_COMPONENT_PATH_LIMIT];
         int profile_written = snprintf(
             profile_path, sizeof(profile_path), "%s/profile.cfg", stage_root);
         CHECK(profile_written > 0
               && (size_t) profile_written < sizeof(profile_path));
-        CHECK(browser_profile_save(profile, profile_path));
+        CHECK(tilefinch_settings_save(profile, profile_path));
         browser_profile_destroy(profile);
         CHECK(profile_budget.current == 0);
         puts("glyph-component-tests ppsspp-stage=PASS");
@@ -1727,6 +1727,7 @@ static bool test_bounded_pack_provider(void)
         provider, GLYPH_BYTES * 2u, &changed, &bytes_read));
     CHECK(tilefinch_glyph_provider_source(provider, key, &source));
     CHECK(source.pixels[0] == 0x34u);
+    const uint32_t family_key = key;
     unsigned sequence_key = 0;
     size_t font_used = 0;
     CHECK(font_optional_glyph_match_sequence(
@@ -1760,6 +1761,15 @@ static bool test_bounded_pack_provider(void)
     CHECK(tilefinch_glyph_provider_pump(
         provider, 12u, &changed, &bytes_read));
     CHECK(changed && bytes_read == 12u);
+    /* The family sequence (pack 0, block 1) and the color emoji (pack
+       1, block 0) used to evict one another on every redraw. Both small
+       blocks must stay readable without another Memory Stick request. */
+    CHECK(tilefinch_glyph_provider_source(provider, family_key, &source));
+    CHECK(source.pixels[0] == 0x34u);
+    CHECK(tilefinch_glyph_provider_source(provider, key, &source));
+    CHECK(source.kind == TILEFINCH_GLYPH_COMPONENT_COLOR);
+    CHECK(tilefinch_glyph_provider_pump(provider, 65536u, &changed, &bytes_read));
+    CHECK(!changed && !bytes_read);
     CHECK(font_glyph_load(face, 0x1f600u, 16, false, &glyph));
     CHECK(!glyph.provider_pending && glyph.colors != NULL
           && glyph.pixels != NULL && glyph.width == 16 && glyph.height == 16

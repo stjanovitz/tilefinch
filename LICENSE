@@ -1,3 +1,222 @@
+Tilefinch licensing
+===================
+
+Copyright (c) 2026 Steven Janovitz
+
+This distribution has two project licenses, for different material. Part A
+covers the browser engine and libtilefinch. Part B (MIT) covers the other
+project files, including the frontend source and examples. These are NOT
+alternative licenses for the same code. Third-party material keeps its own
+terms; see THIRD_PARTY_NOTICES.md and the notices accompanying it.
+
+These terms do not withdraw earlier grants. In particular, earlier MIT
+grants continue to cover the material distributed under them, including
+Tilefinch code in version 0.1.59 and any other MIT snapshots. Those grants
+do not extend to new copyrightable material offered only under Part A.
+
+Part A — Tilefinch Community License 1.0
+========================================
+
+1. Scope and definitions
+
+"Engine" means Tilefinch's own implementation of libtilefinch and the
+underlying browser engine, in source and compiled form. In this revision
+the following paths, relative to the repository root, are covered:
+
+  * embed/ and cmake/TilefinchLibrary.cmake;
+  * src/ and include/tilefinch/, including the public API headers, internal
+    headers, bootstrap scripts, generated engine code and include files,
+    EXCEPT for the following platform files in those two directories:
+    top-level names beginning with psp_, media_backend_psp, danzeff_input,
+    canvas_ge_presenter, ge_scratch, systemctrl_user_imports or xmb_redirect,
+    the launcher entry point src/update_launcher_psp.c, and the stt/ and
+    swdec/ subdirectories (other than the shared transport
+    parser src/swdec/swdec_ts.c and its header).
+
+Directory designations include their subdirectories. In particular,
+src/psp_app/ is a frontend exception, while include/tilefinch/embed.h and
+include/tilefinch/host.h are Engine files. This path list is complete for
+this revision: Tilefinch-authored files outside it are under Part B.
+Changes Tilefinch makes to third-party files, including files under
+third_party/ and patches/, are offered under the license of the file they
+change. Renaming, extracting, modifying, wrapping or statically linking
+Engine code does not change its license. Independent code is not covered
+merely because it calls the API.
+
+"Licensors" means Steven Janovitz, who holds the copyright in the original
+Engine code, and Twin Cedar Software LLC, which he has authorized to
+license it. Contributors retain their copyrights. Each Licensor may
+license contributions only to the extent authorized by their owners.
+
+"Ordinary browsing" means a person using the browser interactively to view
+and use websites. A "standalone browser" is a complete browser application
+run by its user, as opposed to the Engine built into another product. An
+"official release" is a release of the Tilefinch browser published by the
+Licensors, in the files they published.
+
+2. Grant and ordinary browsing
+
+Subject to these terms, the Licensors grant you a worldwide, nonexclusive,
+royalty-free license to use, reproduce, modify and distribute the Engine,
+including in a larger work, for the purposes permitted below.
+
+Anyone, including employees and businesses of any size, may download,
+install, build, run and update Tilefinch as a standalone browser for
+ordinary browsing, including browsing at work. You may make internal
+copies and modifications for that purpose. This permission does not cover
+selling the browser, bundling it in a commercial offering, embedding the
+Engine in another product or operating a service based on the Engine.
+Those activities are subject to section 3.
+
+Anyone, whatever their revenue, may also share unmodified official
+releases free of charge, including from a download site that carries
+advertising. Share each release complete, with its notices, and do not
+sell it. This permission includes sharing the matching unmodified source
+archive and relinking materials alongside the browser release. Section 6
+still applies. This permission covers browser releases only. It does not
+cover sharing libtilefinch or its SDK on their own, taking the Engine out
+of a release, or building the Engine into a product. Sections 3 to 5
+apply to those.
+
+3. Permitted purposes and commercial licenses
+
+You may use the Engine under this license for:
+
+  a. Noncommercial purposes, including personal projects, homebrew,
+     education, research, and noncommercial forks and ports.
+  b. Work by a nonprofit organization for its own nonprofit mission, not
+     for the commercial benefit of a business.
+  c. Commercial purposes while your annualized revenue, counted under
+     section 4, does not exceed US$10,000.
+
+Commercial purposes include use for business operations, commercial
+advantage or compensation, even if the product is free to its users or
+the Engine is used indirectly, through another library or on a server.
+A commercial offering is a product or service offered for commercial
+purposes.
+
+Except as permitted in sections 2, 4 and 6, commercial use above the
+threshold requires a separate written commercial license from one of the
+Licensors. For additions by others, such as changes in a fork, obtain
+permission from their owners too unless the commercial license covers
+them with their authorization. For commercial licensing inquiries, see
+https://twincedarsoftware.com for contact information.
+
+4. Revenue and transition
+
+Revenue is counted in one of two ways.
+
+"Organization" means a company or any other legal entity or body.
+"Individual" means a natural person working for themselves, including a
+sole proprietor, and not for an employer, a client or another
+organization. A "project" is a product or service that uses the Engine.
+
+A company with a single owner is an organization.
+
+Organizations. Count gross revenue from all activities before expenses,
+not profit. It does not matter whether any revenue can be attributed to
+the Engine. Consolidate the organization and entities controlling,
+controlled by or under common control with it, eliminating intragroup
+transactions. Control means the power to direct management or policies,
+directly or indirectly. Use of the Engine by an employee for an employer
+is the employer's use.
+
+Individuals. Count only gross revenue, before expenses, from your own
+projects, added together. Do not count wages from employment or income
+from work that does not use the Engine.
+
+Client work. For work done solely on behalf of a client, only the client
+is tested, as an organization or as an individual under the rules above.
+The person or firm hired needs no license of its own for that work, and
+an individual's fee for it does not count toward that individual's own
+revenue. This covers only that engagement. The hired party's own
+products, shared services and reuse of the work for others must qualify
+separately.
+
+An organization may not rely on the rule for individuals. Work done for
+an organization by an employee or a contractor is tested as the
+organization's.
+
+Assess eligibility at first commercial use, at each subsequent calendar
+month end and, for an organization, on changes of control. Use the
+preceding 12 months of counted revenue, for an organization that of its
+current group, even for a new subsidiary. Only if the group or the
+individual's projects have operated for less than 12 months, use a
+good-faith estimate of annual counted revenue based on operations to
+date and expected business during the first year. Convert other
+currencies to US dollars using a published central bank average rate for
+the measurement period.
+
+An organization or individual that qualified under section 3(c) and then
+exceeds the threshold may continue its existing commercial uses for 90
+days after first losing eligibility. By then it must obtain a commercial
+license, qualify again or stop those uses. One already over the threshold
+when it first uses the Engine commercially has no grace period.
+
+5. Redistribution
+
+When distributing copies or substantial portions of the Engine to others,
+including binaries, include this complete file and the applicable
+copyright, attribution and third-party notices. Identify modified versions
+as such. Distribute the Engine and your changes to it under this same
+Part A without further restrictions on the rights it grants. By doing so
+you grant recipients the rights in your changes directly under Part A.
+Recipients qualify independently; a distributor's later ineligibility
+does not end their rights.
+
+Part A does not require publication of private changes or disclosure of
+source code. You may license separate application code on other terms.
+Section 6 still applies. Nothing here grants trademark rights or permission
+to imply endorsement.
+
+6. Other rights and dependencies
+
+This license applies only to rights the Licensors can grant. It does not
+limit rights granted independently, rights under applicable law, or the
+licenses of third-party material, including material embedded in Engine
+files. For example, the Public Suffix List data, font data, and external
+libraries remain under their own terms. The revenue condition does not
+apply to them.
+
+Where a combined work includes an LGPL library, you may modify the work
+for your own use, reverse engineer it to debug those modifications, and
+rebuild, relink and use it locally with a modified library as required by
+the LGPL, regardless of revenue. This paragraph exists only to meet the
+LGPL. It gives you everything the LGPL requires and, beyond that, does
+not widen the purposes permitted by sections 2 and 3. Nothing here limits
+rights to obtain, modify or redistribute the covered library or other
+third-party source. You must meet the applicable third-party terms when
+distributing a build.
+
+7. Duration, breach and cure
+
+The grant for this version of the license lasts for the term of copyright
+while you comply with these terms. Later versions of the license do not
+change your rights in copies you received under this version.
+
+If you breach these terms, your rights under this license end. They are
+reinstated if you cure the breach within 30 days after you first learn
+of it.
+
+8. No warranty and limit of liability
+
+THE ENGINE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. TO THE EXTENT THE LAW
+ALLOWS, IN NO EVENT SHALL THE LICENSORS OR ANYONE WHO CONTRIBUTED TO THE
+ENGINE BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE ENGINE OR THE USE OR OTHER DEALINGS IN THE ENGINE.
+
+Part B — MIT License
+====================
+
+The following MIT grant covers only the remaining Tilefinch-authored
+material outside Part A, including the PSP frontend exceptions above,
+frontends/ and examples/. It does not extend to the Engine linked with
+a frontend or used by an example. Separately licensed material retains
+its own terms.
+
 MIT License
 
 Copyright (c) 2026 Steven Janovitz

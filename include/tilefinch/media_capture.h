@@ -50,12 +50,7 @@
 /* "<host>" or "<host>:<port>", as page dialogs title themselves. */
 #define MEDIA_CAPTURE_HOST_BYTES 260u
 
-/* A site's microphone permission state (Permissions API names). */
-typedef enum {
-    MEDIA_CAPTURE_PERMISSION_PROMPT = 0,
-    MEDIA_CAPTURE_PERMISSION_GRANTED,
-    MEDIA_CAPTURE_PERMISSION_DENIED
-} MediaCapturePermission;
+#include "tilefinch/preference_types.h"
 
 /* The outcome of one getUserMedia() request. */
 typedef enum {

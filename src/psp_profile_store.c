@@ -1,10 +1,10 @@
 #include "tilefinch/psp_profile_store.h"
-#include "tilefinch/session.h"
+#include "tilefinch/page_services.h"
 
 #include <string.h>
 
 void psp_profile_store_init(
-    PspProfileStore *store, BrowserProfile *profile, const char *path)
+    PspProfileStore *store, TilefinchSettings *profile, const char *path)
 {
     if (store == NULL) return;
     memset(store, 0, sizeof(*store));
@@ -25,18 +25,57 @@ void psp_profile_store_mark_dirty(
 }
 
 bool psp_profile_store_forget_site_storage(
-    PspProfileStore *store, BrowserSession *session,
+    PspProfileStore *store, TilefinchView *view,
     const char *origin, uint64_t now_us)
 {
-    if (store == NULL || store->profile == NULL || session == NULL
+    if (store == NULL || store->profile == NULL || view == NULL
         || origin == NULL) return false;
-    bool deleted = browser_session_site_storage_forget(session, origin);
-    if (deleted && browser_profile_site_storage_policy(store->profile, origin)
+    bool deleted = tilefinch_view_forget_site_storage(view, origin);
+    if (deleted && tilefinch_settings_site_storage_policy(store->profile, origin)
             != BROWSER_SITE_STORAGE_ASK
-        && browser_profile_set_site_storage_policy(
+        && tilefinch_settings_set_site_storage_policy(
                store->profile, origin, BROWSER_SITE_STORAGE_ASK))
         psp_profile_store_mark_dirty(store, now_us);
     return deleted;
+}
+
+/* Coalesce scrolling entirely in RAM. Only a page change or an existing
+   profile flush (including suspend and exit) checkpoints the last position. */
+static void checkpoint_reading(PspProfileStore *store, uint64_t now_us)
+{
+    if (tilefinch_settings_record_reading(store->profile, store->pending_reading))
+        psp_profile_store_mark_dirty(store, now_us);
+    store->pending_reading = (ReadingPosition){0};
+}
+
+void psp_profile_store_track_reading(PspProfileStore *store,
+    TilefinchView *view, int scroll_y, bool user_input, uint64_t now_us)
+{
+    if (!tilefinch_settings_reading_enabled(store->profile)) {
+        store->reading_document = 0;
+        store->pending_reading = (ReadingPosition){0};
+        store->reading_moved = false;
+        return;
+    }
+    uint64_t id = tilefinch_view_document_id(view);
+    if (id != store->reading_document) {
+        checkpoint_reading(store, now_us);
+        store->reading_document = id;
+        store->reading_scroll = scroll_y;
+        store->reading_moved = false;
+        return;
+    }
+    if (!id || tilefinch_view_work(view, TILEFINCH_WORK_LOADING)) return;
+    bool moved = scroll_y != store->reading_scroll;
+    store->reading_scroll = scroll_y;
+    if (moved && user_input) store->reading_moved = true;
+    if (!store->reading_moved) return;
+    TilefinchReadingPosition p;
+    if (!tilefinch_view_reading_position(view, &p) || p.maximum <= 0) return;
+    store->reading_moved = false;
+    if (store->pending_reading.key && p.key != store->pending_reading.key)
+        checkpoint_reading(store, now_us);
+    store->pending_reading = (ReadingPosition){p.key, p.y, p.maximum};
 }
 
 static void profile_store_clean(PspProfileStore *store)
@@ -52,29 +91,10 @@ bool psp_profile_store_flush(PspProfileStore *store)
 {
     if (store == NULL || store->profile == NULL || store->path == NULL)
         return false;
+    checkpoint_reading(store, store->dirty_since_us);
     if (!store->dirty) return true;
-    /* Many edits change nothing durable (a value stepped and stepped back,
-       a menu reopened). Formatting in memory is far cheaper than a Memory
-       Stick create, write and three renames. */
-    BrowserProfileFingerprint current;
-    if (store->saved_known
-        && browser_profile_fingerprint(store->profile, &current)
-        && current.hash == store->saved.hash
-        && current.length == store->saved.length) {
-        profile_store_clean(store);
-        return true;
-    }
-    /* A generation boot could not read is read again at each attempt (the
-       retry backoff spaces them); saving waits until nothing would be
-       lost. */
-    if (browser_profile_save_blocked(store->profile)
-        && !browser_profile_recheck_unread(store->profile, store->path))
-        return false;
-    BrowserProfileFingerprint written;
-    if (!browser_profile_save_fingerprinted(
-            store->profile, store->path, &written)) return false;
-    store->saved = written;
-    store->saved_known = true;
+    if (!tilefinch_settings_checkpoint(store->profile, store->path,
+                                       &store->checkpoint)) return false;
     profile_store_clean(store);
     return true;
 }

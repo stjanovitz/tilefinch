@@ -69,8 +69,8 @@ static bool load_demo_html(BrowserEngine *engine, const char *path,
     if (!tilefinch_platform_read_asset(budget, path, MAX_HTML_BYTES,
                                       &html, &length)) return false;
     bool ok = from_history
-        ? browser_engine_commit_history_html(engine, demo_url,
-                                             (const char *) html, length)
+        ? browser_engine_open_history_html(engine, false, demo_url,
+            (const char *) html, length) == BROWSER_HISTORY_OPENED
         : browser_engine_commit_html(engine, demo_url, (const char *) html,
                                       length, true);
     budget_free(budget, html);
@@ -188,7 +188,6 @@ int main(int argc, char **argv)
 
     REQUIRE(browser_engine_commit_html(engine, "https://embedder.test/next",
                                        replacement, sizeof(replacement) - 1, true)
-            && browser_engine_history_step(engine, false, NULL, NULL)
             && load_demo_html(engine, argv[1], true)
             && render_and_present(engine) && sink.sampled_status == 0x001fu,
             "reload the local Back target at its saved scroll position");

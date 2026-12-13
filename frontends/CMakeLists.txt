@@ -11,9 +11,17 @@ endforeach()
 list(APPEND fonts "${PROJECT_SOURCE_DIR}/fonts/LICENSE-DejaVu.txt"
                   "${PROJECT_SOURCE_DIR}/fonts/LICENSE-TilefinchSans.txt")
 add_executable(tilefinch-desktop desktop/main.c)
-target_link_libraries(tilefinch-desktop PRIVATE Tilefinch::Embed tilefinch_core SDL3::SDL3)
-target_include_directories(tilefinch-desktop PRIVATE "${PROJECT_SOURCE_DIR}/embed")
+target_link_libraries(tilefinch-desktop PRIVATE Tilefinch::Tilefinch SDL3::SDL3)
 target_compile_definitions(tilefinch-desktop PRIVATE ${font_names})
+option(TILEFINCH_DESKTOP_MEDIA "Play local files in SDL using system FFmpeg" OFF)
+if(TILEFINCH_DESKTOP_MEDIA)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DESKTOP_AV REQUIRED IMPORTED_TARGET
+        libavformat>=60 libavcodec>=60 libavutil>=58 libswresample>=4)
+    target_sources(tilefinch-desktop PRIVATE desktop/player.c)
+    target_compile_definitions(tilefinch-desktop PRIVATE DESKTOP_MEDIA=1)
+    target_link_libraries(tilefinch-desktop PRIVATE PkgConfig::DESKTOP_AV)
+endif()
 if(APPLE)
     include(macos/package.cmake)
 else()
@@ -35,6 +43,17 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(tilefinch-desktop PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 if(PSP_BROWSER_BUILD_TESTS)
+    if(TILEFINCH_DESKTOP_MEDIA)
+        find_program(DESKTOP_FFMPEG ffmpeg)
+        if(DESKTOP_FFMPEG)
+            add_test(NAME tilefinch-sdl-desktop-player-tests COMMAND "${CMAKE_COMMAND}"
+                "-DFFMPEG=${DESKTOP_FFMPEG}" "-DAPP=$<TARGET_FILE:tilefinch-desktop>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/desktop/test-player.cmake")
+            set_tests_properties(tilefinch-sdl-desktop-player-tests PROPERTIES
+                ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIO_DRIVER=dummy"
+                LABELS "tilefinch;desktop" TIMEOUT 20)
+        endif()
+    endif()
     add_test(NAME tilefinch-sdl-desktop-home-tests COMMAND tilefinch-desktop
         --smoke "${CMAKE_CURRENT_BINARY_DIR}/home-smoke.txt")
     add_test(NAME tilefinch-sdl-desktop-blank-tests COMMAND tilefinch-desktop
@@ -60,9 +79,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-sdl-desktop-invalid-memory-tests PROPERTIES
         WILL_FAIL TRUE LABELS "tilefinch;desktop" TIMEOUT 10
         ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
-    if(PSP_BROWSER_ENABLE_FETCH_TRACE)
+    if(PSP_BROWSER_ENABLE_FETCH_TRACE AND TILEFINCH_LIBRARY_REPLAY)
         set(autofocus_trace "${CMAKE_CURRENT_BINARY_DIR}/autofocus-trace")
-        set(autofocus_page "<!doctype html><input id=field autofocus readonly><script>setTimeout(function(){document.getElementById('field').removeAttribute('readonly');},250);</script>")
+        set(autofocus_page "<!doctype html><div id=probe style='background:#f00;width:64px;height:64px'></div><input id=field autofocus readonly><script>document.getElementById('field').addEventListener('input',function(){if(this.value==='x')document.getElementById('probe').style.backgroundColor='#00ff00';});setTimeout(function(){document.getElementById('field').removeAttribute('readonly');},250);</script>")
         string(LENGTH "${autofocus_page}" autofocus_length)
         file(GENERATE OUTPUT "${autofocus_trace}/trace.meta" CONTENT
             "psp-http-trace-clock=1\norigin-ms=1700000000000\ncapture-complete=yes\nrecord-count=1\n")
@@ -140,6 +159,19 @@ if(PSP_BROWSER_BUILD_TESTS)
         set_tests_properties(tilefinch-sdl-desktop-bundle-tests tilefinch-sdl-desktop-wrong-bundle-tests PROPERTIES
             ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software"
             LABELS "tilefinch;desktop" TIMEOUT 10)
+    endif()
+    if(TILEFINCH_BUILD_EMBED_API AND NOT CMAKE_CROSSCOMPILING AND TILEFINCH_EMBED_CAN_STAGE)
+        add_test(NAME tilefinch-sdl-desktop-sdk-tests COMMAND "${CMAKE_COMMAND}"
+            "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
+            "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/sdk-test"
+            "-DSAMPLE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/desktop"
+            "-DDESKTOP_FONTS=${fonts}" "-DFONT_NAMES=${font_names}"
+            "-DDESKTOP_DEMO=${demo}" "-DSDL3_DIR=${SDL3_DIR}"
+            "-DC_COMPILER=${CMAKE_C_COMPILER}" "-DINCLUDEDIR=${CMAKE_INSTALL_INCLUDEDIR}"
+            "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}" "-DDATADIR=${CMAKE_INSTALL_DATADIR}"
+            -P "${PROJECT_SOURCE_DIR}/embed/test-install.cmake")
+        set_tests_properties(tilefinch-sdl-desktop-sdk-tests PROPERTIES
+            LABELS "tilefinch;embedder;desktop" TIMEOUT 45)
     endif()
     add_dependencies(tilefinch-test-binaries tilefinch-desktop)
 endif()

@@ -5,7 +5,7 @@
     /* Project-authored import stubs for the two SystemCtrlForUser entry
        points Tilefinch calls. The library name and NIDs are interface facts
        of the installed custom firmware's ABI; declaring them here keeps the
-       GPL-3.0 psp-cfw-sdk stub archive and headers out of MIT-distributed
+       GPL-3.0 psp-cfw-sdk stub archive and headers out of the browser's
        binaries (see THIRD_PARTY_NOTICES.md). The 0x4009 attribute word
        matches the SDK archive's weak-import marking: stock firmware and
        PPSSPP do not export SystemCtrlForUser, and modules must still load

@@ -3,6 +3,8 @@
  * private to this translation unit.
  */
 #include "psp_app_internal.h"
+#include "tilefinch/downloads.h"
+#include "tilefinch/psp_image_decode.h"
 
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/ui_language.h"
@@ -28,16 +30,18 @@ static void psp_tabs_domain(
 }
 
 void psp_tabs_sync_ui(
-    PspUiState *ui, const BrowserTabs *tabs, PspUiTabsView *view)
+    PspUiState *ui, const TilefinchView *tabs, PspUiTabsView *view)
 {
     if (ui == NULL || view == NULL) return;
     view->count = 0;
     view->active_index = 0;
     view->hibernated_mask = 0;
+    view->queued_mask = 0;
     view->can_create = false;
     memset(view->titles, 0, sizeof(view->titles));
     memset(view->domains, 0, sizeof(view->domains));
-    if (tabs == NULL) {
+    TilefinchTabList list = tilefinch_view_tab_list(tabs);
+    if (!list.count) {
         view->count = 1;
         snprintf(view->titles[0], sizeof(view->titles[0]), "%.*s",
                  (int) sizeof(view->titles[0]) - 1,
@@ -45,25 +49,19 @@ void psp_tabs_sync_ui(
                      ? tilefinch_ui_logical_text("CURRENT PAGE") : ui->title);
         psp_tabs_domain(ui->url, view->domains[0], sizeof(view->domains[0]));
     } else {
-        size_t count = browser_tabs_count(tabs);
+        size_t count = list.count;
         if (count > PSP_UI_TAB_LIMIT) count = PSP_UI_TAB_LIMIT;
         view->count = (uint8_t) count;
-        view->active_index = (uint8_t) browser_tabs_active_index(tabs);
-        view->can_create = count < BROWSER_TAB_LIMIT;
+        view->active_index = (uint8_t) list.selected;
+        view->can_create = count < TILEFINCH_TAB_LIMIT;
         for (size_t index = 0; index < count; index++) {
-            const BrowserTabSnapshot *tab =
-                browser_tabs_tab(tabs, index);
-            const char *title = browser_tabs_title(tabs, index);
-            if (browser_tabs_hibernated(tabs, index))
+            TilefinchTabInfo row = tilefinch_view_tab_info(tabs, index);
+            if (row.hibernated)
                 view->hibernated_mask |= (uint8_t) (1u << index);
-            if (tab != NULL && tab->history_count != 0
-                && tab->history_index < tab->history_count
-                && tab->history[tab->history_index].title[0] != '\0') {
-                title = tab->history[tab->history_index].title;
-            }
-            const char *url = tab != NULL && tab->history_count != 0
-                    && tab->history_index < tab->history_count
-                ? tab->history[tab->history_index].url : NULL;
+            if (row.queued)
+                view->queued_mask |= (uint8_t) (1u << index);
+            const char *title = row.title;
+            const char *url = row.url;
             snprintf(view->titles[index], sizeof(view->titles[index]),
                      "%s", title == NULL || title[0] == '\0'
                                 ? "UNTITLED" : title);
@@ -92,24 +90,6 @@ void psp_tabs_capture_thumbnail(
         }
     }
     view->thumbnail_valid_mask |= (uint8_t) (1u << index);
-}
-
-void psp_tabs_remove_thumbnail(PspUiTabsView *view, size_t index)
-{
-    if (view == NULL || index >= PSP_UI_TAB_LIMIT) return;
-    for (size_t at = index; at + 1u < PSP_UI_TAB_LIMIT; at++) {
-        memcpy(
-            view->thumbnails[at], view->thumbnails[at + 1u],
-            sizeof(view->thumbnails[at]));
-    }
-    memset(
-        view->thumbnails[PSP_UI_TAB_LIMIT - 1u], 0,
-        sizeof(view->thumbnails[0]));
-    uint8_t lower = (uint8_t) (
-        view->thumbnail_valid_mask & ((1u << index) - 1u));
-    uint8_t upper = (uint8_t) (
-        (view->thumbnail_valid_mask >> (index + 1u)) << index);
-    view->thumbnail_valid_mask = (uint8_t) (lower | upper);
 }
 
 void psp_tabs_invalidate_thumbnail(
@@ -145,6 +125,9 @@ static const struct {
 #define PSP_HOME_BUILTIN_COUNT \
     (sizeof(psp_home_builtin) / sizeof(psp_home_builtin[0]))
 
+_Static_assert(BROWSER_PROFILE_HOME_LIMIT == PSP_UI_HOME_TILE_LIMIT,
+               "All pinned bookmarks must fit on Home");
+
 static void psp_home_set_row(
     PspHomeSurface *surface, size_t row, PspHomeTargetKind kind,
     size_t target)
@@ -161,16 +144,16 @@ static bool psp_home_local_url(const char *url)
 }
 
 /*
- * Rebuild both halves of HOME. Tiles are the profile's bookmarks when it has
- * any and the two built-in cards when it does not. There is deliberately no
+ * Rebuild both halves of HOME. Prefer user-ordered pins, then recent
+ * bookmarks, then the two built-in cards. There is deliberately no
  * SEARCH tile: Start already opens the omnibox and the hint line says so, so
  * a tile would spend one of six slots on an affordance the surface already
  * advertises. CONTINUE mirrors the open tabs, skipping chrome pages, which
  * are not documents a user asked for.
  */
 void psp_home_sync_ui(
-    PspUiState *ui, PspHomeSurface *surface, const BrowserProfile *profile,
-    const BrowserTabs *tabs, bool engine_ready)
+    PspUiState *ui, PspHomeSurface *surface, const TilefinchSettings *profile,
+    const TilefinchView *tabs, bool engine_ready)
 {
     if (ui == NULL || surface == NULL) return;
     /* A supervised HOME draws this view from the callback thread; the
@@ -180,7 +163,7 @@ void psp_home_sync_ui(
     surface->view.engine_ready = engine_ready;
 
     size_t bookmarks = profile == NULL
-        ? 0u : browser_profile_bookmark_count(profile);
+        ? 0u : tilefinch_settings_bookmark_count(profile);
     size_t tile = 0;
     if (bookmarks == 0) {
         for (size_t at = 0;
@@ -196,10 +179,12 @@ void psp_home_sync_ui(
             tile++;
         }
     } else {
-        for (size_t at = 0;
-             at < bookmarks && tile < PSP_UI_HOME_TILE_LIMIT; at++) {
-            const BrowserProfilePage *page =
-                browser_profile_bookmark(profile, at);
+        uint8_t order[BROWSER_PROFILE_BOOKMARK_LIMIT];
+        size_t visible = tilefinch_settings_home_order(profile, order);
+        for (size_t i = 0; i < visible && tile < PSP_UI_HOME_TILE_LIMIT; i++) {
+            size_t at = order[i];
+            const TilefinchSettingsPage *page =
+                tilefinch_settings_bookmark(profile, at);
             if (page == NULL || page->url[0] == '\0') continue;
             char domain[PSP_UI_HOME_DETAIL_CAPACITY];
             psp_tabs_domain(page->url, domain, sizeof(domain));
@@ -217,15 +202,13 @@ void psp_home_sync_ui(
     surface->view.tile_count = (uint8_t) tile;
 
     size_t entries = 0;
-    size_t tab_count = tabs == NULL ? 0u : browser_tabs_count(tabs);
+    size_t tab_count = tilefinch_view_tab_list(tabs).count;
     for (size_t at = 0;
          at < tab_count && entries < PSP_UI_HOME_CONTINUE_LIMIT; at++) {
-        const BrowserTabSnapshot *tab = browser_tabs_tab(tabs, at);
-        const char *url = tab != NULL && tab->history_count != 0
-                && tab->history_index < tab->history_count
-            ? tab->history[tab->history_index].url : NULL;
+        TilefinchTabInfo row = tilefinch_view_tab_info(tabs, at);
+        const char *url = row.url;
         if (psp_home_local_url(url)) continue;
-        const char *title = browser_tabs_title(tabs, at);
+        const char *title = row.label;
         char domain[PSP_UI_HOME_DETAIL_CAPACITY];
         psp_tabs_domain(url, domain, sizeof(domain));
         snprintf(surface->view.continues[entries].label,
@@ -263,9 +246,9 @@ void psp_home_sync_ui(
 void psp_show_native_home(PspApp *app)
 {
     if (app == NULL) return;
-    psp_home_sync_ui(&app->process->presentation.ui, &app->process->presentation.home_surface, app->browser->profile, app->browser->tabs, true);
+    psp_home_sync_ui(&app->process->presentation.ui, &app->process->presentation.home_surface, app->browser->profile, app->browser->view, true);
     psp_ui_show_home(&app->process->presentation.ui);
-    psp_tabs_sync_ui(&app->process->presentation.ui, app->browser->tabs, &app->process->presentation.tab_view);
+    psp_tabs_sync_ui(&app->process->presentation.ui, app->browser->view, &app->process->presentation.tab_view);
 }
 
 /*
@@ -290,7 +273,7 @@ void psp_open_native_collections(
     if (app == NULL) return;
     PspUiState *ui = &app->process->presentation.ui;
     if (section == PSP_UI_COLLECTION_OFFLINE)
-        (void) offline_library_load(&app->browser->offline_store.library);
+        (void) offline_library_load(app->browser->offline_store.library);
     if (reopen || ui->screen != PSP_UI_SCREEN_COLLECTIONS)
         psp_ui_show_collections(ui, section);
     psp_collections_sync_ui(
@@ -351,7 +334,7 @@ static const char *psp_collections_offline_state(OfflineItemState state)
 
 void psp_collections_sync_ui(
     PspUiState *ui, PspCollectionsSurface *surface,
-    const BrowserProfile *profile, PspOfflineStore *offline_store,
+    const TilefinchSettings *profile, PspOfflineStore *offline_store,
     PspUiCollectionSection section)
 {
     if (ui == NULL || surface == NULL) return;
@@ -361,13 +344,13 @@ void psp_collections_sync_ui(
     const unsigned char *icons[OFFLINE_LIBRARY_ITEM_LIMIT] = {0};
     uint32_t stale = 0;
     for (size_t at = 0; section == PSP_UI_COLLECTION_SAVED
-             && offline_store != NULL && at < offline_store->library.count;
+             && offline_store != NULL && at < offline_store->library->count;
          at++) {
-        const OfflineLibraryItem *item = &offline_store->library.items[at];
+        const OfflineLibraryItem *item = &offline_store->library->items[at];
         if (item->type != OFFLINE_ITEM_WEB_APP) continue;
         icons[at] = psp_offline_store_app_icon(offline_store, item->id);
         if (offline_library_app_needs_recompile(
-                &offline_store->library, item->id, NULL))
+                offline_store->library, item->id, NULL))
             stale |= UINT32_C(1) << at;
     }
     bool held = psp_presentation_fence_acquire();
@@ -382,9 +365,7 @@ void psp_collections_sync_ui(
         surface->view.empty_message = is_downloads
             ? "NO DOWNLOADS YET" : "NOTHING SAVED YET";
         const OfflineLibrary *library = offline_store == NULL
-            ? NULL : &offline_store->library;
-        const OfflineDownloadManager *downloads = offline_store == NULL
-            ? NULL : &offline_store->download;
+            ? NULL : offline_store->library;
         size_t count = library == NULL ? 0u : library->count;
         for (size_t at = 0;
              at < count && rows < PSP_UI_COLLECTIONS_ROW_LIMIT; at++) {
@@ -422,10 +403,8 @@ void psp_collections_sync_ui(
             surface->view.rows[rows].offline_state = (uint8_t) item->state;
             const char *state = psp_collections_offline_state(item->state);
             if (item->state == OFFLINE_ITEM_DOWNLOADING) {
-                OfflineDownloadSnapshot snapshot = {0};
-                if (downloads != NULL)
-                    (void) offline_download_manager_snapshot(
-                        downloads, item->id, &snapshot);
+                TilefinchDownloadProgress snapshot = {0};
+                (void)tilefinch_view_download_progress(offline_store->view, item->id, &snapshot);
                 psp_ui_collection_download_progress(&surface->view.rows[rows],
                     snapshot.downloaded_bytes, snapshot.total_bytes);
                 if (snapshot.bytes_per_second != 0
@@ -492,30 +471,17 @@ void psp_collections_sync_ui(
             rows++;
         }
     } else if (section == PSP_UI_COLLECTION_BOOKMARKS) {
-        surface->view.empty_message = "NO BOOKMARKS YET";
-        size_t count = profile == NULL
-            ? 0u : browser_profile_bookmark_count(profile);
-        for (size_t at = 0;
-             at < count && rows < PSP_UI_COLLECTIONS_ROW_LIMIT; at++) {
-            const BrowserProfilePage *page =
-                browser_profile_bookmark(profile, at);
-            if (page == NULL || page->url[0] == '\0') continue;
-            surface->view.rows[rows].title =
-                page->title[0] == '\0' ? page->url : page->title;
-            surface->view.rows[rows].detail = page->url;
-            /* Removing a bookmark is a page verb, not a list verb: the menu
-               owns add/remove so one row cannot mean two things. */
-            surface->view.rows[rows].deletable = false;
-            rows++;
-        }
+        psp_bookmarks_start(&surface->bookmarks, profile, ui, &surface->view);
+        psp_presentation_fence_release(held);
+        return;
     } else if (section == PSP_UI_COLLECTION_HISTORY) {
         surface->view.empty_message = "NO HISTORY YET";
         size_t count = profile == NULL
-            ? 0u : browser_profile_history_count(profile);
+            ? 0u : tilefinch_settings_history_count(profile);
         for (size_t at = 0;
              at < count && rows < PSP_UI_COLLECTIONS_ROW_LIMIT; at++) {
-            const BrowserProfilePage *page =
-                browser_profile_history(profile, at);
+            const TilefinchSettingsPage *page =
+                tilefinch_settings_history(profile, at);
             if (page == NULL || page->url[0] == '\0') continue;
             surface->view.rows[rows].title =
                 page->title[0] == '\0' ? page->url : page->title;
@@ -569,7 +535,7 @@ PspUiCollectionSection psp_collections_action_section(
 /* Resolves a tile to a live URL, or NULL when the row is not a navigation. */
 const char *psp_home_target_url(
     const PspHomeSurface *surface, size_t row,
-    const BrowserProfile *profile)
+    const TilefinchSettings *profile)
 {
     size_t target = 0;
     switch (psp_home_target_kind(surface, row, &target)) {
@@ -577,8 +543,8 @@ const char *psp_home_target_url(
             return target < PSP_HOME_BUILTIN_COUNT
                 ? psp_home_builtin[target].url : NULL;
         case PSP_HOME_TARGET_BOOKMARK: {
-            const BrowserProfilePage *page =
-                browser_profile_bookmark(profile, target);
+            const TilefinchSettingsPage *page =
+                tilefinch_settings_bookmark(profile, target);
             return page == NULL || page->url[0] == '\0' ? NULL : page->url;
         }
         case PSP_HOME_TARGET_SEARCH:
@@ -594,9 +560,8 @@ __attribute__((noinline))
 void psp_app_collection_activate(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent, const uint16_t *engine_frame)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     /* The pre-dispatch present has now published the pressed row.
        Clear that transient bit in this cold receiver before package
        I/O; a failed open must return to an ordinary selected row. */
@@ -605,19 +570,17 @@ void psp_app_collection_activate(
             == PSP_UI_COLLECTION_SCREENSHOTS) {
         psp_text_input_before_navigation(&app->process->text_input);
         psp_leave_reader_for_navigation(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             "https://tilefinch.local/screenshots");
         bool opened = psp_open_screenshot_list(
-            engine, app->process->install_paths.data_dir, true);
+            app->browser, app->process->install_paths.data_dir, true);
         if (opened)
             psp_ui_leave_native_surface(
                 &app->process->presentation.ui);
-        (void) psp_engine_views_refresh(app->views, engine);
-        psp_sync_ui(
-            &app->process->presentation.ui, engine, profile);
-        if (opened && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+        if (opened && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(
             &app->process->presentation.ui, tabs,
             &app->process->presentation.tab_view);
@@ -643,22 +606,15 @@ void psp_app_collection_activate(
                 intent->list_index].offline_id;
         const OfflineLibraryItem *selected_item =
             offline_library_find(
-                &app->browser->offline_store.library, selected_id);
+                app->browser->offline_store.library, selected_id);
         if (app->process->presentation.ui.collections_section
                 == PSP_UI_COLLECTION_DOWNLOADS
             && selected_item != NULL
             && selected_item->state != OFFLINE_ITEM_READY) {
-            uint32_t active_id = 0;
-            bool active = offline_download_manager_active(
-                &app->browser->offline_store.download, &active_id)
-                && active_id == selected_id;
-            bool changed = active
-                ? offline_download_manager_pause(
-                      &app->browser->offline_store.download,
-                      selected_id)
-                : offline_download_manager_start(
-                      &app->browser->offline_store.download,
-                      selected_id);
+            TilefinchView *view = app->browser->view;
+            bool active = tilefinch_view_active_download(view) == selected_id;
+            bool changed = active ? tilefinch_view_pause_download(view, selected_id)
+                                  : tilefinch_view_start_download(view, selected_id);
             psp_collections_sync_ui(
                 &app->process->presentation.ui,
                 &app->process->presentation.collections_surface,
@@ -672,6 +628,19 @@ void psp_app_collection_activate(
                 180);
             return;
         }
+        /* Open in place so Circle goes back to the selected Library row.
+           Other files keep the ordinary details page. */
+        if (selected_item && selected_item->type == OFFLINE_ITEM_FILE
+            && selected_item->state == OFFLINE_ITEM_READY) {
+            char path[TILEFINCH_DOWNLOAD_PATH];
+            if (tilefinch_view_download_path(app->browser->view,
+                    selected_id, path, sizeof(path))
+                && psp_image_download_candidate(path)
+                && psp_app_image_file(app, path)) {
+                frame->page_dirty = true;
+                return;
+            }
+        }
         /* Bytecode from an older engine: offer to recompile it
            (with Open anyway) rather than a silent slow start. */
         if (selected_item != NULL
@@ -684,7 +653,7 @@ void psp_app_collection_activate(
                     &app->browser->offline_store));
             return;
         }
-        char offline_url[NAVIGATION_URL_LIMIT];
+        char offline_url[TILEFINCH_URL_CAPACITY];
         bool fullscreen_offline_app = selected_item != NULL
             && selected_item->type == OFFLINE_ITEM_WEB_APP
             && selected_item->app_display_mode
@@ -705,14 +674,14 @@ void psp_app_collection_activate(
         psp_text_input_before_navigation(&app->process->text_input);
         psp_ui_leave_native_surface(&app->process->presentation.ui);
         psp_leave_reader_for_navigation(
-            engine, &app->process->presentation.ui, profile, offline_url);
+            app->browser->view, &app->process->presentation.ui, profile, offline_url);
         PspOfflineRouteResult offline_result =
             psp_offline_store_handle_url(
-                &app->browser->offline_store, engine, profile,
+                &app->browser->offline_store, profile,
                 offline_url, NULL,
                 true);
-        (void) psp_engine_views_refresh(app->views, engine);
-        psp_sync_ui(&app->process->presentation.ui, engine, profile);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
         bool offline_opened =
             offline_result == PSP_OFFLINE_ROUTE_PAGE;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
@@ -730,9 +699,8 @@ void psp_app_collection_activate(
                 "offline-open");
         }
 #endif
-        if (offline_opened && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        if (offline_opened && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         frame->page_dirty = offline_opened || frame->page_dirty;
         if (offline_opened) {
@@ -768,7 +736,7 @@ void psp_app_collection_activate(
                 180);
         return;
     }
-    char destination_copy[NAVIGATION_URL_LIMIT];
+    char destination_copy[TILEFINCH_URL_CAPACITY];
     snprintf(destination_copy, sizeof(destination_copy),
              "%s", destination);
     /* A bookmark or history row saved before the start page became
@@ -784,7 +752,7 @@ void psp_app_collection_activate(
 #endif
     psp_ui_leave_native_surface(&app->process->presentation.ui);
     if (psp_begin_page_load(
-            engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
+            app->browser, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
             destination_copy, true, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS)) {
         app->interactive->navigation_job_started_us =
             (uint64_t) sceKernelGetSystemTimeWide();
@@ -798,56 +766,52 @@ void psp_app_collection_activate(
 /* Opens, switches to or closes a tab and lands on its destination. */
 __attribute__((noinline))
 void psp_app_tab_request(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent, const uint16_t *engine_frame)
+    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent,
+    const uint16_t *engine_frame, const char *new_tab_url)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     const char *tab_hibernation_path = app->process->storage.tab_hibernation;
-    if (browser_session_captive_portal_active(
-            app->browser->session)) {
+    if (tilefinch_view_in_portal(app->browser->view)) {
         psp_ui_show_status(
             &app->process->presentation.ui,
             "FINISH OR CANCEL WI-FI SIGN-IN FIRST", 180);
         return;
     }
-    const char *homepage_url =
-        browser_profile_custom_homepage_enabled(profile)
+    if (new_tab_url != NULL && !psp_link_supported(new_tab_url)) {
+        psp_ui_show_status(&app->process->presentation.ui, "TAB COULD NOT OPEN", 180);
+        return;
+    }
+    const char *homepage_url = new_tab_url != NULL ? new_tab_url
+        : tilefinch_settings_custom_homepage_enabled(profile)
         ? BROWSER_PROFILE_HOMEPAGE_URL
         : TILEFINCH_HOMEPAGE_URL;
-    char destination[NAVIGATION_URL_LIMIT] = {0};
+    char destination[TILEFINCH_URL_CAPACITY] = {0};
     unsigned before_draft = psp_draft_stays();
-    PspTabRequestResult result = psp_tabs_request(
-        tabs, engine,
+    TilefinchTabRequest result = psp_tabs_request(
+        tabs,
         psp_tabs_document_visible(&app->process->presentation.ui),
         intent->action,
         intent->tab_index, homepage_url,
-        tab_hibernation_path, &app->interactive->tab_transition, destination);
-    if (result != PSP_TAB_REQUEST_REFUSED
-        && result != PSP_TAB_REQUEST_BUSY
-        && result != PSP_TAB_REQUEST_CAPTURE_FAILED
-        && result != PSP_TAB_REQUEST_HIBERNATION_FAILED) {
-        if (intent->action == PSP_UI_ACTION_CLOSE_TAB)
-            psp_tabs_remove_thumbnail(
-                &app->process->presentation.tab_view, intent->tab_index);
-        else if (intent->action == PSP_UI_ACTION_NEW_TAB)
-            psp_tabs_invalidate_thumbnail(
-                &app->process->presentation.tab_view,
-                browser_tabs_active_index(tabs));
-    }
-    if (result == PSP_TAB_REQUEST_CAPTURE_FAILED) {
+        tab_hibernation_path, destination);
+    if (result == TILEFINCH_TAB_COMPLETE && intent->action == PSP_UI_ACTION_CLOSE_TAB)
+        psp_tabs_remove_thumbnail(&app->process->presentation.tab_view, intent->tab_index);
+    if (result == TILEFINCH_TAB_LOAD && intent->action == PSP_UI_ACTION_NEW_TAB)
+        psp_tabs_invalidate_thumbnail(&app->process->presentation.tab_view,
+                                      tilefinch_view_tab_list(tabs).selected);
+    if (result == TILEFINCH_TAB_CAPTURE_FAILED) {
         psp_ui_show_status(&app->process->presentation.ui,
                            psp_draft_stays() != before_draft ? "CANCELLED" : "TAB COULD NOT OPEN", 240);
-    } else if (result == PSP_TAB_REQUEST_HIBERNATION_FAILED) {
+    } else if (result == TILEFINCH_TAB_HIBERNATION_FAILED) {
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         psp_ui_show_status(
             &app->process->presentation.ui, "HIBERNATED TAB COULD NOT OPEN", 240);
-    } else if (result == PSP_TAB_REQUEST_REFUSED
-               || result == PSP_TAB_REQUEST_BUSY) {
+    } else if (result == TILEFINCH_TAB_REFUSED
+               || result == TILEFINCH_TAB_BUSY) {
         psp_ui_show_status(
             &app->process->presentation.ui,
-            psp_tabs_refusal_status(result, tabs, intent->action), 180);
-    } else if (result == PSP_TAB_REQUEST_COMPLETE) {
+            psp_tabs_refusal_status(result, tilefinch_view_tab_list(tabs).count, intent->action), 180);
+    } else if (result == TILEFINCH_TAB_COMPLETE) {
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         psp_ui_show_status(
             &app->process->presentation.ui,
@@ -862,14 +826,18 @@ void psp_app_tab_request(
            root; the classifier names the section for both. */
         PspUiCollectionSection legacy_section = tab_route.section;
         if (tab_open == PSP_LOCAL_OPEN_NATIVE_HOME) {
-            bool opened = psp_tabs_finish_native_home(
-                tabs, engine, &app->interactive->tab_transition,
-                browser_profile_tab_hibernation_enabled(profile),
+            bool opened = tilefinch_view_commit_native_tab(
+                tabs, TILEFINCH_HOMEPAGE_URL, "Home",
+                tilefinch_settings_tab_hibernation_enabled(profile),
                 tab_hibernation_path);
             /* The tab transition has to settle first, so this arm
                shows HOME only on success and syncs the strip either
                way; psp_show_native_home covers the success half. */
-            if (opened) psp_show_native_home(app);
+            if (opened) {
+                if (intent->action == PSP_UI_ACTION_CLOSE_TAB)
+                    psp_tabs_remove_thumbnail(&app->process->presentation.tab_view, intent->tab_index);
+                psp_show_native_home(app);
+            }
             else psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             psp_ui_show_status(
                 &app->process->presentation.ui, opened ? "HOME" : "TAB COULD NOT OPEN",
@@ -881,84 +849,40 @@ void psp_app_tab_request(
                transition as a non-load and show COLLECTIONS
                on the section with its rows synced, the same
                show/sync pair the menu's SHOW_* actions use. */
-            (void) psp_tabs_finish(
-                tabs, engine, &app->interactive->tab_transition, false,
-                browser_profile_tab_hibernation_enabled(
-                    profile),
-                tab_hibernation_path);
+            (void)tilefinch_view_finish_tabs(tabs, TILEFINCH_NAV_CANCELLED, false, NULL);
             psp_open_native_collections(app, legacy_section, false);
-            (void) psp_engine_views_refresh(app->views, engine);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
-        } else if (tab_open == PSP_LOCAL_OPEN_PROFILE_PAGE) {
+        } else if (tab_open == PSP_LOCAL_OPEN_PROFILE_PAGE
+                   || tab_open == PSP_LOCAL_OPEN_SCREENSHOTS
+                   || tab_open == PSP_LOCAL_OPEN_OFFLINE) {
             psp_text_input_before_navigation(&app->process->text_input);
-            bool opened = psp_profile_open_page(
-                engine, &app->process->presentation.ui, profile,
-                tab_route.profile_page);
-            if (opened)
-                psp_ui_leave_native_surface(&app->process->presentation.ui);
-            (void) psp_engine_views_refresh(app->views, engine);
-            bool restored = psp_tabs_finish(
-                tabs, engine, &app->interactive->tab_transition, opened,
-                browser_profile_tab_hibernation_enabled(
-                    profile),
-                tab_hibernation_path);
-            (void) psp_engine_views_refresh(app->views, engine);
+            bool opened;
+            if (tab_open == PSP_LOCAL_OPEN_PROFILE_PAGE) {
+                opened = psp_profile_open_page(
+                    app->browser, &app->process->presentation.ui, profile, tab_route.profile_page);
+            } else if (tab_open == PSP_LOCAL_OPEN_SCREENSHOTS) {
+                opened = psp_open_screenshot_list(
+                    app->browser, app->process->install_paths.data_dir, false);
+            } else {
+                psp_leave_reader_for_navigation(
+                    app->browser->view, &app->process->presentation.ui, profile, destination);
+                opened = psp_offline_store_handle_url(
+                    &app->browser->offline_store, profile, destination, NULL, false)
+                    == PSP_OFFLINE_ROUTE_PAGE;
+            }
+            if (opened) psp_ui_leave_native_surface(&app->process->presentation.ui);
+            TilefinchTabCompletion completion = tilefinch_view_finish_tabs(
+                tabs, opened ? TILEFINCH_NAV_SUCCEEDED : TILEFINCH_NAV_FAILED,
+                tilefinch_settings_tab_hibernation_enabled(profile), tab_hibernation_path);
+            psp_tabs_remove_thumbnail(&app->process->presentation.tab_view, completion.closed_index);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
             frame->page_dirty = opened || frame->page_dirty;
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
-            psp_ui_show_status(
-                &app->process->presentation.ui, opened && restored
-                    ? "TAB READY" : "TAB COULD NOT OPEN",
-                180);
-        } else if (tab_open == PSP_LOCAL_OPEN_SCREENSHOTS) {
-            /* The screenshot list is generated on the device, like
-               Reload and Back/Forward regenerate it; loading its
-               address would ask a host nothing serves. */
-            psp_text_input_before_navigation(&app->process->text_input);
-            bool opened = psp_open_screenshot_list(
-                engine, app->process->install_paths.data_dir, false);
-            if (opened)
-                psp_ui_leave_native_surface(&app->process->presentation.ui);
-            (void) psp_engine_views_refresh(app->views, engine);
-            bool restored = psp_tabs_finish(
-                tabs, engine, &app->interactive->tab_transition, opened,
-                browser_profile_tab_hibernation_enabled(
-                    profile),
-                tab_hibernation_path);
-            (void) psp_engine_views_refresh(app->views, engine);
-            psp_sync_ui(&app->process->presentation.ui, engine, profile);
-            frame->page_dirty = opened || frame->page_dirty;
-            psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
-            psp_ui_show_status(
-                &app->process->presentation.ui, opened && restored
-                    ? "TAB READY" : "TAB COULD NOT OPEN",
-                180);
-        } else if (tab_open == PSP_LOCAL_OPEN_OFFLINE) {
-            psp_text_input_before_navigation(&app->process->text_input);
-            psp_leave_reader_for_navigation(
-                engine, &app->process->presentation.ui, profile, destination);
-            PspOfflineRouteResult offline_result =
-                psp_offline_store_handle_url(
-                    &app->browser->offline_store, engine, profile,
-                    destination,
-                    NULL, false);
-            bool opened =
-                offline_result == PSP_OFFLINE_ROUTE_PAGE;
-            if (opened)
-                psp_ui_leave_native_surface(&app->process->presentation.ui);
-            (void) psp_engine_views_refresh(app->views, engine);
-            bool restored = psp_tabs_finish(
-                tabs, engine, &app->interactive->tab_transition, opened,
-                browser_profile_tab_hibernation_enabled(
-                    profile),
-                tab_hibernation_path);
-            (void) psp_engine_views_refresh(app->views, engine);
-            psp_sync_ui(&app->process->presentation.ui, engine, profile);
-            frame->page_dirty = opened || frame->page_dirty;
-            psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
-            psp_ui_show_status(
-                &app->process->presentation.ui, opened && restored
-                    ? "TAB READY" : "TAB COULD NOT OPEN",
-                180);
+            psp_ui_show_status(&app->process->presentation.ui,
+                !opened ? "TAB COULD NOT OPEN" : completion.restored
+                    ? "TAB READY" : "PAGE READY - TAB STATE LIMITED", 180);
         } else {
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
             if (strcmp(app->process->config.trace, "none") == 0
@@ -967,11 +891,7 @@ void psp_app_tab_request(
                        (int) app->process->config.network_profile,
                        "GET", destination, true,
                        engine_frame, &app->process->presentation.ui)) {
-                (void) psp_tabs_finish(
-                    tabs, engine, &app->interactive->tab_transition, false,
-                    browser_profile_tab_hibernation_enabled(
-                        profile),
-                    tab_hibernation_path);
+                (void)tilefinch_view_finish_tabs(tabs, TILEFINCH_NAV_CANCELLED, false, NULL);
                 psp_tabs_sync_ui(
                     &app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
                 app->interactive->previous_buttons = psp_ui_buttons(
@@ -980,18 +900,15 @@ void psp_app_tab_request(
             }
 #endif
             bool started = psp_begin_page_load(
-                engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
+                app->browser, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
                 destination, false, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
             if (started) {
-                psp_ui_leave_native_surface(&app->process->presentation.ui);
+                /* Leave a native incumbent at commit, not on a provisional
+                   selection: its backing document may belong to another tab. */
                 app->interactive->navigation_job_started_us =
                     (uint64_t) sceKernelGetSystemTimeWide();
             } else {
-                (void) psp_tabs_finish(
-                    tabs, engine, &app->interactive->tab_transition, false,
-                    browser_profile_tab_hibernation_enabled(
-                        profile),
-                    tab_hibernation_path);
+                (void)tilefinch_view_finish_tabs(tabs, TILEFINCH_NAV_CANCELLED, false, NULL);
                 psp_tabs_sync_ui(
                     &app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             }

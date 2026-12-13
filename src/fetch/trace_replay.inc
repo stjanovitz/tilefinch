@@ -2385,7 +2385,7 @@ static bool trace_media_query_alias_allowed(const char *url)
 
 static bool trace_replay_media_request(const FetchRequest *request)
 {
-    /* The worker also carries YouTube's player POSTs. These resolve
+    /* The worker also carries player POSTs. These resolve
        different videos at the same API URL; select by request body and
        occurrence, not the reusable media-byte route. */
     const char *method = request == NULL ? NULL : request->method;
@@ -2879,12 +2879,13 @@ static bool trace_replay_response(Budget *budget, const char *method,
         faults->replayed_requests[slot].fetch_site = site == NULL ? 0u
             : !strcmp(site, "none") ? 1u : !strcmp(site, "same-origin") ? 2u
             : !strcmp(site, "same-site") ? 3u : !strcmp(site, "cross-site") ? 4u : 0u;
-        faults->replayed_requests[slot].youtube_page_id_hash = 0u;
+        faults->replayed_requests[slot].provider_page_id_hash = 0u;
         const char *headers = request == NULL ? NULL : request->extra_headers;
-        const char *page_id = headers == NULL ? NULL : strstr(headers, "\nX-Goog-PageId: ");
+        const char *prefix = faults->provider_header_prefix;
+        const char *page_id = headers && prefix && *prefix ? strstr(headers, prefix) : NULL;
         if (page_id != NULL) {
-            page_id += sizeof("\nX-Goog-PageId: ") - 1u;
-            faults->replayed_requests[slot].youtube_page_id_hash = trace_hash_bytes(
+            page_id += strlen(prefix);
+            faults->replayed_requests[slot].provider_page_id_hash = trace_hash_bytes(
                 UINT64_C(14695981039346656037), page_id, strcspn(page_id, "\r\n"));
         }
     }

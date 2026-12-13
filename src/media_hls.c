@@ -570,8 +570,8 @@ static bool hls_variant_codecs_compatible(const char *line, uint8_t *route)
     const char *end = at;
     while (*end != '\0'
            && (quote != '\0' ? *end != quote : *end != ',')) end++;
-    /* The standard firmware route consumes Annex-B AVC and AAC-LC. YouTube
-       commonly lists an HE-AAC 240p rendition immediately before an AAC-LC
+    /* The standard firmware route consumes Annex-B AVC and AAC-LC. A
+       master can list an HE-AAC 240p rendition immediately before an AAC-LC
        rendition with otherwise identical video geometry, so accepting AVC
        alone can select a stream the audio backend must later reject. Missing
        audio metadata remains admissible and is verified by the ADTS probe. */

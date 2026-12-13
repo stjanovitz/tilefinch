@@ -2364,6 +2364,26 @@ static bool park_fixture_end(ParkFixture *fixture, ImageResources *images,
     return clean;
 }
 
+/* A cancelled transfer cannot be parked. Its last owner must be able to
+   release the result even when allocating a FetchResult would fail. */
+static bool test_cancelled_image_releases_slot_under_pressure(void)
+{
+    StylesheetReplayRecord record = park_record(20);
+    ParkFixture fixture;
+    ImageResources images = {0};
+    bool ok = park_fixture_begin(&fixture, &record, 1, 32u * 1024u);
+    ImagePriorityLoadJob *job = ok ? park_job(&fixture, &images, 16u * 1024u) : NULL;
+    ok = job && images_priority_load_pump(job) == IMAGE_PRIORITY_LOAD_PENDING
+        && fetch_scheduler_cancel_all(fixture.scheduler, "page stopped") == 1;
+    size_t failures = fixture.budget.injected_failure_count;
+    budget_inject_failure_after(&fixture.budget, 0);
+    images_priority_load_destroy(job);
+    budget_clear_failure_injection(&fixture.budget);
+    ok = ok && fixture.budget.injected_failure_count == failures
+        && !fetch_scheduler_pending(fixture.scheduler) && !images.count;
+    return park_fixture_end(&fixture, &images, 1) && ok;
+}
+
 /* A parked request frees only the bytes it holds when enqueue releases it.
    With the rest of the byte pool reserved by a response its owner has not
    taken, a request that still would not fit waits (it is not refused
@@ -5911,6 +5931,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_image_failure_records_follow_retries);
     RUN_TEST(test_priority_rollback_keeps_adopted_surface);
     RUN_TEST(test_given_up_priority_request_is_adopted);
+    RUN_TEST(test_cancelled_image_releases_slot_under_pressure);
     RUN_TEST(test_parked_request_room_counts_for_waiting);
     RUN_TEST(test_parked_request_is_not_adopted_across_documents);
     RUN_TEST(test_replayed_cancel_is_not_parked);

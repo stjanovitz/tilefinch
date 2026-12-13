@@ -12,16 +12,14 @@
 
 const char *psp_app_youtube_login_boot(PspProcessResources *process, PspBrowserResources *browser)
 {
-    if (browser_profile_youtube_login_policy(browser->profile) == YOUTUBE_LOGIN_NEVER)
-        return youtube_login_remove(process->storage.youtube_login)
+    if (tilefinch_settings_youtube_login_policy(browser->profile) == YOUTUBE_LOGIN_NEVER)
+        return tilefinch_view_forget_login(&browser->youtube_login, browser->view, process->storage.youtube_login)
             ? NULL : "SAVED LOGIN COULD NOT BE REMOVED";
-    YoutubeLoginLoadStatus status = YOUTUBE_LOGIN_NOT_LOADED;
-    if (youtube_login_load(browser->session,
-            process->storage.youtube_login, (int64_t) time(NULL), &status))
-        browser->youtube_login_restored_identity = youtube_lite_session_login_identity(browser->session);
-    else if (status == YOUTUBE_LOGIN_COOKIE_TOO_LARGE)
+    TilefinchLoginRestore status = tilefinch_view_restore_login(&browser->youtube_login, browser->view,
+        process->storage.youtube_login, (int64_t)time(NULL));
+    if (status == TILEFINCH_LOGIN_UNUSABLE)
         return "SAVED YOUTUBE LOGIN UNUSABLE - SIGN IN AGAIN";
-    else if (status == YOUTUBE_LOGIN_COOKIE_TOO_LARGE_CLEANUP_FAILED)
+    else if (status == TILEFINCH_LOGIN_REMOVE_FAILED)
         return "UNUSABLE YOUTUBE LOGIN COULD NOT BE REMOVED";
     return NULL;
 }
@@ -29,21 +27,13 @@ const char *psp_app_youtube_login_boot(PspProcessResources *process, PspBrowserR
 bool psp_app_youtube_login_clear(PspApp *app)
 {
     app->browser->youtube_login_pending = false;
-    app->browser->youtube_login_offer_identity = 0;
-    app->browser->youtube_login_restored_identity = 0;
-    return youtube_login_remove(app->process->storage.youtube_login);
+    return tilefinch_view_forget_login(&app->browser->youtube_login, app->browser->view, app->process->storage.youtube_login);
 }
 
 static bool psp_app_youtube_login_save(PspApp *app)
 {
-    bool saved = app->process->persistent_site_data_available
-        && psp_youtube_login_save_allowed(
-            app->process->persistent_site_data_available,
-            app->browser->youtube_login_offer_identity,
-            browser_engine_youtube_login_identity(app->browser->engine),
-            youtube_lite_session_signed_in(app->browser->session))
-        && youtube_login_save(app->browser->session,
-            app->process->storage.youtube_login, (int64_t) time(NULL));
+    bool saved = tilefinch_view_save_login(&app->browser->youtube_login, app->browser->view, app->process->storage.youtube_login,
+        (int64_t)time(NULL), app->process->persistent_site_data_available);
     psp_ui_show_status(&app->process->presentation.ui,
         saved ? "YOUTUBE LOGIN SAVED" : "LOGIN NOT SAVED - SESSION STILL WORKS", 240);
     return saved;
@@ -53,31 +43,23 @@ bool psp_app_youtube_login_poll(PspApp *app)
 {
     PspBrowserResources *browser = app->browser;
     PspUiState *ui = &app->process->presentation.ui;
-    unsigned events = browser_engine_take_youtube_login_events(browser->engine);
+    unsigned events = tilefinch_view_login_events(&browser->youtube_login, browser->view);
     bool changed = false;
-    /* Check the old offer before accepting a new verification receipt: never
-       silently rebind an already-visible consent prompt to another session. */
-    if ((events & BROWSER_YOUTUBE_LOGIN_STARTED)
-        || (browser->youtube_login_offer_identity != 0
-            && browser->youtube_login_offer_identity != browser_engine_youtube_login_identity(browser->engine))) {
+    if (events & TILEFINCH_LOGIN_DISMISS) {
         browser->youtube_login_pending = false;
-        browser->youtube_login_offer_identity = 0;
         if (ui->screen == PSP_UI_SCREEN_YOUTUBE_LOGIN) {
             psp_ui_dismiss_youtube_login_offer(ui);
             changed = true;
         }
     }
-    if (events & BROWSER_YOUTUBE_LOGIN_STARTED) {
-        browser->youtube_login_restored_identity = 0;
-    }
-    if (events & (BROWSER_YOUTUBE_LOGIN_FAILED | BROWSER_YOUTUBE_LOGIN_RECOVERING)) {
+    if (events & (TILEFINCH_LOGIN_FAILED | TILEFINCH_LOGIN_RECOVERING)) {
         psp_ui_show_status(&app->process->presentation.ui,
-            events & BROWSER_YOUTUBE_LOGIN_FAILED
+            events & TILEFINCH_LOGIN_FAILED
                 ? "YOUTUBE SIGN-IN NOT CONFIRMED - TRY SIGN IN AGAIN"
                 : "CONTINUING YOUTUBE SIGN-IN", 300);
         changed = true;
     }
-    if (events & BROWSER_YOUTUBE_LOGIN_REFUSED) {
+    if (events & TILEFINCH_LOGIN_REFUSED) {
         /* Google's rejection page is on screen and blames the browser's
            security; say plainly that this is Google's decision and that
            nothing else is lost. Nothing is retried. */
@@ -86,7 +68,7 @@ bool psp_app_youtube_login_poll(PspApp *app)
             "YouTube works without signing in", 420);
         changed = true;
     }
-    if (events & BROWSER_YOUTUBE_LOGIN_SIGNED_OUT) {
+    if (events & TILEFINCH_LOGIN_SIGNED_OUT) {
         bool removed = psp_app_youtube_login_clear(app);
         /* A sign-out the user did not ask for says who did it. A saved login
            that stays is rejected and removed again on the next start. The
@@ -94,27 +76,24 @@ bool psp_app_youtube_login_poll(PspApp *app)
         if (!removed)
             psp_ui_show_status(&app->process->presentation.ui,
                 "SIGNED OUT - SAVED LOGIN COULD NOT BE REMOVED", 300);
-        else if (events & BROWSER_YOUTUBE_LOGIN_REJECTED)
+        else if (events & TILEFINCH_LOGIN_REJECTED)
             psp_ui_show_status(&app->process->presentation.ui,
                 "SIGNED OUT BY YOUTUBE", 300);
         else psp_ui_show_status(&app->process->presentation.ui, "SIGNED OUT", 180);
         changed = true;
     }
-    if (events & BROWSER_YOUTUBE_LOGIN_VERIFIED) {
-        browser->youtube_login_offer_identity = browser_engine_youtube_login_identity(browser->engine);
-        if (browser->youtube_login_offer_identity != 0
-            && browser->youtube_login_restored_identity != browser->youtube_login_offer_identity) {
-            unsigned policy = browser_profile_youtube_login_policy(browser->profile);
+    if (events & TILEFINCH_LOGIN_VERIFIED) {
+        if (tilefinch_view_login_offer(&browser->youtube_login, browser->view, TILEFINCH_OFFER_VERIFIED)) {
+            unsigned policy = tilefinch_settings_youtube_login_policy(browser->profile);
             if (policy == YOUTUBE_LOGIN_ALWAYS) {
                 (void) psp_app_youtube_login_save(app); changed = true;
             } else if (policy == YOUTUBE_LOGIN_ASK) browser->youtube_login_pending = true;
         }
         if (!browser->youtube_login_pending && ui->screen != PSP_UI_SCREEN_YOUTUBE_LOGIN)
-            browser->youtube_login_offer_identity = 0;
-        browser->youtube_login_restored_identity = 0;
+            (void)tilefinch_view_login_offer(&browser->youtube_login, browser->view, TILEFINCH_OFFER_DISMISS);
     }
     if (browser->youtube_login_pending && ui->screen == PSP_UI_SCREEN_PAGE
-        && !browser_engine_navigation_pending(browser->engine)) {
+        && !tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING)) {
         browser->youtube_login_pending = false;
         psp_ui_show_youtube_login_offer(ui);
         changed = true;
@@ -127,18 +106,18 @@ void psp_app_youtube_login_action(PspApp *app, PspAppFrameState *frame,
 {
     /* The consent rules are host-tested (psp_youtube_login_consent.h). */
     PspYoutubeLoginAnswer answer = psp_youtube_login_answer(
-        intent->action, app->browser->youtube_login_offer_identity != 0);
+        intent->action, tilefinch_view_login_offer(&app->browser->youtube_login, app->browser->view, TILEFINCH_OFFER_BOUND));
     bool saved = !answer.save || psp_app_youtube_login_save(app);
     unsigned policy = psp_youtube_login_answer_policy(answer, saved);
     if (policy == YOUTUBE_LOGIN_NEVER && !psp_app_youtube_login_clear(app))
         psp_ui_show_status(&app->process->presentation.ui, "SAVED LOGIN COULD NOT BE REMOVED", 300);
-    unsigned previous = browser_profile_youtube_login_policy(app->browser->profile);
-    browser_profile_set_youtube_login_policy(app->browser->profile, policy);
+    unsigned previous = tilefinch_settings_youtube_login_policy(app->browser->profile);
+    tilefinch_settings_set_youtube_login_policy(app->browser->profile, policy);
     app->process->presentation.ui.youtube_login_policy = (uint8_t) policy;
     if (previous != policy)
         psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
     app->browser->youtube_login_pending = false;
-    app->browser->youtube_login_offer_identity = 0;
+    (void)tilefinch_view_login_offer(&app->browser->youtube_login, app->browser->view, TILEFINCH_OFFER_DISMISS);
 }
 
 /* The Settings row. Always still needs the warning and a deliberate
@@ -148,17 +127,16 @@ void psp_app_youtube_login_setting(PspApp *app, PspAppFrameState *frame,
                                    unsigned policy)
 {
     if (policy > YOUTUBE_LOGIN_NEVER) return;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     PspYoutubeLoginSetting setting = psp_youtube_login_setting(policy);
-    browser_profile_set_youtube_login_policy(profile, setting.stored_policy);
+    tilefinch_settings_set_youtube_login_policy(profile, setting.stored_policy);
     if (setting.clear_saved) {
         if (!psp_app_youtube_login_clear(app))
             psp_ui_show_status(&app->process->presentation.ui, "SAVED LOGIN COULD NOT BE REMOVED", 300);
     } else if (setting.open_offer) {
         app->process->presentation.ui.youtube_login_policy =
             (uint8_t) setting.stored_policy;
-        app->browser->youtube_login_offer_identity =
-            browser_engine_youtube_login_identity(app->browser->engine);
+        (void)tilefinch_view_login_offer(&app->browser->youtube_login, app->browser->view, TILEFINCH_OFFER_SETTINGS);
         psp_ui_show_youtube_login_offer(&app->process->presentation.ui);
     }
     psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
@@ -240,8 +218,7 @@ static bool psp_youtube_video_id_valid(const char *video_id)
 }
 
 void psp_youtube_preresolve_tick(
-    PspYoutubePreresolve *preresolve, Budget *budget,
-    BrowserSession *session, const char *focused_video_id,
+    PspYoutubePreresolve *preresolve, PspBrowserResources *browser, const char *focused_video_id,
     uint64_t generation, int maximum_height,
     const YoutubeTrackPreferences *track_preferences, uint64_t now_us,
     bool thumbnail_settled, bool eligible, bool transport_capacity,
@@ -316,7 +293,7 @@ void psp_youtube_preresolve_tick(
             return;
         }
         if (budget_pressure_required(
-                budget, PSP_YOUTUBE_PRERESOLVE_WORKING_BYTES,
+                browser->budget, PSP_YOUTUBE_PRERESOLVE_WORKING_BYTES,
                 PSP_YOUTUBE_PRERESOLVE_RESERVE_BYTES)) {
             psp_youtube_preresolve_increment(
                 &preresolve->memory_deferrals);
@@ -330,13 +307,9 @@ void psp_youtube_preresolve_tick(
             preresolve->state = PSP_YOUTUBE_PRERESOLVE_FAILED;
             return;
         }
-        const YoutubeResolveJobLimits limits = {
-            .watch_response_bytes = PSP_YOUTUBE_PRERESOLVE_WATCH_BYTES,
-            .player_response_bytes = PSP_YOUTUBE_PRERESOLVE_PLAYER_BYTES
-        };
-        preresolve->job = youtube_resolve_job_begin_bounded(
-            budget, session, watch_url, maximum_height, 30000,
-            &limits, NULL, NULL);
+        preresolve->job = tilefinch_view_prepare_video(
+            browser->view, watch_url, maximum_height, PSP_YOUTUBE_PRERESOLVE_WATCH_BYTES,
+            PSP_YOUTUBE_PRERESOLVE_PLAYER_BYTES);
         if (preresolve->job != NULL
             && !youtube_resolve_job_set_track_preferences(
                    preresolve->job, &preresolve->track_preferences)) {
@@ -391,12 +364,12 @@ void psp_youtube_preresolve_tick(
 
 YoutubeResolveJob **psp_youtube_preresolve_job_for_open(
     PspYoutubePreresolve *preresolve, const char *url,
-    uint64_t generation, int maximum_height, const BrowserProfile *profile,
+    uint64_t generation, int maximum_height, const TilefinchSettings *profile,
     uint64_t now_us)
 {
     if (!preresolve || !preresolve->job) return NULL;
     YoutubeTrackPreferences current;
-    browser_default_track_preferences(profile, tilefinch_platform_preferred_language(),
+    youtube_default_track_preferences(profile, tilefinch_platform_preferred_language(),
                                       &current);
     char video_id[YOUTUBE_VIDEO_ID_CAPACITY] = {0};
     if (preresolve->state == PSP_YOUTUBE_PRERESOLVE_FAILED
@@ -445,21 +418,17 @@ void psp_app_youtube_preresolve_tick(
         || app->process == NULL || frame == NULL || intent == NULL) return;
     PspYoutubePreresolve *preresolve =
         &app->browser->youtube_preresolve;
-    BrowserYoutubeFocus *focus = &preresolve->focus;
-    bool focus_changed = browser_youtube_observe_focus(app->browser->engine, focus);
+    TilefinchVideoFocus *focus = &preresolve->focus;
+    bool thumbnail_settled = false, can_prepare = false;
+    bool focus_changed = tilefinch_view_video_focus(app->browser->view, focus,
+        preresolve->state == PSP_YOUTUBE_PRERESOLVE_IDLE
+            || preresolve->state == PSP_YOUTUBE_PRERESOLVE_THUMBNAIL,
+        &thumbnail_settled, &can_prepare);
+#ifndef TILEFINCH_PSP_VALIDATION_LOG
+    (void)focus_changed;
+#endif
     uint64_t generation = focus->document_id;
     bool focused_provider_result = focus->video_id[0] != '\0';
-    bool thumbnail_settled = !focused_provider_result;
-    if (focused_provider_result
-        && (focus_changed
-            || preresolve->state == PSP_YOUTUBE_PRERESOLVE_IDLE
-            || preresolve->state == PSP_YOUTUBE_PRERESOLVE_THUMBNAIL)) {
-        thumbnail_settled =
-            browser_engine_prepare_focused_provider_media_thumbnail(
-                app->browser->engine);
-    } else if (focused_provider_result) {
-        thumbnail_settled = true;
-    }
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     if (focus_changed) {
         printf(
@@ -473,10 +442,8 @@ void psp_app_youtube_preresolve_tick(
                 ? "settled" : "pending");
     }
 #endif
-    bool eligible = focused_provider_result
+    bool eligible = can_prepare
         && app->process->presentation.ui.screen == PSP_UI_SCREEN_PAGE
-        && browser_engine_current_entry(app->browser->engine, NULL, 0u, NULL)
-        && !browser_engine_navigation_pending(app->browser->engine)
         && !app->browser->media.ui.visible
         && !psp_media_open_work_pending(&app->browser->media)
         && !psp_media_decode_work_pending(&app->browser->media)
@@ -502,7 +469,7 @@ void psp_app_youtube_preresolve_tick(
     bool transport_capacity = false;
     YoutubeTrackPreferences track_preferences = {0};
     if (focused_provider_result)
-        browser_default_track_preferences(app->browser->profile,
+        youtube_default_track_preferences(app->browser->profile,
             tilefinch_platform_preferred_language(), &track_preferences);
     bool admission_due = eligible
         && thumbnail_settled
@@ -526,11 +493,10 @@ void psp_app_youtube_preresolve_tick(
             && transport.occupied_slots < FETCH_BACKGROUND_REQUEST_LIMIT;
     }
     psp_youtube_preresolve_tick(
-        preresolve, app->browser->budget,
-        app->browser->session,
+        preresolve, app->browser,
         focused_provider_result ? focus->video_id : NULL,
         generation,
-        (int) browser_profile_youtube_quality(app->browser->profile),
+        (int) tilefinch_settings_youtube_quality(app->browser->profile),
         &track_preferences, frame->ui_sample_us,
         thumbnail_settled, eligible,
         transport_capacity, pump_allowed);

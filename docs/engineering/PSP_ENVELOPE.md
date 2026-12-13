@@ -4,9 +4,28 @@ Tilefinch treats memory, uninterrupted CPU time, executable size, and storage
 traffic as separate budgets. A page must fit all four; spare capacity in one
 does not excuse exceeding another.
 
+## Choosing device defaults
+
+[Core configuration](../../src/browser_config.c) owns the geometry, tile
+capacity and page limits for each preset. Start from a fresh configuration,
+then apply explicit settings. The frontend locates fonts, reads user settings
+and supplies platform services. Engine creation validates the final result.
+
+- The PSP app and realistic lab replay use `browser_config_init_psp`.
+  The strict preset is for memory-pressure testing.
+- SDL uses `browser_config_init_desktop`. The installed embedding API uses
+  `browser_config_init_embedded` internally. Both start at 800×480 and
+  32 MiB by default, but only the desktop preset enlarges Canvas 2D and
+  adjusts script limits with the selected memory tier.
+- A custom device can still pass its own `BrowserDeviceProfile` to
+  `browser_config_init`. Applying individual limits in place does not
+  reset other settings; use a fresh preset when switching devices.
+
 ## Memory profiles
 
-`browser_config_apply_psp_memory_profile()` installs the canonical profiles.
+`browser_config_init_psp()` starts with PSP geometry and applies the selected
+memory profile. `browser_config_apply_psp_memory_profile()` is the in-place
+alternative for an already initialized configuration.
 Realistic is the PSP application's own configuration
 (`browser_config_apply_psp_app_defaults()`, from the `BROWSER_PSP_APP_*`
 constants that the `boot.cfg` defaults also use); strict is an engineering

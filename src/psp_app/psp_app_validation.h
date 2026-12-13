@@ -16,6 +16,7 @@
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
 #include <time.h>
 #include "tilefinch/psp_time.h"
+#include "tilefinch/browser_engine.h"
 #endif
 
 /* A production-file function the validation units also call. It keeps
@@ -89,7 +90,17 @@ void psp_boot_timing_begin(uint64_t entered_us);
 void psp_boot_timing_mark(const char *stage);
 void psp_boot_report_handoff(
     int argc, char *argv[], uint64_t entered_us, uint64_t surface_us);
-void psp_log_engine_creation(const BrowserEngine *engine);
+void psp_log_engine_creation(TilefinchView *page_view);
+void psp_vprobe_paint_timeout(TilefinchView *);
+typedef struct { BrowserNavigationJobMetrics metrics; } PspNavigationReceipt;
+void psp_vprobe_start_receipt(TilefinchView *, PspNavigationReceipt *);
+void psp_vprobe_follow_navigation(TilefinchView *, TilefinchNavigation,
+                                  const PspNavigationReceipt *);
+void psp_vprobe_initial_navigation(TilefinchView *, TilefinchNavigation, uint64_t fetch_wait_started);
+void psp_vprobe_activation(TilefinchView *, uint64_t start, size_t relayouts,
+                           bool activated, const TilefinchAction *action);
+void psp_vprobe_initial_report(PspBrowserResources *, uint64_t load_started_us);
+void psp_vprobe_exit_memory(PspBrowserResources *, const PspEngineViews *);
 void psp_boot_input_probe(uint64_t sample_us);
 void psp_report_heap_capacity_lower_bound(void);
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
@@ -176,7 +187,6 @@ typedef struct {
     ScriptRuntimeCpuMetrics runtime_cpu_before;
     ScriptWebglNativeMetrics webgl_before;
     bool webgl_before_valid;
-    NavigationSession *timed_navigation;
     uint64_t navigation_runtime_before;
     bool runtime_cpu_before_valid;
     uint64_t layout_before;
@@ -202,25 +212,25 @@ typedef struct {
    one production call: a page runtime advance, a page publication, a
    render-job slice. */
 void psp_vprobe_runtime_deferred(PspVprobeDeferral kind);
-void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, BrowserEngine *engine);
+void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, TilefinchView *page_view);
 void psp_vprobe_runtime_end(
-    const PspVprobeRuntime *probe, BrowserEngine *engine,
+    const PspVprobeRuntime *probe, TilefinchView *page_view,
     const bool *layout_changed);
 void psp_vprobe_present_begin(PspVprobePresent *probe);
 void psp_vprobe_present_end(
     const PspVprobePresent *probe, unsigned render_visual_state,
-    bool published, const BrowserEngine *engine);
+    bool published, TilefinchView *page_view);
 void psp_vprobe_render_begin(
-    PspVprobeRender *probe, bool canvas_render, const TileCache *stats);
+    PspVprobeRender *probe, bool canvas_render, TilefinchView *page_view);
 void psp_vprobe_render_end(
     const PspVprobeRender *probe, bool canvas_render,
-    const TileCache *stats, uint64_t now_us);
+    TilefinchView *page_view, uint64_t now_us);
 /* The frame's first step and boot's hand-off to the loop: input-script
    marks follow the frontend's current navigation, and a queued
    audio-slots receipt is read at this owner checkpoint. */
 void psp_vprobe_frame_begin(
-    const NavigationSession *navigation, bool requested_native_audio);
-void psp_webgl_measurement_bind(const NavigationSession *navigation);
+    TilefinchView *page_view, bool requested_native_audio);
+void psp_webgl_measurement_bind(TilefinchView *page_view);
 /* The canvas-followup-off mark: no early wake for a canvas follow-up. */
 bool psp_validation_canvas_followup_disabled(void);
 
@@ -345,7 +355,7 @@ void psp_vprobe_phase_published(
 void psp_vprobe_fonts_begin(PspVprobeFonts *probe);
 void psp_vprobe_fonts_end(const PspVprobeFonts *probe);
 void psp_vprobe_focus_first_visible(
-    const BrowserEngine *engine, const NavigationSession *nav,
+    TilefinchView *view,
     uint64_t now_us);
 /* The media presenter's mode line, once per opened stream or change of
    presenter, its cost totals, and load-time page-scroll responsiveness
@@ -370,7 +380,7 @@ void psp_load_scroll_note_press(void);
 void psp_load_scroll_note_moved(void);
 /* boot.cfg validation_preview_scroll=2: once the input script is armed,
    page a load's preview down to its end at an owner checkpoint. */
-void psp_validation_follow_preview(BrowserEngine *engine);
+void psp_validation_follow_preview(TilefinchView *view);
 /* The same knob: image admission does not yield to queued page input. */
 bool psp_validation_paces_image_admission(void);
 
@@ -409,9 +419,31 @@ static inline void psp_validation_entropy_capture_arm(
 }
 
 #define PSP_BOOT_TIMING_MARK(stage_name) do { (void) (stage_name); } while (0)
-static inline void psp_log_engine_creation(const BrowserEngine *engine)
+static inline void psp_log_engine_creation(TilefinchView *page_view)
 {
-    (void) engine;
+    (void) page_view;
+}
+typedef struct { char unused; } PspNavigationReceipt;
+static inline void psp_vprobe_start_receipt(TilefinchView *view, PspNavigationReceipt *receipt)
+{
+    (void) view; (void) receipt;
+}
+static inline void psp_vprobe_follow_navigation(TilefinchView *view, TilefinchNavigation status,
+                                                const PspNavigationReceipt *receipt)
+{
+    (void) view; (void) status; (void) receipt;
+}
+static inline void psp_vprobe_paint_timeout(TilefinchView *view)
+{
+    (void) view;
+}
+static inline void psp_vprobe_initial_report(PspBrowserResources *browser, uint64_t started)
+{
+    (void) browser; (void) started;
+}
+static inline void psp_vprobe_exit_memory(PspBrowserResources *browser, const PspEngineViews *views)
+{
+    (void) browser; (void) views;
 }
 static inline void psp_boot_input_probe(uint64_t sample_us)
 {
@@ -439,15 +471,15 @@ static inline void psp_vprobe_runtime_deferred(PspVprobeDeferral kind)
     (void) kind;
 }
 static inline void psp_vprobe_runtime_begin(
-    PspVprobeRuntime *probe, BrowserEngine *engine)
+    PspVprobeRuntime *probe, TilefinchView *page_view)
 {
-    (void) probe; (void) engine;
+    (void) probe; (void) page_view;
 }
 static inline void psp_vprobe_runtime_end(
-    const PspVprobeRuntime *probe, BrowserEngine *engine,
+    const PspVprobeRuntime *probe, TilefinchView *page_view,
     const bool *layout_changed)
 {
-    (void) probe; (void) engine; (void) layout_changed;
+    (void) probe; (void) page_view; (void) layout_changed;
 }
 static inline void psp_vprobe_present_begin(PspVprobePresent *probe)
 {
@@ -455,31 +487,31 @@ static inline void psp_vprobe_present_begin(PspVprobePresent *probe)
 }
 static inline void psp_vprobe_present_end(
     const PspVprobePresent *probe, unsigned render_visual_state,
-    bool published, const BrowserEngine *engine)
+    bool published, TilefinchView *page_view)
 {
     (void) probe; (void) render_visual_state; (void) published;
-    (void) engine;
+    (void) page_view;
 }
 static inline void psp_vprobe_render_begin(
-    PspVprobeRender *probe, bool canvas_render, const TileCache *stats)
+    PspVprobeRender *probe, bool canvas_render, TilefinchView *page_view)
 {
-    (void) probe; (void) canvas_render; (void) stats;
+    (void) probe; (void) canvas_render; (void) page_view;
 }
 static inline void psp_vprobe_render_end(
     const PspVprobeRender *probe, bool canvas_render,
-    const TileCache *stats, uint64_t now_us)
+    TilefinchView *page_view, uint64_t now_us)
 {
-    (void) probe; (void) canvas_render; (void) stats; (void) now_us;
+    (void) probe; (void) canvas_render; (void) page_view; (void) now_us;
 }
 static inline void psp_vprobe_frame_begin(
-    const NavigationSession *navigation, bool requested_native_audio)
+    TilefinchView *page_view, bool requested_native_audio)
 {
-    (void) navigation; (void) requested_native_audio;
+    (void) page_view; (void) requested_native_audio;
 }
 static inline void psp_webgl_measurement_bind(
-    const NavigationSession *navigation)
+    TilefinchView *page_view)
 {
-    (void) navigation;
+    (void) page_view;
 }
 static inline bool psp_validation_canvas_followup_disabled(void)
 {
@@ -623,10 +655,10 @@ static inline void psp_vprobe_fonts_end(const PspVprobeFonts *probe)
     (void) probe;
 }
 static inline void psp_vprobe_focus_first_visible(
-    const BrowserEngine *engine, const NavigationSession *nav,
+    TilefinchView *view,
     uint64_t now_us)
 {
-    (void) engine; (void) nav; (void) now_us;
+    (void) view; (void) now_us;
 }
 static inline void psp_media_present_report(
     PspMediaPresentMode mode, const char *reason,
@@ -662,9 +694,9 @@ static inline void psp_vprobe_swdec_finish(
 }
 static inline void psp_load_scroll_note_press(void) {}
 static inline void psp_load_scroll_note_moved(void) {}
-static inline void psp_validation_follow_preview(BrowserEngine *engine)
+static inline void psp_validation_follow_preview(TilefinchView *view)
 {
-    (void) engine;
+    (void) view;
 }
 static inline bool psp_validation_paces_image_admission(void)
 {

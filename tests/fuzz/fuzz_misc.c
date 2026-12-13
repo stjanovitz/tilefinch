@@ -18,18 +18,18 @@
 
 #define MIB (1024u * 1024u)
 
-static void exercise_captions(YoutubeSubtitleDocument *document)
+static void exercise_captions(WebVttDocument *document)
 {
     if (document == NULL) return;
     size_t cursor = 0;
-    (void) youtube_subtitles_cue_count(document);
+    (void) webvtt_cue_count(document);
     for (uint64_t t = 0; t < UINT64_C(120000000); t += UINT64_C(700000)) {
-        const char *text = youtube_subtitles_text_at(document, t, &cursor);
+        const char *text = webvtt_text_at(document, t, &cursor);
         if (text != NULL) (void) strlen(text);
     }
     cursor = 0;
-    (void) youtube_subtitles_text_at(document, UINT64_MAX, &cursor);
-    youtube_subtitles_destroy(document);
+    (void) webvtt_text_at(document, UINT64_MAX, &cursor);
+    webvtt_destroy(document);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -53,7 +53,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         exercise_captions(youtube_subtitles_parse_vtt(
             &budget, (const unsigned char *) body, length));
     } else if (mode == 2) {
-        YoutubeSubtitleBuilder *builder = youtube_subtitles_builder_create(
+        WebVttBuilder *builder = youtube_subtitles_builder_create(
             &budget, length != 0 ? (uint64_t) (unsigned char) body[0] * 100000u
                                  : 0);
         if (builder != NULL) {
@@ -61,12 +61,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             size_t chunk = 1 + (length != 0 ? (unsigned char) body[0] % 61u : 0);
             for (size_t at = 0; ok && at < length; at += chunk) {
                 size_t n = length - at < chunk ? length - at : chunk;
-                ok = youtube_subtitles_builder_feed(
+                ok = webvtt_builder_feed(
                     builder, (const unsigned char *) body + at, n);
             }
             /* finish consumes the builder; destroy only on the error path. */
-            if (ok) exercise_captions(youtube_subtitles_builder_finish(builder));
-            else youtube_subtitles_builder_destroy(builder);
+            if (ok) exercise_captions(webvtt_builder_finish(builder));
+            else webvtt_builder_destroy(builder);
         }
     } else if (mode == 3) {
         TilefinchMultiplayerWirePacket packet;

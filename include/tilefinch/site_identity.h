@@ -31,8 +31,7 @@
  * Portable and need no change. Other top-level documents keep the shipping
  * UA. Each redirect hop of a top-level navigation takes the identity of its
  * own target, so every document gets the identity of the host that served
- * it (YouTube's sign-in hands off through accounts.youtube.com and
- * www.youtube.com, which keep the shipping UA).
+ * it. A sign-in handoff must not change the destination's shipping UA.
  *
  * The opt-in is process state, never a URL parameter on the wire: the
  * compatibility form carries a tilefinch_raw=1 marker that the navigation

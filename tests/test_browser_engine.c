@@ -1,7 +1,9 @@
 #include "browser_engine_test_support.h"
+#include "tilefinch/app_provider.h"
 #include "bootstrap_resident_probe.h"
 #include "../src/tilefinch_test_faults.h"
 #include "../src/psp_navigation_watchdog.h"
+#include "../src/page_captions.h"
 #include "tilefinch/work_vector.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/media_candidates.h"
@@ -18,6 +20,8 @@
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_ui_settings.h"
 #include "tilefinch/psp_input_page_media.h"
+#include "../src/media_access_internal.h"
+#include "tilefinch/youtube_adapter.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -455,6 +459,8 @@ static int test_event_completion(void)
     return 0;
 }
 
+#include "device_view_fixture.h"
+
 static int test_page_arrow_default_action(void)
 {
     static const char html[] =
@@ -473,7 +479,8 @@ static int test_page_arrow_default_action(void)
     browser_config_init(&config, &profile);
     CHECK(browser_config_apply_psp_app_defaults(&config));
     char error[256] = {0};
-    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
     CHECK(engine != NULL && browser_engine_commit_html(engine,
         "https://controls.test/", html, sizeof(html) - 1, true));
     NavigationSession *nav = browser_engine_navigation(engine);
@@ -482,7 +489,7 @@ static int test_page_arrow_default_action(void)
     PspUiState ui;
     psp_ui_init(&ui);
     CHECK(!ui.page_arrow_keys);
-    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "b"));
     ScriptResult result = {0};
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
@@ -491,19 +498,114 @@ static int test_page_arrow_default_action(void)
     CHECK(browser_engine_focus_move(engine, false));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     ui.page_arrow_keys = true;
-    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     /* keyup cancellation is not a cancellation of the focus default. */
-    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "b"));
     ui.page_arrow_keys = false;
-    CHECK(psp_ui_dispatch_directional_input(engine, &ui, CONTROLLER_FOCUS_LEFT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_LEFT));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
         "pocSummary=events.join('/')", "<arrow-events>", &result));
     CHECK(strcmp(result.summary,
         "keydown:ArrowRight:ArrowRight:39:a/keyup:ArrowRight:ArrowRight:39:a/"
         "keydown:ArrowRight:ArrowRight:39:a/keyup:ArrowRight:ArrowRight:39:a") == 0);
+    CHECK(tilefinch_view_destroy(view));
+    return 0;
+}
+
+static bool refuse_history_load(BrowserEngine *engine, const char *url,
+                                const char *title, void *context)
+{
+    (void)engine; (void)url; (void)title;
+    (*(int *)context)++;
+    return false;
+}
+
+static int test_tab_picker(void)
+{
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_REALISTIC));
+    char error[256] = "", url[NAVIGATION_URL_LIMIT];
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char html[] = "<title>Article</title><p style='height:1700px'>Text</p>";
+    const char *first = "https://outline.test/";
+    CHECK(engine && browser_engine_commit_html(engine, first, html, sizeof(html)-1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(!browser_engine_page_tools(engine, false)->history);
+    CHECK(navigation_set_scroll(nav, 310));
+    ReadingPosition mark = browser_engine_reading_position(engine);
+    CHECK(mark.key && mark.y == 310 && mark.maximum > mark.y);
+    CHECK(navigation_commit_same_document_url(nav, "https://outline.test/#two"));
+    CHECK(navigation_set_scroll(nav, 610));
+    CHECK(navigation_commit_same_document_url(nav, "https://outline.test/#three"));
+    CHECK(navigation_set_scroll(nav, 910));
+    const PageOutline *list = browser_engine_page_tools(engine, false)->history;
+    CHECK(list && list->count == 3 && list->current == 2);
+    bool local = false;
+    CHECK(browser_engine_history_pick(engine, 0, url, sizeof(url), &local) == -2
+          && local && !strcmp(first, url));
+    CHECK(!browser_engine_history_pick(engine, 0, url, 2, NULL));
+    CHECK(!browser_engine_history_pick(engine, 3, url, sizeof(url), NULL));
+    CHECK(browser_engine_begin_history_by(engine, -2, 524288, 5000));
+    CHECK(nav->history_index == 0 && navigation_current(nav)->scroll_y == 310);
+    CHECK(!browser_engine_history_pick(engine, 2, url, sizeof(url), NULL));
+    CHECK(browser_engine_page_tools(engine, false)->history->current == 0);
+    CHECK(browser_engine_history_pick(engine, 2, url, sizeof(url), NULL) == 2);
+    CHECK(browser_engine_begin_history_by(engine, 2, 524288, 5000));
+    CHECK(nav->history_index == 2 && nav->history_count == 3 && navigation_current(nav)->scroll_y == 910);
+    CHECK(browser_engine_resume_reading(engine, mark));
+    CHECK(navigation_current(nav)->scroll_y == 310);
+    CHECK(browser_engine_outline_back(engine) && navigation_current(nav)->scroll_y == 910);
+    CHECK(browser_engine_commit_html(engine, "https://outline.test/other", html, sizeof(html)-1, true));
+    CHECK(!browser_engine_resume_reading(engine, mark));
+    CHECK(browser_engine_page_tools(engine, false)->history->current == 3);
+    CHECK(browser_engine_history_pick(engine, 0, url, sizeof(url), &local) == -3 && !local);
+    int calls = 0;
+    CHECK(browser_engine_open_local_by(engine, -3, first, false, refuse_history_load, &calls)
+          == BROWSER_HISTORY_OPEN_FAILED);
+    CHECK(calls == 1 && nav->history_index == 3);
+    CHECK(!browser_engine_begin_history_by(engine, -4, 524288, 5000));
+    CHECK(browser_engine_begin_history_by(engine, -3, 524288, 5000));
+    browser_engine_cancel_navigation(engine, "picker cancelled before transfer");
+    CHECK(nav->history_index == 3 && nav->history_count == 4);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_outline(void)
+{
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_REALISTIC));
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char html[] =
+        "<div style='position:fixed;top:0;left:0;width:100%;height:40px;"
+        "background:red'>Header</div>"
+        "<h1>First <em>part</em></h1><nav><h2>Menu</h2></nav>"
+        "<h2 hidden>Hidden</h2><h2 style='display:none'>Gone</h2>"
+        "<p style='height:800px'>text</p><div role=heading aria-level=3>"
+        "Next   section</div><p style='height:600px'>more</p>";
+    CHECK(engine && browser_engine_commit_html(engine,
+        "https://outline.test/", html, sizeof(html) - 1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    const PageOutline *list = browser_engine_page_outline(engine);
+    CHECK(list && list->count == 2 && list->current == 0);
+    CHECK(!strcmp(list->rows[0].text, "First part"));
+    CHECK(!strcmp(list->rows[1].text, "Next section") && list->rows[1].level == 3);
+    CHECK(!browser_engine_jump_to_heading(engine, 2));
+    CHECK(browser_engine_jump_to_heading(engine, 1));
+    CHECK(navigation_current(nav)->scroll_y > 500);
+    CHECK(navigation_current(nav)->scroll_y == list->rows[1].y - 40);
+    CHECK(browser_engine_page_outline(engine)->current == 1);
+    CHECK(browser_engine_outline_back(engine));
+    CHECK(navigation_current(nav)->scroll_y == 0);
+    CHECK(!browser_engine_outline_back(engine));
+    CHECK(browser_engine_commit_html(engine, "https://outline.test/2",
+        html, sizeof(html) - 1, true));
+    CHECK(!browser_engine_jump_to_heading(engine, 1));
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;
@@ -511,6 +613,12 @@ static int test_page_arrow_default_action(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--outline-only"))) {
+        CHECK(test_outline() == 0);
+        CHECK(test_tab_picker() == 0);
+        CHECK(test_page_images_on_demand() == 0);
+        if (argc == 2) return test_reader_activation_freezes_exact_native_root();
+    }
     if (argc == 2 && strcmp(argv[1], "--event-completion-only") == 0)
         return test_event_completion();
     if (argc == 2 && strcmp(argv[1], "--page-arrows-only") == 0)
@@ -524,6 +632,10 @@ int main(int argc, char **argv)
         return test_scroll_after_document_growth();
     if (argc == 2 && strcmp(argv[1], "--layout-jump-only") == 0)
         return test_layout_jump();
+    if (argc == 2 && strcmp(argv[1], "--page-work-only") == 0) {
+        CHECK(test_scheduled_page_paint() == 0);
+        return test_deferred_script_navigation();
+    }
     if (argc == 2 && strcmp(argv[1], "--scroll-noop-only") == 0)
         return test_scroll_noop_reports_unchanged();
     if (argc == 2 && strcmp(argv[1], "--reader-screen-only") == 0) {
@@ -594,7 +706,9 @@ int main(int argc, char **argv)
             || test_native_history_after_cooperative_completion(1u)
             || test_native_history_after_cooperative_completion(2u);
     if (argc == 2 && strcmp(argv[1], "--page-media-only") == 0)
-        return test_page_video_activation()
+        return test_page_webvtt()
+            || test_page_track_playback()
+            || test_page_video_activation()
             || test_page_video_cors_settings()
             || test_page_video_rendition_candidates()
             || test_page_video_script_candidates()
@@ -606,7 +720,7 @@ int main(int argc, char **argv)
             || test_declared_media_card_live_player()
             || test_page_audio_activation();
     if (argc == 2 && strcmp(argv[1], "--script-limits-only") == 0)
-        return test_script_limit_derivation();
+        return test_device_defaults() || test_script_limit_derivation();
     if (argc == 2 && strcmp(argv[1], "--page-queries-only") == 0)
         return test_frontend_page_queries_copy_engine_state();
     if (argc == 2 && strcmp(argv[1], "--empty-document-only") == 0)
@@ -854,6 +968,7 @@ int main(int argc, char **argv)
     CHECK(test_empty_native_document() == 0);
     CHECK(test_media_room_reclaims_page_memory() == 0);
     CHECK(test_page_network_hold_ownership() == 0);
+    CHECK(test_device_defaults() == 0);
     CHECK(test_engine_lifecycle() == 0);
     CHECK(profile_staged_font_replay(TILEFINCH_TEST_SOURCE_DIR
         "/tests/fixtures/http-pointer-search", "https://search-journey.test/",
@@ -922,10 +1037,13 @@ int main(int argc, char **argv)
     CHECK(test_native_history_after_cooperative_completion(0u) == 0);
     CHECK(test_native_history_after_cooperative_completion(1u) == 0);
     CHECK(test_native_history_after_cooperative_completion(2u) == 0);
+    CHECK(test_scheduled_page_paint() == 0);
     CHECK(test_idle_step_order() == 0);
     CHECK(test_script_limit_derivation() == 0);
     CHECK(test_frontend_page_queries_copy_engine_state() == 0);
     CHECK(test_post_mutation_document_refresh_refusal_retires_shell() == 0);
+    CHECK(test_page_webvtt() == 0);
+    CHECK(test_page_track_playback() == 0);
     CHECK(test_page_video_activation() == 0);
     CHECK(test_page_video_cors_settings() == 0);
     CHECK(test_page_video_rendition_candidates() == 0);

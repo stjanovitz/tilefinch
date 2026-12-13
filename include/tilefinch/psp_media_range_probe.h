@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #include "tilefinch/budget.h"
-#include "tilefinch/session.h"
+#include "tilefinch/media_access.h"
 
 typedef struct {
     bool opened;
@@ -50,7 +50,7 @@ typedef struct {
  * than a CTest gate.
  */
 bool psp_media_range_probe_run(
-    Budget *budget, BrowserSession *session, const char *watch_url,
+    TilefinchMediaAccess *access, const char *watch_url,
     PspMediaRangeProbeReport *report, char *error, size_t error_size);
 
 #endif

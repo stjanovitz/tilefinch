@@ -83,9 +83,9 @@ typedef struct {
     /* Observe cache churn across identical versus distinct script plans. */
     unsigned web_font_kerning_cache_resets;
     unsigned web_font_charmap_lookups;
-    /* Host observation: jar reads that derive the YouTube login identity
+    /* Host observation: jar reads that derive the provider login identity
        (cache misses). Reset by the test. */
-    unsigned youtube_login_identity_builds;
+    unsigned provider_login_identity_builds;
     /* Host observation: full scans of the chrome glyph cache for the media
        raster's ink check. Reset by the test. */
     unsigned chrome_media_ink_scans;
@@ -170,9 +170,9 @@ typedef struct {
     bool replace_file_fail_install;
     bool replace_file_crash_after_backup;
     TilefinchReplaceProcessCut replace_file_process_cut;
-    bool refuse_next_youtube_feed_build;
-    bool expire_youtube_history;
-    bool refuse_youtube_signin_recovery;
+    bool refuse_next_provider_feed_build;
+    bool expire_provider_history;
+    bool refuse_provider_signin_recovery;
     /* Rasterize box shadows pixel by pixel, without the fully covered
        core run, as the reference the core run must reproduce. */
     bool shadow_reference_raster;
@@ -224,10 +224,12 @@ typedef struct {
         /* The request's Cookie header, cut to fit. */
         char cookie[192];
         /* Replay-only fingerprint of a channel header, never its value. */
-        uint64_t youtube_page_id_hash;
+        uint64_t provider_page_id_hash;
         unsigned fetch_site; /* 0 unknown, 1 none, 2 origin, 3 site, 4 cross-site. */
     } replayed_requests[16];
     unsigned replayed_request_count;
+    /* A test may request a fingerprint of its mock provider's header. */
+    const char *provider_header_prefix;
     /* Fail a scheduler hop the worker transport refuses (a named
        ScheduledHopRefusal: the worker off, not started or without the
        scheduler's chunk, or the hop's cookie, deadline or shape) as the

@@ -225,7 +225,7 @@
   *libtilefinch_core.a:public_suffix.c.obj(.text.dns_name .text.dns_name.*)  /* dns_name 0.1262% */
   *libtilefinch_core.a:fetch.c.obj(.text.fetch_scheduler_wait_enqueued .text.fetch_scheduler_wait_enqueued.*)  /* fetch_scheduler_wait_enqueued 0.1247% */
   *libtilefinch_core.a:image.c.obj(.text.image_finish_slice .text.image_finish_slice.*)  /* image_finish_slice 0.1232% */
-  *libtilefinch_core.a:browser_profile.c.obj(.text.browser_profile_wifi_diagnostics .text.browser_profile_wifi_diagnostics.*)  /* browser_profile_wifi_diagnostics 0.1218% */
+  *libtilefinch_core.a:browser_profile.c.obj(.text.tilefinch_settings_wifi_diagnostics .text.tilefinch_settings_wifi_diagnostics.*)  /* tilefinch_settings_wifi_diagnostics 0.1218% */
   *libtilefinch_core.a:style_has_invalidation.c.obj(.text.has_compounds .text.has_compounds.*)  /* has_compounds 0.1206% */
   *libtilefinch_core.a:document_adopted_sheets.c.obj(.text.list_active .text.list_active.*)  /* list_active 0.1178% */
   *libtilefinch_core.a:navigation.c.obj(.text.navigation_urls_share_document .text.navigation_urls_share_document.*)  /* navigation_urls_share_document 0.1172% */

@@ -11,7 +11,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
 {
     if (media == NULL) return;
     size_t audio_count = media->stream.audio_track_count;
-    size_t caption_count = media->stream.caption_track_count;
+    size_t caption_count = media->stream.captions.count;
     if (audio_count > PSP_UI_MEDIA_TRACK_LIMIT)
         audio_count = PSP_UI_MEDIA_TRACK_LIMIT;
     if (caption_count > PSP_UI_MEDIA_TRACK_LIMIT)
@@ -21,7 +21,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
     PspUiMediaTrack audio[PSP_UI_MEDIA_TRACK_LIMIT];
     PspUiMediaTrack captions[PSP_UI_MEDIA_TRACK_LIMIT];
     for (size_t at = 0; at < audio_count; at++) {
-        const YoutubeTrack *track = &media->stream.audio_tracks[at];
+        const MediaTrack *track = &media->stream.audio_tracks[at];
         char *audio_label = audio[at].label;
         snprintf(audio_label, sizeof(audio[at].label), "%s%s",
                  track->label[0] == '\0'
@@ -35,7 +35,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
             &media->ui, media->budget, audio_label, sizeof(audio[at].label));
     }
     for (size_t at = 0; at < caption_count; at++) {
-        const YoutubeTrack *track = &media->stream.caption_tracks[at];
+        const MediaTrack *track = &media->stream.captions.tracks[at];
         char *caption_label = captions[at].label;
         snprintf(caption_label, sizeof(captions[at].label), "%s%s",
                  track->label[0] == '\0'
@@ -51,7 +51,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
     }
     psp_ui_media_set_tracks(
         &media->ui, audio, audio_count, media->stream.selected_audio_track,
-        captions, caption_count, media->stream.selected_caption_track);
+        captions, caption_count, media->stream.captions.selected);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Which six caption tracks the menu offers, against which preference:
        the menu keeps only the best-ranked six of a long YouTube list. */
@@ -60,7 +60,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
     for (size_t at = 0; at < caption_count && used < sizeof(tracks); at++) {
         int written = snprintf(
             tracks + used, sizeof(tracks) - used, "%s%.24s",
-            at == 0 ? "" : ",", media->stream.caption_tracks[at].id);
+            at == 0 ? "" : ",", media->stream.captions.tracks[at].id);
         if (written < 0) break;
         used += (size_t) written;
     }
@@ -89,7 +89,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
 #define PSP_MEDIA_CONNECT_TIMEOUT_MS 3000
 #define PSP_MEDIA_REUSED_URL_MINIMUM_LIFETIME_SECONDS 60u
 
-_Static_assert(YOUTUBE_TRACK_LIMIT <= PSP_UI_MEDIA_TRACK_LIMIT,
+_Static_assert(MEDIA_TRACK_LIMIT <= PSP_UI_MEDIA_TRACK_LIMIT,
                "resolver track catalog exceeds player menu");
 
 typedef enum {
@@ -109,8 +109,8 @@ static bool psp_media_page_audio_refused(
     char *error, size_t error_size)
 {
     MediaInsecureAudioStep step = media->page_audio
-        ? media_http_insecure_audio_step(
-              media->session, media->source, media->page_document_url, route)
+        ? tilefinch_media_audio_step(
+              media->access, media->source, media->page_document_url, route)
         : MEDIA_INSECURE_AUDIO_NONE;
     if (step == MEDIA_INSECURE_AUDIO_NONE) return false;
     media->insecure_audio_offer = step == MEDIA_INSECURE_AUDIO_ASK;
@@ -169,13 +169,8 @@ static PspPageMediaProbeStatus psp_media_page_probe_finish(
     /* Routed here because the address had no HLS sign; what it answers
        decides. An offline stream's address answers 404 or an error body. */
     bool mp3_seekable = false;
-    MediaHttpProbeRoute route = media->page_audio
-        ? media_http_probe_route_audio(
-              media->session, &context, result, fetched, &complete_length,
-              &mp3_seekable)
-        : media_http_probe_route(
-              media->session, &context, true, result, fetched,
-              &complete_length);
+    MediaHttpProbeRoute route = tilefinch_media_route_probe(
+        media->access, &context, result, fetched, &complete_length, &mp3_seekable);
     if (route == MEDIA_HTTP_PROBE_HLS) return PSP_PAGE_MEDIA_PROBE_HLS;
     if (route == MEDIA_HTTP_PROBE_MP3) {
         psp_media_clear_resolved_stream(media);
@@ -355,10 +350,8 @@ static PspPageMediaProbeStatus psp_media_page_probe(
     bool ready = media_http_build_probe_range_header(
         range_header, sizeof(range_header));
     transport.extra_headers = range_header;
-    ready = ready && fetch_prepare_page_request_context(
-        &context, media->page_document_url, NULL, media->session,
-        psp_media_page_content_security_policy(media),
-        media->session == NULL ? NULL : media->session->content_blocker,
+    ready = ready && tilefinch_media_prepare(
+        media->access, &context, NULL, psp_media_page_content_security_policy(media),
         &transport, prepared, &validation_error);
     const FetchRequest *request = ready
         ? fetch_prepared_page_request(prepared) : NULL;
@@ -697,7 +690,7 @@ static bool psp_media_create_playback_once(PspMediaSession *media,
  * (decoder arena, picture ring, audio arena). Both decoders also reserve a
  * playback packet. When the page holds the needed memory, the
  * page gives memory back one step at a time, least destructive first, and
- * the open is tried again after each (browser_engine_make_media_room).
+ * the open is tried again after each (tilefinch_media_make_room).
  */
 #include "psp_media_open_memory.inc"
 
@@ -751,12 +744,12 @@ static bool psp_media_create_audio_http_range(
         .cancel = psp_media_cancel_callback,
         .cancel_opaque = media
     };
-    media->audio_range = media_http_range_create(
-        media->budget, media->session, media->stream.audio_url,
+    media->audio_range = tilefinch_media_open_range(
+        media->access, media->stream.audio_url,
         media->stream.audio_content_length, &range_options,
         error, error_size);
     if (media->audio_range == NULL) return false;
-    if (browser_profile_video_startup_buffering(media->profile))
+    if (tilefinch_settings_video_startup_buffering(media->profile))
         media_http_range_set_aggressive_readahead(media->audio_range, true);
     return true;
 }
@@ -1725,7 +1718,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             bool provider_live = media->stream.live_hls;
             if (media->hls == NULL && media->page_mp3) {
                 media->hls = psp_media_hls_create_mp3(
-                    media->budget, media->session,
+                    media->access,
                     media->stream.audio_url[0] != '\0'
                         ? media->stream.audio_url : media->source,
                     media->page_document_url, media->page_media_mode,
@@ -1736,7 +1729,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             }
             if (media->hls == NULL) {
                 media->hls = psp_media_hls_create(
-                    media->budget, media->session,
+                    media->access,
                     provider_live ? media->stream.media_url : media->source,
                     provider_live ? media->source : media->page_document_url,
                     provider_live ? TILEFINCH_REQUEST_MODE_NO_CORS
@@ -2026,8 +2019,8 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
         } else if (fetch_background_transport_available()) {
             psp_media_clear_resolved_stream(media);
             if (media->resolver_job == NULL) {
-                media->resolver_job = youtube_resolve_job_begin(
-                    media->budget, media->session, media->source,
+                media->resolver_job = tilefinch_media_resolve(
+                    media->access, media->source,
                     (int) media->requested_quality, 30000,
                     psp_media_cancel_callback, media);
                 if (media->resolver_job != NULL
@@ -2083,13 +2076,16 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             }
         } else {
             psp_media_clear_resolved_stream(media);
-            ok = youtube_resolve_progressive_mp4_cancelable_with_preferences(
-                media->budget, media->session, media->source,
+            ok = tilefinch_media_resolve_now(
+                media->access, media->source,
                 (int) media->requested_quality, 30000,
                 &media->track_preferences,
                 psp_media_cancel_callback, media,
                 &media->stream, error, sizeof(error));
         }
+        if (ok && media->page_source)
+            page_captions_publish(media->page_captions, &media->stream.captions,
+                                  media->track_preferences.caption_track_id);
         if (ok) psp_media_publish_track_catalog(media);
         if (ok && media->audio_only && !media->page_audio
             && (!media->stream.split_streams
@@ -2101,7 +2097,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
         }
         if (ok && media->stream.live_hls && media->hls == NULL) {
             media->hls = psp_media_hls_create(
-                media->budget, media->session,
+                media->access,
                 media->stream.media_url, media->source,
                 TILEFINCH_REQUEST_MODE_NO_CORS,
                 TILEFINCH_CREDENTIALS_INCLUDE,
@@ -2249,8 +2245,8 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             .cancel = psp_media_cancel_callback,
             .cancel_opaque = media
         };
-        media->range = media_http_range_create(
-            media->budget, media->session, media->stream.media_url,
+        media->range = tilefinch_media_open_range(
+            media->access, media->stream.media_url,
             media->stream.content_length, &range_options,
             error, sizeof(error));
         ok = media->range != NULL;
@@ -2273,7 +2269,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             /* Buffered startup is useful only if it overlaps work before the
                play press. Arm the first bounded successor now; the optional
                second remains gated by audio reserve. */
-            if (browser_profile_video_startup_buffering(media->profile))
+            if (tilefinch_settings_video_startup_buffering(media->profile))
                 media_http_range_set_aggressive_readahead(
                     media->range, true);
             /* The module worker has already finished, so both required range
@@ -2333,7 +2329,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
             break;
         }
         MediaHttpRangePrimeStatus primed = media->offline_source
-                || !browser_profile_video_startup_buffering(media->profile)
+                || !tilefinch_settings_video_startup_buffering(media->profile)
             ? MEDIA_HTTP_RANGE_PRIME_READY
             : media_http_range_prime_successor(media->range);
         /* Prime starts the ordinary successor-window read-ahead, but a full

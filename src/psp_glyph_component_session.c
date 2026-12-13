@@ -1,5 +1,6 @@
 #include "tilefinch/psp_glyph_component_session.h"
-#include "tilefinch/document.h"
+#include "tilefinch/font.h"
+#include "tilefinch/runtime_types.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -170,7 +171,7 @@ bool psp_glyph_component_session_attach_selected(
 bool psp_glyph_component_session_attach_hinted(
     PspGlyphComponentSession *session,
     const TilefinchInstallPaths *paths, uint16_t script_mask,
-    BrowserEngine *engine)
+    TilefinchView *view)
 {
     if (session == NULL || paths == NULL || !paths->slotted
         || installer_owns_runtime(session)
@@ -229,8 +230,8 @@ bool psp_glyph_component_session_attach_hinted(
             return false;
         }
         session->lazy_attached_count++;
-        if (engine != NULL)
-            (void) browser_engine_optional_glyphs_updated(engine);
+        if (view != NULL)
+            (void) tilefinch_view_glyph_update(view, TILEFINCH_GLYPH_ATTACH);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-glyph-component: lazy-attach pack=%u "
                "scripts=0x%04x attached=0x%04x\n",
@@ -244,7 +245,7 @@ bool psp_glyph_component_session_attach_hinted(
 }
 
 static void deactivate_runtime(
-    PspGlyphComponentSession *session, BrowserEngine *engine)
+    PspGlyphComponentSession *session, TilefinchView *view)
 {
     if (session == NULL || session->provider == NULL) return;
     (void) font_optional_glyph_provider_uninstall(session->provider);
@@ -255,14 +256,14 @@ static void deactivate_runtime(
     session->lazy_processed_script_mask = 0;
     session->lazy_attached_count = 0;
     session->runtime_changed = true;
-    if (engine != NULL)
-        (void) browser_engine_optional_glyphs_updated(engine);
+    if (view != NULL)
+        (void) tilefinch_view_glyph_update(view, TILEFINCH_GLYPH_ATTACH);
 }
 
 void psp_glyph_component_session_detach_runtime(
-    PspGlyphComponentSession *session, BrowserEngine *engine)
+    PspGlyphComponentSession *session, TilefinchView *view)
 {
-    deactivate_runtime(session, engine);
+    deactivate_runtime(session, view);
 }
 
 void psp_glyph_component_session_destroy(PspGlyphComponentSession *session)
@@ -278,7 +279,7 @@ void psp_glyph_component_session_destroy(PspGlyphComponentSession *session)
 }
 
 bool psp_glyph_component_session_pump_runtime(
-    PspGlyphComponentSession *session, BrowserEngine *engine)
+    PspGlyphComponentSession *session, TilefinchView *view)
 {
     if (session == NULL || session->provider == NULL) return false;
     bool changed = false;
@@ -293,8 +294,8 @@ bool psp_glyph_component_session_pump_runtime(
 #else
     (void) bytes;
 #endif
-    if (changed && engine != NULL)
-        (void) browser_engine_optional_glyph_payloads_ready(engine);
+    if (changed && view != NULL)
+        (void) tilefinch_view_glyph_update(view, TILEFINCH_GLYPH_PAYLOAD);
     return changed;
 }
 
@@ -378,7 +379,7 @@ bool psp_glyph_component_session_reattach(
     PspGlyphComponentSession *session, Budget *budget,
     const TilefinchInstallPaths *paths, BrowserGlyphLanguage language,
     BrowserGlyphLanguage interface_language, bool color_emoji,
-    uint16_t script_mask, BrowserEngine *engine)
+    uint16_t script_mask, TilefinchView *view)
 {
     if (session == NULL || !session->reattach_pending
         || installer_owns_runtime(session)) return false;
@@ -394,10 +395,10 @@ bool psp_glyph_component_session_reattach(
          && attempt < TILEFINCH_GLYPH_COMPONENT_LAZY_LANGUAGE_LIMIT;
          attempt++) {
         if (!psp_glyph_component_session_attach_hinted(
-                session, paths, script_mask, engine)) break;
+                session, paths, script_mask, view)) break;
     }
-    if (session->attached_mask != before && engine != NULL)
-        (void) browser_engine_optional_glyphs_updated(engine);
+    if (session->attached_mask != before && view != NULL)
+        (void) tilefinch_view_glyph_update(view, TILEFINCH_GLYPH_ATTACH);
     return true;
 }
 
@@ -507,7 +508,7 @@ static void begin_download(PspGlyphComponentSession *session,
 
 PspGlyphComponentPrimaryResult psp_glyph_component_session_primary(
     PspGlyphComponentSession *session,
-    const TilefinchInstallPaths *paths, BrowserEngine *engine)
+    const TilefinchInstallPaths *paths, TilefinchView *view)
 {
     if (session == NULL || !session->operation_initialized
         || session->client == NULL)
@@ -566,7 +567,7 @@ PspGlyphComponentPrimaryResult psp_glyph_component_session_primary(
             if (session->installer != NULL) {
                 (void) tilefinch_glyph_component_install_snapshot(
                     session->installer, &session->install_snapshot);
-                deactivate_runtime(session, engine);
+                deactivate_runtime(session, view);
             } else {
                 /* Ends the attempt: pump_operation() would otherwise retry
                    the allocations and the open on every frame, unreported. */
@@ -599,7 +600,7 @@ bool psp_glyph_component_session_cancel(PspGlyphComponentSession *session)
 
 bool psp_glyph_component_session_pump_operation(
     PspGlyphComponentSession *session,
-    const TilefinchInstallPaths *paths, BrowserEngine *engine)
+    const TilefinchInstallPaths *paths, TilefinchView *view)
 {
     if (session == NULL) return false;
     if (session->installer != NULL) {
@@ -641,7 +642,7 @@ bool psp_glyph_component_session_pump_operation(
     } else if (session->auto_install
                && session->client_snapshot.phase
                       == TILEFINCH_UPDATE_CLIENT_DOWNLOADED) {
-        (void) psp_glyph_component_session_primary(session, paths, engine);
+        (void) psp_glyph_component_session_primary(session, paths, view);
     }
     return true;
 }
@@ -702,13 +703,13 @@ const char *psp_glyph_component_session_take_failure(
 bool psp_glyph_component_session_remove(
     PspGlyphComponentSession *session,
     const TilefinchInstallPaths *paths, TilefinchGlyphPack pack,
-    BrowserEngine *engine)
+    TilefinchView *view)
 {
     if (session == NULL || !psp_glyph_component_session_installed(
             session, pack) || psp_glyph_component_session_active(session))
         return false;
     if ((session->attached_mask & pack_bit(pack)) != 0) {
-        deactivate_runtime(session, engine);
+        deactivate_runtime(session, view);
         /* Removal detaches every pack, including the interface language.
            Restore survivors after either outcome, not only after success. */
         session->reattach_pending = true;

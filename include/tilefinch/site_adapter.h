@@ -21,11 +21,12 @@ typedef enum {
 } SiteAdapterReaderFont;
 
 typedef struct SiteAdapterLoad SiteAdapterLoad;
+const char *site_adapter_redirect_history(const char *url);
 
 typedef struct {
-    bool youtube_compact_results;
+    bool compact_results;
     /* Zero shows channel banners. */
-    bool youtube_hide_channel_banners;
+    bool hide_channel_banners;
     const char *navigation_initiator;
     bool navigation_user_activated;
 } SiteAdapterPreferences;
@@ -47,7 +48,9 @@ typedef struct {
     char adapter[32];
     char server[64];
     char cf_mitigated[32];
-    BrowserYoutubeChannel youtube_channel;
+#ifdef TILEFINCH_APP_PROVIDER
+    TILEFINCH_APP_DOCUMENT_FIELDS
+#endif
 } SiteAdapterDocument;
 
 typedef struct {

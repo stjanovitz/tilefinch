@@ -124,6 +124,8 @@
    box has no node box to mark it out of flow, so the first-baseline scan
    reads this bit instead (CSS Flexbox 8.5). */
 #define LAYOUT_TEXT_OUT_OF_FLOW (1 << 30)
+/* Editable values and placeholders are not ordinary article text. */
+#define LAYOUT_TEXT_CONTROL UINT32_C(0x80000000)
 /* Authored font-weight is retained divided by ten and is bounded at 100.
    Its spare high bit carries the positioned paint phase without growing the
    PSP display list. */
@@ -2054,6 +2056,7 @@ bool layout_declared_box_size(const Stylesheet *sheet,
    paint both resolve through here so they always agree on the face. */
 const FontFace *draw_command_face(const LayoutDocument *layout,
                                   const DrawCommand *command);
+size_t layout_text_cluster_length(const char *text, size_t available);
 typedef struct {
     const FontFace *face;
     FontFamily metric_family;
@@ -2167,8 +2170,13 @@ typedef struct {
 } LayoutScrollPlacementIndex;
 void layout_scroll_placement_prepare(const LayoutDocument *layout,
                                      LayoutScrollPlacementIndex *index);
+/* Directional focus needs only dx/dy, not enclosure or clipping. This
+   index omits stationary containers. Rebuild after any scroll change. */
+void layout_scroll_offsets_prepare(const LayoutDocument *layout,
+                                   LayoutScrollPlacementIndex *index);
 /* Whether any scroll container encloses node; false leaves an identity
-   placement. index may be NULL or one prepared for this layout. */
+   placement. index may be NULL or one prepared for this layout. With an
+   offsets-only index only the resulting dx/dy are authoritative. */
 bool layout_node_scroll_placement(const LayoutDocument *layout,
                                   const LayoutScrollPlacementIndex *index,
                                   const lxb_dom_node_t *node,

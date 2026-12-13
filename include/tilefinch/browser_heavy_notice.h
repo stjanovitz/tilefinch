@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 #include "tilefinch/js_runtime.h"
-#include "tilefinch/navigation.h"
+#include "tilefinch/runtime_types.h"
 
 /*
  * Which heavy-page notice a frontend shows next

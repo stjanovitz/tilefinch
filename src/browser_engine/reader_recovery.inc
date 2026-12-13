@@ -467,7 +467,9 @@ bool browser_engine_activate_reader_view(BrowserEngine *engine)
     ReaderPageKind kind = engine->navigation.page.reader_analysis.kind;
     if (kind != READER_PAGE_ARTICLE && kind != READER_PAGE_LISTING
         && kind != READER_PAGE_WATCH) return false;
-    return browser_engine_activate_extracted_view(engine, kind);
+    if (!browser_engine_activate_extracted_view(engine, kind)) return false;
+    engine->reader_view_owner = engine->navigation.page.instance_id;
+    return true;
 }
 
 bool browser_engine_activate_basic_view(BrowserEngine *engine)
@@ -485,7 +487,115 @@ bool browser_engine_apply_basic_presentation(
             || browser_engine_detached_basic_root(
                 &engine->navigation.page) != NULL)
         && browser_engine_apply_presentation_transaction(
-               engine, css, length, true, VIEWPORT_PAGE_ZOOM_DEFAULT, true);
+               engine, css, length, true, VIEWPORT_PAGE_ZOOM_DEFAULT, true, false);
+}
+
+/* Do not keep the combined sheet on the stack during extraction. */
+static TILEFINCH_OUT_OF_LINE bool browser_engine_reading_sheet(
+    BrowserEngine *engine, const BrowserReadingStyle *style, bool relayout, bool activate)
+{
+    if (!style || (unsigned)style->mode > BROWSER_READING_READER) return false;
+    unsigned font_percent = style->font_percent;
+    /* The Reader/Basic sheet may use its whole limit (the generic
+       content-shape sheet is 7.7 KiB), and the cosmetic and cookie-notice
+       sheets are appended after it: size for all three, or every extracted
+       presentation fails on the default content-blocker settings. */
+    char css[SITE_ADAPTER_READER_CSS_LIMIT
+             + CONTENT_BLOCKER_COSMETIC_CSS_LIMIT
+             + CONTENT_BLOCKER_COOKIE_CSS_LIMIT + 2u];
+    size_t length = 0;
+    if (style->mode != BROWSER_READING_NORMAL) {
+        char adapter[32];
+        if (!site_adapter_reader_css(
+                style->url,
+                style->serif
+                    ? SITE_ADAPTER_READER_FONT_SERIF
+                    : SITE_ADAPTER_READER_FONT_SANS,
+                font_percent, css, sizeof(css), adapter, sizeof(adapter))) {
+            return false;
+        }
+        length = strlen(css);
+    } else if (font_percent != 100u) {
+        int written = snprintf(
+            css, sizeof(css), "html{font-size:%u%%!important}",
+            font_percent);
+        if (written < 0 || (size_t) written >= sizeof(css)) return false;
+        length = (size_t) written;
+    } else {
+        css[0] = '\0';
+    }
+    if (style->cosmetic) {
+        if (length != 0) {
+            if (length + 1u >= sizeof(css)) return false;
+            css[length++] = '\n';
+        }
+        size_t cosmetic_length = 0;
+        if (!content_blocker_cosmetic_css(
+                css + length, sizeof(css) - length, &cosmetic_length))
+            return false;
+        length += cosmetic_length;
+    }
+    if (style->hide_cookie_banner) {
+        if (length != 0) {
+            if (length + 1u >= sizeof(css)) return false;
+            css[length++] = '\n';
+        }
+        size_t cookie_length = 0;
+        if (!content_blocker_cookie_banner_css(
+                css + length, sizeof(css) - length, &cookie_length))
+            return false;
+        length += cookie_length;
+    }
+    unsigned zoom = style->mode != BROWSER_READING_NORMAL
+        || !viewport_page_zoom_valid(style->normal_zoom)
+        ? VIEWPORT_PAGE_ZOOM_DEFAULT : style->normal_zoom;
+    if (!relayout)
+        return browser_engine_set_user_css(engine, css, length)
+            && browser_engine_set_page_zoom(engine, zoom);
+    bool basic = style->mode == BROWSER_READING_BASIC;
+    if (activate && style->mode != BROWSER_READING_NORMAL)
+        return length && browser_engine_apply_presentation_transaction(
+            engine, css, length, true, zoom, basic, true);
+    return basic ? browser_engine_apply_basic_presentation(engine, css, length)
+                 : browser_engine_apply_presentation(engine, css, length, zoom);
+}
+
+bool browser_engine_set_reading_style(BrowserEngine *engine,
+    const BrowserReadingStyle *style, bool relayout)
+{
+    return browser_engine_reading_sheet(engine, style, relayout, false);
+}
+
+bool browser_engine_change_reading_mode(BrowserEngine *engine,
+    const BrowserReadingStyle *style, ReaderDocumentAnalysis *analysis)
+{
+    if (analysis) *analysis = (ReaderDocumentAnalysis){0};
+    if (!style || !browser_engine_page_loaded(engine)
+        || browser_engine_navigation_pending(engine)) return false;
+    BrowserReadingMode current = browser_engine_basic_view_active(engine)
+        ? BROWSER_READING_BASIC : browser_engine_reader_view_active(engine)
+        ? BROWSER_READING_READER : BROWSER_READING_NORMAL;
+    if (style->mode == current) return true;
+    if (current != BROWSER_READING_NORMAL && style->mode != BROWSER_READING_NORMAL)
+        return false;
+    char anchor[BROWSER_TEXT_ANCHOR_LIMIT + 1];
+    int y;
+    bool anchored = (style->mode == BROWSER_READING_READER || current == BROWSER_READING_READER)
+        && browser_engine_capture_text_anchor(engine, anchor, &y);
+    if (style->mode == BROWSER_READING_BASIC && !browser_engine_prepare_basic_view(engine, analysis))
+        return false;
+    if (style->mode == BROWSER_READING_READER && !browser_engine_prepare_reader(engine, analysis))
+        return false;
+    if (!browser_engine_reading_sheet(engine, style, true, true)) return false;
+    if (style->mode == BROWSER_READING_NORMAL) engine->reader_view_owner = 0;
+    /* The page ID and navigation generation do not change, but native
+       prompts and inspected targets belonged to the previous controller. */
+    ++engine->view_controller.turn;
+    browser_engine_find_clear(engine);
+    browser_engine_release_outline(engine);
+    (void)browser_engine_rebind_focus(engine);
+    if (anchored) (void)browser_engine_restore_text_anchor(engine, anchor, y);
+    return true;
 }
 
 static uint64_t browser_engine_basic_key(const char *key, size_t length)
@@ -1410,8 +1520,10 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
 void browser_engine_set_reader_candidate_mode(BrowserEngine *engine,
                                               bool enabled)
 {
-    if (engine != NULL && engine->navigation_ready)
+    if (engine != NULL && engine->navigation_ready) {
+        if (!enabled) engine->reader_view_owner = 0;
         navigation_set_reader_candidate_mode(&engine->navigation, enabled);
+    }
 }
 
 bool browser_engine_reader_analysis(

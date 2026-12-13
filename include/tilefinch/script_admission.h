@@ -1,6 +1,7 @@
 #ifndef TILEFINCH_SCRIPT_ADMISSION_H
 #define TILEFINCH_SCRIPT_ADMISSION_H
 
+#include "tilefinch/runtime_types.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -189,12 +190,6 @@ uint32_t script_admission_start_ms(size_t bytes);
  *   largest compile unit's floor, or their planned memory, is beyond the
  *   heap the realm can still reach.
  */
-typedef enum {
-    SCRIPT_HEAVY_CLASS_NONE = 0,
-    SCRIPT_HEAVY_CLASS_CONTENT,
-    SCRIPT_HEAVY_CLASS_SHELL,
-    SCRIPT_HEAVY_CLASS_OVER
-} ScriptHeavyClass;
 
 /* A dynamic script at least this large is weighed (and, when the user is
    asked, waits for the answer); smaller ones always run. */

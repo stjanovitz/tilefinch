@@ -1,4 +1,5 @@
 #include "tilefinch/omnibox.h"
+#include "tilefinch/site_adapter.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +33,21 @@ static bool resolves_kind(
 
 int main(void)
 {
+    char web[128];
+    CHECK(browser_omnibox_resolve_web("intranet:8443/path ", true, BROWSER_SEARCH_GOOGLE,
+        NULL, web, sizeof(web)) && !strcmp(web, "https://intranet:8443/path"));
+    CHECK(browser_omnibox_resolve_web("intranet", false, BROWSER_SEARCH_GOOGLE,
+        NULL, web, sizeof(web)) && !strcmp(web, "https://intranet/"));
+    CHECK(browser_omnibox_resolve_web("two words", true, BROWSER_SEARCH_CUSTOM,
+        "https://example.test/?q=", web, sizeof(web)) && !strcmp(web, "https://example.test/?q=two%20words"));
+    CHECK(!browser_omnibox_resolve_web("two words", false, BROWSER_SEARCH_GOOGLE,
+        NULL, web, sizeof(web)) && !*web);
+    CHECK(!browser_omnibox_resolve_web("ftp://example.test", true, BROWSER_SEARCH_GOOGLE,
+        NULL, web, sizeof(web)) && !*web);
+    CHECK(!browser_omnibox_resolve_web("https://bad host", true, BROWSER_SEARCH_GOOGLE,
+        NULL, web, sizeof(web)) && !*web);
+    CHECK(resolves_kind(" //Example.Test/path ", BROWSER_SEARCH_GOOGLE,
+        "https://example.test/path", BROWSER_OMNIBOX_NAVIGATION));
     CHECK(resolves(
         " https://example.test/a?q=one ", BROWSER_SEARCH_GOOGLE,
         "https://example.test/a?q=one"));
@@ -98,6 +114,58 @@ int main(void)
     CHECK(!browser_omnibox_resolve(
         "   ", BROWSER_SEARCH_GOOGLE, empty, sizeof(empty)));
     CHECK(empty[0] == '\0');
+    char url[256];
+    CHECK(browser_omnibox_resolve_entry("  rock & café  ", QUICK_SEARCH_PROVIDER,
+          BROWSER_SEARCH_GOOGLE, NULL, url, sizeof(url))
+          && !strcmp(url, "https://m.youtube.com/results?search_query=rock%20%26%20caf%C3%A9")
+          && site_adapter_handles_navigation("GET", url));
+    CHECK(browser_omnibox_resolve_entry("a.test", QUICK_SEARCH_WIKIPEDIA,
+          BROWSER_SEARCH_BING, NULL, url, sizeof(url))
+          && !strcmp(url, "https://en.wikipedia.org/w/index.php?search=a.test"));
+    for (unsigned i = 0; i < 3; i++) {
+        char expected[256];
+        CHECK(browser_omnibox_resolve("test query", i, expected, sizeof(expected)));
+        CHECK(browser_omnibox_resolve_entry("test query", QUICK_SEARCH_DEFAULT, i, NULL, url, sizeof(url))
+              && !strcmp(url, expected));
+        CHECK(browser_omnibox_resolve_entry("test query", QUICK_SEARCH_GOOGLE + i,
+              (i + 1) % 3, NULL, url, sizeof(url)) && !strcmp(url, expected));
+    }
+    CHECK(!browser_omnibox_resolve_entry(" ", QUICK_SEARCH_DEFAULT, 0, NULL, url, sizeof(url)) && !*url);
+    CHECK(!browser_omnibox_resolve_entry("test", QUICK_SEARCH_COUNT, 0, NULL, url, sizeof(url)) && !*url);
+    CHECK(!browser_omnibox_resolve_entry("test", QUICK_SEARCH_PROVIDER, 0, NULL, tiny, sizeof(tiny)) && !*tiny);
+    const char *tpl = "https://search.test/find?src=A%20B&query=%s&lang=en";
+    CHECK(browser_omnibox_resolve_entry("  C++ & café  ", QUICK_SEARCH_OFF,
+        BROWSER_SEARCH_CUSTOM, tpl, url, sizeof(url))
+        && !strcmp(url, "https://search.test/find?src=A%20B&query=C%2B%2B%20%26%20caf%C3%A9&lang=en"));
+    CHECK(browser_omnibox_resolve_entry("example.org", QUICK_SEARCH_DEFAULT,
+        BROWSER_SEARCH_CUSTOM, "https://search.test/?q=", url, sizeof(url))
+        && !strcmp(url, "https://search.test/?q=example.org"));
+    CHECK(browser_omnibox_resolve_entry("example.org", QUICK_SEARCH_OFF,
+        BROWSER_SEARCH_CUSTOM, tpl, url, sizeof(url))
+        && !strcmp(url, "https://example.org/"));
+    CHECK(browser_omnibox_resolve_entry("one/two", QUICK_SEARCH_DEFAULT,
+        BROWSER_SEARCH_CUSTOM, "https://search.test/%s?lang=en", url, sizeof(url))
+        && !strcmp(url, "https://search.test/one%2Ftwo?lang=en"));
+    CHECK(browser_omnibox_resolve_entry("video", QUICK_SEARCH_PROVIDER,
+        BROWSER_SEARCH_CUSTOM, tpl, url, sizeof(url)) && site_adapter_handles_navigation("GET", url));
+    CHECK(!browser_omnibox_resolve_entry("two words", QUICK_SEARCH_OFF,
+        BROWSER_SEARCH_CUSTOM, NULL, url, sizeof(url)) && !*url);
+    CHECK(!browser_omnibox_resolve_entry("test", QUICK_SEARCH_DEFAULT,
+        BROWSER_SEARCH_CUSTOM, tpl, url, strlen(tpl) + 2u) && !*url);
+    const char *bad[] = {"", "https://search.test/", "http://search.test/?q=%s",
+        "https://%s.test/", "https://search.test/?q=%s&x=%s", "https://search.test/#%s",
+        "https://search.test/%s%", "https://search.test/%s?q=%2", "https://search.test/?q=%s\n",
+        "https://you@search.test/?q=%s", "https://search.test/a=", "file:///search?q=%s"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++)
+        CHECK(!browser_search_url_valid(bad[i]));
+    char limit[BROWSER_SEARCH_URL_MAX + 2u];
+    snprintf(limit, sizeof(limit), "https://search.test/?q=%%s&tag=");
+    size_t start = strlen(limit);
+    memset(limit + start, 'a', sizeof(limit) - start - 1u);
+    limit[sizeof(limit)-1u] = '\0';
+    CHECK(!browser_search_url_valid(limit));
+    limit[BROWSER_SEARCH_URL_MAX] = '\0';
+    CHECK(browser_search_url_valid(limit));
     puts("omnibox-tests: ok");
     return 0;
 }

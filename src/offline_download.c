@@ -16,6 +16,7 @@
 #include "tilefinch/user_agent.h"
 #define OFFLINE_DOWNLOAD_USER_AGENT TILEFINCH_BROWSER_USER_AGENT
 
+#ifdef TILEFINCH_APP_PROVIDER
 /* An absent stream has no bytes; an unreadable one is not evidence that
    its bytes can be discarded or that a new stream can be opened there. */
 static bool offline_file_size(const char *path, uint64_t *size)
@@ -111,6 +112,8 @@ static bool download_remove_stale(const char *path)
     return path[0] != '\0' && (remove(path) == 0 || errno == ENOENT);
 }
 
+#endif
+
 bool offline_download_parse_decimal(const char *text, uint64_t *value)
 {
     if (text == NULL || text[0] == '\0' || value == NULL) return false;
@@ -180,6 +183,7 @@ void offline_download_pump_transfer(FetchScheduler *scheduler)
     (void) fetch_scheduler_pump_bounded(scheduler, 1, 0, &quota, NULL);
 }
 
+#ifdef TILEFINCH_APP_PROVIDER
 static bool download_headers(void *opaque, const FetchResult *metadata)
 {
     OfflineDownloadManager *manager = opaque;
@@ -862,7 +866,26 @@ static bool download_advance_part(OfflineDownloadManager *manager)
     return true;
 }
 
-bool offline_download_manager_pump(OfflineDownloadManager *manager)
+TilefinchTransfer offline_download_manager_pump(OfflineDownloadManager *manager)
+{
+    TilefinchTransfer turn = {0};
+    uint32_t id;
+    if (!offline_download_manager_active(manager, &id)) return turn;
+    (void)offline_download_manager_pump_one(manager);
+    if (offline_download_manager_active(manager, NULL)) return turn;
+    turn.id = id;
+    const OfflineLibraryItem *item = offline_library_find(manager->library, id);
+    if (!item || item->state != OFFLINE_ITEM_READY) {
+        turn.result = TILEFINCH_TRANSFER_STOPPED;
+    } else {
+        turn.result = item->type == OFFLINE_ITEM_FILE
+            ? TILEFINCH_TRANSFER_FILE : TILEFINCH_TRANSFER_VIDEO;
+        (void)offline_download_manager_start_next_queued(manager, &turn.next_id);
+    }
+    return turn;
+}
+
+bool offline_download_manager_pump_one(OfflineDownloadManager *manager)
 {
     if (manager == NULL || manager->active_id == 0) return false;
     if (manager->phase == OFFLINE_DOWNLOAD_FILE) {
@@ -1038,3 +1061,4 @@ void offline_download_manager_destroy(OfflineDownloadManager *manager)
     manager->scheduler = NULL;
     manager->active_id = 0;
 }
+#endif

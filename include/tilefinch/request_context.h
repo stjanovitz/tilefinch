@@ -5,18 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
-    TILEFINCH_REQUEST_MODE_NAVIGATE = 0,
-    TILEFINCH_REQUEST_MODE_SAME_ORIGIN,
-    TILEFINCH_REQUEST_MODE_CORS,
-    TILEFINCH_REQUEST_MODE_NO_CORS
-} TilefinchRequestMode;
-
-typedef enum {
-    TILEFINCH_CREDENTIALS_OMIT = 0,
-    TILEFINCH_CREDENTIALS_SAME_ORIGIN,
-    TILEFINCH_CREDENTIALS_INCLUDE
-} TilefinchCredentialsMode;
+#include "tilefinch/action_types.h"
 
 typedef enum {
     TILEFINCH_DESTINATION_DOCUMENT = 0,

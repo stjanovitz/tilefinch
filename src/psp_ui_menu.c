@@ -72,6 +72,7 @@ bool psp_ui_update_priority(PspUiState *ui, const PspUiInput *input)
                 | PSP_UI_BUTTON_DOWN)) != 0;
             break;
         case PSP_UI_SCREEN_PAGE_TOOLS:
+        case PSP_UI_SCREEN_SHARE:
         case PSP_UI_SCREEN_HELP:
         case PSP_UI_SCREEN_TABS:
             admitted = (buttons & (PSP_UI_BUTTON_MENU | PSP_UI_BUTTON_UP
@@ -123,6 +124,12 @@ void psp_ui_adopt_priority(PspUiState *ui, const PspUiState *snapshot,
         && ui->chrome_visible == original_chrome_visible)
         ui->chrome_visible = snapshot->chrome_visible;
     ui->menu_selection = snapshot->menu_selection;
+    if (original_screen == PSP_UI_SCREEN_PAGE_TOOLS && ui->outline_checked
+        && snapshot->outline_checked && ui->page_tools == snapshot->page_tools) {
+        ui->outline_open = snapshot->outline_open;
+        ui->history_open = snapshot->history_open;
+        ui->outline_selection = snapshot->outline_selection;
+    }
     ui->data_clear_confirmation = snapshot->data_clear_confirmation;
     ui->options_selection = snapshot->options_selection;
     ui->options_group_selection = snapshot->options_group_selection;
@@ -171,13 +178,17 @@ static bool menu_handle_escape(
         ui->site_storage_from_site_info = 0u;
         if (ui->screen == PSP_UI_SCREEN_DIAGNOSTIC_QR)
             intent->action = PSP_UI_ACTION_CLOSE_DIAGNOSTIC_QR;
+        else if (ui->screen == PSP_UI_SCREEN_SHARE_QR) {
+            ui->share_qr = NULL;
+            intent->action = PSP_UI_ACTION_CLOSE_SHARE_QR;
+        }
         else if (ui->screen == PSP_UI_SCREEN_FAILURE_RECOVERY)
             intent->action = PSP_UI_ACTION_RECOVERY_RETURN;
         else if (ui->screen == PSP_UI_SCREEN_OFFLINE_APP_PREVIEW)
             intent->action = PSP_UI_ACTION_CANCEL_OFFLINE_APP;
         else if (ui->screen == PSP_UI_SCREEN_FILE_DOWNLOAD) {
             intent->action = PSP_UI_ACTION_CANCEL_FILE_DOWNLOAD;
-            ui->file_download_preview = NULL;
+            ui->download_preview = NULL;
         }
         else if (ui->screen == PSP_UI_SCREEN_ZIP_INSTALL) {
             intent->action = PSP_UI_ACTION_CANCEL_ZIP_INSTALL;
@@ -202,6 +213,8 @@ static bool menu_handle_escape(
             intent->action = PSP_UI_ACTION_FIND_CLOSE;
         }
         if (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS
+            || ui->screen == PSP_UI_SCREEN_SHARE
+            || ui->screen == PSP_UI_SCREEN_SHARE_QR
             || ui->screen == PSP_UI_SCREEN_SITE_CONTROLS
             || ui->screen == PSP_UI_SCREEN_PAGE_INFORMATION
             || ui->screen == PSP_UI_SCREEN_OFFLINE_APP_PREVIEW
@@ -377,7 +390,21 @@ static void menu_update_site_controls(
                     ui->site_storage_state;
                 break;
             }
-            /* 9, Blocked here, only shows the page's count. */
+            /* 11, Blocked here, only shows the page's count. */
+            case 10:
+                if (menu_site_available(ui)) {
+                    ui->image_site = (ui->image_site + 1u) % 3u;
+                    intent->setting.id = PSP_UI_SETTING_SITE_IMAGE_MODE;
+                    intent->setting.value.unsigned_value = ui->image_site;
+                } else psp_ui_show_status(ui, "NOT AVAILABLE ON THIS PAGE", 180);
+                break;
+            case 9:
+                if (menu_site_available(ui)) {
+                    ui->feed_site = (ui->feed_site + 1u) % 4u;
+                    intent->setting.id = PSP_UI_SETTING_SITE_FEED_VIEW;
+                    intent->setting.value.unsigned_value = ui->feed_site;
+                } else psp_ui_show_status(ui, "NOT AVAILABLE ON THIS PAGE", 180);
+                break;
         }
         intent->visual_changed = true;
     } else if (pressed & PSP_UI_BUTTON_CANCEL) {
@@ -441,14 +468,16 @@ static void menu_update_page_information(
 }
 
 /* Bit 7 is local to this table, never a saved failure action. */
-enum { MENU_FAILURE_RETRY = 0x80u, MENU_FAILURE_SAVED = 0x7fu };
+enum { MENU_FAILURE_RETRY = 0x80u, MENU_FAILURE_SAVED = 0x7fu,
+       MENU_FAILURE_FEED = 0x100u };
 
 static const struct {
-    uint8_t flag;
+    unsigned flag;
     PspUiAction action;
     const char *label;
 } menu_failure_choices[] = {
     {MENU_FAILURE_RETRY, PSP_UI_ACTION_RELOAD, "Retry"},
+    {MENU_FAILURE_FEED, PSP_UI_ACTION_OPEN_FEED, "RSS / Atom"},
     {PSP_UI_FAILURE_BASIC_VIEW, PSP_UI_ACTION_RECOVERY_BASIC, "Show Basic view"},
     {PSP_UI_FAILURE_RELOAD_BASIC, PSP_UI_ACTION_RECOVERY_RELOAD_BASIC, "Reload in Basic view"},
     {PSP_UI_FAILURE_READER, PSP_UI_ACTION_RECOVERY_READER, "Try Reader mode"},
@@ -464,7 +493,9 @@ static unsigned menu_failure_mask(const PspUiState *ui)
     /* Heavy pages omit Retry; Return is always present through its zero
        mask. */
     return (ui->failure_actions & MENU_FAILURE_SAVED)
-        | (ui->failure_recovery_heavy ? 0u : MENU_FAILURE_RETRY);
+        | (ui->failure_recovery_heavy ? 0u : MENU_FAILURE_RETRY)
+        | (ui->feed_count && (ui->failure_recovery_heavy
+            || (ui->failure_actions & PSP_UI_FAILURE_BASIC_VIEW)) ? MENU_FAILURE_FEED : 0u);
 }
 
 size_t psp_ui_menu_failure_labels(
@@ -500,7 +531,7 @@ static PspUiAction menu_failure_action(
 static void menu_update_failure_recovery(
     PspUiState *ui, uint32_t pressed, PspUiIntent *intent)
 {
-    /* The rows the sheet shows: at most nine table entries per press. */
+    /* Match the visible recovery rows. */
     size_t count = psp_ui_menu_failure_labels(ui, NULL, SIZE_MAX);
     if (pressed & PSP_UI_BUTTON_UP) {
         ui->menu_selection = (uint8_t) (
@@ -512,7 +543,11 @@ static void menu_update_failure_recovery(
         intent->visual_changed = true;
     } else if (pressed & PSP_UI_BUTTON_CONFIRM) {
         intent->action = menu_failure_action(ui, ui->menu_selection);
-        menu_close(ui);
+        if (intent->action == PSP_UI_ACTION_OPEN_FEED && ui->feed_count > 1) {
+            intent->action = PSP_UI_ACTION_NONE;
+            ui->menu_selection = (uint8_t)(psp_ui_page_tools_count(ui) - ui->feed_count);
+            menu_open_child(ui, PSP_UI_SCREEN_PAGE_TOOLS);
+        } else menu_close(ui);
         intent->visual_changed = true;
     } else if (pressed & PSP_UI_BUTTON_CANCEL) {
         intent->action = PSP_UI_ACTION_RECOVERY_RETURN;
@@ -524,6 +559,33 @@ static void menu_update_failure_recovery(
 static void menu_update_page_tools(
     PspUiState *ui, uint32_t pressed, PspUiIntent *intent)
 {
+    const PageOutline *list = psp_ui_section_list(ui);
+    if (list && list->count) {
+        unsigned n = list->count;
+        unsigned at = ui->outline_selection;
+        if (pressed & PSP_UI_BUTTON_CANCEL) ui->outline_open = ui->history_open = false;
+        else if (pressed & PSP_UI_BUTTON_UP) at = at ? at - 1u : n - 1u;
+        else if (pressed & PSP_UI_BUTTON_DOWN) at = (at + 1u) % n;
+        else if (pressed & (PSP_UI_BUTTON_LEFT | PSP_UI_BUTTON_PAGE_UP))
+            at = at > 7 ? at - 7 : 0;
+        else if (pressed & (PSP_UI_BUTTON_RIGHT | PSP_UI_BUTTON_PAGE_DOWN))
+            at = at + 7 < n ? at + 7 : n - 1u;
+        else if (pressed & PSP_UI_BUTTON_CONFIRM) {
+            if (ui->history_open && at == list->current) {
+                ui->history_open = false;
+                intent->visual_changed = true;
+                return;
+            }
+            intent->action = ui->history_open ? PSP_UI_ACTION_PICK_HISTORY : PSP_UI_ACTION_JUMP_HEADING;
+            intent->list_index = (uint8_t)at;
+            ui->outline_open = ui->history_open = false;
+            ui->menu_selection = UI_MENU_ROW_PAGE_TOOLS;
+            menu_close(ui);
+        } else return;
+        ui->outline_selection = at;
+        intent->visual_changed = true;
+        return;
+    }
     size_t count = psp_ui_page_tools_count(ui);
     if (ui->menu_selection >= count) ui->menu_selection = 0;
     if (pressed & PSP_UI_BUTTON_UP) {
@@ -535,7 +597,22 @@ static void menu_update_page_tools(
             (ui->menu_selection + 1u) % count);
         intent->visual_changed = true;
     } else if (pressed & PSP_UI_BUTTON_CONFIRM) {
-        switch (psp_ui_page_tools_row(ui, ui->menu_selection)) {
+        size_t row = psp_ui_page_tools_row(ui, ui->menu_selection);
+        if (row == UI_PAGE_TOOLS_ROW_OUTLINE || row == UI_PAGE_TOOLS_ROW_HISTORY) {
+            ui->outline_open = row == UI_PAGE_TOOLS_ROW_OUTLINE;
+            ui->history_open = row == UI_PAGE_TOOLS_ROW_HISTORY;
+            ui->outline_selection = psp_ui_section_list(ui)->current;
+            intent->visual_changed = true;
+            return;
+        }
+        if (row == UI_PAGE_TOOLS_ROW_RESUME) {
+            intent->action = PSP_UI_ACTION_RESUME_READING;
+        } else if (row == UI_PAGE_TOOLS_ROW_IMAGES) {
+            intent->action = PSP_UI_ACTION_LOAD_IMAGES;
+        } else if (row >= UI_PAGE_TOOLS_ROW_FEED) {
+            intent->action = PSP_UI_ACTION_OPEN_FEED;
+            intent->list_index = (uint8_t)(row - UI_PAGE_TOOLS_ROW_FEED);
+        } else switch (row) {
             case 0: intent->action = PSP_UI_ACTION_OPEN_FIND; break;
             case 1: intent->action = PSP_UI_ACTION_TOGGLE_READER; break;
             case 2: intent->action = PSP_UI_ACTION_TOGGLE_BASIC; break;
@@ -550,6 +627,11 @@ static void menu_update_page_tools(
                 return;
             case 7: intent->action = PSP_UI_ACTION_INSTALL_OFFLINE_APP; break;
             case 8: intent->action = PSP_UI_ACTION_DOWNLOAD_LINK; break;
+            case UI_PAGE_TOOLS_ROW_SHARE:
+                ui->menu_selection = 0;
+                menu_open_child(ui, PSP_UI_SCREEN_SHARE);
+                intent->visual_changed = true;
+                return;
             case UI_PAGE_TOOLS_ROW_YOUTUBE:
                 intent->action = PSP_UI_ACTION_YOUTUBE_SIGNIN_CONTINUE;
                 break;
@@ -568,6 +650,36 @@ static void menu_update_page_tools(
         menu_open_parent(ui, PSP_UI_SCREEN_MENU);
         intent->visual_changed = true;
     }
+}
+
+const PspShareItem psp_share_items[UI_SHARE_ITEM_COUNT] = {
+    {"Page QR", PSP_UI_ACTION_SHARE_PAGE}, {"Focused link QR", PSP_UI_ACTION_SHARE_LINK},
+    {"Open link in new tab", PSP_UI_ACTION_OPEN_LINK_TAB},
+    {"Bookmark link", PSP_UI_ACTION_BOOKMARK_LINK}, {"Copy link", PSP_UI_ACTION_COPY_LINK},
+    {"Select text", PSP_UI_ACTION_SELECT_TEXT},
+    {"Paste in address bar", PSP_UI_ACTION_PASTE_LINK}
+};
+
+static void menu_update_share(
+    PspUiState *ui, uint32_t pressed, PspUiIntent *intent)
+{
+    if (ui->menu_selection >= UI_SHARE_ITEM_COUNT) ui->menu_selection = 0;
+    if (pressed & (PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN)) {
+        unsigned step = pressed & PSP_UI_BUTTON_UP ? UI_SHARE_ITEM_COUNT - 1u : 1u;
+        ui->menu_selection = (uint8_t) ((ui->menu_selection + step) % UI_SHARE_ITEM_COUNT);
+    } else if (pressed & PSP_UI_BUTTON_CANCEL) {
+        ui->menu_selection = UI_PAGE_TOOLS_ROW_SHARE + ui->basic_default_page;
+        menu_open_parent(ui, PSP_UI_SCREEN_PAGE_TOOLS);
+    } else if (pressed & PSP_UI_BUTTON_CONFIRM) {
+        intent->action = psp_share_items[ui->menu_selection].intent;
+        /* QR opens only after encoding succeeds. Stay here on refusal. */
+        if (intent->action != PSP_UI_ACTION_SHARE_PAGE
+            && intent->action != PSP_UI_ACTION_SHARE_LINK) {
+            ui->menu_selection = UI_MENU_ROW_PAGE_TOOLS;
+            menu_close(ui);
+        }
+    } else return;
+    intent->visual_changed = true;
 }
 
 static void menu_update_help(
@@ -756,7 +868,7 @@ bool psp_ui_menu_update(
             if (pressed & (PSP_UI_BUTTON_CONFIRM | PSP_UI_BUTTON_CANCEL)) {
                 intent->action = (pressed & PSP_UI_BUTTON_CANCEL)
                     ? PSP_UI_ACTION_CANCEL_FILE_DOWNLOAD : PSP_UI_ACTION_CONFIRM_FILE_DOWNLOAD;
-                ui->file_download_preview = NULL;
+                ui->download_preview = NULL;
                 menu_close(ui);
                 intent->visual_changed = true;
             }
@@ -781,6 +893,19 @@ bool psp_ui_menu_update(
             return true;
         case PSP_UI_SCREEN_PAGE_TOOLS:
             menu_update_page_tools(ui, pressed, intent);
+            return true;
+        case PSP_UI_SCREEN_SHARE:
+            menu_update_share(ui, pressed, intent);
+            return true;
+        case PSP_UI_SCREEN_SHARE_QR:
+            if (pressed & PSP_UI_BUTTON_CANCEL) {
+                bool from_page = ui->share_qr && ui->share_qr->from_page;
+                ui->share_qr = NULL;
+                if (from_page) menu_close(ui);
+                else menu_open_parent(ui, PSP_UI_SCREEN_SHARE);
+                intent->action = PSP_UI_ACTION_CLOSE_SHARE_QR;
+                intent->visual_changed = true;
+            }
             return true;
         case PSP_UI_SCREEN_HELP:
             menu_update_help(ui, pressed, intent);

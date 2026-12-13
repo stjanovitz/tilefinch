@@ -9,6 +9,10 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --install "${BUILD_DIR}"
 file(RENAME "${tree}" "${moved}")
 set(exe "${moved}/${BINDIR}/tilefinch-desktop")
 set(data "${moved}/${DATADIR}")
+if(NOT EXISTS "${data}/licenses/tilefinch/LICENSE" OR
+   NOT EXISTS "${data}/licenses/tilefinch/THIRD_PARTY_NOTICES.md")
+    message(FATAL_ERROR "Desktop runtime lacks redistribution notices")
+endif()
 if(NOT EXISTS "${data}/applications/org.tilefinch.desktop.desktop")
     message(FATAL_ERROR "Desktop launcher was not installed")
 endif()

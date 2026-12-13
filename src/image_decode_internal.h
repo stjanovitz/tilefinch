@@ -7,6 +7,10 @@
 
 #include "tilefinch/resources.h"
 
+/* Synchronous, owner-only. The poll must not pump the browser or decode. */
+ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *budget,
+    unsigned char **decoded, bool (*poll)(void *), void *context);
+
 typedef struct {
     ImageDecodeStatus status;
     unsigned char *pixels;

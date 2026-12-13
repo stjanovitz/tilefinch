@@ -1,6 +1,6 @@
 #include "tilefinch/psp_local_route.h"
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 
 #include <stdio.h>
 #include <string.h>

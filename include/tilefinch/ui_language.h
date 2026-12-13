@@ -2,7 +2,7 @@
 #define TILEFINCH_UI_LANGUAGE_H
 
 #include "tilefinch/budget.h"
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/install_paths.h"
 
 /* From v12 a catalog stores a hash and length per English key instead of

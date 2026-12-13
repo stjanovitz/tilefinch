@@ -51,10 +51,17 @@ const BrowserTabSnapshot *browser_tabs_tab(
 const BrowserTabSnapshot *browser_tabs_active(const BrowserTabs *tabs);
 const char *browser_tabs_title(const BrowserTabs *tabs, size_t index);
 bool browser_tabs_hibernated(const BrowserTabs *tabs, size_t index);
+/* Session-only: selecting a queued tab is provisional until its page commits. */
+bool browser_tabs_queued(const BrowserTabs *tabs, size_t index);
+void browser_tabs_mark_loaded(BrowserTabs *tabs);
 
 bool browser_tabs_capture_active(
     BrowserTabs *tabs, const NavigationSession *navigation);
 bool browser_tabs_select(BrowserTabs *tabs, size_t index);
+/* Record a destination without changing the live document or its storage
+   scope. The ordinary switch path will load this entry on first use. */
+bool browser_tabs_add_background(BrowserTabs *tabs, const char *url, const char *title,
+                                 size_t *created_index);
 bool browser_tabs_add(
     BrowserTabs *tabs, const char *url, const char *title,
     size_t *created_index);
@@ -85,6 +92,9 @@ bool browser_tabs_rehydrate(
 bool browser_tabs_save_session(
     BrowserTabs *tabs, const char *path, const char *hibernation_path);
 bool browser_tabs_restore_session(BrowserTabs *tabs, const char *path);
+/* Validate the full saved session without adopting it or repairing files.
+   An absent session is success with an empty destination. */
+bool browser_tabs_session_target(Budget *budget, const char *path, char url[NAVIGATION_URL_LIMIT]);
 /* Remove the session and its save/recovery sidecars, not live tabs or the
    active hibernation file. tabs may be NULL. Missing files are success. */
 bool browser_tabs_clear_session(BrowserTabs *tabs, const char *path);

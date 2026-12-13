@@ -1,8 +1,8 @@
 #ifndef TILEFINCH_PSP_GLYPH_COMPONENT_SESSION_H
 #define TILEFINCH_PSP_GLYPH_COMPONENT_SESSION_H
 
-#include "tilefinch/browser_engine.h"
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/runtime_services.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/glyph_component.h"
 #include "tilefinch/glyph_component_store.h"
 #include "tilefinch/glyph_pack_offer.h"
@@ -85,19 +85,19 @@ void psp_glyph_component_session_destroy(PspGlyphComponentSession *session);
 /* Detaches every runtime pack, as an install does before it promotes a new
    generation (the provider must not read a directory being rotated). */
 void psp_glyph_component_session_detach_runtime(
-    PspGlyphComponentSession *session, BrowserEngine *engine);
+    PspGlyphComponentSession *session, TilefinchView *view);
 
 /* Hot-path work: at most one already-queued pack block, and therefore one
    bounded Memory Stick read, per call. There are no writes here. */
 bool psp_glyph_component_session_pump_runtime(
-    PspGlyphComponentSession *session, BrowserEngine *engine);
+    PspGlyphComponentSession *session, TilefinchView *view);
 /* At most one signature/index probe and one attachment per call. The selected
    language and emoji keep provider priority; visible page-script hints may
    add no more than two other installed language packs. */
 bool psp_glyph_component_session_attach_hinted(
     PspGlyphComponentSession *session,
     const TilefinchInstallPaths *paths, uint16_t script_mask,
-    BrowserEngine *engine);
+    TilefinchView *view);
 
 void psp_glyph_component_session_probe(
     PspGlyphComponentSession *session, const TilefinchInstallPaths *paths);
@@ -113,13 +113,13 @@ bool psp_glyph_component_session_select_operation(
     const TilefinchInstallPaths *paths, TilefinchGlyphPack pack);
 PspGlyphComponentPrimaryResult psp_glyph_component_session_primary(
     PspGlyphComponentSession *session,
-    const TilefinchInstallPaths *paths, BrowserEngine *engine);
+    const TilefinchInstallPaths *paths, TilefinchView *view);
 bool psp_glyph_component_session_begin_check(
     PspGlyphComponentSession *session, uint64_t now_unix, bool clock_valid);
 bool psp_glyph_component_session_cancel(PspGlyphComponentSession *session);
 bool psp_glyph_component_session_pump_operation(
     PspGlyphComponentSession *session,
-    const TilefinchInstallPaths *paths, BrowserEngine *engine);
+    const TilefinchInstallPaths *paths, TilefinchView *view);
 bool psp_glyph_component_session_active(
     const PspGlyphComponentSession *session);
 /* Why psp_glyph_component_session_select_operation() last returned false, or
@@ -141,7 +141,7 @@ bool psp_glyph_component_session_reattach(
     PspGlyphComponentSession *session, Budget *budget,
     const TilefinchInstallPaths *paths, BrowserGlyphLanguage language,
     BrowserGlyphLanguage interface_language, bool color_emoji,
-    uint16_t script_mask, BrowserEngine *engine);
+    uint16_t script_mask, TilefinchView *view);
 /* The offer's confirmation: select the pack's operation without the menu's
    auto-install, so the client's signed-metadata check stops at AVAILABLE
    with the verified package size. The caller begins the check. */
@@ -154,7 +154,7 @@ PspGlyphComponentSizeState psp_glyph_component_session_size(
 bool psp_glyph_component_session_remove(
     PspGlyphComponentSession *session,
     const TilefinchInstallPaths *paths, TilefinchGlyphPack pack,
-    BrowserEngine *engine);
+    TilefinchView *view);
 /* The toast's second line, under the pack's name, after a completed
    install: a catalog line saying whether the page already redrew (RELAID).
    Only a language pack says "Language pack". */

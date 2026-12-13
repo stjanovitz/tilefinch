@@ -5,14 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_engine.h"
-#include "tilefinch/browser_profile.h"
-#include "tilefinch/offline_download.h"
+#include "tilefinch/embed.h"
+#include "tilefinch/preferences.h"
+#include "tilefinch/downloads.h"
+#include "tilefinch/offline_library.h"
 #include "tilefinch/psp_media_session.h"
 #include "tilefinch/psp_ui.h"
 
-typedef struct PspOfflineAppPreparation PspOfflineAppPreparation;
-typedef struct PspFileDownloadOffer PspFileDownloadOffer;
 
 typedef enum {
     PSP_OFFLINE_ROUTE_NONE = 0,
@@ -23,13 +22,12 @@ typedef enum {
 } PspOfflineRouteResult;
 
 typedef struct {
-    OfflineLibrary library;
-    OfflineDownloadManager download;
-    BrowserSession *session;
+    OfflineLibrary *library;
+    TilefinchView *view;
     unsigned char *app_icon_cache;
     uint32_t app_icon_ids[OFFLINE_LIBRARY_ITEM_LIMIT];
-    PspOfflineAppPreparation *app_preparation;
-    PspFileDownloadOffer *file_offer;
+    PspUiOfflineAppPreview *recompile_preview;
+    const PspUiFileDownloadPreview *file_offer;
     ZipInstall *zip_install;
     const char *game_directory; /* Trusted frontend path; borrowed lifetime. */
     uint32_t last_active_id;
@@ -48,36 +46,27 @@ typedef struct {
        recompile offer is shown for, and one the user chose to open anyway. */
     uint32_t recompile_offer_id;
     uint32_t open_anyway_id;
-    /* The installed app the current document was opened from: its source
-       URL and the committed document identity. Installing that
-       page again reuses the stored manifest metadata and icon. */
-    char opened_app_url[OFFLINE_LIBRARY_URL_LIMIT];
-    uint64_t opened_app_document_id;
-    /* The Memory cache limit an app preview raised to keep the files it
-       downloaded again until the install; 0 when it raised none. Restored
-       with the preparation. */
-    size_t app_cache_limit;
 } PspOfflineStore;
 
-void psp_offline_store_init(
-    PspOfflineStore *store, Budget *budget, BrowserSession *session,
-    const char *directory);
+bool psp_offline_store_init_view(
+    PspOfflineStore *store, TilefinchView *view, const char *directory);
+bool psp_offline_store_attach(PspOfflineStore *store, TilefinchView *view);
 bool psp_offline_store_save_current(
-    PspOfflineStore *store, BrowserEngine *engine);
+    PspOfflineStore *store);
 bool psp_offline_store_install_current_app(
-    PspOfflineStore *store, BrowserEngine *engine);
+    PspOfflineStore *store);
 bool psp_offline_store_prepare_current_app(
-    PspOfflineStore *store, BrowserEngine *engine);
+    PspOfflineStore *store);
 void psp_offline_store_discard_app_preparation(PspOfflineStore *store);
 const PspUiOfflineAppPreview *psp_offline_store_app_preview(
     const PspOfflineStore *store);
 bool psp_offline_store_open_library(
-    PspOfflineStore *store, BrowserEngine *engine, bool record_history);
+    PspOfflineStore *store, bool record_history);
 bool psp_offline_store_remove_item(PspOfflineStore *store, uint32_t id);
 /* No filesystem or network access until the native confirmation is accepted. */
-bool psp_offline_store_offer_file(PspOfflineStore *store,
-                                 BrowserEngine *engine, const char *url);
-bool psp_offline_store_take_download_offer(PspOfflineStore *store, BrowserEngine *engine);
+bool psp_offline_store_offer_file(PspOfflineStore *store, const char *url);
+bool psp_offline_store_take_download_offer(PspOfflineStore *store);
+bool psp_offline_store_open_startup_download(PspOfflineStore *store);
 const PspUiFileDownloadPreview *psp_offline_store_file_preview(const PspOfflineStore *store);
 bool psp_offline_store_accept_file(PspOfflineStore *store);
 void psp_offline_store_discard_file(PspOfflineStore *store);
@@ -89,8 +78,8 @@ void psp_offline_store_discard_zip(PspOfflineStore *store);
    NULL for every other route. Parsed exactly as handle_url parses it. */
 const char *psp_offline_store_route_cancel_status(const char *url);
 PspOfflineRouteResult psp_offline_store_handle_url(
-    PspOfflineStore *store, BrowserEngine *engine,
-    const BrowserProfile *profile, const char *url, const char *source_title,
+    PspOfflineStore *store,
+    const TilefinchSettings *profile, const char *url, const char *source_title,
     bool record_history);
 bool psp_offline_store_resolve_media(
     void *context, const char *url, PspMediaOfflineSource *source);

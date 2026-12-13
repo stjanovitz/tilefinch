@@ -239,11 +239,27 @@ static int test_scroller_focus_direction(void)
     const LayoutNodeBox *below = scroller_focus_box(&page, "below");
     CHECK(panel != NULL && beside != NULL && below != NULL
           && beside->y == 60 && below->y == 200);
+    /* At rest the panel cannot move a directional candidate, but it still
+       clips pointer hits. The two queries need different index contents. */
+    const LayoutDocument *layout = &page.navigation.page.layout;
+    lxb_dom_node_t *item = scroller_focus_node(&page, "i7");
+    LayoutScrollPlacementIndex index;
+    LayoutScrollPlacement placement;
+    layout_scroll_offsets_prepare(layout, &index);
+    CHECK(index.complete && index.count == 0);
+    CHECK(!layout_node_scroll_placement(layout, &index, item, &placement)
+          && placement.dx == 0 && placement.dy == 0);
+    layout_scroll_placement_prepare(layout, &index);
+    CHECK(layout_node_scroll_placement(layout, &index, item, &placement)
+          && placement.clipped_y && placement.clip_bottom == 100);
     /* Item 7 (laid out at 210..240) is shown at 70..100 once the panel
        scrolls it into view: beside "beside", not "below". */
     CHECK(controller_focus_node(&page.controller,
                                 scroller_focus_node(&page, "i7"))
           && panel->scroll_y == 140);
+    layout_scroll_offsets_prepare(layout, &index);
+    CHECK(layout_node_scroll_placement(layout, &index, item, &placement)
+          && placement.dy == -140);
     CHECK(controller_focus_direction(&page.controller,
                                      CONTROLLER_FOCUS_RIGHT));
     lxb_dom_node_t *moved = controller_focused_node(&page.controller);

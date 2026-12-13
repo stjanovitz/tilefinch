@@ -1,0 +1,7 @@
+include("${CMAKE_CURRENT_LIST_DIR}/../TilefinchEmbed/TilefinchEmbedConfig.cmake")
+if(NOT TARGET Tilefinch::Embed)
+    set(Tilefinch_FOUND FALSE)
+    set(Tilefinch_NOT_FOUND_MESSAGE "${TilefinchEmbed_NOT_FOUND_MESSAGE}")
+elseif(NOT TARGET Tilefinch::Tilefinch)
+    add_library(Tilefinch::Tilefinch ALIAS Tilefinch::Embed)
+endif()

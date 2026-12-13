@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "tilefinch/document.h"
+#include "tilefinch/runtime_types.h"
 #include "tilefinch/glyph_component_store.h"
 
 /*

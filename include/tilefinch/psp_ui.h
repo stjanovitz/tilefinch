@@ -10,10 +10,15 @@
 #include "tilefinch/diagnostics.h"
 #include "tilefinch/media_chapters.h"
 #include "tilefinch/page_dialog.h"
+#include "tilefinch/page_outline.h"
+#include "tilefinch/embed.h"
+#include "tilefinch/downloads.h"
 #include "tilefinch/psp_media_state.h"
 #include "tilefinch/psp_ui_theme.h"
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
+#include "tilefinch/youtube_preferences.h"
+#include "tilefinch/feed_view.h"
 #include "tilefinch/font.h"
 #include "tilefinch/update_history.h"
 
@@ -50,7 +55,7 @@ _Static_assert(sizeof(PSP_UI_STATUS_RELOAD_OFFER) - 1u
  * frontend refreshes when the underlying data changes; the frame path never
  * allocates and never reaches into the profile itself. Row strings are
  * borrowed pointers into profile/library storage, following the
- * BrowserProfileSuggestion convention: valid until that storage is mutated,
+ * TilefinchSettingsSuggestion convention: valid until that storage is mutated,
  * which is exactly when the frontend refreshes the view.
  */
 /* Settings > Device & storage > Site data & storage lists at most this
@@ -68,6 +73,7 @@ typedef struct {
     uint8_t count;
     uint8_t active_index;
     uint8_t hibernated_mask;
+    uint8_t queued_mask;
     bool can_create;
     char titles[PSP_UI_TAB_LIMIT][PSP_UI_TAB_TITLE_CAPACITY];
     char domains[PSP_UI_TAB_LIMIT][PSP_UI_TAB_DOMAIN_CAPACITY];
@@ -126,6 +132,7 @@ typedef struct {
 
 typedef struct {
     uint8_t section;
+    uint8_t bookmark_mode; /* PspBookmarkMode, only for Bookmarks. */
     uint16_t count;
     const char *empty_message;
     PspUiCollectionsRow rows[PSP_UI_COLLECTIONS_ROW_LIMIT];
@@ -150,22 +157,9 @@ typedef struct {
 /* PspUiOfflineAppPreview.operation: OfflineWebAppOperation, or this. */
 #define PSP_UI_OFFLINE_APP_RECOMPILE 3u
 
-typedef struct {
-    char name[PSP_UI_TITLE_CAPACITY];
-    uint64_t estimated_bytes;
-    uint32_t theme_color;
-    uint16_t captured_resources;
-    uint16_t unavailable_resources;
-    uint8_t theme_alpha;
-    uint8_t display_mode;
-    uint8_t operation;
-    bool theme_color_valid;
-} PspUiOfflineAppPreview;
+typedef TilefinchAppPreview PspUiOfflineAppPreview;
 
-typedef struct {
-    char name[128];
-    char origin[320];
-} PspUiFileDownloadPreview;
+typedef TilefinchDownloadPreview PspUiFileDownloadPreview;
 
 /* A page's alert(), confirm() or prompt() (tilefinch/page_dialog.h). Every
    string is already plain, bounded text; host is empty when the page has no
@@ -333,7 +327,26 @@ typedef enum {
     PSP_UI_ACTION_CONFIRM_ZIP_INSTALL,
     PSP_UI_ACTION_CANCEL_ZIP_INSTALL,
     /* Page tools > Stop microphone: end the page's capture now. */
-    PSP_UI_ACTION_STOP_MICROPHONE
+    PSP_UI_ACTION_STOP_MICROPHONE,
+    PSP_UI_ACTION_SHARE_PAGE,
+    PSP_UI_ACTION_SHARE_LINK,
+    PSP_UI_ACTION_CLOSE_SHARE_QR,
+    PSP_UI_ACTION_COPY_LINK,
+    PSP_UI_ACTION_PASTE_LINK,
+    PSP_UI_ACTION_OPEN_LINK_TAB,
+    PSP_UI_ACTION_BOOKMARK_LINK,
+    PSP_UI_ACTION_BOOKMARK_TOOLS,
+    PSP_UI_ACTION_BOOKMARK_SEARCH,
+    PSP_UI_ACTION_BOOKMARK_BACK,
+    PSP_UI_ACTION_BOOKMARK_CHOOSE,
+    PSP_UI_ACTION_LIBRARY_RETURN_HOME,
+    PSP_UI_ACTION_OPEN_FEED,
+    PSP_UI_ACTION_EDIT_SEARCH_URL,
+    PSP_UI_ACTION_JUMP_HEADING,
+    PSP_UI_ACTION_LOAD_IMAGES,
+    PSP_UI_ACTION_PICK_HISTORY,
+    PSP_UI_ACTION_RESUME_READING,
+    PSP_UI_ACTION_SELECT_TEXT
 } PspUiAction;
 
 /* Stable diagnostic spelling shared by the operation journal and validation
@@ -487,6 +500,7 @@ typedef struct {
     uint8_t tab_index;
     /* Row index inside the active native surface. */
     uint8_t list_index;
+    uint8_t quick_search; /* BrowserQuickSearch, only for OPEN_ADDRESS */
     int scroll_delta;
     PspUiPointerPhase pointer_phase;
     int pointer_x;
@@ -578,8 +592,37 @@ typedef enum {
     PSP_UI_SCREEN_PAGE_DIALOG,
     /* The browser's microphone question, over the page. Shown only by the
        modal loop in psp_app_media_capture.c, which owns its input. */
-    PSP_UI_SCREEN_MICROPHONE_PROMPT
+    PSP_UI_SCREEN_MICROPHONE_PROMPT,
+    PSP_UI_SCREEN_SHARE,
+    PSP_UI_SCREEN_SHARE_QR,
+    PSP_UI_SCREEN_IMAGE,
+    PSP_UI_SCREEN_SELECT_TEXT,
+    PSP_UI_SCREEN_CONTEXT
 } PspUiScreen;
+
+typedef enum {
+    PSP_CONTEXT_WAIT, PSP_CONTEXT_CANCEL, PSP_CONTEXT_VIEW, PSP_CONTEXT_TAB,
+    PSP_CONTEXT_BACKGROUND, PSP_CONTEXT_BOOKMARK, PSP_CONTEXT_COPY, PSP_CONTEXT_QR,
+    PSP_CONTEXT_DOWNLOAD, PSP_CONTEXT_SEARCH, PSP_CONTEXT_WIKIPEDIA, PSP_CONTEXT_YOUTUBE,
+    PSP_CONTEXT_FIND, PSP_CONTEXT_OPEN, PSP_CONTEXT_EDIT, PSP_CONTEXT_PASTE
+} PspContextChoice;
+
+typedef struct {
+    const char *title, *address, *preview;
+    const char *labels[7];
+    PspContextChoice actions[7];
+    unsigned count, selected;
+} PspContextMenu;
+
+/* Borrowed by the full-screen share panel only. The encoding is the same
+   row-major, packed matrix used by Diagnostic QR, never a bundled report. */
+typedef struct {
+    const uint8_t *modules;
+    unsigned module_count;
+    bool link;
+    bool from_page;
+    char host[256];
+} PspUiShareQr;
 
 /* True for the native surfaces above, which draw instead of the page. */
 bool psp_ui_screen_is_native_surface(PspUiScreen screen);
@@ -587,7 +630,7 @@ bool psp_ui_screen_is_native_surface(PspUiScreen screen);
 typedef struct {
     const char *description;
     const char *text;
-    const BrowserProfileSuggestion *suggestions;
+    const TilefinchSettingsSuggestion *suggestions;
     size_t cursor;
     size_t suggestion_count;
     int suggestion_selection;
@@ -791,7 +834,9 @@ typedef struct {
     /* The compact 0..3 pixel choice fills this word's remaining spare bits. */
     unsigned page_scrollbar_width : 2;
     int update_progress_per_mille;
-    BrowserSearchEngine search_engine;
+    uint8_t search_engine;
+    uint8_t quick_left, quick_right;
+    bool has_search_url;
     BrowserColorMode color_mode;
     uint8_t page_dark : 1;
     /* Basic and Reader are mutually exclusive extracted presentations. The
@@ -878,16 +923,30 @@ typedef struct {
         const PspUiHomeView *home;
         const PspUiCollectionsView *collections;
         const PspUiOfflineAppPreview *offline_app_preview;
-        const PspUiFileDownloadPreview *file_download_preview;
+        const PspUiFileDownloadPreview *download_preview;
         const ZipInstallPreview *zip_install_preview;
         const PspUiPageDialogView *page_dialog;
+        const struct PspImagePanel *image_panel;
         const PspUiMicrophonePromptView *microphone_prompt;
     };
-    unsigned browser_ui_scale;
+    unsigned browser_ui_scale : 8;
+    unsigned image_mode : 1;
+    unsigned image_site : 2;
+    unsigned images_manual : 1;
+    unsigned outline_checked : 1;
+    unsigned outline_open : 1;
+    unsigned history_open : 1;
+    unsigned reading_enabled : 1;
+    unsigned resume_percent : 7;
+    unsigned outline_selection : 8;
     /* Page text size and Page zoom (both at most 150%) share one word so
        the state stays within its 1 KiB bound. */
-    unsigned page_font_percent : 16;
-    unsigned page_zoom_percent : 16;
+    unsigned page_font_percent : 12;
+    unsigned page_zoom_percent : 12;
+    unsigned feed_mode : 2;
+    unsigned feed_site : 2;
+    unsigned feed_count : 3;
+    unsigned feed_original : 1;
     int progress_per_mille;
     uint32_t page_requests_blocked;
     /* Presentation saturates; the persisted profile keeps the 64-bit count. */
@@ -926,6 +985,8 @@ typedef struct {
     uint8_t save_playback_positions : 1;
     uint8_t screen_timeout_mode : 2;
     uint8_t page_arrow_keys : 1;
+    uint8_t link_hint : 1;
+    uint8_t focus_link_actions : 1;
     int cursor_x_milli;
     int cursor_y_milli;
     char url[PSP_UI_URL_CAPACITY];
@@ -1006,7 +1067,11 @@ typedef struct {
         const PspUiTextEntryView *text_entry;
         const PspUiFindView *find_view;
         const TilefinchDiagnosticQrView *diagnostic_qr;
+        const PspUiShareQr *share_qr;
         const PspUiSiteStorageView *site_storage;
+        const PageToolsView *page_tools; /* Page tools only; borrowed from engine. */
+        const TilefinchSelection *selection;
+        const PspContextMenu *context_menu;
     };
 } PspUiState;
 

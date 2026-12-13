@@ -14,8 +14,7 @@ set_target_properties(tilefinch-desktop PROPERTIES
 
 install(TARGETS tilefinch-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     COMPONENT ${desktop_component})
-install(TARGETS tilefinch_core tilefinch_embed LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    COMPONENT ${desktop_component})
+tilefinch_install_embed_runtime(${desktop_component})
 install(FILES "${demo}" DESTINATION "${CMAKE_INSTALL_DATADIR}/${desktop_data_name}"
     COMPONENT ${desktop_component})
 install(FILES ${fonts} DESTINATION "${CMAKE_INSTALL_DATADIR}/${desktop_data_name}/fonts"

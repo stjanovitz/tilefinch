@@ -1,4 +1,4 @@
-/* PSP link stub for libcurl.
+/* Link stub for libcurl (PSP replay and host-transport-only SDKs).
  *
  * The script EBOOT replays traces hermetically: fetch.c short-circuits into
  * the replay store before issuing any network transfer, so the only curl
@@ -114,6 +114,19 @@ CURLMcode curl_multi_wait(CURLM *multi, struct curl_waitfd *extra_fds,
     if (numfds != NULL) *numfds = 0;
     return CURLM_BAD_HANDLE;
 }
+
+#ifdef TILEFINCH_NO_BUILTIN_HTTP
+CURLcode curl_easy_pause(CURL *handle, int flags)
+{
+    (void) handle; (void) flags;
+    return CURLE_FAILED_INIT;
+}
+CURLMcode curl_multi_poll(CURLM *multi, struct curl_waitfd *extra_fds,
+                          unsigned count, int timeout, int *numfds)
+{
+    return curl_multi_wait(multi, extra_fds, count, timeout, numfds);
+}
+#endif
 
 CURLMsg *curl_multi_info_read(CURLM *multi, int *msgs_in_queue)
 {

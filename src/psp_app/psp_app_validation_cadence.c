@@ -11,6 +11,7 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_validation.h"
+#include "../../embed/view_internal.h"
 #include "tilefinch_compiler.h"
 #include "tilefinch/game_audio.h"
 #include "tilefinch/work_ledger.h"
@@ -1983,8 +1984,9 @@ void psp_vprobe_runtime_deferred(PspVprobeDeferral kind)
    realm, WebGL and CPU clocks before it, then the differences after it,
    charged to the frame's loop-work record and, while the page has a canvas
    frame pending, to the causal canvas cadence. */
-void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, BrowserEngine *engine)
+void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, TilefinchView *page_view)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     PspCanvasPeerSample peer_before = psp_canvas_cadence.causal_window
         ? psp_canvas_peer_sample() : (PspCanvasPeerSample) {0};
     PspCanvasCpuSample cpu_before = psp_canvas_cadence.causal_window
@@ -2020,7 +2022,6 @@ void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, BrowserEngine *engine)
         .runtime_cpu_before = runtime_cpu_before,
         .webgl_before = webgl_before,
         .webgl_before_valid = webgl_before_valid,
-        .timed_navigation = timed_navigation,
         .navigation_runtime_before = navigation_runtime_before,
         .runtime_cpu_before_valid = runtime_cpu_before_valid,
         .layout_before = layout_before,
@@ -2031,9 +2032,10 @@ void psp_vprobe_runtime_begin(PspVprobeRuntime *probe, BrowserEngine *engine)
 }
 
 void psp_vprobe_runtime_end(
-    const PspVprobeRuntime *probe, BrowserEngine *engine,
+    const PspVprobeRuntime *probe, TilefinchView *page_view,
     const bool *layout_changed)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     PspCanvasPeerSample peer_before = probe->peer_before;
     PspCanvasCpuSample cpu_before = probe->cpu_before;
     uint64_t started_us = probe->started_us;
@@ -2041,7 +2043,7 @@ void psp_vprobe_runtime_end(
     ScriptRuntimeCpuMetrics runtime_cpu_before = probe->runtime_cpu_before;
     ScriptWebglNativeMetrics webgl_before = probe->webgl_before;
     bool webgl_before_valid = probe->webgl_before_valid;
-    NavigationSession *timed_navigation = probe->timed_navigation;
+    NavigationSession *timed_navigation = browser_engine_navigation(engine);
     uint64_t navigation_runtime_before = probe->navigation_runtime_before;
     bool runtime_cpu_before_valid = probe->runtime_cpu_before_valid;
     uint64_t layout_before = probe->layout_before;
@@ -2261,8 +2263,9 @@ void psp_vprobe_present_begin(PspVprobePresent *probe)
 
 void psp_vprobe_present_end(
     const PspVprobePresent *probe, unsigned render_visual_state,
-    bool published, const BrowserEngine *engine)
+    bool published, TilefinchView *page_view)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     uint64_t canvas_present_finished_us =
         (uint64_t) sceKernelGetSystemTimeWide();
     media_swdec_cpu_begin(MEDIA_SWDEC_CPU_PROBE);
@@ -2291,8 +2294,9 @@ void psp_vprobe_present_end(
 
 /* Brackets one render-job slice of a canvas frame. */
 void psp_vprobe_render_begin(
-    PspVprobeRender *probe, bool canvas_render, const TileCache *render_stats)
+    PspVprobeRender *probe, bool canvas_render, TilefinchView *page_view)
 {
+    const TileCache *render_stats = browser_engine_render_metrics_view(tilefinch_view_engine(page_view));
     uint64_t canvas_raster_before = canvas_render && render_stats != NULL
         ? render_stats->canvas_fast_raster_us : 0;
     uint64_t canvas_overlay_before = canvas_render && render_stats != NULL
@@ -2315,8 +2319,9 @@ void psp_vprobe_render_begin(
 
 void psp_vprobe_render_end(
     const PspVprobeRender *probe, bool canvas_render,
-    const TileCache *render_stats, uint64_t render_now_us)
+    TilefinchView *page_view, uint64_t render_now_us)
 {
+    const TileCache *render_stats = browser_engine_render_metrics_view(tilefinch_view_engine(page_view));
     uint64_t canvas_raster_before = probe->canvas_raster_before;
     uint64_t canvas_overlay_before = probe->canvas_overlay_before;
     size_t canvas_frames_before = probe->canvas_frames_before;
@@ -2340,17 +2345,20 @@ void psp_vprobe_render_end(
 }
 
 void psp_vprobe_frame_begin(
-    const NavigationSession *navigation, bool requested_native_audio)
+    TilefinchView *page_view, bool requested_native_audio)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
+    const NavigationSession *navigation = browser_engine_navigation_view(engine);
     psp_webgl_measurement_navigation = navigation;
     /* The main owner has not entered this frame's JS/native work. A busy
        supervisor must wait for this checkpoint, never inspect the realm. */
     psp_audio_slots_receipt(navigation, requested_native_audio);
 }
 
-void psp_webgl_measurement_bind(const NavigationSession *navigation)
+void psp_webgl_measurement_bind(TilefinchView *page_view)
 {
-    psp_webgl_measurement_navigation = navigation;
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
+    psp_webgl_measurement_navigation = browser_engine_navigation_view(engine);
 }
 
 bool psp_validation_canvas_followup_disabled(void)
@@ -2365,14 +2373,14 @@ void psp_report_session_measurements(
     PspBrowserResources *browser, PspEngineViews *engine_views)
 {
     BrowserEngineMetrics exit_engine_metrics = {0};
-    if (browser_engine_metrics(browser->engine, &exit_engine_metrics)) {
+    if (browser_engine_metrics(tilefinch_view_engine(browser->view), &exit_engine_metrics)) {
         printf("tilefinch-render-suppression: "
                "unchanged-runtime-frames=%zu rendered-frames=%zu\n",
                exit_engine_metrics.unchanged_runtime_frames_suppressed,
                exit_engine_metrics.rendered_frames);
     }
     const TileCache *exit_render =
-        browser_engine_render_metrics_view(browser->engine);
+        browser_engine_render_metrics_view(tilefinch_view_engine(browser->view));
     if (exit_render != NULL) {
         printf("tilefinch-animation-cadence: rendered=%zu scheduled=%zu "
                "completed=%zu cancelled=%zu slices=%zu units=%zu "
@@ -2480,8 +2488,9 @@ void psp_report_session_measurements(
                webgl_metrics.antialias_radius_lt4);
     }
     ScriptRuntimeTimingMetrics runtime_timing = {0};
-    ScriptRuntime *active_runtime = engine_views->navigation == NULL
-        ? NULL : engine_views->navigation->page.runtime;
+    const NavigationSession *nav = engine_views->navigation_ready
+        ? browser_engine_navigation_view(tilefinch_view_engine(browser->view)) : NULL;
+    ScriptRuntime *active_runtime = nav == NULL ? NULL : nav->page.runtime;
     if (script_runtime_timing_metrics(active_runtime, &runtime_timing)) {
         uint64_t native_webgl_us = runtime_timing.webgl_native_us;
         uint64_t advance_exclusive_us =
@@ -2534,10 +2543,8 @@ void psp_report_session_measurements(
             runtime_timing.js_heap_gc_drop_max_bytes,
             (unsigned long long) script_runtime_gc_probe_us(active_runtime));
     }
-    if (engine_views->navigation != NULL
-        && engine_views->navigation->page.script_result.summary[0] != '\0') {
-        printf("tilefinch-js-summary: %.2047s\n",
-               engine_views->navigation->page.script_result.summary);
+    if (nav && nav->page.script_result.summary[0] != '\0') {
+        printf("tilefinch-js-summary: %.2047s\n", nav->page.script_result.summary);
     }
     psp_report_canvas_cadence();
     psp_report_runtime_cadence();

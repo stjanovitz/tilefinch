@@ -79,7 +79,7 @@ typedef struct {
     char server[64];
     char cf_mitigated[32];
     YoutubePlaylistPage *playlist; /* Budget-owned, playlist routes only. */
-    BrowserYoutubeChannel channel; /* Verified selection, applied only at commit. */
+    BrowserProviderChannel channel; /* Verified selection, applied only at commit. */
 } YoutubeLiteDocument;
 
 /* Native, bounded playlist facts; no page script or DOM marker is trusted.
@@ -256,7 +256,7 @@ typedef struct YoutubeLiteFeedJob YoutubeLiteFeedJob;
    Never persist or include it in diagnostics. */
 typedef struct {
     uint64_t login;
-    BrowserYoutubeChannel channel;
+    BrowserProviderChannel channel;
     bool switching;
 } YoutubeLiteOwner;
 YoutubeLiteOwner youtube_lite_owner(BrowserSession *);
@@ -294,7 +294,7 @@ bool youtube_lite_home_rebuild_header(Budget *, bool signed_in, bool compact,
     bool channel_switching,
     const char *body_markup, size_t body_length, YoutubeLiteDocument *);
 bool youtube_lite_session_signed_in(BrowserSession *session);
-bool youtube_lite_commit_channel(BrowserSession *, const BrowserYoutubeChannel *);
+bool youtube_lite_commit_channel(BrowserSession *, const BrowserProviderChannel *);
 void youtube_lite_set_channel_switching(BrowserSession *, bool enabled);
 /* Opaque RAM-only identity for native login transitions. Never log it. */
 uint64_t youtube_lite_session_login_identity(BrowserSession *session);

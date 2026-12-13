@@ -1549,8 +1549,9 @@ static int test_writer_takes_ram_records_first(void)
    costs a load what it kept before the queue existed. */
 static size_t rebuild_reclaims;
 
-static void count_rebuild_reclaim(void *opaque)
+static void count_rebuild_reclaim(void *opaque, bool for_navigation)
 {
+    if (for_navigation) return;
     (void) opaque;
     rebuild_reclaims++;
 }

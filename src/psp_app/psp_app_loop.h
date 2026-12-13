@@ -37,7 +37,6 @@ struct PspLoop {
     PspUpdateCheck update_check;
     unsigned voice_pressure_ticks;
     unsigned scroll_log_counter;
-    bool render_job_pending;
     uint64_t render_job_last_progress_us;
     /* A scrolled frame is on screen with checkerboard tiles still filling. */
     bool render_placeholder_active;

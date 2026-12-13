@@ -3,7 +3,7 @@
 Tilefinch distributes `certs/roots.pem` as TLS trust data. It contains 27
 public root certificates, not private keys. Certificate names identify their
 issuers; inclusion does not imply endorsement by those issuers. Tilefinch's
-MIT license does not supersede third-party rights in certificate data.
+project licenses do not supersede third-party rights in certificate data.
 
 ## Mozilla CA-store data
 

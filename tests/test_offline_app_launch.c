@@ -12,7 +12,7 @@
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/platform.h"
-#include "tilefinch/psp_offline_store.h"
+#include "offline_store_fixture.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/web_app_manifest.h"
 
@@ -209,14 +209,14 @@ static bool install_treadline(BrowserEngine *engine, OfflineLibrary *library,
     return okay;
 }
 
-static bool launch(PspOfflineStore *store, BrowserEngine *engine,
-                   BrowserProfile *profile, uint32_t id)
+static bool launch(PspOfflineStore *store,
+                   TilefinchSettings *profile, uint32_t id)
 {
     char url[96];
     snprintf(url, sizeof(url), "https://tilefinch.local/offline/app?id=%u",
              (unsigned) id);
     PspOfflineRouteResult result = psp_offline_store_handle_url(
-        store, engine, profile, url, NULL, true);
+        store, profile, url, NULL, true);
     if (result != PSP_OFFLINE_ROUTE_PAGE)
         fprintf(stderr, "launch: %s\n", psp_offline_store_status(store));
     return result == PSP_OFFLINE_ROUTE_PAGE;
@@ -264,12 +264,12 @@ static bool installed_app_heap_scope(const char *directory)
         TREADLINE_BASE "index.html?qualification=soak";
     CHECK(install_treadline(engine, &library, page_url, true, &id));
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, browser_engine_session(engine),
+    psp_offline_store_init(&store, engine, budget, browser_engine_session(engine),
                            directory);
-    BrowserProfile *profile = browser_profile_create(budget);
+    TilefinchSettings *profile = browser_profile_create(budget);
     CHECK(profile != NULL);
     budget_reset_peaks(budget);
-    CHECK(launch(&store, engine, profile, id));
+    CHECK(launch(&store, profile, id));
     size_t launch_peak = budget->peak;
     size_t launch_js_peak = budget->categories[BUDGET_CATEGORY_JAVASCRIPT].peak;
     size_t launch_heap = script_runtime_heap_used(navigation->page.runtime);
@@ -435,7 +435,7 @@ static bool installed_app_heap_scope(const char *directory)
           && navigation->installed_app_heap_raises == 1u);
     /* A launch that fails before committing leaves nothing armed. */
     CHECK(psp_offline_store_handle_url(
-              &store, engine, profile,
+              &store, profile,
               "https://tilefinch.local/offline/app?id=4040", NULL, true)
           == PSP_OFFLINE_ROUTE_ERROR
           && navigation->next_top_level_js_heap == 0u);
@@ -562,10 +562,10 @@ static bool on_demand_triggers(const char *directory)
     free(pack);
 
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, session, directory);
-    store.library = library;
-    BrowserProfile *profile = browser_profile_create(budget);
-    CHECK(profile != NULL && launch(&store, engine, profile, id));
+    psp_offline_store_init(&store, engine, budget, session, directory);
+    *store.library = library;
+    TilefinchSettings *profile = browser_profile_create(budget);
+    CHECK(profile != NULL && launch(&store, profile, id));
     NavigationSession *navigation = browser_engine_navigation(engine);
     for (unsigned frame = 0; frame < 8u; frame++) {
         bool changed = false;
@@ -660,9 +660,9 @@ static bool stale_library_flow(const char *directory)
                             &id)
           && make_stale(&library, id) && offline_library_save(&library));
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, session, directory);
-    BrowserProfile *profile = browser_profile_create(budget);
-    CHECK(profile != NULL && offline_library_load(&store.library));
+    psp_offline_store_init(&store, engine, budget, session, directory);
+    TilefinchSettings *profile = browser_profile_create(budget);
+    CHECK(profile != NULL && offline_library_load(store.library));
 
     /* The offer, and each of its answers. */
     CHECK(psp_offline_store_offer_recompile(&store, id));
@@ -689,7 +689,7 @@ static bool stale_library_flow(const char *directory)
 
     /* Open anyway still launches, compiling from the stored source. */
     NavigationSession *navigation = browser_engine_navigation(engine);
-    CHECK(launch(&store, engine, profile, id));
+    CHECK(launch(&store, profile, id));
     for (unsigned frame = 0; frame < 4u; frame++) {
         bool changed = false;
         CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
@@ -701,10 +701,10 @@ static bool stale_library_flow(const char *directory)
                  .external_script_bytecode_cache_misses == 7u);
 
     /* The library page marks it and links the action. */
-    CHECK(psp_offline_store_open_library(&store, engine, false));
+    CHECK(psp_offline_store_open_library(&store, false));
     char *page = NULL;
     size_t page_length = 0;
-    CHECK(offline_library_build_page(&store.library, budget, &page,
+    CHECK(offline_library_build_page(store.library, budget, &page,
                                      &page_length)
           && strstr(page, "needs recompile") != NULL
           && strstr(page, "/offline/recompile?id=") != NULL
@@ -715,18 +715,18 @@ static bool stale_library_flow(const char *directory)
     char route[96];
     snprintf(route, sizeof(route),
              "https://tilefinch.local/offline/recompile?id=%u", (unsigned) id);
-    CHECK(psp_offline_store_handle_url(&store, engine, profile, route, NULL,
+    CHECK(psp_offline_store_handle_url(&store, profile, route, NULL,
                                        false)
               == PSP_OFFLINE_ROUTE_STATE_CHANGED
           && strcmp(psp_offline_store_status(&store),
                     "OFFLINE APP RECOMPILED") == 0
-          && store.library.count == 1u
-          && offline_library_find(&store.library, id) == NULL);
-    uint32_t fresh = store.library.items[0].id;
-    CHECK(!offline_library_app_needs_recompile(&store.library, fresh, NULL)
+          && store.library->count == 1u
+          && offline_library_find(store.library, id) == NULL);
+    uint32_t fresh = store.library->items[0].id;
+    CHECK(!offline_library_app_needs_recompile(store.library, fresh, NULL)
           && !psp_offline_store_offer_recompile(&store, fresh));
     browser_session_cache_clear(session);
-    CHECK(launch(&store, engine, profile, fresh));
+    CHECK(launch(&store, profile, fresh));
     for (unsigned frame = 0; frame < 4u; frame++) {
         bool changed = false;
         CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
@@ -735,10 +735,10 @@ static bool stale_library_flow(const char *directory)
           && navigation->page.script_result
                  .external_script_bytecode_cache_hits == 7u);
     printf("OFFLINE-APP-STALE-FLOW ok compiles=%zu\n",
-           store.library.script_compiles);
+           store.library->script_compiles);
+    CHECK(offline_library_remove(store.library, fresh));
     psp_offline_store_destroy(&store);
     browser_profile_destroy(profile);
-    CHECK(offline_library_remove(&store.library, fresh));
     browser_engine_destroy(engine);
     return true;
 }
@@ -778,13 +778,13 @@ static bool reinstall_from_library(const char *directory)
     CHECK(offline_library_save(&library));
 
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, session, directory);
-    BrowserProfile *profile = browser_profile_create(budget);
-    CHECK(profile != NULL && offline_library_load(&store.library));
+    psp_offline_store_init(&store, engine, budget, session, directory);
+    TilefinchSettings *profile = browser_profile_create(budget);
+    CHECK(profile != NULL && offline_library_load(store.library));
     unsigned char check_icon[OFFLINE_LIBRARY_APP_ICON_LIMIT];
-    CHECK(offline_library_read_web_app_icon(&store.library, id, check_icon)
+    CHECK(offline_library_read_web_app_icon(store.library, id, check_icon)
           && memcmp(check_icon, icon, sizeof(icon)) == 0);
-    CHECK(launch(&store, engine, profile, id));
+    CHECK(launch(&store, profile, id));
     for (unsigned frame = 0; frame < 4u; frame++) {
         bool changed = false;
         CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
@@ -793,7 +793,7 @@ static bool reinstall_from_library(const char *directory)
     CHECK(navigation->page.script_result.external_script_bytecode_cache_hits
               == 7u && deferred >= 7u);
 
-    bool prepared = psp_offline_store_prepare_current_app(&store, engine);
+    bool prepared = psp_offline_store_prepare_current_app(&store);
     if (!prepared)
         fprintf(stderr, "reinstall preview: %s\n",
                 psp_offline_store_status(&store));
@@ -810,27 +810,27 @@ static bool reinstall_from_library(const char *directory)
     PspUiState live; psp_ui_init(&live);
     psp_ui_show_offline_app_preview(&live, preview);
     view_probe_begin(&store, &live);
-    CHECK(psp_offline_store_install_current_app(&store, engine)
+    CHECK(psp_offline_store_install_current_app(&store)
           && view_probe_present(preview) && view_probe.dropped == 1u);
     view_probe_end(&store);
     CHECK(strncmp(psp_offline_store_status(&store), "OFFLINE APP ", 12) == 0
           && strcmp(psp_offline_store_status(&store),
                     "OFFLINE APP INSTALLED") != 0
-          && store.library.count == 1u
+          && store.library->count == 1u
           && browser_session_offline_deferred_pending(session) == 0u
           && session->offline_deferred_failures == 0u);
-    uint32_t fresh = store.library.items[0].id;
+    uint32_t fresh = store.library->items[0].id;
     CHECK(fresh != id
-          && !offline_library_app_needs_recompile(&store.library, fresh,
+          && !offline_library_app_needs_recompile(store.library, fresh,
                                                   NULL)
-          && offline_library_read_web_app_icon(&store.library, fresh,
+          && offline_library_read_web_app_icon(store.library, fresh,
                                                check_icon)
           && memcmp(check_icon, icon, sizeof(icon)) == 0);
 
     /* The fresh generation launches from bytecode without a source read,
        and its page can be installed again offline too. */
     browser_session_cache_clear(session);
-    CHECK(launch(&store, engine, profile, fresh));
+    CHECK(launch(&store, profile, fresh));
     for (unsigned frame = 0; frame < 4u; frame++) {
         bool changed = false;
         CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
@@ -839,19 +839,37 @@ static bool reinstall_from_library(const char *directory)
           && navigation->page.script_result
                  .external_script_bytecode_cache_hits == 7u
           && browser_session_offline_deferred_pending(session) == deferred
-          && psp_offline_store_prepare_current_app(&store, engine));
+          && psp_offline_store_prepare_current_app(&store));
     psp_offline_store_discard_app_preparation(&store);
+
+    /* A fragment can belong to another saved item. Same-document history
+       alone must not authorize reusing that other item's manifest. Make the
+       network path unavailable so an incorrect reuse is the only success. */
+    const char *other = TREADLINE_BASE "index.html#other";
+    CHECK(navigation_commit_same_document_url(navigation, other));
+    CHECK(store.library->count == 1u);
+    OfflineLibraryItem *sibling = &store.library->items[1];
+    *sibling = store.library->items[0];
+    sibling->id = fresh + 1u;
+    snprintf(sibling->source_url, sizeof(sibling->source_url), "%s", other);
+    store.library->count++;
+    FetchScheduler *scheduler = navigation->page.resource_scheduler;
+    navigation->page.resource_scheduler = NULL;
+    bool reused = psp_offline_store_prepare_current_app(&store);
+    navigation->page.resource_scheduler = scheduler;
+    store.library->count--;
+    CHECK(!reused && !psp_offline_store_app_preview(&store));
 
     /* Another document (here the library page) ends the reuse: a preview
        of it is refused rather than borrowing the app's metadata. */
-    CHECK(psp_offline_store_open_library(&store, engine, false)
-          && !psp_offline_store_prepare_current_app(&store, engine)
+    CHECK(psp_offline_store_open_library(&store, false)
+          && !psp_offline_store_prepare_current_app(&store)
           && psp_offline_store_app_preview(&store) == NULL);
     printf("OFFLINE-APP-REINSTALL ok compiles=%zu\n",
-           store.library.script_compiles);
+           store.library->script_compiles);
+    CHECK(offline_library_remove(store.library, fresh));
     psp_offline_store_destroy(&store);
     browser_profile_destroy(profile);
-    CHECK(offline_library_remove(&store.library, fresh));
     browser_engine_destroy(engine);
     return true;
 }
@@ -1024,11 +1042,11 @@ static bool install_fetches_evicted(const char *directory)
         }
         size_t before = replay_requests();
         PspOfflineStore store;
-        psp_offline_store_init(&store, browser_engine_budget(engine),
+        psp_offline_store_init(&store, engine, browser_engine_budget(engine),
                                session, directory);
         store.show_progress = show_progress;
         fetch_progress_lines = 0;
-        bool prepared = psp_offline_store_prepare_current_app(&store, engine);
+        bool prepared = psp_offline_store_prepare_current_app(&store);
         if (!prepared)
             fprintf(stderr, "fetch preview: %s\n",
                     psp_offline_store_status(&store));
@@ -1047,14 +1065,14 @@ static bool install_fetches_evicted(const char *directory)
                         "DOWNLOADING 3 OF 3 APP FILES  O STOP") == 0);
         CHECK(preview->captured_resources == (round == 0u ? 3u : 2u)
               && preview->unavailable_resources == (round == 0u ? 0u : 1u));
-        CHECK(psp_offline_store_install_current_app(&store, engine));
+        CHECK(psp_offline_store_install_current_app(&store));
         const OfflineLibraryItem *item =
-            &store.library.items[store.library.count - 1u];
+            &store.library->items[store.library->count - 1u];
         CHECK(item->resource_count == (round == 0u ? 3u : 2u));
         /* The Memory cache returns to its limit with the preparation. */
         CHECK(session->maximum_cache_bytes == 1u
-              && store.app_cache_limit == 0u);
-        CHECK(offline_library_remove(&store.library, item->id));
+              && !tilefinch_view_app_preview(store.view));
+        CHECK(offline_library_remove(store.library, item->id));
         psp_offline_store_destroy(&store);
         fetch_trace_end();
         browser_engine_destroy(engine);
@@ -1075,15 +1093,15 @@ static bool install_svg_icon(const char *directory)
     CHECK(begin_replay(traced)
           && browser_engine_load_url(engine, FETCH_APP "index.html", true));
     PspOfflineStore store;
-    psp_offline_store_init(&store, browser_engine_budget(engine), session,
+    psp_offline_store_init(&store, engine, browser_engine_budget(engine), session,
                            directory);
-    CHECK(psp_offline_store_prepare_current_app(&store, engine)
-          && psp_offline_store_install_current_app(&store, engine));
+    CHECK(psp_offline_store_prepare_current_app(&store)
+          && psp_offline_store_install_current_app(&store));
     const OfflineLibraryItem *item =
-        &store.library.items[store.library.count - 1u];
+        &store.library->items[store.library->count - 1u];
     unsigned char icon[OFFLINE_LIBRARY_APP_ICON_LIMIT];
     bool stored = item->icon_bytes == sizeof(icon)
-        && offline_library_read_web_app_icon(&store.library, item->id, icon);
+        && offline_library_read_web_app_icon(store.library, item->id, icon);
     size_t center = ((OFFLINE_LIBRARY_APP_ICON_EDGE / 2u)
                      * OFFLINE_LIBRARY_APP_ICON_EDGE
                      + OFFLINE_LIBRARY_APP_ICON_EDGE / 2u) * 4u;
@@ -1092,7 +1110,7 @@ static bool install_svg_icon(const char *directory)
            stored ? icon[center + 2] : 0u, stored ? icon[center + 3] : 0u);
     CHECK(stored && icon[center] == 0x20u && icon[center + 1] == 0xc0u
           && icon[center + 2] == 0x60u && icon[center + 3] == 0xffu);
-    CHECK(offline_library_remove(&store.library, item->id));
+    CHECK(offline_library_remove(store.library, item->id));
     psp_offline_store_destroy(&store);
     fetch_trace_end();
     browser_engine_destroy(engine);
@@ -1159,15 +1177,15 @@ static bool opens_without_secure_random(const char *directory)
     browser_session_cache_clear(session);
 
     PspOfflineStore store;
-    psp_offline_store_init(&store, budget, session, directory);
-    BrowserProfile *profile = browser_profile_create(budget);
+    psp_offline_store_init(&store, engine, budget, session, directory);
+    TilefinchSettings *profile = browser_profile_create(budget);
     CHECK(profile != NULL);
     size_t draws = 0;
     TilefinchPlatformServices services = {
         .context = &draws, .secure_random = refuse_secure_random
     };
     tilefinch_platform_set_services(&services);
-    bool opened = launch(&store, engine, profile, id);
+    bool opened = launch(&store, profile, id);
     /* The transport is idle: libcurl refuses a CA bundle change only while
        some user holds its global initialization. */
     bool transport_idle = fetch_set_ca_bundle_path(NULL);
@@ -1218,10 +1236,10 @@ static bool store_progress_line(const char *directory)
     BrowserSession session;
     CHECK(browser_session_init(&session, &budget, 256u * KIB));
     PspOfflineStore store;
-    psp_offline_store_init(&store, &budget, &session, directory);
+    psp_offline_store_init(&store, NULL, &budget, &session, directory);
     store.show_progress = show_progress;
-    CHECK(store.library.progress != NULL);
-    store.library.progress(store.library.progress_context, 2u, 4u);
+    CHECK(store.library->progress != NULL);
+    store.library->progress(store.library->progress_context, 2u, 4u);
     CHECK(strcmp(shown_progress,
                  "PREPARING 2 OF 4 SCRIPTS  O STOP") == 0
           && strcmp(psp_offline_store_status(&store), shown_progress) == 0);

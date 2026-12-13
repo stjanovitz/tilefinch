@@ -222,7 +222,7 @@ _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
 #define SCRIPT_REALM_MAXIMUM_SCRIPTS 256u
 #define SCRIPT_REALM_MAXIMUM_FILE_BYTES (8u * 1024u * 1024u)
 #define SCRIPT_REALM_MAXIMUM_TOTAL_BYTES (128u * 1024u * 1024u)
-#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 29u
+#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 30u
 /* A fully hydrated long article exceeds 4096 nodes several times
    over; a truncated walk silently drops querySelectorAll matches (the
    mobile section transform only saw the first few sections).
@@ -1326,6 +1326,7 @@ typedef enum {
     SCRIPT_HOST_RELEASE_EVENT_HOLDERS,
     /* compat.js: a microphone permission changed; statuses re-read. */
     SCRIPT_HOST_PERMISSIONS_CHANGED,
+    SCRIPT_HOST_SELECTED_FILE,
     /* platform.js's parent and top senders, kept last: deleted from the
        global once captured and handed only to the child messaging set-up
        (script_runtime_configure_messaging). */

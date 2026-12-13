@@ -98,6 +98,7 @@ static unsigned conventional_boundary(const char *phase, bool *known)
         {"page-task-boundary", TILEFINCH_COOPERATE_PAGE_TASK},
         {"render-input-boundary", TILEFINCH_COOPERATE_RENDER_INPUT
             | TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED},
+        {"background-resource", TILEFINCH_COOPERATE_RESOURCE},
         {"image-admission-boundary", TILEFINCH_COOPERATE_IMAGE_ADMISSION},
         {"page-focus-feedback", TILEFINCH_COOPERATE_FOCUS_FEEDBACK},
         {"page-scroll-servable", TILEFINCH_COOPERATE_SCROLL_SERVABLE},
@@ -128,7 +129,8 @@ static unsigned conventional_boundary(const char *phase, bool *known)
 /* Every boundary flag, each of which the journey below must reach. */
 #define COOPERATE_ALL_BOUNDARIES \
     (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_RENDER_INPUT \
-     | TILEFINCH_COOPERATE_IMAGE_ADMISSION | TILEFINCH_COOPERATE_FOCUS_FEEDBACK \
+     | TILEFINCH_COOPERATE_RESOURCE | TILEFINCH_COOPERATE_IMAGE_ADMISSION \
+     | TILEFINCH_COOPERATE_FOCUS_FEEDBACK \
      | TILEFINCH_COOPERATE_SCROLL_SERVABLE \
      | TILEFINCH_COOPERATE_OPTIONAL_PUBLICATION \
      | TILEFINCH_COOPERATE_IMAGE_PUBLICATION \
@@ -139,6 +141,8 @@ static unsigned conventional_boundary(const char *phase, bool *known)
 
 typedef struct {
     unsigned checkpoints;
+    unsigned resources;
+    bool defer_resources;
     unsigned seen;
     unsigned mismatches;
     char mismatch[64];
@@ -167,6 +171,10 @@ static bool boundary_journey_probe(void *opaque, const char *phase,
         && probe->mismatches++ == 0)
         snprintf(probe->mismatch, sizeof(probe->mismatch), "%s 0x%x%s",
                  phase, boundary, unknown ? " (unknown name)" : "");
+    if (boundary & TILEFINCH_COOPERATE_RESOURCE) {
+        ++probe->resources;
+        if (probe->defer_resources) return false;
+    }
     bool decode = strstr(phase, "decode") != NULL
         && strcmp(phase, "image-decoder-release") != 0;
     if (probe->rendering && decode) {
@@ -206,6 +214,18 @@ static int boundary_journey_images(BoundaryJourneyProbe *probe, bool scripts)
     CHECK(browser_engine_load_url(
         engine, "https://interactive-images.test/page", true));
     NavigationSession *nav = browser_engine_navigation(engine);
+    if (nav->page.image_continuation_pending && nav->page.deferred_image_targets) {
+        unsigned before = probe->resources;
+        size_t cursor = nav->page.deferred_image_cursor;
+        size_t attempts = nav->page.images.stats.attempted;
+        probe->defer_resources = true;
+        bool changed = false;
+        CHECK(browser_engine_run_deferred_image_work(engine, &changed)
+              && !changed && probe->resources == before + 1
+              && nav->page.deferred_image_cursor == cursor
+              && nav->page.images.stats.attempted == attempts);
+        probe->defer_resources = false;
+    }
     for (unsigned pump = 0; nav->page.image_continuation_pending && pump < 512; pump++) {
         bool changed = false;
         (void) browser_engine_run_deferred_image_work(engine, &changed);

@@ -10,6 +10,8 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_validation.h"
+#include "../../embed/view_internal.h"
+#include "tilefinch/browser_report.h"
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/psp_load_experience.h"
 
@@ -703,8 +705,9 @@ static void psp_focus_frame_report(const BrowserEngine *engine, const char *phas
    iteration after a present, hash the frame a pending settled record will
    report, so the next press does not pay for it. Not while the page has
    work or is loading: that would delay it. */
-void psp_focus_frame_idle(const BrowserEngine *engine, bool quiet)
+void psp_focus_frame_idle(TilefinchView *page_view, bool quiet)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     if (!psp_focus_frame_settle_pending || !psp_focus_frame_last.valid
         || psp_focus_frame_hashes.valid || engine == NULL) return;
     if (!quiet) {
@@ -728,13 +731,15 @@ static uint64_t psp_focus_frame_settle_timed(const BrowserEngine *engine)
     return sceKernelGetSystemTimeWide() - started_us;
 }
 
-void psp_focus_frame_settle(const BrowserEngine *engine)
+void psp_focus_frame_settle(TilefinchView *page_view)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     (void) psp_focus_frame_settle_timed(engine);
 }
 
-void psp_focus_feedback_begin(BrowserEngine *engine, int action, uint64_t started_us)
+void psp_focus_feedback_begin(TilefinchView *page_view, int action, uint64_t started_us)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     /* Validation bookkeeping is not part of the press: shift its start
        past whatever the settled record cost here. */
     started_us += psp_focus_frame_settle_timed(engine);
@@ -778,11 +783,11 @@ void psp_focus_feedback_begin(BrowserEngine *engine, int action, uint64_t starte
     psp_focus_feedback.action = action;
 }
 
-void psp_scroll_feedback_press(BrowserEngine *engine, int action,
+void psp_scroll_feedback_press(TilefinchView *page_view, int action,
     uint64_t started_us, bool changed, const PspUiState *ui)
 {
     if (changed) {
-        psp_focus_feedback_begin(engine, action, started_us);
+        psp_focus_feedback_begin(page_view, action, started_us);
         return;
     }
     /* Nothing to present: the press is answered now. A record still in
@@ -794,7 +799,7 @@ void psp_scroll_feedback_press(BrowserEngine *engine, int action,
            (unsigned long long) elapsed_us,
            ui != NULL ? ui->scroll_y : 0,
            ui != NULL ? ui->maximum_scroll_y : 0);
-    psp_focus_frame_settle(engine);
+    psp_focus_frame_settle(page_view);
 }
 
 static void psp_focus_feedback_published(const uint16_t *frame, const PspUiState *ui)
@@ -1276,14 +1281,15 @@ void psp_vprobe_fonts_end(const PspVprobeFonts *probe)
 }
 
 void psp_vprobe_focus_first_visible(
-    const BrowserEngine *engine, const NavigationSession *nav, uint64_t now_us)
+    TilefinchView *view, uint64_t now_us)
 {
+    const BrowserEngine *engine = tilefinch_view_engine(view);
     /* This accepted frame already contains the new
        native focus ring, even though author styling
        has not rendered. Keep that latency distinct
        from the later complete-frame receipt. */
     if (psp_focus_feedback.engine == engine
-        && psp_focus_feedback.generation == nav->generation
+        && psp_focus_feedback.generation == browser_engine_page_generation(engine)
         && !psp_focus_feedback_page_action(psp_focus_feedback.action)
         && psp_focus_feedback.first_visible_us == 0) {
         psp_focus_feedback.first_visible_us = now_us;
@@ -1515,21 +1521,21 @@ void psp_load_scroll_note_moved(void)
    painted, so where it stands at each policy check follows from the page's
    own work order. The initial load is left alone: the script arms after
    it. Each page moved counts as a load-scroll press that moved. */
-void psp_validation_follow_preview(BrowserEngine *engine)
+void psp_validation_follow_preview(TilefinchView *view)
 {
-    if (engine == NULL || !psp_input_script_running()) return;
-    BrowserProvisionalViewport viewport = {0};
+    if (view == NULL || !psp_input_script_running()) return;
+    TilefinchPreview viewport = {0};
     unsigned moved = 0;
     while (moved < 64u
-           && browser_engine_provisional_viewport(engine, &viewport)
+           && tilefinch_view_preview(view, &viewport)
            && viewport.scroll_y < viewport.maximum_scroll_y) {
         psp_load_scroll_note_press();
-        if (!browser_engine_scroll_provisional_page(engine, 1)) break;
+        if (!tilefinch_view_preview_scroll(view, 1, true)) break;
         psp_load_scroll_note_moved();
         moved++;
     }
     if (moved == 0) return;
-    (void) browser_engine_provisional_viewport(engine, &viewport);
+    (void) tilefinch_view_preview(view, &viewport);
     printf("tilefinch-preview-validation: follow pages=%u y=%d/%d "
            "content-end=%d\n", moved, viewport.scroll_y,
            viewport.maximum_scroll_y, viewport.content_end_y);
@@ -1556,9 +1562,10 @@ static const char *psp_load_ms_text(char *text, size_t size, uint64_t us)
     return text;
 }
 
-void psp_load_experience_report(const char *scope, BrowserEngine *engine,
+static void psp_load_experience_report(const char *scope, TilefinchView *page_view,
                                 const BrowserNavigationJobMetrics *metrics)
 {
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     if (metrics == NULL) return;
     BrowserValidationCounters counters;
     bool loaded = metrics->status == BROWSER_NAVIGATION_JOB_SUCCEEDED
@@ -1623,4 +1630,539 @@ void psp_load_experience_report(const char *scope, BrowserEngine *engine,
            (unsigned long) (psp_load_scroll.longest_wait_us / 1000u),
            unresolved ? " unresolved=1" : "");
     psp_load_scroll_reset(&psp_load_scroll);
+}
+
+void psp_vprobe_activation(TilefinchView *view, uint64_t activation_started_us,
+                           size_t activation_relayouts, bool activated,
+                           const TilefinchAction *action)
+{
+    BrowserEngine *engine = tilefinch_view_engine(view);
+    BrowserValidationCounters activation_counters;
+    (void) browser_engine_validation_counters(
+        engine, &activation_counters);
+    printf("tilefinch-control-activation: ok=%u kind=%d elapsed=%lluus relayouts=%zu\n",
+           activated ? 1u : 0u, activated ? (int) action->type : -1,
+           (unsigned long long) (sceKernelGetSystemTimeWide() - activation_started_us),
+           activation_counters.incremental_relayouts - activation_relayouts);
+    if (activated && activation_counters.incremental_relayouts != activation_relayouts) {
+        const LayoutPerformance *cost = &activation_counters.layout_performance;
+        printf("tilefinch-control-layout: flow=%lluus styles=%lluus spatial=%lluus full=%zu fast=%zu\n",
+               (unsigned long long) cost->flow_us,
+               (unsigned long long) cost->style_resolve_us,
+               (unsigned long long) cost->spatial_index_us,
+               activation_counters.full_relayouts,
+               activation_counters.fast_relayouts);
+        printf("tilefinch-control-layout-phases: total=%lluus root=%lluus compact=%lluus focus=%lluus paint=%lluus spatial=%lluus finalize=%lluus\n",
+            (unsigned long long) cost->total_us,
+            (unsigned long long) cost->root_style_us,
+            (unsigned long long) cost->compact_us,
+            (unsigned long long) cost->focus_index_us,
+            (unsigned long long) cost->paint_order_us,
+            (unsigned long long) cost->spatial_index_us,
+            (unsigned long long) cost->finalize_us);
+        if (cost->flow_phase_transitions != 0)
+            printf("tilefinch-control-flow: other=%lluus style=%lluus pseudo=%lluus intrinsic=%lluus margin=%lluus inline=%lluus cooperate=%lluus switches=%u\n",
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_OTHER],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_STYLE],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_PSEUDO],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_INTRINSIC],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_MARGIN],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_INLINE],
+                (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_COOPERATE],
+                (unsigned) cost->flow_phase_transitions);
+    }
+}
+
+static uint64_t fetch_sync_wait_now(uint64_t since)
+{
+    uint64_t now = 0;
+    fetch_sync_wait_totals(&now, NULL);
+    return now >= since ? now - since : 0;
+}
+
+static void psp_report_blocking_script_samples(
+    const NavigationPerformance *performance)
+{
+    if (performance == NULL) return;
+    for (size_t i = 0; i < performance->blocking_script_sample_count; i++) {
+        const NavigationBlockingScriptSample *sample =
+            &performance->blocking_script_samples[i];
+        printf("tilefinch-navigation-script: ordinal=%zu external=%d "
+               "source=%zuB nodes=%zu mutations=%zu total=%lluus "
+               "metadata=%lluus runtime=%lluus stylesheet=%lluus "
+               "observers=%lluus "
+               "fingerprint=%lluus process=%lluus compile=%lluus "
+               "host-callback=%lluus execute=%lluus ok=%d\n",
+               sample->ordinal, sample->external ? 1 : 0,
+               sample->source_bytes, sample->node_count,
+               sample->dom_mutations,
+               (unsigned long long) sample->total_us,
+               (unsigned long long) sample->metadata_us,
+               (unsigned long long) sample->runtime_startup_us,
+               (unsigned long long) sample->stylesheet_us,
+               (unsigned long long) sample->mutation_checkpoint_us,
+               (unsigned long long) sample->stylesheet_fingerprint_us,
+               (unsigned long long) sample->process_us,
+               (unsigned long long) sample->compile_us,
+               (unsigned long long) sample->host_callback_us,
+               (unsigned long long) sample->execute_us,
+               sample->succeeded ? 1 : 0);
+    }
+    if (performance->blocking_script_samples_dropped != 0) {
+        printf("tilefinch-navigation-script: dropped=%zu\n",
+               performance->blocking_script_samples_dropped);
+    }
+}
+
+__attribute__((noinline, cold))
+static void psp_report_background_transport_metrics(void)
+{
+    /* Validation-log output only. */
+    FetchBackgroundTransportMetrics metrics = {0};
+    if (!fetch_background_transport_metrics(&metrics)) return;
+    printf("tilefinch-background-transport: stream-starts=%zu "
+           "fixed-starts=%zu peak-stream=%zu peak-fixed=%zu "
+           "slots=%zu queued=%zu running=%zu complete=%zu "
+           "performs=%zu polls=%zu headers=%zu bodies=%zu "
+           "completions=%zu cancel-retired=%zu multi=%d running=%d\n",
+           metrics.streaming_started,
+           metrics.fixed_started,
+           metrics.peak_streaming_active,
+           metrics.peak_fixed_active,
+           metrics.occupied_slots,
+           metrics.queued_slots,
+           metrics.running_slots,
+           metrics.complete_slots,
+           metrics.worker_performs,
+           metrics.worker_polls,
+           metrics.header_callbacks,
+           metrics.body_callbacks,
+           metrics.completions,
+           metrics.cancelled_retired,
+           metrics.last_multi_code,
+           metrics.last_running);
+    unsigned tls_connections = 0, tls_certificates = 0;
+    fetch_tls_resumption_counters(&tls_connections, &tls_certificates);
+    printf("tilefinch-background-transport-worker: perform-max=%uus "
+           "perform-over-33ms=%u perform-over-100ms=%u "
+           "setup=%u/%uus steady-max=%uus priority-failures=%u "
+           "service-max=%uus poll-max=%uus loop-max=%uus "
+           "run-clocks=%lluus preemptions=%u priority=%d "
+           "setup-yields=%u/%uus dns-forced-stops=%u "
+           "tls-connections=%u tls-certificates=%u\n",
+           metrics.worker_perform_max_us,
+           metrics.worker_perform_over_33ms,
+           metrics.worker_perform_over_100ms,
+           metrics.worker_setup_performs,
+           metrics.worker_setup_perform_max_us,
+           metrics.worker_steady_perform_max_us,
+           metrics.worker_priority_failures,
+           metrics.worker_service_max_us,
+           metrics.worker_poll_max_us,
+           metrics.worker_loop_max_us,
+           (unsigned long long) metrics.worker_run_clocks,
+           metrics.worker_thread_preemptions,
+           metrics.worker_priority,
+           metrics.setup_yields, metrics.setup_yield_max_us,
+           psp_network_dns_forced_stops(),
+           tls_connections, tls_certificates);
+    PspNetworkDnsStubCounters dns = {0};
+    psp_network_dns_stub_counters(&dns);
+    printf("tilefinch-dns-stub: answered=%u retransmitted=%u nxdomain=%u "
+           "fallbacks=%u stood-down=%d\n",
+           dns.answered, dns.retransmitted, dns.nxdomain, dns.fallbacks,
+           dns.stood_down ? 1 : 0);
+}
+
+static void psp_log_parser_checkpoint_refusals(
+    const NavigationPerformance *performance)
+{
+    if (performance == NULL
+        || performance->parser_checkpoint_soft_refusals == 0u) return;
+    printf("tilefinch-parser-checkpoint-soft: total=%zu metadata=%zu "
+           "fingerprint=%zu stylesheet=%zu mutation=%zu cssom=%zu "
+           "script=%zu stage-us=%llu stage-work=%zu stage-skipped=%zu "
+           "breakers=%zu reasons=%zu/%zu/%zu author-exceptions=%zu\n",
+           performance->parser_checkpoint_soft_refusals,
+           performance->parser_checkpoint_metadata_refusals,
+           performance->parser_checkpoint_fingerprint_refusals,
+           performance->parser_checkpoint_stylesheet_refusals,
+           performance->parser_checkpoint_mutation_refusals,
+           performance->parser_checkpoint_cssom_refusals,
+           performance->parser_checkpoint_script_refusals,
+           (unsigned long long) performance->parser_script_stage_us,
+           performance->parser_script_stage_work,
+           performance->parser_script_stage_skipped,
+           performance->parser_script_stage_breakers,
+           performance->parser_script_stage_failure_breakers,
+           performance->parser_script_stage_time_breakers,
+           performance->parser_script_stage_work_breakers,
+           performance->parser_script_author_exceptions);
+}
+
+
+void psp_vprobe_initial_navigation(TilefinchView *view, TilefinchNavigation status,
+                                   uint64_t fetch_wait_started)
+{
+    BrowserEngine *engine = tilefinch_view_engine(view);
+    BrowserNavigationJobMetrics metrics = {0};
+    (void) browser_engine_navigation_job_metrics(engine, &metrics);
+    BrowserEngineMetrics engine_metrics = {0};
+    /* Only the validation reports below read the engine metrics. */
+    (void) browser_engine_metrics(engine, &engine_metrics);
+    const NavigationPerformance *performance =
+        &engine_metrics.navigation;
+    printf("tilefinch-navigation-phases: network=%lluus parse=%lluus "
+           "script=%lluus style=%lluus resource=%lluus layout=%lluus "
+           "runtime=%lluus fetch-wait=%lluus stylesheet=%lluus "
+           "image=%lluus font=%lluus fingerprint=%lluus "
+           "sheet-events=%lluus/%lluus/%zu error=\"%.200s\"\n",
+           (unsigned long long) performance->network_us,
+           (unsigned long long) performance->parse_us,
+           (unsigned long long) performance->script_us,
+           (unsigned long long) performance->style_us,
+           (unsigned long long) performance->resource_us,
+           (unsigned long long) performance->layout_us,
+           (unsigned long long) performance->runtime_us,
+           (unsigned long long) (fetch_sync_wait_now(fetch_wait_started)),
+           (unsigned long long) performance->stylesheet_resource_us,
+           (unsigned long long) performance->image_resource_us,
+           (unsigned long long) performance->font_resource_us,
+           (unsigned long long) performance->resource_fingerprint_us,
+           (unsigned long long) performance->stylesheet_event_us,
+           (unsigned long long) performance->stylesheet_event_handler_us,
+           performance->stylesheet_event_dispatches,
+           tilefinch_view_error(view));
+    printf("tilefinch-navigation-parse-phases: feed=%lluus callback=%lluus "
+           "metadata=%lluus runtime-startup=%lluus stylesheet=%lluus "
+           "mutation-checkpoint=%lluus script=%lluus script-compile=%lluus "
+           "script-execute=%lluus eof-metadata=%lluus eof-preload=%lluus "
+           "finish=%lluus style-prepare=%zu/%zu pumps=%zu max-step=%lluus "
+           "total=%lluus\n",
+           (unsigned long long) performance->parser_feed_us,
+           (unsigned long long) performance->parser_callback_us,
+           (unsigned long long) performance->parser_metadata_us,
+           (unsigned long long) performance->parser_runtime_startup_us,
+           (unsigned long long) performance->parser_stylesheet_us,
+           (unsigned long long) performance->parser_mutation_checkpoint_us,
+           (unsigned long long) performance->parser_script_us,
+           (unsigned long long) performance->parser_script_compile_us,
+           (unsigned long long) performance->parser_script_execute_us,
+           (unsigned long long) performance->parser_eof_metadata_us,
+           (unsigned long long) performance->parser_eof_preload_us,
+           (unsigned long long) performance->parser_finish_us,
+           performance->blocking_stylesheet_prepared,
+           performance->blocking_stylesheet_prepare_abandoned,
+           performance->blocking_stylesheet_prepare_pumps,
+           (unsigned long long)
+               performance->blocking_stylesheet_prepare_max_step_us,
+           (unsigned long long) performance->blocking_stylesheet_prepare_us);
+    psp_load_experience_report("initial", view, &metrics);
+    printf("tilefinch-navigation-job: initial status=%d pumps=%zu "
+           "body=%zuB yields=%zu max-pump=%lluus parser-max=%lluus "
+           "preview=%zu nav-start=%lluus capture=%lluus first=%lluus "
+           "scrolls=%zu y=%d bytes=%zu "
+           "headers=%lluus first-body=%lluus first-dom=%lluus "
+           "css-preload-timeout=%zuB/%zu/%zu "
+           "complete=%zuB/%lluus failure=%zu/%zuB/%ld/\"%s\" "
+           "source=%zu nodes=%zu style-refresh=%lluus "
+           "preview-work=%lluus/%lluus/%zu/%zu/%lluus/%lluus/%lluus "
+           "preview-raster=%lluus/%lluus/%lluus/%lluus "
+           "style-builds=%zu continuation=%zu/%zu/%lluus "
+           "rules=%zu+%zu discovery=%lluus context=%lluus append=%lluus "
+           "refresh-failures=%zu "
+           "parser=%lluus runtime=%lluus css=%lluus observers=%lluus "
+           "script=%lluus/%lluus "
+           "finalize=%lluus transform=%lluus/%zu/%zu "
+           "irreducible=%lluus/%zu elapsed=%lluus\n",
+           (int) status, metrics.pump_calls, metrics.load.body_bytes,
+           metrics.load.quota_yields,
+           (unsigned long long) metrics.load.maximum_pump_us,
+           (unsigned long long) metrics.load.maximum_parser_pump_us,
+           metrics.provisional_paints,
+           (unsigned long long) metrics.navigation_session_started_us,
+           (unsigned long long) metrics.provisional_capture_started_us,
+           (unsigned long long) metrics.provisional_first_present_us,
+           metrics.provisional_scrolls,
+           metrics.provisional_scroll_y,
+           metrics.provisional_bytes,
+           (unsigned long long) performance->response_headers_us,
+           (unsigned long long) performance->first_body_byte_us,
+           (unsigned long long) performance->first_dom_us,
+           performance->stylesheet_preload_timeout_bytes,
+           performance->stylesheet_preload_timeout_requests,
+           performance->stylesheet_preload_timeout_responses,
+           performance->stylesheet_preload_completed_bytes,
+           (unsigned long long)
+               performance->stylesheet_preload_last_completed_us,
+           performance->stylesheet_preload_failure_stage,
+           performance->stylesheet_preload_failure_bytes,
+           performance->stylesheet_preload_failure_status,
+           performance->stylesheet_preload_failure_error,
+           performance->streaming_preview_source_bytes,
+           performance->streaming_preview_node_count,
+           (unsigned long long)
+               performance->streaming_preview_style_refresh_us,
+           (unsigned long long)
+               performance->streaming_preview_layout_us,
+           (unsigned long long)
+               performance->streaming_preview_paint_us,
+           performance->streaming_preview_attempts,
+           performance->streaming_preview_empty_raster_skips,
+           (unsigned long long)
+               performance->streaming_preview_first_attempt_us,
+           (unsigned long long)
+               performance->streaming_preview_last_attempt_us,
+           (unsigned long long)
+               performance->streaming_preview_content_ready_us,
+           (unsigned long long)
+               performance->streaming_preview_frame_alloc_us,
+           (unsigned long long)
+               performance->streaming_preview_cache_init_us,
+           (unsigned long long)
+               performance->streaming_preview_raster_us,
+           (unsigned long long)
+               performance->streaming_preview_present_us,
+           performance->blocking_stylesheet_builds,
+           performance->blocking_stylesheet_continuations,
+           performance->blocking_stylesheet_continuation_fallbacks,
+           (unsigned long long)
+               performance->blocking_stylesheet_continuation_us,
+           performance->blocking_stylesheet_continuation_rules_before,
+           performance->blocking_stylesheet_continuation_rules,
+           (unsigned long long)
+               performance->blocking_stylesheet_continuation_discovery_us,
+           (unsigned long long)
+               performance->blocking_stylesheet_continuation_context_us,
+           (unsigned long long)
+               performance->blocking_stylesheet_continuation_append_us,
+           performance->streaming_preview_style_refresh_failures,
+           (unsigned long long) performance->parser_feed_us,
+           (unsigned long long) performance->parser_runtime_startup_us,
+           (unsigned long long) performance->parser_stylesheet_us,
+           (unsigned long long) performance->parser_mutation_checkpoint_us,
+           (unsigned long long) performance->parser_script_compile_us,
+           (unsigned long long) performance->parser_script_execute_us,
+           (unsigned long long) metrics.load.finalize_us,
+           (unsigned long long) metrics.maximum_transform_slice_us,
+           metrics.transform_slices,
+           metrics.transform_quota_overruns,
+           (unsigned long long) metrics.maximum_irreducible_unit_us,
+           metrics.irreducible_unit_overruns,
+           (unsigned long long) metrics.elapsed_us);
+    if (metrics.adapter_commit_us != 0) {
+        printf(
+            "tilefinch-adapter-commit: total=%lluus parse=%lluus "
+            "style=%lluus resource=%lluus layout=%lluus runtime=%lluus\n",
+            (unsigned long long) metrics.adapter_commit_us,
+            (unsigned long long) metrics.adapter_parse_us,
+            (unsigned long long) metrics.adapter_style_us,
+            (unsigned long long) metrics.adapter_resource_us,
+            (unsigned long long) metrics.adapter_layout_us,
+            (unsigned long long) metrics.adapter_runtime_us);
+    }
+    if (metrics.adapter_transport_samples != 0
+        || metrics.adapter_document_cache_hits != 0
+        || metrics.adapter_document_cache_stores != 0) {
+        printf(
+            "tilefinch-adapter-transport: samples=%zu reused=%zu "
+            "cache-hit=%zu cache-store=%zu "
+            "wall=%lluus transport=%lluus dns=%lluus tcp=%lluus "
+            "tls=%lluus server=%lluus body=%lluus overhead=%lluus\n",
+            metrics.adapter_transport_samples,
+            metrics.adapter_reused_connections,
+            metrics.adapter_document_cache_hits,
+            metrics.adapter_document_cache_stores,
+            (unsigned long long) metrics.adapter_request_wall_us,
+            (unsigned long long) metrics.adapter_transport_total_us,
+            (unsigned long long) metrics.adapter_dns_us,
+            (unsigned long long) metrics.adapter_tcp_us,
+            (unsigned long long) metrics.adapter_tls_us,
+            (unsigned long long) metrics.adapter_server_us,
+            (unsigned long long) metrics.adapter_body_transfer_us,
+            (unsigned long long) metrics.adapter_admission_collect_us);
+    }
+    psp_report_blocking_script_samples(performance);
+    psp_report_background_transport_metrics();
+}
+
+void psp_vprobe_start_receipt(TilefinchView *view, PspNavigationReceipt *receipt)
+{
+    (void) browser_engine_navigation_job_metrics(tilefinch_view_engine(view), &receipt->metrics);
+}
+
+void psp_vprobe_follow_navigation(TilefinchView *view, TilefinchNavigation navigation_status,
+                                  const PspNavigationReceipt *receipt)
+{
+    const BrowserNavigationJobMetrics *navigation_metrics = &receipt->metrics;
+    BrowserEngine *engine = tilefinch_view_engine(view);
+    psp_load_experience_report(
+        "follow", view, navigation_metrics);
+    BrowserEngineMetrics completed;
+    BrowserLoadReport response;
+    (void) browser_engine_metrics(engine, &completed);
+    (void) browser_engine_load_report(engine, &response);
+    printf("tilefinch-navigation-job: status=%d "
+           "http=%ld server=\"%.32s\" mitigated=\"%.16s\" "
+           "pumps=%zu body=%zuB yields=%zu "
+           "max-pump=%lluus parser-max=%lluus "
+           "preview=%zu first=%lluus "
+           "scrolls=%zu y=%d bytes=%zu "
+           "headers=%lluus first-body=%lluus "
+           "first-dom=%lluus source=%zu nodes=%zu "
+           "style-refresh=%lluus "
+           "style-builds=%zu continuation=%zu/%zu/%lluus "
+           "viewport-rebuilds=%zu "
+           "rules=%zu+%zu discovery=%lluus "
+           "context=%lluus append=%lluus "
+           "refresh-failures=%zu "
+           "parser=%lluus runtime=%lluus css=%lluus observers=%lluus "
+           "script=%lluus/%lluus "
+           "finalize=%lluus transform=%lluus/%zu/%zu "
+           "irreducible=%lluus/%zu "
+           "elapsed=%lluus system-free=%d "
+           "system-largest=%d\n",
+           (int) navigation_status,
+           response.http_status,
+           response.server,
+           response.cf_mitigated,
+           navigation_metrics->pump_calls,
+           navigation_metrics->load.body_bytes,
+           navigation_metrics->load.quota_yields,
+           (unsigned long long)
+               navigation_metrics->load.maximum_pump_us,
+           (unsigned long long)
+               navigation_metrics->load
+                   .maximum_parser_pump_us,
+           navigation_metrics->provisional_paints,
+           (unsigned long long)
+               navigation_metrics
+                   ->provisional_first_present_us,
+           navigation_metrics->provisional_scrolls,
+           navigation_metrics->provisional_scroll_y,
+           navigation_metrics->provisional_bytes,
+           (unsigned long long)
+               completed.navigation.response_headers_us,
+           (unsigned long long)
+               completed.navigation.first_body_byte_us,
+           (unsigned long long)
+               completed.navigation.first_dom_us,
+           completed.navigation
+               .streaming_preview_source_bytes,
+           completed.navigation
+               .streaming_preview_node_count,
+           (unsigned long long)
+               completed.navigation
+                   .streaming_preview_style_refresh_us,
+           completed.navigation
+               .blocking_stylesheet_builds,
+           completed.navigation
+               .blocking_stylesheet_continuations,
+           completed.navigation
+               .blocking_stylesheet_continuation_fallbacks,
+           (unsigned long long)
+               completed.navigation
+                   .blocking_stylesheet_continuation_us,
+           completed.navigation
+               .blocking_stylesheet_viewport_rebuilds,
+           completed.navigation
+               .blocking_stylesheet_continuation_rules_before,
+           completed.navigation
+               .blocking_stylesheet_continuation_rules,
+           (unsigned long long)
+               completed.navigation
+                   .blocking_stylesheet_continuation_discovery_us,
+           (unsigned long long)
+               completed.navigation
+                   .blocking_stylesheet_continuation_context_us,
+           (unsigned long long)
+               completed.navigation
+                   .blocking_stylesheet_continuation_append_us,
+           completed.navigation
+               .streaming_preview_style_refresh_failures,
+           (unsigned long long)
+               completed.navigation.parser_feed_us,
+           (unsigned long long)
+               completed.navigation
+                   .parser_runtime_startup_us,
+           (unsigned long long)
+               completed.navigation
+                   .parser_stylesheet_us,
+           (unsigned long long)
+               completed.navigation
+                   .parser_mutation_checkpoint_us,
+           (unsigned long long)
+               completed.navigation
+                   .parser_script_compile_us,
+           (unsigned long long)
+               completed.navigation
+                   .parser_script_execute_us,
+           (unsigned long long)
+               navigation_metrics->load.finalize_us,
+           (unsigned long long)
+               navigation_metrics
+                   ->maximum_transform_slice_us,
+           navigation_metrics->transform_slices,
+           navigation_metrics->transform_quota_overruns,
+           (unsigned long long)
+               navigation_metrics
+                   ->maximum_irreducible_unit_us,
+           navigation_metrics->irreducible_unit_overruns,
+           (unsigned long long)
+               navigation_metrics->elapsed_us,
+               sceKernelTotalFreeMemSize(),
+               sceKernelMaxFreeMemSize());
+    psp_log_parser_checkpoint_refusals(
+        &completed.navigation);
+    if (navigation_metrics->adapter_commit_us != 0) {
+        printf(
+            "tilefinch-adapter-commit: total=%lluus "
+            "parse=%lluus style=%lluus resource=%lluus "
+            "layout=%lluus runtime=%lluus\n",
+            (unsigned long long)
+                navigation_metrics->adapter_commit_us,
+            (unsigned long long)
+                navigation_metrics->adapter_parse_us,
+            (unsigned long long)
+                navigation_metrics->adapter_style_us,
+            (unsigned long long)
+                navigation_metrics->adapter_resource_us,
+            (unsigned long long)
+                navigation_metrics->adapter_layout_us,
+            (unsigned long long)
+                navigation_metrics->adapter_runtime_us);
+    }
+    if (navigation_metrics->adapter_transport_samples != 0
+        || navigation_metrics->adapter_document_cache_hits != 0
+        || navigation_metrics->adapter_document_cache_stores != 0) {
+        printf(
+            "tilefinch-adapter-transport: samples=%zu "
+            "reused=%zu cache-hit=%zu cache-store=%zu "
+            "wall=%lluus transport=%lluus "
+            "dns=%lluus tcp=%lluus tls=%lluus server=%lluus "
+            "body=%lluus overhead=%lluus\n",
+            navigation_metrics->adapter_transport_samples,
+            navigation_metrics->adapter_reused_connections,
+            navigation_metrics->adapter_document_cache_hits,
+            navigation_metrics->adapter_document_cache_stores,
+            (unsigned long long)
+                navigation_metrics->adapter_request_wall_us,
+            (unsigned long long)
+                navigation_metrics->adapter_transport_total_us,
+            (unsigned long long)
+                navigation_metrics->adapter_dns_us,
+            (unsigned long long)
+                navigation_metrics->adapter_tcp_us,
+            (unsigned long long)
+                navigation_metrics->adapter_tls_us,
+            (unsigned long long)
+                navigation_metrics->adapter_server_us,
+            (unsigned long long)
+                navigation_metrics->adapter_body_transfer_us,
+            (unsigned long long)
+                navigation_metrics->adapter_admission_collect_us);
+    }
+    psp_report_blocking_script_samples(
+        &completed.navigation);
+    psp_report_background_transport_metrics();
 }

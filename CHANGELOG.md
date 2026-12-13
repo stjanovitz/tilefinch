@@ -8,6 +8,49 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.60 — 2026-12-12
+
+- The engine and libtilefinch now use the [Tilefinch Community License](LICENSE).
+  Ordinary browsing remains free, and the frontend source and examples
+  remain MIT-licensed. Earlier MIT grants are unchanged. Anyone may share
+  unmodified official releases free of charge.
+
+- The optional desktop browser now has tabs, right-click actions, file
+  selection, and opt-in session restore and downloads. It can ask before
+  discarding unsaved edits without stopping the event loop. An optional
+  SDL player plays local media files and completed downloads.
+
+- Embedded frontends can supply their own HTTP client and storage, use
+  two independent browser contexts on one thread, and check the installed
+  library for compatibility at startup. The library API is at revision 14:
+  split scheduling moved to `<tilefinch/advanced.h>`, a view takes a
+  `TilefinchProfile` in place of application settings, dialog and
+  navigation-phase names gained the `Tilefinch` prefix, and host tables
+  carry their own size. Libraries before revision 9 do not export the
+  compatibility check. The library's documentation has a
+  [home page](docs/LIBTILEFINCH.md).
+
+- Hold Cross for link actions and queue links in background tabs that load
+  only when selected. Select text to copy it, search the web, Wikipedia or
+  YouTube, or find it on the page.
+
+- Moving between links with the D-pad is faster on long pages with
+  scrollable panels.
+
+- Jump directly to a recent page in the current tab. Optionally save
+  reading positions to the Memory Stick and resume from Page tools.
+
+- Jump between headings with Page outline in normal, Basic and Reader views.
+  Load page images automatically or on demand, globally or per site.
+
+- Choose and reorder up to six Home bookmarks. Press L or R on Home or in the main Menu to search YouTube, Wikipedia or a search provider of your choice. You can also set a custom default search URL.
+- Hold Cross on a picture to view, zoom, rotate, share or save it. Open downloaded images and screenshots from the Library.
+- Search, group, rename and remove bookmarks from the Library. Saving a new bookmark no longer silently replaces the oldest one when the list is full.
+- Share a page or a focused link by QR code. Copy a link, bookmark it or open it in a new tab without leaving the current page first.
+- Select WebVTT captions on web videos using the player's subtitle menu.
+- Improved compatibility with sites that use the Navigation API to change views and handle Back and Forward.
+- Added an optional RSS / Atom view for headlines and summaries, with Load more for longer feeds, automatic opening for supported listings and a per-site setting.
+
 ## 0.1.59 — 2026-12-11
 
 - Kept secure WebSocket and HTTPS connections from sharing saved TLS sessions.

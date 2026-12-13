@@ -3204,7 +3204,7 @@ static bool unicode_line_break_extender(unsigned codepoint)
         || codepoint == 0x200du;
 }
 
-static size_t utf8_grapheme_length(const char *text, size_t available)
+size_t layout_text_cluster_length(const char *text, size_t available)
 {
     size_t used = utf8_character_length(text, available);
     if (used == 0) return 0;
@@ -3334,7 +3334,7 @@ static size_t text_spacing_units(const char *text, size_t length)
     size_t units = 0;
     for (size_t at = 0; at < length;) {
         unsigned codepoint = 0;
-        size_t used = utf8_grapheme_length(text + at, length - at);
+        size_t used = layout_text_cluster_length(text + at, length - at);
         if (used == 0) break;
         (void) font_utf8_next(text + at, used, &codepoint);
         if (!font_codepoint_default_ignorable(codepoint)) units++;
@@ -3464,7 +3464,7 @@ static size_t fitting_text_prefix(const FontFace *face,
     size_t previous_start = 0, previous_length = 0;
     int previous_width = 0;
     while (used < length) {
-        size_t character = utf8_grapheme_length(
+        size_t character = layout_text_cluster_length(
             text + used, length - used);
         if (character == 0) break;
         TextTransformMode step_transform =

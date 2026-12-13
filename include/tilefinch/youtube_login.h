@@ -1,6 +1,13 @@
 #ifndef TILEFINCH_YOUTUBE_LOGIN_H
 #define TILEFINCH_YOUTUBE_LOGIN_H
 #include "tilefinch/session.h"
+
+/* Native consent is tied to the exact verified account at offer time. */
+static inline bool youtube_login_save_allowed(bool persistent, uint64_t offered,
+                                               uint64_t verified, bool signed_in)
+{
+    return persistent && offered != 0 && offered == verified && signed_in;
+}
 typedef enum {
     YOUTUBE_LOGIN_ASK = 0, YOUTUBE_LOGIN_ALWAYS, YOUTUBE_LOGIN_NEVER
 } YoutubeLoginPolicy;

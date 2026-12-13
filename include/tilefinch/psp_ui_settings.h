@@ -5,8 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_engine.h"
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/embed.h"
+#include "tilefinch/preferences.h"
+#include "tilefinch/runtime_services.h"
+#include "tilefinch/youtube_adapter.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/psp_ui.h"
 
@@ -18,16 +20,17 @@
  */
 typedef struct {
     PspUiSettingId id;
-    bool (*profile_get)(const BrowserProfile *profile);
-    void (*profile_set)(BrowserProfile *profile, bool enabled);
+    bool (*profile_get)(const TilefinchSettings *profile);
+    void (*profile_set)(TilefinchSettings *profile, bool enabled);
     /* Writes the chrome's mirror of the setting; NULL when it keeps none. */
     void (*ui_set)(PspUiState *ui, bool enabled);
     /* Optional engine half, applied after the profile accepted the value.
        False means the engine refused and kept its value. */
-    bool (*engine_set)(BrowserEngine *engine, bool enabled);
+    TilefinchPageOption option;
+    bool (*engine_set)(TilefinchView *view, TilefinchPageOption, bool enabled);
     /* The engine's value; set exactly when engine_set is. Boot reads it
        when the engine refuses the profile's value. */
-    bool (*engine_get)(const BrowserEngine *engine);
+    bool (*engine_get)(TilefinchView *view, TilefinchPageOption);
     const char *on_status;
     const char *off_status;
     uint16_t status_frames;
@@ -42,10 +45,11 @@ const PspBoolSetting *psp_bool_settings(size_t *count);
 /* Only committed-page D-pad input uses this policy; native menus, loading
    previews and Gamepad capture keep their own routing. */
 static inline bool psp_ui_dispatch_directional_input(
-    BrowserEngine *engine, const PspUiState *ui, ControllerFocusDirection direction)
+    TilefinchView *view, const PspUiState *ui, TilefinchDirection direction)
 {
-    return ui->page_arrow_keys ? browser_engine_press_arrow(engine, direction)
-                               : browser_engine_focus_direction(engine, direction);
+    return tilefinch_view_dispatch_input(view, &(TilefinchPageInput){
+        .kind = ui->page_arrow_keys ? TILEFINCH_INPUT_ARROW : TILEFINCH_INPUT_SPATIAL,
+        .direction = direction}, NULL, NULL);
 }
 
 /*
@@ -80,18 +84,18 @@ typedef enum {
    Its profile setter returns nothing, so a refusal is a value that does not
    read back. */
 PspSettingResult psp_bool_setting_apply(
-    const PspBoolSetting *setting, BrowserProfile *profile,
-    BrowserEngine *engine, PspUiState *ui, bool enabled);
+    const PspBoolSetting *setting, TilefinchSettings *profile,
+    TilefinchView *view, PspUiState *ui, bool enabled);
 /* Website fonts: On, Off or Smart, in the profile and the engine. */
 PspSettingResult psp_web_font_setting_apply(
-    BrowserProfile *profile, BrowserEngine *engine, PspUiState *ui,
+    TilefinchSettings *profile, TilefinchView *view, PspUiState *ui,
     WebFontMode mode);
 /* Night mode: the profile keeps the mode, the engine its result. The caller
    has already set ui->page_dark for `mode` (it depends on the clock);
    `previous_dark` is the value it replaced, which a refusal restores along
    with ui->color_mode. */
 PspSettingResult psp_color_mode_setting_apply(
-    BrowserProfile *profile, BrowserEngine *engine, PspUiState *ui,
+    TilefinchSettings *profile, TilefinchView *view, PspUiState *ui,
     BrowserColorMode mode, bool previous_dark);
 
 /* Night mode's clock refresh in the frame loop. The caller has recomputed
@@ -101,12 +105,12 @@ PspSettingResult psp_color_mode_setting_apply(
    old appearance, so ui->page_dark goes back to `was_dark` and the next
    refresh tries again. Costs one comparison when nothing changed. */
 bool psp_color_mode_refresh_apply(
-    BrowserEngine *engine, PspUiState *ui, bool was_dark);
+    TilefinchView *view, PspUiState *ui, bool was_dark);
 /* Boot: hand the profile's Website fonts mode to the engine. Called before
    the chrome is synced from the profile; an engine that refuses leaves the
    profile on the engine's mode. */
 PspSettingResult psp_web_font_setting_boot(
-    BrowserProfile *profile, BrowserEngine *engine);
+    TilefinchSettings *profile, TilefinchView *view);
 /* Boot: hand Night mode's result (ui->page_dark, already computed) and the
    on/off rows with an engine half to the engine, after the chrome was
    synced from the profile. A refused on/off row takes the engine's value
@@ -117,7 +121,7 @@ PspSettingResult psp_web_font_setting_boot(
    does not mark the profile dirty. Returns how many settings the engine
    refused. */
 unsigned psp_engine_settings_boot(
-    BrowserProfile *profile, BrowserEngine *engine, PspUiState *ui);
+    TilefinchSettings *profile, TilefinchView *view, PspUiState *ui);
 /* This site's JavaScript switch, for the page at ui->url. On
    PSP_SETTING_APPLIED the caller marks the profile dirty and reloads; any
    other result has already shown its toast. A refusal by either half shows
@@ -126,7 +130,7 @@ unsigned psp_engine_settings_boot(
    engine takes no policy mid-load), so an unchanged value or a profile
    refusal leaves it running. */
 PspSettingResult psp_site_javascript_setting_apply(
-    BrowserProfile *profile, BrowserEngine *engine, PspUiState *ui,
+    TilefinchSettings *profile, TilefinchView *view, PspUiState *ui,
     bool enabled);
 /* After a page's scripts ran out of memory (R5): the next visit to its
    site offers to load it without scripts, never by itself.
@@ -140,11 +144,11 @@ PspSettingResult psp_site_javascript_setting_apply(
    PSP_SETTING_APPLIED the caller marks the profile dirty and reloads.
    Declining returns PSP_SETTING_APPLIED when the note was forgotten (mark
    dirty, no reload), PSP_SETTING_UNCHANGED otherwise. */
-bool psp_scripts_off_note_stop(BrowserProfile *profile, const PspUiState *ui);
-bool psp_scripts_off_offer_due(const BrowserProfile *profile,
+bool psp_scripts_off_note_stop(TilefinchSettings *profile, const PspUiState *ui);
+bool psp_scripts_off_offer_due(const TilefinchSettings *profile,
                                const PspUiState *ui);
 PspSettingResult psp_scripts_off_offer_answer(
-    BrowserProfile *profile, BrowserEngine *engine, PspUiState *ui,
+    TilefinchSettings *profile, TilefinchView *view, PspUiState *ui,
     bool accept);
 /* The offer within one browser session (user decision 2026-11-14): an
    offer that ends without an answer (it runs out, or the reader goes on to
@@ -164,7 +168,7 @@ typedef struct {
     char ignored[PSP_SCRIPTS_OFF_IGNORED_SITE_LIMIT][CONTENT_BLOCKER_HOST_LIMIT];
 } PspScriptsOffSession;
 bool psp_scripts_off_session_due(const PspScriptsOffSession *session,
-                                 const BrowserProfile *profile,
+                                 const TilefinchSettings *profile,
                                  const PspUiState *ui);
 void psp_scripts_off_session_shown(PspScriptsOffSession *session,
                                    const PspUiState *ui);
@@ -174,13 +178,13 @@ void psp_scripts_off_session_answered(PspScriptsOffSession *session);
 /* Basic view fallback: Automatic, Ask or Off, in the profile only. The
    toast names the mode in effect. */
 PspSettingResult psp_basic_fallback_setting_apply(
-    BrowserProfile *profile, PspUiState *ui, BrowserBasicFallbackMode mode);
+    TilefinchSettings *profile, PspUiState *ui, BrowserBasicFallbackMode mode);
 
 /* Copy every chrome setting the profile alone determines into `ui`. Boot
    calls it once before the first frame; settings that also depend on the
    start page, the boot configuration or a live session are set by the
    caller. */
 void psp_app_ui_sync_from_profile(
-    PspUiState *ui, const BrowserProfile *profile);
+    PspUiState *ui, const TilefinchSettings *profile);
 
 #endif

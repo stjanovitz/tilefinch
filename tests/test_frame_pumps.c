@@ -368,6 +368,12 @@ static uint64_t slice_now(void *context)
     return ((SliceNavigation *) context)->now_us;
 }
 
+static uint64_t frozen_clock(void *context)
+{
+    (void)context;
+    return 1000;
+}
+
 static size_t slice_run(SliceNavigation *navigation, bool count_parser)
 {
     FrameNavigationSlice slice = {
@@ -415,6 +421,13 @@ static int test_navigation_slice_loop(void)
     SliceNavigation uncounted = {
         .now_us = 1000, .staged = 16384, .pending = true };
     CHECK(slice_run(&uncounted, true) == 1);
+
+    /* Even a nonadvancing platform clock must hand control back. */
+    SliceNavigation frozen = {.staged = 2048 * 128, .pending = true, .has_metrics = true};
+    CHECK(frame_navigation_slice_run(&(FrameNavigationSlice){
+        .context = &frozen, .sample = slice_sample, .pump = slice_pump,
+        .now_us = frozen_clock, .count_parser_progress = true}) == 64);
+    CHECK(frozen.staged == 2048 * 64);
     return 0;
 }
 

@@ -17,12 +17,8 @@ parses HTML and CSS, runs JavaScript, lays out modern mobile sites, rasterizes
 them into tiles, and plays video through the PSP's Media Engine or a bounded
 two-core software decoder.
 
-It aims at the web as it is rather than a curated subset. A modern chat
-application loads more than a hundred JavaScript modules, hydrates a
-client-side application, and streams its answer into the document. On the PSP
-all of that (the DOM, the JavaScript heap, styles, layout, and screen tiles)
-has to fit inside a 32 MiB envelope it shares with voice recognition, next to
-a TLS stack, a network worker, and whatever the video player is doing.
+The DOM, JavaScript heap, styles, layout, and screen tiles share a 32 MiB
+envelope with voice recognition, alongside TLS, networking and playback.
 
 ## What the machine decides
 
@@ -55,16 +51,16 @@ rather than inferred from whether a large machine happened to survive a page.
 
 The PSP process heap does not decide what a page may use. Page and voice work
 share one 32 MiB envelope, which is also the `realistic` profile's ceiling;
-the 24 MiB `BROWSER_PSP_RECOMMENDED_CONTENT_LIMIT` is only the default for
-embedders that call `browser_config_init`. The profiles, the reserve outside
-them, and the heap beneath them are in
-[PSP envelope](engineering/PSP_ENVELOPE.md#memory-profiles).
+the 24 MiB `BROWSER_PSP_RECOMMENDED_CONTENT_LIMIT` is the low-level PSP
+default, not the application's. Frontends select a fresh
+[device configuration](engineering/PSP_ENVELOPE.md#choosing-device-defaults)
+before applying overrides. See [PSP envelope](engineering/PSP_ENVELOPE.md#memory-profiles).
 
 ### One tap, end to end
 
-Pressing X on a link shows most of the system at once. The native chrome turns
-the press into an input event for `BrowserEngine`, the page ownership
-boundary. The link starts a navigation transaction: request authority decides
+Pressing X on a link shows most of the system at once. The native chrome
+passes input to `TilefinchView`, which owns the internal `BrowserEngine`.
+The link starts a navigation transaction: request authority decides
 whether and how the fetch may happen, the scheduler hands it to the transport
 worker (curl, Mbed TLS, nghttp2), and response bytes come back as immutable
 chunks. The incremental HTML parser consumes them while the resource scanner
@@ -79,7 +75,8 @@ screen stays there until the new one is ready.
 
 ```mermaid
 flowchart LR
-    Input["Controller and native chrome"] --> Engine["BrowserEngine"]
+    Input["Controller and native chrome"] --> View["TilefinchView"]
+    View --> Engine["BrowserEngine"]
     Engine --> Nav["Navigation transaction"]
     Nav --> Fetch["Request authority and fetch scheduler"]
     Fetch <--> Worker["PSP transport worker"]
@@ -97,17 +94,20 @@ flowchart LR
     Budget -. admission .-> Tiles
 ```
 
-`BrowserEngine` is the page ownership boundary. A frontend submits navigation,
-input, and frame work through it and gets back bounded snapshots or borrowed
-read-only views. The DOM, runtime, controller, render shell, and allocation
-ledger cannot outlive the engine independently.
-
-The PSP frontend adds process services around that boundary:
+Each `TilefinchView` owns a `BrowserEngine`. The [PSP](#psp-frontend-ownership)
+links it statically. [Desktop hosts](LIBTILEFINCH.md) use the installed SDK
+and may supply HTTP and storage per context without native fallback. The
+engine owns redirects, admission, storage transactions and
+[history](engineering/PAGE_NAVIGATIONS.md#frontend-navigation): failed Back
+keeps the current page. Applications own controls, windows and playback.
 
 ```mermaid
 flowchart TD
-    App["PSP application"] --> Chrome["Native HOME, tabs, menus, player UI"]
-    App --> Engine["BrowserEngine"]
+    Host["SDL3 or another host"] --> SDK["Installed C API"]
+    SDK --> View["TilefinchView"] --> Engine["BrowserEngine"]
+    App["PSP application"] --> Device["Static device API"] --> View
+    App --> Provider["Native site provider"]
+    Host --> Window["Window, input and local player"]
     App --> Network["Network supervisor"]
     App --> Media["Media session machine"]
     App --> Update["Signed A/B updater"]
@@ -943,6 +943,21 @@ seams are in the [Media pipeline](engineering/MEDIA_PIPELINE.md).
 
 ## PSP frontend ownership
 
+Opening consumes [device setup](../include/tilefinch/device.h); discard
+unused setups. The view owns page jobs, sessions and [tabs](../include/tilefinch/view_tabs.h).
+The frontend gets bounded snapshots. A preview never commits navigation.
+Always settle staged tabs, even on synchronous local moves.
+
+Native allocations share the view budget. The owner pumps work and runs
+callbacks; the supervisor samples input and presents copies. Retire workers
+and release UI borrows before destroying the view. Retain it if shutdown fails.
+
+Only the [device SDK](DEVELOPMENT.md#build-the-psp-frontend-against-a-local-sdk)
+ships `libtilefinch_application.a`: [providers](../src/providers/), private
+[hooks](../src/site_provider.h) and native services. The standalone SDK
+excludes device settings and uses ordinary navigation. Never share writable
+profiles between them.
+
 The frontend separates ownership from control:
 
 | Structure | Contains | Must not contain |
@@ -950,21 +965,19 @@ The frontend separates ownership from control:
 | `PspProcessResources` | paths, boot configuration, native presentation, text input, clock ownership | media/network policy |
 | `PspBrowserResources` | engine-lifetime handles and service objects | duplicate lifecycle authority |
 | `PspInteractiveState` | one loop invocation's input, recovery, and validation records | resource ownership decisions |
-| `PspEngineViews` | one refreshed snapshot of borrowed engine state | independently refreshed aliases |
+| `PspEngineViews` | borrowed display surface, refreshed after each mutation | engine or page ownership |
 | `PspExitPlan` | tagged reason and handoff | teardown obligations |
 | `PspShutdownReport` | independent retained/quarantined obligations | user intent |
 
-`psp_app_run_interactive()` is the resident loop: a cold driver that sets up
-the loop state, calls `psp_loop_frame()` once per frame, and tears down. A
-frame is a fixed sequence of steps whose order is load-bearing (frame pumps
-admit work by position). Work a frame does not always do lives in named steps
-behind the check that guards it; steps a page or media frame runs every time
-are hot boundaries measured together by the build (see
-[the PSP envelope](engineering/PSP_ENVELOPE.md)), so a new feature that runs
-every frame joins those sets, and one that does not becomes a step behind its
-own check. `psp_browser_close()` first drives the media and network machines
-to safe terminal states, then frees only the resources their reports mark
-releasable. Owners release resources; machines decide when release is safe.
+`psp_app_run_interactive()` calls `psp_loop_frame()` once per frame. Pump
+order determines admission. Guard occasional work in named steps and include
+per-frame work in the [hot-function checks](engineering/PSP_ENVELOPE.md).
+`psp_browser_close()` drives media and network machines to safe terminal
+states. Owners free only resources those machines report as releasable.
+
+[Page actions and modals](engineering/UI_DURING_PAGE_WORK.md#page-targets-actions-and-modals)
+revalidate targets through the engine and keep input with the active surface.
+[Captions](engineering/PSP_MEDIA_SESSION_STATE.md) share track selection and WebVTT parsing across providers.
 
 ### Boot and HOME
 
@@ -1023,17 +1036,10 @@ recovery rules.
 
 ## Source map
 
-The main ownership boundaries are deliberately visible:
-
-- `src/browser_engine.c` and `src/browser_engine/`: public engine lifetime
-  and facade; the directory's `.inc` regions hold feature areas (provisional
-  previews, history and focus restore, find, Reader and Basic recovery, the
-  YouTube provider, the embed hop), each included where it sits in the
-  facade;
-- `src/navigation.c` and `src/navigation/`: candidate loads and commit; the
-  owner includes each `.inc` once, in pipeline order, from page lifecycle and
-  frames through streaming parse, stylesheet and script checkpoints, commit,
-  history, relayout, deferred images, and event dispatch;
+- `embed/view.c`: frontend API; `src/browser_engine.c` and
+  `src/browser_engine/`: engine lifetime and page operations;
+- `src/navigation.c` and `src/navigation/`: candidate loads through commit,
+  history, relayout and event dispatch;
 - `src/style*.c`, `src/layout*.c`, `src/render.c`, `src/render/`: the visual
   pipeline;
 - `src/js_runtime.c`, `src/js_*`, `src/bootstrap/`: JavaScript and Web APIs;

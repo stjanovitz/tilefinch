@@ -2,6 +2,7 @@
    handlers. Replace the device-specific route open/close, not the provider,
    resolver, controller-token checks, playlist, or retained browser page. */
 #include "../../src/psp_media_session_internal.h"
+#include "../../src/media_access_internal.h"
 #include "tilefinch/ui_language.h"
 
 static PspMediaEvent playlist_service_event(PspMediaSession *m, PspMediaEventType type)
@@ -37,7 +38,7 @@ static void playlist_host_close(PspMediaSession *m)
 static bool playlist_host_open(PspMediaSession *m, const char *url, uint64_t generation)
 {
     if (generation != browser_engine_document_id(m->platform.context)) return false;
-    m->resolver_job = youtube_resolve_job_begin(m->budget, m->session, url, 360, 30000, NULL, NULL);
+    m->resolver_job = tilefinch_media_resolve(m->access, url, 360, 30000, NULL, NULL);
     if (!m->resolver_job) return false;
     snprintf(m->source, sizeof(m->source), "%s", url);
     (void)browser_engine_hold_page_network(m->platform.context, "playlist playback");
@@ -136,7 +137,10 @@ static int test_youtube_interrupted_playlist(void)
         psp_ui_media_init(&m.ui);
         psp_ui_media_bind_presentation(&m.ui, &m.ui_presentation);
         m.budget = browser_engine_budget(engine);
-        m.session = browser_engine_session(engine);
+        TilefinchMediaAccess access = {
+            .budget = m.budget, .session = browser_engine_session(engine), .engine = engine
+        };
+        m.access = &access;
         m.platform.context = engine;
         CHECK(psp_media_open_playlist_route(&m, action.url, playlist_url, generation));
         /* An abandoned navigation does not replace the playlist document. */

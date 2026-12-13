@@ -27,13 +27,6 @@ typedef struct {
 PspYoutubeLoginAnswer psp_youtube_login_answer(PspUiAction action,
                                                bool offer_bound);
 
-/* A save writes only the login the offer was bound to, while it is still
-   the verified, signed-in login, and only when site data may persist. */
-bool psp_youtube_login_save_allowed(bool persistent_site_data,
-                                    uint64_t offer_identity,
-                                    uint64_t verified_identity,
-                                    bool signed_in);
-
 /* The policy remembered once the save (if any) is known: an Always whose
    credential write failed is never remembered. */
 unsigned psp_youtube_login_answer_policy(PspYoutubeLoginAnswer answer,

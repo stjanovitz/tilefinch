@@ -1,6 +1,7 @@
 #ifndef TILEFINCH_NAVIGATION_H
 #define TILEFINCH_NAVIGATION_H
 
+#include "tilefinch/runtime_types.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -240,7 +241,9 @@ typedef struct {
     int scroll_y;                  \
     int focus_kind;                \
     bool basic_view;               \
-    bool basic_focus_visible
+    bool basic_focus_visible;      \
+    bool feed_view;                \
+    uint16_t feed_start
 typedef struct { TILEFINCH_PAGE_VIEW_FIELDS; } PageViewState;
 
 /* While detached, the landing keeps only its scroll. The saved focus,
@@ -415,6 +418,7 @@ typedef struct {
     ExternalFontLoader external_font_loader;
     bool web_font_pressure_fallback;
     bool web_font_fallback_attempted;
+    uint8_t resource_cursor; /* Next class to try when several are ready. */
     ImageResources images;
     LayoutDocument layout;
     LayoutReuseCache *layout_reuse;
@@ -433,6 +437,10 @@ typedef struct {
        resource-driven style rebuild can re-request external CSS, images,
        and fonts without depending on a history entry being present. */
     char document_url[NAVIGATION_URL_LIMIT];
+    /* A paginated feed owns one response, never a list of old documents. */
+    unsigned char *feed_xml;
+    size_t feed_length;
+    uint16_t feed_start, feed_next;
     uint64_t history_document_id;
     /* Session-local owner for work on this concrete DOM. Request generation
        advances even on cancellation; history IDs can be restored on reload. */
@@ -728,9 +736,9 @@ typedef void (*NavigationImageTableMovedCallback)(
     void *opaque, NavigationSession *session, uintptr_t previous_base,
     size_t previous_count, const uint8_t *remap);
 
-/* Owner-only boundary before a destructive full relayout. Unlike an
-   allocator callback, no raster or HTTP response is currently borrowed. */
-typedef void (*NavigationReclaimOptionalCallback)(void *opaque);
+/* Owner-only boundaries, never allocator callbacks. Only a refused
+   navigation reservation can also trim the incumbent script runtime. */
+typedef void (*NavigationReclaimOptionalCallback)(void *opaque, bool for_navigation);
 
 typedef struct {
     size_t ordinal;
@@ -1660,18 +1668,7 @@ bool navigation_heavy_state(NavigationSession *session,
    refused, and the address of the first frame with one waiting. False
    without a committed page; without a live top-level realm only the kept
    responses are counted. */
-typedef struct {
-    size_t waiting_scripts;
-    size_t waiting_bytes;
-    size_t refused_scripts;
-    /* Frames keeping their response for the frame answer, and its bytes
-       (NAVIGATION_HEAVY_FRAME_KEEP_BYTES bounds each). */
-    size_t kept_responses;
-    size_t kept_bytes;
-    /* The frame question is open: the ASK policy, not yet answered. */
-    bool asks;
-    char url[NAVIGATION_URL_LIMIT];
-} NavigationHeavyFrames;
+
 bool navigation_heavy_frames(NavigationSession *session,
                              NavigationHeavyFrames *frames);
 /* Answers the page's own waiting scripts (the top-level realm); its
@@ -1715,8 +1712,8 @@ bool navigation_load_request(NavigationSession *session,
                              const ImageResources *images,
                              bool record_history);
 /* The same, for a caller that can open a site adapter's page. A chain that
-   lands on an address a site adapter handles (a sign-in that ends on
-   YouTube) is not parsed: the load is dropped at that response's headers
+   lands on an address a site adapter handles (such as a sign-in return)
+   is not parsed: the load is dropped at that response's headers
    and the address to open instead (navigation_load_adapter_redirect) is
    copied to `adapter_redirect`, which is otherwise left empty. The call
    then returns false with nothing committed. */
@@ -1745,6 +1742,13 @@ NavigationLoad *navigation_load_begin_request(
 /* Before the first pump, prefer the saved Basic presentation over raw
    streaming previews and allow a bounded source layout for plain text. */
 void navigation_load_prepare_basic_history(NavigationLoad *load);
+/* A discovered feed can be served as plain text. Preserve that choice on
+   traversal; apply freshness checks only to new automatic selections. */
+void navigation_load_expect_feed(NavigationLoad *load, bool automatic, uint16_t first);
+NavigationLoad *navigation_load_begin_feed_page(
+    NavigationSession *session, uint64_t generation, uint16_t first,
+    size_t maximum_bytes, long timeout_ms, int viewport_width,
+    const FontSet *fonts, bool record_history);
 NavigationLoadStatus navigation_load_pump(
     NavigationLoad *load, const NavigationLoadQuota *quota);
 NavigationLoadStatus navigation_load_status(const NavigationLoad *load);

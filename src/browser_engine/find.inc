@@ -37,7 +37,7 @@ static bool browser_engine_find_rebuild(BrowserEngine *engine,
     size_t kept = engine->find.match_count != 0 ? engine->find.selected
                                                 : SIZE_MAX;
     if (!page_find_build(
-            &engine->find, &engine->budget,
+            &engine->find, ENGINE_MEMORY(engine),
             &engine->navigation.page.layout, query)) return false;
     engine->find_page = engine->navigation.page.instance_id;
     engine->find_layout_generation = engine->navigation.incremental_relayouts;
@@ -254,7 +254,7 @@ bool browser_engine_find_begin(BrowserEngine *engine, const char *query,
             && !browser_engine_complete_layout(engine, NULL, 0))) return false;
     browser_engine_find_clear(engine);
     if (!page_find_build(
-            &engine->find, &engine->budget,
+            &engine->find, ENGINE_MEMORY(engine),
             &engine->navigation.page.layout, query)) return false;
     engine->find_page = engine->navigation.page.instance_id;
     engine->find_layout_generation = engine->navigation.incremental_relayouts;
@@ -341,7 +341,7 @@ static bool browser_engine_match_text_anchor(
         || !browser_engine_settle_bounded_layout(engine)) return false;
     PageFindIndex temporary = {0};
     bool restored = page_find_build(
-        &temporary, &engine->budget, &engine->navigation.page.layout,
+        &temporary, ENGINE_MEMORY(engine), &engine->navigation.page.layout,
         anchor);
     const PageFindMatch *closest = NULL;
     const PageFindMatch *only = NULL;

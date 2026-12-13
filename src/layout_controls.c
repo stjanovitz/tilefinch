@@ -20,6 +20,7 @@ bool layout_control_text_style(LayoutContext *context, lxb_dom_node_t *node,
         if (style->opacity == 0 || style->visibility_hidden) return false;
     }
     text->color = style->color;
+    text->radius |= (int)LAYOUT_TEXT_CONTROL;
     text->scale = style->font_scale;
     text->font_size = style->font_size;
     draw_command_set_text_font_family(text, style->font_family);

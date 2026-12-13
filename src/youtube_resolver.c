@@ -146,7 +146,7 @@ typedef struct {
     uint64_t bitrate;
     char url[YOUTUBE_MEDIA_URL_CAPACITY];
     char mime[YOUTUBE_MIME_CAPACITY];
-    YoutubeTrack audio_track;
+    MediaTrack audio_track;
     /* Carries drmFamilies: its bytes are encrypted, never selectable. */
     bool drm;
     /* A member did not fit its bound or was not a plain unsigned number:
@@ -172,7 +172,7 @@ static bool youtube_language_tag_safe(const char *value)
     size_t length = 0;
     for (const unsigned char *at = (const unsigned char *) value;
          *at != '\0'; at++, length++) {
-        if (length >= YOUTUBE_TRACK_LANGUAGE_CAPACITY - 1u
+        if (length >= MEDIA_TRACK_LANGUAGE_CAPACITY - 1u
             || (!isalnum(*at) && *at != '-')) return false;
     }
     return length >= 2u;
@@ -295,7 +295,7 @@ static bool json_boolean_value(YoutubeJson *json, bool *value)
     return true;
 }
 
-static void youtube_track_language_from_id(YoutubeTrack *track)
+static void youtube_track_language_from_id(MediaTrack *track)
 {
     if (track == NULL || track->id[0] == '\0'
         || track->language[0] != '\0') return;
@@ -314,7 +314,7 @@ typedef struct {
    inventories expose only a BCP-47 code. Keep that failure user-facing while
    remaining fixed-size and allocation-free. Unknown tags still fail soft to
    the provider code rather than being mislabeled. */
-static void youtube_track_apply_friendly_language_label(YoutubeTrack *track,
+static void youtube_track_apply_friendly_language_label(MediaTrack *track,
                                                         const char *fallback)
 {
     if (track == NULL) return;
@@ -352,7 +352,7 @@ static void youtube_track_apply_friendly_language_label(YoutubeTrack *track,
 }
 
 static bool youtube_parse_audio_track_value(
-    YoutubeJson *json, YoutubeTrack *track)
+    YoutubeJson *json, MediaTrack *track)
 {
     const char *object = NULL;
     size_t length = 0;
@@ -604,7 +604,7 @@ static unsigned youtube_language_match_rank(const char *candidate,
 }
 
 static unsigned youtube_audio_track_rank(
-    const YoutubeTrack *track, const YoutubeTrackPreferences *preferences)
+    const MediaTrack *track, const YoutubeTrackPreferences *preferences)
 {
     if (track == NULL) return 0;
     if (preferences != NULL && preferences->audio_track_id[0] != '\0'
@@ -647,8 +647,8 @@ static bool youtube_audio_format_better(
         : candidate->bitrate > selected->bitrate;
 }
 
-static bool youtube_track_equivalent(const YoutubeTrack *left,
-                                     const YoutubeTrack *right)
+static bool youtube_track_equivalent(const MediaTrack *left,
+                                     const MediaTrack *right)
 {
     if (left == NULL || right == NULL) return false;
     if (left->id[0] != '\0' && strcmp(left->id, right->id) == 0) return true;
@@ -660,8 +660,8 @@ static bool youtube_track_equivalent(const YoutubeTrack *left,
 }
 
 static void youtube_retain_ranked_track(
-    YoutubeTrack tracks[YOUTUBE_TRACK_LIMIT], uint8_t *count,
-    const YoutubeTrack *track, unsigned rank,
+    MediaTrack tracks[MEDIA_TRACK_LIMIT], uint8_t *count,
+    const MediaTrack *track, unsigned rank,
     const YoutubeTrackPreferences *preferences)
 {
     if (tracks == NULL || count == NULL || track == NULL
@@ -685,9 +685,9 @@ static void youtube_retain_ranked_track(
         if (rank > existing) break;
         insert++;
     }
-    if (insert >= YOUTUBE_TRACK_LIMIT) return;
-    size_t retained = *count < YOUTUBE_TRACK_LIMIT
-        ? (size_t) *count + 1u : YOUTUBE_TRACK_LIMIT;
+    if (insert >= MEDIA_TRACK_LIMIT) return;
+    size_t retained = *count < MEDIA_TRACK_LIMIT
+        ? (size_t) *count + 1u : MEDIA_TRACK_LIMIT;
     if (insert + 1u < retained)
         memmove(&tracks[insert + 1u], &tracks[insert],
                 (retained - insert - 1u) * sizeof(tracks[0]));
@@ -696,7 +696,7 @@ static void youtube_retain_ranked_track(
 }
 
 static void youtube_add_audio_track(
-    YoutubeStream *stream, const YoutubeTrack *track,
+    YoutubeStream *stream, const MediaTrack *track,
     const YoutubeTrackPreferences *preferences)
 {
     if (stream == NULL) return;
@@ -898,14 +898,14 @@ bool youtube_caption_url_supported(const char *value)
 }
 
 static void youtube_caption_label(
-    YoutubeJson value, char label[YOUTUBE_TRACK_LABEL_CAPACITY])
+    YoutubeJson value, char label[MEDIA_TRACK_LABEL_CAPACITY])
 {
     const char *object = NULL;
     size_t length = 0;
     YoutubeJson text;
     if (youtube_object_span(value, &object, &length)
         && youtube_find_key(object, length, "simpleText", &text)) {
-        (void) json_scan_string_copy(&text, label, YOUTUBE_TRACK_LABEL_CAPACITY,
+        (void) json_scan_string_copy(&text, label, MEDIA_TRACK_LABEL_CAPACITY,
                                      JSON_SCAN_TRUNCATE, NULL);
         return;
     }
@@ -915,7 +915,7 @@ static void youtube_caption_label(
     json_scan_space(&runs);
     if (runs.at >= runs.end || *runs.at++ != '[') return;
     size_t used = 0u;
-    while (runs.at < runs.end && used + 1u < YOUTUBE_TRACK_LABEL_CAPACITY) {
+    while (runs.at < runs.end && used + 1u < MEDIA_TRACK_LABEL_CAPACITY) {
         json_scan_space(&runs);
         if (runs.at < runs.end && *runs.at == ']') break;
         const char *run = NULL;
@@ -924,10 +924,10 @@ static void youtube_caption_label(
         if (!youtube_object_span(runs, &run, &run_length)
             || !json_skip_value(&after, 1)) return;
         if (youtube_find_key(run, run_length, "text", &text)) {
-            char part[YOUTUBE_TRACK_LABEL_CAPACITY];
+            char part[MEDIA_TRACK_LABEL_CAPACITY];
             if (json_scan_string_copy(&text, part, sizeof(part),
                                       JSON_SCAN_TRUNCATE, NULL)) {
-                size_t available = YOUTUBE_TRACK_LABEL_CAPACITY - used - 1u;
+                size_t available = MEDIA_TRACK_LABEL_CAPACITY - used - 1u;
                 size_t copy = strlen(part);
                 if (copy > available)
                     copy = tilefinch_utf8_complete_prefix(part, available);
@@ -944,7 +944,7 @@ static void youtube_caption_label(
 }
 
 static unsigned youtube_caption_track_rank(
-    const YoutubeTrack *track, const YoutubeTrackPreferences *preferences,
+    const MediaTrack *track, const YoutubeTrackPreferences *preferences,
     const char *preferred)
 {
     if (track == NULL) return 0u;
@@ -961,24 +961,24 @@ static unsigned youtube_caption_track_rank(
 }
 
 static void youtube_retain_caption_track(
-    YoutubeStream *stream, const YoutubeTrack *track,
+    YoutubeStream *stream, const MediaTrack *track,
     const char *url, YoutubeCaptionCatalog *catalog,
     const YoutubeTrackPreferences *preferences, const char *preferred)
 {
     if (stream == NULL || track == NULL || track->id[0] == '\0'
         || url == NULL || url[0] == '\0') return;
     unsigned rank = youtube_caption_track_rank(track, preferences, preferred);
-    for (size_t at = 0; at < stream->caption_track_count; at++) {
-        if (!youtube_track_equivalent(&stream->caption_tracks[at], track))
+    for (size_t at = 0; at < stream->captions.count; at++) {
+        if (!youtube_track_equivalent(&stream->captions.tracks[at], track))
             continue;
         unsigned existing = youtube_caption_track_rank(
-            &stream->caption_tracks[at], preferences, preferred);
+            &stream->captions.tracks[at], preferences, preferred);
         if (rank <= existing) return;
-        if (at + 1u < stream->caption_track_count)
-            memmove(&stream->caption_tracks[at],
-                    &stream->caption_tracks[at + 1u],
-                    ((size_t) stream->caption_track_count - at - 1u)
-                        * sizeof(stream->caption_tracks[0]));
+        if (at + 1u < stream->captions.count)
+            memmove(&stream->captions.tracks[at],
+                    &stream->captions.tracks[at + 1u],
+                    ((size_t) stream->captions.count - at - 1u)
+                        * sizeof(stream->captions.tracks[0]));
         if (catalog != NULL && at + 1u < catalog->count) {
             memmove(&catalog->ids[at], &catalog->ids[at + 1u],
                     ((size_t) catalog->count - at - 1u)
@@ -988,24 +988,24 @@ static void youtube_retain_caption_track(
                         * sizeof(catalog->urls[0]));
         }
         if (catalog != NULL && catalog->count != 0) catalog->count--;
-        stream->caption_track_count--;
+        stream->captions.count--;
         break;
     }
     size_t insert = 0;
-    while (insert < stream->caption_track_count
+    while (insert < stream->captions.count
            && rank <= youtube_caption_track_rank(
-               &stream->caption_tracks[insert], preferences, preferred))
+               &stream->captions.tracks[insert], preferences, preferred))
         insert++;
-    if (insert >= YOUTUBE_TRACK_LIMIT) return;
-    size_t retained = stream->caption_track_count < YOUTUBE_TRACK_LIMIT
-        ? (size_t) stream->caption_track_count + 1u : YOUTUBE_TRACK_LIMIT;
+    if (insert >= MEDIA_TRACK_LIMIT) return;
+    size_t retained = stream->captions.count < MEDIA_TRACK_LIMIT
+        ? (size_t) stream->captions.count + 1u : MEDIA_TRACK_LIMIT;
     if (insert + 1u < retained)
-        memmove(&stream->caption_tracks[insert + 1u],
-                &stream->caption_tracks[insert],
+        memmove(&stream->captions.tracks[insert + 1u],
+                &stream->captions.tracks[insert],
                 (retained - insert - 1u)
-                    * sizeof(stream->caption_tracks[0]));
-    stream->caption_tracks[insert] = *track;
-    stream->caption_track_count = (uint8_t) retained;
+                    * sizeof(stream->captions.tracks[0]));
+    stream->captions.tracks[insert] = *track;
+    stream->captions.count = (uint8_t) retained;
     if (catalog != NULL) {
         if (insert + 1u < retained) {
             memmove(&catalog->ids[insert + 1u], &catalog->ids[insert],
@@ -1059,8 +1059,8 @@ static void youtube_parse_caption_tracks(
         if (!youtube_object_span(array, &object, &object_length)) break;
         YoutubeJson after = array;
         if (!json_skip_value(&after, 1)) break;
-        YoutubeTrack track = {0};
-        char base_url[YOUTUBE_CAPTION_URL_CAPACITY] = {0};
+        MediaTrack track = {0};
+        char base_url[MEDIA_CAPTION_URL_CAPACITY] = {0};
         if (youtube_find_key(object, object_length, "baseUrl", &value))
             (void) json_scan_string(&value, base_url, sizeof(base_url));
         if (youtube_find_key(object, object_length, "languageCode", &value))
@@ -1079,7 +1079,7 @@ static void youtube_parse_caption_tracks(
         youtube_track_apply_friendly_language_label(&track, "Subtitles");
         if (track.id[0] != '\0' && base_url[0] != '\0'
             && youtube_caption_url_supported(base_url)) {
-            char vtt_url[YOUTUBE_CAPTION_URL_CAPACITY] = {0};
+            char vtt_url[MEDIA_CAPTION_URL_CAPACITY] = {0};
             int written = snprintf(
                 vtt_url, sizeof(vtt_url), "%s%sfmt=vtt", base_url,
                 strchr(base_url, '?') == NULL ? "?" : "&");
@@ -1094,8 +1094,8 @@ static void youtube_parse_caption_tracks(
                 && preferences->caption_track_id[0] != '\0'
                 && strcmp(track.id,
                           preferences->caption_track_id) == 0) {
-                snprintf(stream->caption_url,
-                         sizeof(stream->caption_url), "%s", vtt_url);
+                snprintf(stream->captions.url,
+                         sizeof(stream->captions.url), "%s", vtt_url);
             }
             youtube_retain_caption_track(
                 stream, &track, vtt_url, catalog, preferences, preferred);
@@ -1105,12 +1105,12 @@ static void youtube_parse_caption_tracks(
         if (array.at < array.end && *array.at == ',') array.at++;
         else if (array.at >= array.end || *array.at != ']') break;
     }
-    stream->selected_caption_track = -1;
+    stream->captions.selected = -1;
     if (preferences != NULL && preferences->caption_track_id[0] != '\0') {
-        for (size_t at = 0; at < stream->caption_track_count; at++) {
-            if (strcmp(stream->caption_tracks[at].id,
+        for (size_t at = 0; at < stream->captions.count; at++) {
+            if (strcmp(stream->captions.tracks[at].id,
                        preferences->caption_track_id) == 0) {
-                stream->selected_caption_track = (int8_t) at;
+                stream->captions.selected = (int8_t) at;
                 break;
             }
         }
@@ -1283,7 +1283,7 @@ static bool youtube_parse_player_response_diagnostic_with_scratch(
         memset(caption_catalog, 0, sizeof(*caption_catalog));
     YoutubeStream *parsed = &scratch->parsed;
     parsed->selected_audio_track = -1;
-    parsed->selected_caption_track = -1;
+    parsed->captions.selected = -1;
     if (video_id != NULL) {
         snprintf(parsed->video_id, sizeof(parsed->video_id), "%s", video_id);
     }
@@ -2944,7 +2944,7 @@ const char *youtube_caption_catalog_url(
     if (catalog == NULL || track_id == NULL || track_id[0] == '\0')
         return NULL;
     size_t count = catalog->count;
-    if (count > YOUTUBE_TRACK_LIMIT) count = YOUTUBE_TRACK_LIMIT;
+    if (count > MEDIA_TRACK_LIMIT) count = MEDIA_TRACK_LIMIT;
     for (size_t at = 0; at < count; at++) {
         if (strcmp(catalog->ids[at], track_id) == 0
             && youtube_caption_url_supported(catalog->urls[at]))
@@ -2954,16 +2954,11 @@ const char *youtube_caption_catalog_url(
 }
 
 bool youtube_resolve_job_take_captions(
-    YoutubeResolveJob *job, YoutubeStream *stream)
+    const YoutubeResolveJob *job, MediaCaptionSelection *selection)
 {
-    if (job == NULL || stream == NULL
+    if (job == NULL || selection == NULL
         || job->phase != YOUTUBE_RESOLVE_PHASE_COMPLETE) return false;
-    memcpy(stream->caption_tracks, job->stream.caption_tracks,
-           sizeof(stream->caption_tracks));
-    stream->caption_track_count = job->stream.caption_track_count;
-    stream->selected_caption_track = job->stream.selected_caption_track;
-    snprintf(stream->caption_url, sizeof(stream->caption_url), "%s",
-             job->stream.caption_url);
+    *selection = job->stream.captions;
     return true;
 }
 

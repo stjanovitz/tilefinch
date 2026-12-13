@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
 import hashlib
+import importlib.util
+import io
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -16,6 +19,28 @@ P256_ORDER = int(
 
 
 class UpdateToolTests(unittest.TestCase):
+    def test_relink_archive_scope(self):
+        # The CFW upstream archive includes unrelated prebuilt libraries.
+        spec = importlib.util.spec_from_file_location("relink", TOOL.with_name("psp_relink.py"))
+        relink = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relink)
+        files = {name: name.encode() for name in relink.CFW_FILES}
+        files["src/pre-built/other.a"] = b"not part of this release"
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w:gz") as archive:
+            for name, data in files.items():
+                info = tarfile.TarInfo("psp-cfw-sdk-commit/" + name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        data = raw.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
+        sources = relink.sources(data, "psp-cfw-sdk", "commit", digest)
+        self.assertEqual(set(sources), set(relink.CFW_FILES))
+        with self.assertRaises(ValueError):
+            relink.sources(data + b"changed", "psp-cfw-sdk", "commit", digest)
+        with self.assertRaises(ValueError):
+            relink.sources(data, "psp-cfw-sdk", "wrong", digest)
+
     def command(self, *arguments):
         subprocess.run(
             [sys.executable, str(TOOL), *map(str, arguments)], check=True,
@@ -35,6 +60,36 @@ class UpdateToolTests(unittest.TestCase):
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         return private, public
+
+    def test_update_carries_current_notices(self):
+        # The root NOTICES belongs to the original launcher install. A TFUP
+        # replaces only one browser slot, including its version of the terms.
+        root = TOOL.parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            tree = work / "install"
+            (work / "fonts").mkdir()
+            (work / "roots.pem").write_bytes(b"roots")
+            (work / "boot-defaults.cfg").write_bytes(b"config")
+            module = bytes.fromhex("7f454c46010101") + bytes(9) + bytes.fromhex("a0ff0800")
+            (work / "app.prx").write_bytes(module)
+            header = b"\0PBP\0\0\1\0" + bytes(24) + (40).to_bytes(4, "little")
+            header += (40 + len(module)).to_bytes(4, "little")
+            (work / "app.pbp").write_bytes(
+                header + module + b"TFBOOT01" + hashlib.sha256(module).digest())
+            subprocess.run([
+                "cmake", f"-DOUTPUT={tree}", f"-DSOURCE_DIR={root}", f"-DASSET_DIR={work}",
+                f"-DLAUNCHER_EBOOT={work}/app.pbp", f"-DBROWSER_EBOOT={work}/app.pbp",
+                f"-DBROWSER_MODULE={work}/app.prx", f"-DWASM_COMPONENT_PRX={work}/app.prx",
+                f"-DXMB_REDIRECT_PRX={work}/app.prx", "-P", str(root / "cmake/StagePspInstall.cmake")
+            ], check=True)
+            package = work / "app.tfup"
+            self.command("pack", "--directory", tree / "slot-a", "--output", package)
+            data = package.read_bytes()
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "pspdev/pthread-embedded/COPYING.LIB",
+                         "whatwg/LICENSE", "unicode/LICENSE", "simde/LICENSE"):
+                notice = tree / "NOTICES" / name
+                self.assertTrue(notice.read_text().encode() in data, name)
 
     def test_emulator_rehearsal_browser_manifest(self):
         root = TOOL.parents[1]

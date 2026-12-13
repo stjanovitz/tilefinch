@@ -36,7 +36,8 @@ import generate_ui_translations  # noqa: E402
 # Macros the shipping psp-browser-script build defines; every other macro
 # (validation logging, power tests, UI timing, ...) is undefined there.
 SHIPPING_DEFINED = {"__PSP__", "__GNUC__", "TILEFINCH_PSP_LIVE_NETWORK",
-                    "TILEFINCH_HAVE_PSP_VOICE"}
+                    "TILEFINCH_HAVE_PSP_VOICE", "TILEFINCH_APP_PROVIDER",
+                    "TILEFINCH_DEVICE_VIEW"}
 
 # (function, index of the status argument)
 STATUS_CALLS = (
@@ -48,7 +49,7 @@ STATUS_CALLS = (
     # Shown by the supervisor when the user cancels the cooperative work.
     ("psp_work_cooperate_begin", 5),
     # Offline-library messages the caller shows as a toast.
-    ("offline_status", 1),
+    ("offline_status", 1), ("app_status", 2),
     # A file-download offer's failure toast.
     ("psp_app_offer_file", 3),
     # Interface-language download teardown shows its status argument.
@@ -85,7 +86,7 @@ SOURCES = ("src/psp_app/*.c", "src/psp_app/*.inc",
            "src/psp_update_session.c", "src/update_client.c",
            "src/update_installer.c", "src/psp_ui_language_repair.c",
            "src/psp_ui_settings.c", "src/media_failure_message.c",
-           "src/psp_tabs.c")
+           "src/psp_tabs.c", "embed/*.inc")
 
 # Functions whose returned literals the caller shows as a toast.
 STATUS_RETURNS = ("psp_offline_store_route_cancel_status",
@@ -436,7 +437,7 @@ def shipped_toasts():
 # catalog is immutable (translations/README.md), so they stay until the next
 # catalog version lists them in generate_ui_translations.RETIRED_KEYS and
 # drops them; then remove them here.
-AWAITING_RETIREMENT = set()
+AWAITING_RETIREMENT = {"Tilefinch is MIT licensed."}
 
 
 def active_catalog():
@@ -455,7 +456,7 @@ def referenced_keys(catalog):
     """Catalog keys a C string or a {{key}} page template mentions."""
     corpus = []
     for pattern in ("src/**/*.c", "src/**/*.h", "src/**/*.inc",
-                    "src/bootstrap/*.js", "include/**/*.h"):
+                    "src/bootstrap/*.js", "include/**/*.h", "embed/*.inc"):
         for path in ROOT.glob(pattern):
             if "generated" not in path.parts \
                     or path.name == "ui_languages.inc":
@@ -485,7 +486,8 @@ class UiToastCatalogTests(unittest.TestCase):
         # Statuses that reach ui->status through a helper, a returned
         # literal, or a composed snprintf line.
         toasts = shipped_toasts()
-        for key in ("LANGUAGE DOWNLOAD CANCELLED", "STOPPING...",
+        for key in ("ARTICLE SAVED FOR LATER", "OFFLINE APP POLICY FAILED",
+                    "LANGUAGE DOWNLOAD CANCELLED", "STOPPING...",
                     "STOPPING ZIP CHECK...", "Downloading...", "Checking...",
                     "Downloading", "Installing", "Installed",
                     "Language pack installed",

@@ -1,15 +1,11 @@
 # Tilefinch
 
-*An experimental web browser for the Sony PSP (333 MHz, 64 MB): a
-from-scratch layout engine, JavaScript, and hardware-assisted video, all
-running on the handheld itself.*
+*A web browser for the Sony PSP. Web pages, JavaScript and video run on
+the handheld itself, without a proxy.*
 
-**[Download the latest release](https://github.com/stjanovitz/tilefinch/releases/latest)**
-· [What's new](CHANGELOG.md) · [Install guide](#install)
-
-This page is for PSP owners. Developers can start at
-[How it works](#how-it-works), [Building from source](#building-from-source)
-and the [reading order](#reading-order).
+**[Download for PSP](https://github.com/stjanovitz/tilefinch/releases/latest)**
+· [Install](#install) · [Controls](#controls) · [User guide](docs/USER_GUIDE.md)
+· [What's new](CHANGELOG.md) · [For developers: libtilefinch](#libtilefinch)
 
 | Wikipedia | 360p video playback |
 |---|---|
@@ -32,32 +28,34 @@ coding agents are capable of. A web browser tests all three.
 
 ## What it does
 
-| Feature | Support |
-|---|---|
-| **Web browsing** | Real HTTPS websites, including ones that need JavaScript, WebAssembly or WebSockets, with cookies, images, phone-sized layouts and TrueType text. The PSP does all the work; no proxy or companion computer is involved. |
-| **Video and audio** | YouTube, in Tilefinch's own lightweight YouTube pages, and many web videos play at 240p or 360p in a native player, including YouTube live streams and premieres. MP3 and AAC audio files and MP3 internet radio use the same player. Seeking, buffering status, your preferred audio and subtitle languages, track choice, resumable downloads and audio-only playback are built in. An optional decoder you build yourself plays some videos the PSP's own decoder refuses. [Which videos play](docs/USER_GUIDE.md#which-videos-play) has the details. |
-| **Tabs and navigation** | Five tabs, bookmarks, history, suggestions as you type an address or search, and find in page. Tilefinch can reopen your tabs at the next start, and can move one inactive tab to the Memory Stick to free memory. Both are optional. |
-| **Ad blocking** | A conservative ad blocker is on by default and hides the empty spaces ads leave. You can add your own uBlock/EasyList-style rules and turn blocking off for single sites. |
-| **Cookie notices** | Common cookie banners are hidden without clicking Accept or storing consent cookies. You can show them again on any site. |
-| **Reader, Basic view and offline** | Reader mode reflows an article to the full screen width without its menus and sidebars. Basic view rescues pages whose scripts fail, keeping their links, tables and simple search forms. Save articles to read offline. Small web apps that offer it can be installed for offline use, with their icon and the files they already loaded from their own site, then updated, reinstalled or removed. |
-| **Text entry** | The PSP's own keyboard or the faster Danzeff radial keyboard, with suggestions from your bookmarks and history. |
-| **Games** | Canvas 2D and part of WebGL 1 run charts and modest 2D and 3D games, with sound effects, tones and filters once you start play, fullscreen, and the PSP's buttons as a standard gamepad. The included [Treadline Arena](examples/treadline-arena/) is a 3D tank game with a campaign, bot battles, a Practice Range and adaptive music. |
-| **Appearance** | Automatic or forced dark mode for pages, dark and light browser menus, downloadable color themes, page text size and zoom, a choice of website fonts (On, Smart or Off), and translated menus. Right-to-left text mixes with left-to-right, and Arabic-script letters join. Optional glyph packs add Japanese, Simplified and Traditional Chinese, Korean, Cyrillic, Extended Latin, Arabic, Hebrew, Devanagari (Hindi), Bengali–Assamese and color emoji. |
-| **Native PSP interface** | A home screen that appears at once, the Library, clock, battery and Wi-Fi status, button hints for the current screen, PNG screenshots, and diagnostic reports shown as QR codes you can photograph. |
-| **Optional XMB redirect** | With ARK-4, Sony's Internet Browser icon can launch Tilefinch; holding L opens the original browser instead. |
-| **Updates** | Signed updates from inside the app. A new version installs beside the old one, starts on trial, and rolls back by itself if it fails; nothing installs until you approve it. You can also pick an earlier signed version. |
-| **Experimental voice search** | An optional downloadable speech model for typing by voice. Off by default; slow and often wrong for now. |
+- **Browse the web.** Open HTTPS sites with JavaScript, WebAssembly and
+  WebSockets. Adjust zoom, text size, website fonts and dark mode. Ad and
+  cookie-banner blocking are on by default and can be changed per site.
+- **Read on a small screen.** Try [Reader mode or Basic view](docs/USER_GUIDE.md#reader-mode-vs-basic-view),
+  browse [RSS and Atom headlines](docs/USER_GUIDE.md#rss--atom), or save
+  articles for offline reading.
+- **Keep your place.** Use up to five tabs, organize bookmarks into groups,
+  pin favorites to Home and optionally resume reading where you left off.
+- **Watch and listen.** Browse YouTube in a lightweight native interface.
+  Play compatible web videos at 240p or 360p, choose audio and subtitle
+  tracks, or listen to MP3, AAC and internet radio.
+  [Which videos play?](docs/USER_GUIDE.md#which-videos-play)
+- **Play games.** Canvas 2D, a subset of WebGL 1, sound and gamepad input
+  support small web games such as [Treadline Arena](examples/treadline-arena/).
+
+Tilefinch is experimental. Some pages are too heavy for the PSP, and some
+web APIs are missing. Read the [known limits](#known-limits) before using it.
 
 ## What you need
 
 - A PSP that runs homebrew (custom firmware) and has the 64 MB memory mode:
-  - **PSP-3000**: the tested model. Everything claimed on this page ran on it.
-  - **PSP-2000 and PSP Go**: same memory mode, expected to work, not yet
-    qualified.
+  - **PSP-3000**: the model used for hardware testing.
+  - **PSP-2000**: reported working by users, but not independently tested here.
+  - **PSP Go**: expected to work, not yet tested here.
   - **PSP-1000**: not supported. It has 32 MB of RAM, and most sites need
     more.
-  - **PSP-E1000 (Street)**: has the memory but no Wi-Fi, so only the offline
-    library would work. Not a sensible target.
+  - **PSP-E1000 (Street)**: no Wi-Fi, but works with
+    [USBNet](https://github.com/chriopter/pspkit-usbnet) over a USB cable.
 - About 20 MB free on the Memory Stick for everyday browsing and updates.
   - Optional glyph packs take up to about 1 MB each; the color-emoji pack
     takes about 5 MB. Besides the selected language pack, Tilefinch can attach
@@ -68,10 +66,10 @@ coding agents are capable of. A web browser tests all three.
   - Installing the optional voice model needs about 19 MB more while the
     verified download and the new copy coexist. Allow 40 MB free if you want
     voice recognition.
-- A Wi-Fi network the PSP can join. With the latest ARK-4 custom firmware,
-  WPA2 works; otherwise the PSP joins only WPA (TKIP) or open networks, a
-  limit of its hardware era. Most routers can offer a WPA/TKIP guest network.
-  Save the connection in the PSP's own Network Settings first.
+- An internet connection for online browsing. Use a Wi-Fi network the PSP
+  can join, or connect over USB with USBNet and a computer running its
+  gateway. For Wi-Fi, the latest ARK-4 custom firmware supports WPA2;
+  otherwise the PSP joins only WPA (TKIP) or open networks.
 
 ## Install
 
@@ -83,13 +81,131 @@ coding agents are capable of. A web browser tests all three.
    `NOTICES` beside it.
 3. Safely disconnect the PSP, then start **Tilefinch** from
    **Game → Memory Stick**.
-4. If you have not already, save a Wi-Fi connection in the PSP's Network
-   Settings. Tilefinch uses connection profile 1 unless you choose another
-   in **Menu → Settings → Device & storage**.
+4. For Wi-Fi, save a connection in the PSP's Network Settings. For USB,
+   follow the [USBNet setup instructions](https://github.com/chriopter/pspkit-usbnet).
+   Tilefinch uses connection profile 1 unless you choose another in
+   **Menu → Settings → Device & storage**.
 
 The `.tfum` and `.tfup` files on the release page are for Tilefinch's signed
 in-app updater, not for manual installation. Optional language, emoji, and
 voice components are installed from their Settings screens.
+
+Optional: [Launch from the XMB browser icon](#optional-ark-4-xmb-redirect)
+or [build the H.264 High decoder](#optional-h264-high-decoder). Neither is
+required to start browsing.
+
+## Controls
+
+![Front view of a PSP-3000 with labelled controls: L pages up and R pages down; the D-pad moves focus between links and controls; the analog stick moves the cursor and scrolls when held at the top or bottom; Triangle shows or hides the browser chrome; Circle goes back or cancels a load; press Cross to activate or click, or hold it for the context menu; Square reloads; Select opens the menu; Start opens the address and search bar](docs/psp-controls.svg)
+
+| Button | Action |
+|---|---|
+| D-pad | Move focus between links and controls (hold to repeat); enable **Arrow keys** in Browsing & input for keyboard-driven pages |
+| Analog stick | Move the page cursor; hold it against the top or bottom edge to scroll (Settings can switch to direct scrolling) |
+| Cross | Press to activate the focused item or click under the cursor. Hold on a link or image to open its context menu. |
+| Circle | Back, or cancel the current load |
+| Square | Reload (starts voice input on a text field when Experimental Voice is on) |
+| Triangle | Show or hide the browser chrome |
+| Start | Address and search bar |
+| Select | Menu: Home, Tabs, Page tools, Library, Settings, Help & diagnostics, Exit to XMB |
+| Start + Select (hold together) | Give the controls to the page's JavaScript; hold again to take them back |
+| L / R | Page up / page down; on Home or in the main Menu, [quick search](docs/USER_GUIDE.md#search-shortcuts-and-home) |
+| L held at boot | Safe start: boot the previous version (once an update has finished its first start) |
+
+Type a URL in the address bar to go there, or anything else to search.
+
+## Using Tilefinch
+
+See the [user guide](docs/USER_GUIDE.md) for everyday browsing, shortcuts,
+downloads, video playback and settings.
+
+## Language support
+
+- **Browser menus** can be shown in Spanish, French, German, Japanese,
+  Russian, Ukrainian, Simplified Chinese, Korean, Hindi, Arabic, Portuguese,
+  Bengali, Assamese or Hebrew as well as English. Translations download on request
+  from **Menu → Settings → Appearance → Language & emoji → Interface
+  language**. They change Tilefinch's menus, not the text of websites, games
+  or subtitles.
+- **Page text** in Latin script works out of the box, with compact
+  fallbacks for some Chinese, Japanese, Korean and emoji characters. Signed
+  glyph packs add Japanese, Simplified Chinese, Traditional Chinese, Korean,
+  Cyrillic, Extended Latin, Arabic, Hebrew, Devanagari (Hindi) and
+  Bengali–Assamese text, plus color emoji. Arabic and Hebrew get
+  right-to-left layout. A page that needs a missing pack offers to install
+  it while you browse.
+
+## Updating
+
+Check for updates in **Menu → Settings → Updates**. Tilefinch never
+downloads or installs an update unless you ask. See the
+[update guide](docs/SECURE_UPDATES.md) for channels, automatic checks
+and restoring a previous version.
+
+## Privacy
+
+Tilefinch has no telemetry and requires no Tilefinch account. Websites and
+search engines still receive the requests you send them. URL history is off
+by default. See [Privacy](docs/PRIVACY.md) for cookies, saved logins,
+update checks and how to clear your data.
+
+## Security
+
+[The security model](docs/SECURITY_MODEL.md) documents Tilefinch's security
+defaults, compatibility controls, threat model, and known isolation limits.
+
+## Known limits
+
+- Many sites render imperfectly and some heavy sites do not load at all;
+  Tilefinch does not yet implement every web standard or API. A page that
+  exceeds the memory budget may lose features or stop loading. Try Basic
+  view if you only need the text and links.
+- Heavy JavaScript applications are slow on a 333 MHz CPU. A large chat
+  application can take most of a minute before you can type, and a reply
+  takes a similar time to arrive.
+- YouTube support depends on YouTube not changing; it breaks occasionally
+  and updates fix it. Tilefinch does not generate YouTube Proof-of-Origin
+  (PO) tokens, so videos that require one may stay unavailable even when
+  browsing and search work.
+- Voice search is experimental: slow, often wrong, and English only.
+- Tabs remember each page's history, address, focus, and scroll position
+  rather than keeping five complete pages in memory, so switching tabs
+  reloads the page (from the cache where possible). Optional **Hibernate
+  tab**, off by default, moves one inactive tab's record to the Memory Stick
+  and marks it `[Z]`.
+- Sites behind Cloudflare managed challenges do not work.
+- WebGL covers conventional vertex-color and textured shaders on the PSP's
+  graphics chip, not a complete programmable GPU. Complex shaders,
+  transparent drawing buffers, offscreen framebuffers, and large scenes fail
+  softly instead of exhausting memory or frame time.
+- There is no desktop-grade process sandbox and no complete CSP. Tilefinch
+  enforces a subset of response-header CSP, resource, and framing policy,
+  Subresource Integrity for scripts and stylesheets, and restrictive iframe
+  sandbox and origin boundaries (see
+  [the security model](docs/SECURITY_MODEL.md)), but it does not isolate
+  origins in separate processes. Do not use it for sensitive accounts or
+  transactions.
+
+### Reporting problems
+
+If something misbehaves, start with [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+A useful bug report includes:
+
+- the PSP model and custom firmware (for example "PSP-3000, ARK-4");
+- the Tilefinch version from **Menu → Help & diagnostics → Version & system**;
+- the site or URL, and what you pressed;
+- after a failure, `PSP/GAME/TILEFINCH/data/tilefinch-last-error.txt` from
+  the Memory Stick. Tilefinch writes it only when **Menu → Settings → Device &
+  storage → Save error reports** is On (it is Off by default), and once after
+  a failed start.
+
+Without easy Memory Stick access, **Menu → Help & diagnostics → Diagnostic
+QR** shows that error report, and the Wi-Fi report when **Wi-Fi diagnostics**
+is on, as QR pages you can photograph. For suspected security problems,
+[SECURITY.md](SECURITY.md) explains what the project protects and how to
+report.
+
+## Optional PSP components
 
 ### Optional ARK-4 XMB redirect
 
@@ -149,220 +265,20 @@ it, the update screen says **Decoder rebuild needed**. When a page needs the
 add-on and it is missing or incompatible, the player points to these build
 instructions rather than reporting a generic video failure.
 
-## Controls
+## libtilefinch
 
-![Front view of a PSP-3000 with labelled controls: L pages up and R pages down; the D-pad moves focus between links and controls; the analog stick moves the cursor and scrolls when held at the top or bottom; Triangle shows or hides the browser chrome; Circle goes back or cancels a load; Cross activates the focused item or clicks under the cursor; Square reloads; Select opens the menu; Start opens the address and search bar](docs/psp-controls.svg)
-
-| Button | Action |
-|---|---|
-| D-pad | Move focus between links and controls (hold to repeat); enable **Arrow keys** in Browsing & input for keyboard-driven pages |
-| Analog stick | Move the page cursor; hold it against the top or bottom edge to scroll (Settings can switch to direct scrolling) |
-| Cross | Activate the focused item, or click under the cursor |
-| Circle | Back, or cancel the current load |
-| Square | Reload (starts voice input on a text field when Experimental Voice is on) |
-| Triangle | Show or hide the browser chrome |
-| Start | Address and search bar |
-| Select | Menu: Home, Tabs, Page tools, Library, Settings, Help & diagnostics, Exit to XMB |
-| Start + Select (hold together) | Give the controls to the page's JavaScript; hold again to take them back |
-| L / R | Page up / page down |
-| L held at boot | Safe start: boot the previous version (once an update has finished its first start) |
-
-Type a URL in the address bar to go there, or anything else to search.
-
-## Using Tilefinch
-
-The [user guide](docs/USER_GUIDE.md) covers everyday use in detail:
-
-- **Tabs, bookmarks, history**, and **typing** with the PSP keyboard or the
-  faster Danzeff layout, with completion from your bookmarks and history.
-- **Find in page** from **Menu → Page tools**.
-- **Reader mode**, **Basic view** for pages whose scripts fail, and
-  **saving and downloads**: saved articles, offline apps, files and videos.
-- **Video, page audio and YouTube**: the native player, internet radio,
-  and YouTube search, channels, playlists and sign-in.
-- **Games and page controls**: handing the buttons to a page's Gamepad API,
-  fullscreen, game audio, and direct multiplayer.
-- **Messages from a page**, the **microphone**, **screenshots**, what
-  Tilefinch offers **when a page will not load** or is too heavy, and the
-  **per-site controls** for JavaScript, ad blocking, cookie notices, the
-  microphone and storage.
-
-## Language support
-
-- **Browser menus** can be shown in Spanish, French, German, Japanese,
-  Russian, Ukrainian, Simplified Chinese, Korean, Hindi, Arabic, Portuguese,
-  Bengali, Assamese or Hebrew as well as English. Translations download on request
-  from **Menu → Settings → Appearance → Language & emoji → Interface
-  language**. They change Tilefinch's menus, not the text of websites, games
-  or subtitles.
-- **Page text** in Latin script works out of the box, with compact
-  fallbacks for some Chinese, Japanese, Korean and emoji characters. Signed
-  glyph packs add Japanese, Simplified Chinese, Traditional Chinese, Korean,
-  Cyrillic, Extended Latin, Arabic, Hebrew, Devanagari (Hindi) and
-  Bengali–Assamese text, plus color emoji. Arabic and Hebrew get
-  right-to-left layout. A page that needs a missing pack offers to install
-  it while you browse.
-
-Translations and packs come from
-[tilefinch-models](https://github.com/stjanovitz/tilefinch-models) and are
-verified before installation. The
-[language-pack guide](docs/USER_GUIDE.md#other-languages-and-language-packs)
-covers installing, removing and the missing-text notice.
-
-## Updating
-
-Check for updates from **Menu → Settings → Updates**. An optional background
-check looks for new release information at most once a week and can be turned
-off; Tilefinch never downloads or installs an update unless you ask.
-
-- Stable and Beta releases are cryptographically signed and verified before
-  installation. The Developer channel, which you must select explicitly, is
-  unsigned and trusts the endpoint you configure.
-- A new version installs into a second slot and boots as a trial. If it
-  fails to start properly, the launcher returns to the version that worked,
-  and holding L at boot starts the previous version. Until a new version
-  has finished its first start, L starts the version you were running and
-  never the new one.
-- On Stable, press Square on the update page to choose an older signed
-  release. It installs into the inactive slot and must pass the same trial
-  boot.
-
-[docs/SECURE_UPDATES.md](docs/SECURE_UPDATES.md) and [SECURITY.md](SECURITY.md)
-have the details.
-
-## Privacy
-
-- No telemetry, analytics, or accounts. Tilefinch sends nothing about you or
-  your browsing anywhere.
-- Cookies live only in memory and are gone at power-off, except a YouTube
-  login you choose to save.
-- URL history is off by default, and everything the browser keeps stays on
-  your PSP. Site storage stays in RAM unless you agree to keep it on the
-  Memory Stick.
-- A weekly check for new release information is on by default; turn it off
-  under **Menu → Settings → Updates → Update check**.
-
-[Privacy](docs/PRIVACY.md) covers what Tilefinch sends, what it keeps, and
-how to clear it.
-
-## Security
-
-[The security model](docs/SECURITY_MODEL.md) documents Tilefinch's security
-defaults, compatibility controls, threat model, and known isolation limits.
-
-## Known limits
-
-- Many sites render imperfectly and some heavy sites do not load at all;
-  Tilefinch does not yet implement every web standard or API. A page that
-  exceeds the memory budget degrades or stops loading instead of crashing.
-- Heavy JavaScript applications are slow on a 333 MHz CPU. A large chat
-  application can take most of a minute before you can type, and a reply
-  takes a similar time to arrive.
-- YouTube support depends on YouTube not changing; it breaks occasionally
-  and updates fix it. Tilefinch does not generate YouTube Proof-of-Origin
-  (PO) tokens, so videos that require one may stay unavailable even when
-  browsing and search work.
-- Voice search is experimental: slow, often wrong, and English only.
-- Tabs remember each page's history, address, focus, and scroll position
-  rather than keeping five complete pages in memory, so switching tabs
-  reloads the page (from the cache where possible). Optional **Hibernate
-  tab**, off by default, moves one inactive tab's record to the Memory Stick
-  and marks it `[Z]`.
-- Sites behind Cloudflare managed challenges do not work.
-- WebGL covers conventional vertex-color and textured shaders on the PSP's
-  graphics chip, not a complete programmable GPU. Complex shaders,
-  transparent drawing buffers, offscreen framebuffers, and large scenes fail
-  softly instead of exhausting memory or frame time.
-- There is no desktop-grade process sandbox and no complete CSP. Tilefinch
-  enforces a subset of response-header CSP, resource, and framing policy,
-  Subresource Integrity for scripts and stylesheets, and restrictive iframe
-  sandbox and origin boundaries (see
-  [the security model](docs/SECURITY_MODEL.md)), but it does not isolate
-  origins in separate processes. Do not use it for sensitive accounts or
-  transactions.
-
-### Reporting problems
-
-If something misbehaves, start with [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
-A useful bug report includes:
-
-- the PSP model and custom firmware (for example "PSP-3000, ARK-4");
-- the Tilefinch version from **Menu → Help & diagnostics → Version & system**;
-- the site or URL, and what you pressed;
-- after a failure, `PSP/GAME/TILEFINCH/data/tilefinch-last-error.txt` from
-  the Memory Stick. Tilefinch writes it only when **Menu → Settings → Device &
-  storage → Save error reports** is On (it is Off by default), and once after
-  a failed start.
-
-Without easy Memory Stick access, **Menu → Help & diagnostics → Diagnostic
-QR** shows that error report, and the Wi-Fi report when **Wi-Fi diagnostics**
-is on, as QR pages you can photograph. For suspected security problems,
-[SECURITY.md](SECURITY.md) explains what the project protects and how to
-report.
+Tilefinch is powered by [libtilefinch](docs/LIBTILEFINCH.md), a custom
+browser engine for resource-constrained devices. Follow the
+[SDK guide](docs/libtilefinch/GETTING_STARTED.md) to render your first page
+in C, or try the [SDL3 frontend](frontends/README.md) on macOS or Linux.
 
 ## Building from source
 
-The desktop lab builds and tests the same engine on your computer.
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#quick-start) has the build steps
-and the full workflow; read [CONTRIBUTING.md](CONTRIBUTING.md) before sending
-changes.
-
-The optional [macOS and Linux desktop frontends](frontends/README.md) run
-the same experimental windowed UI and browser engine for interactive testing.
-New host frontends can start with the
-[installable C embedding API](examples/embed-sdk/README.md).
-
-## How it works
-
-One engine runs on the PSP and in the desktop lab. Parsing, styling, layout,
-scripting, and tile-based drawing all have fixed limits and share one memory
-budget, so running out of memory, a malformed page, or a cancelled load is
-an ordinary event rather than a crash.
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the system diagrams, memory
-rules, and lifecycle boundaries, and [docs/README.md](docs/README.md)
-maps all of the documentation, including the engineering manuals in
-[docs/engineering/](docs/engineering/README.md).
-
-### At a glance
-
-| | |
-|---|---|
-| **Hardware target** | PSP-3000: 333 MHz MIPS CPU and 64 MiB of RAM, of which pages and voice recognition share 32 MiB; a 480×272 screen, with 16-bit color for pages and menus and 32-bit color for fullscreen video |
-| **Execution model** | Networking, HTML, CSS, JavaScript, layout, and drawing all run on the PSP |
-| **Browser engine** | The Lexbor HTML parser, the QuickJS JavaScript engine, and Tilefinch's own style, layout, and drawing code |
-| **Drawing** | Pages are kept as a list of drawing commands and painted into a cache of screen tiles, so only the parts that change are redrawn |
-| **Networking** | HTTPS with certificate and hostname checks, cookies, redirects, caching, and a separate window for Wi-Fi hotspot sign-in pages |
-| **License** | MIT, with separately licensed third-party components |
-
-### Engineering highlights
-
-| Area | What makes it interesting |
-|---|---|
-| **A browser, not a port** | Style, layout, painting, security policy, media, and the PSP interface are Tilefinch's own C11 code. Lexbor, QuickJS, curl, Mbed TLS, nghttp2, and FreeType are included at pinned, hash-checked versions ([notices](THIRD_PARTY_NOTICES.md)). That is enough to run ChatGPT's logged-out chat, with over a hundred JavaScript modules and a streamed answer, on a PSP-3000, helped by a script preparser, targeted style updates, and a JavaScript engine tuned with profile-guided optimization ([architecture](docs/ARCHITECTURE.md#quickjs-is-vendored-and-changed-in-place)). |
-| **One memory budget** | The DOM, JavaScript, CSS, downloads, layout, and screen tiles share one 32 MiB page budget with voice recognition. Every table and loop has a fixed limit, and a refused allocation is a tested path the page recovers from. |
-| **Useful pixels before the download ends** | HTML and CSS are processed as they stream in, visible resources load first, layout can pause and resume, startup scripts load only when needed, and compiled styles and scripts are cached, all so a 333 MHz CPU paints something early. |
-| **Deterministic rendering** | The desktop lab and the PSP share the same layout and drawing code, down to the 16-bit color dithering. Visual-fidelity scores measured against Chrome may only go up ([fidelity workflow](docs/FIDELITY.md)). |
-| **Firmware video acceleration** | Tilefinch feeds H.264 directly to the PSP's Media Engine, repairing streams that would otherwise stall it, and converts one picture's colors while the previous one is on screen ([media state machine](docs/engineering/PSP_MEDIA_SESSION_STATE.md)). |
-| **Optional two-core video** | A separately built add-on decodes 240p H.264 High, Main and Baseline by sharing the work between the Media Engine and the main CPU. Official binaries leave it out. |
-| **360p on a 480×272 screen** | 640×360 frames pass through video memory in two strips, and the PSP's graphics chip scales them with no per-pixel work on the CPU ([device envelope](docs/engineering/PSP_ENVELOPE.md)). |
-| **Explicit lifecycle ownership** | Media and networking are written as explicit state machines that tear down step by step, so memory is never freed while the firmware or a background worker can still use it ([architecture](docs/ARCHITECTURE.md)). |
-| **Security without pretending to sandbox** | HTTPS-first navigation, CORS, CSP, Subresource Integrity, protection for devices on your local network, cookie controls, and signed A/B updates, all within a documented single-process model ([security model](docs/SECURITY_MODEL.md)). |
-| **Hardware-aware gates** | Changes must pass the optimized desktop test suite, backed by sanitizer, hostile-input, Web Platform Test, fidelity, and PSP cross-build checks, plus limits on executable and hot-function size ([development workflow](docs/DEVELOPMENT.md)). |
-
-### Reading order
-
-To evaluate the engineering, read in this order:
-
-1. [ARCHITECTURE](docs/ARCHITECTURE.md): the system and its ownership rules.
-2. [SECURITY_MODEL](docs/SECURITY_MODEL.md): what fails closed, and which
-   guarantees are absent.
-3. The two device lifecycle contracts, for
-   [media](docs/engineering/PSP_MEDIA_SESSION_STATE.md) and
-   [networking](docs/engineering/PSP_NETWORK_SUPERVISOR.md).
-4. The [device qualification strategy](docs/engineering/DEVICE_QUALIFICATION.md):
-   which claims the host, the emulator, and the hardware can each prove.
-5. [RELEASE_PROCESS](docs/RELEASE_PROCESS.md): gates, size limits, and the
-   offline signing ceremony.
+Start with the [development guide](docs/DEVELOPMENT.md#quick-start) for
+the host lab and tests, or the [PSP cross-build](docs/DEVELOPMENT.md#psp-cross-build)
+for the handheld. The [documentation map](docs/README.md) also covers
+[device qualification](docs/engineering/DEVICE_QUALIFICATION.md),
+[release checks](docs/RELEASE_PROCESS.md) and [third-party dependencies](THIRD_PARTY_NOTICES.md).
 
 ## Contributing
 
@@ -372,6 +288,11 @@ describes the build and test expectations.
 
 ## License and independence
 
-See [licensing, attribution, and independence](docs/LICENSING.md) for the
-project license, third-party notices, screenshot credits, and trademark
-information.
+Tilefinch is free to use as a browser, including at work. The engine and
+libtilefinch are source-available under the [Tilefinch Community License](LICENSE).
+The PSP and SDL frontend source and examples remain MIT-licensed. Anyone
+may [share unmodified official releases](docs/LICENSING.md#sharing-official-releases)
+free of charge.
+
+For commercial use, refer to the [license guide](docs/LICENSING.md).
+It also covers third-party notices, screenshot credits and trademarks.

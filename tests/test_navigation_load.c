@@ -1724,6 +1724,39 @@ static bool test_static_svg_publication_refusal_is_clean(void)
     return ok;
 }
 
+/* A pending job borrows the live page's image table by address. A successful
+   commit reuses that address before disposing of the old page. */
+static bool test_retired_image_job_preserves_replacement(void)
+{
+    static const char old[] = "<body><img width=24 height=24 loading=lazy src=/tail.svg>";
+    static const char next[] = "<body><img id=hero width=24 height=24 src=/hero.svg>";
+    static const char url[] = "https://deferred-images.test/page";
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession nav = {0};
+    bool ready = installed && navigation_init(&nav, &budget, 4)
+        && deferred_document_images_replay_begin();
+    if (ready)
+        navigation_enable_external_resources(&nav, 2, 32768, 16384, 2, 32768, 16384, 65536, 1000);
+    bool admitted = ready && navigation_commit_static_html(
+        &nav, navigation_begin(&nav), url, old, sizeof(old) - 1, 480, NULL, NULL, true)
+        && navigation_run_background_resources(&nav)
+        && nav.page.deferred_image_job && !nav.page.images.count;
+    bool replaced = admitted && navigation_commit_static_html(
+        &nav, navigation_begin(&nav), url, next, sizeof(next) - 1, 480, NULL, NULL, true);
+    bool ok = replaced && nav.page.images.stats.loaded == 1
+        && image_resource_available(images_find_node(&nav.page.images,
+            test_find_id(lxb_dom_interface_node(nav.page.document.html), "hero")));
+    if (!ok) fprintf(stderr, "image retirement: admitted=%d replaced=%d images=%zu loaded=%zu\n",
+                     admitted, replaced, nav.page.images.count, nav.page.images.stats.loaded);
+    if (ready) fetch_trace_end();
+    if (installed) navigation_destroy(&nav);
+    bool clean = !budget.current && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
 static bool test_visible_lazy_pair_overlaps_transport_and_decode(void)
 {
     static const char html[] =
@@ -2633,6 +2666,75 @@ static bool test_failed_visible_image_retries_after_first_paint(void)
         && budget_categories_reconcile(&budget);
     if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
     return ok && clean;
+}
+
+static bool pause_resource_work(void *context, const char *phase,
+                                size_t completed, unsigned boundary)
+{
+    (void) completed;
+    if (!(boundary & TILEFINCH_COOPERATE_RESOURCE)
+        || strcmp(phase, "background-resource") != 0) return true;
+    ++*(unsigned *)context;
+    return false;
+}
+
+static bool test_page_resource_turns(void)
+{
+    static const char html[] =
+        "<!doctype html><style>@font-face{font-family:Test;"
+        "src:url(/face.ttf) format(truetype),url(/other.ttf) format(truetype)}"
+        "body{font-family:Test}</style><body>Visible";
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession nav = {0};
+    bool ok = installed && navigation_init(&nav, &budget, 4);
+    if (ok) {
+        navigation_enable_web_fonts(&nav, 2, 256 * 1024, 256 * 1024, MIB, 5000);
+        uint64_t generation = navigation_begin(&nav);
+        ok = navigation_commit_html(&nav, generation, "https://font-background.test/page",
+            html, sizeof(html) - 1, 480, NULL, NULL, true);
+    }
+    unsigned paused = 0;
+    TilefinchPlatformServices services = {.context = &paused, .cooperate_at = pause_resource_work};
+    fetch_inject_failure_once(FETCH_INJECT_TLS);
+    nav.page.image_continuation_pending = true;
+    tilefinch_platform_set_services(&services);
+    bool yielded = ok && navigation_run_background_resources(&nav)
+        && !nav.performance.background_font_slices && !nav.performance.background_image_batches
+        && nav.page.image_continuation_pending && !nav.page.external_fonts.attempted;
+    tilefinch_platform_set_services(NULL);
+    bool first = ok && navigation_run_background_resources(&nav)
+        && nav.performance.background_font_slices == 1
+        && !nav.performance.background_image_batches && nav.page.external_font_loader.request_id;
+    uint64_t request = nav.page.external_font_loader.request_id;
+    bool second = ok && navigation_run_background_resources(&nav)
+        && nav.performance.background_font_slices == 1
+        && nav.performance.background_image_batches == 1;
+    fetch_inject_failure_once(FETCH_INJECT_NONE);
+    (void) navigation_hold_network_work(&nav, "pause");
+    FetchRequestProgress state = {0};
+    bool released = !nav.page.external_font_loader.request_id
+        && !fetch_scheduler_request_progress(nav.page.resource_scheduler, request, &state)
+        && !navigation_background_resources_pending(&nav)
+        && navigation_run_background_resources(&nav)
+        && nav.performance.background_font_slices == 1;
+    fetch_scheduler_domain_set_held(nav.page.fetch_domain, false);
+    fetch_inject_failure_once(FETCH_INJECT_TLS);
+    bool resumed = released && navigation_background_resources_pending(&nav)
+        && navigation_run_background_resources(&nav)
+        && nav.page.external_font_loader.request_id != 0
+        && nav.page.external_font_loader.pending_source == 1
+        && nav.page.external_fonts.attempted == 2;
+    fetch_inject_failure_once(FETCH_INJECT_NONE);
+    if (!yielded || paused != 1 || !first || !second || !resumed)
+        fprintf(stderr, "resource scheduler: paused=%u yielded=%d font-only=%d "
+                "image-only=%d released=%d resumed=%d\n",
+                paused, yielded, first, second, released, resumed);
+    if (installed) navigation_destroy(&nav);
+    bool clean = !budget.current && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean && yielded && paused == 1 && first && second && resumed;
 }
 
 static bool test_web_fonts_begin_after_fallback_layout(void)

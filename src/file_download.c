@@ -1,4 +1,5 @@
 #include "tilefinch/file_download.h"
+#include "store_io.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -397,6 +398,7 @@ bool file_download_response_candidate(const FetchResult *response)
     return false;
 }
 
+/* Saving requires a host-owned directory and explicit admission. */
 bool file_download_path(const OfflineLibrary *library, uint32_t id,
                         char *output, size_t capacity)
 {
@@ -450,7 +452,7 @@ static bool file_size_or_absent(const char *path, uint64_t *size)
 {
     struct stat status;
     *size = 0;
-    if (stat(path, &status) != 0) return errno == ENOENT;
+    if (store_stat(path, &status) != 0) return errno == ENOENT;
     if (!S_ISREG(status.st_mode) || status.st_size < 0) return false;
     *size = (uint64_t) status.st_size;
     return true;
@@ -472,7 +474,7 @@ static bool save_validator(FileDownloadManager *manager)
     char path[FILE_DOWNLOAD_PATH_LIMIT], temporary[FILE_DOWNLOAD_PATH_LIMIT];
     if (!offline_library_item_path(manager->library, manager->id, ".file.meta", path, sizeof(path))
         || !offline_library_item_path(manager->library, manager->id, ".file.meta.tmp", temporary, sizeof(temporary))) return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return false;
     const OfflineLibraryItem *item = offline_library_find(manager->library, manager->id);
     bool okay = item != NULL && fputs("TFDL03\n", file) >= 0
@@ -667,7 +669,7 @@ static bool headers(void *opaque, const FetchResult *response)
     char path[FILE_DOWNLOAD_PATH_LIMIT], final[FILE_DOWNLOAD_PATH_LIMIT];
     struct stat exists;
     if (!file_download_path(manager->library, manager->id, final, sizeof(final))
-        || stat(final, &exists) == 0 || errno != ENOENT
+        || store_stat(final, &exists) == 0 || errno != ENOENT
         || !offline_library_item_path(manager->library, manager->id, ".file.part", path, sizeof(path))
         || !offline_library_save(manager->library)) {
         snprintf(manager->error, sizeof(manager->error), "Download metadata or destination is unavailable");
@@ -675,7 +677,7 @@ static bool headers(void *opaque, const FetchResult *response)
     }
     /* Truncate a stale partial file before persisting a new validator: a
        validator must never describe bytes of a different entity. */
-    manager->output = fopen(path, manager->offset != 0 ? "ab" : "wb");
+    manager->output = store_open(path, manager->offset != 0 ? "ab" : "wb");
     if (manager->output == NULL) {
         snprintf(manager->error, sizeof(manager->error), "Download file could not be opened on the Memory Stick");
         return false;
@@ -835,7 +837,7 @@ bool file_download_pump(FileDownloadManager *manager)
         struct stat exists;
         okay = offline_library_item_path(manager->library, manager->id, ".file.part", part, sizeof(part))
             && file_download_path(manager->library, manager->id, final, sizeof(final))
-            && stat(final, &exists) != 0 && errno == ENOENT && rename(part, final) == 0;
+            && store_stat(final, &exists) != 0 && errno == ENOENT && store_rename(part, final) == 0;
         if (!okay) snprintf(manager->error, sizeof(manager->error), "File could not be published without overwriting an existing file");
     }
     stop(manager, okay ? OFFLINE_ITEM_READY : OFFLINE_ITEM_PAUSED, NULL);

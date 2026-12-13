@@ -176,6 +176,7 @@ static bool fetch_preconnect_origin(const char *url_or_host, char *output,
 
 bool fetch_preconnect(const char *url_or_host, Budget *budget)
 {
+    if (HOST_HTTP) return false;
     char origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
     if (!fetch_preconnect_origin(url_or_host, origin, sizeof(origin))) {
         return false;

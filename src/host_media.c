@@ -29,7 +29,9 @@
 #include "tilefinch/resources.h"
 #include "tilefinch/url.h"
 #include "tilefinch/user_agent.h"
+#ifdef TILEFINCH_APP_PROVIDER
 #include "tilefinch/youtube_resolver.h"
+#endif
 #include "host_media_timing.h"
 
 #define HOST_MEDIA_NETWORK_UA \
@@ -904,7 +906,8 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
     player->audio_stream_index = -1;
     const char *input = source;
     bool network_input = false;
-    bool youtube_input = false;
+    bool direct_stream = false;
+#ifdef TILEFINCH_APP_PROVIDER
     YoutubeStream youtube = {0};
     if (strstr(source, "youtube.com/") != NULL
         || strstr(source, "youtu.be/") != NULL) {
@@ -919,13 +922,17 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
         }
         input = youtube.media_url;
         network_input = true;
-        youtube_input = true;
+        direct_stream = true;
         player->resolved_itag = youtube.itag;
         player->live = youtube.live_hls;
         player->resolver_bytes = youtube.watch_bytes + youtube.player_bytes;
         snprintf(player->source_kind, sizeof(player->source_kind), "youtube");
         snprintf(player->title, sizeof(player->title), "%s", youtube.title);
-    } else {
+    } else
+#else
+    (void) session;
+#endif
+    {
         TilefinchUrl network_url;
         if (tilefinch_url_parse(source, &network_url)) {
             network_input = true;
@@ -959,17 +966,19 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
                 ? "https,tcp,tls,httpproxy"
                 : "http,tcp,httpproxy", 0);
         av_dict_set(&options, "user_agent", HOST_MEDIA_NETWORK_UA, 0);
-        if (youtube_input)
+#ifdef TILEFINCH_APP_PROVIDER
+        if (direct_stream)
             av_dict_set(
                 &options, "referer", "https://www.youtube.com/", 0);
+#endif
         av_dict_set(
             &options, "max_redirects",
-            youtube_input ? "0" : "3", 0);
+            direct_stream ? "0" : "3", 0);
         av_dict_set(&options, "rw_timeout", "15000000", 0);
     }
     const AVInputFormat *input_format = NULL;
     MediaResponseKind response = MEDIA_RESPONSE_UNKNOWN;
-    if (network_input && !youtube_input) {
+    if (network_input && !direct_stream) {
         response = host_media_probe_response(
             budget, input, error, error_size);
         if (response == MEDIA_RESPONSE_UNAVAILABLE) {
@@ -1006,9 +1015,12 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
             || !tilefinch_url_parse(
                 player->format->url, &effective_url)
             || effective_url.scheme != input_url.scheme
-            || (youtube_input
+#ifdef TILEFINCH_APP_PROVIDER
+            || (direct_stream
                 && !youtube_media_url_supported(
-                    player->format->url)))) {
+                    player->format->url))
+#endif
+            )) {
         media_error(error, error_size,
                     "media redirect left its trusted HTTPS origin class");
         host_media_destroy(player);
@@ -1113,7 +1125,9 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
         host_media_destroy(player);
         return NULL;
     }
-    player->initial_seek_us = youtube_input ? youtube_watch_url_start_time_us(source) : 0;
+#ifdef TILEFINCH_APP_PROVIDER
+    if (direct_stream) player->initial_seek_us = youtube_watch_url_start_time_us(source);
+#endif
     return player;
 }
 

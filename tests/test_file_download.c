@@ -1,6 +1,7 @@
 #include "tilefinch/file_download.h"
+#include "device_view_fixture.h"
 #include "tilefinch/media_http.h"
-#include "tilefinch/psp_offline_store.h"
+#include "offline_store_fixture.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/text_encoding.h"
@@ -73,7 +74,7 @@ static bool trace(const char *directory, size_t total, size_t offset,
 static bool complete(OfflineDownloadManager *manager)
 {
     for (unsigned i = 0; i < 1024 && offline_download_manager_active(manager, NULL); i++)
-        (void) offline_download_manager_pump(manager);
+        (void) offline_download_manager_pump_one(manager);
     CHECK(!offline_download_manager_active(manager, NULL));
     fetch_trace_end();
     return true;
@@ -174,7 +175,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(offline_download_manager_start(&manager, id));
     OfflineDownloadSnapshot snapshot = {0};
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes != 0) break;
     }
@@ -214,7 +215,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"same\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes != 0) break;
     }
@@ -238,7 +239,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"signed\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes != 0) break;
     }
@@ -265,7 +266,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes != 0) break;
     }
@@ -287,7 +288,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -303,7 +304,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -327,7 +328,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -352,7 +353,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -372,7 +373,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -392,7 +393,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 20; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
         if (snapshot.downloaded_bytes) break;
     }
@@ -462,7 +463,7 @@ static bool transfers(const char *directory, const char *corpus)
     CHECK(trace(corpus, 262144, 0, 200, "\"one\"", NULL, true));
     CHECK(offline_download_manager_start(&manager, id));
     CHECK(offline_library_remove(&library, id));
-    (void) offline_download_manager_pump(&manager);
+    (void) offline_download_manager_pump_one(&manager);
     CHECK(!offline_download_manager_active(&manager, NULL));
     fetch_trace_end();
 
@@ -514,7 +515,7 @@ static bool restart_speed(const char *directory, const char *corpus)
     OfflineDownloadSnapshot snapshot = {0};
     /* Keep more than one restarted pump's worth of bytes. */
     for (unsigned i = 0; i < 40 && snapshot.downloaded_bytes < 131072; i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         CHECK(offline_download_manager_snapshot(&manager, id, &snapshot));
     }
     CHECK(snapshot.downloaded_bytes >= 131072 && snapshot.downloaded_bytes < 262144);
@@ -526,7 +527,7 @@ static bool restart_speed(const char *directory, const char *corpus)
     uint32_t fastest = 0;
     for (unsigned i = 0; started && i < 64 && snapshot.downloaded_bytes < 262144; i++) {
         clock_skew_us += 300000u;
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         if (!offline_download_manager_snapshot(&manager, id, &snapshot)
             || !snapshot.active) break;
         if (snapshot.bytes_per_second > fastest) fastest = snapshot.bytes_per_second;
@@ -549,7 +550,8 @@ static bool confirmation(const char *directory, const char *corpus)
     BrowserConfig config; browser_config_init(&config, NULL);
     config.javascript.enabled = false; config.resources.enabled = false;
     char error[256] = {0};
-    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
     CHECK(engine != NULL);
     static const char page[] = "<!doctype html><title>Release</title><a href='" URL "'>Download</a>";
     CHECK(browser_engine_commit_html(engine, "https://downloads.example.test/", page, sizeof(page) - 1, true));
@@ -557,42 +559,76 @@ static bool confirmation(const char *directory, const char *corpus)
     CHECK(controller_focus_next(controller));
     char url[2048]; CHECK(controller_focused_download_url(controller, url, sizeof(url)) && !strcmp(url, URL));
     ControllerAction action; CHECK(controller_activate(controller, &action) && action.prefer_download);
-    PspOfflineStore store; psp_offline_store_init(&store, browser_engine_budget(engine), browser_engine_session(engine), directory);
-    CHECK(psp_offline_store_handle_url(&store, engine, NULL,
+    PspOfflineStore store;
+    CHECK(psp_offline_store_init_view(&store, view, directory));
+    CHECK(!tilefinch_view_open_downloads(view, directory));
+    CHECK(tilefinch_view_download_policy(view, 240, NULL, NULL));
+    CHECK(offline_library_test_worker(view)->maximum_height == 240);
+    CHECK(tilefinch_view_download_policy(view, 360, NULL, NULL));
+    CHECK(!tilefinch_view_destroy(view)); /* Queue must detach before the session. */
+    CHECK(psp_offline_store_handle_url(&store, NULL,
         "https://tilefinch.local/offline/confirm-file", NULL, true) == PSP_OFFLINE_ROUTE_ERROR);
-    CHECK(psp_offline_store_offer_file(&store, engine, URL));
-    CHECK(store.library.count == 0 && !offline_download_manager_active(&store.download, NULL));
+    CHECK(psp_offline_store_offer_file(&store, URL));
+    CHECK(store.library->count == 0 && !tilefinch_view_active_download(view));
     CHECK(psp_offline_store_file_preview(&store) != NULL);
     /* A supervisor scope begun over the sheet (a pending load's pump) shows
        it; declining frees the offer, so the copy lets go of it first. */
     PspUiState live; psp_ui_init(&live);
     const PspUiFileDownloadPreview *sheet = psp_offline_store_file_preview(&store);
+    /* A second attachment must not clear the live queue, its offer or
+       its teardown link to the view. */
+    CHECK(!psp_offline_store_init_view(&store, view, directory));
+    CHECK(!psp_offline_store_attach(&store, view));
+    CHECK(store.view == view && psp_offline_store_file_preview(&store) == sheet);
     psp_ui_show_file_download(&live, sheet);
     view_probe_begin(&store, &live);
     psp_offline_store_discard_file(&store);
     CHECK(view_probe_present(sheet) && view_probe.dropped == 1u);
     view_probe_end(&store);
-    CHECK(psp_offline_store_file_preview(&store) == NULL && store.library.count == 0);
+    CHECK(psp_offline_store_file_preview(&store) == NULL && store.library->count == 0);
     CHECK(!strcmp(navigation_current(browser_engine_navigation(engine))->url, "https://downloads.example.test/"));
-    CHECK(psp_offline_store_offer_file(&store, engine, URL));
+    CHECK(psp_offline_store_offer_file(&store, URL));
     CHECK(trace(corpus, 42, 0, 200, "\"one\"", NULL, true));
     /* Accepting consumes the offer the same way. */
     sheet = psp_offline_store_file_preview(&store);
     psp_ui_show_file_download(&live, sheet);
     view_probe_begin(&store, &live);
-    CHECK(psp_offline_store_accept_file(&store) && store.library.count == 1);
+    CHECK(psp_offline_store_accept_file(&store) && store.library->count == 1);
     CHECK(view_probe_present(sheet) && view_probe.dropped == 1u);
     view_probe_end(&store);
     CHECK(!psp_offline_store_accept_file(&store)); /* Confirmation is consumed. */
-    for (unsigned i = 0; i < 100 && offline_download_manager_active(&store.download, NULL); i++)
-        (void) psp_offline_store_pump(&store);
-    CHECK(store.library.items[0].state == OFFLINE_ITEM_READY);
-    CHECK(exact_file(&store.library, store.library.items[0].id, 42));
+    uint32_t first = tilefinch_view_active_download(view), next = 0;
+    CHECK(first && first == store.library->items[0].id);
+    TilefinchDownloadProgress progress;
+    CHECK(tilefinch_view_download_progress(view, first, &progress));
+    char saved_path[TILEFINCH_DOWNLOAD_PATH];
+    CHECK(!tilefinch_view_download_path(view, first, saved_path, sizeof(saved_path)));
+    CHECK(offline_library_enqueue_youtube(store.library,
+        "https://www.youtube.com/watch?v=TFTEST00012", "Video", &next, error, sizeof(error)));
+    bool ended = false;
+    for (unsigned i = 0; i < 100 && !ended; i++)
+        ended = psp_offline_store_pump(&store);
+    CHECK(ended && store.last_active_id == next && tilefinch_view_active_download(view) == next);
+    CHECK(!tilefinch_view_pause_download(view, first) && tilefinch_view_active_download(view) == next);
+    CHECK(tilefinch_view_pause_download(view, next) && !tilefinch_view_active_download(view));
+    CHECK(!psp_offline_store_pump(&store));
+    CHECK(offline_library_remove(store.library, next));
+    CHECK(store.library->items[0].state == OFFLINE_ITEM_READY);
+    CHECK(tilefinch_view_download_path(view, first, saved_path, sizeof(saved_path)));
+    CHECK(exact_file(store.library, store.library->items[0].id, 42));
     CHECK(!strcmp(navigation_current(browser_engine_navigation(engine))->url, "https://downloads.example.test/"));
     CHECK(browser_engine_controller(engine)->focus_kind == CONTROLLER_FOCUS_LINK);
     fetch_trace_end();
-    CHECK(offline_library_remove(&store.library, store.library.items[0].id));
-    psp_offline_store_destroy(&store); browser_engine_destroy(engine);
+    CHECK(offline_library_remove(store.library, store.library->items[0].id));
+    /* A late confirmation is not consent for a replacement document, even
+       when the new page has the very same URL and download link. */
+    CHECK(psp_offline_store_offer_file(&store, URL));
+    CHECK(browser_engine_commit_html(engine, "https://downloads.example.test/", page, sizeof(page)-1, true));
+    CHECK(!psp_offline_store_accept_file(&store) && !store.library->count
+        && !psp_offline_store_file_preview(&store));
+    psp_offline_store_destroy(&store);
+    CHECK(!tilefinch_view_close_downloads(view));
+    CHECK(!tilefinch_view_start_download(view, 1) && tilefinch_view_destroy(view));
     return true;
 }
 
@@ -608,9 +644,9 @@ static bool remove_active_download(const char *directory, const char *corpus,
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
     CHECK(engine != NULL);
     PspOfflineStore store;
-    psp_offline_store_init(&store, browser_engine_budget(engine),
+    psp_offline_store_init(&store, engine, browser_engine_budget(engine),
                            browser_engine_session(engine), directory);
-    CHECK(offline_library_load(&store.library));
+    CHECK(offline_library_load(store.library));
     uint32_t id = 0;
     YoutubeStream stream = {
         .video_id = "TFTEST00012", .content_length = 262144, .itag = 18,
@@ -618,14 +654,14 @@ static bool remove_active_download(const char *directory, const char *corpus,
     };
     char media_range[2048];
     if (video) {
-        CHECK(offline_library_enqueue_youtube(&store.library,
+        CHECK(offline_library_enqueue_youtube(store.library,
               "https://www.youtube.com/watch?v=TFTEST00012", "Video", &id,
               error, sizeof(error)));
         CHECK(media_http_build_range_url(stream.media_url, 0, 262143,
                                          media_range, sizeof(media_range)));
         trace_url = media_range;
     } else {
-        CHECK(file_download_enqueue(&store.library, URL, NULL, &id, error,
+        CHECK(file_download_enqueue(store.library, URL, NULL, &id, error,
                                      sizeof(error)));
     }
     trace_async_delay = video ? 8u : 0u;
@@ -633,37 +669,37 @@ static bool remove_active_download(const char *directory, const char *corpus,
                 video ? "content-range: bytes 0-262143/262144" : NULL, true));
     trace_async_delay = 0;
     trace_url = URL;
-    CHECK(offline_download_manager_start(&store.download, id));
+    CHECK(offline_download_manager_start(offline_library_test_worker(store.view), id));
     if (video)
-        CHECK(offline_download_manager_adopt_resolved(&store.download, &stream));
+        CHECK(offline_download_manager_adopt_resolved(offline_library_test_worker(store.view), &stream));
     for (unsigned i = 0; i < (video ? 2u : 3u); i++)
         (void) psp_offline_store_pump(&store);
-    CHECK(offline_download_manager_active(&store.download, NULL)
-          && (!video || store.download.request_id != 0));
+    CHECK(offline_download_manager_active(offline_library_test_worker(store.view), NULL)
+          && (!video || offline_library_test_worker(store.view)->request_id != 0));
     char part[512], final[512], receipt[512], url[100];
-    CHECK(offline_library_item_path(&store.library, id,
+    CHECK(offline_library_item_path(store.library, id,
               video ? ".video.part" : ".file.part", part, sizeof(part))
-          && offline_library_item_path(&store.library, id,
+          && offline_library_item_path(store.library, id,
               video ? ".video.identity" : ".file.meta", receipt, sizeof(receipt))
-          && (video ? offline_library_item_path(&store.library, id,
+          && (video ? offline_library_item_path(store.library, id,
                           ".video.mp4", final, sizeof(final))
-                    : file_download_path(&store.library, id, final, sizeof(final)))
+                    : file_download_path(store.library, id, final, sizeof(final)))
           && access(part, F_OK) == 0);
     if (html) {
         snprintf(url, sizeof(url), "https://tilefinch.local/offline/delete?id=%u",
                  (unsigned) id);
-        CHECK(psp_offline_store_handle_url(&store, engine, NULL, url, NULL, false)
+        CHECK(psp_offline_store_handle_url(&store, NULL, url, NULL, false)
               == PSP_OFFLINE_ROUTE_STATE_CHANGED);
     } else {
         CHECK(psp_offline_store_remove_item(&store, id));
     }
     for (unsigned i = 0; i < 20; i++) {
-        if (store.download.scheduler != NULL)
-            offline_download_pump_transfer(store.download.scheduler);
+        if (offline_library_test_worker(store.view)->scheduler != NULL)
+            offline_download_pump_transfer(offline_library_test_worker(store.view)->scheduler);
         (void) psp_offline_store_pump(&store);
     }
-    CHECK(!offline_download_manager_active(&store.download, NULL)
-          && offline_library_find(&store.library, id) == NULL
+    CHECK(!offline_download_manager_active(offline_library_test_worker(store.view), NULL)
+          && offline_library_find(store.library, id) == NULL
           && access(part, F_OK) != 0 && access(final, F_OK) != 0
           && access(receipt, F_OK) != 0);
     fetch_trace_end();
@@ -714,6 +750,47 @@ static bool link_activation(void)
     CHECK(file_download_filename(links[5].url, NULL, name)
           && !strcmp(name, "download.bin"));
     browser_engine_destroy(engine);
+    return true;
+}
+
+static bool startup_download(const char *directory, const char *corpus, bool refuse)
+{
+    BrowserConfig config; browser_config_init(&config, NULL);
+    config.javascript.enabled = false; config.resources.enabled = false;
+    char error[128] = {0};
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
+    PspOfflineStore store;
+    CHECK(engine && psp_offline_store_init_view(&store, view, directory));
+    CHECK(!psp_offline_store_open_startup_download(&store));
+    CHECK(!browser_engine_document_id(engine));
+    trace_url = "https://downloads.example.test/start";
+    CHECK(trace(corpus, 42, 0, 200, "\"one\"",
+        "content-disposition: attachment; filename=package.zip", true));
+    CHECK(browser_engine_begin_navigation_url(engine, trace_url, 1048576, 1000, true));
+    BrowserNavigationJobStatus status = BROWSER_NAVIGATION_JOB_PENDING;
+    for (unsigned i = 0; i < 1000 && status == BROWSER_NAVIGATION_JOB_PENDING; i++)
+        status = browser_engine_pump_navigation(engine, NULL);
+    CHECK(status == BROWSER_NAVIGATION_JOB_CANCELLED);
+    if (refuse) {
+        Budget *budget = browser_engine_budget(engine);
+        budget_inject_failure_after(budget, 0);
+        bool taken = psp_offline_store_take_download_offer(&store);
+        budget_clear_failure_injection(budget);
+        CHECK(!taken && !psp_offline_store_file_preview(&store));
+    }
+    CHECK(psp_offline_store_open_startup_download(&store));
+    const PspUiFileDownloadPreview *preview = psp_offline_store_file_preview(&store);
+    CHECK(preview && !strcmp(preview->name, "package.zip"));
+    CHECK(browser_engine_document_id(engine) && !store.library->count);
+    CHECK(psp_offline_store_accept_file(&store) && store.library->count == 1);
+    CHECK(!psp_offline_store_accept_file(&store) && !psp_offline_store_take_download_offer(&store));
+    for (unsigned i = 0; i < 100 && tilefinch_view_active_download(view); ++i)
+        (void)psp_offline_store_pump(&store);
+    CHECK(offline_library_remove(store.library, store.library->items[0].id));
+    psp_offline_store_destroy(&store);
+    CHECK(tilefinch_view_destroy(view));
+    fetch_trace_end(); trace_url = URL;
     return true;
 }
 
@@ -843,15 +920,15 @@ static bool responsiveness(const char *directory, const char *corpus)
         baseline[i] = tilefinch_platform_monotonic_time_us() - start;
     }
     PspOfflineStore store;
-    psp_offline_store_init(&store, browser_engine_budget(engine), browser_engine_session(engine), directory);
+    psp_offline_store_init(&store, engine, browser_engine_budget(engine), browser_engine_session(engine), directory);
     uint32_t id;
-    CHECK(file_download_enqueue(&store.library, URL, NULL, &id, error, sizeof(error)));
+    CHECK(file_download_enqueue(store.library, URL, NULL, &id, error, sizeof(error)));
     CHECK(trace(corpus, 8u*1024u*1024u, 0, 200, "\"one\"", NULL, true));
-    CHECK(offline_download_manager_start(&store.download, id));
+    CHECK(offline_download_manager_start(offline_library_test_worker(store.view), id));
     static uint16_t before_final[480 * 272];
     bool final_changed = false;
-    for (; count < 1024 && offline_download_manager_active(&store.download, NULL); count++) {
-        uint64_t before = store.library.items[0].downloaded_bytes;
+    for (; count < 1024 && offline_download_manager_active(offline_library_test_worker(store.view), NULL); count++) {
+        uint64_t before = store.library->items[0].downloaded_bytes;
         bool near_end = before >= 8u*1024u*1024u - 32768u;
         size_t pixels = 0;
         if (near_end) {
@@ -862,8 +939,8 @@ static bool responsiveness(const char *directory, const char *corpus)
         uint64_t press = tilefinch_platform_monotonic_time_us();
         (void) psp_offline_store_pump(&store);
         pumps[count] = tilefinch_platform_monotonic_time_us() - press;
-        CHECK(store.library.items[0].downloaded_bytes - before <= 32768);
-        if (store.library.items[0].state == OFFLINE_ITEM_READY) {
+        CHECK(store.library->items[0].downloaded_bytes - before <= 32768);
+        if (store.library->items[0].state == OFFLINE_ITEM_READY) {
             /* A scroll within the catalog must visibly move content. A focus
                index alone is not evidence that a different frame was shown. */
             CHECK(near_end && browser_engine_scroll_by(engine, -71));
@@ -872,20 +949,20 @@ static bool responsiveness(const char *directory, const char *corpus)
         } else (void) browser_engine_scroll_by(engine, count % 4 ? -16 : 32);
         CHECK(browser_engine_render_frame(engine, NULL));
         response[count] = tilefinch_platform_monotonic_time_us() - press;
-        if (store.library.items[0].state == OFFLINE_ITEM_READY) {
+        if (store.library->items[0].state == OFFLINE_ITEM_READY) {
             const uint16_t *frame = browser_engine_framebuffer(engine, &pixels);
             final_changed = frame && memcmp(before_final, frame, sizeof(before_final)) != 0;
         }
     }
-    CHECK(count && !offline_download_manager_active(&store.download, NULL));
-    CHECK(store.library.items[0].state == OFFLINE_ITEM_READY && final_changed);
+    CHECK(count && !offline_download_manager_active(offline_library_test_worker(store.view), NULL));
+    CHECK(store.library->items[0].state == OFFLINE_ITEM_READY && final_changed);
     uint64_t publication_pump = pumps[count-1], publication_frame = response[count-1];
     timing("warm focus-to-frame, idle", baseline, 64);
     timing("download owner pump", pumps, count);
     timing("simulated press before pump -> focus/scroll frame ready", response, count);
     printf("download publication: pump=%lluus press-to-frame=%lluus\n",
         (unsigned long long)publication_pump, (unsigned long long)publication_frame);
-    CHECK(offline_library_remove(&store.library, id));
+    CHECK(offline_library_remove(store.library, id));
     fetch_trace_end(); psp_offline_store_destroy(&store); browser_engine_destroy(engine);
     return true;
 }
@@ -903,7 +980,7 @@ static bool live_download(const char *directory, const char *url, const char *ex
     offline_download_manager_init(&manager, &budget, &session, &library);
     CHECK(offline_download_manager_start(&manager, id));
     for (unsigned i = 0; i < 30000 && offline_download_manager_active(&manager, NULL); i++) {
-        (void) offline_download_manager_pump(&manager);
+        (void) offline_download_manager_pump_one(&manager);
         usleep(1000);
     }
     const OfflineLibraryItem *item = offline_library_find(&library, id);
@@ -956,17 +1033,17 @@ static bool live_source_journey(const char *directory, const char *page_url,
     size_t history = browser_engine_navigation(engine)->history_count;
     lxb_dom_node_t *focused = controller_focused_node(controller);
     PspOfflineStore store;
-    psp_offline_store_init(&store, browser_engine_budget(engine), browser_engine_session(engine), directory);
-    if (action.prefer_download) CHECK(psp_offline_store_offer_file(&store, engine, action.url));
+    psp_offline_store_init(&store, engine, browser_engine_budget(engine), browser_engine_session(engine), directory);
+    if (action.prefer_download) CHECK(psp_offline_store_offer_file(&store, action.url));
     else {
         CHECK(browser_engine_begin_navigation_url(engine, action.url, 1048576, 30000, true));
         BrowserNavigationJobStatus status = BROWSER_NAVIGATION_JOB_PENDING;
         for (unsigned i = 0; i < 30000 && status == BROWSER_NAVIGATION_JOB_PENDING; i++) {
             status = browser_engine_pump_navigation(engine, NULL); usleep(1000);
         }
-        CHECK(status == BROWSER_NAVIGATION_JOB_CANCELLED && psp_offline_store_take_download_offer(&store, engine));
+        CHECK(status == BROWSER_NAVIGATION_JOB_CANCELLED && psp_offline_store_take_download_offer(&store));
     }
-    CHECK(store.library.count == 0 && psp_offline_store_file_preview(&store));
+    CHECK(store.library->count == 0 && psp_offline_store_file_preview(&store));
     psp_offline_store_discard_file(&store);
     CHECK(browser_engine_navigation(engine)->history_count == history && controller_focused_node(controller) == focused);
     psp_offline_store_destroy(&store); browser_engine_destroy(engine);
@@ -1246,7 +1323,7 @@ static bool restart_package(const char *step, const char *root, const char *corp
               && offline_download_manager_start(&manager, id));
         for (unsigned i = 0; i < 64; i++) {
             OfflineDownloadSnapshot s;
-            (void) offline_download_manager_pump(&manager);
+            (void) offline_download_manager_pump_one(&manager);
             CHECK(offline_download_manager_snapshot(&manager,id,&s));
             if (s.active && s.downloaded_bytes >= 65536 && s.downloaded_bytes < total) _exit(0);
         }
@@ -1287,6 +1364,8 @@ int main(int argc, char **argv)
             && remove_active_download(directory, corpus, true, false)
             && remove_active_download(directory, corpus, false, true)
             && link_activation() && extensionless_navigation(corpus)
+            && startup_download(directory, corpus, false)
+            && startup_download(directory, corpus, true)
             && audio_navigation(corpus);
     fetch_trace_end(); clean(directory); clean(corpus);
     return okay ? 0 : 1;

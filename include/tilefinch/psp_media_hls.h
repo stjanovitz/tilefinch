@@ -3,7 +3,7 @@
 
 #include "tilefinch/content_security_policy.h"
 #include "tilefinch/media_hls.h"
-#include "tilefinch/session.h"
+#include "tilefinch/media_access.h"
 
 typedef struct PspMediaHlsContext PspMediaHlsContext;
 
@@ -33,7 +33,7 @@ typedef enum {
 } PspMediaHlsSelectionBound;
 
 PspMediaHlsContext *psp_media_hls_create(
-    Budget *budget, BrowserSession *session,
+    TilefinchMediaAccess *access,
     const char *playlist_url, const char *document_url,
     TilefinchRequestMode mode, TilefinchCredentialsMode credentials,
     PspMediaHlsSelectionBound selection_bound,
@@ -47,7 +47,7 @@ PspMediaHlsContext *psp_media_hls_create(
  * stream; `seekable` sends Range requests and requires 206 answers.
  */
 PspMediaHlsContext *psp_media_hls_create_mp3(
-    Budget *budget, BrowserSession *session,
+    TilefinchMediaAccess *access,
     const char *url, const char *document_url,
     TilefinchRequestMode mode, TilefinchCredentialsMode credentials,
     const TilefinchContentSecurityPolicy *content_security_policy,

@@ -17,7 +17,7 @@ static void usage(const char *program)
             "[--forced-dark] "
             "[--max-download-kb N] "
             "[--stylesheet-count 1..32] "
-            "[--no-external-resources] "
+            "[--no-external-resources] [--manual-images] "
             "[--no-progressive-first-paint] [--relayout-preview-us N] "
             "[--pending-load] [--pending-load-page-downs N] "
             "[--wpt-test-rendered] [--hide-cookie-banners] [--hide-page-ads] "

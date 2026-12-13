@@ -379,9 +379,11 @@
   };
   domShared.scheduleTraversal = callback => {
     if (!deferredTraversal &&
-        schedule(callback, 0, false, EMPTY_TIMER_ARGS, "platform-task")) return;
+        schedule(callback, 0, false, EMPTY_TIMER_ARGS, "platform-task")) return true;
     const queue = deferredTraversal ||= {__proto__:null, head:0, count:0};
-    if (queue.count < 64) queue[(queue.head + queue.count++) % 64] = callback;
+    if (queue.count >= 64) return false;
+    queue[(queue.head + queue.count++) % 64] = callback;
+    return true;
   };
   function retryNavigationTasks() {
     if (deferredScroll &&
@@ -1454,9 +1456,10 @@
         if (
           accepted &&
           !controlState &&
-          !__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(target)
-        )
-          __tilefinchRealmGlobal.__tilefinchLabelDefault(target, true);
+          !__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(target) &&
+          !__tilefinchRealmGlobal.__tilefinchLabelDefault(target, true) &&
+          domShared.navigateLink
+        ) accepted = domShared.navigateLink(target, true);
         return accepted;
       } finally {
         /* A watchdog can interrupt an author handler after the bootstrap has

@@ -63,7 +63,9 @@ typedef enum {
     /* The document or render shell is borrowed by the work this checkpoint
        interrupts: a frontend may present immutable incumbent pixels but
        must not mutate or reenter it. */
-    TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED = 1u << 10
+    TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED = 1u << 10,
+    /* Before claiming a resumable page resource slice. */
+    TILEFINCH_COOPERATE_RESOURCE = 1u << 11
 } TilefinchCooperateBoundary;
 
 typedef struct {
@@ -169,6 +171,8 @@ typedef struct {
 
 bool tilefinch_platform_confirm_draft_loss(void);
 
+void tilefinch_platform_apply_host(TilefinchPlatformServices *services,
+                                   const TilefinchHostServices *host);
 void tilefinch_platform_set_services(const TilefinchPlatformServices *services);
 
 uint64_t tilefinch_platform_wall_time_ns(void);
@@ -204,6 +208,12 @@ bool tilefinch_platform_cooperate_at(const char *phase,
    Brackets nest; the engine's owner thread only. */
 void tilefinch_platform_render_shell_borrow_begin(void);
 void tilefinch_platform_render_shell_borrow_end(void);
+#ifndef __PSP__
+/* True only for two existing, provably distinct directories. */
+bool tilefinch_platform_distinct_directories(const char *left, const char *right);
+void tilefinch_platform_set_wake(void (*wake)(void *), void *context);
+void tilefinch_platform_wake(void);
+#endif
 void tilefinch_platform_log_message(const char *message);
 /* False when no frontend dialog service is installed or it declined. */
 bool tilefinch_platform_page_dialog(const TilefinchPageDialogRequest *request,

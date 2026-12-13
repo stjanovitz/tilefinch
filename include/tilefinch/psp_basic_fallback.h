@@ -1,7 +1,7 @@
 #ifndef TILEFINCH_PSP_BASIC_FALLBACK_H
 #define TILEFINCH_PSP_BASIC_FALLBACK_H
 
-#include "tilefinch/browser_policy.h"
+#include "tilefinch/basic_policy.h"
 
 /* The Basic choices a recovery prompt adds (PSP_UI_FAILURE_* bits):
    "Show Basic view" while the failed page's DOM exists and a Basic tree is

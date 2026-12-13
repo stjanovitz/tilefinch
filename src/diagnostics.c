@@ -1,4 +1,5 @@
 #include "tilefinch/diagnostics.h"
+#include "site_preferences.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -165,6 +166,10 @@ const char *tilefinch_tls_verification_summary(
     if (guidance != NULL) *guidance = recovery;
     if (clock_status != PSP_TIME_OK) return "PSP clock unavailable";
     if (future) return "Certificate not yet valid";
-    return detail != NULL && strstr(detail, "YouTube page fetch failed") != NULL
-        ? "YouTube page fetch failed" : "Secure page fetch failed";
+#ifdef TILEFINCH_APP_PROVIDER
+    if (detail && strstr(detail, provider_fetch_error)) return provider_fetch_error;
+#else
+    (void)detail;
+#endif
+    return "Secure page fetch failed";
 }

@@ -1,4 +1,5 @@
 #include "tilefinch/media_failure_message.h"
+#include "site_preferences.h"
 #include "tilefinch/media_hls.h"
 #include "tilefinch/media_mp4.h"
 
@@ -95,7 +96,11 @@ const char *media_failure_detail_text(MediaFailureDetail detail)
     case MEDIA_FAILURE_DETAIL_CODEC:
         return "No supported codec";
     case MEDIA_FAILURE_DETAIL_SIGN_IN:
-        return "Sign in on YouTube, then retry";
+#ifdef TILEFINCH_APP_PROVIDER
+        return provider_sign_in;
+#else
+        return "Sign in, then retry";
+#endif
     case MEDIA_FAILURE_DETAIL_AGE:
         return "Age-restricted: sign in first";
     case MEDIA_FAILURE_DETAIL_PRIVATE:
@@ -103,7 +108,11 @@ const char *media_failure_detail_text(MediaFailureDetail detail)
     case MEDIA_FAILURE_DETAIL_REGION:
         return "Blocked in your region";
     case MEDIA_FAILURE_DETAIL_REFUSED:
-        return "YouTube refused it. Try later";
+#ifdef TILEFINCH_APP_PROVIDER
+        return provider_refused;
+#else
+        return "Site refused it. Try later";
+#endif
     case MEDIA_FAILURE_DETAIL_TRY_WHEN_LIVE:
         return "Try again when it starts";
     case MEDIA_FAILURE_DETAIL_LIVE:
@@ -315,10 +324,10 @@ MediaResponseKind media_response_kind(
 }
 
 /*
- * The YouTube resolver's playability verdict: "playability: NAME: STATUS
+ * The provider resolver's playability verdict: "playability: NAME: STATUS
  * (reason)" for the last client it asked, or "... client attempts (NAME)"
  * when the watch page itself gave up after them. NAME is
- * youtube_playability_name()'s and is kept as the code.
+ * the provider's and is kept as the code.
  */
 static bool failure_playability(
     const char *failure, MediaFailureKind *kind, MediaFailureDetail *detail,

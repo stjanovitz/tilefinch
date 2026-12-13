@@ -1,6 +1,7 @@
 /* Exercise the real painter, not a duplicate string-length approximation.
    This host-only observer compiles out of both device executables. */
 #include <stdbool.h>
+#include "tilefinch/app_provider.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include "tilefinch/glyph_component.h"
 #include "tilefinch/glyph_component_store.h"
 #include "tilefinch/browser_engine.h"
+#include "tilefinch/psp_link_actions.h"
 #include "tilefinch/youtube_lite.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/file_download.h"
@@ -852,7 +854,7 @@ static bool test_download_language(PspUiState *ui, TilefinchGlyphProvider *provi
     CHECK(file_name_run("a-very-long-", "....mp4", 24, -1, WIDTH));
     ui->collections_delete_confirmation = 0;
     ui->collections = NULL;
-    ui->file_download_preview = NULL;
+    ui->download_preview = NULL;
     ui->zip_install_preview = NULL;
     ui->screen = PSP_UI_SCREEN_PAGE;
     return true;
@@ -918,6 +920,22 @@ static bool test_collections_language(PspUiState *ui, TilefinchGlyphProvider *pr
             fprintf(stderr, "collections tabs: locale=%s shows %zu of %u\n",
                     language_code, shown, (unsigned) PSP_UI_COLLECTION_SECTION_COUNT);
     }
+    PspUiCollectionsView bookmarks = {.section = PSP_UI_COLLECTION_BOOKMARKS, .count = 1};
+    bookmarks.rows[0] = (PspUiCollectionsRow){.title = "Reading", .detail = "example.test"};
+    psp_ui_show_collections(ui, PSP_UI_COLLECTION_BOOKMARKS);
+    ui->overlay_animation_frames = 0;
+    psp_ui_set_collections(ui, &bookmarks);
+    CHECK(paint(ui, provider));
+    CHECK(shown_whole(tilefinch_ui_text("X OPEN   SQUARE EDIT   RIGHT SEARCH   L/R SECTION")));
+    bookmarks.bookmark_mode = PSP_BOOKMARK_FILTERED;
+    CHECK(paint(ui, provider));
+    CHECK(shown_whole(tilefinch_ui_text("Filtered bookmarks"))
+          && shown_whole(tilefinch_ui_text("X OPEN   SQUARE EDIT   RIGHT SEARCH   O CLEAR")));
+    bookmarks.count = 0;
+    bookmarks.empty_message = "NO MATCHES";
+    CHECK(paint(ui, provider));
+    CHECK(shown_whole(tilefinch_ui_text("NO MATCHES"))
+          && shown_whole(tilefinch_ui_text("RIGHT SEARCH   O CLEAR")));
     /* No view yet, and an installed web app awaiting its second press. */
     ui->collections = NULL;
     CHECK(paint(ui, provider));
@@ -1016,7 +1034,47 @@ static bool test_settings_descriptions_language(PspUiState *ui, TilefinchGlyphPr
             fprintf(stderr, "description locale=%s option=%u '%s'\n",
                     language_code, option, description);
         CHECK(run != NULL && !run->truncated);
-        if (id == UI_OPTION_PAGE_ARROW_KEYS) {
+        if (id == UI_OPTION_SEARCH_URL) {
+            char label[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16];
+            snprintf(label, sizeof(label), "%s URL", tilefinch_ui_text("Search"));
+            CHECK(shown_whole(label) && shown_whole(tilefinch_ui_text("Set")));
+            ui->has_search_url = true;
+            CHECK(paint(ui, provider) && shown_whole(label) && shown_whole(tilefinch_ui_text("Edit")));
+            ui->has_search_url = false;
+        } else if (id == UI_OPTION_QUICK_LEFT || id == UI_OPTION_QUICK_RIGHT) {
+            bool right = id == UI_OPTION_QUICK_RIGHT;
+            uint8_t *slot = right ? &ui->quick_right : &ui->quick_left;
+            uint8_t saved = *slot;
+            char label[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 16];
+            snprintf(label, sizeof(label), "%s  %s", right ? "R" : "L", tilefinch_ui_text("Search"));
+            for (*slot = 0; *slot < QUICK_SEARCH_COUNT; (*slot)++) {
+                CHECK(paint(ui, provider) && shown_whole(label)
+                      && shown_whole(tilefinch_ui_text(browser_quick_search_name(*slot))));
+            }
+            *slot = saved;
+        } else if (id == UI_OPTION_IMAGE_MODE) {
+            for (unsigned mode = 0; mode < 2; mode++) {
+                ui->image_mode = mode;
+                CHECK(paint(ui, provider) && translated("Page images")
+                      && shown_whole(tilefinch_ui_text("Page images"))
+                      && shown_whole(tilefinch_ui_text(image_modes[mode])));
+            }
+            ui->image_mode = 0;
+        } else if (id == UI_OPTION_FEED_VIEW) {
+            for (unsigned mode = 0; mode < 3u; mode++) {
+                ui->feed_mode = mode;
+                CHECK(paint(ui, provider) && shown_whole("RSS / Atom")
+                      && translated(feed_modes[mode])
+                      && shown_whole(tilefinch_ui_text(feed_modes[mode])));
+            }
+            ui->feed_mode = 0;
+        } else if (id == UI_OPTION_LINK_HINT) {
+            CHECK(translated("Link hint") && shown_whole(tilefinch_ui_text("Link hint")));
+            for (unsigned enabled = 0; enabled < 2u; enabled++) {
+                ui->link_hint = enabled;
+                CHECK(paint(ui, provider) && shown_whole(tilefinch_ui_text(enabled ? "On" : "Off")));
+            }
+        } else if (id == UI_OPTION_PAGE_ARROW_KEYS) {
             CHECK(translated("Arrow keys") && shown_whole(tilefinch_ui_text("Arrow keys")));
             for (unsigned enabled = 0; enabled < 2u; enabled++) {
                 ui->page_arrow_keys = enabled;
@@ -2134,7 +2192,7 @@ static bool test_remaining_screens(PspUiState *ui, TilefinchGlyphProvider *provi
                  "Photograph every part to keep the full report."}},
             {4, {"Version & system", "Sony PSP release build",
                  "480 x 272  |  333 MHz"}},
-            {5, {"Licences", "Tilefinch is MIT licensed.",
+            {5, {"Licences", "Tilefinch Community License 1.0",
                  "Third-party and font licences are included."}},
         };
         ui->screen = PSP_UI_SCREEN_HELP_DETAIL;
@@ -2233,7 +2291,7 @@ static bool test_remaining_screens(PspUiState *ui, TilefinchGlyphProvider *provi
         ui->screen = PSP_UI_SCREEN_SITE_CONTROLS;
         for (unsigned state = 0; state < 4; state++) {
             ui->site_storage_state = (uint8_t) state;
-            ui->menu_selection = UI_SITE_CONTROLS_ITEM_COUNT - 2u;
+            ui->menu_selection = UI_SITE_CONTROLS_ITEM_COUNT - 4u;
             CHECK(paint(ui, provider)
                   && shown_whole(tilefinch_ui_text(states[state])));
         }
@@ -2245,6 +2303,20 @@ static bool test_remaining_screens(PspUiState *ui, TilefinchGlyphProvider *provi
         ui->content_blocker_mode = CONTENT_BLOCKER_BASIC;
         snprintf(ui->url, sizeof(ui->url), "https://example.test/");
         ui->page_requests_blocked = 1234u;
+        ui->menu_selection = UI_SITE_CONTROLS_ITEM_COUNT - 3u;
+        for (unsigned mode = 0; mode < 4; mode++) {
+            ui->feed_site = mode;
+            CHECK(paint(ui, provider) && shown_whole("RSS / Atom")
+                  && shown_whole(tilefinch_ui_text(feed_modes[mode])));
+        }
+        ui->feed_site = FEED_INHERIT;
+        ui->menu_selection = UI_SITE_CONTROLS_ITEM_COUNT - 2u;
+        for (unsigned mode = 0; mode < 3; mode++) {
+            ui->image_site = mode;
+            CHECK(paint(ui, provider) && shown_whole(tilefinch_ui_text("Page images"))
+                  && shown_whole(tilefinch_ui_text(image_modes[mode])));
+        }
+        ui->image_site = PAGE_IMAGES_INHERIT;
         ui->menu_selection = UI_SITE_CONTROLS_ITEM_COUNT - 1u;
         CHECK(paint(ui, provider)
               && shown_whole(tilefinch_ui_text("Blocked here"))
@@ -2834,11 +2906,11 @@ static bool test_long_host_keeps_its_end(void)
         PspUiFileDownloadPreview download = {.name = "invoice.pdf"};
         snprintf(download.origin, sizeof(download.origin), "https://%s",
                  ui_lookalike_host);
-        ui.file_download_preview = &download;
+        ui.download_preview = &download;
         run_count = 0; run_overflow = false;
         draw_file_download(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0);
         CHECK(host_end_shown("file download"));
-        ui.file_download_preview = NULL;
+        ui.download_preview = NULL;
 
         char origin[256];
         snprintf(origin, sizeof(origin), "https://%s", ui_lookalike_host);
@@ -2910,7 +2982,7 @@ static bool test_long_host_keeps_its_end(void)
         static PspUiState ui;
         psp_ui_init(&ui);
         ui.overlay_animation_frames = 0;
-        BrowserProfileSuggestion suggestion = {
+        TilefinchSettingsSuggestion suggestion = {
             .url = url, .title = titled ? "Sign in" : NULL};
         PspUiTextEntryView entry = {
             .description = "SEARCH OR ADDRESS", .text = "evil",
@@ -4072,6 +4144,19 @@ static bool test_all_languages(void)
             ui.screen = PSP_UI_SCREEN_PAGE;
             ui.chrome_visible = true;
             ui.focus_label_valid = true;
+            ui.browser_ui_scale = 1;
+            strcpy(ui.focus_label, "Read");
+            ui.focus_link_actions = ui.link_hint = true;
+            CHECK(paint(&ui, provider) && shown_whole("Read")
+                  && shown_whole(tilefinch_ui_text("Hold X for options")));
+            ui.link_hint = false;
+            CHECK(paint(&ui, provider) && shown_whole("Read")
+                  && !shown_whole(tilefinch_ui_text("Hold X for options")));
+            ui.link_hint = true;
+            ui.browser_ui_scale = 2;
+            strcpy(ui.focus_label, "A lengthy title that needs the whole available bottom bar");
+            CHECK(paint(&ui, provider) && !shown_whole(tilefinch_ui_text("Hold X for options")));
+            ui.focus_link_actions = false;
             static const char *const action_names[] = {
                 "Like", "Unlike", "Watch Later", "Remove from Watch Later",
                 "Subscribe", "Unsubscribe", "Save to playlist"
@@ -4240,6 +4325,8 @@ static bool test_all_languages(void)
             PspUiTabsView tabs = {.count = 2};
             ui.tabs = &tabs;
             CHECK(paint(&ui, provider));
+            tabs.queued_mask = 2;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("New")));
             ui.tabs = NULL;
             ui.screen = PSP_UI_SCREEN_VIDEO_LANGUAGE_OPTIONS;
             for (unsigned audio = 0; audio < BROWSER_VIDEO_LANGUAGE_COUNT; audio++) {
@@ -4256,6 +4343,117 @@ static bool test_all_languages(void)
             }
             ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
             CHECK(paint(&ui, provider));
+            ui.menu_selection = 9;
+            CHECK(paint(&ui, provider));
+            CHECK(shown_whole(tilefinch_ui_text("Share & links")));
+            PageOutline *sections = calloc(1, sizeof(*sections) + 33 * sizeof(PageHeading));
+            CHECK(sections);
+            sections->count = 33;
+            sections->partial = true;
+            for (unsigned at = 0; at < sections->count; at++) {
+                sections->rows[at].level = at % 6 + 1;
+                strcpy(sections->rows[at].text, "Chapter");
+            }
+            PageToolsView tools = {.outline = sections, .history = sections};
+            ui.page_tools = &tools;
+            ui.outline_checked = ui.images_manual = true;
+            ui.resume_percent = 96;
+            ui.menu_selection = (uint8_t)(psp_ui_page_tools_count(&ui) - 1);
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Load images"))
+                  && shown_whole(tilefinch_ui_text("Page outline")));
+            CHECK(shown_whole(tilefinch_ui_text("Back / Forward"))
+                  && shown_whole(tilefinch_ui_text("Resume reading")) && shown_whole("96%"));
+            ui.resume_percent = 0;
+            ui.history_open = true;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Back / Forward")));
+            ui.history_open = false;
+            ui.outline_open = true;
+            ui.outline_selection = 32;
+            CHECK(paint(&ui, provider) && shown_whole("33/33+")
+                  && shown_whole(tilefinch_ui_text("Page outline")));
+            ui.outline_checked = ui.outline_open = ui.images_manual = false;
+            ui.page_tools = NULL;
+            free(sections);
+            ui.screen = PSP_UI_SCREEN_SHARE;
+            ui.menu_selection = 0;
+            CHECK(paint(&ui, provider));
+            CHECK(shown_whole(tilefinch_ui_text("Page QR"))
+                  && shown_whole(tilefinch_ui_text("Focused link QR"))
+                  && shown_whole(tilefinch_ui_text("Open link in new tab"))
+                  && shown_whole(tilefinch_ui_text("Bookmark link"))
+                  && shown_whole(tilefinch_ui_text("Copy link"))
+                  && shown_whole(tilefinch_ui_text("Select text"))
+                  && shown_whole(tilefinch_ui_text("Paste in address bar")));
+            TilefinchSelection selection = {.text = "Selected words"};
+            ui.screen = PSP_UI_SCREEN_SELECT_TEXT;
+            ui.selection = &selection;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("X Start   □ More"))
+                  && shown_whole(tilefinch_ui_text("Left/right: word   Up/down: line   L/R: letter")));
+            selection.extending = true;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("X Copy   □ More")));
+            selection.limit = true;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Selection too long")));
+            PspContextMenu context;
+            ui.screen = PSP_UI_SCREEN_CONTEXT;
+            ui.context_menu = &context;
+            for (int kind = 0; kind < 3; kind++) {
+                const char *url = "https://www.reader.example/path/to/this/article";
+                if (!kind) psp_context_link(&context, url,
+                    tilefinch_address_actions(TILEFINCH_LINK, url), true);
+                else if (kind == 1) psp_context_selection(&context, url);
+                else psp_context_field(&context, true);
+                CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text(context.title)));
+                if (kind == 1) {
+                    CHECK(context.preview == url);
+                    CHECK(shown_whole(tilefinch_ui_text("Open address")));
+                    psp_context_selection(&context, "Selected words");
+                    CHECK(paint(&ui, provider) && shown_whole("Selected words"));
+                    char passage[513];
+                    memset(passage, 'a', sizeof(passage)-1);
+                    passage[sizeof(passage)-1] = 0;
+                    psp_context_selection(&context, passage);
+                    CHECK(paint(&ui, provider) && !shown_whole(passage)
+                          && shown_whole(tilefinch_ui_text("Search the web")));
+                } else CHECK(!context.preview);
+                for (unsigned j = 0; j < context.count; j++)
+                    CHECK(shown_whole(tilefinch_ui_text(context.labels[j])));
+            }
+            static const uint8_t modules[(21 * 21 + 7) / 8] = {0};
+            PspUiShareQr share = {
+                .module_count = 21, .modules = modules, .host = "reader.example"
+            };
+            ui.screen = PSP_UI_SCREEN_SHARE_QR;
+            ui.share_qr = &share;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Page QR")));
+            share.link = true;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Focused link QR")));
+            ui.share_qr = NULL;
+            PspImagePanel photo = {.count=64, .index=63, .actions=0xff, .menu=true};
+            CHECK(psp_image_view_init(&photo.view, 1920, 1080));
+            ui.screen = PSP_UI_SCREEN_IMAGE;
+            ui.image_panel = &photo;
+            CHECK(paint(&ui, provider));
+            CHECK(shown_whole(tilefinch_ui_text("View image"))
+                  && shown_whole(tilefinch_ui_text("Save image"))
+                  && shown_whole(tilefinch_ui_text("Open image in new tab"))
+                  && shown_whole(tilefinch_ui_text("Copy image address"))
+                  && shown_whole(tilefinch_ui_text("Image QR"))
+                  && shown_whole(tilefinch_ui_text("Image info")));
+            photo.qr = &share;
+            CHECK(paint(&ui, provider) && shown_whole(tilefinch_ui_text("Image QR")));
+            photo.qr = NULL;
+            static const uint8_t photo_pixel[4] = {0,0,0,255};
+            photo.rgba = photo_pixel;
+            photo.width = photo.height = 1;
+            photo.menu = false;
+            photo.viewing = true;
+            CHECK(paint(&ui, provider));
+            char hint[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 1u];
+            CHECK(shown_whole(media_triangle_hint(tilefinch_ui_text(
+                  "X FIT/1:1  □ WIDTH  TRI OPTIONS  O BACK"), hint))
+                  && shown_whole(tilefinch_ui_text("UP/DOWN ZOOM  STICK PAN  SELECT ROTATE")));
+            ui.image_panel = NULL;
+            ui.menu_selection = PSP_UI_MENU_ITEM_COUNT - 1u;
             ui.screen = PSP_UI_SCREEN_SITE_CONTROLS;
             CHECK(paint(&ui, provider));
             ui.screen = PSP_UI_SCREEN_HELP;

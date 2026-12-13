@@ -39,7 +39,7 @@ bool psp_app_frame_pump_admit(PspApp *app, FramePumpId id,
     REFUSE_IF(FRAME_FACT_MEDIA_VISIBLE, browser->media.ui.visible);
     REFUSE_IF(FRAME_FACT_MEDIA_PLAYBACK, browser->media.playback != NULL);
     REFUSE_IF(FRAME_FACT_NAVIGATION_PENDING,
-              browser_engine_navigation_pending(browser->engine));
+              tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING));
     REFUSE_IF(FRAME_FACT_MEDIA_OPEN,
               psp_media_open_work_pending(&browser->media));
     REFUSE_IF(FRAME_FACT_MEDIA_DECODE,
@@ -64,15 +64,13 @@ bool psp_app_frame_pump_admit(PspApp *app, FramePumpId id,
     YIELD_IF_ACTIVE(FRAME_PUMP_SCREENSHOT,
                     app->interactive->screenshot.writer.status
                         == SCREENSHOT_PNG_PENDING);
-    uint32_t active_download = 0;
     YIELD_IF_ACTIVE(FRAME_PUMP_OFFLINE_DOWNLOAD,
-                    offline_download_manager_active(
-                        &browser->offline_store.download, &active_download));
+                    tilefinch_view_active_download(browser->view));
     YIELD_IF_ACTIVE(FRAME_PUMP_SITE_RESTORE_STORAGE,
                     app->interactive->site_data_restore.phase
                         == PSP_SITE_DATA_RESTORE_LOCAL_STORAGE);
     YIELD_IF_ACTIVE(FRAME_PUMP_BASELINE_FONTS,
-                    !browser_engine_baseline_fonts_ready(browser->engine));
+                    !tilefinch_view_prepare_fonts(browser->view, TILEFINCH_FONT_READY, NULL));
     YIELD_IF_ACTIVE(FRAME_PUMP_TRANSPORT_PREPARE,
                     app->interactive->transport_prepare_pending);
     return frame_pumps_admit(pumps, id, 0, 0);

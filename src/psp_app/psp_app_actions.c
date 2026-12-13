@@ -3,21 +3,23 @@
  * supplies values sampled for the current loop iteration.
  */
 #include "psp_app_internal.h"
+#include "tilefinch/embed.h"
+#include "tilefinch/psp_image_view.h"
+#include "tilefinch/ui_language.h"
 /* Page tools -> Basic view, and the recovery prompt's "Show Basic view"
    (require_enable: never toggles an active Basic view off). */
 __attribute__((noinline))
 static void psp_app_toggle_basic_view(
     PspApp *app, PspAppFrameState *frame, bool require_enable)
 {
-    BrowserEngine *engine = app->browser->engine;
     if (require_enable && app->process->presentation.ui.basic_mode) {
         psp_ui_show_status(
             &app->process->presentation.ui, "BASIC VIEW ON", 180);
         return;
     }
-    char basic_buffer[NAVIGATION_URL_LIMIT];
-    const char *basic_url = psp_app_current_url(
-        engine, basic_buffer, sizeof(basic_buffer));
+    char basic_buffer[TILEFINCH_URL_CAPACITY];
+    const char *basic_url = tilefinch_view_current_url(
+        app->browser->view, basic_buffer, sizeof(basic_buffer));
     if (app->process->presentation.ui.reader_mode) {
         psp_ui_show_status(
             &app->process->presentation.ui,
@@ -27,25 +29,16 @@ static void psp_app_toggle_basic_view(
     bool old_mode = app->process->presentation.ui.basic_mode;
     bool enable = !old_mode;
     ReaderDocumentAnalysis basic_analysis = {0};
-    if (enable && !browser_engine_prepare_basic_view(
-            engine, &basic_analysis)) {
+    if (!psp_app_set_basic_view(app, basic_url, enable,
+                                frame == NULL ? NULL : &frame->page_dirty, &basic_analysis)) {
         psp_ui_show_status(
             &app->process->presentation.ui,
-            basic_analysis.prepared
-                && basic_analysis.kind != READER_PAGE_BASIC
+            !enable ? "BASIC VIEW COULD NOT CLOSE"
+                : basic_analysis.prepared && basic_analysis.kind != READER_PAGE_BASIC
                 ? "RELOAD PAGE TO SWITCH EXTRACTED VIEWS"
                 : basic_analysis.scripts_stopped
                 ? "BASIC VIEW UNAVAILABLE\nPAGE SCRIPTS STOPPED"
                 : "BASIC VIEW UNAVAILABLE",
-            240);
-        return;
-    }
-    if (!psp_app_set_basic_view(app, basic_url, enable,
-                                frame == NULL ? NULL : &frame->page_dirty)) {
-        psp_ui_show_status(
-            &app->process->presentation.ui,
-            enable ? "BASIC VIEW UNAVAILABLE"
-                   : "BASIC VIEW COULD NOT CLOSE",
             240);
         return;
     }
@@ -66,11 +59,10 @@ static void psp_app_dispatch_heavy_action(
 void psp_app_offer_file(PspApp *app, PspAppFrameState *frame,
                         const char *url, const char *failure_status)
 {
-    BrowserEngine *engine = app->browser->engine;
     bool shown = url != NULL && psp_offline_store_offer_file(
-        &app->browser->offline_store, engine, url);
-    (void) psp_engine_views_refresh(app->views, engine);
-    psp_sync_ui(&app->process->presentation.ui, engine, app->browser->profile);
+        &app->browser->offline_store, url);
+    (void) psp_engine_views_refresh(app->views, app->browser->view);
+    psp_sync_ui(&app->process->presentation.ui, app->browser->view, app->browser->profile);
     if (shown) psp_ui_show_file_download(&app->process->presentation.ui,
         psp_offline_store_file_preview(&app->browser->offline_store));
     else psp_ui_show_status(&app->process->presentation.ui, failure_status, 180);
@@ -117,7 +109,7 @@ static void psp_app_finish_focus_action(
     bool single_composition = frame->canvas_live;
     if (single_composition && frame->runtime_deferred) return;
     if (psp_navigation_cooperate_page_input_pending()) {
-        (void) psp_engine_views_refresh(app->views, app->browser->engine);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
         frame->defer_runtime = true;
         return;
     }
@@ -127,27 +119,25 @@ static void psp_app_finish_focus_action(
     bool supervise_paint = !single_composition
         && !psp_navigation_cooperate_active()
         && !app->process->presentation.ui.page_gamepad_capture
-        && psp_engine_views_refresh(app->views, app->browser->engine)
+        && psp_engine_views_refresh(app->views, app->browser->view)
         && app->views->frame != NULL;
     if (supervise_paint)
         psp_runtime_cooperate_begin(&app->process->presentation.ui,
             app->views->frame, &app->interactive->toolbar_input);
-    BrowserRenderJobStatus rendered = browser_engine_render_frame_bounded_cancelable(
-        app->browser->engine, PSP_RENDER_JOB_BUDGET_US,
-        single_composition ? 4u : 0u,
-        supervise_paint ? psp_navigation_cancellation() : NULL);
+    TilefinchPaint rendered = tilefinch_view_paint_input(
+        app->browser->view, single_composition,
+        supervise_paint ? psp_navigation_cancellation() : NULL, NULL);
     uint32_t observed_buttons = 0;
     if (supervise_paint && psp_runtime_cooperate_end(&observed_buttons))
         app->interactive->previous_buttons = psp_ui_buttons(observed_buttons);
-    if (rendered == BROWSER_RENDER_JOB_PENDING && !single_composition
+    if (rendered == TILEFINCH_PAINT_PENDING && !single_composition
         && !psp_navigation_cooperate_page_input_pending()
-        && browser_engine_render_placeholder_frame(app->browser->engine, NULL)
-        && psp_engine_views_refresh(app->views, app->browser->engine)) {
+        && tilefinch_view_compose_resident(app->browser->view, NULL, NULL)
+        && psp_engine_views_refresh(app->views, app->browser->view)) {
         /* The cache-only pass never waits on the first cold tile. Show the
            selected position/indicator from resident pixels now; the job owns
            all unfinished tiles and keeps running ahead of optional work. */
-        psp_sync_ui(&app->process->presentation.ui, app->browser->engine,
-                    app->browser->profile);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, app->browser->profile);
         if (psp_present_internal(app->views->frame,
                                 &app->process->presentation.ui, true)) {
             frame->focus_partial_presented = true;
@@ -161,11 +151,9 @@ static void psp_app_finish_focus_action(
 #endif
         }
     }
-    if (rendered != BROWSER_RENDER_JOB_COMPLETE
-        || !psp_engine_views_refresh(app->views, app->browser->engine)) return;
-    psp_sync_ui(
-        &app->process->presentation.ui, app->browser->engine,
-        app->browser->profile);
+    if (rendered != TILEFINCH_PAINT_READY
+        || !psp_engine_views_refresh(app->views, app->browser->view)) return;
+    psp_sync_ui(&app->process->presentation.ui, app->browser->view, app->browser->profile);
     bool shown = psp_present_internal(
         app->views->frame, &app->process->presentation.ui, true);
     if (!shown) return;
@@ -183,11 +171,10 @@ __attribute__((noinline))
 static void psp_app_dispatch_focus_action(
     PspApp *app, PspAppFrameState *frame, PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Arm before the pre-author native focus presentation, not only after
        the potentially expensive event/layout dispatch has returned. */
-    psp_focus_feedback_begin(engine, (int) intent->action,
+    psp_focus_feedback_begin(app->browser->view, (int) intent->action,
         frame->replayed_press_us != 0 ? frame->replayed_press_us : frame->ui_sample_us);
 #endif
     bool supervise = !psp_navigation_cooperate_active()
@@ -196,29 +183,31 @@ static void psp_app_dispatch_focus_action(
     if (supervise) {
         psp_runtime_cooperate_begin(&app->process->presentation.ui,
             app->views->frame, &app->interactive->toolbar_input);
-        psp_runtime_cooperate_serve_page_scroll(engine);
+        psp_runtime_cooperate_serve_page_scroll(app->browser->view);
     }
     bool changed = false;
     switch (intent->action) {
         case PSP_UI_ACTION_FOCUS_PREVIOUS:
         case PSP_UI_ACTION_FOCUS_NEXT:
-            changed = browser_engine_focus_move(
-                engine, intent->action == PSP_UI_ACTION_FOCUS_NEXT);
+            changed = tilefinch_view_dispatch_input(app->browser->view, &(TilefinchPageInput){
+                .kind = intent->action == PSP_UI_ACTION_FOCUS_NEXT
+                    ? TILEFINCH_INPUT_NEXT : TILEFINCH_INPUT_PREVIOUS}, NULL, NULL);
             break;
         case PSP_UI_ACTION_FOCUS_AT:
-            changed = browser_engine_focus_at(
-                engine, intent->pointer_x, intent->pointer_y);
+            changed = tilefinch_view_dispatch_input(app->browser->view, &(TilefinchPageInput){
+                .kind = TILEFINCH_INPUT_FOCUS_AT,
+                .x = intent->pointer_x, .y = intent->pointer_y}, NULL, NULL);
             break;
         default: {
-            ControllerFocusDirection direction = CONTROLLER_FOCUS_DOWN;
+            TilefinchDirection direction = TILEFINCH_DOWN;
             if (intent->action == PSP_UI_ACTION_FOCUS_UP)
-                direction = CONTROLLER_FOCUS_UP;
+                direction = TILEFINCH_UP;
             else if (intent->action == PSP_UI_ACTION_FOCUS_LEFT)
-                direction = CONTROLLER_FOCUS_LEFT;
+                direction = TILEFINCH_LEFT;
             else if (intent->action == PSP_UI_ACTION_FOCUS_RIGHT)
-                direction = CONTROLLER_FOCUS_RIGHT;
+                direction = TILEFINCH_RIGHT;
             changed = psp_ui_dispatch_directional_input(
-                engine, &app->process->presentation.ui, direction);
+                app->browser->view, &app->process->presentation.ui, direction);
             break;
         }
     }
@@ -286,7 +275,7 @@ static void psp_app_build_diagnostic_qr(
         };
     }
     if (signin_only) {
-        paths_valid = browser_engine_youtube_signin_report(app->browser->engine,
+        paths_valid = tilefinch_view_login_report(app->browser->view,
             paths->signin_report, sizeof(paths->signin_report));
         paths->sources[0] = (TilefinchDiagnosticSource) {
             .name = "tilefinch-youtube-signin.txt", .memory = paths->signin_report,
@@ -388,17 +377,44 @@ static void psp_app_step_diagnostic_part(
     frame->page_dirty = true;
 }
 
-/*
- * History is allowed to name generated/native pages which deliberately have
- * no network server.  Rebuild those pages after moving the history cursor;
- * if rebuilding fails, put the cursor back so Back/Forward remains
- * transactional.  Returning true means the target was internal and has
- * been handled (successfully or with a local error), so the caller must not
- * let it fall through to curl.
- */
+typedef struct {
+    PspApp *app;
+    const PspLocalRoute *route;
+    PspLocalOpen open;
+    PspOfflineRouteResult offline;
+} PspHistoryOpen;
+
+static bool psp_reopen_local(const char *url,
+                             const char *title, void *context)
+{
+    PspHistoryOpen *request = context;
+    PspApp *app = request->app;
+    TilefinchSettings *profile = app->browser->profile;
+    if (request->open == PSP_LOCAL_OPEN_OFFLINE) {
+        request->offline = psp_offline_store_handle_url(
+            &app->browser->offline_store, profile, url, title, false);
+        return request->offline == PSP_OFFLINE_ROUTE_PAGE;
+    }
+    if (request->open == PSP_LOCAL_OPEN_NATIVE_HOME) {
+        psp_show_native_home(app);
+        return true;
+    }
+    if (request->open == PSP_LOCAL_OPEN_COLLECTIONS) {
+        psp_open_native_collections(app, request->route->section, true);
+        return true;
+    }
+    bool opened = request->open == PSP_LOCAL_OPEN_SCREENSHOTS
+        ? psp_open_screenshot_list(app->browser, app->process->install_paths.data_dir, false)
+        : psp_profile_open_page_history(app->browser, &app->process->presentation.ui,
+                                         profile, request->route->profile_page, false);
+    if (opened) psp_ui_leave_native_surface(&app->process->presentation.ui);
+    return opened;
+}
+
+/* Local history is handled here even on failure; never send it to curl. */
 static bool psp_history_open_internal(
-    PspApp *app, PspAppFrameState *frame, bool forward,
-    const PspLocalRoute *route, PspLocalOpen open)
+    PspApp *app, PspAppFrameState *frame, int delta,
+    const char *url, const PspLocalRoute *route, PspLocalOpen open)
 {
     if (app == NULL || frame == NULL || route == NULL
         || open == PSP_LOCAL_OPEN_WEB || open == PSP_LOCAL_OPEN_OFFLINE)
@@ -407,53 +423,28 @@ static bool psp_history_open_internal(
         psp_ui_show_status(&app->process->presentation.ui, "LOCAL PAGE UNAVAILABLE", 180);
         return true;
     }
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     bool home = open == PSP_LOCAL_OPEN_NATIVE_HOME;
-    bool screenshots = open == PSP_LOCAL_OPEN_SCREENSHOTS;
     bool collections = open == PSP_LOCAL_OPEN_COLLECTIONS;
-    PspUiCollectionSection collection = route->section;
-    PspProfilePageKind profile_page = route->profile_page;
-
-    /* The caller already classified history_url; only the scroll is needed,
-       which keeps the URL copy off this page-loading stack. */
-    int restored_scroll = 0;
-    unsigned before_draft = psp_draft_stays();
-    if (!browser_engine_history_step(
-            engine, forward, NULL, &restored_scroll)) {
-        psp_ui_show_status(&app->process->presentation.ui,
-            psp_draft_stays() != before_draft ? "CANCELLED" : "HISTORY COULD NOT OPEN", 180);
-        return true;
-    }
-    bool opened = true;
-    if (home) {
-        psp_show_native_home(app);
-    } else if (collections) {
-        psp_open_native_collections(app, collection, true);
-    } else if (screenshots) {
-        opened = psp_open_screenshot_list(
-            engine, app->process->install_paths.data_dir, false);
-        if (opened) psp_ui_leave_native_surface(&app->process->presentation.ui);
-    } else {
-        opened = psp_profile_open_page_history(
-            engine, &app->process->presentation.ui, profile, profile_page, false);
-        if (opened) psp_ui_leave_native_surface(&app->process->presentation.ui);
-    }
-
+    PspHistoryOpen request = {.app = app, .route = route, .open = open};
+    TilefinchLocalResult result = tilefinch_view_reopen_history(
+        app->browser->view, delta, url, !home && !collections, psp_reopen_local, &request);
+    bool opened = result == TILEFINCH_HISTORY_OPENED;
     if (!opened) {
-        (void) browser_engine_history_step_rollback(engine, forward);
-        psp_ui_show_status(&app->process->presentation.ui, "LOCAL PAGE UNAVAILABLE", 180);
-    } else if (!home && !collections) {
-        (void) browser_engine_history_restore_scroll(engine, restored_scroll);
+        psp_ui_show_status(&app->process->presentation.ui,
+            result == TILEFINCH_HISTORY_DECLINED ? "CANCELLED"
+            : result == TILEFINCH_HISTORY_UNAVAILABLE ? "HISTORY COULD NOT OPEN"
+            : "LOCAL PAGE UNAVAILABLE", 180);
+        if (result != TILEFINCH_HISTORY_OPEN_FAILED) return true;
     }
-    (void) psp_engine_views_refresh(app->views, engine);
-    psp_sync_ui(&app->process->presentation.ui, engine, profile);
+    (void) psp_engine_views_refresh(app->views, app->browser->view);
+    psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
     /* Native HOME/COLLECTIONS deliberately sit above the resident engine
        page.  Capturing that engine page here would pair its screenshot
        document with the history cursor we just moved to a native URL. */
-    if (opened && tabs != NULL && !home && !collections)
-        (void) browser_tabs_capture_active(tabs, app->views->navigation);
+    if (opened && tilefinch_view_tab_list(tabs).count && !home && !collections)
+        (void) tilefinch_view_capture_tab(app->browser->view);
     psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
     frame->page_dirty = opened || frame->page_dirty;
     return true;
@@ -465,14 +456,14 @@ static void psp_app_dispatch_find_step(
     PspApp *app, PspAppFrameState *frame, PspUiAction action)
 {
     if (action == PSP_UI_ACTION_FIND_CLOSE) {
-        browser_engine_find_clear(app->browser->engine);
+        (void)tilefinch_view_find(app->browser->view, "", 0, &(TilefinchFindResult){0});
         psp_ui_clear_find(&app->process->presentation.ui);
         frame->page_dirty = true;
         return;
     }
-    BrowserFindSnapshot result = {0};
+    TilefinchFindResult result = {0};
     int direction = action == PSP_UI_ACTION_FIND_PREVIOUS ? -1 : 1;
-    if (browser_engine_find_move(app->browser->engine, direction, &result)) {
+    if (tilefinch_view_find(app->browser->view, NULL, direction, &result)) {
         psp_find_view_update(&app->process->presentation.find_view, &result);
         psp_ui_set_find(&app->process->presentation.ui, &app->process->presentation.find_view);
         frame->page_dirty = true;
@@ -565,29 +556,29 @@ void psp_app_dispatch_action(
                 return;
         }
     }
-    if (browser_engine_navigation_pending(app->browser->engine)) {
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) {
         /* D-pad focus moves over the loading page's preview (the engine
            presents the focus ring); the incumbent page is not on screen. */
-        ControllerFocusDirection direction;
+        TilefinchDirection direction;
         switch (intent->action) {
             case PSP_UI_ACTION_FOCUS_PREVIOUS:
             case PSP_UI_ACTION_FOCUS_LEFT:
-                direction = CONTROLLER_FOCUS_LEFT; break;
+                direction = TILEFINCH_LEFT; break;
             case PSP_UI_ACTION_FOCUS_NEXT:
             case PSP_UI_ACTION_FOCUS_RIGHT:
-                direction = CONTROLLER_FOCUS_RIGHT; break;
+                direction = TILEFINCH_RIGHT; break;
             case PSP_UI_ACTION_FOCUS_UP:
-                direction = CONTROLLER_FOCUS_UP; break;
+                direction = TILEFINCH_UP; break;
             case PSP_UI_ACTION_FOCUS_DOWN:
-                direction = CONTROLLER_FOCUS_DOWN; break;
+                direction = TILEFINCH_DOWN; break;
             case PSP_UI_ACTION_FOCUS_AT:
                 return;
             default:
-                direction = (ControllerFocusDirection) -1; break;
+                direction = (TilefinchDirection) -1; break;
         }
         if ((int) direction >= 0) {
-            (void) browser_engine_provisional_focus_direction(
-                app->browser->engine, direction);
+            (void) tilefinch_view_preview_focus(
+                app->browser->view, direction);
             return;
         }
     }
@@ -606,17 +597,17 @@ void psp_app_dispatch_action(
             int direction =
                 intent->action == PSP_UI_ACTION_PAGE_DOWN ? 1 : -1;
             if (!psp_request_provisional_scroll(
-                    app->browser->engine, &app->process->presentation.ui,
+                    app->browser->view, &app->process->presentation.ui,
                     direction, true)) {
                 /* At the page's edge nothing moves: no redraw. */
                 bool changed = false;
-                bool scrolled = browser_engine_scroll(
-                    app->browser->engine, BROWSER_SCROLL_PAGE, direction,
+                bool scrolled = tilefinch_view_request_scroll(
+                    app->browser->view, TILEFINCH_SCROLL_PAGE, direction,
                     &changed);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
                 if (scrolled)
                     psp_scroll_feedback_press(
-                        app->browser->engine, (int) intent->action,
+                        app->browser->view, (int) intent->action,
                         frame->replayed_press_us != 0
                             ? frame->replayed_press_us
                             : frame->ui_sample_us,
@@ -635,8 +626,8 @@ void psp_app_dispatch_action(
         case PSP_UI_ACTION_SCROLL_TOP:
         case PSP_UI_ACTION_SCROLL_BOTTOM: {
             bool changed = false;
-            (void) browser_engine_scroll(
-                app->browser->engine, BROWSER_SCROLL_EDGE,
+            (void) tilefinch_view_request_scroll(
+                app->browser->view, TILEFINCH_SCROLL_EDGE,
                 intent->action == PSP_UI_ACTION_SCROLL_BOTTOM, &changed);
             frame->page_dirty = changed || frame->page_dirty;
             return;
@@ -665,55 +656,57 @@ __attribute__((noinline))
 static void psp_app_history_step(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent, const uint16_t *engine_frame, bool recovery_return)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     if (intent->action == PSP_UI_ACTION_BACK
         && psp_captive_portal_cancel(app, frame)) return;
-    bool forward = intent->action == PSP_UI_ACTION_FORWARD;
-    char history_buffer[NAVIGATION_URL_LIMIT];
-    const char *history_url = browser_engine_history_peek(
-            engine, forward, history_buffer, sizeof(history_buffer))
-        ? history_buffer : NULL;
+    bool pick = intent->action == PSP_UI_ACTION_PICK_HISTORY;
+    int delta = intent->action == PSP_UI_ACTION_FORWARD ? 1 : -1;
+    if (!pick && delta < 0 && tilefinch_view_jump_back(app->browser->view)) {
+        frame->page_dirty = true;
+        (void)psp_engine_views_refresh(app->views, app->browser->view);
+        return;
+    }
+    char history_buffer[TILEFINCH_URL_CAPACITY];
+    if (pick) {
+        delta = tilefinch_view_pick_history(app->browser->view, intent->list_index,
+                                            history_buffer, sizeof(history_buffer));
+        if (!delta) {
+            psp_ui_show_status(&app->process->presentation.ui, "HISTORY COULD NOT OPEN", 180);
+            return;
+        }
+    }
+    bool forward = delta > 0;
+    const char *history_url = pick || tilefinch_view_history_target(
+            app->browser->view, forward, history_buffer, sizeof(history_buffer)) ? history_buffer : NULL;
     PspLocalRoute history_route =
         psp_local_route_classify(history_url);
     PspLocalOpen history_open = psp_local_route_open(
         &history_route, PSP_ROUTE_ORIGIN_HISTORY);
     if (psp_history_open_internal(
-            app, frame, forward, &history_route, history_open)) {
+            app, frame, delta, history_url, &history_route, history_open)) {
         if (recovery_return) psp_app_clear_lifecycle_retry(app);
         return;
     }
     if (history_open == PSP_LOCAL_OPEN_OFFLINE) {
-        BrowserHistoryEntryText moved_entry;
-        unsigned before_draft = psp_draft_stays();
-        int restored_scroll = 0;
-        bool moved = browser_engine_history_step(
-            engine, forward, &moved_entry, &restored_scroll);
-        if (!moved && psp_draft_stays() != before_draft) {
+        PspHistoryOpen request = {.app = app, .route = &history_route, .open = history_open};
+        TilefinchLocalResult outcome = tilefinch_view_reopen_history(
+            app->browser->view, delta, history_url, true, psp_reopen_local, &request);
+        if (outcome == TILEFINCH_HISTORY_DECLINED) {
             psp_ui_show_status(&app->process->presentation.ui, "CANCELLED", 180);
             return;
         }
-        PspOfflineRouteResult result = moved
-            ? psp_offline_store_handle_url(
-                  &app->browser->offline_store, engine, profile,
-                  moved_entry.url, moved_entry.title, false)
-            : psp_offline_store_history_unavailable(
-                  &app->browser->offline_store);
-        if (result == PSP_OFFLINE_ROUTE_ERROR && moved) {
-            (void) browser_engine_history_step_rollback(
-                engine, forward);
-        } else if (result == PSP_OFFLINE_ROUTE_PAGE) {
-            (void) browser_engine_history_restore_scroll(
-                engine, restored_scroll);
+        PspOfflineRouteResult result = request.offline == PSP_OFFLINE_ROUTE_NONE
+            ? psp_offline_store_history_unavailable(&app->browser->offline_store)
+            : request.offline;
+        if (outcome == TILEFINCH_HISTORY_OPENED) {
+            app->process->presentation.ui.reader_mode = false;
+            app->process->presentation.ui.basic_mode = false;
         }
-        app->process->presentation.ui.reader_mode = false;
-        app->process->presentation.ui.basic_mode = false;
-        (void) psp_engine_views_refresh(app->views, engine);
-        psp_sync_ui(&app->process->presentation.ui, engine, profile);
-        if (result == PSP_OFFLINE_ROUTE_PAGE && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+        if (result == PSP_OFFLINE_ROUTE_PAGE && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         frame->page_dirty = result == PSP_OFFLINE_ROUTE_PAGE
             || frame->page_dirty;
@@ -729,19 +722,18 @@ static void psp_app_history_step(
        the network/loading transition so Back/Forward never wakes
        Wi-Fi, hides Reader, or flashes a loading page for work that
        cannot issue request bytes. */
-    if (history_url != NULL
-        && navigation_url_is_same_document(
-               app->views->navigation, history_url)) {
-        bool restored = browser_engine_history_move(engine, forward);
+    TilefinchLoad traversal = {.history_delta = delta,
+        .maximum_bytes = PSP_NAVIGATION_DOCUMENT_BYTES, .timeout_ms = PSP_NAVIGATION_TIMEOUT_MS};
+    if (history_url && tilefinch_view_history_local(app->browser->view, delta)) {
+        bool restored = tilefinch_view_begin_load(app->browser->view, traversal) == TILEFINCH_NAV_LOADING
+            && tilefinch_view_pump_navigation(app->browser->view, NULL) == TILEFINCH_NAV_SUCCEEDED;
         if (restored) {
             if (recovery_return)
                 psp_app_clear_lifecycle_retry(app);
-            (void) psp_engine_views_refresh(app->views, engine);
-            psp_sync_ui(
-                &app->process->presentation.ui, engine, profile);
-            if (tabs != NULL) {
-                (void) browser_tabs_capture_active(
-                    tabs, app->views->navigation);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+            if (tilefinch_view_tab_list(tabs).count) {
+                (void) tilefinch_view_capture_tab(app->browser->view);
             }
             psp_tabs_sync_ui(
                 &app->process->presentation.ui, tabs,
@@ -761,33 +753,32 @@ static void psp_app_history_step(
 #endif
     psp_ui_set_loading(&app->process->presentation.ui, true, -1);
     psp_leave_reader_for_navigation(
-        engine, &app->process->presentation.ui, profile, history_url);
+        app->browser->view, &app->process->presentation.ui, profile, history_url);
     psp_ui_show_status(
         &app->process->presentation.ui, forward ? "LOADING FORWARD"
                      : "LOADING BACK",
         120);
     psp_navigation_cooperate_begin(
-        &app->process->presentation.ui, engine_frame, engine);
+        &app->process->presentation.ui, engine_frame, app->browser->view);
     psp_text_input_before_navigation(&app->process->text_input);
     bool javascript_ready = history_url != NULL
-        && psp_navigation_begin_javascript(engine, profile, history_url,
+        && tilefinch_view_begin_policy(app->browser->view, psp_app_basic_default(), history_url,
                                            "GET");
-    unsigned before_draft = psp_draft_stays();
     bool started = javascript_ready
-        && browser_engine_begin_navigation_history(
-            engine, forward, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
+        && tilefinch_view_begin_load(app->browser->view, traversal) == TILEFINCH_NAV_LOADING;
     if (started) {
         if (recovery_return) psp_app_clear_lifecycle_retry(app);
         app->interactive->navigation_job_started_us =
             (uint64_t) sceKernelGetSystemTimeWide();
     } else {
         if (javascript_ready)
-            psp_navigation_abandon_javascript(engine, profile);
+            tilefinch_view_abandon_policy(app->browser->view, psp_app_basic_default());
         psp_navigation_cooperate_end(
             "interactive-history-start-failed");
         psp_ui_set_loading(&app->process->presentation.ui, false, 0);
         psp_ui_show_status(
-            &app->process->presentation.ui, psp_draft_stays() != before_draft
+            &app->process->presentation.ui, javascript_ready
+                && tilefinch_view_load_outcome(app->browser->view).reason == TILEFINCH_DIAGNOSTIC_CANCELLED
                 ? "CANCELLED" : forward ? "NO FORWARD PAGE" : "NO BACK PAGE",
             120);
     }
@@ -798,14 +789,13 @@ __attribute__((noinline))
 static void psp_app_reload(
     PspApp *app, PspAppFrameState *frame, const uint16_t *engine_frame)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     char *lifecycle_retry_url = app->interactive->lifecycle_retry_url;
-    char entry_buffer[NAVIGATION_URL_LIMIT];
-    const char *entry_url = psp_app_current_url(
-        engine, entry_buffer, sizeof(entry_buffer));
-    char reload_url[NAVIGATION_URL_LIMIT];
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
+    const char *entry_url = tilefinch_view_current_url(
+        app->browser->view, entry_buffer, sizeof(entry_buffer));
+    char reload_url[TILEFINCH_URL_CAPACITY];
     snprintf(reload_url, sizeof(reload_url), "%s",
              (app->interactive->recovery_offer != PSP_RECOVERY_OFFER_NONE)
                  ? lifecycle_retry_url
@@ -833,14 +823,13 @@ static void psp_app_reload(
     if (reload_open == PSP_LOCAL_OPEN_SCREENSHOTS) {
         psp_text_input_before_navigation(&app->process->text_input);
         bool opened = psp_open_screenshot_list(
-            engine, app->process->install_paths.data_dir, false);
+            app->browser, app->process->install_paths.data_dir, false);
         if (opened)
             psp_ui_leave_native_surface(&app->process->presentation.ui);
-        (void) psp_engine_views_refresh(app->views, engine);
-        psp_sync_ui(&app->process->presentation.ui, engine, profile);
-        if (opened && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+        if (opened && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         frame->page_dirty = opened || frame->page_dirty;
         psp_ui_show_status(
@@ -855,13 +844,12 @@ static void psp_app_reload(
     if (reload_open == PSP_LOCAL_OPEN_PROFILE_PAGE) {
         psp_text_input_before_navigation(&app->process->text_input);
         bool opened = psp_profile_open_page(
-            engine, &app->process->presentation.ui, profile,
+            app->browser, &app->process->presentation.ui, profile,
             reload_route.profile_page);
         frame->page_dirty = opened || frame->page_dirty;
-        (void) psp_engine_views_refresh(app->views, engine);
-        if (opened && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        if (opened && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         psp_ui_show_status(
             &app->process->presentation.ui, opened ? "PAGE REFRESHED"
@@ -875,14 +863,13 @@ static void psp_app_reload(
     if (reload_open == PSP_LOCAL_OPEN_OFFLINE) {
         PspOfflineRouteResult result =
             psp_offline_store_handle_url(
-                &app->browser->offline_store, engine, profile,
+                &app->browser->offline_store, profile,
                 reload_url, NULL,
                 false);
-        (void) psp_engine_views_refresh(app->views, engine);
-        psp_sync_ui(&app->process->presentation.ui, engine, profile);
-        if (result == PSP_OFFLINE_ROUTE_PAGE && tabs != NULL)
-            (void) browser_tabs_capture_active(
-                tabs, app->views->navigation);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
+        psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+        if (result == PSP_OFFLINE_ROUTE_PAGE && tilefinch_view_tab_list(tabs).count)
+            (void) tilefinch_view_capture_tab(app->browser->view);
         psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
         frame->page_dirty = result == PSP_OFFLINE_ROUTE_PAGE
             || frame->page_dirty;
@@ -901,7 +888,7 @@ static void psp_app_reload(
         return;
 #endif
     bool started = psp_begin_page_load(
-        engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
+        app->browser, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
         reload_url, false,
         PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
     if (started) {
@@ -919,8 +906,7 @@ __attribute__((noinline))
 static void psp_app_recovery_reload_basic(
     PspApp *app, const uint16_t *engine_frame)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     char *lifecycle_retry_url = app->interactive->lifecycle_retry_url;
     if (app->interactive->recovery_offer == PSP_RECOVERY_OFFER_NONE) {
         psp_ui_show_status(
@@ -941,14 +927,14 @@ static void psp_app_recovery_reload_basic(
     /* Page JavaScript is off for this one load only: the commit (or
        failure) restores the site's policy, and every ordinary
        navigation sets it again. */
-    if (!browser_engine_set_javascript_enabled(engine, false)) {
+    if (!tilefinch_view_set_javascript(app->browser->view, false)) {
         psp_ui_show_status(
             &app->process->presentation.ui,
             "BASIC VIEW UNAVAILABLE", 240);
         return;
     }
     psp_leave_reader_for_navigation(
-        engine, &app->process->presentation.ui, profile,
+        app->browser->view, &app->process->presentation.ui, profile,
         lifecycle_retry_url);
     psp_ui_set_navigation_target(
         &app->process->presentation.ui, lifecycle_retry_url);
@@ -956,11 +942,11 @@ static void psp_app_recovery_reload_basic(
     psp_ui_show_status(
         &app->process->presentation.ui, "LOADING BASIC VIEW", 240);
     psp_navigation_cooperate_begin(
-        &app->process->presentation.ui, engine_frame, engine);
+        &app->process->presentation.ui, engine_frame, app->browser->view);
     psp_text_input_before_navigation(&app->process->text_input);
-    bool started = psp_retry_navigation_url_after_reclaim(
-        engine, lifecycle_retry_url, PSP_NAVIGATION_DOCUMENT_BYTES,
-        PSP_NAVIGATION_TIMEOUT_MS, false);
+    bool started = tilefinch_view_begin_load(app->browser->view, (TilefinchLoad){
+        .url = lifecycle_retry_url, .maximum_bytes = PSP_NAVIGATION_DOCUMENT_BYTES,
+        .timeout_ms = PSP_NAVIGATION_TIMEOUT_MS}) == TILEFINCH_NAV_LOADING;
     if (started) {
         app->interactive->recovery_offer = PSP_RECOVERY_OFFER_NONE;
         app->interactive->basic_reload_pending = true;
@@ -971,17 +957,415 @@ static void psp_app_recovery_reload_basic(
             (uint64_t) sceKernelGetSystemTimeWide();
     } else {
         psp_navigation_cooperate_end("basic-reload-start-failed");
-        (void) browser_engine_set_javascript_enabled(
-            engine, browser_profile_javascript_allowed_for_url(
+        (void) tilefinch_view_set_javascript(app->browser->view, tilefinch_settings_javascript_allowed_for_url(
                         profile, lifecycle_retry_url));
         psp_ui_set_loading(&app->process->presentation.ui, false, 0);
         psp_ui_show_status(
             &app->process->presentation.ui,
-            browser_engine_last_error(engine), 300);
+            tilefinch_view_error(app->browser->view), 300);
     }
 }
 
+/* Published snapshots borrow this matrix. Drain the previous reader before
+   freeing it; build the replacement outside the presentation fence. */
+static void psp_app_share_qr_replace(PspApp *app, PspUiShareQr *qr)
+{
+    PspUiState *ui = &app->process->presentation.ui;
+    if (app->browser->share_qr != NULL)
+        psp_work_cooperate_release_view(app->browser->share_qr);
+    budget_free(app->browser->budget, app->browser->share_qr);
+    app->browser->share_qr = qr;
+    if (qr != NULL) {
+        qr->from_page = ui->screen == PSP_UI_SCREEN_PAGE;
+        ui->share_qr = qr;
+        ui->screen = PSP_UI_SCREEN_SHARE_QR;
+    }
+}
+
+static void save_bookmark(PspApp *app, PspAppFrameState *frame,
+                          const char *entry_url, const char *title, bool link)
+{
+    TilefinchSettings *profile = app->browser->profile;
+    if (link && tilefinch_settings_has_bookmark(profile, entry_url)) {
+        psp_ui_show_status(&app->process->presentation.ui, "ALREADY BOOKMARKED", 180);
+        return;
+    }
+    bool local_page = entry_url == NULL
+        || psp_ui_internal_url(entry_url);
+    bool removed = !link && !local_page
+        && tilefinch_settings_has_bookmark(
+               profile, entry_url);
+    if (!removed && !local_page &&
+        tilefinch_settings_bookmark_count(profile) >= BROWSER_PROFILE_BOOKMARK_LIMIT) {
+        psp_ui_show_status(&app->process->presentation.ui, "SITE LIST FULL", 180);
+        return;
+    }
+    /* Supervised Bookmarks rows borrow these strings (AU-05). */
+    bool held = psp_presentation_fence_acquire();
+    bool changed = !local_page
+        && (removed
+                ? tilefinch_view_forget_page(app->browser->view, entry_url, true)
+                : tilefinch_settings_add_bookmark(
+                      profile, entry_url, title));
+    psp_presentation_fence_release(held);
+    if (changed)
+        psp_profile_store_mark_dirty(
+            &app->browser->profile_store, frame->ui_sample_us);
+    if (changed && psp_profile_store_flush(&app->browser->profile_store)) {
+        psp_ui_show_status(
+            &app->process->presentation.ui, removed ? "BOOKMARK REMOVED"
+                         : "BOOKMARK SAVED",
+            180);
+    } else {
+        psp_ui_show_status(
+            &app->process->presentation.ui, changed ? "LOCAL SETTING NOT SAVED"
+                            : local_page ? "LOCAL PAGE NOT BOOKMARKED"
+                            : "BOOKMARK NOT UPDATED",
+            180);
+    }
+}
+
+static bool open_destination(PspApp *app, const char *url, const uint16_t *engine_frame)
+{
+#ifdef TILEFINCH_PSP_LIVE_NETWORK
+    if (!psp_action_network_ready(app, "GET", url, engine_frame)) return false;
+#endif
+    if (psp_begin_page_load(app->browser, &app->process->presentation.ui,
+            app->browser->profile, engine_frame, &app->process->text_input, url, true,
+            PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS))
+        app->interactive->navigation_job_started_us = sceKernelGetSystemTimeWide();
+    return true;
+}
+
+static bool start_find(PspApp *app, const char *query)
+{
+    TilefinchFindResult result;
+    if (!tilefinch_view_find(app->browser->view, query, 0, &result)) return false;
+    psp_find_view_update(&app->process->presentation.find_view, &result);
+    psp_ui_set_find(&app->process->presentation.ui, &app->process->presentation.find_view);
+    return true;
+}
+
+/* One dispatcher for page, focused-link and picture addresses. A picture
+   may only launch a tab/download after its modal has relinquished input.
+   Never trust a cached menu URL after focus, source or document changes. */
 __attribute__((noinline))
+static void address_action(PspApp *app, PspAppFrameState *frame,
+    const TilefinchContextTarget *target, unsigned action, PspImagePanel *panel)
+{
+    PspUiState *ui = &app->process->presentation.ui;
+    char url[TILEFINCH_URL_CAPACITY];
+    PageHeading label;
+    unsigned allowed = tilefinch_view_context_url(app->browser->view, target, url, sizeof(url),
+                                                  action == TILEFINCH_ACTION_BOOKMARK ? &label : NULL);
+    const char *message = NULL;
+    if (!(allowed & action)) {
+        message = action == TILEFINCH_ACTION_SAVE ? "FOCUS AN HTTPS DOWNLOAD LINK FIRST"
+            : target->kind == TILEFINCH_LINK ? "FOCUS A WEB LINK FIRST" : "PAGE NOT SHAREABLE";
+    } else if (action == TILEFINCH_ACTION_SAVE) {
+        psp_app_offer_file(app, frame, url, "DOWNLOAD FAILED");
+    } else if (action == TILEFINCH_ACTION_BOOKMARK) {
+        save_bookmark(app, frame, url, label.text[0] ? label.text : url, true);
+    } else if (action == TILEFINCH_ACTION_TAB) {
+        PspUiIntent open = {.action = PSP_UI_ACTION_NEW_TAB};
+        psp_app_tab_request(app, frame, &open, app->views->frame, url);
+    } else if (action == TILEFINCH_ACTION_COPY) {
+        message = psp_link_copy(app->browser->budget, &app->browser->link_clipboard, url)
+            ? "LINK COPIED" : "LINK NOT COPIED";
+    } else if (action == TILEFINCH_ACTION_SHARE) {
+        PspUiShareQr *qr = psp_link_qr_create(app->browser->budget, url,
+                                              target->kind != TILEFINCH_PAGE);
+        if (!qr) message = "CANNOT CREATE QR";
+        else if (panel) panel->qr = qr;
+        else psp_app_share_qr_replace(app, qr);
+    }
+    if (panel) panel->message = message;
+    else if (message) psp_ui_show_status(ui, message, 180);
+    if (frame && !panel) frame->page_dirty = true;
+}
+
+void psp_app_image_action(PspApp *app, PspAppFrameState *frame,
+    PspImagePanel *panel, PspImageChoice choice, const TilefinchContextTarget *target)
+{
+    unsigned action = psp_image_menu_action(choice);
+    if (action && target->kind == TILEFINCH_IMAGE)
+        address_action(app, frame, target, action,
+            action == TILEFINCH_ACTION_SAVE || action == TILEFINCH_ACTION_TAB ? NULL : panel);
+}
+
+static void psp_app_link_action(PspApp *app, PspAppFrameState *frame, PspUiAction intent)
+{
+    TilefinchContextTarget target;
+    TilefinchTargetKind kind = intent == PSP_UI_ACTION_SHARE_PAGE
+        ? TILEFINCH_PAGE : TILEFINCH_LINK;
+    unsigned action = intent == PSP_UI_ACTION_DOWNLOAD_LINK ? TILEFINCH_ACTION_SAVE
+        : intent == PSP_UI_ACTION_BOOKMARK_LINK ? TILEFINCH_ACTION_BOOKMARK
+        : intent == PSP_UI_ACTION_OPEN_LINK_TAB ? TILEFINCH_ACTION_TAB
+        : intent == PSP_UI_ACTION_COPY_LINK ? TILEFINCH_ACTION_COPY : TILEFINCH_ACTION_SHARE;
+    PspUiState *ui = &app->process->presentation.ui;
+    if (!psp_tabs_document_visible(ui)
+        || !tilefinch_view_address_target(app->browser->view, kind, false, 0, 0, &target)) {
+        psp_ui_show_status(ui, action == TILEFINCH_ACTION_SAVE ? "FOCUS AN HTTPS DOWNLOAD LINK FIRST"
+            : kind == TILEFINCH_PAGE ? "PAGE NOT SHAREABLE" : "FOCUS A WEB LINK FIRST", 180);
+        frame->page_dirty = true;
+        return;
+    }
+    address_action(app, frame, &target, action, NULL);
+}
+
+/* Keep the previous attempt in the keyboard on a typo, without publishing
+   an invalid provider or aliasing the input and output buffers. */
+__attribute__((noinline))
+static void edit_search_url(PspApp *app, PspAppFrameState *frame,
+                            const uint16_t *engine_frame)
+{
+    _Static_assert(BROWSER_SEARCH_URL_MAX <= PSP_TEXT_INPUT_CAPACITY,
+                   "Saved search URL must fit the keyboard");
+    TilefinchSettings *profile = app->browser->profile;
+    PspUiState *ui = &app->process->presentation.ui;
+    const char *saved = tilefinch_settings_search_url(profile);
+    char text[2][PSP_TEXT_INPUT_CAPACITY + 1u];
+    char prompt[96];
+    PspTextInputRequest request = {
+        .description = prompt, .initial = *saved ? saved : "https://"
+    };
+    psp_ui_dismiss_status(ui, "OPENING ADDRESS INPUT...");
+    for (unsigned attempt = 0; attempt < 3u; attempt++) {
+        snprintf(prompt, sizeof(prompt), "%s: https://.../?q=%%s",
+                 tilefinch_ui_text(attempt ? "Try again" : "Search"));
+        char *edited = text[attempt % 2u];
+        bool accepted = psp_text_input_request(&app->process->text_input,
+            engine_frame, ui, &request, edited, sizeof(text[0]));
+        app->interactive->previous_buttons = 0;
+        if (!accepted) return;
+        if (tilefinch_settings_set_search_url(profile, edited)) {
+            ui->has_search_url = *edited != '\0';
+            ui->search_engine = tilefinch_settings_search_engine(profile);
+            if (!psp_profile_store_commit_edit(
+                    &app->browser->profile_store, frame->ui_sample_us))
+                psp_ui_show_status(ui, "LOCAL SETTING NOT SAVED", 180);
+            return;
+        }
+        request.initial = edited;
+    }
+    psp_ui_show_status(ui, "ENTER A PUBLIC HTTPS URL", 240);
+}
+
+/* Reuse the owning modal and its input fence when the picker opens More.
+   No navigation, edit or second input owner while the menu is open. */
+static PspContextChoice choose_context(PspModalScope *scope, PspUiState *ui,
+                                       PspContextMenu *menu)
+{
+    ui->screen = PSP_UI_SCREEN_CONTEXT;
+    ui->context_menu = menu;
+    bool redraw = true;
+    uint64_t active = scope->sampled_us;
+    while (psp_modal_active() && scope->sampled_us - active < 1800000000u) {
+        if (redraw && !psp_present_internal(scope->frame, ui, false)) break;
+        if (!psp_modal_wait(scope, NULL)) break;
+        unsigned previous = menu->selected;
+        if (scope->input.pressed) active = scope->sampled_us;
+        PspContextChoice result = psp_context_input(menu, scope->input.pressed);
+        if (result != PSP_CONTEXT_WAIT) return result;
+        redraw = previous != menu->selected;
+    }
+    return PSP_CONTEXT_CANCEL;
+}
+
+static __attribute__((noinline)) void selected_action(
+    PspApp *app, PspContextChoice action, const char *text)
+{
+    PspUiState *ui = &app->process->presentation.ui;
+    if (action == PSP_CONTEXT_FIND) {
+        if (!start_find(app, text)) psp_ui_show_status(ui, "NO MATCHES", 180);
+        return;
+    }
+    TilefinchSettings *profile = app->browser->profile;
+    char destination[TILEFINCH_URL_CAPACITY];
+    if (psp_selection_destination(action, text, tilefinch_settings_search_engine(profile),
+            tilefinch_settings_search_url(profile), destination, sizeof(destination)))
+        (void)open_destination(app, destination, app->views->frame);
+    else psp_ui_show_status(ui, "Selection too long", 180);
+}
+
+static __attribute__((noinline)) void psp_app_select_text(PspApp *app, PspAppFrameState *frame)
+{
+    TilefinchView *view = app->browser->view;
+    PspUiState *base = &app->process->presentation.ui;
+    Budget *budget = app->browser->budget;
+    PspUiState *m = psp_tabs_document_visible(base) && app->views->frame
+        ? budget_calloc_category(budget, BUDGET_CATEGORY_RENDER, 1, sizeof(*m)) : NULL;
+    PspModalScope scope;
+    const char *status = "NOT AVAILABLE ON THIS PAGE";
+    if (m && psp_modal_begin(&scope, app->interactive, base, app->views->frame, false)) {
+        const TilefinchSelection *s = NULL;
+        *m = *base;
+        m->screen = PSP_UI_SCREEN_SELECT_TEXT;
+        m->chrome_visible = false;
+        m->toast_frames = 0;
+        bool restore = true;
+        PspContextChoice action = PSP_CONTEXT_CANCEL;
+        if (psp_modal_sample(&scope, false) && tilefinch_view_selection_begin(view,
+                base->analog_cursor_enabled ? base->cursor_x_milli / 1000 : 0,
+                base->analog_cursor_enabled ? base->cursor_y_milli / 1000 : 0)
+            && (s = tilefinch_view_selection(view, NULL))) {
+            m->selection = s;
+            int painted = s->start_scroll;
+            bool redraw = true;
+            uint64_t active = scope.opened_us, repeat = 0;
+            status = NULL;
+            while (psp_modal_active() && scope.sampled_us - active < 1800000000u) {
+                if (painted != s->scroll) {
+                    restore = false;
+                    TilefinchFrame preview;
+                    if (!tilefinch_view_selection(view, &preview)) break;
+                    scope.frame = preview.pixels;
+                    painted = s->scroll;
+                }
+                if (redraw && !psp_present_internal(scope.frame, m, false)) break;
+                if (!psp_modal_wait(&scope, NULL)) break;
+                uint32_t pressed = scope.input.pressed;
+                uint32_t held = scope.input.held & (PSP_UI_BUTTON_LEFT | PSP_UI_BUTTON_RIGHT
+                    | PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN
+                    | PSP_UI_BUTTON_PAGE_UP | PSP_UI_BUTTON_PAGE_DOWN);
+                if (!held || pressed) repeat = held ? scope.sampled_us + 350000 : 0;
+                else if (repeat && scope.sampled_us >= repeat) {
+                    pressed = held;
+                    repeat = scope.sampled_us + 90000;
+                }
+                if (!pressed) { redraw = false; continue; }
+                active = scope.sampled_us;
+                PspSelectionResult result = psp_selection_input(view, pressed);
+                if (result == PSP_SELECTION_CANCEL) break;
+                if (result == PSP_SELECTION_ACTIONS) {
+                    PspContextMenu menu;
+                    psp_context_selection(&menu, s->text);
+                    action = choose_context(&scope, m, &menu);
+                    if (action != PSP_CONTEXT_CANCEL || (scope.input.pressed & PSP_UI_BUTTON_MENU))
+                        break;
+                    m->screen = PSP_UI_SCREEN_SELECT_TEXT;
+                    m->selection = s;
+                    active = scope.sampled_us;
+                    redraw = true;
+                    continue;
+                }
+                if (result == PSP_SELECTION_COPY) {
+                    status = psp_text_copy(budget, &app->browser->link_clipboard, s->text)
+                        ? "TEXT COPIED" : "TEXT NOT COPIED";
+                    break;
+                }
+                redraw = result == PSP_SELECTION_DRAW;
+            }
+            if (!restore && psp_modal_active() && tilefinch_view_restore_selection_frame(view)
+                && psp_engine_views_refresh(app->views, app->browser->view)) {
+                scope.frame = app->views->frame;
+                restore = true;
+            }
+        }
+        (void)psp_modal_finish(&scope, restore, false);
+        frame->page_dirty = true;
+        frame->defer_runtime = true;
+        if (action != PSP_CONTEXT_CANCEL && psp_modal_active()
+            && tilefinch_view_selection(view, NULL)) selected_action(app, action, s->text);
+        tilefinch_view_selection_end(view);
+    }
+    budget_free(budget, m);
+    if (status) psp_ui_show_status(base, status, 180);
+}
+
+static void context_field(PspApp *app, const TilefinchContextTarget *target, PspContextChoice action)
+{
+    PspUiState *ui = &app->process->presentation.ui;
+    TilefinchContextTarget focused;
+    /* A focus handler may have redirected the edit to a different field. */
+    if ((ui->cursor_visible && ui->analog_cursor_enabled
+         && !tilefinch_view_dispatch_input(app->browser->view, &(TilefinchPageInput){
+             .kind = TILEFINCH_INPUT_FOCUS_AT, .x = ui->cursor_x_milli / 1000,
+             .y = ui->cursor_y_milli / 1000}, NULL, NULL))
+        || !tilefinch_view_context_target(app->browser->view, TILEFINCH_AT_FOCUS, 0, 0, &focused)
+        || focused.kind != TILEFINCH_FIELD || focused.document != target->document
+        || focused.identity != target->identity) return;
+    if (action == PSP_CONTEXT_EDIT) {
+        (void)psp_replace_focused_text(app->browser->view, app->views->frame, ui,
+            &app->process->text_input, false, NULL);
+        app->interactive->previous_buttons = 0;
+    } else if (action == PSP_CONTEXT_PASTE) {
+        const char *copy = app->browser->link_clipboard;
+        bool ok = copy && tilefinch_view_insert_text(app->browser->view, copy, strlen(copy));
+        psp_ui_show_status(ui, ok ? "TEXT UPDATED" : "TEXT NOT INSERTED", 180);
+    }
+    (void)psp_engine_views_refresh(app->views, app->browser->view);
+}
+
+void psp_app_context(PspApp *app, PspAppFrameState *frame, const TilefinchContextTarget *held)
+{
+    PspUiState *base = &app->process->presentation.ui;
+    if (held->kind == TILEFINCH_TEXT) {
+        psp_app_select_text(app, frame);
+        return;
+    }
+    bool image = held->kind == TILEFINCH_IMAGE;
+    TilefinchContextTarget target = *held;
+    if (image && (!tilefinch_view_context_target(app->browser->view,
+            base->cursor_visible && base->analog_cursor_enabled ? TILEFINCH_AT_POINT : TILEFINCH_AT_FOCUS,
+            base->cursor_x_milli / 1000, base->cursor_y_milli / 1000, &target)
+            || target.kind != TILEFINCH_LINK)) {
+        psp_app_image_open_page(app, frame, held, true);
+        return;
+    }
+    PspContextMenu menu;
+    char url[TILEFINCH_URL_CAPACITY];
+    if (target.kind == TILEFINCH_FIELD)
+        psp_context_field(&menu, app->browser->link_clipboard != NULL);
+    else {
+        unsigned allowed = tilefinch_view_context_url(app->browser->view, &target, url, sizeof(url), NULL);
+        if (!allowed) {
+            if (image) psp_app_image_open_page(app, frame, held, true);
+            else psp_ui_show_status(base, "NOT AVAILABLE ON THIS PAGE", 180);
+            return;
+        }
+        psp_context_link(&menu, url, allowed, image);
+    }
+    Budget *budget = app->browser->budget;
+    PspUiState *ui = budget_malloc_category(budget, BUDGET_CATEGORY_RENDER, sizeof(*ui));
+    if (!ui) {
+        psp_ui_show_status(base, "PAGE RAN OUT OF MEMORY", 180);
+        return;
+    }
+    *ui = *base;
+    ui->toast_frames = 0;
+    ui->chrome_visible = false;
+    PspModalScope scope;
+    PspContextChoice action = PSP_CONTEXT_CANCEL;
+    if (psp_modal_begin(&scope, app->interactive, base, app->views->frame, false)) {
+        if (psp_modal_sample(&scope, false)) action = choose_context(&scope, ui, &menu);
+        (void)psp_modal_finish(&scope, true, false);
+    }
+    budget_free(budget, ui);
+    frame->page_dirty = frame->defer_runtime = true;
+    if (action == PSP_CONTEXT_CANCEL || !psp_modal_active()) return;
+    if (action == PSP_CONTEXT_VIEW) psp_app_image_open_page(app, frame, held, false);
+    else if (target.kind == TILEFINCH_FIELD) context_field(app, &target, action);
+    else if (action == PSP_CONTEXT_BACKGROUND) {
+        TilefinchView *tabs = app->browser->view;
+        size_t index;
+        if (tilefinch_view_tab_list(tabs).count >= TILEFINCH_TAB_LIMIT)
+            psp_ui_show_status(base, "FIVE TAB LIMIT", 180);
+        else if (tilefinch_view_queue_link(tabs, &target, &index)) {
+            PspUiTabsView *view = &app->process->presentation.tab_view;
+            psp_tabs_invalidate_thumbnail(view, index);
+            psp_tabs_sync_ui(base, tabs, view);
+            psp_ui_show_status(base, "OPENED IN BACKGROUND", 120);
+        } else psp_ui_show_status(base, "TAB COULD NOT OPEN", 180);
+    } else {
+        unsigned request = action == PSP_CONTEXT_TAB ? TILEFINCH_ACTION_TAB
+            : action == PSP_CONTEXT_BOOKMARK ? TILEFINCH_ACTION_BOOKMARK
+            : action == PSP_CONTEXT_COPY ? TILEFINCH_ACTION_COPY
+            : action == PSP_CONTEXT_QR ? TILEFINCH_ACTION_SHARE : TILEFINCH_ACTION_SAVE;
+        address_action(app, frame, &target, request, NULL);
+    }
+}
+
 static void psp_app_dispatch_heavy_action(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
@@ -996,9 +1380,8 @@ static void psp_app_dispatch_heavy_action(
     if (recovery_return) {
         intent = &resolved_recovery_return;
     }
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
     const uint16_t *engine_frame = app->views->frame;
     char *lifecycle_retry_url = app->interactive->lifecycle_retry_url;
     switch (intent->action) {
@@ -1012,6 +1395,7 @@ static void psp_app_dispatch_heavy_action(
         }
         case PSP_UI_ACTION_BACK:
         case PSP_UI_ACTION_FORWARD:
+        case PSP_UI_ACTION_PICK_HISTORY:
             psp_app_history_step(app, frame, intent, engine_frame, recovery_return);
             break;
         case PSP_UI_ACTION_VOICE_FOCUSED_TEXT:
@@ -1019,21 +1403,13 @@ static void psp_app_dispatch_heavy_action(
                 &app->browser->youtube_preresolve,
                 "voice input memory reclaim");
             if (psp_replace_focused_text(
-                    engine, engine_frame, &app->process->presentation.ui,
+                    app->browser->view, engine_frame, &app->process->presentation.ui,
                     &app->process->text_input, true, NULL)) {
                 frame->page_dirty = true;
-                (void) psp_engine_views_refresh(app->views, engine);
+                (void) psp_engine_views_refresh(app->views, app->browser->view);
             }
             app->interactive->previous_buttons = 0;
             break;
-        case PSP_UI_ACTION_DOWNLOAD_LINK: {
-            char url[NAVIGATION_URL_LIMIT];
-            psp_app_offer_file(app, frame,
-                controller_focused_download_url(browser_engine_controller(engine), url, sizeof(url))
-                    ? url : NULL,
-                "FOCUS AN HTTPS DOWNLOAD LINK FIRST");
-            break;
-        }
         case PSP_UI_ACTION_CONFIRM_FILE_DOWNLOAD:
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
             {
@@ -1064,10 +1440,10 @@ static void psp_app_dispatch_heavy_action(
             psp_ui_show_status(&app->process->presentation.ui,
                 psp_offline_store_status(&app->browser->offline_store), 300);
             if (removing) {
-                (void) psp_offline_store_handle_url(&app->browser->offline_store, engine, profile,
+                (void) psp_offline_store_handle_url(&app->browser->offline_store, profile,
                     "https://tilefinch.local/offline/homebrew", NULL, false);
-                (void) psp_engine_views_refresh(app->views, engine);
-                psp_sync_ui(&app->process->presentation.ui, engine, profile);
+                (void) psp_engine_views_refresh(app->views, app->browser->view);
+                psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
                 frame->page_dirty = true;
             }
             break;
@@ -1089,7 +1465,7 @@ static void psp_app_dispatch_heavy_action(
                 &app->process->presentation.ui, engine_frame, true, true, false,
                 "STOPPING ARTICLE SAVE...", "offline-article", NULL, NULL);
             bool saved = psp_offline_store_save_current(
-                &app->browser->offline_store, engine);
+                &app->browser->offline_store);
             bool cancelled = psp_navigation_cancel_requested();
             psp_navigation_cooperate_end_adopting_buttons(
                 "offline-article", &app->interactive->previous_buttons);
@@ -1110,7 +1486,7 @@ static void psp_app_dispatch_heavy_action(
             uint64_t preview_started_us = sceKernelGetSystemTimeWide();
 #endif
             bool prepared = psp_offline_store_prepare_current_app(
-                &app->browser->offline_store, engine);
+                &app->browser->offline_store);
             bool cancelled = psp_navigation_cancel_requested();
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             const PspUiOfflineAppPreview *shown =
@@ -1157,7 +1533,7 @@ static void psp_app_dispatch_heavy_action(
             uint64_t install_started_us = sceKernelGetSystemTimeWide();
 #endif
             bool saved = psp_offline_store_install_current_app(
-                &app->browser->offline_store, engine);
+                &app->browser->offline_store);
             bool cancelled = psp_navigation_cancel_requested();
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             printf("tilefinch-offline-app-op: op=install ok=%u "
@@ -1272,17 +1648,16 @@ static void psp_app_dispatch_heavy_action(
             }
             psp_text_input_before_navigation(&app->process->text_input);
             psp_leave_reader_for_navigation(
-                engine, &app->process->presentation.ui, profile,
+                app->browser->view, &app->process->presentation.ui, profile,
                 "https://tilefinch.local/screenshots");
             bool opened = psp_open_screenshot_list(
-                engine, app->process->install_paths.data_dir, true);
+                app->browser, app->process->install_paths.data_dir, true);
             if (opened)
                 psp_ui_leave_native_surface(&app->process->presentation.ui);
-            (void) psp_engine_views_refresh(app->views, engine);
-            psp_sync_ui(&app->process->presentation.ui, engine, profile);
-            if (opened && tabs != NULL)
-                (void) browser_tabs_capture_active(
-                    tabs, app->views->navigation);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
+            if (opened && tilefinch_view_tab_list(tabs).count)
+                (void) tilefinch_view_capture_tab(app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             frame->page_dirty = opened || frame->page_dirty;
             psp_ui_show_status(
@@ -1293,7 +1668,7 @@ static void psp_app_dispatch_heavy_action(
         }
         case PSP_UI_ACTION_RECOVERY_DISABLE_JAVASCRIPT:
             if (!(app->interactive->recovery_offer != PSP_RECOVERY_OFFER_NONE)
-                || !browser_profile_set_site_javascript_enabled(
+                || !tilefinch_settings_set_site_javascript_enabled(
                     profile, lifecycle_retry_url, false)) {
                 psp_ui_show_status(
                     &app->process->presentation.ui,
@@ -1305,13 +1680,13 @@ static void psp_app_dispatch_heavy_action(
             psp_app_reload(app, frame, engine_frame);
             break;
         case PSP_UI_ACTION_RECOVERY_AUDIO_ONLY:
-            browser_profile_set_youtube_audio_only(profile, true);
+            tilefinch_settings_set_youtube_audio_only(profile, true);
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
             psp_app_reload(app, frame, engine_frame);
             break;
         case PSP_UI_ACTION_RECOVERY_LOWER_QUALITY:
-            browser_profile_set_youtube_quality(
+            tilefinch_settings_set_youtube_quality(
                 profile, BROWSER_YOUTUBE_QUALITY_240P);
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
@@ -1350,7 +1725,7 @@ static void psp_app_dispatch_heavy_action(
 #endif
             psp_reader_mark_engaged(&app->process->presentation.ui, false);
             bool prepared = psp_reader_navigation_prepare(
-                engine, &app->process->presentation.ui, profile,
+                app->browser->view, &app->process->presentation.ui, profile,
                 &app->interactive->reader_navigation,
                 lifecycle_retry_url);
             psp_ui_set_navigation_target(
@@ -1362,10 +1737,11 @@ static void psp_app_dispatch_heavy_action(
                 240);
             if (!prepared) break;
             psp_navigation_cooperate_begin(
-                &app->process->presentation.ui, engine_frame, engine);
+                &app->process->presentation.ui, engine_frame, app->browser->view);
             psp_text_input_before_navigation(&app->process->text_input);
-            bool started = psp_retry_navigation_url_after_reclaim(
-                engine, lifecycle_retry_url, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS, false);
+            bool started = tilefinch_view_begin_load(app->browser->view, (TilefinchLoad){
+                .url = lifecycle_retry_url, .maximum_bytes = PSP_NAVIGATION_DOCUMENT_BYTES,
+                .timeout_ms = PSP_NAVIGATION_TIMEOUT_MS}) == TILEFINCH_NAV_LOADING;
             if (started) {
                 app->interactive->recovery_offer = PSP_RECOVERY_OFFER_NONE;
                 app->interactive->navigation_job_started_us =
@@ -1373,19 +1749,67 @@ static void psp_app_dispatch_heavy_action(
             } else {
                 psp_navigation_cooperate_end("reader-retry-start-failed");
                 psp_reader_navigation_finish(
-                    engine, &app->process->presentation.ui, profile,
+                    app->browser->view, &app->process->presentation.ui, profile,
                     &app->interactive->reader_navigation, NULL, false);
                 psp_ui_set_loading(&app->process->presentation.ui, false, 0);
                 psp_ui_show_status(
                     &app->process->presentation.ui,
-                    browser_engine_last_error(engine), 300);
+                    tilefinch_view_error(app->browser->view), 300);
+            }
+            break;
+        }
+        case PSP_UI_ACTION_RESUME_READING: {
+            if (!tilefinch_view_resume_mark(app->browser->view))
+                psp_ui_show_status(&app->process->presentation.ui, "NOT AVAILABLE ON THIS PAGE", 180);
+            tilefinch_view_dismiss_tools(app->browser->view);
+            frame->page_dirty = true;
+            (void)psp_engine_views_refresh(app->views, app->browser->view);
+            break;
+        }
+        case PSP_UI_ACTION_LOAD_IMAGES:
+        case PSP_UI_ACTION_JUMP_HEADING: {
+            bool ok = intent->action == PSP_UI_ACTION_LOAD_IMAGES
+                ? tilefinch_view_load_images(app->browser->view)
+                : tilefinch_view_jump(app->browser->view, intent->list_index);
+            if (!ok) psp_ui_show_status(&app->process->presentation.ui,
+                                        "NOT AVAILABLE ON THIS PAGE", 180);
+            tilefinch_view_dismiss_tools(app->browser->view);
+            frame->page_dirty = true;
+            (void)psp_engine_views_refresh(app->views, app->browser->view);
+            break;
+        }
+        case PSP_UI_ACTION_OPEN_FEED: {
+            PspUiState *ui = &app->process->presentation.ui;
+            char source[TILEFINCH_URL_CAPACITY];
+            bool started;
+            if (tilefinch_view_feed_source(app->browser->view, source, sizeof(source))) {
+                started = psp_begin_page_load(app->browser, ui, profile, engine_frame,
+                    &app->process->text_input, source, true,
+                    PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
+            } else {
+                psp_leave_reader_for_navigation(app->browser->view, ui, profile, ui->url);
+                psp_navigation_cooperate_begin(ui, engine_frame, app->browser->view);
+                psp_text_input_before_navigation(&app->process->text_input);
+                started = tilefinch_view_start_feed(app->browser->view, intent->list_index,
+                    PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
+                if (started) {
+                    psp_ui_set_loading(ui, true, -1);
+                    psp_ui_show_loading_status(ui, TILEFINCH_NAVIGATION_PHASE_CONNECTING, 120);
+                } else {
+                    psp_navigation_cooperate_end("feed-start-failed");
+                    psp_ui_show_status(ui, "PAGE UNAVAILABLE", 180);
+                }
+            }
+            if (started) {
+                app->interactive->recovery_offer = PSP_RECOVERY_OFFER_NONE;
+                app->interactive->navigation_job_started_us = (uint64_t)sceKernelGetSystemTimeWide();
             }
             break;
         }
         case PSP_UI_ACTION_YOUTUBE_SIGNIN_CONTINUE: {
-            const char *target = browser_engine_youtube_signin_continue_target(engine);
+            const char *target = tilefinch_view_login_continuation(app->browser->view);
             if (target != NULL
-                && psp_begin_page_load(engine, &app->process->presentation.ui,
+                && psp_begin_page_load(app->browser, &app->process->presentation.ui,
                     profile, engine_frame, &app->process->text_input,
                     target, true,
                     PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS))
@@ -1409,16 +1833,16 @@ static void psp_app_dispatch_heavy_action(
             psp_app_recovery_reload_basic(app, engine_frame);
             break;
         case PSP_UI_ACTION_TOGGLE_READER_SITE: {
-            char entry_buffer[NAVIGATION_URL_LIMIT];
-            const char *entry_url = psp_app_current_url(
-                engine, entry_buffer, sizeof(entry_buffer));
+            char entry_buffer[TILEFINCH_URL_CAPACITY];
+            const char *entry_url = tilefinch_view_current_url(
+                app->browser->view, entry_buffer, sizeof(entry_buffer));
             const char *url = entry_url == NULL ? app->process->presentation.ui.url : entry_url;
-            bool enable = !browser_profile_reader_site_always(
+            bool enable = !tilefinch_settings_reader_site_always(
                 profile, url);
-            bool changed = browser_profile_set_reader_site_always(
+            bool changed = tilefinch_settings_set_reader_site_always(
                 profile, url, enable);
             app->process->presentation.ui.reader_site_always = changed
-                ? enable : browser_profile_reader_site_always(profile, url);
+                ? enable : tilefinch_settings_reader_site_always(profile, url);
             if (changed)
                 psp_profile_store_mark_dirty(
                     &app->browser->profile_store, frame->ui_sample_us);
@@ -1432,35 +1856,27 @@ static void psp_app_dispatch_heavy_action(
         }
         case PSP_UI_ACTION_OPEN_FIND:
         case PSP_UI_ACTION_FIND_EDIT: {
-            BrowserFindSnapshot previous_find = {0};
+            TilefinchFindResult previous_find = {0};
             bool editing = intent->action == PSP_UI_ACTION_FIND_EDIT
-                && browser_engine_find_snapshot(
-                       engine, &previous_find);
-            char query[BROWSER_FIND_QUERY_LIMIT + 1u] = {0};
+                && tilefinch_view_find(app->browser->view, NULL, 0, &previous_find);
+            char query[TILEFINCH_FIND_QUERY_LIMIT + 1u] = {0};
             PspTextInputRequest request = {
                 .description = "FIND IN PAGE",
                 .initial = editing ? previous_find.query
-                    : browser_tabs_active_find_query(tabs),
+                    : tilefinch_view_tab_info(tabs, tilefinch_view_tab_list(tabs).selected).query,
                 .keyboard_url_mode = false,
                 .suggest_navigation = false
             };
             bool accepted = psp_text_input_request(
                 &app->process->text_input, engine_frame, &app->process->presentation.ui, &request,
                 query, sizeof(query));
-            BrowserFindSnapshot result = {0};
-            if (accepted && query[0] != '\0'
-                && browser_engine_find_begin(
-                       engine, query, &result)) {
-                psp_find_view_update(&app->process->presentation.find_view, &result);
-                psp_ui_set_find(&app->process->presentation.ui, &app->process->presentation.find_view);
-                (void) browser_tabs_set_active_find_query(
-                    tabs, result.query);
+            if (accepted && query[0] != '\0' && start_find(app, query)) {
                 frame->page_dirty = true;
             } else if (editing) {
                 psp_find_view_update(&app->process->presentation.find_view, &previous_find);
                 psp_ui_set_find(&app->process->presentation.ui, &app->process->presentation.find_view);
             } else {
-                browser_engine_find_clear(engine);
+                (void)tilefinch_view_find(app->browser->view, "", 0, &(TilefinchFindResult){0});
                 psp_ui_clear_find(&app->process->presentation.ui);
                 if (accepted)
                     psp_ui_show_status(
@@ -1469,6 +1885,10 @@ static void psp_app_dispatch_heavy_action(
             app->interactive->previous_buttons = 0;
             break;
         }
+        case PSP_UI_ACTION_SELECT_TEXT:
+            psp_app_select_text(app, frame);
+            break;
+        case PSP_UI_ACTION_PASTE_LINK:
         case PSP_UI_ACTION_OPEN_ADDRESS:
         case PSP_UI_ACTION_OPEN_VOICE_ADDRESS: {
             bool use_voice =
@@ -1478,15 +1898,26 @@ static void psp_app_dispatch_heavy_action(
                     &app->browser->youtube_preresolve,
                     "voice input memory reclaim");
             }
-            char entry_buffer[NAVIGATION_URL_LIMIT];
-            const char *entry_url = psp_app_current_url(
-                engine, entry_buffer, sizeof(entry_buffer));
-            char destination[NAVIGATION_URL_LIMIT] = {0};
+            char entry_buffer[TILEFINCH_URL_CAPACITY];
+            const char *entry_url = tilefinch_view_current_url(
+                app->browser->view, entry_buffer, sizeof(entry_buffer));
+            char destination[TILEFINCH_URL_CAPACITY] = {0};
             const char *current_url =
                 entry_url == NULL ? app->process->config.url : entry_url;
+            if (intent->action == PSP_UI_ACTION_PASTE_LINK) {
+                current_url = app->browser->link_clipboard;
+                if (current_url == NULL) {
+                    psp_ui_show_status(&app->process->presentation.ui, "CLIPBOARD EMPTY", 180);
+                    break;
+                }
+            }
+            /* Home can cover a live tab. Start there should not make
+               the user erase that tab's URL before typing a search. */
+            bool start_empty = intent->action == PSP_UI_ACTION_OPEN_ADDRESS
+                && app->process->presentation.ui.screen == PSP_UI_SCREEN_HOME;
             bool accepted = psp_request_omnibox(
                 &app->process->text_input, engine_frame, &app->process->presentation.ui, profile,
-                current_url, use_voice, false,
+                current_url, use_voice, start_empty, intent->quick_search,
                 destination, sizeof(destination));
             /* A typed internal-home address is the built-in start page, and
                the start page is native chrome now: loading the URL would
@@ -1500,20 +1931,7 @@ static void psp_app_dispatch_heavy_action(
             if (native_home) {
                 psp_text_input_before_navigation(&app->process->text_input);
                 (void) psp_route_native_home(app, destination);
-            } else if (accepted) {
-#ifdef TILEFINCH_PSP_LIVE_NETWORK
-                    if (!psp_action_network_ready(
-                            app, "GET", destination, engine_frame))
-                        break;
-#endif
-                    bool started = psp_begin_page_load(
-                        engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
-                        destination, true,
-                        PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
-                    if (started)
-                        app->interactive->navigation_job_started_us =
-                            (uint64_t) sceKernelGetSystemTimeWide();
-            }
+            } else if (accepted && !open_destination(app, destination, engine_frame)) break;
             app->interactive->previous_buttons = 0;
             break;
         }
@@ -1524,7 +1942,7 @@ static void psp_app_dispatch_heavy_action(
              * that opted into a custom homepage still gets its own
              * page, which is a document like any other.
              */
-            if (!browser_profile_custom_homepage_enabled(profile)) {
+            if (!tilefinch_settings_custom_homepage_enabled(profile)) {
                 psp_home_sync_ui(
                     &app->process->presentation.ui, &app->process->presentation.home_surface, profile, tabs, true);
                 psp_ui_show_home(&app->process->presentation.ui);
@@ -1532,11 +1950,11 @@ static void psp_app_dispatch_heavy_action(
             }
             psp_text_input_before_navigation(&app->process->text_input);
             bool opened = psp_profile_open_page(
-                engine, &app->process->presentation.ui, profile, PSP_PROFILE_PAGE_HOMEPAGE);
+                app->browser, &app->process->presentation.ui, profile, PSP_PROFILE_PAGE_HOMEPAGE);
             frame->page_dirty = opened || frame->page_dirty;
-            (void) psp_engine_views_refresh(app->views, engine);
-            if (opened && tabs != NULL)
-                (void) browser_tabs_capture_active(tabs, app->views->navigation);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            if (opened && tilefinch_view_tab_list(tabs).count)
+                (void) tilefinch_view_capture_tab(app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             psp_ui_show_status(
                 &app->process->presentation.ui, opened ? "My homepage" : "Homepage unavailable",
@@ -1557,7 +1975,7 @@ static void psp_app_dispatch_heavy_action(
 #endif
             psp_ui_leave_native_surface(&app->process->presentation.ui);
             bool started = psp_begin_page_load(
-                engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
+                app->browser, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
                 destination, true, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
             if (started) {
                 app->interactive->navigation_job_started_us =
@@ -1570,52 +1988,70 @@ static void psp_app_dispatch_heavy_action(
         case PSP_UI_ACTION_SWITCH_TAB:
         case PSP_UI_ACTION_NEW_TAB:
         case PSP_UI_ACTION_CLOSE_TAB:
-            psp_app_tab_request(app, frame, intent, engine_frame);
+            psp_app_tab_request(app, frame, intent, engine_frame, NULL);
             break;
-        case PSP_UI_ACTION_TOGGLE_BOOKMARK: {
-            BrowserHistoryEntryText entry;
-            const char *entry_url =
-                browser_engine_current_entry_text(engine, &entry, NULL)
-                ? entry.url : NULL;
-            bool local_page = entry_url == NULL
-                || psp_ui_internal_url(entry_url);
-            bool removed = !local_page
-                && browser_profile_has_bookmark(
-                       profile, entry_url);
-            /* Supervised Bookmarks rows borrow these strings (AU-05). */
-            bool held = psp_presentation_fence_acquire();
-            bool changed = !local_page
-                && (removed
-                        ? browser_profile_remove_bookmark(
-                              profile, entry_url)
-                        : browser_profile_add_bookmark(
-                              profile, entry_url, entry.title));
-            psp_presentation_fence_release(held);
-            if (changed)
-                psp_profile_store_mark_dirty(
-                    &app->browser->profile_store, frame->ui_sample_us);
-            if (changed && psp_profile_store_flush(&app->browser->profile_store)) {
-                psp_ui_show_status(
-                    &app->process->presentation.ui, removed ? "BOOKMARK REMOVED"
-                                 : "BOOKMARK SAVED",
-                    180);
-            } else {
-                psp_ui_show_status(
-                    &app->process->presentation.ui, local_page ? "LOCAL PAGE NOT BOOKMARKED"
-                                    : "BOOKMARK NOT UPDATED",
-                    180);
+        case PSP_UI_ACTION_DOWNLOAD_LINK:
+        case PSP_UI_ACTION_SHARE_PAGE:
+        case PSP_UI_ACTION_SHARE_LINK:
+        case PSP_UI_ACTION_COPY_LINK:
+        case PSP_UI_ACTION_BOOKMARK_LINK:
+        case PSP_UI_ACTION_OPEN_LINK_TAB:
+            psp_app_link_action(app, frame, intent->action);
+            break;
+        case PSP_UI_ACTION_CLOSE_SHARE_QR:
+            psp_app_share_qr_replace(app, NULL);
+            frame->page_dirty = true;
+            break;
+        case PSP_UI_ACTION_LIBRARY_RETURN_HOME:
+            psp_home_sync_ui(&app->process->presentation.ui,
+                &app->process->presentation.home_surface, profile, tabs, true);
+            frame->page_dirty = true;
+            break;
+        case PSP_UI_ACTION_BOOKMARK_TOOLS:
+        case PSP_UI_ACTION_BOOKMARK_SEARCH:
+        case PSP_UI_ACTION_BOOKMARK_BACK:
+        case PSP_UI_ACTION_BOOKMARK_CHOOSE: {
+            PspUiState *ui = &app->process->presentation.ui;
+            PspCollectionsSurface *surface = &app->process->presentation.collections_surface;
+            if (ui->screen != PSP_UI_SCREEN_COLLECTIONS || ui->collections != &surface->view
+                || surface->view.section != PSP_UI_COLLECTION_BOOKMARKS
+                || ui->collections_selection != intent->list_index) break;
+            PspBookmarkPrompt prompt = psp_bookmarks_prompt(
+                &surface->bookmarks, profile, ui, intent->action);
+            char text[BROWSER_PROFILE_TITLE_LIMIT];
+            if (prompt.label) {
+                PspTextInputRequest request = {
+                    .description = tilefinch_ui_text(prompt.label), .initial = prompt.initial
+                };
+                bool accepted = psp_text_input_request(&app->process->text_input,
+                    engine_frame, ui, &request, text, sizeof(text));
+                app->interactive->previous_buttons = 0;
+                if (!accepted) break;
             }
+            bool held = psp_presentation_fence_acquire();
+            bool changed = psp_bookmarks_apply(&surface->bookmarks, profile, ui,
+                &surface->view, intent->action, prompt.label ? text : NULL);
+            psp_presentation_fence_release(held);
+            if (changed && !psp_profile_store_commit_edit(
+                    &app->browser->profile_store, frame->ui_sample_us))
+                psp_ui_show_status(ui, "LOCAL SETTING NOT SAVED", 180);
+            frame->page_dirty = true;
+            break;
+        }
+        case PSP_UI_ACTION_TOGGLE_BOOKMARK: {
+            TilefinchEntryText entry;
+            bool found = tilefinch_view_entry_text(app->browser->view, &entry);
+            save_bookmark(app, frame, found ? entry.url : NULL, found ? entry.title : NULL, false);
             break;
         }
         case PSP_UI_ACTION_SHOW_HOMEPAGE: {
             psp_text_input_before_navigation(&app->process->text_input);
             bool opened = psp_profile_open_page(
-                engine, &app->process->presentation.ui, profile, PSP_PROFILE_PAGE_HOMEPAGE);
+                app->browser, &app->process->presentation.ui, profile, PSP_PROFILE_PAGE_HOMEPAGE);
             frame->page_dirty = opened || frame->page_dirty;
-            (void) psp_engine_views_refresh(app->views, engine);
-            if (opened && tabs != NULL)
-                (void) browser_tabs_capture_active(
-                    tabs, app->views->navigation);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            if (opened && tilefinch_view_tab_list(tabs).count)
+                (void) tilefinch_view_capture_tab(app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             psp_ui_show_status(
                 &app->process->presentation.ui, opened ? "MY HOMEPAGE" : "HOMEPAGE UNAVAILABLE",
@@ -1640,7 +2076,7 @@ static void psp_app_dispatch_heavy_action(
                         app->process->presentation.ui.collections_section);
             if (section == PSP_UI_COLLECTION_SAVED
                 || section == PSP_UI_COLLECTION_DOWNLOADS)
-                (void) offline_library_load(&app->browser->offline_store.library);
+                (void) offline_library_load(app->browser->offline_store.library);
             if (app->process->presentation.ui.screen != PSP_UI_SCREEN_COLLECTIONS)
                 psp_ui_show_collections(&app->process->presentation.ui, section);
             psp_collections_sync_ui(
@@ -1663,7 +2099,7 @@ static void psp_app_dispatch_heavy_action(
                     app->process->presentation.collections_surface.view.rows[
                         intent->list_index].offline_id;
                 const OfflineLibraryItem *selected = offline_library_find(
-                    &app->browser->offline_store.library, id);
+                    app->browser->offline_store.library, id);
                 uninstalling = selected != NULL
                     && selected->type == OFFLINE_ITEM_WEB_APP;
                 removed = psp_offline_store_remove_item(
@@ -1673,7 +2109,7 @@ static void psp_app_dispatch_heavy_action(
                     &app->process->presentation.collections_surface, intent->list_index);
                 bool held = psp_presentation_fence_acquire();
                 removed = url != NULL
-                    && browser_profile_forget_history(profile, url);
+                    && tilefinch_view_forget_page(app->browser->view, url, false);
                 psp_presentation_fence_release(held);
                 if (removed)
                     history_unsaved = !psp_profile_store_commit_edit(
@@ -1742,7 +2178,7 @@ static void psp_app_dispatch_heavy_action(
                author video or audio element, or the player control Play
                acts on) is pressing Play: the notice is gone, the media
                activates. */
-            if (browser_engine_focus_on_page_media(engine)) {
+            if (tilefinch_view_focused_media(app->browser->view)) {
                 psp_app_dispatch_activation(app, frame, false, engine_frame);
                 break;
             }
@@ -1751,7 +2187,7 @@ static void psp_app_dispatch_heavy_action(
             break;
         case PSP_UI_ACTION_SCRIPTS_OFF_ACCEPT:
             /* As for the page-scripts notice: Cross on page media is Play. */
-            if (browser_engine_focus_on_page_media(engine)) {
+            if (tilefinch_view_focused_media(app->browser->view)) {
                 psp_app_dispatch_activation(app, frame, false, engine_frame);
                 break;
             }
@@ -1766,9 +2202,9 @@ static void psp_app_dispatch_heavy_action(
         {
             /* The page opened in Basic view by default: load it once with
                its scripts (browser_basic_default_*). */
-            char full_buffer[NAVIGATION_URL_LIMIT];
-            const char *full_url = psp_app_current_url(
-                engine, full_buffer, sizeof(full_buffer));
+            char full_buffer[TILEFINCH_URL_CAPACITY];
+            const char *full_url = tilefinch_view_current_url(
+                app->browser->view, full_buffer, sizeof(full_buffer));
             if (full_url == NULL) full_url = app->process->presentation.ui.url;
             browser_basic_default_request_full_page(psp_app_basic_default(),
                                                 full_url);
@@ -1857,7 +2293,7 @@ static void psp_app_dispatch_heavy_action(
                 app->interactive->validation_media_play_confirmed = false;
                 app->process->presentation.ui.validation_media_test_phase = 1;
                 bool started = psp_begin_page_load(
-                    engine, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
+                    app->browser, &app->process->presentation.ui, profile, engine_frame, &app->process->text_input,
                     PSP_MEDIA_STABILITY_URL, true,
                     PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
                 if (started) {
@@ -1879,6 +2315,9 @@ static void psp_app_dispatch_heavy_action(
                 }
             }
 #endif
+            break;
+        case PSP_UI_ACTION_EDIT_SEARCH_URL:
+            edit_search_url(app, frame, engine_frame);
             break;
         case PSP_UI_ACTION_EDIT_DEVELOPER_URL:
             (void) psp_app_edit_developer_update_url(app, frame);
@@ -1906,31 +2345,27 @@ void psp_app_pump_provider_handoff_reclaim(
     /* Direct Play cancels page image work immediately. A JPEG already inside
        entropy decode finishes below browser priority; reap its arena here on
        the first later frame instead of retaining it through playback. */
-    (void) browser_engine_maintain_background_workers(
-        app->browser->engine);
+    tilefinch_view_reap_workers(app->browser->view);
     if (app->interactive->provider_handoff_present_pending) {
         if (!player_presented) return;
         app->interactive->provider_handoff_present_pending = false;
     }
-    BrowserOptionalMemoryReclaimJob *job =
-        &app->interactive->provider_handoff_reclaim;
-    if (!browser_engine_optional_memory_reclaim_pending(job)
+    if (!tilefinch_view_reclaim_pending(app->browser->view)
         || app->interactive->provider_handoff_reclaim_pump_us == frame_us)
         return;
     app->interactive->provider_handoff_reclaim_pump_us = frame_us;
-    bool complete = browser_engine_pump_optional_memory_reclaim(
-        app->browser->engine, job);
 #ifndef TILEFINCH_PSP_VALIDATION_LOG
-    (void) complete;
-#endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    (void)tilefinch_view_pump_reclaim(app->browser->view, NULL);
+#else
+    TilefinchReclaimProgress job = {0};
+    bool complete = tilefinch_view_pump_reclaim(app->browser->view, &job);
     printf("tilefinch-provider-handoff: phase=reclaim step=%u done=%d "
            "free=%zu target=%zu reclaimed=%zu/%zu/%zu/%zu\n",
-           (unsigned) job->phase, complete ? 1 : 0,
+           (unsigned) job.phase, complete ? 1 : 0,
            budget_remaining(app->browser->budget),
-           job->target_remaining_bytes, job->reclaimed.font_staging_bytes,
-           job->reclaimed.javascript_bytes,
-           job->reclaimed.session_cache_bytes,
-           job->reclaimed.render_cache_bytes);
+           job.target, job.reclaimed.font_staging_bytes,
+           job.reclaimed.javascript_bytes,
+           job.reclaimed.session_cache_bytes,
+           job.reclaimed.render_cache_bytes);
 #endif
 }

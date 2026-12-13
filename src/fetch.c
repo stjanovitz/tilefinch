@@ -256,6 +256,39 @@ static const char *fetch_accept_encoding(bool mobile_safari)
     return brotli ? "br" : "identity";
 }
 
+#ifdef TILEFINCH_LIBRARY
+#include "host_scope.h"
+#define HOST_HTTP (tilefinch_host_scope->http.open != NULL)
+#else
+#define HOST_HTTP false
+#endif
+
+/* Build the same request fields for either transport. The host driver
+   needs no curl allocation hooks, multi handle or connection cache. */
+static bool hop_add_header(Budget *budget, struct curl_slist **headers,
+                           const char *value)
+{
+#ifdef TILEFINCH_LIBRARY
+    if (HOST_HTTP) {
+        size_t n = strlen(value) + 1;
+        if (n > SIZE_MAX - sizeof(struct curl_slist)) return false;
+        struct curl_slist *p = budget_malloc(budget, sizeof(*p) + n);
+        if (!p) return false;
+        p->data = memcpy(p + 1, value, n);
+        p->next = NULL;
+        while (*headers) headers = &(*headers)->next;
+        *headers = p;
+        return true;
+    }
+#else
+    (void)budget;
+#endif
+    struct curl_slist *next = curl_slist_append(*headers, value);
+    if (next == NULL) return false;
+    *headers = next;
+    return true;
+}
+
 static bool append_extra_headers(Budget *budget, struct curl_slist **headers,
                                  const char *serialized)
 {
@@ -289,9 +322,7 @@ static bool append_extra_headers(Budget *budget, struct curl_slist **headers,
         if (!ok) break;
         memcpy(line, at, line_length);
         line[line_length] = '\0';
-        struct curl_slist *next = curl_slist_append(*headers, line);
-        if (next == NULL) { ok = false; break; }
-        *headers = next;
+        if (!hop_add_header(budget, headers, line)) { ok = false; break; }
         if (end == NULL) break;
         at = end + 1;
     }
@@ -438,6 +469,16 @@ typedef struct {
 static size_t receive_data(char *data, size_t size, size_t count,
                            void *opaque);
 
+#if !defined(__PSP__) && !defined(TILEFINCH_PSP_OWNED_TRANSPORT)
+#include "host_scope.h"
+/* Each host owner has separate handles, session caches and connections.
+   libcurl's allocator, including calls on resolver threads, is process-wide. */
+#define TILEFINCH_COOPERATIVE_CURL 1
+#define curl_budget (tilefinch_host_scope->transport)
+#define curl_global_users (tilefinch_host_scope->transport_users)
+#define curl_shared_state (tilefinch_host_scope->share)
+static unsigned curl_pool_owners;
+#else
 static Budget *curl_budget;
 static size_t curl_global_users;
 /* Fetch schedulers are cooperatively pumped on the browser thread. Sharing
@@ -445,6 +486,7 @@ static size_t curl_global_users;
    avoids repeating expensive handheld DNS, TLS-session, and reusable
    connection setup when a document discovers same-origin resources. */
 static CURLSH *curl_shared_state;
+#endif
 static BudgetConcurrentPool curl_concurrent_pool;
 static BudgetConcurrentPoolMetrics curl_last_pool_metrics;
 static char curl_global_error[96];

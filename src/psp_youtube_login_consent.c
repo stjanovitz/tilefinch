@@ -18,15 +18,6 @@ PspYoutubeLoginAnswer psp_youtube_login_answer(PspUiAction action,
     return answer;
 }
 
-bool psp_youtube_login_save_allowed(bool persistent_site_data,
-                                    uint64_t offer_identity,
-                                    uint64_t verified_identity,
-                                    bool signed_in)
-{
-    return persistent_site_data && offer_identity != 0
-        && offer_identity == verified_identity && signed_in;
-}
-
 unsigned psp_youtube_login_answer_policy(PspYoutubeLoginAnswer answer,
                                          bool saved)
 {

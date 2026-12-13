@@ -9,7 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
+#include "tilefinch/youtube_adapter.h"
 #include "tilefinch/media_http.h"
 #include "tilefinch/media_mp4.h"
 #include "tilefinch/psp_log.h"
@@ -71,10 +72,11 @@ static void range_probe_collect(PspMediaRangeProbeSource *source)
 }
 
 static bool range_probe_open(
-    Budget *budget, BrowserSession *session, const char *referer,
+    TilefinchMediaAccess *access, const char *referer,
     const char *url, uint64_t content_length,
     PspMediaRangeProbeSource *source, char *error, size_t error_size)
 {
+    Budget *budget = tilefinch_media_budget(access);
     MediaHttpRangeOptions options = {
         .cache_bytes = PSP_MEDIA_RANGE_PROBE_WINDOW_BYTES,
         .timeout_ms = PSP_MEDIA_RANGE_PROBE_TIMEOUT_MS,
@@ -83,8 +85,8 @@ static bool range_probe_open(
         .url_validator = youtube_media_url_supported,
         .tls12_session_resumption = true
     };
-    source->range = media_http_range_create(
-        budget, session, url, content_length, &options, error, error_size);
+    source->range = tilefinch_media_open_range(
+        access, url, content_length, &options, error, error_size);
     if (source->range == NULL) return false;
     MediaRangeReader reader = media_http_range_reader(source->range);
     /* This is the moov, and for an indexed fragmented stream the sidx and its
@@ -170,11 +172,12 @@ static void range_probe_close(
 }
 
 bool psp_media_range_probe_run(
-    Budget *budget, BrowserSession *session, const char *watch_url,
+    TilefinchMediaAccess *access, const char *watch_url,
     PspMediaRangeProbeReport *report, char *error, size_t error_size)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    if (budget == NULL || session == NULL || watch_url == NULL
+    Budget *budget = tilefinch_media_budget(access);
+    if (budget == NULL || watch_url == NULL
         || report == NULL) {
         range_probe_error(error, error_size, "range probe request invalid");
         return false;
@@ -188,9 +191,9 @@ bool psp_media_range_probe_run(
         sceKernelTotalFreeMemSize());
 
     YoutubeStream stream = {0};
-    if (!youtube_resolve_progressive_mp4_cancelable(
-            budget, session, watch_url,
-            (int) BROWSER_YOUTUBE_QUALITY_240P, 30000, NULL, NULL,
+    if (!tilefinch_media_resolve_now(
+            access, watch_url,
+            (int) BROWSER_YOUTUBE_QUALITY_240P, 30000, NULL, NULL, NULL,
             &stream, error, error_size)) {
         printf("tilefinch-media-range-probe: outcome=unresolved "
                "error=\"%.180s\"\n", error == NULL ? "" : error);
@@ -225,11 +228,11 @@ bool psp_media_range_probe_run(
     };
     size_t source_count = stream.split_streams ? 2u : 1u;
     bool ok = range_probe_open(
-        budget, session, watch_url, stream.media_url,
+        access, watch_url, stream.media_url,
         stream.content_length, &sources[0], error, error_size);
     if (ok && stream.split_streams) {
         ok = range_probe_open(
-            budget, session, watch_url, stream.audio_url,
+            access, watch_url, stream.audio_url,
             stream.audio_content_length, &sources[1], error, error_size);
     }
     if (!stream.split_streams) sources[1].finished = true;

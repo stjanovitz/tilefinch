@@ -5,6 +5,7 @@
    site's JavaScript off. The PSP glue (src/psp_app/psp_app_heavy.c) calls
    exactly these pieces. */
 #include "tilefinch/browser_engine.h"
+#include "device_view_fixture.h"
 #include "tilefinch/browser_profile.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/navigation.h"
@@ -214,18 +215,20 @@ static int test_offer_flow(void)
 {
     Budget budget;
     budget_init(&budget, 8u * MIB);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
-    BrowserEngine *engine = create_engine();
-    CHECK(engine != NULL);
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_STRICT));
+    TilefinchView *view = tilefinch_device_create(&config, NULL, 0);
+    CHECK(view != NULL);
     PspUiState ui;
     page_ui(&ui, ARTICLE_URL, true);
     /* A note names a visited site: with URL history off (the default)
        nothing is noted. */
-    CHECK(!browser_profile_history_enabled(profile));
+    CHECK(!tilefinch_settings_history_enabled(profile));
     CHECK(!psp_scripts_off_note_stop(profile, &ui));
     CHECK(!psp_scripts_off_offer_due(profile, &ui));
-    browser_profile_set_history_enabled(profile, true);
+    tilefinch_settings_set_history_enabled(profile, true);
     /* Nothing noted yet: no offer. */
     CHECK(!psp_scripts_off_offer_due(profile, &ui));
     /* The stop is noted for the site, once, and then any of its pages
@@ -239,30 +242,30 @@ static int test_offer_flow(void)
     /* Scripts already off (globally or for the site): nothing to offer
        and nothing to note. */
     page_ui(&ui, NEXT_URL, true);
-    browser_profile_set_javascript_enabled(profile, false);
+    tilefinch_settings_set_javascript_enabled(profile, false);
     CHECK(!psp_scripts_off_offer_due(profile, &ui));
-    browser_profile_set_javascript_enabled(profile, true);
+    tilefinch_settings_set_javascript_enabled(profile, true);
 
     /* Declining forgets the note: no offer until another stop. Scripts
        stay on. */
-    CHECK(psp_scripts_off_offer_answer(profile, engine, &ui, false)
+    CHECK(psp_scripts_off_offer_answer(profile, view, &ui, false)
           == PSP_SETTING_APPLIED);
     CHECK(!psp_scripts_off_offer_due(profile, &ui));
-    CHECK(browser_profile_site_javascript_enabled(profile, NEXT_URL));
-    CHECK(psp_scripts_off_offer_answer(profile, engine, &ui, false)
+    CHECK(tilefinch_settings_site_javascript_enabled(profile, NEXT_URL));
+    CHECK(psp_scripts_off_offer_answer(profile, view, &ui, false)
           == PSP_SETTING_UNCHANGED);
 
     /* Accepting turns the site's JavaScript off and forgets the note. */
     CHECK(psp_scripts_off_note_stop(profile, &ui));
-    CHECK(psp_scripts_off_offer_answer(profile, engine, &ui, true)
+    CHECK(psp_scripts_off_offer_answer(profile, view, &ui, true)
           == PSP_SETTING_APPLIED);
-    CHECK(!browser_profile_site_javascript_enabled(profile, NEXT_URL)
+    CHECK(!tilefinch_settings_site_javascript_enabled(profile, NEXT_URL)
           && ui.site_javascript_enabled == 0u);
-    CHECK(!browser_profile_site_script_memory_stopped(profile, NEXT_URL));
+    CHECK(!tilefinch_settings_site_script_memory_stopped(profile, NEXT_URL));
     page_ui(&ui, NEXT_URL, false);
     CHECK(!psp_scripts_off_note_stop(profile, &ui)
           && !psp_scripts_off_offer_due(profile, &ui));
-    CHECK(browser_profile_set_site_javascript_enabled(profile, NEXT_URL, true));
+    CHECK(tilefinch_settings_set_site_javascript_enabled(profile, NEXT_URL, true));
 
     /* Only sites are kept, at most BROWSER_PROFILE_SCRIPT_MEMORY_SITE_LIMIT,
        the oldest dropped first; they persist, and resetting a site's
@@ -271,17 +274,17 @@ static int test_offer_flow(void)
     for (unsigned at = 0;
          at <= BROWSER_PROFILE_SCRIPT_MEMORY_SITE_LIMIT; at++) {
         snprintf(url, sizeof(url), "https://www.site%u-news.test/a/b?q=1", at);
-        CHECK(browser_profile_set_site_script_memory_stopped(profile, url,
+        CHECK(tilefinch_settings_set_site_script_memory_stopped(profile, url,
                                                              true));
     }
-    CHECK(!browser_profile_site_script_memory_stopped(
+    CHECK(!tilefinch_settings_site_script_memory_stopped(
         profile, "https://site0-news.test/"));
-    CHECK(browser_profile_site_script_memory_stopped(
+    CHECK(tilefinch_settings_site_script_memory_stopped(
         profile, "https://m.site1-news.test/other"));
     char path[128];
     snprintf(path, sizeof(path), "/tmp/tilefinch-script-memory-%ld.cfg",
              (long) getpid());
-    CHECK(browser_profile_save(profile, path));
+    CHECK(tilefinch_settings_save(profile, path));
     FILE *saved = fopen(path, "rb");
     CHECK(saved != NULL);
     char text[16384];
@@ -290,35 +293,35 @@ static int test_offer_flow(void)
     text[length] = '\0';
     CHECK(strstr(text, "SMEM\tsite1-news.test\n") != NULL);
     CHECK(strstr(text, "/a/b") == NULL && strstr(text, "q=1") == NULL);
-    BrowserProfile *loaded = browser_profile_create(&budget);
-    CHECK(loaded != NULL && browser_profile_load(loaded, path));
+    TilefinchSettings *loaded = browser_profile_create(&budget);
+    CHECK(loaded != NULL && tilefinch_settings_load(loaded, path));
     (void) unlink(path);
     for (unsigned at = 1;
          at <= BROWSER_PROFILE_SCRIPT_MEMORY_SITE_LIMIT; at++) {
         snprintf(url, sizeof(url), "https://site%u-news.test/", at);
-        CHECK(browser_profile_site_script_memory_stopped(loaded, url));
+        CHECK(tilefinch_settings_site_script_memory_stopped(loaded, url));
     }
-    CHECK(browser_profile_reset_site_permissions(
+    CHECK(tilefinch_settings_reset_site_permissions(
         loaded, "https://site3-news.test/"));
-    CHECK(!browser_profile_site_script_memory_stopped(
+    CHECK(!tilefinch_settings_site_script_memory_stopped(
         loaded, "https://site3-news.test/"));
     /* Forgetting a history address forgets its site's note. */
-    CHECK(browser_profile_record_history(
+    CHECK(tilefinch_settings_record_history(
         loaded, "https://site4-news.test/x", "x"));
-    CHECK(browser_profile_forget_history(loaded, "https://site4-news.test/x"));
-    CHECK(!browser_profile_site_script_memory_stopped(
+    CHECK(tilefinch_settings_forget_history(loaded, "https://site4-news.test/x"));
+    CHECK(!tilefinch_settings_site_script_memory_stopped(
         loaded, "https://site4-news.test/"));
-    CHECK(browser_profile_site_script_memory_stopped(
+    CHECK(tilefinch_settings_site_script_memory_stopped(
         loaded, "https://site5-news.test/"));
     /* Turning URL history off forgets every note, and none is written. */
-    browser_profile_set_history_enabled(loaded, false);
-    browser_profile_set_history_enabled(loaded, true);
-    CHECK(!browser_profile_site_script_memory_stopped(
+    tilefinch_settings_set_history_enabled(loaded, false);
+    tilefinch_settings_set_history_enabled(loaded, true);
+    CHECK(!tilefinch_settings_site_script_memory_stopped(
         loaded, "https://site5-news.test/"));
-    CHECK(browser_profile_set_site_script_memory_stopped(
+    CHECK(tilefinch_settings_set_site_script_memory_stopped(
         loaded, "https://site5-news.test/", true));
-    browser_profile_set_history_enabled(loaded, false);
-    CHECK(browser_profile_save(loaded, path));
+    tilefinch_settings_set_history_enabled(loaded, false);
+    CHECK(tilefinch_settings_save(loaded, path));
     saved = fopen(path, "rb");
     CHECK(saved != NULL);
     length = fread(text, 1u, sizeof(text) - 1u, saved);
@@ -328,7 +331,7 @@ static int test_offer_flow(void)
     CHECK(strstr(text, "SMEM\t") == NULL);
     browser_profile_destroy(loaded);
     browser_profile_destroy(profile);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -372,11 +375,13 @@ static int test_offer_ignored_for_session(void)
 {
     Budget budget;
     budget_init(&budget, 8u * MIB);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
-    browser_profile_set_history_enabled(profile, true);
-    BrowserEngine *engine = create_engine();
-    CHECK(engine != NULL);
+    tilefinch_settings_set_history_enabled(profile, true);
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_STRICT));
+    TilefinchView *view = tilefinch_device_create(&config, NULL, 0);
+    CHECK(view != NULL);
     PspScriptsOffSession session = {0};
     PspUiState ui;
     page_ui(&ui, ARTICLE_URL, true);
@@ -396,7 +401,7 @@ static int test_offer_ignored_for_session(void)
     CHECK(ui.toast_frames == 0);
     psp_scripts_off_session_settle(&session, &ui, false);
     /* The site's note stays, but no page of it offers this session. */
-    CHECK(browser_profile_site_script_memory_stopped(profile, NEXT_URL));
+    CHECK(tilefinch_settings_site_script_memory_stopped(profile, NEXT_URL));
     page_ui(&ui, ARTICLE_URL, true);
     CHECK(psp_scripts_off_offer_due(profile, &ui));
     CHECK(!psp_scripts_off_session_due(&session, profile, &ui));
@@ -420,14 +425,14 @@ static int test_offer_ignored_for_session(void)
     PspUiIntent intent = psp_ui_update(&ui, &circle);
     CHECK(intent.action == PSP_UI_ACTION_SCRIPTS_OFF_DECLINE);
     psp_scripts_off_session_answered(&next);
-    CHECK(psp_scripts_off_offer_answer(profile, engine, &ui, false)
+    CHECK(psp_scripts_off_offer_answer(profile, view, &ui, false)
           == PSP_SETTING_APPLIED);
     psp_scripts_off_session_settle(&next, &ui, true);
     CHECK(next.ignored_count == 0);
     CHECK(psp_scripts_off_note_stop(profile, &ui));
     CHECK(psp_scripts_off_session_due(&next, profile, &ui));
     browser_profile_destroy(profile);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -465,11 +470,11 @@ static int test_basic_default_flow(void)
     browser_engine_test_set_recovery_time_us(UINT64_MAX);
     Budget budget;
     budget_init(&budget, 8u * MIB);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
-    CHECK(browser_profile_basic_fallback_mode(profile)
+    CHECK(tilefinch_settings_basic_fallback_mode(profile)
           == BROWSER_BASIC_FALLBACK_AUTOMATIC);
-    browser_profile_set_history_enabled(profile, true);
+    tilefinch_settings_set_history_enabled(profile, true);
     BrowserEngine *engine = create_engine();
     CHECK(engine != NULL);
     BrowserBasicDefault state = {0};
@@ -509,7 +514,7 @@ static int test_basic_default_flow(void)
                                            &analysis));
     CHECK(browser_engine_activate_basic_view(engine));
     /* The note stays: every page of the site opens this way. */
-    CHECK(browser_profile_site_script_memory_stopped(profile, NEXT_URL));
+    CHECK(tilefinch_settings_site_script_memory_stopped(profile, NEXT_URL));
 
     /* A load that fails before its commit leaves nothing behind. */
     CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
@@ -536,7 +541,7 @@ static int test_basic_default_flow(void)
     /* The full page committed: the site opens normally again... */
     CHECK(browser_basic_default_commit(&state, profile, NEXT_URL, &changed)
           == BROWSER_BASIC_DEFAULT_COMMIT_FULL && changed);
-    CHECK(!browser_profile_site_script_memory_stopped(profile, NEXT_URL));
+    CHECK(!tilefinch_settings_site_script_memory_stopped(profile, NEXT_URL));
     CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
     browser_basic_default_failed(&state);
     /* ...until its scripts run out of memory again, as they did here. */
@@ -581,12 +586,12 @@ static int test_basic_default_flow(void)
     CHECK(!browser_basic_default_keep_full_page(&state, profile,
                                             CONVERTER_URL "?again=1", true));
     CHECK(state.full_site_count == 1u);
-    CHECK(browser_profile_site_loads_in_full(profile, CONVERTER_URL));
+    CHECK(tilefinch_settings_site_loads_in_full(profile, CONVERTER_URL));
     CHECK(browser_basic_default_navigation(&state, profile, CONVERTER_URL, "GET"));
     CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(browser_basic_default_scripts_off_offer_allowed(
         BROWSER_BASIC_FALLBACK_AUTOMATIC, &state, profile, CONVERTER_URL));
-    CHECK(browser_profile_site_script_memory_stopped(profile, CONVERTER_URL));
+    CHECK(tilefinch_settings_site_script_memory_stopped(profile, CONVERTER_URL));
     /* Other noted sites still open in Basic view; the list keeps the
        newest sites. */
     CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
@@ -612,21 +617,21 @@ static int test_basic_default_flow(void)
 
     /* Ask keeps the offer; scripts off for the site, or everywhere, is
        an ordinary script-free load, not Basic by default. */
-    CHECK(browser_profile_set_basic_fallback_mode(
+    CHECK(tilefinch_settings_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_ASK));
     CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
     CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(psp_scripts_off_offer_due(profile, &ui));
-    CHECK(browser_profile_set_basic_fallback_mode(
+    CHECK(tilefinch_settings_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_AUTOMATIC));
-    browser_profile_set_javascript_enabled(profile, false);
+    tilefinch_settings_set_javascript_enabled(profile, false);
     CHECK(!browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
     CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(browser_basic_default_commit(&state, profile, THIRD_URL, &changed)
           == BROWSER_BASIC_DEFAULT_COMMIT_NONE);
-    browser_profile_set_javascript_enabled(profile, true);
+    tilefinch_settings_set_javascript_enabled(profile, true);
     /* With URL history off no site is noted, so none opens this way. */
-    browser_profile_set_history_enabled(profile, false);
+    tilefinch_settings_set_history_enabled(profile, false);
     CHECK(browser_basic_default_navigation(&state, profile, THIRD_URL, "GET"));
     CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     browser_profile_destroy(profile);
@@ -647,9 +652,9 @@ static int test_basic_default_guards(void)
     browser_engine_test_set_recovery_time_us(UINT64_MAX);
     Budget budget;
     budget_init(&budget, 8u * MIB);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
-    browser_profile_set_history_enabled(profile, true);
+    tilefinch_settings_set_history_enabled(profile, true);
     BrowserEngine *engine = create_engine();
     CHECK(engine != NULL);
     PspUiState ui;
@@ -729,9 +734,9 @@ static int test_basic_default_guards(void)
     /* A site set to always open in Reader is left to Reader. */
     CHECK(!browser_basic_default_reader_wins(profile, NEXT_URL, false));
     CHECK(browser_basic_default_reader_wins(profile, NEXT_URL, true));
-    CHECK(browser_profile_set_reader_site_always(profile, NEXT_URL, true));
+    CHECK(tilefinch_settings_set_reader_site_always(profile, NEXT_URL, true));
     CHECK(browser_basic_default_reader_wins(profile, NEXT_URL, false));
-    CHECK(browser_profile_set_reader_site_always(profile, NEXT_URL, false));
+    CHECK(tilefinch_settings_set_reader_site_always(profile, NEXT_URL, false));
 
     /* A redirect to another site lands on a page nobody noted: it loads
        with scripts, and the requested site, not the landing one, loads in
@@ -743,8 +748,8 @@ static int test_basic_default_guards(void)
                                          &article_view));
     CHECK(browser_basic_default_keep_full_page(&state, profile, REDIRECT_URL,
                                            true));
-    CHECK(browser_profile_site_loads_in_full(profile, ARTICLE_URL)
-          && !browser_profile_site_loads_in_full(profile, REDIRECT_URL));
+    CHECK(tilefinch_settings_site_loads_in_full(profile, ARTICLE_URL)
+          && !tilefinch_settings_site_loads_in_full(profile, REDIRECT_URL));
     CHECK(browser_basic_default_navigation(&state, profile, NEXT_URL, "GET"));
     CHECK(state.phase == BROWSER_BASIC_DEFAULT_IDLE);
     CHECK(browser_basic_default_scripts_off_offer_allowed(
@@ -772,22 +777,22 @@ static int test_basic_default_guards(void)
     char path[128];
     snprintf(path, sizeof(path), "/tmp/tilefinch-basic-full-%ld.cfg",
              (long) getpid());
-    CHECK(browser_profile_save(profile, path));
-    BrowserProfile *loaded = browser_profile_create(&budget);
-    CHECK(loaded != NULL && browser_profile_load(loaded, path));
-    CHECK(browser_profile_site_loads_in_full(loaded, ARTICLE_URL));
-    CHECK(browser_profile_reset_site_permissions(loaded, ARTICLE_URL)
-          && !browser_profile_site_loads_in_full(loaded, ARTICLE_URL));
-    CHECK(browser_profile_set_site_loads_in_full(loaded, ARTICLE_URL, true));
-    CHECK(browser_profile_record_history(loaded, ARTICLE_URL, "x")
-          && browser_profile_forget_history(loaded, ARTICLE_URL)
-          && !browser_profile_site_loads_in_full(loaded, ARTICLE_URL));
-    CHECK(browser_profile_set_site_loads_in_full(loaded, ARTICLE_URL, true));
-    browser_profile_set_history_enabled(loaded, false);
-    CHECK(!browser_profile_site_loads_in_full(loaded, ARTICLE_URL)
-          && !browser_profile_set_site_loads_in_full(loaded, ARTICLE_URL,
+    CHECK(tilefinch_settings_save(profile, path));
+    TilefinchSettings *loaded = browser_profile_create(&budget);
+    CHECK(loaded != NULL && tilefinch_settings_load(loaded, path));
+    CHECK(tilefinch_settings_site_loads_in_full(loaded, ARTICLE_URL));
+    CHECK(tilefinch_settings_reset_site_permissions(loaded, ARTICLE_URL)
+          && !tilefinch_settings_site_loads_in_full(loaded, ARTICLE_URL));
+    CHECK(tilefinch_settings_set_site_loads_in_full(loaded, ARTICLE_URL, true));
+    CHECK(tilefinch_settings_record_history(loaded, ARTICLE_URL, "x")
+          && tilefinch_settings_forget_history(loaded, ARTICLE_URL)
+          && !tilefinch_settings_site_loads_in_full(loaded, ARTICLE_URL));
+    CHECK(tilefinch_settings_set_site_loads_in_full(loaded, ARTICLE_URL, true));
+    tilefinch_settings_set_history_enabled(loaded, false);
+    CHECK(!tilefinch_settings_site_loads_in_full(loaded, ARTICLE_URL)
+          && !tilefinch_settings_set_site_loads_in_full(loaded, ARTICLE_URL,
                                                      true));
-    CHECK(browser_profile_save(loaded, path));
+    CHECK(tilefinch_settings_save(loaded, path));
     FILE *saved = fopen(path, "rb");
     CHECK(saved != NULL);
     char text[16384];
@@ -797,15 +802,15 @@ static int test_basic_default_guards(void)
     (void) unlink(path);
     CHECK(strstr(text, "SMEMFULL") == NULL);
     /* At most BROWSER_PROFILE_SCRIPT_MEMORY_SITE_LIMIT, oldest out. */
-    browser_profile_set_history_enabled(loaded, true);
+    tilefinch_settings_set_history_enabled(loaded, true);
     char url[96];
     for (unsigned at = 0; at <= BROWSER_PROFILE_SCRIPT_MEMORY_SITE_LIMIT;
          at++) {
         snprintf(url, sizeof(url), "https://full%u.test/", at);
-        CHECK(browser_profile_set_site_loads_in_full(loaded, url, true));
+        CHECK(tilefinch_settings_set_site_loads_in_full(loaded, url, true));
     }
-    CHECK(!browser_profile_site_loads_in_full(loaded, "https://full0.test/")
-          && browser_profile_site_loads_in_full(loaded, "https://full1.test/"));
+    CHECK(!tilefinch_settings_site_loads_in_full(loaded, "https://full0.test/")
+          && tilefinch_settings_site_loads_in_full(loaded, "https://full1.test/"));
     browser_profile_destroy(loaded);
     browser_profile_destroy(profile);
     browser_engine_destroy(engine);

@@ -1,4 +1,5 @@
 #include "tilefinch/browser_tabs.h"
+#include "store_io.h"
 #include "tilefinch/platform.h"
 
 #include <errno.h>
@@ -12,6 +13,7 @@ typedef struct {
     char find_query[BROWSER_TAB_FIND_QUERY_LIMIT + 1u];
     uint32_t storage_scope;
     bool hibernated;
+    bool queued;
 } BrowserTabSlot;
 
 struct BrowserTabControls {
@@ -191,6 +193,17 @@ bool browser_tabs_hibernated(const BrowserTabs *tabs, size_t index)
 {
     return tabs != NULL && index < tabs->count
         && tabs->slots[index].hibernated;
+}
+
+bool browser_tabs_queued(const BrowserTabs *tabs, size_t index)
+{
+    return tabs && index < tabs->count && tabs->slots[index].queued;
+}
+
+void browser_tabs_mark_loaded(BrowserTabs *tabs)
+{
+    if (tabs && tabs->active_index < tabs->count)
+        tabs->slots[tabs->active_index].queued = false;
 }
 
 bool browser_tabs_capture_active(
@@ -451,7 +464,7 @@ static bool tab_read_hibernation_payload(
     };
     if (path == NULL || path[0] == '\0' || payload == NULL
         || payload_length == NULL) return false;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return false;
     unsigned char header[16];
     bool okay = fread(header, 1, sizeof(header), file) == sizeof(header)
@@ -518,7 +531,7 @@ bool browser_tabs_hibernate(
         budget_free(tabs->budget, payload);
         return false;
     }
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) {
         budget_free(tabs->budget, payload);
         return false;
@@ -558,7 +571,7 @@ bool browser_tabs_rehydrate(
     slot->snapshot = snapshot;
     slot->hibernated = false;
     tab_slot_title_from_snapshot(slot);
-    (void) remove(path);
+    (void) store_remove(path);
     return true;
 }
 
@@ -579,7 +592,7 @@ bool browser_tabs_save_session(
     char temporary[1024], backup[1024];
     if (!tilefinch_platform_transaction_paths(
             path, temporary, backup, sizeof(temporary))) return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return false;
     unsigned char *payload = tab_payload_create(tabs);
     if (payload == NULL) {
@@ -637,21 +650,22 @@ bool browser_tabs_save_session(
 
 typedef enum {
     TAB_SESSION_RESTORED,
-    TAB_SESSION_MISSING_OR_INVALID,
+    TAB_SESSION_MISSING,
+    TAB_SESSION_INVALID,
     TAB_SESSION_UNAVAILABLE,
 } TabSessionRestore;
 
 /* adopt false only classifies the file and leaves *tabs alone. */
 static TabSessionRestore tab_session_restore_file(BrowserTabs *tabs,
                                                   const char *path,
-                                                  bool adopt)
+                                                  bool adopt, char *preview)
 {
     static const unsigned char magic[8] = {
         'T', 'F', 'S', 'E', 'S', '0', '1', 0
     };
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return errno == ENOENT
-        ? TAB_SESSION_MISSING_OR_INVALID : TAB_SESSION_UNAVAILABLE;
+        ? TAB_SESSION_MISSING : TAB_SESSION_UNAVAILABLE;
     unsigned char header[16];
     bool okay = fread(header, 1, sizeof(header), file) == sizeof(header)
         && memcmp(header, magic, sizeof(magic)) == 0;
@@ -722,10 +736,14 @@ static TabSessionRestore tab_session_restore_file(BrowserTabs *tabs,
         budget_free(tabs->budget, payload);
         browser_tabs_destroy(staged);
         return io_error || allocation_refused
-            ? TAB_SESSION_UNAVAILABLE : TAB_SESSION_MISSING_OR_INVALID;
+            ? TAB_SESSION_UNAVAILABLE : TAB_SESSION_INVALID;
     }
     budget_free(tabs->budget, payload);
     if (!adopt) {
+        if (preview) {
+            const BrowserTabSnapshot *page = browser_tabs_active(staged);
+            strcpy(preview, page->history[page->history_index].url);
+        }
         browser_tabs_destroy(staged);
         return TAB_SESSION_RESTORED;
     }
@@ -760,25 +778,39 @@ static bool tab_session_backup_path(char backup[1024], const char *path)
     return tilefinch_platform_transaction_paths(path, NULL, backup, 1024);
 }
 
+bool browser_tabs_session_target(Budget *budget, const char *path, char url[NAVIGATION_URL_LIMIT])
+{
+    if (!budget || !path || !*path || !url) return false;
+    *url = 0;
+    BrowserTabs scratch = {.budget = budget};
+    TabSessionRestore primary = tab_session_restore_file(&scratch, path, false, url);
+    if (primary == TAB_SESSION_RESTORED) return true;
+    char backup[1024];
+    if (primary == TAB_SESSION_UNAVAILABLE || !tab_session_backup_path(backup, path)) return false;
+    TabSessionRestore other = tab_session_restore_file(&scratch, backup, false, url);
+    return other == TAB_SESSION_RESTORED ||
+        (primary == TAB_SESSION_MISSING && other == TAB_SESSION_MISSING);
+}
+
 bool browser_tabs_restore_session(BrowserTabs *tabs, const char *path)
 {
     if (tabs == NULL || path == NULL || path[0] == '\0') return false;
-    TabSessionRestore result = tab_session_restore_file(tabs, path, true);
+    TabSessionRestore result = tab_session_restore_file(tabs, path, true, NULL);
     /* An unread primary leaves the backup unread too: the next save's
        rotation would replace it. */
     tabs->session_unread = result == TAB_SESSION_UNAVAILABLE
         ? TAB_UNREAD_PRIMARY | TAB_UNREAD_BACKUP : 0u;
-    if (result != TAB_SESSION_MISSING_OR_INVALID)
+    if (result != TAB_SESSION_MISSING && result != TAB_SESSION_INVALID)
         return result == TAB_SESSION_RESTORED;
     char backup[1024];
     result = !tab_session_backup_path(backup, path)
-        ? TAB_SESSION_UNAVAILABLE : tab_session_restore_file(tabs, backup, true);
+        ? TAB_SESSION_UNAVAILABLE : tab_session_restore_file(tabs, backup, true, NULL);
     tabs->session_unread = result == TAB_SESSION_UNAVAILABLE
         ? TAB_UNREAD_BACKUP : 0u;
     if (result != TAB_SESSION_RESTORED) return false;
     /* A known-missing or corrupt primary must not replace the recovered
        generation during the next save's rotation. */
-    (void) remove(path);
+    (void) store_remove(path);
     return true;
 }
 
@@ -802,7 +834,7 @@ static bool tab_session_recheck(BrowserTabs *tabs, const char *path)
          bit <<= 1) {
         if ((tabs->session_unread & bit) == 0) continue;
         const char *file = bit == TAB_UNREAD_PRIMARY ? path : backup;
-        TabSessionRestore read = tab_session_restore_file(tabs, file, false);
+        TabSessionRestore read = tab_session_restore_file(tabs, file, false, NULL);
         if (read == TAB_SESSION_RESTORED) {
             tabs->session_unread = TAB_UNREAD_KEEP;
             return false;
@@ -834,7 +866,7 @@ size_t browser_tabs_resident_bytes(const BrowserTabs *tabs)
     return bytes;
 }
 
-bool browser_tabs_add(
+bool browser_tabs_add_background(
     BrowserTabs *tabs, const char *url, const char *title,
     size_t *created_index)
 {
@@ -847,8 +879,19 @@ bool browser_tabs_add(
     }
     size_t index = tabs->count++;
     tabs->slots[index].snapshot = snapshot;
+    tabs->slots[index].queued = true;
     tabs->slots[index].storage_scope = ++tabs->next_storage_scope;
     tab_slot_title_from_snapshot(&tabs->slots[index]);
+    if (created_index != NULL) *created_index = index;
+    return true;
+}
+
+bool browser_tabs_add(BrowserTabs *tabs, const char *url, const char *title,
+                      size_t *created_index)
+{
+    size_t index;
+    if (!browser_tabs_add_background(tabs, url, title, &index)) return false;
+    tabs->slots[index].queued = false;
     tabs_select_slot(tabs, index);
     if (created_index != NULL) *created_index = index;
     return true;
@@ -889,7 +932,10 @@ bool browser_tabs_reset(
     if (!tab_url_valid(url) || title == NULL) return false;
     budget_free(tabs->budget, slot->snapshot->controls);
     bool reset = tab_reset(slot->snapshot, url, title);
-    if (reset) tab_slot_title_from_snapshot(slot);
+    if (reset) {
+        slot->queued = false;
+        tab_slot_title_from_snapshot(slot);
+    }
     return reset;
 }
 

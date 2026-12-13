@@ -650,10 +650,10 @@ int main(int argc, char **argv)
         stream.client_name, stream.client_attempts,
         stream.watch_bytes, stream.player_bytes, stream.expires_monotonic_s);
     printf("captions=%u selected=%d\n",
-           (unsigned) stream.caption_track_count,
-           (int) stream.selected_caption_track);
-    for (size_t at = 0; at < stream.caption_track_count; at++) {
-        const YoutubeTrack *track = &stream.caption_tracks[at];
+           (unsigned) stream.captions.count,
+           (int) stream.captions.selected);
+    for (size_t at = 0; at < stream.captions.count; at++) {
+        const MediaTrack *track = &stream.captions.tracks[at];
         printf("caption[%zu] id=%s language=%s auto=%d label=%s\n", at,
                track->id, track->language, track->automatic ? 1 : 0,
                track->label);

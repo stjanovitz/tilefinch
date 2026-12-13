@@ -3,17 +3,17 @@
 
 /* The glyphs the interface language needs, attached beside (never instead
    of) the page glyph selection. */
-BrowserGlyphLanguage psp_ui_language_glyphs(const BrowserProfile *profile)
+BrowserGlyphLanguage psp_ui_language_glyphs(const TilefinchSettings *profile)
 {
     unsigned active = tilefinch_ui_translation_bound_language();
     const TilefinchUiLanguageSpec *spec = tilefinch_ui_language_spec(
-        active ? active : browser_profile_ui_language(profile));
+        active ? active : tilefinch_settings_ui_language(profile));
     return spec ? spec->glyphs : BROWSER_GLYPH_LANGUAGE_EMBEDDED;
 }
 
 bool psp_ui_language_font_available(const PspBrowserResources *browser)
 {
-    unsigned language = browser_profile_ui_language(browser->profile);
+    unsigned language = tilefinch_settings_ui_language(browser->profile);
     TilefinchGlyphPack pack;
     return tilefinch_ui_language_spec(language)
         && (!psp_ui_language_pack(language, &pack)
@@ -46,10 +46,10 @@ bool psp_ui_language_repair_poll(PspApp *app)
         browser->ui_language_repair_checked = true;
         return false;
     }
-    unsigned language = browser_profile_ui_language(browser->profile);
+    unsigned language = tilefinch_settings_ui_language(browser->profile);
     bool busy = browser->ui_language_request || browser->ui_language_waiting_font
         || psp_glyph_component_session_active(browser->glyph_component_session)
-        || browser_engine_navigation_pending(browser->engine);
+        || tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING);
     return psp_ui_language_repair_offer_once(&browser->ui_language_repair_checked,
         &app->process->presentation.ui, &app->process->install_paths,
         browser->glyph_component_session, language,
@@ -62,7 +62,7 @@ bool psp_ui_language_repair_poll(PspApp *app)
 static void language_row_restore(PspApp *app)
 {
     app->process->presentation.ui.ui_language =
-        browser_profile_ui_language(app->browser->profile);
+        tilefinch_settings_ui_language(app->browser->profile);
 }
 
 /* Cancels a catalog download still in flight and frees its buffer. */
@@ -93,7 +93,7 @@ static void language_abort(PspApp *app, const char *status, unsigned frames)
 static void language_finish(PspApp *app, uint64_t now_us)
 {
     PspBrowserResources *browser = app->browser;
-    browser_profile_set_ui_language(browser->profile, browser->ui_language_requested);
+    tilefinch_settings_set_ui_language(browser->profile, browser->ui_language_requested);
     app->process->presentation.ui.ui_language = browser->ui_language_requested;
     psp_profile_store_mark_dirty(&browser->profile_store, now_us);
     browser->ui_language_waiting_font = false;

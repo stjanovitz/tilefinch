@@ -1,103 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" width="900" height="420" role="img" aria-labelledby="title desc">
-  <title id="title">Tilefinch controls on a PSP-3000</title>
-  <desc id="desc">Outline of a handheld seen from the front with callouts: L pages up, R pages down, the D-pad moves focus, the analog stick moves the cursor and scrolls at the edges, Triangle shows or hides the browser chrome, Circle goes back or cancels a load, Cross activates or clicks, Square reloads, Select opens the menu and Start opens the address and search bar.</desc>
-  <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
-    .name { font-size: 14px; font-weight: 600; }
-    .act { font-size: 12.5px; fill: #424a53; }
-    .lead { fill: none; stroke: #57606a; stroke-width: 1.2; }
-    .dot { fill: #57606a; }
-    .part { fill: #eaeef2; stroke: #1f2328; stroke-width: 1.6; }
-    .btn { fill: #ffffff; stroke: #1f2328; stroke-width: 1.6; }
-    .sym { fill: none; stroke: #1f2328; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-  </style>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="460" viewBox="0 0 1120 460" role="img" aria-labelledby="title desc">
+  <title id="title">Tilefinch • Browsing on PSP</title>
+  <desc id="desc">L and R page up and down. The D-pad moves focus. The analog stick moves the cursor and scrolls at the top and bottom edges. Triangle toggles the browser bars, Circle goes back or cancels loading, and Square reloads. Press Cross to activate or click, or hold it to open the context menu where available. Select opens the menu. Start opens the address and search bar.</desc>
+  <defs>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif; fill:#14283f}
+      .label {font-size:22px;font-weight:700}
+      .action {font-size:19px;fill:#374e67}
+      .line {fill:none;stroke:#558cc7;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+      .engraved {font-size:8px;letter-spacing:.55px;fill:#c1ccdb;font-weight:bold;text-anchor:middle}
+      .glyph {stroke-width:3;stroke-linejoin:round;stroke-linecap:round;fill:none}
+    </style>
+    <linearGradient id="panel" x2="0" y2="1">
+      <stop stop-color="#fbfdff"/><stop offset="1" stop-color="#edf3fa"/>
+    </linearGradient>
+    <linearGradient id="shell" x2=".22" y2="1">
+      <stop stop-color="#354150"/><stop offset=".37" stop-color="#202733"/>
+      <stop offset=".8" stop-color="#121923"/><stop offset="1" stop-color="#242d39"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".4" y2="1">
+      <stop stop-color="#526172"/><stop offset=".5" stop-color="#222b3a"/><stop offset="1" stop-color="#101722"/>
+    </linearGradient>
+    <linearGradient id="trim" x2="0" y2="1">
+      <stop stop-color="#e0eaf5"/><stop offset=".24" stop-color="#6b7889"/><stop offset=".73" stop-color="#a9b6c4"/><stop offset=".94" stop-color="#f4f7fa"/><stop offset="1" stop-color="#67798d"/>
+    </linearGradient>
+    <radialGradient id="lcd" cx=".5" cy=".36" r=".78">
+      <stop stop-color="#122b48"/><stop offset="1" stop-color="#060d18"/>
+    </radialGradient>
+    <pattern id="grip" patternUnits="userSpaceOnUse" width="4" height="4">
+      <rect width="4" height="4" fill="#394350"/><circle r="1.35" cx="2" cy="2" fill="#161d25"/>
+    </pattern>
+    <g id="rim">
+      <circle r="20.5" fill="#090f18" stroke="#455362" stroke-width="1.2"/>
+      <circle r="17.7" cy="-.5" fill="url(#glass)" stroke="#6b7786"/>
+    </g>
+    <g id="up">
+      <path d="M-15-37Q-15-40-11-40H11Q15-40 15-37V-21L0-6-15-21Z" fill="url(#glass)" stroke="#707f90" stroke-width="1.3"/>
+      <path d="M-7-25L0-32 7-25Z" fill="#dee8f4"/>
+    </g>
+    <g id="speaker" fill="#080f19">
+      <rect y="-4" width="19" height="3" rx="1.5"/><rect y="1" width="19" height="3" rx="1.5"/>
+    </g>
+    <circle id="dot" r="4.4" fill="#1971ce" stroke="white" stroke-width="1.7"/>
+    <path id="triangle" d="M0-9L10 8H-10Z" class="glyph"/>
+    <circle id="circle" r="9" class="glyph"/>
+    <path id="cross" d="M-7-7L7 7M7-7L-7 7" class="glyph"/>
+    <rect id="square" x="-8" y="-8" width="16" height="16" class="glyph"/>
+  </defs>
 
-  <!-- Light card so the drawing stays readable on dark pages -->
-  <rect x="1" y="1" width="898" height="418" rx="18" fill="#f6f8fa" stroke="#d0d7de" stroke-width="2"/>
-  <text x="450" y="34" text-anchor="middle" class="name" style="font-size:16px">Tilefinch controls</text>
+  <rect x="1" y="1" width="1118" height="458" rx="20" fill="url(#panel)" stroke="#d4dfeb" stroke-width="2"/>
+  <!-- Shoulder buttons and silver body seam. -->
+  <g fill="url(#trim)" stroke="#4a5868" stroke-width="2">
+    <path d="M271 147Q278 100 312 90Q332 85 370 85V115Z"/>
+    <path d="M849 147Q842 100 808 90Q788 85 750 85V115Z"/>
+  </g>
+  <rect x="261" y="103" width="598" height="255" rx="96" fill="#132b47" opacity=".08"/>
+  <rect x="260" y="94" width="600" height="256" rx="95" fill="url(#trim)" stroke="#0e1721" stroke-width="2"/>
+  <rect x="265" y="98" width="590" height="246" rx="91" fill="url(#shell)" stroke="#090f18" stroke-width="2"/>
+  <path d="M272 182Q277 106 356 104H764Q842 106 848 182" fill="none" stroke="#9badc3" opacity=".3" stroke-width="1.5"/>
+  <use xlink:href="#speaker" x="368" y="127"/><use xlink:href="#speaker" x="733" y="127"/>
+  <rect x="398" y="116" width="324" height="188.8" rx="7" fill="#050a10" stroke="#495461"/>
+  <rect x="404" y="122" width="312" height="176.8" rx="2" fill="url(#lcd)"/>
+  <!-- Directional controls and textured analog nub. -->
+  <g transform="translate(335 197)">
+    <circle r="49" fill="#0c121b" stroke="#4d5968" stroke-width="1.5"/>
+    <use xlink:href="#up"/><use xlink:href="#up" transform="rotate(90)"/>
+    <use xlink:href="#up" transform="rotate(180)"/><use xlink:href="#up" transform="rotate(270)"/>
+  </g>
+  <circle cx="339" cy="291" r="31" fill="#0a1019" stroke="#566271"/>
+  <circle cx="339" cy="290" r="25" fill="url(#grip)" stroke="#687582" stroke-width="2"/>
+  <rect x="277" y="255" width="3" height="9" rx="1.5" fill="#73e4a2"/>
+  <rect x="281" y="268" width="3" height="9" rx="1.5" fill="#505f71"/>
+  <!-- Face buttons. -->
+  <use xlink:href="#rim" x="788" y="163"/>
+  <use xlink:href="#rim" x="822" y="197"/>
+  <use xlink:href="#rim" x="788" y="231"/>
+  <use xlink:href="#rim" x="754" y="197"/>
+  <g stroke="#f4f6fa">
+    <use xlink:href="#triangle" x="788" y="162"/>
+    <use xlink:href="#circle" x="822" y="196.5"/>
+    <use xlink:href="#cross" x="788" y="230.5"/>
+    <use xlink:href="#square" x="754" y="196.5"/>
+  </g>
+  <!-- Power / Hold slider on the side, status lights on the face. -->
+  <path d="M861 260Q860 277 853 293" fill="none" stroke="#19232f" stroke-width="5" stroke-linecap="round"/>
+  <path d="M860 269L858 279" fill="none" stroke="#b4bfcb" stroke-width="3" stroke-linecap="round"/>
+  <g class="engraved">
+    <text class="engraved" x="810" y="274">POWER</text>
+    <text class="engraved" x="810" y="292">HOLD</text>
+  </g>
+  <rect x="836" y="267" width="4" height="8" rx="2" fill="#7be399"/>
+  <rect x="831" y="285" width="4" height="8" rx="2" fill="#505f71"/>
 
-  <!-- Shoulder buttons -->
-  <path d="M262.1 147.1 A96 96 0 0 1 321.6 119.4" fill="none" stroke="#1f2328" stroke-width="7" stroke-linecap="round"/>
-  <path d="M578.4 119.4 A96 96 0 0 1 637.9 147.1" fill="none" stroke="#1f2328" stroke-width="7" stroke-linecap="round"/>
+  <!-- Lower bezel. -->
+  <g fill="url(#glass)" stroke="#667281">
+    <rect x="366" y="320" width="31" height="14" rx="7"/>
+    <rect x="408" y="320" width="22" height="14" rx="7"/>
+    <rect x="435" y="320" width="22" height="14" rx="7"/>
+    <rect x="474" y="320" width="24" height="14" rx="7"/>
+    <rect x="504" y="320" width="24" height="14" rx="7"/>
+    <rect x="619" y="319" width="54" height="16" rx="8"/>
+    <rect x="680" y="319" width="54" height="16" rx="8"/>
+  </g>
+  <g stroke="#c4cfde" stroke-width="1.3" fill="none">
+    <path d="M377 326L381.5 322 386 326V331H377Z M415 327H423M442 327H450M446 323V331"/>
+    <rect x="481" y="324" width="10" height="6" rx="1"/>
+    <path d="M514 329V324L519 323V328"/>
+  </g>
+  <g fill="#c4cfde"><ellipse cx="512.5" cy="329" rx="2" ry="1.6"/><ellipse cx="517.5" cy="328" rx="2" ry="1.6"/></g>
+  <text class="engraved" x="646" y="330">SELECT</text>
+  <text class="engraved" x="707" y="330">START</text>
 
-  <!-- Body and screen -->
-  <rect x="240" y="125" width="420" height="180" rx="90" fill="#ffffff" stroke="#1f2328" stroke-width="2"/>
-  <rect x="352" y="160" width="196" height="111" rx="4" fill="#2f3742" stroke="#1f2328" stroke-width="1.6"/>
-
-  <!-- D-pad -->
-  <path class="part" d="M293 158 h14 v15 h15 v14 h-15 v15 h-14 v-15 h-15 v-14 h15 z"/>
-
-  <!-- Analog stick -->
-  <circle class="part" cx="292" cy="258" r="15"/>
-  <circle cx="292" cy="258" r="8" fill="#c9d1d9" stroke="#1f2328" stroke-width="1.2"/>
-
-  <!-- Face buttons: Triangle, Circle, Cross, Square -->
-  <circle class="btn" cx="602" cy="164" r="10"/>
-  <path class="sym" d="M602 158.5 L607.5 168 L596.5 168 Z"/>
-  <circle class="btn" cx="628" cy="190" r="10"/>
-  <circle class="sym" cx="628" cy="190" r="5"/>
-  <circle class="btn" cx="602" cy="216" r="10"/>
-  <path class="sym" d="M597.5 211.5 L606.5 220.5 M606.5 211.5 L597.5 220.5"/>
-  <circle class="btn" cx="576" cy="190" r="10"/>
-  <rect class="sym" x="571.5" y="185.5" width="9" height="9"/>
-
-  <!-- Select and Start -->
-  <rect class="part" x="490" y="285" width="20" height="8" rx="4"/>
-  <rect class="part" x="522" y="285" width="20" height="8" rx="4"/>
-
-  <!-- Left callouts -->
-  <polyline class="lead" points="282,128 252,74 232,74"/>
-  <circle class="dot" cx="282" cy="128" r="2.5"/>
-  <text x="222" y="70" text-anchor="end" class="name">L</text>
-  <text x="222" y="88" text-anchor="end" class="act">Page up</text>
-
-  <polyline class="lead" points="278,180 232,180"/>
-  <circle class="dot" cx="278" cy="180" r="2.5"/>
-  <text x="222" y="176" text-anchor="end" class="name">D-pad</text>
-  <text x="222" y="194" text-anchor="end" class="act">Move focus between</text>
-  <text x="222" y="210" text-anchor="end" class="act">links and controls</text>
-
-  <polyline class="lead" points="277,258 232,258"/>
-  <circle class="dot" cx="277" cy="258" r="2.5"/>
-  <text x="222" y="254" text-anchor="end" class="name">Analog stick</text>
-  <text x="222" y="272" text-anchor="end" class="act">Move the cursor; hold at</text>
-  <text x="222" y="288" text-anchor="end" class="act">the top or bottom to scroll</text>
-
-  <polyline class="lead" points="500,293 500,345 232,345"/>
-  <circle class="dot" cx="500" cy="293" r="2.5"/>
-  <text x="222" y="341" text-anchor="end" class="name">Select</text>
-  <text x="222" y="359" text-anchor="end" class="act">Menu</text>
-
-  <polyline class="lead" points="532,293 532,385 232,385"/>
-  <circle class="dot" cx="532" cy="293" r="2.5"/>
-  <text x="222" y="381" text-anchor="end" class="name">Start</text>
-  <text x="222" y="399" text-anchor="end" class="act">Address and search bar</text>
-
-  <!-- Right callouts -->
-  <polyline class="lead" points="618,128 648,70 668,70"/>
-  <circle class="dot" cx="618" cy="128" r="2.5"/>
-  <text x="678" y="70" class="name">R</text>
-  <text x="678" y="88" class="act">Page down</text>
-
-  <polyline class="lead" points="612,164 650,164 668,128"/>
-  <circle class="dot" cx="612" cy="164" r="2.5"/>
-  <text x="678" y="128" class="name">Triangle</text>
-  <text x="678" y="146" class="act">Show or hide the</text>
-  <text x="678" y="162" class="act">browser chrome</text>
-
-  <polyline class="lead" points="638,190 668,191"/>
-  <circle class="dot" cx="638" cy="190" r="2.5"/>
-  <text x="678" y="195" class="name">Circle</text>
-  <text x="678" y="213" class="act">Back, or cancel a load</text>
-
-  <polyline class="lead" points="612,216 645,216 668,246"/>
-  <circle class="dot" cx="612" cy="216" r="2.5"/>
-  <text x="678" y="250" class="name">Cross</text>
-  <text x="678" y="268" class="act">Activate the focused item,</text>
-  <text x="678" y="284" class="act">or click under the cursor</text>
-
-  <polyline class="lead" points="576,200 576,322 668,322"/>
-  <circle class="dot" cx="576" cy="200" r="2.5"/>
-  <text x="678" y="326" class="name">Square</text>
-  <text x="678" y="344" class="act">Reload</text>
+  <!-- Direct leaders stay clear of the screen and other buttons. -->
+  <g class="line">
+    <path d="M335 89V46H299 M785 89V46H821"/>
+    <path d="M287 197H265L233 165H214 M310 291H214"/>
+    <path d="M805 152L848 109H884 M842 197H866L884 179 M806 240L816 250H884 M754 217V303L792 341H884"/>
+    <path d="M646 337V368L611 403H574 M707 337V403H735"/>
+  </g>
+  <use xlink:href="#dot" x="335" y="89"/><use xlink:href="#dot" x="785" y="89"/>
+  <use xlink:href="#dot" x="287" y="197"/><use xlink:href="#dot" x="310" y="291"/>
+  <use xlink:href="#dot" x="805" y="152"/><use xlink:href="#dot" x="842" y="197"/>
+  <use xlink:href="#dot" x="806" y="240"/><use xlink:href="#dot" x="754" y="217"/>
+  <use xlink:href="#dot" x="646" y="337"/><use xlink:href="#dot" x="707" y="337"/>
+  <g class="label">
+    <text text-anchor="end" x="231" y="53">Page up</text>
+    <text x="889" y="53">Page down</text>
+  </g>
+  <g fill="#24374d">
+    <rect x="245" y="29" width="42" height="33" rx="8"/>
+    <rect x="833" y="29" width="42" height="33" rx="8"/>
+  </g>
+  <g class="label" text-anchor="middle">
+    <text x="266" y="53" style="fill:white">L</text><text x="854" y="53" style="fill:white">R</text>
+  </g>
+  <g text-anchor="end">
+    <text class="label" x="200" y="162">D-pad</text>
+    <text class="action" x="200" y="187">Move between</text>
+    <text class="action" x="200" y="210">links and controls</text>
+    <text class="label" x="200" y="288">Analog stick</text>
+    <text class="action" x="200" y="313">Move the cursor.</text>
+    <text class="action" x="200" y="336">Hold at the top or</text>
+    <text class="action" x="200" y="359">bottom to scroll.</text>
+  </g>
+  <g stroke="#14283f">
+    <use xlink:href="#triangle" x="907" y="109"/>
+    <use xlink:href="#circle" x="907" y="179"/>
+    <use xlink:href="#cross" x="907" y="250"/>
+    <use xlink:href="#square" x="907" y="341"/>
+  </g>
+  <g class="label">
+    <text x="930" y="116">Triangle</text>
+    <text x="930" y="186">Circle</text>
+    <text x="930" y="257">Cross</text>
+    <text x="930" y="348">Square</text>
+    <text x="558" y="400" text-anchor="end">Select</text>
+    <text x="750" y="400">Start</text>
+  </g>
+  <g class="action">
+    <text x="897" y="141">Toggle browser bars</text>
+    <text x="897" y="211">Back or cancel load</text>
+    <text x="897" y="282">Activate or click</text>
+    <text x="897" y="305">Hold for context menu</text>
+    <text x="897" y="373">Reload page</text>
+    <text x="558" y="426" text-anchor="end">Open menu</text>
+    <text x="750" y="426">Address and search bar</text>
+  </g>
 </svg>

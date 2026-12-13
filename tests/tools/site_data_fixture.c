@@ -66,12 +66,12 @@ static int write_fixture(const char *directory)
     Budget budget;
     budget_init(&budget, 16u * 1024u * 1024u);
     char path[512];
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     if (profile == NULL) return 1;
-    browser_profile_set_persist_local_storage(profile, true);
-    browser_profile_set_persistent_cache_mb(profile, 1u);
+    tilefinch_settings_set_persist_local_storage(profile, true);
+    tilefinch_settings_set_persistent_cache_mb(profile, 1u);
     bool ok = path_in(path, sizeof(path), directory, "profile.cfg")
-        && browser_profile_save(profile, path);
+        && tilefinch_settings_save(profile, path);
     browser_profile_destroy(profile);
 
     BrowserSession session;
@@ -100,12 +100,12 @@ static int check_fixture(const char *directory)
     Budget budget;
     budget_init(&budget, 16u * 1024u * 1024u);
     char path[512];
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     bool ok = profile != NULL
         && path_in(path, sizeof(path), directory, "profile.cfg")
-        && browser_profile_load(profile, path)
-        && browser_profile_persist_local_storage(profile)
-        && browser_profile_persistent_cache_mb(profile) == 1u;
+        && tilefinch_settings_load(profile, path)
+        && tilefinch_settings_persist_local_storage(profile)
+        && tilefinch_settings_persistent_cache_mb(profile) == 1u;
     if (!ok) fprintf(stderr, "site-data fixture: profile.cfg is stale\n");
     if (profile != NULL) browser_profile_destroy(profile);
 

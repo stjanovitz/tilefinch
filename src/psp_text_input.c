@@ -298,7 +298,7 @@ static size_t refresh_danzeff_view(
     PspTextInputService *service, PspUiState *ui,
     const PspTextInputRequest *request, const char *text, size_t cursor,
     bool replace_all, unsigned cell, DanzeffInputMode mode, bool shifted,
-    BrowserProfileSuggestion suggestions[BROWSER_PROFILE_SUGGESTION_LIMIT],
+    TilefinchSettingsSuggestion suggestions[BROWSER_PROFILE_SUGGESTION_LIMIT],
     size_t existing_count, bool recompute, int suggestion_selection,
     size_t output_capacity,
     PspUiTextEntryView *view)
@@ -308,7 +308,7 @@ static size_t refresh_danzeff_view(
         count = 0;
         if (request->suggest_navigation && !replace_all
             && service->profile != NULL && text[0] != '\0') {
-            count = browser_profile_suggest(
+            count = tilefinch_settings_suggest(
                 service->profile, text, suggestions,
                 BROWSER_PROFILE_SUGGESTION_LIMIT);
             size_t kept = 0;
@@ -362,7 +362,7 @@ static bool open_danzeff_keyboard(
     DanzeffInputMode mode = DANZEFF_INPUT_LETTERS;
     bool shifted = false;
     int suggestion_selection = -1;
-    BrowserProfileSuggestion suggestions[BROWSER_PROFILE_SUGGESTION_LIMIT]
+    TilefinchSettingsSuggestion suggestions[BROWSER_PROFILE_SUGGESTION_LIMIT]
         = {{0}};
     PspUiTextEntryView view = {0};
     PspUiScreen previous_screen = ui->screen;
@@ -721,7 +721,7 @@ void psp_text_input_set_cancel_requested(
 }
 
 void psp_text_input_set_profile(
-    PspTextInputService *service, const BrowserProfile *profile)
+    PspTextInputService *service, const TilefinchSettings *profile)
 {
     if (service != NULL) service->profile = profile;
 }

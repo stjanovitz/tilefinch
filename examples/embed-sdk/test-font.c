@@ -15,6 +15,29 @@ static void font_config(TilefinchViewConfig *config, const char *path)
     config->sans_font_path = path;
 }
 
+/* Rasterizing a panned field must be identical to clipping the full text.
+   Each row has guards on both sides, including on the final scanline. */
+static bool toolbar(TilefinchView *view)
+{
+    enum { H = 23, W = 70, PAN = 5, PITCH = 80 };
+    uint16_t full[H * PITCH] = {0}, clipped[H * PITCH] = {0};
+    TilefinchSurface a = {full, PITCH, H, PITCH}, b = {clipped + 1, W, H, PITCH};
+    const char text[] = "WWW ← →";
+    size_t n = sizeof(text) - 1;
+    if (tilefinch_view_text_width(view, text, n, 15) <= 0 ||
+        !tilefinch_view_draw_text(view, a, 0, 17, 0x9512, text, n, 15) ||
+        !tilefinch_view_draw_text(view, b, -PAN, 17, 0x9512, text, n, 15)) return false;
+    bool ink = false;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < PITCH; x++) {
+            uint16_t expected = x >= 1 && x <= W ? full[y * PITCH + x - 1 + PAN] : 0;
+            if (clipped[y * PITCH + x] != expected) return false;
+            ink |= expected != 0;
+        }
+    b.stride_pixels = W - 1;
+    return ink && !tilefinch_view_draw_text(view, b, 0, 17, 0xffff, text, n, 15);
+}
+
 static bool render_text(const char *font, uint16_t *image)
 {
     static const char page[] =
@@ -31,6 +54,7 @@ static bool render_text(const char *font, uint16_t *image)
     }
 
     bool ink = false;
+    bool toolbar_ok = !font || toolbar(view);
     if (tilefinch_view_load_html(view, "https://embedder.test/font", page, sizeof(page) - 1u)) {
         for (unsigned i = 0; i < 128; ++i) {
             TilefinchStep step = tilefinch_view_step(view, 16);
@@ -47,7 +71,7 @@ static bool render_text(const char *font, uint16_t *image)
             break;
         }
     }
-    return tilefinch_view_destroy(view) && ink;
+    return tilefinch_view_destroy(view) && ink && toolbar_ok;
 }
 
 int main(int argc, char **argv)

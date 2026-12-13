@@ -8,6 +8,8 @@
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/request_context.h"
 
+#define CONTROLLER_EDIT_LIMIT DOCUMENT_CONTROL_VALUE_LIMIT
+
 typedef enum {
     CONTROLLER_FOCUS_NONE,
     CONTROLLER_FOCUS_LINK,
@@ -32,110 +34,8 @@ typedef enum {
     CONTROLLER_POINTER_CANCEL
 } ControllerPointerPhase;
 
-typedef enum {
-    CONTROLLER_ACTION_NONE,
-    CONTROLLER_ACTION_NAVIGATE,
-    CONTROLLER_ACTION_CONTROL,
-    CONTROLLER_ACTION_FORM_SUBMIT,
-    CONTROLLER_ACTION_MEDIA
-} ControllerActionType;
-
-/*
- * The event-dispatch result is intentionally separate from the resulting
- * HTML default action.  A page without a runtime, or a runtime which fails
- * while delivering a trusted activation, must not turn an ordinary link or
- * form control into a dead target.  Conversely, a delivered and cancelled
- * event is authoritative and its default action is never synthesized.
- */
-typedef enum {
-    CONTROLLER_ACTIVATION_NOT_DISPATCHED = 0,
-    CONTROLLER_ACTIVATION_RUNTIME_UNAVAILABLE,
-    CONTROLLER_ACTIVATION_DELIVERED,
-    CONTROLLER_ACTIVATION_CANCELLED,
-    /* The bridge refused before entering the trusted dispatcher; native
-       defaults are still safe because no bootstrap default, hostile getter,
-       or author handler could have run. */
-    CONTROLLER_ACTIVATION_RUNTIME_REFUSED,
-    /* At least one event was delivered before failure. Its side effects are
-       retained, but a control default is not replayed speculatively. */
-    CONTROLLER_ACTIVATION_RUNTIME_FAILED
-} ControllerActivationOutcome;
-
-/* Native action provenance, not a page-writable DOM/event field. Script form
-   submissions remain ordinary navigations but never gain the local-network
-   exception reserved for native user navigation. */
-typedef enum {
-    CONTROLLER_NAVIGATION_USER = 0,
-    CONTROLLER_NAVIGATION_SCRIPT
-} ControllerNavigationSource;
-
-typedef struct {
-    ControllerActionType type;
-    ControllerActivationOutcome activation_outcome;
-    ControllerNavigationSource navigation_source;
-    /* An engine-authored adapter may mark a normal navigation link as a
-       request for the platform's native provider player. The URL remains the
-       canonical web URL; frontends which do not implement the native route
-       can execute the action as an ordinary navigation. */
-    bool prefer_native_media;
-    bool prefer_download;
-    /* A navigation to the player page the page declares for its video,
-       made when Play found nothing playable on the page itself: the
-       engine loads it as a fresh top-level page and plays the first
-       stream that page's own requests name (browser_engine.h, embed hop).
-       A frontend without the hop executes it as an ordinary navigation. */
-    bool embed_hop;
-    /* True for authored page audio or a high-confidence structured audio
-       preview. The platform route uses the same player lifecycle, controls,
-       clock, and seek machinery as video, but opens only the AAC/MP4 track. */
-    bool media_audio_only;
-    char url[NAVIGATION_URL_LIMIT];
-    char method[8];
-    char content_type[64];
-    /* A media action carries the page's further renditions here instead
-       of a form body (body_length bytes, media_candidates format). */
-    char body[4096];
-    size_t body_length;
-    /* Set instead of body when the request body does not fit it (a form
-       carrying several-KiB tokens). Owned by the NavigationSession and valid
-       until it produces another large form body. */
-    const char *external_body;
-    /* A form submission was asked for and refused: policy (CSP form-action),
-       a body or URL over its limit, or memory. The frontend says so. */
-    bool form_not_sent;
-    /* The press did nothing because what it activates lives in page scripts
-       that were stopped (memory, media room, the browser) or never started
-       for memory. Not set when the user turned JavaScript off or the page
-       has no scripts. The frontend says so; otherwise Cross looks broken. */
-    bool page_scripts_stopped;
-    int64_t media_node_handle;
-    TilefinchRequestMode media_mode;
-    TilefinchCredentialsMode media_credentials;
-    MediaDiscoveryKind media_kind;
-    /* The activated media element's title attribute, cut to fit at a
-       character boundary; empty when it has none. */
-    char media_title[96];
-} ControllerAction;
-
-static inline const char *controller_action_body(const ControllerAction *action)
-{
-    return action->external_body != NULL ? action->external_body
-                                          : action->body;
-}
-
-static inline size_t controller_action_body_length(
-    const ControllerAction *action)
-{
-    return action->body_length;
-}
-
-static inline void controller_action_clear_body(ControllerAction *action)
-{
-    action->body[0] = '\0';
-    action->body_length = 0;
-    action->external_body = NULL;
-}
-
+#include "tilefinch/action_types.h"
+typedef TilefinchAction ControllerAction;
 typedef struct {
     uint32_t color;
     int offset;
@@ -222,7 +122,16 @@ bool controller_focus_previous(BrowserController *controller);
    preferred; sequential focus order is the deterministic edge fallback. */
 bool controller_focus_direction(BrowserController *controller,
                                 ControllerFocusDirection direction);
+/* Image command index or SIZE_MAX; never changes focus or scroll. */
+size_t controller_image_target(const BrowserController *controller,
+                               bool pointing, int device_x, int device_y);
+const ImageResource *controller_inspectable_image(const DrawCommand *draw);
 bool controller_focus_at(BrowserController *controller, int x, int y);
+ControllerFocusKind controller_inspect_at(const BrowserController *controller,
+                                          int x, int y, size_t *index);
+bool controller_link_url_at(const BrowserController *controller, size_t index,
+                            char *url, size_t capacity);
+bool controller_control_input_info(const ControlRegion *control, ControllerTextInputInfo *info);
 /* Whether a sequential (forward or backward) or directional focus move
    reads only the page above region_end of a provisional layout, so the
    provisional layout gives it the complete layout's answer: every entry it
@@ -244,6 +153,7 @@ void controller_pointer_discard_click(BrowserController *controller);
 bool controller_focus_node(BrowserController *controller,
                            lxb_dom_node_t *node);
 /* Resolve the retained semantic focus while its document is unchanged. */
+long controller_file_target(const BrowserController *controller);
 lxb_dom_node_t *controller_focused_node(
     const BrowserController *controller);
 /* Restore focus after controller-side state is rebuilt without dispatching a
@@ -277,6 +187,8 @@ bool controller_focused_outline_style(
 bool controller_activate(BrowserController *controller,
                          ControllerAction *action);
 /* Inspect a focused link without dispatching a page click or starting I/O. */
+bool controller_focused_link_url(const BrowserController *controller,
+                                 char *url, size_t capacity);
 bool controller_focused_download_url(BrowserController *controller,
                                      char *url, size_t capacity);
 /* Bounded selectedness snapshot, by option ordinal rather than value (values
@@ -315,6 +227,10 @@ bool controller_build_form_action(
     ControllerAction *action);
 bool controller_insert_text(BrowserController *controller,
                             const char *utf8, size_t length);
+#ifndef __PSP__
+bool controller_edit_text(BrowserController *, const char *value, size_t length,
+                          const char *data, size_t bytes, bool composition);
+#endif
 bool controller_replace_text(BrowserController *controller,
                              const char *utf8, size_t length);
 bool controller_text_value(const BrowserController *controller,

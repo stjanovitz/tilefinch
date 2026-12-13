@@ -395,26 +395,41 @@ static bool curl_global_acquire(Budget *budget)
             return false;
         }
 #endif
-        if (!budget_concurrent_pool_init(
-                &curl_concurrent_pool, budget, BUDGET_CATEGORY_RESOURCE,
-                FETCH_CURL_CONCURRENT_POOL_BYTES)) {
-            snprintf(curl_global_error, sizeof(curl_global_error), "%s",
-                     "curl 1 MiB memory pool reservation failed");
-            return false;
+#ifdef TILEFINCH_COOPERATIVE_CURL
+        if (curl_pool_owners) {
+            if (!budget_concurrent_pool_join(&curl_concurrent_pool, budget)) {
+                snprintf(curl_global_error, sizeof(curl_global_error), "%s",
+                         "curl memory pool admission failed");
+                return false;
+            }
+            curl_budget = budget;
+        } else
+#endif
+        {
+            if (!budget_concurrent_pool_init(
+                    &curl_concurrent_pool, budget, BUDGET_CATEGORY_RESOURCE,
+                    FETCH_CURL_CONCURRENT_POOL_BYTES)) {
+                snprintf(curl_global_error, sizeof(curl_global_error), "%s",
+                         "curl 1 MiB memory pool reservation failed");
+                return false;
+            }
+            curl_budget = budget;
+            CURLcode code = curl_global_init_mem(
+                CURL_GLOBAL_DEFAULT, curl_malloc_hook, curl_free_hook,
+                curl_realloc_hook, curl_strdup_hook, curl_calloc_hook);
+            if (code != CURLE_OK) {
+                snprintf(curl_global_error, sizeof(curl_global_error),
+                         "curl global initialization failed (%d)", (int) code);
+                (void) budget_concurrent_pool_metrics(
+                    &curl_concurrent_pool, &curl_last_pool_metrics);
+                if (budget_concurrent_pool_destroy(&curl_concurrent_pool))
+                    curl_budget = NULL;
+                return false;
+            }
         }
-        curl_budget = budget;
-        CURLcode code = curl_global_init_mem(
-            CURL_GLOBAL_DEFAULT, curl_malloc_hook, curl_free_hook,
-            curl_realloc_hook, curl_strdup_hook, curl_calloc_hook);
-        if (code != CURLE_OK) {
-            snprintf(curl_global_error, sizeof(curl_global_error),
-                     "curl global initialization failed (%d)", (int) code);
-            (void) budget_concurrent_pool_metrics(
-                &curl_concurrent_pool, &curl_last_pool_metrics);
-            if (budget_concurrent_pool_destroy(&curl_concurrent_pool))
-                curl_budget = NULL;
-            return false;
-        }
+#ifdef TILEFINCH_COOPERATIVE_CURL
+        ++curl_pool_owners;
+#endif
         curl_shared_state = curl_share_init();
         /* Every share category is an optimization. A PSP curl build that
            cannot create or configure the share can still perform correct
@@ -513,6 +528,15 @@ static bool curl_global_release(void)
             curl_shared_state = NULL;
         }
         curl_share_remove_lock();
+#ifdef TILEFINCH_COOPERATIVE_CURL
+        if (curl_pool_owners > 1) {
+            if (!budget_concurrent_pool_leave(&curl_concurrent_pool, curl_budget)) return false;
+            --curl_pool_owners;
+            curl_budget = NULL;
+            return true;
+        }
+        curl_pool_owners = 0;
+#endif
         curl_global_cleanup();
         (void) budget_concurrent_pool_metrics(
             &curl_concurrent_pool, &curl_last_pool_metrics);
@@ -1780,6 +1804,13 @@ static size_t receive_header(char *data, size_t size, size_t count,
                || isspace((unsigned char) trimmed[trimmed_length - 1]))) {
         trimmed_length--;
     }
+#ifdef TILEFINCH_LIBRARY
+    if (HOST_HTTP && name_length == 12 && !strncasecmp(data, "content-type", 12)) {
+        if (trimmed_length >= sizeof(result->content_type)) return 0;
+        memcpy(result->content_type, trimmed, trimmed_length);
+        result->content_type[trimmed_length] = 0;
+    }
+#endif
     size_t required = name_length + 2 + trimmed_length + 1;
     bool stored = false;
     if (!forbidden && name_length != 0

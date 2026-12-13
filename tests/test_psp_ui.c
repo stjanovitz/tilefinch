@@ -1,3 +1,4 @@
+#include "tilefinch/browser_profile.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_ui_settings.h"
 #include "tilefinch/build_version.h"
@@ -1124,6 +1125,39 @@ static bool test_input_mapping_and_menu(void)
           && intent.setting.id == PSP_UI_SETTING_SEARCH_ENGINE
           && intent.setting.value.search_engine
                  == BROWSER_SEARCH_DUCKDUCKGO);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(!strcmp(psp_ui_action_name(intent.action), "edit-search-url")
+          && ui.screen == PSP_UI_SCREEN_OPTION_ITEMS
+          && ui.search_engine == BROWSER_SEARCH_DUCKDUCKGO);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_RIGHT;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(intent.setting.id == PSP_UI_SETTING_QUICK_LEFT
+          && intent.setting.value.unsigned_value == QUICK_SEARCH_WIKIPEDIA
+          && ui.quick_left == QUICK_SEARCH_WIKIPEDIA);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_LEFT;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(intent.setting.id == PSP_UI_SETTING_QUICK_RIGHT
+          && intent.setting.value.unsigned_value == QUICK_SEARCH_PROVIDER
+          && ui.quick_right == QUICK_SEARCH_PROVIDER);
+    input.pressed = PSP_UI_BUTTON_UP;
+    (void) psp_ui_update(&ui, &input);
+    (void) psp_ui_update(&ui, &input);
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.options_selection == 13);
+    ui.has_search_url = true;
+    input.pressed = PSP_UI_BUTTON_RIGHT;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.search_engine == BROWSER_SEARCH_CUSTOM
+          && intent.setting.value.search_engine == BROWSER_SEARCH_CUSTOM);
+    (void) psp_ui_update(&ui, &input);
+    CHECK(ui.search_engine == BROWSER_SEARCH_GOOGLE);
     input.pressed = PSP_UI_BUTTON_CANCEL;
     (void) psp_ui_update(&ui, &input);
     input.pressed = PSP_UI_BUTTON_UP;
@@ -1685,7 +1719,7 @@ static bool test_input_mapping_and_menu(void)
     intent = psp_ui_update(&ui, &input);
     CHECK(ui.screen == PSP_UI_SCREEN_PAGE);
 
-    BrowserProfileSuggestion text_suggestion = {
+    TilefinchSettingsSuggestion text_suggestion = {
         .url = "https://en.wikipedia.org/",
         .title = "Wikipedia",
         .bookmark = true
@@ -2469,6 +2503,16 @@ static bool test_page_arrow_keys_setting(void)
     intent = psp_ui_update(&ui, &input);
     CHECK(!ui.page_arrow_keys && intent.setting.id == PSP_UI_SETTING_PAGE_ARROW_KEYS
           && !intent.setting.value.boolean);
+    CHECK(ui.link_hint);
+    input.pressed = PSP_UI_BUTTON_UP;
+    (void)psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(!ui.link_hint && intent.setting.id == PSP_UI_SETTING_LINK_HINT
+          && !intent.setting.value.boolean);
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.link_hint && intent.setting.id == PSP_UI_SETTING_LINK_HINT
+          && intent.setting.value.boolean);
     return true;
 }
 
@@ -3974,6 +4018,46 @@ static bool frame_differs(const uint16_t *a, const uint16_t *b, size_t count)
     return memcmp(a, b, count * sizeof(*a)) != 0;
 }
 
+static bool test_share_menu(void)
+{
+    PspUiState ui;
+    psp_ui_init(&ui);
+    psp_ui_set_page(&ui, "Page", "https://reader.example/", true);
+    const PspUiAction actions[] = {
+        PSP_UI_ACTION_SHARE_PAGE, PSP_UI_ACTION_SHARE_LINK,
+        PSP_UI_ACTION_OPEN_LINK_TAB, PSP_UI_ACTION_BOOKMARK_LINK,
+        PSP_UI_ACTION_COPY_LINK, PSP_UI_ACTION_SELECT_TEXT, PSP_UI_ACTION_PASTE_LINK
+    };
+    for (unsigned row = 0; row < sizeof(actions) / sizeof(actions[0]); row++) {
+        ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
+        ui.basic_default_page = row % 2u;
+        ui.menu_selection = 9u + ui.basic_default_page;
+        CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CONFIRM).action == PSP_UI_ACTION_NONE);
+        CHECK(ui.screen == PSP_UI_SCREEN_SHARE && ui.menu_selection == 0);
+        for (unsigned at = 0; at < row; at++)
+            (void) site_storage_press(&ui, PSP_UI_BUTTON_DOWN);
+        CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CONFIRM).action == actions[row]);
+        CHECK(ui.screen == (row < 2 ? PSP_UI_SCREEN_SHARE : PSP_UI_SCREEN_PAGE));
+    }
+    ui.screen = PSP_UI_SCREEN_SHARE_QR;
+    ui.basic_default_page = true;
+    ui.menu_selection = 1;
+    CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CONFIRM).action == PSP_UI_ACTION_NONE);
+    CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CANCEL).action == PSP_UI_ACTION_CLOSE_SHARE_QR);
+    CHECK(ui.screen == PSP_UI_SCREEN_SHARE && ui.menu_selection == 1);
+    CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CANCEL).action == PSP_UI_ACTION_NONE);
+    CHECK(ui.screen == PSP_UI_SCREEN_PAGE_TOOLS && ui.menu_selection == 10);
+    PspUiShareQr direct = {.from_page = true};
+    ui.screen = PSP_UI_SCREEN_SHARE_QR;
+    ui.share_qr = &direct;
+    CHECK(site_storage_press(&ui, PSP_UI_BUTTON_CANCEL).action == PSP_UI_ACTION_CLOSE_SHARE_QR);
+    CHECK(ui.screen == PSP_UI_SCREEN_PAGE && !ui.share_qr);
+    ui.screen = PSP_UI_SCREEN_SHARE_QR;
+    CHECK(site_storage_press(&ui, PSP_UI_BUTTON_MENU).action == PSP_UI_ACTION_CLOSE_SHARE_QR);
+    CHECK(ui.screen == PSP_UI_SCREEN_PAGE);
+    return true;
+}
+
 static bool test_microphone_screens(void)
 {
     enum { WIDTH = 480, HEIGHT = 272 };
@@ -4097,15 +4181,15 @@ static bool test_youtube_signin_continue_menu(void)
     PspUiState ui; psp_ui_init(&ui);
     ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
     ui.youtube_signin_continue = true;
-    ui.menu_selection = 8;
+    ui.menu_selection = UI_PAGE_TOOLS_ITEM_COUNT - 1u;
     PspUiInput input = {.pressed = PSP_UI_BUTTON_DOWN, .analog_x = 128, .analog_y = 128};
     (void) psp_ui_update(&ui, &input);
-    CHECK(ui.menu_selection == 9);
+    CHECK(ui.menu_selection == UI_PAGE_TOOLS_ITEM_COUNT);
     input.pressed = PSP_UI_BUTTON_CONFIRM;
     CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_YOUTUBE_SIGNIN_CONTINUE);
     ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
     ui.youtube_signin_continue = false;
-    ui.menu_selection = 9; /* Availability can change while a menu is open. */
+    ui.menu_selection = UI_PAGE_TOOLS_ITEM_COUNT; /* Availability may change. */
     CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_OPEN_FIND);
     ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
     ui.menu_selection = 8;
@@ -4116,15 +4200,15 @@ static bool test_youtube_signin_continue_menu(void)
     input.pressed = PSP_UI_BUTTON_CANCEL;
     CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_CANCEL_FILE_DOWNLOAD);
     CHECK(ui.screen == PSP_UI_SCREEN_PAGE && ui.scroll_y == 43
-        && ui.file_download_preview == NULL);
+        && ui.download_preview == NULL);
     psp_ui_show_file_download(&ui, &preview);
     input.pressed = PSP_UI_BUTTON_MENU;
     CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_CANCEL_FILE_DOWNLOAD);
-    CHECK(ui.screen == PSP_UI_SCREEN_PAGE && ui.file_download_preview == NULL);
+    CHECK(ui.screen == PSP_UI_SCREEN_PAGE && ui.download_preview == NULL);
     psp_ui_show_file_download(&ui, &preview);
     input.pressed = PSP_UI_BUTTON_CONFIRM;
     CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_CONFIRM_FILE_DOWNLOAD);
-    CHECK(ui.screen == PSP_UI_SCREEN_PAGE && ui.file_download_preview == NULL);
+    CHECK(ui.screen == PSP_UI_SCREEN_PAGE && ui.download_preview == NULL);
     ZipInstallPreview zip = {.name = "Homebrew", .destination = "ms0:/PSP/GAME/Homebrew", .files = 3};
     psp_ui_show_zip_install(&ui, &zip);
     input.pressed = PSP_UI_BUTTON_CANCEL;
@@ -4166,7 +4250,7 @@ static bool test_page_tools_windows_last_row_above_hint(void)
     /* The selected last row is windowed into physical row seven, and its
        pill stops short of the scroll-arrow gutter. */
     CHECK(frame[(size_t) 217u * WIDTH + 300u] == palette->accent
-          && frame[(size_t) 217u * WIDTH + 405u] != palette->accent);
+          && frame[(size_t) 217u * WIDTH + 427u] != palette->accent);
     /* The fixed hint bar remains unobscured by that selection. */
     CHECK(frame[(size_t) 246u * WIDTH + 400u] == palette->hint_bar);
     input.pressed = PSP_UI_BUTTON_CONFIRM;
@@ -4531,7 +4615,7 @@ static bool test_composite_keeps_guards(void)
     ui.screen = PSP_UI_SCREEN_TABS;
     ui.tab_selection = 4;
     psp_ui_composite(&ui, frame, WIDTH, HEIGHT, WIDTH);
-    BrowserProfileSuggestion suggestion = {
+    TilefinchSettingsSuggestion suggestion = {
         .url = "https://en.wikipedia.org/",
         .title = "Wikipedia",
         .bookmark = true
@@ -6186,6 +6270,23 @@ static bool test_native_surfaces_own_the_panel(void)
           && ui.base_screen == PSP_UI_SCREEN_HOME);
 
     PspUiInput input = {.analog_x = 128, .analog_y = 128};
+    input.pressed = PSP_UI_BUTTON_PAGE_UP;
+    PspUiIntent quick = psp_ui_update(&ui, &input);
+    CHECK(quick.action == PSP_UI_ACTION_OPEN_ADDRESS && quick.quick_search == QUICK_SEARCH_PROVIDER);
+    input.pressed = PSP_UI_BUTTON_PAGE_DOWN;
+    quick = psp_ui_update(&ui, &input);
+    CHECK(quick.action == PSP_UI_ACTION_OPEN_ADDRESS && quick.quick_search == QUICK_SEARCH_WIKIPEDIA);
+    ui.quick_right = QUICK_SEARCH_OFF;
+    CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_NONE);
+    input.pressed = PSP_UI_BUTTON_ADDRESS;
+    quick = psp_ui_update(&ui, &input);
+    CHECK(quick.action == PSP_UI_ACTION_OPEN_ADDRESS && !quick.quick_search);
+    input.pressed = PSP_UI_BUTTON_MENU;
+    (void) psp_ui_update(&ui, &input);
+    input.pressed = PSP_UI_BUTTON_PAGE_UP;
+    quick = psp_ui_update(&ui, &input);
+    CHECK(quick.action == PSP_UI_ACTION_OPEN_ADDRESS && quick.quick_search == QUICK_SEARCH_PROVIDER
+          && ui.screen == PSP_UI_SCREEN_HOME);
     /* Triangle retracts page chrome; there is no page chrome to retract on a
        native surface, so the surface must survive it. */
     input.pressed = PSP_UI_BUTTON_TOOLBAR;
@@ -7258,7 +7359,7 @@ static bool test_media_subtitle_transition_ground_is_stable(void)
         "Second cue\n\n";
     Budget budget;
     budget_init(&budget, 64u * 1024u);
-    YoutubeSubtitleDocument *document = youtube_subtitles_parse_vtt(
+    WebVttDocument *document = youtube_subtitles_parse_vtt(
         &budget, vtt, sizeof(vtt) - 1u);
     CHECK(document != NULL);
 
@@ -7289,7 +7390,7 @@ static bool test_media_subtitle_transition_ground_is_stable(void)
         uint32_t *surface = video[frame & 1u];
         for (size_t at = 0; at < WIDTH * HEIGHT; at++)
             surface[at] = pictures[frame];
-        const char *text = youtube_subtitles_text_at(
+        const char *text = webvtt_text_at(
             document, times[frame], &cursor);
         psp_ui_media_set_subtitle(&media, text);
         psp_ui_media_composite_8888(
@@ -7302,7 +7403,7 @@ static bool test_media_subtitle_transition_ground_is_stable(void)
             CHECK(ground == stable_ground);
         }
     }
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     CHECK(budget.current == 0u);
     return true;
 }
@@ -8982,7 +9083,7 @@ static bool test_settings_table_and_profile_sync(void)
 
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
     for (unsigned pass = 0; pass < 2u; pass++) {
@@ -8999,47 +9100,47 @@ static bool test_settings_table_and_profile_sync(void)
             CHECK(memcmp(&expected, &ui, sizeof(ui)) == 0);
         }
         CHECK(ui.glyph_offers_off
-              == !browser_profile_glyph_offers_enabled(profile));
+              == !tilefinch_settings_glyph_offers_enabled(profile));
     }
 
-    browser_profile_set_ui_scale(profile, 125u);
-    browser_profile_set_page_font_percent(profile, 130u);
-    browser_profile_set_page_zoom_percent(profile, 75u);
-    browser_profile_set_reader_font(profile, BROWSER_READER_FONT_SERIF);
-    browser_profile_set_remember_reader_site_scale(profile, true);
-    CHECK(browser_profile_set_basic_fallback_mode(
+    tilefinch_settings_set_ui_scale(profile, 125u);
+    tilefinch_settings_set_page_font_percent(profile, 130u);
+    tilefinch_settings_set_page_zoom_percent(profile, 75u);
+    tilefinch_settings_set_reader_font(profile, BROWSER_READER_FONT_SERIF);
+    tilefinch_settings_set_remember_reader_site_scale(profile, true);
+    CHECK(tilefinch_settings_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_OFF));
-    CHECK(browser_profile_set_web_font_mode(profile, WEB_FONTS_OFF));
-    browser_profile_set_restore_last_page(profile, true);
-    browser_profile_set_tab_hibernation_enabled(profile, true);
-    browser_profile_set_adaptive_voice_memory(profile, true);
-    browser_profile_set_text_entry_mode(profile, BROWSER_TEXT_ENTRY_DANZEFF);
-    browser_profile_set_gamepad_face_mapping(
+    CHECK(tilefinch_settings_set_web_font_mode(profile, WEB_FONTS_OFF));
+    tilefinch_settings_set_restore_last_page(profile, true);
+    tilefinch_settings_set_tab_hibernation_enabled(profile, true);
+    tilefinch_settings_set_adaptive_voice_memory(profile, true);
+    tilefinch_settings_set_text_entry_mode(profile, BROWSER_TEXT_ENTRY_DANZEFF);
+    tilefinch_settings_set_gamepad_face_mapping(
         profile, TILEFINCH_GAMEPAD_FACE_O_PRIMARY);
-    browser_profile_set_persist_local_storage(profile, true);
-    browser_profile_set_keep_compiled_scripts(profile, true);
-    browser_profile_set_save_diagnostic_reports(profile, true);
-    browser_profile_set_wifi_diagnostics(profile, true);
-    browser_profile_set_youtube_login_policy(profile, 2u);
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
-    browser_profile_set_glyph_language(
+    tilefinch_settings_set_persist_local_storage(profile, true);
+    tilefinch_settings_set_keep_compiled_scripts(profile, true);
+    tilefinch_settings_set_save_diagnostic_reports(profile, true);
+    tilefinch_settings_set_wifi_diagnostics(profile, true);
+    tilefinch_settings_set_youtube_login_policy(profile, 2u);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
+    tilefinch_settings_set_glyph_language(
         profile, BROWSER_GLYPH_LANGUAGE_CYRILLIC);
-    browser_profile_set_youtube_quality(profile, BROWSER_YOUTUBE_QUALITY_240P);
-    browser_profile_set_video_language(profile, BROWSER_VIDEO_LANGUAGE_KOREAN);
-    browser_profile_set_subtitle_size(profile, BROWSER_SUBTITLE_SIZE_SMALL);
-    browser_profile_set_subtitle_background(
+    tilefinch_settings_set_youtube_quality(profile, BROWSER_YOUTUBE_QUALITY_240P);
+    tilefinch_settings_set_video_language(profile, BROWSER_VIDEO_LANGUAGE_KOREAN);
+    tilefinch_settings_set_subtitle_size(profile, BROWSER_SUBTITLE_SIZE_SMALL);
+    tilefinch_settings_set_subtitle_background(
         profile, BROWSER_SUBTITLE_BACKGROUND_SHADOW);
-    browser_profile_set_video_scaling(profile, BROWSER_VIDEO_SCALING_SHARP);
-    browser_profile_set_save_playback_positions(profile, true);
-    browser_profile_set_content_blocker_cosmetic_hiding(profile, true);
-    browser_profile_set_update_check_enabled(profile, true);
-    browser_profile_set_update_channel(profile, BROWSER_UPDATE_CHANNEL_BETA);
-    browser_profile_set_update_check_available_sequence(
+    tilefinch_settings_set_video_scaling(profile, BROWSER_VIDEO_SCALING_SHARP);
+    tilefinch_settings_set_save_playback_positions(profile, true);
+    tilefinch_settings_set_content_blocker_cosmetic_hiding(profile, true);
+    tilefinch_settings_set_update_check_enabled(profile, true);
+    tilefinch_settings_set_update_channel(profile, BROWSER_UPDATE_CHANNEL_BETA);
+    tilefinch_settings_set_update_check_available_sequence(
         profile, TILEFINCH_RELEASE_SEQUENCE + 1u);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
-    CHECK(ui.browser_ui_scale == browser_profile_ui_scale(profile)
-          && ui.page_font_percent == browser_profile_page_font_percent(profile)
+    CHECK(ui.browser_ui_scale == tilefinch_settings_ui_scale(profile)
+          && ui.page_font_percent == tilefinch_settings_page_font_percent(profile)
           && ui.page_zoom_percent == 75u
           && ui.reader_font_serif && ui.remember_reader_site_scale
           && ui.basic_fallback_mode == BROWSER_BASIC_FALLBACK_OFF
@@ -9050,23 +9151,23 @@ static bool test_settings_table_and_profile_sync(void)
           && ui.keep_compiled_scripts && ui.save_diagnostic_reports
           && ui.wifi_diagnostics
           && ui.youtube_login_policy
-                 == browser_profile_youtube_login_policy(profile)
-          && ui.search_engine == browser_profile_search_engine(profile)
+                 == tilefinch_settings_youtube_login_policy(profile)
+          && ui.search_engine == tilefinch_settings_search_engine(profile)
           && ui.color_mode == BROWSER_COLOR_MODE_DARK
           && ui.glyph_language == BROWSER_GLYPH_LANGUAGE_CYRILLIC
-          && ui.ui_language == browser_profile_ui_language(profile)
+          && ui.ui_language == tilefinch_settings_ui_language(profile)
           && ui.youtube_240p
           && ui.video_language == BROWSER_VIDEO_LANGUAGE_KOREAN
-          && ui.subtitle_language == browser_profile_subtitle_language(profile)
+          && ui.subtitle_language == tilefinch_settings_subtitle_language(profile)
           && ui.alternate_language
-                 == browser_profile_alternate_language(profile)
+                 == tilefinch_settings_alternate_language(profile)
           && ui.subtitle_size == BROWSER_SUBTITLE_SIZE_SMALL
           && ui.subtitle_background == BROWSER_SUBTITLE_BACKGROUND_SHADOW
           && ui.video_scaling_sharp && ui.save_playback_positions
           && ui.content_blocker_cosmetic_hiding && ui.update_check_enabled
           && ui.update_channel == BROWSER_UPDATE_CHANNEL_BETA
           && ui.update_release_available);
-    browser_profile_set_update_check_available_sequence(
+    tilefinch_settings_set_update_check_available_sequence(
         profile, TILEFINCH_RELEASE_SEQUENCE);
     psp_app_ui_sync_from_profile(&ui, profile);
     CHECK(!ui.update_release_available);
@@ -9085,8 +9186,9 @@ static struct {
     bool refuse;
 } settings_engine_stub;
 
-static bool settings_stub_engine_set(BrowserEngine *engine, bool enabled)
+static bool settings_stub_engine_set(TilefinchView *engine, TilefinchPageOption option, bool enabled)
 {
+    (void)option;
     (void) engine;
     settings_engine_stub.calls++;
     settings_engine_stub.last = enabled;
@@ -9094,7 +9196,7 @@ static bool settings_stub_engine_set(BrowserEngine *engine, bool enabled)
 }
 
 /* A profile that will not take the value: it keeps what it had. */
-static void settings_refusing_profile_set(BrowserProfile *profile, bool enabled)
+static void settings_refusing_profile_set(TilefinchSettings *profile, bool enabled)
 {
     (void) profile;
     (void) enabled;
@@ -9111,7 +9213,7 @@ static bool test_bool_setting_failures_keep_one_value(void)
 {
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
     static const PspUiSettingId engine_rows[] = {
@@ -9214,37 +9316,37 @@ static bool test_web_font_and_night_mode_failures_keep_one_value(void)
 {
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
     memset(&ui, 0, sizeof(ui));
 
     /* Website fonts: the chrome stepped Smart -> Off, and the engine
        refuses. The profile, the menu and the toast keep Smart. */
-    CHECK(browser_profile_set_web_font_mode(profile, WEB_FONTS_SMART));
+    CHECK(tilefinch_settings_set_web_font_mode(profile, WEB_FONTS_SMART));
     ui.web_font_mode = WEB_FONTS_OFF;
     CHECK(psp_web_font_setting_apply(profile, NULL, &ui, WEB_FONTS_OFF)
           == PSP_SETTING_ENGINE_REFUSED);
-    CHECK(browser_profile_web_font_mode(profile) == WEB_FONTS_SMART
+    CHECK(tilefinch_settings_web_font_mode(profile) == WEB_FONTS_SMART
           && ui.web_font_mode == WEB_FONTS_SMART
           && strcmp(ui.status, "WEBSITE FONTS SMART") == 0);
     /* A mode the profile refuses goes no further. */
     ui.web_font_mode = WEB_FONTS_ON;
     CHECK(psp_web_font_setting_apply(profile, NULL, &ui, WEB_FONTS_MODE_COUNT)
           == PSP_SETTING_PROFILE_REFUSED);
-    CHECK(browser_profile_web_font_mode(profile) == WEB_FONTS_SMART
+    CHECK(tilefinch_settings_web_font_mode(profile) == WEB_FONTS_SMART
           && ui.web_font_mode == WEB_FONTS_SMART
           && strcmp(ui.status, "WEBSITE FONTS SMART") == 0);
 
     /* Night mode: the chrome stepped Dark -> Light and the caller computed
        the light page; the engine refuses, so both go back. */
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
     ui.color_mode = BROWSER_COLOR_MODE_LIGHT;
     ui.page_dark = false;
     CHECK(psp_color_mode_setting_apply(
               profile, NULL, &ui, BROWSER_COLOR_MODE_LIGHT, true)
           == PSP_SETTING_ENGINE_REFUSED);
-    CHECK(browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_DARK
+    CHECK(tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_DARK
           && ui.color_mode == BROWSER_COLOR_MODE_DARK && ui.page_dark
           && strcmp(ui.status, "NIGHT MODE DARK") == 0);
     browser_profile_destroy(profile);
@@ -9259,7 +9361,7 @@ static bool test_boot_and_clock_refresh_keep_engine_value(void)
 {
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
 
@@ -9269,41 +9371,41 @@ static bool test_boot_and_clock_refresh_keep_engine_value(void)
     const PspBoolSetting *settings = psp_bool_settings(&count);
     unsigned refusals = 1u; /* Night mode plus the engine-backed rows. */
     for (size_t i = 0; i < count; i++) refusals += settings[i].engine_set != NULL;
-    browser_profile_set_youtube_compact_results(profile, false);
-    browser_profile_set_youtube_topics(profile, false);
-    browser_profile_set_youtube_channel_switching(profile, true);
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
+    tilefinch_settings_set_youtube_compact_results(profile, false);
+    tilefinch_settings_set_youtube_topics(profile, false);
+    tilefinch_settings_set_youtube_channel_switching(profile, true);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = true;
     CHECK(psp_engine_settings_boot(profile, NULL, &ui) == refusals);
-    CHECK(browser_profile_youtube_compact_results(profile)
-          && browser_profile_youtube_topics(profile)
+    CHECK(tilefinch_settings_youtube_compact_results(profile)
+          && tilefinch_settings_youtube_topics(profile)
           && ui.youtube_compact_results && ui.youtube_topics
-          && browser_profile_youtube_channel_banners(profile)
+          && tilefinch_settings_youtube_channel_banners(profile)
           && ui.youtube_channel_banners
-          && !browser_profile_youtube_channel_switching(profile)
+          && !tilefinch_settings_youtube_channel_switching(profile)
           && !ui.youtube_channel_switching
-          && browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_LIGHT
+          && tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_LIGHT
           && ui.color_mode == BROWSER_COLOR_MODE_LIGHT && !ui.page_dark
           && ui.status[0] == '\0' && ui.toast_frames == 0u);
 
     /* Auto stays Auto; only the page follows the engine. */
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_AUTO);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_AUTO);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = true;
     CHECK(psp_engine_settings_boot(profile, NULL, &ui) == refusals);
-    CHECK(browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_AUTO
+    CHECK(tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_AUTO
           && ui.color_mode == BROWSER_COLOR_MODE_AUTO && !ui.page_dark
           && ui.status[0] == '\0');
 
     /* Website fonts at boot report the refusal; with no engine there is
        no mode to take, so the profile keeps its own. */
-    CHECK(browser_profile_set_web_font_mode(profile, WEB_FONTS_OFF));
+    CHECK(tilefinch_settings_set_web_font_mode(profile, WEB_FONTS_OFF));
     CHECK(psp_web_font_setting_boot(profile, NULL)
           == PSP_SETTING_ENGINE_REFUSED);
-    CHECK(browser_profile_web_font_mode(profile) == WEB_FONTS_OFF);
+    CHECK(tilefinch_settings_web_font_mode(profile) == WEB_FONTS_OFF);
 
     /* The clock turned Auto dark and the engine refused: the page keeps
        its light appearance, no repaint is asked for, and no toast. */
@@ -9326,44 +9428,44 @@ static bool test_site_javascript_and_basic_fallback_name_value_in_effect(void)
 {
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
     memset(&ui, 0, sizeof(ui));
     snprintf(ui.url, sizeof(ui.url), "%s", "https://example.com/");
-    CHECK(browser_profile_site_javascript_enabled(profile, ui.url));
+    CHECK(tilefinch_settings_site_javascript_enabled(profile, ui.url));
 
     /* Already on: no failure toast, nothing written, the engine untouched
        (a NULL engine would refuse). */
     ui.site_javascript_enabled = true;
     CHECK(psp_site_javascript_setting_apply(profile, NULL, &ui, true)
           == PSP_SETTING_UNCHANGED);
-    CHECK(browser_profile_site_javascript_enabled(profile, ui.url)
+    CHECK(tilefinch_settings_site_javascript_enabled(profile, ui.url)
           && ui.site_javascript_enabled
           && strcmp(ui.status, "SITE JAVASCRIPT ON") == 0);
     /* A change the engine refuses puts the profile back. */
     ui.site_javascript_enabled = false;
     CHECK(psp_site_javascript_setting_apply(profile, NULL, &ui, false)
           == PSP_SETTING_ENGINE_REFUSED);
-    CHECK(browser_profile_site_javascript_enabled(profile, ui.url)
+    CHECK(tilefinch_settings_site_javascript_enabled(profile, ui.url)
           && ui.site_javascript_enabled
           && strcmp(ui.status, "SITE JAVASCRIPT SETTING UNAVAILABLE") == 0);
     /* A page the profile keeps no exception for refuses the change. */
     snprintf(ui.url, sizeof(ui.url), "%s", "about:blank");
-    bool blank = browser_profile_site_javascript_enabled(profile, ui.url);
+    bool blank = tilefinch_settings_site_javascript_enabled(profile, ui.url);
     ui.site_javascript_enabled = !blank;
     CHECK(psp_site_javascript_setting_apply(profile, NULL, &ui, !blank)
           == PSP_SETTING_PROFILE_REFUSED);
     CHECK(ui.site_javascript_enabled == blank
           && strcmp(ui.status, "SITE JAVASCRIPT SETTING UNAVAILABLE") == 0);
 
-    CHECK(browser_profile_set_basic_fallback_mode(
+    CHECK(tilefinch_settings_set_basic_fallback_mode(
         profile, BROWSER_BASIC_FALLBACK_ASK));
     ui.basic_fallback_mode = BROWSER_BASIC_FALLBACK_AUTOMATIC;
     CHECK(psp_basic_fallback_setting_apply(
               profile, &ui, BROWSER_BASIC_FALLBACK_MODE_COUNT)
           == PSP_SETTING_PROFILE_REFUSED);
-    CHECK(browser_profile_basic_fallback_mode(profile)
+    CHECK(tilefinch_settings_basic_fallback_mode(profile)
               == BROWSER_BASIC_FALLBACK_ASK
           && ui.basic_fallback_mode == BROWSER_BASIC_FALLBACK_ASK
           && strcmp(ui.status, "BASIC VIEW FALLBACK: ASK") == 0);
@@ -10510,6 +10612,7 @@ int main(void)
         || !test_youtube_signin_continue_menu()
         || !test_site_storage_screens()
         || !test_heavy_page_screens()
+        || !test_share_menu()
         || !test_microphone_screens()
         || !test_exit_needs_a_second_press()
         || !test_unavailable_permission_rows_explain()

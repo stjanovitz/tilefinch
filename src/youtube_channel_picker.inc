@@ -104,7 +104,7 @@ static bool lite_channel_pick(YoutubeLiteLoadJob *job, const char *initiator, bo
     memcpy(&list, view.data, sizeof(list));
     if (list.login != job->chooser_login || list.stamp != strtoull(pick, NULL, 10)
         || row >= list.count || row >= LITE_CHANNEL_COUNT) return false;
-    job->chooser_target = (BrowserYoutubeChannel) {
+    job->chooser_target = (BrowserProviderChannel) {
         .login = list.login, .auth_user = list.row[row].auth_user
     };
     memcpy(job->chooser_target.page_id, list.row[row].page_id, sizeof(job->chooser_target.page_id));
@@ -115,7 +115,7 @@ static YoutubeLiteLoadStatus lite_channels_document(YoutubeLiteLoadJob *job,
     const LiteChannelList *list, const char *notice)
 {
     YoutubeLiteHtml html = {.budget = job->budget,
-        .channel_switching = job->session->youtube_channel_switching};
+        .channel_switching = job->session->provider_channel_switching};
     bool ok = lite_html_header(&html, "", "YouTube", false, job->compact_results,
         youtube_lite_session_signed_in(job->session), LITE_PAGE_PLAIN)
         && lite_html_ui_markup(&html, "<h1>{{Switch account}}</h1>");
@@ -157,7 +157,7 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
 {
     const char *failure = job->chooser_target.login
         ? "{{Not confirmed. Select again to retry.}}" : "{{More results could not load.}}";
-    if (!job->session->youtube_channel_switching)
+    if (!job->session->provider_channel_switching)
         return lite_channels_document(job, NULL, NULL);
     if (result->data == NULL || result->length > LITE_CHANNEL_RESPONSE_BYTES
         || result->status_code != 200
@@ -175,7 +175,7 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
         return lite_channels_document(job, NULL, failure);
 
     LiteChannelList list = {.stamp = tilefinch_platform_monotonic_time_ns(), .login = job->chooser_login};
-    BrowserYoutubeChannel authority = job->chooser_target.login
+    BrowserProviderChannel authority = job->chooser_target.login
         ? job->chooser_target : lite_request_channel(job->session, &job->identity);
     YoutubeLiteSpan item;
     const char *cursor = NULL;

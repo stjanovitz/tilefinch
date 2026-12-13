@@ -143,6 +143,11 @@ The preferred physical-device loop serves the PRX, configuration, and logs
 through `host0:`. This avoids repeated Memory Stick writes and permits rapid
 rebuild/run/collect cycles. See [PSPLink development loop](PSPLINK_DEV_LOOP.md).
 
+For changes to the device view, exercise Wikipedia, Basic view and Back,
+search, playback, download cancellation and shutdown. Check input, actual
+display output and firmware results. A linked device SDK and passing host
+parity tests alone do not establish these behaviors.
+
 Release-style storage paths still require a separate packaged-EBOOT check when
 the feature under test depends on Memory Stick semantics.
 

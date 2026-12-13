@@ -190,6 +190,23 @@ static void js_rt_answer_refused_script(ScriptRuntime *runtime,
     JS_FreeValue(runtime->context, function);
 }
 
+bool script_runtime_selected_file(ScriptRuntime *runtime, long handle, const char *name,
+                                  const char *mime, const void *data, size_t length,
+                                  ScriptResult *result)
+{
+    if (!runtime || !handle || !name || !mime || !data || length > 256u * 1024u) return false;
+    runtime_begin_cancelable_dispatch(runtime, result);
+    js_rt_runtime_arm_watchdog(runtime);
+    JSValue arguments[] = {
+        JS_NewInt64(runtime->context, handle),
+        JS_NewString(runtime->context, name),
+        JS_NewString(runtime->context, mime),
+        JS_NewArrayBufferCopy(runtime->context, data, length)
+    };
+    return runtime_dispatch_cancelable(runtime, SCRIPT_HOST_SELECTED_FILE, 4,
+        arguments, result, "file", 0) && !runtime->result.last_event_cancelled;
+}
+
 bool script_runtime_dispatch_node(ScriptRuntime *runtime,
                                   lxb_dom_node_t *node,
                                   const char *event_type,

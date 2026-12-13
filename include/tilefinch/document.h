@@ -11,6 +11,7 @@
 #include <lexbor/html/tokenizer.h>
 
 #include "tilefinch/budget.h"
+#include "tilefinch/runtime_types.h"
 #include "tilefinch/content_security_policy.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/text_encoding.h"
@@ -29,7 +30,13 @@ typedef struct DocumentRegisteredProperty {
 } DocumentRegisteredProperty;
 typedef struct MediaDeclaredVideoCache MediaDeclaredVideoCache;
 
+/* Native keyboards keep their small stack scratch. The standalone SDK
+   also edits longer fields using a desktop keyboard or IME. */
+#ifdef TILEFINCH_LIBRARY
+#define DOCUMENT_CONTROL_VALUE_LIMIT 4096u
+#else
 #define DOCUMENT_CONTROL_VALUE_LIMIT 512u
+#endif
 
 /* A fixed-size, allocation-free rollback record for one native value edit.
    The controller takes this after beforeinput author work has settled and
@@ -43,8 +50,9 @@ typedef struct {
     size_t value_length;
     size_t value_capacity;
     lxb_dom_node_t *node;
+    /* Borrowed until transaction_set detaches it. Only an active
+       transaction owns the buffer. No per-field copy on form reset. */
     char *retained_value;
-    char value[DOCUMENT_CONTROL_VALUE_LIMIT + 1u];
 } DocumentControlValueSnapshot;
 
 /* A compact rollback record for the live checkedness override. Native
@@ -111,39 +119,6 @@ typedef struct {
     bool armed;
 } DocumentParserInsertionJournal;
 
-typedef enum {
-    DOCUMENT_GLYPH_SCRIPT_HAN = 1u << 0,
-    DOCUMENT_GLYPH_SCRIPT_JAPANESE = 1u << 1,
-    DOCUMENT_GLYPH_SCRIPT_KOREAN = 1u << 2,
-    DOCUMENT_GLYPH_SCRIPT_CYRILLIC = 1u << 3,
-    DOCUMENT_GLYPH_SCRIPT_LATIN_EXTENDED = 1u << 4,
-    DOCUMENT_GLYPH_SCRIPT_ARABIC = 1u << 5,
-    DOCUMENT_GLYPH_SCRIPT_HEBREW = 1u << 6,
-    DOCUMENT_GLYPH_SCRIPT_DEVANAGARI = 1u << 7,
-    DOCUMENT_GLYPH_SCRIPT_BENGALI_ASSAMESE = 1u << 8
-} DocumentGlyphScript;
-
-#define DOCUMENT_GLYPH_SCRIPT_KINDS 9u
-#define DOCUMENT_GLYPH_CENSUS_SAMPLES 4u
-/* A script is in meaningful use when the visible text holds at least this
-   many of its codepoints and at least one per DOCUMENT_GLYPH_OFFER_SHARE
-   visible-text bytes. The share keeps a long article's language-picker list
-   ("Русский", "العربية") from counting as the page's own script. */
-#define DOCUMENT_GLYPH_OFFER_MINIMUM 32u
-#define DOCUMENT_GLYPH_OFFER_SHARE 20u
-
-/* Collected by the parser's existing visible-text statistics pass; no extra
-   DOM walk and no font or storage access. `samples[i]` holds the page's
-   codepoints of script bit i at its 1st, 4th, 16th and 64th occurrence
-   (zero where the page had fewer), so a consumer can test real page
-   characters against the active faces: the embedded fonts carry Latin
-   Extended-A/B but not Latin Extended Additional, for example. */
-typedef struct {
-    uint16_t offer_mask;
-    uint32_t samples[DOCUMENT_GLYPH_SCRIPT_KINDS]
-                    [DOCUMENT_GLYPH_CENSUS_SAMPLES];
-} DocumentGlyphCensus;
-
 typedef struct {
     Budget *budget;
     BudgetAllocationOwner allocation_owner;
@@ -160,6 +135,7 @@ typedef struct {
        the two totals above may lag until document_refresh_attribute_totals()
        or the next full refresh. Nothing but diagnostics reads them. */
     bool attribute_totals_stale;
+    bool feed_view; /* Native RSS/Atom conversion, never an author attribute. */
     size_t text_bytes;
     size_t body_text_node_count;
     size_t body_text_length;
@@ -460,8 +436,6 @@ DocumentWriteOutcome document_parser_write(PocDocument *document,
                                            const char *markup,
                                            size_t length);
 
-/* The language-pack scripts in text that is not part of a document. */
-uint16_t document_text_glyph_scripts(const char *text, size_t length);
 bool document_parser_begin(DocumentParser *parser, Budget *budget);
 /* Select the HTML parsing model before feeding the first byte.  In
    particular, enabled scripting makes <noscript> raw text as required by the

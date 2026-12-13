@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/budget.h"
 
 /* Color-only chrome palette. Geometry, typography and motion deliberately

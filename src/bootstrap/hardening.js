@@ -30,7 +30,7 @@
   for (const name of ["Shadow", "Documents", "Forms", "Traversal", "Rule",
     "FrameClone", "Geometry", "Validation", "DetachedDocuments",
     "DOMAttributes", "SubtleCrypto", "Multiplayer", "GPU", "EventSource",
-    "FileReader"])
+    "FileReader", "Navigation"])
     deleteProperty(globalThis, "__tilefinchEnsure" + name + "Bootstrap");
   /* Every bootstrap module captured the trusted-event share (dom.js); the
      lazy modules get its event creator, brand check and interfaces from
@@ -231,6 +231,7 @@
       __tilefinchNodeIteratorHooks: globalThis.__tilefinchSetNodeIteratorHooks,
       __tilefinchIndexedDBKeySizeReader: globalThis.__tilefinchSetIndexedDBKeySizeReader,
       __tilefinchDOMAttributesFactory: globalThis.__tilefinchSetDOMAttributesFactory,
+      __tilefinchNavigationFactory: globalThis.__tilefinchSetNavigationFactory,
       __tilefinchEventSourceInterface: (value) => { late.EventSource = value; },
       __tilefinchFileReaderInterface: (value) => { late.FileReader = value; },
       __tilefinchGPUHooks: ((setGPUHooks) => (hooks) => {
@@ -242,6 +243,7 @@
   deleteProperty(globalThis, "__tilefinchLazyLoading");
   deleteProperty(globalThis, "__tilefinchSetNodeIteratorHooks");
   deleteProperty(globalThis, "__tilefinchSetDOMAttributesFactory");
+  deleteProperty(globalThis, "__tilefinchSetNavigationFactory");
   deleteProperty(globalThis, "__tilefinchSetIndexedDBKeySizeReader");
   deleteProperty(globalThis, "__tilefinchSetGPUHooks");
   if (typeof lazyLoading === "function") {
@@ -263,6 +265,7 @@
         [26, "AbortFileReaderForWorker", "FileReaderInterface"],
         [27, "DeliverMultiplayer"],
         [28, "GPUHooks"],
+        [29, "NavigationFactory"],
       ];
     for (let group = 0; group < features.length; group++)
       for (let at = 1; at < features[group].length; at++) {

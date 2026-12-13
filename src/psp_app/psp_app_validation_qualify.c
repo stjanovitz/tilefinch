@@ -11,6 +11,9 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_validation.h"
+#include "../../embed/view_internal.h"
+#include "tilefinch/browser_report.h"
+#include "../psp_heap_reserve.h"
 #include "tilefinch_compiler.h"
 
 #include "tilefinch/js_bench.h"
@@ -67,7 +70,7 @@ static TILEFINCH_COLD_PATH void psp_run_js_bench(const char *argv0,
 }
 
 static TILEFINCH_COLD_PATH int psp_run_ge_present_qualification(
-    BrowserEngine *engine, Budget *budget,
+    TilefinchView *view, Budget *budget,
     PspClockWorker *clock_worker,
     const char *exit_to)
 {
@@ -170,7 +173,7 @@ static TILEFINCH_COLD_PATH int psp_run_ge_present_qualification(
            (unsigned) probe_map_engine[2], (unsigned) probe_map_scaler[2]);
     budget_free(budget, probe_scratch);
     psp_report_budget_counters(budget, "ge-present-probe-exit");
-    browser_engine_destroy(engine);
+    if (!tilefinch_view_destroy(view)) probe_passed = false;
     (void) psp_validation_clock_shutdown(clock_worker);
     printf("tilefinch-validation: outcome=%s qualification=%s\n",
            probe_passed ? "clean-exit" : "qualification-failed",
@@ -184,7 +187,7 @@ static TILEFINCH_COLD_PATH int psp_run_ge_present_qualification(
 }
 
 static TILEFINCH_COLD_PATH int psp_run_csc_order_qualification(
-    BrowserEngine *engine, Budget *budget,
+    TilefinchView *view, Budget *budget,
     PspClockWorker *clock_worker,
     const char *exit_to)
 {
@@ -223,7 +226,7 @@ static TILEFINCH_COLD_PATH int psp_run_csc_order_qualification(
         report.candidates_refused, report.quarantined ? 1 : 0,
         (unsigned) report.last_native_error);
     psp_report_budget_counters(budget, "csc-order-probe-exit");
-    browser_engine_destroy(engine);
+    if (!tilefinch_view_destroy(view)) probe_passed = emulator_untested = false;
     (void) psp_validation_clock_shutdown(clock_worker);
     printf("tilefinch-validation: outcome=%s qualification=%s\n",
            probe_passed || emulator_untested
@@ -241,7 +244,7 @@ static TILEFINCH_COLD_PATH int psp_run_csc_order_qualification(
 }
 
 static TILEFINCH_COLD_PATH int psp_run_media_range_qualification(
-    BrowserEngine *engine, const PspBootConfig *config,
+    TilefinchView *view, const PspBootConfig *config,
     PspClockWorker *clock_worker)
 {
     /*
@@ -261,12 +264,12 @@ static TILEFINCH_COLD_PATH int psp_run_media_range_qualification(
      * a clean teardown this mode has not earned. The budget counters below are
      * the honest half -- they say whether the probe returned its own bytes.
      */
-    Budget *budget = browser_engine_budget(engine);
-    BrowserSession *session = browser_engine_session(engine);
+    TilefinchMediaAccess *access = tilefinch_view_media_access(view);
+    Budget *budget = tilefinch_media_budget(access);
     PspMediaRangeProbeReport report = {0};
     char probe_error[256] = {0};
     bool passed = psp_media_range_probe_run(
-        budget, session, config->url, &report,
+        access, config->url, &report,
         probe_error, sizeof(probe_error));
     printf(
         "tilefinch-media-range-probe: event=%s resolved=%d split=%d "
@@ -287,7 +290,7 @@ static TILEFINCH_COLD_PATH int psp_run_media_range_qualification(
 }
 
 static TILEFINCH_COLD_PATH int psp_run_raster_qualification(
-    BrowserEngine *engine, Budget *budget, const char *argv0,
+    PspBrowserResources *browser, Budget *budget, const char *argv0,
     PspGlyphComponentSession *glyph_component,
     PspClockWorker *clock_worker,
     const char *exit_to)
@@ -297,7 +300,7 @@ static TILEFINCH_COLD_PATH int psp_run_raster_qualification(
     PspRasterFixtureReport report = {0};
     char error[256] = {0};
     bool passed = psp_raster_fixture_run(
-        engine, &report, error, sizeof(error));
+        browser->view, &report, error, sizeof(error));
     unsigned pack_reads = 0;
     bool regional_requested = false;
     bool emoji_requested = false;
@@ -334,10 +337,10 @@ static TILEFINCH_COLD_PATH int psp_run_raster_qualification(
            eager scan. */
         for (unsigned pass = 0; pass < 8u; pass++) {
             if (!psp_glyph_component_session_pump_runtime(
-                    glyph_component, engine)) break;
+                    glyph_component, browser->view)) break;
             pack_reads++;
             passed = psp_raster_fixture_rerender(
-                engine, &report, error, sizeof(error));
+                browser->view, &report, error, sizeof(error));
             if (!passed) break;
         }
         const unsigned attached_pack_mask =
@@ -362,12 +365,12 @@ static TILEFINCH_COLD_PATH int psp_run_raster_qualification(
                      report.fallback_authored_color_pixels);
         }
     }
-    BrowserFrameView frame = {0};
+    TilefinchDisplayBuffer surface = {0};
     bool dumped = passed
-        && browser_engine_frame_view(engine, &frame)
+        && tilefinch_view_surface(browser->view, &surface)
         && psp_dump_frame_strided_named(
-            argv0, "frame-raster.ppm", frame.pixels,
-            frame.pixel_count, (size_t) frame.stride);
+            argv0, "frame-raster.ppm", surface.frame,
+            surface.frame_pixels, (size_t) surface.stride);
     printf(
         "tilefinch-raster-fixture: event=%s hash=%016llx "
         "round=%zu/%zu stroke=%zu/%zu fallback=%zu color=%zu "
@@ -384,7 +387,7 @@ static TILEFINCH_COLD_PATH int psp_run_raster_qualification(
         report.italic_maximum_centroid_step, dumped ? 1 : 0, error);
     psp_report_budget_counters(budget, "raster-fixture-exit");
     psp_glyph_component_session_destroy(glyph_component);
-    browser_engine_destroy(engine);
+    if (!tilefinch_view_destroy(browser->view)) passed = false;
     (void) psp_validation_clock_shutdown(clock_worker);
     printf(
         "tilefinch-validation: outcome=%s qualification=%s\n",
@@ -430,8 +433,11 @@ bool psp_validation_engine_qualifications(
             fixture_report.frames_observed,
             (unsigned) fixture_report.last_native_error);
         psp_report_budget_counters(browser->budget, "media-fixture-exit");
-        browser_engine_destroy(browser->engine);
-        browser->engine = NULL;
+        psp_offline_store_destroy(&browser->offline_store);
+        if (!tilefinch_view_destroy(browser->view)) {
+            fixture_passed = emulator_untested = false;
+        }
+        browser->view = NULL;
         process->clock_live = !psp_validation_clock_shutdown(&process->clock_worker);
         printf(
             "tilefinch-validation: outcome=%s qualification=%s\n",
@@ -451,7 +457,7 @@ bool psp_validation_engine_qualifications(
     }
     if (process->config.validation_ge_present_probe != 0) {
         *exit_code = psp_run_ge_present_qualification(
-            browser->engine, browser->budget, &process->clock_worker,
+            browser->view, browser->budget, &process->clock_worker,
             process->config.exit_to);
         return true;
     }
@@ -459,7 +465,7 @@ bool psp_validation_engine_qualifications(
         psp_run_js_bench(argv0, &process->config);
     if (process->config.validation_csc_order_probe != 0) {
         *exit_code = psp_run_csc_order_qualification(
-            browser->engine, browser->budget, &process->clock_worker,
+            browser->view, browser->budget, &process->clock_worker,
             process->config.exit_to);
         return true;
     }
@@ -475,13 +481,13 @@ bool psp_validation_raster_qualification(
     printf(
         "tilefinch-glyph-component: language=%u color=%u "
         "installed=0x%02x attached=0x%02x\n",
-        (unsigned) browser_profile_glyph_language(browser->profile),
-        browser_profile_color_emoji(browser->profile) ? 1u : 0u,
+        (unsigned) tilefinch_settings_glyph_language(browser->profile),
+        tilefinch_settings_color_emoji(browser->profile) ? 1u : 0u,
         (unsigned) browser->glyph_component_session->installed_mask,
         (unsigned) browser->glyph_component_session->attached_mask);
     if (process->config.validation_raster_fixture_auto == 0) return false;
     *exit_code = psp_run_raster_qualification(
-        browser->engine, browser->budget, argv0,
+        browser, browser->budget, argv0,
         browser->glyph_component_session,
         &process->clock_worker,
         process->config.exit_to);
@@ -497,7 +503,7 @@ bool psp_validation_network_qualification(
 {
     if (process->config.validation_media_range_probe == 0) return false;
     *exit_code = psp_run_media_range_qualification(
-        browser->engine, &process->config, &process->clock_worker);
+        browser->view, &process->config, &process->clock_worker);
     return true;
 }
 
@@ -519,9 +525,177 @@ TILEFINCH_COLD_PATH void psp_validation_entropy_preseed(
 }
 
 /* Boot reports and boot-time validation settings. */
-TILEFINCH_COLD_PATH void psp_log_engine_creation(
-    const BrowserEngine *engine)
+void psp_vprobe_paint_timeout(TilefinchView *view)
 {
+    const TileCache *stats = browser_engine_render_metrics_view(tilefinch_view_engine(view));
+    printf("tilefinch-render-job: no-progress-timeout "
+           "slices=%zu units=%zu max-slice=%lluus max-unit=%lluus\n",
+           stats ? stats->frame_job_slices : 0, stats ? stats->frame_job_units : 0,
+           (unsigned long long)(stats ? stats->max_frame_job_slice_us : 0),
+           (unsigned long long)(stats ? stats->max_frame_job_unit_us : 0));
+}
+
+void psp_vprobe_exit_memory(PspBrowserResources *browser, const PspEngineViews *engine_views)
+{
+    BrowserEngine *engine = tilefinch_view_engine(browser->view);
+    /* Whether a managed challenge frame received its larger script heap
+       this session, and what the top-level response last said. */
+    BrowserValidationCounters challenge_counters;
+    if (engine_views != NULL && engine_views->navigation_ready
+        && browser_engine_validation_counters(
+               engine, &challenge_counters)) {
+        printf("tilefinch-challenge: cf-mitigated=%s heap-raises=%zu\n",
+               challenge_counters.last_cf_mitigated[0] == '\0'
+                   ? "none" : challenge_counters.last_cf_mitigated,
+               challenge_counters.managed_challenge_heap_raises);
+    }
+    psp_heap_commit_report("controlled-exit", browser->budget, true);
+    browser_engine_memory_report(
+        engine, "controlled-exit",
+        psp_boot_config_validation_js_heap_detail(), psp_log_printf);
+}
+
+void psp_vprobe_initial_report(PspBrowserResources *browser, uint64_t load_started_us)
+{
+    BrowserEngine *engine = tilefinch_view_engine(browser->view);
+    BrowserDocumentReport document;
+    (void) browser_engine_document_report(engine, &document);
+    printf("tilefinch-psp-script: total-elapsed=%llums height=%d links=%zu "
+           "glyph-scripts=0x%04x budget=%zu peak=%zu\n",
+           (unsigned long long) (((uint64_t) sceKernelGetSystemTimeWide()
+                                  - load_started_us) / 1000u),
+           document.height,
+           document.links,
+           (unsigned) tilefinch_view_glyph_scripts(browser->view, NULL),
+           browser->budget->current, browser->budget->peak);
+    printf("tilefinch-psp-script: css-rules=%zu important=%zu layers=%zu "
+           "vars=%zu\n",
+           document.rules,
+           document.important,
+           document.layers,
+           document.variables);
+    printf("tilefinch-psp-script: css-cache-hits=%zu retained-hits=%zu "
+           "retries=%zu transient=%zu pressure-serializations=%zu\n",
+           document.stylesheets.cache_hits,
+           document.stylesheets.retained_body_hits,
+           document.stylesheets.transient_retries,
+           document.stylesheets.transient_failures,
+           document.stylesheets.pressure_serializations);
+    printf("tilefinch-psp-script: css-fragments=%zu/%zu/%zu "
+           "fragment-rules=%zu fragment-bytes=%zu ir=%zu/%zu/%zu "
+           "ir-operations=%zu ir-bytes=%zu\n",
+           document.stylesheets
+             .compiled_fragment_hits,
+           document.stylesheets
+             .compiled_fragment_misses,
+           document.stylesheets
+             .compiled_fragment_stores,
+           document.stylesheets
+             .compiled_fragment_rules_reused,
+           document.stylesheets
+             .compiled_fragment_bytes,
+           document.stylesheets.parsed_ir_hits,
+           document.stylesheets.parsed_ir_misses,
+           document.stylesheets.parsed_ir_stores,
+           document.stylesheets
+             .parsed_ir_operations_reused,
+           document.stylesheets.parsed_ir_bytes);
+    printf("tilefinch-psp-script: stylesheets=%zu/%zu css-bytes=%zu "
+           "css-terminal-failures=%zu css-truncated=%zu/%zu/%zu "
+           "images=%zu/%zu\n",
+           document.stylesheets.loaded,
+           document.stylesheets.discovered,
+           document.stylesheets.bytes,
+           document.stylesheets.terminal_failures,
+           document.stylesheets.truncated,
+           document.stylesheets
+             .truncated_applied_bytes,
+           document.stylesheets
+             .truncated_received_bytes,
+           document.images_loaded,
+           document.images_discovered);
+    printf("tilefinch-psp-script: preloads=%zu/%zu/%zu cache=%zu "
+           "failed=%zu deferred=%zu headroom-skips=%zu\n",
+           document.preloads_discovered,
+           document.preloads_launched,
+           document.preloads_completed,
+           document.preloads_cache_hits,
+           document.preloads_failed,
+           document.preloads_deferred,
+           document.preloads_headroom_skipped);
+    printf("tilefinch-psp-script: scripts discovered=%zu attempted=%zu "
+           "loaded=%zu failed=%zu modules=%zu module-map-hits=%zu "
+           "bytes=%zu\n",
+           document.script_discovered, document.script_attempted,
+           document.script_loaded, document.script_failed,
+           document.script_modules,
+           document.script_module_map_hits,
+           document.script_bytes);
+    printf("tilefinch-psp-script: js-error=\"%s\" rejections=%zu "
+           "last=\"%.600s\"\n",
+           document.error,
+           document.promise_rejections,
+           document.last_promise_rejection);
+    psp_report_budget_counters(browser->budget, "pre-interaction");
+    const TileCache *render_stats = browser_engine_render_metrics_view(engine);
+    if (render_stats != NULL) {
+        printf("tilefinch-render-job: scheduled=%zu completed=%zu "
+               "cancelled=%zu slices=%zu units=%zu budget-exhausted=%zu "
+               "overruns=%zu max-slice=%lluus max-unit=%lluus\n",
+               render_stats->frame_jobs_scheduled,
+               render_stats->frame_jobs_completed,
+               render_stats->frame_jobs_cancelled,
+               render_stats->frame_job_slices,
+               render_stats->frame_job_units,
+               render_stats->frame_job_budget_exhaustions,
+               render_stats->frame_job_slice_overruns,
+               (unsigned long long) render_stats->max_frame_job_slice_us,
+               (unsigned long long) render_stats->max_frame_job_unit_us);
+    }
+    printf("tilefinch-js-retention: handles=%zu/%zu observers=%zu "
+           "timers=%zu network=%zu observer-drops=%zu\n",
+           document.dom_handle_slots_live,
+           document.dom_handle_slots_peak,
+           document.root_mutation_observers,
+           document.root_timers,
+           document.root_pending_network,
+           document.retention_observer_drops);
+    printf("tilefinch-js-handles: high-water=%zu capacity=%zu growths=%zu "
+           "growth-refusals=%zu exhaustions=%zu\n",
+           document.dom_handle_slots_high_water,
+           document.dom_handle_slot_capacity,
+           document.dom_handle_growths,
+           document.dom_handle_growth_refusals,
+           document.dom_handle_exhaustions);
+    BrowserEngineMetrics engine_metrics = {0};
+    if (browser_engine_metrics(engine, &engine_metrics)) {
+        printf("tilefinch-engine-memory: control=%zu framebuffer=%zu "
+               "reserve=%zu limit=%zu current=%zu peak=%zu "
+               "external=%zu external-peak=%zu active=%zu largest=%zu "
+               "failures=%zu system-free=%d system-largest=%d\n",
+               engine_metrics.control_bytes,
+               engine_metrics.framebuffer_bytes,
+               engine_metrics.non_page_memory_reserve,
+               engine_metrics.budget_limit,
+               engine_metrics.budget_current,
+               engine_metrics.budget_peak,
+               engine_metrics.budget_external_reserved,
+               engine_metrics.budget_external_reserved_peak,
+               engine_metrics.budget_active_allocations,
+               engine_metrics.budget_largest_allocation,
+               engine_metrics.allocation_failures,
+               sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
+    }
+    /* Memory make-up (docs/engineering/VALIDATION_RECORDS.md). */
+    psp_heap_commit_report("pre-interaction", browser->budget, false);
+    browser_engine_memory_report(engine, "pre-interaction", false,
+                                 psp_log_printf);
+}
+
+TILEFINCH_COLD_PATH void psp_log_engine_creation(
+    TilefinchView *page_view)
+{
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
     BrowserEngineCreationMetrics metrics = {0};
     if (!browser_engine_creation_metrics(engine, &metrics)) return;
     psp_log_printf(

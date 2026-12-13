@@ -224,7 +224,7 @@ static size_t pump_resolve(OfflineDownloadManager *download,
     while (pumps < 4096 && download->active_id != 0
            && download->phase == OFFLINE_DOWNLOAD_RESOLVE) {
         size_t before = replay_requests();
-        (void) offline_download_manager_pump(download);
+        (void) offline_download_manager_pump_one(download);
         size_t made = replay_requests() - before;
         if (made > *most_requests_per_pump) *most_requests_per_pump = made;
         pumps++;
@@ -367,7 +367,7 @@ static int test_pause_during_resolve(void)
     if (fixture_open(&fixture, "TFTEST00003", records, 2) != 0) return 1;
     OfflineDownloadManager *download = &fixture.download;
     CHECK(offline_download_manager_start(download, fixture.id));
-    (void) offline_download_manager_pump(download);
+    (void) offline_download_manager_pump_one(download);
     CHECK(download->phase == OFFLINE_DOWNLOAD_RESOLVE
           && replay_requests() == 1u);
     CHECK(offline_download_manager_pause(download, fixture.id)
@@ -377,14 +377,14 @@ static int test_pause_during_resolve(void)
     CHECK(item != NULL && item->state == OFFLINE_ITEM_PAUSED
           && download->phase == OFFLINE_DOWNLOAD_IDLE);
     for (unsigned pump = 0; pump < 8u; pump++)
-        CHECK(!offline_download_manager_pump(download));
+        CHECK(!offline_download_manager_pump_one(download));
     CHECK(replay_requests() == 1u);
     /* A retry resolves again from the start; tearing the manager down in
        the middle of it returns the job too (fixture_close checks the
        Budget). */
     CHECK(offline_download_manager_start(download, fixture.id)
           && download->phase == OFFLINE_DOWNLOAD_RESOLVE);
-    (void) offline_download_manager_pump(download);
+    (void) offline_download_manager_pump_one(download);
     CHECK(download->phase == OFFLINE_DOWNLOAD_RESOLVE
           && replay_requests() == 2u);
     return fixture_close(&fixture);
@@ -494,7 +494,7 @@ static int test_failed_media_message(void)
     CHECK(offline_download_manager_start(download, fixture.id)
           && offline_download_manager_adopt_resolved(download, &stream));
     for (unsigned i = 0; i < 32 && offline_download_manager_active(download, NULL); i++)
-        (void) offline_download_manager_pump(download);
+        (void) offline_download_manager_pump_one(download);
     const OfflineLibraryItem *item =
         offline_library_find(&fixture.library, fixture.id);
     CHECK(!offline_download_manager_active(download, NULL)
@@ -804,7 +804,7 @@ static int test_oversized_part_restarts(void)
           && download->phase == OFFLINE_DOWNLOAD_VIDEO
           && download->part_offset == download->part_total);
     CHECK(write_bytes(audio_part, 1500));
-    (void) offline_download_manager_pump(download);
+    (void) offline_download_manager_pump_one(download);
     const OfflineLibraryItem *item =
         offline_library_find(&fixture.library, fixture.id);
     CHECK(download->active_id == fixture.id
@@ -854,7 +854,7 @@ static int test_final_close_failure(bool audio, bool pause)
     if (pause) CHECK(fputc('x', download->output) != EOF);
     CHECK(close(fileno(download->output)) == 0);
     if (pause) CHECK(offline_download_manager_pause(download, fixture.id));
-    else (void) offline_download_manager_pump(download);
+    else (void) offline_download_manager_pump_one(download);
     const OfflineLibraryItem *item =
         offline_library_find(&fixture.library, fixture.id);
     CHECK(!offline_download_manager_active(download, NULL)

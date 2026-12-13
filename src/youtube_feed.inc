@@ -258,7 +258,7 @@ uint64_t youtube_lite_session_login_identity(BrowserSession *session)
         && lite_login_identity_cache.key == key)
         return lite_login_identity_cache.identity;
 #ifndef __PSP__
-    tilefinch_test_faults()->youtube_login_identity_builds++;
+    tilefinch_test_faults()->provider_login_identity_builds++;
 #endif
     const char *origin = "https://m.youtube.com/";
     TilefinchRequestContext context = lite_supplemental_context(origin, origin);
@@ -320,7 +320,7 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
     bool action_query = job->action != YOUTUBE_LITE_ACTION_NONE
         && (!job->action_prepared || job->action_submitted);
     if (api) {
-        BrowserYoutubeChannel channel = lite_request_channel(job->session, &job->identity);
+        BrowserProviderChannel channel = lite_request_channel(job->session, &job->identity);
         if (job->action != YOUTUBE_LITE_ACTION_NONE || job->like_video_id[0]) {
             /* Preflight, mutation and readback must all target the same
                channel, including after a cached bootstrap is refused. */
@@ -952,7 +952,7 @@ static YoutubeLiteLoadStatus lite_feed_identity_pump(YoutubeLiteFeedJob *job)
        it when the page states one. */
     if (!lite_bootstrap_scan_pump(job->response.data, job->response.length,
             &job->cursor, true, &job->identity, &job->account,
-            job->session->youtube_channel_switching))
+            job->session->provider_channel_switching))
         return job->status;
     if (job->account.login_known && !job->account.logged_in) {
         job->rejected_identity = job->owner.login;
@@ -1033,8 +1033,8 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
         ? "https://www.youtube.com/?tilefinch_feed=subscriptions"
         : "https://www.youtube.com/?tilefinch_feed=recommended";
 #ifndef __PSP__
-    bool refuse_build = tilefinch_test_faults()->refuse_next_youtube_feed_build;
-    tilefinch_test_faults()->refuse_next_youtube_feed_build = false;
+    bool refuse_build = tilefinch_test_faults()->refuse_next_provider_feed_build;
+    tilefinch_test_faults()->refuse_next_provider_feed_build = false;
     job->build = refuse_build ? NULL : lite_build_work_create(job->budget, url, NULL, 0,
 #else
     job->build = lite_build_work_create(job->budget, url, NULL, 0,
@@ -1046,7 +1046,7 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
         job->status = YOUTUBE_LITE_LOAD_FAILED;
     }
     else {
-        job->build->html.channel_switching = job->session->youtube_channel_switching;
+        job->build->html.channel_switching = job->session->provider_channel_switching;
         job->phase = LITE_FEED_BUILD;
     }
     return job->status;
@@ -1057,16 +1057,16 @@ YoutubeLiteOwner youtube_lite_owner(BrowserSession *session)
     if (session == NULL) return (YoutubeLiteOwner) {0};
     return (YoutubeLiteOwner) {
         .login = youtube_lite_session_login_identity(session),
-        .channel = session->youtube_channel,
-        .switching = session->youtube_channel_switching};
+        .channel = session->provider_channel,
+        .switching = session->provider_channel_switching};
 }
 
 bool youtube_lite_owner_current(BrowserSession *session, const YoutubeLiteOwner *owner)
 {
-    if (!session || !owner || owner->switching != session->youtube_channel_switching
+    if (!session || !owner || owner->switching != session->provider_channel_switching
         || owner->login != youtube_lite_session_login_identity(session)) return false;
     if (!owner->switching) return true;
-    const BrowserYoutubeChannel *selected = &session->youtube_channel;
+    const BrowserProviderChannel *selected = &session->provider_channel;
     if (selected->login != owner->channel.login) return false;
     return !selected->login || (selected->login == owner->login
         && selected->auth_user == owner->channel.auth_user
@@ -1095,8 +1095,8 @@ static YoutubeLiteLoadStatus lite_feed_pump_step(YoutubeLiteFeedJob *job,
     }
     uint64_t now = tilefinch_platform_monotonic_time_us();
 #ifndef __PSP__
-    if (job->history_request && tilefinch_test_faults()->expire_youtube_history) {
-        tilefinch_test_faults()->expire_youtube_history = false;
+    if (job->history_request && tilefinch_test_faults()->expire_provider_history) {
+        tilefinch_test_faults()->expire_provider_history = false;
         now = job->began_us + (uint64_t) job->timeout_ms * 1000u;
     }
 #endif

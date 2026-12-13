@@ -23,7 +23,7 @@ static unsigned answer(PspUiAction action, uint64_t offered,
     PspYoutubeLoginAnswer chosen =
         psp_youtube_login_answer(action, offered != 0);
     *wrote = chosen.save
-        && psp_youtube_login_save_allowed(true, offered, verified,
+        && youtube_login_save_allowed(true, offered, verified,
                                           verified != 0);
     bool saved = !chosen.save || *wrote;
     return psp_youtube_login_answer_policy(chosen, saved);
@@ -55,10 +55,10 @@ int main(void)
 
     /* Nothing is written without persistent site data or a signed-in
        session, or for an offer bound to no login. */
-    CHECK(psp_youtube_login_save_allowed(true, 7, 7, true));
-    CHECK(!psp_youtube_login_save_allowed(false, 7, 7, true));
-    CHECK(!psp_youtube_login_save_allowed(true, 7, 7, false));
-    CHECK(!psp_youtube_login_save_allowed(true, 0, 0, true));
+    CHECK(youtube_login_save_allowed(true, 7, 7, true));
+    CHECK(!youtube_login_save_allowed(false, 7, 7, true));
+    CHECK(!youtube_login_save_allowed(true, 7, 7, false));
+    CHECK(!youtube_login_save_allowed(true, 0, 0, true));
 
     /* Settings: Always waits for the warning's confirmation (stores Ask and
        opens the offer); Never removes any saved login; Ask just stores. */

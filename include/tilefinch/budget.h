@@ -291,6 +291,12 @@ size_t budget_concurrent_pool_usable_size(
 bool budget_concurrent_pool_metrics(const BudgetConcurrentPool *pool,
                                     BudgetConcurrentPoolMetrics *metrics);
 bool budget_concurrent_pool_destroy(BudgetConcurrentPool *pool);
+#ifndef __PSP__
+/* Owner-thread only. Each of two cooperative owners pays the entire
+   pool ceiling. The last owner must use destroy, not leave. */
+bool budget_concurrent_pool_join(BudgetConcurrentPool *pool, Budget *budget);
+bool budget_concurrent_pool_leave(BudgetConcurrentPool *pool, Budget *budget);
+#endif
 
 /* Opt-in host fault-campaign probe. Keep callsite capture outside the
    shipping allocator and off the PSP: ordinary builds pay no branch, field,

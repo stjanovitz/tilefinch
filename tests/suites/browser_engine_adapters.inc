@@ -1,3 +1,5 @@
+#include "tilefinch/browser_profile.h"
+#include "../device_view_fixture.h"
 static bool test_navigation_fragment_visible(BrowserEngine *engine, const char *id)
 {
     NavigationSession *navigation = browser_engine_navigation(engine);
@@ -1795,22 +1797,23 @@ static int test_cooperative_site_adapter_navigation(void)
     CHECK(browser_engine_focused_provider_media_url(
               engine, focused_provider_url,
               sizeof(focused_provider_url)));
-    BrowserYoutubeFocus observed = {0};
+    TilefinchVideoFocus observed = {0};
+    TilefinchMediaAccess focus_access = {.engine = engine};
     char expected_id[YOUTUBE_VIDEO_ID_CAPACITY];
     CHECK(youtube_watch_url_video_id(focused_provider_url, expected_id));
-    CHECK(browser_youtube_observe_focus(engine, &observed)
+    CHECK(youtube_observe_focus(&focus_access, &observed)
           && !strcmp(observed.video_id, expected_id)
-          && !browser_youtube_observe_focus(engine, &observed));
+          && !youtube_observe_focus(&focus_access, &observed));
     /* In-place link changes and repaired focus can reuse a region index. */
     observed.content_generation++;
-    CHECK(browser_youtube_observe_focus(engine, &observed)
+    CHECK(youtube_observe_focus(&focus_access, &observed)
           && !strcmp(observed.video_id, expected_id));
     observed.focus_index++;
-    CHECK(browser_youtube_observe_focus(engine, &observed));
+    CHECK(youtube_observe_focus(&focus_access, &observed));
     observed.focus_kind = CONTROLLER_FOCUS_NONE;
-    CHECK(browser_youtube_observe_focus(engine, &observed));
+    CHECK(youtube_observe_focus(&focus_access, &observed));
     observed.focus_moves++;
-    CHECK(browser_youtube_observe_focus(engine, &observed));
+    CHECK(youtube_observe_focus(&focus_access, &observed));
     ControllerAction compact_play = {0};
     CHECK(browser_engine_activate(engine, &compact_play)
           && compact_play.prefer_native_media
@@ -1821,9 +1824,9 @@ static int test_cooperative_site_adapter_navigation(void)
               engine, focused_provider_url,
               sizeof(focused_provider_url))
           && focused_provider_url[0] == '\0');
-    CHECK(browser_youtube_observe_focus(engine, &observed)
+    CHECK(youtube_observe_focus(&focus_access, &observed)
           && !observed.video_id[0]
-          && !browser_youtube_observe_focus(engine, &observed));
+          && !youtube_observe_focus(&focus_access, &observed));
     ControllerAction compact_details = {0};
     CHECK(browser_engine_activate(engine, &compact_details)
           && !compact_details.prefer_native_media
@@ -5261,6 +5264,7 @@ static int test_focus_page_media(void)
     BrowserEngine *engine = browser_engine_create(
         &config, error, sizeof(error));
     CHECK(engine != NULL);
+    TilefinchMediaAccess access = {.engine = engine};
     browser_engine_test_set_recovery_time_us(UINT64_MAX);
     BrowserController *controller = NULL;
 
@@ -5274,7 +5278,7 @@ static int test_focus_page_media(void)
     CHECK(browser_engine_commit_html(
               engine, "https://focus.example.test/a", author,
               sizeof(author) - 1u, true)
-          && psp_input_focus_page_media(engine) == BROWSER_PAGE_MEDIA_AUTHOR
+          && tilefinch_media_focus(&access) == TILEFINCH_PAGE_MEDIA_AUTHOR
           && (controller = browser_engine_controller(engine)) != NULL
           && controller->focus_kind == CONTROLLER_FOCUS_CONTROL);
     NavigationSession *navigation = browser_engine_navigation(engine);
@@ -5308,8 +5312,8 @@ static int test_focus_page_media(void)
     CHECK(browser_engine_commit_html(
               engine, "https://focus.example.test/e", element,
               sizeof(element) - 1u, true)
-          && psp_input_focus_page_media(engine)
-                 == BROWSER_PAGE_MEDIA_ELEMENT);
+          && tilefinch_media_focus(&access)
+                 == TILEFINCH_PAGE_MEDIA_ELEMENT);
     navigation = browser_engine_navigation(engine);
     id = document_attribute(
         navigation->page.layout.controls[controller->focus_index].node,
@@ -5336,7 +5340,7 @@ static int test_focus_page_media(void)
     }
     navigation = browser_engine_navigation(engine);
     CHECK(card == BROWSER_DECLARED_MEDIA_CARD_INSTALLED
-          && psp_input_focus_page_media(engine) == BROWSER_PAGE_MEDIA_CARD
+          && tilefinch_media_focus(&access) == TILEFINCH_PAGE_MEDIA_CARD
           && browser_engine_focus_on_page_media(engine)
           && navigation->page.layout.controls[controller->focus_index].node
                  == navigation->page.document.declared_video_card_node);
@@ -5358,9 +5362,9 @@ static int test_focus_page_media(void)
     CHECK(browser_engine_commit_html(
         engine, "https://focus.example.test/w", wrapped,
         sizeof(wrapped) - 1u, true));
-    BrowserPageMediaTarget wrapped_target = psp_input_focus_page_media(engine);
+    TilefinchMediaFocusTarget wrapped_target = tilefinch_media_focus(&access);
     navigation = browser_engine_navigation(engine);
-    CHECK(wrapped_target == BROWSER_PAGE_MEDIA_AUTHOR_PLAYER
+    CHECK(wrapped_target == TILEFINCH_PAGE_MEDIA_AUTHOR_PLAYER
           && strcmp(psp_input_page_media_target_name(wrapped_target),
                     "author-player") == 0
           && controller->focus_kind == CONTROLLER_FOCUS_CONTROL);
@@ -5379,9 +5383,9 @@ static int test_focus_page_media(void)
     CHECK(browser_engine_commit_html(
               engine, "https://focus.example.test/p", plain,
               sizeof(plain) - 1u, true)
-          && psp_input_focus_page_media(engine) == BROWSER_PAGE_MEDIA_NONE
+          && tilefinch_media_focus(&access) == TILEFINCH_PAGE_MEDIA_NONE
           && strcmp(psp_input_page_media_target_name(
-                        BROWSER_PAGE_MEDIA_NONE), "none") == 0
+                        TILEFINCH_PAGE_MEDIA_NONE), "none") == 0
           && !browser_engine_focus_on_page_media(engine));
 
     browser_engine_test_set_recovery_time_us(0u);
@@ -8396,6 +8400,20 @@ static int test_reader_activation_freezes_exact_native_root(void)
           && navigation->page.reader_root_handle == 0
           && navigation->page.reader_root == native_root
           && navigation->page.reader_root != lookalike);
+    const PageOutline *outline = browser_engine_page_outline(engine);
+    CHECK(outline && outline->count == 2
+          && !strcmp(outline->rows[0].text, "Exact native Reader root"));
+    PageSelection selection;
+    CHECK(browser_engine_selection_begin(engine, &selection, 0, 0) && selection.preview.count);
+    for (int i = 0; i < 16 && strcmp(selection.preview.text, "Exact"); ++i)
+        CHECK(browser_engine_selection_move(engine, &selection, SELECT_NEXT_WORD));
+    CHECK(!strcmp(selection.preview.text, "Exact"));
+    /* This headless reader has no tile cache. Selection still works, but
+       attempting a visual preview must report that it cannot render. */
+    CHECK(browser_engine_selection_move(engine, &selection, SELECT_ANCHOR)
+          && browser_engine_selection_move(engine, &selection, SELECT_NEXT_WORD)
+          && !strcmp(selection.preview.text, "Exact native")
+          && !browser_engine_selection_render(engine, &selection));
     lxb_dom_node_t *link = test_reader_find_id(
         native_root, "tilefinch-extracted-source");
     ControllerAction action = {0};
@@ -8411,6 +8429,9 @@ static int test_reader_activation_freezes_exact_native_root(void)
           && browser_engine_apply_user_css(engine, "", 0u)
           && navigation->page.runtime == NULL
           && navigation->page.reader_root == native_root);
+    outline = browser_engine_page_outline(engine);
+    CHECK(outline && outline->count == 2
+          && !strcmp(outline->rows[0].text, "Exact native Reader root"));
 
     Budget *budget = browser_engine_budget(engine);
     CHECK(budget != NULL && browser_engine_shutdown(engine)
@@ -9350,11 +9371,12 @@ static int test_settings_failure_policy_with_engine(void)
     config.tile_capacity = 8;
     config.resources.web_fonts_enabled = false;
     char error[256] = {0};
-    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
     CHECK(engine != NULL);
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
     memset(&ui, 0, sizeof(ui));
@@ -9362,14 +9384,14 @@ static int test_settings_failure_policy_with_engine(void)
     /* Website fonts: a profile that refuses must not leave the engine on
        the new mode. Only a missing profile refuses a valid mode. */
     CHECK(browser_engine_set_web_font_mode(engine, WEB_FONTS_ON));
-    CHECK(psp_web_font_setting_apply(NULL, engine, &ui, WEB_FONTS_OFF)
+    CHECK(psp_web_font_setting_apply(NULL, view, &ui, WEB_FONTS_OFF)
           == PSP_SETTING_PROFILE_REFUSED);
     CHECK(browser_engine_config(engine)->resources.web_font_mode == WEB_FONTS_ON);
-    CHECK(browser_profile_set_web_font_mode(profile, WEB_FONTS_ON));
-    CHECK(psp_web_font_setting_apply(profile, engine, &ui, WEB_FONTS_OFF)
+    CHECK(tilefinch_settings_set_web_font_mode(profile, WEB_FONTS_ON));
+    CHECK(psp_web_font_setting_apply(profile, view, &ui, WEB_FONTS_OFF)
           == PSP_SETTING_APPLIED);
     CHECK(browser_engine_config(engine)->resources.web_font_mode == WEB_FONTS_OFF
-          && browser_profile_web_font_mode(profile) == WEB_FONTS_OFF
+          && tilefinch_settings_web_font_mode(profile) == WEB_FONTS_OFF
           && ui.web_font_mode == WEB_FONTS_OFF
           && strcmp(ui.status, "WEBSITE FONTS OFF") == 0);
 
@@ -9380,7 +9402,7 @@ static int test_settings_failure_policy_with_engine(void)
         const PspBoolSetting *setting = psp_bool_setting_find(engine_rows[row]);
         CHECK(setting != NULL && setting->engine_set != NULL);
         bool wanted = !setting->profile_get(profile);
-        CHECK(psp_bool_setting_apply(setting, profile, engine, &ui, wanted)
+        CHECK(psp_bool_setting_apply(setting, profile, view, &ui, wanted)
               == PSP_SETTING_APPLIED);
         CHECK(setting->profile_get(profile) == wanted
               && strcmp(ui.status, wanted ? setting->on_status
@@ -9389,9 +9411,9 @@ static int test_settings_failure_policy_with_engine(void)
     ui.color_mode = BROWSER_COLOR_MODE_DARK;
     ui.page_dark = true;
     CHECK(psp_color_mode_setting_apply(
-              profile, engine, &ui, BROWSER_COLOR_MODE_DARK, false)
+              profile, view, &ui, BROWSER_COLOR_MODE_DARK, false)
           == PSP_SETTING_APPLIED);
-    CHECK(browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_DARK
+    CHECK(tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_DARK
           && ui.color_mode == BROWSER_COLOR_MODE_DARK && ui.page_dark
           && strcmp(ui.status, "NIGHT MODE DARK") == 0);
 
@@ -9400,7 +9422,7 @@ static int test_settings_failure_policy_with_engine(void)
         const PspBoolSetting *setting = psp_bool_setting_find(engine_rows[row]);
         bool before = setting->profile_get(profile);
         setting->ui_set(&ui, !before);
-        CHECK(psp_bool_setting_apply(setting, profile, engine, &ui, !before)
+        CHECK(psp_bool_setting_apply(setting, profile, view, &ui, !before)
               == PSP_SETTING_ENGINE_REFUSED);
         CHECK(setting->profile_get(profile) == before
               && strcmp(ui.status, before ? setting->on_status
@@ -9413,12 +9435,12 @@ static int test_settings_failure_policy_with_engine(void)
     ui.color_mode = BROWSER_COLOR_MODE_LIGHT;
     ui.page_dark = false;
     CHECK(psp_color_mode_setting_apply(
-              profile, engine, &ui, BROWSER_COLOR_MODE_LIGHT, true)
+              profile, view, &ui, BROWSER_COLOR_MODE_LIGHT, true)
           == PSP_SETTING_ENGINE_REFUSED);
-    CHECK(browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_DARK
+    CHECK(tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_DARK
           && ui.color_mode == BROWSER_COLOR_MODE_DARK && ui.page_dark
           && strcmp(ui.status, "NIGHT MODE DARK") == 0);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     browser_profile_destroy(profile);
     CHECK(budget.current == 0u);
     return 0;
@@ -9437,55 +9459,56 @@ static int test_settings_boot_and_refresh_with_engine(void)
     config.tile_capacity = 8;
     config.resources.web_fonts_enabled = false;
     char error[256] = {0};
-    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
     CHECK(engine != NULL);
     Budget budget;
     budget_init(&budget, 256u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL);
     static PspUiState ui;
 
     /* Accepted at boot: the engine takes the profile's values. */
-    CHECK(browser_profile_set_web_font_mode(profile, WEB_FONTS_OFF));
-    CHECK(psp_web_font_setting_boot(profile, engine) == PSP_SETTING_APPLIED);
+    CHECK(tilefinch_settings_set_web_font_mode(profile, WEB_FONTS_OFF));
+    CHECK(psp_web_font_setting_boot(profile, view) == PSP_SETTING_APPLIED);
     CHECK(browser_engine_config(engine)->resources.web_font_mode == WEB_FONTS_OFF);
     /* A new engine shows compact results and channel banners. */
     CHECK(browser_engine_youtube_compact_results(engine)
           && browser_engine_youtube_channel_banners(engine));
-    browser_profile_set_youtube_compact_results(profile, true);
-    browser_profile_set_youtube_topics(profile, false);
-    browser_profile_set_youtube_channel_banners(profile, false);
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
+    tilefinch_settings_set_youtube_compact_results(profile, true);
+    tilefinch_settings_set_youtube_topics(profile, false);
+    tilefinch_settings_set_youtube_channel_banners(profile, false);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_DARK);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = true;
-    CHECK(psp_engine_settings_boot(profile, engine, &ui) == 0u);
+    CHECK(psp_engine_settings_boot(profile, view, &ui) == 0u);
     CHECK(browser_engine_forced_dark(engine)
           && browser_engine_youtube_compact_results(engine)
           && !browser_engine_youtube_topics(engine)
           && !browser_engine_youtube_channel_banners(engine)
           && !ui.youtube_channel_banners
           && ui.page_dark && ui.status[0] == '\0');
-    browser_profile_set_youtube_channel_switching(profile, true);
+    tilefinch_settings_set_youtube_channel_switching(profile, true);
     psp_app_ui_sync_from_profile(&ui, profile);
-    CHECK(psp_engine_settings_boot(profile, engine, &ui) == 0u
+    CHECK(psp_engine_settings_boot(profile, view, &ui) == 0u
           && browser_engine_youtube_channel_switching(engine)
           && ui.youtube_channel_switching);
 
     /* The clock refresh: an accepted change repaints. */
     ui.page_dark = false;
-    CHECK(psp_color_mode_refresh_apply(engine, &ui, true));
+    CHECK(psp_color_mode_refresh_apply(view, &ui, true));
     CHECK(!browser_engine_forced_dark(engine) && !ui.page_dark);
     ui.page_dark = true;
-    CHECK(psp_color_mode_refresh_apply(engine, &ui, false));
+    CHECK(psp_color_mode_refresh_apply(view, &ui, false));
     CHECK(browser_engine_forced_dark(engine));
 
     /* Site JavaScript: a change both halves take. */
     snprintf(ui.url, sizeof(ui.url), "%s", "https://example.com/");
     ui.site_javascript_enabled = false;
-    CHECK(psp_site_javascript_setting_apply(profile, engine, &ui, false)
+    CHECK(psp_site_javascript_setting_apply(profile, view, &ui, false)
           == PSP_SETTING_APPLIED);
-    CHECK(!browser_profile_site_javascript_enabled(profile, ui.url)
+    CHECK(!tilefinch_settings_site_javascript_enabled(profile, ui.url)
           && !browser_engine_config(engine)->javascript.enabled);
     /* During a load: a value already in effect leaves the load running
        (it used to be cancelled first and then nothing reloaded), and a
@@ -9494,22 +9517,22 @@ static int test_settings_boot_and_refresh_with_engine(void)
     CHECK(browser_engine_begin_navigation_url(
               engine, "https://example.com/next", 64u * 1024u, 1000, true)
           && browser_engine_navigation_pending(engine));
-    CHECK(psp_site_javascript_setting_apply(profile, engine, &ui, false)
+    CHECK(psp_site_javascript_setting_apply(profile, view, &ui, false)
           == PSP_SETTING_UNCHANGED);
     CHECK(browser_engine_navigation_pending(engine));
-    CHECK(psp_site_javascript_setting_apply(profile, engine, &ui, true)
+    CHECK(psp_site_javascript_setting_apply(profile, view, &ui, true)
           == PSP_SETTING_APPLIED);
     CHECK(!browser_engine_navigation_pending(engine)
-          && browser_profile_site_javascript_enabled(profile, ui.url)
+          && tilefinch_settings_site_javascript_enabled(profile, ui.url)
           && browser_engine_config(engine)->javascript.enabled);
 
     /* Shut down, the engine refuses and keeps dark, compact and no topics.
        A profile asking for the opposite is brought back to them. */
     CHECK(browser_engine_shutdown(engine));
-    browser_profile_set_youtube_compact_results(profile, false);
-    browser_profile_set_youtube_topics(profile, true);
-    browser_profile_set_youtube_channel_switching(profile, true);
-    browser_profile_set_color_mode(profile, BROWSER_COLOR_MODE_LIGHT);
+    tilefinch_settings_set_youtube_compact_results(profile, false);
+    tilefinch_settings_set_youtube_topics(profile, true);
+    tilefinch_settings_set_youtube_channel_switching(profile, true);
+    tilefinch_settings_set_color_mode(profile, BROWSER_COLOR_MODE_LIGHT);
     memset(&ui, 0, sizeof(ui));
     psp_app_ui_sync_from_profile(&ui, profile);
     ui.page_dark = false;
@@ -9517,19 +9540,19 @@ static int test_settings_boot_and_refresh_with_engine(void)
     const PspBoolSetting *settings = psp_bool_settings(&count);
     unsigned refusals = 1u;
     for (size_t i = 0; i < count; i++) refusals += settings[i].engine_set != NULL;
-    CHECK(psp_engine_settings_boot(profile, engine, &ui) == refusals);
-    CHECK(browser_profile_youtube_compact_results(profile)
-          && !browser_profile_youtube_topics(profile)
+    CHECK(psp_engine_settings_boot(profile, view, &ui) == refusals);
+    CHECK(tilefinch_settings_youtube_compact_results(profile)
+          && !tilefinch_settings_youtube_topics(profile)
           && ui.youtube_compact_results && !ui.youtube_topics
-          && !browser_profile_youtube_channel_switching(profile)
+          && !tilefinch_settings_youtube_channel_switching(profile)
           && !ui.youtube_channel_switching
-          && browser_profile_color_mode(profile) == BROWSER_COLOR_MODE_DARK
+          && tilefinch_settings_color_mode(profile) == BROWSER_COLOR_MODE_DARK
           && ui.color_mode == BROWSER_COLOR_MODE_DARK && ui.page_dark
           && ui.status[0] == '\0');
     /* The refresh's refusal keeps the dark page the engine still paints. */
     ui.page_dark = false;
-    CHECK(!psp_color_mode_refresh_apply(engine, &ui, true) && ui.page_dark);
-    browser_engine_destroy(engine);
+    CHECK(!psp_color_mode_refresh_apply(view, &ui, true) && ui.page_dark);
+    CHECK(tilefinch_view_destroy(view));
     browser_profile_destroy(profile);
     CHECK(budget.current == 0u);
     return 0;
@@ -9647,6 +9670,7 @@ static int test_youtube_channel_picker(void)
         CHECK(write_google_identity_replay(directory, records, count)
               && fetch_trace_replay_begin(directory, error, sizeof(error)));
         TilefinchTestFaults *faults = tilefinch_test_faults();
+        faults->provider_header_prefix = "\nX-Goog-PageId: ";
         faults->replayed_request_count = 0u;
         BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
         CHECK(engine != NULL);
@@ -9665,7 +9689,7 @@ static int test_youtube_channel_picker(void)
                     ? YOUTUBE_LITE_ACCOUNT_CHOOSER_URL : YOUTUBE_LITE_CHANNELS_URL) == 0);
         if (lane == 4) {
             CHECK(browser_engine_load_url(engine, YOUTUBE_LITE_CHANNELS_URL "&pick=1.2", true)
-                  && session->youtube_channel.login == 0 && faults->replayed_request_count == 0u);
+                  && session->provider_channel.login == 0 && faults->replayed_request_count == 0u);
             browser_engine_destroy(engine);
             fetch_trace_end();
             remove_google_identity_replay(directory, count);
@@ -9679,13 +9703,13 @@ static int test_youtube_channel_picker(void)
               && strstr(html, "Third <channel> (@test-333)") && !strstr(html, "Other login")
               && !strstr(html, "Disabled channel") && !strstr(html, "pageid="));
         CHECK(faults->replayed_request_count == 2u
-              && faults->replayed_requests[1].youtube_page_id_hash == UINT64_C(0x6045b61827939035));
+              && faults->replayed_requests[1].provider_page_id_hash == UINT64_C(0x6045b61827939035));
         CHECK(browser_engine_render_frame(engine, NULL)
               && youtube_picker_activate(engine, "yt-channel-2", &action)
               && strstr(action.url, "&pick=") && !strstr(action.url, "pageid="));
         if (lane == 2) {
             CHECK(browser_engine_load_url(engine, action.url, true));
-            CHECK(session->youtube_channel.login == 0 && faults->replayed_request_count == 2u);
+            CHECK(session->provider_channel.login == 0 && faults->replayed_request_count == 2u);
         } else {
             CHECK(browser_engine_begin_navigation_action(engine, &action, MIB, 8000));
             if (lane == 3 || lane == 5) {
@@ -9694,26 +9718,26 @@ static int test_youtube_channel_picker(void)
                 /* Request admission may already have hit transport. Its
                    read-only result must not be able to change the channel. */
                 CHECK(google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_CANCELLED
-                      && session->youtube_channel.login == 0);
+                      && session->provider_channel.login == 0);
             } else {
                 CHECK(google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
                 CHECK(faults->replayed_request_count == 3u
-                      && faults->replayed_requests[2].youtube_page_id_hash == UINT64_C(0x5725041822460db0));
+                      && faults->replayed_requests[2].provider_page_id_hash == UINT64_C(0x5725041822460db0));
                 if (lane == 1) {
-                    CHECK(session->youtube_channel.login == 0
+                    CHECK(session->provider_channel.login == 0
                           && strstr(document_body_text(&navigation->page.document),
                                     "Not confirmed."));
                 } else {
-                    CHECK(session->youtube_channel.login && session->youtube_channel.auth_user == 2
-                          && strcmp(session->youtube_channel.page_id, "333") == 0
+                    CHECK(session->provider_channel.login && session->provider_channel.auth_user == 2
+                          && strcmp(session->provider_channel.page_id, "333") == 0
                           && strcmp(navigation->page.document_url, "https://www.youtube.com/") == 0);
                     CHECK(browser_engine_load_url(engine, "https://www.youtube.com/playlist?list=WL", true));
                     CHECK(strstr(document_body_text(&navigation->page.document), "Scoped Watch Later")
                           && faults->replayed_request_count == 4u
-                          && faults->replayed_requests[3].youtube_page_id_hash == UINT64_C(0x5725041822460db0));
+                          && faults->replayed_requests[3].provider_page_id_hash == UINT64_C(0x5725041822460db0));
                     CHECK(browser_engine_set_youtube_channel_switching(engine, false)
                           && !browser_engine_youtube_channel_switching(engine)
-                          && session->youtube_channel.login == 0
+                          && session->provider_channel.login == 0
                           && youtube_lite_session_signed_in(session));
                     CHECK(browser_engine_load_url(engine, "https://www.youtube.com/", true)
                           && browser_engine_render_frame(engine, NULL)
@@ -9724,6 +9748,7 @@ static int test_youtube_channel_picker(void)
                 }
             }
         }
+        faults->provider_header_prefix = NULL;
         browser_engine_destroy(engine);
         fetch_trace_end();
         remove_google_identity_replay(directory, count);
@@ -10591,7 +10616,7 @@ static int test_youtube_library_actions(void)
                     "SAPISID=mock-session; Secure; HttpOnly; Path=/"));
             if (rotate_channel) {
                 youtube_lite_set_channel_switching(&session, true);
-                BrowserYoutubeChannel chosen = {.login = youtube_lite_session_login_identity(&session),
+                BrowserProviderChannel chosen = {.login = youtube_lite_session_login_identity(&session),
                     .auth_user = 2, .page_id = "333"};
                 CHECK(youtube_lite_commit_channel(&session, &chosen));
             }

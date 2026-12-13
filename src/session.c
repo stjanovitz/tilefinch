@@ -27,7 +27,7 @@
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_SESSION, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_SESSION, (p), (s))
 
-/* Room for a signed-in Google plus YouTube cookie set (each host carries a
+/* Room for multiple signed-in hosts (each host can carry a
    dozen or more credential cookies of up to a few hundred bytes), on top of
    ordinary browsing. Values are allocated only when set. */
 #define DEFAULT_COOKIE_BYTES (16u * 1024u)

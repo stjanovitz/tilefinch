@@ -547,7 +547,7 @@ static bool runtime_evaluate_bootstrap_profiled(
 /* hardening.js names the features that publish hooks by these values
    (canvas 0, IndexedDB 1, motion 2, WebGL 5, WebAssembly 7, traversal 11,
    WebGL interfaces 19, DOM attribute namespaces 23, EventSource 25,
-   FileReader 26, multiplayer 27, WebGPU 28). */
+   FileReader 26, multiplayer 27, WebGPU 28, Navigation 29). */
 typedef enum {
     LAZY_BOOTSTRAP_CANVAS = 0,
     LAZY_BOOTSTRAP_INDEXED_DB,
@@ -578,6 +578,7 @@ typedef enum {
     LAZY_BOOTSTRAP_FILE_READER,
     LAZY_BOOTSTRAP_MULTIPLAYER,
     LAZY_BOOTSTRAP_GPU,
+    LAZY_BOOTSTRAP_NAVIGATION,
     LAZY_BOOTSTRAP_COUNT
 } LazyBootstrapFeature;
 
@@ -589,7 +590,8 @@ _Static_assert(LAZY_BOOTSTRAP_INDEXED_DB == 1 && LAZY_BOOTSTRAP_MOTION == 2
                && LAZY_BOOTSTRAP_EVENT_SOURCE == 25
                && LAZY_BOOTSTRAP_FILE_READER == 26
                && LAZY_BOOTSTRAP_MULTIPLAYER == 27
-               && LAZY_BOOTSTRAP_GPU == 28,
+               && LAZY_BOOTSTRAP_GPU == 28
+               && LAZY_BOOTSTRAP_NAVIGATION == 29,
                "hardening.js names hook features by these values");
 _Static_assert(LAZY_BOOTSTRAP_COUNT == SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT,
                "lazy bootstrap state must cover every feature");
@@ -668,7 +670,9 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
      LAZY_BOOTSTRAP_GLOBAL},
     {"GainNode", LAZY_BOOTSTRAP_GAME_AUDIO, LAZY_BOOTSTRAP_GLOBAL},
     {"Worker", LAZY_BOOTSTRAP_WORKER, LAZY_BOOTSTRAP_GLOBAL},
+#ifndef TILEFINCH_DISABLE_WASM
     {"WebAssembly", LAZY_BOOTSTRAP_WASM, LAZY_BOOTSTRAP_GLOBAL},
+#endif
     {"speechSynthesis", LAZY_BOOTSTRAP_CAPABILITIES,
      LAZY_BOOTSTRAP_GLOBAL},
     {"SpeechSynthesis", LAZY_BOOTSTRAP_CAPABILITIES,
@@ -711,6 +715,7 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"createNodeIterator", LAZY_BOOTSTRAP_TRAVERSAL,
      LAZY_BOOTSTRAP_DOCUMENT_PROTOTYPE},
     /* Secure contexts only (the module is not installed elsewhere). */
+#ifndef TILEFINCH_DISABLE_MEDIA_CAPTURE
     {"MediaStream", LAZY_BOOTSTRAP_MEDIA_CAPTURE, LAZY_BOOTSTRAP_GLOBAL},
     {"MediaStreamTrack", LAZY_BOOTSTRAP_MEDIA_CAPTURE,
      LAZY_BOOTSTRAP_GLOBAL},
@@ -725,6 +730,8 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"MediaDevices", LAZY_BOOTSTRAP_MEDIA_CAPTURE, LAZY_BOOTSTRAP_GLOBAL},
     {"mediaDevices", LAZY_BOOTSTRAP_MEDIA_CAPTURE,
      LAZY_BOOTSTRAP_NAVIGATOR_PROTOTYPE},
+#endif
+#ifndef TILEFINCH_DISABLE_WEBGL
     /* WebGL's interface objects, without webgl.js. */
     {"WebGLObject", LAZY_BOOTSTRAP_WEBGL_INTERFACES, LAZY_BOOTSTRAP_GLOBAL},
     {"WebGLBuffer", LAZY_BOOTSTRAP_WEBGL_INTERFACES, LAZY_BOOTSTRAP_GLOBAL},
@@ -745,6 +752,7 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
      LAZY_BOOTSTRAP_GLOBAL},
     {"WebGLContextEvent", LAZY_BOOTSTRAP_WEBGL_INTERFACES,
      LAZY_BOOTSTRAP_GLOBAL},
+#endif
     {"XMLSerializer", LAZY_BOOTSTRAP_SERIALIZE, LAZY_BOOTSTRAP_GLOBAL},
     {"getHTML", LAZY_BOOTSTRAP_SERIALIZE, LAZY_BOOTSTRAP_ELEMENT_PROTOTYPE},
     {"getHTML", LAZY_BOOTSTRAP_SERIALIZE,
@@ -781,6 +789,7 @@ static const char *runtime_lazy_bootstrap_name(LazyBootstrapFeature feature)
     case LAZY_BOOTSTRAP_SHADOW: return "Shadow DOM ownership";
     case LAZY_BOOTSTRAP_DOCUMENTS: return "Secondary documents";
     case LAZY_BOOTSTRAP_FORMS: return "Form collections";
+    case LAZY_BOOTSTRAP_NAVIGATION: return "Navigation";
     case LAZY_BOOTSTRAP_CSSOM_RULES: return "CSSOM rules";
     case LAZY_BOOTSTRAP_MEDIA_CAPTURE: return "Media capture";
     case LAZY_BOOTSTRAP_SERIALIZE: return "Markup serialization";
@@ -1238,9 +1247,11 @@ static const JsRtNative runtime_motion_source_bridge = {
     JS_RT_NATIVE_TRANSIENT };
 static const JsRtNative runtime_opfs_command = {
     "__tilefinchOpfsCommand", js_opfs_command, 4, JS_RT_NATIVE_TRANSIENT };
+#ifndef TILEFINCH_DISABLE_MEDIA_CAPTURE
 static const JsRtNative runtime_media_capture_command = {
     "__tilefinchMediaCaptureCommand", js_media_capture_command, 3,
     JS_RT_NATIVE_TRANSIENT };
+#endif
 /* canvas.js captures these; page code never sees them. */
 static const JsRtNative runtime_canvas_private_natives[] = {
     { "__tilefinchCanvasConfiguredLimit", js_canvas_configured_limit, 1,
@@ -1473,6 +1484,7 @@ static bool runtime_load_lazy_bootstrap_module(
             JS_FreeValue(runtime->context, global);
         }
 #endif
+#ifndef TILEFINCH_DISABLE_WEBGL
     } else if (feature == LAZY_BOOTSTRAP_WEBGL_INTERFACES) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1488,6 +1500,7 @@ static bool runtime_load_lazy_bootstrap_module(
                          browser_bootstrap_webgl_bytecode),
             "<browser-webgl-lazy>", &browser_bootstrap_webgl_bytecode,
             false, trace, &total_us, &compile_us);
+#endif
     } else if (feature == LAZY_BOOTSTRAP_WORKER) {
         /* worker.js stores its installer in this slot, and the installer
            receives natives no author code may hold (create_worker_realm
@@ -1603,6 +1616,7 @@ static bool runtime_load_lazy_bootstrap_module(
         JS_FreeValue(runtime->context, installer);
         JS_FreeValue(runtime->context, global);
         evaluated = evaluated && installed;
+#ifndef TILEFINCH_DISABLE_WASM
     } else if (feature == LAZY_BOOTSTRAP_WASM) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1610,6 +1624,7 @@ static bool runtime_load_lazy_bootstrap_module(
                          browser_bootstrap_wasm_bytecode),
             "<browser-wasm-lazy>", &browser_bootstrap_wasm_bytecode,
             false, trace, &total_us, &compile_us);
+#endif
     } else if (feature == LAZY_BOOTSTRAP_CAPABILITIES) {
         JSValue global = JS_GetGlobalObject(runtime->context);
         const JsRtNative font = {"__tilefinchCanvasAuthorFont",
@@ -1684,6 +1699,13 @@ static bool runtime_load_lazy_bootstrap_module(
             "<browser-documents-lazy>",
             &browser_bootstrap_documents_bytecode, false, trace,
             &total_us, &compile_us);
+    } else if (feature == LAZY_BOOTSTRAP_NAVIGATION) {
+        evaluated = runtime_evaluate_bootstrap_profiled(
+            runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                         browser_bootstrap_navigation,
+                         browser_bootstrap_navigation_bytecode),
+            "<browser-navigation-lazy>", &browser_bootstrap_navigation_bytecode,
+            false, trace, &total_us, &compile_us);
     } else if (feature == LAZY_BOOTSTRAP_FORMS) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1792,6 +1814,7 @@ static bool runtime_load_lazy_bootstrap_module(
             "<browser-cssom-rules-lazy>",
             &browser_bootstrap_cssom_rules_bytecode, false, trace,
             &total_us, &compile_us);
+#ifndef TILEFINCH_DISABLE_MEDIA_CAPTURE
     } else if (feature == LAZY_BOOTSTRAP_MEDIA_CAPTURE) {
         /* The module captures its command bridge; native code captures its
            host event and stream-track resolver. No global survives the
@@ -1850,6 +1873,7 @@ static bool runtime_load_lazy_bootstrap_module(
         if (track_atom != JS_ATOM_NULL)
             JS_FreeAtom(runtime->context, track_atom);
         JS_FreeValue(runtime->context, global);
+#endif
     } else if (feature == LAZY_BOOTSTRAP_OPFS) {
         JSValue global = JS_GetGlobalObject(runtime->context);
         JSAtom bridge_atom = JS_NewAtom(
@@ -2266,6 +2290,8 @@ RUNTIME_ENSURE_NATIVE(documents, LAZY_BOOTSTRAP_DOCUMENTS,
                       "Secondary documents could not be initialized")
 RUNTIME_ENSURE_NATIVE(forms, LAZY_BOOTSTRAP_FORMS,
                       "Form collections could not be initialized")
+RUNTIME_ENSURE_NATIVE(navigation, LAZY_BOOTSTRAP_NAVIGATION,
+                      "Navigation could not be initialized")
 RUNTIME_ENSURE_NATIVE(traversal, LAZY_BOOTSTRAP_TRAVERSAL,
                       "DOM traversal could not be initialized")
 RUNTIME_ENSURE_NATIVE(rule, LAZY_BOOTSTRAP_CSSOM_RULES,
@@ -2294,8 +2320,10 @@ RUNTIME_ENSURE_NATIVE(canvas, LAZY_BOOTSTRAP_CANVAS,
                       "Canvas support could not be initialized")
 RUNTIME_ENSURE_NATIVE(motion, LAZY_BOOTSTRAP_MOTION,
                       "Motion support could not be initialized")
+#ifndef TILEFINCH_DISABLE_WEBGL
 RUNTIME_ENSURE_NATIVE(webgl, LAZY_BOOTSTRAP_WEBGL,
                       "WebGL support could not be initialized")
+#endif
 #undef RUNTIME_ENSURE_NATIVE
 
 static JSContext *js_runtime_worker_realm_context(
@@ -2782,14 +2810,18 @@ static const JsRtNative runtime_entry_natives[] = {
       js_runtime_ensure_canvas_bootstrap, 0, JS_RT_NATIVE_UNPROFILED },
     { "__tilefinchEnsureMotionBootstrap",
       js_runtime_ensure_motion_bootstrap, 0, JS_RT_NATIVE_UNPROFILED },
+#ifndef TILEFINCH_DISABLE_WEBGL
     { "__tilefinchEnsureWebGLBootstrap",
       js_runtime_ensure_webgl_bootstrap, 0, JS_RT_NATIVE_UNPROFILED },
+#endif
     { "__tilefinchEnsureDocumentsBootstrap",
       js_runtime_ensure_documents_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchEnsureFormsBootstrap",
       js_runtime_ensure_forms_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchEnsureNavigationBootstrap",
+      js_runtime_ensure_navigation_bootstrap, 0, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchEnsureTraversalBootstrap",
       js_runtime_ensure_traversal_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
@@ -2857,6 +2889,7 @@ static const JsRtNative runtime_natives_first[] = {
       js_compile_inline_event_handler, 4, 0 },
     { "__tilefinchStylesheetHasMotionKeyframes",
       js_stylesheet_has_motion_keyframes, 0, 0 },
+#ifndef TILEFINCH_DISABLE_WASM
     { "__tilefinchWasmAvailable", js_wasm_available, 0, 0 },
     { "__tilefinchWasmInstantiate", js_wasm_instantiate, 2, 0 },
     { "__tilefinchWasmCompile", js_wasm_compile, 1, 0 },
@@ -2867,6 +2900,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchWasmGlobalSet", js_wasm_global_set, 3, 0 },
     { "__tilefinchWasmDetachBuffer", js_wasm_detach_buffer, 1, 0 },
     { "__tilefinchWasmSnapshotSource", js_wasm_snapshot_source, 1, 0 },
+#endif
     { "__tilefinchCompressionRun",
       js_compression_run, 3, JS_RT_NATIVE_COMPRESSION_STREAMS },
     { "__tilefinchBody", js_dom_body, 0, 0 },
@@ -2910,6 +2944,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchParseColor", js_dom_parse_color, 1, 0 },
     { "__tilefinchCommitCanvasSurface", js_canvas_commit_surface, 8, 0 },
     { "__tilefinchCanvasImageSource", js_canvas_image_source, 1, 0 },
+#ifndef TILEFINCH_DISABLE_WEBGL
     { "__tilefinchWebGLRender", js_webgl_render, 8, 0 },
     { "__tilefinchWebGLIndexMaximum", js_webgl_index_maximum, 4, 0 },
     { "__tilefinchWebGLPremultiplyUpload", js_webgl_premultiply_upload, 3, 0 },
@@ -2919,6 +2954,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchWebGLSnapshot", js_webgl_snapshot, 1, 0 },
     { "__tilefinchWebGLReleaseSurface", js_webgl_release_surface, 1, 0 },
     { "__tilefinchWebGLPublishFrame", js_webgl_publish_frame, 1, 0 },
+#endif
     { "__tilefinchSetFullscreen", js_dom_set_fullscreen, 2, 0 },
     { "__tilefinchPageControlsNotice", js_dom_page_controls_notice, 1, 0 },
     { "__tilefinchCanvasRasterRect", js_canvas_raster_rect, 13, 0 },
@@ -3916,8 +3952,10 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
                                   LAZY_BOOTSTRAP_GAME_AUDIO),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_WORKER),
+#ifndef TILEFINCH_DISABLE_WASM
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_WASM),
+#endif
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_CAPABILITIES),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
@@ -3926,12 +3964,16 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
                                   LAZY_BOOTSTRAP_TRAVERSAL),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_SERIALIZE),
+#ifndef TILEFINCH_DISABLE_WEBGL
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_WEBGL_INTERFACES),
+#endif
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN,
                                   LAZY_BOOTSTRAP_OPFS),
+#ifndef TILEFINCH_DISABLE_MEDIA_CAPTURE
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN,
                                   LAZY_BOOTSTRAP_MEDIA_CAPTURE),
+#endif
     { RUNTIME_BOOTSTRAP_HOST_CHANNEL, RUNTIME_BOOTSTRAP_ALWAYS, false, 0,
       NULL, NULL, NULL, NULL },
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,

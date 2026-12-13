@@ -50,7 +50,7 @@ typedef struct {
        keyboard idle may warm the network; never called by voice capture. */
     PspTextInputIdle idle;
     void *idle_user;
-    const BrowserProfile *profile;
+    const TilefinchSettings *profile;
     bool danzeff_enabled;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Replaces samples only during a scripted modal-keyboard qualification. */
@@ -82,7 +82,7 @@ void psp_text_input_set_modal(
     PspTextInputService *service, PspTextInputModalBegin begin,
     PspTextInputModalEnd end, void *user);
 void psp_text_input_set_profile(
-    PspTextInputService *service, const BrowserProfile *profile);
+    PspTextInputService *service, const TilefinchSettings *profile);
 void psp_text_input_set_danzeff_enabled(
     PspTextInputService *service, bool enabled);
 

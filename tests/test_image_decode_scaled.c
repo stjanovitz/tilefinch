@@ -15,6 +15,7 @@
 #include <zlib.h>
 
 #include "tilefinch/budget.h"
+#include "tilefinch/browser_engine.h"
 #include "tilefinch/resources.h"
 #include "tilefinch/render.h"
 #include "tilefinch/pixel_math.h"
@@ -1412,6 +1413,25 @@ static int test_distant_scan_yield(Budget *standard_budget)
     return 0;
 }
 
+/* Closing a sibling view must not discard the survivor's uncollected JPEG. */
+static int test_sibling_close_preserves_decode(Budget *budget)
+{
+    BrowserConfig config;
+    char error[128];
+    CHECK(browser_config_init_embedded(&config, 320, 180, budget->limit, false));
+    BrowserEngine *first = browser_engine_create_shared(&config, budget, error, sizeof(error));
+    CHECK(first);
+    BrowserEngine *second = browser_engine_create_shared(&config, budget, error, sizeof(error));
+    CHECK(second);
+    FallbackWorkerHold hold;
+    CHECK(fallback_hold_worker(budget, &hold));
+    browser_engine_destroy(second);
+    CHECK(fallback_release_worker(budget, &hold));
+    browser_engine_destroy(first);
+    CHECK(!budget->current && !budget_lexbor_is_installed(budget));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Budget budget;
@@ -1431,6 +1451,7 @@ int main(int argc, char **argv)
         {"webp", test_webp_accounting},
         {"allocation-refusals", test_decode_allocation_refusals},
         {"worker-arena-reserve", test_worker_arena_leaves_reserve},
+        {"worker-sibling", test_sibling_close_preserves_decode},
         {"progressive-cut", test_progressive_matches_cut_baseline},
         {"progressive-memory", test_progressive_scaled_memory},
         {"progressive-quality", test_progressive_scaled_quality},

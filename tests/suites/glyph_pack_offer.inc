@@ -1,3 +1,4 @@
+#include "tilefinch/browser_profile.h"
 /* In-page language-pack offer: the parser census, the catalog-keyed policy
    against the faces the PSP actually ships, the store's installed state,
    the profile's "Don't ask again" record, and once-per-site memory. Included
@@ -303,37 +304,37 @@ static bool test_glyph_offer_decline_persists(void)
     snprintf(path, sizeof(path), "%s/profile.tsv", root);
     Budget budget;
     budget_init(&budget, 4u * 1024u * 1024u);
-    BrowserProfile *profile = browser_profile_create(&budget);
+    TilefinchSettings *profile = browser_profile_create(&budget);
     CHECK(profile != NULL
-          && browser_profile_glyph_offer_declined_mask(profile) == 0);
-    browser_profile_set_glyph_offer_declined_mask(
+          && tilefinch_settings_glyph_offer_declined_mask(profile) == 0);
+    tilefinch_settings_set_glyph_offer_declined_mask(
         profile, (uint16_t) ((1u << TILEFINCH_GLYPH_PACK_CYRILLIC)
                              | (1u << TILEFINCH_GLYPH_PACK_HEBREW)
                              | 0x8000u));
-    CHECK(browser_profile_glyph_offer_declined_mask(profile)
+    CHECK(tilefinch_settings_glyph_offer_declined_mask(profile)
           == ((1u << TILEFINCH_GLYPH_PACK_CYRILLIC)
               | (1u << TILEFINCH_GLYPH_PACK_HEBREW)));
-    CHECK(browser_profile_save(profile, path));
+    CHECK(tilefinch_settings_save(profile, path));
     browser_profile_destroy(profile);
-    BrowserProfile *reloaded = browser_profile_create(&budget);
-    CHECK(reloaded != NULL && browser_profile_load(reloaded, path)
-          && browser_profile_glyph_offer_declined_mask(reloaded)
+    TilefinchSettings *reloaded = browser_profile_create(&budget);
+    CHECK(reloaded != NULL && tilefinch_settings_load(reloaded, path)
+          && tilefinch_settings_glyph_offer_declined_mask(reloaded)
                  == ((1u << TILEFINCH_GLYPH_PACK_CYRILLIC)
                      | (1u << TILEFINCH_GLYPH_PACK_HEBREW)));
-    CHECK(browser_profile_glyph_offers_enabled(reloaded));
+    CHECK(tilefinch_settings_glyph_offers_enabled(reloaded));
     /* Off persists beside the declines; Reset declined offers clears the
        mask and leaves the switch alone. */
-    browser_profile_set_glyph_offers_enabled(reloaded, false);
-    browser_profile_set_glyph_offer_declined_mask(reloaded, 0);
-    CHECK(browser_profile_save(reloaded, path));
+    tilefinch_settings_set_glyph_offers_enabled(reloaded, false);
+    tilefinch_settings_set_glyph_offer_declined_mask(reloaded, 0);
+    CHECK(tilefinch_settings_save(reloaded, path));
     browser_profile_destroy(reloaded);
     reloaded = browser_profile_create(&budget);
-    CHECK(reloaded != NULL && browser_profile_load(reloaded, path)
-          && browser_profile_glyph_offer_declined_mask(reloaded) == 0
-          && !browser_profile_glyph_offers_enabled(reloaded));
+    CHECK(reloaded != NULL && tilefinch_settings_load(reloaded, path)
+          && tilefinch_settings_glyph_offer_declined_mask(reloaded) == 0
+          && !tilefinch_settings_glyph_offers_enabled(reloaded));
     /* Back to the defaults: nothing to record, so no GLYPHASK line. */
-    browser_profile_set_glyph_offers_enabled(reloaded, true);
-    CHECK(browser_profile_save(reloaded, path));
+    tilefinch_settings_set_glyph_offers_enabled(reloaded, true);
+    CHECK(tilefinch_settings_save(reloaded, path));
     FILE *file = fopen(path, "rb");
     CHECK(file != NULL);
     char line[256];

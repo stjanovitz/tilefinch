@@ -71,7 +71,7 @@ typedef struct {
     uint64_t ge_us, ge_max_us;
 } CanvasGePresenterStats;
 
-typedef struct {
+typedef struct CanvasGePresenter {
     CanvasGeBackend backend;
     bool enabled;
     bool failed;

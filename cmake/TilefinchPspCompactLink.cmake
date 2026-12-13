@@ -15,7 +15,7 @@ if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU" OR NOT _tilefinch_compact_ipo)
 endif()
 
 foreach(_tilefinch_compact_library IN ITEMS
-        tilefinch_core tilefinch_psp_ui tilefinch_psp_display
+        tilefinch_core tilefinch_application tilefinch_device_view tilefinch_psp_ui tilefinch_psp_display
         tilefinch_psp_media_scale tilefinch_psp_media_present
         tilefinch_psp_app_support tilefinch_diagnostic_qr
         tilefinch_boot_handoff tilefinch_voice_frontend

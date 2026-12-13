@@ -284,11 +284,14 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 include(cmake/PspVoice.cmake)
 tilefinch_configure_psp_voice()
 
+option(TILEFINCH_LIBRARY_CURL "Include the built-in curl network backend in libtilefinch" ON)
 set(PSP_BROWSER_LIBCURL_TRANSPORT OFF)
 if(PSP_BROWSER_TRANSPORT_SOURCE STREQUAL
    "${CMAKE_CURRENT_SOURCE_DIR}/src/fetch.c")
     set(PSP_BROWSER_LIBCURL_TRANSPORT ON)
-    if(NOT PSP)
+    if(TILEFINCH_LIBRARY_ONLY AND NOT TILEFINCH_LIBRARY_CURL)
+        find_path(TILEFINCH_CURL_HEADERS curl/curl.h REQUIRED)
+    elseif(NOT PSP)
         find_package(CURL 7.85 REQUIRED)
     endif()
 endif()
@@ -1081,7 +1084,7 @@ endif()
 execute_process(
     COMMAND "${CMAKE_COMMAND}"
         -DPATCH_SOURCE_DIR=${stb_SOURCE_DIR}
-        -DPATCH_FILE=${PSP_BROWSER_STB_JPEG_SCALE_PATCH}
+        "-DPATCH_FILE=${PSP_BROWSER_STB_JPEG_SCALE_PATCH};${CMAKE_CURRENT_SOURCE_DIR}/patches/stb-31c1ad37-viewer-cancel.patch"
         -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
         -P ${PSP_BROWSER_APPLY_PATCH_SCRIPT}
     RESULT_VARIABLE stb_patch_result)

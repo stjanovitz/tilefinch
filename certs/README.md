@@ -33,7 +33,7 @@ PSP EBOOT. It contains twenty-seven public root certificates:
 
 ## Redistribution notices
 
-Certificate data is not automatically covered by the project's MIT license.
+Certificate data is not automatically covered by the project licenses.
 Keep the [CA-bundle provenance and redistribution notice](../third_party/notices/ca-bundle/NOTICE.md)
 with distributions of `roots.pem`. It records the fingerprints and
 redistribution basis for all 27 roots: Mozilla CA-store data and Microsoft's

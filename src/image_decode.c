@@ -64,11 +64,13 @@ static void image_decode_discharged(const void *pointer)
     decode_live_bytes -= bytes < decode_live_bytes ? bytes : decode_live_bytes;
 }
 
-void image_point_sample_rgba(const unsigned char *source, int source_width,
+static bool image_sample_rows(const unsigned char *source, int source_width,
                              int source_height, unsigned char *target,
-                             int target_width, int target_height)
+                             int target_width, int target_height,
+                             bool (*poll)(void *), void *context)
 {
     for (int y = 0; y < target_height; y++) {
+        if (poll && !(y & 15) && !poll(context)) return false;
         const unsigned char *row = source
             + (size_t) image_point_sample_index(y, source_height,
                                                 target_height)
@@ -81,6 +83,15 @@ void image_point_sample_rgba(const unsigned char *source, int source_width,
                    4u);
         }
     }
+    return true;
+}
+
+void image_point_sample_rgba(const unsigned char *source, int source_width,
+                             int source_height, unsigned char *target,
+                             int target_width, int target_height)
+{
+    (void) image_sample_rows(source, source_width, source_height, target,
+                             target_width, target_height, NULL, NULL);
 }
 
 size_t image_decode_last_peak_bytes(void)
@@ -88,7 +99,32 @@ size_t image_decode_last_peak_bytes(void)
     return decode_peak_bytes;
 }
 static atomic_bool decode_gate = ATOMIC_VAR_INIT(false);
+#ifdef __PSP__
 static atomic_bool image_worker_decode_pending = ATOMIC_VAR_INIT(false);
+#else
+#include "host_scope.h"
+static atomic_bool host_pending[TILEFINCH_HOST_CONTEXTS];
+#define image_worker_decode_pending (host_pending[tilefinch_host_scope->slot])
+#endif
+
+/* Like the scratch allocator, this callback belongs to the holder of
+   decode_gate. Workers and ordinary page decodes never inherit it. */
+static bool (*decode_poll)(void *);
+static void *decode_poll_context;
+static bool decode_stopped;
+
+static bool image_decode_cancelled(void)
+{
+    if (decode_poll && !decode_stopped)
+        decode_stopped = !decode_poll(decode_poll_context);
+    return decode_stopped;
+}
+
+static bool image_decode_progress(const char *phase, size_t units)
+{
+    return decode_poll ? !image_decode_cancelled()
+                       : tilefinch_platform_cooperate(phase, units);
+}
 
 static bool image_decode_begin_budget(Budget *budget)
 {
@@ -116,6 +152,9 @@ static bool image_decode_begin_arena(ImageDecodeArena *arena)
 
 static void image_decode_end(void)
 {
+    decode_poll = NULL;
+    decode_poll_context = NULL;
+    decode_stopped = false;
     decode_budget = NULL;
     decode_arena = NULL;
     atomic_store_explicit(&decode_gate, false, memory_order_release);
@@ -269,7 +308,7 @@ static unsigned char *image_decode_webp_scaled(
         offset += chunk;
         work_units++;
         if (status == VP8_STATUS_SUSPENDED && offset < encoded_length
-            && !tilefinch_platform_cooperate(
+            && !image_decode_progress(
                    "image-webp-decode", work_units)) {
             if (interrupted != NULL) *interrupted = true;
             break;
@@ -342,6 +381,7 @@ static void image_free(void *pointer)
 #if defined(TILEFINCH_DISABLE_GIF)
 #define STBI_NO_GIF
 #endif
+#define STBI_TILEFINCH_CANCEL() image_decode_cancelled()
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
@@ -557,6 +597,7 @@ static unsigned char *image_decode_jpeg_scaled(
             || (jpeg->app14_color_transform == 0 && !jpeg->jfif));
     int source_y = 0;
     for (; setup_ok && source_y < reduced_height; source_y++) {
+        if (!(source_y & 15) && image_decode_cancelled()) break;
         for (int component = 0; component < decode_components; component++) {
             stbi__resample *row = &resample[component];
             int lower = row->ystep >= (row->vs >> 1);
@@ -649,9 +690,9 @@ static unsigned char *image_decode_jpeg_scaled(
     return output;
 }
 
-/* JPEG entropy decoding is the one raster operation that cannot be sliced
-   inside stb without maintaining a private fork. On PSP it therefore runs
-   in one lower-priority slot: input preempts the worker, while the browser
+/* JPEG checkpoints can abort decoding, not suspend and resume its state.
+   For ordinary page images on PSP a lower-priority slot therefore lets
+   input preempt the worker without losing its progress, while the browser
    thread remains the sole publisher of pixels and layout. The worker never
    enters Budget. Its complete allocation arena is admitted by the browser
    thread before dispatch and shrunk to the final RGBA prefix on collection. */
@@ -695,7 +736,14 @@ typedef struct {
 #endif
 } ImageDecodeWorker;
 
+#ifdef __PSP__
 static ImageDecodeWorker image_decode_worker;
+#else
+/* On the host the decode runs synchronously, but a READY token can live
+   across turns. A sibling context must not collect or retire that token. */
+static ImageDecodeWorker host_workers[TILEFINCH_HOST_CONTEXTS];
+#define image_decode_worker (host_workers[tilefinch_host_scope->slot])
+#endif
 
 static void image_decode_worker_execute(ImageDecodeWorker *worker)
 {
@@ -1197,6 +1245,12 @@ bool images_decode_worker_shutdown(Budget *budget)
 ImageDecodeStatus image_resource_decode_checked(
     const ImageResource *image, Budget *budget, unsigned char **decoded)
 {
+    return image_decode_with_poll(image, budget, decoded, NULL, NULL);
+}
+
+ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *budget,
+    unsigned char **decoded, bool (*poll)(void *), void *context)
+{
     if (decoded == NULL) return IMAGE_DECODE_DETERMINISTIC_FAILURE;
     *decoded = NULL;
     if (image == NULL || budget == NULL || image->encoded == NULL
@@ -1222,6 +1276,8 @@ ImageDecodeStatus image_resource_decode_checked(
     }
     if (!image_decode_begin_budget(budget))
         return IMAGE_DECODE_TRANSIENT_FAILURE;
+    decode_poll = poll;
+    decode_poll_context = context;
     decode_live_bytes = 0;
     decode_peak_bytes = 0;
     int width = 0, height = 0, components = 0;
@@ -1287,7 +1343,12 @@ ImageDecodeStatus image_resource_decode_checked(
 #endif
         }
     }
+    bool stopped = image_decode_cancelled();
     image_decode_end();
+    if (stopped) {
+        image_resource_free_decoded(budget, pixels);
+        return IMAGE_DECODE_TRANSIENT_FAILURE;
+    }
     int source_width = expected_width;
     int source_height = expected_height;
     if (pixels == NULL) {
@@ -1319,9 +1380,13 @@ ImageDecodeStatus image_resource_decode_checked(
         return IMAGE_DECODE_TRANSIENT_FAILURE;
     }
     image_decode_charged(target);
-    image_point_sample_rgba(pixels, width, height, target, image->width,
-                            image->height);
+    bool sampled = image_sample_rows(pixels, width, height, target, image->width,
+                                     image->height, poll, context);
     image_resource_free_decoded(budget, pixels);
+    if (!sampled) {
+        image_resource_free_decoded(budget, target);
+        return IMAGE_DECODE_TRANSIENT_FAILURE;
+    }
     *decoded = target;
     return IMAGE_DECODE_SUCCEEDED;
 }

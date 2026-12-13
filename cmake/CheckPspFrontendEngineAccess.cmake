@@ -33,7 +33,10 @@
 # count at 19. Tab transitions now capture through the engine facade instead
 # of passing borrowed NavigationSession pointers, lowering the alias count to 17.
 # Committed document queries and page readiness remove the last direct
-# current-entry read and three more mutable session aliases.
+# current-entry read and three more mutable session aliases. Load reports,
+# page targets and tab capture remove direct navigation reads. The last
+# declaration belongs to the timing probe in a shared header.
+# Include the page-action helpers so reads cannot move outside the guard.
 #
 #   cmake -DTILEFINCH_SOURCE_DIR=<repo> -P CheckPspFrontendEngineAccess.cmake
 #
@@ -58,6 +61,9 @@ set(frontend_validation_only_sources
 file(GLOB frontend_engine_candidates
     "${TILEFINCH_SOURCE_DIR}/src/psp_script_main.c"
     "${TILEFINCH_SOURCE_DIR}/src/psp_tabs.c"
+    "${TILEFINCH_SOURCE_DIR}/src/psp_link_actions.c"
+    "${TILEFINCH_SOURCE_DIR}/src/psp_image_gallery.c"
+    "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.inc"
     "${TILEFINCH_SOURCE_DIR}/include/tilefinch/psp_tabs.h"
     "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.c"
     "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.h")
@@ -128,16 +134,16 @@ function(check_frontend_engine_access label limit pattern advice)
         "PSP frontend ${label}: ${access_count}/${limit} (migration target 0)")
 endfunction()
 
-check_frontend_engine_access("engine-internals accessor calls" 10
+check_frontend_engine_access("engine-internals accessor calls" 0
     "browser_engine_(navigation|controller|session)(_view)?[ 	]*\\("
     "Add or use a BrowserEngine facade call instead of borrowing the engine's session or controller.")
-check_frontend_engine_access("NavigationSession alias reads" 102
+check_frontend_engine_access("NavigationSession alias reads" 0
     "(->|\\.)navigation->"
     "Copy the fact into a snapshot or facade query instead of reading the live NavigationSession.")
 check_frontend_engine_access("navigation_current() calls" 0
     "(^|[^A-Za-z0-9_])navigation_current[ 	]*\\("
     "Use a facade query for the current entry instead.")
-check_frontend_engine_access("NavigationSession pointer declarations" 14
+check_frontend_engine_access("NavigationSession pointer declarations" 0
     "(^|[^A-Za-z0-9_])NavigationSession[ 	\n]*\\*"
     "A local NavigationSession alias reads the live session out of sight of the other counts; copy the fact into a snapshot or facade query instead.")
 

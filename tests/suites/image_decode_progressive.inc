@@ -505,6 +505,35 @@ static const struct {
     {33, 17, 3, 2, 2, 1, true},     /* a restart after every MCU */
 };
 
+/* Cancel at each row boundary, including coefficient finish and output.
+   A normal decode and a worker decode follow, exercising gate release. */
+typedef struct { unsigned count, stop; } JpegPoll;
+static bool jpeg_poll(void *context)
+{
+    JpegPoll *poll = context;
+    return ++poll->count != poll->stop;
+}
+
+static int jpeg_cancel_check(Budget *budget, const Bytes *bytes, int w, int h, int tw, int th)
+{
+    ImageResource image = {.encoded = bytes->data, .encoded_length = bytes->length,
+        .source_width = w, .source_height = h, .width = tw, .height = th};
+    size_t before = budget->current;
+    unsigned char *pixels = NULL;
+    JpegPoll complete = {0};
+    CHECK(image_decode_with_poll(&image, budget, &pixels, jpeg_poll, &complete)
+          == IMAGE_DECODE_SUCCEEDED);
+    image_resource_free_decoded(budget, pixels);
+    CHECK(complete.count > 8 && complete.count < 512 && before == budget->current);
+    for (unsigned n = 1; n <= complete.count; ++n) {
+        JpegPoll stop = {.stop = n};
+        CHECK(image_decode_with_poll(&image, budget, &pixels, jpeg_poll, &stop)
+              == IMAGE_DECODE_TRANSIENT_FAILURE);
+        CHECK(stop.count == n && !pixels && before == budget->current);
+    }
+    return 0;
+}
+
 /* At each reduced scale a progressive decode is exactly the baseline decode
    of the same coefficients cut to the low-frequency square the reduced
    block keeps; at full scale it is the baseline decode of them all. The
@@ -525,6 +554,10 @@ static int test_progressive_matches_cut_baseline(Budget *budget)
             int tw = jpeg_scaled_size(w, shift), th = jpeg_scaled_size(h, shift);
             JpegCoefficients cut = jpeg_coefficients_cut(&j, 8 >> shift);
             Bytes baseline = jpeg_from_coefficients(&cut, false, false);
+            if (!i && shift <= 1) {
+                CHECK(!jpeg_cancel_check(budget, &baseline, w, h, tw, th));
+                CHECK(!jpeg_cancel_check(budget, &progressive, w, h, tw, th));
+            }
             DecodeRun expected = decode_at(budget, &baseline, w, h, tw, th);
             DecodeRun run = decode_at(budget, &progressive, w, h, tw, th);
             size_t bytes = (size_t) tw * th * 4u;

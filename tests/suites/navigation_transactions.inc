@@ -3275,8 +3275,9 @@ typedef struct {
     unsigned calls;
 } RelayoutReclaimProbe;
 
-static void relayout_reclaim_probe(void *opaque)
+static void relayout_reclaim_probe(void *opaque, bool for_navigation)
 {
+    if (for_navigation) return;
     RelayoutReclaimProbe *probe=opaque;
     probe->calls++;
     budget_free(probe->budget,probe->optional);

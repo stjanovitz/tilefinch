@@ -2,7 +2,7 @@
 #include "tilefinch/file_download.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/platform.h"
-#include "tilefinch/psp_offline_store.h"
+#include "offline_store_fixture.h"
 
 #include "supervisor_view_probe.h"
 
@@ -153,25 +153,25 @@ static bool native_journey(const char *root, const char *archive, const char *ga
     char error[128]; BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
     CHECK(engine);
     PspOfflineStore store;
-    psp_offline_store_init(&store, browser_engine_budget(engine), browser_engine_session(engine), root);
+    psp_offline_store_init(&store, engine, browser_engine_budget(engine), browser_engine_session(engine), root);
     store.game_directory = games;
     uint32_t id = 0;
     /* An Arabic name: the archive is stored under its percent-encoded
        name, and the install question still finds it. */
-    CHECK(file_download_enqueue(&store.library, "https://downloads.example.test/get?id=1",
+    CHECK(file_download_enqueue(store.library, "https://downloads.example.test/get?id=1",
         "\xd9\x84\xd8\xb9\xd8\xa8\xd8\xa9.bin", &id, error, sizeof(error)));
-    char path[512]; CHECK(file_download_path(&store.library, id, path, sizeof(path)));
+    char path[512]; CHECK(file_download_path(store.library, id, path, sizeof(path)));
     FILE *source = fopen(archive, "rb"), *copy = fopen(path, "wb"); CHECK(source && copy);
     unsigned char buffer[4096]; size_t count, total = 0;
     while ((count = fread(buffer, 1, sizeof(buffer), source))) {
         CHECK(fwrite(buffer, 1, count, copy) == count); total += count;
     }
     CHECK(!ferror(source) && !fclose(source) && !fclose(copy));
-    store.library.items[0].state = OFFLINE_ITEM_READY;
-    store.library.items[0].content_bytes = total;
-    CHECK(offline_library_save(&store.library));
+    store.library->items[0].state = OFFLINE_ITEM_READY;
+    store.library->items[0].content_bytes = total;
+    CHECK(offline_library_save(store.library));
     char *html = NULL; size_t length = 0;
-    CHECK(offline_library_build_file_page(&store.library, browser_engine_budget(engine), id, &html, &length));
+    CHECK(offline_library_build_file_page(store.library, browser_engine_budget(engine), id, &html, &length));
     CHECK(strstr(html, "Install homebrew") != NULL); /* Signature, not filename extension. */
     budget_free(browser_engine_budget(engine), html);
     char url[128]; snprintf(url, sizeof(url), "https://tilefinch.local/offline/extract?id=%u", (unsigned)id);
@@ -194,16 +194,16 @@ static bool native_journey(const char *root, const char *archive, const char *ga
     /* A finished download's toast is not shown again over the question,
        nor over the saved-file page; a failed route still reports. */
     snprintf(store.status, sizeof(store.status), "FILE SAVED");
-    PspOfflineRouteResult opened = psp_offline_store_handle_url(&store, engine, NULL, url, NULL, true);
+    PspOfflineRouteResult opened = psp_offline_store_handle_url(&store, NULL, url, NULL, true);
     CHECK(opened == PSP_OFFLINE_ROUTE_ZIP_PREVIEW && psp_offline_store_route_toast(&store, opened) == NULL);
     CHECK(store.zip_install && !strcmp(zip_install_preview(store.zip_install)->name, "Test"));
     snprintf(store.status, sizeof(store.status), "FILE SAVED");
     char page_url[128];
     snprintf(page_url, sizeof(page_url), "https://tilefinch.local/offline/file?id=%u", (unsigned)id);
-    opened = psp_offline_store_handle_url(&store, engine, NULL, page_url, NULL, true);
+    opened = psp_offline_store_handle_url(&store, NULL, page_url, NULL, true);
     CHECK(opened == PSP_OFFLINE_ROUTE_PAGE && psp_offline_store_route_toast(&store, opened) == NULL);
     snprintf(store.status, sizeof(store.status), "FILE SAVED");
-    opened = psp_offline_store_handle_url(&store, engine, NULL, "https://tilefinch.local/offline/nowhere", NULL, true);
+    opened = psp_offline_store_handle_url(&store, NULL, "https://tilefinch.local/offline/nowhere", NULL, true);
     CHECK(opened == PSP_OFFLINE_ROUTE_ERROR
           && !strcmp(psp_offline_store_route_toast(&store, opened), "OFFLINE LINK IS INVALID"));
     /* Back or Forward that cannot move never reaches handle_url; it reports
@@ -212,7 +212,7 @@ static bool native_journey(const char *root, const char *archive, const char *ga
     opened = psp_offline_store_history_unavailable(&store);
     CHECK(opened == PSP_OFFLINE_ROUTE_ERROR
           && !strcmp(psp_offline_store_route_toast(&store, opened), "PAGE UNAVAILABLE"));
-    opened = psp_offline_store_handle_url(&store, engine, NULL, url, NULL, true);
+    opened = psp_offline_store_handle_url(&store, NULL, url, NULL, true);
     CHECK(opened == PSP_OFFLINE_ROUTE_ZIP_PREVIEW && psp_offline_store_route_toast(&store, opened) == NULL);
     /* The sheet is up while a load is pending, and the navigation pump
        begins the supervisor again over it. Cancel frees the preview: the
@@ -227,14 +227,14 @@ static bool native_journey(const char *root, const char *archive, const char *ga
           && view_probe.dropped == 1u
           && view_probe.copy.screen == PSP_UI_SCREEN_PAGE);
     view_probe_end(&store);
-    CHECK(psp_offline_store_handle_url(&store, engine, NULL, url, NULL, true) == PSP_OFFLINE_ROUTE_ZIP_PREVIEW);
+    CHECK(psp_offline_store_handle_url(&store, NULL, url, NULL, true) == PSP_OFFLINE_ROUTE_ZIP_PREVIEW);
     TilefinchPlatformServices services = {.cooperate = cancel_install_checkpoint,
         .monotonic_time_us = frozen_clock};
     tilefinch_platform_set_services(&services);
     bool installed = psp_offline_store_install_prepared_zip(&store);
     tilefinch_platform_set_services(NULL);
     CHECK(installed && !store.zip_install && !access(path, F_OK));
-    CHECK(offline_library_remove(&store.library, id));
+    CHECK(offline_library_remove(store.library, id));
     CHECK(access(path, F_OK)); /* Delete ZIP independently of the installation. */
     char names[4][ZIP_INSTALL_FOLDER_NAME_LIMIT]; size_t installed_count = 0;
     char titles[4][ZIP_INSTALL_TITLE_LIMIT];
@@ -255,9 +255,9 @@ static bool native_journey(const char *root, const char *archive, const char *ga
         CHECK(!zip_install_decode_folder_name(refused[i], decoded));
     char too_long[130]; memset(too_long, '6', 128); too_long[128] = 0;
     CHECK(!zip_install_decode_folder_name(too_long, decoded));
-    CHECK(psp_offline_store_handle_url(&store, engine, NULL,
+    CHECK(psp_offline_store_handle_url(&store, NULL,
         "https://tilefinch.local/offline/homebrew", NULL, true) == PSP_OFFLINE_ROUTE_PAGE);
-    CHECK(psp_offline_store_handle_url(&store, engine, NULL,
+    CHECK(psp_offline_store_handle_url(&store, NULL,
         "https://tilefinch.local/offline/remove-homebrew?name=54657374", NULL, true) == PSP_OFFLINE_ROUTE_ZIP_PREVIEW);
     CHECK(zip_install_preview(store.zip_install)->removing);
     psp_offline_store_discard_zip(&store); /* Cancel is read-only. */
@@ -289,7 +289,7 @@ static bool native_journey(const char *root, const char *archive, const char *ga
     CHECK(partial && zip_install_begin(partial) && zip_install_pump(partial) == ZIP_INSTALL_PENDING);
     zip_install_cancel(partial); zip_install_destroy(partial);
     CHECK(!access(receipt_path, F_OK)); /* A stopped removal remains discoverable. */
-    CHECK(psp_offline_store_handle_url(&store, engine, NULL,
+    CHECK(psp_offline_store_handle_url(&store, NULL,
         "https://tilefinch.local/offline/remove-homebrew?name=54657374", NULL, true) == PSP_OFFLINE_ROUTE_ZIP_PREVIEW);
     CHECK(psp_offline_store_install_prepared_zip(&store));
     CHECK(access(boot, F_OK) && zip_install_list(games, names, NULL, 4, &installed_count) && installed_count == 0);

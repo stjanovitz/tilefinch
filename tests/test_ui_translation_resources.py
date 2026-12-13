@@ -352,6 +352,38 @@ class ResourceTests(unittest.TestCase):
                                         .read_bytes()).hexdigest(),
                          "5efd8194ccb1945b891b43854ccc19a0c1ff3f2b80e385818e0155448f2486c5")
 
+    def test_v24_share_actions_leave_v23_intact(self):
+        versions = dict(generator.CATALOGS)
+        self.assertEqual(versions[24], versions[23])
+        old = {row[0]: row for row in generator.read_rows(23, versions[23])}
+        current = {row[0]: row for row in generator.read_rows(24, versions[24])}
+        self.assertEqual({key: current[key] for key in old}, old)
+        self.assertEqual(set(current) - set(old), {
+            "Browse groups", "Filtered bookmarks", "Move to group", "New group",
+            "Ungrouped", "Rename bookmark", "NO MATCHES", "RIGHT SEARCH   O CLEAR",
+            "X OPEN   SQUARE EDIT   RIGHT SEARCH   O CLEAR",
+            "X OPEN   SQUARE EDIT   RIGHT SEARCH   L/R SECTION",
+            "Share & links", "Page QR", "Focused link QR", "Open link in new tab",
+            "Bookmark link", "Copy link", "Paste in address bar", "FOCUS A WEB LINK FIRST",
+            "PAGE NOT SHAREABLE", "LINK COPIED", "LINK NOT COPIED", "CANNOT CREATE QR",
+            "ALREADY BOOKMARKED",
+            "Page outline", "Page images", "On demand", "Load images",
+            "Back / Forward", "Reading progress", "Resume reading",
+            "Select text", "X Start   □ More", "X Copy   □ More", "Selection too long",
+            "Open in background", "OPENED IN BACKGROUND", "Link QR", "Download link",
+            "Link hint", "Hold X for options",
+            "Selected text", "Search the web", "Search Wikipedia", "Open address",
+            "Text field", "Append clipboard text", "TEXT NOT INSERTED",
+            "Left/right: word   Up/down: line   L/R: letter",
+            "TEXT COPIED", "TEXT NOT COPIED", "CLIPBOARD EMPTY",
+            "Image QR", "Image info", "View image", "Save image",
+            "Copy image address", "Open image in new tab",
+            "X FIT/1:1  □ WIDTH  TRI OPTIONS  O BACK",
+            "UP/DOWN ZOOM  STICK PAN  SELECT ROTATE"})
+        self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v23/source.tsv")
+                                        .read_bytes()).hexdigest(),
+                         "74350ca6ef29e670dce5e90a7613975a7bfe255fd2566e0aadfcc69c0395a30f")
+
     def test_active_clusters_are_in_the_required_glyph_revision(self):
         # A pack revision is built from the sequences of the catalog that
         # introduced it (MINIMUM_GLYPH_SEQUENCES). A later catalog that keeps

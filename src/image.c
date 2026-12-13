@@ -4283,17 +4283,8 @@ static void cancel_pending(ImageLoadContext *context, bool park)
             image_trace("park", pending->url,
                         pending->url == NULL ? 0 : strlen(pending->url));
         } else if (pending->request_id != 0) {
-            (void) fetch_scheduler_cancel(context->scheduler,
-                                          pending->request_id,
-                                          "image pipeline aborted");
-            FetchResult *fetched = fetch_result_create(context->budget);
-            bool success = false;
-            if (fetched != NULL) {
-                (void) fetch_scheduler_take(context->scheduler,
-                                            pending->request_id,
-                                            &success, fetched);
-            }
-            fetch_result_free(fetched);
+            fetch_scheduler_release_request(context->scheduler, &pending->request_id,
+                                            "image pipeline aborted");
         }
         budget_free(context->budget, pending->targets);
         budget_free(context->budget, pending->url);
@@ -4627,6 +4618,13 @@ static bool load_image_node_with_provenance_impl(
         budget_free(context->budget, pending.targets);
         return finished;
     }
+    /* Only page image requests, not embedded icons, directly opened media
+       or the native viewer. Child frames inherit the top-level preference.
+       A withheld source is not a failed download: it can be revealed later. */
+    if (!images->load_requested && context->session && context->session->automatic_images
+        && !context->session->automatic_images(context->session->image_policy_context,
+                images->top_level_url ? images->top_level_url : context->document_url))
+        return true;
     uint64_t resolve_started = image_profile_enabled()
         ? image_profile_now_us() : 0;
     if (context->request_scratch == NULL) {
@@ -5774,6 +5772,7 @@ static bool images_load_external_impl(
         ImageLayoutBoxes *boxes = images->layout_boxes;
         const ImageResources *preview_rasters = images->preview_rasters;
         const char *top_level_url = images->top_level_url;
+        bool requested = images->load_requested;
         bool initiator_opaque = images->initiator_opaque;
         bool request_authority_bound = images->request_authority_bound;
         memset(images, 0, sizeof(*images));
@@ -5781,6 +5780,7 @@ static bool images_load_external_impl(
         images->layout_boxes = boxes;
         images->preview_rasters = preview_rasters;
         images->top_level_url = top_level_url;
+        images->load_requested = requested;
         images->initiator_opaque = initiator_opaque;
         images->request_authority_bound = request_authority_bound;
     } else if (images->budget != budget) {
@@ -7465,6 +7465,14 @@ void images_priority_load_destroy(ImagePriorityLoadJob *job)
     if (!job->terminal) (void) image_priority_load_fail(job, true);
     budget_free(job->context.budget, job->context.request_scratch);
     budget_free(job->context.budget, job);
+}
+
+void images_priority_load_retire(ImagePriorityLoadJob *job)
+{
+    if (!job) return;
+    if (!job->terminal) cancel_pending(&job->context, false);
+    job->terminal = true;
+    images_priority_load_destroy(job);
 }
 
 bool image_resource_available(const ImageResource *image)

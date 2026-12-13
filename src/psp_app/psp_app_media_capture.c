@@ -47,11 +47,10 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/media_capture.h"
 #include "tilefinch/media_capture_input.h"
 #include "tilefinch/psp_threads.h"
-#include "tilefinch/work_ledger.h"
 
 /* A first block normally lands in about 23 ms. */
 #define MEDIA_CAPTURE_START_WAIT_MS 600u
@@ -67,7 +66,7 @@ static struct {
     PspEngineViews *views;
     PspInteractiveState *interactive;
     Budget *budget;
-    BrowserProfile *profile;
+    TilefinchSettings *profile;
     PspProfileStore *profile_store;
     bool *voice_microphone_initialized;
     const char *argv0;
@@ -326,16 +325,16 @@ static MediaCapturePermission psp_mic_permission(void *context,
 {
     (void) context;
     if (can_remember != NULL)
-        *can_remember = browser_profile_microphone_site_room(psp_mic.profile,
+        *can_remember = tilefinch_settings_microphone_site_room(psp_mic.profile,
                                                              origin);
-    return browser_profile_microphone_site(psp_mic.profile, origin);
+    return tilefinch_settings_microphone_site(psp_mic.profile, origin);
 }
 
 static bool psp_mic_remember(void *context, const char *origin,
                              MediaCapturePermission permission)
 {
     (void) context;
-    if (!browser_profile_set_microphone_site(psp_mic.profile, origin,
+    if (!tilefinch_settings_set_microphone_site(psp_mic.profile, origin,
                                              permission))
         return false;
     if (psp_mic.profile_store != NULL)
@@ -517,31 +516,13 @@ static bool psp_audio_output_private(void *context)
 
 /* ---- the prompt -------------------------------------------------------- */
 
-static uint32_t psp_mic_prompt_sample(uint32_t *raw)
+static uint32_t mic_prompt_buttons(uint32_t held)
 {
-    *raw = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    PspUiInput scripted = {.analog_x = 128, .analog_y = 128};
-    if (psp_input_script_text_frame(&scripted)) {
-        uint32_t mapped = 0;
-        if (scripted.held & PSP_UI_BUTTON_UP) mapped |= MEDIA_CAPTURE_BUTTON_UP;
-        if (scripted.held & PSP_UI_BUTTON_DOWN)
-            mapped |= MEDIA_CAPTURE_BUTTON_DOWN;
-        if (scripted.held & PSP_UI_BUTTON_CONFIRM)
-            mapped |= MEDIA_CAPTURE_BUTTON_CROSS;
-        if (scripted.held & PSP_UI_BUTTON_CANCEL)
-            mapped |= MEDIA_CAPTURE_BUTTON_CIRCLE;
-        return mapped;
-    }
-#endif
-    SceCtrlData pad = {0};
-    if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) return 0;
-    *raw = pad.Buttons;
     uint32_t mapped = 0;
-    if (pad.Buttons & PSP_CTRL_UP) mapped |= MEDIA_CAPTURE_BUTTON_UP;
-    if (pad.Buttons & PSP_CTRL_DOWN) mapped |= MEDIA_CAPTURE_BUTTON_DOWN;
-    if (pad.Buttons & PSP_CTRL_CROSS) mapped |= MEDIA_CAPTURE_BUTTON_CROSS;
-    if (pad.Buttons & PSP_CTRL_CIRCLE) mapped |= MEDIA_CAPTURE_BUTTON_CIRCLE;
+    if (held & PSP_UI_BUTTON_UP) mapped |= MEDIA_CAPTURE_BUTTON_UP;
+    if (held & PSP_UI_BUTTON_DOWN) mapped |= MEDIA_CAPTURE_BUTTON_DOWN;
+    if (held & PSP_UI_BUTTON_CONFIRM) mapped |= MEDIA_CAPTURE_BUTTON_CROSS;
+    if (held & PSP_UI_BUTTON_CANCEL) mapped |= MEDIA_CAPTURE_BUTTON_CIRCLE;
     return mapped;
 }
 
@@ -571,14 +552,14 @@ static bool psp_mic_prompt(void *context,
         || !psp_lifecycle_presentation_allowed(&psp_lifecycle)
         || (psp_active_media != NULL && psp_active_media->ui.visible))
         return false;
-    PspNavigationCooperate *cooperate = &psp_navigation_cooperate;
-    bool fenced = psp_presentation_fence_acquire();
-    const PspUiState *base = fenced
-        ? &cooperate->supervisor_ui : psp_mic.ui;
-    const uint16_t *frame = fenced
-        ? psp_supervisor_page_frame(cooperate) : psp_mic.views->frame;
-    if (frame == NULL || psp_ui_screen_is_native_surface(base->screen)) {
-        psp_presentation_fence_release(fenced);
+    PspModalScope scope;
+    if (!psp_modal_begin(&scope, psp_mic.interactive, psp_mic.ui,
+                         psp_mic.views->frame, true)) return false;
+    const PspUiState *base = scope.base;
+    const uint16_t *frame = scope.frame;
+    if (psp_ui_screen_is_native_surface(base->screen)
+        || !psp_modal_sample(&scope, true)) {
+        (void) psp_modal_finish(&scope, false, false);
         return false;
     }
     PspLogPhase phase = psp_log_phase();
@@ -593,12 +574,10 @@ static bool psp_mic_prompt(void *context,
         .host = request->host != NULL ? request->host : "",
         .can_remember = request->can_remember
     };
-    uint64_t opened_us = (uint64_t) sceKernelGetSystemTimeWide();
-    uint32_t raw = 0;
     MediaCapturePromptModal modal;
     media_capture_prompt_modal_open(&modal, request->can_remember,
-                                    psp_mic_prompt_sample(&raw),
-                                    opened_us / 1000u);
+                                    mic_prompt_buttons(scope.input.held),
+                                    scope.opened_us / 1000u);
     psp_ui_show_microphone_prompt(&psp_mic_prompt_ui, &view);
     bool shown = psp_present_internal(frame, &psp_mic_prompt_ui, false);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -611,50 +590,26 @@ static bool psp_mic_prompt(void *context,
                      : MEDIA_CAPTURE_PROMPT_DISMISSED;
     /* Bounded: the modal dismisses at MEDIA_CAPTURE_PROMPT_MAXIMUM_OPEN_MS. */
     while (step == MEDIA_CAPTURE_PROMPT_PENDING) {
-        if (psp_home_exit_pending()
-            || !psp_lifecycle_presentation_allowed(&psp_lifecycle)) {
+        if (!psp_modal_wait(&scope, "microphone-prompt")) {
             step = MEDIA_CAPTURE_PROMPT_DISMISSED;
             break;
         }
-        psp_log_heartbeat();
-        psp_log_set_stage("microphone-prompt");
-        unsigned ledger = work_ledger_enter(WORK_LEDGER_SLEEP);
-        sceDisplayWaitVblankStart();
-        work_ledger_leave(ledger);
         uint8_t selection = modal.selection;
         step = media_capture_prompt_modal_step(
-            &modal, psp_mic_prompt_sample(&raw),
-            (uint64_t) sceKernelGetSystemTimeWide() / 1000u);
+            &modal, mic_prompt_buttons(scope.input.held),
+            scope.sampled_us / 1000u);
         if (step == MEDIA_CAPTURE_PROMPT_PENDING
             && modal.selection != selection) {
             view.selection = modal.selection;
-            (void) psp_present_internal(frame, &psp_mic_prompt_ui, false);
+            if (!psp_present_internal(frame, &psp_mic_prompt_ui, false))
+                step = MEDIA_CAPTURE_PROMPT_DISMISSED;
         }
     }
     *answer = (MediaCapturePromptAnswer) step;
     psp_ui_clear_microphone_prompt(&psp_mic_prompt_ui);
-    /* Hand the screen and pad back; the button that answered is taken as
-       already seen everywhere. */
-    if (shown) (void) psp_present_internal(frame, base, true);
-    SceCtrlData pad = {0};
-    uint32_t still = sceCtrlPeekBufferPositive(&pad, 1) > 0
-        ? pad.Buttons : raw;
-    (void) psp_controller_take_latched_pressed();
-    uint64_t now_us = (uint64_t) sceKernelGetSystemTimeWide();
-    uint64_t open_us = now_us > opened_us ? now_us - opened_us : 0;
-    if (fenced) {
-        cooperate->supervisor_previous_buttons = still;
-        cooperate->fallback_previous_buttons = still;
-        cooperate->last_checkpoint_us = now_us;
-    }
-    if (psp_mic.interactive != NULL) {
-        psp_mic.interactive->previous_buttons = psp_ui_buttons(still);
-        psp_navigation_watchdog_pause(
-            &psp_mic.interactive->navigation_watchdog, open_us);
-    }
-    /* Load loops pause their watchdogs by the page-dialog total. */
-    psp_page_dialog_add_open_us(open_us);
-    psp_presentation_fence_release(fenced);
+    uint64_t open_us = psp_modal_finish(&scope, shown,
+        false);
+    (void) open_us;
     psp_log_set_phase(phase);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     printf("tilefinch-microphone: prompt answer=%d open-ms=%llu\n", step,

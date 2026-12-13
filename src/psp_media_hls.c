@@ -7,7 +7,6 @@
 #include "tilefinch/media_mp3.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/media_worker_request.h"
-#include "tilefinch/navigation.h"
 #include "tilefinch/user_agent.h"
 #include "tilefinch/url.h"
 #include "tilefinch/psp_log.h"
@@ -55,7 +54,7 @@ typedef enum {
 
 struct PspMediaHlsContext {
     Budget *budget;
-    BrowserSession *session;
+    TilefinchMediaAccess *access;
     void *memory_context;
     bool (*make_room)(void *, size_t, unsigned *);
     unsigned memory_stage;
@@ -67,8 +66,8 @@ struct PspMediaHlsContext {
        time; provider streams keep the worker's fixed-origin rule. */
     bool page_redirects;
     uint64_t next_handle;
-    char document_url[NAVIGATION_URL_LIMIT];
-    char playlist_url[PSP_HLS_SOURCE_LIMIT][NAVIGATION_URL_LIMIT];
+    char document_url[TILEFINCH_URL_CAPACITY];
+    char playlist_url[PSP_HLS_SOURCE_LIMIT][TILEFINCH_URL_CAPACITY];
     unsigned char *playlist_chunk;
     unsigned char *playlist_wire_chunk;
     /* Zeroed header scratch kept across polls while a response's headers
@@ -171,7 +170,7 @@ static MediaWorkerAuthority psp_hls_authority(
     const PspMediaHlsContext *context)
 {
     return (MediaWorkerAuthority) {
-        .session = context->session,
+        .access = context->access,
         .document_url = context->document_url,
         .mode = context->mode,
         .credentials = context->credentials,
@@ -560,12 +559,7 @@ static MediaHlsTransportPollResult psp_hls_poll(
             .destination = context->audio
                 ? TILEFINCH_DESTINATION_AUDIO : TILEFINCH_DESTINATION_MEDIA
         };
-        for (size_t i = 0; i < result->set_cookie_count; i++) {
-            cookie_context.target_url = fetch_set_cookie_url(
-                result, i, result->effective_url);
-            (void) browser_session_cookie_set_http_context(
-                context->session, &cookie_context, result->set_cookies[i]);
-        }
+        tilefinch_media_complete(context->access, cookie_context, result);
     } else {
         snprintf(error, error_size, "HLS fetch failed: %.120s",
                  result->error[0] == '\0' ? "incomplete response"
@@ -722,14 +716,15 @@ static void psp_hls_cancel(void *opaque, uint64_t handle)
 }
 
 PspMediaHlsContext *psp_media_hls_create(
-    Budget *budget, BrowserSession *session,
+    TilefinchMediaAccess *access,
     const char *playlist_url, const char *document_url,
     TilefinchRequestMode mode, TilefinchCredentialsMode credentials,
     PspMediaHlsSelectionBound selection_bound,
     const TilefinchContentSecurityPolicy *content_security_policy,
     bool page_redirects, char *error, size_t error_size)
 {
-    if (budget == NULL || session == NULL || playlist_url == NULL
+    Budget *budget = tilefinch_media_budget(access);
+    if (budget == NULL || playlist_url == NULL
         || document_url == NULL || !fetch_background_transport_available()) {
         snprintf(error, error_size, "%s", "HLS transport unavailable");
         return NULL;
@@ -749,7 +744,7 @@ PspMediaHlsContext *psp_media_hls_create(
         return NULL;
     }
     context->budget = budget;
-    context->session = session;
+    context->access = access;
     context->mode = mode;
     context->credentials = credentials;
     context->selection_bound = selection_bound;
@@ -785,17 +780,18 @@ static uint64_t psp_mp3_declared_length(void *opaque, uint64_t handle)
 }
 
 PspMediaHlsContext *psp_media_hls_create_mp3(
-    Budget *budget, BrowserSession *session,
+    TilefinchMediaAccess *access,
     const char *url, const char *document_url,
     TilefinchRequestMode mode, TilefinchCredentialsMode credentials,
     const TilefinchContentSecurityPolicy *content_security_policy,
     uint64_t content_length, bool seekable,
     char *error, size_t error_size)
 {
-    if (budget == NULL || session == NULL || url == NULL
+    Budget *budget = tilefinch_media_budget(access);
+    if (budget == NULL || url == NULL
         || document_url == NULL || !fetch_background_transport_available()
-        || strlen(url) >= NAVIGATION_URL_LIMIT
-        || strlen(document_url) >= NAVIGATION_URL_LIMIT) {
+        || strlen(url) >= TILEFINCH_URL_CAPACITY
+        || strlen(document_url) >= TILEFINCH_URL_CAPACITY) {
         snprintf(error, error_size, "%s", "page audio transport unavailable");
         return NULL;
     }
@@ -806,7 +802,7 @@ PspMediaHlsContext *psp_media_hls_create_mp3(
         return NULL;
     }
     context->budget = budget;
-    context->session = session;
+    context->access = access;
     context->mode = mode;
     context->credentials = credentials;
     context->content_security_policy = content_security_policy;
@@ -998,8 +994,8 @@ PspMediaHlsOpenStatus psp_media_hls_pump(
             error, error_size);
     }
     if (media_hls_playlist_kind(playlist) == MEDIA_HLS_PLAYLIST_MASTER) {
-        char selected_video[NAVIGATION_URL_LIMIT];
-        char selected_audio[NAVIGATION_URL_LIMIT];
+        char selected_video[TILEFINCH_URL_CAPACITY];
+        char selected_audio[TILEFINCH_URL_CAPACITY];
         /* High profile goes to the software decoder (432x240); Baseline and
            Main go to the firmware decoder, up to its geometry. A variant
            without a declared profile is tried at the firmware bound first;

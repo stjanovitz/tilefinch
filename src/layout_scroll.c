@@ -923,8 +923,9 @@ bool layout_scroll_node_reveal(LayoutDocument *layout,
                                      target->width, target->height);
 }
 
-void layout_scroll_placement_prepare(const LayoutDocument *layout,
-                                     LayoutScrollPlacementIndex *index)
+static void scroll_index_prepare(const LayoutDocument *layout,
+                                 LayoutScrollPlacementIndex *index,
+                                 bool offsets_only)
 {
     if (index == NULL) return;
     memset(index, 0, sizeof(*index));
@@ -934,6 +935,7 @@ void layout_scroll_placement_prepare(const LayoutDocument *layout,
     index->complete = true;
     for (size_t i = 0; i < layout->node_box_count; i++) {
         const LayoutNodeBox *box = &layout->node_boxes[i];
+        if (offsets_only && box->scroll_x == 0 && box->scroll_y == 0) continue;
         if (box->node == NULL || !scroll_box_scrollable(box)) continue;
         if (index->count == LAYOUT_SCROLL_PLACEMENT_INDEX_LIMIT) {
             index->complete = false;
@@ -941,6 +943,18 @@ void layout_scroll_placement_prepare(const LayoutDocument *layout,
         }
         index->containers[index->count++] = box->node;
     }
+}
+
+void layout_scroll_placement_prepare(const LayoutDocument *layout,
+                                     LayoutScrollPlacementIndex *index)
+{
+    scroll_index_prepare(layout, index, false);
+}
+
+void layout_scroll_offsets_prepare(const LayoutDocument *layout,
+                                   LayoutScrollPlacementIndex *index)
+{
+    scroll_index_prepare(layout, index, true);
 }
 
 enum { SCROLL_PLACEMENT_CLIP_LIMIT = 16 };
@@ -1051,6 +1065,7 @@ bool layout_node_scroll_placement(const LayoutDocument *layout,
         && index->node_box_count == layout->node_box_count) {
         /* Most regions lie in no scroll container: prove that with
            pointer comparisons before any box lookup. */
+        if (!index->count) return false;
         bool enclosed = false;
         unsigned steps = 0;
         for (const lxb_dom_node_t *at = node->parent;

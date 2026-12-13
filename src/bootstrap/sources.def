@@ -74,6 +74,8 @@ BOOTSTRAP_SOURCE(browser_bootstrap_documents, "documents.js",
                  "<browser-documents>", browser_bootstrap_documents_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_forms, "forms.js",
                  "<browser-forms>", browser_bootstrap_forms_bytecode)
+BOOTSTRAP_SOURCE(browser_bootstrap_navigation, "navigation.js",
+                 "<browser-navigation>", browser_bootstrap_navigation_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_cssom_rules, "cssom-rules.js",
                  "<browser-cssom-rules>",
                  browser_bootstrap_cssom_rules_bytecode)

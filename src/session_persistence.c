@@ -1,4 +1,5 @@
 #include "tilefinch/session_persistence.h"
+#include "store_io.h"
 #include "tilefinch/platform.h"
 
 #include "tilefinch/url.h"
@@ -481,7 +482,7 @@ static void build_header(unsigned char header[PERSIST_HEADER_BYTES],
 static bool persist_file_version(const char *path, uint32_t *version)
 {
     *version = 0;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return errno == ENOENT;
     unsigned char header[12];
     size_t read = fread(header, 1, sizeof(header), file);
@@ -495,7 +496,7 @@ static bool persist_file_version(const char *path, uint32_t *version)
 static bool persist_file_missing(const char *path)
 {
     struct stat status;
-    return stat(path, &status) != 0 && errno == ENOENT;
+    return store_stat(path, &status) != 0 && errno == ENOENT;
 }
 
 bool browser_session_persistence_can_save(const char *path, bool restore_unread)
@@ -568,7 +569,7 @@ BrowserSessionPersistenceStatus browser_session_persistence_save(
         return BROWSER_SESSION_PERSISTENCE_NEWER_FORMAT;
     unsigned char header[PERSIST_HEADER_BYTES];
     build_header(header, &plan, sizing.bytes, sizing.hash);
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return BROWSER_SESSION_PERSISTENCE_IO_ERROR;
     bool ok = fwrite(header, 1, sizeof(header), file) == sizeof(header);
     PersistWriter writer = {
@@ -667,7 +668,7 @@ static BrowserSessionPersistenceStatus async_open_attempt(
 {
     async_release_attempt(load);
     async_reset_fields(load);
-    load->file = fopen(path, "rb");
+    load->file = store_open(path, "rb");
     if (load->file == NULL) {
         return errno == ENOENT ? BROWSER_SESSION_PERSISTENCE_NOT_FOUND
                                : BROWSER_SESSION_PERSISTENCE_IO_ERROR;
@@ -947,14 +948,14 @@ static void retire_corrupt_primary(BrowserSessionPersistenceLoad *load)
     struct stat rejected, named;
     if (load->rejected_primary == NULL
         || fstat(fileno(load->rejected_primary), &rejected) != 0
-        || stat(load->primary, &named) != 0
+        || store_stat(load->primary, &named) != 0
         || rejected.st_ino == 0 || rejected.st_dev != named.st_dev
         || rejected.st_ino != named.st_ino) return;
 #endif
     /* The PSP frontend serializes same-path save/restore. On the host the
        identity check also covers saves between pumps, but is not a lock
        against arbitrary concurrent writers between stat and unlink. */
-    (void) remove(load->primary);
+    (void) store_remove(load->primary);
 }
 
 BrowserSessionPersistenceLoad *browser_session_persistence_load_begin(

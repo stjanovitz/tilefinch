@@ -30,6 +30,7 @@
  *    name that is renamed into place when complete.
  */
 #include "tilefinch/session.h"
+#include "store_io.h"
 #include "tilefinch_test_faults.h"
 
 #include "tilefinch/platform.h"
@@ -279,7 +280,7 @@ static bool index_path(const BrowserScriptDisk *disk, const char *suffix,
 static void ensure_directory(BrowserScriptDisk *disk)
 {
     if (disk->directory_ready) return;
-    (void) mkdir(disk->directory, 0777);
+    (void) store_mkdir(disk->directory, 0777);
     disk->directory_ready = true;
 }
 
@@ -366,7 +367,7 @@ static SmallFileRead read_small_file(Budget *budget, const char *path,
 {
     *data = NULL;
     *length = 0;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return SMALL_FILE_IO_ERROR;
 #ifndef __PSP__
     if (paced) {
@@ -462,7 +463,7 @@ static bool script_disk_publish(const char *temporary, const char *path,
         : &tilefinch_test_faults()->fail_script_cache_pack_renames;
     if (*count != 0u) {
         (*count)--;
-        *destination_gone = remove(path) == 0 || errno == ENOENT;
+        *destination_gone = store_remove(path) == 0 || errno == ENOENT;
         return false;
     }
 #else
@@ -470,7 +471,7 @@ static bool script_disk_publish(const char *temporary, const char *path,
 #endif
     if (tilefinch_platform_replace_file(temporary, path, NULL)) return true;
     struct stat status;
-    *destination_gone = stat(path, &status) != 0;
+    *destination_gone = store_stat(path, &status) != 0;
     return false;
 }
 
@@ -508,7 +509,7 @@ static bool index_save(BrowserSession *session, bool *allocation_refused)
     }
     put_u32(data + length - SCRIPT_DISK_TRAILER,
             checksum(0, data, length - SCRIPT_DISK_TRAILER));
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     bool ok = file != NULL;
     ok = ok && fwrite(data, 1, length, file) == length;
     if (file != NULL) ok = fclose(file) == 0 && ok;
@@ -522,7 +523,7 @@ static bool index_save(BrowserSession *session, bool *allocation_refused)
         keep_temporary = !ok && destination_gone;
     }
     if (!ok) {
-        if (!keep_temporary) (void) remove(temporary);
+        if (!keep_temporary) (void) store_remove(temporary);
         return false;
     }
     disk->index_dirty = false;
@@ -538,7 +539,7 @@ static bool pack_remove_at(BrowserScriptDisk *disk, size_t at)
     char path[SCRIPT_DISK_PATH];
     if (!disk_path(disk, disk->entries[at].name, SCRIPT_DISK_SUFFIX, path,
                    sizeof(path))) return false;
-    if (remove(path) != 0 && errno != ENOENT) return false;
+    if (store_remove(path) != 0 && errno != ENOENT) return false;
     disk->stats.removed++;
     index_remove_at(disk, at);
     return true;
@@ -855,13 +856,13 @@ static void job_abort(BrowserScriptDisk *disk)
 {
     if (!disk->job.active) return;
     if (disk->job.file != NULL) fclose(disk->job.file);
-    (void) remove(disk->job.temporary);
+    (void) store_remove(disk->job.temporary);
     memset(&disk->job, 0, sizeof(disk->job));
 }
 
 static void sweep_close(BrowserScriptDisk *disk)
 {
-    if (disk->sweep_cursor != NULL) closedir(disk->sweep_cursor);
+    if (disk->sweep_cursor != NULL) store_closedir(disk->sweep_cursor);
     disk->sweep_cursor = NULL;
 }
 
@@ -1060,7 +1061,7 @@ static bool promote_records(BrowserSession *session,
         if (read == SMALL_FILE_IO_ERROR) entry->read_generation = generation;
         /* Gone (or unreadable): the index was stale; a Budget refusal says
            nothing about the file, so only a missing file drops the entry. */
-        FILE *probe = fopen(path, "rb");
+        FILE *probe = store_open(path, "rb");
         if (probe == NULL) {
             if (session_writes(session))
                 index_remove_at(disk, (size_t) (entry - disk->entries));
@@ -1290,9 +1291,9 @@ static bool sweep_step(BrowserSession *session, bool remove_all)
 {
     BrowserScriptDisk *disk = session->script_disk;
     if (disk->swept || disk->sweep_failed) return false;
-    DIR *directory = disk->sweep_cursor;
+    StoreDirectory *directory = disk->sweep_cursor;
     if (directory == NULL) {
-        directory = opendir(disk->directory);
+        directory = store_opendir(disk->directory);
         if (directory == NULL) {
             if (errno == ENOENT) disk->swept = true;
             else sweep_fail(disk);
@@ -1313,7 +1314,7 @@ static bool sweep_step(BrowserSession *session, bool remove_all)
         if (!remove_all && i != 0 && disk_now_ns() - started >= 2000000u)
             break;
         errno = 0;
-        struct dirent *dirent = readdir(directory);
+        struct dirent *dirent = store_readdir(directory);
         if (dirent == NULL) {
             if (errno != 0) {
                 sweep_fail(disk);
@@ -1339,7 +1340,7 @@ static bool sweep_step(BrowserSession *session, bool remove_all)
             entry->flags |= SCRIPT_DISK_ENTRY_SEEN;
             continue;
         }
-        if (remove(path) == 0) disk->stats.removed++;
+        if (store_remove(path) == 0) disk->stats.removed++;
         else if (errno != ENOENT) {
             sweep_fail(disk);
             return true;
@@ -1499,7 +1500,7 @@ static bool job_start(BrowserSession *session)
     if (!disk_path(disk, job->group, SCRIPT_DISK_SUFFIX ".tmp",
                    job->temporary, sizeof(job->temporary))) return false;
     ensure_directory(disk);
-    job->file = fopen(job->temporary, "wb");
+    job->file = store_open(job->temporary, "wb");
     if (job->file == NULL) {
         disk->stats.write_failures++;
         job_give_up(session, kind, member, queued);
@@ -1718,7 +1719,7 @@ bool browser_session_script_disk_clear(BrowserSession *session)
     }
     char path[SCRIPT_DISK_PATH];
     bool index_gone = !index_path(disk, "", path, sizeof(path))
-        || remove(path) == 0 || errno == ENOENT;
+        || store_remove(path) == 0 || errno == ENOENT;
     index_reset(disk);
     disk->index_loaded = true;
     disk->index_dirty = false;

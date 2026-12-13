@@ -18,6 +18,30 @@
       }
     },
     {
+      "name": "library",
+      "displayName": "Standalone libtilefinch SDK",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-preset-library",
+      "cacheVariables": {
+        "TILEFINCH_LIBRARY_ONLY": "ON",
+        "PSP_BROWSER_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "library-minimal",
+      "displayName": "Standalone libtilefinch SDK without optional modules",
+      "inherits": "library",
+      "binaryDir": "${sourceDir}/build-preset-library-minimal",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "TILEFINCH_LIBRARY_WASM": "OFF",
+        "TILEFINCH_LIBRARY_WEBGL": "OFF",
+        "TILEFINCH_LIBRARY_MEDIA_CAPTURE": "OFF",
+        "TILEFINCH_LIBRARY_GIF": "OFF",
+        "TILEFINCH_LIBRARY_REPLAY": "OFF"
+      }
+    },
+    {
       "name": "dev",
       "displayName": "Tilefinch development",
       "inherits": "tilefinch-base",
@@ -41,7 +65,8 @@
       "inherits": "release",
       "binaryDir": "${sourceDir}/build-preset-desktop",
       "cacheVariables": {
-        "TILEFINCH_BUILD_SDL_FRONTEND": "ON"
+        "TILEFINCH_BUILD_SDL_FRONTEND": "ON",
+        "TILEFINCH_BUILD_EMBED_API": "ON"
       }
     },
     {
@@ -135,6 +160,18 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "library",
+      "configurePreset": "library",
+      "targets": ["libtilefinch"],
+      "jobs": 0
+    },
+    {
+      "name": "library-minimal",
+      "configurePreset": "library-minimal",
+      "targets": ["libtilefinch"],
+      "jobs": 0
+    },
     {
       "name": "dev",
       "configurePreset": "dev",

@@ -1,4 +1,8 @@
 #include "tilefinch/psp_ui.h"
+#include "tilefinch/content_blocker.h"
+#include "tilefinch/omnibox.h"
+#include "tilefinch/psp_image_view.h"
+#include "tilefinch/psp_bookmarks.h"
 #include "tilefinch/internal_url.h"
 #include "tilefinch/text_bidi.h"
 #include "tilefinch/utf8_encode.h"
@@ -107,9 +111,9 @@ _Static_assert(TILEFINCH_UI_LANGUAGE_COUNT <= 16,
 /* A video still opening after this long says so beside its Cancel. */
 #define UI_MEDIA_SLOW_LOAD_MS 10000u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
-#define UI_OPTIONS_ITEM_COUNT 58u
+#define UI_OPTIONS_ITEM_COUNT 65u
 #else
-#define UI_OPTIONS_ITEM_COUNT 56u
+#define UI_OPTIONS_ITEM_COUNT 63u
 #endif
 #define UI_SITE_DATA_VISIBLE_LINES 8u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
@@ -319,7 +323,14 @@ typedef enum {
     UI_OPTION_PAGE_ZOOM,
     UI_OPTION_PAYWALL_SCRIPTS,
     UI_OPTION_SCREEN_TIMEOUT,
-    UI_OPTION_PAGE_ARROW_KEYS
+    UI_OPTION_PAGE_ARROW_KEYS,
+    UI_OPTION_FEED_VIEW,
+    UI_OPTION_QUICK_LEFT,
+    UI_OPTION_QUICK_RIGHT,
+    UI_OPTION_SEARCH_URL,
+    UI_OPTION_IMAGE_MODE,
+    UI_OPTION_READING,
+    UI_OPTION_LINK_HINT
 } UiOptionId;
 
 _Static_assert(BROWSER_SCREEN_TIMEOUT_MODE_COUNT <= 4,
@@ -400,7 +411,14 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     /* Shown right after the page text size (see below). */
     UI_OPTION_PAGE_ZOOM,
     UI_OPTION_SCREEN_TIMEOUT,
-    UI_OPTION_PAGE_ARROW_KEYS
+    UI_OPTION_PAGE_ARROW_KEYS,
+    UI_OPTION_FEED_VIEW,
+    UI_OPTION_QUICK_LEFT,
+    UI_OPTION_QUICK_RIGHT,
+    UI_OPTION_SEARCH_URL,
+    UI_OPTION_IMAGE_MODE,
+    UI_OPTION_READING,
+    UI_OPTION_LINK_HINT
 };
 
 static UiOptionId ui_option_id(size_t selection)
@@ -409,20 +427,33 @@ static UiOptionId ui_option_id(size_t selection)
         selection < UI_OPTIONS_ITEM_COUNT ? selection : 0u];
 }
 
-/* Rows are listed in index order except two appended rows (so existing
-   indices stay stable): Page zoom, shown right after the page text size,
-   and Channel banners, shown right after YouTube results. Maps a display
-   position to an option index and back. */
+/* Keep existing option indices stable. Show appended options next to
+   their related settings without renumbering input scripts. */
 #define UI_OPTION_FONT_INDEX 1u
 #define UI_OPTION_RESULTS_INDEX 20u
-#define UI_OPTION_ZOOM_INDEX (UI_OPTIONS_ITEM_COUNT - 3u)
-#define UI_OPTION_BANNERS_INDEX (UI_OPTIONS_ITEM_COUNT - 4u)
+#define UI_OPTION_QUICK_INDEX (UI_OPTIONS_ITEM_COUNT - 6u)
+#define UI_OPTION_ZOOM_INDEX (UI_OPTION_QUICK_INDEX - 4u)
+#define UI_OPTION_BANNERS_INDEX (UI_OPTION_QUICK_INDEX - 5u)
+#define UI_OPTION_SEARCH_INDEX 13u
 _Static_assert(UI_OPTION_FONT_INDEX < UI_OPTION_RESULTS_INDEX
                && UI_OPTION_RESULTS_INDEX + 1u < UI_OPTION_BANNERS_INDEX,
                "Page zoom and Channel banners move up the list");
 
 static size_t ui_option_at_display(size_t position)
 {
+    /* Images, reading progress and the link hint precede Arrow keys. */
+    if (position == UI_OPTIONS_ITEM_COUNT - 1u) position -= 3u;
+    else if (position >= UI_OPTIONS_ITEM_COUNT - 4u) return position + 1u;
+    /* Search URL and both shortcuts follow Search, after the moved zoom row. */
+    if (position == UI_OPTION_SEARCH_INDEX + 2u) return UI_OPTIONS_ITEM_COUNT - 4u;
+    if (position >= UI_OPTION_SEARCH_INDEX + 3u) {
+        if (position < UI_OPTION_SEARCH_INDEX + 5u)
+            return UI_OPTION_QUICK_INDEX + position - (UI_OPTION_SEARCH_INDEX + 3u);
+        position -= 3u;
+    }
+    /* Leave Arrow keys at the end of Browsing without renumbering it. */
+    if (position == UI_OPTION_QUICK_INDEX - 1u) return position - 1u;
+    if (position == UI_OPTION_QUICK_INDEX - 2u) return position + 1u;
     if (position > UI_OPTION_ZOOM_INDEX) return position;
     if (position <= UI_OPTION_FONT_INDEX) return position;
     if (position == UI_OPTION_FONT_INDEX + 1u) return UI_OPTION_ZOOM_INDEX;
@@ -434,13 +465,10 @@ static size_t ui_option_at_display(size_t position)
 
 static size_t ui_option_display_position(size_t selection)
 {
-    if (selection > UI_OPTION_ZOOM_INDEX) return selection;
-    if (selection <= UI_OPTION_FONT_INDEX) return selection;
-    if (selection == UI_OPTION_ZOOM_INDEX) return UI_OPTION_FONT_INDEX + 1u;
-    if (selection <= UI_OPTION_RESULTS_INDEX) return selection + 1u;
-    if (selection == UI_OPTION_BANNERS_INDEX)
-        return UI_OPTION_RESULTS_INDEX + 2u;
-    return selection + 2u;
+    /* Only needed when stepping through settings, not when painting. */
+    for (size_t position = 0; position < UI_OPTIONS_ITEM_COUNT; position++)
+        if (ui_option_at_display(position) == selection) return position;
+    return 0;
 }
 
 /*
@@ -576,9 +604,16 @@ static const UiOptionDesc ui_option_descs[] = {
         "Smart keeps the screen on during video", 4},
     [UI_OPTION_PAGE_ARROW_KEYS] = {"Arrow keys",
         "Send D-pad presses to web pages", 1},
+    [UI_OPTION_FEED_VIEW] = {"RSS / Atom", "Page tools", 1},
+    [UI_OPTION_QUICK_LEFT] = {NULL, "Home page", 1},
+    [UI_OPTION_QUICK_RIGHT] = {NULL, "Home page", 1},
+    [UI_OPTION_SEARCH_URL] = {NULL, "X Edit URL   O Back", 1},
+    [UI_OPTION_IMAGE_MODE] = {"Page images", "Page tools", 1},
+    [UI_OPTION_READING] = {"Reading progress", "Save to the Memory Stick.", 1},
+    [UI_OPTION_LINK_HINT] = {"Link hint", "Hold X for options", 1},
 };
 _Static_assert(sizeof(ui_option_descs) / sizeof(ui_option_descs[0])
-                   == (size_t) UI_OPTION_PAGE_ARROW_KEYS + 1u,
+                   == (size_t) UI_OPTION_LINK_HINT + 1u,
                "every UiOptionId needs a UiOptionDesc");
 
 static const UiOptionDesc *ui_option_desc(UiOptionId option)
@@ -647,6 +682,7 @@ static const char *ui_search_engine_name(BrowserSearchEngine engine)
     switch (engine) {
         case BROWSER_SEARCH_BING: return "Bing";
         case BROWSER_SEARCH_DUCKDUCKGO: return "DuckDuckGo Lite";
+        case BROWSER_SEARCH_CUSTOM: return "Custom";
         case BROWSER_SEARCH_GOOGLE:
         default: return "Google";
     }
@@ -2592,6 +2628,7 @@ void psp_ui_opaque_chrome_rows(
        HOME/Collections likewise do not use the page base-copy path. */
     if (ui != NULL && ui->chrome_visible
         && ui->screen != PSP_UI_SCREEN_DIAGNOSTIC_QR
+        && ui->screen != PSP_UI_SCREEN_SHARE_QR
         && !psp_ui_screen_is_native_surface(ui->screen)) {
         top = UI_TOP_HEIGHT;
         if (ui->screen == PSP_UI_SCREEN_PAGE)
@@ -2946,6 +2983,8 @@ void psp_ui_init(PspUiState *ui)
     if (ui == NULL) return;
     memset(ui, 0, sizeof(*ui));
     ui->chrome_visible = true;
+    ui->quick_left = QUICK_SEARCH_PROVIDER;
+    ui->quick_right = QUICK_SEARCH_WIKIPEDIA;
     ui->progress_per_mille = -1;
     ui->update_progress_per_mille = -1;
     ui->activity_frames = UI_AUTOHIDE_FRAMES;
@@ -2954,6 +2993,7 @@ void psp_ui_init(PspUiState *ui)
     ui->page_zoom_percent = VIEWPORT_PAGE_ZOOM_DEFAULT;
     ui->web_font_mode = WEB_FONTS_SMART;
     ui->analog_cursor_enabled = true;
+    ui->link_hint = true;
     ui->youtube_topics = true;
     ui->youtube_compact_results = true;
     ui->youtube_channel_banners = true;
@@ -3615,6 +3655,8 @@ void psp_ui_set_home(PspUiState *ui, const PspUiHomeView *home)
         ui->home_selection = (uint8_t) (rows - 1u);
 }
 
+static void ui_collections_reveal(PspUiState *ui);
+
 void psp_ui_set_collections(
     PspUiState *ui, const PspUiCollectionsView *collections)
 {
@@ -3631,6 +3673,8 @@ void psp_ui_set_collections(
         ui->collections_selection = (uint8_t) (rows - 1u);
     if (ui->collections_first_row > ui->collections_selection)
         ui->collections_first_row = ui->collections_selection;
+    if (ui->collections_section == PSP_UI_COLLECTION_BOOKMARKS)
+        ui_collections_reveal(ui);
 }
 
 static bool ui_offline_collection(unsigned section)
@@ -3689,7 +3733,7 @@ void psp_ui_show_file_download(PspUiState *ui,
 {
     if (ui == NULL || preview == NULL) return;
     ui->base_screen = PSP_UI_SCREEN_PAGE;
-    ui->file_download_preview = preview;
+    ui->download_preview = preview;
     ui_open_overlay(ui, PSP_UI_SCREEN_FILE_DOWNLOAD);
 }
 
@@ -3704,10 +3748,15 @@ void psp_ui_show_zip_install(PspUiState *ui, const ZipInstallPreview *preview)
 bool psp_ui_release_view(PspUiState *ui, const void *view)
 {
     if (ui == NULL || view == NULL) return false;
+    if (ui->screen == PSP_UI_SCREEN_SHARE_QR && ui->share_qr == view) {
+        ui->screen = ui->share_qr->from_page ? PSP_UI_SCREEN_PAGE : PSP_UI_SCREEN_SHARE;
+        ui->share_qr = NULL;
+        return true;
+    }
     bool shown = (ui->screen == PSP_UI_SCREEN_OFFLINE_APP_PREVIEW
                   && (const void *) ui->offline_app_preview == view)
         || (ui->screen == PSP_UI_SCREEN_FILE_DOWNLOAD
-            && (const void *) ui->file_download_preview == view)
+            && (const void *) ui->download_preview == view)
         || (ui->screen == PSP_UI_SCREEN_ZIP_INSTALL
             && (const void *) ui->zip_install_preview == view);
     if (!shown) return false;
@@ -4353,12 +4402,36 @@ static void ui_update_collections(
         intent->visual_changed = true;
         return;
     }
+    if (ui->collections_section == PSP_UI_COLLECTION_BOOKMARKS && ui->collections) {
+        unsigned mode = ui->collections->bookmark_mode;
+        if ((pressed & PSP_UI_BUTTON_CANCEL) && mode != PSP_BOOKMARK_ALL)
+            intent->action = PSP_UI_ACTION_BOOKMARK_BACK;
+        else if (mode > PSP_BOOKMARK_FILTERED) {
+            if ((pressed & PSP_UI_BUTTON_CONFIRM) && rows)
+                intent->action = PSP_UI_ACTION_BOOKMARK_CHOOSE;
+            else pressed &= ~PSP_UI_BUTTON_RELOAD;
+        } else if ((pressed & PSP_UI_BUTTON_RELOAD) && rows)
+            intent->action = PSP_UI_ACTION_BOOKMARK_TOOLS;
+        else if (pressed & PSP_UI_BUTTON_RIGHT)
+            intent->action = PSP_UI_ACTION_BOOKMARK_SEARCH;
+        if (intent->action != PSP_UI_ACTION_NONE) {
+            intent->list_index = ui->collections_selection;
+            intent->visual_changed = true;
+            return;
+        }
+    }
     if (pressed & PSP_UI_BUTTON_CANCEL) {
         if (ui->collections_delete_confirmation != 0) {
             ui->collections_delete_confirmation = 0;
         } else {
             PspUiScreen destination = ui->collections_return_home
                 ? PSP_UI_SCREEN_HOME : PSP_UI_SCREEN_PAGE;
+            /* Home and Collections borrow the same union slot. Its rows
+               are not Home tiles, and a bookmark edit can also change
+               which URLs those tiles should open. */
+            ui->collections = NULL;
+            if (destination == PSP_UI_SCREEN_HOME)
+                intent->action = PSP_UI_ACTION_LIBRARY_RETURN_HOME;
             ui->base_screen = (uint8_t) destination;
             ui->screen = destination;
         }
@@ -4849,6 +4922,14 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
         && ui->storage_offer_arming != 0) {
         ui->storage_offer_arming--;
         return intent;
+    }
+
+    /* Only these surfaces have free shoulder buttons. Reuse the Start
+       path so closing a menu and cancelling the keyboard work as usual. */
+    if ((ui->screen == PSP_UI_SCREEN_HOME || ui->screen == PSP_UI_SCREEN_MENU)
+        && (pressed == PSP_UI_BUTTON_PAGE_UP || pressed == PSP_UI_BUTTON_PAGE_DOWN)) {
+        intent.quick_search = pressed == PSP_UI_BUTTON_PAGE_UP ? ui->quick_left : ui->quick_right;
+        if (intent.quick_search) pressed = PSP_UI_BUTTON_ADDRESS;
     }
 
     /* Menu-owned screens and the global Menu-button escape are routed through
@@ -5419,7 +5500,7 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                         ui->browser_ui_scale;
                     break;
                 case UI_OPTION_PAGE_FONT_PERCENT: {
-                    const unsigned *sizes = browser_page_font_steps;
+                    const unsigned *sizes = tilefinch_settings_page_font_sizes();
                     int count = (int) BROWSER_PAGE_FONT_STEP_COUNT;
                     int selected = -1;
                     for (int i = 0; i < count; i++)
@@ -5478,6 +5559,26 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                         (BrowserHeavyPagesMode) selected;
                     break;
                 }
+                case UI_OPTION_LINK_HINT:
+                    ui->link_hint = !ui->link_hint;
+                    intent.setting.id = PSP_UI_SETTING_LINK_HINT;
+                    intent.setting.value.boolean = ui->link_hint;
+                    break;
+                case UI_OPTION_READING:
+                    ui->reading_enabled = !ui->reading_enabled;
+                    intent.setting.id = PSP_UI_SETTING_READING;
+                    intent.setting.value.boolean = ui->reading_enabled;
+                    break;
+                case UI_OPTION_IMAGE_MODE:
+                    ui->image_mode = !ui->image_mode;
+                    intent.setting.id = PSP_UI_SETTING_IMAGE_MODE;
+                    intent.setting.value.unsigned_value = ui->image_mode;
+                    break;
+                case UI_OPTION_FEED_VIEW:
+                    ui->feed_mode = (ui->feed_mode + (direction < 0 ? 2u : 1u)) % 3u;
+                    intent.setting.id = PSP_UI_SETTING_FEED_VIEW;
+                    intent.setting.value.unsigned_value = ui->feed_mode;
+                    break;
                 case UI_OPTION_BASIC_FALLBACK: {
                     int count = (int) BROWSER_BASIC_FALLBACK_MODE_COUNT;
                     int selected = (int) ui->basic_fallback_mode % count;
@@ -5561,9 +5662,23 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                             ? TILEFINCH_GAMEPAD_FACE_O_PRIMARY
                             : TILEFINCH_GAMEPAD_FACE_X_PRIMARY;
                     break;
+                case UI_OPTION_QUICK_LEFT:
+                case UI_OPTION_QUICK_RIGHT: {
+                    bool right = ui_option_id(ui->options_selection) == UI_OPTION_QUICK_RIGHT;
+                    uint8_t *slot = right ? &ui->quick_right : &ui->quick_left;
+                    *slot = (uint8_t)((*slot + QUICK_SEARCH_COUNT + direction) % QUICK_SEARCH_COUNT);
+                    intent.setting.id = right ? PSP_UI_SETTING_QUICK_RIGHT : PSP_UI_SETTING_QUICK_LEFT;
+                    intent.setting.value.unsigned_value = *slot;
+                    break;
+                }
+                case UI_OPTION_SEARCH_URL:
+                    if (pressed & PSP_UI_BUTTON_CONFIRM)
+                        intent.action = PSP_UI_ACTION_EDIT_SEARCH_URL;
+                    break;
                 case UI_OPTION_SEARCH_ENGINE: {
+                    int count = BROWSER_SEARCH_CUSTOM + (ui->has_search_url ? 1 : 0);
                     int selected = (int) ui->search_engine;
-                    selected = (selected + 3 + direction) % 3;
+                    selected = (selected + count + direction) % count;
                     ui->search_engine = (BrowserSearchEngine) selected;
                     intent.setting.id = PSP_UI_SETTING_SEARCH_ENGINE;
                     intent.setting.value.search_engine = ui->search_engine;
@@ -6089,6 +6204,12 @@ bool psp_ui_intent_has_predispatch_visual(const PspUiIntent *intent)
         case PSP_UI_ACTION_RELOAD:
         case PSP_UI_ACTION_TOGGLE_READER:
         case PSP_UI_ACTION_TOGGLE_BASIC:
+        case PSP_UI_ACTION_SELECT_TEXT:
+        case PSP_UI_ACTION_LOAD_IMAGES:
+        case PSP_UI_ACTION_PICK_HISTORY:
+        case PSP_UI_ACTION_RESUME_READING:
+        case PSP_UI_ACTION_JUMP_HEADING:
+        case PSP_UI_ACTION_OPEN_FEED:
         case PSP_UI_ACTION_TOGGLE_READER_SITE:
         case PSP_UI_ACTION_OPEN_ADDRESS:
         case PSP_UI_ACTION_OPEN_VOICE_ADDRESS:
@@ -6107,6 +6228,7 @@ bool psp_ui_intent_has_predispatch_visual(const PspUiIntent *intent)
         case PSP_UI_ACTION_SHOW_BOOKMARKS:
         case PSP_UI_ACTION_SHOW_HOMEPAGE:
         case PSP_UI_ACTION_SHOW_HISTORY:
+        case PSP_UI_ACTION_EDIT_SEARCH_URL:
         case PSP_UI_ACTION_EDIT_DEVELOPER_URL:
         case PSP_UI_ACTION_SET_VIDEO_DECODER:
         case PSP_UI_ACTION_EXIT:
@@ -6535,9 +6657,19 @@ static void draw_bottom_bar(const PspUiState *ui, uint16_t *pixels, int width,
                                         top + 7, "X", "", accent, scale)
             + UI_LEGEND_INNER_GAP;
         char named[320];
+        const char *name = ui_focus_label_display(ui->focus_label, named, sizeof(named));
+        if (ui->focus_link_actions && ui->link_hint) {
+            const char *hint = tilefinch_ui_text("Hold X for options");
+            int start = back_x - UI_LEGEND_PAIR_GAP
+                - chrome_text_width_bytes(hint, strlen(hint), scale, false);
+            if (start - UI_LEGEND_PAIR_GAP >= name_x
+                    + chrome_text_width_bytes(name, strlen(name), scale, false))
+                draw_fitted_ui_text(pixels, width, height, stride, start,
+                    top + (scale == 2 ? 7 : 6), hint, back_x - UI_LEGEND_PAIR_GAP,
+                    accent, scale, false);
+        }
         draw_fitted_ui_text(pixels, width, height, stride, name_x,
-            top + (scale == 2 ? 7 : 6),
-            ui_focus_label_display(ui->focus_label, named, sizeof(named)),
+            top + (scale == 2 ? 7 : 6), name,
             back_x - UI_LEGEND_PAIR_GAP, PSP_THEME_TEXT_MUTED, scale, false);
         draw_button_legend(pixels, width, height, stride, back_x,
                            top + 7, "O", "Back", accent, scale);
@@ -6620,6 +6752,7 @@ typedef struct {
     uint8_t page_gamepad_capture;
     uint8_t captive_portal_active;
     uint8_t focus_editable;
+    uint8_t link_hint;
     char focus_label[64];
     char url[PSP_UI_URL_CAPACITY];
 } UiBottomBarCacheKey;
@@ -6741,6 +6874,7 @@ static bool bottom_bar_cache_current(const PspUiState *ui)
         && key->page_gamepad_capture == (uint8_t) ui->page_gamepad_capture
         && key->captive_portal_active == (uint8_t) ui->captive_portal_active
         && key->focus_editable == (uint8_t) ui->focus_editable
+        && key->link_hint == (ui->link_hint && ui->focus_link_actions)
         && strcmp(key->focus_label, bottom_bar_focus_label(ui)) == 0
         && strcmp(key->url, ui->url) == 0;
 }
@@ -6772,6 +6906,7 @@ static void draw_cached_bottom_bar(
         key->page_gamepad_capture = ui->page_gamepad_capture;
         key->captive_portal_active = ui->captive_portal_active;
         key->focus_editable = ui->focus_editable;
+        key->link_hint = ui->link_hint && ui->focus_link_actions;
         copy_string(key->focus_label, sizeof(key->focus_label),
                     bottom_bar_focus_label(ui));
         copy_string(key->url, sizeof(key->url), ui->url);
@@ -6852,11 +6987,26 @@ static void draw_routed_list(
     size_t count, size_t selection, uint16_t accent, uint16_t text,
     uint16_t muted)
 {
-    UiRect box = {58, 10, width - 116, 252};
+    /* Keep the long link actions legible beside the list's scroll gutter,
+       including the Download row directly above Share. */
+    int inset = ui->screen == PSP_UI_SCREEN_IMAGE ? 20
+        : ui->screen == PSP_UI_SCREEN_PAGE_TOOLS || ui->screen == PSP_UI_SCREEN_SHARE
+            || ui->screen == PSP_UI_SCREEN_CONTEXT
+        ? 36 : 58;
+    UiRect box = {inset, 10, width - 2 * inset, 252};
     ui_apply_overlay_motion(ui, &box);
     draw_panel_furniture(pixels, width, height, stride, box, 45, 20);
     int title_right = box.x + box.width - 16;
-    if (context != NULL && context[0] != '\0') {
+    if (context && (ui->screen == PSP_UI_SCREEN_IMAGE
+                    || ui->screen == PSP_UI_SCREEN_PAGE_TOOLS)) {
+        /* Image and outline positions are numbers, not URLs. Host fitting
+           stops at the slash in a position such as 2/6. */
+        int left = title_right - chrome_text_width_bytes(context, strlen(context), 1, true);
+        if (left < box.x + box.width / 2) left = box.x + box.width / 2;
+        draw_fitted_ui_text(pixels, width, height, stride, left, box.y + 15,
+                            context, title_right, accent, 1, true);
+        title_right = left - 10;
+    } else if (context != NULL && context[0] != '\0') {
         /* The context is the page's site: right-aligned in the title row's
            right half, and shortened at its start so its end shows. */
         char shown[UI_HOST_SHOWN_BYTES];
@@ -6893,14 +7043,38 @@ static void draw_routed_list(
     bool scrolls = count > visible;
     int value_right = box.x + box.width - (scrolls ? 40 : 18);
     int pill_width = box.width - (scrolls ? 42 : 20);
+    int rows_y = box.y + 57;
+    if (ui->screen == PSP_UI_SCREEN_CONTEXT && ui->context_menu
+        && ui->context_menu->preview && count < UI_ROUTED_LIST_VISIBLE_ROWS) {
+        /* A selection is page content, not a URL or a translation key. */
+        draw_page_text(pixels, width, height, stride, box.x + 18, rows_y,
+            ui->context_menu->preview, PSP_UI_TEXT_ENTRY_CAPACITY,
+            value_right, muted, 1, NULL, false);
+        rows_y += 24;
+    }
     for (size_t at = first; at < end; at++) {
-        int row_y = box.y + 57 + (int) (at - first) * 24;
+        int row_y = rows_y + (int) (at - first) * 24;
         bool selected = at == selection;
         if (selected)
             fill_round_rect(
                 pixels, width, height, stride,
                 (UiRect) {box.x + 10, row_y - 5, pill_width, 22},
                 PSP_THEME_RADIUS_ROW, accent, 4);
+        if (!labels) {
+            /* Article titles are content, never keys in the UI catalog. */
+            const PageOutline *list = psp_ui_section_list(ui);
+            const PageHeading *row = &list->rows[at];
+            int x = box.x + 18 + ((int)row->level - 1) * 10;
+            if (ui->history_open) {
+                if (at == list->current)
+                    draw_chevron(pixels, width, height, stride, x, row_y + 4, 1,
+                                 selected ? PSP_THEME_ON_ACCENT : accent);
+                x += 16;
+            }
+            draw_fitted_ui_text(pixels, width, height, stride, x, row_y,
+                row->text, value_right, selected ? PSP_THEME_ON_ACCENT : text, 2, false);
+            continue;
+        }
         draw_ui_label_value(
             pixels, width, height, stride, box.x + 18, value_right, row_y,
             tilefinch_ui_text(labels[at]),
@@ -6918,38 +7092,81 @@ static void draw_routed_list(
             box.y + 60 + ((int) visible - 1) * 24, 1, muted, 3);
     draw_fitted_ui_text(
         pixels, width, height, stride, box.x + 16,
-        box.y + box.height - 20, tilefinch_ui_text("X Open or toggle   O Back"),
+        box.y + box.height - 20, tilefinch_ui_text(ui->screen == PSP_UI_SCREEN_CONTEXT
+            ? "X Select   O Back" : "X Open or toggle   O Back"),
         box.x + box.width - 14, muted, 2, false);
 }
+
+static const char *const feed_modes[] = {"Show", "Automatic", "Off", "Default"};
+static const char *const image_modes[] = {"Automatic", "On demand", "Default"};
 
 static TILEFINCH_OUT_OF_LINE void draw_page_tools(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
     int stride, uint16_t accent, uint16_t text, uint16_t muted)
 {
+    const PageOutline *list = psp_ui_section_list(ui);
+    if (list) {
+        char position[32];
+        snprintf(position, sizeof(position), "%u/%u%s", ui->outline_selection + 1u,
+                 list->count, list->partial ? "+" : "");
+        draw_routed_list(ui, pixels, width, height, stride,
+            ui->history_open ? "Back / Forward" : "Page outline",
+            position, NULL, NULL, list->count, ui->outline_selection,
+            accent, text, muted);
+        return;
+    }
     static const char *const row_labels[UI_PAGE_TOOLS_ROW_LIMIT] = {
         "Find in page", "Reader mode", "Basic view",
         "Add/remove bookmark", "Save article", "Save screenshot",
         "Site information", "Install offline app", "Download focused link",
-        "Continue to YouTube", "Stop microphone", "Try full page"
+        "Share & links", "Continue to YouTube", "Stop microphone", "Try full page"
     };
     const char *row_values[UI_PAGE_TOOLS_ROW_LIMIT] = {
         ">", ui->reader_mode ? "On" : "Off",
-        ui->basic_mode ? "On" : "Off", NULL, NULL, NULL, ">", NULL, ">", ">",
+        ui->basic_mode ? "On" : "Off", NULL, NULL, NULL, ">", NULL, ">", ">", ">",
         NULL, NULL
     };
     /* Rows in display order (psp_ui_page_tools_row): the optional ones
        appear only while they apply. */
     const char *labels[UI_PAGE_TOOLS_ROW_LIMIT];
     const char *values[UI_PAGE_TOOLS_ROW_LIMIT];
+    char resume[8], progress[8] = "";
+    snprintf(resume, sizeof(resume), "%u%%", (unsigned)ui->resume_percent);
+    if (ui->maximum_scroll_y > 0 && !ui->loading)
+        snprintf(progress, sizeof(progress), "%u%%",
+                 (unsigned)((int64_t)ui->scroll_y * 100 / ui->maximum_scroll_y));
     for (size_t row = 0; row < psp_ui_page_tools_count(ui); row++) {
         size_t at = psp_ui_page_tools_row(ui, row);
-        labels[row] = row_labels[at];
-        values[row] = row_values[at];
+        if (at == UI_PAGE_TOOLS_ROW_HISTORY || at == UI_PAGE_TOOLS_ROW_RESUME) {
+            labels[row] = at == UI_PAGE_TOOLS_ROW_HISTORY ? "Back / Forward" : "Resume reading";
+            values[row] = at == UI_PAGE_TOOLS_ROW_HISTORY ? ">" : resume;
+        } else if (at == UI_PAGE_TOOLS_ROW_OUTLINE || at == UI_PAGE_TOOLS_ROW_IMAGES) {
+            labels[row] = at == UI_PAGE_TOOLS_ROW_OUTLINE ? "Page outline" : "Load images";
+            values[row] = ">";
+        } else if (at >= UI_PAGE_TOOLS_ROW_FEED) {
+            labels[row] = ui->feed_original ? "Try full page" : "RSS / Atom";
+            values[row] = ui->feed_count > 1 && ui->page_tools && ui->page_tools->feeds
+                ? ui->page_tools->feeds->label[at - UI_PAGE_TOOLS_ROW_FEED] : ">";
+        } else {
+            labels[row] = row_labels[at];
+            values[row] = row_values[at];
+        }
     }
     draw_routed_list(
-        ui, pixels, width, height, stride, "Page tools", NULL,
+        ui, pixels, width, height, stride, "Page tools", progress[0] ? progress : NULL,
         labels, values, psp_ui_page_tools_count(ui), ui->menu_selection,
         accent, text, muted);
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_share_menu(
+    const PspUiState *ui, uint16_t *pixels, int width, int height,
+    int stride, uint16_t accent, uint16_t text, uint16_t muted)
+{
+    const char *labels[UI_SHARE_ITEM_COUNT];
+    for (unsigned i = 0; i < UI_SHARE_ITEM_COUNT; ++i) labels[i] = psp_share_items[i].label;
+    draw_routed_list(ui, pixels, width, height, stride, "Share & links", NULL,
+                     labels, NULL, UI_SHARE_ITEM_COUNT, ui->menu_selection,
+                     accent, text, muted);
 }
 
 static TILEFINCH_OUT_OF_LINE void draw_site_controls(
@@ -6959,7 +7176,8 @@ static TILEFINCH_OUT_OF_LINE void draw_site_controls(
     static const char *const labels[UI_SITE_CONTROLS_ITEM_COUNT] = {
         "JavaScript", "Content blocking", "Cookie notices",
         "Always Reader", "Third-party cookies", "Mixed HTTP (session)",
-        "Unencrypted audio", "Microphone", "Site storage", "Blocked here"
+        "Unencrypted audio", "Microphone", "Site storage", "RSS / Atom",
+        "Page images", "Blocked here"
     };
     static const char *const audio_answers[3] = {"Ask", "Allow", "Block"};
     char domain[64], detail[64];
@@ -6985,6 +7203,8 @@ static TILEFINCH_OUT_OF_LINE void draw_site_controls(
         /* MediaCapturePermission order is Ask, Allow, Block too. */
         audio_answers[ui->microphone_site_answer % 3u],
         ui_site_storage_states[ui->site_storage_state],
+        ui_content_blocker_site_available(ui) ? feed_modes[ui->feed_site] : "N/A",
+        ui_content_blocker_site_available(ui) ? image_modes[ui->image_site % 3] : "N/A",
         ui_content_blocker_site_available(ui) ? blocked : "N/A"
     };
     draw_routed_list(
@@ -7161,7 +7381,7 @@ static TILEFINCH_OUT_OF_LINE void draw_file_download(
     const PspUiState *ui, uint16_t *pixels,
     int width, int height, int stride, uint16_t accent, uint16_t text, uint16_t muted)
 {
-    const PspUiFileDownloadPreview *view = ui->file_download_preview;
+    const PspUiFileDownloadPreview *view = ui->download_preview;
     if (view == NULL) return;
     UiRect box = {42, 22, width - 84, 228};
     ui_apply_overlay_motion(ui, &box);
@@ -7687,8 +7907,8 @@ static TILEFINCH_OUT_OF_LINE void draw_failure_recovery(
             ui_tls_guidance_text(TILEFINCH_TLS_GUIDANCE_TIME), 64,
             box.x + box.width - 15, muted, 1, NULL, false);
     }
-    const char *labels[9] = {0};
-    size_t count = psp_ui_menu_failure_labels(ui, labels, 9u);
+    const char *labels[10] = {0};
+    size_t count = psp_ui_menu_failure_labels(ui, labels, 10u);
     int top = box.y + (clock_hint || second != NULL ? 86 : 70);
     /* Rows share the space between the detail and the hint bar. */
     int available = box.height - (top - box.y) - 22;
@@ -7744,9 +7964,10 @@ static TILEFINCH_OUT_OF_LINE void draw_help_detail(
         lines[2] = "480 x 272  |  333 MHz";
     } else {
         title = "Licences";
-        lines[0] = tilefinch_ui_text("Tilefinch is MIT licensed.");
+        lines[0] = "Tilefinch Community License 1.0";
         lines[1] = tilefinch_ui_text(
             "Third-party and font licences are included.");
+        lines[2] = "fonts/NOTICES.txt";
     }
     draw_fitted_ui_text(pixels, width, height, stride,
                         box.x + 16, box.y + 14, tilefinch_ui_text(title),
@@ -7815,7 +8036,18 @@ static TILEFINCH_OUT_OF_LINE void draw_tabs(
                 PSP_UI_TAB_THUMBNAIL_WIDTH,
                 PSP_UI_TAB_THUMBNAIL_HEIGHT
             };
-            if (has_thumbnail) {
+            if (ui->tabs && (ui->tabs->queued_mask & (1u << at))) {
+                /* Keep this visible even when the title is shortened. */
+                fill_round_rect(pixels, width, height, stride, thumbnail_box,
+                                PSP_THEME_RADIUS_ROW, PSP_THEME_SURFACE, 4);
+                const char *badge = tilefinch_ui_text("New");
+                int w = chrome_text_width_bytes(badge, strlen(badge), 1, true);
+                int pad = w < thumbnail_box.width ? (thumbnail_box.width - w) / 2 : 0;
+                draw_fitted_ui_text(pixels, width, height, stride,
+                    thumbnail_box.x + pad, thumbnail_box.y + 11, badge,
+                    thumbnail_box.x + thumbnail_box.width,
+                    selected ? PSP_THEME_TEXT : accent, 1, true);
+            } else if (has_thumbnail) {
                 const uint16_t *thumbnail = ui->tabs->thumbnails[at];
                 /* Copied, not drawn: placed by hand in a mirrored panel,
                    and the page's picture itself never turns. */
@@ -8035,6 +8267,18 @@ static TILEFINCH_OUT_OF_LINE void ui_option_row_presentation(
                 : (ui->heavy_pages_mode == BROWSER_HEAVY_PAGES_BASIC
                        ? "Basic view" : "Ask");
             break;
+        case UI_OPTION_LINK_HINT:
+            *value = ui->link_hint ? "On" : "Off";
+            break;
+        case UI_OPTION_READING:
+            *value = ui->reading_enabled ? "On" : "Off";
+            break;
+        case UI_OPTION_IMAGE_MODE:
+            *value = image_modes[ui->image_mode];
+            break;
+        case UI_OPTION_FEED_VIEW:
+            *value = feed_modes[ui->feed_mode];
+            break;
         case UI_OPTION_BASIC_FALLBACK:
             *value = ui->basic_fallback_mode == BROWSER_BASIC_FALLBACK_ASK
                 ? "Ask"
@@ -8071,6 +8315,19 @@ static TILEFINCH_OUT_OF_LINE void ui_option_row_presentation(
             break;
         case UI_OPTION_GAMEPAD_FACE_MAPPING:
             *value = ui->gamepad_circle_primary ? "O primary" : "X primary";
+            break;
+        case UI_OPTION_QUICK_LEFT:
+        case UI_OPTION_QUICK_RIGHT: {
+            bool right = option == UI_OPTION_QUICK_RIGHT;
+            snprintf(formatted, formatted_size, "%s  %s", right ? "R" : "L", tilefinch_ui_text("Search"));
+            *label = formatted;
+            *value = browser_quick_search_name(right ? ui->quick_right : ui->quick_left);
+            break;
+        }
+        case UI_OPTION_SEARCH_URL:
+            snprintf(formatted, formatted_size, "%s URL", tilefinch_ui_text("Search"));
+            *label = formatted;
+            *value = ui->has_search_url ? "Edit" : "Set";
             break;
         case UI_OPTION_SEARCH_ENGINE:
             *value = ui_search_engine_name(ui->search_engine);
@@ -9374,17 +9631,119 @@ static TILEFINCH_OUT_OF_LINE void draw_storage_offer(
               "X This session   Triangle Always   O No", 44, muted, 2);
 }
 
-/* Full-screen diagnostic transport. Version 27 at two pixels per module plus
+/* Full-screen QR transport. Version 27 at two pixels per module plus
    the four-module quiet zone is exactly 266 pixels square, so the PSP's
    272-pixel height preserves three untouched rows above and below it. Every
    dark run is an integer rectangle; no filtered texture or fractional scale
    can soften module edges. */
+static TILEFINCH_OUT_OF_LINE void draw_qr_square(
+    const TilefinchDiagnosticQrView *view, uint16_t *pixels, int width,
+    int height, int stride)
+{
+    const uint16_t black = rgb565(0, 0, 0);
+    const uint16_t white = rgb565(255, 255, 255);
+    const int qr_x = 3, qr_y = 3;
+    const int module_pixels = (int) (TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS
+        / (view->module_count + 2u * TILEFINCH_DIAGNOSTIC_QR_QUIET_MODULES));
+    const int quiet_pixels = ((int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS
+        - module_pixels * (int) view->module_count) / 2;
+    fill_rect(
+        pixels, width, height, stride,
+        (UiRect) {qr_x, qr_y, (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS,
+                  (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS}, white, 4);
+    int modules = (int) view->module_count;
+    for (int y = 0; y < modules; y++) {
+        int x = 0;
+        while (x < modules) {
+            while (x < modules && !tilefinch_diagnostic_qr_module(
+                       view, (unsigned) x, (unsigned) y)) x++;
+            int first = x;
+            while (x < modules && tilefinch_diagnostic_qr_module(
+                       view, (unsigned) x, (unsigned) y)) x++;
+            if (first < x) {
+                fill_rect(
+                    pixels, width, height, stride,
+                    (UiRect) {
+                        qr_x + quiet_pixels + first * module_pixels,
+                        qr_y + quiet_pixels + y * module_pixels,
+                        (x - first) * module_pixels, module_pixels
+                    }, black, 4);
+            }
+        }
+    }
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_share_qr(
+    const PspUiShareQr *share, uint16_t *pixels, int width, int height,
+    int stride, uint16_t accent, bool image)
+{
+    fill_rect(pixels, width, height, stride,
+              (UiRect) {0, 0, width, height}, PSP_THEME_GROUND, 4);
+    if (share == NULL || share->modules == NULL || share->module_count < 21u
+        || share->module_count > TILEFINCH_DIAGNOSTIC_QR_MODULES) return;
+    TilefinchDiagnosticQrView matrix = {
+        .modules = share->modules, .module_count = share->module_count
+    };
+    draw_qr_square(&matrix, pixels, width, height, stride);
+    const int left = 284, right = width - 12;
+    draw_fitted_ui_text(pixels, width, height, stride, left, 91,
+        tilefinch_ui_text(image ? "Image QR" : share->link ? "Focused link QR" : "Page QR"),
+        right, PSP_THEME_TEXT, 2, true);
+    char shown[UI_HOST_SHOWN_BYTES];
+    UiHostFit fit = {right - left, 1, false, sizeof(shown)};
+    if (ui_host_fit_text(share->host, &fit, shown) >= 0)
+        draw_page_text(pixels, width, height, stride, left, 126,
+                       shown, sizeof(shown), right, PSP_THEME_TEXT_BODY, 1, NULL, false);
+    draw_fitted_ui_text(pixels, width, height, stride, left, 232,
+                        tilefinch_ui_text("O Back"), right, accent, 2, false);
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_image_panel(
+    const PspUiState *ui, uint16_t *pixels, int width, int height, int stride,
+    uint16_t accent, uint16_t text, uint16_t muted)
+{
+    const PspImagePanel *panel = ui->image_panel;
+    if (!panel || width != 480 || height != 272) return;
+    if (panel->qr) {
+        draw_share_qr(panel->qr, pixels, width, height, stride, accent, true);
+        return;
+    }
+    if (panel->viewing) {
+        if (!psp_image_view_paint(&panel->view, panel->rgba, panel->width,
+                                  panel->height, pixels, stride)) return;
+        if (!panel->menu) {
+            psp_image_view_overlay(&panel->view, panel->index + 1, panel->count,
+                                   pixels, stride);
+            return;
+        }
+    }
+    char dimensions[48];
+    snprintf(dimensions, sizeof(dimensions), "%u/%u   %d x %d",
+             panel->index + 1, panel->count, panel->view.width, panel->view.height);
+    if (panel->info) {
+        UiRect box = {58, 66, width - 116, 140};
+        draw_panel_furniture(pixels, width, height, stride, box, 44, 24);
+        draw_fitted_ui_text(pixels, width, height, stride, box.x + 16, box.y + 15,
+            tilefinch_ui_text("Image info"), width - 76, text, 2, true);
+        draw_fitted_ui_text(pixels, width, height, stride, box.x + 16, box.y + 70,
+            dimensions, width - 76, accent, 2, false);
+        draw_fitted_ui_text(pixels, width, height, stride, box.x + 16, box.y + 116,
+            tilefinch_ui_text("O Back"), width - 76, muted, 1, false);
+        return;
+    }
+    PspImageChoice items[6];
+    const char *labels[6];
+    unsigned count = psp_image_menu_items(panel, items);
+    for (unsigned i = 0; i < count; ++i) labels[i] = psp_image_menu_label(items[i]);
+    draw_routed_list(ui, pixels, width, height, stride,
+        panel->message ? panel->message : "View image", dimensions,
+        labels, NULL, count, panel->selected, accent, text, muted);
+}
+
 static TILEFINCH_OUT_OF_LINE void draw_diagnostic_qr(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
     int stride, uint16_t accent)
 {
-    const uint16_t black = rgb565(0, 0, 0);
-    const uint16_t white = rgb565(255, 255, 255);
     fill_rect(pixels, width, height, stride,
               (UiRect) {0, 0, width, height}, PSP_THEME_GROUND, 4);
     const TilefinchDiagnosticQrView *view = ui->diagnostic_qr;
@@ -9420,38 +9779,9 @@ static TILEFINCH_OUT_OF_LINE void draw_diagnostic_qr(
         return;
     }
 
-    const int qr_x = 3;
-    const int qr_y = 3;
-    const int module_pixels = (int) TILEFINCH_DIAGNOSTIC_QR_MODULE_PIXELS;
-    const int quiet_pixels =
-        (int) (TILEFINCH_DIAGNOSTIC_QR_QUIET_MODULES
-               * TILEFINCH_DIAGNOSTIC_QR_MODULE_PIXELS);
-    fill_rect(
-        pixels, width, height, stride,
-        (UiRect) {qr_x, qr_y, (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS,
-                  (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS}, white, 4);
-    int modules = (int) view->module_count;
-    for (int y = 0; y < modules; y++) {
-        int x = 0;
-        while (x < modules) {
-            while (x < modules && !tilefinch_diagnostic_qr_module(
-                       view, (unsigned) x, (unsigned) y)) x++;
-            int first = x;
-            while (x < modules && tilefinch_diagnostic_qr_module(
-                       view, (unsigned) x, (unsigned) y)) x++;
-            if (first < x) {
-                fill_rect(
-                    pixels, width, height, stride,
-                    (UiRect) {
-                        qr_x + quiet_pixels + first * module_pixels,
-                        qr_y + quiet_pixels + y * module_pixels,
-                        (x - first) * module_pixels, module_pixels
-                    }, black, 4);
-            }
-        }
-    }
+    draw_qr_square(view, pixels, width, height, stride);
 
-    const int text_x = qr_x + (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS + 10;
+    const int text_x = 3 + (int) TILEFINCH_DIAGNOSTIC_QR_RENDER_PIXELS + 10;
     char page[24];
     char part[24];
     char version[32];
@@ -9651,6 +9981,20 @@ static void draw_home_entering(const PspUiState *ui, uint16_t *pixels,
         draw_surface_status(
             pixels, width, height, stride, accent.accent, "TILEFINCH",
             entrance.furniture);
+    if (entrance.furniture && ui->home && ui->home->engine_ready) {
+        for (int i = 0; i < 2; i++) {
+            BrowserQuickSearch target = i ? ui->quick_right : ui->quick_left;
+            if (!target) continue;
+            const char *name = target == QUICK_SEARCH_DEFAULT
+                ? ui_search_engine_name(ui->search_engine) : browser_quick_search_name(target);
+            int x = 110 + i * 116;
+            draw_text(pixels, width, height, stride, x, 3, i ? "R" : "L", 1,
+                      ui_fade_step(accent.accent, entrance.furniture), 1);
+            draw_text_with_font(pixels, width, height, stride, x + 13, 3,
+                name, 16, x + 112, ui_fade_step(PSP_THEME_TEXT_BODY, entrance.furniture),
+                1, NULL, false);
+        }
+    }
 
     size_t tiles = ui_home_tile_count(ui);
     size_t rows = ui_home_row_count(ui);
@@ -9830,9 +10174,18 @@ static TILEFINCH_OUT_OF_LINE void draw_collections(
 {
     fill_rect(pixels, width, height, stride,
               (UiRect) {0, 0, width, height}, PSP_THEME_GROUND, 4);
+    bool bookmarks = ui->collections_section == PSP_UI_COLLECTION_BOOKMARKS
+        && ui->collections;
+    unsigned mode = bookmarks ? ui->collections->bookmark_mode : PSP_BOOKMARK_ALL;
+    const char *heading = mode == PSP_BOOKMARK_FILTERED ? "Filtered bookmarks"
+        : mode == PSP_BOOKMARK_GROUPS ? "Browse groups"
+        : mode == PSP_BOOKMARK_MOVE ? "Move to group"
+        : mode == PSP_BOOKMARK_HOME ? "Home page"
+        : mode == PSP_BOOKMARK_REMOVE ? "Remove?"
+        : mode == PSP_BOOKMARK_TOOLS ? "Edit" : "COLLECTIONS";
     draw_surface_status(
         pixels, width, height, stride, accent.accent,
-        tilefinch_ui_text("COLLECTIONS"), 2u);
+        tilefinch_ui_text(heading), 2u);
 
     size_t rows = ui_collections_row_count(ui);
     char count[16];
@@ -9938,7 +10291,8 @@ static TILEFINCH_OUT_OF_LINE void draw_collections(
                             false);
         draw_surface_hint(
             pixels, width, height, stride,
-            tilefinch_ui_text("L/R SECTION   O BACK"), 2u);
+            tilefinch_ui_text(mode == PSP_BOOKMARK_FILTERED
+                ? "RIGHT SEARCH   O CLEAR" : "L/R SECTION   O BACK"), 2u);
         return;
     }
 
@@ -10026,6 +10380,10 @@ static TILEFINCH_OUT_OF_LINE void draw_collections(
                                       : "PRESS SQUARE AGAIN TO DELETE"),
                 TILEFINCH_UI_TRANSLATION_BYTES, row_right, PSP_THEME_DANGER, 1,
                 NULL, false);
+        else if (mode > PSP_BOOKMARK_FILTERED)
+            draw_page_text(
+                pixels, width, height, stride, content_x, box.y + UI_COLLECTIONS_ROW_DETAIL_DY,
+                row->detail, 64, row_right, PSP_THEME_TEXT_MUTED, 1, NULL, false);
         else
             draw_url_text(
                 pixels, width, height, stride,
@@ -10068,6 +10426,10 @@ static TILEFINCH_OUT_OF_LINE void draw_collections(
     if (confirming) {
         hint = web_app ? tilefinch_ui_text("SQUARE UNINSTALL   O CANCEL")
                        : tilefinch_ui_text("SQUARE DELETE   O CANCEL");
+    } else if (bookmarks) {
+        hint = tilefinch_ui_text(mode > PSP_BOOKMARK_FILTERED ? "X Choose   O Return"
+            : mode == PSP_BOOKMARK_FILTERED ? "X OPEN   SQUARE EDIT   RIGHT SEARCH   O CLEAR"
+            : "X OPEN   SQUARE EDIT   RIGHT SEARCH   L/R SECTION");
     } else if (ui->collections_section == PSP_UI_COLLECTION_DOWNLOADS
                && selected != NULL && selected->offline_state != UINT8_MAX) {
         if (selected->offline_state == OFFLINE_ITEM_DOWNLOADING)
@@ -10281,7 +10643,7 @@ static TILEFINCH_OUT_OF_LINE void draw_text_entry(
                 (UiRect) {box.x + 11, row_y - 5, 282, 30},
                 PSP_THEME_RADIUS_ROW, accent, 4);
         }
-        const BrowserProfileSuggestion *suggestion =
+        const TilefinchSettingsSuggestion *suggestion =
             view->suggestions == NULL ? NULL : &view->suggestions[i];
         const char *suggestion_text = suggestion == NULL
             ? "" : (suggestion->title == NULL
@@ -10393,6 +10755,35 @@ static TILEFINCH_OUT_OF_LINE void draw_text_entry(
                    : "X Pick   Start Done   Select Cancel"),
         52,
         PSP_THEME_TEXT_BODY, 1);
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_text_picker(const TilefinchSelection *s,
+    uint16_t *pixels, int width, int height, int stride, uint16_t accent)
+{
+    if (!s) return;
+    for (unsigned i = 0; i < s->count; i++) {
+        TilefinchRect r = s->rects[i];
+        /* Page coordinates are physical even in a mirrored browser UI. */
+        UiRect box = ui_mirrored((UiRect){r.x, r.y, r.width, r.height});
+        fill_rect(pixels, width, height, stride, box, accent, 1);
+        outline_rect(pixels, width, height, stride, box, accent, 1);
+    }
+    /* Keep the moving endpoint visible even on the last line. */
+    UiRect box = {6, s->tip_y >= height / 2 ? 4 : height - 48, width - 12, 44};
+    draw_panel_shell(pixels, width, height, stride, box);
+    draw_panel_hint_bar(pixels, width, height, stride, box, box.y + 24);
+    const char *action = s->limit ? "Selection too long"
+        : s->extending ? "X Copy   □ More" : "X Start   □ More";
+    const char *label = tilefinch_ui_text(action);
+    int left = box.x + box.width - 12 - chrome_text_width_bytes(label, strlen(label), 1, true);
+    if (left < box.x + box.width / 2) left = box.x + box.width / 2;
+    draw_fitted_ui_text(pixels, width, height, stride, box.x + 12, box.y + 8,
+        s->text, left - 8, PSP_THEME_TEXT_BODY, 1, false);
+    draw_fitted_ui_text(pixels, width, height, stride, left, box.y + 8, label,
+        box.x + box.width - 8, accent, 1, true);
+    draw_fitted_ui_text(pixels, width, height, stride, box.x + 12, box.y + 26,
+        tilefinch_ui_text("Left/right: word   Up/down: line   L/R: letter"),
+        box.x + box.width - 8, PSP_THEME_TEXT_BODY, 1, false);
 }
 
 static TILEFINCH_OUT_OF_LINE void draw_find(
@@ -10952,6 +11343,7 @@ static bool ui_screen_mirrors(PspUiScreen screen)
         case PSP_UI_SCREEN_UPDATE:
         case PSP_UI_SCREEN_UPDATE_VERSIONS:
         case PSP_UI_SCREEN_PAGE_TOOLS:
+        case PSP_UI_SCREEN_SHARE:
         case PSP_UI_SCREEN_SITE_CONTROLS:
         case PSP_UI_SCREEN_PAGE_INFORMATION:
         case PSP_UI_SCREEN_ZIP_INSTALL:
@@ -10964,6 +11356,20 @@ static bool ui_screen_mirrors(PspUiScreen screen)
         default:
             return false;
     }
+}
+
+static TILEFINCH_OUT_OF_LINE void draw_context_menu(
+    const PspUiCompositeContext *context)
+{
+    const PspContextMenu *menu = context->ui->context_menu;
+    if (!menu) return;
+    if (ui_chrome_right_to_left()) ui_mirror_axis = context->width;
+    draw_routed_list(context->ui, context->pixels, context->width,
+                     context->height, context->stride, menu->title, menu->address,
+                     menu->labels, NULL, menu->count, menu->selected,
+                     context->palette.accent, context->palette.text,
+                     context->palette.muted);
+    ui_mirror_axis = 0;
 }
 
 /* This is the resident browser-composition core. Mode-specific painters are
@@ -10989,6 +11395,28 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
     uint64_t timing_toast_us = timing_started_us;
 #endif
 
+    if (ui->screen == PSP_UI_SCREEN_SHARE_QR) {
+        draw_share_qr(ui->share_qr, pixels, width, height, stride, accent, false);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_CONTEXT) {
+        draw_context_menu(context);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_SELECT_TEXT) {
+        draw_text_picker(ui->selection, pixels, width, height, stride, accent);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_IMAGE) {
+        /* Mirror only native list geometry, not the picture, overview
+           rectangle or machine-scannable QR. */
+        if (ui->image_panel && ui->image_panel->menu
+            && !ui->image_panel->qr && ui_chrome_right_to_left())
+            ui_mirror_axis = width;
+        draw_image_panel(ui, pixels, width, height, stride, accent, text, muted);
+        ui_mirror_axis = 0;
+        return;
+    }
     if (ui->screen == PSP_UI_SCREEN_DIAGNOSTIC_QR) {
         draw_diagnostic_qr(ui, pixels, width, height, stride, accent);
         return;
@@ -11068,6 +11496,8 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
     } else if (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS) {
         draw_page_tools(
             ui, pixels, width, height, stride, accent, text, muted);
+    } else if (ui->screen == PSP_UI_SCREEN_SHARE) {
+        draw_share_menu(ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_SITE_CONTROLS) {
         draw_site_controls(
             ui, pixels, width, height, stride, accent, text, muted);
@@ -13560,6 +13990,46 @@ static void draw_centered_ui_text(
         ? left : left + (right - left - text_width) / 2;
     draw_fitted_ui_text(pixels, width, height, stride, x, y, text, right,
                         color, scale, false);
+}
+
+void psp_image_view_overlay(const PspImageView *v, unsigned index,
+                            unsigned count, uint16_t *pixels, int stride)
+{
+    if (!v || !v->hint_ms || !pixels || stride < 480 || !v->width) return;
+    unsigned opacity = v->hint_ms >= 240 ? 3u : (v->hint_ms + 79) / 80;
+    uint16_t ink = blend565(0xffffu, 0, opacity * 2u + 2u);
+    int natural = v->width > v->height ? v->width : v->height;
+    int longest = v->scaled_w > v->scaled_h ? v->scaled_w : v->scaled_h;
+    unsigned zoom = (unsigned) (((int64_t) longest * 100 + natural / 2) / natural);
+    char info[96];
+    snprintf(info, sizeof(info), "%u/%u     %d x %d     %u%%", index, count,
+             v->width, v->height, zoom);
+    fill_rect(pixels, 480, 272, stride, (UiRect){0, 0, 480, 26}, 0, opacity);
+    draw_fitted_ui_text(pixels, 480, 272, stride, 12, 6, info, 396, ink, 2, false);
+    if (count > 1) {
+        int left = 468 - chrome_text_width_bytes("L/R", 3, 2, false);
+        draw_fitted_ui_text(pixels, 480, 272, stride, left, 6, "L/R", 468, ink, 2, false);
+    }
+    fill_rect(pixels, 480, 272, stride, (UiRect){0, 224, 480, 48}, 0, opacity);
+    char hints[TILEFINCH_UI_TRANSLATION_VALUE_BYTES + 1u];
+    draw_centered_ui_text(pixels, 480, 272, stride, 8, 472, 230,
+        media_triangle_hint(tilefinch_ui_text("X FIT/1:1  □ WIDTH  TRI OPTIONS  O BACK"),
+                            hints), ink, 1);
+    draw_centered_ui_text(pixels, 480, 272, stride, 8, 472, 252,
+        tilefinch_ui_text("UP/DOWN ZOOM  STICK PAN  SELECT ROTATE"), ink, 1);
+    if (v->scaled_w <= 480 && v->scaled_h <= 272) return;
+    /* The outline is in display orientation, like the stick's axes. */
+    int w = 1 + (int) (72LL * v->scaled_w / longest);
+    int h = 1 + (int) (72LL * v->scaled_h / longest);
+    int x = 466 - w, y = 210 - h;
+    int vw = v->scaled_w > 480 ? 1 + 480 * (w - 1) / v->scaled_w : w;
+    int vh = v->scaled_h > 272 ? 1 + 272 * (h - 1) / v->scaled_h : h;
+    fill_rect(pixels, 480, 272, stride, (UiRect){x-3, y-3, w+6, h+6}, 0, opacity);
+    outline_rect(pixels, 480, 272, stride, (UiRect){x-1, y-1, w+2, h+2},
+                 blend565(ink, 0, 4), 1);
+    x += (int) ((int64_t) v->x * w / v->scaled_w);
+    y += (int) ((int64_t) v->y * h / v->scaled_h);
+    outline_rect(pixels, 480, 272, stride, (UiRect){x, y, vw, vh}, ink, 1);
 }
 
 /* Author or network text (a station description, a host), centred and

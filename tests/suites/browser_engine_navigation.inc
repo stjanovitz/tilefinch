@@ -678,6 +678,52 @@ static int test_scroll_noop_reports_unchanged(void)
     return 0;
 }
 
+/* Scheduling is distinct from preparing tiles. Hiding a page or retiring
+   its shell must withdraw the request even before the first raster slice. */
+static int test_scheduled_page_paint(void)
+{
+    BrowserConfig config;
+    browser_config_init(&config, NULL);
+    config.resources.enabled = false;
+    config.javascript.enabled = false;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] = "<body style='background:red'>Page";
+    CHECK(engine && browser_engine_schedule_page_paint(engine, true, true)
+          == BROWSER_PAINT_UNAVAILABLE);
+    CHECK(browser_engine_commit_html(engine, "https://paint.test/", page,
+                                     sizeof(page) - 1, true));
+    CHECK(browser_engine_schedule_page_paint(engine, true, true) == BROWSER_PAINT_RUNNABLE
+          && browser_engine_page_paint_pending(engine)
+          && !browser_engine_render_frame_pending(engine));
+    CHECK(browser_engine_paint_scheduled_page(engine, 8000, 0, NULL)
+          == BROWSER_RENDER_JOB_PENDING && browser_engine_render_frame_pending(engine));
+    CHECK(browser_engine_schedule_page_paint(engine, false, false) == BROWSER_PAINT_UNAVAILABLE
+          && !browser_engine_page_paint_pending(engine)
+          && !browser_engine_render_frame_pending(engine));
+    CHECK(browser_engine_schedule_page_paint(engine, true, false) == BROWSER_PAINT_CLEAN);
+    TilefinchCancellation cancel;
+    tilefinch_cancellation_init(&cancel);
+    tilefinch_cancellation_request(&cancel);
+    CHECK(browser_engine_schedule_page_paint(engine, true, true) == BROWSER_PAINT_RUNNABLE
+          && browser_engine_paint_scheduled_page(engine, 8000, 1, &cancel)
+             == BROWSER_RENDER_JOB_CANCELLED && !browser_engine_page_paint_pending(engine));
+    CHECK(browser_engine_schedule_page_paint(engine, true, true) == BROWSER_PAINT_RUNNABLE
+          && browser_engine_commit_html(engine, "https://paint.test/new", page,
+                                        sizeof(page) - 1, true)
+          && !browser_engine_page_paint_pending(engine));
+    const TileCache *render = browser_engine_render_metrics_view(engine);
+    size_t frames = render->frames_rendered;
+    CHECK(browser_engine_schedule_page_paint(engine, true, true) == BROWSER_PAINT_RUNNABLE
+          && browser_engine_schedule_page_paint(engine, true, true) == BROWSER_PAINT_RUNNABLE);
+    for (unsigned n = 0; n < 64 && browser_engine_page_paint_pending(engine); ++n)
+        CHECK(browser_engine_paint_scheduled_page(engine, 8000, 2, NULL) >= BROWSER_RENDER_JOB_PENDING);
+    CHECK(!browser_engine_page_paint_pending(engine) && render->frames_rendered == frames + 1);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 static int test_bounded_focus_frontend_settles(void)
 {
     puts("test: frontend input settles a bounded focus layout unless "
@@ -1156,6 +1202,9 @@ static int test_article_initial_stream_layout_pressure(void)
             && browser_engine_navigation_job_metrics(engine, &metrics)
             && !metrics.load.response_received
             && metrics.load.body_bytes < length) {
+            const PageOutline *preview_outline = browser_engine_page_outline(engine);
+            CHECK(preview_outline && preview_outline->partial && preview_outline->count
+                  && !strcmp(preview_outline->rows[0].text, "Field notes"));
             CHECK(browser_engine_scroll_provisional_by(engine, 30)
                   && browser_engine_provisional_activate(
                          engine, true, 20, 140, &action)
@@ -1181,6 +1230,8 @@ static int test_article_initial_stream_layout_pressure(void)
                 navigation->performance.streaming_preview_pressure_skips,
                 job.load.body_bytes, length);
     CHECK(focused_early && status == BROWSER_NAVIGATION_JOB_SUCCEEDED);
+    CHECK(!browser_engine_jump_to_heading(engine, 0));
+    browser_engine_release_outline(engine);
     lxb_dom_node_t *root =
         lxb_dom_interface_node(navigation->page.document.html);
     lxb_dom_node_t *field = test_reader_find_id(root, "q");

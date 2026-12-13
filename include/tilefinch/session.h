@@ -36,9 +36,8 @@
 /* The one bound on a Cookie request header, terminator included, shared by
    every header builder (provider and page requests) and the transport's
    fixed request descriptors. The jar holds 16 KiB of cookie values by
-   default (DEFAULT_COOKIE_BYTES in session.c), but a signed-in YouTube jar
-   sends about 2.6 KB to one site, so ordinary
-   headers fit; one that would not leaves out its lowest-priority cookies
+   default (DEFAULT_COOKIE_BYTES in session.c). A header that would not
+   fit leaves out its lowest-priority cookies
    instead of going out empty (see browser_session_cookie_header_context). */
 #define BROWSER_COOKIE_HEADER_CAPACITY 4096u
 /* A large article page can cycle ~30 tiny mask/icon responses plus content
@@ -46,7 +45,6 @@
    8 slots thrashed before any re-discovered node could reuse its body.
    Bytes stay bounded by maximum_cache_bytes regardless of slot count. */
 #define BROWSER_CACHE_ENTRIES 64
-#define BROWSER_ORIGIN_LIMIT 320
 #define BROWSER_KEY_LIMIT 96
 #define BROWSER_REFERRER_POLICY_LIMIT 40
 #define BROWSER_MODULE_REFERRER_POLICY_LIMIT BROWSER_REFERRER_POLICY_LIMIT
@@ -75,25 +73,6 @@ typedef enum {
     BROWSER_COOKIE_SAME_SITE_NONE
 } BrowserCookieSameSite;
 
-/* A site ran out of RAM for storage and may be offered the Memory Stick.
-   Sizes are what the prompt shows before anything is written. */
-typedef struct {
-    char origin[BROWSER_ORIGIN_LIMIT];
-    size_t current_bytes;
-    size_t needed_bytes;
-    size_t stick_limit_bytes;
-} BrowserSiteStorageRequest;
-
-typedef struct {
-    char origin[BROWSER_ORIGIN_LIMIT];
-    BrowserSiteStorageTier tier;
-    BrowserSiteStoragePolicy policy;
-    size_t bytes;             /* live data this session (0 until loaded) */
-    size_t limit_bytes;       /* RAM allowance, or the Memory Stick limit */
-    size_t item_count;
-    size_t file_bytes;        /* on the Memory Stick, including dead records */
-    bool loaded;
-} BrowserSiteStorageInfo;
 
 typedef enum {
     BROWSER_OPFS_NONE = 0,
@@ -332,13 +311,9 @@ typedef struct {
     bool valid;
 } BrowserSiteAdapterState;
 
-/* YouTube's channel within a Google login. A zero login means use the
-   server's default. RAM only; never included with saved login cookies. */
-typedef struct {
-    uint64_t login;
-    unsigned auth_user;
-    char page_id[32];
-} BrowserYoutubeChannel;
+#ifdef TILEFINCH_APP_PROVIDER
+#include "tilefinch/app_provider_state.h"
+#endif
 
 typedef struct {
     char adapter[BROWSER_SITE_ADAPTER_DOCUMENT_CACHE_ADAPTER_LIMIT];
@@ -509,6 +484,8 @@ typedef struct BrowserSession {
     Budget *budget;
     /* Non-owning engine-lifetime request policy. */
     struct ContentBlocker *content_blocker;
+    bool (*automatic_images)(const void *, const char *);
+    const void *image_policy_context;
     /* localStorage, sessionStorage and OPFS for every origin. Allocated on
        the first write (or when the Memory Stick tier is configured), so
        ordinary pages pay one pointer. */
@@ -522,8 +499,9 @@ typedef struct BrowserSession {
     BrowserCookieEntry cookies[BROWSER_COOKIE_ENTRIES];
     BrowserCacheEntry cache[BROWSER_CACHE_ENTRIES];
     BrowserSiteAdapterState site_adapter_state;
-    BrowserYoutubeChannel youtube_channel;
-    bool youtube_channel_switching;
+#ifdef TILEFINCH_APP_PROVIDER
+    TILEFINCH_APP_SESSION_FIELDS
+#endif
     BrowserSiteAdapterDocumentCacheEntry site_adapter_document_cache[
         BROWSER_SITE_ADAPTER_DOCUMENT_CACHE_ENTRIES];
     BrowserClientHintEntry client_hints[BROWSER_CLIENT_HINT_ORIGIN_LIMIT];
@@ -659,11 +637,6 @@ bool browser_session_set_third_party_cookie_site_allowed(
 /* The answer to "play this site's unencrypted audio stream?". ALLOWED lets
    that top-level site's audio playback requests (and only those) use plain
    HTTP for the rest of the session; nothing here reaches storage. */
-typedef enum {
-    BROWSER_INSECURE_AUDIO_UNASKED = 0,
-    BROWSER_INSECURE_AUDIO_ALLOWED,
-    BROWSER_INSECURE_AUDIO_DECLINED
-} BrowserInsecureAudioAnswer;
 BrowserInsecureAudioAnswer browser_session_insecure_audio_site(
     const BrowserSession *session, const char *url);
 /* UNASKED forgets the answer. False when the URL has no site or the table

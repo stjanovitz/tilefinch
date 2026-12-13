@@ -1,7 +1,7 @@
 # Documentation map
 
-This map is for everyone: PSP owners, web and game developers, contributors
-and maintainers. Tilefinch's documentation has three layers:
+This map is for everyone: PSP owners, web and game developers, developers
+using libtilefinch, contributors and maintainers. Tilefinch's documentation has three layers:
 
 1. **Release-facing pages** — for PSP owners: at the repository root,
    [README](../README.md) (what it is, install, controls),
@@ -19,6 +19,26 @@ and maintainers. Tilefinch's documentation has three layers:
    [engineering/](engineering/README.md)** — focused subsystem contracts and
    reproducible workflows.
 
+## Building a browser frontend
+
+- [libtilefinch](LIBTILEFINCH.md): the library's home page. What it is,
+  who it is for, what it does and does not do, platforms, security limits
+  and license.
+- [Getting started](libtilefinch/GETTING_STARTED.md): build the SDK, run
+  the example and write a first host in an independent C project.
+- Reference: [event loop and frames](libtilefinch/EVENT_LOOP.md),
+  [navigation, history and page tools](libtilefinch/NAVIGATION.md),
+  [input](libtilefinch/INPUT.md),
+  [host services and storage](libtilefinch/HOST_SERVICES.md),
+  [downloads and media](libtilefinch/DOWNLOADS_AND_MEDIA.md) and
+  [package, optional modules and compatibility](libtilefinch/MODULES.md).
+- [Example](../examples/embed-sdk/README.md): the small program and the
+  SDK test programs.
+- [Desktop frontends](../frontends/README.md): try the public API in a
+  window with the SDL3 test application for macOS and Linux.
+- [PSP device SDK](DEVELOPMENT.md#build-the-psp-frontend-against-a-local-sdk):
+  build the PSP frontend against a relocated static package.
+
 ## Current contracts and workflows
 
 - [Architecture](ARCHITECTURE.md): the concise system guide—ownership,
@@ -28,12 +48,8 @@ and maintainers. Tilefinch's documentation has three layers:
 - [Development](DEVELOPMENT.md): fast edit loop, presets, focused tests,
   generated-source workflow, source/target boundaries, and dependency
   acquisition.
-- [Core embedding example](../examples/core-embedder/README.md): an opt-in
-  non-PSP C consumer with a local HTML/CSS/JavaScript rendering smoke test.
-- [Installed embedding API](../examples/embed-sdk/README.md): a small C
-  interface and standalone consumer for new host frontends.
-- [Desktop frontends](../frontends/README.md): one SDL3 desktop shell with
-  macOS and Linux packaging, built against the same engine facade.
+- [In-tree core example](../examples/core-embedder/README.md): a smoke
+  test for contributors working directly on engine internals.
 - [Security model](SECURITY_MODEL.md): canonical URLs, request context,
   redirects, cookies, cache identity, trace handling, and explicit
   omissions.

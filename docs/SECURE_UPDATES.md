@@ -1,30 +1,30 @@
 # Secure in-app updates
 
-For contributors and release engineers. Tilefinch can download and install a
-new browser release over Wi-Fi without removing the Memory Stick. Open
-**Settings → Updates → Version and update** to check manually. Tilefinch shows
-the available version and release note before downloading, and it never
-installs or restarts without confirmation. Its optional background check only
-looks for signed release metadata while Wi-Fi is already connected; it never
-downloads the update package by itself.
+Open **Menu → Settings → Updates → Version and update** to check manually.
+Tilefinch shows the available version and release note before downloading.
+The optional [background check](#background-update-available-check) looks
+for release information at most once a week while already connected. It
+never downloads the package, installs an update or restarts the PSP.
 
-Stable also offers **Square → Previous versions** on this page (see
-[Previous signed versions](#previous-signed-versions)); choosing one still
-needs an explicit check, download, install and restart.
+- **Choose a channel.** Stable is the default. Tilefinch verifies signatures
+  on Stable and Beta releases before installation. The optional Developer
+  channel accepts unsigned builds from a URL you supply. Use it only if
+  you trust the source.
+- **Start an update.** The new version starts on trial in a second slot.
+  If startup fails, the launcher can return to the working version. Hold
+  **L** when launching Tilefinch to start the previous working version
+  when available. Until the trial succeeds, **L** never selects the new
+  version. Your profile, bookmarks and downloads live outside both slots.
+- **Choose an older version.** On Stable, press **Square** on the update
+  page for [Previous versions](#previous-signed-versions). An older signed
+  release must pass the same verification and trial startup.
 
-An update is installed into the inactive of two browser slots. The small
-launcher verifies the candidate before its first start, keeps the previous
-slot intact, and rolls back on the next launch if the new browser does not
-reach its health checkpoint. Holding L during startup selects the previous
-version. The user's profile, bookmarks, downloads, and other shared data live
-outside both browser slots.
+## How verification works
 
-Stable is the default channel. Stable and Beta accept only releases authorized
-by Tilefinch's embedded public key; the private signing key is never shipped to
-the PSP or stored in this repository. The Developer channel is a separate,
-explicitly selected mode for testing a contributor's unsigned build from a URL
-entered on the device. It retains A/B installation and rollback, but it does
-not provide authenticity or a code sandbox.
+Stable and Beta use Tilefinch's embedded public key. The private signing
+key is never shipped to the PSP or stored in this repository. Developer
+retains A/B installation and rollback but provides no authenticity check
+or code sandbox.
 
 The implementation combines a fixed
 binary manifest, signed package size and SHA-256, per-file digests, a

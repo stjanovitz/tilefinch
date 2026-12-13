@@ -8,88 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-void browser_default_track_preferences(
-    const BrowserProfile *profile, const char *system_language,
-    YoutubeTrackPreferences *preferences)
-{
-    if (preferences == NULL) return;
-    *preferences = (YoutubeTrackPreferences) {0};
-    BrowserVideoLanguage language = browser_profile_video_language(profile);
-    preferences->prefer_original_audio =
-        language == BROWSER_VIDEO_LANGUAGE_ORIGINAL;
-    const char *tag = browser_video_language_tag(
-        language, system_language);
-    if (tag == NULL)
-        tag = browser_video_language_tag(
-            BROWSER_VIDEO_LANGUAGE_SYSTEM, system_language);
-    snprintf(preferences->audio_language,
-             sizeof(preferences->audio_language), "%s",
-             tag == NULL ? "en" : tag);
-    BrowserSubtitleLanguage subtitle =
-        browser_profile_subtitle_language(profile);
-    preferences->caption_same_as_audio =
-        subtitle == BROWSER_SUBTITLE_LANGUAGE_SAME_AS_AUDIO;
-    const char *caption_tag = browser_subtitle_language_tag(
-        subtitle, system_language, preferences->audio_language);
-    if (caption_tag != NULL)
-        snprintf(preferences->caption_language,
-                 sizeof(preferences->caption_language), "%s", caption_tag);
-    const char *alternate_tag = browser_alternate_language_tag(
-        browser_profile_alternate_language(profile));
-    if (alternate_tag != NULL)
-        snprintf(preferences->alternate_language,
-                 sizeof(preferences->alternate_language), "%s",
-                 alternate_tag);
-}
-
-/* Keep URL resolution and its scratch buffer off the per-frame stack. */
-#if defined(__GNUC__)
-__attribute__((noinline))
-#endif
-static void browser_youtube_focused_video_id(const BrowserEngine *engine,
-                                              char id[YOUTUBE_VIDEO_ID_CAPACITY])
-{
-    char url[256];
-    if (!browser_engine_focused_provider_media_url(engine, url, sizeof(url))
-        || !youtube_watch_url_video_id(url, id))
-        id[0] = '\0';
-}
-
-bool browser_youtube_observe_focus(const BrowserEngine *engine,
-                                   BrowserYoutubeFocus *observed)
-{
-    if (!observed) return false;
-    const BrowserController *controller = browser_engine_controller_view(engine);
-    const NavigationSession *session = browser_engine_navigation_view(engine);
-    if (!controller || !session || !session->page.loaded) {
-        if (!observed->document_id) return false;
-        *observed = (BrowserYoutubeFocus){0};
-        return true;
-    }
-    const NavigationPage *page = &session->page;
-    if (observed->document_id == page->instance_id
-        && observed->focus_serial == controller->focus_serial
-        && observed->focus_moves == controller->focus_moves
-        && observed->focus_index == controller->focus_index
-        && observed->focus_kind == controller->focus_kind
-        && observed->relayouts == session->incremental_relayouts
-        && observed->url_revision == page->url_revision
-        && observed->content_generation == page->document.content_generation)
-        return false;
-    *observed = (BrowserYoutubeFocus) {
-        .document_id = page->instance_id,
-        .focus_serial = controller->focus_serial,
-        .focus_moves = controller->focus_moves,
-        .focus_index = controller->focus_index,
-        .focus_kind = controller->focus_kind,
-        .relayouts = session->incremental_relayouts,
-        .url_revision = page->url_revision,
-        .content_generation = page->document.content_generation
-    };
-    browser_youtube_focused_video_id(engine, observed->video_id);
-    return true;
-}
-
 static const NavigationEntry *recovery_entry(const NavigationSession *session)
 {
     /* Wi-Fi sign-in has an isolated, disposable browsing context. The
@@ -114,10 +32,10 @@ void browser_recovery_observe(BrowserRecoveryTracker *tracker,
     };
 }
 
-bool browser_recovery_record_current(const BrowserProfile *profile,
+bool browser_recovery_record_current(const TilefinchSettings *profile,
                                      const char *path, const BrowserEngine *engine)
 {
-    if (!path || !browser_profile_restore_last_page(profile)) return false;
+    if (!path || !tilefinch_settings_restore_last_page(profile)) return false;
     const NavigationEntry *entry = recovery_entry(browser_engine_navigation_view(engine));
     if (!entry || !browser_recovery_url_supported(entry->url)) return false;
     if (browser_recovery_save(path, entry->url, entry->scroll_y)) return true;
@@ -126,11 +44,11 @@ bool browser_recovery_record_current(const BrowserProfile *profile,
 }
 
 bool browser_recovery_poll(BrowserRecoveryTracker *tracker,
-                           const BrowserProfile *profile, const char *path,
+                           const TilefinchSettings *profile, const char *path,
                            const BrowserEngine *engine, uint64_t now_us)
 {
     if (!tracker) return false;
-    if (!path || !browser_profile_restore_last_page(profile)) {
+    if (!path || !tilefinch_settings_restore_last_page(profile)) {
         if (tracker->document_id) *tracker = (BrowserRecoveryTracker){0};
         return false;
     }
@@ -261,7 +179,7 @@ static void browser_basic_default_site_add(
 
 /* The site loads in full: this session's list, or the profile's mark. */
 static bool browser_basic_default_full_site(const BrowserBasicDefault *state,
-                                        const BrowserProfile *profile,
+                                        const TilefinchSettings *profile,
                                         const char *url)
 {
     return (state != NULL
@@ -269,7 +187,7 @@ static bool browser_basic_default_full_site(const BrowserBasicDefault *state,
                    (const char (*)[CONTENT_BLOCKER_HOST_LIMIT])
                        state->full_sites,
                    state->full_site_count, url))
-        || browser_profile_site_loads_in_full(profile, url);
+        || tilefinch_settings_site_loads_in_full(profile, url);
 }
 
 static void browser_basic_default_set(BrowserBasicDefault *state,
@@ -298,10 +216,10 @@ static bool browser_basic_default_get(const char *method)
 
 /* What a navigation start makes of the state, without changing it. */
 static BrowserBasicDefaultPhase browser_basic_default_plan(
-    const BrowserBasicDefault *state, const BrowserProfile *profile,
+    const BrowserBasicDefault *state, const TilefinchSettings *profile,
     const char *url, const char *method, BrowserBasicDefaultReason *reason)
 {
-    bool allowed = browser_profile_javascript_allowed_for_url(profile, url);
+    bool allowed = tilefinch_settings_javascript_allowed_for_url(profile, url);
     *reason = BROWSER_BASIC_DEFAULT_NONE;
     bool full_page = state->phase == BROWSER_BASIC_DEFAULT_FULL_REQUESTED
         && state->url[0] != '\0'
@@ -312,8 +230,8 @@ static BrowserBasicDefaultPhase browser_basic_default_plan(
     if (!full_page && browser_basic_default_get(method)
         && !browser_basic_default_full_site(state, profile, url))
         *reason = browser_basic_default_reason(
-            browser_profile_basic_fallback_mode(profile), allowed,
-            browser_profile_site_script_memory_stopped(profile, url));
+            tilefinch_settings_basic_fallback_mode(profile), allowed,
+            tilefinch_settings_site_script_memory_stopped(profile, url));
     if (*reason != BROWSER_BASIC_DEFAULT_NONE)
         return BROWSER_BASIC_DEFAULT_BASIC_LOADING;
     return full_page ? BROWSER_BASIC_DEFAULT_FULL_LOADING
@@ -321,7 +239,7 @@ static BrowserBasicDefaultPhase browser_basic_default_plan(
 }
 
 static bool browser_basic_default_apply(BrowserBasicDefault *state,
-                                    const BrowserProfile *profile,
+                                    const TilefinchSettings *profile,
                                     const char *url,
                                     BrowserBasicDefaultPhase phase,
                                     BrowserBasicDefaultReason reason)
@@ -329,15 +247,15 @@ static bool browser_basic_default_apply(BrowserBasicDefault *state,
     browser_basic_default_set(state, phase, reason,
                           phase == BROWSER_BASIC_DEFAULT_IDLE ? NULL : url);
     return phase == BROWSER_BASIC_DEFAULT_BASIC_LOADING
-        ? false : browser_profile_javascript_allowed_for_url(profile, url);
+        ? false : tilefinch_settings_javascript_allowed_for_url(profile, url);
 }
 
 bool browser_basic_default_navigation(BrowserBasicDefault *state,
-                                  const BrowserProfile *profile,
+                                  const TilefinchSettings *profile,
                                   const char *url, const char *method)
 {
     if (state == NULL)
-        return browser_profile_javascript_allowed_for_url(profile, url);
+        return tilefinch_settings_javascript_allowed_for_url(profile, url);
     BrowserBasicDefaultReason reason;
     BrowserBasicDefaultPhase phase =
         browser_basic_default_plan(state, profile, url, method, &reason);
@@ -345,18 +263,18 @@ bool browser_basic_default_navigation(BrowserBasicDefault *state,
 }
 
 bool browser_basic_default_begin(BrowserBasicDefault *state,
-                             const BrowserProfile *profile,
+                             const TilefinchSettings *profile,
                              BrowserEngine *engine, const char *url,
                              const char *method)
 {
     if (state == NULL)
         return browser_engine_set_javascript_enabled(
-            engine, browser_profile_javascript_allowed_for_url(profile, url));
+            engine, tilefinch_settings_javascript_allowed_for_url(profile, url));
     BrowserBasicDefaultReason reason;
     BrowserBasicDefaultPhase phase =
         browser_basic_default_plan(state, profile, url, method, &reason);
     bool javascript = phase != BROWSER_BASIC_DEFAULT_BASIC_LOADING
-        && browser_profile_javascript_allowed_for_url(profile, url);
+        && tilefinch_settings_javascript_allowed_for_url(profile, url);
     /* The engine refuses while another navigation is pending: that load
        keeps its own state. */
     if (!browser_engine_set_javascript_enabled(engine, javascript))
@@ -366,7 +284,7 @@ bool browser_basic_default_begin(BrowserBasicDefault *state,
 }
 
 void browser_basic_default_abandon(BrowserBasicDefault *state,
-                               const BrowserProfile *profile,
+                               const TilefinchSettings *profile,
                                BrowserEngine *engine)
 {
     if (state == NULL) return;
@@ -375,7 +293,7 @@ void browser_basic_default_abandon(BrowserBasicDefault *state,
            site's policy again. */
         (void) browser_engine_set_javascript_enabled(
             engine,
-            browser_profile_javascript_allowed_for_url(profile, state->url));
+            tilefinch_settings_javascript_allowed_for_url(profile, state->url));
     }
     browser_basic_default_failed(state);
 }
@@ -394,7 +312,7 @@ void browser_basic_default_request_full_page(BrowserBasicDefault *state,
 }
 
 BrowserBasicDefaultCommit browser_basic_default_commit(BrowserBasicDefault *state,
-                                               BrowserProfile *profile,
+                                               TilefinchSettings *profile,
                                                const char *loaded_url,
                                                bool *profile_changed)
 {
@@ -415,12 +333,12 @@ BrowserBasicDefaultCommit browser_basic_default_commit(BrowserBasicDefault *stat
     if (phase == BROWSER_BASIC_DEFAULT_FULL_LOADING) {
         /* The full page loaded: open the site normally until its scripts
            run out of memory again. */
-        bool changed = browser_profile_site_script_memory_stopped(
+        bool changed = tilefinch_settings_site_script_memory_stopped(
                            profile, loaded_url)
-            && browser_profile_set_site_script_memory_stopped(
+            && tilefinch_settings_set_site_script_memory_stopped(
                    profile, loaded_url, false);
-        if (browser_profile_site_script_memory_stopped(profile, state->url)
-            && browser_profile_set_site_script_memory_stopped(
+        if (tilefinch_settings_site_script_memory_stopped(profile, state->url)
+            && tilefinch_settings_set_site_script_memory_stopped(
                    profile, state->url, false))
             changed = true;
         if (profile_changed != NULL) *profile_changed = changed;
@@ -438,16 +356,16 @@ void browser_basic_default_failed(BrowserBasicDefault *state)
                               BROWSER_BASIC_DEFAULT_NONE, NULL);
 }
 
-bool browser_basic_default_reader_wins(const BrowserProfile *profile,
+bool browser_basic_default_reader_wins(const TilefinchSettings *profile,
                                    const char *loaded_url,
                                    bool reader_requested)
 {
     return reader_requested
-        || browser_profile_reader_site_always(profile, loaded_url);
+        || tilefinch_settings_reader_site_always(profile, loaded_url);
 }
 
 bool browser_basic_default_presentable(const BrowserBasicDefault *state,
-                                   const BrowserProfile *profile,
+                                   const TilefinchSettings *profile,
                                    const char *loaded_url,
                                    const ReaderDocumentAnalysis *analysis)
 {
@@ -463,13 +381,13 @@ bool browser_basic_default_presentable(const BrowserBasicDefault *state,
         && content_blocker_site_from_url(state->url, requested)
         && content_blocker_site_from_url(loaded_url, landed)
         && strcmp(requested, landed) != 0
-        && !browser_profile_site_script_memory_stopped(profile, loaded_url))
+        && !tilefinch_settings_site_script_memory_stopped(profile, loaded_url))
         return false;
     return true;
 }
 
 bool browser_basic_default_keep_full_page(BrowserBasicDefault *state,
-                                      BrowserProfile *profile,
+                                      TilefinchSettings *profile,
                                       const char *loaded_url, bool remember)
 {
     if (state == NULL) return false;
@@ -479,7 +397,7 @@ bool browser_basic_default_keep_full_page(BrowserBasicDefault *state,
     browser_basic_default_site_add(state->full_sites, &state->full_site_count,
                                url);
     bool changed = remember
-        && browser_profile_set_site_loads_in_full(profile, url, true);
+        && tilefinch_settings_set_site_loads_in_full(profile, url, true);
     state->url[0] = '\0';
     return changed;
 }
@@ -506,7 +424,7 @@ bool browser_basic_default_page_current(const BrowserBasicDefault *state,
 
 bool browser_basic_default_scripts_off_offer_allowed(
     BrowserBasicFallbackMode mode, const BrowserBasicDefault *state,
-    const BrowserProfile *profile, const char *url)
+    const TilefinchSettings *profile, const char *url)
 {
     return mode != BROWSER_BASIC_FALLBACK_AUTOMATIC
         || browser_basic_default_full_site(state, profile, url);

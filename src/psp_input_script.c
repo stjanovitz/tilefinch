@@ -45,6 +45,10 @@ const char *psp_input_script_screen_name(PspUiScreen screen)
         case PSP_UI_SCREEN_PAGE: return "page";
         case PSP_UI_SCREEN_MENU: return "menu";
         case PSP_UI_SCREEN_PAGE_TOOLS: return "page-tools";
+        case PSP_UI_SCREEN_SHARE: return "share";
+        case PSP_UI_SCREEN_SHARE_QR: return "share-qr";
+        case PSP_UI_SCREEN_SELECT_TEXT: return "select-text";
+        case PSP_UI_SCREEN_CONTEXT: return "context";
         case PSP_UI_SCREEN_SITE_CONTROLS: return "site-controls";
         case PSP_UI_SCREEN_PAGE_INFORMATION: return "page-information";
         case PSP_UI_SCREEN_OFFLINE_APP_PREVIEW:

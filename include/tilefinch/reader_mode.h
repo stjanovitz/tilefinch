@@ -1,6 +1,7 @@
 #ifndef TILEFINCH_READER_MODE_H
 #define TILEFINCH_READER_MODE_H
 
+#include "tilefinch/runtime_types.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -8,40 +9,6 @@
 #include "tilefinch/document.h"
 #include "tilefinch/style.h"
 
-typedef enum {
-    READER_PAGE_RAW = 0,
-    READER_PAGE_ARTICLE,
-    READER_PAGE_LISTING,
-    READER_PAGE_WATCH,
-    /* A bounded, action-preserving extraction of the complete visible body.
-       Unlike Reader's article/listing classifier, Basic view may retain
-       explicitly authored GET/search forms. */
-    READER_PAGE_BASIC
-} ReaderPageKind;
-
-typedef struct {
-    ReaderPageKind kind;
-    uint32_t visited_nodes;
-    uint32_t visible_text_bytes;
-    uint32_t extracted_bytes;
-    uint16_t listing_entries;
-    uint16_t extracted_nodes;
-    uint16_t retained_forms;
-    /* Basic only: visible form controls (inputs other than hidden ones,
-       selects and text areas) the view leaves out, such as those of a POST
-       form or of one whose action Basic view cannot keep. */
-    uint16_t dropped_controls;
-    uint16_t mapped_anchors;
-    bool high_confidence;
-    bool prepared;
-    bool bounded_out;
-    bool extraction_truncated;
-    /* browser_engine_prepare_basic_view stopped the page's scripts to
-       make room for this view (its reclaim); never stored. */
-    bool scripts_stopped;
-    /* Basic kept only a little text and no form after script failure. */
-    bool script_shell;
-} ReaderDocumentAnalysis;
 
 /* The floor of an extracted view's bounds (Reader and Basic, see
    reader_mode.c): every preparation may emit at least this many nodes and

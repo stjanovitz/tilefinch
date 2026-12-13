@@ -7,7 +7,7 @@
 /*
  * The user-facing words for a video that could not play. The open and decode
  * paths report engine text ("unsupported H.264 stream (B-frame pyramid);
- * OPTIONAL VIDEO DECODER NOT INSTALLED - SEE README"), and the YouTube
+ * OPTIONAL VIDEO DECODER NOT INSTALLED - SEE README"), and the site
  * resolver reports its own ("playability: login-required: ...", "player:
  * fetch failed: ..."); the failed-video panel shows a short catalog headline
  * for the kinds below instead, with the cause or what to do on its details
@@ -36,10 +36,10 @@ typedef enum {
        live playlist), or an error body where media was expected. An
        offline live channel's address answers this way. */
     MEDIA_FAILURE_STREAM_UNAVAILABLE,
-    /* YouTube will not play it without a signed-in account: sign-in or an
+    /* The site will not play it without a signed-in account: sign-in or an
        age check. */
     MEDIA_FAILURE_SIGN_IN_REQUIRED,
-    /* YouTube will not play it here at all: private, removed, blocked in
+    /* The site will not play it here at all: private, removed, blocked in
        this region, or refused to this player. */
     MEDIA_FAILURE_VIDEO_UNAVAILABLE,
     /* A Premiere or live stream that has not started. */
@@ -48,7 +48,7 @@ typedef enum {
     MEDIA_FAILURE_NETWORK,
     /* The PSP ran out of memory for the player or its response. */
     MEDIA_FAILURE_MEMORY,
-    /* YouTube offers the video only with DRM (its movies and shows). */
+    /* Only a protected version is available. */
     MEDIA_FAILURE_COPY_PROTECTED,
     /* A secure page's audio stream is plain HTTP only: the panel asks
        whether it may play (SECURITY_MODEL.md, "Unencrypted audio"). */

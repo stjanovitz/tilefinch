@@ -1,3 +1,4 @@
+/* Tilefinch Community License 1.0 — see LICENSE, Part A. */
 #ifndef TILEFINCH_GAMEPAD_H
 #define TILEFINCH_GAMEPAD_H
 
@@ -30,7 +31,7 @@ typedef enum {
     TILEFINCH_GAMEPAD_BUTTON_HOME = 16
 } TilefinchGamepadButton;
 
-/* Face-button preferences are serialized in BrowserProfile. Append values;
+/* Face-button preferences are serialized in TilefinchSettings. Append values;
    never reorder them. The PSP's physical button names stay out of the web
    Gamepad object: this only chooses which face button occupies each standard
    mapping slot while page controls are active. */
@@ -66,6 +67,10 @@ typedef enum {
     TILEFINCH_GAMEPAD_CAPTURE_UNAVAILABLE
 } TilefinchGamepadCaptureEvent;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void tilefinch_gamepad_capture_init(TilefinchGamepadCapture *capture);
 TilefinchGamepadCaptureEvent tilefinch_gamepad_capture_step(
     TilefinchGamepadCapture *capture, bool page_available,
@@ -85,5 +90,9 @@ uint32_t tilefinch_gamepad_apply_face_mapping(
 bool tilefinch_gamepad_state_update(
     TilefinchGamepadState *state, bool connected, uint32_t buttons,
     int16_t axis_x, int16_t axis_y, uint64_t timestamp_ms);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

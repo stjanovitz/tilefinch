@@ -37,7 +37,7 @@ size_t frame_navigation_slice_run(const FrameNavigationSlice *slice)
     uint64_t started = sliced ? slice->now_us(slice->context) : 0;
     size_t units = frame_navigation_slice_sample_units(slice, &sample);
     size_t pumps = 0;
-    for (;;) {
+    while (pumps < 64) { /* A stopped platform clock cannot monopolize input. */
         pumps++;
         if (!slice->pump(slice->context) || !sliced) break;
         size_t before = units;

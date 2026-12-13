@@ -61,6 +61,7 @@ int test_relayout_image_load_while_deferred_decode_held(void);
 int test_given_up_deferred_batch_keeps_script_images(void);
 int test_filtered_page_fixed_images_publish_by_paint(void);
 int test_full_image_table_gives_far_aliases_up_to_a_scan(void);
+int test_page_images_on_demand(void);
 int test_spent_image_count_yields_to_the_reader(void);
 int test_memory_refused_raster_is_fetched_once(void);
 int test_given_up_image_fetch_is_adopted(void);

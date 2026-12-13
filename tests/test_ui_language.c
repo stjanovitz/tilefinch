@@ -1,3 +1,4 @@
+#include "tilefinch/browser_profile.h"
 #include "tilefinch/ui_language.h"
 #include "tilefinch/ui_language_download.h"
 #include "tilefinch/offline_library.h"
@@ -199,12 +200,12 @@ int main(void)
     CHECK(TILEFINCH_UI_LANGUAGE_PORTUGUESE == 11);
     CHECK(TILEFINCH_UI_LANGUAGE_BENGALI == 12 && TILEFINCH_UI_LANGUAGE_ASSAMESE == 13);
     /* Hebrew comes last, so saved settings keep their numbers. It joined
-       in immutable v18; every language now reads v23. */
+       in immutable v18; every language now reads v24. */
     CHECK(TILEFINCH_UI_LANGUAGE_HEBREW == 14);
     CHECK(!strcmp(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->code, "he"));
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->glyphs
         == BROWSER_GLYPH_LANGUAGE_HEBREW);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->version == 23);
+    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->version == 24);
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->minimum_glyph_sequence == 1);
     /* Direction is a property of the language: Arabic and Hebrew read
        right to left, every other language (and an unknown one) does not. */
@@ -220,8 +221,8 @@ int main(void)
     CHECK(!strcmp(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->code, "pt"));
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->glyphs
         == BROWSER_GLYPH_LANGUAGE_EMBEDDED);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->version == 23);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_SPANISH)->version == 23);
+    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->version == 24);
+    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_SPANISH)->version == 24);
     char url[256];
     CHECK(!tilefinch_ui_language_url(0, url, sizeof(url)));
     CHECK(!tilefinch_ui_language_url(1, url, 4));
@@ -229,7 +230,7 @@ int main(void)
     /* The configured models repository (the default here), not a copy. */
     CHECK(tilefinch_ui_language_url(TILEFINCH_UI_LANGUAGE_SPANISH, url, sizeof(url))
           && !strcmp(url, "https://raw.githubusercontent.com/stjanovitz/"
-                          "tilefinch-models/main/translations/ui/v23/es.tful"));
+                          "tilefinch-models/main/translations/ui/v24/es.tful"));
     size_t length = 0;
     for (unsigned language = 1; language < TILEFINCH_UI_LANGUAGE_COUNT; language++) {
         const TilefinchUiLanguageSpec *spec = tilefinch_ui_language_spec(language);
@@ -280,7 +281,7 @@ int main(void)
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Subtitles"), "Legendas"));
         }
         if (language == TILEFINCH_UI_LANGUAGE_BENGALI || language == TILEFINCH_UI_LANGUAGE_ASSAMESE) {
-            CHECK(tilefinch_ui_language_spec(language)->version == 23);
+            CHECK(tilefinch_ui_language_spec(language)->version == 24);
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Bengali"), "বাংলা"));
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Assamese"), "অসমীয়া"));
         }
@@ -404,16 +405,16 @@ int main(void)
     CHECK(!tilefinch_ui_translation_installed(&paths, last_language));
     snprintf(path, sizeof(path), "%s/ui-language", paths.data_dir);
     CHECK(rmdir(path) == 0);
-    BrowserProfile *profile = browser_profile_create(&budget);
-    BrowserProfile *loaded = browser_profile_create(&budget);
-    CHECK(profile && loaded && browser_profile_ui_language(profile) == 0);
+    TilefinchSettings *profile = browser_profile_create(&budget);
+    TilefinchSettings *loaded = browser_profile_create(&budget);
+    CHECK(profile && loaded && tilefinch_settings_ui_language(profile) == 0);
     snprintf(path, sizeof(path), "%s/profile", root);
     for (unsigned language = 0; language < TILEFINCH_UI_LANGUAGE_COUNT; language++) {
-        browser_profile_set_ui_language(profile, language);
-        browser_profile_set_ui_language(profile, UINT32_MAX);
-        CHECK(browser_profile_ui_language(profile) == language);
-        CHECK(browser_profile_save(profile, path) && browser_profile_load(loaded, path));
-        CHECK(browser_profile_ui_language(loaded) == language);
+        tilefinch_settings_set_ui_language(profile, language);
+        tilefinch_settings_set_ui_language(profile, UINT32_MAX);
+        CHECK(tilefinch_settings_ui_language(profile) == language);
+        CHECK(tilefinch_settings_save(profile, path) && tilefinch_settings_load(loaded, path));
+        CHECK(tilefinch_settings_ui_language(loaded) == language);
     }
     browser_profile_destroy(profile);
     browser_profile_destroy(loaded);

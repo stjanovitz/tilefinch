@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.59 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.60 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -48,7 +48,7 @@ if(NOT TILEFINCH_ALLOW_BUILD_DIR
     endif()
 endif()
 
-set(TILEFINCH_RELEASE_SEQUENCE "62" CACHE STRING
+set(TILEFINCH_RELEASE_SEQUENCE "63" CACHE STRING
     "Monotonic signed release sequence compiled into this build")
 set(TILEFINCH_UPDATE_ROOT_V1 "" CACHE FILEPATH
     "Public binary Tilefinch root-v1 metadata embedded into updater builds")
@@ -125,21 +125,70 @@ file(COPY_FILE "${_tilefinch_update_root_staging}"
 
 # The build graph is split by ownership. These modules intentionally share
 # directory scope so existing cache options and target variables remain stable.
+option(TILEFINCH_LIBRARY_ONLY "Configure only the host library and installed C interface" OFF)
+if(TILEFINCH_LIBRARY_ONLY)
+    if(PSP)
+        message(FATAL_ERROR "The standalone library requires a host toolchain")
+    endif()
+    set(PSP_BROWSER_BUILD_TESTS OFF)
+    option(TILEFINCH_LIBRARY_WASM "Include WASM in libtilefinch" ON)
+    if(NOT TILEFINCH_LIBRARY_WASM)
+        set(PSP_BROWSER_ENABLE_HOST_WEBASSEMBLY OFF)
+    endif()
+endif()
 include(cmake/TilefinchDependencies.cmake)
 include(cmake/TilefinchCore.cmake)
+if(TILEFINCH_LIBRARY_ONLY)
+    set(TILEFINCH_BUILD_EMBED_API ON)
+    include(cmake/TilefinchLibrary.cmake)
+    add_subdirectory(embed)
+    return()
+endif()
 include(cmake/TilefinchUiResources.cmake)
+option(TILEFINCH_BUILD_LIBRARY "Build the standalone libtilefinch SDK" OFF)
+option(TILEFINCH_BUILD_SDL_FRONTEND "Build the experimental SDL3 desktop frontend" OFF)
+option(TILEFINCH_BUILD_EMBED_API "Install the experimental host embedding API" OFF)
+if(TILEFINCH_BUILD_LIBRARY)
+    set(TILEFINCH_BUILD_EMBED_API ON)
+endif()
+if(NOT PSP AND (TILEFINCH_BUILD_EMBED_API OR TILEFINCH_BUILD_SDL_FRONTEND))
+    include(cmake/TilefinchLibrary.cmake)
+endif()
+# The device uses the same view owner and operations as the installed SDK,
+# with the platform-configured engine and no host service registry.
+if(PSP OR PSP_BROWSER_BUILD_TESTS)
+    add_library(tilefinch_device_view STATIC embed/view.c)
+    if(NOT PSP)
+        target_sources(tilefinch_device_view PRIVATE src/youtube_device.c)
+    endif()
+    target_compile_definitions(tilefinch_device_view PRIVATE TILEFINCH_DEVICE_VIEW=1)
+    target_link_libraries(tilefinch_device_view PUBLIC tilefinch_core)
+    if(PSP)
+        set_target_properties(tilefinch_device_view PROPERTIES OUTPUT_NAME tilefinch)
+        add_library(Tilefinch::Tilefinch ALIAS tilefinch_device_view)
+        add_custom_target(libtilefinch DEPENDS tilefinch_device_view)
+    endif()
+endif()
 include(cmake/TilefinchTargets.cmake)
 include(cmake/TilefinchPspCompactLink.cmake)
+if(TARGET psp-browser-script AND NOT TILEFINCH_PSP_VALIDATION_LOG AND
+   CMAKE_VERSION VERSION_GREATER_EQUAL 3.27 AND CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+    # Obtain the real target graph and link order, including toolchain flags.
+    # GCC's depfiles supply the transitive headers of the sample frontend.
+    cmake_file_api(QUERY API_VERSION 1 CODEMODEL 2)
+    install(CODE "
+        execute_process(COMMAND \"${Python3_EXECUTABLE}\"
+            \"${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-psp-sdk.py\"
+            \"${CMAKE_CURRENT_BINARY_DIR}\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\"
+            \"${TILEFINCH_PSP_TEXT_LIMIT}\" COMMAND_ERROR_IS_FATAL ANY)"
+        COMPONENT tilefinch-device EXCLUDE_FROM_ALL)
+endif()
 include(cmake/PspSwdec.cmake)
 include(cmake/TilefinchTests.cmake)
 
 option(TILEFINCH_BUILD_CORE_EMBEDDER
     "Build the experimental headless core embedding example" OFF)
-option(TILEFINCH_BUILD_SDL_FRONTEND
-    "Build the experimental SDL3 desktop frontend" OFF)
-option(TILEFINCH_BUILD_EMBED_API
-    "Build and install the experimental host embedding API" OFF)
-if(NOT PSP AND (TILEFINCH_BUILD_EMBED_API OR TILEFINCH_BUILD_SDL_FRONTEND))
+if(TARGET tilefinch_embed)
     add_subdirectory(embed)
 endif()
 

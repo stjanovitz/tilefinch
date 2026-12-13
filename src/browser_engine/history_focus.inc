@@ -10,10 +10,8 @@ static void browser_engine_navigation_restore_history(
         || engine->navigation.history_index == work->previous_history_index) {
         return;
     }
-    const NavigationEntry *ignored = NULL;
-    (void) (work->history_forward
-        ? navigation_back(&engine->navigation, &ignored)
-        : navigation_forward(&engine->navigation, &ignored));
+    if (work->previous_history_index < engine->navigation.history_count)
+        engine->navigation.history_index = work->previous_history_index;
 }
 
 static lxb_dom_node_t *browser_engine_semantic_focus(
@@ -168,10 +166,10 @@ void browser_engine_set_basic_history_style(
 static bool browser_engine_restore_default_basic_style(
     BrowserEngine *engine, const char *url)
 {
-    char css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
-    return site_adapter_reader_css(url, SITE_ADAPTER_READER_FONT_SANS, 100u,
-                                  css, sizeof(css), adapter, sizeof(adapter))
-        && browser_engine_apply_basic_presentation(engine, css, strlen(css));
+    const BrowserReadingStyle style = {
+        .mode = BROWSER_READING_BASIC, .url = url, .font_percent = 100u
+    };
+    return browser_engine_set_reading_style(engine, &style, true);
 }
 
 /* Focus can reveal a target or run author code. Resolve scroll last.
@@ -196,7 +194,7 @@ static bool browser_engine_restore_position(
        still wins for unchanged ordering and for ordinarily restored pages. */
     if (focused && view->focus_kind == CONTROLLER_FOCUS_LINK
         && engine->navigation.page.runtime == NULL
-        && youtube_lite_route(engine->navigation.page.document_url) == YOUTUBE_LITE_ROUTE_SEARCH
+        && provider_search(engine->navigation.page.document_url)
         && browser_engine_focus_ordinal(engine) != view->focus_index) {
         size_t length = 0;
         focus = controller_focused_node(&engine->controller);
@@ -284,7 +282,7 @@ static NavigationEntry *browser_engine_owned_history_entry(BrowserEngine *engine
     if (entry->view_detached) {
         /* Do not sacrifice an old owner's reading position, Basic view
            or form to an incidental focus move on a landing page. */
-        bool saved = entry->basic_view || entry->control_count != 0
+        bool saved = entry->basic_view || entry->feed_view || entry->control_count != 0
             || entry->detached_scroll_y != 0 || entry->focus_kind != CONTROLLER_FOCUS_NONE;
         if (saved && !engine->navigation.page.basic_presentation
             && !browser_engine_live_text_draft(engine)) return NULL;
@@ -319,7 +317,7 @@ static void browser_engine_store_current_focus(BrowserEngine *engine)
     if (entry) browser_engine_capture_focus(engine, &entry->view);
 }
 
-static lxb_dom_node_t *browser_engine_history_walk_next(
+lxb_dom_node_t *browser_engine_history_walk_next(
     lxb_dom_node_t *root, lxb_dom_node_t *node)
 {
     if (node->first_child != NULL) return node->first_child;
@@ -415,6 +413,8 @@ static bool browser_engine_capture_page_view(BrowserEngine *engine)
         return engine == NULL || !browser_engine_live_text_draft(engine);
     browser_engine_capture_focus(engine, &entry->view);
     entry->basic_view = engine->navigation.page.basic_presentation;
+    entry->feed_view = engine->navigation.page.document.feed_view;
+    entry->feed_start = engine->navigation.page.feed_start;
     entry->control_count = 0u;
     /* Disclosure visibility determines all subsequent control ordinals, so
        it is recorded first: one record whose bits are the open states by
@@ -476,7 +476,7 @@ static bool browser_engine_capture_page_view(BrowserEngine *engine)
            scratch for untouched forms; refusal keeps the exact slow path. */
         if (!prepared && layout->control_count > 8 && layout->control_count <= 1024) {
             prepared = true;
-            keys = budget_malloc_category(&engine->budget, BUDGET_CATEGORY_NAVIGATION,
+            keys = budget_malloc_category(ENGINE_MEMORY(engine), BUDGET_CATEGORY_NAVIGATION,
                                           layout->control_count * sizeof(*keys));
             if (keys) for (size_t i = 0; i < layout->control_count; i++)
                 keys[i] = browser_engine_history_control_identity(&engine->navigation, i);
@@ -501,7 +501,7 @@ static bool browser_engine_capture_page_view(BrowserEngine *engine)
             memcpy(saved->value, value, value_length);
         if (value_length < sizeof(saved->value)) saved->value[value_length] = '\0';
     }
-    budget_free(&engine->budget, keys);
+    budget_free(ENGINE_MEMORY(engine), keys);
     return complete;
 }
 
@@ -639,17 +639,18 @@ static bool browser_engine_commit_same_document_action(
 }
 
 static void browser_engine_rollback_same_document_cursor(
-    BrowserEngine *engine, bool forward)
+    BrowserEngine *engine, int delta)
 {
     /* Used only when restore preflight fails before popstate/hashchange is
        dispatched. Once page script observes a history move, issuing inverse
        callbacks cannot reconstruct its state (or pruned forward entries). */
     const NavigationEntry *ignored = NULL;
-    (void) (forward ? navigation_back(&engine->navigation, &ignored)
-                    : navigation_forward(&engine->navigation, &ignored));
+    for (int i = 0; i < (delta > 0 ? delta : -delta); i++)
+        if (!(delta > 0 ? navigation_back(&engine->navigation, &ignored)
+                         : navigation_forward(&engine->navigation, &ignored))) break;
 }
 
-static lxb_dom_node_t *browser_engine_attribute_owner(
+lxb_dom_node_t *browser_engine_attribute_owner(
     lxb_dom_node_t *node, const lxb_char_t *name, size_t name_length)
 {
     /* Inline layout can associate a link region with the nested image/span

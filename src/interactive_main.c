@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include "tilefinch/app_provider.h"
 #include "tilefinch_test_faults.h"
 #include "image_svg_decode_internal.h"
 #include <stdio.h>
@@ -470,6 +471,13 @@ static void lab_report_controller(const BrowserController *controller,
            controller->structured_audio_ambiguous_rejections);
 }
 
+static bool lab_manual_images(const void *opaque, const char *url)
+{
+    (void)opaque;
+    (void)url;
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     const char *fixture = NULL;
@@ -552,7 +560,7 @@ int main(int argc, char **argv)
     bool platform_sim = false;
     bool external_resources = true;
     bool web_fonts_enabled = true;
-    bool psp_fonts = false;
+    bool psp_fonts = false, manual_images = false;
     const char *glyph_pack_path = NULL;
     const char *glyph_pack_id = NULL;
     TilefinchGlyphProvider *glyph_provider = NULL;
@@ -576,6 +584,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--fetch-scripts") == 0) fetch_scripts = true;
         else if (strcmp(argv[i], "--no-web-fonts") == 0) web_fonts_enabled = false;
         else if (strcmp(argv[i], "--psp-fonts") == 0) psp_fonts = true;
+        else if (strcmp(argv[i], "--manual-images") == 0) manual_images = true;
         else if (strcmp(argv[i], "--glyph-pack") == 0) {
             if (i + 2 >= argc) { usage(argv[0]); return 2; }
             glyph_pack_path = argv[++i];
@@ -914,10 +923,7 @@ int main(int argc, char **argv)
         bool realistic = strcmp(psp_profile, "realistic") == 0;
         if (!strict && !realistic) { usage(argv[0]); return 2; }
         if (!adaptive_resources_explicit) adaptive_resources = true;
-        BrowserDeviceProfile profile_device;
-        browser_device_profile_psp3000(&profile_device);
-        browser_config_init(&psp_profile_config, &profile_device);
-        if (!browser_config_apply_psp_memory_profile(
+        if (!browser_config_init_psp(
                 &psp_profile_config, strict ? BROWSER_PSP_MEMORY_STRICT
                                             : BROWSER_PSP_MEMORY_REALISTIC)) {
             fprintf(stderr, "PSP profile setup failed\n");
@@ -1122,8 +1128,6 @@ int main(int argc, char **argv)
         tilefinch_platform_set_services(&services);
     }
 
-    BrowserDeviceProfile device_profile;
-    browser_device_profile_psp3000(&device_profile);
     BrowserConfig *engine_config = calloc(1, sizeof(*engine_config));
     if (engine_config == NULL) {
         fprintf(stderr, "browser configuration reservation failed\n");
@@ -1137,7 +1141,7 @@ int main(int argc, char **argv)
        from it above unless a flag gave them): a field the app sets that the
        lab does not touch stays the app's. */
     if (psp_app_profile) *engine_config = psp_profile_config;
-    else browser_config_init(engine_config, &device_profile);
+    else browser_config_init(engine_config, NULL);
     engine_config->memory_limit = limit_mb * MIB;
     engine_config->history_capacity = history_capacity;
     engine_config->session_cache_limit = session_cache_limit;
@@ -1186,7 +1190,7 @@ int main(int argc, char **argv)
             ? SCRIPT_EXECUTION_PROFILE_PSP_STRICT
             : SCRIPT_EXECUTION_PROFILE_PSP_REALISTIC;
     }
-    /* The PSP app's own derivation (psp_script_main.c), so a lab run with
+    /* The PSP app's own derivation (psp_app_boot.c), so a lab run with
        the app's settings admits the same scripts. */
     if (!browser_config_apply_script_limits(
             engine_config, execution_profile, script_count,
@@ -1294,6 +1298,7 @@ int main(int argc, char **argv)
     printf("runtime-fonts mode=%s loaded-bytes=%zu\n",
            psp_fonts ? "shipping" : "desktop",
            font_set_loaded_bytes(browser_engine_fonts(engine)));
+    if (manual_images) browser_engine_set_image_policy(engine, lab_manual_images, NULL);
     browser_engine_set_heavy_page_policy(engine, heavy_policy);
     if (forced_dark && !browser_engine_set_forced_dark(engine, true)) {
         fprintf(stderr, "forced-dark setup failed\n");

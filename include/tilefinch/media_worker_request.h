@@ -7,8 +7,9 @@
 #include "tilefinch/content_security_policy.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/request_context.h"
-#include "tilefinch/session.h"
 #include "tilefinch/url.h"
+
+typedef struct TilefinchMediaAccess TilefinchMediaAccess;
 
 /*
  * Request authority for native media requests that run on the PSP transport
@@ -28,7 +29,7 @@
 #define MEDIA_WORKER_REDIRECT_LIMIT 8u
 
 typedef struct {
-    BrowserSession *session;
+    TilefinchMediaAccess *access;
     const char *document_url;
     TilefinchRequestMode mode;
     TilefinchCredentialsMode credentials;

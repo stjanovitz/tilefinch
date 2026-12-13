@@ -5,6 +5,7 @@
 #include "browser_engine_test_support.h"
 #include "../src/tilefinch_test_faults.h"
 #include "tilefinch/fetch.h"
+#include "tilefinch/browser_profile.h"
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/navigation.h"
 #include "tilefinch/resources.h"
@@ -195,12 +196,52 @@ static size_t budget_spent(const NavigationSession *nav)
     return stats->attempted - exempt;
 }
 
+int test_page_images_on_demand(void)
+{
+    BudgetReplay replay;
+    CHECK(budget_replay_open(&replay));
+    static const char html[] = "<h1>Title</h1><img width=32 height=32 src='/pic.svg'>"
+        "<div style='width:32px;height:32px;background-image:url(/bg.svg)'></div>";
+    CHECK(budget_replay_add_page(&replay, "/page", html, sizeof(html)-1));
+    CHECK(budget_replay_add(&replay, "/bg.svg", "image/svg+xml",
+                            budget_icon_svg, sizeof(budget_icon_svg)-1));
+    CHECK(budget_replay_add(&replay, "/pic.svg", "image/svg+xml",
+                            budget_icon_svg, sizeof(budget_icon_svg)-1));
+    CHECK(budget_replay_begin(&replay));
+    BrowserEngine *engine = budget_engine(8);
+    CHECK(engine);
+    Budget b;
+    budget_init(&b, 4 * MIB);
+    TilefinchSettings *profile = browser_profile_create(&b);
+    CHECK(tilefinch_settings_set_image_mode(profile, IMAGE_BUDGET_HOST "/page", PAGE_IMAGES_MANUAL));
+    browser_engine_set_image_policy(engine, tilefinch_settings_images_automatic, profile);
+    CHECK(browser_engine_load_url(engine, IMAGE_BUDGET_HOST "/page", true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    for (int i = 0; i < 30; i++) CHECK(budget_frame(engine));
+    CHECK(browser_engine_images_on_demand(engine));
+    CHECK(fetch_trace_replay_served_count() == 1 && !nav->page.images.stats.loaded);
+    uint64_t page = nav->page.instance_id;
+    CHECK(browser_engine_load_page_images(engine) && !browser_engine_images_on_demand(engine));
+    for (int i = 0; i < 40; i++) CHECK(budget_frame(engine));
+    CHECK(fetch_trace_replay_served_count() == 3 && nav->page.images.stats.loaded == 2);
+    CHECK(page == nav->page.instance_id && tilefinch_settings_image_mode(
+        profile, IMAGE_BUDGET_HOST "/page") == PAGE_IMAGES_MANUAL);
+    fetch_trace_end();
+    budget_replay_remove(&replay);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    browser_profile_destroy(profile);
+    CHECK(!b.current);
+    return 0;
+}
+
 /* Forty eager images below the fold spend the page's twelve attempts. The
    commit's queue then started a refused batch for each of the other
    twenty-eight (about ten frames each, with its retry), and while it did,
    no look at the reader's position ran: an image a timer then put on screen
    waited for all of them. Once the count is spent the queue gives way to
    the reader's position, and the image on screen is requested at once. */
+
 int test_spent_image_count_yields_to_the_reader(void)
 {
     enum { IMAGES = 40, COUNT = 12, FRAMES = 24 };

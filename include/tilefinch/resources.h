@@ -612,6 +612,7 @@ typedef struct ImageResources {
        table. Opaque origins retain their nominal URL only for resolution. */
     bool initiator_opaque;
     bool request_authority_bound;
+    bool load_requested;
 } ImageResources;
 
 /* A layout's element boxes lent to image loading (tilefinch/layout.h). */
@@ -1167,6 +1168,9 @@ bool images_priority_load_contains_node(
    it does (images_decode_worker_wait_cancelled). */
 bool images_priority_load_holds_decoder(const ImagePriorityLoadJob *job);
 void images_priority_load_destroy(ImagePriorityLoadJob *job);
+/* The page owns all published data and may already have moved. Cancel the
+   job's private work without parking or rolling back its borrowed table. */
+void images_priority_load_retire(ImagePriorityLoadJob *job);
 /* Stop the process-wide PSP JPEG worker before its owning Budget is torn
    down. Navigation cancellation itself never waits for the worker: a stale
    completion is discarded by generation on a later browser-thread pump. */

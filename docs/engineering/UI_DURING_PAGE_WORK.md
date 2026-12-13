@@ -28,6 +28,40 @@ Validation reports the first checkpoint gap, input-to-presentation latency,
 and every call of 100 ms or more that serviced no checkpoint; a queued press
 alone is not a time-to-interactive pass.
 
+### Scheduling a page paint
+
+The PSP and embedding adapter report visual changes and page visibility to
+`browser_engine_schedule_page_paint`. The engine coalesces changes into one
+request on the committed render shell. This is distinct from a pending tile
+job: the request exists before any raster work and survives a partial paint.
+A candidate navigation stops tile preparation and suspends the request.
+Cancellation or failure lets the incumbent resume; replacing the shell or
+hiding the page discards the old request. Pausing to use a menu is not
+the same as hiding the page behind a native surface.
+
+The frontend chooses the slice budget. `browser_engine_paint_scheduled_page`
+checks eligibility again and settles the request on completion, cancellation
+or error. Only the frontend owns scanout, the no-progress timeout and the
+choice to present a placeholder. A preview does not finish the scheduled job.
+
+### Background resources
+
+After memory relief and layout completion, the browser chooses one resource
+turn. A static layout repair or pending visual publication goes first.
+Otherwise the page rotates among web fonts, images and installed fonts,
+skipping empty classes. The scheduler reads readiness from the owners: it
+retains only a cursor, never a pointer to a job. At the `background-resource`
+checkpoint queued input can defer admission without spending a retry or
+moving that cursor. The image-only path after presentation does not advance
+the normal rotation. Publication can still coalesce adjacent image arrivals.
+
+A same-page replan can park a download for reuse. A retired job must instead
+release its transport and decoder without touching the borrowed image table:
+the next page may already occupy its address. Cancellation consumes a fetch
+handle in place, including an already completed result, without allocating
+a response buffer. A held fetch domain blocks new page requests but does
+not discard untried font sources or reset their deadline.
+
 ## The loading-UI supervisor
 
 The PSP app reuses its mandatory firmware callback thread as the loading-UI
@@ -53,6 +87,23 @@ thread that holds it, and each true acquire is released once.
   address bar, Find, page fields and the developer URL, a screenshot's
   capture) holds the fence for its life, so the supervisor neither draws over
   it nor reads its presses.
+
+### Page targets, actions and modals
+
+The owner resolves links, images and the current address through
+`BrowserPageTarget`. A token identifies a document and source, not a retained
+DOM object. Re-resolve the token and check the offered action before copying,
+sharing, bookmarking, downloading or opening a tab. Gallery indices and
+preview pixels are borrowed only while the page is stopped. Inspecting
+load progress and tab state uses the engine reports, not session aliases.
+
+Page dialogs, microphone confirmation and the image viewer use the same
+`PspModalScope`. It fences presentation, polls the controller, accounts for
+time away from navigation and hands held buttons back to the owner. Each
+dialog keeps its own decision logic. Image file reads and raster decoding
+poll for cancellation between chunks or rows without re-entering script.
+Only publish a complete replacement; keep the preview on interruption.
+Actions that can change the page run after the modal releases the fence.
 
 ### Data the copy borrows
 

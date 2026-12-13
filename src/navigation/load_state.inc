@@ -256,6 +256,10 @@ struct NavigationLoad {
     /* A top-level GET answered MPEG audio: the native player opens
        effective_url instead of the HTML parser reading an endless body. */
     bool media_audio;
+    bool expect_feed, automatic_feed, xml_probe, feed_view, local_feed;
+    uint16_t feed_start, feed_next;
+    unsigned char *feed_xml;
+    size_t feed_length;
     bool client_hint_retried;
     bool client_hint_retry_pending;
     bool zero_body_retry_attempted;
@@ -293,6 +297,15 @@ struct NavigationLoad {
     int incumbent_relayout_damage_right;
     int incumbent_relayout_damage_bottom;
 };
+
+void navigation_load_expect_feed(NavigationLoad *load, bool automatic, uint16_t first)
+{
+    if (load) {
+        load->expect_feed = true;
+        load->automatic_feed = automatic;
+        load->feed_start = first;
+    }
+}
 
 static bool navigation_load_reset_for_retry(NavigationLoad *load);
 static uint64_t navigation_load_enqueue_fetch_request(NavigationLoad *load);
@@ -365,10 +378,14 @@ static bool navigation_load_headers(void *opaque,
         effective);
     load->response_cookies_accepted = true;
     /* 204 and 205 tell a navigation to leave the current document in place. */
-    if (metadata->status_code == 204 || metadata->status_code == 205) {
+    if (!load->expect_feed && (metadata->status_code == 204 || metadata->status_code == 205)) {
         load->no_content = true;
         return false;
     }
+    if (load->expect_feed && (metadata->status_code != 200
+        || file_download_response_candidate(metadata)
+        || site_adapter_handles_navigation("GET", effective)
+        || media_mp3_content_type(metadata->content_type))) return false;
     if (!strcasecmp(load->method, "GET")
         && file_download_url_supported(load->requested_url)
         && file_download_url_supported(effective)
@@ -389,9 +406,10 @@ static bool navigation_load_headers(void *opaque,
     if (site_adapter_handles_navigation("GET", effective)) {
         /* This endpoint has already run through the ordinary redirect chain.
            Do not resend its single-use parameters through the provider. */
-        if (youtube_lite_signin_handoff_url(effective))
+        const char *history = site_adapter_redirect_history(effective);
+        if (history)
             snprintf(load->effective_history_url, sizeof(load->effective_history_url),
-                     "%s", "https://www.youtube.com/");
+                     "%s", history);
         load->adapter_redirect = true;
         return false;
     }
@@ -427,6 +445,9 @@ static bool navigation_load_headers(void *opaque,
         }
     }
     if (load->client_hint_retry_pending) return true;
+    load->xml_probe = load->expect_feed || (metadata->status_code == 200
+        && !strcasecmp(load->method, "GET")
+        && feed_content_type(metadata->content_type, true));
     bool accepted = navigation_stream_headers(
         load->document_stream, metadata);
     if (!accepted && load->session->last_error[0] == '\0') {
@@ -449,6 +470,16 @@ static bool navigation_load_body(void *opaque, const unsigned char *data,
         return false;
     }
     size_t needed = load->staged_body_length + length;
+    /* Ordinary XML keeps its normal streaming path and byte ceiling; hold
+       only enough to identify its root. Named feeds are always bounded. */
+    bool sniff = load->xml_probe && !load->expect_feed
+        && !feed_content_type(load->document_stream->response_content_type, false);
+    if (load->xml_probe && needed > FEED_VIEW_BYTES) {
+        if (!sniff || (load->staged_body_length
+                ? feed_xml_root(load->staged_body, load->staged_body_length)
+                : feed_xml_root(data, length))) return false;
+        load->xml_probe = false;
+    }
     size_t tail = load->staged_body_capacity - load->staged_body_offset;
     if (needed > tail && load->staged_body_offset != 0) {
         memmove(load->staged_body,
@@ -463,8 +494,10 @@ static bool navigation_load_body(void *opaque, const unsigned char *data,
         tail = load->staged_body_capacity;
     }
     if (needed > tail) {
+        size_t ceiling = load->xml_probe && load->maximum_bytes > FEED_VIEW_BYTES
+            ? FEED_VIEW_BYTES : load->maximum_bytes;
         size_t capacity = navigation_staging_capacity(
-            load->staged_body_capacity, needed, load->maximum_bytes);
+            load->staged_body_capacity, needed, ceiling);
         if (capacity == 0) return false;
         unsigned char *grown = budget_realloc(
             load->session->budget, load->staged_body, capacity);
@@ -476,6 +509,9 @@ static bool navigation_load_body(void *opaque, const unsigned char *data,
                + load->staged_body_length,
            data, length);
     load->staged_body_length = needed;
+    if (sniff && load->xml_probe && needed >= 4096
+        && needed - length < 4096 && !feed_xml_root(load->staged_body, needed))
+        load->xml_probe = false;
     load->metrics.staged_body_bytes += length;
     if (needed > load->metrics.maximum_staged_body_bytes) {
         load->metrics.maximum_staged_body_bytes = needed;
@@ -831,6 +867,9 @@ static bool navigation_load_parse_after_incumbent_retirement(
         || !navigation_load_begin_parser(load)
         || !navigation_stream_headers(
                load->document_stream, &load->response)) return false;
+    if (load->feed_view)
+        (void) document_parser_set_transport_encoding(
+            load->document_stream->parser, TILEFINCH_ENCODING_UTF8);
 
     const size_t chunk_bytes = 64u * 1024u;
     size_t offset = 0;
@@ -869,6 +908,7 @@ static bool navigation_load_parse_after_incumbent_retirement(
 static bool navigation_load_reset_for_retry(NavigationLoad *load)
 {
     load->client_hint_retry_pending = false;
+    load->xml_probe = false;
     load->response_cookies_accepted = false;
     load->staged_body_length = 0;
     load->staged_body_offset = 0;
@@ -982,25 +1022,48 @@ static bool navigation_load_retarget_client_hint_retry(NavigationLoad *load)
     return true;
 }
 
-static NavigationLoad *navigation_load_begin_common(
+static bool navigation_render_feed(NavigationLoad *load)
+{
+    NavigationPage *page = &load->session->page;
+    const unsigned char *xml = load->local_feed ? page->feed_xml : load->staged_body;
+    size_t length = load->local_feed ? page->feed_length : load->staged_body_length;
+    char *html = feed_render_page(load->session->budget, load->effective_url,
+        xml, length, (int64_t)time(NULL), load->automatic_feed,
+        load->feed_start, &load->feed_next);
+    if (!html) return false;
+    if (!load->local_feed && (load->feed_next || load->feed_start)) {
+        load->feed_xml = load->staged_body;
+        load->feed_length = length;
+    } else {
+        budget_free(load->session->budget, load->staged_body);
+    }
+    load->staged_body = (unsigned char *)html;
+    load->staged_body_length = load->staged_body_capacity = strlen(html);
+    load->feed_view = true;
+    if (!load->low_memory_replacement)
+        (void) document_parser_set_transport_encoding(
+            load->document_stream->parser, TILEFINCH_ENCODING_UTF8);
+    return true;
+}
+
+static NavigationLoad *navigation_load_begin_attempt(
     NavigationSession *session, uint64_t generation, const char *url,
     const char *method, const char *body, size_t body_length,
     const char *content_type, size_t maximum_bytes, long timeout_ms,
     int viewport_width, const FontSet *fonts,
-    const ImageResources *images, bool record_history)
+    const ImageResources *images, bool record_history, const uint16_t *local_feed,
+    bool *admission_failed)
 {
-    if (session == NULL || session->budget == NULL || generation == 0
-        || generation != session->generation || session->cancelled
-        || url == NULL || maximum_bytes == 0 || timeout_ms <= 0
-        || viewport_width <= 0 || body_length > NAVIGATION_FORM_BODY_LIMIT
-        || (body == NULL && body_length != 0)) return NULL;
     /* The compiled sheet is an optional RAM acceleration. Do not carry it
        into candidate construction when the page budget has lost its reserve;
        this is the sole pressure-eviction point and never touches persistence. */
     navigation_compiled_stylesheet_cache_reclaim_under_pressure(session);
     NavigationLoad *load = budget_calloc(
         session->budget, 1, sizeof(*load));
-    if (load == NULL) return NULL;
+    if (load == NULL) {
+        *admission_failed = true;
+        return NULL;
+    }
     load->session = session;
     load->generation = generation;
     load->started_us = navigation_now_us();
@@ -1037,7 +1100,7 @@ static NavigationLoad *navigation_load_begin_common(
         && incumbent_result->dynamic_script_bytes <= 128u * 1024u;
     /* An incumbent whose realms are already retired has no runtime left
        to drain, which is what the bound above protects. */
-    load->low_memory_replacement = low_memory_requested
+    load->low_memory_replacement = low_memory_requested && !local_feed
         && !session->replacement_preserve_incumbent
         && (!external_script_incumbent || bounded_external_script_incumbent
             || (low_memory_once && session->page.runtime == NULL));
@@ -1139,9 +1202,6 @@ static NavigationLoad *navigation_load_begin_common(
         navigation_load_destroy(load);
         return NULL;
     }
-    session->pending_navigation_referer[0] = '\0';
-    session->pending_navigation_same_origin = false;
-    session->pending_navigation_user_activated = false;
     load->request_context = (TilefinchRequestContext) {
         .target_url = load->request_url,
         .initiator_url = contextual_navigation ? load->source_url : NULL,
@@ -1164,11 +1224,35 @@ static NavigationLoad *navigation_load_begin_common(
     bool staging_ready = load->low_memory_replacement
         ? navigation_load_prepare_document_stream(load)
         : navigation_load_prepare_dom(load);
+    if (local_feed) {
+        /* Reuse the current response with its original policies. Only move
+           ownership once the replacement and its history entry are ready. */
+        NavigationPage *page = &session->page;
+        load->local_feed = true;
+        load->feed_start = *local_feed;
+        strcpy(load->effective_url, load->request_url);
+        strcpy(load->effective_history_url, load->requested_url);
+        load->response.status_code = 200;
+        load->response_taken = true;
+        if (!staging_ready || !navigation_render_feed(load)) {
+            navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
+                                      "Could not prepare this feed page");
+            navigation_load_destroy(load);
+            return NULL;
+        }
+        NavigationDocumentStream *stream = load->document_stream;
+        stream->parser->document.content_security_policy = page->document.content_security_policy;
+        snprintf(stream->referrer_policy, sizeof(stream->referrer_policy), "%s", page->referrer_policy);
+        stream->response_status = 200;
+        load->status = NAVIGATION_LOAD_PENDING;
+        return load;
+    }
     char scheduler_error[96] = {0};
     load->scheduler = fetch_scheduler_create_ex(
         session->budget, 1, maximum_bytes,
         scheduler_error, sizeof(scheduler_error));
     if (!staging_ready || load->scheduler == NULL) {
+        *admission_failed = true;
         char startup_error[160];
         snprintf(
             startup_error, sizeof(startup_error),
@@ -1218,6 +1302,47 @@ static NavigationLoad *navigation_load_begin_common(
     return load;
 }
 
+/* One generation, one initiator, at most two attempts at reserving the
+   candidate. Never replay an enqueue, a provider action or a submission.
+   Reclaim only after the unsuccessful attempt released all staging. */
+static NavigationLoad *navigation_load_begin_common(
+    NavigationSession *session, uint64_t generation, const char *url,
+    const char *method, const char *body, size_t body_length,
+    const char *content_type, size_t maximum_bytes, long timeout_ms,
+    int viewport_width, const FontSet *fonts,
+    const ImageResources *images, bool record_history, const uint16_t *local_feed)
+{
+    if (!session || !session->budget || !generation || generation != session->generation
+        || session->cancelled || !url || !maximum_bytes || timeout_ms <= 0
+        || viewport_width <= 0 || body_length > NAVIGATION_FORM_BODY_LIMIT
+        || (!body && body_length)) return NULL;
+    uint64_t replace = session->history_replace_generation;
+    bool low = session->replacement_low_memory_next;
+    bool extended = session->parser_script_stage_extended_next;
+    NavigationLoad *load = NULL;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        size_t failures = session->budget->failure_count;
+        bool refused = false;
+        load = navigation_load_begin_attempt(session, generation, url, method,
+            body, body_length, content_type, maximum_bytes, timeout_ms,
+            viewport_width, fonts, images, record_history, local_feed, &refused);
+        if (load || attempt || !refused || local_feed || body_length
+            || (method && strcmp(method, "GET")) || !session->reclaim_optional
+            || failures == session->budget->failure_count) break;
+        size_t before = budget_remaining(session->budget);
+        session->reclaim_optional(session->reclaim_optional_opaque, true);
+        if (budget_remaining(session->budget) <= before) break;
+        session->history_replace_generation = replace;
+        session->replacement_low_memory_next = low;
+        session->parser_script_stage_extended_next = extended;
+        session->last_error[0] = '\0';
+    }
+    session->pending_navigation_referer[0] = '\0';
+    session->pending_navigation_same_origin = false;
+    session->pending_navigation_user_activated = false;
+    return load;
+}
+
 void navigation_load_prepare_basic_history(NavigationLoad *load)
 {
     if (load == NULL) return;
@@ -1257,7 +1382,19 @@ NavigationLoad *navigation_load_begin_request(
     return navigation_load_begin_common(
         session, generation, url, method, body, body_length, content_type,
         maximum_bytes, timeout_ms, viewport_width, fonts, images,
-        record_history);
+        record_history, NULL);
+}
+
+NavigationLoad *navigation_load_begin_feed_page(
+    NavigationSession *session, uint64_t generation, uint16_t first,
+    size_t maximum_bytes, long timeout_ms, int viewport_width,
+    const FontSet *fonts, bool record_history)
+{
+    if (!session || !session->page.document.feed_view || !session->page.feed_xml
+        || session->page.feed_length > maximum_bytes) return NULL;
+    return navigation_load_begin_common(session, generation, session->page.document_url,
+        "GET", NULL, 0, NULL, maximum_bytes, timeout_ms, viewport_width, fonts,
+        NULL, record_history, &first);
 }
 
 NavigationLoad *navigation_load_begin_url(
@@ -1286,7 +1423,7 @@ NavigationLoadStatus navigation_load_pump(
         && !load->incumbent_retired;
     uint64_t started = navigation_now_us();
     load->metrics.pump_calls++;
-    if (!defer_candidate_parse
+    if (!defer_candidate_parse && !load->xml_probe
         && (load->staged_body_length != 0 || load->staged_stall)) {
         NavigationParserCheckpointOutcome parser_outcome =
             navigation_load_process_staged_body(load, quota);
@@ -1311,6 +1448,10 @@ NavigationLoadStatus navigation_load_pump(
         load->metrics.quota_yields++;
         return load->status;
     }
+    if (load->response_taken) {
+        load->status = NAVIGATION_LOAD_READY_TO_FINISH;
+        return load->status;
+    }
     FetchPumpMetrics pump = {0};
     tilefinch_platform_trace_step("network-pump");
     (void) fetch_scheduler_pump_bounded(
@@ -1326,7 +1467,7 @@ NavigationLoadStatus navigation_load_pump(
     if (pump.quota_yielded) load->metrics.quota_yields++;
     (void) fetch_scheduler_stream_metrics(
         load->scheduler, load->request_id, &load->metrics.stream);
-    if (!defer_candidate_parse) {
+    if (!defer_candidate_parse && !load->xml_probe) {
         NavigationParserCheckpointOutcome parser_outcome =
             navigation_load_process_staged_body(load, quota);
         if (parser_outcome == NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE) {
@@ -1344,7 +1485,7 @@ NavigationLoadStatus navigation_load_pump(
     }
     /* Completion cannot be consumed until every callback byte has crossed
        the separately-budgeted parser boundary. */
-    if (!defer_candidate_parse
+    if (!defer_candidate_parse && !load->xml_probe
         && (load->staged_body_length != 0 || load->staged_stall)) {
         return load->status;
     }
@@ -1452,6 +1593,25 @@ NavigationLoadStatus navigation_load_pump(
         navigation_load_release_staging(load);
         return load->status;
     }
+    /* Keep XML out of the executable HTML parser until the feed renderer
+       has accepted it. Staging owns both cancellation and retry cleanup. */
+    if (load->xml_probe) {
+        if (load->expect_feed || feed_content_type(load->response.content_type, false)
+            || feed_xml_root(load->staged_body, load->staged_body_length)) {
+            if (!navigation_render_feed(load)) {
+                navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
+                    "Feed unavailable or contains no readable entries");
+                navigation_load_release_staging(load);
+                return load->status;
+            }
+        }
+        /* Re-enter the ordinary quota-controlled parser on the next pump.
+           The scheduler has already handed over its response exactly once. */
+        load->xml_probe = false;
+        load->response_taken = true;
+        if (!defer_candidate_parse && (load->staged_body_length || load->staged_stall))
+            return load->status;
+    }
     load->response_taken = true;
     load->status = NAVIGATION_LOAD_READY_TO_FINISH;
     return load->status;
@@ -1558,6 +1718,7 @@ static bool navigation_load_finalize_parse(NavigationLoad *load)
         return false;
     }
     load->parser_active = false;
+    load->finalized_document.feed_view = load->feed_view;
     uint64_t elapsed = navigation_record_slice(
         session, NAVIGATION_SLICE_PARSER, started,
         load->finalized_document.node_count);
@@ -1953,6 +2114,19 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
         candidate->images == &candidate->page.images;
     /* Charge incumbent teardown to the candidate's accumulated performance
        record, then move the fully prepared page in one no-fail boundary. */
+    if (load->feed_view) {
+        candidate->page.feed_start = load->feed_start;
+        candidate->page.feed_next = load->feed_next;
+        if (load->local_feed) {
+            candidate->page.feed_xml = session->page.feed_xml;
+            candidate->page.feed_length = session->page.feed_length;
+            session->page.feed_xml = NULL;
+        } else {
+            candidate->page.feed_xml = load->feed_xml;
+            candidate->page.feed_length = load->feed_length;
+            load->feed_xml = NULL;
+        }
+    }
     navigation_compiled_stylesheet_cache_store(candidate, &session->page);
     page_destroy_value(candidate, &session->page);
     Budget *budget = session->budget;
@@ -2258,6 +2432,7 @@ void navigation_load_destroy(NavigationLoad *load)
     }
     fetch_scheduler_destroy(load->scheduler);
     fetch_result_destroy(&load->response);
+    budget_free(budget, load->feed_xml);
     budget_free(budget, load->body);
     budget_free(budget, load->staged_body);
     budget_free(budget, load);

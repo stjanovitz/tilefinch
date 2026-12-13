@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_engine.h"
+#include "tilefinch/budget.h"
+#include "tilefinch/embed.h"
 
 typedef struct {
     uint64_t frame_hash;
@@ -20,13 +21,13 @@ typedef struct {
 } PspRasterFixtureReport;
 
 bool psp_raster_fixture_run(
-    BrowserEngine *engine, PspRasterFixtureReport *report,
+    TilefinchView *view, PspRasterFixtureReport *report,
     char *error, size_t error_size);
 /* Independent, network/decoder-free validation of the native queue input. */
 bool psp_queue_shortcut_qualify(void);
 bool psp_queue_menu_profile(Budget *budget);
 bool psp_raster_fixture_rerender(
-    BrowserEngine *engine, PspRasterFixtureReport *report,
+    TilefinchView *view, PspRasterFixtureReport *report,
     char *error, size_t error_size);
 
 #endif

@@ -4,7 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/embed.h"
+#include "tilefinch/preferences.h"
 
 /* A busy frame (input, loading, a pending render) holds a due save, but
    never longer than this after the first unsaved edit. */
@@ -15,7 +16,7 @@
 #define PSP_PROFILE_STORE_MAXIMUM_RETRY_US UINT64_C(60000000)
 
 typedef struct {
-    BrowserProfile *profile;
+    TilefinchSettings *profile;
     const char *path;
     /* The latest edit, which the debounce runs from. */
     uint64_t dirty_since_us;
@@ -24,24 +25,29 @@ typedef struct {
     uint64_t first_dirty_us;
     /* What the file holds since this store's last successful save; a flush
        that would write the same bytes skips the Memory Stick. */
-    BrowserProfileFingerprint saved;
-    bool saved_known;
+    TilefinchSettingsCheckpoint checkpoint;
     /* After a failed deferred save: no retry before retry_at_us. */
     uint64_t retry_at_us;
     uint64_t retry_delay_us;
     bool dirty;
+    ReadingPosition pending_reading;
+    uint64_t reading_document;
+    int reading_scroll;
+    bool reading_moved;
 } PspProfileStore;
 
 void psp_profile_store_init(
-    PspProfileStore *store, BrowserProfile *profile, const char *path);
+    PspProfileStore *store, TilefinchSettings *profile, const char *path);
 
 void psp_profile_store_mark_dirty(
     PspProfileStore *store, uint64_t now_us);
 
-struct BrowserSession;
+void psp_profile_store_track_reading(PspProfileStore *store,
+    TilefinchView *view, int scroll_y, bool user_input, uint64_t now_us);
+
 /* Retire the saved storage preference only after data deletion succeeds. */
 bool psp_profile_store_forget_site_storage(
-    PspProfileStore *store, struct BrowserSession *session,
+    PspProfileStore *store, TilefinchView *view,
     const char *origin, uint64_t now_us);
 
 /* Saves a dirty profile now, unless it would write what the file already

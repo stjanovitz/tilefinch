@@ -224,12 +224,9 @@ void navigation_destroy_linked_video_preview(
     if (session == NULL || page == NULL) return;
     struct LinkedVideoPreviewJob *job = page->linked_video_preview;
     if (job == NULL) return;
-    if (job->request != 0) {
-        (void) fetch_scheduler_cancel(page->resource_scheduler,
-                                      job->request, "preview lookup finished");
-        (void) fetch_scheduler_discard(page->resource_scheduler, job->request);
-    }
-    images_priority_load_destroy(job->image);
+    fetch_scheduler_release_request(page->resource_scheduler, &job->request,
+                                    "preview lookup finished");
+    images_priority_load_retire(job->image);
     budget_free(session->budget, job);
     page->linked_video_preview = NULL;
 }
@@ -400,9 +397,8 @@ static bool preview_pump(NavigationSession *session,
                     page->resource_scheduler, job->request)) navigation_destroy_linked_video_preview(session, page);
             return true;
         }
-        (void) fetch_scheduler_cancel(page->resource_scheduler, job->request, "preview image found");
-        (void) fetch_scheduler_discard(page->resource_scheduler, job->request);
-        job->request = 0;
+        fetch_scheduler_release_request(page->resource_scheduler, &job->request,
+                                        "preview image found");
         ImagePriorityTarget target = {.node = job->node, .source = job->scanner.image_url,
             .kind = IMAGE_PRIORITY_KIND_LINKED_VIDEO, .display_width = job->width,
             .display_height = job->height};

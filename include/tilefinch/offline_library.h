@@ -9,7 +9,9 @@
 #include "tilefinch/document.h"
 #include "tilefinch/session.h"
 #include "tilefinch/web_app_manifest.h"
+#ifdef TILEFINCH_APP_PROVIDER
 #include "tilefinch/youtube_resolver.h"
+#endif
 
 #define OFFLINE_LIBRARY_ITEM_LIMIT 12u
 #define OFFLINE_LIBRARY_DIRECTORY_LIMIT 768u
@@ -35,7 +37,12 @@
 
 typedef enum {
     OFFLINE_ITEM_ARTICLE = 1,
-    OFFLINE_ITEM_YOUTUBE = 2,
+    /* Preserve existing media entries when opening a mixed index with
+       only the generic file transfer service enabled. */
+    OFFLINE_ITEM_VIDEO = 2,
+#ifdef TILEFINCH_APP_PROVIDER
+    OFFLINE_ITEM_YOUTUBE = OFFLINE_ITEM_VIDEO,
+#endif
     OFFLINE_ITEM_WEB_APP = 3,
     OFFLINE_ITEM_FILE = 4
 } OfflineItemType;
@@ -69,7 +76,7 @@ typedef struct {
     OfflineItemState state;
     char title[OFFLINE_LIBRARY_TITLE_LIMIT];
     char source_url[OFFLINE_LIBRARY_URL_LIMIT];
-    char video_id[YOUTUBE_VIDEO_ID_CAPACITY];
+    char video_id[32]; /* On-disk field width, independent of provider. */
     char failure_reason[OFFLINE_LIBRARY_FAILURE_LIMIT];
     uint64_t content_bytes;
     uint64_t audio_bytes;
@@ -192,13 +199,22 @@ bool offline_library_read_web_app_icon(
     const OfflineLibrary *library, uint32_t id,
     unsigned char output[OFFLINE_LIBRARY_APP_ICON_LIMIT]);
 
+#ifdef TILEFINCH_APP_PROVIDER
 bool offline_library_enqueue_youtube(
     OfflineLibrary *library, const char *watch_url, const char *title,
     uint32_t *queued_id, char *error, size_t error_size);
 bool offline_library_apply_youtube_stream(
     OfflineLibrary *library, uint32_t id, const YoutubeStream *stream);
+#endif
 bool offline_library_remove(OfflineLibrary *library, uint32_t id);
 
+#ifdef TILEFINCH_APP_PROVIDER
+/* Native Library surfaces borrow the transfer index until the queue
+   closes. Only pass HTML allocated by that index; commit consumes it. */
+struct TilefinchView;
+OfflineLibrary *offline_library_attached(struct TilefinchView *);
+bool offline_library_commit(struct TilefinchView *, const char *url,
+                            char *html, size_t length, bool record_history);
 bool offline_library_build_page(
     const OfflineLibrary *library, Budget *budget,
     char **html, size_t *length);
@@ -207,6 +223,7 @@ bool offline_library_build_file_page(const OfflineLibrary *library,
     Budget *budget, uint32_t id, char **html, size_t *length);
 bool offline_library_build_homebrew_page(Budget *budget, const char *game_directory,
     char **html, size_t *length);
+#endif
 bool offline_library_item_path(
     const OfflineLibrary *library, uint32_t id, const char *suffix,
     char *output, size_t output_size);

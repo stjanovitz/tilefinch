@@ -65,6 +65,8 @@ Lab tools with their own pages:
 
 ## Page engine
 
+- [PSP frontend ownership](../ARCHITECTURE.md#psp-frontend-ownership) and
+  [device SDK checks](../DEVELOPMENT.md#build-the-psp-frontend-against-a-local-sdk).
 - [JS_RUNTIME.md](JS_RUNTIME.md): realms, workers and frames, the task
   scheduler and page clock, page input events, platform object identity,
   DOM handles, computed-style retention, and the engine's representations.

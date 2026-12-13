@@ -4,18 +4,18 @@
 #include "psp_app_internal.h"
 
 static bool psp_app_update_trust_configured(
-    const BrowserProfile *profile, const PspBootConfig *config)
+    const TilefinchSettings *profile, const PspBootConfig *config)
 {
     return tilefinch_update_root_is_configured()
-        || (browser_profile_update_channel(profile)
+        || (tilefinch_settings_update_channel(profile)
                 == BROWSER_UPDATE_CHANNEL_DEVELOPER
             && config != NULL && config->developer_update_url[0] != '\0');
 }
 
-bool psp_app_update_check_configured(const BrowserProfile *profile,
+bool psp_app_update_check_configured(const TilefinchSettings *profile,
                                      const PspBootConfig *config)
 {
-    return browser_profile_update_check_enabled(profile)
+    return tilefinch_settings_update_check_enabled(profile)
         && psp_app_update_trust_configured(profile, config);
 }
 
@@ -102,7 +102,7 @@ void psp_app_handle_theme_catalog(
 {
     if (app == NULL || app->process == NULL || app->browser == NULL
         || frame == NULL || intent == NULL) return;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     PspUiState *ui = &app->process->presentation.ui;
 
     if (intent->theme_catalog_probe_requested) {
@@ -116,11 +116,11 @@ void psp_app_handle_theme_catalog(
         } else {
             app->browser->theme_catalog = psp_ui_theme_catalog_create(
                 app->browser->budget, directory,
-                browser_profile_chrome_theme_file(profile),
+                tilefinch_settings_chrome_theme_file(profile),
                 error, sizeof(error));
         }
         psp_ui_theme_catalog_bind(app->browser->theme_catalog);
-        BrowserChromeTheme active = browser_profile_chrome_theme(profile);
+        BrowserChromeTheme active = tilefinch_settings_chrome_theme(profile);
         size_t selected = active < BROWSER_CHROME_THEME_CUSTOM
             ? (size_t) active : 0u;
         if (active == BROWSER_CHROME_THEME_CUSTOM) {
@@ -154,15 +154,15 @@ void psp_app_handle_theme_catalog(
         if (!psp_app_apply_chrome_theme(
                 app->process, selected_theme, selected_file,
                 error, sizeof(error))) {
-            psp_ui_theme_select(browser_profile_chrome_theme(profile));
-            ui->chrome_theme = browser_profile_chrome_theme(profile);
+            psp_ui_theme_select(tilefinch_settings_chrome_theme(profile));
+            ui->chrome_theme = tilefinch_settings_chrome_theme(profile);
             psp_ui_show_status(
                 ui, error[0] == '\0' ? "THEME COULD NOT BE APPLIED" : error,
                 240);
         } else {
-            browser_profile_set_chrome_theme(profile, selected_theme);
+            tilefinch_settings_set_chrome_theme(profile, selected_theme);
             if (selected_file != NULL)
-                (void) browser_profile_set_chrome_theme_file(
+                (void) tilefinch_settings_set_chrome_theme_file(
                     profile, selected_file);
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
@@ -253,19 +253,19 @@ bool psp_app_edit_developer_update_url(
 
     bool configured = edited[0] != '\0';
     bool endpoint_was_active =
-        browser_profile_update_channel(app->browser->profile)
+        tilefinch_settings_update_channel(app->browser->profile)
             == BROWSER_UPDATE_CHANNEL_DEVELOPER;
     app->process->presentation.ui.developer_update_available = configured;
     if (!configured && endpoint_was_active) {
-        browser_profile_set_update_channel(
+        tilefinch_settings_set_update_channel(
             app->browser->profile, BROWSER_UPDATE_CHANNEL_STABLE);
         app->process->presentation.ui.update_channel = BROWSER_UPDATE_CHANNEL_STABLE;
     }
     /* Only an active Developer endpoint owns the current offer/session.
        Editing an unused URL must not discard a Stable or Beta offer. */
     if (endpoint_was_active) {
-        browser_profile_set_update_check_available_sequence(app->browser->profile, 0);
-        browser_profile_set_update_check_last_unix(app->browser->profile, 0);
+        tilefinch_settings_set_update_check_available_sequence(app->browser->profile, 0);
+        tilefinch_settings_set_update_check_last_unix(app->browser->profile, 0);
         app->process->presentation.ui.update_release_available = false;
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
@@ -388,19 +388,19 @@ static void psp_app_reload_after_setting(
     const char *reloading_status, const char *saved_status,
     const char *failed_status, const char *cancel_reason)
 {
-    char reload_url[NAVIGATION_URL_LIMIT];
+    char reload_url[TILEFINCH_URL_CAPACITY];
     snprintf(reload_url, sizeof(reload_url), "%s", app->process->presentation.ui.url);
     PspLocalRoute route = psp_local_route_classify(reload_url);
     bool local_surface = app->process->presentation.ui.base_screen == PSP_UI_SCREEN_HOME
         || route.profile_page != PSP_PROFILE_PAGE_NONE
         || route.kind == PSP_LOCAL_ROUTE_OFFLINE;
     if (cancel_reason != NULL && !local_surface
-        && browser_engine_navigation_pending(app->browser->engine)) {
-        browser_engine_cancel_navigation(
-            app->browser->engine, cancel_reason);
+        && tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) {
+        (void)tilefinch_view_stop_navigation(
+            app->browser->view, cancel_reason);
     }
     bool started = local_surface || psp_begin_page_load(
-        app->browser->engine, &app->process->presentation.ui, app->browser->profile, *engine_frame,
+        app->browser, &app->process->presentation.ui, app->browser->profile, *engine_frame,
         &app->process->text_input, reload_url, false, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS);
     if (started && !local_surface) {
         app->interactive->navigation_job_started_us =
@@ -418,7 +418,7 @@ void psp_app_scripts_off_answer(PspApp *app, PspAppFrameState *frame,
 {
     psp_scripts_off_session_answered(&app->interactive->scripts_off_session);
     if (psp_scripts_off_offer_answer(
-            app->browser->profile, app->browser->engine,
+            app->browser->profile, app->browser->view,
             &app->process->presentation.ui, accept) != PSP_SETTING_APPLIED)
         return;
     psp_profile_store_mark_dirty(
@@ -542,24 +542,23 @@ static void psp_setting_network_profile(
 static void psp_setting_page_font_percent(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     unsigned page_font_percent =
         intent->setting.value.unsigned_value;
-    char entry_buffer[NAVIGATION_URL_LIMIT];
-    const char *entry_url = psp_app_current_url(
-        app->browser->engine, entry_buffer, sizeof(entry_buffer));
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
+    const char *entry_url = tilefinch_view_current_url(
+        app->browser->view, entry_buffer, sizeof(entry_buffer));
     if (!psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             app->process->presentation.ui.reader_mode
                 || app->process->presentation.ui.basic_mode,
             entry_url,
             page_font_percent, true)) {
         unsigned fallback =
-            browser_profile_page_font_percent(profile);
+            tilefinch_settings_page_font_percent(profile);
         app->process->presentation.ui.page_font_percent = fallback;
         (void) psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             app->process->presentation.ui.reader_mode
                 || app->process->presentation.ui.basic_mode,
             entry_url,
@@ -567,7 +566,7 @@ static void psp_setting_page_font_percent(
         psp_ui_show_status(
             &app->process->presentation.ui, "WEB FONT SIZE UNAVAILABLE", 240);
     } else {
-        (void) psp_engine_views_refresh(app->views, engine);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
         frame->page_dirty = true;
         char status[48];
         snprintf(status, sizeof(status), "WEB PAGE TEXT %u%%",
@@ -576,14 +575,14 @@ static void psp_setting_page_font_percent(
         if (app->process->presentation.ui.reader_mode) {
             if (app->process->presentation.ui.remember_reader_site_scale
                 && entry_url != NULL
-                && browser_profile_record_reader_site_font_percent(
+                && tilefinch_settings_record_reader_site_font_percent(
                        profile, entry_url,
                        page_font_percent)) {
                 psp_profile_store_mark_dirty(
                     &app->browser->profile_store, frame->ui_sample_us);
             }
         } else {
-            browser_profile_set_page_font_percent(
+            tilefinch_settings_set_page_font_percent(
                 profile, page_font_percent);
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
@@ -615,16 +614,15 @@ void psp_app_page_zoom_settle(PspApp *app, PspAppFrameState *frame)
     if (!interactive->page_zoom_pending
         || frame->ui_sample_us - interactive->page_zoom_changed_us
                < PSP_PAGE_ZOOM_SETTLE_US) return;
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     PspUiState *ui = &app->process->presentation.ui;
     bool extracted = ui->reader_mode || ui->basic_mode;
     unsigned percent = ui->page_zoom_percent;
     /* A navigation in flight resolves its page at the stored zoom; the
        page it commits is checked again on a later frame. */
-    if (browser_engine_navigation_pending(engine)) {
-        (void) browser_engine_set_page_zoom(
-            engine, extracted ? VIEWPORT_PAGE_ZOOM_DEFAULT : percent);
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) {
+        (void) tilefinch_view_update_zoom(app->browser->view,
+            extracted ? VIEWPORT_PAGE_ZOOM_DEFAULT : percent, NULL);
         return;
     }
     interactive->page_zoom_pending = false;
@@ -633,11 +631,11 @@ void psp_app_page_zoom_settle(PspApp *app, PspAppFrameState *frame)
         /* Reader and Basic view lay out at 100%; leaving them applies the
            stored zoom with the page's own sheet. */
         applied = true;
-    } else if (!browser_engine_page_loaded(engine)) {
-        applied = browser_engine_set_page_zoom(
-            engine, extracted ? VIEWPORT_PAGE_ZOOM_DEFAULT : percent);
+    } else if (!tilefinch_view_has_page(app->browser->view)) {
+        applied = tilefinch_view_update_zoom(app->browser->view,
+            extracted ? VIEWPORT_PAGE_ZOOM_DEFAULT : percent, NULL);
     } else {
-        uint64_t shell = browser_engine_render_shell_serial(engine);
+        bool changed = false;
         /* A delayed apply is still potentially expensive. Keep native input
            and cancellation serviced over the immutable incumbent frame. */
         bool scope = !psp_navigation_cooperate_active();
@@ -648,8 +646,8 @@ void psp_app_page_zoom_settle(PspApp *app, PspAppFrameState *frame)
         else if (scope)
             psp_work_cooperate_begin(ui, app->views->frame,
                 true, true, false, "STOPPING PAGE UPDATE...", "page-zoom",
-                engine, NULL);
-        applied = browser_engine_apply_page_zoom(engine, percent);
+                app->browser->view, NULL);
+        applied = tilefinch_view_update_zoom(app->browser->view, percent, &changed);
         if (owner_scope) {
             uint32_t observed = 0;
             if (psp_runtime_cooperate_end(&observed))
@@ -657,14 +655,14 @@ void psp_app_page_zoom_settle(PspApp *app, PspAppFrameState *frame)
         } else if (scope)
             psp_navigation_cooperate_end_adopting_buttons(
                 "page-zoom", &interactive->previous_buttons);
-        if (applied && browser_engine_render_shell_serial(engine) != shell) {
-            (void) psp_engine_views_refresh(app->views, engine);
+        if (applied && changed) {
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
             frame->page_dirty = true;
         }
     }
     if (applied) {
-        if (browser_profile_page_zoom_percent(profile) != percent) {
-            browser_profile_set_page_zoom_percent(profile, percent);
+        if (tilefinch_settings_page_zoom_percent(profile) != percent) {
+            tilefinch_settings_set_page_zoom_percent(profile, percent);
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
         }
@@ -673,41 +671,40 @@ void psp_app_page_zoom_settle(PspApp *app, PspAppFrameState *frame)
     /* Refused (usually for memory): the transaction left the page, its
        zoom and its sheet as they were. Show the zoom it still has. */
     printf("tilefinch-page-zoom: percent=%u refused error=\"%s\"\n",
-           percent, browser_engine_last_error(engine));
-    ui->page_zoom_percent = browser_profile_page_zoom_percent(profile);
+           percent, tilefinch_view_error(app->browser->view));
+    ui->page_zoom_percent = tilefinch_settings_page_zoom_percent(profile);
     psp_ui_show_status(ui, "PAGE ZOOM UNAVAILABLE", 240);
 }
 
 static void psp_setting_reader_font(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserReaderFont requested =
         intent->setting.value.reader_font;
     BrowserReaderFont previous =
-        browser_profile_reader_font(profile);
-    browser_profile_set_reader_font(profile, requested);
+        tilefinch_settings_reader_font(profile);
+    tilefinch_settings_set_reader_font(profile, requested);
     bool applied = true;
     if (app->process->presentation.ui.reader_mode
         || app->process->presentation.ui.basic_mode) {
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         applied = psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile, true,
+            app->browser->view, &app->process->presentation.ui, profile, true,
             entry_url,
             app->process->presentation.ui.page_font_percent, true);
     }
     if (!applied) {
-        browser_profile_set_reader_font(profile, previous);
+        tilefinch_settings_set_reader_font(profile, previous);
         app->process->presentation.ui.reader_font_serif =
             previous == BROWSER_READER_FONT_SERIF;
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         (void) psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile, true,
+            app->browser->view, &app->process->presentation.ui, profile, true,
             entry_url,
             app->process->presentation.ui.page_font_percent, true);
         psp_ui_show_status(
@@ -730,16 +727,16 @@ static void psp_setting_reader_font(
 static void psp_setting_remember_reader_site_scale(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
-    browser_profile_set_remember_reader_site_scale(
+    tilefinch_settings_set_remember_reader_site_scale(
         profile, enabled);
     if (enabled && app->process->presentation.ui.reader_mode) {
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         if (entry_url != NULL) {
-            (void) browser_profile_record_reader_site_font_percent(
+            (void) tilefinch_settings_record_reader_site_font_percent(
                 profile, entry_url, app->process->presentation.ui.page_font_percent);
         }
     }
@@ -766,7 +763,7 @@ static void psp_setting_web_fonts(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     if (psp_web_font_setting_apply(
-            app->browser->profile, app->browser->engine,
+            app->browser->profile, app->browser->view,
             &app->process->presentation.ui,
             intent->setting.value.web_font_mode) == PSP_SETTING_APPLIED)
         psp_profile_store_mark_dirty(
@@ -776,13 +773,13 @@ static void psp_setting_web_fonts(
 static void psp_setting_browser_ui_scale(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     /* Owner thread, page work paused by the menu: fill the chrome cache
        at the new size before the next frame draws at it. */
     psp_presentation_preload_chrome_scale(
         intent->setting.value.unsigned_value);
     psp_report_chrome_glyph_preload();
-    browser_profile_set_ui_scale(
+    tilefinch_settings_set_ui_scale(
         profile, intent->setting.value.unsigned_value);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -791,9 +788,9 @@ static void psp_setting_browser_ui_scale(
 static void psp_setting_update_check(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
-    browser_profile_set_update_check_enabled(
+    tilefinch_settings_set_update_check_enabled(
         profile, enabled);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -814,13 +811,13 @@ static void psp_setting_update_check(
 static void psp_setting_update_channel(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserUpdateChannel channel = intent->setting.value.update_channel;
-    browser_profile_set_update_channel(profile, channel);
+    tilefinch_settings_set_update_channel(profile, channel);
     /* An offer belongs to exactly one endpoint. A channel change clears
        it rather than letting stable/beta/developer state bleed across. */
-    browser_profile_set_update_check_available_sequence(profile, 0);
-    browser_profile_set_update_check_last_unix(profile, 0);
+    tilefinch_settings_set_update_check_available_sequence(profile, 0);
+    tilefinch_settings_set_update_check_last_unix(profile, 0);
     app->process->presentation.ui.update_release_available = false;
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -842,23 +839,22 @@ static void psp_setting_update_channel(
 static void psp_setting_javascript(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const uint16_t *engine_frame = app->views->frame;
     bool enabled = intent->setting.value.boolean;
-    if (browser_engine_navigation_pending(engine))
-        browser_engine_cancel_navigation(
-            engine, "global JavaScript policy changed");
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING))
+        (void)tilefinch_view_stop_navigation(
+            app->browser->view, "global JavaScript policy changed");
     bool effective = enabled
-        && browser_profile_site_javascript_enabled(
+        && tilefinch_settings_site_javascript_enabled(
                profile, app->process->presentation.ui.url);
-    if (!browser_engine_set_javascript_enabled(engine, effective)) {
+    if (!tilefinch_view_set_javascript(app->browser->view, effective)) {
         app->process->presentation.ui.javascript_enabled =
-            browser_profile_javascript_enabled(profile);
+            tilefinch_settings_javascript_enabled(profile);
         psp_ui_show_status(
             &app->process->presentation.ui, "JAVASCRIPT SETTING UNAVAILABLE", 240);
     } else {
-        browser_profile_set_javascript_enabled(profile, enabled);
+        tilefinch_settings_set_javascript_enabled(profile, enabled);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
         psp_app_reload_after_setting(
@@ -872,12 +868,11 @@ static void psp_setting_javascript(
 static void psp_setting_site_javascript(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
     const uint16_t *engine_frame = app->views->frame;
     bool enabled = intent->setting.value.boolean;
     /* The helper cancels a pending load only for a change it applies. */
     if (psp_site_javascript_setting_apply(
-            app->browser->profile, engine, &app->process->presentation.ui,
+            app->browser->profile, app->browser->view, &app->process->presentation.ui,
             enabled) == PSP_SETTING_APPLIED) {
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
@@ -892,20 +887,18 @@ static void psp_setting_site_javascript(
 static void psp_setting_site_data_allowed(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserSession *session = app->browser->session;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const uint16_t *engine_frame = app->views->frame;
     bool allowed = intent->setting.value.boolean;
     if (!allowed && !psp_app_youtube_login_clear(app))
         psp_ui_show_status(&app->process->presentation.ui, "SAVED LOGIN COULD NOT BE REMOVED", 300);
-    browser_session_set_site_data_allowed(session, allowed);
-    browser_profile_set_site_data_allowed(profile, allowed);
+    tilefinch_view_allow_site_data(app->browser->view, allowed);
+    tilefinch_settings_set_site_data_allowed(profile, allowed);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
-    if (browser_engine_navigation_pending(engine))
-        browser_engine_cancel_navigation(
-            engine, "global site-data policy changed");
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING))
+        (void)tilefinch_view_stop_navigation(
+            app->browser->view, "global site-data policy changed");
     psp_app_reload_after_setting(
         app, &engine_frame, allowed ? "SITE DATA ALLOWED - RELOADING"
                      : "SITE DATA BLOCKED - RELOADING",
@@ -916,12 +909,10 @@ static void psp_setting_site_data_allowed(
 static void psp_setting_mixed_content_site(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserSession *session = app->browser->session;
     bool allowed = intent->setting.value.boolean;
-    bool previous = browser_session_mixed_content_site_allowed(
-        session, app->process->presentation.ui.url);
-    if (browser_session_set_mixed_content_site_allowed(
-            session, app->process->presentation.ui.url, allowed)) {
+    bool previous = tilefinch_view_site_summary(app->browser->view, app->process->presentation.ui.url, false).mixed_content;
+    if (tilefinch_view_site_option(
+            app->browser->view, app->process->presentation.ui.url, TILEFINCH_SITE_MIXED_CONTENT, allowed)) {
         psp_app_reload_for_site_security_setting(
             app, frame,
             allowed ? "HTTP ALLOWED THIS SESSION - RELOADING"
@@ -940,12 +931,11 @@ static void psp_setting_insecure_audio_site(
     PspApp *app, const PspUiIntent *intent)
 {
     PspUiState *ui = &app->process->presentation.ui;
-    BrowserSession *session = app->browser->session;
     BrowserInsecureAudioAnswer previous =
-        browser_session_insecure_audio_site(session, ui->url);
+        tilefinch_view_site_summary(app->browser->view, ui->url, false).insecure_audio;
     BrowserInsecureAudioAnswer answer =
         (BrowserInsecureAudioAnswer) intent->setting.value.unsigned_value;
-    if (browser_session_set_insecure_audio_site(session, ui->url, answer)) {
+    if (tilefinch_view_audio_policy(app->browser->view, ui->url, answer)) {
         psp_ui_show_status(
             ui, answer == BROWSER_INSECURE_AUDIO_ALLOWED
                     ? "UNENCRYPTED AUDIO ALLOWED THIS SESSION"
@@ -966,15 +956,15 @@ static void psp_setting_microphone_site(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     PspUiState *ui = &app->process->presentation.ui;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     MediaCapturePermission previous =
-        browser_profile_microphone_site(profile, ui->url);
+        tilefinch_settings_microphone_site(profile, ui->url);
     unsigned value = intent->setting.value.unsigned_value;
     MediaCapturePermission permission = value == 1u
         ? MEDIA_CAPTURE_PERMISSION_GRANTED
         : value == 2u ? MEDIA_CAPTURE_PERMISSION_DENIED
                       : MEDIA_CAPTURE_PERMISSION_PROMPT;
-    if (!browser_profile_set_microphone_site(profile, ui->url, permission)) {
+    if (!tilefinch_settings_set_microphone_site(profile, ui->url, permission)) {
         ui->microphone_site_answer = (uint8_t) previous;
         psp_ui_show_status(ui, "SITE EXCEPTION LIMIT REACHED", 240);
         return;
@@ -998,16 +988,15 @@ static void psp_setting_microphone_site(
 static void psp_setting_third_party_cookies_site(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserSession *session = app->browser->session;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool allowed = intent->setting.value.boolean;
-    bool previous = browser_profile_third_party_cookie_site_allowed(
+    bool previous = tilefinch_settings_third_party_cookie_site_allowed(
         profile, app->process->presentation.ui.url);
     bool session_changed =
-        browser_session_set_third_party_cookie_site_allowed(
-            session, app->process->presentation.ui.url, allowed);
+        tilefinch_view_site_option(
+            app->browser->view, app->process->presentation.ui.url, TILEFINCH_SITE_COOKIES, allowed);
     bool changed = session_changed
-        && browser_profile_set_third_party_cookie_site_allowed(
+        && tilefinch_settings_set_third_party_cookie_site_allowed(
             profile, app->process->presentation.ui.url, allowed);
     if (changed) {
         psp_profile_store_mark_dirty(
@@ -1020,8 +1009,8 @@ static void psp_setting_third_party_cookies_site(
                     : "3RD-PARTY COOKIES BLOCKED");
     } else {
         if (session_changed) {
-            (void) browser_session_set_third_party_cookie_site_allowed(
-                session, app->process->presentation.ui.url, previous);
+            (void) tilefinch_view_site_option(
+                app->browser->view, app->process->presentation.ui.url, TILEFINCH_SITE_COOKIES, previous);
         }
         app->process->presentation.ui.third_party_cookie_site_allowed = previous;
         psp_ui_show_status(&app->process->presentation.ui, "SITE EXCEPTION LIMIT REACHED", 240);
@@ -1031,10 +1020,10 @@ static void psp_setting_third_party_cookies_site(
 static void psp_setting_search_engine(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserSearchEngine search_engine =
         intent->setting.value.search_engine;
-    browser_profile_set_search_engine(
+    tilefinch_settings_set_search_engine(
         profile, search_engine);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -1053,7 +1042,7 @@ static void psp_setting_color_mode(
     /* The chrome has already stored the new mode in ui->color_mode. */
     psp_refresh_page_color_mode(ui);
     PspSettingResult result = psp_color_mode_setting_apply(
-        app->browser->profile, app->browser->engine, ui,
+        app->browser->profile, app->browser->view, ui,
         intent->setting.value.color_mode, previous_dark);
     frame->page_dirty = true;
     if (result == PSP_SETTING_APPLIED)
@@ -1064,15 +1053,15 @@ static void psp_setting_color_mode(
 static void psp_setting_chrome_theme(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserChromeTheme theme =
         intent->setting.value.chrome_theme;
     BrowserChromeTheme previous =
-        browser_profile_chrome_theme(profile);
+        tilefinch_settings_chrome_theme(profile);
     char theme_error[64];
     if (!psp_app_apply_chrome_theme(
             app->process, theme,
-            browser_profile_chrome_theme_file(profile),
+            tilefinch_settings_chrome_theme_file(profile),
             theme_error, sizeof(theme_error))) {
         app->process->presentation.ui.chrome_theme = (unsigned) previous;
         psp_ui_theme_select(previous);
@@ -1082,7 +1071,7 @@ static void psp_setting_chrome_theme(
             240);
         return;
     }
-    browser_profile_set_chrome_theme(profile, theme);
+    tilefinch_settings_set_chrome_theme(profile, theme);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     char status[40];
@@ -1100,9 +1089,9 @@ static void psp_setting_chrome_theme(
 static void psp_setting_glyph_language(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserGlyphLanguage language = intent->setting.value.glyph_language;
-    browser_profile_set_glyph_language(profile, language);
+    tilefinch_settings_set_glyph_language(profile, language);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     psp_ui_show_status(
@@ -1116,10 +1105,10 @@ static void psp_setting_glyph_language(
 static void psp_setting_glyph_offers_reset(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     (void) intent;
-    bool any = browser_profile_glyph_offer_declined_mask(profile) != 0;
-    browser_profile_set_glyph_offer_declined_mask(profile, 0);
+    bool any = tilefinch_settings_glyph_offer_declined_mask(profile) != 0;
+    tilefinch_settings_set_glyph_offer_declined_mask(profile, 0);
     if (any)
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
@@ -1134,27 +1123,27 @@ static void psp_setting_glyph_offers_reset(
 static void psp_setting_video_preference(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const char *status, *preresolve_reason = NULL;
     switch (intent->setting.id) {
     case PSP_UI_SETTING_VIDEO_SCALING: {
         BrowserVideoScaling scaling = intent->setting.value.video_scaling;
         /* The presenters pick this up on the next media open. */
-        browser_profile_set_video_scaling(profile, scaling);
+        tilefinch_settings_set_video_scaling(profile, scaling);
         status = scaling == BROWSER_VIDEO_SCALING_SHARP
             ? "VIDEO SCALING SHARP" : "VIDEO SCALING SMOOTH";
         break;
     }
     case PSP_UI_SETTING_YOUTUBE_QUALITY: {
         BrowserYoutubeQuality quality = intent->setting.value.youtube_quality;
-        browser_profile_set_youtube_quality(profile, quality);
+        tilefinch_settings_set_youtube_quality(profile, quality);
         status = quality == BROWSER_YOUTUBE_QUALITY_360P
             ? "YOUTUBE QUALITY 360P" : "YOUTUBE QUALITY 240P";
         break;
     }
     case PSP_UI_SETTING_VIDEO_LANGUAGE: {
         BrowserVideoLanguage language = intent->setting.value.video_language;
-        browser_profile_set_video_language(profile, language);
+        tilefinch_settings_set_video_language(profile, language);
         preresolve_reason = "video language changed";
         status = language == BROWSER_VIDEO_LANGUAGE_ORIGINAL
             ? "VIDEO LANGUAGE ORIGINAL - NEXT VIDEO"
@@ -1162,7 +1151,7 @@ static void psp_setting_video_preference(
         break;
     }
     case PSP_UI_SETTING_SUBTITLE_LANGUAGE:
-        browser_profile_set_subtitle_language(
+        tilefinch_settings_set_subtitle_language(
             profile, intent->setting.value.subtitle_language);
         preresolve_reason = "subtitle language changed";
         status = "SUBTITLE PREF SAVED - CAPTIONS OFF";
@@ -1170,7 +1159,7 @@ static void psp_setting_video_preference(
     case PSP_UI_SETTING_ALTERNATE_LANGUAGE: {
         BrowserAlternateLanguage language =
             intent->setting.value.alternate_language;
-        browser_profile_set_alternate_language(profile, language);
+        tilefinch_settings_set_alternate_language(profile, language);
         preresolve_reason = "alternate language changed";
         status = language == BROWSER_ALTERNATE_LANGUAGE_NONE
             ? "ALTERNATE LANGUAGE OFF"
@@ -1179,10 +1168,10 @@ static void psp_setting_video_preference(
     }
     case PSP_UI_SETTING_SUBTITLE_SIZE: {
         BrowserSubtitleSize size = intent->setting.value.subtitle_size;
-        browser_profile_set_subtitle_size(profile, size);
+        tilefinch_settings_set_subtitle_size(profile, size);
         psp_ui_media_set_subtitle_style(
             &app->browser->media.ui, size,
-            browser_profile_subtitle_background(profile));
+            tilefinch_settings_subtitle_background(profile));
         status = size == BROWSER_SUBTITLE_SIZE_SMALL
             ? "SUBTITLES SMALL" : "SUBTITLES STANDARD";
         break;
@@ -1190,10 +1179,10 @@ static void psp_setting_video_preference(
     case PSP_UI_SETTING_SUBTITLE_BACKGROUND: {
         BrowserSubtitleBackground background =
             intent->setting.value.subtitle_background;
-        browser_profile_set_subtitle_background(profile, background);
+        tilefinch_settings_set_subtitle_background(profile, background);
         psp_ui_media_set_subtitle_style(
             &app->browser->media.ui,
-            browser_profile_subtitle_size(profile), background);
+            tilefinch_settings_subtitle_size(profile), background);
         status = background == BROWSER_SUBTITLE_BACKGROUND_SHADOW
             ? "SUBTITLE BACKGROUND SHADOW" : "SUBTITLE BACKGROUND BOX";
         break;
@@ -1212,10 +1201,10 @@ static void psp_setting_video_preference(
 static void psp_setting_playback_positions(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool clear = intent->setting.id == PSP_UI_SETTING_CLEAR_PLAYBACK_POSITIONS;
-    if (clear) browser_profile_clear_playback_positions(profile);
-    else browser_profile_set_save_playback_positions(
+    if (clear) tilefinch_settings_clear_playback_positions(profile);
+    else tilefinch_settings_set_save_playback_positions(
         profile, intent->setting.value.boolean);
     /* No stale in-memory dirty flag should resurrect a cleared record.
        Continued playback may record a new position only when opted in. */
@@ -1232,41 +1221,35 @@ static void psp_setting_playback_positions(
 static void psp_setting_content_blocker_mode(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const char *content_blocker_path = app->process->storage.content_blocker;
     ContentBlockerMode requested =
         intent->setting.value.content_blocker_mode;
     ContentBlockerMode previous =
-        browser_profile_content_blocker_mode(profile);
-    if (!browser_engine_content_blocker_configure(
-            engine, requested, content_blocker_path)) {
+        tilefinch_settings_content_blocker_mode(profile);
+    if (!tilefinch_view_set_blocker(app->browser->view, requested, content_blocker_path)) {
         ContentBlockerMetrics retained = {0};
         app->process->presentation.ui.content_blocker_mode = (uint8_t)
-            (browser_engine_content_blocker_metrics(
-                 engine, &retained)
+            (tilefinch_view_blocker_stats(app->browser->view, &retained)
                 ? retained.mode : previous);
         app->process->presentation.ui.content_blocker_site_allowed =
             app->process->presentation.ui.content_blocker_mode != CONTENT_BLOCKER_OFF
             && retained.allowed_site_count
-                   == browser_profile_content_blocker_allowed_site_count(
+                   == tilefinch_settings_content_blocker_allowed_site_count(
                           profile)
-            && browser_profile_content_blocker_site_allowed(
+            && tilefinch_settings_content_blocker_site_allowed(
                    profile, app->process->presentation.ui.url);
         psp_ui_show_status(
             &app->process->presentation.ui, "CUSTOM LIST NOT AVAILABLE", 240);
     } else {
-        browser_profile_set_content_blocker_mode(
-            profile, requested);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
         app->process->presentation.ui.content_blocker_site_allowed =
             requested != CONTENT_BLOCKER_OFF
-            && browser_profile_content_blocker_site_allowed(
+            && tilefinch_settings_content_blocker_site_allowed(
                    profile, app->process->presentation.ui.url);
         ContentBlockerMetrics blocker_metrics = {0};
-        (void) browser_engine_content_blocker_metrics(
-            engine, &blocker_metrics);
+        (void) tilefinch_view_blocker_stats(app->browser->view, &blocker_metrics);
         printf(
             "tilefinch-content-blocker: mode=%u rules=%zu "
             "allow-rules=%zu ignored=%zu retained=%zu\n",
@@ -1290,16 +1273,16 @@ static void psp_setting_content_blocker_mode(
                                    ? "CONTENT BLOCKER: OFF"
                                    : "CONTENT BLOCKER: BASIC", 180);
         }
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            app->browser->engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         (void) psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             app->process->presentation.ui.reader_mode
                 || app->process->presentation.ui.basic_mode,
             entry_url == NULL ? app->process->presentation.ui.url : entry_url,
             app->process->presentation.ui.page_font_percent, true);
-        (void) psp_engine_views_refresh(app->views, engine);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
         frame->page_dirty = true;
     }
 }
@@ -1310,10 +1293,11 @@ static void psp_setting_content_blocker_paywall_scripts(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     bool blocked = intent->setting.value.boolean;
-    browser_profile_set_content_blocker_paywall_scripts(
-        app->browser->profile, blocked);
-    (void) browser_engine_content_blocker_set_paywall_scripts(
-        app->browser->engine, blocked);
+    if (!tilefinch_view_set_paywall_scripts(app->browser->view, blocked)) {
+        app->process->presentation.ui.content_blocker_paywall_scripts =
+            tilefinch_settings_content_blocker_paywall_scripts(app->browser->profile);
+        return;
+    }
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     psp_ui_show_status(&app->process->presentation.ui,
@@ -1324,28 +1308,27 @@ static void psp_setting_content_blocker_paywall_scripts(
 static void psp_setting_content_blocker_cosmetic_hiding(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
     bool previous =
-        browser_profile_content_blocker_cosmetic_hiding(profile);
-    browser_profile_set_content_blocker_cosmetic_hiding(
+        tilefinch_settings_content_blocker_cosmetic_hiding(profile);
+    tilefinch_settings_set_content_blocker_cosmetic_hiding(
         profile, enabled);
-    char entry_buffer[NAVIGATION_URL_LIMIT];
-    const char *entry_url = psp_app_current_url(
-        app->browser->engine, entry_buffer, sizeof(entry_buffer));
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
+    const char *entry_url = tilefinch_view_current_url(
+        app->browser->view, entry_buffer, sizeof(entry_buffer));
     bool applied = psp_set_presentation_css(
-        engine, &app->process->presentation.ui, profile,
+        app->browser->view, &app->process->presentation.ui, profile,
         app->process->presentation.ui.reader_mode
             || app->process->presentation.ui.basic_mode,
         entry_url == NULL ? app->process->presentation.ui.url : entry_url,
         app->process->presentation.ui.page_font_percent, true);
     if (!applied) {
-        browser_profile_set_content_blocker_cosmetic_hiding(
+        tilefinch_settings_set_content_blocker_cosmetic_hiding(
             profile, previous);
         app->process->presentation.ui.content_blocker_cosmetic_hiding = previous;
         (void) psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             app->process->presentation.ui.reader_mode
                 || app->process->presentation.ui.basic_mode,
             entry_url == NULL ? app->process->presentation.ui.url : entry_url,
@@ -1354,7 +1337,7 @@ static void psp_setting_content_blocker_cosmetic_hiding(
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
     }
-    (void) psp_engine_views_refresh(app->views, engine);
+    (void) psp_engine_views_refresh(app->views, app->browser->view);
     frame->page_dirty = true;
     psp_ui_show_status(
         &app->process->presentation.ui,
@@ -1367,23 +1350,20 @@ static void psp_setting_content_blocker_cosmetic_hiding(
 static void psp_setting_content_blocker_site_allowed(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool desired = intent->setting.value.boolean;
     bool previous =
-        browser_profile_content_blocker_site_allowed(
+        tilefinch_settings_content_blocker_site_allowed(
             profile, app->process->presentation.ui.url);
     bool changed =
-        browser_profile_set_content_blocker_site_allowed(
+        tilefinch_settings_set_content_blocker_site_allowed(
             profile, app->process->presentation.ui.url, desired);
     if (changed)
-        changed = psp_content_blocker_apply_allowed_sites(
-            engine, profile);
+        changed = tilefinch_view_sync_blocker_exceptions(app->browser->view);
     if (!changed) {
-        (void) browser_profile_set_content_blocker_site_allowed(
+        (void) tilefinch_settings_set_content_blocker_site_allowed(
             profile, app->process->presentation.ui.url, previous);
-        (void) psp_content_blocker_apply_allowed_sites(
-            engine, profile);
+        (void) tilefinch_view_sync_blocker_exceptions(app->browser->view);
         app->process->presentation.ui.content_blocker_site_allowed = previous;
         psp_ui_show_status(
             &app->process->presentation.ui, "SITE ALLOWLIST IS FULL", 240);
@@ -1402,29 +1382,28 @@ static void psp_setting_content_blocker_site_allowed(
 static void psp_setting_cookie_banner_hidden(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool hidden = intent->setting.value.boolean;
-    bool previous = browser_profile_cookie_banner_hidden(
+    bool previous = tilefinch_settings_cookie_banner_hidden(
         profile, app->process->presentation.ui.url);
-    bool changed = browser_profile_set_cookie_banner_hidden(
+    bool changed = tilefinch_settings_set_cookie_banner_hidden(
         profile, app->process->presentation.ui.url, hidden);
-    char entry_buffer[NAVIGATION_URL_LIMIT];
-    const char *entry_url = psp_app_current_url(
-        app->browser->engine, entry_buffer, sizeof(entry_buffer));
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
+    const char *entry_url = tilefinch_view_current_url(
+        app->browser->view, entry_buffer, sizeof(entry_buffer));
     const char *url = entry_url == NULL
         ? app->process->presentation.ui.url : entry_url;
     bool applied = changed && psp_set_presentation_css(
-        engine, &app->process->presentation.ui, profile,
+        app->browser->view, &app->process->presentation.ui, profile,
         app->process->presentation.ui.reader_mode
             || app->process->presentation.ui.basic_mode, url,
         app->process->presentation.ui.page_font_percent, true);
     if (!applied) {
-        (void) browser_profile_set_cookie_banner_hidden(
+        (void) tilefinch_settings_set_cookie_banner_hidden(
             profile, app->process->presentation.ui.url, previous);
         app->process->presentation.ui.cookie_banner_hidden = previous;
         (void) psp_set_presentation_css(
-            engine, &app->process->presentation.ui, profile,
+            app->browser->view, &app->process->presentation.ui, profile,
             app->process->presentation.ui.reader_mode
                 || app->process->presentation.ui.basic_mode, url,
             app->process->presentation.ui.page_font_percent, true);
@@ -1432,7 +1411,7 @@ static void psp_setting_cookie_banner_hidden(
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
     }
-    (void) psp_engine_views_refresh(app->views, engine);
+    (void) psp_engine_views_refresh(app->views, app->browser->view);
     frame->page_dirty = true;
     psp_ui_show_status(
         &app->process->presentation.ui,
@@ -1445,32 +1424,27 @@ static void psp_setting_cookie_banner_hidden(
 static void psp_setting_restore_last_page(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const char *recovery_path = app->process->storage.recovery;
     const char *tab_session_path = app->process->storage.tab_session;
     bool restore = intent->setting.value.boolean;
-    browser_profile_set_restore_last_page(
+    tilefinch_settings_set_restore_last_page(
         profile, restore);
     if (restore) {
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
-        const BrowserEngine *engine = app->browser->engine;
-        bool saved = browser_recovery_record_current(
-            profile, recovery_path, engine);
-        if (saved)
-            browser_recovery_observe(&app->interactive->recovery, engine,
-                                     psp_time_us(NULL));
+        bool saved = tilefinch_view_checkpoint_recovery(
+            app->browser->view, recovery_path, psp_time_us(NULL));
         psp_ui_show_status(
             &app->process->presentation.ui, saved ? "LAST PAGE RESTORE ON"
                        : "RESTORE ON - SAVES NEXT PAGE",
             180);
     } else {
-        bool recovery_cleared = browser_recovery_clear(recovery_path);
-        bool tabs_cleared = browser_tabs_clear_session(
-            app->browser->tabs, tab_session_path);
+        bool recovery_cleared = tilefinch_view_clear_recovery(app->browser->view, recovery_path);
+        bool tabs_cleared = tilefinch_view_clear_tab_session(
+            app->browser->view, tab_session_path);
         bool setting_saved = psp_profile_store_commit_edit(
             &app->browser->profile_store, frame->ui_sample_us);
-        app->interactive->recovery = (BrowserRecoveryTracker){0};
         psp_ui_show_status(
             &app->process->presentation.ui,
             !recovery_cleared || !tabs_cleared
@@ -1484,34 +1458,21 @@ static void psp_setting_restore_last_page(
 static void psp_setting_tab_hibernation(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
+    TilefinchSettings *profile = app->browser->profile;
     const char *tab_hibernation_path = app->process->storage.tab_hibernation;
     bool enabled = intent->setting.value.boolean;
-    bool applied = true;
-    if (!enabled && tabs != NULL) {
-        for (size_t index = 0;
-             index < browser_tabs_count(tabs); index++) {
-            if (browser_tabs_hibernated(tabs, index)
-                && !browser_tabs_rehydrate(
-                       tabs, index,
-                       tab_hibernation_path)) {
-                applied = false;
-                break;
-            }
-        }
-    }
+    bool applied = enabled || tilefinch_view_wake_tabs(app->browser->view, tab_hibernation_path);
     if (!applied) {
         app->process->presentation.ui.tab_hibernation_enabled = true;
         psp_ui_show_status(
             &app->process->presentation.ui, "TAB NEEDS MEMORY BEFORE DISABLING", 240);
     } else {
-        browser_profile_set_tab_hibernation_enabled(
+        tilefinch_settings_set_tab_hibernation_enabled(
             profile, enabled);
         if (!enabled) (void) remove(tab_hibernation_path);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
-        psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
+        psp_tabs_sync_ui(&app->process->presentation.ui, app->browser->view, &app->process->presentation.tab_view);
         psp_ui_show_status(
             &app->process->presentation.ui,
             enabled ? "TAB HIBERNATION ON"
@@ -1523,20 +1484,20 @@ static void psp_setting_tab_hibernation(
 static void psp_setting_experimental_voice(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
     bool applied = psp_text_input_set_voice_enabled(
         &app->process->text_input, enabled);
     if (!applied && enabled) {
         app->process->presentation.ui.experimental_voice_input = false;
-        browser_profile_set_experimental_voice_input(
+        tilefinch_settings_set_experimental_voice_input(
             profile, false);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
         psp_ui_show_status(
             &app->process->presentation.ui, "VOICE MEMORY IS NOT AVAILABLE", 180);
     } else {
-        browser_profile_set_experimental_voice_input(
+        tilefinch_settings_set_experimental_voice_input(
             profile, enabled);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
@@ -1551,9 +1512,9 @@ static void psp_setting_experimental_voice(
 static void psp_setting_adaptive_voice_memory(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool adaptive = intent->setting.value.boolean;
-    browser_profile_set_adaptive_voice_memory(
+    tilefinch_settings_set_adaptive_voice_memory(
         profile, adaptive);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -1569,10 +1530,10 @@ static void psp_setting_adaptive_voice_memory(
 static void psp_setting_text_entry_mode(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserTextEntryMode mode =
         intent->setting.value.text_entry_mode;
-    browser_profile_set_text_entry_mode(profile, mode);
+    tilefinch_settings_set_text_entry_mode(profile, mode);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     psp_text_input_set_danzeff_enabled(
@@ -1587,10 +1548,10 @@ static void psp_setting_text_entry_mode(
 static void psp_setting_gamepad_face_mapping(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     TilefinchGamepadFaceMapping mapping =
         intent->setting.value.gamepad_face_mapping;
-    browser_profile_set_gamepad_face_mapping(profile, mapping);
+    tilefinch_settings_set_gamepad_face_mapping(profile, mapping);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     psp_ui_show_status(
@@ -1604,31 +1565,31 @@ static void psp_setting_gamepad_face_mapping(
 static void psp_setting_persistent_cache_mb(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const char *persistent_cache_path = app->process->storage.persistent_cache;
     unsigned persistent_cache_mb =
         intent->setting.value.unsigned_value;
     unsigned previous_cache_mb =
-        browser_profile_persistent_cache_mb(profile);
-    BrowserSessionPersistenceStatus remove_status =
-        BROWSER_SESSION_PERSISTENCE_OK;
+        tilefinch_settings_persistent_cache_mb(profile);
+    bool removed = true;
     if (persistent_cache_mb == 0
         && app->process->persistent_site_data_available) {
-        remove_status = browser_session_persistence_remove(
+        psp_site_data_restore_cancel_mask(
+            &app->interactive->site_data_restore, TILEFINCH_SNAPSHOT_CACHE);
+        removed = tilefinch_view_remove_snapshot(app->browser->view,
             persistent_cache_path);
     }
-    browser_profile_set_persistent_cache_mb(
+    tilefinch_settings_set_persistent_cache_mb(
         profile, persistent_cache_mb);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
-    if (remove_status != BROWSER_SESSION_PERSISTENCE_OK
+    if (!removed
         || !psp_profile_store_flush(&app->browser->profile_store)) {
-        browser_profile_set_persistent_cache_mb(
+        tilefinch_settings_set_persistent_cache_mb(
             profile, previous_cache_mb);
         app->process->presentation.ui.persistent_cache_mb = previous_cache_mb;
         psp_ui_show_status(
-            &app->process->presentation.ui, remove_status
-                     != BROWSER_SESSION_PERSISTENCE_OK
+            &app->process->presentation.ui, !removed
                  ? "CACHE FILE COULD NOT BE REMOVED"
                  : "CACHE SETTING NOT SAVED",
             240);
@@ -1647,14 +1608,12 @@ static void psp_setting_persistent_cache_mb(
 static void psp_setting_live_cache_kib(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserSession *session = app->browser->session;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     unsigned live_cache_kib =
         intent->setting.value.unsigned_value;
     size_t new_limit = (size_t) live_cache_kib * KIB;
-    if (browser_session_cache_set_maximum_bytes(
-            session, new_limit)) {
-        browser_profile_set_live_cache_kib(
+    if (tilefinch_view_cache_limit(app->browser->view, new_limit)) {
+        tilefinch_settings_set_live_cache_kib(
             profile, live_cache_kib);
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
@@ -1673,7 +1632,7 @@ static void psp_setting_live_cache_kib(
         psp_ui_show_status(&app->process->presentation.ui, status, 180);
     } else {
         app->process->presentation.ui.live_cache_kib =
-            browser_profile_live_cache_kib(profile);
+            tilefinch_settings_live_cache_kib(profile);
         psp_ui_show_status(
             &app->process->presentation.ui, "MEMORY CACHE SIZE UNAVAILABLE", 240);
     }
@@ -1682,30 +1641,30 @@ static void psp_setting_live_cache_kib(
 static void psp_setting_persist_local_storage(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     const char *local_storage_path = app->process->storage.local_storage;
     bool persist = intent->setting.value.boolean;
     bool previous =
-        browser_profile_persist_local_storage(profile);
-    BrowserSessionPersistenceStatus remove_status =
-        BROWSER_SESSION_PERSISTENCE_OK;
+        tilefinch_settings_persist_local_storage(profile);
+    bool removed = true;
     if (!persist
         && app->process->persistent_site_data_available) {
-        remove_status = browser_session_persistence_remove(
+        psp_site_data_restore_cancel_mask(
+            &app->interactive->site_data_restore, TILEFINCH_SNAPSHOT_LOCAL);
+        removed = tilefinch_view_remove_snapshot(app->browser->view,
             local_storage_path);
     }
-    browser_profile_set_persist_local_storage(
+    tilefinch_settings_set_persist_local_storage(
         profile, persist);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
-    if (remove_status != BROWSER_SESSION_PERSISTENCE_OK
+    if (!removed
         || !psp_profile_store_flush(&app->browser->profile_store)) {
-        browser_profile_set_persist_local_storage(
+        tilefinch_settings_set_persist_local_storage(
             profile, previous);
         app->process->presentation.ui.persist_local_storage = previous;
         psp_ui_show_status(
-            &app->process->presentation.ui, remove_status
-                     != BROWSER_SESSION_PERSISTENCE_OK
+            &app->process->presentation.ui, !removed
                  ? "LOCAL FILE COULD NOT BE REMOVED"
                  : "LOCAL SETTING NOT SAVED",
             240);
@@ -1721,15 +1680,15 @@ static void psp_setting_persist_local_storage(
 static void psp_setting_tls_session_persistence(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
     bool previous =
-        browser_profile_tls_session_persistence(profile);
-    browser_profile_set_tls_session_persistence(profile, enabled);
+        tilefinch_settings_tls_session_persistence(profile);
+    tilefinch_settings_set_tls_session_persistence(profile, enabled);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
     if (!psp_profile_store_flush(&app->browser->profile_store)) {
-        browser_profile_set_tls_session_persistence(profile, previous);
+        tilefinch_settings_set_tls_session_persistence(profile, previous);
         app->process->presentation.ui.tls_session_persistence = previous;
         psp_ui_show_status(
             &app->process->presentation.ui,
@@ -1749,9 +1708,9 @@ static void psp_setting_tls_session_persistence(
 static void psp_setting_save_diagnostic_reports(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
-    browser_profile_set_save_diagnostic_reports(profile, enabled);
+    tilefinch_settings_set_save_diagnostic_reports(profile, enabled);
     bool storage_ok = psp_failure_report_configure(enabled, !enabled);
     psp_profile_store_mark_dirty(
         &app->browser->profile_store, frame->ui_sample_us);
@@ -1766,9 +1725,9 @@ static void psp_setting_save_diagnostic_reports(
 static void psp_setting_wifi_diagnostics(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     bool enabled = intent->setting.value.boolean;
-    browser_profile_set_wifi_diagnostics(profile, enabled);
+    tilefinch_settings_set_wifi_diagnostics(profile, enabled);
     psp_network_diagnostics_enable(enabled);
     if (!enabled) psp_wifi_diagnostic_clear();
     psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
@@ -1780,10 +1739,9 @@ static void psp_setting_wifi_diagnostics(
 static void psp_setting_youtube_signin_diagnostics(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
-    BrowserEngine *engine = app->browser->engine;
     (void) frame;
     bool enabled = intent->setting.value.boolean;
-    browser_engine_set_youtube_signin_diagnostics(engine, enabled);
+    tilefinch_view_login_diagnostics(app->browser->view, enabled);
     psp_ui_set_diagnostic_qr(&app->process->presentation.ui, NULL);
     tilefinch_diagnostic_qr_destroy(app->process->diagnostic_qr);
     app->process->diagnostic_qr = NULL;
@@ -1805,7 +1763,7 @@ static void psp_setting_bool(
     const PspBoolSetting *setting)
 {
     if (psp_bool_setting_apply(
-            setting, app->browser->profile, app->browser->engine,
+            setting, app->browser->profile, app->browser->view,
             &app->process->presentation.ui,
             intent->setting.value.boolean) == PSP_SETTING_APPLIED)
         psp_profile_store_mark_dirty(
@@ -1840,6 +1798,40 @@ void psp_app_apply_setting(
     case PSP_UI_SETTING_REMEMBER_READER_SITE_SCALE:
         psp_setting_remember_reader_site_scale(app, frame, intent);
         break;
+    case PSP_UI_SETTING_READING:
+        tilefinch_settings_set_reading_enabled(app->browser->profile, intent->setting.value.boolean);
+        app->process->presentation.ui.reading_enabled = intent->setting.value.boolean;
+        psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
+        break;
+    case PSP_UI_SETTING_SITE_IMAGE_MODE:
+    case PSP_UI_SETTING_IMAGE_MODE: {
+        TilefinchSettings *profile = app->browser->profile;
+        PspUiState *ui = &app->process->presentation.ui;
+        const char *url = intent->setting.id == PSP_UI_SETTING_SITE_IMAGE_MODE ? ui->url : NULL;
+        bool withheld = tilefinch_view_images_deferred(app->browser->view);
+        if (tilefinch_settings_set_image_mode(profile, url,
+                (PageImageMode)intent->setting.value.unsigned_value)) {
+            psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
+            if (withheld && !tilefinch_view_images_deferred(app->browser->view))
+                (void)tilefinch_view_load_images(app->browser->view);
+        } else psp_ui_show_status(ui, "SITE LIST FULL", 180);
+        ui->image_mode = tilefinch_settings_image_mode(profile, NULL);
+        ui->image_site = tilefinch_settings_image_override(profile, ui->url);
+        break;
+    }
+    case PSP_UI_SETTING_SITE_FEED_VIEW:
+    case PSP_UI_SETTING_FEED_VIEW: {
+        TilefinchSettings *profile = app->browser->profile;
+        PspUiState *ui = &app->process->presentation.ui;
+        const char *url = intent->setting.id == PSP_UI_SETTING_SITE_FEED_VIEW ? ui->url : NULL;
+        if (tilefinch_settings_set_feed_mode(profile, url,
+                (FeedMode)intent->setting.value.unsigned_value))
+            psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
+        else psp_ui_show_status(ui, "SITE LIST FULL", 180);
+        ui->feed_mode = (unsigned)tilefinch_settings_feed_mode(profile, NULL);
+        ui->feed_site = (unsigned)tilefinch_settings_feed_override(profile, ui->url);
+        break;
+    }
     case PSP_UI_SETTING_BASIC_FALLBACK:
         psp_setting_basic_fallback(app, frame, intent);
         break;
@@ -1847,15 +1839,15 @@ void psp_app_apply_setting(
         psp_setting_web_fonts(app, frame, intent);
         break;
     case PSP_UI_SETTING_SCREEN_TIMEOUT: {
-        BrowserProfile *profile = app->browser->profile;
+        TilefinchSettings *profile = app->browser->profile;
         unsigned mode = intent->setting.value.unsigned_value;
         if (mode < BROWSER_SCREEN_TIMEOUT_MODE_COUNT
-            && browser_profile_set_screen_timeout(
+            && tilefinch_settings_set_screen_timeout(
                 profile, (BrowserScreenTimeoutMode) mode))
             psp_profile_store_mark_dirty(
                 &app->browser->profile_store, frame->ui_sample_us);
         app->process->presentation.ui.screen_timeout_mode =
-            (unsigned) browser_profile_screen_timeout(profile);
+            (unsigned) tilefinch_settings_screen_timeout(profile);
         break;
     }
     case PSP_UI_SETTING_BROWSER_UI_SCALE:
@@ -1887,6 +1879,13 @@ void psp_app_apply_setting(
         break;
     case PSP_UI_SETTING_THIRD_PARTY_COOKIES_SITE:
         psp_setting_third_party_cookies_site(app, frame, intent);
+        break;
+    case PSP_UI_SETTING_QUICK_LEFT:
+    case PSP_UI_SETTING_QUICK_RIGHT:
+        tilefinch_settings_set_quick_search(app->browser->profile,
+            intent->setting.id == PSP_UI_SETTING_QUICK_RIGHT,
+            (BrowserQuickSearch)intent->setting.value.unsigned_value);
+        psp_profile_store_mark_dirty(&app->browser->profile_store, frame->ui_sample_us);
         break;
     case PSP_UI_SETTING_SEARCH_ENGINE:
         psp_setting_search_engine(app, frame, intent);

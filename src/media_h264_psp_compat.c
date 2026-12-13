@@ -790,7 +790,7 @@ MediaH264PspCompatResult media_h264_psp_compat_transform(
             size_t old_length = nal_length;
             /* The header can grow or shrink. Supporting a following NAL
                would require moving the complete untrusted tail and repairing
-               this loop's cursor. Current admitted YouTube streams put their
+               this loop's cursor. Currently admitted streams put their
                recovery slice last; reject other shapes instead of partially
                rewriting them. */
             if (nal_at + old_length != *sample_length)

@@ -1941,14 +1941,34 @@ static int test_deferred_script_navigation_on_clock(void)
     CHECK(entry != NULL
         && strcmp(entry->url, "https://recover.test/start") == 0
         && navigation->page.loaded);
-    CHECK(browser_engine_take_script_navigation(
-        engine, url, sizeof(url), &record_history)
-        && strcmp(url, "https://recover.test/again") == 0
-        && !record_history
+    BrowserDeferredNavigation next;
+    navigation->page.refresh.offer_notice = true;
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_URL
+        && strcmp(next.destination.url, "https://recover.test/again") == 0
+        && !next.destination.record_history
         && strcmp(navigation->pending_navigation_referer,
                   "https://recover.test/start") == 0);
-    CHECK(!browser_engine_take_script_navigation(
-        engine, url, sizeof(url), &record_history));
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_REFRESH_OFFERED);
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_NONE);
+
+    static const char form[] =
+        "<form id=f method=post action='/send'><input name=q value=one></form>"
+        "<script>setTimeout(function(){document.getElementById('f').submit();"
+        "location.href='/after'},0)</script>";
+    CHECK(browser_engine_commit_html(engine, "https://recover.test/start",
+        form, sizeof(form) - 1u, true));
+    for (unsigned tick = 0; tick < 4; tick++)
+        (void) browser_engine_advance_runtime(engine, 16u, 4u, NULL);
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_FORM
+        && next.form.type == CONTROLLER_ACTION_FORM_SUBMIT
+        && strcmp(next.form.url, "https://recover.test/send") == 0
+        && strcmp(controller_action_body(&next.form), "q=one") == 0);
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_URL
+        && next.destination.record_history
+        && strcmp(next.destination.url, "https://recover.test/after") == 0);
+    navigation->page.refresh.stop_notice = true;
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_REFRESH_STOPPED);
+    CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_NONE);
     browser_engine_destroy(engine);
     return 0;
 }

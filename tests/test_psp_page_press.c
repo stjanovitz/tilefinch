@@ -2,7 +2,9 @@
    the PSP frontend compiles; only psp_app_activate_page below stands in for
    the frontend's (test_psp_sdk_contracts.py checks what the real one hands
    over). The engine, its refusal and the status bar state are the real ones. */
-#include "tilefinch/browser_engine.h"
+#include "device_view_fixture.h"
+#include "tilefinch/page_services.h"
+#include "tilefinch/runtime_services.h"
 #include "tilefinch/controller.h"
 #include "tilefinch/navigation.h"
 #include "tilefinch/psp_ui.h"
@@ -21,7 +23,7 @@
     }                                                                      \
 } while (0)
 
-typedef struct { BrowserEngine *engine; } TestBrowser;
+typedef struct { TilefinchView *view; } TestBrowser;
 typedef struct { const BrowserController *controller; } TestViews;
 typedef struct { struct { PspUiState ui; } presentation; } TestProcess;
 typedef struct {
@@ -48,9 +50,9 @@ static bool psp_app_activate_page(
     activation->action.form_not_sent = false;
     activation->action.page_scripts_stopped = false;
     activation->preview = false;
-    activation->activations_before = app->views->controller->activations;
+    activation->activations_before = tilefinch_view_activation_stamp(app->browser->view).attempts;
     activation->activated =
-        browser_engine_activate(app->browser->engine, &activation->action);
+        tilefinch_view_activate_action(app->browser->view, &activation->action);
     return true;
 }
 
@@ -77,7 +79,7 @@ typedef struct {
     PspAppFrameState frame;
 } Press;
 
-static BrowserEngine *page_engine(bool javascript, const char *html,
+static TilefinchView *page_view(bool javascript, const char *html,
                                   size_t length)
 {
     BrowserDeviceProfile profile;
@@ -89,23 +91,25 @@ static BrowserEngine *page_engine(bool javascript, const char *html,
     config.javascript.document_scripts_enabled = javascript;
     config.resources.enabled = false;
     char error[256] = {0};
-    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    TilefinchView *view = tilefinch_device_create(&config, error, sizeof(error));
+    BrowserEngine *engine = tilefinch_view_engine(view);
     if (engine == NULL) return NULL;
     /* As the PSP frontend runs: a page script's navigation waits for it. */
     browser_engine_set_defer_script_navigation(engine, true);
     if (!browser_engine_commit_html(
             engine, "https://form.test/", html, length, true)) {
-        browser_engine_destroy(engine);
+        (void) tilefinch_view_destroy(view);
         return NULL;
     }
-    return engine;
+    return view;
 }
 
 /* One press on ENGINE's first control with the UI in a clean state. */
-static void press(Press *state, BrowserEngine *engine)
+static void press(Press *state, TilefinchView *view)
 {
     memset(state, 0, sizeof(*state));
-    state->browser.engine = engine;
+    state->browser.view = view;
+    BrowserEngine *engine = tilefinch_view_engine(view);
     state->views.controller = browser_engine_controller_view(engine);
     state->app = (PspApp) {&state->browser, &state->views, &state->process};
     routed = 0;
@@ -138,11 +142,11 @@ static int test_refused_form_shows_the_status(void)
     size_t length = 0;
     char *html = form_page(NAVIGATION_FORM_BODY_LIMIT + 6000u, &length);
     CHECK(html != NULL);
-    BrowserEngine *engine = page_engine(false, html, length);
+    TilefinchView *view = page_view(false, html, length);
     free(html);
-    CHECK(engine != NULL);
+    CHECK(view != NULL);
     Press state;
-    press(&state, engine);
+    press(&state, view);
     if (strcmp(state.process.presentation.ui.status,
                "FORM COULD NOT BE SENT") != 0)
         fprintf(stderr, "refused form status='%s' routed=%u\n",
@@ -152,7 +156,7 @@ static int test_refused_form_shows_the_status(void)
                  "FORM COULD NOT BE SENT") == 0);
     CHECK(state.process.presentation.ui.toast_frames > 0u);
     CHECK(!state.frame.page_dirty);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -170,10 +174,10 @@ static int test_form_refused_after_scripts_shows_the_status(void)
         "document.getElementById('t').value='T'.repeat(%u)});</script>",
         NAVIGATION_FORM_BODY_LIMIT + 6000u);
     CHECK(length > 0 && (size_t) length < sizeof(html));
-    BrowserEngine *engine = page_engine(true, html, (size_t) length);
-    CHECK(engine != NULL);
+    TilefinchView *view = page_view(true, html, (size_t) length);
+    CHECK(view != NULL);
     Press state;
-    press(&state, engine);
+    press(&state, view);
     if (routed != 0 || strcmp(state.process.presentation.ui.status,
                               "FORM COULD NOT BE SENT") != 0)
         fprintf(stderr, "scripted refusal status='%s' routed=%u\n",
@@ -181,7 +185,7 @@ static int test_form_refused_after_scripts_shows_the_status(void)
     CHECK(routed == 0);
     CHECK(strcmp(state.process.presentation.ui.status,
                  "FORM COULD NOT BE SENT") == 0);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -197,15 +201,15 @@ static int test_page_script_submit_refuses_an_oversized_list(void)
         "document.getElementById('f').submit();</script>",
         NAVIGATION_FORM_BODY_LIMIT + 6000u);
     CHECK(length > 0 && (size_t) length < sizeof(html));
-    BrowserEngine *engine = page_engine(true, html, (size_t) length);
-    CHECK(engine != NULL);
+    TilefinchView *view = page_view(true, html, (size_t) length);
+    CHECK(view != NULL);
     ControllerAction action = {0};
-    bool taken = browser_engine_take_script_form_submission(engine, &action);
+    bool taken = browser_engine_take_script_form_submission(tilefinch_view_engine(view), &action);
     if (taken)
         fprintf(stderr, "script submit sent body=%.40s\n",
                 controller_action_body(&action));
     CHECK(!taken && action.form_not_sent);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -215,14 +219,14 @@ static int test_accepted_form_routes_without_a_status(void)
     size_t length = 0;
     char *html = form_page(6000u, &length);
     CHECK(html != NULL);
-    BrowserEngine *engine = page_engine(false, html, length);
+    TilefinchView *view = page_view(false, html, length);
     free(html);
-    CHECK(engine != NULL);
+    CHECK(view != NULL);
     Press state;
-    press(&state, engine);
+    press(&state, view);
     CHECK(routed == 1u && routed_type == CONTROLLER_ACTION_FORM_SUBMIT);
     CHECK(state.process.presentation.ui.status[0] == '\0');
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -230,14 +234,14 @@ static int test_accepted_form_routes_without_a_status(void)
 static int test_missing_target_is_not_reported_as_a_form(void)
 {
     static const char html[] = "<!doctype html><title>Text</title><p>Text</p>";
-    BrowserEngine *engine = page_engine(false, html, sizeof(html) - 1u);
-    CHECK(engine != NULL);
+    TilefinchView *view = page_view(false, html, sizeof(html) - 1u);
+    CHECK(view != NULL);
     Press state;
-    press(&state, engine);
+    press(&state, view);
     CHECK(routed == 0);
     CHECK(strcmp(state.process.presentation.ui.status,
                  "PAGE ITEM IS NO LONGER AVAILABLE") == 0);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 
@@ -256,11 +260,11 @@ static int stopped_press(bool javascript, bool stop, const char *control,
         "document.getElementById('b').addEventListener('click',function(){"
         "document.title='clicked'});</script>", control);
     CHECK(length > 0 && (size_t) length < sizeof(html));
-    BrowserEngine *engine = page_engine(javascript, html, (size_t) length);
-    CHECK(engine != NULL);
-    if (stop) CHECK(browser_engine_stop_page_scripts(engine));
+    TilefinchView *view = page_view(javascript, html, (size_t) length);
+    CHECK(view != NULL);
+    if (stop) CHECK(tilefinch_view_stop_scripts(view));
     Press state;
-    press(&state, engine);
+    press(&state, view);
     const char *status = state.process.presentation.ui.status;
     bool shown = strcmp(status, STOPPED_STATUS) == 0;
     if (shown != expect_status)
@@ -268,7 +272,7 @@ static int stopped_press(bool javascript, bool stop, const char *control,
                 javascript, stop, control, status);
     CHECK(shown == expect_status);
     CHECK(routed == 1u && routed_type == CONTROLLER_ACTION_CONTROL);
-    browser_engine_destroy(engine);
+    CHECK(tilefinch_view_destroy(view));
     return 0;
 }
 

@@ -1272,11 +1272,11 @@ typedef struct { bool transport_prepare_pending;unsigned transport_prepare_phase
 typedef struct { int status;bool inet_initialized; } PspNetwork;
 typedef struct { struct { struct { int screen; } ui; } presentation; } Process;
 typedef struct { struct { struct { const char *document_url; } page; } *navigation; } Views;
-typedef struct BrowserEngine BrowserEngine;
-typedef struct { void *budget; BrowserEngine *engine; } Browser;
+typedef struct TilefinchView TilefinchView;
+typedef struct { void *budget; TilefinchView *view; } Browser;
 typedef struct { PspInteractiveState *interactive;PspNetwork *network;void *network_lifecycle;Process *process;Views *views;Browser *browser; } PspApp;
-#define NAVIGATION_URL_LIMIT 64
-static bool browser_engine_page_document_url(const BrowserEngine *e,char *u,size_t n){(void)e;snprintf(u,n,"%s","https://example.test/");return true;}
+#define TILEFINCH_URL_CAPACITY 64
+static bool tilefinch_view_document_url(const TilefinchView *e,char *u,size_t n){(void)e;snprintf(u,n,"%s","https://example.test/");return true;}
 static bool started=true, native=true, allow=true, ca_complete=true, ok=true;
 static PspEntropyPreparation entropy=PSP_ENTROPY_PREPARE_READY;
 static unsigned calls[4], cancels, admissions;
@@ -1512,28 +1512,28 @@ int main(void) {
             (ROOT / "src/psp_app/psp_app_settings.c").read_text())
         start = settings.index("static void psp_setting_youtube_signin_diagnostics(")
         toggle = settings[start:settings.index("\n}\n", start)]
-        self.assertIn("browser_engine_set_youtube_signin_diagnostics(engine, enabled)", toggle)
+        self.assertIn("tilefinch_view_login_diagnostics(app->browser->view, enabled)", toggle)
         self.assertIn("tilefinch_diagnostic_qr_destroy", toggle)
-        self.assertNotIn("browser_profile_", toggle)
+        self.assertNotIn("tilefinch_settings_", toggle)
 
     def test_offline_history_reaches_the_authenticated_library_handler(self):
         actions = without_comments(
             (ROOT / "src/psp_app/psp_app_actions.c").read_text())
         start = actions.index("static bool psp_history_open_internal(")
         routing = actions[start:actions.index(
-            "    int restored_scroll = 0;", start)]
+            "    PspHistoryOpen request =", start)]
         fixture = r'''
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
 typedef void BrowserEngine;
-typedef void BrowserProfile;
-typedef void BrowserTabs;
+typedef void TilefinchSettings;
+typedef void TilefinchView;
 typedef int PspUiCollectionSection;
 typedef int PspProfilePageKind;
 #define PSP_UI_COLLECTION_OFFLINE 0
 #define PSP_PROFILE_PAGE_NONE 0
-typedef struct { BrowserEngine *engine; BrowserProfile *profile; BrowserTabs *tabs; } Browser;
+typedef struct { BrowserEngine *engine; TilefinchSettings *profile; TilefinchView *view; } Browser;
 typedef struct { struct { int ui; } presentation; } Process;
 typedef struct { Browser *browser; Process *process; } PspApp;
 typedef int PspAppFrameState;
@@ -1553,11 +1553,11 @@ int main(void) {
     /* tilefinch-psp-local-route-tests pins which URLs classify as OFFLINE,
        UNAVAILABLE and WEB at the history origin. */
     PspLocalRoute route = {0};
-    if (psp_history_open_internal(&app, &frame, false, &route,
+    if (psp_history_open_internal(&app, &frame, false, NULL, &route,
             PSP_LOCAL_OPEN_OFFLINE) || unavailable) return 1;
-    if (!psp_history_open_internal(&app, &frame, false, &route,
+    if (!psp_history_open_internal(&app, &frame, false, NULL, &route,
             PSP_LOCAL_OPEN_UNAVAILABLE) || unavailable != 1) return 2;
-    if (psp_history_open_internal(&app, &frame, false, &route,
+    if (psp_history_open_internal(&app, &frame, false, NULL, &route,
             PSP_LOCAL_OPEN_WEB) || unavailable != 1) return 3;
     return 0;
 }
@@ -1648,7 +1648,7 @@ int main(void) {
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#define NAVIGATION_URL_LIMIT 2048
+#define TILEFINCH_URL_CAPACITY 2048
 #define MIB (1024u * 1024u)
 #define PSP_NAVIGATION_DOCUMENT_BYTES (8u * MIB)
 #define PSP_NAVIGATION_TIMEOUT_MS 30000L
@@ -1656,7 +1656,7 @@ int main(void) {
 #define PSP_PROFILE_PAGE_NONE 0
 typedef struct { char url[2048]; int base_screen; } Ui;
 typedef struct { struct { Ui ui; } presentation; int text_input; } Process;
-typedef struct { void *engine, *profile; } Browser;
+typedef struct { void *view, *profile; } Browser;
 typedef struct { const uint16_t *frame; } Views;
 typedef struct { uint64_t navigation_job_started_us; } Interactive;
 typedef struct { Process *process; Browser *browser; Views *views; Interactive *interactive; } PspApp;
@@ -1675,8 +1675,9 @@ static PspLocalRoute psp_local_route_classify(const char *url) {
                            psp_profile_page_kind(url)};
     return route;
 }
-static bool browser_engine_navigation_pending(void *engine) { (void)engine; return pending; }
-static void browser_engine_cancel_navigation(void *engine, const char *reason) {
+#define TILEFINCH_WORK_LOADING 1
+static bool tilefinch_view_work(void *engine, unsigned mask) { (void)engine; return mask && pending; }
+static void tilefinch_view_stop_navigation(void *engine, const char *reason) {
     (void)engine; if (strcmp(reason, "cancel") != 0) abort(); cancels++;
     if (cancel_frame_slot) *cancel_frame_slot = replacement_frame;
 }
@@ -1793,19 +1794,20 @@ int main(void) {
         # A fixed one-minute total cancelled chatgpt.com mid-load on
         # hardware (46-88 s of steady module loading). The watchdog now
         # expires after 30 s without progress, or at a 3-minute cap.
-        policy = (ROOT / "src/psp_navigation_watchdog.h").read_text()
-        self.assertIn("#define PSP_NAVIGATION_STALL_US UINT64_C(30000000)",
+        policy = (ROOT / "include/tilefinch/browser_watchdog.h").read_text()
+        self.assertIn("#define BROWSER_NAVIGATION_STALL_US UINT64_C(30000000)",
                       policy)
-        self.assertIn("#define PSP_NAVIGATION_CAP_US UINT64_C(180000000)",
+        self.assertIn("#define BROWSER_NAVIGATION_CAP_US UINT64_C(180000000)",
                       policy)
         header = (ROOT / "src/psp_app/psp_app_internal.h").read_text()
         self.assertNotIn("PSP_NAVIGATION_JOB_TIMEOUT_US", header)
         for path in ("src/psp_script_main.c", "src/psp_app/psp_app_page.c"):
             source = (ROOT / path).read_text()
-            self.assertIn("psp_navigation_watchdog_expired(", source)
-            self.assertIn("load.progress_units", source)
-            self.assertIn("browser_engine_cancel_navigation(", source)
-            self.assertIn("tilefinch_platform_cooperate(", source)
+            self.assertIn("tilefinch_view_supervise_navigation(", source)
+            self.assertIn(".transport_units", source)
+            self.assertIn("tilefinch_view_stop_navigation(", source)
+            self.assertIn("tilefinch_view_navigation_slice(" if path.endswith("main.c")
+                          else "tilefinch_view_pump_navigation(", source)
         load = (ROOT / "src/navigation/load_state.inc").read_text()
         self.assertIn("metrics->progress_units", load)
         self.assertIn("script_runtime_telemetry(", load)
@@ -1821,7 +1823,7 @@ int main(void) {
         self.assertEqual(len(list(call_arguments(
             main, "psp_present_boot_entrance"))), 1)
         self.assertLess(main.index("media_psp_backend_reserve_pool();"),
-                        main.index("browser_engine_create("))
+                        main.index("tilefinch_open_device("))
         self.assertIn("loop->fast_page_followup = native_home_boot;", source)
 
     def test_home_activation_ack_precedes_navigation_preparation(self):
@@ -2013,6 +2015,8 @@ int main(void) {
         self.assertEqual(profile["authority"], "docs/GAME_PROFILE.md")
 
         engine_header = (ROOT / "include/tilefinch/browser_engine.h").read_text(
+            encoding="utf-8")
+        engine_header += (ROOT / "include/tilefinch/device_defaults.h").read_text(
             encoding="utf-8")
         mib = 1024 * 1024
         self.assertEqual(profile["memory_profiles"], {
@@ -2367,7 +2371,7 @@ int main(void) {
         self.assertLess(frame.index("psp_sync_ui(&process->presentation.ui"),
                         retract)
         self.assertLess(retract, frame.index("PSP_LOOP_PHASE(LOOP_PRESENT);"))
-        self.assertIn("browser_engine_page_fullscreen_active(browser->engine)",
+        self.assertIn("tilefinch_view_fullscreen(browser->view)",
                       frame[retract:retract + 200])
 
     def test_activation_cooperates_and_acknowledges_only_a_successful_latch(self):
@@ -2378,8 +2382,8 @@ int main(void) {
         self.assertIn("!psp_navigation_cooperate_active()", scope)
         self.assertIn("!app->process->presentation.ui.page_gamepad_capture", scope)
         self.assertLess(scope.index("psp_runtime_cooperate_begin("),
-                        scope.index("browser_engine_activate("))
-        self.assertLess(scope.index("browser_engine_activate("),
+                        scope.index("tilefinch_view_activate_action("))
+        self.assertLess(scope.index("tilefinch_view_activate_action("),
                         scope.index("psp_runtime_cooperate_end("))
         inputs = without_comments((ROOT / "src/psp_app/psp_app_input.c").read_text())
         ack = inputs[inputs.index("bool psp_present_action_ack("):]
@@ -2447,16 +2451,16 @@ int main(void) {
                        main.index("static TILEFINCH_OUT_OF_LINE bool psp_advance_page_runtime(")]
         self.assertIn("bool supervise = !psp_navigation_cooperate_active()", pointer)
         self.assertLess(pointer.index("psp_runtime_cooperate_begin("),
-                        pointer.index("browser_engine_pointer_event("))
-        self.assertLess(pointer.index("browser_engine_pointer_event("),
+                        pointer.index("tilefinch_view_dispatch_input("))
+        self.assertLess(pointer.index("tilefinch_view_dispatch_input("),
                         pointer.index("psp_runtime_cooperate_end("))
         self.assertIn("supervise && psp_runtime_cooperate_end", pointer)
         self.assertIn("psp_cursor_latency_sample(now_us)", tick)
         advance = main[main.index("static TILEFINCH_OUT_OF_LINE bool psp_advance_page_runtime("):
                        main.index("psp_advance_page_runtime_with_reader_recovery(")]
         self.assertLess(advance.index("psp_runtime_cooperate_begin("),
-                        advance.index("browser_engine_advance_runtime("))
-        self.assertLess(advance.index("browser_engine_advance_runtime("),
+                        advance.index("tilefinch_view_run_scripts("))
+        self.assertLess(advance.index("tilefinch_view_run_scripts("),
                         advance.index("psp_runtime_cooperate_end("))
         self.assertIn("app->views->frame", advance)
         probe = without_comments((ROOT / "src/psp_app/psp_app_validation_cadence.c").read_text(encoding="utf-8"))
@@ -3261,7 +3265,7 @@ int main(void) {
         self.assertNotIn("pad->Lx", gamepad)
         self.assertNotIn("pad->Ly", gamepad)
         self.assertNotIn("ui->page_fullscreen && chord", gamepad)
-        self.assertNotIn("browser_engine_exit_page_fullscreen", gamepad)
+        self.assertNotIn("tilefinch_view_leave_fullscreen", gamepad)
 
         call = main[main.index("bool gamepad_visual_changed ="):
                     main.index("bool gamepad_visual_changed =") + 300]
@@ -3276,7 +3280,7 @@ int main(void) {
             "static TILEFINCH_OUT_OF_LINE void psp_suspend_page_runtime(",
             fullscreen_start)]
         self.assertIn("PSP_UI_BUTTON_TOOLBAR", fullscreen)
-        self.assertIn("browser_engine_exit_page_fullscreen", fullscreen)
+        self.assertIn("tilefinch_view_leave_fullscreen", fullscreen)
 
     def test_page_controls_keep_triangle_in_the_game(self):
         main = without_comments(
@@ -3322,12 +3326,12 @@ int main(void) {
             (ROOT / "src/psp_script_main.c").read_text(encoding="utf-8"))
         pump = main[
             main.index(
-                "if (browser_engine_navigation_pending(browser->engine)) {"):
-            main.index("browser_engine_pump_navigation(")]
+                "if (tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING)) {"):
+            main.index("tilefinch_view_navigation_slice(")]
         self.assertIn(
             "psp_media_reclaim_hidden_pipeline_for_navigation(", pump)
         self.assertIn(
-            "browser_engine_pending_navigation_url(browser->engine)", pump)
+            "tilefinch_media_next_page(browser->media.access)", pump)
 
     def test_every_frame_pump_site_asks_and_records(self):
         """The policy table only governs work that goes through it.
@@ -3396,10 +3400,10 @@ int main(void) {
             "psp_update_session_pump(": ("UPDATE_SESSION", 200),
             "screenshot_png_pump(": ("SCREENSHOT", 300),
             "psp_offline_store_pump(": ("OFFLINE_DOWNLOAD", 800),
-            "browser_engine_run_idle_work(": ("PAGE_IDLE", 1200),
-            "browser_engine_run_deferred_image_work(":
+            "tilefinch_view_idle(": ("PAGE_IDLE", 1200),
+            "tilefinch_view_pump_images(":
                 ("DEFERRED_IMAGE", 900),
-            "browser_engine_pump_baseline_fonts(": ("BASELINE_FONTS", 300),
+            "TILEFINCH_FONT_PUMP,": ("BASELINE_FONTS", 300),
         }
         for call, (name, reach) in guarded.items():
             sites = [match.start() for match in re.finditer(
@@ -3454,8 +3458,8 @@ int main(void) {
         self.assertIn("needed = policy->blocked_by", binding)
         self.assertIn("yields = policy->yields_to_active", binding)
         for predicate in ("psp_media_open_work_pending(",
-                          "browser_engine_navigation_pending(",
-                          "offline_download_manager_active(",
+                          "tilefinch_view_work(",
+                          "tilefinch_view_active_download(",
                           "fetch_preconnect_in_flight("):
             at = binding.index(predicate)
             guard = max(binding.rfind("REFUSE_IF(", 0, at),
@@ -3538,8 +3542,8 @@ int main(void) {
             (ROOT / "src/psp_app/psp_app_boot.c").read_text())
         home = boot[boot.index("if (native_home_boot) {"):]
         home = home[:home.index("} else if (")]
-        self.assertIn("browser_engine_commit_empty_document(", home)
-        self.assertNotIn("browser_engine_commit_html(", home)
+        self.assertIn("tilefinch_view_start_empty(", home)
+        self.assertNotIn("tilefinch_view_commit_local_html(", home)
         self.assertLess(home.index("psp_present("), home.index(
             'PSP_BOOT_TIMING_MARK("native-home-presented")'))
         run = source[source.index("psp_boot_initial_navigation("):]
@@ -3594,7 +3598,7 @@ int main(void) {
         self.assertLess(
             pump.index("media_psp_backend_quarantined()"),
             pump.index(
-                "youtube_resolve_progressive_mp4_cancelable_with_preferences("))
+                "tilefinch_media_resolve_now("))
 
     def test_media_resume_writes_use_debounced_profile_store(self):
         # Recorder batching and cancellation are covered behaviorally by
@@ -3611,7 +3615,7 @@ int main(void) {
     def test_fresh_media_open_does_not_apply_durable_resume(self):
         source = without_comments(
             (ROOT / "src/psp_media_open.c").read_text(encoding="utf-8"))
-        self.assertNotIn("browser_profile_resume(", source)
+        self.assertNotIn("tilefinch_settings_resume(", source)
         definition = source.index(
             "static bool psp_media_open_pump_step(",
             source.index("static bool psp_media_open_pump_step(") + 1)
@@ -3623,7 +3627,7 @@ int main(void) {
         self.assertIn(
             "media->job_target_us = continuation->position_us > duration_us",
             opening)
-        self.assertNotIn("BrowserProfileResume", opening)
+        self.assertNotIn("TilefinchSettingsResume", opening)
 
     def test_tls_sessions_are_saved_after_the_worker_exports_them(self):
         # libcurl's shared session cache is exported into the store only
@@ -5323,7 +5327,7 @@ int main(void) {
         probe = source[
             source.index("static PspPageMediaProbeStatus psp_media_page_probe("):
             source.index("static void psp_media_page_track_metadata(")]
-        self.assertIn("fetch_prepare_page_request_context(", probe)
+        self.assertIn("tilefinch_media_prepare(", probe)
         self.assertIn("media_http_probe_enqueue_background(", probe)
         self.assertIn("fetch_scheduler_request_progress(", probe)
         self.assertIn("fetch_scheduler_take(", probe)
@@ -5579,7 +5583,7 @@ int main(void) {
         main = without_comments(
             (ROOT / "src/psp_script_main.c").read_text(encoding="utf-8"))
         cleanup = main[main.index("cleanup-begin") :]
-        engine_destroy = cleanup.index("browser_engine_destroy(")
+        engine_destroy = cleanup.index("tilefinch_view_destroy(")
         transport_shutdown = cleanup.index(
             "fetch_background_transport_shutdown(")
         network_shutdown = cleanup.index("psp_shutdown_network_logged(")
@@ -7708,7 +7712,7 @@ int main(void) {
             session.index("static void psp_media_prepare_route_kind("):]
         self.assertIn("psp_media_open_quality(media)", route)
         self.assertNotIn(
-            "browser_profile_youtube_quality(media->profile)", route)
+            "tilefinch_settings_youtube_quality(media->profile)", route)
 
     def test_wide_decoder_program_has_a_fail_closed_override(self):
         # The hardware promotion gate made wide the absent-config default.
@@ -8121,8 +8125,7 @@ int main(void) {
         # Validation builds keep shipping's native slots unless boot.cfg
         # explicitly selects the reference.
         self.assertIn(
-            "    if (process->config.validation_game_audio_reference == 1)\n"
-            "        engine_config->javascript.game_audio_internal_slots = false;",
+            "options.reference_audio = cfg->validation_game_audio_reference == 1;",
             main)
         self.assertNotIn("validation_game_audio_slots", main)
         self.assertIn("tilefinch-canvas-audio: n=%lu command=%u", main)
@@ -8331,7 +8334,7 @@ int main(void) {
         self.assertLess(
             reserved, main.index("psp_report_heap_capacity_lower_bound();"))
         self.assertLess(reserved, main.index("psp_boot_load_config("))
-        self.assertLess(reserved, main.index("browser_engine_create("))
+        self.assertLess(reserved, main.index("tilefinch_open_device("))
         # Shipping builds get the pool too: only the log lines are gated.
         self.assertNotIn(
             "TILEFINCH_PSP_VALIDATION_LOG",
@@ -8688,7 +8691,7 @@ int main(void) {
         function = source[source.index("size_t psp_text_input_prepare_voice("):
                           source.index("uint32_t psp_ui_buttons(")]
         self.assertLess(
-            function.index("browser_engine_cancel_network_work("),
+            function.index("tilefinch_view_cancel_network("),
             function.index("psp_shutdown_network_logged("))
         self.assertLess(
             function.index("fetch_preconnect_cancel("),
@@ -9003,7 +9006,7 @@ int main(void) {
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_RETENTION_US", frontend)
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_PENDING_ADOPT_US", frontend)
         self.assertIn("budget_pressure_required(", frontend)
-        self.assertIn("youtube_resolve_job_begin_bounded(", frontend)
+        self.assertIn("tilefinch_view_prepare_video(", frontend)
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_WATCH_BYTES", frontend)
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_PLAYER_BYTES", frontend)
         self.assertIn(
@@ -9016,7 +9019,7 @@ int main(void) {
             "static TILEFINCH_OUT_OF_LINE bool "
             "psp_schedule_page_render_work(")
         idle = main[idle_start:main.index(
-            "browser_engine_run_idle_work(", idle_start)]
+            "tilefinch_view_idle(", idle_start)]
         self.assertNotIn("browser->youtube_preresolve.state", idle)
         self.assertNotIn("PSP_YOUTUBE_PRERESOLVE_RESOLVING", idle)
         self.assertIn("FRAME_PUMP_PAGE_IDLE", idle)
@@ -9036,7 +9039,7 @@ int main(void) {
         self.assertLess(present, after_present)
         helper = main.index("psp_deferred_image_after_present(")
         image_pump = main.index(
-            "browser_engine_run_deferred_image_work(", helper)
+            "tilefinch_view_pump_images(", helper)
         post_present_guard = main[helper:image_pump]
         self.assertIn("FRAME_PUMP_DEFERRED_IMAGE", post_present_guard)
         self.assertIn("render_job_pending", post_present_guard)
@@ -9046,7 +9049,7 @@ int main(void) {
         self.assertIn("PUMP(PAGE_IDLE)", deferred_image)
         self.assertIn("FRAME_FACT_MEDIA_VISIBLE", deferred_image)
         self.assertIn(
-            "browser_engine_prepare_focused_provider_media_thumbnail(",
+            "tilefinch_view_video_focus(",
             frontend)
         self.assertIn("PSP_YOUTUBE_PRERESOLVE_THUMBNAIL", frontend)
         # test_cooperative_site_adapter_navigation covers target observation
@@ -9083,8 +9086,8 @@ int main(void) {
         route_end = main.index("psp_log_set_phase(PSP_LOG_PHASE_MEDIA)")
         route_start = main.rindex("psp_media_prepare_route(", 0, route_end)
         route = main[route_start:route_end]
-        self.assertIn("browser_engine_hold_page_network(", route)
-        self.assertIn("browser_engine_release_page_network(", route)
+        self.assertIn("tilefinch_media_network(", route)
+        self.assertIn("tilefinch_media_network(browser->media.access, NULL)", route)
         self.assertIn('"video selected"', route)
 
         open_source = without_comments(
@@ -9338,18 +9341,18 @@ int main(void) {
             actions.index("bool opened = document_id != 0"):
             actions.index("action->prefer_native_media = false;")]
         opened = handoff[handoff.index("if (opened) {"):]
-        self.assertIn("browser_engine_hold_page_network(", opened)
+        self.assertIn("tilefinch_media_network(", opened)
         self.assertIn("provider_handoff_present_pending", opened)
         self.assertLess(
-            opened.index("browser_engine_prepare_optional_memory_reclaim("),
+            opened.index("tilefinch_view_prepare_reclaim("),
             opened.index("provider_handoff_present_pending ="))
         self.assertIn(
             "provider_handoff_present_pending =\n"
             "                true;",
             opened)
         self.assertIn(
-            "browser_engine_prepare_optional_memory_reclaim(", opened)
-        self.assertNotIn("browser_engine_reclaim_optional_memory(", opened)
+            "tilefinch_view_prepare_reclaim(", opened)
+        self.assertNotIn("tilefinch_view_reclaim_now(", opened)
 
         text_input = without_comments(
             (ROOT / "src/psp_text_input.c").read_text(encoding="utf-8"))
@@ -9371,14 +9374,14 @@ int main(void) {
         self.assertIn(
             "!interactive->provider_handoff_present_pending", media_pump)
         self.assertIn(
-            "browser_engine_optional_memory_reclaim_pending(", media_pump)
+            "tilefinch_view_reclaim_pending(", media_pump)
         media_scope = loop[
             loop.index("if (media_open_before && !navigation_still_pending"):
             loop.index("bool media_decode_scope = false;")]
         self.assertIn(
             "!interactive->provider_handoff_present_pending", media_scope)
         self.assertIn(
-            "browser_engine_optional_memory_reclaim_pending(", media_scope)
+            "tilefinch_view_reclaim_pending(", media_scope)
         runtime = loop[
             loop.index("bool runtime_layout_changed = false;"):
             loop.index("ScriptMediaRequest dom_media_request;")]
@@ -9391,11 +9394,11 @@ int main(void) {
                        "PspInteractiveResult psp_app_run_interactive(")]
         self.assertIn("provider_handoff_present_pending", runtime_helper)
         self.assertIn(
-            "browser_engine_optional_memory_reclaim_pending(", runtime_helper)
+            "tilefinch_view_reclaim_pending(", runtime_helper)
         self.assertLess(
             runtime_helper.index(
-                "browser_engine_optional_memory_reclaim_pending("),
-            runtime_helper.index("browser_engine_advance_runtime("))
+                "tilefinch_view_reclaim_pending("),
+            runtime_helper.index("tilefinch_view_run_scripts("))
         present = loop[
             loop.index("if (frame.page_dirty || render_visual_state != 0"):
             loop.index("if (psp_deferred_image_after_present(")]
@@ -9412,8 +9415,8 @@ int main(void) {
             actions.index(
                 "void psp_app_pump_provider_handoff_reclaim("):]
         self.assertIn(
-            "browser_engine_pump_optional_memory_reclaim(", reclaim)
-        self.assertNotIn("browser_engine_reclaim_optional_memory(", reclaim)
+            "tilefinch_view_pump_reclaim(", reclaim)
+        self.assertNotIn("tilefinch_view_reclaim_now(", reclaim)
 
     def test_audio_open_precedes_aggressive_video_successor(self):
         opening = without_comments(
@@ -9911,7 +9914,7 @@ int main(void) {
 
         navigation = main[
             main.index("bool site_data_waiting ="):
-            main.index("if (navigation_status == BROWSER_NAVIGATION_JOB_PENDING", main.index(
+            main.index("if (navigation_status == TILEFINCH_NAV_LOADING", main.index(
                 "bool site_data_waiting ="))]
         waiting = navigation[
             navigation.index("if (site_data_waiting)"):]
@@ -10014,57 +10017,8 @@ int main(void) {
             prepare)
         self.assertNotIn("back_buffer & 1", prepare)
 
-    def test_navigation_reconciles_the_frontend_render_job_flag(self):
-        main = without_comments(
-            (ROOT / "src/psp_script_main.c").read_text(encoding="utf-8"))
-        helper = main[
-            main.index("static TILEFINCH_OUT_OF_LINE bool "
-                       "psp_schedule_page_render_work("):
-            main.index("#ifdef TILEFINCH_PSP_VALIDATION_LOG", main.index(
-                "psp_schedule_page_render_work("))]
-        self.assertIn("!browser_engine_navigation_pending(engine)", helper)
-        self.assertIn("browser_engine_page_loaded(engine)", helper)
-        self.assertIn("browser_engine_render_shell(engine) != NULL", helper)
-        self.assertIn("!psp_ui_screen_is_native_surface(", helper)
-        self.assertIn("browser_engine_cancel_render_job(engine)", helper)
-        self.assertIn("*render_job_pending = false", helper)
-        self.assertIn("frame->page_dirty = false", helper)
-
-        deferred = main[
-            main.index("static TILEFINCH_OUT_OF_LINE bool "
-                       "psp_deferred_image_after_present("):
-            main.index("static TILEFINCH_OUT_OF_LINE bool "
-                       "psp_schedule_page_render_work(")]
-        self.assertIn(
-            "browser_engine_render_shell(app->browser->engine) == NULL",
-            deferred)
-        self.assertIn("!browser_engine_page_loaded(app->browser->engine)", deferred)
-        self.assertIn("psp_ui_screen_is_native_surface(", deferred)
-
-        raster_guard = main[
-            main.index("static TILEFINCH_OUT_OF_LINE void "
-                       "psp_reconcile_page_render_before_raster("):
-            main.index("#ifdef TILEFINCH_PSP_VALIDATION_LOG", main.index(
-                "psp_reconcile_page_render_before_raster("))]
-        self.assertIn("!*render_job_pending", raster_guard)
-        self.assertIn("browser_engine_navigation_pending(engine)", raster_guard)
-        self.assertIn("browser_engine_page_loaded(engine)", raster_guard)
-        self.assertIn("browser_engine_render_shell(engine) != NULL", raster_guard)
-        self.assertIn("psp_ui_screen_is_native_surface(", raster_guard)
-        self.assertIn("browser_engine_cancel_render_job(engine)", raster_guard)
-        self.assertIn("*render_job_pending = false", raster_guard)
-        self.assertIn("frame->page_dirty = false", raster_guard)
-
-        loop = main[
-            main.index("PspInteractiveResult psp_app_run_interactive("):]
-        reconcile = loop.index("psp_schedule_page_render_work(")
-        raster_guard_call = loop.index(
-            "psp_reconcile_page_render_before_raster(", reconcile)
-        raster = loop.index(
-            "&& !psp_ui_page_work_paused(&process->presentation.ui)",
-            raster_guard_call)
-        self.assertLess(reconcile, raster)
-        self.assertLess(raster_guard_call, raster)
+    # Paint admission, retirement and cancellation now live in BrowserEngine.
+    # See test_scheduled_page_paint and the pending-navigation test in embed/test-view.c.
 
     def test_home_tab_rows_reuse_the_tab_action_receiver(self):
         actions = without_comments(
@@ -10100,8 +10054,8 @@ int main(void) {
         focus = actions[actions.index("static void psp_app_finish_focus_action("):
                         actions.index("typedef struct", actions.index(
                             "static void psp_app_finish_focus_action("))]
-        prepare = focus.index("browser_engine_render_frame_bounded_cancelable(")
-        complete = focus.index("rendered != BROWSER_RENDER_JOB_COMPLETE")
+        prepare = focus.index("tilefinch_view_paint_input(")
+        complete = focus.index("rendered != TILEFINCH_PAINT_READY")
         refresh = focus.index("psp_engine_views_refresh(", complete)
         present = focus.index("psp_present_internal(", complete)
         clean = focus.index("frame->page_dirty = false", complete)
@@ -10110,22 +10064,22 @@ int main(void) {
         self.assertLess(refresh, present)
         self.assertLess(present, clean)
         self.assertIn("return;", focus[complete:present])
-        self.assertIn("single_composition ? 4u : 0u", focus)
+        self.assertIn("app->browser->view, single_composition", focus)
         self.assertNotIn("browser_engine_render_frame(", focus)
         self.assertLess(focus.index("psp_engine_views_refresh("),
                         focus.index("psp_runtime_cooperate_begin("))
         self.assertLess(focus.index("psp_runtime_cooperate_begin("), prepare)
         self.assertLess(prepare, focus.index("psp_runtime_cooperate_end("))
         self.assertLess(focus.index("psp_runtime_cooperate_end("), present)
-        pending = focus.index("rendered == BROWSER_RENDER_JOB_PENDING")
-        preview = focus.index("browser_engine_render_placeholder_frame(", pending)
+        pending = focus.index("rendered == TILEFINCH_PAINT_PENDING")
+        preview = focus.index("tilefinch_view_compose_resident(", pending)
         preview_present = focus.index("psp_present_internal(", preview)
         self.assertLess(focus.index("psp_runtime_cooperate_end("), pending)
         self.assertLess(preview, preview_present)
         self.assertLess(preview_present, focus.index("frame->focus_partial_presented = true;"))
         self.assertIn("!psp_navigation_cooperate_page_input_pending()", focus[pending:preview])
         main = (ROOT / "src/psp_script_main.c").read_text()
-        self.assertIn("if (frame->page_dirty || frame->focus_partial_presented)", main)
+        self.assertIn("frame->page_dirty || frame->focus_partial_presented);", main)
         self.assertIn("frame_paint_progress_due(render_now_us,", main)
         self.assertIn("else if (!canvas_render && progressed)", main)
 
@@ -10157,7 +10111,7 @@ int main(void) {
         fill = runtime[runtime.index("static void psp_runtime_serve_completion_scroll("):
                        runtime.index("void psp_show_page_script_clock(")]
         self.assertLess(fill.index("cooperate->pending_page_input_count != 0"),
-                        fill.index("browser_engine_completion_raster_step("))
+                        fill.index("TILEFINCH_COMPLETION_RASTER,"))
         self.assertIn("psp_completed_supervisor_page_input_count != 0) break", fill)
 
     def test_resumable_page_input_skips_status_and_entry_display_wait(self):
@@ -10201,7 +10155,7 @@ int main(void) {
         finish = actions[actions.index("static void psp_app_finish_focus_action("):
                          actions.index("static void psp_app_dispatch_focus_action(")]
         self.assertLess(finish.index("psp_navigation_cooperate_page_input_pending()"),
-                        finish.index("browser_engine_render_frame_bounded_cancelable("))
+                        finish.index("tilefinch_view_paint_input("))
         self.assertIn("frame->defer_runtime = true", finish)
         main = without_comments((ROOT / "src/psp_script_main.c").read_text(encoding="utf-8"))
         self.assertIn("frame.defer_runtime |= psp_navigation_cooperate_page_input_pending()", main)
@@ -10224,17 +10178,16 @@ int main(void) {
         finish_start = actions.index("static void psp_app_finish_focus_action(")
         finish = actions[finish_start:begin]
         self.assertNotIn("psp_focus_feedback_begin(", finish)
-        self.assertLess(focus.index("psp_runtime_cooperate_serve_page_scroll(engine)"),
-                        focus.index("browser_engine_focus_move("))
+        self.assertLess(focus.index("psp_runtime_cooperate_serve_page_scroll(app->browser->view)"),
+                        focus.index("tilefinch_view_dispatch_input("))
         self.assertLess(focus.index("psp_runtime_cooperate_end("),
                         focus.index("psp_app_finish_focus_action("))
         runtime = without_comments((ROOT / "src/psp_app/psp_app_runtime.c").read_text(encoding="utf-8"))
         start = runtime.index("(boundary & TILEFINCH_COOPERATE_FOCUS_FEEDBACK) != 0")
         feedback = runtime[start:runtime.index(
             "(boundary & TILEFINCH_COOPERATE_SCROLL_SERVABLE) != 0", start)]
-        self.assertIn("browser_engine_frontend_snapshot(engine, &snapshot)", feedback)
         self.assertNotIn("browser_engine_navigation_view", feedback)
-        self.assertIn("browser_engine_focus_indicator_rect(", feedback)
+        self.assertIn("tilefinch_view_visible_focus(view, &bounds)", feedback)
         self.assertIn("psp_ui_set_focus(shown_ui, true", feedback)
         self.assertIn("psp_ui_set_focus(ui, true", feedback)
         self.assertIn("__sync_bool_compare_and_swap(&cooperate->presenting, 0u, 1u)", feedback)
@@ -10243,7 +10196,7 @@ int main(void) {
         self.assertIn("!shown_ui->cursor_visible", feedback)
         self.assertIn("psp_present_internal(psp_supervisor_page_frame(cooperate)", feedback)
         self.assertLess(feedback.index("__sync_bool_compare_and_swap("),
-                        feedback.index("browser_engine_frontend_snapshot("))
+                        feedback.index("tilefinch_view_visible_focus("))
         self.assertLess(feedback.index("psp_present_internal("),
                         feedback.index("cooperate->presenting = 0"))
         self.assertNotIn("browser_engine_render_frame", feedback)
@@ -10254,7 +10207,7 @@ int main(void) {
         receipt = without_comments((ROOT / "src/psp_app/psp_app_validation_present.c").read_text(encoding="utf-8"))
         receipt = receipt[receipt.index("void psp_vprobe_focus_first_visible("):]
         self.assertIn("tilefinch-focus-first-visible:", receipt)
-        self.assertIn("psp_focus_feedback.generation == nav->generation", receipt)
+        self.assertIn("psp_focus_feedback.generation == browser_engine_page_generation(engine)", receipt)
         self.assertIn("psp_focus_feedback.first_visible_us == 0", receipt)
         self.assertIn("!psp_focus_feedback_page_action", receipt)
         self.assertLess(runtime.index("sceKernelGetThreadId() != atomic_load_explicit(",
@@ -10282,7 +10235,7 @@ int main(void) {
         self.assertIn("if (published && !media_visible) psp_focus_feedback_published", published)
         main = (ROOT / "src/psp_script_main.c").read_text(encoding="utf-8")
         self.assertLess(main.index("psp_focus_feedback_begin(NULL, 0, 0)"),
-                        main.index("browser_engine_destroy(browser->engine)"))
+                        main.index("tilefinch_view_destroy(browser->view)"))
 
     def test_partial_page_publication_continues_without_second_vblank(self):
         main = without_comments(
@@ -10293,7 +10246,7 @@ int main(void) {
         self.assertIn(
             "loop->fast_page_followup |= published\n"
             "                && (render_visual_state == 2u\n"
-            "                    || (render_visual_state == 1u && loop->render_job_pending));",
+            "                    || (render_visual_state == 1u && paint_pending));",
             publication)
         # The continuation skips only the redundant entry wait. It still
         # samples buttons, keeps the raster quota, and uses fenced publication.
@@ -10330,12 +10283,10 @@ int main(void) {
             "case PSP_UI_ACTION_VOICE_FOCUSED_TEXT:", back)])
         step = actions.index("static void psp_app_history_step(")
         back_branch = actions[step:actions.index("\n}\n", step)]
-        self.assertIn("browser_engine_begin_navigation_history(", back_branch)
-        self.assertIn("browser_engine_history_step(", back_branch)
-        local_fragment = back_branch.index(
-            "navigation_url_is_same_document(")
-        self.assertIn("browser_engine_history_move(engine, forward)",
-                      back_branch[local_fragment:])
+        self.assertIn("tilefinch_view_reopen_history(", back_branch)
+        # Redirect ownership and multi-step traversal are exercised by
+        # embed-distinct-document and embed-controller-parity.
+        local_fragment = back_branch.index("tilefinch_view_history_local(")
         self.assertLess(local_fragment,
                         back_branch.index(
                             "psp_action_network_ready(",
@@ -10380,16 +10331,16 @@ int main(void) {
             main.index("static TILEFINCH_OUT_OF_LINE void "
                        "psp_apply_reader_after_navigation_dirty(")]
         self.assertIn(
-            "browser_engine_last_navigation_return_target", unavailable)
-        self.assertIn("BROWSER_NAVIGATION_RETURN_BACK", unavailable)
-        self.assertIn("BROWSER_NAVIGATION_RETURN_FORWARD", unavailable)
-        self.assertIn("BROWSER_NAVIGATION_RETURN_NONE", unavailable)
+            "tilefinch_view_return_direction", unavailable)
+        self.assertIn("case -1:", unavailable)
+        self.assertIn("case 1:", unavailable)
+        self.assertIn("case 0:", unavailable)
         self.assertIn("PSP_RECOVERY_OFFER_RETURN_HOME", unavailable)
         self.assertIn("BROWSER_BLANK_READER_RECOVERY_DEFERRED", blank_recovery)
         basic_prepare = blank_recovery.index(
-            "browser_engine_prepare_basic_view_recovery")
+            "tilefinch_view_recover_basic")
         reader_prepare = blank_recovery.index(
-            "browser_engine_prepare_blank_reader_recovery")
+            "tilefinch_view_recover_reader")
         self.assertLess(basic_prepare, reader_prepare)
         # The Basic view fallback setting decides between switching, asking
         # and keeping the page (browser_basic_fallback_*); the switch presents
@@ -10404,7 +10355,7 @@ int main(void) {
         activate_basic = page[
             page.index("bool psp_app_set_basic_view("):
             page.index("bool psp_reader_navigation_prepare(")]
-        self.assertIn("browser_engine_activate_basic_view", activate_basic)
+        self.assertIn("tilefinch_view_reading_style", activate_basic)
         self.assertIn("ui->basic_mode = enable", activate_basic)
         self.assertIn("ui->reader_mode = false", activate_basic)
         self.assertIn("psp_present_blank_reader_unavailable", blank_recovery)
@@ -10422,7 +10373,7 @@ int main(void) {
         runtime_wrapper = main[
             main.index("psp_advance_page_runtime_with_reader_recovery("):
             main.index("static TILEFINCH_OUT_OF_LINE "
-                       "BrowserRenderJobStatus psp_render_page_job(")]
+                       "TilefinchPaint psp_render_page_job(")]
         self.assertIn("psp_advance_page_runtime", runtime_wrapper)
         self.assertIn("psp_retry_deferred_blank_reader", runtime_wrapper)
         self.assertIn("bool *layout_changed", runtime_wrapper)
@@ -10437,7 +10388,7 @@ int main(void) {
             (ROOT / "src/psp_app/psp_app_surfaces.c").read_text(
                 encoding="utf-8"))
         branch = actions[
-            actions.index("char offline_url[NAVIGATION_URL_LIMIT]"):
+            actions.index("char offline_url[TILEFINCH_URL_CAPACITY]"):
             actions.index("return;", actions.index("bool offline_opened ="))]
         opened = branch[branch.index("if (offline_opened) {"):]
         self.assertIn("presentation.ui.status[0] = '\\0'", opened)
@@ -11006,7 +10957,7 @@ int main(void) {
         # that the three fit this sum.
         # Whitespace is normalized so a reflow does not fail the check.
         page = " ".join(without_comments(
-            (ROOT / "src/psp_app/psp_app_page.c").read_text(
+            (ROOT / "src/browser_engine/reader_recovery.inc").read_text(
                 encoding="utf-8")).split())
         self.assertIn(
             "char css[SITE_ADAPTER_READER_CSS_LIMIT"
@@ -11023,9 +10974,9 @@ int main(void) {
         self.assertEqual(activation.count('#include "psp_app_page_press.inc"'), 1)
         self.assertNotIn("void psp_app_dispatch_activation(", activation)
         self.assertLess(activation.index("action->form_not_sent = false;"),
-                        activation.index("browser_engine_activate(engine, action)"))
-        self.assertLess(activation.index("activations_before = app->views->controller->activations;"),
-                        activation.index("browser_engine_activate(engine, action)"))
+                        activation.index("tilefinch_view_activate_action(app->browser->view, action)"))
+        self.assertLess(activation.index("activations_before = stamp.attempts;"),
+                        activation.index("tilefinch_view_activate_action(app->browser->view, action)"))
         self.assertIn("activation->activations_before = activations_before;", activation)
         self.assertIn(
             "psp_app_dispatch_activation",
@@ -11100,10 +11051,10 @@ typedef struct { bool success; long status_code; size_t length; } FetchBackgroun
 typedef struct { int screen; unsigned ui_language; } PspUiState;
 typedef struct { struct { int id; union { unsigned unsigned_value; } value; } setting; } PspUiIntent;
 typedef struct { int dirty; } PspProfileStore;
-typedef struct { unsigned ui_language; } BrowserProfile;
+typedef struct { unsigned ui_language; } TilefinchSettings;
 typedef struct { struct { PspUiState ui; } presentation; int install_paths; } PspProcessResources;
 typedef struct {
-    BrowserProfile *profile; PspProfileStore profile_store; void *budget, *glyph_component_session;
+    TilefinchSettings *profile; PspProfileStore profile_store; void *budget, *glyph_component_session;
     unsigned ui_language_requested; bool ui_language_waiting_font;
     uint32_t ui_language_request; void *ui_language_download;
 } PspBrowserResources;
@@ -11111,8 +11062,8 @@ typedef struct { PspProcessResources *process; PspBrowserResources *browser; } P
 static const TilefinchUiLanguageSpec spec = {0, 0};
 static bool catalog_installed, transfer_alive;
 static const char *status;
-static void browser_profile_set_ui_language(BrowserProfile *p, unsigned v) { p->ui_language = v; }
-static unsigned browser_profile_ui_language(const BrowserProfile *p) { return p->ui_language; }
+static void tilefinch_settings_set_ui_language(TilefinchSettings *p, unsigned v) { p->ui_language = v; }
+static unsigned tilefinch_settings_ui_language(const TilefinchSettings *p) { return p->ui_language; }
 static void psp_profile_store_mark_dirty(PspProfileStore *s, uint64_t now) { (void)now; s->dirty++; }
 static void psp_ui_show_status(PspUiState *ui, const char *text, int duration) {
     (void)ui; (void)duration; status = text;
@@ -11152,7 +11103,7 @@ bool psp_ui_language_handle_frame(PspApp *, const PspUiIntent *, uint64_t);
         fixture += flow + r'''
 int main(void) {
     static PspProcessResources process; static PspBrowserResources browser;
-    static BrowserProfile profile = {HINDI};
+    static TilefinchSettings profile = {HINDI};
     PspApp app = {&process, &browser};
     browser.profile = &profile;
     PspUiState *ui = &process.presentation.ui;

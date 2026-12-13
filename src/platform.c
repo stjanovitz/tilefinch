@@ -1,4 +1,5 @@
 #include "tilefinch/platform.h"
+#include "store_io.h"
 #include "tilefinch/work_ledger.h"
 #include "tilefinch_test_faults.h"
 
@@ -21,6 +22,40 @@
 #endif
 
 static TilefinchPlatformServices installed_services;
+
+#ifndef __PSP__
+#include <pthread.h>
+bool tilefinch_platform_distinct_directories(const char *left, const char *right)
+{
+    /* stat follows symlinks and resolves relative components. A string
+       comparison would allow competing writers through directory aliases. */
+    struct stat a, b;
+    return left && right && store_stat(left, &a) == 0 && S_ISDIR(a.st_mode)
+        && store_stat(right, &b) == 0 && S_ISDIR(b.st_mode)
+        && (a.st_dev != b.st_dev || a.st_ino != b.st_ino);
+}
+
+/* A cancelled background transport can outlive a view. Unregistering
+   waits for any in-flight signal before the host frees its event loop. */
+static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*wake_owner)(void *);
+static void *wake_context;
+
+void tilefinch_platform_set_wake(void (*wake)(void *), void *context)
+{
+    pthread_mutex_lock(&wake_lock);
+    wake_owner = wake;
+    wake_context = context;
+    pthread_mutex_unlock(&wake_lock);
+}
+
+void tilefinch_platform_wake(void)
+{
+    pthread_mutex_lock(&wake_lock);
+    if (wake_owner) wake_owner(wake_context);
+    pthread_mutex_unlock(&wake_lock);
+}
+#endif
 
 int tilefinch_platform_file_printf(FILE *file, const char *format, ...)
 {
@@ -65,6 +100,19 @@ void tilefinch_platform_render_shell_borrow_end(void)
                               memory_order_relaxed);
 }
 
+void tilefinch_platform_apply_host(TilefinchPlatformServices *services,
+                                   const TilefinchHostServices *host)
+{
+    services->context = host->context;
+    services->wall_time_ns = host->wall_time_ns;
+    services->monotonic_time_ns = host->monotonic_time_ns;
+    services->monotonic_time_us = host->monotonic_time_us;
+    services->preferred_language = host->preferred_language;
+    services->log_message = host->log_message;
+    services->page_dialog = host->page_dialog;
+    services->confirm_draft_loss = host->confirm_draft_loss;
+}
+
 void tilefinch_platform_set_services(const TilefinchPlatformServices *services)
 {
     if (services == NULL) memset(&installed_services, 0,
@@ -85,16 +133,16 @@ static int rename_over(const char *from, const char *to)
         return -1;
     }
     if (!tilefinch_test_faults()->replace_file_no_replace) {
-        int result = rename(from, to);
+        int result = store_rename(from, to);
         if (result != 0 && (errno == EISDIR || errno == ENOTDIR)) errno = EEXIST;
         return result;
     }
 #endif
-    if (stat(to, &status) == 0) {
+    if (store_stat(to, &status) == 0) {
         errno = EEXIST;
         return -1;
     }
-    return errno == ENOENT ? rename(from, to) : -1;
+    return errno == ENOENT ? store_rename(from, to) : -1;
 }
 
 #ifndef __PSP__
@@ -133,25 +181,25 @@ bool tilefinch_platform_clear_transaction(const char *path, bool retained_backup
 {
     if (!tilefinch_platform_transaction_paths(path, scratch, NULL, capacity))
         return false;
-    bool ok = remove(scratch) == 0 || errno == ENOENT;
+    bool ok = store_remove(scratch) == 0 || errno == ENOENT;
     if (!transaction_path(path, scratch, capacity, retained_backup ? ".bak" : ".old"))
         return false;
-    if (remove(scratch) != 0 && errno != ENOENT) ok = false;
-    if (remove(path) != 0 && errno != ENOENT) ok = false;
+    if (store_remove(scratch) != 0 && errno != ENOENT) ok = false;
+    if (store_remove(path) != 0 && errno != ENOENT) ok = false;
     return ok;
 }
 
 FILE *tilefinch_platform_open_committed(const char *path)
 {
     if (!path || !*path) { errno = EINVAL; return NULL; }
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file != NULL || errno != ENOENT) return file;
     char aside[1280];
     if (!transaction_path(path, aside, sizeof(aside), ".old")) {
         errno = ENAMETOOLONG;
         return NULL;
     }
-    return fopen(aside, "rb");
+    return store_open(aside, "rb");
 }
 
 bool tilefinch_platform_replace_file(const char *temporary, const char *path,
@@ -173,14 +221,14 @@ bool tilefinch_platform_replace_file(const char *temporary, const char *path,
     /* Never rotate a generation on behalf of a missing or non-regular
        staged file. Refuse to move directories out of the way. */
     struct stat status;
-    if (stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
-    if (stat(path, &status) != 0)
-        return errno == ENOENT && rename(temporary, path) == 0;
+    if (store_stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
+    if (store_stat(path, &status) != 0)
+        return errno == ENOENT && store_rename(temporary, path) == 0;
     if (!S_ISREG(status.st_mode)) {
         /* An empty directory squatting on a disposable file name can be
            repaired; never displace a directory that has contents. */
-        return !keep && S_ISDIR(status.st_mode) && rmdir(path) == 0 &&
-               rename(temporary, path) == 0;
+        return !keep && S_ISDIR(status.st_mode) && store_rmdir(path) == 0 &&
+               store_rename(temporary, path) == 0;
     }
 #ifndef __PSP__
     if (keep) replace_process_cut(TILEFINCH_REPLACE_BEFORE_ROTATION);
@@ -188,11 +236,11 @@ bool tilefinch_platform_replace_file(const char *temporary, const char *path,
     if (rename_over(path, backup) != 0) {
         /* Only a confirmed target collision permits retiring the older
            backup. In particular, an I/O error is not a collision. */
-        if (errno != EEXIST || unlink(backup) != 0) return false;
+        if (errno != EEXIST || store_unlink(backup) != 0) return false;
 #ifndef __PSP__
         if (keep) replace_process_cut(TILEFINCH_REPLACE_AFTER_RETIRING_BACKUP);
 #endif
-        if (rename(path, backup) != 0) return false;
+        if (store_rename(path, backup) != 0) return false;
     }
     bool refuse = false;
 #ifndef __PSP__
@@ -201,14 +249,14 @@ bool tilefinch_platform_replace_file(const char *temporary, const char *path,
         return false;
     refuse = replace_fault(&tilefinch_test_faults()->replace_file_fail_install);
 #endif
-    if (!refuse && rename(temporary, path) == 0) {
+    if (!refuse && store_rename(temporary, path) == 0) {
 #ifndef __PSP__
         if (keep) replace_process_cut(TILEFINCH_REPLACE_AFTER_INSTALL);
 #endif
-        if (!keep) (void) unlink(backup);
+        if (!keep) (void) store_unlink(backup);
         return true;
     }
-    (void) rename(backup, path);
+    (void) store_rename(backup, path);
     return false;
 }
 
@@ -217,14 +265,14 @@ bool tilefinch_platform_replace_file_no_copy(const char *temporary,
 {
     struct stat status;
     if (!temporary || !*temporary || !path || !*path || !strcmp(temporary, path)
-        || stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
+        || store_stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
     if (rename_over(temporary, path) == 0) return true;
-    if (errno != EEXIST || unlink(path) != 0) return false;
+    if (errno != EEXIST || store_unlink(path) != 0) return false;
 #ifndef __PSP__
     if (replace_fault(&tilefinch_test_faults()->replace_file_fail_install))
         return false;
 #endif
-    return rename(temporary, path) == 0;
+    return store_rename(temporary, path) == 0;
 }
 
 bool tilefinch_platform_finish_file(FILE *file, bool complete,
@@ -235,7 +283,7 @@ bool tilefinch_platform_finish_file(FILE *file, bool complete,
     if (ferror(file)) complete = false;
     if (fclose(file) == 0 && complete &&
         tilefinch_platform_replace_file(temporary, path, backup)) return true;
-    (void) unlink(temporary);
+    (void) store_unlink(temporary);
     return false;
 }
 
@@ -348,7 +396,7 @@ bool tilefinch_platform_read_asset(Budget *budget, const char *path,
             installed_services.context, budget, path, maximum_bytes,
             data, length);
     }
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return false;
     if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return false; }
     long end = ftell(file);

@@ -1,6 +1,5 @@
 #include "tilefinch/psp_media_session.h"
-#include "tilefinch/browser_policy.h"
-#include "tilefinch/document.h"
+#include "tilefinch/runtime_services.h"
 #include "tilefinch/psp_media_present.h"
 
 #include <stdio.h>
@@ -9,6 +8,7 @@
 
 #include "media_backend_psp_policy.h"
 #include "psp_media_session_internal.h"
+#include "tilefinch/youtube_subtitles.h"
 #include "tilefinch/media_failure_message.h"
 #include "tilefinch/media_mp3.h"
 #include "tilefinch/psp_media_hls.h"
@@ -306,7 +306,7 @@ void psp_media_retire_first_frame(PspMediaSession *media)
 BrowserYoutubeQuality psp_media_open_quality(PspMediaSession *media)
 {
     BrowserYoutubeQuality preferred =
-        browser_profile_youtube_quality(media->profile);
+        tilefinch_settings_youtube_quality(media->profile);
     int knob = media_psp_backend_wide_program();
     bool enabled = psp_media_wide_program_enabled(knob);
     bool rejected = media_psp_backend_wide_program_rejected();
@@ -545,10 +545,7 @@ static void psp_media_present_continuation(PspMediaSession *media)
 static void psp_media_answer_insecure_audio(
     PspMediaSession *media, bool allowed)
 {
-    bool stored = browser_session_set_insecure_audio_site(
-        media->session, media->page_document_url,
-        allowed ? BROWSER_INSECURE_AUDIO_ALLOWED
-                : BROWSER_INSECURE_AUDIO_DECLINED);
+    bool stored = tilefinch_media_answer_audio(media->access, media->page_document_url, allowed);
     media->insecure_audio_offer = false;
     media->ui.insecure_audio_offer = false;
     printf("tilefinch-page-media: event=insecure-audio-answer allowed=%d "
@@ -1127,6 +1124,15 @@ bool psp_media_backend_stats_snapshot(
     return true;
 }
 
+static void psp_media_reset_subtitle_document(PspMediaSession *media,
+                                              const char *reason);
+
+static void psp_media_release_page_captions(PspMediaSession *media)
+{
+    page_captions_destroy(media->page_captions);
+    media->page_captions = NULL;
+}
+
 void psp_media_pipeline_destroy(PspMediaSession *media)
 {
     if (media == NULL) return;
@@ -1142,22 +1148,8 @@ void psp_media_pipeline_destroy(PspMediaSession *media)
     youtube_resolve_job_destroy(media->caption_resolver_job);
     media->caption_resolver_job = NULL;
     media->caption_resolution_pending = false;
-    if (media->subtitle_request_id != 0) {
-        (void) fetch_background_transport_cancel(
-            media->subtitle_request_id, "subtitle request closed");
-        media->subtitle_request_id = 0;
-    }
-    youtube_subtitles_destroy(media->subtitles);
-    media->subtitles = NULL;
-    youtube_subtitles_builder_destroy(media->subtitle_builder);
-    media->subtitle_builder = NULL;
-    media->subtitle_received_bytes = 0;
-    media->subtitle_cue_cursor = 0;
-    media->subtitle_shown_source = NULL;
+    psp_media_reset_subtitle_document(media, "subtitle request closed");
     media->caption_glyph_scripts = 0;
-    media->subtitle_request_attempted = false;
-    media->subtitle_extension_retry = (YoutubeSubtitleRetry) {0};
-    psp_ui_media_set_subtitle(&media->ui, NULL);
     if (media->page_media_probe_request != 0) {
         if (media->page_media_probe_scheduler != NULL) {
             (void) fetch_scheduler_cancel(
@@ -1381,6 +1373,7 @@ void psp_media_shutdown(PspMediaSession *media)
         .retain_pipeline = false
     }, "shutdown-close");
     psp_media_pipeline_destroy(media);
+    psp_media_release_page_captions(media);
     budget_free(media->budget, media->caption_catalog);
     media->caption_catalog = NULL;
     budget_free(media->budget, media->page_content_security_policy);
@@ -1403,23 +1396,23 @@ void psp_media_set_transport_priority(
 }
 
 void psp_media_init(
-    PspMediaSession *media, Budget *budget, BrowserSession *session,
-    BrowserProfile *profile, const char *profile_path,
+    PspMediaSession *media, TilefinchMediaAccess *access,
+    TilefinchSettings *profile, const char *profile_path,
     const FontFace *title_font, const PspMediaSessionPlatform *platform)
 {
     memset(media, 0, sizeof(*media));
     /* Slot zero is a real slot, so "none" cannot be the zeroed value. */
     media->dma_quarantine_slot = -1;
-    media->budget = budget;
-    media->session = session;
+    media->budget = tilefinch_media_budget(access);
+    media->access = access;
     media->profile = profile;
     media->profile_path = profile_path;
     if (platform != NULL) media->platform = *platform;
     psp_swdec_component_init(
-        &media->swdec, budget, media->platform.install_paths);
+        &media->swdec, media->budget, media->platform.install_paths);
     media->requested_quality =
-        browser_profile_youtube_quality(profile);
-    browser_default_track_preferences(profile, tilefinch_platform_preferred_language(),
+        tilefinch_settings_youtube_quality(profile);
+    youtube_default_track_preferences(profile, tilefinch_platform_preferred_language(),
                                       &media->track_preferences);
     media->audio_only = false;
     psp_ui_media_init(&media->ui);
@@ -1429,8 +1422,8 @@ void psp_media_init(
         media->platform.fence_acquire, media->platform.fence_release };
     psp_ui_media_set_title_font(&media->ui, title_font);
     psp_ui_media_set_subtitle_style(
-        &media->ui, browser_profile_subtitle_size(profile),
-        browser_profile_subtitle_background(profile));
+        &media->ui, tilefinch_settings_subtitle_size(profile),
+        tilefinch_settings_subtitle_background(profile));
     media->machine = psp_media_machine_initial();
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
 #endif
@@ -1597,6 +1590,7 @@ static void psp_media_prepare_route_kind(
                 .retain_pipeline = false
             }, "leave-video-route");
             psp_media_pipeline_destroy(media);
+            psp_media_release_page_captions(media);
             psp_media_set_transport_priority(media, false);
             psp_media_finish_synchronous_quiesce(
                 media, "leave-video-released");
@@ -1669,7 +1663,7 @@ static void psp_media_prepare_route_kind(
                     psp_media_open_quality(media);
                 media->audio_only = direct_page_audio
                     || (!direct_page_route && !offline_route
-                        && browser_profile_youtube_audio_only(media->profile));
+                        && tilefinch_settings_youtube_audio_only(media->profile));
                 media->quality_fallback_attempted = false;
                 media->open_service_pending = true;
                 psp_media_dispatch(media, (PspMediaEvent) {
@@ -1716,11 +1710,13 @@ static void psp_media_prepare_route_kind(
     media->hls_selection_bound = PSP_MEDIA_HLS_BOUND_FIRMWARE;
     /* A further page rendition opens through here too and keeps the rest
        of its list; any other route ends it. */
-    if (!media->page_candidate_advancing)
+    if (!media->page_candidate_advancing) {
         psp_media_page_candidates_release(media);
+        psp_media_release_page_captions(media);
+    }
     media->audio_only = media->page_audio
         || (!direct_page_route && !offline_route
-            && browser_profile_youtube_audio_only(media->profile));
+            && tilefinch_settings_youtube_audio_only(media->profile));
     media->page_media_report_us = 0;
     if (!direct_page_route) {
         media->page_document_url[0] = '\0';
@@ -1733,7 +1729,7 @@ static void psp_media_prepare_route_kind(
     /* Prepared aside, then stored in one fenced step: a supervised player
        copy may be drawing the chapter menu (AU-05). */
     MediaChapter chapters[MEDIA_CHAPTER_LIMIT];
-    size_t chapter_count = youtube_lite_copy_chapters(media->session, url,
+    size_t chapter_count = tilefinch_media_chapters(media->access, url,
         chapters, MEDIA_CHAPTER_LIMIT);
     if (chapter_count > MEDIA_CHAPTER_LIMIT) chapter_count = MEDIA_CHAPTER_LIMIT;
     for (size_t at = 0; at < chapter_count; at++)
@@ -1745,7 +1741,7 @@ static void psp_media_prepare_route_kind(
     media->generation = generation;
     psp_media_reset_resume_output(media);
     media->requested_quality = psp_media_open_quality(media);
-    browser_default_track_preferences(
+    youtube_default_track_preferences(
         media->profile, tilefinch_platform_preferred_language(), &media->track_preferences);
     media->quality_fallback_attempted = false;
     psp_media_continuation_clear(&media->continuation);
@@ -2005,11 +2001,26 @@ bool psp_media_open_page_source(
         reload_source);
 }
 
-void psp_media_set_page_media_label(PspMediaSession *media,
-                                    const char *element_title,
-                                    const char *page_title)
+void psp_media_set_page_metadata(PspMediaSession *media,
+    const char *element_title, const char *page_title)
 {
     if (media == NULL || !media->page_source) return;
+    PageCaptions *tracks = media->page_audio ? NULL
+        : tilefinch_media_collect_captions(media->access, media->page_media_node_handle);
+    if (page_captions_match(media->page_captions, tracks)) {
+        page_captions_destroy(tracks);
+    } else {
+        /* A retained decoder may serve a different element with the same
+           video URL. Its old cues must never be shown on the new element. */
+        psp_media_reset_subtitle_document(media, "page captions changed");
+        psp_media_release_page_captions(media);
+        media->page_captions = tracks;
+        if (media->playback != NULL) {
+            page_captions_publish(tracks, &media->stream.captions,
+                                  media->track_preferences.caption_track_id);
+            psp_media_publish_track_catalog(media);
+        }
+    }
     char label[sizeof(media->page_media_label)];
     if (!media_mp3_station_text(element_title, label, sizeof(label))
         && !media_mp3_station_text(page_title, label, sizeof(label)))
@@ -2057,6 +2068,7 @@ bool psp_media_open_page_hls(
         && strcmp(media->source, source_url) == 0
         && strcmp(media->page_document_url, document_url) == 0;
     if (same_route && media->playback != NULL) {
+        media->page_media_node_handle = node_handle;
         psp_media_set_transport_priority(media, true);
         psp_media_dispatch(media, (PspMediaEvent) {
             .type = PSP_MEDIA_EVENT_OPEN,
@@ -2272,6 +2284,8 @@ void psp_media_close(PspMediaSession *media)
     psp_media_record_resume(media, true);
     if (discard_incomplete_pipeline)
         psp_media_pipeline_destroy(media);
+    else if (media->page_captions && media->subtitle_request_id)
+        psp_media_reset_subtitle_document(media, "page video hidden");
     if (discard_incomplete_pipeline)
         psp_media_finish_synchronous_quiesce(media, "close-released");
     if (provider_direct_route) {
@@ -2318,28 +2332,40 @@ static void psp_media_reset_subtitle_document(PspMediaSession *media,
 {
     if (media == NULL) return;
     if (media->subtitle_request_id != 0) {
-        (void) fetch_background_transport_cancel(
-            media->subtitle_request_id,
-            reason == NULL ? "subtitle selection changed" : reason);
+        if (media->page_captions)
+            page_captions_cancel(media->page_captions);
+        else
+            (void) fetch_background_transport_cancel(
+                media->subtitle_request_id,
+                reason == NULL ? "subtitle selection changed" : reason);
         media->subtitle_request_id = 0;
     }
-    youtube_subtitles_destroy(media->subtitles);
+    webvtt_destroy(media->subtitles);
     media->subtitles = NULL;
-    youtube_subtitles_builder_destroy(media->subtitle_builder);
+    webvtt_builder_destroy(media->subtitle_builder);
     media->subtitle_builder = NULL;
     media->subtitle_received_bytes = 0;
     media->subtitle_request_attempted = false;
     media->subtitle_cue_cursor = 0;
-    media->subtitle_extension_retry = (YoutubeSubtitleRetry) {0};
+    media->subtitle_shown_source = NULL;
+    media->subtitle_extension_retry = (WebVttRetry) {0};
     psp_ui_media_set_subtitle(&media->ui, NULL);
 }
 
 static void psp_media_request_caption_resolution(PspMediaSession *media,
                                                  uint8_t track_index)
 {
-    if (media == NULL || track_index >= media->stream.caption_track_count)
+    if (media == NULL || track_index >= media->stream.captions.count)
         return;
-    const YoutubeTrack *track = &media->stream.caption_tracks[track_index];
+    if (media->page_source) {
+        if (!page_captions_select(media->page_captions, track_index)) return;
+        psp_media_reset_subtitle_document(media, "page caption selected");
+        page_captions_publish(media->page_captions, &media->stream.captions,
+                              media->track_preferences.caption_track_id);
+        media->ui_presentation.selected_subtitle_track = (int8_t)track_index;
+        return;
+    }
+    const MediaTrack *track = &media->stream.captions.tracks[track_index];
     snprintf(media->track_preferences.caption_track_id,
              sizeof(media->track_preferences.caption_track_id),
              "%s", track->id);
@@ -2353,13 +2379,13 @@ static void psp_media_request_caption_resolution(PspMediaSession *media,
            media->caption_catalog == NULL
                ? 0u : (unsigned) media->caption_catalog->count);
     if (catalog_url != NULL) {
-        snprintf(media->stream.caption_url,
-                 sizeof(media->stream.caption_url), "%s", catalog_url);
+        snprintf(media->stream.captions.url,
+                 sizeof(media->stream.captions.url), "%s", catalog_url);
     } else {
-        media->stream.caption_url[0] = '\0';
+        media->stream.captions.url[0] = '\0';
     }
     psp_media_reset_subtitle_document(media, "subtitle track changed");
-    media->stream.selected_caption_track = (int8_t) track_index;
+    media->stream.captions.selected = (int8_t) track_index;
     media->ui_presentation.selected_subtitle_track = (int8_t) track_index;
 }
 
@@ -2499,7 +2525,7 @@ void psp_media_execute_intent(PspMediaSession *media,
                         media_playback_job_stats(media->playback, &stats);
                         media->network_buffer_source_blocks_seen =
                             stats.source_block_calls;
-                        if (browser_profile_video_startup_buffering(
+                        if (tilefinch_settings_video_startup_buffering(
                                 media->profile)) {
                             psp_media_buffering_begin(
                                 media, true, psp_media_now_us(media));
@@ -2581,7 +2607,7 @@ void psp_media_execute_intent(PspMediaSession *media,
             break;
         case PSP_UI_MEDIA_ACTION_SELECT_AUDIO_TRACK:
             if (intent.track_index < media->stream.audio_track_count) {
-                const YoutubeTrack *track =
+                const MediaTrack *track =
                     &media->stream.audio_tracks[intent.track_index];
                 if (media->stream.selected_audio_track
                         != (int) intent.track_index) {
@@ -2598,9 +2624,10 @@ void psp_media_execute_intent(PspMediaSession *media,
             break;
         case PSP_UI_MEDIA_ACTION_SELECT_SUBTITLE_TRACK:
             if (intent.track_index == UINT8_MAX) {
+                (void)page_captions_select(media->page_captions, -1);
                 media->track_preferences.caption_track_id[0] = '\0';
-                media->stream.selected_caption_track = -1;
-                media->stream.caption_url[0] = '\0';
+                media->stream.captions.selected = -1;
+                media->stream.captions.url[0] = '\0';
                 youtube_resolve_job_destroy(media->caption_resolver_job);
                 media->caption_resolver_job = NULL;
                 media->caption_resolution_pending = false;
@@ -2608,8 +2635,8 @@ void psp_media_execute_intent(PspMediaSession *media,
                     media, "subtitles turned off");
                 media->ui_presentation.selected_subtitle_track = -1;
             } else if (intent.track_index
-                           < media->stream.caption_track_count
-                       && (media->stream.selected_caption_track
+                           < media->stream.captions.count
+                       && (media->stream.captions.selected
                                != (int) intent.track_index
                            || psp_media_subtitle_can_retry(
                                media->subtitles != NULL,
@@ -2638,40 +2665,48 @@ psp_media_subtitle_finish_request(PspMediaSession *media, bool full)
     if (media == NULL || media->subtitle_request_id == 0) return false;
     FetchBackgroundMediaResponse result = {0};
     uint64_t request = media->subtitle_request_id;
+    bool success = false;
+    if (media->page_source) {
+        if (!page_captions_pump(media->page_captions,
+                                PSP_MEDIA_SUBTITLE_PARSE_BYTES,
+                                &media->subtitle_received_bytes, &success))
+            return false;
+    } else if (full) {
+        /* No later cues are retained. The builder received admitted (2xx)
+           chunks, so stop rather than downloading to the end. */
+        success = fetch_background_transport_cancel(request, "subtitle window full");
+    } else {
+        success = fetch_background_transport_take_media_result_consumed(
+            request, &result, media->subtitle_received_bytes)
+            && result.status_code >= 200 && result.status_code < 300;
+    }
     media->subtitle_request_id = 0;
-    /* A builder that is full keeps nothing from the rest of the track:
-       stop the transfer instead of downloading it to the end. Its chunks
-       came from an admitted (2xx) response. */
-    bool taken = full
-        ? fetch_background_transport_cancel(request, "subtitle window full")
-        : fetch_background_transport_take_media_result_consumed(
-              request, &result, media->subtitle_received_bytes);
-    YoutubeSubtitleDocument *document = NULL;
-    if (taken && (full || (result.status_code >= 200
-                           && result.status_code < 300))
-        && media->subtitle_builder != NULL) {
-        document = youtube_subtitles_builder_finish(media->subtitle_builder);
+    WebVttDocument *document = NULL;
+    if (success && media->subtitle_builder != NULL) {
+        document = webvtt_builder_finish(media->subtitle_builder);
         media->subtitle_builder = NULL;
     } else {
-        youtube_subtitles_builder_destroy(media->subtitle_builder);
+        webvtt_builder_destroy(media->subtitle_builder);
         media->subtitle_builder = NULL;
     }
     /* A later window replaces the one still showing only when it reaches
        further; one that does not (a smaller budget, say) is dropped. */
-    YoutubeSubtitleWindow current, later;
+    WebVttWindow current, later;
     if (document != NULL && media->subtitles != NULL
-        && youtube_subtitles_window(media->subtitles, &current)
-        && (!youtube_subtitles_window(document, &later)
+        && webvtt_window(media->subtitles, &current)
+        && (!webvtt_window(document, &later)
             || later.end_us <= current.end_us)) {
-        youtube_subtitles_destroy(document);
+        webvtt_destroy(document);
         document = NULL;
     }
     if (document != NULL) {
-        youtube_subtitles_destroy(media->subtitles);
+        webvtt_destroy(media->subtitles);
         media->subtitles = document;
+        media->subtitle_shown_source = NULL;
+        psp_ui_media_set_subtitle(&media->ui, NULL);
         media->subtitle_cue_cursor = 0;
         printf("tilefinch-subtitles: loaded cues=%zu bytes=%zu\n",
-               youtube_subtitles_cue_count(media->subtitles),
+               webvtt_cue_count(media->subtitles),
                media->subtitle_received_bytes);
     } else {
         printf("tilefinch-subtitles: load failed http=%ld bytes=%zu %.120s\n",
@@ -2689,21 +2724,21 @@ static void psp_media_subtitle_follow_clock(PspMediaSession *media)
 {
     if (media == NULL || media->subtitles == NULL
         || media->subtitle_request_id != 0) return;
-    YoutubeSubtitleWindow window;
-    switch (youtube_subtitles_window_action(
+    WebVttWindow window;
+    switch (webvtt_window_action(
                 media->subtitles, media->clock_us,
                 PSP_MEDIA_SUBTITLE_EXTEND_LEAD_US)) {
-    case YOUTUBE_SUBTITLE_WINDOW_RELOAD:
+    case WEBVTT_WINDOW_RELOAD:
         psp_media_reset_subtitle_document(media, "subtitle window rewound");
         break;
-    case YOUTUBE_SUBTITLE_WINDOW_EXTEND:
-        if (youtube_subtitles_window(media->subtitles, &window)
-            && youtube_subtitles_retry_extension(&media->subtitle_extension_retry,
+    case WEBVTT_WINDOW_EXTEND:
+        if (webvtt_window(media->subtitles, &window)
+            && webvtt_retry_extension(&media->subtitle_extension_retry,
                 window.end_us, psp_media_now_us(media))) {
             media->subtitle_request_attempted = false;
         }
         break;
-    case YOUTUBE_SUBTITLE_WINDOW_KEEP:
+    case WEBVTT_WINDOW_KEEP:
     default:
         break;
     }
@@ -2727,8 +2762,8 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
            browser-frame headroom. */
         if (media->caption_resolver_job == NULL) {
             if (!fetch_background_transport_available()) return false;
-            media->caption_resolver_job = youtube_resolve_job_begin(
-                media->budget, media->session, media->source,
+            media->caption_resolver_job = tilefinch_media_resolve(
+                media->access, media->source,
                 (int) media->requested_quality, 30000,
                 psp_media_cancel_callback, media);
             if (media->caption_resolver_job == NULL
@@ -2745,9 +2780,9 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
         if (status == YOUTUBE_RESOLVE_JOB_PENDING) return false;
         bool selected = status == YOUTUBE_RESOLVE_JOB_COMPLETE
             && youtube_resolve_job_take_captions(
-                   media->caption_resolver_job, &media->stream)
-            && media->stream.selected_caption_track >= 0
-            && media->stream.caption_url[0] != '\0';
+                   media->caption_resolver_job, &media->stream.captions)
+            && media->stream.captions.selected >= 0
+            && media->stream.captions.url[0] != '\0';
         if (selected) {
             YoutubeCaptionCatalog *catalog = budget_malloc_category(
                 media->budget, BUDGET_CATEGORY_RESOURCE,
@@ -2765,15 +2800,15 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
             printf("tilefinch-subtitles: selection resolve failed: %.160s\n",
                    youtube_resolve_job_error(media->caption_resolver_job));
             media->track_preferences.caption_track_id[0] = '\0';
-            media->stream.selected_caption_track = -1;
-            media->stream.caption_url[0] = '\0';
+            media->stream.captions.selected = -1;
+            media->stream.captions.url[0] = '\0';
             media->ui_presentation.selected_subtitle_track = -1;
         }
         youtube_resolve_job_destroy(media->caption_resolver_job);
         media->caption_resolver_job = NULL;
         media->caption_resolution_pending = false;
     }
-    if (media->stream.caption_url[0] == '\0') return false;
+    if (media->stream.captions.url[0] == '\0') return false;
     if (media->subtitle_request_id == 0
         && !media->subtitle_request_attempted) {
         /* Captions are optional. They never occupy the two descriptors
@@ -2782,14 +2817,16 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
         if (media->playback == NULL || media->ui.buffering
             || psp_media_sample_readiness(media)
                    != PSP_MEDIA_PRESENTATION_READY) return false;
-        if (!fetch_background_transport_available()) {
+        if (!fetch_background_transport_available()
+            && !(media->page_source && fetch_trace_replay_active())) {
             media->subtitle_request_attempted = true;
             return false;
         }
         uint64_t minimum_time_us = media->clock_us > UINT64_C(5000000)
             ? media->clock_us - UINT64_C(5000000) : 0;
-        media->subtitle_builder = youtube_subtitles_builder_create(
-            media->budget, minimum_time_us);
+        media->subtitle_builder = media->page_source
+            ? webvtt_builder_create(media->budget, minimum_time_us)
+            : youtube_subtitles_builder_create(media->budget, minimum_time_us);
         if (media->subtitle_builder == NULL) {
             printf("tilefinch-subtitles: parser unavailable (budget)\n");
             media->subtitle_request_attempted = true;
@@ -2804,16 +2841,20 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
             .redirect_same_origin_only = true,
             .redirect_url_validator = youtube_caption_url_supported
         };
-        media->subtitle_request_id =
-            fetch_background_transport_enqueue_stream_sized(
-                media->stream.caption_url, &request,
-                YOUTUBE_SUBTITLE_WIRE_LIMIT, 20000, 16u * KIB);
+        media->subtitle_request_id = media->page_source
+            ? tilefinch_media_start_captions(media->access, media->page_captions,
+                                  media->page_document_url,
+                                  psp_media_page_content_security_policy(media),
+                                  media->subtitle_builder)
+            : fetch_background_transport_enqueue_stream_sized(
+                media->stream.captions.url, &request,
+                WEBVTT_WIRE_LIMIT, 20000, 16u * KIB);
         if (media->subtitle_request_id == 0) {
-            youtube_subtitles_builder_destroy(media->subtitle_builder);
+            webvtt_builder_destroy(media->subtitle_builder);
             media->subtitle_builder = NULL;
             /* Extensions back off without dropping the current window.
                Initial loading may still wait for a free transport slot. */
-            if (media->subtitles != NULL)
+            if (media->page_source || media->subtitles != NULL)
                 media->subtitle_request_attempted = true;
             return false;
         }
@@ -2822,13 +2863,15 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
         return false;
     }
     if (media->subtitle_request_id != 0) {
+        if (media->page_source)
+            return psp_media_subtitle_finish_request(media, false);
         FetchBackgroundProgress progress = {0};
         if (!fetch_background_transport_progress(
                 media->subtitle_request_id, &progress)) {
             printf("tilefinch-subtitles: request lost after %zu bytes\n",
                    media->subtitle_received_bytes);
             media->subtitle_request_id = 0;
-            youtube_subtitles_builder_destroy(media->subtitle_builder);
+            webvtt_builder_destroy(media->subtitle_builder);
             media->subtitle_builder = NULL;
             media->subtitle_received_bytes = 0;
             return false;
@@ -2838,19 +2881,19 @@ static bool psp_media_subtitle_load_pump(PspMediaSession *media)
         if (fetch_background_transport_take_chunk(
                 media->subtitle_request_id, chunk,
                 sizeof(chunk), &length) && length != 0) {
-            if (!youtube_subtitles_builder_feed(
+            if (!webvtt_builder_feed(
                     media->subtitle_builder, chunk, length)) {
                 (void) fetch_background_transport_cancel(
                     media->subtitle_request_id,
                     "subtitle parser bound exceeded");
                 media->subtitle_request_id = 0;
-                youtube_subtitles_builder_destroy(media->subtitle_builder);
+                webvtt_builder_destroy(media->subtitle_builder);
                 media->subtitle_builder = NULL;
                 media->subtitle_received_bytes = 0;
                 return false;
             }
             media->subtitle_received_bytes += length;
-            if (youtube_subtitles_builder_full(media->subtitle_builder))
+            if (webvtt_builder_full(media->subtitle_builder))
                 return psp_media_subtitle_finish_request(media, true);
         }
         if (!fetch_background_transport_progress(
@@ -2912,7 +2955,7 @@ static bool psp_media_subtitle_work_admitted(
 static bool psp_media_subtitle_update_display(PspMediaSession *media)
 {
     if (media == NULL || media->subtitles == NULL) return false;
-    const char *text = youtube_subtitles_text_at(
+    const char *text = webvtt_text_at(
         media->subtitles, media->clock_us, &media->subtitle_cue_cursor);
     const char *display = text == NULL ? "" : text;
     /* The stored row text is in display order, so a right-to-left cue is told
@@ -2924,7 +2967,7 @@ static bool psp_media_subtitle_update_display(PspMediaSession *media)
     media->subtitle_shown_source = text;
     psp_ui_media_set_subtitle_bidi(&media->ui, media->budget, display);
     media->caption_glyph_scripts |=
-        document_text_glyph_scripts(display, strlen(display));
+        tilefinch_text_glyph_scripts(display, strlen(display));
     return true;
 }
 
@@ -3782,7 +3825,7 @@ bool psp_media_advance(
     MEDIA_SWDEC_CPU_BEGIN(MEDIA_SWDEC_CPU_TAIL);
     frame_progress = frame_progress || received_frame;
     PspUiMediaPresentation *p = &media->ui_presentation;
-    p->rotation_hint_always = browser_profile_rotate_hint_always(media->profile);
+    p->rotation_hint_always = tilefinch_settings_rotate_hint_always(media->profile);
     bool portrait_probe_due = psp_media_present_portrait_probe_due(
             &p->rotation_probe_playback_ms, &p->rotation_probe_phase, elapsed_ms,
             media->have_frame && media->ui.playing && !media->ui.buffering
@@ -4271,7 +4314,7 @@ bool psp_media_advance(
     uint64_t resume_delta = resume_clock >= last_resume
         ? resume_clock - last_resume : last_resume - resume_clock;
     if (media->stream.duration_ms != 0
-        && browser_profile_save_playback_positions(media->profile)) {
+        && tilefinch_settings_save_playback_positions(media->profile)) {
         if (ended && ((media->resume_output_observed && resume_delta != 0)
                       || media->resume_profile_dirty)) {
             psp_media_record_resume(media, true);

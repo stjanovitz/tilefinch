@@ -1,8 +1,9 @@
 # Third-party notices
 
-Tilefinch's own source is MIT licensed ([LICENSE](LICENSE)). That grant covers
-this repository's code and does not extend to the components below, each of
-which keeps its own terms.
+The [project licenses](LICENSE) cover Tilefinch's own work only. Neither
+the Community License's commercial conditions nor the project's MIT grant
+replace the terms of the components below. This index covers several builds;
+a notice does not mean that component is present in every binary.
 
 Most build dependencies are downloaded at configure time, hash-pinned in
 `CMakeLists.txt` and `cmake/`; their complete license texts live inside the
@@ -23,7 +24,9 @@ runtime assets or immutable engine data.
   under `third_party/quickjs` with the repository's bounded-lifetime and
   responsiveness changes applied (listed in `third_party/quickjs/README.md`;
   the original patch files under `patches/` are retained as history). The
-  vendored tree contains upstream's complete `LICENSE` file.
+  vendored tree contains upstream's complete `LICENSE` file. Additional MIT
+  source notices: Copyright (c) 2016-2017 and 2024 Fabrice Bellard;
+  Copyright (c) 2017-2025 Fabrice Bellard and Charlie Gordon.
 - **stb**, commit `31c1ad37456438565541f4919958214b6e762fb4`: dual
   public-domain / MIT single-file libraries. The build uses `stb_truetype.h`
   v1.26 and `stb_image.h`, both with budget-allocation hooks. Shipping the
@@ -61,7 +64,7 @@ runtime assets or immutable engine data.
   variation initialization and retries safe after allocation refusal. The
   outline-only backend omits embedded bitmap image decoding while preserving
   strike metadata and sizing behavior.
-- **Public Suffix List** snapshot `f540a06159213b6e8ed9c87d2dd3a52373637e92`:
+- **Public Suffix List** (exact snapshot and source in `public_suffix/README.md` in the notice bundle):
   MPL-2.0 data encoded as a checked-in DAFSA. The fixed-set decoder in
   `src/public_suffix.c` was adapted from libpsl/Chromium under its
   BSD-3-Clause license. Source, generation details, hashes, and both license
@@ -95,6 +98,13 @@ runtime assets or immutable engine data.
   the user-triggered diagnostic export screen; the complete license is
   reproduced in the source headers and at
   `third_party/notices/qrcodegen/LICENSE`.
+- **Unicode 17.0**: Arabic shaping tables derive from ArabicShaping.txt
+  and UnicodeData.txt. See `third_party/notices/unicode/LICENSE` (Unicode
+  License v3).
+- **WHATWG Encoding**: compiled labels and single-byte mappings derive from
+  the [Encoding Standard](https://encoding.spec.whatwg.org/). For the
+  portions incorporated into source, see the BSD 3-Clause terms in
+  `third_party/notices/whatwg/LICENSE`.
 - **SheenBidi 3.0.0**: Apache License 2.0. Tilefinch vendors the allocation-
   bounded C implementation of Unicode Bidirectional Algorithm rules and its
   generated Unicode 17 bidi/bracket tables. The optional text-editing API is
@@ -104,14 +114,17 @@ runtime assets or immutable engine data.
   build packages its bounded fast interpreter as `tilefinch-wasm.prx` and
   loads it only when a page first requests the WebAssembly namespace. JIT,
   AOT, WASI, threads, shared memory, reference types, and unbounded memories
-  are disabled. The complete Apache-2.0 text already distributed at
-  `NOTICES/mbedtls/LICENSE` applies to WAMR as well.
+  are disabled. The complete license, including LLVM exceptions, is at
+  `third_party/notices/wamr/LICENSE`.
 - **SIMDe**, pinned through WAMR 2.4.5: MIT License. WAMR uses this portable
   compatibility layer to interpret standard fixed-width WebAssembly SIMD on
   the PSP's scalar Allegrex core. The complete license is at
-  `third_party/notices/simde/LICENSE`.
+  `third_party/notices/simde/LICENSE`. Additional MIT header credits:
+  Copyright 2017–2021 Evan Nemerson; 2023 Michael R. Crusoe;
+  2023 Yi-Yen Chung (copyright owned by Andes Technology);
+  2023 Ju-Hung Li (copyright owned by NTHU pllab).
 - **OpenSSL** (host builds only): `OpenSSL::Crypto` is linked into host
-  laboratory and test binaries. Apache License 2.0. Not part of the PSP
+  SDK, laboratory and test binaries. Apache License 2.0. Not part of the PSP
   EBOOT.
 
 ## Voice recognition
@@ -185,17 +198,24 @@ notice in this file.
   is checked in at `third_party/notices/danzeff/LICENSE` and accompanies PSP
   binary distributions.
 
-- **PSPDEV SDK** (v20260701 used for validation builds): PSPSDK, newlib, and
-  pthread-embedded carry their own licenses; the Memory Stick validation
-  package includes their generated notices under `third-party-licenses/`. The
-  stable launcher links the PSP CFW SDK's `SystemCtrlForUser` import stub
-  (distributed by PSPDEV under its own GPL-3.0-only and MIT licensing
-  metadata); the installed custom firmware supplies the implementation used
-  to hand off to a slot EBOOT.
+- **PSPDEV SDK**: PSPSDK and newlib have their own licenses. The launcher
+  and browser link **pthread-embedded** (LGPL; see `NOTICES/pspdev/pthread-embedded/`,
+  including `COPYING.LIB`). The MIT notice for platform patches does not
+  cover that library as a whole. The launcher and browser use Tilefinch's
+  own SystemCtrl import declarations. The separate optional XMB redirect
+  plugin (`OPTIONAL/tilefinch_xmb.prx`) links the PSP CFW SDK kernel import
+  library and is distributed under the GNU General Public License,
+  version 3; see `NOTICES/pspdev/psp-cfw-sdk/gpl-3.0.txt`. The plugin
+  contains no code under the Tilefinch Community License. Its own source
+  (`src/psp_xmb_redirect.c`, `src/xmb_redirect_policy.c` and
+  `include/tilefinch/xmb_redirect_policy.h`) is in the Source code
+  download of the [matching release](https://github.com/stjanovitz/tilefinch/releases);
+  the kernel import library's source is in that release's relink ZIP,
+  beside the pthread-embedded source and the rebuild instructions.
 - **TLS trust bundle**: the PSP package stages the 27 public CA root
   certificates listed in `certs/README.md`; they contain no private keys.
   Mozilla- and Microsoft Azure Linux-derived CA-store data is MPL-2.0,
-  not covered by Tilefinch's MIT license. The license text is included at
+  not covered by the project licenses. The license text is included at
   `third_party/public_suffix/LICENSE.MPL-2.0`. Certificate sources,
   issuer-specific terms, and a fingerprint inventory covering all 27 roots
   are recorded in `third_party/notices/ca-bundle/NOTICE.md`, staged as
@@ -215,15 +235,26 @@ notice in this file.
   `scripts/prepare-swdec-ffmpeg.sh` reconstructs the linkable component input
   from the upstream tag. The license is checked in at
   `third_party/notices/ffmpeg/COPYING.LGPLv2.1`.
+- **System FFmpeg** (optional SDL desktop player): the system libraries
+  can have different licensing terms from the PSP build. See
+  [desktop redistribution guidance](docs/LICENSING.md#optional-desktop-playback).
 - **Apple JavaScriptCore**: macOS-only diagnostic spike, off by default.
 
 ## Distributing binaries
 
-A browser release archive must bundle, at minimum: the Lexbor `LICENSE` and
+The SDK and Linux desktop install carry the project terms and host notices
+under `share/licenses/tilefinch/` by default, and so does the PSP device
+SDK. The macOS app uses `Contents/Resources/NOTICES/`. Keep the notices with redistributed libraries.
+Check separately any additional libraries or fonts you bundle instead of
+using system copies. The PSP install uses `NOTICES/`. Each browser slot
+also includes its own notice bundle in `fonts/NOTICES.txt`, including after
+an automatic update. The root notices stay with the original installation.
+
+A PSP browser release archive must bundle, at minimum: the Lexbor `LICENSE` and
 `NOTICE`;
 the FreeType FTL text and credit line (plus its embedded zlib/HarfBuzz
 notices); the MIT texts for Brotli, QuickJS, stb, and the QR encoder; the SheenBidi
-Apache-2.0 text; the NanoSVG zlib text; the
+Apache-2.0 text; the Unicode and WHATWG notices; the NanoSVG zlib text; the
 libwebp copyright license and patent grant;
 Public Suffix List MPL-2.0 and Chromium BSD-3-Clause texts with the source
 pointer; the TLS CA-bundle provenance/redistribution notice and the shared

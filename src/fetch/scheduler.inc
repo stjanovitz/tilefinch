@@ -132,6 +132,9 @@ static void scheduled_fetch_clear(FetchScheduler *scheduler,
                  "request cancelled during scheduler teardown");
         scheduled_capture_finish(scheduler, item, true);
     }
+#ifdef TILEFINCH_LIBRARY
+    host_close(&item->host);
+#endif
     if (item->easy != NULL) {
         (void) curl_multi_remove_handle(scheduler->multi, item->easy);
         curl_easy_cleanup(item->easy);
@@ -271,7 +274,7 @@ static void fetch_scheduler_copy_error(char *error, size_t error_size,
 
 static bool fetch_scheduler_prepare_transport(FetchScheduler *scheduler)
 {
-    if (scheduler->global_acquired) return true;
+    if (HOST_HTTP || scheduler->global_acquired) return true;
     if (!curl_global_acquire(scheduler->budget)) {
         fetch_scheduler_set_error(scheduler,
             curl_global_error[0] == '\0'
@@ -904,6 +907,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
     item->writer.hop = item->hop;
     item->writer.credentials_tainted = item->hop->credentials_tainted;
     item->background_stall_seconds = scheduled_stall_seconds(item, timeout_ms);
+    if (HOST_HTTP) return true;
     ScheduledHopRefusal refusal;
     if (scheduled_background_hop_supported(item, &refusal)) {
         item->background_backend = true;
@@ -1647,6 +1651,9 @@ static void scheduled_mark_complete(FetchScheduler *scheduler,
             error == NULL ? "scheduler request complete" : error);
         item->background_request_id = 0;
     }
+#ifdef TILEFINCH_LIBRARY
+    host_close(&item->host);
+#endif
     if (item->easy != NULL) {
         (void) curl_multi_remove_handle(scheduler->multi, item->easy);
         curl_easy_cleanup(item->easy);
@@ -1888,11 +1895,13 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
     item->result.timed_out = transport_result == CURLE_OPERATION_TIMEDOUT;
     if (item->success) {
         char *effective = NULL, *type = NULL;
-        (void) curl_easy_getinfo(item->easy, CURLINFO_RESPONSE_CODE,
-                                &item->result.status_code);
-        (void) curl_easy_getinfo(item->easy, CURLINFO_EFFECTIVE_URL,
-                                &effective);
-        (void) curl_easy_getinfo(item->easy, CURLINFO_CONTENT_TYPE, &type);
+        if (item->easy) {
+            (void) curl_easy_getinfo(item->easy, CURLINFO_RESPONSE_CODE,
+                                    &item->result.status_code);
+            (void) curl_easy_getinfo(item->easy, CURLINFO_EFFECTIVE_URL,
+                                    &effective);
+            (void) curl_easy_getinfo(item->easy, CURLINFO_CONTENT_TYPE, &type);
+        }
         /* One sample per completed transport hop, including each redirect
            hop this scheduler reschedules onto the same easy handle. */
         fetch_tls_counters_record(item->easy, &scheduler->tls_counters);
@@ -1939,14 +1948,14 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
                          "%s", item->hop->redirect_loop_detected
                              ? "response redirect loop detected"
                              : "response redirect target is invalid");
-            } else if (curl_multi_remove_handle(
+            } else if (item->easy && curl_multi_remove_handle(
                            scheduler->multi, item->easy) != CURLM_OK) {
                 snprintf(item->result.error, sizeof(item->result.error),
                          "redirect transport could not be rescheduled");
             } else if (!fetch_configure_redirect_hop(
                            item->easy, &item->request, item->hop,
                            &item->writer, &item->headers)
-                       || (item->streaming
+                       || (item->easy && item->streaming
                            && curl_easy_setopt(
                                   item->easy, CURLOPT_TIMEOUT_MS, 0L)
                                   != CURLE_OK)) {
@@ -1959,7 +1968,7 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
                     item->result.timed_out
                         ? "redirect chain exceeded the request deadline"
                         : "redirect request headers exceeded policy or memory budget");
-            } else if (curl_multi_add_handle(
+            } else if (item->easy && curl_multi_add_handle(
                            scheduler->multi, item->easy) != CURLM_OK) {
                 snprintf(item->result.error, sizeof(item->result.error),
                          "redirect transport could not be rescheduled");
@@ -2371,7 +2380,7 @@ size_t fetch_scheduler_pump_bounded(
 {
     if (metrics != NULL) memset(metrics, 0, sizeof(*metrics));
     if (scheduler == NULL || maximum_completions == 0
-        || scheduler->multi == NULL) return 0;
+        || (!HOST_HTTP && scheduler->multi == NULL)) return 0;
     FetchPumpMetrics local = {0};
     FetchPumpMetrics *pump = metrics == NULL ? &local : metrics;
     size_t bytes_remaining = quota == NULL
@@ -2406,6 +2415,34 @@ size_t fetch_scheduler_pump_bounded(
     }
     size_t completed = 0;
     bool replay_pump = FETCH_TRACE_MODE == FETCH_TRACE_REPLAY;
+#ifdef TILEFINCH_LIBRARY
+    if (HOST_HTTP) {
+        for (size_t j = 0; j < scheduler->capacity && completed < maximum_completions; ++j) {
+            ScheduledFetch *item = scheduler->items[(scheduler->pump_cursor + j) % scheduler->capacity];
+            if (!item || !item->active) continue;
+            if (!scheduled_drain_pending(scheduler, item, &bytes_remaining,
+                                         &callbacks_remaining, pump)) {
+                scheduled_mark_complete(scheduler, item, false, "stream consumer refused data", false);
+                completed++;
+                continue;
+            }
+            if (item->writer.pending_offset < item->writer.pending_length) continue;
+            /* Waiting callers lend one slice to the first ready handle.
+               Never multiply the wait by the number of active requests. */
+            uint64_t elapsed = fetch_pump_elapsed_us(started_us);
+            if (elapsed >= maximum_time_us) break;
+            uint64_t left_ms = (maximum_time_us - elapsed) / 1000u;
+            unsigned wait = left_ms < maximum_wait_ms ? (unsigned)left_ms : maximum_wait_ms;
+            CURLcode result = host_poll(&item->host, &item->writer, wait);
+            maximum_wait_ms = 0;
+            if (result != CURLE_AGAIN) {
+                host_close(&item->host);
+                if (scheduled_finish_transport(scheduler, item, result)) completed++;
+            }
+            if (fetch_pump_elapsed_us(started_us) >= maximum_time_us) break;
+        }
+    }
+#endif
     if (replay_pump) {
         for (size_t visited = 0; visited < scheduler->capacity
                                  && completed < maximum_completions;
@@ -2471,7 +2508,7 @@ size_t fetch_scheduler_pump_bounded(
     }
     /* A replay's hop-machine requests (scheduled_replay_runs_hops) pump here
        like live ones; nothing else in a replay has work below. */
-    if (!replay_pump || scheduled_any_background_item(scheduler)) {
+    if (!HOST_HTTP && (!replay_pump || scheduled_any_background_item(scheduler))) {
         bool background_active = false;
         for (size_t visited = 0; visited < scheduler->capacity
                                  && completed < maximum_completions;
@@ -3068,6 +3105,16 @@ size_t fetch_scheduler_cancel_all(
         cancelled++;
     }
     return cancelled;
+}
+
+void fetch_scheduler_release_request(FetchScheduler *scheduler,
+                                     uint64_t *request_id, const char *reason)
+{
+    if (!request_id || !*request_id) return;
+    uint64_t id = *request_id;
+    *request_id = 0;
+    (void) fetch_scheduler_cancel(scheduler, id, reason);
+    (void) fetch_scheduler_discard(scheduler, id);
 }
 
 bool fetch_scheduler_discard(FetchScheduler *scheduler,

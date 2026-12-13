@@ -1,5 +1,8 @@
 # Core embedding example
 
+**Building a frontend?** Start with [libtilefinch](../../docs/LIBTILEFINCH.md)
+for the public API. This example is for testing engine internals.
+
 This optional headless C program links `tilefinch_core` without PSP chrome
 or a PSP SDK. It is an example of the existing in-tree interfaces, not a
 stable SDK, a browser application, or a new device port.

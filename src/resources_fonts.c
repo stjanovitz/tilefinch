@@ -170,12 +170,8 @@ void fonts_external_loader_cancel(ExternalFontLoader *loader,
                                   ExternalFontStats *stats)
 {
     if (loader == NULL) return;
-    if (loader->request_id != 0 && scheduler != NULL) {
-        (void) fetch_scheduler_cancel(
-            scheduler, loader->request_id, "font continuation cancelled");
-        (void) fetch_scheduler_discard(scheduler, loader->request_id);
-    }
-    loader->request_id = 0;
+    fetch_scheduler_release_request(scheduler, &loader->request_id,
+                                    "font continuation cancelled");
     loader->active = false;
     loader->cancelled = true;
     font_loader_update_elapsed(loader, stats);

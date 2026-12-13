@@ -73,7 +73,7 @@ not device targets, and the bare cross-build `all` target is not the PSP gate.
 
 Two things only this build enforces:
 
-- **A 5,620,000-byte ordinary `.text` ratchet** (6,200,000 bytes when
+- **A 5,623,072-byte ordinary `.text` ratchet** (6,200,000 bytes when
   validation logging is compiled in). `cmake/CheckPspTextSize.cmake` reads the
   actual ELF `.text` sections with `psp-objdump` after every link, reports
   `.rodata` separately, and fails the build above the appropriate limit.
@@ -165,9 +165,10 @@ virtual memory. In engine code:
   `if (charge > limit - current)`, never `if (current + charge > limit)`: on a
   32-bit target the addition wraps and the check silently passes. `src/budget.c`
   is the reference for the idiom.
-- Prefer the `BrowserEngine` facade (`include/tilefinch/browser_engine.h`) for new
-  frontend work; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for ownership
-  and lifecycle boundaries.
+- Use `TilefinchView` for frontend work. Start with the
+  [installed C API](docs/LIBTILEFINCH.md) for new hosts. The PSP uses
+  [static device services](docs/ARCHITECTURE.md#psp-frontend-ownership).
+  Keep `BrowserEngine` and other engine internals behind the view.
 
 ## The PSP source-text contract test is frozen
 

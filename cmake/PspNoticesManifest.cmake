@@ -22,6 +22,10 @@ set(TILEFINCH_NOTICES_MANIFEST
     NOTICES/qrcodegen/LICENSE
     # Unicode bidi implementation.
     NOTICES/sheenbidi/LICENSE
+    NOTICES/unicode/LICENSE
+    NOTICES/whatwg/LICENSE
+    NOTICES/simde/LICENSE
+    NOTICES/wamr/LICENSE
     # NanoSVG zlib text.
     NOTICES/nanosvg/LICENSE.txt
     # libwebp copyright license and additional patent grant.
@@ -65,6 +69,8 @@ set(TILEFINCH_NOTICES_MANIFEST
     slot-a/fonts/LICENSE-DejaVu.txt
     slot-a/fonts/LICENSE-TilefinchSans.txt
     slot-a/fonts/LICENSE-Unifont.txt
+    # Complete browser notices for updates, independent of the launcher.
+    slot-a/fonts/NOTICES.txt
     # Duplicate font licenses in NOTICES so the tree has one complete set.
     NOTICES/fonts/LICENSE-DejaVu.txt
     NOTICES/fonts/LICENSE-TilefinchSans.txt

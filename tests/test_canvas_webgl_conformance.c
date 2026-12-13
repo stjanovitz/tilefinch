@@ -1,3 +1,4 @@
+#include "tilefinch/browser_profile.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/budget_quickjs.h"
 #include "tilefinch/browser_engine.h"
@@ -6,7 +7,7 @@
 #include "tilefinch/gamepad.h"
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/offline_library.h"
-#include "tilefinch/psp_offline_store.h"
+#include "offline_store_fixture.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/resources.h"
 #include "tilefinch/viewport.h"
@@ -6019,17 +6020,17 @@ static bool run_prism_break_offline_reopen(void)
     budget_free(browser_engine_budget(engine), restored_html);
     PspOfflineStore route_store;
     psp_offline_store_init(
-        &route_store, browser_engine_budget(engine),
+        &route_store, engine, browser_engine_budget(engine),
         browser_engine_session(engine), directory);
     char route_url[128];
     snprintf(route_url, sizeof(route_url),
              "https://tilefinch.local/offline/app?id=%u", (unsigned) id);
-    BrowserProfile *profile = browser_profile_create(
+    TilefinchSettings *profile = browser_profile_create(
         browser_engine_budget(engine));
     CHECK(profile != NULL
           && browser_engine_set_javascript_enabled(engine, false)
           && psp_offline_store_handle_url(
-              &route_store, engine, profile, route_url, NULL, true)
+              &route_store, profile, route_url, NULL, true)
               == PSP_OFFLINE_ROUTE_PAGE
           && browser_engine_baseline_fonts_ready(engine)
           && browser_engine_font_face(engine, FONT_SANS) != NULL

@@ -33,10 +33,10 @@ static int test_login_identity_follows_the_jar(Budget *budget)
         "SAPISID=first; Secure; Path=/; Domain=youtube.com"));
     uint64_t first = identity_of(&session);
     CHECK(first != 0);
-    tilefinch_test_faults()->youtube_login_identity_builds = 0;
+    tilefinch_test_faults()->provider_login_identity_builds = 0;
     for (unsigned read = 0; read < 100u; read++) CHECK(identity_of(&session) == first);
     /* One rebuild is allowed for the wall clock crossing a second. */
-    CHECK(tilefinch_test_faults()->youtube_login_identity_builds <= 1u);
+    CHECK(tilefinch_test_faults()->provider_login_identity_builds <= 1u);
     CHECK(browser_session_cookie_set_http(&session, "https://youtube.com/",
         "PREF=f6=40000000; Secure; Path=/; Domain=youtube.com"));
     CHECK(identity_of(&session) == first);
@@ -245,17 +245,17 @@ int main(void)
     CHECK(!youtube_login_load(&target, path, 1700000000, NULL));
     browser_session_destroy(&source); browser_session_destroy(&target);
 
-    BrowserProfile *profile = browser_profile_create(&budget); CHECK(profile);
-    CHECK(browser_profile_youtube_login_policy(profile) == YOUTUBE_LOGIN_ASK);
+    TilefinchSettings *profile = browser_profile_create(&budget); CHECK(profile);
+    CHECK(tilefinch_settings_youtube_login_policy(profile) == YOUTUBE_LOGIN_ASK);
     for (unsigned policy = 0; policy < 3u; policy++) {
-        browser_profile_set_youtube_login_policy(profile, policy);
-        CHECK(browser_profile_save(profile, profile_path));
-        browser_profile_set_youtube_login_policy(profile, 0);
-        CHECK(browser_profile_load(profile, profile_path));
-        CHECK(browser_profile_youtube_login_policy(profile) == policy);
+        tilefinch_settings_set_youtube_login_policy(profile, policy);
+        CHECK(tilefinch_settings_save(profile, profile_path));
+        tilefinch_settings_set_youtube_login_policy(profile, 0);
+        CHECK(tilefinch_settings_load(profile, profile_path));
+        CHECK(tilefinch_settings_youtube_login_policy(profile) == policy);
     }
-    browser_profile_set_youtube_login_policy(profile, 999);
-    CHECK(browser_profile_youtube_login_policy(profile) == YOUTUBE_LOGIN_NEVER);
+    tilefinch_settings_set_youtube_login_policy(profile, 999);
+    CHECK(tilefinch_settings_youtube_login_policy(profile) == YOUTUBE_LOGIN_NEVER);
     browser_profile_destroy(profile);
     PspUiState ui; psp_ui_init(&ui); ui.screen = PSP_UI_SCREEN_PAGE;
     static uint16_t pixels[480u * 272u];

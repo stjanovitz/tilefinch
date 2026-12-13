@@ -7,7 +7,7 @@
 #include <string.h>
 
 #include "media_backend_psp_policy.h"
-#include "tilefinch/browser_engine.h"
+#include "tilefinch/device_defaults.h"
 #include "tilefinch/install_paths.h"
 #include "tilefinch/frame_lite.h"
 #include "tilefinch/platform.h"
@@ -15,7 +15,7 @@
 #include "tilefinch/update.h"
 
 /* The defaults are the PSP app profile the host lab also uses
-   (BROWSER_PSP_APP_* in tilefinch/browser_engine.h). */
+   (BROWSER_PSP_APP_* in tilefinch/device_defaults.h). */
 #define PSP_DEFAULT_SCRIPT_HEAP_MB ((long) BROWSER_PSP_APP_SCRIPT_HEAP_MB)
 #define PSP_DEFAULT_APP_HEAP_MB ((long) BROWSER_PSP_APP_INSTALLED_APP_HEAP_MB)
 #define PSP_DEFAULT_SCRIPT_BOOT_WINDOW_KB \

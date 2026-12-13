@@ -1,6 +1,6 @@
 #include "psp_app_internal.h"
 #include "psp_app_validation.h"
-#include "tilefinch/document.h"
+#include "tilefinch/runtime_services.h"
 #include "tilefinch_compiler.h"
 
 static void glyph_refresh_ui(
@@ -57,11 +57,11 @@ static void glyph_refresh_ui(
 }
 
 static bool profile_language_uses_pack(
-    const BrowserProfile *profile, TilefinchGlyphPack pack)
+    const TilefinchSettings *profile, TilefinchGlyphPack pack)
 {
     TilefinchGlyphPack selected;
     return tilefinch_glyph_pack_for_language(
-        browser_profile_glyph_language(profile), &selected) && selected == pack;
+        tilefinch_settings_glyph_language(profile), &selected) && selected == pack;
 }
 
 /* The pack session's paths. A validation run replaying the release's recorded
@@ -108,8 +108,8 @@ static bool glyph_offer_poll(PspApp *app, PspGlyphComponentSession *session,
                              PspUiState *ui)
 {
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
-    const DocumentGlyphCensus *census =
-        browser_engine_glyph_census(app->browser->engine);
+    const DocumentGlyphCensus *census = NULL;
+    (void) tilefinch_view_glyph_scripts(app->browser->view, &census);
     if (census == NULL || census->offer_mask == 0) return false;
     /* Never over a menu, a loading page, another notice, a game that owns
        the controls, or a running pack operation. Scripted and replayed runs
@@ -123,19 +123,19 @@ static bool glyph_offer_poll(PspApp *app, PspGlyphComponentSession *session,
             && strcmp(app->process->config.trace, "none") != 0)
         || session->offer_install_pending || session->offer_size_pending
         || psp_glyph_component_session_active(session)
-        || browser_engine_navigation_pending(app->browser->engine))
+        || tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING))
         return false;
     GlyphOfferProbe probe = {
         .app = app,
-        .face = browser_engine_font_face(app->browser->engine, FONT_SANS)
+        .face = tilefinch_view_chrome_fonts(app->browser->view, false).regular
     };
     if (probe.face == NULL) return false;
     TilefinchGlyphOfferPage page = {
         .url = ui->url,
         .census = census,
-        .declined_mask = browser_profile_glyph_offer_declined_mask(
+        .declined_mask = tilefinch_settings_glyph_offer_declined_mask(
             app->browser->profile),
-        .offers_off = !browser_profile_glyph_offers_enabled(
+        .offers_off = !tilefinch_settings_glyph_offers_enabled(
             app->browser->profile),
         .has_glyph = glyph_offer_has_glyph,
         .installed = glyph_offer_installed,
@@ -200,7 +200,7 @@ const char *psp_glyph_component_request_pack(PspApp *app, TilefinchGlyphPack pac
         return reason != NULL ? reason : "SIGNED PACK DOWNLOAD UNAVAILABLE";
     }
     PspGlyphComponentPrimaryResult primary = psp_glyph_component_session_primary(
-        session, GLYPH_PATHS(app), app->browser->engine);
+        session, GLYPH_PATHS(app), app->browser->view);
     if (primary == PSP_GLYPH_COMPONENT_PRIMARY_CHECK_REQUIRED)
         return glyph_begin_check(app, session, &app->process->presentation.ui, pack);
     return NULL;
@@ -296,9 +296,9 @@ static void glyph_offer_answer(PspApp *app,
             break;
         }
         case PSP_UI_GLYPH_OFFER_NEVER:
-            browser_profile_set_glyph_offer_declined_mask(
+            tilefinch_settings_set_glyph_offer_declined_mask(
                 app->browser->profile,
-                (uint16_t) (browser_profile_glyph_offer_declined_mask(
+                (uint16_t) (tilefinch_settings_glyph_offer_declined_mask(
                                 app->browser->profile)
                             | (1u << (unsigned) pack)));
             psp_profile_store_mark_dirty(
@@ -315,15 +315,14 @@ static void glyph_offer_answer(PspApp *app,
 /* Text measured against blank cells needs new advances, not only a repaint. */
 static bool glyph_relayout_page(PspApp *app, PspUiState *ui)
 {
-    BrowserEngine *engine = app->browser->engine;
-    char entry_buffer[NAVIGATION_URL_LIMIT];
-    const char *entry_url = psp_app_current_url(
-        engine, entry_buffer, sizeof(entry_buffer));
+    char entry_buffer[TILEFINCH_URL_CAPACITY];
+    const char *entry_url = tilefinch_view_current_url(
+        app->browser->view, entry_buffer, sizeof(entry_buffer));
     bool relaid = entry_url != NULL && psp_set_presentation_css(
-        engine, ui, app->browser->profile,
+        app->browser->view, ui, app->browser->profile,
         ui->reader_mode || ui->basic_mode, entry_url,
         ui->page_font_percent, true);
-    if (relaid) (void) psp_engine_views_refresh(app->views, engine);
+    if (relaid) (void) psp_engine_views_refresh(app->views, app->browser->view);
     return relaid;
 }
 
@@ -336,10 +335,10 @@ static bool glyph_restore_runtime(PspApp *app,
 {
     if (!psp_glyph_component_session_reattach(
             session, app->browser->budget, GLYPH_PATHS(app),
-            browser_profile_glyph_language(app->browser->profile),
+            tilefinch_settings_glyph_language(app->browser->profile),
             psp_ui_language_glyphs(app->browser->profile),
-            browser_profile_color_emoji(app->browser->profile), scripts,
-            app->browser->engine)) return false;
+            tilefinch_settings_color_emoji(app->browser->profile), scripts,
+            app->browser->view)) return false;
     return glyph_relayout_page(app, ui);
 }
 
@@ -349,11 +348,10 @@ static void glyph_install_finish(PspApp *app,
 {
     TilefinchGlyphPack pack = session->operation_pack;
     const TilefinchGlyphPackSpec *spec = tilefinch_glyph_pack_spec(pack);
-    BrowserEngine *engine = app->browser->engine;
     bool from_offer = session->offer_install_pending
         && session->offer_install_pack == pack;
     bool activated = session->installer == NULL;
-    uint16_t scripts = browser_engine_glyph_script_mask(engine);
+    uint16_t scripts = tilefinch_view_glyph_scripts(app->browser->view, NULL);
     if (from_offer && activated && spec != NULL) scripts = spec->page_scripts;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     uint64_t restore_started_us = tilefinch_platform_monotonic_time_us();
@@ -467,8 +465,8 @@ static TILEFINCH_OUT_OF_LINE bool glyph_lazy_attach(
 {
     bool attached = psp_glyph_component_session_attach_hinted(
         session, GLYPH_PATHS(app),
-        browser_engine_glyph_script_mask(app->browser->engine),
-        app->browser->engine);
+        tilefinch_view_glyph_scripts(app->browser->view, NULL),
+        app->browser->view);
     /* The page was measured before the pack it uses arrived. */
     if (attached) {
         (void) glyph_relayout_page(app, ui);
@@ -495,9 +493,9 @@ bool psp_glyph_component_dialog_glyphs(
     PspGlyphComponentSession *session = app->browser->glyph_component_session;
     uint16_t scripts = 0;
     if (message != NULL)
-        scripts |= document_text_glyph_scripts(message, strlen(message));
+        scripts |= tilefinch_text_glyph_scripts(message, strlen(message));
     if (value != NULL)
-        scripts |= document_text_glyph_scripts(value, strlen(value));
+        scripts |= tilefinch_text_glyph_scripts(value, strlen(value));
     bool changed = false;
     if (scripts != 0 && psp_glyph_component_session_attach_hinted(
             session, GLYPH_PATHS(app), scripts, NULL)) {
@@ -527,13 +525,13 @@ bool psp_glyph_component_handle_frame(
     bool visual_changed = false;
     if (glyph_dialog_attached) {
         glyph_dialog_attached = false;
-        visual_changed |= browser_engine_optional_glyphs_updated(
-            app->browser->engine);
+        visual_changed |= tilefinch_view_glyph_update(
+            app->browser->view, TILEFINCH_GLYPH_ATTACH);
     }
     if (glyph_dialog_payloads) {
         glyph_dialog_payloads = false;
-        visual_changed |= browser_engine_optional_glyph_payloads_ready(
-            app->browser->engine);
+        visual_changed |= tilefinch_view_glyph_update(
+            app->browser->view, TILEFINCH_GLYPH_PAYLOAD);
     }
     visual_changed |= glyph_lazy_attach(app, session, ui);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -546,7 +544,7 @@ bool psp_glyph_component_handle_frame(
     }
 #endif
     visual_changed = psp_glyph_component_session_pump_runtime(
-        session, app->browser->engine) || visual_changed;
+        session, app->browser->view) || visual_changed;
 
     if (intent->glyph_component_probe_requested) {
         psp_glyph_component_session_probe(
@@ -568,7 +566,7 @@ bool psp_glyph_component_handle_frame(
         /* The saved and the running interface language both keep theirs. */
         TilefinchGlyphPack ui_pack;
         bool needed = psp_ui_language_pack(
-                browser_profile_ui_language(app->browser->profile), &ui_pack)
+                tilefinch_settings_ui_language(app->browser->profile), &ui_pack)
             && requested == ui_pack;
         needed |= psp_ui_language_pack(
                 tilefinch_ui_translation_bound_language(), &ui_pack)
@@ -579,18 +577,18 @@ bool psp_glyph_component_handle_frame(
         }
         bool selection_changed = false;
         BrowserGlyphLanguage previous_language =
-            browser_profile_glyph_language(app->browser->profile);
+            tilefinch_settings_glyph_language(app->browser->profile);
         bool previous_emoji =
-            browser_profile_color_emoji(app->browser->profile);
+            tilefinch_settings_color_emoji(app->browser->profile);
         if (profile_language_uses_pack(app->browser->profile, requested)) {
-            browser_profile_set_glyph_language(
+            tilefinch_settings_set_glyph_language(
                 app->browser->profile, BROWSER_GLYPH_LANGUAGE_EMBEDDED);
             ui->glyph_language = BROWSER_GLYPH_LANGUAGE_EMBEDDED;
             selection_changed = true;
         }
         if (requested == TILEFINCH_GLYPH_PACK_COLOR_EMOJI
             && previous_emoji) {
-            browser_profile_set_color_emoji(app->browser->profile, false);
+            tilefinch_settings_set_color_emoji(app->browser->profile, false);
             ui->color_emoji = false;
             selection_changed = true;
         }
@@ -601,9 +599,9 @@ bool psp_glyph_component_handle_frame(
         bool preference_saved = !selection_changed
             || psp_profile_store_flush(&app->browser->profile_store);
         if (!preference_saved) {
-            browser_profile_set_glyph_language(
+            tilefinch_settings_set_glyph_language(
                 app->browser->profile, previous_language);
-            browser_profile_set_color_emoji(
+            tilefinch_settings_set_color_emoji(
                 app->browser->profile, previous_emoji);
             ui->glyph_language = previous_language;
             ui->color_emoji = previous_emoji;
@@ -613,16 +611,16 @@ bool psp_glyph_component_handle_frame(
         bool removed = preference_saved
             && psp_glyph_component_session_remove(
                 session, GLYPH_PATHS(app), requested,
-                app->browser->engine);
+                app->browser->view);
         if (preference_saved)
             (void) glyph_restore_runtime(
                 app, session, ui,
-                browser_engine_glyph_script_mask(app->browser->engine));
+                tilefinch_view_glyph_scripts(app->browser->view, NULL));
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-glyph-component: remove pack=%u result=%s "
                "selection=%u\n",
                (unsigned) requested, removed ? "ok" : "failed",
-               (unsigned) browser_profile_glyph_language(
+               (unsigned) tilefinch_settings_glyph_language(
                    app->browser->profile));
 #endif
         psp_ui_show_status(
@@ -657,7 +655,7 @@ bool psp_glyph_component_handle_frame(
             PspGlyphComponentPrimaryResult primary =
                 psp_glyph_component_session_primary(
                     session, GLYPH_PATHS(app),
-                    app->browser->engine);
+                    app->browser->view);
             if (primary == PSP_GLYPH_COMPONENT_PRIMARY_CHECK_REQUIRED) {
                 const char *failure =
                     glyph_begin_check(app, session, ui, requested);
@@ -670,7 +668,7 @@ bool psp_glyph_component_handle_frame(
 
     if (session->operation_initialized) {
         (void) psp_glyph_component_session_pump_operation(
-            session, GLYPH_PATHS(app), app->browser->engine);
+            session, GLYPH_PATHS(app), app->browser->view);
         glyph_refresh_ui(session, ui);
         visual_changed |= (ui->screen == PSP_UI_SCREEN_GLYPH_OPTIONS
                            || ui->screen == PSP_UI_SCREEN_GLYPH_OFFER)

@@ -1,4 +1,5 @@
 #include "tilefinch/media_replay_check.h"
+#include "media_access_internal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -344,8 +345,9 @@ static bool check_hls(Budget *budget, BrowserSession *session,
 {
     report->hls = true;
     char error[192] = {0};
+    TilefinchMediaAccess access = {.budget = budget, .session = session};
     PspMediaHlsContext *hls = psp_media_hls_create(
-        budget, session, url, document_url, TILEFINCH_REQUEST_MODE_NO_CORS,
+        &access, url, document_url, TILEFINCH_REQUEST_MODE_NO_CORS,
         TILEFINCH_CREDENTIALS_INCLUDE, bound, NULL, true,
         error, sizeof(error));
     if (hls == NULL) {

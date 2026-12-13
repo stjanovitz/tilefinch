@@ -1,9 +1,54 @@
+# The application and its labs extend the reusable engine.
+set(TILEFINCH_APPLICATION_SOURCES
+    src/browser_services.c
+    src/component_store.c
+    src/page_captions.c
+    src/danzeff_input.c
+    src/glyph_component_store.c
+    src/glyph_pack_offer.c
+    src/install_paths.c
+    src/offline_download.c
+    src/zip_install.c
+    src/offline_library.c
+    src/psp_time_policy.c
+    src/psp_media_state.c
+    src/psp_network_supervisor.c
+    src/canvas_ge_presenter.c
+    src/ge_scratch.c
+    src/session_persistence.c
+    src/swdec_component_store.c
+    src/update_manifest.c
+    src/update_root_embedded.c
+    src/update_client.c
+    src/update_history.c
+    src/update_journal.c
+    src/update_installer.c
+    src/update_package.c
+    src/update_slot.c
+    src/update_state.c
+    src/update_storage.c
+    src/voice_component.c
+    src/youtube_playlist.c
+    src/youtube_login.c
+    src/youtube_lite.c
+    src/youtube_resolver.c
+    src/youtube_adapter.c
+    src/providers/application.c
+    src/psp_network_diagnostics.c
+    src/webvtt.c
+    src/youtube_subtitles.c
+)
+
 set(TILEFINCH_CORE_SOURCES
+    src/media_access.c
+    src/browser_config.c
     src/browser_engine.c
+    src/browser_turn.c
+    src/browser_heavy_notice.c
     src/browser_profile.c
     src/browser_policy.c
-    src/browser_heavy_notice.c
     src/browser_tabs.c
+    src/browser_tab_flow.c
     src/budget.c
     src/frame_lite.c
     src/frame_pumps.c
@@ -12,7 +57,6 @@ set(TILEFINCH_CORE_SOURCES
     src/tilefinch_test_faults.c
     src/bot_wall.c
     src/captive_portal.c
-    src/component_store.c
     src/content_blocker.c
     src/content_security_policy.c
     src/controller.c
@@ -21,7 +65,6 @@ set(TILEFINCH_CORE_SOURCES
     src/media_failure_message.c
     src/json_scan.c
     src/linked_video_preview.c
-    src/danzeff_input.c
     src/data_url.c
     src/diagnostics.c
     src/document.c
@@ -39,15 +82,12 @@ set(TILEFINCH_CORE_SOURCES
     src/game_audio_timeline.c
     src/gamepad.c
     src/glyph_component.c
-    src/glyph_component_store.c
-    src/glyph_pack_offer.c
     src/ui_language.c
     src/image.c
     src/image_noscript.c
     src/image_decode.c
     src/image_retarget.c
     src/image_svg_decode.c
-    src/install_paths.c
     src/generated/js_bootstrap.c
     src/generated/js_bootstrap_bytecode.c
     src/js_dom_bindings.c
@@ -103,20 +143,13 @@ set(TILEFINCH_CORE_SOURCES
     src/multiplayer.c
     src/multiplayer_protocol.c
     src/omnibox.c
-    src/offline_download.c
     src/file_download.c
-    src/zip_install.c
-    src/offline_library.c
     src/page_find.c
     src/platform.c
-    src/psp_time_policy.c
-    src/psp_media_state.c
-    src/psp_network_supervisor.c
     src/public_suffix.c
     src/render.c
-    src/canvas_ge_presenter.c
-    src/ge_scratch.c
     src/reader_mode.c
+    src/feed_view.c
     src/request_context.c
     src/resource_integrity.c
     src/resources.c
@@ -128,7 +161,6 @@ set(TILEFINCH_CORE_SOURCES
     src/script_loader.c
     src/session.c
     src/session_cookies.c
-    src/session_persistence.c
     src/session_lazy_bundle.c
     src/session_script_disk.c
     src/session_site_storage.c
@@ -150,32 +182,13 @@ set(TILEFINCH_CORE_SOURCES
     src/style_spans.c
     src/style_sheet.c
     src/style_values.c
-    src/swdec_component_store.c
     src/tls_session_store.c
     src/text_bidi.c
     src/text_encoding.c
     src/url.c
     src/web_app_manifest.c
-    src/update_manifest.c
-    src/update_root_embedded.c
-    src/update_client.c
-    src/update_history.c
-    src/update_journal.c
-    src/update_installer.c
-    src/update_package.c
-    src/update_slot.c
-    src/update_state.c
-    src/update_storage.c
-    src/voice_component.c
     src/viewport.c
-    src/youtube_lite.c
-    src/youtube_playlist.c
-    src/youtube_login.c
-    src/psp_network_diagnostics.c
-    src/youtube_resolver.c
-    src/youtube_subtitles.c
 )
-
 add_library(tilefinch_sheenbidi STATIC
     third_party/sheenbidi/Source/SheenBidi.c)
 target_include_directories(tilefinch_sheenbidi PUBLIC
@@ -199,6 +212,7 @@ set(TILEFINCH_PSP_FRONTEND_SOURCES
 )
 set(TILEFINCH_PORTABILITY_SOURCES
     ${TILEFINCH_CORE_SOURCES}
+    ${TILEFINCH_APPLICATION_SOURCES}
     ${TILEFINCH_PSP_FRONTEND_SOURCES}
 )
 list(REMOVE_DUPLICATES TILEFINCH_PORTABILITY_SOURCES)
@@ -220,6 +234,17 @@ endif()
 
 if(PSP)
     add_library(tilefinch_core STATIC ${TILEFINCH_CORE_SOURCES})
+    # Native adapters and app services are supplied by the device application.
+    # The two static archives have mutually recursive references; let CMake
+    # repeat the archive group, not the implementation.
+    add_library(tilefinch_application STATIC ${TILEFINCH_APPLICATION_SOURCES}
+                src/youtube_device.c)
+    target_link_libraries(tilefinch_application PRIVATE tilefinch_core)
+    foreach(prop IN ITEMS COMPILE_OPTIONS COMPILE_DEFINITIONS INCLUDE_DIRECTORIES)
+        set_property(TARGET tilefinch_application APPEND PROPERTY ${prop}
+            "$<TARGET_PROPERTY:tilefinch_core,${prop}>")
+    endforeach()
+    target_link_libraries(tilefinch_core INTERFACE tilefinch_application)
 else()
     # Every host executable used to statically link this large archive.  One
     # engine edit consequently relinked the complete test fleet.  Host tools
@@ -227,7 +252,13 @@ else()
     # retain their existing executable whenever only the implementation
     # changes.  The logical target dependency still guarantees the library is
     # rebuilt before a tool or test is run.
-    add_library(tilefinch_core SHARED ${TILEFINCH_CORE_SOURCES})
+    if(TILEFINCH_LIBRARY_ONLY)
+        # Reuse the core compile/link configuration without compiling a
+        # second copy of the engine or bringing in application sources.
+        add_library(tilefinch_core OBJECT EXCLUDE_FROM_ALL ${TILEFINCH_CORE_SOURCES})
+    else()
+        add_library(tilefinch_core SHARED ${TILEFINCH_CORE_SOURCES} ${TILEFINCH_APPLICATION_SOURCES})
+    endif()
     set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
     if(PSP_BROWSER_BUILD_TESTS)
         # The shipping copy of the bootstrap, under other names, for host
@@ -237,6 +268,11 @@ else()
         target_compile_definitions(tilefinch_core PUBLIC
             JS_RT_BOOTSTRAP_SHIPPING_TWIN=1)
     endif()
+endif()
+# The PSP and its qualification labs select the application provider.
+# The reusable library deliberately has no built-in video provider.
+if(NOT TILEFINCH_LIBRARY_ONLY)
+    target_compile_definitions(tilefinch_core PUBLIC TILEFINCH_APP_PROVIDER=1)
 endif()
 option(TILEFINCH_BUDGET_CALLSITE_TRACE
     "Log injected Budget refusal callsites in a disposable host build" OFF)
@@ -442,6 +478,9 @@ elseif(PSP_BROWSER_LIBCURL_TRANSPORT)
         endif()
         target_link_libraries(tilefinch_core PUBLIC lexbor_static qjs
             ${TILEFINCH_PSP_TRANSPORT_LIBRARIES})
+    elseif(TILEFINCH_LIBRARY_ONLY AND NOT TILEFINCH_LIBRARY_CURL)
+        target_include_directories(tilefinch_core PRIVATE "${TILEFINCH_CURL_HEADERS}")
+        target_link_libraries(tilefinch_core PUBLIC lexbor_static qjs)
     else()
         target_link_libraries(tilefinch_core PUBLIC lexbor_static qjs
             CURL::libcurl)

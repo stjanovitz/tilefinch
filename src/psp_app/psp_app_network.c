@@ -1089,9 +1089,9 @@ void psp_app_prepare_transport(PspApp *app, uint32_t facts, bool connection_wait
     }
     if (!connection_wait
         && app->process->presentation.ui.screen != PSP_UI_SCREEN_HOME) {
-        char document_url[NAVIGATION_URL_LIMIT];
-        (void) browser_engine_page_document_url(
-            app->browser->engine, document_url, sizeof(document_url));
+        char document_url[TILEFINCH_URL_CAPACITY];
+        (void) tilefinch_view_document_url(
+            app->browser->view, document_url, sizeof(document_url));
         if (!site_adapter_handles_navigation("GET", document_url)) {
             fetch_cancel_ca_bundle_preparation();
             owner->transport_prepare_pending = false;

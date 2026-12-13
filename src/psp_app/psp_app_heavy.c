@@ -87,11 +87,11 @@ static void heavy_session_allow(PspApp *app, const char *url)
 static ScriptHeavyPolicy heavy_policy_for_url(
     const PspInteractiveState *interactive, const char *url)
 {
-    const BrowserProfile *profile = interactive->heavy_profile;
-    if (browser_profile_heavy_site_allowed(profile, url)
+    const TilefinchSettings *profile = interactive->heavy_profile;
+    if (tilefinch_settings_heavy_site_allowed(profile, url)
         || heavy_session_allowed(interactive, url))
         return SCRIPT_HEAVY_POLICY_RUN;
-    return heavy_policy_for_mode(browser_profile_heavy_pages_mode(profile));
+    return heavy_policy_for_mode(tilefinch_settings_heavy_pages_mode(profile));
 }
 
 /* The engine asks as it creates each page realm, with the page's URL. */
@@ -100,14 +100,12 @@ static ScriptHeavyPolicy heavy_resolve(void *opaque, const char *url)
     return heavy_policy_for_url((const PspInteractiveState *) opaque, url);
 }
 
-void psp_app_heavy_boot(BrowserEngine *engine, const BrowserProfile *profile,
+void psp_app_heavy_boot(TilefinchView *view, const TilefinchSettings *profile,
                         PspInteractiveState *interactive, PspUiState *ui)
 {
-    BrowserHeavyPagesMode mode = browser_profile_heavy_pages_mode(profile);
+    BrowserHeavyPagesMode mode = tilefinch_settings_heavy_pages_mode(profile);
     interactive->heavy_profile = profile;
-    browser_engine_set_heavy_page_policy(engine, heavy_policy_for_mode(mode));
-    browser_engine_set_heavy_page_resolver(engine, heavy_resolve,
-                                           interactive);
+    tilefinch_view_script_policy(view, heavy_policy_for_mode(mode), heavy_resolve, interactive);
     if (ui != NULL) ui->heavy_pages_mode = (unsigned) mode;
 }
 
@@ -154,20 +152,20 @@ static void heavy_show_over(PspApp *app, const ScriptHeavyState *state)
     psp_present_heavy_recovery(
         app, ui->url, line,
         psp_basic_fallback_failure_actions(
-            browser_profile_basic_fallback_mode(app->browser->profile), true,
+            tilefinch_settings_basic_fallback_mode(app->browser->profile), true,
             ui->basic_mode, false)
             | PSP_UI_FAILURE_READER);
 }
 
+
 bool psp_app_heavy_poll(PspApp *app)
 {
     if (app == NULL || app->interactive == NULL || app->views == NULL
-        || app->views->navigation == NULL) return false;
+        || !app->browser || !app->browser->view) return false;
     PspInteractiveState *interactive = app->interactive;
     PspUiState *ui = &app->process->presentation.ui;
-    BrowserEngine *engine = app->browser->engine;
-    if (browser_engine_navigation_pending(engine)) return false;
-    uint64_t generation = browser_engine_document_id(engine);
+    if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) return false;
+    uint64_t generation = tilefinch_view_document_id(app->browser->view);
     /* An offer left unanswered (it ran out, or the reader went on to
        another page) is not shown for its site again this session. */
     psp_scripts_off_session_settle(
@@ -188,9 +186,9 @@ bool psp_app_heavy_poll(PspApp *app)
     /* A page whose scripts ran out of memory is noted for its site; the
        site's next page offers, once, to load without scripts. Never on the
        visit that stopped, and never by itself. */
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     if (!interactive->script_memory_noted
-        && browser_engine_page_scripts_stopped_for_memory(engine)) {
+        && tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_MEMORY_STOP)) {
         interactive->script_memory_noted = true;
         if (psp_scripts_off_note_stop(profile, ui))
             psp_profile_store_mark_dirty(&app->browser->profile_store,
@@ -203,7 +201,7 @@ bool psp_app_heavy_poll(PspApp *app)
            instead (browser_basic_default_*). */
         if (!interactive->script_memory_noted
             && browser_basic_default_scripts_off_offer_allowed(
-                   browser_profile_basic_fallback_mode(profile),
+                   tilefinch_settings_basic_fallback_mode(profile),
                    psp_app_basic_default(), profile, ui->url)
             && psp_scripts_off_session_due(
                    &interactive->scripts_off_session, profile, ui)) {
@@ -216,7 +214,7 @@ bool psp_app_heavy_poll(PspApp *app)
     /* A software-decoded video needed the room the page's scripts held
        (browser_engine_make_media_room). Said once, back on the page. */
     if (ui->screen == PSP_UI_SCREEN_PAGE
-        && browser_engine_take_media_room_scripts_stopped(engine)) {
+        && tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_TAKE_MEDIA_STOP)) {
         psp_ui_show_status(ui, "PAGE SCRIPTS STOPPED: NOT ENOUGH MEMORY",
                            PSP_HEAVY_STATUS_FRAMES);
         return true;
@@ -225,7 +223,7 @@ bool psp_app_heavy_poll(PspApp *app)
        server's page back and stopped them. Its realm is gone, so this comes
        before the heavy state. */
     if (!interactive->heavy_rescue_shown
-        && browser_engine_page_memory_rescued(engine)) {
+        && tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_RESCUED)) {
         interactive->heavy_rescue_shown = true;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-heavy: memory-rescue=1 screen=%d\n",
@@ -260,9 +258,8 @@ bool psp_app_heavy_poll(PspApp *app)
     }
     interactive->heavy_measure_countdown = PSP_HEAVY_MEASURE_INTERVAL - 1u;
     ScriptHeavyState state;
-    if (!browser_engine_heavy_page(engine, &state)) return false;
     NavigationHeavyFrames frames;
-    bool frames_known = browser_engine_heavy_frames(engine, &frames);
+    if (!tilefinch_view_script_cost(app->browser->view, &state, &frames)) return false;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     if ((unsigned) state.page_class != interactive->heavy_logged_class
         || state.waiting_scripts != interactive->heavy_logged_waiting) {
@@ -276,7 +273,7 @@ bool psp_app_heavy_poll(PspApp *app)
                state.waiting_bytes, state.memory_needed, state.memory_free,
                state.visible_text_bytes, state.oversized_scripts,
                state.answered ? (state.allowed ? 1 : 0) : -1,
-               frames_known ? frames.waiting_scripts : 0u,
+               frames.waiting_scripts,
                (int) ui->screen);
     }
 #endif
@@ -295,12 +292,14 @@ bool psp_app_heavy_poll(PspApp *app)
     char line[96];
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     switch (browser_heavy_notice_next(&input, &state,
-                                  frames_known ? &frames : NULL)) {
+                                  &frames)) {
         case BROWSER_HEAVY_NOTICE_RUN_SILENTLY:
             interactive->heavy_offer_shown = true;
-            (void) browser_engine_answer_heavy_page(engine, true);
+            (void) tilefinch_view_answer_scripts(app->browser->view,
+                tilefinch_view_script_prompt(app->browser->view, false), false, true);
             return false;
         case BROWSER_HEAVY_NOTICE_OFFER:
+            interactive->script_prompt = tilefinch_view_script_prompt(app->browser->view, false);
             interactive->heavy_offer_shown = true;
             snprintf(interactive->heavy_offer_url,
                      sizeof(interactive->heavy_offer_url), "%s", ui->url);
@@ -311,7 +310,8 @@ bool psp_app_heavy_poll(PspApp *app)
         case BROWSER_HEAVY_NOTICE_OVER_REFUSE:
         case BROWSER_HEAVY_NOTICE_OVER_REPLACES_OFFER:
             interactive->heavy_offer_shown = true;
-            (void) browser_engine_answer_heavy_page(engine, false);
+            (void) tilefinch_view_answer_scripts(app->browser->view,
+                tilefinch_view_script_prompt(app->browser->view, false), false, false);
             heavy_show_over(app, &state);
             return true;
         case BROWSER_HEAVY_NOTICE_OVER:
@@ -326,6 +326,7 @@ bool psp_app_heavy_poll(PspApp *app)
                                PSP_HEAVY_STATUS_FRAMES);
             return true;
         case BROWSER_HEAVY_NOTICE_FRAME_OFFER:
+            interactive->script_prompt = tilefinch_view_script_prompt(app->browser->view, true);
             /* The frame's own site and its held scripts' size; the page's
                bytes and estimate are not the frame's. */
             interactive->heavy_frame_offer_shown = true;
@@ -357,16 +358,23 @@ void psp_app_heavy_action(PspApp *app, PspAppFrameState *frame,
                           const PspUiIntent *intent)
 {
     PspUiState *ui = &app->process->presentation.ui;
-    BrowserEngine *engine = app->browser->engine;
     const char *url = app->interactive->heavy_offer_url;
+    if (intent->action != PSP_UI_ACTION_HEAVY_STOP_SCRIPTS) {
+        bool frames = intent->action == PSP_UI_ACTION_HEAVY_FRAME_START
+                   || intent->action == PSP_UI_ACTION_HEAVY_FRAME_NOT_NOW;
+        bool allow = intent->action == PSP_UI_ACTION_HEAVY_RUN_SESSION
+                  || intent->action == PSP_UI_ACTION_HEAVY_RUN_ALWAYS
+                  || intent->action == PSP_UI_ACTION_HEAVY_FRAME_START;
+        if (!tilefinch_view_answer_scripts(app->browser->view, app->interactive->script_prompt,
+                frames, allow)) return;
+    }
     switch (intent->action) {
         case PSP_UI_ACTION_HEAVY_RUN_SESSION:
             heavy_session_allow(app, url);
-            (void) browser_engine_answer_heavy_page(engine, true);
             psp_ui_show_status(ui, "STARTING THE SITE'S APP", 180);
             break;
         case PSP_UI_ACTION_HEAVY_RUN_ALWAYS: {
-            bool remembered = browser_profile_set_heavy_site_allowed(
+            bool remembered = tilefinch_settings_set_heavy_site_allowed(
                 app->browser->profile, url, true);
             if (remembered) {
                 psp_profile_store_mark_dirty(
@@ -374,7 +382,6 @@ void psp_app_heavy_action(PspApp *app, PspAppFrameState *frame,
             } else {
                 heavy_session_allow(app, url);
             }
-            (void) browser_engine_answer_heavy_page(engine, true);
             psp_ui_show_status(ui,
                                remembered ? "THIS SITE'S APP ALWAYS STARTS"
                                           : "SITE LIST FULL - THIS SESSION ONLY",
@@ -382,22 +389,19 @@ void psp_app_heavy_action(PspApp *app, PspAppFrameState *frame,
             break;
         }
         case PSP_UI_ACTION_HEAVY_CANCEL:
-            (void) browser_engine_answer_heavy_page(engine, false);
             psp_ui_show_status(ui, "APP NOT STARTED. PAGE KEPT AS IS", 180);
             break;
         /* The frame offer answers the page's frames only: the page's own
            answer and the site's allowance stay as they are. */
         case PSP_UI_ACTION_HEAVY_FRAME_START:
-            (void) browser_engine_answer_heavy_frames(engine, true);
             psp_ui_show_status(ui, "STARTING THE FRAME'S SCRIPT", 180);
             break;
         case PSP_UI_ACTION_HEAVY_FRAME_NOT_NOW:
-            (void) browser_engine_answer_heavy_frames(engine, false);
             psp_ui_show_status(ui, "FRAME SCRIPT NOT STARTED", 180);
             break;
         case PSP_UI_ACTION_HEAVY_STOP_SCRIPTS:
             psp_ui_show_status(ui,
-                               browser_engine_stop_page_scripts(engine)
+                               tilefinch_view_stop_scripts(app->browser->view)
                                    ? "PAGE SCRIPTS STOPPED"
                                    : "PAGE SCRIPTS ALREADY STOPPED",
                                180);
@@ -411,16 +415,15 @@ bool psp_app_heavy_setting(PspApp *app, PspAppFrameState *frame,
                            const PspUiIntent *intent)
 {
     if (intent->setting.id != PSP_UI_SETTING_HEAVY_PAGES) return false;
-    BrowserProfile *profile = app->browser->profile;
+    TilefinchSettings *profile = app->browser->profile;
     BrowserHeavyPagesMode mode = intent->setting.value.heavy_pages_mode;
-    if (browser_profile_set_heavy_pages_mode(profile, mode))
+    if (tilefinch_settings_set_heavy_pages_mode(profile, mode))
         psp_profile_store_mark_dirty(
             &app->browser->profile_store, frame->ui_sample_us);
     PspUiState *ui = &app->process->presentation.ui;
-    ui->heavy_pages_mode = (unsigned) browser_profile_heavy_pages_mode(profile);
-    browser_engine_set_heavy_page_policy(
-        app->browser->engine,
-        heavy_policy_for_url(app->interactive, ui->url));
+    ui->heavy_pages_mode = (unsigned) tilefinch_settings_heavy_pages_mode(profile);
+    tilefinch_view_script_policy(app->browser->view,
+        heavy_policy_for_url(app->interactive, ui->url), heavy_resolve, app->interactive);
     psp_ui_show_status(
         ui,
         mode == BROWSER_HEAVY_PAGES_RUN ? "HEAVY PAGES: RUN"

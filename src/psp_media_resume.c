@@ -9,7 +9,7 @@ static void psp_media_persist_profile_change(PspMediaSession *media)
     } else if (media->profile_path != NULL) {
         /* Portable callers without the PSP profile-store seam retain the
            original immediate persistence contract. */
-        (void) browser_profile_save(media->profile, media->profile_path);
+        (void) tilefinch_settings_save(media->profile, media->profile_path);
     }
 }
 
@@ -84,7 +84,7 @@ void psp_media_clear_resume_evidence(PspMediaSession *media)
 bool psp_media_record_resume(PspMediaSession *media, bool persist)
 {
     if (media == NULL || media->profile == NULL
-        || !browser_profile_save_playback_positions(media->profile))
+        || !tilefinch_settings_save_playback_positions(media->profile))
         return false;
     char video_id[YOUTUBE_VIDEO_ID_CAPACITY] = {0};
     uint64_t duration_us = psp_media_duration_us(media);
@@ -101,7 +101,7 @@ bool psp_media_record_resume(PspMediaSession *media, bool persist)
         || observed_us >= duration_us - UINT64_C(5000000);
     uint64_t position = finished || observed_us < UINT64_C(5000000)
         ? 0 : observed_us;
-    bool changed = browser_profile_record_resume(
+    bool changed = tilefinch_settings_record_resume(
         media->profile, video_id, position, duration_us);
     media->last_resume_saved_us = observed_us;
     return psp_media_finish_resume_update(media, changed, persist);

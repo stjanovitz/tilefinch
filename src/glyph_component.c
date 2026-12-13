@@ -60,12 +60,17 @@ typedef struct {
     uint32_t block;
 } GlyphBlockKey;
 
+/* Each bank can hold one color block or three independent small blocks.
+   Keep the original four banks and their original 16-byte PSP metadata. */
+enum { GLYPH_WAYS = 3, GLYPH_WAY_BYTES = GLYPH_MAX_BLOCK_BYTES / GLYPH_WAYS };
 typedef struct {
-    GlyphBlockKey key;
-    size_t bytes;
-    bool valid;
+    uint32_t tags[GLYPH_WAYS];
+    uint8_t next;
+    bool large;
     uint8_t data[GLYPH_MAX_BLOCK_BYTES];
 } GlyphBlockCache;
+_Static_assert(sizeof(GlyphBlockCache) <= GLYPH_MAX_BLOCK_BYTES + 16,
+               "glyph cache bank grew");
 
 struct TilefinchGlyphProvider {
     Budget *budget;
@@ -593,11 +598,18 @@ static bool block_equal(GlyphBlockKey left, GlyphBlockKey right)
     return left.pack == right.pack && left.block == right.block;
 }
 
+static GlyphBlockCache *block_bank(TilefinchGlyphProvider *provider, GlyphBlockKey key)
+{
+    return &provider->cache[(key.block ^ key.pack) & (GLYPH_CACHE_SLOTS - 1u)];
+}
+
+static uint32_t block_tag(GlyphBlockKey key)
+{
+    return GLYPH_KEY_FLAG | ((uint32_t)key.pack << GLYPH_KEY_PACK_SHIFT) | key.block;
+}
+
 static bool queue_block(TilefinchGlyphProvider *provider, GlyphBlockKey key)
 {
-    for (size_t at = 0; at < GLYPH_CACHE_SLOTS; at++)
-        if (provider->cache[at].valid
-            && block_equal(provider->cache[at].key, key)) return true;
     for (size_t at = 0; at < provider->queue_count; at++)
         if (block_equal(provider->queue[at], key)) return true;
     if (provider->queue_count >= GLYPH_QUEUE_LIMIT
@@ -627,13 +639,13 @@ bool tilefinch_glyph_provider_source(
         .pack = (uint8_t) pack_index,
         .block = glyph / pack->block_glyphs
     };
-    for (size_t at = 0; at < GLYPH_CACHE_SLOTS; at++) {
-        GlyphBlockCache *cache = &provider->cache[at];
-        if (!cache->valid || !block_equal(cache->key, key)) continue;
+    GlyphBlockCache *cache = block_bank(provider, key);
+    for (unsigned at = 0; at < GLYPH_WAYS; at++) {
+        if (cache->tags[at] != block_tag(key)) continue;
+        /* decode_key validated the actual glyph index, including the
+           short final block, before we computed the block and offset. */
         size_t local = glyph % pack->block_glyphs;
-        size_t offset = local * pack->glyph_stride;
-        if (offset > cache->bytes
-            || pack->glyph_stride > cache->bytes - offset) return false;
+        size_t offset = at * GLYPH_WAY_BYTES + local * pack->glyph_stride;
         *source = (TilefinchGlyphSource) {
             .pixels = cache->data + offset,
             .width = pack_glyph_width(pack, glyph),
@@ -684,11 +696,18 @@ bool tilefinch_glyph_provider_pump(
     if (count > pack->block_glyphs) count = pack->block_glyphs;
     size_t bytes = (size_t) count * pack->glyph_stride;
     if (bytes > maximum_bytes) return true;
-    size_t slot = (key.block ^ key.pack) & (GLYPH_CACHE_SLOTS - 1u);
-    GlyphBlockCache *cache = &provider->cache[slot];
+    GlyphBlockCache *cache = block_bank(provider, key);
+    bool large = bytes > GLYPH_WAY_BYTES;
+    if (large || cache->large) {
+        memset(cache->tags, 0, sizeof(cache->tags));
+        cache->next = 0;
+    }
+    unsigned way = cache->next;
+    cache->large = large;
+    cache->tags[way] = 0;
     uint64_t offset = (uint64_t) pack->payload_offset
         + (uint64_t) first * pack->glyph_stride;
-    bool read = read_exact(pack->file, offset, cache->data, bytes);
+    bool read = read_exact(pack->file, offset, cache->data + way * GLYPH_WAY_BYTES, bytes);
 #ifndef __PSP__
     if (read && tilefinch_test_faults()->fail_glyph_block_reads != 0) {
         tilefinch_test_faults()->fail_glyph_block_reads--;
@@ -700,15 +719,13 @@ bool tilefinch_glyph_provider_pump(
            failed block, so the next pump serves the rest of the queue
            instead of retrying the same read every frame; a later paint may
            queue the block again until the pack keeps failing. */
-        cache->valid = false;
         if (pack->read_failures < UINT8_MAX) pack->read_failures++;
         dequeue_head(provider);
         return false;
     }
     pack->read_failures = 0;
-    cache->key = key;
-    cache->bytes = bytes;
-    cache->valid = true;
+    cache->tags[way] = block_tag(key);
+    cache->next = (uint8_t)((way + 1u) % GLYPH_WAYS);
     dequeue_head(provider);
     if (changed != NULL) *changed = true;
     if (bytes_read != NULL) *bytes_read = bytes;

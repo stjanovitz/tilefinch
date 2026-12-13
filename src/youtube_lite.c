@@ -4427,7 +4427,7 @@ struct YoutubeLiteLoadJob {
     YoutubeLiteCommentsScan comments_scan;
     YoutubeLiteIdentity identity;
     uint64_t chooser_login;
-    BrowserYoutubeChannel chooser_target;
+    BrowserProviderChannel chooser_target;
     /* Bytes the decode, fact and comments scans have advanced over; the
        build counts its own walk (YoutubeLiteBuildWork.walked_bytes). */
     size_t walked_bytes;
@@ -4506,34 +4506,34 @@ static TilefinchRequestContext lite_supplemental_context(
 
 #include "youtube_feed_authority.inc"
 
-static BrowserYoutubeChannel lite_request_channel(BrowserSession *session,
+static BrowserProviderChannel lite_request_channel(BrowserSession *session,
                                                    const YoutubeLiteIdentity *identity)
 {
-    BrowserYoutubeChannel channel = {.auth_user = identity->auth_user};
-    if (!session->youtube_channel_switching) return channel;
-    if (session->youtube_channel.login != 0
-        && session->youtube_channel.login == youtube_lite_session_login_identity(session))
-        return session->youtube_channel;
+    BrowserProviderChannel channel = {.auth_user = identity->auth_user};
+    if (!session->provider_channel_switching) return channel;
+    if (session->provider_channel.login != 0
+        && session->provider_channel.login == youtube_lite_session_login_identity(session))
+        return session->provider_channel;
     memcpy(channel.page_id, identity->page_id, sizeof(channel.page_id));
     return channel;
 }
 
 bool youtube_lite_commit_channel(BrowserSession *session,
-                                  const BrowserYoutubeChannel *channel)
+                                  const BrowserProviderChannel *channel)
 {
-    if (session == NULL || !session->youtube_channel_switching
+    if (session == NULL || !session->provider_channel_switching
         || channel == NULL || channel->login == 0
         || channel->login != youtube_lite_session_login_identity(session)) return false;
-    session->youtube_channel = *channel;
+    session->provider_channel = *channel;
     browser_session_site_adapter_document_cache_clear(session);
     return true;
 }
 
 void youtube_lite_set_channel_switching(BrowserSession *session, bool enabled)
 {
-    if (session == NULL || session->youtube_channel_switching == enabled) return;
-    session->youtube_channel_switching = enabled;
-    session->youtube_channel = (BrowserYoutubeChannel) {0};
+    if (session == NULL || session->provider_channel_switching == enabled) return;
+    session->provider_channel_switching = enabled;
+    session->provider_channel = (BrowserProviderChannel) {0};
     browser_session_site_adapter_state_remove(session, YOUTUBE_LITE_IDENTITY_CACHE_KEY);
     browser_session_site_adapter_document_cache_clear(session);
 }
@@ -4542,7 +4542,7 @@ static bool lite_prepare_supplemental_request(
     BrowserSession *session, const char *page_url,
     const YoutubeLiteIdentity *cached_identity,
     const char *language, bool comments, const char *prepared_token,
-    const BrowserYoutubeChannel *channel_probe,
+    const BrowserProviderChannel *channel_probe,
     YoutubeLiteSupplementalRequest *prepared)
 {
     if (prepared == NULL || language == NULL || language[0] == '\0')
@@ -4554,7 +4554,7 @@ static bool lite_prepare_supplemental_request(
     bool channels = route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS;
     bool private_browse = !comments && route != YOUTUBE_LITE_ROUTE_SEARCH
         && youtube_lite_session_signed_in(session);
-    BrowserYoutubeChannel channel = {0};
+    BrowserProviderChannel channel = {0};
     if (private_browse) channel = channel_probe != NULL
         ? *channel_probe : lite_request_channel(session, identity);
     if (channels && !private_browse) return false;
@@ -4713,7 +4713,7 @@ static bool lite_load_identity_pump(YoutubeLiteLoadJob *job)
         &job->fact_scan_offset,
         job->route != YOUTUBE_LITE_ROUTE_SEARCH
             && job->route != YOUTUBE_LITE_ROUTE_WATCH,
-        &job->identity, NULL, job->session->youtube_channel_switching);
+        &job->identity, NULL, job->session->provider_channel_switching);
     job->walked_bytes += job->fact_scan_offset - start;
     if (done) lite_load_after_identity(job);
     return true;
@@ -5159,7 +5159,7 @@ static bool lite_watch_facts_get(YoutubeLiteLoadJob *job)
     }
     job->build->watch = facts->watch;
     job->build->signed_in = youtube_lite_session_signed_in(job->session);
-    job->build->html.channel_switching = job->session->youtube_channel_switching;
+    job->build->html.channel_switching = job->session->provider_channel_switching;
     if (!job->build->description_requested) {
         memcpy(job->build->videos, facts->videos, sizeof(facts->videos));
         job->build->video_count = facts->video_count;
@@ -5263,7 +5263,7 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
              lite_preferred_language());
     if (route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS) {
         job->chooser_login = youtube_lite_session_login_identity(session);
-        if (!session->youtube_channel_switching) {
+        if (!session->provider_channel_switching) {
             /* Still handle a saved/stale picker URL natively, without
                requesting the channel list or restoring its selection. */
             (void) lite_channels_document(job, NULL, NULL);
@@ -5284,7 +5284,7 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
         if (!lite_build_document_with_comments_decoded(
                 budget, url, NULL, 0, NULL, 0,
                 &job->document, error, error_size, NULL, 0,
-                youtube_lite_session_signed_in(session), session->youtube_channel_switching)) {
+                youtube_lite_session_signed_in(session), session->provider_channel_switching)) {
             youtube_lite_load_destroy(job);
             return NULL;
         }
@@ -5296,11 +5296,11 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
         youtube_lite_load_destroy(job);
         return NULL;
     }
-    if (session->youtube_channel_switching &&
+    if (session->provider_channel_switching &&
         (route == YOUTUBE_LITE_ROUTE_PLAYLIST || route == YOUTUBE_LITE_ROUTE_PLAYLISTS)) {
         YoutubeLiteIdentity cached = {0};
         (void) lite_identity_cache_get(session, &cached);
-        BrowserYoutubeChannel scope = lite_request_channel(session, &cached);
+        BrowserProviderChannel scope = lite_request_channel(session, &cached);
         job->channel_library = scope.login != 0 || scope.page_id[0] != '\0';
         /* The unscoped HTML landing page could be the default channel's
            library. Fetch only bootstrap facts and use a scoped browse. */
@@ -5509,7 +5509,7 @@ static YoutubeLiteLoadStatus lite_load_continuation_failed(
     YoutubeLiteLoadJob *job)
 {
     YoutubeLiteHtml html = {.budget = job->budget,
-        .channel_switching = job->session->youtube_channel_switching};
+        .channel_switching = job->session->provider_channel_switching};
     char query[YOUTUBE_LITE_QUERY_LIMIT] = {0};
     lite_search_query(job->url, query);
     bool ok = lite_html_header(&html, query, "YouTube", false,
@@ -5632,7 +5632,7 @@ static YoutubeLiteLoadStatus lite_load_pump_step(
                 job->error, sizeof(job->error));
             if (job->build != NULL) {
                 job->build->signed_in = youtube_lite_session_signed_in(job->session);
-                job->build->html.channel_switching = job->session->youtube_channel_switching;
+                job->build->html.channel_switching = job->session->provider_channel_switching;
                 if (job->hide_channel_banners) job->build->channel_banners = false;
             }
         } else {
@@ -5782,7 +5782,7 @@ static YoutubeLiteLoadStatus lite_load_pump_step(
             && lite_build_document_with_comments_decoded(job->budget,
                 "https://www.youtube.com/?tilefinch_signin=1", NULL, 0, NULL, 0, &job->document,
                 job->error, sizeof(job->error), NULL, 0,
-                youtube_lite_session_signed_in(job->session), job->session->youtube_channel_switching);
+                youtube_lite_session_signed_in(job->session), job->session->provider_channel_switching);
         lite_secure_release(result);
         if (okay) job->status = YOUTUBE_LITE_LOAD_SUCCEEDED;
         else lite_load_job_fail(job, "YouTube sign-in handoff not completed");

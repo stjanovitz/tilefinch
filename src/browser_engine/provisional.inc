@@ -386,16 +386,16 @@ static bool browser_engine_capture_provisional_viewport(
     bool first = engine->provisional_view == BROWSER_PREVIEW_VIEW_NONE;
     if (engine->provisional_frame == NULL) {
         if (budget_pressure_required(
-                &engine->budget, frame_bytes,
+                ENGINE_MEMORY(engine), frame_bytes,
                 BROWSER_PROVISIONAL_FINAL_RESERVE)) {
             budget_record_pressure(
-                &engine->budget, BUDGET_PRESSURE_SPECULATION,
+                ENGINE_MEMORY(engine), BUDGET_PRESSURE_SPECULATION,
                 frame_bytes, 0);
             return false;
         }
         uint64_t alloc_started_us = tilefinch_platform_monotonic_time_us();
         engine->provisional_frame = budget_malloc_category(
-            &engine->budget, BUDGET_CATEGORY_RENDER, frame_bytes);
+            ENGINE_MEMORY(engine), BUDGET_CATEGORY_RENDER, frame_bytes);
         uint64_t alloc_finished_us = tilefinch_platform_monotonic_time_us();
         if (alloc_finished_us >= alloc_started_us) {
             candidate->performance.streaming_preview_frame_alloc_us +=
@@ -410,7 +410,7 @@ static bool browser_engine_capture_provisional_viewport(
        scrolling the preview on screen while its successor rasterizes. */
     if (browser_preview_view_live(engine->provisional_view)
         && budget_pressure_required(
-               &engine->budget, capacity * sizeof(RenderTile),
+               ENGINE_MEMORY(engine), capacity * sizeof(RenderTile),
                BROWSER_PROVISIONAL_FINAL_RESERVE)) {
         browser_engine_drop_provisional_render(engine);
     }
@@ -500,6 +500,7 @@ static bool browser_engine_capture_provisional_viewport(
         }
         engine->provisional_front = back_index;
         engine->provisional_layout = layout;
+        outline_capture_preview(engine, layout);
         engine->provisional_view = BROWSER_PREVIEW_VIEW_LIVE;
         engine->provisional_content_end = layout->content_limit_y != 0
             ? layout->content_limit_y : layout->height;
@@ -547,7 +548,7 @@ static bool browser_engine_paint_progressive_preview(
 {
     BrowserEngine *engine = opaque;
     if (engine == NULL || candidate == NULL
-        || candidate->budget != &engine->budget
+        || candidate->budget != ENGINE_MEMORY(engine)
         || engine->config.device.framebuffer_width <= 0
         || engine->config.device.framebuffer_height <= 0) return false;
     /* A raw preview uses another focus order and scroll range. Keep the
@@ -657,7 +658,7 @@ static bool browser_engine_paint_progressive_preview(
         return painted;
     }
     uint16_t *frame = budget_malloc_category(
-        &engine->budget, BUDGET_CATEGORY_RENDER,
+        ENGINE_MEMORY(engine), BUDGET_CATEGORY_RENDER,
         pixels * sizeof(*frame));
     if (frame == NULL) return false;
     size_t capacity = engine->config.tile_capacity;
@@ -682,6 +683,6 @@ static bool browser_engine_paint_progressive_preview(
             frame, width, height, width);
     }
     if (preview.budget != NULL) tile_cache_destroy(&preview);
-    budget_free(&engine->budget, frame);
+    budget_free(ENGINE_MEMORY(engine), frame);
     return painted;
 }

@@ -1,7 +1,9 @@
+/* Tilefinch Community License 1.0 — see LICENSE, Part A. */
 #ifndef TILEFINCH_CANCELLATION_H
 #define TILEFINCH_CANCELLATION_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdatomic.h>
 
 /*
@@ -13,7 +15,7 @@
  * native engine equivalent of an AbortSignal.  It deliberately carries no
  * callback list or allocation; adapters poll it at bounded work boundaries.
  */
-typedef struct {
+typedef struct TilefinchCancellation {
     atomic_bool requested;
 } TilefinchCancellation;
 

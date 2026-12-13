@@ -37,7 +37,7 @@ bool psp_media_open_playlist_route(PspMediaSession *media, const char *url,
     if (!media || !generation || media->system_suspended
         || !youtube_lite_playlist_selection(url, &index, &all)
         || !youtube_watch_url_video_id(url, expected)) return false;
-    YoutubePlaylistQueue *queue = youtube_playlist_begin(media->budget, media->session,
+    YoutubePlaylistQueue *queue = tilefinch_media_playlist(media->access,
         playlist_url, index, all, all ? NULL : expected);
     if (!queue) return false;
     youtube_playlist_set_initial_start(queue,
@@ -79,7 +79,7 @@ static bool psp_media_playlist_tick(PspMediaSession *media)
         media->have_frame && !media->ui.resolving
             && !media->ui.buffering && !media->ui.ended))
         changed = youtube_playlist_pump(media->playlist, &quota) || changed;
-    char url[NAVIGATION_URL_LIMIT];
+    char url[TILEFINCH_URL_CAPACITY];
     if (youtube_playlist_take_video(media->playlist, url, sizeof(url))) {
         YoutubePlaylistQueue *queue = media->playlist;
         bool automatic = media->ui_presentation.automatic_next;

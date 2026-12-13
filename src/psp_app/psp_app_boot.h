@@ -52,7 +52,7 @@ PspStartupFailure psp_boot_load_config(
 /* Trust assets, env knobs and the engine configuration. On success
    *engine_config is the caller's to free. */
 PspStartupFailure psp_boot_configure_engine(
-    PspProcessResources *process, BrowserConfig **engine_config);
+    PspProcessResources *process, TilefinchDeviceSetup **engine_config);
 /* Chrome fonts, storage paths, the profile and the components it selects. */
 PspStartupFailure psp_boot_open_profile_services(
     PspProcessResources *process, PspBrowserResources *browser,
@@ -67,6 +67,6 @@ PspBootNavigation psp_boot_initial_navigation(
     PspProcessResources *process, PspBrowserResources *browser,
     PspEngineViews *engine_views, const char *startup_url,
     bool native_home_boot, bool restoring_last_page,
-    const BrowserRecoveryCheckpoint *startup_recovery, const char *argv0);
+    const TilefinchRecoveryCheckpoint *startup_recovery, const char *argv0);
 
 #endif

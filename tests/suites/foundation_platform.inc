@@ -118,17 +118,17 @@ static bool test_youtube_ranked_track_retention(void)
     if (!youtube_parse_player_response_with_preferences_and_caption_catalog(
             json, length, "ranked", 240, &preferences,
             &stream, &caption_catalog, error, sizeof(error))
-        || stream.audio_track_count != YOUTUBE_TRACK_LIMIT
-        || stream.caption_track_count != YOUTUBE_TRACK_LIMIT
+        || stream.audio_track_count != MEDIA_TRACK_LIMIT
+        || stream.captions.count != MEDIA_TRACK_LIMIT
         || strcmp(stream.audio_tracks[0].id, "en-US.21") != 0
         || strcmp(stream.audio_tracks[1].id, "en.2") != 0
         || strcmp(stream.audio_tracks[2].id, "es.3") != 0
-        || strcmp(stream.caption_tracks[0].id, ".en-US-human") != 0
-        || strcmp(stream.caption_tracks[1].id, ".en-US-auto") != 0
-        || strcmp(stream.caption_tracks[2].id, ".cap2") != 0
-        || caption_catalog.count != YOUTUBE_TRACK_LIMIT
-        || stream.selected_caption_track != -1
-        || stream.caption_url[0] != '\0') return false;
+        || strcmp(stream.captions.tracks[0].id, ".en-US-human") != 0
+        || strcmp(stream.captions.tracks[1].id, ".en-US-auto") != 0
+        || strcmp(stream.captions.tracks[2].id, ".cap2") != 0
+        || caption_catalog.count != MEDIA_TRACK_LIMIT
+        || stream.captions.selected != -1
+        || stream.captions.url[0] != '\0') return false;
     const char *human_url = youtube_caption_catalog_url(
         &caption_catalog, ".en-US-human");
     const char *automatic_url = youtube_caption_catalog_url(
@@ -155,7 +155,7 @@ static bool test_youtube_ranked_track_retention(void)
             json, length, "original", 240, &preferences,
             &stream, error, sizeof(error))
         || strcmp(stream.audio_tracks[0].id, "en-US.21") != 0
-        || strcmp(stream.caption_tracks[0].id, ".en-US-human") != 0)
+        || strcmp(stream.captions.tracks[0].id, ".en-US-human") != 0)
         return false;
 
     snprintf(preferences.caption_track_id,
@@ -163,9 +163,9 @@ static bool test_youtube_ranked_track_retention(void)
     if (!youtube_parse_player_response_with_preferences(
             json, length, "reopen", 240, &preferences,
             &stream, error, sizeof(error))
-        || stream.selected_caption_track != 0
-        || strcmp(stream.caption_tracks[0].id, ".selected-late") != 0
-        || strstr(stream.caption_url, "n=17") == NULL) return false;
+        || stream.captions.selected != 0
+        || strcmp(stream.captions.tracks[0].id, ".selected-late") != 0
+        || strstr(stream.captions.url, "n=17") == NULL) return false;
 
     memset(&preferences, 0, sizeof(preferences));
     snprintf(preferences.audio_language,
@@ -175,8 +175,8 @@ static bool test_youtube_ranked_track_retention(void)
     return youtube_parse_player_response_with_preferences(
                json, length, "missing", 240, &preferences,
                &stream, error, sizeof(error))
-        && stream.selected_caption_track == -1
-        && stream.caption_url[0] == '\0';
+        && stream.captions.selected == -1
+        && stream.captions.url[0] == '\0';
 }
 
 static bool test_psp_network_reinitialization_policy(void)
@@ -967,10 +967,10 @@ static bool test_youtube_player_response_parser(void)
                   "https://rr3.googlevideo.com/es.m4a") != 0
         || stream.audio_track_count != 2u
         || stream.selected_audio_track < 0
-        || stream.caption_track_count != 1u
-        || strcmp(stream.caption_tracks[0].label, "Español") != 0
-        || stream.selected_caption_track != 0
-        || strstr(stream.caption_url, "fmt=vtt") == NULL) return false;
+        || stream.captions.count != 1u
+        || strcmp(stream.captions.tracks[0].label, "Español") != 0
+        || stream.captions.selected != 0
+        || strstr(stream.captions.url, "fmt=vtt") == NULL) return false;
 
     static const char language_code_tracks[] =
         "{\"playabilityStatus\":{\"status\":\"OK\"},"
@@ -1000,16 +1000,16 @@ static bool test_youtube_player_response_parser(void)
             &stream, error, sizeof(error))
         || stream.audio_track_count != 1u
         || strcmp(stream.audio_tracks[0].label, "English") != 0
-        || stream.caption_track_count != 3u)
+        || stream.captions.count != 3u)
         return false;
     bool saw_arabic = false, saw_bengali = false, saw_english = false;
-    for (size_t at = 0; at < stream.caption_track_count; at++) {
+    for (size_t at = 0; at < stream.captions.count; at++) {
         saw_arabic = saw_arabic
-            || strcmp(stream.caption_tracks[at].label, "Arabic") == 0;
+            || strcmp(stream.captions.tracks[at].label, "Arabic") == 0;
         saw_bengali = saw_bengali
-            || strcmp(stream.caption_tracks[at].label, "Bengali") == 0;
+            || strcmp(stream.captions.tracks[at].label, "Bengali") == 0;
         saw_english = saw_english
-            || strcmp(stream.caption_tracks[at].label, "English") == 0;
+            || strcmp(stream.captions.tracks[at].label, "English") == 0;
     }
     if (!saw_arabic || !saw_bengali || !saw_english) return false;
     memset(&track_preferences, 0, sizeof(track_preferences));
@@ -1076,7 +1076,7 @@ static bool test_youtube_player_response_parser(void)
             &track_preferences, &stream, error, sizeof(error))
         || strcmp(stream.audio_url,
                   "https://rr3.googlevideo.com/a7.m4a") != 0
-        || stream.audio_track_count != YOUTUBE_TRACK_LIMIT
+        || stream.audio_track_count != MEDIA_TRACK_LIMIT
         || stream.selected_audio_track < 0
         || strcmp(stream.audio_tracks[
                       (size_t) stream.selected_audio_track].id,
@@ -1302,6 +1302,45 @@ static bool test_youtube_playability_structure_outranks_language(void)
     return true;
 }
 
+/* A shared parser must not let generated-text policy affect an authored
+   track, even while both documents are live and the player seeks. */
+static bool test_webvtt_source_policy(void)
+{
+    static const unsigned char vtt[] =
+        "WEBVTT\n\n"
+        "00:00.000 --> 00:01.000\nA\n\n"
+        "00:02.200 --> 00:03.000\nB\n\n"
+        "00:04.201 --> 00:05.000\nC";
+    Budget budget;
+    budget_init(&budget, 128u * 1024u);
+    WebVttBuilder *page = webvtt_builder_create(&budget, 0);
+    WebVttBuilder *generated = youtube_subtitles_builder_create(&budget, 0);
+    bool ok = page && generated;
+    for (size_t i = 0; ok && i < sizeof(vtt) - 1u; i++)
+        ok = webvtt_builder_feed(page, vtt + i, 1u)
+            && webvtt_builder_feed(generated, vtt + i, 1u);
+    WebVttDocument *authored = webvtt_builder_finish(page);
+    WebVttDocument *timed = webvtt_builder_finish(generated);
+    size_t a = 0, b = 0;
+    ok = ok && webvtt_cue_count(authored) == 3 && webvtt_cue_count(timed) == 3
+        && !webvtt_text_at(authored, 3000000, &a)
+        && !webvtt_text_at(timed, 3000000, &b)
+        && !webvtt_text_at(authored, 1000000, &a);
+    const char *text = webvtt_text_at(timed, 1000000, &b);
+    ok = ok && text && !strcmp(text, "A");
+    webvtt_destroy(timed);
+    webvtt_destroy(authored);
+    const unsigned char *cues = vtt + sizeof("WEBVTT\n\n") - 1u;
+    size_t length = sizeof(vtt) - sizeof("WEBVTT\n\n");
+    page = webvtt_builder_create(&budget, 0);
+    ok = ok && page && !webvtt_builder_feed(page, cues, length);
+    webvtt_builder_destroy(page);
+    timed = youtube_subtitles_parse_vtt(&budget, cues, length);
+    ok = ok && webvtt_cue_count(timed) == 3;
+    webvtt_destroy(timed);
+    return ok && budget.current == 0;
+}
+
 static bool test_youtube_subtitle_parser(void)
 {
     static const unsigned char vtt[] =
@@ -1315,33 +1354,33 @@ static bool test_youtube_subtitle_parser(void)
         "After an authored pause\n\n";
     Budget budget;
     budget_init(&budget, 512u * 1024u);
-    YoutubeSubtitleDocument *document = youtube_subtitles_parse_vtt(
+    WebVttDocument *document = youtube_subtitles_parse_vtt(
         &budget, vtt, sizeof(vtt) - 1u);
     size_t cursor = 0;
     bool ok = document != NULL
-        && youtube_subtitles_cue_count(document) == 3u
-        && youtube_subtitles_text_at(document, 500000u, &cursor) == NULL;
-    const char *first = youtube_subtitles_text_at(
+        && webvtt_cue_count(document) == 3u
+        && webvtt_text_at(document, 500000u, &cursor) == NULL;
+    const char *first = webvtt_text_at(
         document, UINT64_C(1500000), &cursor);
-    const char *second = youtube_subtitles_text_at(
+    const char *second = webvtt_text_at(
         document, UINT64_C(3000000), &cursor);
     ok = ok && first != NULL && strcmp(first, "Hello & welcome") == 0
         && second != NULL && strcmp(second, "Second line continued") == 0;
     cursor = 0;
-    const char *gap = youtube_subtitles_text_at(
+    const char *gap = webvtt_text_at(
         document, UINT64_C(2700000), &cursor);
     ok = ok && gap != NULL && strcmp(gap, "Hello & welcome") == 0;
-    gap = youtube_subtitles_text_at(
+    gap = webvtt_text_at(
         document, UINT64_C(4200000), &cursor);
     ok = ok && gap != NULL && strcmp(gap, "Second line continued") == 0;
-    gap = youtube_subtitles_text_at(
+    gap = webvtt_text_at(
         document, UINT64_C(4700000), &cursor);
     ok = ok && gap != NULL && strcmp(gap, "Second line continued") == 0;
     /* A backwards seek must reset the monotonic lookup cursor. */
-    first = youtube_subtitles_text_at(
+    first = webvtt_text_at(
         document, UINT64_C(1500000), &cursor);
     ok = ok && first != NULL && strcmp(first, "Hello & welcome") == 0;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     if (!ok || budget.current != 0) return false;
 
     static const unsigned char long_pause_vtt[] =
@@ -1354,11 +1393,11 @@ static bool test_youtube_subtitle_parser(void)
         &budget, long_pause_vtt, sizeof(long_pause_vtt) - 1u);
     cursor = 0u;
     ok = document != NULL
-        && youtube_subtitles_text_at(
+        && webvtt_text_at(
                document, UINT64_C(3200000), &cursor) == NULL
-        && youtube_subtitles_text_at(
+        && webvtt_text_at(
                document, UINT64_C(4500000), &cursor) == NULL;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     if (!ok || budget.current != 0) return false;
 
     /* A current YouTube caption resource can exceed the fixed 256 KiB body
@@ -1393,39 +1432,39 @@ static bool test_youtube_subtitle_parser(void)
     }
     Budget streaming_budget;
     budget_init(&streaming_budget, 512u * 1024u);
-    YoutubeSubtitleBuilder *builder = youtube_subtitles_builder_create(
+    WebVttBuilder *builder = youtube_subtitles_builder_create(
         &streaming_budget, 0);
     for (size_t at = 0; builder != NULL && at < source_length;) {
         size_t chunk = source_length - at < 137u
             ? source_length - at : 137u;
-        if (!youtube_subtitles_builder_feed(builder, source + at, chunk)) {
-            youtube_subtitles_builder_destroy(builder);
+        if (!webvtt_builder_feed(builder, source + at, chunk)) {
+            webvtt_builder_destroy(builder);
             builder = NULL;
             break;
         }
         at += chunk;
     }
     free(source);
-    YoutubeSubtitleDocument *streamed = builder == NULL
-        ? NULL : youtube_subtitles_builder_finish(builder);
+    WebVttDocument *streamed = builder == NULL
+        ? NULL : webvtt_builder_finish(builder);
     size_t streamed_cursor = 0;
-    const char *late = youtube_subtitles_text_at(
+    const char *late = webvtt_text_at(
         streamed, UINT64_C(999500000), &streamed_cursor);
     ok = streamed != NULL
-        && youtube_subtitles_cue_count(streamed) == 1000u
+        && webvtt_cue_count(streamed) == 1000u
         && late != NULL && strcmp(late, caption_text) == 0;
-    youtube_subtitles_destroy(streamed);
+    webvtt_destroy(streamed);
     return ok && streaming_budget.current == 0;
 }
 
 static const char *test_youtube_subtitle_single(
-    Budget *budget, const char *vtt, YoutubeSubtitleDocument **document)
+    Budget *budget, const char *vtt, WebVttDocument **document)
 {
     *document = youtube_subtitles_parse_vtt(
         budget, (const unsigned char *) vtt, strlen(vtt));
     size_t cursor = 0;
     return *document == NULL ? NULL
-        : youtube_subtitles_text_at(*document, UINT64_C(2000000), &cursor);
+        : webvtt_text_at(*document, UINT64_C(2000000), &cursor);
 }
 
 /* YT-04: caption text is kept whole up to the player's caption buffer, cut
@@ -1443,10 +1482,10 @@ static bool test_youtube_subtitle_text_bounds(void)
              "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nA%s\n%s\n\n",
              row, row);
     snprintf(expected, sizeof(expected), "A%s %s", row, row);
-    YoutubeSubtitleDocument *document = NULL;
+    WebVttDocument *document = NULL;
     const char *text = test_youtube_subtitle_single(&budget, vtt, &document);
     bool ok = text != NULL && strcmp(text, expected) == 0;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     /* 301 bytes: cut to 255 at a character boundary ("A" and 127 letters). */
     char long_row[512] = "A";
     for (int i = 0; i < 150; i++) strcat(long_row, zhe);
@@ -1455,7 +1494,7 @@ static bool test_youtube_subtitle_text_bounds(void)
     text = test_youtube_subtitle_single(&budget, vtt, &document);
     ok = ok && text != NULL && strlen(text) == 255u
         && memcmp(text, long_row, 255u) == 0;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     /* An auto-caption line whose per-word timing tags make it 600 wire
        bytes keeps all its words; a line of markup alone stays inside the
        cue. */
@@ -1469,7 +1508,7 @@ static bool test_youtube_subtitle_text_bounds(void)
     text = test_youtube_subtitle_single(&budget, vtt, &document);
     ok = ok && text != NULL && strncmp(text, "previous line  word00", 21) == 0
         && strstr(text, "word19") != NULL;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     /* Visible text longer than the line buffer keeps its first bytes. */
     char wide[1400] = {0};
     for (int i = 0; i < 300; i++) strcat(wide, zhe);
@@ -1478,7 +1517,7 @@ static bool test_youtube_subtitle_text_bounds(void)
     text = test_youtube_subtitle_single(&budget, vtt, &document);
     ok = ok && text != NULL && strlen(text) == 254u
         && memcmp(text, wide, 254u) == 0;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     return ok && budget.current == 0;
 }
 
@@ -1506,26 +1545,26 @@ static bool test_youtube_subtitle_truncation_latches(void)
     }
     Budget budget;
     budget_init(&budget, 1024u * 1024u);
-    YoutubeSubtitleBuilder *builder =
+    WebVttBuilder *builder =
         youtube_subtitles_builder_create(&budget, 0);
     bool ok = builder != NULL
-        && youtube_subtitles_builder_feed(
+        && webvtt_builder_feed(
                builder, (const unsigned char *) vtt, used)
-        && youtube_subtitles_builder_full(builder);
+        && webvtt_builder_full(builder);
     free(vtt);
-    YoutubeSubtitleDocument *document = ok
-        ? youtube_subtitles_builder_finish(builder) : NULL;
-    if (!ok) youtube_subtitles_builder_destroy(builder);
-    YoutubeSubtitleWindow window = {0};
+    WebVttDocument *document = ok
+        ? webvtt_builder_finish(builder) : NULL;
+    if (!ok) webvtt_builder_destroy(builder);
+    WebVttWindow window = {0};
     size_t cursor = 0;
     ok = ok && document != NULL
-        && youtube_subtitles_window(document, &window)
+        && webvtt_window(document, &window)
         && window.truncated
-        && youtube_subtitles_cue_count(document) == 864u
+        && webvtt_cue_count(document) == 864u
         && window.end_us == UINT64_C(3454000000)
-        && youtube_subtitles_text_at(
+        && webvtt_text_at(
                document, UINT64_C(3461000000), &cursor) == NULL;
-    youtube_subtitles_destroy(document);
+    webvtt_destroy(document);
     return ok && budget.current == 0;
 }
 
@@ -1557,32 +1596,32 @@ static unsigned char *test_youtube_subtitle_track(unsigned cues,
 }
 
 static bool test_youtube_subtitle_text_at_cue(
-    const YoutubeSubtitleDocument *document, unsigned cue)
+    const WebVttDocument *document, unsigned cue)
 {
     char expected[48];
     snprintf(expected, sizeof(expected),
              "word%04u spoken caption text of a long talk", cue);
     size_t cursor = 0;
-    const char *text = youtube_subtitles_text_at(
+    const char *text = webvtt_text_at(
         document, (uint64_t) cue * 1500000u + 700000u, &cursor);
     return text != NULL && strcmp(text, expected) == 0;
 }
 
 static bool test_youtube_subtitle_windows(void)
 {
-    YoutubeSubtitleRetry retry = {0};
+    WebVttRetry retry = {0};
     const uint64_t end = UINT64_C(3000000000);
-    if (!youtube_subtitles_retry_extension(&retry, end, 0)
-        || youtube_subtitles_retry_extension(&retry, end, 0)
-        || youtube_subtitles_retry_extension(&retry, end, 4999999)
-        || !youtube_subtitles_retry_extension(&retry, end, 5000000)
-        || !youtube_subtitles_retry_extension(&retry, end, 10000000)
-        || youtube_subtitles_retry_extension(&retry, end, 15000000)
-        || !youtube_subtitles_retry_extension(&retry, end + 1u, 15000000)) return false;
-    retry = (YoutubeSubtitleRetry) {0};
-    if (!youtube_subtitles_retry_extension(&retry, end, UINT64_MAX - 10u)
-        || youtube_subtitles_retry_extension(&retry, end, UINT64_MAX)
-        || youtube_subtitles_retry_extension(&retry, end, 0)) return false;
+    if (!webvtt_retry_extension(&retry, end, 0)
+        || webvtt_retry_extension(&retry, end, 0)
+        || webvtt_retry_extension(&retry, end, 4999999)
+        || !webvtt_retry_extension(&retry, end, 5000000)
+        || !webvtt_retry_extension(&retry, end, 10000000)
+        || webvtt_retry_extension(&retry, end, 15000000)
+        || !webvtt_retry_extension(&retry, end + 1u, 15000000)) return false;
+    retry = (WebVttRetry) {0};
+    if (!webvtt_retry_extension(&retry, end, UINT64_MAX - 10u)
+        || webvtt_retry_extension(&retry, end, UINT64_MAX)
+        || webvtt_retry_extension(&retry, end, 0)) return false;
     /* About 88 KiB of caption text spans 22 of the 32 text blocks. Cues in
        blocks 16 and later must not read the text of blocks 0-15. */
     size_t length = 0;
@@ -1590,20 +1629,20 @@ static bool test_youtube_subtitle_windows(void)
     if (source == NULL) return false;
     Budget budget;
     budget_init(&budget, 1024u * 1024u);
-    YoutubeSubtitleDocument *document =
+    WebVttDocument *document =
         youtube_subtitles_parse_vtt(&budget, source, length);
     bool ok = document != NULL
-        && youtube_subtitles_cue_count(document) == 2000u
+        && webvtt_cue_count(document) == 2000u
         && test_youtube_subtitle_text_at_cue(document, 5u)
         && test_youtube_subtitle_text_at_cue(document, 1950u)
         && test_youtube_subtitle_text_at_cue(document, 1999u);
-    YoutubeSubtitleWindow window;
-    ok = ok && youtube_subtitles_window(document, &window)
+    WebVttWindow window;
+    ok = ok && webvtt_window(document, &window)
         && window.start_us == 0 && !window.truncated
-        && youtube_subtitles_window_action(
+        && webvtt_window_action(
                document, UINT64_C(3000000000), UINT64_C(60000000))
-               == YOUTUBE_SUBTITLE_WINDOW_KEEP;
-    youtube_subtitles_destroy(document);
+               == WEBVTT_WINDOW_KEEP;
+    webvtt_destroy(document);
     free(source);
     if (!ok || budget.current != 0) return false;
 
@@ -1614,19 +1653,19 @@ static bool test_youtube_subtitle_windows(void)
     document = youtube_subtitles_parse_vtt(&budget, source, length);
     uint64_t last_end_us = UINT64_C(2047) * 1500000u + 1400000u;
     ok = document != NULL
-        && youtube_subtitles_cue_count(document) == 2048u
-        && youtube_subtitles_window(document, &window)
+        && webvtt_cue_count(document) == 2048u
+        && webvtt_window(document, &window)
         && window.truncated && window.end_us == last_end_us
-        && youtube_subtitles_window_action(
+        && webvtt_window_action(
                document, last_end_us - UINT64_C(61000000),
-               UINT64_C(60000000)) == YOUTUBE_SUBTITLE_WINDOW_KEEP
-        && youtube_subtitles_window_action(
+               UINT64_C(60000000)) == WEBVTT_WINDOW_KEEP
+        && webvtt_window_action(
                document, last_end_us - UINT64_C(59000000),
-               UINT64_C(60000000)) == YOUTUBE_SUBTITLE_WINDOW_EXTEND
-        && youtube_subtitles_window_action(
+               UINT64_C(60000000)) == WEBVTT_WINDOW_EXTEND
+        && webvtt_window_action(
                document, last_end_us + UINT64_C(500000000),
-               UINT64_C(60000000)) == YOUTUBE_SUBTITLE_WINDOW_EXTEND;
-    youtube_subtitles_destroy(document);
+               UINT64_C(60000000)) == WEBVTT_WINDOW_EXTEND;
+    webvtt_destroy(document);
     if (!ok || budget.current != 0) {
         free(source);
         return false;
@@ -1634,24 +1673,24 @@ static bool test_youtube_subtitle_windows(void)
 
     /* The later window starts at its minimum time and reaches the end of
        the track. A seek back before that minimum asks for a reload. */
-    YoutubeSubtitleBuilder *builder = youtube_subtitles_builder_create(
+    WebVttBuilder *builder = youtube_subtitles_builder_create(
         &budget, UINT64_C(3000000000));
     ok = builder != NULL
-        && youtube_subtitles_builder_feed(builder, source, length);
-    document = ok ? youtube_subtitles_builder_finish(builder) : NULL;
-    if (!ok) youtube_subtitles_builder_destroy(builder);
+        && webvtt_builder_feed(builder, source, length);
+    document = ok ? webvtt_builder_finish(builder) : NULL;
+    if (!ok) webvtt_builder_destroy(builder);
     free(source);
     ok = document != NULL
-        && youtube_subtitles_window(document, &window)
+        && webvtt_window(document, &window)
         && window.start_us == UINT64_C(3000000000) && !window.truncated
         && test_youtube_subtitle_text_at_cue(document, 2900u)
-        && youtube_subtitles_window_action(
+        && webvtt_window_action(
                document, UINT64_C(3100000000), UINT64_C(60000000))
-               == YOUTUBE_SUBTITLE_WINDOW_KEEP
-        && youtube_subtitles_window_action(
+               == WEBVTT_WINDOW_KEEP
+        && webvtt_window_action(
                document, UINT64_C(2980000000), UINT64_C(60000000))
-               == YOUTUBE_SUBTITLE_WINDOW_RELOAD;
-    youtube_subtitles_destroy(document);
+               == WEBVTT_WINDOW_RELOAD;
+    webvtt_destroy(document);
     return ok && budget.current == 0;
 }
 
@@ -2594,6 +2633,7 @@ static int test_foundation(void)
     puts("test: ranked YouTube audio and subtitle retention");
     CHECK(test_youtube_ranked_track_retention());
     puts("test: bounded YouTube subtitle parser");
+    CHECK(test_webvtt_source_policy());
     CHECK(test_youtube_subtitle_parser());
     CHECK(test_youtube_subtitle_text_bounds());
     CHECK(test_youtube_subtitle_truncation_latches());

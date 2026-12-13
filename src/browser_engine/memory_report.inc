@@ -148,7 +148,7 @@ static void memory_report_javascript(const BrowserEngine *engine,
         sum.wrappers += split.wrappers;
     }
     size_t category =
-        engine->budget.categories[BUDGET_CATEGORY_JAVASCRIPT].current;
+        ENGINE_MEMORY(engine)->categories[BUDGET_CATEGORY_JAVASCRIPT].current;
     size_t named = sum.pool_budget_bytes + sum.source_held_bytes
         + sum.net_buffer_bytes + sum.classic_queue_bytes + runtime_structs
         + sum.bridge_table_bytes;
@@ -209,7 +209,7 @@ static void memory_report_dom(const BrowserEngine *engine, const char *phase,
         if (script_runtime_memory_split(realms[i], &split))
             rescue += split.memory_rescue_bytes;
     }
-    size_t category = engine->budget.categories[BUDGET_CATEGORY_DOM].current;
+    size_t category = ENGINE_MEMORY(engine)->categories[BUDGET_CATEGORY_DOM].current;
     size_t named = memory_report_document_bytes(&top) + frame_bytes + rescue;
     print("tilefinch-dom-split: phase=%s dom=%zu "
           "node-arena=%zu/%zu/%zu text-arena=%zu/%zu/%zu hashes=%zu "
@@ -317,7 +317,7 @@ static void memory_report_resource_and_session(const BrowserEngine *engine,
                                                BrowserMemoryPrint print)
 {
     const NavigationPage *page = &engine->navigation.page;
-    const BrowserSession *session = &engine->session;
+    const BrowserSession *session = ENGINE_SESSION(engine);
     memset(&memory_report_seen, 0, sizeof(memory_report_seen));
 
     /* The HTTP cache first: bodies it shares are its. */
@@ -383,7 +383,7 @@ static void memory_report_resource_and_session(const BrowserEngine *engine,
     size_t builtin_fonts = memory_report_font_set(&engine->fonts)
         + memory_report_font_set(&engine->staged_fonts);
     size_t resource =
-        engine->budget.categories[BUDGET_CATEGORY_RESOURCE].current;
+        ENGINE_MEMORY(engine)->categories[BUDGET_CATEGORY_RESOURCE].current;
     size_t named = cache[BUDGET_CATEGORY_RESOURCE]
         + pins[BUDGET_CATEGORY_RESOURCE] + images.pixel_bytes
         + images.canvas_bytes + image_bodies[BUDGET_CATEGORY_RESOURCE]
@@ -425,7 +425,7 @@ static void memory_report_resource_and_session(const BrowserEngine *engine,
     size_t site = site_storage_budget_bytes(session);
     size_t disk_queue = browser_session_script_disk_queue_bytes(session);
     size_t session_bytes =
-        engine->budget.categories[BUDGET_CATEGORY_SESSION].current;
+        ENGINE_MEMORY(engine)->categories[BUDGET_CATEGORY_SESSION].current;
     size_t bytecode_sum = 0;
     for (size_t kind = 0; kind < BROWSER_SCRIPT_BYTECODE_KINDS; kind++)
         bytecode_sum += bytecode[kind];
@@ -507,7 +507,7 @@ static void memory_report_render(const BrowserEngine *engine,
                                                  BUDGET_CATEGORY_RENDER);
     size_t provisional = memory_report_charge_in(engine->provisional_frame,
                                                  BUDGET_CATEGORY_RENDER);
-    size_t render = engine->budget.categories[BUDGET_CATEGORY_RENDER].current;
+    size_t render = ENGINE_MEMORY(engine)->categories[BUDGET_CATEGORY_RENDER].current;
     size_t named = framebuffer + provisional + base_bytes + ahead_bytes
         + tables + glyph + scaled + overflow + fixed;
     print("tilefinch-render-split: phase=%s render=%zu framebuffer=%zu "
@@ -638,7 +638,7 @@ void browser_engine_memory_report(const BrowserEngine *engine,
 {
     if (engine == NULL || print == NULL || !engine->navigation_ready) return;
     if (phase == NULL) phase = "unknown";
-    memory_report_budget_at_peak(&engine->budget, phase, print);
+    memory_report_budget_at_peak(ENGINE_MEMORY(engine), phase, print);
     memory_report_javascript(engine, phase, print);
     memory_report_dom(engine, phase, print);
     memory_report_resource_and_session(engine, phase, print);

@@ -9,6 +9,7 @@
 #include "tilefinch/fetch.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/session.h"
+#include "tilefinch/turn.h"
 
 #define OFFLINE_DOWNLOAD_CHUNK_BYTES (256u * 1024u)
 #define OFFLINE_DOWNLOAD_STREAM_LIMIT (512u * 1024u * 1024u)
@@ -42,6 +43,7 @@ typedef struct {
     uint32_t bytes_per_second;
 } OfflineDownloadSpeed;
 
+#ifdef TILEFINCH_APP_PROVIDER
 typedef struct {
     Budget *budget;
     struct FileDownloadManager *file;
@@ -71,6 +73,7 @@ typedef struct {
     uint64_t available_bytes;
     OfflineDownloadSpeed speed;
 } OfflineDownloadManager;
+#endif
 
 /* Rules shared by every download lane (video, file and ZIP install), so a
    tuning change reaches all of them. */
@@ -92,6 +95,7 @@ void offline_download_speed_sample(OfflineDownloadSpeed *speed,
    callbacks, 32 KiB or 2 ms per call. */
 void offline_download_pump_transfer(FetchScheduler *scheduler);
 
+#ifdef TILEFINCH_APP_PROVIDER
 void offline_download_manager_init(
     OfflineDownloadManager *manager, Budget *budget,
     BrowserSession *session, OfflineLibrary *library);
@@ -116,7 +120,9 @@ bool offline_download_manager_adopt_resolved(
    youtube_resolve_job on the worker transport, so a resolve spans many
    pumps; only without that transport (an HTTP trace capture, a host lab)
    does the synchronous resolver run inside one pump. */
-bool offline_download_manager_pump(OfflineDownloadManager *manager);
+bool offline_download_manager_pump_one(OfflineDownloadManager *manager);
+/* Pump the queue and advance only after a durable completion. */
+TilefinchTransfer offline_download_manager_pump(OfflineDownloadManager *manager);
 bool offline_download_manager_pause(
     OfflineDownloadManager *manager, uint32_t id);
 bool offline_download_manager_active(
@@ -126,5 +132,6 @@ bool offline_download_manager_snapshot(
     const OfflineDownloadManager *manager, uint32_t id,
     OfflineDownloadSnapshot *snapshot);
 void offline_download_manager_destroy(OfflineDownloadManager *manager);
+#endif
 
 #endif

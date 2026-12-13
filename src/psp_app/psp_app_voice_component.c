@@ -15,7 +15,7 @@ bool psp_voice_component_handle_frame(
     if (intent->voice_component_probe_requested) {
         psp_voice_component_session_probe(session, &app->process->install_paths);
         if (session->installed
-            && browser_profile_experimental_voice_input(app->browser->profile)) {
+            && tilefinch_settings_experimental_voice_input(app->browser->profile)) {
             (void) psp_text_input_set_voice_model_root(
                 &app->process->text_input, session->model_path);
             ui->experimental_voice_input = psp_text_input_set_voice_enabled(
@@ -27,13 +27,13 @@ bool psp_voice_component_handle_frame(
 
     if (intent->voice_component_remove_requested) {
         bool was_requested =
-            browser_profile_experimental_voice_input(app->browser->profile);
-        browser_profile_set_experimental_voice_input(app->browser->profile, false);
+            tilefinch_settings_experimental_voice_input(app->browser->profile);
+        tilefinch_settings_set_experimental_voice_input(app->browser->profile, false);
         psp_profile_store_mark_dirty(&app->browser->profile_store, now_us);
         bool preference_saved =
             psp_profile_store_flush(&app->browser->profile_store);
         if (!preference_saved) {
-            browser_profile_set_experimental_voice_input(
+            tilefinch_settings_set_experimental_voice_input(
                 app->browser->profile, was_requested);
             psp_profile_store_mark_dirty(&app->browser->profile_store, now_us);
         }
@@ -110,12 +110,12 @@ bool psp_voice_component_handle_frame(
             (void) psp_text_input_set_voice_model_root(
                 &app->process->text_input, session->model_path);
             bool requested =
-                browser_profile_experimental_voice_input(app->browser->profile);
+                tilefinch_settings_experimental_voice_input(app->browser->profile);
             bool enabled = requested
                 && psp_text_input_set_voice_enabled(&app->process->text_input, true);
             ui->experimental_voice_input = enabled;
             if (requested && !enabled) {
-                browser_profile_set_experimental_voice_input(
+                tilefinch_settings_set_experimental_voice_input(
                     app->browser->profile, false);
                 psp_profile_store_mark_dirty(
                     &app->browser->profile_store, now_us);

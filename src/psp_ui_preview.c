@@ -1,4 +1,7 @@
 #include "tilefinch/psp_ui.h"
+#include "tilefinch/psp_link_actions.h"
+#include "tilefinch/psp_image_decode.h"
+#include "tilefinch/psp_image_view.h"
 #include "tilefinch/psp_ui_theme.h"
 #include "tilefinch/media_failure_message.h"
 #include "tilefinch/psp_reader_policy.h"
@@ -328,7 +331,21 @@ int main(int argc, char **argv)
         preview_rect(frame, 198, y, 230 - (y % 3) * 17, 4,
                      preview_rgb565(176, 185, 192));
     }
-    if (page_frame != NULL && !read_ppm(page_frame, frame)) {
+    bool viewer = !strcmp(mode, "image-view") || !strcmp(mode, "image-zoom")
+        || !strcmp(mode, "image-actions") || !strcmp(mode, "image-options");
+    Budget viewer_budget;
+    budget_init(&viewer_budget, 8u * 1024u * 1024u);
+    ImageResource image = {0};
+    PspImagePanel panel = {0};
+    if (viewer && (!page_frame || !psp_image_file_decode(&viewer_budget, page_frame,
+            512u * 1024u, 3u * 1024u * 1024u, &image))) {
+        fprintf(stderr, "viewer preview needs a supported image file\n");
+        psp_ui_clear_chrome_font();
+        if (fonts_ready) font_set_destroy(&fonts);
+        free(frame);
+        return 1;
+    }
+    if (!viewer && page_frame != NULL && !read_ppm(page_frame, frame)) {
         fprintf(stderr, "could not read 480x272 P6 page frame: %s\n",
                 page_frame);
         psp_ui_clear_chrome_font();
@@ -340,6 +357,7 @@ int main(int argc, char **argv)
     PspUiState ui;
     psp_ui_init(&ui);
     TilefinchDiagnosticQrReport *diagnostic_report = NULL;
+    PspUiShareQr *share_qr = NULL;
     Budget theme_budget;
     PspUiThemeCatalog *theme_catalog = NULL;
     psp_ui_set_page(&ui, "PlayStation Portable - Wikipedia",
@@ -364,7 +382,7 @@ int main(int argc, char **argv)
     snprintf(tabs.domains[3], sizeof(tabs.domains[3]), "reddit.com");
     snprintf(tabs.domains[4], sizeof(tabs.domains[4]), "nytimes.com");
     psp_ui_set_tabs(&ui, &tabs);
-    BrowserProfileSuggestion text_suggestions[3] = {
+    TilefinchSettingsSuggestion text_suggestions[3] = {
         {.url = "https://en.wikipedia.org/",
          .title = "Wikipedia, the free encyclopedia", .bookmark = true},
         {.url = "https://en.wikipedia.org/wiki/PSP",
@@ -642,7 +660,7 @@ int main(int argc, char **argv)
     } else if (strcmp(mode, "page-tools-microphone") == 0) {
         ui.screen = PSP_UI_SCREEN_PAGE_TOOLS;
         ui.microphone_live = true;
-        ui.menu_selection = 9;
+        ui.menu_selection = 10;
         ui.toast_frames = 0;
         preview_capture_live();
     } else if (strcmp(mode, "site-controls-microphone") == 0) {
@@ -808,6 +826,43 @@ int main(int argc, char **argv)
         };
         psp_ui_set_update_history(&ui, &history);
         ui.data_options_selection = 7u;
+        ui.toast_frames = 0;
+    } else if (viewer) {
+        panel.rgba = image.pixels;
+        panel.width = image.width;
+        panel.height = image.height;
+        panel.actions = TILEFINCH_ACTION_SHARE | TILEFINCH_ACTION_SAVE | TILEFINCH_ACTION_TAB | TILEFINCH_ACTION_COPY;
+        panel.count = 6;
+        panel.index = 1;
+        panel.viewing = strcmp(mode, "image-actions") != 0;
+        panel.menu = !panel.viewing || !strcmp(mode, "image-options");
+        psp_image_view_init(&panel.view, image.source_width, image.source_height);
+        if (!strcmp(mode, "image-zoom"))
+            for (unsigned i = 0; i < 3; ++i)
+                psp_image_view_input(&panel.view, (PspUiInput){
+                    .pressed = PSP_UI_BUTTON_UP, .analog_x = 128, .analog_y = 128});
+        ui.screen = PSP_UI_SCREEN_IMAGE;
+        ui.image_panel = &panel;
+        ui.toast_frames = 0;
+    } else if (strcmp(mode, "share") == 0) {
+        ui.screen = PSP_UI_SCREEN_SHARE;
+        ui.menu_selection = 1;
+        ui.toast_frames = 0;
+    } else if (strcmp(mode, "share-qr") == 0
+               || strcmp(mode, "share-link-qr") == 0) {
+        bool link = strcmp(mode, "share-link-qr") == 0;
+        share_qr = psp_link_qr_create(&font_budget,
+            link ? "https://example.com/news?a=1&b=2#section"
+                 : "https://example.com/", link);
+        if (share_qr == NULL) {
+            fprintf(stderr, "could not create sharing QR preview\n");
+            psp_ui_clear_chrome_font();
+            if (fonts_ready) font_set_destroy(&fonts);
+            free(frame);
+            return 1;
+        }
+        ui.screen = PSP_UI_SCREEN_SHARE_QR;
+        ui.share_qr = share_qr;
         ui.toast_frames = 0;
     } else if (strcmp(mode, "diagnostic-qr") == 0) {
         char source_path[1024];
@@ -1107,6 +1162,8 @@ int main(int argc, char **argv)
     psp_ui_theme_catalog_destroy(theme_catalog);
     psp_ui_clear_chrome_font();
     tilefinch_diagnostic_qr_destroy(diagnostic_report);
+    if (share_qr != NULL) budget_free(&font_budget, share_qr);
+    if (image.pixels) image_resource_free_decoded(&viewer_budget, image.pixels);
     if (fonts_ready) font_set_destroy(&fonts);
     free(frame);
     return written ? 0 : 1;

@@ -9,7 +9,7 @@ void psp_app_dispatch_activation(
     PspApp *app, PspAppFrameState *frame, bool enter_only,
     const uint16_t *engine_frame)
 {
-    BrowserEngine *engine = app->browser->engine;
+    TilefinchView *view = app->browser->view;
     PspPageActivation activation;
     if (!psp_app_activate_page(
             app, frame, enter_only, engine_frame, &activation)) return;
@@ -20,15 +20,14 @@ void psp_app_dispatch_activation(
             psp_ui_show_status(&app->process->presentation.ui,
                                "PAGE SCRIPTS STOPPED - RELOAD TO RETRY", 180);
     } else if (!activation.preview
-               && app->views->controller->activations
+               && tilefinch_view_activation_stamp(view).attempts
                       == activation.activations_before) {
         /* Resolution can fail only after the retained target truly
            leaves the current layout. Do not silently consume Cross:
            move to a live target and paint its focus in this frame.
            A failure after a handler began is deliberately excluded
            so no page-side action is followed by an unrelated move. */
-        bool recovered = browser_engine_restore_autofocus(engine)
-            || browser_engine_focus_move(engine, true);
+        bool recovered = tilefinch_view_refocus(view);
         if (recovered) {
             frame->page_dirty = true;
         } else {

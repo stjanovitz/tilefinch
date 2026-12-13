@@ -372,6 +372,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_deferred_image_focus_rotation_preserves_order);
     RUN_TEST(test_visible_lazy_pair_retries_only_failed_suffix);
     RUN_TEST(test_failed_visible_image_retries_after_first_paint);
+    RUN_TEST(test_retired_image_job_preserves_replacement);
+    RUN_TEST(test_page_resource_turns);
     RUN_TEST(test_web_fonts_begin_after_fallback_layout);
     RUN_TEST(test_streaming_preview_precedes_eof);
     RUN_TEST(test_streaming_preview_cache_follows_parser_frees);

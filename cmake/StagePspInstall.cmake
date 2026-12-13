@@ -125,10 +125,18 @@ file(COPY
 # Verify the staged tree against the checklist manifest so the tree and
 # THIRD_PARTY_NOTICES.md cannot drift apart.
 include("${CMAKE_CURRENT_LIST_DIR}/PspNoticesManifest.cmake")
+# Protocol 1 updates only replace the browser slot. The existing fonts/
+# license directory is the only portable place for additional text files;
+# a new top-level notices path would be rejected by older updaters.
+set(_slot_notices "${OUTPUT}/slot-a/fonts/NOTICES.txt")
+file(WRITE "${_slot_notices}" "Tilefinch browser slot — licenses and notices\n")
 set(_tilefinch_missing_notices "")
 foreach(entry IN LISTS TILEFINCH_NOTICES_MANIFEST)
     if(NOT EXISTS "${OUTPUT}/${entry}")
         list(APPEND _tilefinch_missing_notices "${entry}")
+    elseif(entry MATCHES "^NOTICES/")
+        file(READ "${OUTPUT}/${entry}" _text)
+        file(APPEND "${_slot_notices}" "\n===== ${entry} =====\n\n${_text}\n")
     endif()
 endforeach()
 if(_tilefinch_missing_notices)

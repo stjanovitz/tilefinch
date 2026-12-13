@@ -18,7 +18,7 @@ struct TilefinchContentSecurityPolicy;
 /* Set-Cookie fields kept over a whole redirect chain, not per response:
    every hop's fields stay in the FetchResult until the caller commits them.
    A Google sign-in sets the credential set on each of several hosts, about
-   60 to 80 fields from the password POST to the YouTube landing page.
+   60 to 80 fields from the password POST to the final landing page.
    Each entry is two pointers per FetchResult (8 bytes on the PSP). */
 #define FETCH_RESPONSE_COOKIE_CAPACITY 128
 /* Page fetch/XHR bodies are retained once by the JavaScript value and once by
@@ -1134,7 +1134,7 @@ bool fetch_tls_handshake_counters_format(
  * compact descriptor; it does not consume or reduce the six response lanes.
  *
  * Privacy: the PSP caller restricts this to the built-in, adapter-owned
- * YouTube destination. Bookmarks and page-supplied hosts never receive
+ * destination. Bookmarks and page-supplied hosts never receive
  * speculative authority.
  *
  * These counters describe preconnect activity itself; the navigation-side
@@ -1457,6 +1457,10 @@ size_t fetch_scheduler_cancel_all(
    response object into caller storage. Useful on teardown and OOM paths. */
 bool fetch_scheduler_discard(FetchScheduler *scheduler,
                              uint64_t request_id);
+/* Give up the owner's handle, whether still running or already complete.
+   Unlike cancel alone, no result is left to collect. Never allocates. */
+void fetch_scheduler_release_request(FetchScheduler *scheduler,
+                                     uint64_t *request_id, const char *reason);
 size_t fetch_scheduler_pending(const FetchScheduler *scheduler);
 /* An owner that gives a request up while still wanting its response (an
    image job released for a relayout) parks it under `key` instead of

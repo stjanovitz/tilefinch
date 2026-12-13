@@ -1,6 +1,7 @@
 #ifndef TILEFINCH_JS_RUNTIME_H
 #define TILEFINCH_JS_RUNTIME_H
 
+#include "tilefinch/runtime_types.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -685,7 +686,6 @@ typedef struct {
     uint64_t frame_callback_late_us;
 } ScriptRuntimeTimingMetrics;
 
-
 /* Host-testable admission seam for the process-global PSP GE texture owner.
    Production cache metadata uses the same transition helper.  A changed
    realm epoch or canvas handle must clear both retained counters before any
@@ -1104,39 +1104,7 @@ void script_runtime_limit_execution_for_us(ScriptRuntime *runtime,
                                            uint64_t remaining_us);
 void script_runtime_clear_execution_limit(ScriptRuntime *runtime);
 
-/* The navigation/fetch layers serialize URLs into 2 KiB buffers. Keeping the
-   media bridge at the same bound avoids carrying an extra 2 KiB in every
-   ScriptMediaRequest stack object for a URL no downstream player can use. */
-#define SCRIPT_MEDIA_SOURCE_CAPACITY 2048
-/* The element's title attribute, the player's name for audio when the
-   stream names nothing better. Longer titles are cut. */
-#define SCRIPT_MEDIA_TITLE_CAPACITY 96
-
-typedef enum {
-    SCRIPT_MEDIA_COMMAND_LOAD = 0,
-    SCRIPT_MEDIA_COMMAND_PLAY,
-    SCRIPT_MEDIA_COMMAND_PAUSE,
-    SCRIPT_MEDIA_COMMAND_SEEK
-} ScriptMediaCommand;
-
-typedef struct {
-    ScriptMediaCommand command;
-    int64_t node_handle;
-    double value;
-    bool audio_only;
-    TilefinchRequestMode mode;
-    TilefinchCredentialsMode credentials;
-    char source[SCRIPT_MEDIA_SOURCE_CAPACITY];
-    char title[SCRIPT_MEDIA_TITLE_CAPACITY];
-} ScriptMediaRequest;
-
-typedef enum {
-    SCRIPT_MEDIA_STATE_LOADING = 0,
-    SCRIPT_MEDIA_STATE_PAUSED,
-    SCRIPT_MEDIA_STATE_PLAYING,
-    SCRIPT_MEDIA_STATE_ENDED,
-    SCRIPT_MEDIA_STATE_ERROR
-} ScriptMediaState;
+#include "tilefinch/media_commands.h"
 
 /* Executable script resources share one cumulative per-realm quota. Static
    and dynamic roots claim their count before reaching the loader, while each
@@ -1810,54 +1778,6 @@ size_t script_runtime_release_pending_bytecode_for_heap(
  * fails them with an error event instead, as a script that did not load.
  * RUN, the default, never holds anything; the state is still reported.
  */
-typedef enum {
-    SCRIPT_HEAVY_POLICY_RUN = 0,
-    SCRIPT_HEAVY_POLICY_ASK,
-    SCRIPT_HEAVY_POLICY_REFUSE
-} ScriptHeavyPolicy;
-
-/* An embedder's per-site policy: the answer for a realm whose top-level
-   page is `url`. */
-typedef ScriptHeavyPolicy (*ScriptHeavyPolicyResolver)(void *opaque,
-                                                       const char *url);
-
-typedef struct {
-    ScriptHeavyClass page_class;
-    /* Big dynamic scripts are waiting for script_runtime_answer_heavy(). */
-    bool waiting;
-    /* The user (or policy) has answered for this page. */
-    bool answered;
-    bool allowed;
-    /* Author script source this page has compiled or is holding, and the
-       part restored from cached bytecode (RAM tables or, of that, the
-       Memory Stick tier) instead of compiled. */
-    size_t script_bytes;
-    size_t restored_bytes;
-    size_t disk_restored_bytes;
-    size_t waiting_bytes;
-    size_t waiting_scripts;
-    size_t refused_scripts;
-    /* Scripts refused as too large for the page (at least these bytes). */
-    size_t oversized_scripts;
-    size_t oversized_bytes;
-    size_t largest_unit_bytes;
-    /* PSP time to start the page's scripts (run plus waiting), and the
-       waiting scripts alone. */
-    uint32_t estimate_ms;
-    uint32_t waiting_ms;
-    /* Planned heap growth for the waiting scripts, and the heap the realm
-       can still reach. */
-    size_t memory_needed;
-    size_t memory_free;
-    /* Times this page's scripts were refused memory: allocations the heap
-       refused (outside compiles abandoned with the realm intact), scripts
-       the loader skipped or did not compile for lack of memory, dynamic
-       scripts whose response did not fit, and lazy factory compiles the
-       heap could not admit. Zero while everything the page asked for fit,
-       however little is left. */
-    size_t memory_refusals;
-    size_t visible_text_bytes;
-} ScriptHeavyState;
 
 /* Below this much reachable heap, a page whose scripts were already refused
    memory is running low (script_heavy_state_low_on_memory). */
@@ -2435,6 +2355,9 @@ bool script_runtime_take_page_controls_notice(ScriptRuntime *runtime);
 void script_runtime_suspend_game_audio(ScriptRuntime *runtime);
 bool script_runtime_dispatch(ScriptRuntime *runtime, const char *selector,
                              const char *event_type, ScriptResult *result);
+bool script_runtime_selected_file(ScriptRuntime *runtime, long handle, const char *name,
+                                  const char *mime, const void *data, size_t length,
+                                  ScriptResult *result);
 bool script_runtime_dispatch_node(ScriptRuntime *runtime,
                                   lxb_dom_node_t *node,
                                   const char *event_type,

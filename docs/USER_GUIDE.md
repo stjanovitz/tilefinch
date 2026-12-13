@@ -10,13 +10,14 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
 
 ## Contents
 
-- [Getting around](#getting-around): [tabs, bookmarks and
-  history](#tabs-bookmarks-and-history), [typing](#typing),
+- [Getting around](#getting-around): [search shortcuts and Home pins](#search-shortcuts-and-home),
+  [tabs, bookmarks and history](#tabs-bookmarks-and-history),
+  [viewing pictures](#viewing-pictures), [typing](#typing),
   [finding text](#finding-text), [scrolling](#scrolling), and
   [reading while a page loads](#while-a-page-loads).
 - [Reading](#reading): [text size and page zoom](#text-size-and-page-zoom),
   [website fonts](#website-fonts), [Reader mode](#reader-mode), and
-  [Reader mode vs Basic view](#reader-mode-vs-basic-view).
+  [Reader mode vs Basic view](#reader-mode-vs-basic-view), [RSS / Atom](#rss--atom).
 - [Saving and downloads](#saving-and-downloads): articles, offline apps,
   files, videos and homebrew.
 - [Video, audio and YouTube](#video-audio-and-youtube): the
@@ -40,6 +41,54 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
 
 ## Getting around
 
+**Hold Cross** on a link to bookmark it, show a QR code or open it in a
+background tab. The page loads when you switch to that tab. Hold Cross on
+a picture to view it full screen, or on ordinary text to select and copy it.
+To share the page you're reading, choose **Menu → Page tools → Share &
+links → Page QR** and scan the code with another device.
+
+| [Organize bookmarks](#tabs-bookmarks-and-history) | [View and share pictures](#viewing-pictures) |
+|---|---|
+| ![Bookmarks in the Library with edit and search shortcuts](bookmarks.png) | ![Image options over a Prism Break 3D screenshot, including Save image and Image QR](image-options.png) |
+
+### Search shortcuts and Home
+
+Press **Start** on Home to enter an address or search the web. Pick your
+usual provider under **Menu → Settings → Browsing & input → Search**:
+DuckDuckGo Lite, Google or Bing.
+
+To use another engine, select **Search URL → Set** and press **Cross**.
+Enter its HTTPS search address, replacing the search terms with `%s`.
+For example, if searching for `cats` gives you
+`https://search.example/find?q=cats&lang=en`, enter
+`https://search.example/find?q=%s&lang=en`. If the terms come last,
+you can also stop at `?q=`. Use a public search URL without any personal
+tokens. Providers that require a form submission instead of a search URL
+aren't supported.
+
+Saving selects **Custom** immediately. Change **Search** to switch back
+to a built-in engine without forgetting the URL. Use **Search URL → Edit**
+to change it, or clear the field and confirm to forget it and return to the
+last built-in engine. Cancelling leaves your settings alone.
+
+On the built-in Home screen or with the main Menu open, press **L** to
+search YouTube or **R** to search English Wikipedia. Change **L Search**
+and **R Search** just below **Search**. Each can use a specific provider,
+follow **Default** when you change your usual web search, or be **Off**.
+Shortcuts search even if you enter something that looks like an address.
+They don't change your usual provider. On a web page L and R still scroll.
+
+To choose your Home tiles, go to **Menu → Library → Bookmarks**, highlight
+a bookmark, press **Square** and choose **Home page**. Pick a number from
+1 to 6 to set its order. Choosing an occupied number swaps two pinned
+bookmarks or replaces that pin with the new one. No bookmark is deleted.
+Choose **Remove** inside the **Home page** list to unpin.
+
+The built-in Home screen shows just your pins, in number order. With no
+pins it shows up to six recent bookmarks, or the built-in shortcuts if you
+have none. Prefer all your bookmarks? Choose **Settings → Browsing & input
+→ Home page → My links**. Your pins appear first there too.
+
 ### Tabs, bookmarks and history
 
 - **Tabs.** **Menu → Tabs** lists your open tabs, up to five. Choose
@@ -49,9 +98,48 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
   reopens your tabs after you exit normally, and **Hibernate tab** moves one
   inactive tab's record to the Memory Stick to free RAM; that tab is marked
   `[Z]`.
+- **Open in background.** Hold Cross for about half a second on a focused
+  web link or point at it with the stick and hold Cross. Choose **Open in
+  background** to keep reading here. The link takes one of the five tab
+  slots but loads only when you select that tab. A **New** marker replaces
+  the thumbnail until the first successful load in this session.
+  **Open link in new tab**
+  switches immediately. The same menu lets you bookmark, copy, show a QR
+  code or download a supported file. Circle dismisses it. To hide the
+  **Hold X for options** reminder without disabling the gesture, switch off
+  **Settings → Browsing & input → Link hint**.
 - **Bookmarks.** **Menu → Page tools → Add/remove bookmark** bookmarks the
   current page, or removes its bookmark, and the status line confirms it.
   **Menu → Library** lists your bookmarks under **Bookmarks**.
+  Press **Cross** to open one or **Square** to rename it, move it to a
+  group, browse groups, search or remove it. Choose **New group** when
+  moving a bookmark to create a group, or **Ungrouped** to take it out.
+  Empty groups disappear. **Right** searches titles, addresses and groups
+  directly. **Circle** backs out of a menu or clears a filter and restores
+  your previous place. The Library holds 32 bookmarks; if full, remove one
+  before saving another. A failed save leaves the edit in memory for retry.
+- **Share & links.** Choose **Menu → Page tools → Share & links → Page QR**
+  to scan the current address with another device. To work with a link
+  without following it, focus it first, then open **Share & links**. You
+  can show its QR code, open it in a new tab, bookmark it, or copy it.
+  **Paste in address bar** lets you edit the copy before opening it.
+  The copy lasts only for this session. Internal pages and addresses too
+  long for the chosen action cannot be shared. A QR code includes the
+  [whole address](PRIVACY.md#sharing-an-address).
+- **Select text.** Point at ordinary page text and hold Cross, or choose
+  **Page tools → Share & links → Select text** to highlight a word near
+  the pointer. Use Left/Right for words, Up/Down
+  for lines, or L/R for individual characters. Press Cross to mark the
+  start, move in either direction, then press Cross to copy. Circle cancels.
+  Both return you to your original position. Choose **Paste in address bar**
+  to edit or search the copy. Only laid-out text is available; if the range
+  is too long, shorten it before copying (up to 512 UTF-8 bytes).
+- **Search a selection.** Press Square with a word or passage highlighted.
+  A one-line preview shows the start of the selection. Search uses the
+  whole selection, even if the preview is shortened. Choose your default
+  web search, Wikipedia or YouTube. Even an address is
+  searched unless you explicitly choose **Open address**. Short selections
+  also offer **Find in page**. Circle goes back to the selection.
 - **History.** URL history is off by default. Turn it on with **Menu →
   Settings → Browsing & input → URL history**; Tilefinch then keeps your 100
   most recent addresses, lists them under **Menu → Library → History**, and
@@ -71,7 +159,36 @@ The Library (its screen is headed **COLLECTIONS**) has five sections:
 do not all fit on the row, the row shows the current section with its
 neighbours, and an arrow at either end marks more sections that way.
 
+### Viewing pictures
+
+Hold Cross for about half a second over a loaded picture or its focused
+link. Choose **View image** to see it full screen. A short press still
+activates the link. If a picture is also a link, the first menu acts on the
+link; choose **View image** then Triangle for the picture's own actions.
+For a picture with a web address, you can also copy
+the address, show a QR code, open a new tab or save it through the usual
+HTTPS download prompt. The QR code contains the image address, not a copy
+of the picture.
+
+- **Cross** switches between fitting the picture and its natural size.
+  **Up/Down** zoom, the analog stick pans, and **Square** fits the width
+  starting at the top. **Select** rotates clockwise.
+- **L/R** step through nearby loaded pictures on the page. The count is for
+  this selection (up to 64), skipping small decorations and recognizable logos.
+- **Triangle** opens options and image information. **Circle** closes the
+  open menu or returns to the same place on the page.
+
+The viewer starts with the displayed image. When the original data is still
+available and a sharper copy fits in memory, it improves the picture without
+another download. Otherwise zooming enlarges the preview. **Library → Shots**
+and supported image files in **Downloads** open in the same viewer. Local
+files do not have web sharing actions.
+
 ### Typing
+
+Hold Cross on an ordinary editable field to edit it or append the current
+clipboard text. Appending does not submit the form. Passwords and other
+sensitive fields keep the ordinary keyboard behavior.
 
 Pressing Start or activating a text field opens the selected keyboard. The
 PSP system keyboard is the default; **Menu → Settings → Browsing & input →
@@ -97,6 +214,62 @@ multi-line text box is never sent this way.
 D-pad Up/Down then move between highlighted matches (hold to repeat), L/R
 scroll the page, Cross or Start edits the term, and Circle closes Find.
 Find highlights at most 256 matches.
+
+### Back / Forward
+
+**Menu → Page tools → Back / Forward** shows this tab’s recent pages,
+oldest first. The arrow marks the current page. Press Up/Down to choose,
+Left/Right or L/R to skip seven rows, Cross to jump, or Circle to cancel.
+Jumping skips the intervening loads and leaves the Forward list intact.
+A **+** means the site has more in-page steps outside this list; use
+ordinary Back or Forward to reach them. The picker needs at least two
+entries and does not require saving URL history.
+
+### Reading progress
+
+The percentage at the top of **Page tools** shows how far you’ve scrolled
+through the current layout. It can change while the page grows.
+
+**Settings → Browsing & input → Reading progress** is off by default.
+Turn it on to remember up to 16 positions in your Memory Stick profile.
+Scroll updates stay in RAM until you leave the document or the profile
+is saved (including suspend and normal exit). Tilefinch stores a page
+fingerprint and scroll distances, not a list of readable addresses.
+This is independent of URL history. Turn the option off to clear the
+saved positions from the active profile.
+
+Reopen the same web page in the same view (normal, Basic or Reader)
+and choose **Page tools → Resume reading**. The jump uses the saved
+percentage, so it’s approximate if the page changed. Back undoes it.
+Returning to the top or reaching the bottom by scrolling clears that
+position on the next save.
+
+### Page outline
+
+Choose **Menu → Page tools → Page outline** to jump to a heading in the
+current view. Basic and Reader show their own sections. Up/Down selects
+a heading, Left/Right or L/R skips seven entries, Cross jumps and Circle
+returns to Page tools. After jumping on a loaded page, **Back** returns
+to your previous position before leaving the page.
+
+The list opens at the current section. A **+** after the count means
+the list is partial. While a page is loading, only headings available
+in the scrolling preview can appear. Reopen Page outline to see more.
+There are at most 128 entries. Pages without usable headings omit the
+option. A jump doesn't expand sections collapsed by the site.
+
+### Page images
+
+**Menu → Settings → Browsing & input → Page images** defaults to
+**Automatic**. With **On demand**, Tilefinch holds back external page
+images. Choose **Menu → Page tools → Load images** to fetch pictures
+around your position as you read, without reloading the page or changing
+your preference. Already loaded and embedded images can still appear.
+This isn't a network blocker: scripts can still request data.
+
+For one site, choose **Menu → Page tools → Site information →
+Permissions & controls → Page images**. **Default** follows your global
+choice. You can override up to eight sites independently of RSS settings.
 
 ### Scrolling
 
@@ -208,6 +381,35 @@ page has only one simplified view at a time: when a page fails, Basic view is
 tried first, and switching to the other view needs a reload.
 [Basic view](BASIC_VIEW.md) describes how it works and when it turns on.
 
+### RSS / Atom
+
+On a page that advertises a feed, choose **Menu → Page tools → RSS / Atom**
+to read a compact list of headlines and summaries. If the page offers more
+than one feed, choose by title. Open a headline to read the article; Back
+returns to your place in the list. **Try full page** opens the original
+listing. You can also open a feed URL directly.
+
+Set **Menu → Settings → Browsing & input → RSS / Atom**:
+
+- **Show** (default) offers the feed in Page tools and, when available, in
+  the heavy-page prompt. It does not download the feed until you choose it.
+- **Automatic** prefers a single same-origin feed on a home page or a
+  recognized listing. It leaves articles and searches alone. If a feed
+  fails, has no usable links, or its newest recognizable date is more than
+  30 days old, Tilefinch tries to keep or reopen the original listing.
+- **Off** hides the offer and disables automatic switching. A direct feed
+  URL still works.
+
+For one site, use **Page tools → Site information → Permissions & controls
+→ RSS / Atom**. **Default** follows the global setting. Up to eight site
+overrides are saved. Tilefinch remembers the last four feed choices in RAM
+so Automatic can skip rediscovery on a repeat visit to the same listing.
+There are no subscriptions or background refreshes. The view accepts up to
+512 KiB of feed data. When more headlines are available, choose **Load more**
+at the bottom to see the next batch (up to 40 entries). Back returns to
+the previous batch at the same spot. Paging reuses the downloaded feed;
+after leaving the feed to read a story, Back may fetch it again.
+
 ## Saving and downloads
 
 Everything you save is listed in the Library, which holds at most 12 saved
@@ -274,8 +476,11 @@ preview image; that does not mean the video can play.
   playlist, L/R change video instead; see
   [Playlists and the queue](#playlists-and-the-queue).
 - Square turns captions on or off while a video with captions plays. It
-  brings back the track you last used, or the first track, which follows
-  your preferred subtitle language.
+  brings back the track you last used, or the first available track. On
+  YouTube the list follows your preferred subtitle language. Other web
+  videos can offer WebVTT captions or subtitles in the same picker. A track
+  marked as the default by the page starts automatically. Text uses the
+  player's caption style, not the website's fonts or cue positioning.
 - Triangle opens the chapter, audio and subtitle picker when available, with
   Chapters first, followed by Audio and Subtitles. Use L/R to change
   category, Up/Down to choose an entry, and Cross to select it; Circle
@@ -520,7 +725,8 @@ download their font pack. Restart to apply. This is separate from page fonts
 and preferred audio/subtitle languages; it does not translate websites or
 games. Advanced messages not yet translated stay in English. Translations
 and signed glyph packs are downloaded from
-[tilefinch-models](https://github.com/stjanovitz/tilefinch-models).
+[tilefinch-models](https://github.com/stjanovitz/tilefinch-models)
+and verified before installation.
 
 In Arabic and Hebrew, the menu, tabs, Settings lists and the player's menu
 rows are mirrored: each row's name starts at the right, with its setting or
@@ -648,8 +854,9 @@ This does not change the PSP's saved power settings or disable standby.
 **Menu → Page tools → Save screenshot** saves what is on screen as a PNG in
 `data/screenshots/`. It is written a little at a time, so saving does not
 freeze navigation, and the completion message names the new file. **Menu →
-Library → Shots** lists the newest 32 with their sizes. Delete old ones over
-USB when space runs low.
+Library → Shots** lists the newest 32 with their sizes. Open a name with
+Cross to view it, then press Circle to return. Delete old ones over USB
+when space runs low.
 
 ### Microphone
 

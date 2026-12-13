@@ -41,9 +41,10 @@ The shipped artifacts are:
 | Artifact | Purpose |
 |---|---|
 | `tilefinch-v<version>-psp.zip` | First-install zip; unpacks into `PSP/GAME/` on the Memory Stick |
+| `tilefinch-v<version>-relink.zip` | PSP library sources and instructions, alongside the matching public tag's Source code download |
 | `tilefinch-psp-v<version>.tfup` | Update package built from the staged slot, unsigned until the offline ceremony |
 | `tilefinch-update-v1.tfum` | Signed release metadata (fixed name; produced offline, never by the script) |
-| `SHA256SUMS.txt` | Digests of the zip and TFUP for independent verification before signing |
+| `SHA256SUMS.txt` | Digests of both ZIPs and TFUP for independent verification before signing |
 
 The first-install zip also carries the optional ARK-4 XMB redirect at
 `TILEFINCH/OPTIONAL/tilefinch_xmb.prx`. It is not part of the signed TFUP slot:
@@ -78,6 +79,64 @@ decoder add-on is user-managed and is not a release asset.
   `third_party/psp_transport/dependencies.lock`, check that the final link
   uses that one archive for HTTP, PNG, fonts and diagnostics, and compare
   the packaged zlib notice with the pinned source's notice.
+
+- **Redistribution and relinking:** verify the actual link inputs and
+  [license scope](LICENSING.md) for this build. For the PSP's statically
+  linked pthread-embedded, preserve the exact library source, modifications,
+  build instructions, tool versions, and matching application source or
+  relinkable objects and other inputs needed to rebuild with a modified
+  library. Check both launcher and browser, including the actual linked
+  archives from the toolchain. From a clean, relocated directory, test
+  relinking each against a replacement library without the original build
+  path, private training inputs or signing material. Offer these materials
+  alongside the ZIP and update downloads, or document and verify another
+  route under [LGPL §6](https://opensource.org/license/lgpl-2-1).
+  Inspect the update's `fonts/NOTICES.txt` as well as the ZIP's `NOTICES/`.
+  Do not publish until verified; the notice manifest alone is insufficient.
+- **Separate components:** the optional XMB redirect PRX links
+  `pspsystemctrl_kernel`. Verify the exact CFW SDK license and permission
+  for those stubs. Absent a documented exception, require GPL-compatible
+  distribution of that plugin with corresponding source, stub sources and
+  build instructions before shipping it. Do not assume the SDK's separate
+  IPL MIT terms cover kernel imports. If distributing the optional FFmpeg
+  decoder independently, include its patched sources, change notices,
+  configuration and materials to relink the component.
+- **Provenance:** check corresponding MPL data sources against the packaged
+  snapshots. Check attribution and modified-file notices for source being
+  distributed. Verify rights for engine contributions per
+  [CONTRIBUTING](../CONTRIBUTING.md#how-to-agree), including human authorship
+  and permissions for assisted work. Before the public squash, cross-check
+  the private record of contributor approvals, terms revisions and covered
+  commits against the release candidate. Keep that record private.
+
+### PSP library sources
+
+Cache these two **unmodified** PSPDEV archives in addition to the normal
+transport dependencies. The cut runs offline for this step:
+
+```sh
+curl -fL https://codeload.github.com/pspdev/pthread-embedded/tar.gz/97fe4ce006b420894f2bcaeb530d1f1f53111fc2 -o third_party/cache/pthread-embedded.tar.gz
+curl -fL https://codeload.github.com/pspdev/psp-cfw-sdk/tar.gz/07bc03ad4ab5583196b31b1042f0b539c2ad11d1 -o third_party/cache/psp-cfw-sdk.tar.gz
+```
+
+`tools/psp_relink.py` pins both digests. It rebuilds the library and
+kernel stubs in a temporary directory, compares installed headers and
+native archive contents with PSPDEV and includes only the needed CFW
+files, not unrelated binary libraries. Compiler LTO metadata and unused
+stub symbols differ across builds; the native check doesn't establish
+that a custom toolchain has unmodified LTO inputs. Verify build provenance
+and linked paths separately. A mismatch stops packaging: review upstream
+pins and notices or supply the actual corresponding sources and edits.
+
+Before signing, follow [the rebuild instructions](PSP_RELINK.md) with the
+companion and a clean export of the exact prospective **public** tag.
+Change the disposable library (for example add an identifiable symbol
+inside `pthread_init`) and confirm with `psp-nm` in the unstripped launcher
+and browser module that the replacement was used. Verify the XMB target
+also uses the rebuilt kernel import archive. The companion is not a copy
+of Tilefinch: confirm the public tag includes all source and build scripts
+and that any required external inputs remain available. Preserve access
+to matching materials for superseded as well as current binaries.
 
 ## Public source preparation
 
@@ -234,7 +293,8 @@ The script stops at the first failure. In order it:
 9. Independently re-checks every notices-manifest entry against the staged
    tree, then packages `dist/tilefinch-v<version>/`: the install zip, the
    unsigned TFUP built from the staged `slot-a` (so first-install and
-   update bytes are identical), `SHA256SUMS.txt`, and `RELEASE-INFO.txt`.
+   update bytes are identical), the relink companion ZIP, `SHA256SUMS.txt`,
+   and `RELEASE-INFO.txt`.
 10. Prints the remaining manual steps and exits. It never signs, tags,
    or publishes.
 
@@ -260,10 +320,10 @@ credentials, which the build environment must never hold:
    offline release key. The tool normalizes signatures to low-S.
 2. **Tag** the release commit (`git tag -a v<version>`) and push the tag.
 3. **Draft the GitHub release** for that tag: paste the `## <version>`
-   section from `CHANGELOG.md` as the notes, upload the zip, the TFUP, the
+   section from `CHANGELOG.md` as the notes, upload both ZIPs, the TFUP, the
    signed `tilefinch-update-v1.tfum` (its name is fixed — the device
    fetches it from the stable latest-release URL), and `SHA256SUMS.txt`,
-   then publish.
+   verify matching application source is available on that release, then publish.
 4. **Verify after publishing** that the latest-release metadata URL serves
    the new envelope and that an installed previous release sees and
    installs the update.

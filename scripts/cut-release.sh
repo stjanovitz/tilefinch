@@ -4,7 +4,7 @@
 # This script runs every gate and packaging step that needs no credentials:
 # it verifies the tree, runs the host release test suite, performs a clean
 # PSP release build with the requested release sequence, verifies the staged
-# notices manifest, assembles the release zip and the unsigned TFUP update
+# notices manifest, assembles the install and relink ZIPs and unsigned TFUP
 # package, and emits SHA-256 sums. It then prints the exact remaining manual
 # steps — offline signing, tagging, and drafting the GitHub release — and
 # deliberately performs none of them. See docs/RELEASE_PROCESS.md.
@@ -181,6 +181,11 @@ dist="$root/dist/tilefinch-v$version"
 [ ! -e "$dist" ] \
     || fail "refusing to overwrite existing $dist; remove it first"
 
+for source in pthread-embedded psp-cfw-sdk; do
+    [ -s "$root/third_party/cache/$source.tar.gz" ] \
+        || fail "missing $source.tar.gz; see PSP library sources in docs/RELEASE_PROCESS.md"
+done
+
 jobs=${PSP_BROWSER_JOBS:-}
 if [ -z "$jobs" ]; then
     jobs=$(getconf _NPROCESSORS_ONLN 2>&1) || jobs=4
@@ -333,6 +338,9 @@ printf '%s\n' "Staged binaries contain no local source or home paths."
 
 step "Assembling release artifacts in $dist"
 mkdir -p "$dist/stage"
+relink_name="tilefinch-v$version-relink.zip"
+python3 "$root/tools/psp_relink.py" --version "$version" --sequence "$sequence" \
+    --output "$dist/$relink_name"
 # The zip unpacks directly into PSP/GAME/ on the Memory Stick.
 cp -R "$tree" "$dist/stage/TILEFINCH"
 zip_name="tilefinch-v$version-psp.zip"
@@ -349,7 +357,7 @@ python3 "$root/tools/tilefinch_update_tool.py" pack \
     --directory "$tree/slot-a" --output "$dist/$tfup_name"
 [ -s "$dist/$tfup_name" ] || fail "TFUP packing produced no output"
 
-(cd "$dist" && cmake -E sha256sum "$zip_name" "$tfup_name") \
+(cd "$dist" && cmake -E sha256sum "$zip_name" "$tfup_name" "$relink_name") \
     > "$dist/SHA256SUMS.txt"
 
 {
@@ -379,7 +387,9 @@ cat "$dist/SHA256SUMS.txt"
 step "Remaining manual steps (need credentials or offline keys; not automated)"
 cat <<EOF
 
-1. Independently verify the package hash, then sign on the OFFLINE machine
+1. Verify the matching public source and relink companion together, including
+   the isolated relink and XMB license checks in docs/RELEASE_PROCESS.md.
+   Independently verify the package hash, then sign on the OFFLINE machine
    (docs/SECURE_UPDATES.md, "Build and release workflow"):
 
      python3 tools/tilefinch_update_tool.py manifest \\
@@ -411,6 +421,7 @@ cat <<EOF
 3. Draft the GitHub release for tag v$version. Paste the "## $version"
    section of CHANGELOG.md as the release notes and upload:
      - $zip_name
+     - $relink_name (alongside matching public tag source)
      - $tfup_name
      - tilefinch-update-v1.tfum   (fixed name; from the offline signing step)
      - SHA256SUMS.txt

@@ -5,7 +5,7 @@
 
    The host has no microphone and no prompt UI. The seam below is the
    platform's media_capture services: a scripted prompt that records every
-   request, the real BrowserProfile site table for what is remembered, and a
+   request, the real TilefinchSettings site table for what is remembered, and a
    fake input that produces a 440 Hz sine. Nothing here is built into a PSP
    executable. */
 #include "tilefinch/browser_engine.h"
@@ -50,7 +50,7 @@ typedef struct {
 enum { ANSWER_LIMIT = 16, PROMPT_RECORD_LIMIT = 32 };
 
 static struct {
-    BrowserProfile *profile;
+    TilefinchSettings *profile;
     bool available;
     bool prompt_shown;
     MediaCaptureVerdict start_verdict;
@@ -82,9 +82,9 @@ static MediaCapturePermission seam_permission(void *context,
 {
     (void) context;
     if (can_remember != NULL)
-        *can_remember = browser_profile_microphone_site_room(seam.profile,
+        *can_remember = tilefinch_settings_microphone_site_room(seam.profile,
                                                              origin);
-    return browser_profile_microphone_site(seam.profile, origin);
+    return tilefinch_settings_microphone_site(seam.profile, origin);
 }
 
 static bool seam_prompt(void *context,
@@ -111,7 +111,7 @@ static bool seam_remember(void *context, const char *origin,
                           MediaCapturePermission permission)
 {
     (void) context;
-    return browser_profile_set_microphone_site(seam.profile, origin,
+    return tilefinch_settings_set_microphone_site(seam.profile, origin,
                                                permission);
 }
 
@@ -175,7 +175,7 @@ static Budget profile_budget;
 
 static void seam_install(void)
 {
-    BrowserProfile *profile = seam.profile;
+    TilefinchSettings *profile = seam.profile;
     memset(&seam, 0, sizeof(seam));
     seam.profile = profile;
     seam.available = true;
@@ -806,7 +806,7 @@ static int test_capture_and_stop(void)
         "pocSummary=copy.clone().readyState==='ended'?'OK':'BAD'"));
     CHECK(seam.starts == 1);
     /* Nothing was remembered. */
-    CHECK(browser_profile_microphone_site(seam.profile, "https://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(seam.profile, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     CHECK(page_close(&page));
     /* A new page load asks again. */
@@ -901,7 +901,7 @@ static int test_prompt_policy(void)
     /* A dismissal is NotAllowedError and remembers nothing. */
     CHECK(page_run(&page, EXPECT_REJECTION("NotAllowedError")));
     CHECK(seam.prompt_count == 1);
-    CHECK(browser_profile_microphone_site(seam.profile, "https://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(seam.profile, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     /* Asking again without a new activation does not reopen it. */
     CHECK(page_run(&page, EXPECT_REJECTION("NotAllowedError")));
@@ -947,7 +947,7 @@ static int test_remembered_decisions(void)
         MEDIA_CAPTURE_PROMPT_ALLOW_ALWAYS};
     seam_answers(always, 1);
     CHECK(page_run(&page, EXPECT_STREAM("globalThis.stream")));
-    CHECK(browser_profile_microphone_site(seam.profile, "https://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(seam.profile, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_GRANTED);
     CHECK(page_turns(&page));
     CHECK(page_run(&page,
@@ -983,23 +983,23 @@ static int test_remembered_decisions(void)
         "navigator.permissions.query({name:'microphone'}).then(p=>"
         "pocSummary=p.state==='denied'?'OK':'BAD '+p.state)"));
     CHECK(page_close(&page));
-    CHECK(browser_profile_microphone_site(seam.profile,
+    CHECK(tilefinch_settings_microphone_site(seam.profile,
                                           "https://elsewhere.test/x")
           == MEDIA_CAPTURE_PERMISSION_DENIED);
 
     puts("test: decisions persist, and Reset permissions forgets them");
     static const char path[] = "media-capture-profile.cfg";
-    CHECK(browser_profile_save(seam.profile, path));
-    BrowserProfile *loaded = browser_profile_create(&profile_budget);
-    CHECK(loaded != NULL && browser_profile_load(loaded, path));
-    CHECK(browser_profile_microphone_site(loaded, "https://mic.test/")
+    CHECK(tilefinch_settings_save(seam.profile, path));
+    TilefinchSettings *loaded = browser_profile_create(&profile_budget);
+    CHECK(loaded != NULL && tilefinch_settings_load(loaded, path));
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_GRANTED);
-    CHECK(browser_profile_microphone_site(loaded, "https://elsewhere.test/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://elsewhere.test/")
           == MEDIA_CAPTURE_PERMISSION_DENIED);
     /* Keyed by origin: scheme and port matter. */
-    CHECK(browser_profile_microphone_site(loaded, "https://mic.test:8443/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://mic.test:8443/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
-    CHECK(browser_profile_microphone_site(loaded, "http://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "http://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     /* Only the site and the decision are written. */
     FILE *file = fopen(path, "rb");
@@ -1015,33 +1015,33 @@ static int test_remembered_decisions(void)
     }
     fclose(file);
     CHECK(records == 2);
-    CHECK(browser_profile_reset_site_permissions(loaded,
+    CHECK(tilefinch_settings_reset_site_permissions(loaded,
                                                  "https://mic.test/page"));
-    CHECK(browser_profile_microphone_site(loaded, "https://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
-    CHECK(browser_profile_microphone_site(loaded, "https://elsewhere.test/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://elsewhere.test/")
           == MEDIA_CAPTURE_PERMISSION_DENIED);
     /* Per-site removal (the Site controls row back to Ask). */
-    CHECK(browser_profile_set_microphone_site(
+    CHECK(tilefinch_settings_set_microphone_site(
         loaded, "https://elsewhere.test/", MEDIA_CAPTURE_PERMISSION_PROMPT));
-    CHECK(browser_profile_microphone_site(loaded, "https://elsewhere.test/")
+    CHECK(tilefinch_settings_microphone_site(loaded, "https://elsewhere.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     /* The table is bounded; a full table offers only Allow this time. */
     char url[64];
     for (unsigned at = 0; at < 64u; at++) {
         snprintf(url, sizeof(url), "https://site%u.test/", at);
-        if (!browser_profile_set_microphone_site(
+        if (!tilefinch_settings_set_microphone_site(
                 loaded, url, MEDIA_CAPTURE_PERMISSION_GRANTED)) break;
     }
-    CHECK(!browser_profile_microphone_site_room(loaded, "https://new.test/"));
-    CHECK(browser_profile_microphone_site_room(loaded, "https://site0.test/"));
+    CHECK(!tilefinch_settings_microphone_site_room(loaded, "https://new.test/"));
+    CHECK(tilefinch_settings_microphone_site_room(loaded, "https://site0.test/"));
     browser_profile_destroy(loaded);
     (void) remove(path);
 
-    BrowserProfile *full = seam.profile;
+    TilefinchSettings *full = seam.profile;
     for (unsigned at = 0; at < 64u; at++) {
         snprintf(url, sizeof(url), "https://site%u.test/", at);
-        if (!browser_profile_set_microphone_site(
+        if (!tilefinch_settings_set_microphone_site(
                 full, url, MEDIA_CAPTURE_PERMISSION_DENIED)) break;
     }
     CHECK(page_open(&page, "https://new.test/"));
@@ -1050,13 +1050,13 @@ static int test_remembered_decisions(void)
     seam_answers(always, 1);
     CHECK(page_run(&page, EXPECT_REJECTION("NotAllowedError")));
     CHECK(!seam.prompts[seam.prompt_count - 1u].can_remember);
-    CHECK(browser_profile_microphone_site(full, "https://new.test/")
+    CHECK(tilefinch_settings_microphone_site(full, "https://new.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     script_runtime_notify_user_activation(page.runtime);
     const MediaCapturePromptAnswer once[] = {MEDIA_CAPTURE_PROMPT_ALLOW_ONCE};
     seam_answers(once, 1);
     CHECK(page_run(&page, EXPECT_STREAM("globalThis.stream")));
-    CHECK(browser_profile_microphone_site(full, "https://new.test/")
+    CHECK(tilefinch_settings_microphone_site(full, "https://new.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     CHECK(page_close(&page));
     return 0;
@@ -1169,7 +1169,7 @@ static int test_browser_ends_capture(void)
         "p.addEventListener('change',()=>changes.push(p.state));"
         "pocSummary=p.state==='granted'?'OK':'BAD '+p.state})"));
     /* The user sets the site to Block in Site controls. */
-    CHECK(browser_profile_set_microphone_site(
+    CHECK(tilefinch_settings_set_microphone_site(
         seam.profile, "https://mic.test/", MEDIA_CAPTURE_PERMISSION_DENIED));
     tilefinch_media_capture_permissions_changed();
     CHECK(script_runtime_has_pending_author_work(page.runtime));
@@ -1179,7 +1179,7 @@ static int test_browser_ends_capture(void)
         "?'OK':'BAD '+perm.state+' '+changes.join()"));
     CHECK(page_run(&page, EXPECT_REJECTION("NotAllowedError")));
     /* Back to Ask: the load's "Allow this time" was forgotten too. */
-    CHECK(browser_profile_set_microphone_site(
+    CHECK(tilefinch_settings_set_microphone_site(
         seam.profile, "https://mic.test/", MEDIA_CAPTURE_PERMISSION_PROMPT));
     tilefinch_media_capture_permissions_changed();
     CHECK(page_turns(&page));
@@ -1223,7 +1223,7 @@ static int test_realm_limits(void)
     puts("test: a realm holds a bounded number of tracks");
     seam_install();
     CHECK(profile_fresh());
-    CHECK(browser_profile_set_microphone_site(
+    CHECK(tilefinch_settings_set_microphone_site(
         seam.profile, "https://mic.test/", MEDIA_CAPTURE_PERMISSION_GRANTED));
     CapturePage page;
     CHECK(page_open(&page, "https://mic.test/"));
@@ -1291,9 +1291,9 @@ static int test_child_realms(void)
           && strcmp(seam.prompts[0].host, "mic.test") == 0
           && strcmp(seam.prompts[0].origin, "https://mic.test") == 0
           && seam.prompts[0].from_frame);
-    CHECK(browser_profile_microphone_site(seam.profile, "https://mic.test/")
+    CHECK(tilefinch_settings_microphone_site(seam.profile, "https://mic.test/")
           == MEDIA_CAPTURE_PERMISSION_GRANTED);
-    CHECK(browser_profile_microphone_site(seam.profile,
+    CHECK(tilefinch_settings_microphone_site(seam.profile,
                                           "https://widget.test/")
           == MEDIA_CAPTURE_PERMISSION_PROMPT);
     /* The frame's tracks end when the frame goes away. */

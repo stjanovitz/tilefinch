@@ -48,6 +48,11 @@ static bool click(TilefinchView *view, int x, int y)
 
 int main(void)
 {
+    if (!TILEFINCH_COMPATIBLE(0)) {
+        fprintf(stderr, "Incompatible libtilefinch: headers %u, library %u\n",
+                (unsigned)TILEFINCH_EMBED_API_VERSION, tilefinch_api_version());
+        return 1;
+    }
     TilefinchViewConfig config;
     tilefinch_view_config_init(&config);
     config.memory_bytes = 16u * 1024u * 1024u;

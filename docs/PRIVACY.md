@@ -13,9 +13,12 @@ the network sees only these requests:
 
 - **Search.** Text you type in the address bar that is not an address goes
   to the search engine chosen in **Menu → Settings → Browsing & input →
-  Search**: DuckDuckGo Lite by default, or Google or Bing. Address
-  suggestions come from your bookmarks and history on the PSP; nothing you
-  type is sent while you type it.
+  Search**: DuckDuckGo Lite by default, Google, Bing or your custom provider.
+  The L and R shortcuts send the entire query to the selected provider,
+  even if it looks like an address. A custom search URL is saved in your
+  profile on the Memory Stick until you clear it. Address suggestions
+  come from your bookmarks and history on the PSP; nothing you type is
+  sent while you type it.
 - **YouTube.** Requests to YouTube carry your video language (the PSP's
   language by default, set in **Menu → Settings → Video → Audio &
   subtitles**) so results and audio tracks can be localized. With
@@ -127,6 +130,19 @@ storage at exit** on that screen, off by default, writes every site's
   of it in memory while it listens and never saves any of it to the Memory
   Stick.
 - Voice search runs entirely on the PSP; audio never leaves it.
+
+## Sharing an address
+
+Tilefinch creates the QR code on the PSP without contacting a sharing
+service. Anyone who scans or photographs the code can read the **whole
+address**, including search terms, private sharing links and anything after
+`#`. Check what you're sharing before showing the screen. **Copy link**
+and **Select text** share one clipboard in the browser's memory. It is
+not saved to the Memory Stick or exposed to websites. Pasting into the
+address bar lets you edit the copy before submitting it. Text appended
+directly to a page's field is available to that page immediately. Choosing
+a search provider from a selection sends the highlighted text to that
+provider. **Find in page** searches locally.
 
 ## Error reports and diagnostics
 

@@ -504,6 +504,9 @@ static const LabCommand lab_commands[] = {
         "record-page-media [focused] [SECONDS [MAX-MB]]"},
     {"record-page-media", 0u, NULL},
     {"page-zoom", LAB_INPUT, "page-zoom PERCENT"},
+    {"outline", LAB_INPUT, "outline [ZERO_BASED_INDEX]|outline-back|load-images"},
+    {"outline-back", LAB_INPUT, NULL},
+    {"load-images", LAB_INPUT, NULL},
     {"reader-on", LAB_INPUT, "reader-on|reader-off"},
     {"reader-off", LAB_INPUT, NULL},
     {"basic-on", LAB_INPUT, "basic-on|basic-off"},
@@ -2336,6 +2339,30 @@ static bool run_command_loop(FILE *commands, bool interactive,
             ok = browser_engine_scroll_page(engine, -1);
         } else if (strcmp(line, "page-down") == 0) {
             ok = browser_engine_scroll_page(engine, 1);
+        } else if (!strcmp(line, "outline")) {
+            const PageOutline *list = browser_engine_page_outline(engine);
+            const NavigationEntry *entry = navigation_current(navigation);
+            int before = entry ? entry->scroll_y : 0;
+            int index = -1;
+            if (argument && *argument) {
+                char *end = NULL;
+                long requested = strtol(argument, &end, 10);
+                ok = end != argument && !*end && requested >= 0
+                    && requested < PAGE_OUTLINE_LIMIT;
+                if (ok) {
+                    index = (int)requested;
+                    ok = browser_engine_jump_to_heading(engine, (unsigned)index);
+                }
+            }
+            printf("outline rows=%u current=%u partial=%d jump=%d before=%d after=%d images=%zu manual=%d ok=%d served=%zu\n",
+                   list ? list->count : 0, list ? list->current : 0, list && list->partial,
+                   index, before, entry ? entry->scroll_y : 0, navigation->page.images.stats.loaded,
+                   browser_engine_images_on_demand(engine), ok, fetch_trace_replay_served_count());
+            browser_engine_release_outline(engine);
+        } else if (!strcmp(line, "outline-back")) {
+            ok = browser_engine_outline_back(engine);
+        } else if (!strcmp(line, "load-images")) {
+            ok = browser_engine_load_page_images(engine);
         } else if (strcmp(line, "top") == 0) {
             ok = browser_engine_scroll_to_edge(engine, false);
         } else if (strcmp(line, "bottom") == 0) {

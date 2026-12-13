@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "tilefinch/budget.h"
+#include "tilefinch/media_tracks.h"
 #include "tilefinch/session.h"
 
 #define YOUTUBE_VIDEO_ID_CAPACITY 32
@@ -13,19 +14,6 @@
 #define YOUTUBE_MEDIA_URL_CAPACITY 4096
 #define YOUTUBE_MIME_CAPACITY 160
 #define YOUTUBE_CLIENT_NAME_CAPACITY 32
-#define YOUTUBE_TRACK_LIMIT 6u
-#define YOUTUBE_TRACK_LANGUAGE_CAPACITY 16
-#define YOUTUBE_TRACK_ID_CAPACITY 32
-#define YOUTUBE_TRACK_LABEL_CAPACITY 64
-#define YOUTUBE_CAPTION_URL_CAPACITY 1024
-
-typedef struct {
-    char language[YOUTUBE_TRACK_LANGUAGE_CAPACITY];
-    char id[YOUTUBE_TRACK_ID_CAPACITY];
-    char label[YOUTUBE_TRACK_LABEL_CAPACITY];
-    bool authored_default;
-    bool automatic;
-} YoutubeTrack;
 
 /* Only the six caption tracks retained for the native player receive URLs.
    This catalog is deliberately separate from YoutubeStream: ordinary stream
@@ -33,8 +21,8 @@ typedef struct {
    signed URLs. PSP media owns one Budget-charged instance while a route is
    open. */
 typedef struct {
-    char ids[YOUTUBE_TRACK_LIMIT][YOUTUBE_TRACK_ID_CAPACITY];
-    char urls[YOUTUBE_TRACK_LIMIT][YOUTUBE_CAPTION_URL_CAPACITY];
+    char ids[MEDIA_TRACK_LIMIT][MEDIA_TRACK_ID_CAPACITY];
+    char urls[MEDIA_TRACK_LIMIT][MEDIA_CAPTION_URL_CAPACITY];
     uint8_t count;
 } YoutubeCaptionCatalog;
 
@@ -43,11 +31,11 @@ typedef struct {
    only. `prefer_original_audio` ignores audio_language for track selection;
    caption_same_as_audio resolves against the audio track actually selected. */
 typedef struct {
-    char audio_language[YOUTUBE_TRACK_LANGUAGE_CAPACITY];
-    char caption_language[YOUTUBE_TRACK_LANGUAGE_CAPACITY];
-    char alternate_language[YOUTUBE_TRACK_LANGUAGE_CAPACITY];
-    char audio_track_id[YOUTUBE_TRACK_ID_CAPACITY];
-    char caption_track_id[YOUTUBE_TRACK_ID_CAPACITY];
+    char audio_language[MEDIA_TRACK_LANGUAGE_CAPACITY];
+    char caption_language[MEDIA_TRACK_LANGUAGE_CAPACITY];
+    char alternate_language[MEDIA_TRACK_LANGUAGE_CAPACITY];
+    char audio_track_id[MEDIA_TRACK_ID_CAPACITY];
+    char caption_track_id[MEDIA_TRACK_ID_CAPACITY];
     bool prefer_original_audio;
     bool caption_same_as_audio;
 } YoutubeTrackPreferences;
@@ -102,13 +90,10 @@ typedef struct {
     unsigned client_attempts;
     bool live_hls;
     char client_name[YOUTUBE_CLIENT_NAME_CAPACITY];
-    YoutubeTrack audio_tracks[YOUTUBE_TRACK_LIMIT];
-    YoutubeTrack caption_tracks[YOUTUBE_TRACK_LIMIT];
+    MediaTrack audio_tracks[MEDIA_TRACK_LIMIT];
     uint8_t audio_track_count;
-    uint8_t caption_track_count;
     int8_t selected_audio_track;
-    int8_t selected_caption_track;
-    char caption_url[YOUTUBE_CAPTION_URL_CAPACITY];
+    MediaCaptionSelection captions;
 } YoutubeStream;
 
 const char *youtube_playability_name(YoutubePlayability playability);
@@ -233,7 +218,7 @@ const char *youtube_caption_catalog_url(
    used by the native player to change captions without replacing its live
    A/V stream or allocating another YoutubeStream on the PSP stack. */
 bool youtube_resolve_job_take_captions(
-    YoutubeResolveJob *job, YoutubeStream *stream);
+    const YoutubeResolveJob *job, MediaCaptionSelection *selection);
 const char *youtube_resolve_job_error(const YoutubeResolveJob *job);
 bool youtube_resolve_job_metrics(
     const YoutubeResolveJob *job, YoutubeResolveJobMetrics *metrics);

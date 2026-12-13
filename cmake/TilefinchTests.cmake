@@ -75,6 +75,25 @@ if(PSP_BROWSER_BUILD_TESTS)
         set_tests_properties(${name} PROPERTIES TIMEOUT ${arg_TIMEOUT})
     endfunction()
     find_package(Threads REQUIRED)
+    foreach(client IN ITEMS embed device_view)
+        if(TARGET tilefinch_${client})
+            set(probe tilefinch-${client}-journey-parity)
+            tilefinch_add_test_binary(${probe} tests/test_frontend_parity.c)
+            target_link_libraries(${probe} PRIVATE tilefinch_${client})
+            if(client STREQUAL "device_view")
+                target_compile_definitions(${probe} PRIVATE PARITY_DEVICE=1)
+            endif()
+            add_test(NAME ${probe} COMMAND ${probe} DejaVuSans-Latin.ttf
+                WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/fonts")
+            set_tests_properties(${probe} PROPERTIES LABELS "tilefinch;embedder;journey" TIMEOUT 20)
+        endif()
+    endforeach()
+    tilefinch_add_test_binary(tilefinch-device-view-tests tests/test_device_view.c)
+    target_link_libraries(tilefinch-device-view-tests PRIVATE tilefinch_device_view)
+    add_test(NAME tilefinch-device-view-tests COMMAND tilefinch-device-view-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/http-preview-scroll-ahead")
+    set_tests_properties(tilefinch-device-view-tests PROPERTIES
+        LABELS "tilefinch;embedder;psp" TIMEOUT 20)
     tilefinch_add_test_binary(tilefinch-shared-helper-tests tests/test_shared_helpers.c)
     target_link_libraries(tilefinch-shared-helper-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-shared-helper-tests COMMAND tilefinch-shared-helper-tests)
@@ -197,7 +216,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;tooling;psp" TIMEOUT 30)
         tilefinch_add_test_binary(tilefinch-ui-language-layout-tests
             tests/test_ui_language_layout.c)
-        target_link_libraries(tilefinch-ui-language-layout-tests PRIVATE tilefinch_psp_ui)
+        target_link_libraries(tilefinch-ui-language-layout-tests PRIVATE tilefinch_psp_app_support)
         target_compile_definitions(tilefinch-ui-language-layout-tests PRIVATE
             TILEFINCH_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
             TILEFINCH_UI_RESOURCE_ROOT="${TILEFINCH_UI_RESOURCE_ROOT}")
@@ -454,6 +473,10 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR})
         set_tests_properties(tilefinch-public-tree-hygiene-tests PROPERTIES
             LABELS "tilefinch;unit;release;tooling" TIMEOUT 10)
+        add_test(NAME tilefinch-psp-view-migration-tests
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-psp-view-migration.py")
+        set_tests_properties(tilefinch-psp-view-migration-tests PROPERTIES
+            LABELS "tilefinch;unit;psp;architecture" TIMEOUT 20)
         # Source scans (about 10 s alone).
         add_test(NAME tilefinch-psp-sdk-contract-tests
             COMMAND ${Python3_EXECUTABLE}
@@ -802,6 +825,11 @@ if(PSP_BROWSER_BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/psp-media/baseline-320x240.mp4)
     set_tests_properties(tilefinch-trace-media-replay-tests PROPERTIES
         LABELS "tilefinch;unit;media;network;trace" TIMEOUT 60)
+    tilefinch_add_test_binary(tilefinch-feed-view-tests tests/test_feed_view.c)
+    target_link_libraries(tilefinch-feed-view-tests PRIVATE tilefinch_core tilefinch_psp_ui)
+    add_test(NAME tilefinch-feed-view-tests COMMAND tilefinch-feed-view-tests)
+    set_tests_properties(tilefinch-feed-view-tests PROPERTIES
+        LABELS "tilefinch;unit;reader;navigation" TIMEOUT 30)
     tilefinch_add_test_binary(tilefinch-reader-mode-tests tests/test_reader_mode.c)
     target_link_libraries(tilefinch-reader-mode-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-reader-mode-tests COMMAND tilefinch-reader-mode-tests)
@@ -1003,7 +1031,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-glyph-component-tests
         tests/test_glyph_component.c src/psp_glyph_component_session.c)
     target_link_libraries(tilefinch-glyph-component-tests
-        PRIVATE tilefinch_core tilefinch_psp_ui)
+        PRIVATE tilefinch_core tilefinch_psp_ui tilefinch_device_view)
     target_compile_definitions(tilefinch-glyph-component-tests PRIVATE
         TILEFINCH_GLYPH_SESSION_TEST_SEAM=1
         TILEFINCH_TEST_SANS_FONT="${PSP_BROWSER_SANS_FONT}"
@@ -1229,7 +1257,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-memory-pressure-tests COMMAND tilefinch-memory-pressure-tests)
     set_tests_properties(tilefinch-memory-pressure-tests PROPERTIES
         LABELS "tilefinch;unit;allocator;lifecycle;sanitizer" TIMEOUT 600)
-    target_link_libraries(tilefinch-browser-engine-tests PRIVATE tilefinch_core tilefinch_psp_ui)
+    target_link_libraries(tilefinch-browser-engine-tests PRIVATE tilefinch_core tilefinch_psp_ui tilefinch_device_view)
     target_compile_definitions(tilefinch-browser-engine-tests PRIVATE
         TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tilefinch-browser-engine-tests
@@ -1389,7 +1417,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-offline-library-tests
         tests/test_offline_library.c src/psp_offline_store.c)
-    target_link_libraries(tilefinch-offline-library-tests PRIVATE tilefinch_core)
+    target_link_libraries(tilefinch-offline-library-tests PRIVATE tilefinch_core tilefinch_device_view)
     target_compile_definitions(tilefinch-offline-library-tests PRIVATE
         TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tilefinch-offline-library-tests
@@ -1428,14 +1456,14 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-file-download-tests
         tests/test_file_download.c src/psp_offline_store.c)
-    target_link_libraries(tilefinch-file-download-tests PRIVATE tilefinch_psp_ui)
+    target_link_libraries(tilefinch-file-download-tests PRIVATE tilefinch_psp_ui tilefinch_device_view)
     add_test(NAME tilefinch-file-download-tests COMMAND tilefinch-file-download-tests)
     set_tests_properties(tilefinch-file-download-tests PROPERTIES
         LABELS "tilefinch;unit;storage;psp" TIMEOUT 30)
 
     tilefinch_add_test_binary(tilefinch-zip-install-tests
         tests/test_zip_install.c src/psp_offline_store.c)
-    target_link_libraries(tilefinch-zip-install-tests PRIVATE tilefinch_psp_ui)
+    target_link_libraries(tilefinch-zip-install-tests PRIVATE tilefinch_psp_ui tilefinch_device_view)
     add_test(NAME tilefinch-zip-install-tests COMMAND tilefinch-zip-install-tests)
     if(UNIX AND Python3_EXECUTABLE)
         add_test(NAME tilefinch-storage-restart-journey
@@ -1461,7 +1489,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-offline-app-launch-tests
         tests/test_offline_app_launch.c src/psp_offline_store.c)
     target_link_libraries(tilefinch-offline-app-launch-tests
-        PRIVATE tilefinch_psp_ui)
+        PRIVATE tilefinch_psp_ui tilefinch_device_view)
     target_compile_definitions(tilefinch-offline-app-launch-tests PRIVATE
         TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tilefinch-offline-app-launch-tests
@@ -1600,6 +1628,19 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-psp-reader-policy-tests PROPERTIES
         LABELS "tilefinch;unit;psp;ui"
         TIMEOUT 10)
+
+    tilefinch_add_test_binary(tilefinch-psp-modal-tests tests/test_psp_modal.c)
+    target_link_libraries(tilefinch-psp-modal-tests PRIVATE tilefinch_psp_ui)
+    add_test(NAME tilefinch-psp-modal-tests COMMAND tilefinch-psp-modal-tests)
+    set_tests_properties(tilefinch-psp-modal-tests PROPERTIES
+        LABELS "tilefinch;unit;psp;ui" TIMEOUT 10)
+
+    tilefinch_add_test_binary(tilefinch-image-view-tests tests/test_image_view.c
+        src/screenshot_png.c)
+    target_link_libraries(tilefinch-image-view-tests PRIVATE tilefinch_psp_ui)
+    add_test(NAME tilefinch-image-view-tests COMMAND tilefinch-image-view-tests)
+    set_tests_properties(tilefinch-image-view-tests PROPERTIES
+        LABELS "tilefinch;unit;image;psp" TIMEOUT 30)
 
     tilefinch_add_test_binary(tilefinch-psp-ui-tests tests/test_psp_ui.c)
     target_link_libraries(tilefinch-psp-ui-tests PRIVATE tilefinch_psp_ui)
@@ -1758,15 +1799,22 @@ if(PSP_BROWSER_BUILD_TESTS)
         TIMEOUT 30)
 
     tilefinch_add_test_binary(tilefinch-psp-tabs-tests tests/test_psp_tabs.c)
+    target_link_libraries(tilefinch-psp-tabs-tests PRIVATE tilefinch_device_view)
     target_link_libraries(tilefinch-psp-tabs-tests PRIVATE tilefinch_psp_app_support)
     add_test(NAME tilefinch-psp-tabs-tests COMMAND tilefinch-psp-tabs-tests)
     set_tests_properties(tilefinch-psp-tabs-tests PROPERTIES
         LABELS "tilefinch;unit;psp;state;navigation" TIMEOUT 30)
 
+    tilefinch_add_test_binary(tilefinch-psp-bookmark-tests tests/test_psp_bookmarks.c)
+    target_link_libraries(tilefinch-psp-bookmark-tests PRIVATE tilefinch_psp_ui)
+    add_test(NAME tilefinch-psp-bookmark-tests COMMAND tilefinch-psp-bookmark-tests)
+    set_tests_properties(tilefinch-psp-bookmark-tests PROPERTIES
+        LABELS "tilefinch;unit;psp;profile;ui" TIMEOUT 10)
+
     tilefinch_add_test_binary(tilefinch-psp-profile-store-tests
         tests/test_psp_profile_store.c)
     target_link_libraries(tilefinch-psp-profile-store-tests
-        PRIVATE tilefinch_psp_app_support)
+        PRIVATE tilefinch_psp_app_support tilefinch_device_view)
     add_test(NAME tilefinch-psp-profile-store-tests
         COMMAND tilefinch-psp-profile-store-tests)
     set_tests_properties(tilefinch-psp-profile-store-tests PROPERTIES
@@ -1825,6 +1873,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     add_library(tilefinch_psp_power_test_ui STATIC
         src/psp_ui.c
+        src/psp_image_view.c
         src/psp_ui_theme.c
         src/psp_ui_menu.c
         src/psp_power_policy.c)
@@ -2079,7 +2128,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-canvas-webgl-conformance-tests
         tests/test_canvas_webgl_conformance.c src/psp_offline_store.c)
     target_link_libraries(tilefinch-canvas-webgl-conformance-tests
-        PRIVATE tilefinch_core)
+        PRIVATE tilefinch_core tilefinch_device_view)
     target_compile_definitions(tilefinch-canvas-webgl-conformance-tests PRIVATE
         TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tilefinch-canvas-webgl-conformance-tests

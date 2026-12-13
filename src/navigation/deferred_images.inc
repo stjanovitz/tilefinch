@@ -387,7 +387,10 @@ static bool navigation_viewport_look_repeats(const NavigationSession *session)
 static bool navigation_viewport_images_due(const NavigationSession *session)
 {
     const NavigationPage *page = &session->page;
+    const BrowserSession *browser = session->browser_session;
     return page->viewport_images_pending && session->external_resources_enabled
+        && (page->images.load_requested || !browser || !browser->automatic_images
+            || browser->automatic_images(browser->image_policy_context, page->document_url))
         && !page->layout_provisional && page->layout.count != 0
         && page->deferred_image_job == NULL
         && page->visual_batch_targets == NULL
@@ -407,18 +410,31 @@ static bool navigation_viewport_images_due(const NavigationSession *session)
         && !navigation_viewport_look_repeats(session);
 }
 
+/* A reader who moved past a queued band gets a fresh viewport look before
+   admitting more images for the old position. A live decoder goes first. */
+static NavigationResourceWork navigation_next_image(
+    const NavigationSession *session, bool images_only)
+{
+    const NavigationPage *page = &session->page;
+    if (page->viewport_images_moved && page->deferred_images_from_viewport
+        && navigation_viewport_images_due(session)) return RESOURCE_VIEWPORT;
+    if (page->image_continuation_pending && page->deferred_image_targets
+        && (images_only || !page->visual_batch_targets)) return RESOURCE_DEFERRED_IMAGE;
+    if (page->visual_batch_targets) return RESOURCE_VISUAL_BATCH;
+    if (!images_only && page->image_continuation_pending) return RESOURCE_IMAGE_SCAN;
+    return navigation_viewport_images_due(session) ? RESOURCE_VIEWPORT : RESOURCE_NONE;
+}
+
 bool navigation_background_resources_pending(
     const NavigationSession *session)
 {
-    return session != NULL && session->page.loaded
-        && (session->page.static_layout_retry_pending
-            || navigation_web_font_fallback_pending(session)
-            || navigation_viewport_images_due(session)
-            || fonts_external_loader_pending(
-                &session->page.external_font_loader)
-            || session->page.image_continuation_pending
-            || session->page.visual_image_publication_pending
-            || session->page.visual_batch_targets != NULL);
+    if (!session || !session->page.loaded) return false;
+    const NavigationPage *page = &session->page;
+    return page->static_layout_retry_pending || navigation_web_font_fallback_pending(session)
+        || page->visual_image_publication_pending
+        || (!fetch_scheduler_held(page->resource_scheduler)
+            && (fonts_external_loader_pending(&page->external_font_loader)
+                || navigation_next_image(session, false) != RESOURCE_NONE));
 }
 
 /* A retarget changed a surface: the render shell drops what it keeps by the
@@ -556,6 +572,16 @@ size_t navigation_cancel_network_work(
         cancelled += script_runtime_cancel_network(
             session->page.frames[i].runtime, reason);
     }
+    NavigationPage *page = &session->page;
+    /* Consume the cancelled request, not the whole font plan. Its source
+       was charged at admission; untried faces retain their original deadline. */
+    if (page->external_font_loader.request_id) {
+        fetch_scheduler_release_request(page->resource_scheduler,
+            &page->external_font_loader.request_id, reason);
+        page->external_fonts.failed++;
+    }
+    navigation_release_image_job(page, IMAGE_JOB_RETIRE);
+    (void) fetch_scheduler_release_parked(page->resource_scheduler, true);
     navigation_deferred_images_finish(session);
     navigation_destroy_linked_video_preview(session, &session->page);
     session->page.linked_video_preview_attempts = LINKED_VIDEO_PREVIEW_ATTEMPTS;
@@ -589,9 +615,7 @@ static void navigation_deferred_images_finish(NavigationSession *session)
         session->page.visual_image_publication_pending = true;
         NAVIGATION_VISUAL_REASON("finish");
     }
-    images_priority_load_destroy(session->page.deferred_image_job);
-    session->page.deferred_image_job = NULL;
-    session->page.deferred_image_batch_count = 0;
+    navigation_release_image_job(&session->page, IMAGE_JOB_FINISHED);
     session->page.deferred_image_publication_age = 0;
     budget_free(session->budget, session->page.deferred_image_targets);
     session->page.deferred_image_targets = NULL;
@@ -1223,6 +1247,7 @@ static NavigationBackgroundWorkOutcome navigation_publish_visual_images(
        A slow response never extends this window to its network deadline. */
     if (allowed && !painted && optional && page->image_continuation_pending
         && page->deferred_image_targets != NULL
+        && !fetch_scheduler_held(page->resource_scheduler)
         && page->visual_image_publication_age++ < 2u) {
         (void) navigation_run_deferred_image_work(session);
         if (page->image_continuation_pending) {
@@ -1291,9 +1316,7 @@ static void navigation_replan_retired_document_images(
             node = node->next;
         }
     }
-    images_priority_load_destroy(page->deferred_image_job);
-    page->deferred_image_job = NULL;
-    page->deferred_image_batch_count = 0;
+    navigation_release_image_job(page, IMAGE_JOB_FINISHED);
     budget_free(session->budget, page->deferred_image_targets);
     page->deferred_image_targets = NULL;
     page->deferred_image_count = 0;
@@ -1333,10 +1356,7 @@ static bool navigation_run_deferred_image(NavigationSession *session)
            Already-published resources belong to the page, including any
            table changes made by author script between idle pumps. */
         if (!current || !images_priority_load_sources_current(page->deferred_image_job)) {
-            images_priority_load_commit_progress(page->deferred_image_job);
-            images_priority_load_destroy(page->deferred_image_job);
-            page->deferred_image_job = NULL;
-            page->deferred_image_batch_count = 0;
+            navigation_release_image_job(page, IMAGE_JOB_RETIRE);
             page->deferred_image_rank_valid = false;
             (void) navigation_publish_deferred_images(session);
             return true;
@@ -1508,13 +1528,11 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         if (!navigation_publish_deferred_images(session)) return true;
     }
     if (status == IMAGE_PRIORITY_LOAD_PENDING) return true;
-    images_priority_load_destroy(page->deferred_image_job);
-    page->deferred_image_job = NULL;
     ImagePriorityTarget *target =
         &page->deferred_image_targets[page->deferred_image_cursor];
     size_t batch_count = page->deferred_image_batch_count == 0
         ? 1u : page->deferred_image_batch_count;
-    page->deferred_image_batch_count = 0;
+    navigation_release_image_job(page, IMAGE_JOB_FINISHED);
     size_t available = navigation_deferred_image_available_prefix(
         page, batch_count);
     if (status == IMAGE_PRIORITY_LOAD_FAILED || available < batch_count) {
@@ -1975,35 +1993,6 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
     return outcome;
 }
 
-bool navigation_run_deferred_image_work(NavigationSession *session)
-{
-    if (session == NULL || !session->page.loaded) return false;
-    /* A page with scripts pumps its scheduler on every runtime advance;
-       here a page without them ages the requests its image jobs parked. */
-    if (session->page.runtime == NULL)
-        (void) fetch_scheduler_release_parked(
-            session->page.resource_scheduler, false);
-    if (!session->page.image_continuation_pending
-        || session->page.deferred_image_targets == NULL) {
-        /* The image units of a page-idle turn, one per call. A page whose
-           canvas commits a picture every frame is never idle, and a look
-           one change asked for (with the batch and publication it starts)
-           would wait for as long as the page stays open, holding back all
-           that waits for the page to settle. */
-        NavigationPage *page = &session->page;
-        NavigationBackgroundWorkOutcome outcome =
-            NAVIGATION_BACKGROUND_WORK_SUCCESS;
-        if (page->visual_image_publication_pending)
-            outcome = navigation_publish_visual_images(session);
-        else if (page->visual_batch_targets != NULL)
-            outcome = navigation_load_visual_batch(session, outcome);
-        else if (navigation_viewport_images_due(session))
-            navigation_admit_viewport_images(session);
-        return outcome != NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
-    }
-    return navigation_run_deferred_image(session);
-}
-
 #if !defined(__PSP__)
 
 void navigation_test_refuse_next_background_font_relayout(void)
@@ -2012,101 +2001,86 @@ void navigation_test_refuse_next_background_font_relayout(void)
 }
 #endif
 
-static NavigationBackgroundWorkOutcome navigation_background_resources_turn(
-    NavigationSession *session)
+static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSession *session)
 {
-    if (session->page.static_layout_retry_pending) {
-        bool recovered = navigation_relayout_static_fallback(session);
-        /* Persistent pressure must not start a rebuild on every idle turn. */
-        session->page.static_layout_retry_pending = false;
-        return recovered ? NAVIGATION_BACKGROUND_WORK_SUCCESS
-                         : NAVIGATION_BACKGROUND_WORK_SOFT_REFUSAL;
+    NavigationBackgroundWorkOutcome outcome = NAVIGATION_BACKGROUND_WORK_SUCCESS;
+    bool face_loaded = false;
+    size_t failures_before = session->page.external_fonts.failed;
+    uint64_t started = navigation_now_us();
+    session->performance.background_font_slices++;
+    if (!fonts_external_loader_step(
+            &session->page.external_font_loader,
+            &session->page.stylesheet, session->budget,
+            session->page.resource_base_url,
+            session->page.document_url,
+            session->page.referrer_policy,
+            session->maximum_font_attempts,
+            session->maximum_font_bytes,
+            session->maximum_font_file_bytes,
+            session->maximum_font_face_backend_bytes,
+            session->page.resource_scheduler,
+            session->browser_session,
+            &session->page.document.content_security_policy,
+            &session->page.external_fonts, 0, &face_loaded)) {
+        fonts_external_loader_cancel(
+            &session->page.external_font_loader,
+            session->page.resource_scheduler,
+            &session->page.external_fonts);
+        session->performance.background_font_failures++;
     }
-    if (session->page.visual_image_publication_pending)
-        return navigation_publish_visual_images(session);
-    NavigationBackgroundWorkOutcome outcome =
-        navigation_run_web_font_memory_work(session);
-    if (fonts_external_loader_pending(
-            &session->page.external_font_loader)) {
-        bool face_loaded = false;
-        size_t failures_before = session->page.external_fonts.failed;
-        uint64_t started = navigation_now_us();
-        session->performance.background_font_slices++;
-        if (!fonts_external_loader_step(
-                &session->page.external_font_loader,
-                &session->page.stylesheet, session->budget,
-                session->page.resource_base_url,
-                session->page.document_url,
-                session->page.referrer_policy,
-                session->maximum_font_attempts,
-                session->maximum_font_bytes,
-                session->maximum_font_file_bytes,
-                session->maximum_font_face_backend_bytes,
-                session->page.resource_scheduler,
-                session->browser_session,
-                &session->page.document.content_security_policy,
-                &session->page.external_fonts, 0, &face_loaded)) {
+    if (session->page.external_fonts.failed > failures_before) {
+        size_t added_failures =
+            session->page.external_fonts.failed - failures_before;
+        if (added_failures <= SIZE_MAX
+                - session->performance.background_font_failures) {
+            session->performance.background_font_failures +=
+                added_failures;
+        } else {
+            session->performance.background_font_failures = SIZE_MAX;
+        }
+    }
+    uint64_t elapsed = navigation_record_slice(
+        session, NAVIGATION_SLICE_RESOURCE, started, 1);
+    session->performance.resource_us += elapsed;
+    session->performance.font_resource_us += elapsed;
+    if (face_loaded) {
+        session->performance.background_fonts_loaded++;
+        /* Face changes invalidate sizing and ch-dependent styles, not
+           the font-independent cascade. Use the same transaction as
+           application-font publication. */
+        layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
+        bool relaid_out = false;
+#if !defined(__PSP__)
+        if (tilefinch_test_faults()->refuse_next_background_font_relayout) {
+            tilefinch_test_faults()->refuse_next_background_font_relayout = false;
+        } else
+#endif
+        {
+            relaid_out = navigation_relayout(session);
+        }
+        layout_reuse_cache_end_font_publication(session->page.layout_reuse);
+        if (!relaid_out) {
             fonts_external_loader_cancel(
                 &session->page.external_font_loader,
                 session->page.resource_scheduler,
                 &session->page.external_fonts);
             session->performance.background_font_failures++;
-        }
-        if (session->page.external_fonts.failed > failures_before) {
-            size_t added_failures =
-                session->page.external_fonts.failed - failures_before;
-            if (added_failures <= SIZE_MAX
-                    - session->performance.background_font_failures) {
-                session->performance.background_font_failures +=
-                    added_failures;
-            } else {
-                session->performance.background_font_failures = SIZE_MAX;
-            }
-        }
-        uint64_t elapsed = navigation_record_slice(
-            session, NAVIGATION_SLICE_RESOURCE, started, 1);
-        session->performance.resource_us += elapsed;
-        session->performance.font_resource_us += elapsed;
-        if (face_loaded) {
-            session->performance.background_fonts_loaded++;
-            /* Face changes invalidate sizing and ch-dependent styles, not
-               the font-independent cascade. Use the same transaction as
-               application-font publication. */
-            layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
-            bool relaid_out = false;
-#if !defined(__PSP__)
-            if (tilefinch_test_faults()->refuse_next_background_font_relayout) {
-                tilefinch_test_faults()->refuse_next_background_font_relayout = false;
-            } else
-#endif
-            {
-                relaid_out = navigation_relayout(session);
-            }
-            layout_reuse_cache_end_font_publication(session->page.layout_reuse);
-            if (!relaid_out) {
-                fonts_external_loader_cancel(
-                    &session->page.external_font_loader,
-                    session->page.resource_scheduler,
-                    &session->page.external_fonts);
-                session->performance.background_font_failures++;
-                /* The fast relayout path constructs a replacement before
-                   retiring the current display list. Preserve that valid
-                   committed page, classify the optional face as refused,
-                   and continue image/tile idle work without manufacturing a
-                   page-network error. */
-                outcome = NAVIGATION_BACKGROUND_WORK_SOFT_REFUSAL;
-            } else {
-                session->performance.background_font_relayouts++;
-            }
+            /* The fast relayout path constructs a replacement before
+               retiring the current display list. Preserve that valid
+               committed page, classify the optional face as refused,
+               and continue image/tile idle work without manufacturing a
+               page-network error. */
+            outcome = NAVIGATION_BACKGROUND_WORK_SOFT_REFUSAL;
+        } else {
+            session->performance.background_font_relayouts++;
         }
     }
-    if (session->page.visual_batch_targets != NULL)
-        return navigation_load_visual_batch(session, outcome);
-    if (!session->page.image_continuation_pending) return outcome;
-    if (session->page.deferred_image_targets != NULL) {
-        return navigation_run_deferred_image(session)
-            ? outcome : NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
-    }
+    return outcome;
+}
+
+static NavigationBackgroundWorkOutcome navigation_image_scan_turn(NavigationSession *session)
+{
+    NavigationBackgroundWorkOutcome outcome = NAVIGATION_BACKGROUND_WORK_SUCCESS;
     ImageResources *images = &session->page.images;
     size_t loaded_before = images->stats.loaded;
     uintptr_t image_base = (uintptr_t) images->items;
@@ -2171,16 +2145,100 @@ static NavigationBackgroundWorkOutcome navigation_background_resources_turn(
     return outcome;
 }
 
+/* Recovery precedes new downloads. Otherwise rotate among runnable classes
+   only, including reads of the engine's installed fonts. No task nodes or
+   retained callbacks: all readiness comes from the page's existing owners.
+   A denied checkpoint leaves the cursor, retries and deadlines untouched. */
+NavigationResourceWork navigation_choose_resource(NavigationSession *session,
+    bool local_font, bool images_only)
+{
+    NavigationPage *page = &session->page;
+    if (!page->loaded) return RESOURCE_NONE;
+    if (!images_only && page->static_layout_retry_pending) return RESOURCE_REPAIR;
+    bool held = fetch_scheduler_held(page->resource_scheduler);
+    NavigationResourceWork image = held ? RESOURCE_NONE : navigation_next_image(session, images_only);
+    NavigationResourceWork classes[] = {
+        !images_only && !held && fonts_external_loader_pending(&page->external_font_loader)
+            ? RESOURCE_WEB_FONT : RESOURCE_NONE,
+        image,
+        !images_only && local_font ? RESOURCE_LOCAL_FONT : RESOURCE_NONE
+    };
+    const unsigned count = sizeof(classes) / sizeof(classes[0]);
+    /* Publication may itself pump a deferred image to share one relayout.
+       Never dispatch publication recursively or consume a normal turn then. */
+    bool publish = page->visual_image_publication_pending
+        && !(images_only && image == RESOURCE_DEFERRED_IMAGE);
+    unsigned cursor = page->resource_cursor;
+    NavigationResourceWork work = publish ? RESOURCE_PUBLISH : RESOURCE_NONE;
+    for (unsigned n = 0; work == RESOURCE_NONE && n < count; ++n) {
+        work = classes[cursor];
+        if (++cursor == count) cursor = 0;
+    }
+    if (work == RESOURCE_NONE) return work;
+    if (!tilefinch_platform_cooperate_at("background-resource", 0, TILEFINCH_COOPERATE_RESOURCE))
+        return RESOURCE_YIELD;
+    if (!images_only) page->resource_cursor = cursor;
+    return work;
+}
+
+NavigationBackgroundWorkOutcome navigation_dispatch_resource(
+    NavigationSession *session, NavigationResourceWork work)
+{
+    NavigationPage *page = &session->page;
+    switch (work) {
+    case RESOURCE_REPAIR: {
+        bool recovered = navigation_relayout_static_fallback(session);
+        page->static_layout_retry_pending = false;
+        return recovered ? NAVIGATION_BACKGROUND_WORK_SUCCESS
+                         : NAVIGATION_BACKGROUND_WORK_SOFT_REFUSAL;
+    }
+    case RESOURCE_PUBLISH:
+        return navigation_publish_visual_images(session);
+    case RESOURCE_WEB_FONT:
+        return navigation_web_font_turn(session);
+    case RESOURCE_DEFERRED_IMAGE:
+        return navigation_run_deferred_image(session)
+            ? NAVIGATION_BACKGROUND_WORK_SUCCESS : NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
+    case RESOURCE_VISUAL_BATCH:
+        return navigation_load_visual_batch(session, NAVIGATION_BACKGROUND_WORK_SUCCESS);
+    case RESOURCE_IMAGE_SCAN:
+        return navigation_image_scan_turn(session);
+    case RESOURCE_VIEWPORT:
+        navigation_admit_viewport_images(session);
+        break;
+    case RESOURCE_LOCAL_FONT: /* Engine-owned. */
+    case RESOURCE_NONE:
+    case RESOURCE_YIELD:
+        break;
+    }
+    return NAVIGATION_BACKGROUND_WORK_SUCCESS;
+}
+
+bool navigation_run_deferred_image_work(NavigationSession *session)
+{
+    if (!session || !session->page.loaded) return false;
+    /* Scriptless pages have no runtime turn to age parked requests. */
+    if (!session->page.runtime)
+        (void) fetch_scheduler_release_parked(session->page.resource_scheduler, false);
+    NavigationResourceWork work = navigation_choose_resource(session, false, true);
+    return navigation_dispatch_resource(session, work)
+        != NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
+}
+
 NavigationBackgroundWorkOutcome navigation_run_background_resources(
     NavigationSession *session)
 {
-    if (session == NULL || !session->page.loaded)
-        return NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
-    NavigationBackgroundWorkOutcome outcome =
-        navigation_background_resources_turn(session);
-    /* Last, so that the turn which spends the page's bound finds out at once
-       what the bound left unresolved and nothing idles waiting to look. */
-    if (outcome != NAVIGATION_BACKGROUND_WORK_HARD_FAILURE
+    if (!session || !session->page.loaded) return NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
+    size_t before = session->incremental_relayouts;
+    NavigationBackgroundWorkOutcome memory = navigation_run_web_font_memory_work(session);
+    if (memory != NAVIGATION_BACKGROUND_WORK_SUCCESS || session->incremental_relayouts != before)
+        return memory;
+    NavigationResourceWork work = navigation_choose_resource(session, false, false);
+    NavigationBackgroundWorkOutcome outcome = navigation_dispatch_resource(session, work);
+    /* A direct navigation pump accounts for what the authoritative scan
+       left unresolved at the image limit. The interactive engine schedules
+       that viewport look separately so it can service input in between. */
+    if (work == RESOURCE_IMAGE_SCAN && outcome != NAVIGATION_BACKGROUND_WORK_HARD_FAILURE
         && navigation_viewport_images_due(session))
         navigation_admit_viewport_images(session);
     return outcome;

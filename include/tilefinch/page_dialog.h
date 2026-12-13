@@ -20,11 +20,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
-    PAGE_DIALOG_ALERT = 0,
-    PAGE_DIALOG_CONFIRM,
-    PAGE_DIALOG_PROMPT
-} PageDialogKind;
+#include "tilefinch/host.h"
+
+typedef TilefinchPageDialogKind PageDialogKind;
+typedef TilefinchPageDialogOutcome PageDialogOutcome;
+#define PAGE_DIALOG_ALERT TILEFINCH_PAGE_DIALOG_ALERT
+#define PAGE_DIALOG_CONFIRM TILEFINCH_PAGE_DIALOG_CONFIRM
+#define PAGE_DIALOG_PROMPT TILEFINCH_PAGE_DIALOG_PROMPT
+#define PAGE_DIALOG_OUTCOME_DISMISSED TILEFINCH_PAGE_DIALOG_OUTCOME_DISMISSED
+#define PAGE_DIALOG_OUTCOME_ACCEPTED TILEFINCH_PAGE_DIALOG_OUTCOME_ACCEPTED
+#define PAGE_DIALOG_OUTCOME_SUPPRESS TILEFINCH_PAGE_DIALOG_OUTCOME_SUPPRESS
+#define PAGE_DIALOG_OUTCOME_LEAVE TILEFINCH_PAGE_DIALOG_OUTCOME_LEAVE
 
 /* UTF-16 code units read from each JavaScript argument. Longer strings are
    cut before they are converted, so a page cannot make the engine copy an
@@ -76,43 +82,6 @@ typedef enum {
     PAGE_DIALOG_DENIED_UNAVAILABLE, /* the frontend cannot show one now */
     PAGE_DIALOG_VERDICT_COUNT
 } PageDialogVerdict;
-
-typedef enum {
-    /* Circle, or a frontend dismissal: alert returns, confirm is false,
-       prompt is null. */
-    PAGE_DIALOG_OUTCOME_DISMISSED = 0,
-    /* X (alert, confirm) or the accepted text (prompt). */
-    PAGE_DIALOG_OUTCOME_ACCEPTED,
-    /* "Don't let this page show dialogs": dismissed, and every later call
-       in this page load is refused. */
-    PAGE_DIALOG_OUTCOME_SUPPRESS,
-    /* Leave the page: dismissed and suppressed; the frontend then goes Back
-       (or stops the load) once the page's script has returned. */
-    PAGE_DIALOG_OUTCOME_LEAVE
-} PageDialogOutcome;
-
-typedef struct {
-    PageDialogKind kind;
-    /* Lower-case ASCII host, with ":port" when the URL names one; empty
-       when the document has no host (an opaque origin, a data: URL), which
-       a frontend titles "This page says". */
-    const char *host;
-    /* Sanitized plain text: at most PAGE_DIALOG_MESSAGE_LINES lines
-       separated by '\n', no control or bidi-override characters. */
-    const char *message;
-    /* prompt() only: the sanitized single-line default value. */
-    const char *default_value;
-    /* Offer "Don't let this page show dialogs" (the second dialog on). */
-    bool offer_suppress;
-} TilefinchPageDialogRequest;
-
-typedef struct {
-    PageDialogOutcome outcome;
-    /* prompt(): the frontend writes the accepted text here, NUL-terminated,
-       at most text_capacity bytes including the terminator. */
-    char *text;
-    size_t text_capacity;
-} TilefinchPageDialogResponse;
 
 /* Per page load. Zero-initialized storage is a fresh load. */
 typedef struct {

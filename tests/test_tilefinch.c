@@ -7,6 +7,7 @@
 #include "../src/style_cache_internal.h"
 #include "../src/style_internal.h"
 #include "tilefinch/work_vector.h"
+#include "tilefinch/runtime_services.h"
 
 #include <stdarg.h>
 #include <lexbor/core/mraw.h>
@@ -2175,7 +2176,7 @@ static bool test_visible_text_glyph_script_hints(Budget *budget)
         ok = ok && document_parse(&document, budget, marks[row].html,
                                   strlen(marks[row].html), 7u)
             && document.glyph_script_mask == marks[row].mask
-            && document_text_glyph_scripts(
+            && tilefinch_text_glyph_scripts(
                    marks[row].html, strlen(marks[row].html)) == marks[row].mask;
         if (!ok) fprintf(stderr, "mark row %zu mask=%04x\n", row,
                          document.glyph_script_mask);

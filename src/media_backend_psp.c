@@ -2023,8 +2023,7 @@ static bool psp_avcc_sets(const MediaMp4TrackInfo *track,
     size_t cursor = 6;
     /* The private raw-NAL bridge accepts one SPS and one PPS pointer. Do not
        admit an avcC whose later samples may select a second parameter-set id
-       which was never supplied to firmware. Ordinary YouTube AVC renditions
-       carry exactly one of each. */
+       which was never supplied to firmware. */
     if (sps_count != 1u || cursor + 2u > length) return false;
     size_t sps_length = ((size_t) data[cursor] << 8) | data[cursor + 1];
     cursor += 2;

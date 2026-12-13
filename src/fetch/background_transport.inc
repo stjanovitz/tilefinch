@@ -728,6 +728,9 @@ static size_t fetch_background_receive_header(
                 atomic_store_explicit(
                     &slot->headers_state, FETCH_BACKGROUND_HEADERS_READY,
                     memory_order_release);
+#ifndef __PSP__
+                tilefinch_platform_wake();
+#endif
             }
         }
     } else {
@@ -803,6 +806,9 @@ static size_t fetch_background_receive_body(
         atomic_store_explicit(
             &slot->chunk_state, FETCH_BACKGROUND_CHUNK_READY,
             memory_order_release);
+#ifndef __PSP__
+        tilefinch_platform_wake();
+#endif
     }
     return length;
 }
@@ -1403,6 +1409,9 @@ static void fetch_background_publish_complete(
         atomic_store_explicit(
             &slot->state, FETCH_BACKGROUND_SLOT_COMPLETE,
             memory_order_release);
+#ifndef __PSP__
+        tilefinch_platform_wake();
+#endif
     }
 }
 
@@ -1418,6 +1427,9 @@ static void fetch_background_publish_stream_chunk(
     atomic_store_explicit(
         &slot->chunk_state, FETCH_BACKGROUND_CHUNK_READY,
         memory_order_release);
+#ifndef __PSP__
+    tilefinch_platform_wake();
+#endif
 }
 
 static void fetch_background_finish_stream_if_drained(

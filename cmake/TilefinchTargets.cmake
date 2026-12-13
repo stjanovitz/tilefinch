@@ -129,7 +129,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 add_library(tilefinch_psp_ui STATIC
+    src/psp_image_decode.c
+    src/psp_image_view.c
     src/psp_basic_fallback.c
+    src/psp_bookmarks.c
     src/psp_local_route.c
     src/psp_reader_policy.c
     src/psp_youtube_login_consent.c
@@ -148,6 +151,8 @@ target_include_directories(tilefinch_boot_handoff PUBLIC include)
 target_link_libraries(tilefinch_core PRIVATE tilefinch_boot_handoff)
 
 add_library(tilefinch_psp_app_support STATIC
+    src/psp_image_gallery.c
+    src/psp_link_actions.c
     src/psp_tabs.c
     src/psp_boot_config.c
     src/psp_boot_order.c
@@ -157,8 +162,13 @@ add_library(tilefinch_psp_app_support STATIC
     src/psp_ui_language_repair.c
     src/psp_voice_component_session.c
     src/psp_update_session.c)
-target_include_directories(tilefinch_psp_app_support PUBLIC include)
+target_include_directories(tilefinch_psp_app_support PUBLIC include PRIVATE third_party/qrcodegen)
+target_link_libraries(tilefinch_psp_app_support PRIVATE tilefinch_diagnostic_qr)
 target_link_libraries(tilefinch_psp_app_support PUBLIC tilefinch_boot_handoff)
+if(TARGET tilefinch_device_view)
+    target_link_libraries(tilefinch_psp_ui PRIVATE tilefinch_device_view)
+    target_link_libraries(tilefinch_psp_app_support PRIVATE tilefinch_device_view)
+endif()
 target_link_libraries(tilefinch_psp_app_support PUBLIC
     tilefinch_core tilefinch_psp_ui)
 target_compile_definitions(tilefinch_psp_app_support PRIVATE
@@ -256,7 +266,7 @@ if(NOT PSP)
     target_compile_definitions(psp-browser-ui-preview PRIVATE
         TILEFINCH_UI_RESOURCE_ROOT="${TILEFINCH_UI_RESOURCE_ROOT}")
     target_link_libraries(psp-browser-ui-preview PRIVATE
-        tilefinch_psp_ui tilefinch_diagnostic_qr)
+        tilefinch_psp_ui tilefinch_psp_app_support tilefinch_diagnostic_qr)
 endif()
 
 if(PSP)
@@ -432,6 +442,7 @@ if(PSP)
             src/psp_script_main.c
             src/psp_heap_reserve.c
             src/psp_app/psp_app_actions.c
+            src/psp_app/psp_app_image_viewer.c
             src/psp_app/psp_app_boot.c
             src/psp_app/psp_app_activation.c
             src/psp_app/psp_app_captive_portal.c
@@ -489,7 +500,27 @@ if(PSP)
             target_compile_definitions(psp-browser-script PRIVATE
                 TILEFINCH_PSP_PGO_GENERATE=1)
         endif()
-        target_link_libraries(psp-browser-script PRIVATE tilefinch_core
+        add_custom_target(check-psp-view-migration
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-psp-view-migration.py"
+            VERBATIM)
+        add_dependencies(psp-browser-script check-psp-view-migration)
+        # Reject even transitive dependencies on private page owners. The
+        # platform still shares the low-level network, codec and SDK headers.
+        # Only the instrumented browser can see the white-box reports.
+        set(view_boundary "${CMAKE_CURRENT_BINARY_DIR}/psp-view-boundary")
+        foreach(private IN ITEMS browser_engine browser_services browser_report
+                browser_profile browser_tabs browser_tab_flow browser_turn
+                browser_policy page_input controller navigation)
+            file(GENERATE OUTPUT "${view_boundary}/tilefinch/${private}.h"
+                CONTENT "#error PSP frontend must use view services instead of ${private}.h\n")
+        endforeach()
+        foreach(consumer IN ITEMS psp-browser-script tilefinch_psp_ui
+                tilefinch_psp_app_support tilefinch_psp_display)
+            if(NOT TILEFINCH_PSP_VALIDATION_LOG OR NOT consumer STREQUAL "psp-browser-script")
+                target_include_directories(${consumer} BEFORE PRIVATE "${view_boundary}")
+            endif()
+        endforeach()
+        target_link_libraries(psp-browser-script PRIVATE Tilefinch::Tilefinch
             tilefinch_psp_ui tilefinch_psp_display
             tilefinch_psp_media_scale
             tilefinch_psp_media_present
@@ -765,11 +796,11 @@ if(PSP)
             # (2026-11-08) and 5,556,000 (2026-11-07).
             set(TILEFINCH_PSP_TEXT_LIMIT 6200000)
         else()
-            # Ordinary: user-approved 5,620,000 bytes (2026-11-19) for the
-            # SubtleCrypto, conformance and stylesheet work; previously
-            # 5,585,840 for 0.1.53 (2026-11-18). Page-memory, download,
-            # cache and validation limits are unchanged.
-            set(TILEFINCH_PSP_TEXT_LIMIT 5620000)
+            # Allow a public rebuild without private profile data. The
+            # startup module measured 5,622,428 bytes with a marked pthread
+            # replacement. Approved 3 KiB above 5,620,000 on 2026-12-12;
+            # page-memory, cache, download and validation limits unchanged.
+            set(TILEFINCH_PSP_TEXT_LIMIT 5623072)
         endif()
         # Recorded before any override below, for
         # scripts/check-quickjs-pgo-size.sh.
@@ -800,8 +831,10 @@ if(PSP)
             add_library(${_abi_probe} OBJECT src/abi_layout_probe.c)
             target_compile_definitions(${_abi_probe} PRIVATE
                 $<TARGET_PROPERTY:${_abi_side},COMPILE_DEFINITIONS>)
+            # The never-linked probe must inspect the actual private types.
+            # Remove only the consumer's compile-time rejection headers.
             target_include_directories(${_abi_probe} PRIVATE
-                $<TARGET_PROPERTY:${_abi_side},INCLUDE_DIRECTORIES>)
+                "$<FILTER:$<TARGET_PROPERTY:${_abi_side},INCLUDE_DIRECTORIES>,EXCLUDE,/psp-view-boundary$>")
             target_compile_options(${_abi_probe} PRIVATE
                 $<TARGET_PROPERTY:${_abi_side},COMPILE_OPTIONS>)
             # The core's dependencies install headers the probe includes.

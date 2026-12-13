@@ -1,7 +1,10 @@
 #include "tilefinch/offline_library.h"
-#include "tilefinch/ui_language.h"
+#include "store_io.h"
 #include "tilefinch/file_download.h"
+#ifdef TILEFINCH_APP_PROVIDER
+#include "tilefinch/ui_language.h"
 #include "tilefinch/zip_install.h"
+#endif
 
 #include <errno.h>
 #include <dirent.h>
@@ -127,7 +130,7 @@ static bool get_text(
 static bool offline_directory_ready(const OfflineLibrary *library)
 {
     if (library == NULL || library->directory[0] == '\0') return false;
-    if (mkdir(library->directory, 0777) == 0) return true;
+    if (store_mkdir(library->directory, 0777) == 0) return true;
     return errno == EEXIST;
 }
 
@@ -143,7 +146,7 @@ static OfflinePayloadStatus offline_payload_stat(
 {
     struct stat status;
     *bytes = 0;
-    if (stat(path, &status) != 0)
+    if (store_stat(path, &status) != 0)
         return errno == ENOENT ? OFFLINE_PAYLOAD_MISSING
                               : OFFLINE_PAYLOAD_UNAVAILABLE;
     if (!S_ISREG(status.st_mode) || status.st_size < 0)
@@ -220,7 +223,7 @@ static bool offline_item_valid(const OfflineLibraryItem *item)
 {
     return item != NULL && item->id != 0
         && (item->type == OFFLINE_ITEM_ARTICLE
-            || item->type == OFFLINE_ITEM_YOUTUBE
+            || item->type == OFFLINE_ITEM_VIDEO
             || item->type == OFFLINE_ITEM_WEB_APP
             || item->type == OFFLINE_ITEM_FILE)
         && item->state >= OFFLINE_ITEM_QUEUED
@@ -239,7 +242,7 @@ static bool offline_item_valid(const OfflineLibraryItem *item)
                 && file_download_url_supported(item->source_url)
                 && item->content_bytes <= FILE_DOWNLOAD_LIMIT
                 && item->audio_bytes == 0))
-        && (item->type != OFFLINE_ITEM_YOUTUBE
+        && (item->type != OFFLINE_ITEM_VIDEO
             || (item->video_id[0] != '\0'
                 && strnlen(item->video_id, sizeof(item->video_id))
                        < sizeof(item->video_id)))
@@ -378,7 +381,7 @@ static int offline_recovery_marker_read(const OfflineLibrary *library,
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 32u];
     if (!offline_index_path(library, ".recovered", path, sizeof(path)))
         return -1;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return errno == ENOENT ? 0 : -1;
     char text[OFFLINE_RECOVERY_MARKER_BYTES + 1u] = {0};
     size_t length = fread(text, 1, sizeof(text), file);
@@ -415,7 +418,7 @@ static bool offline_library_mark_recovered(const OfflineLibrary *library)
     if (snprintf(text, sizeof(text), "%08x\n",
                  (unsigned) library->recovery_floor)
         != (int) OFFLINE_RECOVERY_MARKER_BYTES) return false;
-    FILE *file = fopen(path, "wb");
+    FILE *file = store_open(path, "wb");
     if (file == NULL) return false;
     bool okay = fwrite(text, 1, OFFLINE_RECOVERY_MARKER_BYTES, file)
             == OFFLINE_RECOVERY_MARKER_BYTES
@@ -474,13 +477,13 @@ static bool offline_library_save_with_buffer(
                                sizeof(backup))) return false;
     if (library->recovery_floor != 0
         && !offline_library_mark_recovered(library)) return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return false;
     bool okay = fwrite(data, 1, used, file) == used
         && fflush(file) == 0 && ferror(file) == 0;
     if (fclose(file) != 0) okay = false;
     if (!okay) {
-        remove(temporary);
+        store_remove(temporary);
         return false;
     }
     if (!primary_valid) {
@@ -493,7 +496,7 @@ static bool offline_library_save_with_buffer(
     /* Keep the previous complete index as a recovery generation instead of
        creating an unprotected remove-then-rename window. */
     if (tilefinch_platform_replace_file(temporary, path, backup)) return true;
-    remove(temporary);
+    store_remove(temporary);
     return false;
 }
 
@@ -530,7 +533,7 @@ static bool offline_library_decode_index_with_buffer(
         if (unavailable != NULL) *unavailable = true;
         return false;
     }
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) {
         if (exists != NULL && errno != ENOENT) *exists = true;
         if (unavailable != NULL && errno != ENOENT) *unavailable = true;
@@ -622,12 +625,12 @@ static bool offline_library_decode_index(
 static bool offline_write_file_tombstone(const char *path,
                                          const char *filename)
 {
-    FILE *file = fopen(path, "wb");
+    FILE *file = store_open(path, "wb");
     if (file == NULL) return false;
     bool okay = fputs(filename, file) >= 0 && fputc('\n', file) != EOF
         && fflush(file) == 0 && ferror(file) == 0;
     if (fclose(file) != 0) okay = false;
-    if (!okay) (void) remove(path);
+    if (!okay) (void) store_remove(path);
     return okay;
 }
 
@@ -635,7 +638,7 @@ static void offline_finish_file_tombstone(const OfflineLibrary *library,
                                           uint32_t id, const char *path)
 {
     char filename[FILE_DOWNLOAD_FILENAME_LIMIT + 2u] = {0};
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return;
     size_t length = fread(filename, 1, sizeof(filename) - 1u, file);
     bool okay = !ferror(file) && fgetc(file) == EOF;
@@ -648,11 +651,11 @@ static void offline_finish_file_tombstone(const OfflineLibrary *library,
         if (file_download_stored_name_valid(filename) && written > 0
             && (size_t) written < sizeof(published)) {
             struct stat status;
-            if (remove(published) != 0 && stat(published, &status) == 0)
+            if (store_remove(published) != 0 && store_stat(published, &status) == 0)
                 return; /* keep the note until the file is gone */
         }
     }
-    (void) remove(path);
+    (void) store_remove(path);
 }
 
 /* After a newer generation is lost, its files must not be assigned to a
@@ -663,12 +666,12 @@ static bool offline_highest_file_id(const OfflineLibrary *library,
                                     uint32_t *highest)
 {
     *highest = 0;
-    DIR *directory = opendir(library->directory);
+    StoreDirectory *directory = store_opendir(library->directory);
     if (directory == NULL) return false;
     bool complete = false;
     for (size_t scanned = 0; scanned <= 4096u; scanned++) {
         errno = 0;
-        struct dirent *entry = readdir(directory);
+        struct dirent *entry = store_readdir(directory);
         if (entry == NULL) {
             complete = errno == 0;
             break;
@@ -679,12 +682,12 @@ static bool offline_highest_file_id(const OfflineLibrary *library,
         if (sscanf(entry->d_name, "%8x%c", &id, &separator) != 2
             || id == 0 || (separator != '.' && separator != '-')) continue;
         if (id == UINT32_MAX) {
-            (void) closedir(directory);
+            (void) store_closedir(directory);
             return false;
         }
         if (id > *highest) *highest = id;
     }
-    (void) closedir(directory);
+    (void) store_closedir(directory);
     return complete;
 }
 
@@ -775,7 +778,7 @@ static bool offline_library_load_with_staged(
                        temporarily unavailable on a read-only card. */
                     payload = offline_payload_stat(path, &bytes);
                     if (payload == OFFLINE_PAYLOAD_MISSING) {
-                        if (rename(part, path) != 0) continue;
+                        if (store_rename(part, path) != 0) continue;
                         payload = OFFLINE_PAYLOAD_PRESENT;
                         bytes = partial_bytes;
                     }
@@ -789,7 +792,7 @@ static bool offline_library_load_with_staged(
             }
             continue;
         }
-        if (item->type != OFFLINE_ITEM_YOUTUBE) continue;
+        if (item->type != OFFLINE_ITEM_VIDEO) continue;
         if (item->state == OFFLINE_ITEM_DOWNLOADING) {
             item->state = OFFLINE_ITEM_PAUSED;
             normalized = true;
@@ -847,14 +850,14 @@ static bool offline_library_load_with_staged(
     /* Files are named only by a fixed-width library id. A bounded lazy scan
        reclaims files left behind if power failed after file publication but
        before index promotion; unrelated files are never touched. */
-    DIR *directory = opendir(library->directory);
+    StoreDirectory *directory = store_opendir(library->directory);
     if (directory != NULL) {
         size_t scanned = 0;
         bool complete = false;
         bool kept = false;
         while (scanned++ < OFFLINE_ORPHAN_SCAN_LIMIT) {
             errno = 0;
-            struct dirent *entry = readdir(directory);
+            struct dirent *entry = store_readdir(directory);
             if (entry == NULL) {
                 complete = errno == 0;
                 break;
@@ -899,9 +902,9 @@ static bool offline_library_load_with_staged(
                 path, sizeof(path), "%s/%s", library->directory,
                 entry->d_name);
             if (written > 0 && (size_t) written < sizeof(path))
-                (void) remove(path);
+                (void) store_remove(path);
         }
-        (void) closedir(directory);
+        (void) store_closedir(directory);
         /* No unlisted file of the lost generation is left (removed by
            hand, or every one belonged to a listed item): any id is free
            again, and the next load sweeps without a floor. */
@@ -909,7 +912,7 @@ static bool offline_library_load_with_staged(
         if (complete && !kept && (marker != 0 || library->recovery_floor != 0)
             && offline_index_path(library, ".recovered", marker_path,
                                   sizeof(marker_path))
-            && (remove(marker_path) == 0 || errno == ENOENT))
+            && (store_remove(marker_path) == 0 || errno == ENOENT))
             library->recovery_floor = 0;
     }
     return true;
@@ -1187,7 +1190,7 @@ static bool offline_article_file_matches(
     *unavailable = false;
     if (path == NULL || expected_bytes == 0
         || expected_bytes > OFFLINE_LIBRARY_ARTICLE_LIMIT) return false;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) {
         *unavailable = errno != ENOENT;
         return false;
@@ -1282,7 +1285,7 @@ bool offline_library_save_article(
         || !offline_library_item_path(
             library, id, ".article.bak", backup, sizeof(backup)))
         return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) {
         offline_error(error, error_size, "article file could not be opened");
         return false;
@@ -1309,7 +1312,7 @@ bool offline_library_save_article(
         && fflush(file) == 0 && ferror(file) == 0;
     if (fclose(file) != 0) okay = false;
     if (!okay || !have_content) {
-        remove(temporary);
+        store_remove(temporary);
         offline_error(error, error_size, "article exceeded storage or write bound");
         return false;
     }
@@ -1317,7 +1320,7 @@ bool offline_library_save_article(
     bool prior_primary_valid = replacing && offline_article_file_matches(
         path, previous.content_bytes, previous.article_hash, &unavailable);
     if (unavailable) {
-        remove(temporary);
+        store_remove(temporary);
         offline_error(error, error_size, "prior article could not be read");
         return false;
     }
@@ -1326,7 +1329,7 @@ bool offline_library_save_article(
     bool backed_up = prior_primary_valid;
     if (!tilefinch_platform_replace_file(
             temporary, path, backed_up ? backup : NULL)) {
-        remove(temporary);
+        store_remove(temporary);
         offline_error(error, error_size, "article could not be published");
         return false;
     }
@@ -1347,8 +1350,8 @@ bool offline_library_save_article(
     if (!offline_library_save(library)) {
         offline_index_put(library, slot, replacing ? &previous : NULL,
                           count);
-        remove(path);
-        if (backed_up) (void) rename(backup, path);
+        store_remove(path);
+        if (backed_up) (void) store_rename(backup, path);
         offline_error(error, error_size, "offline index could not be saved");
         return false;
     }
@@ -1383,7 +1386,7 @@ bool offline_library_read_article(
          && at < sizeof(suffixes) / sizeof(suffixes[0]); at++) {
         if (!offline_library_item_path(
                 library, id, suffixes[at], path, sizeof(path))) continue;
-        FILE *file = fopen(path, "rb");
+        FILE *file = store_open(path, "rb");
         if (file == NULL) continue;
         okay = fread(data, 1, size, file) == size
             && fgetc(file) == EOF && !ferror(file);
@@ -1540,12 +1543,12 @@ static bool offline_write_blob(const OfflineLibrary *library, uint32_t id,
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     if (!offline_library_item_path(library, id, suffix, path, sizeof(path)))
         return false;
-    FILE *file = fopen(path, "wb");
+    FILE *file = store_open(path, "wb");
     bool okay = file != NULL
         && fwrite(blob->data, 1, blob->length, file) == blob->length
         && fflush(file) == 0 && ferror(file) == 0;
     if (file != NULL && fclose(file) != 0) okay = false;
-    if (!okay) (void) remove(path);
+    if (!okay) (void) store_remove(path);
     return okay;
 }
 
@@ -1560,7 +1563,7 @@ static void offline_remove_app_payloads(const OfflineLibrary *library,
     for (size_t at = 0; at < sizeof(suffixes) / sizeof(suffixes[0]); at++)
         if (offline_library_item_path(
                 library, id, suffixes[at], path, sizeof(path)))
-            (void) remove(path);
+            (void) store_remove(path);
 }
 
 typedef struct {
@@ -1918,12 +1921,12 @@ static bool offline_write_app_pack(OfflineLibrary *library, uint32_t id,
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     if (!offline_library_item_path(library, id, ".app-pack.tmp", path,
                                    sizeof(path))) return false;
-    FILE *file = fopen(path, "wb");
+    FILE *file = store_open(path, "wb");
     bool okay = file != NULL
         && offline_app_snapshot_stream(library, snapshot, true, file)
         && fflush(file) == 0 && ferror(file) == 0;
     if (file != NULL && fclose(file) != 0) okay = false;
-    if (!okay) (void) remove(path);
+    if (!okay) (void) store_remove(path);
     return okay;
 }
 
@@ -2110,7 +2113,7 @@ static bool offline_read_file(const OfflineLibrary *library, Budget *budget,
         return false;
     unsigned char *data = budget_malloc_category(
         budget, BUDGET_CATEGORY_SESSION, size + 1u);
-    FILE *file = data == NULL ? NULL : fopen(path, "rb");
+    FILE *file = data == NULL ? NULL : store_open(path, "rb");
     bool okay = file != NULL && fread(data, 1, size, file) == size
         && fgetc(file) == EOF && !ferror(file);
     if (file != NULL && fclose(file) != 0) okay = false;
@@ -2188,7 +2191,7 @@ static bool offline_pack_open(const OfflineLibrary *library,
     return item->audio_bytes <= OFFLINE_LIBRARY_APP_PACK_LIMIT
         && offline_library_item_path(library, item->id, ".app.pack", path,
                                      path_size)
-        && (reader->file = fopen(path, "rb")) != NULL
+        && (reader->file = store_open(path, "rb")) != NULL
         && offline_reader_bytes(reader, header, sizeof(header))
         && memcmp(header, offline_app_pack_magic, sizeof(header)) == 0
         && offline_reader_u32(reader, version)
@@ -2490,8 +2493,8 @@ static bool offline_copy_payload(OfflineLibrary *library, uint32_t from,
                                      sizeof(source))
         && offline_library_item_path(library, to, temporary_suffix, target,
                                      sizeof(target))
-        && (in = fopen(source, "rb")) != NULL
-        && (out = fopen(target, "wb")) != NULL;
+        && (in = store_open(source, "rb")) != NULL
+        && (out = store_open(target, "wb")) != NULL;
     uint32_t copied = OFFLINE_HASH_SEED;
     for (uint64_t left = size; okay && left != 0;) {
         size_t step = left < OFFLINE_RESTORE_SCRATCH
@@ -2561,7 +2564,7 @@ bool offline_library_recompile_web_app(
                              &version, &count)
         && offline_library_item_path(library, fresh, ".app-pack.tmp", path,
                                      sizeof(path))
-        && (sink.file = fopen(path, "wb")) != NULL
+        && (sink.file = store_open(path, "wb")) != NULL
         && offline_pack_begin(&sink, count);
     /* The same bounds as installation (OfflinePackBytecode). */
     OfflinePackBytecode bytecode = {
@@ -2644,7 +2647,7 @@ bool offline_library_read_web_app_icon(
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     if (!offline_library_item_path(
             library, id, ".app.icon", path, sizeof(path))) return false;
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     bool okay = file != NULL
         && fread(output, 1, OFFLINE_LIBRARY_APP_ICON_LIMIT, file)
                == OFFLINE_LIBRARY_APP_ICON_LIMIT
@@ -2654,6 +2657,9 @@ bool offline_library_read_web_app_icon(
                        == item->icon_hash;
 }
 
+#ifdef TILEFINCH_APP_PROVIDER
+_Static_assert(sizeof(((OfflineLibraryItem *)0)->video_id) == YOUTUBE_VIDEO_ID_CAPACITY,
+               "video identity must fit the existing index");
 bool offline_library_enqueue_youtube(
     OfflineLibrary *library, const char *watch_url, const char *title,
     uint32_t *queued_id, char *error, size_t error_size)
@@ -2731,6 +2737,8 @@ bool offline_library_apply_youtube_stream(
     return false;
 }
 
+#endif
+
 bool offline_library_remove(OfflineLibrary *library, uint32_t id)
 {
     if (library == NULL || !library->loaded) return false;
@@ -2767,14 +2775,14 @@ bool offline_library_remove(OfflineLibrary *library, uint32_t id)
         *library = *previous;
         offline_library_fence_release(library, held);
         budget_free(library->budget, previous);
-        if (noted) (void) remove(tombstone);
+        if (noted) (void) store_remove(tombstone);
         return false;
     }
     budget_free(library->budget, previous);
     struct stat published;
-    bool file_left = have_file && remove(downloaded_file) != 0
-        && stat(downloaded_file, &published) == 0;
-    if (noted && !file_left) (void) remove(tombstone);
+    bool file_left = have_file && store_remove(downloaded_file) != 0
+        && store_stat(downloaded_file, &published) == 0;
+    if (noted && !file_left) (void) store_remove(tombstone);
     const char *suffixes[] = {
         ".article.html", ".article.bak", ".article.tmp",
         ".app.html", ".app.pack", ".app.icon",
@@ -2786,10 +2794,13 @@ bool offline_library_remove(OfflineLibrary *library, uint32_t id)
     for (size_t at = 0; at < sizeof(suffixes) / sizeof(suffixes[0]); at++)
         if (offline_library_item_path(
                 library, id, suffixes[at], path, sizeof(path)))
-            (void) remove(path);
+            (void) store_remove(path);
     return true;
 }
 
+#ifdef TILEFINCH_APP_PROVIDER
+/* Native PSP library pages include the localized app and ZIP actions.
+   The standalone SDK exposes structured rows instead. */
 typedef struct {
     Budget *budget;
     char *data;
@@ -3093,3 +3104,4 @@ bool offline_library_build_page(
     *length = html.length;
     return true;
 }
+#endif

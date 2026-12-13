@@ -769,14 +769,6 @@ static void fetch_chain_note_end(FetchResult *result,
         chain->failure = FETCH_CHAIN_FAILURE_OTHER;
 }
 
-static bool hop_add_header(struct curl_slist **headers, const char *value)
-{
-    struct curl_slist *next = curl_slist_append(*headers, value);
-    if (next == NULL) return false;
-    *headers = next;
-    return true;
-}
-
 static bool hop_add_named_header(Budget *budget,
                                  struct curl_slist **headers,
                                  const char *name, const char *value)
@@ -789,7 +781,7 @@ static bool hop_add_named_header(Budget *budget,
     if (line == NULL) return false;
     int written = snprintf(line, capacity, "%s: %s", name, value);
     bool ok = written >= 0 && (size_t) written < capacity
-        && hop_add_header(headers, line);
+        && hop_add_header(budget, headers, line);
     budget_free(budget, line);
     return ok;
 }
@@ -962,11 +954,11 @@ static bool append_request_headers(
     bool suppress_high_client_hints,
     bool diagnostic_mobile_safari)
 {
-    if (!hop_add_header(headers, "Accept-Language: en-US,en;q=0.9")) {
+    if (!hop_add_header(budget, headers, "Accept-Language: en-US,en;q=0.9")) {
         return false;
     }
     if (diagnostic_mobile_safari
-        && !hop_add_header(headers, "Priority: u=0, i")) return false;
+        && !hop_add_header(budget, headers, "Priority: u=0, i")) return false;
     bool trustworthy = hop_url != NULL
         && tilefinch_url_potentially_trustworthy(hop_url);
     if (!diagnostic_mobile_safari && trustworthy && request != NULL
@@ -974,7 +966,7 @@ static bool append_request_headers(
         for (size_t i = 0;
              i < sizeof(fetch_low_client_hint_headers)
                      / sizeof(fetch_low_client_hint_headers[0]); i++) {
-            if (!hop_add_header(headers, fetch_low_client_hint_headers[i])) {
+            if (!hop_add_header(budget, headers, fetch_low_client_hint_headers[i])) {
                 return false;
             }
         }
@@ -992,7 +984,7 @@ static bool append_request_headers(
             if (client_hint_token_requested(
                     request->client_hint_tokens,
                     fetch_high_client_hints[i].token)
-                && !hop_add_header(
+                && !hop_add_header(budget,
                     headers, fetch_high_client_hints[i].header)) return false;
         }
     }
@@ -1010,9 +1002,9 @@ static bool append_request_headers(
         || !hop_add_named_header(
             budget, headers, "Sec-Fetch-Site", fetch_site)) return false;
     if (request != NULL && request->sec_fetch_user
-        && !hop_add_header(headers, "Sec-Fetch-User: ?1")) return false;
+        && !hop_add_header(budget, headers, "Sec-Fetch-User: ?1")) return false;
     if (request != NULL && request->upgrade_insecure_requests
-        && !hop_add_header(headers, "Upgrade-Insecure-Requests: 1")) {
+        && !hop_add_header(budget, headers, "Upgrade-Insecure-Requests: 1")) {
         return false;
     }
     if (body_enabled
@@ -1083,10 +1075,20 @@ static bool configure_easy_method(CURL *easy, const char *method,
     return curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method) == CURLE_OK;
 }
 
+#ifdef TILEFINCH_LIBRARY
+#include "host_http.inc"
+#endif
+
 static bool fetch_configure_redirect_hop(
     CURL *easy, const FetchRequest *request, FetchHopState *hop,
     WriteContext *context, struct curl_slist **headers)
 {
+#ifdef TILEFINCH_LIBRARY
+    if (HOST_HTTP) {
+        context->credentials_tainted = hop->credentials_tainted;
+        return fetch_hop_remaining_ms(hop) > 0;
+    }
+#endif
     if (easy == NULL || hop == NULL || context == NULL || headers == NULL) {
         return false;
     }
@@ -1334,10 +1336,12 @@ static bool fetch_request_internal(Budget *budget, const char *url,
         .credential_origin = credential_origin,
         .diagnostic_mobile_safari = diagnostic_mobile_safari
     };
-    if (!curl_global_acquire(budget)) goto failed;
-    global_acquired = true;
-    easy = curl_easy_init();
-    if (easy == NULL) goto failed;
+    if (!HOST_HTTP) {
+        if (!curl_global_acquire(budget)) goto failed;
+        global_acquired = true;
+        easy = curl_easy_init();
+        if (easy == NULL) goto failed;
+    }
     hop = fetch_hop_create(
         budget, url, logical_url, request, timeout_ms);
     if (hop == NULL) {
@@ -1350,6 +1354,9 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     context.credentials_tainted = hop->credentials_tainted;
     hop->private_network.required =
         fetch_request_private_network_protected(request, url);
+#ifdef TILEFINCH_LIBRARY
+    if (HOST_HTTP) goto perform_hops;
+#endif
 #if defined(TILEFINCH_CURL_IMPERSONATE)
     code = curl_easy_impersonate(easy, TILEFINCH_CURL_IMPERSONATE_TARGET, 1);
     if (code != CURLE_OK) {
@@ -1502,8 +1509,15 @@ static bool fetch_request_internal(Budget *budget, const char *url,
         context.has_capture_sequence = true;
         fetch_trace.sequence++;
     }
+#ifdef TILEFINCH_LIBRARY
+perform_hops:
+#endif
     for (;;) {
         curl_error[0] = '\0';
+#ifdef TILEFINCH_LIBRARY
+        if (HOST_HTTP) code = host_perform(&context);
+        else
+#endif
         code = fetch_settle_deferred_abort(
             &context, curl_easy_perform(easy), curl_error,
             sizeof(curl_error));
@@ -1593,9 +1607,11 @@ static bool fetch_request_internal(Budget *budget, const char *url,
 
     char *effective = NULL;
     char *content_type = NULL;
-    (void) curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &result->status_code);
-    (void) curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &effective);
-    (void) curl_easy_getinfo(easy, CURLINFO_CONTENT_TYPE, &content_type);
+    if (easy) {
+        (void) curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &result->status_code);
+        (void) curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &effective);
+        (void) curl_easy_getinfo(easy, CURLINFO_CONTENT_TYPE, &content_type);
+    }
     result->transport_code = (long) code;
     fetch_result_set_transport_info(easy, result);
     write_context_set_effective_url(&context, effective);
@@ -1616,9 +1632,9 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     headers = NULL;
     fetch_hop_destroy(hop);
     hop = NULL;
-    curl_easy_cleanup(easy);
+    if (easy) curl_easy_cleanup(easy);
     easy = NULL;
-    curl_global_release();
+    if (global_acquired) curl_global_release();
     global_acquired = false;
     if (context.capture_body != NULL) {
         if (fclose(context.capture_body) != 0) context.capture_failed = true;
@@ -1795,6 +1811,9 @@ bool fetch_request_stream_cancelable(
 
 typedef struct {
     uint64_t id;
+#ifdef TILEFINCH_LIBRARY
+    HostTransfer host;
+#endif
     CURL *easy;
     struct curl_slist *headers;
     FetchHopState *hop;

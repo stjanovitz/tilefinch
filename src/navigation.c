@@ -1,4 +1,5 @@
 #include "tilefinch/navigation.h"
+#include "tilefinch/feed_view.h"
 #include "tilefinch/file_download.h"
 #include "tilefinch/preview_policy.h"
 #include "diagnostic_trace.h"
@@ -6,6 +7,7 @@
 #include "layout_validation_diff.h"
 #include "tilefinch_compiler.h"
 #include "navigation_staging_policy.h"
+#include "navigation_resource_work.h"
 #include "stylesheet_inputs.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/declarative_refresh.h"
@@ -25,7 +27,6 @@
 #include "tilefinch/resource_integrity.h"
 #include "tilefinch/site_identity.h"
 #include "tilefinch/site_adapter.h"
-#include "tilefinch/youtube_lite.h"
 #include "tilefinch/url.h"
 #include "tilefinch/web_crypto.h"
 #include "tilefinch/work_vector.h"
@@ -132,12 +133,16 @@ static bool navigation_deferred_target_live(
 
 void navigation_destroy(NavigationSession *session)
 {
-    if (session == NULL) return;
+    if (!session) return;
+    Budget *budget = session->budget;
+    navigation_destroy_managed(session);
+    /* Direct owners have no outer worker coordinator. */
+    (void) images_decode_worker_shutdown(budget);
+}
+
+void navigation_destroy_managed(NavigationSession *session)
+{
     page_destroy(session);
-    /* Direct NavigationSession owners do not pass through BrowserEngine's
-       teardown coordinator. Reap the process-wide JPEG slot here as well so
-       its retained body and arena cannot outlive this session's Budget. */
-    (void) images_decode_worker_shutdown(session->budget);
     navigation_compiled_stylesheet_cache_discard(session);
     if (session->budget != NULL) {
         for (size_t i = 0; i < session->history_count; i++) {

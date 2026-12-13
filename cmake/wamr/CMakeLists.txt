@@ -4,8 +4,23 @@ if(NOT TILEFINCH_WAMR_SOURCE_DIR)
     message(FATAL_ERROR "TILEFINCH_WAMR_SOURCE_DIR is required")
 endif()
 
-string(TOLOWER "${CMAKE_HOST_SYSTEM_NAME}" WAMR_BUILD_PLATFORM)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+string(TOLOWER "${CMAKE_SYSTEM_NAME}" WAMR_BUILD_PLATFORM)
+if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^([Aa][Rr][Mm]|aarch64)")
+    # The native-call trampoline must use the compiler's calling convention,
+    # not the build machine's ISA or just the target's pointer width.
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+        #ifndef __ARM_PCS_VFP
+        #error not hard-float
+        #endif
+        int main(void) { return 0; }
+    " TILEFINCH_ARM_HARD_FLOAT)
+    if(TILEFINCH_ARM_HARD_FLOAT)
+        set(WAMR_BUILD_TARGET "ARM_VFP")
+    else()
+        set(WAMR_BUILD_TARGET "ARM")
+    endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     set(WAMR_BUILD_TARGET "AARCH64")
 elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(WAMR_BUILD_TARGET "X86_64")

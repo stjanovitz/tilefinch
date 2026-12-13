@@ -9,6 +9,8 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_internal.h"
+#include "../../embed/view_internal.h"
+#include "tilefinch/app_provider.h"
 
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/psp_input_page_media.h"
@@ -629,14 +631,17 @@ probe_finished: ;
 }
 
 void psp_input_script_observe_page(
-    const PspEngineViews *views, const BrowserEngine *engine)
+    const PspEngineViews *views, TilefinchView *page_view)
 {
-    const NavigationSession *navigation = views == NULL ? NULL : views->navigation;
-    if (navigation && engine && views->controller
+    BrowserEngine *engine = tilefinch_view_engine(page_view);
+    BrowserFrontendSnapshot snapshot = {0};
+    if (views) (void)browser_engine_frontend_snapshot(engine, &snapshot);
+    const NavigationSession *navigation = snapshot.navigation;
+    if (navigation && engine && snapshot.controller
         && psp_input_script_awaiting_condition(&psp_input_script)
         && psp_input_script_until_directive("@watch-play-ready")
         && !browser_engine_navigation_pending(engine)) {
-        lxb_dom_node_t *focused = controller_focused_node(views->controller);
+        lxb_dom_node_t *focused = controller_focused_node(snapshot.controller);
         size_t length = 0;
         const char *role = focused ? document_attribute(focused, "class", &length) : NULL;
         if (role && length == sizeof("watch-target") - 1u
@@ -661,10 +666,10 @@ void psp_input_script_observe_page(
     if (navigation != NULL) psp_input_script_test_until(navigation);
     const char *mark = psp_input_script_mark(&psp_input_script);
     /* A mark closes the last focus move's settled-frame record. */
-    if (mark != NULL) psp_focus_frame_settle(engine);
+    if (mark != NULL) psp_focus_frame_settle(page_view);
     if (mark == NULL || navigation == NULL) return;
     const NavigationPage *page = &navigation->page;
-    const BrowserController *controller = views->controller;
+    const BrowserController *controller = snapshot.controller;
     printf("tilefinch-input-provider: mark=%s feed=%d account=%d like=%d\n",
         mark, (int) browser_engine_youtube_feed_state(engine),
         (int) browser_engine_youtube_account_state(engine),
@@ -1558,11 +1563,11 @@ void psp_input_script_summary(void)
     }
 }
 
-void psp_input_script_page_actions(BrowserEngine *engine)
+void psp_input_script_page_actions(TilefinchView *page_view)
 {
     if (psp_input_script_page_action(&psp_input_script)
         != PSP_INPUT_SCRIPT_PAGE_ACTION_FOCUS_MEDIA) return;
-    BrowserPageMediaTarget target = psp_input_focus_page_media(engine);
+    TilefinchMediaFocusTarget target = tilefinch_media_focus(tilefinch_view_media_access(page_view));
     printf("tilefinch-input-script: step=%u action=focus-page-media "
            "target=%s\n", (unsigned) psp_input_script.step,
            psp_input_page_media_target_name(target));

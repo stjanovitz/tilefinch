@@ -1,4 +1,6 @@
 #include "tilefinch/psp_raster_fixture.h"
+#include "tilefinch/display_device.h"
+#include "tilefinch/page_services.h"
 #include "tilefinch/platform.h"
 
 #include <stdarg.h>
@@ -165,45 +167,45 @@ static unsigned rgb565_weight(uint16_t pixel)
 }
 
 static bool raster_fixture_analyze(
-    BrowserEngine *engine, PspRasterFixtureReport *report,
+    TilefinchView *view, PspRasterFixtureReport *report,
     char *error, size_t error_size)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    if (engine == NULL || report == NULL) {
+    if (view == NULL || report == NULL) {
         raster_error(error, error_size, "raster fixture request invalid");
         return false;
     }
     memset(report, 0, sizeof(*report));
-    BrowserFrameView frame = {0};
-    if (!browser_engine_frame_view(engine, &frame)
-        || frame.pixels == NULL || frame.width != 480 || frame.height != 272
-        || frame.stride < frame.width) {
+    TilefinchDisplayBuffer surface = {0};
+    if (!tilefinch_view_surface(view, &surface)
+        || surface.frame == NULL || surface.width != 480 || surface.height != 272
+        || surface.stride < surface.width || surface.frame_pixels / (size_t)surface.stride < 272) {
         raster_error(
             error, error_size, "raster fixture geometry invalid %dx%d/%d",
-            frame.width, frame.height, frame.stride);
+            surface.width, surface.height, surface.stride);
         return false;
     }
 
     uint64_t hash = UINT64_C(1469598103934665603);
-    for (int y = 0; y < frame.height; y++) {
-        const uint16_t *row = frame.pixels + (size_t) y * frame.stride;
-        for (int x = 0; x < frame.width; x++) {
+    for (int y = 0; y < surface.height; y++) {
+        const uint16_t *row = surface.frame + (size_t) y * surface.stride;
+        for (int x = 0; x < surface.width; x++) {
             hash ^= row[x];
             hash *= UINT64_C(1099511628211);
         }
     }
     report->frame_hash = hash;
-    uint16_t background = frame.pixels[(size_t) 250 * frame.stride + 470u];
-    uint16_t rounded = frame.pixels[(size_t) 26 * frame.stride + 92u];
-    uint16_t alpha = frame.pixels[(size_t) 26 * frame.stride + 160u];
-    uint16_t stroke = frame.pixels[(size_t) 7 * frame.stride + 228u];
+    uint16_t background = surface.frame[(size_t) 250 * surface.stride + 470u];
+    uint16_t rounded = surface.frame[(size_t) 26 * surface.stride + 92u];
+    uint16_t alpha = surface.frame[(size_t) 26 * surface.stride + 160u];
+    uint16_t stroke = surface.frame[(size_t) 7 * surface.stride + 228u];
     if (rounded == background || alpha == background || alpha == rounded
         || stroke == background || stroke == rounded) {
-        raster_error(error, error_size, "sentinel surface colors collapsed");
+        raster_error(error, error_size, "sentinel frame colors collapsed");
         return false;
     }
     for (int y = 6; y < 46; y++) {
-        const uint16_t *row = frame.pixels + (size_t) y * frame.stride;
+        const uint16_t *row = surface.frame + (size_t) y * surface.stride;
         for (int x = 64; x < 120; x++) {
             if (row[x] == rounded) report->rounded_interior_pixels++;
             else if (row[x] != background) report->rounded_edge_pixels++;
@@ -223,7 +225,7 @@ static bool raster_fixture_analyze(
     for (int y = 0; y < 42; y++) {
         uint64_t weighted_x = 0;
         uint64_t coverage = 0;
-        const uint16_t *row = frame.pixels + (size_t) y * frame.stride;
+        const uint16_t *row = surface.frame + (size_t) y * surface.stride;
         unsigned background_weight = rgb565_weight(background);
         for (int x = 0; x < 40; x++) {
             unsigned weight = rgb565_weight(row[x]);
@@ -249,7 +251,7 @@ static bool raster_fixture_analyze(
     }
 
     for (int y = 55; y < 94; y++) {
-        const uint16_t *row = frame.pixels + (size_t) y * frame.stride;
+        const uint16_t *row = surface.frame + (size_t) y * surface.stride;
         for (int x = 0; x < 180; x++) {
             uint16_t pixel = row[x];
             if (pixel != background) report->fallback_ink_pixels++;
@@ -285,35 +287,33 @@ static bool raster_fixture_analyze(
 }
 
 bool psp_raster_fixture_run(
-    BrowserEngine *engine, PspRasterFixtureReport *report,
+    TilefinchView *view, PspRasterFixtureReport *report,
     char *error, size_t error_size)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    if (engine == NULL || report == NULL
-        || !browser_engine_commit_html(
-            engine, "https://tilefinch.local/raster-fixture",
-            raster_fixture_html, sizeof(raster_fixture_html) - 1u, false)
-        || !browser_engine_refresh_shell(engine)
-        || !browser_engine_render_frame(engine, NULL)) {
+    if (view == NULL || report == NULL
+        || !tilefinch_view_commit_local_html(
+            view, "https://tilefinch.local/raster-fixture",
+            raster_fixture_html, sizeof(raster_fixture_html) - 1u, false, false)
+        || !tilefinch_view_refresh_page(view, true)) {
         raster_error(
             error, error_size, "raster fixture render failed: %s",
-            engine == NULL ? "invalid engine" : browser_engine_last_error(engine));
+            tilefinch_view_error(view));
         return false;
     }
-    return raster_fixture_analyze(engine, report, error, error_size);
+    return raster_fixture_analyze(view, report, error, error_size);
 }
 
 bool psp_raster_fixture_rerender(
-    BrowserEngine *engine, PspRasterFixtureReport *report,
+    TilefinchView *view, PspRasterFixtureReport *report,
     char *error, size_t error_size)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    if (engine == NULL || report == NULL
-        || !browser_engine_render_frame(engine, NULL)) {
+    if (view == NULL || report == NULL || !tilefinch_view_render_initial(view)) {
         raster_error(
             error, error_size, "raster fixture rerender failed: %s",
-            engine == NULL ? "invalid engine" : browser_engine_last_error(engine));
+            tilefinch_view_error(view));
         return false;
     }
-    return raster_fixture_analyze(engine, report, error, error_size);
+    return raster_fixture_analyze(view, report, error, error_size);
 }

@@ -161,6 +161,62 @@ static int test_media_room_reclaims_page_memory(void)
     return 0;
 }
 
+/* Reuse one output deliberately: selecting a fresh preset must not
+   inherit the previous device's canvas, cache, font or script allowances. */
+static int test_device_defaults(void)
+{
+    enum { KIB = 1024 };
+    BrowserConfig c;
+    char error[128];
+    CHECK(browser_config_init_desktop(&c, 16u * MIB)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.tile_capacity == 40 && c.device.navigation_viewport_width == 800
+          && c.device.framebuffer_height == 480 && !c.non_page_memory_reserve
+          && c.fonts.maximum_total_bytes == 3u * MIB
+          && c.javascript.maximum_file_bytes == 512u * KIB
+          && c.resources.maximum_font_file_bytes == 128u * KIB);
+    CHECK(browser_config_init_desktop(&c, 32u * MIB)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.canvas_2d.maximum_surface_bytes == 800u * 480u * 4u
+          && c.canvas_2d.maximum_publication_bytes == 4u * MIB
+          && c.resources.maximum_font_file_bytes == 256u * KIB
+          && c.javascript.maximum_file_bytes == 4u * MIB
+          && c.javascript.maximum_scripts == 48 && c.javascript.heap_limit == 4u * MIB
+          && !c.maximum_detached_image_bytes);
+    CHECK(browser_config_init_desktop(&c, 33u * MIB)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.javascript.heap_limit == 8u * MIB && c.javascript.maximum_scripts == 128
+          && c.javascript.maximum_total_bytes == 16u * MIB
+          && c.maximum_detached_image_bytes == 12u * MIB);
+    CHECK(browser_config_init_psp(&c, BROWSER_PSP_MEMORY_STRICT)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.memory_limit == 16u * MIB && c.tile_capacity == 24
+          && c.javascript.maximum_file_bytes == 256u * KIB
+          && c.module_bytecode_cache_limit == BROWSER_MODULE_BYTECODE_CACHE_STRICT_BYTES);
+    CHECK(browser_config_init_psp(&c, BROWSER_PSP_MEMORY_REALISTIC)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.memory_limit == 32u * MIB && c.non_page_memory_reserve == 8u * MIB
+          && c.javascript.heap_limit == 5u * MIB && c.javascript.maximum_scripts == 256
+          && c.canvas_2d.maximum_width == 480 && !c.maximum_detached_image_bytes
+          && c.fonts.maximum_total_bytes == 1536u * KIB
+          && c.module_bytecode_cache_limit == BROWSER_MODULE_BYTECODE_CACHE_BYTES);
+    CHECK(browser_config_init_embedded(&c, 129, 130, 16u * MIB, false)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.tile_capacity == 8 && c.device.maximum_tile_capacity == 8
+          && !c.javascript.enabled && !c.javascript.document_scripts_enabled
+          && c.resources.enabled && c.resources.maximum_font_file_bytes == 128u * KIB);
+    CHECK(browser_config_init_embedded(&c, 1920, 1080, 512u * MIB, true)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.tile_capacity == 165 && c.javascript.heap_limit == 4u * MIB);
+    CHECK(!browser_config_init_desktop(&c, 16u * MIB - 1)
+          && !browser_config_init_embedded(&c, 1, 1, 512u * MIB + 1, false)
+          && !browser_config_init_embedded(&c, 1921, 1, 32u * MIB, true)
+          && !browser_config_init_embedded(&c, 1, 0, 32u * MIB, true)
+          && !browser_config_init_psp(&c, (BrowserPspMemoryProfile) 99)
+          && c.tile_capacity == 165);
+    return 0;
+}
+
 static int test_engine_lifecycle(void)
 {
     BrowserDeviceProfile profile;
@@ -767,6 +823,40 @@ static int test_engine_lifecycle(void)
     return 0;
 }
 
+static int test_page_webvtt(void)
+{
+    static const unsigned char text[] =
+        "\xef\xbb\xbfWEBVTT captions\r\n\r\n"
+        "NOTE ignored\r\n00:00.000 --> 00:01.000\r\nHidden\r\n\r\n"
+        "a\r\n00:01.000  -->\t00:02.000 align:start\r\n"
+        "<v Alex>Hello &amp; welcome</v>\r\n\r\n"
+        "00:02.500 --> 00:04.000\r\nNext&nbsp;line &lrm;A&rlm; &lt;B&gt; &amp;lt;";
+    Budget budget;
+    budget_init(&budget, 256u * 1024u);
+    WebVttBuilder *builder = webvtt_builder_create(&budget, 0);
+    CHECK(builder != NULL);
+    for (size_t i = 0; i < sizeof(text) - 1u; i++)
+        CHECK(webvtt_builder_feed(builder, &text[i], 1u));
+    WebVttDocument *doc = webvtt_builder_finish(builder);
+    size_t cursor = 0;
+    CHECK(webvtt_cue_count(doc) == 2u
+          && !webvtt_text_at(doc, 500000u, &cursor));
+    const char *first = webvtt_text_at(doc, 1000000u, &cursor);
+    CHECK(first && !strcmp(first, "Hello & welcome")
+          && !webvtt_text_at(doc, 2000000u, &cursor));
+    const char *second = webvtt_text_at(doc, 2500000u, &cursor);
+    CHECK(second && !strcmp(second, "Next\xc2\xa0line \xe2\x80\x8e" "A\xe2\x80\x8f <B> &lt;")
+          && !webvtt_text_at(doc, 4000000u, &cursor)
+          && webvtt_text_at(doc, 1100000u, &cursor) == first);
+    webvtt_destroy(doc);
+    builder = webvtt_builder_create(&budget, 0);
+    CHECK(builder && !webvtt_builder_feed(
+              builder, (const unsigned char *) "WEBVTTOOPS\n", 11u));
+    webvtt_builder_destroy(builder);
+    CHECK(!budget.current);
+    return 0;
+}
+
 static int test_page_video_activation(void)
 {
     BrowserDeviceProfile profile;
@@ -786,7 +876,11 @@ static int test_page_video_activation(void)
         "<video controls crossorigin=use-credentials width=320 height=180>"
         "<source src=hidden.mp4 type=video/mp4 media='not all'>"
         "<source src=skip.webm type=video/webm>"
-        "<source src=movie.mp4 type='video/mp4; codecs=avc1'></video>";
+        "<source src=movie.mp4 type='video/mp4; codecs=avc1'>"
+        "<track src=https://text.test/sub.vtt srclang=en default>"
+        "<track src=2.vtt><track src=3.vtt><track src=4.vtt>"
+        "<track src=5.vtt><track src=6.vtt><track src=7.vtt>"
+        "</video>";
     ControllerAction action = {0};
     CHECK(engine != NULL
           && browser_engine_commit_html(
@@ -804,8 +898,22 @@ static int test_page_video_activation(void)
              accidentally reinterpret a media action as navigation. */
           && browser_engine_execute_action(engine, &action, 1024, 1000)
           && strcmp(navigation_current(browser_engine_navigation(engine))->url,
-                    "https://media.test/path/page.html") == 0
-          && browser_engine_shutdown(engine));
+                    "https://media.test/path/page.html") == 0);
+    PageCaptions *tracks = page_captions_collect(engine, action.media_node_handle);
+    CHECK(tracks);
+    MediaCaptionSelection selection = {0};
+    char selected_id[MEDIA_TRACK_ID_CAPACITY];
+    page_captions_publish(tracks, &selection, selected_id);
+    CHECK(selection.count == MEDIA_TRACK_LIMIT
+          && selection.selected == 0
+          && !strcmp(selection.url, "https://text.test/sub.vtt"));
+    page_captions_destroy(tracks);
+    TilefinchContentSecurityPolicy *policy =
+        &browser_engine_navigation(engine)->page.document.content_security_policy;
+    static const char no_media[] = "media-src 'none'";
+    CHECK(tilefinch_csp_add_meta_policy(policy, no_media, sizeof(no_media)-1u)
+          && !page_captions_collect(engine, action.media_node_handle));
+    CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;
 }
@@ -1380,6 +1488,115 @@ static bool json_media_activate(
     "{\"format\":\"mp4\",\"quality\":240," \
     "\"videoUrl\":\"https://cdn.test/v/c.mp4\"}]"
 
+/* Two scriptless videos sharing a source, but not a track list. */
+static int test_page_track_playback(void)
+{
+    const char *url = "https://media.test/page.html";
+    static const JsonMediaRecord records[] = {
+        {"https://media.test/captions/en.vtt", "text/vtt",
+         "WEBVTT\n\n00:00.000 --> 00:02.000\nFirst cue\n\n", NULL},
+        {"https://media.test/captions/fr.vtt", "text/html",
+         "An HTML error page\n\n00:00.000 --> 00:02.000\nNot a cue\n", NULL}
+    };
+    char directory[128] = {0}, error[256] = {0};
+    CHECK(write_json_media_replay(directory, records, 2u)
+          && fetch_trace_replay_begin_response_keyed(directory, error, sizeof(error)));
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.session_cache_limit = 256u * 1024u;
+    config.tile_capacity = 2;
+    config.javascript.enabled = false;
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] =
+        "<!doctype html><base href=/captions/><body>"
+        "<video controls src=/clip.mp4>"
+        "<track src=metadata.vtt kind=metadata>"
+        "<track src=//other.test/not-admitted.vtt>"
+        "<track src=fr.vtt srclang=fr>"
+        "<track kind=CAPTIONS label='English CC' src=en.vtt default>"
+        "</video><video controls src=/clip.mp4>"
+        "<track kind=subtitles src=another.vtt label=Other></video>";
+    ControllerAction action;
+    CHECK(engine && browser_engine_commit_html(engine, url, page, sizeof(page)-1u, true)
+          && browser_engine_focus_move(engine, true)
+          && browser_engine_activate(engine, &action)
+          && action.type == CONTROLLER_ACTION_MEDIA && !action.media_node_handle);
+    PageCaptions *tracks = page_captions_collect(engine, action.media_node_handle);
+    CHECK(tracks);
+    Budget *budget = browser_engine_budget(engine);
+    MediaCaptionSelection selection = {0};
+    char selected_id[MEDIA_TRACK_ID_CAPACITY];
+    page_captions_publish(tracks, &selection, selected_id);
+    CHECK(selection.count == 2 && selection.selected == 1
+          && !strcmp(selection.url, records[0].url)
+          && !strcmp(selection.tracks[0].language, "fr")
+          && !strcmp(selection.tracks[1].label, "English CC")
+          && !strcmp(selection.tracks[1].id, selected_id));
+    CHECK(browser_engine_focus_move(engine, true)
+          && browser_engine_activate(engine, &action));
+    PageCaptions *other = page_captions_collect(engine, action.media_node_handle);
+    CHECK(other && !page_captions_match(tracks, other));
+    page_captions_publish(other, &selection, selected_id);
+    CHECK(selection.count == 1 && selection.selected == -1
+          && !selection.url[0] && !selected_id[0]
+          && !strcmp(selection.tracks[0].label, "Other"));
+    page_captions_destroy(other);
+    budget_inject_failure_after(budget, 0);
+    CHECK(!page_captions_collect(engine, 0));
+    budget_clear_failure_injection(budget);
+    BrowserSession *session = browser_engine_session(engine);
+    CHECK(!page_captions_select(tracks, 2) && page_captions_select(tracks, -1));
+    page_captions_publish(tracks, &selection, selected_id);
+    CHECK(!selection.url[0] && !selected_id[0]);
+    CHECK(page_captions_select(tracks, 1));
+    page_captions_publish(tracks, &selection, selected_id);
+    CHECK(selection.selected == 1 && selected_id[0] && selection.url[0]);
+    page_captions_publish(NULL, &selection, selected_id);
+    CHECK(!selection.count && selection.selected == -1
+          && !selection.url[0] && !selected_id[0]);
+    /* Abort a pending request, fail parsing another, then retry successfully.
+       Only scheduler-accepted bytes can be published. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        WebVttBuilder *builder = webvtt_builder_create(budget, 0);
+        CHECK(builder && page_captions_select(tracks, attempt == 1 ? 0 : 1));
+        budget_inject_failure_after(budget, 0);
+        CHECK(!page_captions_start(tracks, session, url, NULL, builder));
+        budget_clear_failure_injection(budget);
+        CHECK(page_captions_start(tracks, session, url, NULL, builder));
+        if (!attempt) {
+            page_captions_cancel(tracks);
+            webvtt_builder_destroy(builder);
+            continue;
+        }
+        bool complete = false, ok = false;
+        size_t received = 0;
+        for (unsigned pump = 0; pump < 64 && !complete; pump++) {
+            size_t previous = received;
+            complete = page_captions_pump(tracks, 8u, &received, &ok);
+            CHECK(received >= previous && received - previous <= 8u);
+        }
+        CHECK(complete && ok == (attempt == 2));
+        if (!ok) {
+            webvtt_builder_destroy(builder);
+            continue;
+        }
+        WebVttDocument *doc = webvtt_builder_finish(builder);
+        size_t cursor = 0;
+        const char *cue = webvtt_text_at(doc, 0, &cursor);
+        CHECK(cue && !strcmp(cue, "First cue"));
+        webvtt_destroy(doc);
+    }
+    page_captions_destroy(tracks);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    fetch_trace_end();
+    remove_json_media_replay(directory, 2);
+    return 0;
+}
+
 /* Many players fetch their rendition list as JSON from their own origin:
    the page names only the endpoint. Activation reads the rendition lists
    the page's own scripts fetched (never fetching anything itself), with
@@ -1811,9 +2028,12 @@ static int test_embed_hop_draft_stay_keeps_scripts(void)
           && !browser_engine_embed_hop_active(engine)
           && browser_engine_current_entry(engine, url, sizeof(url), NULL)
           && strcmp(url, "https://news.test/watch/1/") == 0);
+    CHECK(!browser_engine_begin_navigation_action(engine, &action, 4u * MIB, 20000)
+          && browser_engine_navigation_failure_code(engine) == TILEFINCH_DIAGNOSTIC_CANCELLED
+          && !browser_engine_navigation_pending(engine) && choice.asks == 2);
     choice.leave = true;
     CHECK(browser_engine_execute_action(engine, &action, 4u * MIB, 20000)
-          && choice.asks == 2 && browser_engine_embed_hop_active(engine)
+          && choice.asks == 3 && browser_engine_embed_hop_active(engine)
           && browser_engine_current_entry(engine, url, sizeof(url), NULL)
           && strcmp(url, "https://player.test/embed/abc123") == 0);
     tilefinch_platform_set_services(NULL);
@@ -8805,8 +9025,8 @@ static int test_post_mutation_document_refresh_refusal_retires_shell(void)
 static int test_idle_step_order(void)
 {
     static const char *const expected[] = {
-        "youtube-signin-recovery", "youtube-pumps", "web-font-memory",
-        "startup-deferral", "layout-completion", "optional-fonts",
+        "provider-recovery", "provider-pump", "web-font-memory",
+        "startup-deferral", "layout-completion",
         "background-resources", "video-preview", "layout-damage",
         "image-retarget", "autofocus", "tiles", "script-cache"
     };

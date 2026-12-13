@@ -650,7 +650,7 @@ static bool fetch_replay_lane_take_chunk(uint64_t request_id,
         || capacity == 0 || !operation->streaming || !operation->success
         || operation->delivered == operation->length) return false;
     /* Like a worker slot, the body does not wait for a header take: the
-       YouTube resolver streams a player response without reading its
+       video resolver streams a player response without reading its
        headers. */
     size_t take = operation->length - operation->delivered;
     if (take > operation->publication_bytes)

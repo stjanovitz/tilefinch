@@ -14,25 +14,9 @@
 #define CONTENT_BLOCKER_COSMETIC_CSS_LIMIT 1024u
 #define CONTENT_BLOCKER_COOKIE_CSS_LIMIT 2048u
 
-typedef enum {
-    CONTENT_BLOCKER_OFF = 0,
-    CONTENT_BLOCKER_BASIC,
-    CONTENT_BLOCKER_CUSTOM
-} ContentBlockerMode;
+#include "tilefinch/preference_types.h"
 
 typedef struct ContentBlocker ContentBlocker;
-
-typedef struct {
-    ContentBlockerMode mode;
-    size_t rule_count;
-    size_t allow_rule_count;
-    size_t ignored_rule_count;
-    size_t allowed_site_count;
-    size_t requests_considered;
-    size_t requests_blocked;
-    size_t retained_bytes;
-    bool truncated;
-} ContentBlockerMetrics;
 
 ContentBlocker *content_blocker_create(Budget *budget);
 void content_blocker_destroy(ContentBlocker *blocker);

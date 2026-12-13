@@ -5,7 +5,7 @@
  * decision can grow host coverage without the resolution's PSP-only
  * cooperate and text-entry machinery.
  */
-#include "psp_app_internal.h"
+#include "psp_app_validation.h"
 #include "tilefinch/media_failure_message.h"
 
 /* Resolves the press. Returns false when it was consumed without an
@@ -15,61 +15,47 @@ bool psp_app_activate_page(
     PspApp *app, PspAppFrameState *frame, bool enter_only,
     const uint16_t *engine_frame, PspPageActivation *activation)
 {
-    BrowserEngine *engine = app->browser->engine;
-    ControllerAction *action = &activation->action;
+    TilefinchAction *action = &activation->action;
     action->form_not_sent = false;
     action->page_scripts_stopped = false;
     bool activated = false;
-    bool preview = browser_engine_navigation_pending(engine);
+    bool preview = tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING);
     if (preview) {
         if (enter_only) return false;
         /* X on the loading page: a web link leaves it at once; a
            control or a same-page link acts once it has loaded. */
-        BrowserPreviewActivation outcome =
-            browser_engine_provisional_activate(
-                engine, frame->preview_pointer,
+        TilefinchPreviewAction outcome =
+            tilefinch_view_activate_preview(
+                app->browser->view, frame->preview_pointer,
                 frame->preview_pointer_x, frame->preview_pointer_y,
                 action);
-        if (outcome == BROWSER_PREVIEW_ACTIVATION_DEFERRED) {
+        if (outcome == TILEFINCH_PREVIEW_DEFERRED) {
             psp_ui_show_status(&app->process->presentation.ui,
                                "OPENS WHEN THE PAGE LOADS", 120);
             return false;
         }
-        if (outcome != BROWSER_PREVIEW_ACTIVATION_NAVIGATE) return false;
-        browser_engine_cancel_navigation(
-            engine, "superseded by a link on the loading page");
+        if (outcome != TILEFINCH_PREVIEW_NAVIGATE) return false;
+        (void)tilefinch_view_stop_navigation(
+            app->browser->view, "superseded by a link on the loading page");
         psp_navigation_cooperate_end("preview-link");
-        (void) psp_engine_views_refresh(app->views, engine);
+        (void) psp_engine_views_refresh(app->views, app->browser->view);
         activated = true;
     }
     size_t activations_before = 0;
     if (!preview) {
-        if (app->views->controller == NULL) {
+        TilefinchPressResult press = tilefinch_view_prepare_press(app->browser->view);
+        if (press == TILEFINCH_PRESS_UNAVAILABLE) {
             psp_ui_show_status(&app->process->presentation.ui, "PAGE CONTROLS UNAVAILABLE",
                                180);
             return false;
         }
-        if (app->views->controller->focus_kind == CONTROLLER_FOCUS_NONE) {
-            /* A provider result authors autofocus on its primary Play
-               surface. Optional thumbnail/font relayout can briefly
-               leave the controller without a resolved region even
-               though that DOM target is still live. Restore that exact
-               target and spend this same Cross press on activation;
-               only pages without authored autofocus retain the ordinary
-               focus-first, activate-second interaction. */
-            if (browser_engine_restore_autofocus(engine)) {
-                frame->page_dirty = true;
-            } else {
-                frame->page_dirty =
-                    browser_engine_focus_move(engine, true)
-                    || frame->page_dirty;
-                return false;
-            }
-        }
-        ControllerTextInputInfo text_info = {0};
-        bool focused_text =
-            browser_engine_text_input_info(engine, &text_info)
-            && text_info.editable;
+        if (press == TILEFINCH_PRESS_RESTORED || press == TILEFINCH_PRESS_FOCUSED)
+            frame->page_dirty = true;
+        if (press == TILEFINCH_PRESS_FOCUSED || press == TILEFINCH_PRESS_UNFOCUSED)
+            return false;
+        TilefinchField text_info;
+        bool focused_text = tilefinch_view_field(app->browser->view,
+                                                  TILEFINCH_FIELD_CURRENT, &text_info);
         if (enter_only && (!focused_text || text_info.multiline)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
@@ -79,34 +65,25 @@ bool psp_app_activate_page(
         bool submit_after_edit = false;
         if (focused_text && !enter_only) {
             if (frame->pointer_activation
-                && !browser_engine_pointer_commit_click(engine)) {
+                && !tilefinch_view_field(app->browser->view, TILEFINCH_FIELD_POINTER, NULL)) {
                 psp_ui_show_status(
                     &app->process->presentation.ui, "FIELD IS NO LONGER AVAILABLE", 120);
                 return false;
             }
-            (void) psp_engine_views_refresh(app->views, engine);
-            text_info = (ControllerTextInputInfo) {0};
-            if (!browser_engine_text_input_info(
-                    engine, &text_info)
-                || !text_info.editable) {
-                return false;
-            }
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
             if (psp_replace_focused_text(
-                    engine, engine_frame, &app->process->presentation.ui, &app->process->text_input,
+                    app->browser->view, engine_frame, &app->process->presentation.ui, &app->process->text_input,
                     false, &submit_after_edit)) {
                 frame->page_dirty = true;
-                (void) psp_engine_views_refresh(app->views, engine);
+                (void) psp_engine_views_refresh(app->views, app->browser->view);
             }
             app->interactive->previous_buttons = 0;
             if (!submit_after_edit) return false;
         }
-        activations_before = app->views->controller->activations;
-        size_t relayouts_before =
-            browser_engine_page_incremental_relayouts(engine);
+        TilefinchActivationStamp stamp = tilefinch_view_activation_stamp(app->browser->view);
+        activations_before = stamp.attempts;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         uint64_t activation_started_us = sceKernelGetSystemTimeWide();
-        size_t activation_relayouts =
-            browser_engine_page_incremental_relayouts(engine);
 #endif
         /* Author activation can synchronously relayout. Keep only the
            last completed framebuffer visible at owner-thread safe
@@ -118,7 +95,7 @@ bool psp_app_activate_page(
             psp_runtime_cooperate_begin(
                 &app->process->presentation.ui, engine_frame,
                 &app->interactive->toolbar_input);
-        activated = browser_engine_activate(engine, action);
+        activated = tilefinch_view_activate_action(app->browser->view, action);
         uint32_t activation_buttons = 0;
         if (activation_scope
             && psp_runtime_cooperate_end(&activation_buttons))
@@ -131,44 +108,11 @@ bool psp_app_activate_page(
            move (never two iterations in a row). */
         if (activated && frame->canvas_live
             && !frame->runtime_deferred
-            && browser_engine_page_incremental_relayouts(engine)
-                   != relayouts_before)
+            && tilefinch_view_activation_stamp(app->browser->view).relayouts != stamp.relayouts)
             frame->defer_runtime = true;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
-        BrowserValidationCounters activation_counters;
-        (void) browser_engine_validation_counters(
-            engine, &activation_counters);
-        printf("tilefinch-control-activation: ok=%u kind=%d elapsed=%lluus relayouts=%zu\n",
-               activated ? 1u : 0u, activated ? (int) action->type : -1,
-               (unsigned long long) (sceKernelGetSystemTimeWide() - activation_started_us),
-               activation_counters.incremental_relayouts - activation_relayouts);
-        if (activated && activation_counters.incremental_relayouts != activation_relayouts) {
-            const LayoutPerformance *cost = &activation_counters.layout_performance;
-            printf("tilefinch-control-layout: flow=%lluus styles=%lluus spatial=%lluus full=%zu fast=%zu\n",
-                   (unsigned long long) cost->flow_us,
-                   (unsigned long long) cost->style_resolve_us,
-                   (unsigned long long) cost->spatial_index_us,
-                   activation_counters.full_relayouts,
-                   activation_counters.fast_relayouts);
-            printf("tilefinch-control-layout-phases: total=%lluus root=%lluus compact=%lluus focus=%lluus paint=%lluus spatial=%lluus finalize=%lluus\n",
-                (unsigned long long) cost->total_us,
-                (unsigned long long) cost->root_style_us,
-                (unsigned long long) cost->compact_us,
-                (unsigned long long) cost->focus_index_us,
-                (unsigned long long) cost->paint_order_us,
-                (unsigned long long) cost->spatial_index_us,
-                (unsigned long long) cost->finalize_us);
-            if (cost->flow_phase_transitions != 0)
-                printf("tilefinch-control-flow: other=%lluus style=%lluus pseudo=%lluus intrinsic=%lluus margin=%lluus inline=%lluus cooperate=%lluus switches=%u\n",
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_OTHER],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_STYLE],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_PSEUDO],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_INTRINSIC],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_MARGIN],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_INLINE],
-                    (unsigned long long) cost->flow_phase_us[LAYOUT_FLOW_COOPERATE],
-                    (unsigned) cost->flow_phase_transitions);
-        }
+        psp_vprobe_activation(app->browser->view, activation_started_us,
+                              stamp.relayouts, activated, action);
 #endif
         /* The press can land on something that focuses a text field
            rather than on the field itself: a <label> laid over it
@@ -178,21 +122,17 @@ bool psp_app_activate_page(
            like it did nothing and only a second one typed. */
         if (activated && !focused_text && !enter_only
             && action->type == CONTROLLER_ACTION_CONTROL) {
-            (void) psp_engine_views_refresh(app->views, engine);
-            (void) browser_engine_adopt_script_focus(engine);
-            ControllerTextInputInfo focused_after = {0};
-            if (browser_engine_text_input_info(
-                    engine, &focused_after)
-                && focused_after.editable) {
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            if (tilefinch_view_field(app->browser->view, TILEFINCH_FIELD_SCRIPT, NULL)) {
                 /* No activation follows this keyboard, so it does not
                    submit (NULL: Done keeps "START ENTER"). */
                 if (psp_replace_focused_text(
-                        engine, engine_frame,
+                        app->browser->view, engine_frame,
                         &app->process->presentation.ui,
                         &app->process->text_input, false, NULL)) {
                     frame->page_dirty = true;
                     (void) psp_engine_views_refresh(
-                        app->views, engine);
+                        app->views, app->browser->view);
                 }
                 app->interactive->previous_buttons = 0;
                 return false;
@@ -215,17 +155,19 @@ bool psp_app_activate_page(
 __attribute__((noinline))
 void psp_app_route_controller_action(
     PspApp *app, PspAppFrameState *frame, const uint16_t *engine_frame,
-    ControllerAction *action)
+    TilefinchAction *action)
 {
-    BrowserEngine *engine = app->browser->engine;
-    BrowserProfile *profile = app->browser->profile;
-    BrowserTabs *tabs = app->browser->tabs;
-    bool navigates =
-        action->type == CONTROLLER_ACTION_NAVIGATE
-        || action->type
-             == CONTROLLER_ACTION_FORM_SUBMIT;
-    if (action->type == CONTROLLER_ACTION_MEDIA) {
-        if (action->media_kind == MEDIA_DISCOVERY_DRM) {
+    TilefinchSettings *profile = app->browser->profile;
+    TilefinchView *tabs = app->browser->view;
+    TilefinchActionInfo native = tilefinch_action_info(action);
+    bool navigates = native.navigates;
+    if (action->type == CONTROLLER_ACTION_NAVIGATE
+        && psp_app_view_screenshot(app, action->url)) {
+        frame->page_dirty = true;
+        return;
+    }
+    if (native.media) {
+        if (native.protected_media) {
             char notice[PSP_UI_STATUS_CAPACITY];
             snprintf(notice, sizeof(notice), "%s\n%s",
                      media_failure_headline(MEDIA_FAILURE_COPY_PROTECTED),
@@ -233,8 +175,7 @@ void psp_app_route_controller_action(
             psp_ui_show_status_ms(&app->process->presentation.ui, notice, 4500u);
             return;
         }
-        if (browser_session_captive_portal_active(
-                app->browser->session)) {
+        if (tilefinch_view_in_portal(app->browser->view)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 "MEDIA IS DISABLED DURING WI-FI SIGN-IN", 180);
@@ -253,9 +194,9 @@ void psp_app_route_controller_action(
                 "AUDIO HLS FORMAT COMING SOON", 180);
             return;
         }
-        char entry_url[NAVIGATION_URL_LIMIT];
-        uint64_t document_id = browser_engine_document_entry(
-            engine, entry_url, sizeof(entry_url));
+        char entry_url[TILEFINCH_URL_CAPACITY];
+        uint64_t document_id = tilefinch_view_document_entry(
+            app->browser->view, entry_url, sizeof(entry_url));
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
         if (!psp_action_network_ready(
                 app, "GET", action->url, engine_frame))
@@ -268,7 +209,7 @@ void psp_app_route_controller_action(
                       document_id,
                       action->media_node_handle, action->media_mode,
                       action->media_credentials,
-                      browser_engine_page_content_security_policy(engine),
+                      tilefinch_media_policy(app->browser->media.access),
                       true, false)
                 : psp_media_open_page_candidates(
                       &app->browser->media, action->url,
@@ -277,17 +218,16 @@ void psp_app_route_controller_action(
                       document_id,
                       action->media_node_handle, action->media_mode,
                       action->media_credentials,
-                      browser_engine_page_content_security_policy(engine)));
-        (void) browser_engine_update_media_state(
-            engine, action->media_node_handle,
+                      tilefinch_media_policy(app->browser->media.access)));
+        (void) tilefinch_media_publish(
+            app->browser->media.access, document_id, action->media_node_handle,
             opened ? SCRIPT_MEDIA_STATE_LOADING
                    : SCRIPT_MEDIA_STATE_ERROR,
             0.0, 0.0);
         if (opened) {
-            static BrowserHistoryEntryText page_entry;
-            (void) browser_engine_current_entry_text(
-                engine, &page_entry, NULL);
-            psp_media_set_page_media_label(
+            static TilefinchEntryText page_entry;
+            (void) tilefinch_view_entry_text(app->browser->view, &page_entry);
+            psp_media_set_page_metadata(
                 &app->browser->media, action->media_title,
                 page_entry.title);
         }
@@ -303,16 +243,15 @@ void psp_app_route_controller_action(
     }
     if (navigates && action->prefer_native_media
         && youtube_watch_url_supported(action->url)) {
-        if (browser_session_captive_portal_active(
-                app->browser->session)) {
+        if (tilefinch_view_in_portal(app->browser->view)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 "MEDIA IS DISABLED DURING WI-FI SIGN-IN", 180);
             return;
         }
-        char entry_url[NAVIGATION_URL_LIMIT];
-        uint64_t document_id = browser_engine_document_entry(
-            engine, entry_url, sizeof(entry_url));
+        char entry_url[TILEFINCH_URL_CAPACITY];
+        uint64_t document_id = tilefinch_view_document_entry(
+            app->browser->view, entry_url, sizeof(entry_url));
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
         if (!psp_action_network_ready(
                 app, "GET", action->url, engine_frame))
@@ -324,7 +263,7 @@ void psp_app_route_controller_action(
            them makes the resolver's first worker descriptor
            available immediately. */
         int youtube_quality = (int)
-            browser_profile_youtube_quality(profile);
+            tilefinch_settings_youtube_quality(profile);
         YoutubeResolveJob **prepared_resolver =
             document_id == 0 ? NULL
             : psp_youtube_preresolve_job_for_open(
@@ -353,18 +292,14 @@ void psp_app_route_controller_action(
                 &app->browser->youtube_preresolve);
         }
         if (opened) {
-            (void) browser_engine_hold_page_network(
-                engine, "provider video selected");
+            tilefinch_media_network(app->browser->media.access, "provider video selected");
             /* Reclaim only when the selected decoder cannot fit.
                Even then the loop presents the player before it
                spends one bounded reclaim phase per frame. */
             app->interactive->provider_handoff_reclaim_pump_us =
                 0;
-            browser_engine_prepare_optional_memory_reclaim(
-                engine,
-                psp_media_startup_headroom_bytes(
-                    &app->browser->media),
-                &app->interactive->provider_handoff_reclaim);
+            size_t target = psp_media_startup_headroom_bytes(&app->browser->media);
+            (void)tilefinch_view_prepare_reclaim(app->browser->view, target);
             /* Publish one complete native-player loading surface
                before resolver or decoder work may enter a
                cooperative scope. A prepared result can otherwise
@@ -379,12 +314,9 @@ void psp_app_route_controller_action(
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             printf("tilefinch-provider-handoff: phase=armed "
                    "pressure=%d free=%zu target=%zu\n",
-                   browser_engine_optional_memory_reclaim_pending(
-                       &app->interactive
-                            ->provider_handoff_reclaim) ? 1 : 0,
+                   tilefinch_view_reclaim_pending(app->browser->view) ? 1 : 0,
                    budget_remaining(app->browser->budget),
-                   app->interactive->provider_handoff_reclaim
-                       .target_remaining_bytes);
+                   target);
 #endif
             psp_ui_set_loading(
                 &app->process->presentation.ui, false, 0);
@@ -399,14 +331,14 @@ void psp_app_route_controller_action(
     if (navigates
         && psp_internal_action_url(
                action->url, "address")) {
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            engine, entry_buffer, sizeof(entry_buffer));
-        char destination[NAVIGATION_URL_LIMIT] = {0};
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
+        char destination[TILEFINCH_URL_CAPACITY] = {0};
         bool accepted = psp_request_omnibox(
             &app->process->text_input, engine_frame, &app->process->presentation.ui, profile,
             entry_url,
-            false, true,
+            false, true, QUICK_SEARCH_OFF,
             destination, sizeof(destination));
         app->interactive->previous_buttons = 0;
         if (!accepted) return;
@@ -438,9 +370,9 @@ void psp_app_route_controller_action(
     if (navigates
         && psp_internal_action_url(
                action->url, "retry")) {
-        char entry_buffer[NAVIGATION_URL_LIMIT];
-        const char *entry_url = psp_app_current_url(
-            engine, entry_buffer, sizeof(entry_buffer));
+        char entry_buffer[TILEFINCH_URL_CAPACITY];
+        const char *entry_url = tilefinch_view_current_url(
+            app->browser->view, entry_buffer, sizeof(entry_buffer));
         if (entry_url == NULL
             || entry_url[0] == '\0') {
             psp_ui_show_status(
@@ -462,10 +394,9 @@ void psp_app_route_controller_action(
         && psp_local_route_open(
                &action_route, PSP_ROUTE_ORIGIN_ACTIVATION)
             == PSP_LOCAL_OPEN_OFFLINE) {
-        BrowserHistoryEntryText source_entry;
+        TilefinchEntryText source_entry;
         const char *source_entry_url =
-            browser_engine_current_entry_text(
-                engine, &source_entry, NULL)
+            tilefinch_view_entry_text(app->browser->view, &source_entry)
             ? source_entry.url : NULL;
         bool youtube_save = strncmp(
                 action->url,
@@ -491,7 +422,7 @@ void psp_app_route_controller_action(
         PspOfflineRouteResult offline_result =
             trusted_source
             ? psp_offline_store_handle_url(
-                  &app->browser->offline_store, engine, profile,
+                  &app->browser->offline_store, profile,
                   action->url,
                   source_entry_url == NULL
                       ? NULL : source_entry.title,
@@ -510,32 +441,31 @@ void psp_app_route_controller_action(
         if (offline_result != PSP_OFFLINE_ROUTE_NONE) {
             app->process->presentation.ui.reader_mode = false;
             app->process->presentation.ui.basic_mode = false;
-            (void) psp_engine_views_refresh(app->views, engine);
-            psp_sync_ui(&app->process->presentation.ui, engine, profile);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            psp_sync_ui(&app->process->presentation.ui, app->browser->view, profile);
             if (offline_result == PSP_OFFLINE_ROUTE_ZIP_PREVIEW)
                 psp_ui_show_zip_install(&app->process->presentation.ui,
                     zip_install_preview(app->browser->offline_store.zip_install));
-            if (tabs != NULL)
-                (void) browser_tabs_capture_active(
-                    tabs, app->views->navigation);
+            if (tilefinch_view_tab_list(tabs).count)
+                (void) tilefinch_view_capture_tab(app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             frame->page_dirty = offline_result
                 != PSP_OFFLINE_ROUTE_ERROR || frame->page_dirty;
             return;
         }
     }
-    if (navigates && action->prefer_download) {
+    if (native.download) {
         psp_app_offer_file(app, frame, action->url,
                            "DOWNLOAD PREVIEW UNAVAILABLE");
         return;
     }
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
-    if (navigates && !psp_action_network_ready(
+    if (navigates && !action->feed_more && !psp_action_network_ready(
             app, action->method, action->url, engine_frame))
         return;
 #endif
     if (navigates) {
-        if (!psp_navigation_begin_javascript(engine, profile, action->url,
+        if (!tilefinch_view_begin_policy(app->browser->view, psp_app_basic_default(), action->url,
                                              action->method)) {
             psp_ui_show_status(
                 &app->process->presentation.ui,
@@ -544,19 +474,19 @@ void psp_app_route_controller_action(
         }
         bool reader_navigation =
             psp_reader_navigation_prepare(
-                engine, &app->process->presentation.ui, profile,
+                app->browser->view, &app->process->presentation.ui, profile,
                 &app->interactive->reader_navigation,
                 action->url);
         if (!reader_navigation) {
             psp_leave_reader_for_navigation(
-                engine, &app->process->presentation.ui, profile,
+                app->browser->view, &app->process->presentation.ui, profile,
                 action->url);
         }
         psp_ui_set_loading(&app->process->presentation.ui, true, -1);
         PspUiState *ui = &app->process->presentation.ui;
         char title[sizeof(ui->video_details.title)], channel[sizeof(ui->video_details.channel)];
         if (!reader_navigation && engine_frame && ui->screen == PSP_UI_SCREEN_PAGE
-            && browser_engine_youtube_details_summary(engine, action,
+            && tilefinch_view_video_summary(app->browser->view, action,
                 title, sizeof(title), channel, sizeof(channel))) {
             psp_ui_show_video_details(ui, title, channel);
             bool shown = psp_present_internal(engine_frame, ui, false);
@@ -572,54 +502,50 @@ void psp_app_route_controller_action(
         } else if (reader_navigation)
             psp_ui_show_status(&app->process->presentation.ui,
                                "LOADING READER PAGE", 300);
-        else
+        else if (!action->feed_more)
             psp_ui_show_loading_status(&app->process->presentation.ui,
-                                       BROWSER_NAVIGATION_PHASE_CONNECTING,
+                                       TILEFINCH_NAVIGATION_PHASE_CONNECTING,
                                        120);
         psp_navigation_cooperate_begin(
-            &app->process->presentation.ui, engine_frame, engine);
+            &app->process->presentation.ui, engine_frame, app->browser->view);
         psp_text_input_before_navigation(&app->process->text_input);
     }
-    unsigned before_draft = psp_draft_stays();
     bool action_ok = action->type
             == CONTROLLER_ACTION_NONE
-        || (navigates
-            ? psp_retry_navigation_action_after_reclaim(
-                  engine, action, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS)
-            : browser_engine_execute_action(
-                  engine, action, PSP_NAVIGATION_DOCUMENT_BYTES, PSP_NAVIGATION_TIMEOUT_MS));
+        || tilefinch_view_run_action(app->browser->view, action);
     if (action_ok) {
         if (navigates) {
             app->interactive->navigation_job_started_us =
                 (uint64_t) sceKernelGetSystemTimeWide();
         } else {
-            (void) psp_engine_views_refresh(app->views, engine);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
             frame->page_dirty = true;
         }
     } else {
-        bool stayed = psp_draft_stays() != before_draft;
+        bool stayed = navigates && tilefinch_view_load_outcome(app->browser->view).reason
+            == TILEFINCH_DIAGNOSTIC_CANCELLED;
         if (navigates) {
-            psp_navigation_abandon_javascript(engine, profile);
-            (void) psp_engine_views_refresh(app->views, engine);
-            char incumbent_buffer[NAVIGATION_URL_LIMIT];
-            const char *incumbent_url = psp_app_current_url(
-                engine, incumbent_buffer, sizeof(incumbent_buffer));
+            tilefinch_view_abandon_policy(app->browser->view, psp_app_basic_default());
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
+            char incumbent_buffer[TILEFINCH_URL_CAPACITY];
+            const char *incumbent_url = tilefinch_view_current_url(
+                app->browser->view, incumbent_buffer, sizeof(incumbent_buffer));
             psp_reader_navigation_finish(
-                engine, &app->process->presentation.ui, profile,
+                app->browser->view, &app->process->presentation.ui, profile,
                 &app->interactive->reader_navigation,
                 incumbent_url,
                 false);
-            (void) psp_engine_views_refresh(app->views, engine);
+            (void) psp_engine_views_refresh(app->views, app->browser->view);
             if (!stayed) {
                 (void) psp_write_failure_report(
                     "navigation-action-start",
-                    browser_engine_last_error(engine),
+                    tilefinch_view_error(app->browser->view),
                     action->url, 0, 0);
                 psp_report_job_failure(
                     "navigation-action-start",
                     "interactive-action-start-failed",
                     -1, 0,
-                    browser_engine_last_error(engine));
+                    tilefinch_view_error(app->browser->view));
             }
             psp_navigation_cooperate_end(
                 "interactive-action-start-failed");
@@ -627,7 +553,7 @@ void psp_app_route_controller_action(
                 &app->process->presentation.ui, false, 0);
         }
         psp_ui_show_status(
-            &app->process->presentation.ui, stayed ? "CANCELLED" : browser_engine_last_error(engine), 300);
+            &app->process->presentation.ui, stayed ? "CANCELLED" : tilefinch_view_error(app->browser->view), 300);
     }
 }
 
@@ -639,31 +565,22 @@ void psp_app_route_controller_action(
 __attribute__((noinline))
 void psp_app_embed_hop_tick(PspApp *app, PspAppFrameState *frame)
 {
-    BrowserEngine *engine = app->browser->engine;
-    ControllerAction action;
-    BrowserEmbedHopStatus status =
-        browser_engine_embed_hop_poll(engine, &action);
-    bool back = false;
-    if (status == BROWSER_EMBED_HOP_READY) {
-        psp_app_route_controller_action(
-            app, frame, app->views->frame, &action);
-    } else if (status == BROWSER_EMBED_HOP_TIMED_OUT) {
-        psp_ui_show_status(&app->process->presentation.ui,
-                           "NO PLAYABLE VIDEO FOUND", 240);
-        back = true;
-    } else if (status == BROWSER_EMBED_HOP_PLAYING
-               && !app->browser->media.ui.visible) {
-        back = browser_engine_embed_hop_take_return(engine);
-    } else if (status == BROWSER_EMBED_HOP_PLAYING
-               && app->browser->media.ui.failed
-               && browser_engine_embed_hop_take_unavailable(
-                      engine, app->browser->media.ui.status)) {
+    TilefinchAction action;
+    TilefinchEmbedTransition transition = tilefinch_view_embed_step(
+        app->browser->view, app->browser->media.ui.visible,
+        app->browser->media.ui.failed ? app->browser->media.ui.status : NULL, &action);
+    if (transition == TILEFINCH_EMBED_PLAY) {
+        psp_app_route_controller_action(app, frame, app->views->frame, &action);
+        return;
+    }
+    if (transition == TILEFINCH_EMBED_TIMEOUT) {
+        psp_ui_show_status(&app->process->presentation.ui, "NO PLAYABLE VIDEO FOUND", 240);
+    } else if (transition == TILEFINCH_EMBED_OFFLINE) {
         psp_media_close(&app->browser->media);
         psp_ui_show_status(&app->process->presentation.ui,
                            "STREAM OFFLINE OR NOT AVAILABLE", 240);
-        back = true;
     }
-    if (back) {
+    if (transition != TILEFINCH_EMBED_IDLE) {
         PspUiIntent intent = {.action = PSP_UI_ACTION_BACK};
         psp_app_dispatch_action(app, frame, &intent);
     }

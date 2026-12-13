@@ -1,4 +1,5 @@
 #include "tilefinch/media_worker_request.h"
+#include "tilefinch/media_access.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -37,13 +38,10 @@ static const FetchRequest *media_worker_page_request(
             ? TILEFINCH_DESTINATION_AUDIO : TILEFINCH_DESTINATION_MEDIA
     };
     FetchRequestValidationError validation_error;
-    BrowserSession *session = authority->session;
-    if (!fetch_prepare_page_request_context(
-            &context, authority->document_url,
+    if (!tilefinch_media_prepare(authority->access, &context,
             hop->referrer_policy[0] == '\0' ? NULL : hop->referrer_policy,
-            session, authority->content_security_policy,
-            session == NULL ? NULL : session->content_blocker,
-            transport, prepared, &validation_error)) return NULL;
+            authority->content_security_policy, transport, prepared,
+            &validation_error)) return NULL;
     return fetch_prepared_page_request(prepared);
 }
 

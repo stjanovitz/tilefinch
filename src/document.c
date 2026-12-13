@@ -1,4 +1,5 @@
 #include "tilefinch/document.h"
+#include "tilefinch/runtime_services.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -2106,7 +2107,7 @@ static void document_count_glyph_script(DocumentStats *stats,
     }
 }
 
-uint16_t document_text_glyph_scripts(const char *text, size_t length)
+uint16_t tilefinch_text_glyph_scripts(const char *text, size_t length)
 {
     uint16_t scripts = 0;
     unsigned base = 0;
@@ -4970,9 +4971,7 @@ bool document_control_value_snapshot(
     snapshot->default_value_known = state->default_value_known;
     snapshot->value_length = state->length;
     snapshot->value_capacity = state->value_capacity;
-    if (state->value != NULL && state->length != 0)
-        memcpy(snapshot->value, state->value, state->length);
-    snapshot->value[state->length] = '\0';
+    snapshot->retained_value = state->value;
     return true;
 }
 
@@ -4990,12 +4989,11 @@ bool document_control_value_transaction_set(
     if (snapshot->state_present) {
         if (state == NULL || state->magic != DOCUMENT_CONTROL_STATE_MAGIC
             || state->node != node
-            || (state->value != NULL) != snapshot->value_present
+            || state->value != snapshot->retained_value
             || state->length != snapshot->value_length
             || state->value_capacity != snapshot->value_capacity) {
             return false;
         }
-        snapshot->retained_value = state->value;
         state->value = NULL;
         state->length = 0;
         state->value_capacity = 0;
@@ -5011,7 +5009,6 @@ bool document_control_value_transaction_set(
             state->length = snapshot->value_length;
             state->value_capacity = snapshot->value_capacity;
         }
-        snapshot->retained_value = NULL;
         return false;
     }
     snapshot->transaction_active = true;
@@ -5054,8 +5051,7 @@ bool document_control_value_restore(
             || state->value_capacity != snapshot->value_capacity
             || state->default_value_known
                    != snapshot->default_value_known) return false;
-        return state->length == 0
-            || memcmp(state->value, snapshot->value, state->length) == 0;
+        return state->value == snapshot->retained_value;
     }
     if (!snapshot->state_present) {
         if (state == NULL) return false;

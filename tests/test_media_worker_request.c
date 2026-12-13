@@ -21,6 +21,7 @@
 #include "tilefinch/media_hls.h"
 #include "tilefinch/media_http.h"
 #include "tilefinch/media_worker_request.h"
+#include "../src/media_access_internal.h"
 #include "tilefinch/session.h"
 
 static int failures;
@@ -38,6 +39,7 @@ static int failures;
 typedef struct {
     Budget budget;
     BrowserSession session;
+    TilefinchMediaAccess access;
     FetchResult *headers;
     FetchPreparedPageRequest *prepared;
     FetchPreparedPageRequest *scratch;
@@ -47,6 +49,9 @@ static bool fixture_init(Fixture *fixture)
 {
     memset(fixture, 0, sizeof(*fixture));
     budget_init(&fixture->budget, 4u * 1024u * 1024u);
+    fixture->access = (TilefinchMediaAccess){
+        .budget = &fixture->budget, .session = &fixture->session
+    };
     if (!browser_session_init(
             &fixture->session, &fixture->budget, 128u * 1024u)) return false;
     fixture->headers = fetch_result_create(&fixture->budget);
@@ -85,7 +90,7 @@ static MediaWorkerAuthority page_authority(
     Fixture *fixture, const TilefinchContentSecurityPolicy *policy)
 {
     return (MediaWorkerAuthority) {
-        .session = &fixture->session,
+        .access = &fixture->access,
         .document_url = DOCUMENT,
         .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
         .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
@@ -385,7 +390,7 @@ static void test_provider_streams_keep_the_fixed_origin_rule(void)
     Fixture fixture;
     CHECK(fixture_init(&fixture));
     MediaWorkerAuthority authority = {
-        .session = &fixture.session,
+        .access = &fixture.access,
         .document_url = "https://provider.test/watch",
         .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
         .credentials = TILEFINCH_CREDENTIALS_INCLUDE
@@ -560,7 +565,7 @@ static void test_provider_first_hop_passes_through(void)
     Fixture fixture;
     CHECK(fixture_init(&fixture));
     MediaWorkerAuthority authority = {
-        .session = &fixture.session,
+        .access = &fixture.access,
         .document_url = "https://provider.test/watch",
         .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
         .credentials = TILEFINCH_CREDENTIALS_INCLUDE

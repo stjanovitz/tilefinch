@@ -3,6 +3,9 @@
  */
 #include "psp_app_internal.h"
 #include "tilefinch/pixel_math.h"
+#include "tilefinch/work_ledger.h"
+
+#include "psp_app_modal.inc"
 
 void psp_text_input_present(
     void *user, const uint16_t *frame, const PspUiState *ui)
@@ -66,30 +69,30 @@ void psp_text_input_modal_end(void *user, bool begun)
     psp_presentation_fence_release(true);
 }
 
-_Static_assert(PSP_UI_FIND_QUERY_LIMIT == BROWSER_FIND_QUERY_LIMIT,
+_Static_assert(PSP_UI_FIND_QUERY_LIMIT == TILEFINCH_FIND_QUERY_LIMIT,
                "PSP find UI and engine query limits must agree");
 
 void psp_find_view_update(PspUiFindView *view,
-                                 const BrowserFindSnapshot *snapshot)
+                                 const TilefinchFindResult *snapshot)
 {
     if (view == NULL || snapshot == NULL) return;
     /* A supervised Find bar draws this view from the callback thread. */
     bool held = psp_presentation_fence_acquire();
     memset(view, 0, sizeof(*view));
     snprintf(view->query, sizeof(view->query), "%s", snapshot->query);
-    view->match_count = snapshot->match_count;
+    view->match_count = snapshot->count;
     view->selected = snapshot->selected;
     view->truncated = snapshot->truncated;
     view->wrapped = snapshot->wrapped;
     psp_presentation_fence_release(held);
 }
 
-void psp_find_sync(BrowserEngine *engine, PspUiState *ui,
+void psp_find_sync(TilefinchView *owner, PspUiState *ui,
                           PspUiFindView *view)
 {
     if (ui == NULL || ui->screen != PSP_UI_SCREEN_FIND) return;
-    BrowserFindSnapshot snapshot = {0};
-    if (!browser_engine_find_snapshot(engine, &snapshot)) {
+    TilefinchFindResult snapshot = {0};
+    if (!tilefinch_view_find(owner, NULL, 0, &snapshot)) {
         psp_ui_clear_find(ui);
         return;
     }
@@ -101,7 +104,7 @@ void psp_find_sync(BrowserEngine *engine, PspUiState *ui,
 size_t psp_text_input_prepare_voice(void *user)
 {
     PspVoicePrepareContext *context = user;
-    BrowserEngine *engine = context == NULL ? NULL : context->engine;
+    TilefinchView *owner = context == NULL ? NULL : context->view;
     /* Closing the full-screen player normally retains a complete paused
        decoder for instant replay. Voice is the exceptional memory-pressure
        path: its fixed acoustic model needs that contiguous space more than a
@@ -113,13 +116,13 @@ size_t psp_text_input_prepare_voice(void *user)
        before APCTL/Inet teardown: desktop sockets tolerate the old ordering,
        but real firmware can otherwise leave the network libraries only
        partially terminated and the voice allocation still fragmented. */
-    size_t cancelled_network = browser_engine_cancel_network_work(
-        engine, "voice input memory reclaim");
+    size_t cancelled_network = tilefinch_view_cancel_network(
+        owner, "voice input memory reclaim");
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     fetch_preconnect_cancel("voice-memory-reclaim");
 #endif
     BrowserOptionalMemoryReclaim reclaim = {0};
-    if (!browser_engine_reclaim_optional_memory(engine, &reclaim)) return 0;
+    if (!context || !tilefinch_view_reclaim_now(context->view, &reclaim)) return 0;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     /*
      * PSP networking modules retain roughly 640 KiB in the same kernel/user
@@ -159,7 +162,7 @@ size_t psp_text_input_prepare_voice(void *user)
         reclaim.session_cache_bytes, reclaim.render_cache_bytes,
         media_reclaimed ? 1 : 0,
         cancelled_network,
-        budget_remaining(browser_engine_budget(engine)));
+        tilefinch_view_free_bytes(owner));
     return reclaim.total_bytes;
 }
 
@@ -253,6 +256,11 @@ const char *psp_ui_action_acknowledgement(PspUiAction action)
         case PSP_UI_ACTION_RELOAD: return "RELOAD RECEIVED - STARTING...";
         case PSP_UI_ACTION_TOGGLE_READER:
         case PSP_UI_ACTION_TOGGLE_BASIC:
+        case PSP_UI_ACTION_PICK_HISTORY:
+        case PSP_UI_ACTION_RESUME_READING:
+        case PSP_UI_ACTION_JUMP_HEADING:
+        case PSP_UI_ACTION_LOAD_IMAGES:
+        case PSP_UI_ACTION_OPEN_FEED:
         case PSP_UI_ACTION_TOGGLE_READER_SITE:
             return NULL;
         case PSP_UI_ACTION_RECOVERY_READER:
@@ -327,6 +335,8 @@ const char *psp_ui_action_acknowledgement(PspUiAction action)
         case PSP_UI_ACTION_MEDIA_TEST:
             return NULL;
 #endif
+        case PSP_UI_ACTION_EDIT_SEARCH_URL:
+            return "OPENING ADDRESS INPUT...";
         case PSP_UI_ACTION_EDIT_DEVELOPER_URL:
             return "OPENING DEVELOPER URL INPUT...";
         case PSP_UI_ACTION_SET_VIDEO_DECODER: return NULL;
@@ -490,6 +500,22 @@ static bool psp_screenshot_name_valid(const char *name)
     return true;
 }
 
+bool psp_app_view_screenshot(PspApp *app, const char *url)
+{
+    static const char prefix[] = "https://tilefinch.local/screenshots/view/";
+    if (strncmp(url, prefix, sizeof(prefix) - 1u)) return false;
+    const char *name = url + sizeof(prefix) - 1u;
+    char path[SCREENSHOT_PNG_PATH_CAPACITY];
+    if (!tilefinch_view_document_matches(app->browser->view, "https://tilefinch.local/screenshots")
+        || !psp_screenshot_name_valid(name)) return true;
+    int n = snprintf(path, sizeof(path), "%s/screenshots/%s",
+                     app->process->install_paths.data_dir, name);
+    if (n <= 0 || (size_t) n >= sizeof(path) || !psp_app_image_file(app, path))
+        psp_ui_show_status(&app->process->presentation.ui,
+                           "SCREENSHOTS UNAVAILABLE", 180);
+    return true;
+}
+
 static bool psp_screenshot_page_append(
     char *html, size_t capacity, size_t *used, const char *format, ...)
 {
@@ -505,9 +531,9 @@ static bool psp_screenshot_page_append(
 }
 
 bool psp_open_screenshot_list(
-    BrowserEngine *engine, const char *data_directory, bool push_history)
+    PspBrowserResources *browser, const char *data_directory, bool push_history)
 {
-    if (engine == NULL || data_directory == NULL) return false;
+    if (!browser || !browser->view || !data_directory) return false;
     char directory[SCREENSHOT_PNG_PATH_CAPACITY];
     int directory_length = snprintf(
         directory, sizeof(directory), "%s/screenshots", data_directory);
@@ -547,7 +573,7 @@ bool psp_open_screenshot_list(
         entries[before] = moving;
     }
     const size_t capacity = 24u * 1024u;
-    Budget *budget = browser_engine_budget(engine);
+    Budget *budget = browser->budget;
     char *html = budget_malloc_category(
         budget, BUDGET_CATEGORY_SESSION, capacity);
     if (html == NULL) return false;
@@ -559,28 +585,24 @@ bool psp_open_screenshot_list(
         "margin:0;padding:14px;background:#f6f4ee;color:#202020}h1{font-size:"
         "22px}.shot{background:#fff;border:1px solid #ccc;border-radius:8px;"
         "padding:9px;margin:8px 0}.meta{color:#666;font-size:13px}</style>"
-        "<h1>Screenshots</h1><p>Newest captures are listed first. Copy PNG "
-        "files from <strong>data/screenshots</strong> to view or share them.</p>");
+        "<h1>Screenshots</h1><p>Newest captures are listed first. "
+        "Open a screenshot to view it.</p>");
     if (okay && count == 0)
         okay = psp_screenshot_page_append(
             html, capacity, &used, "<p>No screenshots saved yet.</p>");
     for (size_t at = 0; okay && at < count; at++) {
         okay = psp_screenshot_page_append(
             html, capacity, &used,
-            "<section class=shot><strong>%s</strong><div class=meta>"
-            "%llu KB</div></section>", entries[at].name,
+            "<section class=shot><a href=\"https://tilefinch.local/screenshots/view/%s\">"
+            "<strong>%s</strong></a><div class=meta>"
+            "%llu KB</div></section>", entries[at].name, entries[at].name,
             (unsigned long long) ((entries[at].bytes + 1023u) / 1024u));
     }
-    if (okay) {
-        (void) browser_engine_set_user_css(engine, "", 0);
-        okay = browser_engine_commit_html(
-                engine, "https://tilefinch.local/screenshots",
-                html, used, push_history)
-            && browser_engine_refresh_shell(engine)
-            && browser_engine_render_frame(engine, NULL);
-    }
+    if (okay)
+        okay = tilefinch_view_commit_local_html(
+            browser->view, "https://tilefinch.local/screenshots", html, used, push_history, true);
     budget_free(budget, html);
-    return okay;
+    return okay && tilefinch_view_refresh_page(browser->view, true);
 }
 
 const char *psp_media_action_name(PspUiMediaAction action)
@@ -789,86 +811,72 @@ bool psp_dump_frame_named(
         argv0, name, frame, pixels, PSP_SCREEN_WIDTH);
 }
 
-bool psp_content_blocker_apply_allowed_sites(
-    BrowserEngine *engine, const BrowserProfile *profile)
-{
-    const char *sites[CONTENT_BLOCKER_ALLOW_SITE_LIMIT];
-    size_t count = browser_profile_content_blocker_allowed_site_count(profile);
-    if (count > CONTENT_BLOCKER_ALLOW_SITE_LIMIT) return false;
-    for (size_t i = 0; i < count; i++) {
-        sites[i] = browser_profile_content_blocker_allowed_site(profile, i);
-        if (sites[i] == NULL) return false;
-    }
-    return browser_engine_content_blocker_set_allowed_sites(
-        engine, count == 0 ? NULL : sites, count);
-}
-
 void psp_content_blocker_restore_allowed_site_count(
-    BrowserProfile *profile, size_t count)
+    TilefinchSettings *profile, size_t count)
 {
-    while (browser_profile_content_blocker_allowed_site_count(profile)
+    while (tilefinch_settings_content_blocker_allowed_site_count(profile)
            > count) {
-        size_t last = browser_profile_content_blocker_allowed_site_count(
+        size_t last = tilefinch_settings_content_blocker_allowed_site_count(
                           profile) - 1u;
-        const char *site = browser_profile_content_blocker_allowed_site(
+        const char *site = tilefinch_settings_content_blocker_allowed_site(
             profile, last);
         char url[CONTENT_BLOCKER_HOST_LIMIT + 16u];
         if (site == NULL
             || snprintf(url, sizeof(url), "https://%s/", site)
                    >= (int) sizeof(url)
-            || !browser_profile_set_content_blocker_site_allowed(
+            || !tilefinch_settings_set_content_blocker_site_allowed(
                    profile, url, false)) break;
     }
 }
 
-void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
-                        const BrowserProfile *profile)
+void psp_sync_ui(PspUiState *ui, TilefinchView *page,
+                        const TilefinchSettings *profile)
 {
-    BrowserViewSnapshot view;
-    if (ui == NULL || !browser_engine_view_snapshot(engine, &view)) return;
+    TilefinchPageSnapshot view;
+    TilefinchInteraction info;
+    if (!ui || !tilefinch_view_page_snapshot(page, &view, &info)) return;
     psp_ui_set_page(ui, view.title, view.url, view.secure);
     if (!view.loading) ui->basic_mode = view.basic_view;
     /* Try full page belongs to the page presented in Basic view by
        default; any other page shown since (an offline or native page, a
        restored tab) does not offer it. */
-    const uint64_t document_id = browser_engine_document_id(engine);
+    const uint64_t document_id = info.document;
     if (ui->basic_default_page
         && !browser_basic_default_page_current(psp_app_basic_default(),
                                                document_id))
         ui->basic_default_page = 0u;
-    ui->youtube_signin_continue = browser_engine_youtube_signin_continue_available(engine);
+    ui->youtube_signin_continue = tilefinch_view_login_available(page);
     ui->microphone_live = tilefinch_media_capture_live();
-    psp_ui_set_history(ui, view.can_go_back, view.can_go_forward);
+    psp_ui_set_history(ui, view.can_go_back || info.can_jump_back,
+                       view.can_go_forward);
+    if (ui->screen != PSP_UI_SCREEN_PAGE_TOOLS || ui->captive_portal_active) {
+        if (ui->outline_checked) tilefinch_view_dismiss_tools(page);
+        ui->outline_checked = ui->outline_open = ui->images_manual = false;
+        ui->history_open = ui->resume_percent = 0;
+    } else if (!ui->outline_checked) {
+        unsigned percent;
+        ui->page_tools = tilefinch_view_tools(page, profile && !view.loading
+            && tilefinch_settings_feed_mode(profile, view.url) != FEED_OFF, &percent);
+        ui->outline_checked = true;
+        ui->images_manual = info.images_manual;
+        ui->resume_percent = percent;
+    }
     psp_ui_set_scroll(ui, view.scroll_y, view.maximum_scroll_y);
     _Static_assert(sizeof(ui->focus_label) == sizeof(view.focus_label),
                    "focus labels must fit the native snapshot");
-    (void) psp_ui_set_focus_target_label(ui, view.focus_label,
-        document_id, view.focus_serial);
+    psp_link_sync_focus(ui, page, &view, document_id);
     if (profile != NULL) {
-        const BrowserSession *security_session =
-            browser_engine_session_view(engine);
-        if (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS
+        bool show_details = ui->screen == PSP_UI_SCREEN_PAGE_TOOLS
             || ui->screen == PSP_UI_SCREEN_PAGE_INFORMATION
-            || ui->screen == PSP_UI_SCREEN_SITE_CONTROLS) {
-        BrowserSiteDataUsage site_usage = {0};
-        if (browser_session_site_data_usage(
-                security_session, view.url, &site_usage)) {
-            size_t cookie_count = site_usage.cookie_count;
-            size_t storage_count = site_usage.local_storage_count
-                + site_usage.session_storage_count;
-            size_t data_bytes = site_usage.cookie_bytes
-                + site_usage.storage_bytes;
-            ui->site_cookie_count = cookie_count > UINT16_MAX
-                ? UINT16_MAX : (uint16_t) cookie_count;
-            ui->site_storage_count = storage_count > UINT16_MAX
-                ? UINT16_MAX : (uint16_t) storage_count;
-            ui->site_data_bytes = data_bytes > UINT32_MAX
-                ? UINT32_MAX : (uint32_t) data_bytes;
-        } else {
-            ui->site_cookie_count = 0;
-            ui->site_storage_count = 0;
-            ui->site_data_bytes = 0;
-        }
+            || ui->screen == PSP_UI_SCREEN_SITE_CONTROLS;
+        TilefinchSiteSummary policy = tilefinch_view_site_summary(page, view.url, show_details);
+        if (show_details) {
+        ui->site_cookie_count = policy.cookie_count > UINT16_MAX
+            ? UINT16_MAX : (uint16_t)policy.cookie_count;
+        ui->site_storage_count = policy.storage_count > UINT16_MAX
+            ? UINT16_MAX : (uint16_t)policy.storage_count;
+        ui->site_data_bytes = policy.data_bytes > UINT32_MAX
+            ? UINT32_MAX : (uint32_t)policy.data_bytes;
         ui->site_tls_verify_result = (int32_t) view.tls_verify_result;
         ui->site_tls_verify_result_available =
             view.tls_verify_result_available;
@@ -891,107 +899,102 @@ void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
            options). Each lookup derives the URL's site key, so skip them on
            the page and HOME frames that run every vblank; a menu frame
            refreshes them after the screen switch, before it presents. */
+        ui->feed_count = 0;
+        ui->feed_original = 0;
         if (ui->screen == PSP_UI_SCREEN_PAGE
             || ui->screen == PSP_UI_SCREEN_HOME) goto site_policy_done;
+        ui->image_site = tilefinch_settings_image_override(profile, view.url);
+        ui->feed_site = (unsigned)tilefinch_settings_feed_override(profile, view.url);
+        if (!view.loading && !ui->captive_portal_active
+            && (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS
+                || ui->screen == PSP_UI_SCREEN_FAILURE_RECOVERY)) {
+            ui->feed_original = tilefinch_view_feed_source(page, NULL, 0);
+            if (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS) {
+                if (ui->page_tools && ui->page_tools->feeds)
+                    ui->feed_count = (unsigned)ui->page_tools->feeds->count;
+            } else if (tilefinch_settings_feed_mode(profile, view.url) != FEED_OFF) {
+                ui->feed_count = tilefinch_view_feed_count(page);
+            }
+        }
         ui->site_javascript_enabled =
-            browser_profile_site_javascript_enabled(profile, view.url);
-        ui->mixed_content_site_allowed =
-            browser_session_mixed_content_site_allowed(
-                security_session, view.url);
-        ui->insecure_audio_site_answer =
-            (unsigned) browser_session_insecure_audio_site(
-                security_session, view.url);
+            tilefinch_settings_site_javascript_enabled(profile, view.url);
+        ui->mixed_content_site_allowed = policy.mixed_content;
+        ui->insecure_audio_site_answer = (unsigned) policy.insecure_audio;
         ui->microphone_site_answer = (uint8_t)
-            browser_profile_microphone_site(profile, view.url);
+            tilefinch_settings_microphone_site(profile, view.url);
         ui->third_party_cookie_site_allowed =
-            browser_profile_third_party_cookie_site_allowed(
+            tilefinch_settings_third_party_cookie_site_allowed(
                 profile, view.url);
         ui->reader_site_always =
-            browser_profile_reader_site_always(profile, view.url);
+            tilefinch_settings_reader_site_always(profile, view.url);
         psp_app_site_storage_sync_ui(
-            ui, security_session, profile, view.url);
-        ContentBlockerMetrics blocker_metrics = {0};
-        bool have_blocker_metrics = browser_engine_content_blocker_metrics(
-            engine, &blocker_metrics);
-        ui->content_blocker_mode = (uint8_t) (have_blocker_metrics
-            ? blocker_metrics.mode
-            : browser_profile_content_blocker_mode(profile));
+            ui, policy.storage_tier, profile, view.url);
+        ui->content_blocker_mode = (uint8_t) (policy.blocker_available
+            ? policy.blocker_mode
+            : tilefinch_settings_content_blocker_mode(profile));
         ui->content_blocker_cosmetic_hiding =
-            browser_profile_content_blocker_cosmetic_hiding(profile);
+            tilefinch_settings_content_blocker_cosmetic_hiding(profile);
         ui->content_blocker_paywall_scripts =
-            browser_profile_content_blocker_paywall_scripts(profile);
+            tilefinch_settings_content_blocker_paywall_scripts(profile);
         ui->cookie_banner_hidden =
-            browser_profile_cookie_banner_hidden(profile, view.url);
+            tilefinch_settings_cookie_banner_hidden(profile, view.url);
         uint64_t total_blocked =
-            browser_profile_content_blocker_total_blocked(profile);
+            tilefinch_settings_content_blocker_total_blocked(profile);
         ui->total_requests_blocked = total_blocked > UINT32_MAX
             ? UINT32_MAX : (uint32_t) total_blocked;
-        bool allowlist_applied = !have_blocker_metrics
-            || blocker_metrics.allowed_site_count
-                   == browser_profile_content_blocker_allowed_site_count(
+        bool allowlist_applied = !policy.blocker_available
+            || policy.allowed_sites
+                   == tilefinch_settings_content_blocker_allowed_site_count(
                           profile);
         ui->content_blocker_site_allowed =
             ui->content_blocker_mode != CONTENT_BLOCKER_OFF
             && allowlist_applied
-            && browser_profile_content_blocker_site_allowed(
+            && tilefinch_settings_content_blocker_site_allowed(
                    profile, view.url);
     }
 site_policy_done:;
-    LayoutCursor cursor = browser_engine_pointer_cursor(engine);
+    TilefinchCursor cursor = info.cursor;
     PspUiCursorShape shape = PSP_UI_CURSOR_CROSSHAIR;
     switch (cursor) {
-        case LAYOUT_CURSOR_POINTER:
+        case TILEFINCH_CURSOR_POINTER:
             shape = PSP_UI_CURSOR_POINTER;
             break;
-        case LAYOUT_CURSOR_TEXT:
+        case TILEFINCH_CURSOR_TEXT:
             shape = PSP_UI_CURSOR_TEXT;
             break;
-        case LAYOUT_CURSOR_MOVE:
+        case TILEFINCH_CURSOR_MOVE:
             shape = PSP_UI_CURSOR_MOVE;
             break;
-        case LAYOUT_CURSOR_WAIT:
+        case TILEFINCH_CURSOR_WAIT:
             shape = PSP_UI_CURSOR_WAIT;
             break;
-        case LAYOUT_CURSOR_NOT_ALLOWED:
+        case TILEFINCH_CURSOR_NOT_ALLOWED:
             shape = PSP_UI_CURSOR_NOT_ALLOWED;
             break;
-        case LAYOUT_CURSOR_RESIZE_HORIZONTAL:
+        case TILEFINCH_CURSOR_HORIZONTAL:
             shape = PSP_UI_CURSOR_RESIZE_HORIZONTAL;
             break;
-        case LAYOUT_CURSOR_RESIZE_VERTICAL:
+        case TILEFINCH_CURSOR_VERTICAL:
             shape = PSP_UI_CURSOR_RESIZE_VERTICAL;
             break;
-        case LAYOUT_CURSOR_HIDDEN:
+        case TILEFINCH_CURSOR_HIDDEN:
             shape = PSP_UI_CURSOR_HIDDEN;
             break;
-        case LAYOUT_CURSOR_AUTO:
-        case LAYOUT_CURSOR_CROSSHAIR:
+        case TILEFINCH_CURSOR_AUTO:
+        case TILEFINCH_CURSOR_CROSSHAIR:
         default:
             break;
     }
     psp_ui_set_page_interaction(
-        ui, shape, (unsigned) browser_engine_root_scrollbar_width(engine));
+        ui, shape, info.scrollbar_width);
     psp_ui_set_focus(
         ui, view.has_focus && !view.focus_has_authored_outline,
         view.focus_x, view.focus_y,
         view.focus_width, view.focus_height);
-    ControllerTextInputInfo text_info = {0};
+    TilefinchField text_info;
     ui->focus_editable = view.has_focus
-        && browser_engine_text_input_info(engine, &text_info)
-        && text_info.editable && !text_info.multiline;
-}
-
-bool psp_engine_views_refresh(
-    PspEngineViews *views, const BrowserEngine *engine)
-{
-    if (views == NULL) return false;
-    BrowserFrontendSnapshot snapshot = {0};
-    bool available = browser_engine_frontend_snapshot(engine, &snapshot);
-    views->frame = snapshot.frame.pixels;
-    views->frame_pixels = snapshot.frame.pixel_count;
-    views->navigation = snapshot.navigation;
-    views->controller = snapshot.controller;
-    return available;
+        && tilefinch_view_field(page, TILEFINCH_FIELD_CURRENT, &text_info)
+        && !text_info.multiline;
 }
 
 /* Captures the visible frame and starts the bounded PNG writer. */

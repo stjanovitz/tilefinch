@@ -23,6 +23,7 @@
 #define fetch_background_transport_take_headers fake_transport_take_headers
 
 #include "../src/psp_media_hls.c"
+#include "../src/media_access_internal.h"
 
 #include <stdlib.h>
 
@@ -196,6 +197,7 @@ bool fake_transport_take_result(uint64_t request_id, Budget *budget,
 typedef struct {
     Budget budget;
     BrowserSession session;
+    TilefinchMediaAccess access;
     PspMediaHlsContext *hls;
 } Fixture;
 
@@ -207,8 +209,11 @@ static bool fixture_init(Fixture *fixture, bool page_redirects)
     if (!browser_session_init(
             &fixture->session, &fixture->budget, 128u * 1024u)) return false;
     char error[192] = {0};
+    fixture->access = (TilefinchMediaAccess){
+        .budget = &fixture->budget, .session = &fixture->session
+    };
     fixture->hls = psp_media_hls_create(
-        &fixture->budget, &fixture->session, PLAYLIST, DOCUMENT,
+        &fixture->access, PLAYLIST, DOCUMENT,
         TILEFINCH_REQUEST_MODE_NO_CORS, TILEFINCH_CREDENTIALS_INCLUDE,
         PSP_MEDIA_HLS_BOUND_FIRMWARE, NULL, page_redirects,
         error, sizeof(error));
@@ -452,8 +457,9 @@ static void test_mp3_declared_length(const char *headers, uint64_t expected)
     BrowserSession session;
     CHECK(browser_session_init(&session, &budget, 128u * 1024u));
     char error[192] = {0};
+    TilefinchMediaAccess access = {.budget = &budget, .session = &session};
     PspMediaHlsContext *context = psp_media_hls_create_mp3(
-        &budget, &session, MP3, DOCUMENT, TILEFINCH_REQUEST_MODE_NO_CORS,
+        &access, MP3, DOCUMENT, TILEFINCH_REQUEST_MODE_NO_CORS,
         TILEFINCH_CREDENTIALS_INCLUDE, NULL, 0, false, error, sizeof(error));
     CHECK(context != NULL);
     if (context != NULL) {

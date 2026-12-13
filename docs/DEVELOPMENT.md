@@ -21,6 +21,57 @@ ctest --test-dir build-preset-release -j8 --output-on-failure
 Running the built frontends is documented in
 [LAB_USAGE.md](engineering/LAB_USAGE.md).
 
+### Build just libtilefinch
+
+[Getting started](libtilefinch/GETTING_STARTED.md#1-build-and-install)
+holds the build and install steps, the prerequisites and the `library` and
+`library-minimal` presets. Both SDKs omit the PSP application's native
+site provider and build without SDL or PSPDEV.
+
+Contributors check the SDK with one more target, in the same build
+directory:
+
+```sh
+cmake --preset library-minimal
+cmake --build build-preset-library-minimal --target check-libtilefinch
+```
+
+Substitute `library` for `library-minimal` for the full SDK. The check
+stages a stripped copy, moves it to a new prefix and builds and runs an
+independent consumer using the installed headers and library. It does not
+install anything into the system prefix.
+[Package, optional modules and compatibility](libtilefinch/MODULES.md)
+covers linking, module switches and runtime dependencies.
+
+#### Check an installed Linux SDK
+
+On a native Linux host use the same commands as on macOS. To test a
+32-bit ARM Linux consumer without an ARM device, use a separate Linux
+build directory with the armhf GCC and G++ cross compilers, QEMU user
+mode, and the **target** development libraries for curl, OpenSSL, libc
+and zlib. For example, in a Debian-style multiarch environment with the
+armhf dynamic loader installed:
+
+```sh
+export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+cmake --preset library -B ../build-library-armhf \
+  -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+  -DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc \
+  -DCMAKE_CXX_COMPILER=arm-linux-gnueabihf-g++ \
+  -DCMAKE_CROSSCOMPILING_EMULATOR=/usr/bin/qemu-arm
+cmake --build ../build-library-armhf --target check-libtilefinch --parallel 4
+```
+
+Use `library-minimal` and a fresh directory to check the smaller build.
+For a separate sysroot use a CMake toolchain file and set
+`CMAKE_CROSSCOMPILING_EMULATOR` to a list such as
+`/usr/bin/qemu-arm;-L;/path/to/sysroot`. The check requires an emulator
+when cross-compiling. It builds the consumer against the relocated SDK,
+checks pointer width, and exercises a padded framebuffer and teardown with
+both 16 and 32 MiB budgets. When WebAssembly is enabled the consumer also
+calls an imported floating-point function from WebAssembly. These are
+functional checks, not device timings.
+
 ## Edit loop
 
 `scripts/dev.sh` is the edit loop. It builds only the binary a command needs
@@ -65,6 +116,8 @@ explicit gates rather than part of every edit.
 | Configure preset | Directory | Type | Purpose |
 |---|---|---|---|
 | `release` | `build-preset-release` | Release | the canonical host gate |
+| `library` | `build-preset-library` | Release | [standalone SDK](#build-just-libtilefinch) only |
+| `library-minimal` | `build-preset-library-minimal` | MinSizeRel | SDK with optional modules disabled |
 | `desktop` | `build-preset-desktop` | Release | the opt-in [macOS and Linux SDL frontend](../frontends/README.md) and its smoke tests |
 | `release-lto` | `build-preset-release-lto` | Release + LTO | optimized host build with link-time optimization |
 | `sanitize` | `build-preset-sanitize` | Debug, ASan + UBSan | sanitizer gate |
@@ -82,7 +135,7 @@ explicit gates rather than part of every edit.
 | `build-preset-psp-validation` | `cmake --preset psp -B ... -DTILEFINCH_PSP_VALIDATION_LOG=ON` | the PSP validation build every PPSSPP, PSPLink and device script runs ([below](#psp-validation-tree)) |
 
 All presets disable the macOS-only JavaScriptCore diagnostic runner and use
-a compiler cache when available; the host presets build the tests.
+a compiler cache when available; the two library presets omit the application tests.
 `release`, `sanitize`, and `hostile` have matching build and test presets;
 the PSP build presets build `psp-browser-script`.
 
@@ -303,6 +356,45 @@ block/grid layouts, and the image decoder retain their ordinary compiler
 settings. Set `-DPSP_BROWSER_COMPACT_LINK=OFF` for an ordinary PSP control;
 host compiler settings do not depend on this option. Check the relocatable
 browser and staged installer as well as the standalone EBOOT.
+
+### Build the PSP frontend against a local SDK
+
+This checks the boundary between the browser and its static device
+library. It is not the desktop SDK or a portable binary release. Use CMake
+3.27+ and the PSP Unix Makefiles preset. Build the named targets above
+first. Keep the same toolchain, with `PSPDEV` exported as an absolute path
+and its `bin` directory on `PATH`.
+
+```sh
+work=$(mktemp -d)
+cmake --install build-preset-psp --component tilefinch-device --prefix "$work/stage"
+mv "$work/stage" "$work/sdk"
+cmake -S "$work/sdk/share/tilefinch/psp" -B "$work/client" \
+    -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake" \
+    -DTilefinch_DIR="$work/sdk/lib/cmake/Tilefinch" -DCMAKE_BUILD_TYPE=MinSizeRel
+cmake --build "$work/client" -j8
+```
+
+Use a fresh prefix. The [installer](../scripts/install-psp-sdk.py) reads
+the configured link graph and the frontend's compiler dependencies. The
+[client](../frontends/psp/CMakeLists.txt) recompiles the browser sources
+against the relocated package, without the engine checkout or build tree.
+It checks the same code-size limit and creates a test EBOOT, not the boot
+launcher, user assets, signed updater, or a device qualification result.
+
+Both CTest and the PSP build run
+[`check-psp-view-migration.py`](../scripts/check-psp-view-migration.py).
+The shipping frontend must have zero private engine references. The
+[session guard](../cmake/CheckPspFrontendEngineAccess.cmake) and
+[transitive header checks](../cmake/TilefinchTargets.cmake) also apply.
+Do not use fixture or validation accessors in shipping code.
+
+For behavioral coverage, enable the library in the full host build and
+run the [embedder suite](libtilefinch/MODULES.md#testing-the-sdk).
+The [same journey](../tests/test_frontend_parity.c) runs separately against
+the shared library and static device view. It checks form edits, scroll,
+tab rollback, timeout/retry and local Back. This does not replace
+[hardware qualification](engineering/DEVICE_QUALIFICATION.md#psplink-runs).
 
 ### PSP transport dependencies
 
@@ -709,11 +801,12 @@ strings, atoms) are the same.
 
 ## Source and target boundaries
 
-`include/tilefinch/` holds the exposed contracts. Most subsystem headers have
-a same-named implementation in `src/`; `budget_quickjs.h` is a header-only
-shared adapter. New frontend code should prefer `browser_engine.h`; direct
-subsystem headers remain mainly for tests and the compatibility seams in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+New host frontends use `TilefinchView` through the installed
+`<tilefinch/embed.h>` and link `Tilefinch::Tilefinch`. The source tree's
+`include/tilefinch/` also contains internal headers, including
+`browser_engine.h`. Do not add the source tree to a consumer's include
+path. See [PSP frontend ownership](ARCHITECTURE.md#psp-frontend-ownership)
+for the device-specific contract.
 
 `tilefinch_core` contains engine and subsystem implementations only. The
 entry points `main.c`, `interactive_main.c`, and `failure_recovery_main.c` are

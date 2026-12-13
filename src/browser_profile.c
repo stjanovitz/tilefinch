@@ -1,4 +1,12 @@
 #include "tilefinch/browser_profile.h"
+
+#ifdef TILEFINCH_APP_PROVIDER
+#define PROFILE_LEFT_DEFAULT QUICK_SEARCH_PROVIDER
+#else
+#define PROFILE_LEFT_DEFAULT QUICK_SEARCH_DEFAULT
+#endif
+#include "store_io.h"
+#include "site_preferences.h"
 #include "tilefinch/internal_url.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/glyph_component_store.h"
@@ -40,8 +48,18 @@ typedef struct {
     uint8_t permission;
 } BrowserMicrophoneSite;
 
-struct BrowserProfile {
+typedef struct {
+    char host[96];
+    uint8_t mode;
+} ViewOverride;
+#define VIEW_SITE_LIMIT 8u
+
+struct TilefinchSettings {
     Budget *budget;
+#ifndef __PSP__
+    void *owner;
+    bool (*activate)(void *);
+#endif
     /* A newer on-disk profile may still exist (PROFILE_UNREAD_* bits).
        Backup/default settings are readable in this session, but must not
        replace it. */
@@ -50,10 +68,13 @@ struct BrowserProfile {
     unsigned page_font_percent;
     unsigned page_zoom_percent;
     bool history_enabled;
+    bool reading_enabled;
+    ReadingPosition reading[BROWSER_PROFILE_RESUME_LIMIT];
     bool restore_last_page;
     bool tab_hibernation_enabled;
     bool custom_homepage_enabled;
     bool page_arrow_keys;
+    bool hide_link_hint;
     bool experimental_voice_input;
     bool adaptive_voice_memory;
     bool analog_cursor_enabled;
@@ -63,8 +84,12 @@ struct BrowserProfile {
     bool tls_session_persistence;
     bool save_diagnostic_reports;
     bool wifi_diagnostics;
-    bool youtube_topics;
-    uint8_t youtube_login_policy;
+    /* Preserve the application's MEDIA slots even without the provider. */
+    SitePreferences provider;
+#ifndef TILEFINCH_APP_PROVIDER
+    char app_scalars[256];
+    bool explicit_shortcuts;
+#endif
     /* Off by default: compiled scripts stay in RAM for the session. */
     bool keep_compiled_scripts;
     bool javascript_enabled;
@@ -82,21 +107,19 @@ struct BrowserProfile {
     size_t cookie_banner_visible_site_count;
     char cookie_banner_visible_sites[BROWSER_PROFILE_SECURITY_SITE_LIMIT]
                                     [CONTENT_BLOCKER_HOST_LIMIT];
-    BrowserSearchEngine search_engine;
+    BrowserSearchEngine search_engine; /* last built-in; stable for old readers */
+    bool use_search_url;
+    char search_url[BROWSER_SEARCH_URL_MAX + 1u];
+    uint8_t quick_search[2];
+    uint8_t home_slots[BROWSER_PROFILE_BOOKMARK_LIMIT];
     BrowserColorMode color_mode;
     BrowserChromeTheme chrome_theme;
     char chrome_theme_file[BROWSER_PROFILE_THEME_FILE_LIMIT];
-    BrowserYoutubeQuality youtube_quality;
     BrowserVideoLanguage video_language;
     BrowserSubtitleLanguage subtitle_language;
     BrowserAlternateLanguage alternate_language;
     BrowserSubtitleSize subtitle_size;
     BrowserSubtitleBackground subtitle_background;
-    bool youtube_compact_results;
-    /* Stored inverted so a profile without the record shows banners. */
-    bool youtube_channel_banners_hidden;
-    bool youtube_channel_switching;
-    bool youtube_audio_only;
     bool resume_offline_downloads;
     bool save_playback_positions;
     /* Two-valued, so it is stored as the bool it is and lands in the padding
@@ -110,6 +133,11 @@ struct BrowserProfile {
     TilefinchGamepadFaceMapping gamepad_face_mapping;
     BrowserReaderFont reader_font;
     WebFontMode web_font_mode;
+    FeedMode feed_mode;
+    ViewOverride feed_sites[VIEW_SITE_LIMIT];
+    PageImageMode image_mode;
+    bool has_image_overrides;
+    ViewOverride image_sites[VIEW_SITE_LIMIT];
     bool remember_reader_site_scale;
     bool reader_auto_mode;
     BrowserBasicFallbackMode basic_fallback_mode;
@@ -153,9 +181,10 @@ struct BrowserProfile {
     size_t bookmark_count;
     size_t history_count;
     size_t resume_count;
-    BrowserProfilePage bookmarks[BROWSER_PROFILE_BOOKMARK_LIMIT];
-    BrowserProfilePage history[BROWSER_PROFILE_HISTORY_LIMIT];
-    BrowserProfileResume resumes[BROWSER_PROFILE_RESUME_LIMIT];
+    TilefinchSettingsPage bookmarks[BROWSER_PROFILE_BOOKMARK_LIMIT];
+    char bookmark_groups[BROWSER_PROFILE_BOOKMARK_LIMIT][BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT];
+    TilefinchSettingsPage history[BROWSER_PROFILE_HISTORY_LIMIT];
+    TilefinchSettingsResume resumes[BROWSER_PROFILE_RESUME_LIMIT];
 };
 
 _Static_assert(BROWSER_VIDEO_LANGUAGE_SYSTEM == 0
@@ -186,20 +215,45 @@ typedef struct {
     size_t capacity;
 } ProfileHtml;
 
-const unsigned browser_page_font_steps[BROWSER_PAGE_FONT_STEP_COUNT] = {
+/* A desktop caller can keep two settings handles and alternate between
+   them. Disk operations must select the right host storage context even if
+   an unrelated view was used since the handle was obtained. */
+#ifndef __PSP__
+void browser_profile_bind(TilefinchSettings *profile, void *owner, bool (*activate)(void *))
+{
+    profile->owner = owner;
+    profile->activate = activate;
+}
+#endif
+
+static bool settings_active(const TilefinchSettings *profile)
+{
+    if (!profile) return false;
+#ifndef __PSP__
+    if (profile->activate) return profile->activate(profile->owner);
+#endif
+    return true;
+}
+
+static const unsigned page_font_steps[BROWSER_PAGE_FONT_STEP_COUNT] = {
     60u, 70u, 80u, 100u, 125u, 150u
 };
 
-bool browser_profile_page_font_percent_valid(unsigned percent)
+const unsigned *tilefinch_settings_page_font_sizes(void)
+{
+    return page_font_steps;
+}
+
+bool tilefinch_settings_page_font_percent_valid(unsigned percent)
 {
     for (size_t i = 0; i < BROWSER_PAGE_FONT_STEP_COUNT; i++)
-        if (browser_page_font_steps[i] == percent) return true;
+        if (page_font_steps[i] == percent) return true;
     return false;
 }
 
 static bool profile_valid_percent(unsigned percent)
 {
-    return browser_profile_page_font_percent_valid(percent);
+    return tilefinch_settings_page_font_percent_valid(percent);
 }
 
 static bool profile_valid_cache_mb(unsigned megabytes)
@@ -251,12 +305,6 @@ _Static_assert(BROWSER_CHROME_THEME_FINCH == 0
                    && BROWSER_CHROME_THEME_PLUM == 2
                    && BROWSER_CHROME_THEME_EMBER == 3,
                "serialized chrome theme values changed");
-
-static bool profile_valid_youtube_quality(BrowserYoutubeQuality quality)
-{
-    return quality == BROWSER_YOUTUBE_QUALITY_240P
-        || quality == BROWSER_YOUTUBE_QUALITY_360P;
-}
 
 static bool profile_valid_video_language(BrowserVideoLanguage language)
 {
@@ -385,10 +433,10 @@ static void profile_copy(char *output, size_t capacity, const char *input)
     snprintf(output, capacity, "%s", input == NULL ? "" : input);
 }
 
-BrowserProfile *browser_profile_create(Budget *budget)
+TilefinchSettings *browser_profile_create(Budget *budget)
 {
     if (budget == NULL) return NULL;
-    BrowserProfile *profile = budget_calloc_category(
+    TilefinchSettings *profile = budget_calloc_category(
         budget, BUDGET_CATEGORY_SESSION, 1, sizeof(*profile));
     if (profile == NULL) return NULL;
     profile->budget = budget;
@@ -400,13 +448,15 @@ BrowserProfile *browser_profile_create(Budget *budget)
        the PSP. Google remains an explicit persisted choice, but no longer
        provides a basic-HTML results document to non-JavaScript clients. */
     profile->search_engine = BROWSER_SEARCH_DUCKDUCKGO;
+    profile->quick_search[0] = PROFILE_LEFT_DEFAULT;
+    profile->quick_search[1] = QUICK_SEARCH_WIKIPEDIA;
     profile->analog_cursor_enabled = true;
     profile->live_cache_kib = BROWSER_PROFILE_TRANSIENT_CACHE_KIB;
-    profile->youtube_quality = BROWSER_YOUTUBE_QUALITY_360P;
-    profile->youtube_topics = true;
+    profile->provider.quality = 360u;
+    profile->provider.topics = true;
     /* Compact rows are the default. A saved choice (MEDIA field 5) wins only
        next to a YTRESULTS record; see the load. */
-    profile->youtube_compact_results = true;
+    profile->provider.compact_results = true;
     profile->video_language = BROWSER_VIDEO_LANGUAGE_SYSTEM;
     profile->subtitle_language = BROWSER_SUBTITLE_LANGUAGE_SYSTEM;
     profile->alternate_language = BROWSER_ALTERNATE_LANGUAGE_NONE;
@@ -423,7 +473,7 @@ BrowserProfile *browser_profile_create(Budget *budget)
     return profile;
 }
 
-void browser_profile_destroy(BrowserProfile *profile)
+void browser_profile_destroy(TilefinchSettings *profile)
 {
     if (profile == NULL) return;
     Budget *budget = profile->budget;
@@ -480,9 +530,10 @@ static bool profile_decode(const char *input, char *output, size_t capacity)
     return true;
 }
 
-static void profile_page_move_front(
-    BrowserProfilePage *pages, size_t *count, size_t limit,
-    const char *url, const char *title)
+static bool profile_page_move_front(
+    TilefinchSettingsPage *pages, size_t *count, size_t limit,
+    const char *url, const char *title,
+    char (*groups)[BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT], uint8_t *home_slots)
 {
     size_t found = *count;
     for (size_t i = 0; i < *count; i++) {
@@ -491,37 +542,92 @@ static void profile_page_move_front(
             break;
         }
     }
-    if (found < *count) {
-        BrowserProfilePage existing = pages[found];
-        if (existing.visits != UINT16_MAX) existing.visits++;
-        memmove(&pages[1], &pages[0], found * sizeof(*pages));
-        pages[0] = existing;
-    } else {
-        size_t move = *count < limit ? *count : limit - 1u;
-        memmove(&pages[1], &pages[0], move * sizeof(*pages));
-        if (*count < limit) (*count)++;
-        memset(&pages[0], 0, sizeof(*pages));
-        pages[0].visits = 1;
-    }
-    profile_copy(pages[0].url, sizeof(pages[0].url), url);
+    /* History rolls over; explicitly saved bookmarks never do. Copy inputs
+       before moving rows: the caller may have borrowed them from this list. */
+    if (groups && found == limit) return false;
+    TilefinchSettingsPage page = {0};
+    if (found < *count) page.visits = pages[found].visits;
+    if (page.visits != UINT16_MAX) page.visits++;
+    profile_copy(page.url, sizeof(page.url), url);
     profile_copy(
-        pages[0].title, sizeof(pages[0].title),
+        page.title, sizeof(page.title),
         title == NULL || title[0] == '\0' ? url : title);
-}
-
-bool browser_profile_add_bookmark(
-    BrowserProfile *profile, const char *url, const char *title)
-{
-    if (profile == NULL || url == NULL || url[0] == '\0'
-        || strlen(url) >= BROWSER_PROFILE_URL_LIMIT) return false;
-    profile_page_move_front(
-        profile->bookmarks, &profile->bookmark_count,
-        BROWSER_PROFILE_BOOKMARK_LIMIT, url, title);
+    if (groups) {
+        char group[BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT] = "";
+        if (found < *count) memcpy(group, groups[found], sizeof(group));
+        memmove(groups + 1, groups, found * sizeof(group));
+        memcpy(groups[0], group, sizeof(group));
+        uint8_t slot = found < *count ? home_slots[found] : 0;
+        memmove(home_slots + 1, home_slots, found);
+        home_slots[0] = slot;
+    }
+    size_t move = found < limit ? found : limit - 1u;
+    memmove(pages + 1, pages, move * sizeof(*pages));
+    if (found == *count && *count < limit) (*count)++;
+    pages[0] = page;
     return true;
 }
 
-bool browser_profile_has_bookmark(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_add_bookmark(
+    TilefinchSettings *profile, const char *url, const char *title)
+{
+    if (profile == NULL || url == NULL || url[0] == '\0'
+        || strlen(url) >= BROWSER_PROFILE_URL_LIMIT) return false;
+    return profile_page_move_front(
+        profile->bookmarks, &profile->bookmark_count,
+        BROWSER_PROFILE_BOOKMARK_LIMIT, url, title, profile->bookmark_groups, profile->home_slots);
+}
+
+unsigned tilefinch_settings_home_slot(const TilefinchSettings *profile, size_t bookmark)
+{
+    return profile && bookmark < profile->bookmark_count ? profile->home_slots[bookmark] : 0;
+}
+
+bool tilefinch_settings_set_home_slot(TilefinchSettings *profile, size_t bookmark, unsigned slot)
+{
+    if (!profile || bookmark >= profile->bookmark_count || slot > BROWSER_PROFILE_HOME_LIMIT)
+        return false;
+    if (slot) {
+        for (size_t i = 0; i < profile->bookmark_count; i++)
+            if (profile->home_slots[i] == slot)
+                profile->home_slots[i] = profile->home_slots[bookmark];
+    }
+    profile->home_slots[bookmark] = (uint8_t)slot;
+    return true;
+}
+
+size_t tilefinch_settings_home_order(const TilefinchSettings *profile,
+                                  uint8_t order[BROWSER_PROFILE_BOOKMARK_LIMIT])
+{
+    if (!profile || !order) return 0;
+    size_t count = 0;
+    for (unsigned slot = 1; slot <= BROWSER_PROFILE_HOME_LIMIT; slot++)
+        for (size_t i = 0; i < profile->bookmark_count; i++)
+            if (profile->home_slots[i] == slot) order[count++] = (uint8_t)i;
+    size_t pins = count;
+    for (size_t i = 0; i < profile->bookmark_count; i++)
+        if (!profile->home_slots[i]) order[count++] = (uint8_t)i;
+    return pins ? pins : count < BROWSER_PROFILE_HOME_LIMIT ? count : BROWSER_PROFILE_HOME_LIMIT;
+}
+
+const char *tilefinch_settings_bookmark_group(const TilefinchSettings *profile, size_t index)
+{
+    return profile && index < profile->bookmark_count ? profile->bookmark_groups[index] : NULL;
+}
+
+bool tilefinch_settings_edit_bookmark(TilefinchSettings *profile, size_t index,
+                                   const char *title, const char *group)
+{
+    if (!profile || index >= profile->bookmark_count
+        || (title && (!*title || strlen(title) >= BROWSER_PROFILE_TITLE_LIMIT))
+        || (group && strlen(group) >= BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT)) return false;
+    if (title) memmove(profile->bookmarks[index].title, title, strlen(title) + 1u);
+    if (group) memmove(profile->bookmark_groups[index], group, strlen(group) + 1u);
+    return true;
+}
+
+bool tilefinch_settings_has_bookmark(
+    const TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL || url[0] == '\0') return false;
     for (size_t i = 0; i < profile->bookmark_count; i++) {
@@ -530,8 +636,8 @@ bool browser_profile_has_bookmark(
     return false;
 }
 
-bool browser_profile_remove_bookmark(
-    BrowserProfile *profile, const char *url)
+bool tilefinch_settings_remove_bookmark(
+    TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL || url[0] == '\0') return false;
     for (size_t i = 0; i < profile->bookmark_count; i++) {
@@ -541,8 +647,13 @@ bool browser_profile_remove_bookmark(
             memmove(
                 &profile->bookmarks[i], &profile->bookmarks[i + 1u],
                 remaining * sizeof(profile->bookmarks[0]));
+            memmove(profile->bookmark_groups[i], profile->bookmark_groups[i + 1u],
+                    remaining * sizeof(profile->bookmark_groups[0]));
+            memmove(profile->home_slots + i, profile->home_slots + i + 1, remaining);
         }
         profile->bookmark_count--;
+        profile->home_slots[profile->bookmark_count] = 0;
+        profile->bookmark_groups[profile->bookmark_count][0] = '\0';
         memset(
             &profile->bookmarks[profile->bookmark_count], 0,
             sizeof(profile->bookmarks[0]));
@@ -551,16 +662,15 @@ bool browser_profile_remove_bookmark(
     return false;
 }
 
-bool browser_profile_record_history(
-    BrowserProfile *profile, const char *url, const char *title)
+bool tilefinch_settings_record_history(
+    TilefinchSettings *profile, const char *url, const char *title)
 {
     if (profile == NULL || !profile->history_enabled
         || url == NULL || url[0] == '\0'
         || strlen(url) >= BROWSER_PROFILE_URL_LIMIT) return false;
-    profile_page_move_front(
+    return profile_page_move_front(
         profile->history, &profile->history_count,
-        BROWSER_PROFILE_HISTORY_LIMIT, url, title);
-    return true;
+        BROWSER_PROFILE_HISTORY_LIMIT, url, title, NULL, NULL);
 }
 
 /* Writes the profile body, accumulating the END footer's FNV-1a 32 and a
@@ -646,8 +756,9 @@ static bool profile_writef(ProfileWriter *writer, const char *format, ...)
 }
 
 static bool profile_write_page(ProfileWriter *writer, char kind,
-                               const BrowserProfilePage *page)
+                               const TilefinchSettingsPage *page, const char *group, unsigned slot)
 {
+    char encoded_group[BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT * 3u];
     char url[BROWSER_PROFILE_URL_LIMIT * 3u];
     char title[BROWSER_PROFILE_TITLE_LIMIT * 3u];
     char key[3] = {kind, '\t', '\0'};
@@ -657,7 +768,11 @@ static bool profile_write_page(ProfileWriter *writer, char kind,
         && profile_write_text(writer, url)
         && profile_write_text(writer, "\t")
         && profile_write_text(writer, title)
-        && profile_writef(writer, "\t%u\n", (unsigned) page->visits);
+        && profile_writef(writer, "\t%u", (unsigned) page->visits)
+        && (!group || (!*group && !slot) || (profile_encode(group, encoded_group, sizeof(encoded_group))
+            && profile_write_text(writer, "\t") && profile_write_text(writer, encoded_group)))
+        && (!slot || profile_writef(writer, "\t%u", slot))
+        && profile_write_text(writer, "\n");
 }
 
 /* Standalone boolean records only. The on-disk order and grammar are
@@ -674,14 +789,21 @@ typedef enum {
     PROFILE_BOOL_TABS,
     PROFILE_BOOL_TLS,
     PROFILE_BOOL_DIAGNOSTICS,
+#ifdef TILEFINCH_APP_PROVIDER
     PROFILE_BOOL_DISCOVERY,
+#endif
     PROFILE_BOOL_WIFI_DIAGNOSTICS,
+#ifdef TILEFINCH_APP_PROVIDER
     PROFILE_BOOL_CHANNEL_BANNERS,
+#endif
     PROFILE_BOOL_SCRIPT_CACHE,
     PROFILE_BOOL_STORAGE_OFFERS,
     PROFILE_BOOL_RESUME,
     PROFILE_BOOL_PAGE_ARROW_KEYS,
-    PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING,
+    PROFILE_BOOL_HIDE_LINK_HINT,
+#ifdef TILEFINCH_APP_PROVIDER
+    PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING,
+#endif
     PROFILE_BOOL_COUNT
 } ProfileBoolId;
 
@@ -693,7 +815,7 @@ typedef struct {
 } ProfileBoolRecord;
 
 #define PROFILE_BOOL_RECORD(name, field, format) \
-    {name, sizeof(name) - 1u, PROFILE_BOOL_##format, offsetof(BrowserProfile, field)}
+    {name, sizeof(name) - 1u, PROFILE_BOOL_##format, offsetof(TilefinchSettings, field)}
 static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
     [PROFILE_BOOL_BLOCK_PAYWALL] =
         PROFILE_BOOL_RECORD("BLOCKPAY", content_blocker_paywall_scripts, OPTIONAL),
@@ -703,12 +825,16 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
         PROFILE_BOOL_RECORD("TLSSESS", tls_session_persistence, DECIMAL),
     [PROFILE_BOOL_DIAGNOSTICS] =
         PROFILE_BOOL_RECORD("DIAG", save_diagnostic_reports, DIGIT),
+#ifdef TILEFINCH_APP_PROVIDER
     [PROFILE_BOOL_DISCOVERY] =
-        PROFILE_BOOL_RECORD("DISCOVERY", youtube_topics, DIGIT),
+        PROFILE_BOOL_RECORD("DISCOVERY", provider.topics, DIGIT),
+#endif
     [PROFILE_BOOL_WIFI_DIAGNOSTICS] =
         PROFILE_BOOL_RECORD("WIFIDIAG", wifi_diagnostics, DIGIT),
+#ifdef TILEFINCH_APP_PROVIDER
     [PROFILE_BOOL_CHANNEL_BANNERS] =
-        PROFILE_BOOL_RECORD("YTBANNER", youtube_channel_banners_hidden, DIGIT),
+        PROFILE_BOOL_RECORD("YTBANNER", provider.channel_banners_hidden, DIGIT),
+#endif
     [PROFILE_BOOL_SCRIPT_CACHE] =
         PROFILE_BOOL_RECORD("SCRIPTCACHE", keep_compiled_scripts, DIGIT),
     [PROFILE_BOOL_STORAGE_OFFERS] =
@@ -717,13 +843,17 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
         PROFILE_BOOL_RECORD("RESUME", save_playback_positions, EXACT_ONE),
     [PROFILE_BOOL_PAGE_ARROW_KEYS] =
         PROFILE_BOOL_RECORD("PAGEARROWS", page_arrow_keys, DIGIT),
-    [PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING] =
-        PROFILE_BOOL_RECORD("YTCHSWITCH", youtube_channel_switching, DIGIT)
+    [PROFILE_BOOL_HIDE_LINK_HINT] =
+        PROFILE_BOOL_RECORD("NOLINKHINT", hide_link_hint, DIGIT),
+#ifdef TILEFINCH_APP_PROVIDER
+    [PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING] =
+        PROFILE_BOOL_RECORD("YTCHSWITCH", provider.channel_switching, DIGIT)
+#endif
 };
 #undef PROFILE_BOOL_RECORD
 
 static TILEFINCH_OUT_OF_LINE bool profile_write_booleans(
-    ProfileWriter *writer, const BrowserProfile *profile,
+    ProfileWriter *writer, const TilefinchSettings *profile,
     ProfileBoolId first, ProfileBoolId last)
 {
     for (unsigned i = first; i <= (unsigned) last; i++) {
@@ -741,8 +871,8 @@ static TILEFINCH_OUT_OF_LINE bool profile_write_booleans(
     return true;
 }
 
-static TILEFINCH_OUT_OF_LINE void profile_read_boolean(
-    BrowserProfile *profile, const char *key, const char *value)
+static TILEFINCH_OUT_OF_LINE bool profile_read_boolean(
+    TilefinchSettings *profile, const char *key, const char *value)
 {
     for (unsigned i = 0; i < PROFILE_BOOL_COUNT; i++) {
         const ProfileBoolRecord *record = &profile_bool_records[i];
@@ -752,18 +882,40 @@ static TILEFINCH_OUT_OF_LINE void profile_read_boolean(
             || record->grammar == PROFILE_BOOL_EXACT_ONE) {
             enabled = value[0] == '1' && value[1] == '\0';
             if (!enabled && record->grammar == PROFILE_BOOL_DIGIT
-                && !(value[0] == '0' && value[1] == '\0')) return;
+                && !(value[0] == '0' && value[1] == '\0')) return true;
         } else {
             enabled = strtoul(value, NULL, 10) != 0;
         }
         *(bool *) ((char *) profile + record->offset) = enabled;
-        return;
+        return true;
     }
+    return false;
 }
+
+#ifndef TILEFINCH_APP_PROVIDER
+/* A desktop build doesn't know the device provider's record names. Preserve
+   its small numeric options without interpreting them or copying free text.
+   A profile we cannot hold is unavailable, not damaged: never retire it. */
+static bool profile_keep_scalar(TilefinchSettings *profile, const char *key, const char *value)
+{
+    if (value[0] < '0' || value[0] > '9' || value[1] || !key[0]
+        || key[strspn(key, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")]) return true;
+    size_t used = strlen(profile->app_scalars), length = strlen(key);
+    if (sizeof(profile->app_scalars) - used < 4
+        || length > sizeof(profile->app_scalars) - used - 4) return false;
+    char *record = profile->app_scalars + used;
+    memcpy(record, key, length);
+    record[length++] = '\t';
+    record[length++] = value[0];
+    record[length++] = '\n';
+    record[length] = '\0';
+    return true;
+}
+#endif
 
 /* The profile body: everything before the END footer. */
 static bool profile_serialize(ProfileWriter *writer,
-                              const BrowserProfile *profile)
+                              const TilefinchSettings *profile)
 {
     /*
      * Compatibility contract: record kinds and existing field positions are
@@ -807,12 +959,12 @@ static bool profile_serialize(ProfileWriter *writer,
            binaries supply defaults for a missing suffix. */
         ok = profile_writef(
             writer, "MEDIA\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",
-            (unsigned) profile->youtube_quality,
+            (unsigned) profile->provider.quality,
             profile->resume_offline_downloads ? 1u : 0u,
             profile->video_scaling_sharp ? 1u : 0u,
             profile->video_startup_buffering ? 1u : 0u,
-            profile->youtube_compact_results ? 1u : 0u,
-            profile->youtube_audio_only ? 1u : 0u,
+            profile->provider.compact_results ? 1u : 0u,
+            profile->provider.audio_only ? 1u : 0u,
             profile->rotate_hint_always ? 1u : 0u);
     }
     if (ok) {
@@ -890,6 +1042,7 @@ static bool profile_serialize(ProfileWriter *writer,
         ok = profile_write_booleans(
             writer, profile, PROFILE_BOOL_TLS, PROFILE_BOOL_WIFI_DIAGNOSTICS);
     }
+#ifdef TILEFINCH_APP_PROVIDER
     if (ok) {
         /* Append-only; marks MEDIA field 5 as a choice made with Compact as
            the default, so the load keeps it. */
@@ -900,6 +1053,7 @@ static bool profile_serialize(ProfileWriter *writer,
         ok = profile_write_booleans(writer, profile,
             PROFILE_BOOL_CHANNEL_BANNERS, PROFILE_BOOL_CHANNEL_BANNERS);
     }
+#endif
     if (ok) {
         /* Append-only; a profile without it reads as 100%. */
         ok = profile_writef(writer, "PAGEZOOM\t%u\n", profile->page_zoom_percent);
@@ -910,13 +1064,18 @@ static bool profile_serialize(ProfileWriter *writer,
     if (ok && profile->page_arrow_keys)
         ok = profile_write_booleans(writer, profile,
             PROFILE_BOOL_PAGE_ARROW_KEYS, PROFILE_BOOL_PAGE_ARROW_KEYS);
-    if (ok && profile->youtube_channel_switching)
+    if (ok && profile->hide_link_hint)
         ok = profile_write_booleans(writer, profile,
-            PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING, PROFILE_BOOL_YOUTUBE_CHANNEL_SWITCHING);
+            PROFILE_BOOL_HIDE_LINK_HINT, PROFILE_BOOL_HIDE_LINK_HINT);
+#ifdef TILEFINCH_APP_PROVIDER
+    if (ok && profile->provider.channel_switching)
+        ok = profile_write_booleans(writer, profile,
+            PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING, PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING);
     if (ok) {
         /* Append-only; Ask is the safe default for old profiles. */
-        ok = profile_writef(writer, "YTLOGIN\t%u\n", (unsigned) profile->youtube_login_policy);
+        ok = profile_writef(writer, "YTLOGIN\t%u\n", (unsigned) profile->provider.login_policy);
     }
+#endif
     if (ok) {
         /* Append-only and default-off, like DIAG. */
         ok = profile_write_booleans(writer, profile,
@@ -977,6 +1136,28 @@ static bool profile_serialize(ProfileWriter *writer,
                      (unsigned) profile->web_font_mode,
                      (unsigned) profile->heavy_pages_mode);
     }
+    if (ok && profile->feed_mode != FEED_AVAILABLE)
+        ok = profile_writef(writer, "FEED\t%u\n", (unsigned)profile->feed_mode);
+    for (size_t i = 0; ok && i < VIEW_SITE_LIMIT; i++) {
+        const ViewOverride *item = &profile->feed_sites[i];
+        if (item->host[0]) ok = profile_writef(writer, "FHOST\t%u\t%s\n",
+                                               (unsigned)item->mode, item->host);
+    }
+    if (ok && profile->reading_enabled) {
+        ok = profile_writef(writer, "READING\t1\n");
+        for (size_t i = 0; ok && i < BROWSER_PROFILE_RESUME_LIMIT; ++i) {
+            const ReadingPosition *p = &profile->reading[i];
+            if (p->key) ok = profile_writef(writer, "MARK\t%llu\t%d\t%d\n",
+                (unsigned long long)p->key, p->y, p->maximum);
+        }
+    }
+    if (ok && profile->image_mode == PAGE_IMAGES_MANUAL)
+        ok = profile_writef(writer, "IMAGES\t1\n");
+    for (size_t i = 0; ok && i < VIEW_SITE_LIMIT; i++) {
+        const ViewOverride *item = &profile->image_sites[i];
+        if (item->host[0]) ok = profile_writef(writer, "IHOST\t%u\t%s\n",
+                                               (unsigned)item->mode, item->host);
+    }
     for (size_t i = 0; ok && i < profile->heavy_site_count; i++) {
         char encoded[CONTENT_BLOCKER_HOST_LIMIT * 3u];
         ok = profile_encode(profile->heavy_sites[i], encoded,
@@ -1027,10 +1208,25 @@ static bool profile_serialize(ProfileWriter *writer,
                  sizeof(encoded))
             && profile_writef(writer, "A\t%s\n", encoded);
     }
+    /* Already serialized ASCII; validation rejects all record delimiters. */
+    if (ok && profile->search_url[0])
+        ok = profile_writef(writer, "SEARCHURL\t%u\t", profile->use_search_url ? 1u : 0u)
+            && profile_write_text(writer, profile->search_url)
+            && profile_write_text(writer, "\n");
+    bool write_shortcuts = profile->quick_search[0] != PROFILE_LEFT_DEFAULT
+        || profile->quick_search[1] != QUICK_SEARCH_WIKIPEDIA;
+#ifndef TILEFINCH_APP_PROVIDER
+    if (ok && profile->app_scalars[0]) ok = profile_write_text(writer, profile->app_scalars);
+    write_shortcuts |= profile->explicit_shortcuts;
+#endif
+    if (ok && write_shortcuts)
+        ok = profile_writef(writer, "QUICKSEARCH\t%u\t%u\n",
+                            (unsigned)profile->quick_search[0], (unsigned)profile->quick_search[1]);
     for (size_t i = 0; ok && i < profile->bookmark_count; i++)
-        ok = profile_write_page(writer, 'B', &profile->bookmarks[i]);
+        ok = profile_write_page(writer, 'B', &profile->bookmarks[i],
+                                profile->bookmark_groups[i], profile->home_slots[i]);
     for (size_t i = 0; ok && i < profile->history_count; i++)
-        ok = profile_write_page(writer, 'H', &profile->history[i]);
+        ok = profile_write_page(writer, 'H', &profile->history[i], NULL, 0);
     if (ok) ok = profile_write_booleans(
         writer, profile, PROFILE_BOOL_RESUME, PROFILE_BOOL_RESUME);
     for (size_t i = 0; ok && profile->save_playback_positions
@@ -1042,36 +1238,36 @@ static bool profile_serialize(ProfileWriter *writer,
     return ok && writer->ok;
 }
 
-bool browser_profile_fingerprint(const BrowserProfile *profile,
-                                 BrowserProfileFingerprint *fingerprint)
+bool browser_profile_fingerprint(const TilefinchSettings *profile,
+                                 TilefinchSettingsFingerprint *fingerprint)
 {
-    if (fingerprint != NULL) *fingerprint = (BrowserProfileFingerprint) {0};
+    if (fingerprint != NULL) *fingerprint = (TilefinchSettingsFingerprint) {0};
     if (profile == NULL || fingerprint == NULL) return false;
     ProfileWriter writer;
     profile_writer_init(&writer, NULL);
     if (!profile_serialize(&writer, profile)) return false;
-    *fingerprint = (BrowserProfileFingerprint) {
+    *fingerprint = (TilefinchSettingsFingerprint) {
         .hash = writer.fingerprint, .length = writer.length
     };
     return true;
 }
 
 bool browser_profile_save_fingerprinted(
-    const BrowserProfile *profile, const char *path,
-    BrowserProfileFingerprint *written)
+    const TilefinchSettings *profile, const char *path,
+    TilefinchSettingsFingerprint *written)
 {
-    if (written != NULL) *written = (BrowserProfileFingerprint) {0};
-    if (profile == NULL || profile->unread != 0
+    if (written != NULL) *written = (TilefinchSettingsFingerprint) {0};
+    if (!settings_active(profile) || profile->unread != 0
         || path == NULL || path[0] == '\0') return false;
     char temporary[1200], backup[1200];
     if (!tilefinch_platform_transaction_paths(
             path, temporary, backup, sizeof(temporary))) return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return false;
     ProfileWriter writer;
     profile_writer_init(&writer, file);
     bool ok = profile_serialize(&writer, profile);
-    BrowserProfileFingerprint body = {
+    TilefinchSettingsFingerprint body = {
         .hash = writer.fingerprint, .length = writer.length
     };
     /* The footer covers the body only; it is written through the same
@@ -1091,7 +1287,7 @@ bool browser_profile_save_fingerprinted(
     return true;
 }
 
-bool browser_profile_save(const BrowserProfile *profile, const char *path)
+bool tilefinch_settings_save(const TilefinchSettings *profile, const char *path)
 {
     return browser_profile_save_fingerprinted(profile, path, NULL);
 }
@@ -1112,28 +1308,33 @@ enum {
 
 /* adopt false only classifies the file and leaves *profile alone. */
 static ProfileRead profile_load_internal(
-    BrowserProfile *profile, const char *path, bool load_allowed_sites,
+    TilefinchSettings *profile, const char *path, bool load_allowed_sites,
     bool adopt)
 {
-    FILE *file = fopen(path, "rb");
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return errno == ENOENT
         ? PROFILE_READ_MISSING : PROFILE_READ_UNAVAILABLE;
-    BrowserProfile *loaded = budget_calloc_category(
+    TilefinchSettings *loaded = budget_calloc_category(
         profile->budget, BUDGET_CATEGORY_SESSION, 1, sizeof(*loaded));
     if (loaded == NULL) {
         fclose(file);
         return PROFILE_READ_UNAVAILABLE;
     }
-    *loaded = (BrowserProfile) {
+    *loaded = (TilefinchSettings) {
+#ifndef __PSP__
+        .owner = profile->owner,
+        .activate = profile->activate,
+#endif
         .budget = profile->budget,
         .ui_scale = 1,
         .page_font_percent = 100,
         .page_zoom_percent = VIEWPORT_PAGE_ZOOM_DEFAULT,
         .search_engine = BROWSER_SEARCH_DUCKDUCKGO,
+        .quick_search = { PROFILE_LEFT_DEFAULT, QUICK_SEARCH_WIKIPEDIA },
         .analog_cursor_enabled = true,
         .live_cache_kib = BROWSER_PROFILE_TRANSIENT_CACHE_KIB,
-        .youtube_quality = BROWSER_YOUTUBE_QUALITY_360P,
-        .youtube_compact_results = true,
+        .provider.quality = 360u,
+        .provider.compact_results = true,
         .subtitle_background = BROWSER_SUBTITLE_BACKGROUND_SHADOW,
         .video_startup_buffering = true,
         .content_blocker_mode = CONTENT_BLOCKER_BASIC,
@@ -1148,7 +1349,9 @@ static ProfileRead profile_load_internal(
     bool header = false;
     bool complete = true;
     bool footer_seen = false;
+#ifdef TILEFINCH_APP_PROVIDER
     bool results_choice_seen = false;
+#endif
     uint32_t checksum = PROFILE_FNV_OFFSET;
     size_t checksum_length = 0;
     while (fgets(line, sizeof(line), file) != NULL) {
@@ -1240,7 +1443,7 @@ static ProfileRead profile_load_internal(
             if (fourth != NULL) {
                 BrowserSearchEngine engine =
                     (BrowserSearchEngine) strtoul(fourth, NULL, 10);
-                if (browser_search_engine_valid(engine))
+                if (browser_search_engine_valid(engine) && engine != BROWSER_SEARCH_CUSTOM)
                     loaded->search_engine = engine;
             }
             if (fifth != NULL)
@@ -1303,10 +1506,10 @@ static ProfileRead profile_load_internal(
             if (sixth != NULL) *sixth++ = '\0';
             char *seventh = sixth == NULL ? NULL : strchr(sixth, '\t');
             if (seventh != NULL) *seventh++ = '\0';
-            BrowserYoutubeQuality quality =
-                (BrowserYoutubeQuality) strtoul(first, NULL, 10);
-            if (profile_valid_youtube_quality(quality))
-                loaded->youtube_quality = quality;
+            unsigned quality =
+                (unsigned) strtoul(first, NULL, 10);
+            if (profile_valid_provider_quality(quality))
+                loaded->provider.quality = quality;
             if (second != NULL)
                 loaded->resume_offline_downloads =
                     strtoul(second, NULL, 10) != 0;
@@ -1321,10 +1524,10 @@ static ProfileRead profile_load_internal(
                 loaded->video_startup_buffering =
                     strtoul(fourth, NULL, 10) != 0;
             if (fifth != NULL)
-                loaded->youtube_compact_results =
+                loaded->provider.compact_results =
                     strtoul(fifth, NULL, 10) != 0;
             if (sixth != NULL)
-                loaded->youtube_audio_only =
+                loaded->provider.audio_only =
                     strtoul(sixth, NULL, 10) != 0;
             if (seventh != NULL)
                 loaded->rotate_hint_always = strtoul(seventh, NULL, 10) != 0;
@@ -1375,8 +1578,10 @@ static ProfileRead profile_load_internal(
             /* Older profiles persisted this cosmetic lifetime counter. It is
                now session-only so blocking a request never dirties the card. */
             continue;
+#ifdef TILEFINCH_APP_PROVIDER
         } else if (strcmp(line, "YTRESULTS") == 0) {
             results_choice_seen = strcmp(first, "1") == 0;
+#endif
         } else if (strcmp(line, "PAGEZOOM") == 0) {
             char *end = NULL;
             unsigned long zoom = strtoul(first, &end, 10);
@@ -1394,9 +1599,11 @@ static ProfileRead profile_load_internal(
         } else if (strcmp(line, "POLICY") == 0 && second != NULL) {
             loaded->javascript_enabled = strtoul(first, NULL, 10) != 0;
             loaded->site_data_allowed = strtoul(second, NULL, 10) != 0;
+#ifdef TILEFINCH_APP_PROVIDER
         } else if (strcmp(line, "YTLOGIN") == 0) {
             if (strlen(first) == 1u && first[0] >= '0' && first[0] <= '2')
-                loaded->youtube_login_policy = (uint8_t) (first[0] - '0');
+                loaded->provider.login_policy = (uint8_t) (first[0] - '0');
+#endif
         } else if (strcmp(line, "JSDEFAULT") == 0) {
             /* Only the defined bit is admitted; malformed/future records
                retain the safe default rather than granting an exception. */
@@ -1406,6 +1613,46 @@ static ProfileRead profile_load_internal(
             if (first[0] >= '0' && first[0] < '0' + WEB_FONTS_MODE_COUNT
                 && first[1] == '\0')
                 loaded->web_font_mode = (WebFontMode) (first[0] - '0');
+        } else if (!strcmp(line, "READING")) {
+            tilefinch_settings_set_reading_enabled(loaded, !strcmp(first, "1"));
+        } else if (!strcmp(line, "MARK") && loaded->reading_enabled && second) {
+            char *third = strchr(second, '\t');
+            if (!third) continue;
+            *third++ = '\0';
+            char *end;
+            uint64_t key = strtoull(first, &end, 10);
+            if (!key || *end || *first == '-') continue;
+            unsigned long y = strtoul(second, &end, 10);
+            if (!y || *end || y > INT_MAX) continue;
+            unsigned long maximum = strtoul(third, &end, 10);
+            if (*end || maximum > INT_MAX || y >= maximum) continue;
+            for (size_t i = 0; i < BROWSER_PROFILE_RESUME_LIMIT; i++) {
+                if (loaded->reading[i].key == key) break;
+                if (!loaded->reading[i].key) {
+                    loaded->reading[i] = (ReadingPosition){key, (int)y, (int)maximum};
+                    break;
+                }
+            }
+        } else if (!strcmp(line, "IMAGES") || !strcmp(line, "IHOST")) {
+            if ((first[0] == '0' || first[0] == '1') && !first[1]) {
+                PageImageMode mode = (PageImageMode)(first[0] - '0');
+                if (!strcmp(line, "IMAGES")) loaded->image_mode = mode;
+                else if (second && strlen(second) < sizeof(loaded->image_sites[0].host)) {
+                    char url[128];
+                    snprintf(url, sizeof(url), "https://%s/", second);
+                    (void)tilefinch_settings_set_image_mode(loaded, url, mode);
+                }
+            }
+        } else if (!strcmp(line, "FEED") || !strcmp(line, "FHOST")) {
+            if (first[0] >= '0' && first[0] <= '2' && !first[1]) {
+                FeedMode mode = (FeedMode)(first[0] - '0');
+                if (!strcmp(line, "FEED")) loaded->feed_mode = mode;
+                else if (second && strlen(second) < sizeof(loaded->feed_sites[0].host)) {
+                    char url[128];
+                    snprintf(url, sizeof(url), "https://%s/", second);
+                    (void)tilefinch_settings_set_feed_mode(loaded, url, mode);
+                }
+            }
         } else if (strcmp(line, "HEAVY") == 0) {
             unsigned long mode = strtoul(first, NULL, 10);
             if (mode < (unsigned long) BROWSER_HEAVY_PAGES_MODE_COUNT)
@@ -1656,10 +1903,22 @@ static ProfileRead profile_load_internal(
                 if (!duplicate)
                     loaded->content_blocker_allowed_site_count++;
             }
+        } else if (!strcmp(line, "SEARCHURL") && second) {
+            if ((!strcmp(first, "0") || !strcmp(first, "1"))
+                && tilefinch_settings_set_search_url(loaded, second))
+                loaded->use_search_url = *second && first[0] == '1';
+        } else if (!strcmp(line, "QUICKSEARCH") && second) {
+            if (first[0] && !first[1] && second[0] && !second[1]) {
+#ifndef TILEFINCH_APP_PROVIDER
+                loaded->explicit_shortcuts = true;
+#endif
+                tilefinch_settings_set_quick_search(loaded, false, (BrowserQuickSearch)(first[0] - '0'));
+                tilefinch_settings_set_quick_search(loaded, true, (BrowserQuickSearch)(second[0] - '0'));
+            }
         } else if ((strcmp(line, "B") == 0
                     || strcmp(line, "H") == 0)
                    && second != NULL) {
-            BrowserProfilePage page = {0};
+            TilefinchSettingsPage page = {0};
             char *visits = strchr(second, '\t');
             if (visits != NULL) *visits++ = '\0';
             if (!profile_decode(
@@ -1675,6 +1934,21 @@ static ProfileRead profile_load_internal(
             if (line[0] == 'B'
                 && loaded->bookmark_count
                        < BROWSER_PROFILE_BOOKMARK_LIMIT) {
+                /* Older writers end at the visit count. An invalid optional
+                   group must never cause a saved address to disappear. */
+                char *group = visits ? strchr(visits, '\t') : NULL;
+                if (group) {
+                    char *extra = strchr(++group, '\t');
+                    if (extra) {
+                        *extra++ = '\0';
+                        if (*extra >= '1' && *extra <= '0' + BROWSER_PROFILE_HOME_LIMIT && !extra[1]
+                            && !memchr(loaded->home_slots, *extra - '0', loaded->bookmark_count))
+                            loaded->home_slots[loaded->bookmark_count] = (uint8_t)(*extra - '0');
+                    }
+                    char *name = loaded->bookmark_groups[loaded->bookmark_count];
+                    if (!profile_decode(group, name, BROWSER_PROFILE_BOOKMARK_GROUP_LIMIT))
+                        name[0] = '\0';
+                }
                 loaded->bookmarks[loaded->bookmark_count++] = page;
             } else if (line[0] == 'H'
                        && loaded->history_count
@@ -1687,27 +1961,35 @@ static ProfileRead profile_load_internal(
             char *third = strchr(second, '\t');
             if (third == NULL) continue;
             *third++ = '\0';
-            BrowserProfileResume *resume =
+            TilefinchSettingsResume *resume =
                 &loaded->resumes[loaded->resume_count];
             profile_copy(
                 resume->video_id, sizeof(resume->video_id), first);
             resume->position_us = strtoull(second, NULL, 10);
             resume->duration_us = strtoull(third, NULL, 10);
             loaded->resume_count++;
-        } else {
-            profile_read_boolean(loaded, line, first);
+        } else if (!profile_read_boolean(loaded, line, first)) {
+#ifndef TILEFINCH_APP_PROVIDER
+            if (!second && !profile_keep_scalar(loaded, line, first)) {
+                fclose(file);
+                budget_free(profile->budget, loaded);
+                return PROFILE_READ_UNAVAILABLE;
+            }
+#endif
         }
     }
     bool read_ok = !ferror(file);
     bool closed = fclose(file) == 0;
     bool ok = closed && header && complete && footer_seen && read_ok;
     if (ok && adopt) {
+#ifdef TILEFINCH_APP_PROVIDER
         /* Builds before Compact became the default always wrote Detailed
            into MEDIA field 5, so it is a choice only once YTRESULTS says so;
            without it the profile moves to Compact. */
-        if (!results_choice_seen) loaded->youtube_compact_results = true;
+        if (!results_choice_seen) loaded->provider.compact_results = true;
+#endif
         if (!loaded->save_playback_positions)
-            (void) browser_profile_clear_playback_positions(loaded);
+            (void) tilefinch_settings_clear_playback_positions(loaded);
         *profile = *loaded;
     }
     budget_free(profile->budget, loaded);
@@ -1721,9 +2003,9 @@ static bool profile_backup_path(char backup[1200], const char *path)
 }
 
 static bool profile_load_with_backup(
-    BrowserProfile *profile, const char *path, bool load_allowed_sites)
+    TilefinchSettings *profile, const char *path, bool load_allowed_sites)
 {
-    if (profile == NULL || path == NULL || path[0] == '\0') return false;
+    if (!settings_active(profile) || path == NULL || path[0] == '\0') return false;
     ProfileRead primary = profile_load_internal(
         profile, path, load_allowed_sites, true);
     if (primary == PROFILE_READ_OK) return true;
@@ -1746,18 +2028,18 @@ static bool profile_load_with_backup(
         | (restored == PROFILE_READ_UNAVAILABLE ? PROFILE_UNREAD_BACKUP
                                                 : 0u));
     if (primary == PROFILE_READ_DAMAGED && restored == PROFILE_READ_OK
-        && remove(path) != 0 && errno != ENOENT)
+        && store_remove(path) != 0 && errno != ENOENT)
         profile->unread |= PROFILE_UNREAD_PRIMARY;
     return restored == PROFILE_READ_OK;
 }
 
-bool browser_profile_save_blocked(const BrowserProfile *profile)
+bool tilefinch_settings_save_blocked(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->unread != 0;
 }
 
 bool browser_profile_recheck_unread(
-    BrowserProfile *profile, const char *path)
+    TilefinchSettings *profile, const char *path)
 {
     if (profile == NULL || path == NULL || path[0] == '\0') return false;
     char backup[1200];
@@ -1776,154 +2058,169 @@ bool browser_profile_recheck_unread(
            it over the backup. */
         if (read == PROFILE_READ_MISSING
             || (read == PROFILE_READ_DAMAGED
-                && (bit == PROFILE_UNREAD_BACKUP || remove(file) == 0
+                && (bit == PROFILE_UNREAD_BACKUP || store_remove(file) == 0
                     || errno == ENOENT)))
             profile->unread &= (uint8_t) ~bit;
     }
     return profile->unread == 0;
 }
 
-bool browser_profile_load(BrowserProfile *profile, const char *path)
+bool tilefinch_settings_checkpoint(TilefinchSettings *profile, const char *path,
+                                   TilefinchSettingsCheckpoint *checkpoint)
+{
+    if (!settings_active(profile) || !path || !*path || !checkpoint) return false;
+    /* A failed read may represent a generation newer than the one in RAM.
+       Resolve it before trusting either the receipt or a new write. */
+    if (tilefinch_settings_save_blocked(profile)
+        && !browser_profile_recheck_unread(profile, path)) return false;
+    TilefinchSettingsFingerprint current;
+    if (checkpoint->known && browser_profile_fingerprint(profile, &current)
+        && current.hash == checkpoint->saved.hash
+        && current.length == checkpoint->saved.length) return true;
+    if (!browser_profile_save_fingerprinted(profile, path, &current)) return false;
+    *checkpoint = (TilefinchSettingsCheckpoint){.saved = current, .known = true};
+    return true;
+}
+
+bool tilefinch_settings_load(TilefinchSettings *profile, const char *path)
 {
     return profile_load_with_backup(profile, path, true);
 }
 
-bool browser_profile_load_without_content_blocker_sites(
-    BrowserProfile *profile, const char *path)
+bool tilefinch_settings_load_without_content_blocker_sites(
+    TilefinchSettings *profile, const char *path)
 {
     return profile_load_with_backup(profile, path, false);
 }
 
-unsigned browser_profile_ui_scale(const BrowserProfile *profile)
+unsigned tilefinch_settings_ui_scale(const TilefinchSettings *profile)
 {
     return profile == NULL ? 1u : profile->ui_scale;
 }
 
-unsigned browser_profile_page_font_percent(const BrowserProfile *profile)
+unsigned tilefinch_settings_page_font_percent(const TilefinchSettings *profile)
 {
     return profile == NULL ? 100u : profile->page_font_percent;
 }
 
-bool browser_profile_history_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_history_enabled(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->history_enabled;
 }
 
-bool browser_profile_restore_last_page(const BrowserProfile *profile)
+bool tilefinch_settings_restore_last_page(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->restore_last_page;
 }
 
-bool browser_profile_tab_hibernation_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_tab_hibernation_enabled(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->tab_hibernation_enabled;
 }
 
-bool browser_profile_custom_homepage_enabled(
-    const BrowserProfile *profile)
+bool tilefinch_settings_custom_homepage_enabled(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->custom_homepage_enabled;
 }
 
-bool browser_profile_adaptive_voice_memory(const BrowserProfile *profile)
+bool tilefinch_settings_adaptive_voice_memory(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->adaptive_voice_memory;
 }
 
-bool browser_profile_experimental_voice_input(
-    const BrowserProfile *profile)
+bool tilefinch_settings_experimental_voice_input(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->experimental_voice_input;
 }
 
-bool browser_profile_analog_cursor_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_analog_cursor_enabled(const TilefinchSettings *profile)
 {
     return profile == NULL || profile->analog_cursor_enabled;
 }
 
-bool browser_profile_page_arrow_keys(const BrowserProfile *profile)
+bool tilefinch_settings_link_hint(const TilefinchSettings *profile)
+{
+    return !profile || !profile->hide_link_hint;
+}
+
+void tilefinch_settings_set_link_hint(TilefinchSettings *profile, bool enabled)
+{
+    if (profile) profile->hide_link_hint = !enabled;
+}
+
+bool tilefinch_settings_page_arrow_keys(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->page_arrow_keys;
 }
 
-void browser_profile_set_page_arrow_keys(BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_page_arrow_keys(TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->page_arrow_keys = enabled;
 }
 
-unsigned browser_profile_persistent_cache_mb(
-    const BrowserProfile *profile)
+unsigned tilefinch_settings_persistent_cache_mb(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0u : profile->persistent_cache_mb;
 }
 
-unsigned browser_profile_live_cache_kib(
-    const BrowserProfile *profile)
+unsigned tilefinch_settings_live_cache_kib(
+    const TilefinchSettings *profile)
 {
     return profile == NULL || profile->live_cache_kib == 0
         ? BROWSER_PROFILE_TRANSIENT_CACHE_KIB : profile->live_cache_kib;
 }
 
-bool browser_profile_persist_local_storage(
-    const BrowserProfile *profile)
+bool tilefinch_settings_persist_local_storage(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->persist_local_storage;
 }
 
-bool browser_profile_tls_session_persistence(
-    const BrowserProfile *profile)
+bool tilefinch_settings_tls_session_persistence(
+    const TilefinchSettings *profile)
 {
     return profile == NULL || profile->tls_session_persistence;
 }
 
-bool browser_profile_save_diagnostic_reports(
-    const BrowserProfile *profile)
+bool tilefinch_settings_save_diagnostic_reports(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->save_diagnostic_reports;
 }
 
-bool browser_profile_keep_compiled_scripts(const BrowserProfile *profile)
+bool tilefinch_settings_keep_compiled_scripts(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->keep_compiled_scripts;
 }
 
-bool browser_profile_wifi_diagnostics(const BrowserProfile *profile)
+bool tilefinch_settings_wifi_diagnostics(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->wifi_diagnostics;
 }
 
-bool browser_profile_youtube_topics(const BrowserProfile *profile)
+#ifdef TILEFINCH_APP_PROVIDER
+SitePreferences *site_preferences(TilefinchSettings *profile)
 {
-    return profile == NULL || profile->youtube_topics;
+    return &profile->provider;
 }
+#endif
 
-unsigned browser_profile_youtube_login_policy(const BrowserProfile *profile)
-{
-    return profile == NULL ? 0u : profile->youtube_login_policy;
-}
-
-void browser_profile_set_youtube_login_policy(BrowserProfile *profile, unsigned policy)
-{
-    if (profile != NULL && policy <= 2u) profile->youtube_login_policy = (uint8_t) policy;
-}
-
-void browser_profile_set_wifi_diagnostics(BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_wifi_diagnostics(TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->wifi_diagnostics = enabled;
 }
 
-void browser_profile_set_youtube_topics(BrowserProfile *profile, bool enabled)
-{
-    if (profile != NULL) profile->youtube_topics = enabled;
-}
 
-bool browser_profile_javascript_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_javascript_enabled(const TilefinchSettings *profile)
 {
     return profile == NULL || profile->javascript_enabled;
 }
 
-bool browser_profile_site_javascript_enabled(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_site_javascript_enabled(
+    const TilefinchSettings *profile, const char *url)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (!profile_javascript_site_from_url(url, site)) return true;
@@ -1937,19 +2234,19 @@ bool browser_profile_site_javascript_enabled(
         && (profile->javascript_default_allow_mask & bit) != 0);
 }
 
-bool browser_profile_javascript_allowed_for_url(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_javascript_allowed_for_url(
+    const TilefinchSettings *profile, const char *url)
 {
-    return browser_profile_javascript_enabled(profile)
-        && browser_profile_site_javascript_enabled(profile, url);
+    return tilefinch_settings_javascript_enabled(profile)
+        && tilefinch_settings_site_javascript_enabled(profile, url);
 }
 
-bool browser_profile_site_data_allowed(const BrowserProfile *profile)
+bool tilefinch_settings_site_data_allowed(const TilefinchSettings *profile)
 {
     return profile == NULL || profile->site_data_allowed;
 }
 
-bool browser_profile_site_storage_offers(const BrowserProfile *profile)
+bool tilefinch_settings_site_storage_offers(const TilefinchSettings *profile)
 {
     return profile == NULL || profile->site_storage_offers;
 }
@@ -1962,8 +2259,8 @@ static bool profile_storage_origin(const char *url,
         && strcmp(origin, "null") != 0;
 }
 
-BrowserSiteStoragePolicy browser_profile_site_storage_policy(
-    const BrowserProfile *profile, const char *url)
+BrowserSiteStoragePolicy tilefinch_settings_site_storage_policy(
+    const TilefinchSettings *profile, const char *url)
 {
     char origin[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !profile_storage_origin(url, origin))
@@ -1974,13 +2271,13 @@ BrowserSiteStoragePolicy browser_profile_site_storage_policy(
     return BROWSER_SITE_STORAGE_ASK;
 }
 
-size_t browser_profile_site_storage_count(const BrowserProfile *profile)
+size_t tilefinch_settings_site_storage_count(const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->storage_site_count;
 }
 
-bool browser_profile_site_storage_entry(
-    const BrowserProfile *profile, size_t index, const char **origin,
+bool tilefinch_settings_site_storage_entry(
+    const TilefinchSettings *profile, size_t index, const char **origin,
     BrowserSiteStoragePolicy *policy)
 {
     if (profile == NULL || index >= profile->storage_site_count)
@@ -1990,70 +2287,92 @@ bool browser_profile_site_storage_entry(
     return true;
 }
 
-BrowserSearchEngine browser_profile_search_engine(
-    const BrowserProfile *profile)
+BrowserQuickSearch tilefinch_settings_quick_search(const TilefinchSettings *profile, bool right)
 {
-    return profile == NULL
-        ? BROWSER_SEARCH_DUCKDUCKGO : profile->search_engine;
+    BrowserQuickSearch target = profile ? (BrowserQuickSearch)profile->quick_search[right] : QUICK_SEARCH_OFF;
+#ifndef TILEFINCH_APP_PROVIDER
+    if (target == QUICK_SEARCH_PROVIDER) return QUICK_SEARCH_DEFAULT;
+#endif
+    return target;
 }
 
-BrowserColorMode browser_profile_color_mode(
-    const BrowserProfile *profile)
+void tilefinch_settings_set_quick_search(TilefinchSettings *profile, bool right, BrowserQuickSearch target)
+{
+    if (profile && (unsigned)target < QUICK_SEARCH_COUNT)
+        profile->quick_search[right] = (uint8_t)target;
+}
+
+const char *tilefinch_settings_search_url(const TilefinchSettings *profile)
+{
+    return profile ? profile->search_url : "";
+}
+
+bool tilefinch_settings_set_search_url(TilefinchSettings *profile, const char *url)
+{
+    if (!profile || !url || (*url && !browser_search_url_valid(url))) return false;
+    memmove(profile->search_url, url, strlen(url) + 1u);
+    profile->use_search_url = profile->search_url[0] != '\0';
+    return true;
+}
+
+BrowserSearchEngine tilefinch_settings_search_engine(
+    const TilefinchSettings *profile)
+{
+    if (!profile) return BROWSER_SEARCH_DUCKDUCKGO;
+    return profile->use_search_url ? BROWSER_SEARCH_CUSTOM : profile->search_engine;
+}
+
+BrowserColorMode tilefinch_settings_color_mode(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_COLOR_MODE_AUTO : profile->color_mode;
 }
 
-BrowserChromeTheme browser_profile_chrome_theme(
-    const BrowserProfile *profile)
+BrowserChromeTheme tilefinch_settings_chrome_theme(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_CHROME_THEME_FINCH : profile->chrome_theme;
 }
 
-const char *browser_profile_chrome_theme_file(
-    const BrowserProfile *profile)
+const char *tilefinch_settings_chrome_theme_file(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? "" : profile->chrome_theme_file;
 }
 
-BrowserYoutubeQuality browser_profile_youtube_quality(
-    const BrowserProfile *profile)
-{
-    return profile == NULL
-        ? BROWSER_YOUTUBE_QUALITY_360P : profile->youtube_quality;
-}
 
-BrowserVideoLanguage browser_profile_video_language(
-    const BrowserProfile *profile)
+BrowserVideoLanguage tilefinch_settings_video_language(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_VIDEO_LANGUAGE_SYSTEM : profile->video_language;
 }
 
-BrowserSubtitleLanguage browser_profile_subtitle_language(
-    const BrowserProfile *profile)
+BrowserSubtitleLanguage tilefinch_settings_subtitle_language(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_SUBTITLE_LANGUAGE_SYSTEM : profile->subtitle_language;
 }
 
-BrowserAlternateLanguage browser_profile_alternate_language(
-    const BrowserProfile *profile)
+BrowserAlternateLanguage tilefinch_settings_alternate_language(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_ALTERNATE_LANGUAGE_NONE : profile->alternate_language;
 }
 
-BrowserSubtitleSize browser_profile_subtitle_size(
-    const BrowserProfile *profile)
+BrowserSubtitleSize tilefinch_settings_subtitle_size(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_SUBTITLE_SIZE_STANDARD : profile->subtitle_size;
 }
 
-BrowserSubtitleBackground browser_profile_subtitle_background(
-    const BrowserProfile *profile)
+BrowserSubtitleBackground tilefinch_settings_subtitle_background(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_SUBTITLE_BACKGROUND_SHADOW : profile->subtitle_background;
@@ -2077,7 +2396,7 @@ static const char *profile_explicit_video_language_tag(unsigned language)
     return language < BROWSER_VIDEO_LANGUAGE_COUNT ? tags[language] : NULL;
 }
 
-const char *browser_video_language_tag(
+const char *tilefinch_settings_video_language_tag(
     BrowserVideoLanguage language, const char *system_language)
 {
     if (!profile_valid_video_language(language)) language =
@@ -2090,7 +2409,7 @@ const char *browser_video_language_tag(
     return tag == NULL ? "en" : tag;
 }
 
-const char *browser_subtitle_language_tag(
+const char *tilefinch_settings_subtitle_language_tag(
     BrowserSubtitleLanguage language, const char *system_language,
     const char *audio_language)
 {
@@ -2105,7 +2424,7 @@ const char *browser_subtitle_language_tag(
     return profile_explicit_video_language_tag((unsigned) language);
 }
 
-const char *browser_alternate_language_tag(
+const char *tilefinch_settings_alternate_language_tag(
     BrowserAlternateLanguage language)
 {
     if (!profile_valid_alternate_language(language)
@@ -2113,122 +2432,102 @@ const char *browser_alternate_language_tag(
     return profile_explicit_video_language_tag((unsigned) language);
 }
 
-bool browser_profile_youtube_compact_results(
-    const BrowserProfile *profile)
-{
-    return profile == NULL || profile->youtube_compact_results;
-}
 
-bool browser_profile_youtube_channel_banners(const BrowserProfile *profile)
-{
-    return profile == NULL || !profile->youtube_channel_banners_hidden;
-}
-
-bool browser_profile_youtube_channel_switching(const BrowserProfile *profile)
-{
-    return profile != NULL && profile->youtube_channel_switching;
-}
-
-bool browser_profile_youtube_audio_only(const BrowserProfile *profile)
-{
-    return profile != NULL && profile->youtube_audio_only;
-}
-
-BrowserVideoScaling browser_profile_video_scaling(
-    const BrowserProfile *profile)
+BrowserVideoScaling tilefinch_settings_video_scaling(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->video_scaling_sharp
         ? BROWSER_VIDEO_SCALING_SHARP : BROWSER_VIDEO_SCALING_SMOOTH;
 }
 
-bool browser_profile_rotate_hint_always(const BrowserProfile *profile)
+bool tilefinch_settings_rotate_hint_always(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->rotate_hint_always;
 }
 
-BrowserScreenTimeoutMode browser_profile_screen_timeout(
-    const BrowserProfile *profile)
+BrowserScreenTimeoutMode tilefinch_settings_screen_timeout(
+    const TilefinchSettings *profile)
 {
     return profile != NULL ? (BrowserScreenTimeoutMode) profile->screen_timeout_mode
                            : BROWSER_SCREEN_TIMEOUT_SMART;
 }
 
-bool browser_profile_video_startup_buffering(
-    const BrowserProfile *profile)
+bool tilefinch_settings_video_startup_buffering(
+    const TilefinchSettings *profile)
 {
     return profile == NULL || profile->video_startup_buffering;
 }
 
-bool browser_profile_resume_offline_downloads(
-    const BrowserProfile *profile)
+bool tilefinch_settings_resume_offline_downloads(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->resume_offline_downloads;
 }
 
-BrowserTextEntryMode browser_profile_text_entry_mode(
-    const BrowserProfile *profile)
+BrowserTextEntryMode tilefinch_settings_text_entry_mode(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_TEXT_ENTRY_OSK : profile->text_entry_mode;
 }
 
-TilefinchGamepadFaceMapping browser_profile_gamepad_face_mapping(
-    const BrowserProfile *profile)
+TilefinchGamepadFaceMapping tilefinch_settings_gamepad_face_mapping(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? TILEFINCH_GAMEPAD_FACE_X_PRIMARY
                            : profile->gamepad_face_mapping;
 }
 
-ContentBlockerMode browser_profile_content_blocker_mode(
-    const BrowserProfile *profile)
+ContentBlockerMode tilefinch_settings_content_blocker_mode(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? CONTENT_BLOCKER_BASIC : profile->content_blocker_mode;
 }
 
-bool browser_profile_content_blocker_cosmetic_hiding(
-    const BrowserProfile *profile)
+bool tilefinch_settings_content_blocker_cosmetic_hiding(
+    const TilefinchSettings *profile)
 {
     return profile == NULL || profile->content_blocker_cosmetic_hiding;
 }
 
-bool browser_profile_content_blocker_paywall_scripts(
-    const BrowserProfile *profile)
+bool tilefinch_settings_content_blocker_paywall_scripts(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->content_blocker_paywall_scripts;
 }
 
-uint64_t browser_profile_content_blocker_total_blocked(
-    const BrowserProfile *profile)
+uint64_t tilefinch_settings_content_blocker_total_blocked(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->content_blocker_total_blocked;
 }
 
-BrowserReaderFont browser_profile_reader_font(const BrowserProfile *profile)
+BrowserReaderFont tilefinch_settings_reader_font(const TilefinchSettings *profile)
 {
     return profile == NULL ? BROWSER_READER_FONT_SANS : profile->reader_font;
 }
 
-bool browser_profile_remember_reader_site_scale(
-    const BrowserProfile *profile)
+bool tilefinch_settings_remember_reader_site_scale(
+    const TilefinchSettings *profile)
 {
     return profile != NULL && profile->remember_reader_site_scale;
 }
 
-bool browser_profile_reader_auto_mode(const BrowserProfile *profile)
+bool tilefinch_settings_reader_auto_mode(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->reader_auto_mode;
 }
 
-BrowserHeavyPagesMode browser_profile_heavy_pages_mode(
-    const BrowserProfile *profile)
+BrowserHeavyPagesMode tilefinch_settings_heavy_pages_mode(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? BROWSER_HEAVY_PAGES_ASK
                            : profile->heavy_pages_mode;
 }
 
-bool browser_profile_site_script_memory_stopped(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_site_script_memory_stopped(
+    const TilefinchSettings *profile, const char *url)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     /* An older build's notes loaded with URL history off are not used, and
@@ -2242,7 +2541,7 @@ bool browser_profile_site_script_memory_stopped(
     return false;
 }
 
-bool browser_profile_site_loads_in_full(const BrowserProfile *profile,
+bool tilefinch_settings_site_loads_in_full(const TilefinchSettings *profile,
                                         const char *url)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -2256,7 +2555,7 @@ bool browser_profile_site_loads_in_full(const BrowserProfile *profile,
     return false;
 }
 
-bool browser_profile_heavy_site_allowed(const BrowserProfile *profile,
+bool tilefinch_settings_heavy_site_allowed(const TilefinchSettings *profile,
                                         const char *url)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -2268,91 +2567,91 @@ bool browser_profile_heavy_site_allowed(const BrowserProfile *profile,
     return false;
 }
 
-WebFontMode browser_profile_web_font_mode(const BrowserProfile *profile)
+WebFontMode tilefinch_settings_web_font_mode(const TilefinchSettings *profile)
 {
     return profile == NULL ? WEB_FONTS_SMART : profile->web_font_mode;
 }
 
-bool browser_profile_set_web_font_mode(BrowserProfile *profile, WebFontMode mode)
+bool tilefinch_settings_set_web_font_mode(TilefinchSettings *profile, WebFontMode mode)
 {
     if (profile == NULL || mode < WEB_FONTS_ON || mode >= WEB_FONTS_MODE_COUNT) return false;
     profile->web_font_mode = mode;
     return true;
 }
 
-BrowserBasicFallbackMode browser_profile_basic_fallback_mode(
-    const BrowserProfile *profile)
+BrowserBasicFallbackMode tilefinch_settings_basic_fallback_mode(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? BROWSER_BASIC_FALLBACK_AUTOMATIC
                            : profile->basic_fallback_mode;
 }
 
-bool browser_profile_update_check_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_update_check_enabled(const TilefinchSettings *profile)
 {
     return profile == NULL || profile->update_check_enabled;
 }
 
-BrowserUpdateChannel browser_profile_update_channel(
-    const BrowserProfile *profile)
+BrowserUpdateChannel tilefinch_settings_update_channel(
+    const TilefinchSettings *profile)
 {
     return profile == NULL
         ? BROWSER_UPDATE_CHANNEL_STABLE : profile->update_channel;
 }
 
-unsigned browser_profile_ui_language(const BrowserProfile *profile)
+unsigned tilefinch_settings_ui_language(const TilefinchSettings *profile)
 {
     return profile ? profile->ui_language : TILEFINCH_UI_LANGUAGE_ENGLISH;
 }
 
-void browser_profile_set_ui_language(BrowserProfile *profile, unsigned language)
+void tilefinch_settings_set_ui_language(TilefinchSettings *profile, unsigned language)
 {
     if (profile && language < TILEFINCH_UI_LANGUAGE_COUNT)
         profile->ui_language = (uint8_t)language;
 }
 
-BrowserGlyphLanguage browser_profile_glyph_language(
-    const BrowserProfile *profile)
+BrowserGlyphLanguage tilefinch_settings_glyph_language(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? BROWSER_GLYPH_LANGUAGE_EMBEDDED
                            : profile->glyph_language;
 }
 
-bool browser_profile_color_emoji(const BrowserProfile *profile)
+bool tilefinch_settings_color_emoji(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->color_emoji;
 }
 
-uint16_t browser_profile_glyph_offer_declined_mask(
-    const BrowserProfile *profile)
+uint16_t tilefinch_settings_glyph_offer_declined_mask(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->glyph_offer_declined_mask;
 }
 
-bool browser_profile_glyph_offers_enabled(const BrowserProfile *profile)
+bool tilefinch_settings_glyph_offers_enabled(const TilefinchSettings *profile)
 {
     return profile != NULL && !profile->glyph_offers_off;
 }
 
-uint64_t browser_profile_update_check_last_unix(
-    const BrowserProfile *profile)
+uint64_t tilefinch_settings_update_check_last_unix(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->update_check_last_unix;
 }
 
-uint64_t browser_profile_update_check_available_sequence(
-    const BrowserProfile *profile)
+uint64_t tilefinch_settings_update_check_available_sequence(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->update_check_available_sequence;
 }
 
-bool browser_profile_update_check_due(
-    const BrowserProfile *profile, uint64_t now_unix_seconds)
+bool tilefinch_settings_update_check_due(
+    const TilefinchSettings *profile, uint64_t now_unix_seconds)
 {
-    if (!browser_profile_update_check_enabled(profile)) return false;
+    if (!tilefinch_settings_update_check_enabled(profile)) return false;
     /* No usable wall clock: a completed check could not be recorded, so
        the cadence promise could not be kept. Stay silent instead. */
     if (now_unix_seconds == 0) return false;
-    uint64_t last = browser_profile_update_check_last_unix(profile);
+    uint64_t last = tilefinch_settings_update_check_last_unix(profile);
     if (last == 0) return true;
     /* A last check recorded in the future means the RTC moved backwards;
        treat it as never-checked rather than blocking until that date. */
@@ -2361,33 +2660,33 @@ bool browser_profile_update_check_due(
         >= BROWSER_PROFILE_UPDATE_CHECK_INTERVAL_SECONDS;
 }
 
-void browser_profile_set_ui_scale(BrowserProfile *profile, unsigned scale)
+void tilefinch_settings_set_ui_scale(TilefinchSettings *profile, unsigned scale)
 {
     if (profile != NULL) profile->ui_scale = scale >= 2u ? 2u : 1u;
 }
 
-void browser_profile_set_page_font_percent(
-    BrowserProfile *profile, unsigned percent)
+void tilefinch_settings_set_page_font_percent(
+    TilefinchSettings *profile, unsigned percent)
 {
     if (profile != NULL && profile_valid_percent(percent))
         profile->page_font_percent = percent;
 }
 
-unsigned browser_profile_page_zoom_percent(const BrowserProfile *profile)
+unsigned tilefinch_settings_page_zoom_percent(const TilefinchSettings *profile)
 {
     return profile == NULL ? VIEWPORT_PAGE_ZOOM_DEFAULT
                            : profile->page_zoom_percent;
 }
 
-void browser_profile_set_page_zoom_percent(
-    BrowserProfile *profile, unsigned percent)
+void tilefinch_settings_set_page_zoom_percent(
+    TilefinchSettings *profile, unsigned percent)
 {
     if (profile != NULL && viewport_page_zoom_valid(percent))
         profile->page_zoom_percent = percent;
 }
 
-void browser_profile_set_history_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_history_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile == NULL) return;
     profile->history_enabled = enabled;
@@ -2402,141 +2701,141 @@ void browser_profile_set_history_enabled(
     }
 }
 
-void browser_profile_set_update_check_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_update_check_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->update_check_enabled = enabled;
 }
 
-void browser_profile_set_update_channel(
-    BrowserProfile *profile, BrowserUpdateChannel channel)
+void tilefinch_settings_set_update_channel(
+    TilefinchSettings *profile, BrowserUpdateChannel channel)
 {
     if (profile != NULL && profile_valid_update_channel(channel))
         profile->update_channel = channel;
 }
 
-void browser_profile_set_glyph_language(
-    BrowserProfile *profile, BrowserGlyphLanguage language)
+void tilefinch_settings_set_glyph_language(
+    TilefinchSettings *profile, BrowserGlyphLanguage language)
 {
     if (profile != NULL && profile_valid_glyph_language(language))
         profile->glyph_language = language;
 }
 
-void browser_profile_set_color_emoji(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_color_emoji(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->color_emoji = enabled;
 }
 
-void browser_profile_set_glyph_offers_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_glyph_offers_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->glyph_offers_off = !enabled;
 }
 
-void browser_profile_set_glyph_offer_declined_mask(
-    BrowserProfile *profile, uint16_t mask)
+void tilefinch_settings_set_glyph_offer_declined_mask(
+    TilefinchSettings *profile, uint16_t mask)
 {
     if (profile != NULL)
         profile->glyph_offer_declined_mask = (uint16_t) (
             mask & ((1u << TILEFINCH_GLYPH_PACK_COUNT) - 1u));
 }
 
-void browser_profile_set_update_check_last_unix(
-    BrowserProfile *profile, uint64_t unix_seconds)
+void tilefinch_settings_set_update_check_last_unix(
+    TilefinchSettings *profile, uint64_t unix_seconds)
 {
     if (profile != NULL) profile->update_check_last_unix = unix_seconds;
 }
 
-void browser_profile_set_update_check_available_sequence(
-    BrowserProfile *profile, uint64_t sequence)
+void tilefinch_settings_set_update_check_available_sequence(
+    TilefinchSettings *profile, uint64_t sequence)
 {
     if (profile != NULL)
         profile->update_check_available_sequence = sequence;
 }
 
-void browser_profile_set_restore_last_page(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_restore_last_page(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->restore_last_page = enabled;
 }
 
-void browser_profile_set_tab_hibernation_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_tab_hibernation_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->tab_hibernation_enabled = enabled;
 }
 
-void browser_profile_set_custom_homepage_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_custom_homepage_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->custom_homepage_enabled = enabled;
 }
 
-void browser_profile_set_adaptive_voice_memory(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_adaptive_voice_memory(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->adaptive_voice_memory = enabled;
 }
 
-void browser_profile_set_experimental_voice_input(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_experimental_voice_input(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->experimental_voice_input = enabled;
 }
 
-void browser_profile_set_analog_cursor_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_analog_cursor_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->analog_cursor_enabled = enabled;
 }
 
-void browser_profile_set_persistent_cache_mb(
-    BrowserProfile *profile, unsigned megabytes)
+void tilefinch_settings_set_persistent_cache_mb(
+    TilefinchSettings *profile, unsigned megabytes)
 {
     if (profile != NULL && profile_valid_cache_mb(megabytes))
         profile->persistent_cache_mb = megabytes;
 }
 
-void browser_profile_set_live_cache_kib(
-    BrowserProfile *profile, unsigned kibibytes)
+void tilefinch_settings_set_live_cache_kib(
+    TilefinchSettings *profile, unsigned kibibytes)
 {
     if (profile != NULL && profile_valid_live_cache_kib(kibibytes))
         profile->live_cache_kib = kibibytes;
 }
 
-void browser_profile_set_persist_local_storage(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_persist_local_storage(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->persist_local_storage = enabled;
 }
 
-void browser_profile_set_tls_session_persistence(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_tls_session_persistence(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->tls_session_persistence = enabled;
 }
 
-void browser_profile_set_save_diagnostic_reports(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_save_diagnostic_reports(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->save_diagnostic_reports = enabled;
 }
 
-void browser_profile_set_keep_compiled_scripts(BrowserProfile *profile,
+void tilefinch_settings_set_keep_compiled_scripts(TilefinchSettings *profile,
                                                bool enabled)
 {
     if (profile != NULL) profile->keep_compiled_scripts = enabled;
 }
 
-void browser_profile_set_javascript_enabled(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_javascript_enabled(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->javascript_enabled = enabled;
 }
 
-bool browser_profile_set_site_javascript_enabled(
-    BrowserProfile *profile, const char *url, bool enabled)
+bool tilefinch_settings_set_site_javascript_enabled(
+    TilefinchSettings *profile, const char *url, bool enabled)
 {
     if (profile == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -2593,12 +2892,14 @@ static void profile_remove_exact_site(
     }
 }
 
-bool browser_profile_reset_site_permissions(
-    BrowserProfile *profile, const char *url)
+bool tilefinch_settings_reset_site_permissions(
+    TilefinchSettings *profile, const char *url)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !content_blocker_site_from_url(url, site))
         return false;
+    (void)tilefinch_settings_set_feed_mode(profile, url, FEED_INHERIT);
+    (void)tilefinch_settings_set_image_mode(profile, url, PAGE_IMAGES_INHERIT);
     profile->javascript_default_allow_mask &= ~profile_javascript_default_bit(site);
     profile_remove_exact_site(
         profile->javascript_disabled_sites,
@@ -2615,7 +2916,7 @@ bool browser_profile_reset_site_permissions(
                               &profile->script_memory_site_count, site);
     profile_remove_exact_site(profile->script_memory_full_sites,
                               &profile->script_memory_full_site_count, site);
-    (void) browser_profile_set_microphone_site(
+    (void) tilefinch_settings_set_microphone_site(
         profile, url, MEDIA_CAPTURE_PERMISSION_PROMPT);
     profile_remove_exact_site(
         profile->content_blocker_allowed_sites,
@@ -2638,8 +2939,8 @@ bool browser_profile_reset_site_permissions(
     return true;
 }
 
-MediaCapturePermission browser_profile_microphone_site(
-    const BrowserProfile *profile, const char *url)
+MediaCapturePermission tilefinch_settings_microphone_site(
+    const TilefinchSettings *profile, const char *url)
 {
     char origin[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !profile_storage_origin(url, origin))
@@ -2651,19 +2952,19 @@ MediaCapturePermission browser_profile_microphone_site(
     return MEDIA_CAPTURE_PERMISSION_PROMPT;
 }
 
-bool browser_profile_microphone_site_room(const BrowserProfile *profile,
+bool tilefinch_settings_microphone_site_room(const TilefinchSettings *profile,
                                           const char *url)
 {
     char origin[CONTENT_BLOCKER_HOST_LIMIT];
     return profile != NULL && profile_storage_origin(url, origin)
         && (profile->microphone_site_count
                 < BROWSER_PROFILE_SECURITY_SITE_LIMIT
-            || browser_profile_microphone_site(profile, url)
+            || tilefinch_settings_microphone_site(profile, url)
                    != MEDIA_CAPTURE_PERMISSION_PROMPT);
 }
 
-bool browser_profile_set_microphone_site(
-    BrowserProfile *profile, const char *url,
+bool tilefinch_settings_set_microphone_site(
+    TilefinchSettings *profile, const char *url,
     MediaCapturePermission permission)
 {
     char origin[CONTENT_BLOCKER_HOST_LIMIT];
@@ -2697,20 +2998,20 @@ bool browser_profile_set_microphone_site(
     return true;
 }
 
-void browser_profile_set_site_data_allowed(
-    BrowserProfile *profile, bool allowed)
+void tilefinch_settings_set_site_data_allowed(
+    TilefinchSettings *profile, bool allowed)
 {
     if (profile != NULL) profile->site_data_allowed = allowed;
 }
 
-void browser_profile_set_site_storage_offers(BrowserProfile *profile,
+void tilefinch_settings_set_site_storage_offers(TilefinchSettings *profile,
                                             bool enabled)
 {
     if (profile != NULL) profile->site_storage_offers = enabled;
 }
 
-bool browser_profile_set_site_storage_policy(
-    BrowserProfile *profile, const char *url,
+bool tilefinch_settings_set_site_storage_policy(
+    TilefinchSettings *profile, const char *url,
     BrowserSiteStoragePolicy policy)
 {
     char origin[CONTENT_BLOCKER_HOST_LIMIT];
@@ -2738,29 +3039,34 @@ bool browser_profile_set_site_storage_policy(
     return true;
 }
 
-void browser_profile_set_search_engine(
-    BrowserProfile *profile, BrowserSearchEngine engine)
+void tilefinch_settings_set_search_engine(
+    TilefinchSettings *profile, BrowserSearchEngine engine)
 {
-    if (profile != NULL && browser_search_engine_valid(engine))
+    if (!profile || !browser_search_engine_valid(engine)) return;
+    if (engine == BROWSER_SEARCH_CUSTOM) {
+        if (profile->search_url[0]) profile->use_search_url = true;
+    } else {
+        profile->use_search_url = false;
         profile->search_engine = engine;
+    }
 }
 
-void browser_profile_set_color_mode(
-    BrowserProfile *profile, BrowserColorMode mode)
+void tilefinch_settings_set_color_mode(
+    TilefinchSettings *profile, BrowserColorMode mode)
 {
     if (profile != NULL && profile_valid_color_mode(mode))
         profile->color_mode = mode;
 }
 
-void browser_profile_set_chrome_theme(
-    BrowserProfile *profile, BrowserChromeTheme theme)
+void tilefinch_settings_set_chrome_theme(
+    TilefinchSettings *profile, BrowserChromeTheme theme)
 {
     if (profile != NULL && profile_valid_chrome_theme(theme))
         profile->chrome_theme = theme;
 }
 
-bool browser_profile_set_chrome_theme_file(
-    BrowserProfile *profile, const char *filename)
+bool tilefinch_settings_set_chrome_theme_file(
+    TilefinchSettings *profile, const char *filename)
 {
     if (profile == NULL || !profile_valid_theme_filename(filename))
         return false;
@@ -2769,21 +3075,21 @@ bool browser_profile_set_chrome_theme_file(
     return true;
 }
 
-void browser_profile_set_video_scaling(
-    BrowserProfile *profile, BrowserVideoScaling scaling)
+void tilefinch_settings_set_video_scaling(
+    TilefinchSettings *profile, BrowserVideoScaling scaling)
 {
     if (profile != NULL && profile_valid_video_scaling(scaling))
         profile->video_scaling_sharp =
             scaling == BROWSER_VIDEO_SCALING_SHARP;
 }
 
-void browser_profile_set_rotate_hint_always(BrowserProfile *profile, bool always)
+void tilefinch_settings_set_rotate_hint_always(TilefinchSettings *profile, bool always)
 {
     if (profile != NULL) profile->rotate_hint_always = always;
 }
 
-bool browser_profile_set_screen_timeout(
-    BrowserProfile *profile, BrowserScreenTimeoutMode mode)
+bool tilefinch_settings_set_screen_timeout(
+    TilefinchSettings *profile, BrowserScreenTimeoutMode mode)
 {
     if (profile == NULL || (unsigned) mode >= BROWSER_SCREEN_TIMEOUT_MODE_COUNT)
         return false;
@@ -2791,118 +3097,90 @@ bool browser_profile_set_screen_timeout(
     return true;
 }
 
-void browser_profile_set_youtube_quality(
-    BrowserProfile *profile, BrowserYoutubeQuality quality)
-{
-    if (profile != NULL && profile_valid_youtube_quality(quality))
-        profile->youtube_quality = quality;
-}
 
-void browser_profile_set_video_language(
-    BrowserProfile *profile, BrowserVideoLanguage language)
+void tilefinch_settings_set_video_language(
+    TilefinchSettings *profile, BrowserVideoLanguage language)
 {
     if (profile != NULL && profile_valid_video_language(language))
         profile->video_language = language;
 }
 
-void browser_profile_set_subtitle_language(
-    BrowserProfile *profile, BrowserSubtitleLanguage language)
+void tilefinch_settings_set_subtitle_language(
+    TilefinchSettings *profile, BrowserSubtitleLanguage language)
 {
     if (profile != NULL && profile_valid_subtitle_language(language))
         profile->subtitle_language = language;
 }
 
-void browser_profile_set_alternate_language(
-    BrowserProfile *profile, BrowserAlternateLanguage language)
+void tilefinch_settings_set_alternate_language(
+    TilefinchSettings *profile, BrowserAlternateLanguage language)
 {
     if (profile != NULL && profile_valid_alternate_language(language))
         profile->alternate_language = language;
 }
 
-void browser_profile_set_subtitle_size(
-    BrowserProfile *profile, BrowserSubtitleSize size)
+void tilefinch_settings_set_subtitle_size(
+    TilefinchSettings *profile, BrowserSubtitleSize size)
 {
     if (profile != NULL && profile_valid_subtitle_size(size))
         profile->subtitle_size = size;
 }
 
-void browser_profile_set_subtitle_background(
-    BrowserProfile *profile, BrowserSubtitleBackground background)
+void tilefinch_settings_set_subtitle_background(
+    TilefinchSettings *profile, BrowserSubtitleBackground background)
 {
     if (profile != NULL && profile_valid_subtitle_background(background))
         profile->subtitle_background = background;
 }
 
-void browser_profile_set_youtube_compact_results(
-    BrowserProfile *profile, bool compact)
-{
-    if (profile != NULL) profile->youtube_compact_results = compact;
-}
 
-void browser_profile_set_youtube_channel_banners(
-    BrowserProfile *profile, bool shown)
-{
-    if (profile != NULL) profile->youtube_channel_banners_hidden = !shown;
-}
-
-void browser_profile_set_youtube_channel_switching(BrowserProfile *profile, bool enabled)
-{
-    if (profile != NULL) profile->youtube_channel_switching = enabled;
-}
-
-void browser_profile_set_youtube_audio_only(
-    BrowserProfile *profile, bool enabled)
-{
-    if (profile != NULL) profile->youtube_audio_only = enabled;
-}
-
-void browser_profile_set_video_startup_buffering(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_video_startup_buffering(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->video_startup_buffering = enabled;
 }
 
-void browser_profile_set_resume_offline_downloads(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_resume_offline_downloads(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->resume_offline_downloads = enabled;
 }
 
-void browser_profile_set_text_entry_mode(
-    BrowserProfile *profile, BrowserTextEntryMode mode)
+void tilefinch_settings_set_text_entry_mode(
+    TilefinchSettings *profile, BrowserTextEntryMode mode)
 {
     if (profile != NULL && profile_valid_text_entry_mode(mode))
         profile->text_entry_mode = mode;
 }
 
-void browser_profile_set_gamepad_face_mapping(
-    BrowserProfile *profile, TilefinchGamepadFaceMapping mapping)
+void tilefinch_settings_set_gamepad_face_mapping(
+    TilefinchSettings *profile, TilefinchGamepadFaceMapping mapping)
 {
     if (profile != NULL && profile_valid_gamepad_face_mapping(mapping))
         profile->gamepad_face_mapping = mapping;
 }
 
-void browser_profile_set_content_blocker_mode(
-    BrowserProfile *profile, ContentBlockerMode mode)
+void tilefinch_settings_set_content_blocker_mode(
+    TilefinchSettings *profile, ContentBlockerMode mode)
 {
     if (profile != NULL && profile_valid_content_blocker_mode(mode))
         profile->content_blocker_mode = mode;
 }
 
-void browser_profile_set_content_blocker_cosmetic_hiding(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_content_blocker_cosmetic_hiding(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->content_blocker_cosmetic_hiding = enabled;
 }
 
-void browser_profile_set_content_blocker_paywall_scripts(
-    BrowserProfile *profile, bool blocked)
+void tilefinch_settings_set_content_blocker_paywall_scripts(
+    TilefinchSettings *profile, bool blocked)
 {
     if (profile != NULL) profile->content_blocker_paywall_scripts = blocked;
 }
 
-void browser_profile_record_content_blocked(
-    BrowserProfile *profile, uint64_t count)
+void tilefinch_settings_record_content_blocked(
+    TilefinchSettings *profile, uint64_t count)
 {
     if (profile == NULL || count == 0) return;
     if (count > UINT64_MAX - profile->content_blocker_total_blocked)
@@ -2911,15 +3189,15 @@ void browser_profile_record_content_blocked(
         profile->content_blocker_total_blocked += count;
 }
 
-void browser_profile_set_reader_font(
-    BrowserProfile *profile, BrowserReaderFont font)
+void tilefinch_settings_set_reader_font(
+    TilefinchSettings *profile, BrowserReaderFont font)
 {
     if (profile != NULL && profile_valid_reader_font(font))
         profile->reader_font = font;
 }
 
-void browser_profile_set_remember_reader_site_scale(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_remember_reader_site_scale(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile == NULL) return;
     profile->remember_reader_site_scale = enabled;
@@ -2937,8 +3215,99 @@ void browser_profile_set_remember_reader_site_scale(
     }
 }
 
-bool browser_profile_set_heavy_pages_mode(
-    BrowserProfile *profile, BrowserHeavyPagesMode mode)
+static size_t view_site(const ViewOverride *sites, const char *host)
+{
+    size_t empty = VIEW_SITE_LIMIT;
+    for (size_t i = 0; i < VIEW_SITE_LIMIT; i++) {
+        if (!strcmp(sites[i].host, host)) return i;
+        if (!sites[i].host[0]) empty = i;
+    }
+    return empty;
+}
+
+static unsigned view_override(const ViewOverride *sites, const char *url, unsigned inherit)
+{
+    char host[CONTENT_BLOCKER_HOST_LIMIT];
+    if (!sites || !url || !content_blocker_site_from_url(url, host)) return inherit;
+    size_t i = view_site(sites, host);
+    return i < VIEW_SITE_LIMIT && sites[i].host[0] ? sites[i].mode : inherit;
+}
+
+static bool set_view_override(ViewOverride *sites, const char *url, unsigned mode,
+                              unsigned inherit)
+{
+    char host[CONTENT_BLOCKER_HOST_LIMIT];
+    if (!content_blocker_site_from_url(url, host)
+        || strlen(host) >= sizeof(sites[0].host)) return false;
+    size_t i = view_site(sites, host);
+    if (i == VIEW_SITE_LIMIT) return mode == inherit;
+    sites[i] = (ViewOverride){0};
+    if (mode != inherit) {
+        strcpy(sites[i].host, host);
+        sites[i].mode = (uint8_t)mode;
+    }
+    return true;
+}
+
+FeedMode tilefinch_settings_feed_override(const TilefinchSettings *profile, const char *url)
+{
+    return (FeedMode)view_override(profile ? profile->feed_sites : NULL, url, FEED_INHERIT);
+}
+
+FeedMode tilefinch_settings_feed_mode(const TilefinchSettings *profile, const char *url)
+{
+    FeedMode mode = tilefinch_settings_feed_override(profile, url);
+    if (mode != FEED_INHERIT) return mode;
+    return profile ? profile->feed_mode : FEED_AVAILABLE;
+}
+
+bool tilefinch_settings_set_feed_mode(TilefinchSettings *profile, const char *url, FeedMode mode)
+{
+    if (!profile || (unsigned)mode > FEED_INHERIT) return false;
+    if (url) return set_view_override(profile->feed_sites, url, mode, FEED_INHERIT);
+    if (mode == FEED_INHERIT) return false;
+    profile->feed_mode = mode;
+    return true;
+}
+
+PageImageMode tilefinch_settings_image_override(const TilefinchSettings *profile, const char *url)
+{
+    return (PageImageMode)view_override(profile ? profile->image_sites : NULL, url, PAGE_IMAGES_INHERIT);
+}
+
+PageImageMode tilefinch_settings_image_mode(const TilefinchSettings *profile, const char *url)
+{
+    PageImageMode mode = tilefinch_settings_image_override(profile, url);
+    if (mode != PAGE_IMAGES_INHERIT) return mode;
+    return profile ? profile->image_mode : PAGE_IMAGES_AUTO;
+}
+
+bool tilefinch_settings_set_image_mode(TilefinchSettings *profile, const char *url, PageImageMode mode)
+{
+    if (!profile || (unsigned)mode > PAGE_IMAGES_INHERIT) return false;
+    if (url) {
+        if (!set_view_override(profile->image_sites, url, mode, PAGE_IMAGES_INHERIT))
+            return false;
+        profile->has_image_overrides = false;
+        for (size_t i = 0; i < VIEW_SITE_LIMIT; i++)
+            if (profile->image_sites[i].host[0]) profile->has_image_overrides = true;
+        return true;
+    }
+    if (mode == PAGE_IMAGES_INHERIT) return false;
+    profile->image_mode = mode;
+    return true;
+}
+
+bool tilefinch_settings_images_automatic(const void *profile, const char *url)
+{
+    const TilefinchSettings *p = profile;
+    /* No site parsing in the ordinary per-image path. */
+    return !p || (p->has_image_overrides ? tilefinch_settings_image_mode(p, url)
+                                        : p->image_mode) == PAGE_IMAGES_AUTO;
+}
+
+bool tilefinch_settings_set_heavy_pages_mode(
+    TilefinchSettings *profile, BrowserHeavyPagesMode mode)
 {
     if (profile == NULL || (unsigned) mode
             >= (unsigned) BROWSER_HEAVY_PAGES_MODE_COUNT) return false;
@@ -2946,13 +3315,13 @@ bool browser_profile_set_heavy_pages_mode(
     return true;
 }
 
-bool browser_profile_set_heavy_site_allowed(
-    BrowserProfile *profile, const char *url, bool allowed)
+bool tilefinch_settings_set_heavy_site_allowed(
+    TilefinchSettings *profile, const char *url, bool allowed)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !content_blocker_site_from_url(url, site))
         return false;
-    bool present = browser_profile_heavy_site_allowed(profile, url);
+    bool present = tilefinch_settings_heavy_site_allowed(profile, url);
     if (!allowed) {
         profile_remove_exact_site(profile->heavy_sites,
                                   &profile->heavy_site_count, site);
@@ -2966,13 +3335,13 @@ bool browser_profile_set_heavy_site_allowed(
     return true;
 }
 
-bool browser_profile_set_site_script_memory_stopped(
-    BrowserProfile *profile, const char *url, bool stopped)
+bool tilefinch_settings_set_site_script_memory_stopped(
+    TilefinchSettings *profile, const char *url, bool stopped)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !content_blocker_site_from_url(url, site))
         return false;
-    bool present = browser_profile_site_script_memory_stopped(profile, url);
+    bool present = tilefinch_settings_site_script_memory_stopped(profile, url);
     if (!stopped) {
         profile_remove_exact_site(profile->script_memory_sites,
                                   &profile->script_memory_site_count, site);
@@ -2992,13 +3361,13 @@ bool browser_profile_set_site_script_memory_stopped(
     return true;
 }
 
-bool browser_profile_set_site_loads_in_full(
-    BrowserProfile *profile, const char *url, bool full)
+bool tilefinch_settings_set_site_loads_in_full(
+    TilefinchSettings *profile, const char *url, bool full)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !content_blocker_site_from_url(url, site))
         return false;
-    bool present = browser_profile_site_loads_in_full(profile, url);
+    bool present = tilefinch_settings_site_loads_in_full(profile, url);
     if (!full) {
         profile_remove_exact_site(profile->script_memory_full_sites,
                                   &profile->script_memory_full_site_count,
@@ -3020,8 +3389,8 @@ bool browser_profile_set_site_loads_in_full(
     return true;
 }
 
-bool browser_profile_set_basic_fallback_mode(
-    BrowserProfile *profile, BrowserBasicFallbackMode mode)
+bool tilefinch_settings_set_basic_fallback_mode(
+    TilefinchSettings *profile, BrowserBasicFallbackMode mode)
 {
     if (profile == NULL || (unsigned) mode
             >= (unsigned) BROWSER_BASIC_FALLBACK_MODE_COUNT) return false;
@@ -3029,14 +3398,14 @@ bool browser_profile_set_basic_fallback_mode(
     return true;
 }
 
-void browser_profile_set_reader_auto_mode(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_reader_auto_mode(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->reader_auto_mode = enabled;
 }
 
-bool browser_profile_reader_site_font_percent(
-    const BrowserProfile *profile, const char *url, unsigned *percent)
+bool tilefinch_settings_reader_site_font_percent(
+    const TilefinchSettings *profile, const char *url, unsigned *percent)
 {
     if (profile == NULL || url == NULL || percent == NULL
         || !profile->remember_reader_site_scale) return false;
@@ -3051,8 +3420,8 @@ bool browser_profile_reader_site_font_percent(
     return false;
 }
 
-bool browser_profile_record_reader_site_font_percent(
-    BrowserProfile *profile, const char *url, unsigned percent)
+bool tilefinch_settings_record_reader_site_font_percent(
+    TilefinchSettings *profile, const char *url, unsigned percent)
 {
     if (profile == NULL || url == NULL
         || !profile->remember_reader_site_scale
@@ -3086,8 +3455,8 @@ bool browser_profile_record_reader_site_font_percent(
     return true;
 }
 
-bool browser_profile_reader_site_always(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_reader_site_always(
+    const TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -3098,8 +3467,8 @@ bool browser_profile_reader_site_always(
     return false;
 }
 
-bool browser_profile_set_reader_site_always(
-    BrowserProfile *profile, const char *url, bool enabled)
+bool tilefinch_settings_set_reader_site_always(
+    TilefinchSettings *profile, const char *url, bool enabled)
 {
     if (profile == NULL || url == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -3138,13 +3507,13 @@ bool browser_profile_set_reader_site_always(
     return true;
 }
 
-size_t browser_profile_reader_site_count(const BrowserProfile *profile)
+size_t tilefinch_settings_reader_site_count(const TilefinchSettings *profile)
 {
     return profile == NULL ? 0u : profile->reader_site_count;
 }
 
-bool browser_profile_content_blocker_site_allowed(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_content_blocker_site_allowed(
+    const TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -3193,24 +3562,24 @@ static bool profile_security_site_set(
     return true;
 }
 
-bool browser_profile_third_party_cookie_site_allowed(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_third_party_cookie_site_allowed(
+    const TilefinchSettings *profile, const char *url)
 {
     return profile != NULL && profile_security_site_allowed(
         profile->third_party_cookie_allowed_sites,
         profile->third_party_cookie_allowed_site_count, url);
 }
 
-bool browser_profile_set_third_party_cookie_site_allowed(
-    BrowserProfile *profile, const char *url, bool allowed)
+bool tilefinch_settings_set_third_party_cookie_site_allowed(
+    TilefinchSettings *profile, const char *url, bool allowed)
 {
     return profile != NULL && profile_security_site_set(
         profile->third_party_cookie_allowed_sites,
         &profile->third_party_cookie_allowed_site_count, url, allowed);
 }
 
-bool browser_profile_cookie_banner_hidden(
-    const BrowserProfile *profile, const char *url)
+bool tilefinch_settings_cookie_banner_hidden(
+    const TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -3221,8 +3590,8 @@ bool browser_profile_cookie_banner_hidden(
         profile->cookie_banner_visible_site_count, url);
 }
 
-bool browser_profile_set_cookie_banner_hidden(
-    BrowserProfile *profile, const char *url, bool hidden)
+bool tilefinch_settings_set_cookie_banner_hidden(
+    TilefinchSettings *profile, const char *url, bool hidden)
 {
     char site[CONTENT_BLOCKER_HOST_LIMIT];
     if (profile == NULL || !content_blocker_site_from_url(url, site)
@@ -3234,8 +3603,8 @@ bool browser_profile_set_cookie_banner_hidden(
         &profile->cookie_banner_visible_site_count, url, !hidden);
 }
 
-bool browser_profile_set_content_blocker_site_allowed(
-    BrowserProfile *profile, const char *url, bool allowed)
+bool tilefinch_settings_set_content_blocker_site_allowed(
+    TilefinchSettings *profile, const char *url, bool allowed)
 {
     if (profile == NULL || url == NULL) return false;
     char site[CONTENT_BLOCKER_HOST_LIMIT];
@@ -3275,29 +3644,29 @@ bool browser_profile_set_content_blocker_site_allowed(
     return true;
 }
 
-size_t browser_profile_content_blocker_allowed_site_count(
-    const BrowserProfile *profile)
+size_t tilefinch_settings_content_blocker_allowed_site_count(
+    const TilefinchSettings *profile)
 {
     return profile == NULL ? 0
         : profile->content_blocker_allowed_site_count;
 }
 
-const char *browser_profile_content_blocker_allowed_site(
-    const BrowserProfile *profile, size_t index)
+const char *tilefinch_settings_content_blocker_allowed_site(
+    const TilefinchSettings *profile, size_t index)
 {
     return profile == NULL
         || index >= profile->content_blocker_allowed_site_count
         ? NULL : profile->content_blocker_allowed_sites[index];
 }
 
-bool browser_profile_import_content_blocker_allowed_sites(
-    BrowserProfile *profile, const char *path,
-    BrowserProfileAllowlistImport *result)
+bool tilefinch_settings_import_content_blocker_allowed_sites(
+    TilefinchSettings *profile, const char *path,
+    TilefinchSettingsAllowlistImport *result)
 {
-    BrowserProfileAllowlistImport local = {0};
+    TilefinchSettingsAllowlistImport local = {0};
     if (result != NULL) *result = local;
-    if (profile == NULL || path == NULL || path[0] == '\0') return false;
-    FILE *file = fopen(path, "rb");
+    if (!settings_active(profile) || path == NULL || path[0] == '\0') return false;
+    FILE *file = store_open(path, "rb");
     if (file == NULL) return false;
     char line[PROFILE_ALLOWLIST_LINE_LIMIT];
     size_t bytes = 0;
@@ -3363,7 +3732,7 @@ bool browser_profile_import_content_blocker_allowed_sites(
             }
             site_url = url;
         }
-        if (browser_profile_content_blocker_site_allowed(profile, site_url)) {
+        if (tilefinch_settings_content_blocker_site_allowed(profile, site_url)) {
             local.duplicate++;
             continue;
         }
@@ -3372,7 +3741,7 @@ bool browser_profile_import_content_blocker_allowed_sites(
             local.resident_full = true;
             break;
         }
-        if (!browser_profile_set_content_blocker_site_allowed(
+        if (!tilefinch_settings_set_content_blocker_site_allowed(
                 profile, site_url, true)) {
             local.ignored++;
             continue;
@@ -3384,25 +3753,25 @@ bool browser_profile_import_content_blocker_allowed_sites(
     return okay;
 }
 
-size_t browser_profile_bookmark_count(const BrowserProfile *profile)
+size_t tilefinch_settings_bookmark_count(const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->bookmark_count;
 }
 
-const BrowserProfilePage *browser_profile_bookmark(
-    const BrowserProfile *profile, size_t index)
+const TilefinchSettingsPage *tilefinch_settings_bookmark(
+    const TilefinchSettings *profile, size_t index)
 {
     return profile == NULL || index >= profile->bookmark_count
         ? NULL : &profile->bookmarks[index];
 }
 
-size_t browser_profile_history_count(const BrowserProfile *profile)
+size_t tilefinch_settings_history_count(const TilefinchSettings *profile)
 {
     return profile == NULL ? 0 : profile->history_count;
 }
 
-const BrowserProfilePage *browser_profile_history(
-    const BrowserProfile *profile, size_t index)
+const TilefinchSettingsPage *tilefinch_settings_history(
+    const TilefinchSettings *profile, size_t index)
 {
     return profile == NULL || index >= profile->history_count
         ? NULL : &profile->history[index];
@@ -3414,13 +3783,13 @@ const BrowserProfilePage *browser_profile_history(
  * save the new primary omits it; the earlier generation may still be in
  * the profile's recovery backup.
  */
-bool browser_profile_forget_history(BrowserProfile *profile, const char *url)
+bool tilefinch_settings_forget_history(TilefinchSettings *profile, const char *url)
 {
     if (profile == NULL || url == NULL || url[0] == '\0') return false;
     /* Forgetting where the reader went forgets the site's script-memory
        note too. */
-    (void) browser_profile_set_site_script_memory_stopped(profile, url, false);
-    (void) browser_profile_set_site_loads_in_full(profile, url, false);
+    (void) tilefinch_settings_set_site_script_memory_stopped(profile, url, false);
+    (void) tilefinch_settings_set_site_loads_in_full(profile, url, false);
     for (size_t i = 0; i < profile->history_count; i++) {
         if (strcmp(profile->history[i].url, url) != 0) continue;
         size_t remaining = profile->history_count - i - 1u;
@@ -3469,6 +3838,15 @@ static bool profile_ascii_contains(
     return false;
 }
 
+bool tilefinch_settings_bookmark_matches(const TilefinchSettings *profile, size_t index,
+                                      const char *query)
+{
+    const TilefinchSettingsPage *page = tilefinch_settings_bookmark(profile, index);
+    return page && (!query || !*query || profile_ascii_contains(page->title, query, false)
+        || profile_ascii_contains(page->url, query, false)
+        || profile_ascii_contains(profile->bookmark_groups[index], query, false));
+}
+
 static const char *profile_searchable_url(const char *url)
 {
     if (url == NULL) return "";
@@ -3479,7 +3857,7 @@ static const char *profile_searchable_url(const char *url)
 }
 
 static unsigned profile_suggestion_rank(
-    const BrowserProfilePage *page, const char *query)
+    const TilefinchSettingsPage *page, const char *query)
 {
     const char *url = profile_searchable_url(page->url);
     if (profile_ascii_prefix(page->title, query)) return 0;
@@ -3491,8 +3869,8 @@ static unsigned profile_suggestion_rank(
 }
 
 static void profile_suggestion_consider(
-    const BrowserProfilePage *page, bool bookmark, size_t recency,
-    const char *query, BrowserProfileSuggestion *suggestions,
+    const TilefinchSettingsPage *page, bool bookmark, size_t recency,
+    const char *query, TilefinchSettingsSuggestion *suggestions,
     unsigned scores[BROWSER_PROFILE_SUGGESTION_LIMIT], size_t *count,
     size_t capacity)
 {
@@ -3519,7 +3897,7 @@ static void profile_suggestion_consider(
         memmove(scores + insert + 1u, scores + insert,
                 move * sizeof(*scores));
     }
-    suggestions[insert] = (BrowserProfileSuggestion) {
+    suggestions[insert] = (TilefinchSettingsSuggestion) {
         .url = page->url,
         .title = page->title,
         .bookmark = bookmark
@@ -3528,9 +3906,9 @@ static void profile_suggestion_consider(
     if (*count < capacity) (*count)++;
 }
 
-size_t browser_profile_suggest(
-    const BrowserProfile *profile, const char *query,
-    BrowserProfileSuggestion *suggestions, size_t capacity)
+size_t tilefinch_settings_suggest(
+    const TilefinchSettings *profile, const char *query,
+    TilefinchSettingsSuggestion *suggestions, size_t capacity)
 {
     if (profile == NULL || query == NULL || query[0] == '\0'
         || suggestions == NULL || capacity == 0) return 0;
@@ -3556,12 +3934,52 @@ size_t browser_profile_suggest(
     return count;
 }
 
-bool browser_profile_save_playback_positions(const BrowserProfile *profile)
+bool tilefinch_settings_reading_enabled(const TilefinchSettings *profile)
+{
+    return profile && profile->reading_enabled;
+}
+
+void tilefinch_settings_set_reading_enabled(TilefinchSettings *profile, bool enabled)
+{
+    if (!profile) return;
+    profile->reading_enabled = enabled;
+    if (!enabled) memset(profile->reading, 0, sizeof(profile->reading));
+}
+
+ReadingPosition tilefinch_settings_reading(const TilefinchSettings *profile, uint64_t key)
+{
+    if (key && tilefinch_settings_reading_enabled(profile))
+        for (size_t i = 0; i < BROWSER_PROFILE_RESUME_LIMIT; i++)
+            if (profile->reading[i].key == key) return profile->reading[i];
+    return (ReadingPosition){0};
+}
+
+bool tilefinch_settings_record_reading(TilefinchSettings *profile, ReadingPosition p)
+{
+    if (!tilefinch_settings_reading_enabled(profile) || !p.key
+        || p.maximum <= 0 || p.y < 0 || p.y > p.maximum) return false;
+    ReadingPosition *list = profile->reading;
+    size_t i = 0;
+    while (i < BROWSER_PROFILE_RESUME_LIMIT && list[i].key != p.key) i++;
+    if (p.y == 0 || p.y == p.maximum) {
+        if (i == BROWSER_PROFILE_RESUME_LIMIT) return false;
+        memmove(list + i, list + i + 1, (BROWSER_PROFILE_RESUME_LIMIT - i - 1) * sizeof(*list));
+        list[BROWSER_PROFILE_RESUME_LIMIT - 1] = (ReadingPosition){0};
+    } else {
+        if (i == 0 && list[0].y == p.y && list[0].maximum == p.maximum) return false;
+        if (i == BROWSER_PROFILE_RESUME_LIMIT) i--;
+        memmove(list + 1, list, i * sizeof(*list));
+        list[0] = p;
+    }
+    return true;
+}
+
+bool tilefinch_settings_save_playback_positions(const TilefinchSettings *profile)
 {
     return profile != NULL && profile->save_playback_positions;
 }
 
-bool browser_profile_clear_playback_positions(BrowserProfile *profile)
+bool tilefinch_settings_clear_playback_positions(TilefinchSettings *profile)
 {
     if (profile == NULL) return false;
     bool changed = profile->resume_count != 0;
@@ -3570,19 +3988,19 @@ bool browser_profile_clear_playback_positions(BrowserProfile *profile)
     return changed;
 }
 
-void browser_profile_set_save_playback_positions(
-    BrowserProfile *profile, bool enabled)
+void tilefinch_settings_set_save_playback_positions(
+    TilefinchSettings *profile, bool enabled)
 {
     if (profile == NULL) return;
     profile->save_playback_positions = enabled;
-    if (!enabled) (void) browser_profile_clear_playback_positions(profile);
+    if (!enabled) (void) tilefinch_settings_clear_playback_positions(profile);
 }
 
-bool browser_profile_record_resume(
-    BrowserProfile *profile, const char *video_id,
+bool tilefinch_settings_record_resume(
+    TilefinchSettings *profile, const char *video_id,
     uint64_t position_us, uint64_t duration_us)
 {
-    if (!browser_profile_save_playback_positions(profile)
+    if (!tilefinch_settings_save_playback_positions(profile)
         || video_id == NULL || video_id[0] == '\0'
         || strlen(video_id) >= sizeof(profile->resumes[0].video_id))
         return false;
@@ -3594,7 +4012,7 @@ bool browser_profile_record_resume(
         }
     }
     if (found < profile->resume_count) {
-        BrowserProfileResume existing = profile->resumes[found];
+        TilefinchSettingsResume existing = profile->resumes[found];
         if (found == 0
             && existing.position_us == position_us
             && existing.duration_us == duration_us) return false;
@@ -3620,11 +4038,11 @@ bool browser_profile_record_resume(
     return true;
 }
 
-bool browser_profile_resume(
-    const BrowserProfile *profile, const char *video_id,
-    BrowserProfileResume *resume)
+bool tilefinch_settings_resume(
+    const TilefinchSettings *profile, const char *video_id,
+    TilefinchSettingsResume *resume)
 {
-    if (!browser_profile_save_playback_positions(profile)
+    if (!tilefinch_settings_save_playback_positions(profile)
         || video_id == NULL || resume == NULL) return false;
     for (size_t i = 0; i < profile->resume_count; i++) {
         if (strcmp(profile->resumes[i].video_id, video_id) == 0) {
@@ -3660,7 +4078,7 @@ bool browser_recovery_save(
     char encoded[BROWSER_PROFILE_URL_LIMIT * 3u];
     if (!tilefinch_platform_transaction_paths(path, temporary, NULL, sizeof(temporary))
         || !profile_encode(url, encoded, sizeof(encoded))) return false;
-    FILE *file = fopen(temporary, "wb");
+    FILE *file = store_open(temporary, "wb");
     if (file == NULL) return false;
     uint32_t checksum = recovery_checksum(url, scroll_y);
     bool ok = fputs("TILEFINCH_RECOVERY\t1\nN\t", file) >= 0
@@ -3671,7 +4089,7 @@ bool browser_recovery_save(
 }
 
 bool browser_recovery_load(
-    const char *path, BrowserRecoveryCheckpoint *checkpoint)
+    const char *path, TilefinchRecoveryCheckpoint *checkpoint)
 {
     if (path == NULL || path[0] == '\0' || checkpoint == NULL)
         return false;
@@ -3774,15 +4192,47 @@ static bool profile_html_escape(ProfileHtml *html, const char *text)
     return true;
 }
 
+bool tilefinch_settings_document(TilefinchSettings *profile,
+                                 TilefinchSettingsCollection collection,
+                                 TilefinchSettingsDocument *document)
+{
+    if (!document) return false;
+    *document = (TilefinchSettingsDocument){0};
+    if (!settings_active(profile)) return false;
+    const char *url;
+    switch (collection) {
+    case TILEFINCH_SETTINGS_HOME: url = BROWSER_PROFILE_HOMEPAGE_URL; break;
+    case TILEFINCH_SETTINGS_BOOKMARKS: url = "https://tilefinch.local/bookmarks"; break;
+    case TILEFINCH_SETTINGS_HISTORY: url = "https://tilefinch.local/history"; break;
+    default: return false;
+    }
+    char *html;
+    size_t length;
+    bool ok = collection == TILEFINCH_SETTINGS_HOME
+        ? browser_profile_build_homepage(profile, &html, &length)
+        : browser_profile_build_page(profile, collection == TILEFINCH_SETTINGS_HISTORY,
+                                     &html, &length);
+    if (ok) *document = (TilefinchSettingsDocument){url, html, length};
+    return ok;
+}
+
+void tilefinch_settings_release_document(TilefinchSettings *profile,
+                                         TilefinchSettingsDocument *document)
+{
+    if (!profile || !document) return;
+    budget_free(profile->budget, (void *)document->html);
+    *document = (TilefinchSettingsDocument){0};
+}
+
 bool browser_profile_build_page(
-    BrowserProfile *profile, bool history,
+    TilefinchSettings *profile, bool history,
     char **html, size_t *length)
 {
     if (profile == NULL || html == NULL || length == NULL) return false;
     *html = NULL;
     *length = 0;
     ProfileHtml out = {.budget = profile->budget};
-    const BrowserProfilePage *pages =
+    const TilefinchSettingsPage *pages =
         history ? profile->history : profile->bookmarks;
     size_t count = history ? profile->history_count : profile->bookmark_count;
     bool ok = profile_html_text(
@@ -3826,7 +4276,7 @@ bool browser_profile_build_page(
 }
 
 bool browser_profile_build_homepage(
-    BrowserProfile *profile, char **html, size_t *length)
+    TilefinchSettings *profile, char **html, size_t *length)
 {
     if (profile == NULL || html == NULL || length == NULL) return false;
     *html = NULL;
@@ -3849,12 +4299,14 @@ bool browser_profile_build_homepage(
               "<h1>My homepage</h1><p class=intro>Your saved pages</p>");
     if (ok && profile->bookmark_count == 0) {
         ok = profile_html_text(
-            &out, "<p class=empty>No homepage links yet. Open Library on a "
-                  "page and choose Add or remove bookmark.</p>");
+            &out, "<p class=empty>No homepage links yet. Open a page and choose "
+                  "Page tools &gt; Add/remove bookmark.</p>");
     } else if (ok) {
         ok = profile_html_text(&out, "<div class=grid>");
+        uint8_t order[BROWSER_PROFILE_BOOKMARK_LIMIT];
+        tilefinch_settings_home_order(profile, order);
         for (size_t i = 0; ok && i < profile->bookmark_count; i++) {
-            const BrowserProfilePage *page = &profile->bookmarks[i];
+            const TilefinchSettingsPage *page = &profile->bookmarks[order[i]];
             ok = profile_html_text(&out, "<a class=item href=\"")
                 && profile_html_escape(&out, page->url)
                 && profile_html_text(&out, "\">")

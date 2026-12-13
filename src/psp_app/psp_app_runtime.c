@@ -120,13 +120,13 @@ bool psp_platform_copy_pixel_rows(
 }
 
 /* GE-direct canvas publication (canvas_ge_presenter.h, psp_canvas_ge.h).
-   The engine pointer only identifies whose RAM frame a present is handed. */
-static BrowserEngine *psp_present_canvas_engine;
+   The view pointer only identifies whose RAM frame a present is handed. */
+static TilefinchView *psp_present_canvas_view;
 static CanvasGePresenter psp_present_canvas_ge;
 
-void psp_present_canvas_engine_bind(BrowserEngine *engine)
+void psp_present_canvas_view_bind(TilefinchView *view)
 {
-    psp_present_canvas_engine = engine;
+    psp_present_canvas_view = view;
 }
 
 void psp_present_canvas_ge_enable(bool enabled, bool verify)
@@ -212,17 +212,12 @@ void psp_presentation_init(PspPresentationResources *presentation)
 }
 
 void psp_presentation_bind_chrome_fonts(
-    PspPresentationResources *presentation, BrowserEngine *engine)
+    PspPresentationResources *presentation, TilefinchView *view)
 {
-    if (presentation == NULL || engine == NULL) return;
-    const FontFace *regular = browser_engine_font_face(engine, FONT_SANS);
-    if (regular == NULL)
-        regular = browser_engine_native_home_font(engine);
-    psp_presentation_rebind_chrome_fonts(
-        regular,
-        browser_engine_font_face_variant(
-            engine, FONT_SANS, false, true),
-        presentation->ui.browser_ui_scale);
+    if (presentation == NULL || view == NULL) return;
+    TilefinchChromeFonts fonts = tilefinch_view_chrome_fonts(view, false);
+    psp_presentation_rebind_chrome_fonts(fonts.regular, fonts.bold,
+                                        presentation->ui.browser_ui_scale);
     presentation->chrome_fonts_bound = true;
     psp_report_chrome_glyph_preload();
 }
@@ -578,7 +573,7 @@ static PspMediaPresentMode psp_media_present_requested_mode(void)
 {
     if (psp_active_media == NULL || psp_active_media->ui_presentation.clockwise)
         return PSP_MEDIA_PRESENT_MODE_GE_SMOOTH;
-    return browser_profile_video_scaling(psp_active_media->profile)
+    return tilefinch_settings_video_scaling(psp_active_media->profile)
             == BROWSER_VIDEO_SCALING_SHARP
         ? PSP_MEDIA_PRESENT_MODE_SOFTWARE_SHARP
         : PSP_MEDIA_PRESENT_MODE_GE_SMOOTH;
@@ -1413,14 +1408,8 @@ bool psp_present_internal(
         unsigned opaque_top = 0u, opaque_bottom = 0u;
         psp_ui_opaque_chrome_rows(ui, &opaque_top, &opaque_bottom);
         unsigned copy_end = PSP_SCREEN_HEIGHT - opaque_bottom;
-        if (psp_present_canvas_engine != NULL)
-            canvas_ge_presenter_set_page(
-                &psp_present_canvas_ge,
-                browser_engine_document_id(psp_present_canvas_engine));
-        int ge_copied = (int) canvas_ge_presenter_publish(
-            &psp_present_canvas_ge,
-            psp_present_canvas_engine == NULL ? NULL
-                : browser_engine_render_shell(psp_present_canvas_engine),
+        int ge_copied = tilefinch_view_publish_canvas(
+            psp_present_canvas_view, &psp_present_canvas_ge,
             frame, vram, PSP_VRAM_STRIDE, PSP_SCREEN_WIDTH,
             opaque_top, copy_end,
             sceKernelGetThreadId() == atomic_load_explicit(
@@ -1814,7 +1803,7 @@ bool psp_platform_present(
     }
     if (!__sync_bool_compare_and_swap(
             &cooperate->presenting, 0u, 1u)) {
-        if (cooperate->engine != NULL)
+        if (cooperate->view != NULL)
             cooperate->provisional_present_requested = 1;
         return false;
     }
@@ -1847,10 +1836,10 @@ bool psp_platform_present(
        releasing the presentation fence, and only when the visible position
        or raster completeness changes. A scroll mutation alone is not proof
        that the PSP actually showed the moved frame. */
-    BrowserProvisionalViewport viewport;
+    TilefinchPreview viewport;
     if (shown && cooperate->preview_receipts < 8u
-        && psp_input_script_running() && cooperate->engine != NULL
-        && browser_engine_provisional_viewport(cooperate->engine, &viewport)
+        && psp_input_script_running() && cooperate->view != NULL
+        && tilefinch_view_preview(cooperate->view, &viewport)
         && viewport.pixels == pixels
         && (cooperate->preview_receipts == 0u
             || viewport.scroll_y != cooperate->preview_receipt_y
@@ -1883,7 +1872,7 @@ static void psp_work_cooperate_begin_internal(
     PspUiState *ui, const uint16_t *frame,
     bool periodic_present, bool acknowledge_non_cancel_busy,
     bool log_session, const char *cancel_status, const char *phase,
-    BrowserEngine *engine, PspUiMediaState *media_ui,
+    TilefinchView *view, PspUiMediaState *media_ui,
     bool owner_thread_only)
 {
     /* A scope begun over an active one (a navigation started while another
@@ -1921,7 +1910,7 @@ static void psp_work_cooperate_begin_internal(
     psp_navigation_cooperate.media_presses.count = 0;
     if (media_ui != NULL)
         psp_navigation_cooperate.supervisor_media_ui = *media_ui;
-    psp_navigation_cooperate.engine = engine;
+    psp_navigation_cooperate.view = view;
     psp_navigation_cooperate.frame = frame;
     psp_navigation_cooperate.last_present_us = 0;
     psp_navigation_cooperate.started_us =
@@ -1983,11 +1972,11 @@ void psp_work_cooperate_begin(
     PspUiState *ui, const uint16_t *frame,
     bool periodic_present, bool acknowledge_non_cancel_busy,
     bool log_session, const char *cancel_status, const char *phase,
-    BrowserEngine *engine, PspUiMediaState *media_ui)
+    TilefinchView *view, PspUiMediaState *media_ui)
 {
     psp_work_cooperate_begin_internal(
         ui, frame, periodic_present, acknowledge_non_cancel_busy,
-        log_session, cancel_status, phase, engine, media_ui, false);
+        log_session, cancel_status, phase, view, media_ui, false);
 }
 
 /* Arm cheaply: ordinary short tasks must not copy the large UI snapshot or
@@ -2004,12 +1993,12 @@ static struct {
     bool forward_awaited;
     /* Inside a provisional layout completion of this engine, whose
        checkpoints serve page scrolling; serving guards reentry. */
-    BrowserEngine *engine;
+    TilefinchView *view;
     bool completion;
     bool serving;
     bool painting;
     /* A runtime turn of this engine, and the presses its frame shows. */
-    BrowserEngine *preview_engine;
+    TilefinchView *preview_view;
     int previewed_presses;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* The oldest press being served, and when its move was first shown,
@@ -2032,11 +2021,11 @@ void psp_runtime_cooperate_begin(PspUiState *ui, const uint16_t *frame,
     psp_runtime_cooperate.last_poll_us = 0;
     psp_runtime_cooperate.optional_preemptible = false;
     psp_runtime_cooperate.forward_awaited = false;
-    psp_runtime_cooperate.engine = NULL;
+    psp_runtime_cooperate.view = NULL;
     psp_runtime_cooperate.completion = false;
     psp_runtime_cooperate.serving = false;
     psp_runtime_cooperate.painting = false;
-    psp_runtime_cooperate.preview_engine = NULL;
+    psp_runtime_cooperate.preview_view = NULL;
     psp_runtime_cooperate.previewed_presses = 0;
     /* A short render may never activate the lazy supervisor. Its caller
        still needs a fresh cancellation token, not a prior scope's refusal. */
@@ -2050,14 +2039,14 @@ void psp_runtime_cooperate_begin(PspUiState *ui, const uint16_t *frame,
     atomic_store_explicit(&psp_runtime_cooperate.armed, 1u, memory_order_release);
 }
 
-void psp_runtime_cooperate_serve_page_scroll(BrowserEngine *engine)
+void psp_runtime_cooperate_serve_page_scroll(TilefinchView *view)
 {
-    psp_runtime_cooperate.engine = engine;
+    psp_runtime_cooperate.view = view;
 }
 
-void psp_runtime_cooperate_preview_page_presses(BrowserEngine *engine)
+void psp_runtime_cooperate_preview_page_presses(TilefinchView *view)
 {
-    psp_runtime_cooperate.preview_engine = engine;
+    psp_runtime_cooperate.preview_view = view;
 }
 
 bool psp_runtime_cooperate_end(uint32_t *observed_buttons)
@@ -2085,11 +2074,11 @@ bool psp_runtime_cooperate_end(uint32_t *observed_buttons)
 }
 
 void psp_navigation_cooperate_begin(
-    PspUiState *ui, const uint16_t *frame, BrowserEngine *engine)
+    PspUiState *ui, const uint16_t *frame, TilefinchView *view)
 {
     psp_work_cooperate_begin(
         ui, frame, true, true, true,
-        "STOPPING PAGE LOAD...", "navigation-begin", engine, NULL);
+        "STOPPING PAGE LOAD...", "navigation-begin", view, NULL);
 }
 
 bool psp_work_cooperate_refresh_media(PspUiMediaState *media_ui,
@@ -2390,23 +2379,23 @@ static void psp_serve_queued_page_scrolls(PspNavigationCooperate *cooperate)
 }
 
 bool psp_request_provisional_scroll(
-    BrowserEngine *engine, PspUiState *ui, int delta, bool page)
+    TilefinchView *view, PspUiState *ui, int delta, bool page)
 {
-    if (engine == NULL || delta == 0
-        || !browser_engine_navigation_pending(engine)) {
+    if (view == NULL || delta == 0
+        || !tilefinch_view_work(view, TILEFINCH_WORK_LOADING)) {
         return false;
     }
     int direction = delta > 0 ? 1 : -1;
     bool moved;
     if (page) {
         psp_load_scroll_note_press();
-        moved = browser_engine_scroll_provisional_page(engine, direction);
+        moved = tilefinch_view_preview_scroll(view, direction, true);
         if (moved) psp_load_scroll_note_moved();
     } else {
-        moved = browser_engine_scroll_provisional_by(engine, delta);
+        moved = tilefinch_view_preview_scroll(view, delta, false);
     }
     if (!moved && page && psp_navigation_cooperate.active != 0
-        && psp_navigation_cooperate.engine == engine) {
+        && psp_navigation_cooperate.view == view) {
         /* No preview yet, or the reader is at its end: apply the press when
            the next checkpoint finds room (a deeper preview). Analog motion
            is continuous and simply keeps coming. */
@@ -2420,22 +2409,22 @@ bool psp_request_provisional_scroll(
     return true;
 }
 
-void psp_navigation_preview_hint_refresh(BrowserEngine *engine,
+void psp_navigation_preview_hint_refresh(TilefinchView *view,
                                          PspUiState *ui)
 {
     PspNavigationCooperate *cooperate = &psp_navigation_cooperate;
-    BrowserProvisionalViewport viewport;
-    bool shown = engine != NULL
-        && browser_engine_provisional_viewport(engine, &viewport)
+    TilefinchPreview viewport;
+    bool shown = view != NULL
+        && tilefinch_view_preview(view, &viewport)
         && viewport.reading_hint
         && !psp_navigation_cancel_requested();
     psp_ui_set_preview_hint(ui, shown);
     /* The supervisor presents its own copy while this thread is busy; it
-       never reads the engine. Take its fence only for a change, or every
+       never reads the view. Take its fence only for a change, or every
        few seconds to keep a shown hint's toast frames up (they count down
        at its presents); a copy the supervisor is presenting right now
        takes the hint at the next refresh. */
-    if (cooperate->active == 0 || cooperate->engine != engine) return;
+    if (cooperate->active == 0 || cooperate->view != view) return;
     uint64_t now_us = sceKernelGetSystemTimeWide();
     if (shown == cooperate->supervisor_reading_hint
         && (!shown || now_us - cooperate->supervisor_reading_hint_us
@@ -2652,7 +2641,7 @@ uint32_t psp_navigation_cooperate_owner_frame(bool page_screen)
 {
     PspNavigationCooperate *cooperate = &psp_navigation_cooperate;
     if (cooperate->active == 0 || cooperate->supervised == 0
-        || cooperate->engine == NULL) return 0;
+        || cooperate->view == NULL) return 0;
     cooperate->owner_page_screen = page_screen ? 1u : 0u;
     cooperate->owner_frame_us = sceKernelGetSystemTimeWide();
     unsigned tail = cooperate->forwarded_tail;
@@ -2830,7 +2819,7 @@ static void psp_work_ui_tick(bool owner_thread)
         || analog_y < 104 || analog_y > 152;
     if (!analog_active) psp_cursor_latency_idle();
     bool priority_handled = false;
-    if (owner_thread && cooperate->engine == NULL
+    if (owner_thread && cooperate->view == NULL
         && !cooperate->media_surface && !cooperate->media_detached
         && !cooperate->supervisor_ui.page_gamepad_capture) {
         /* Native menus and cursor movement do not call the document. Keep
@@ -2876,7 +2865,7 @@ static void psp_work_ui_tick(bool owner_thread)
     }
     PspInputRouteContext route_context = {
         .owner = cooperate->media_surface ? PSP_INPUT_OWNER_MEDIA
-            : cooperate->engine != NULL ? PSP_INPUT_OWNER_LOADING_PAGE
+            : cooperate->view != NULL ? PSP_INPUT_OWNER_LOADING_PAGE
             : PSP_INPUT_OWNER_PAGE_SERVICE,
         .loop = !cooperate->owner_page_screen ? PSP_INPUT_LOOP_IN_MENU
             : cooperate->forwarded_head != cooperate->forwarded_tail
@@ -2887,7 +2876,7 @@ static void psp_work_ui_tick(bool owner_thread)
         .optional_preemptible = psp_runtime_cooperate.optional_preemptible,
         .forward_awaited = psp_runtime_cooperate.forward_awaited,
         .scroll_served = owner_thread && psp_runtime_cooperate.completion
-            && psp_runtime_cooperate.engine != NULL,
+            && psp_runtime_cooperate.view != NULL,
         .priority_handled = priority_handled,
         .cancelling = tilefinch_cancellation_requested(
             &cooperate->cancellation),
@@ -2991,7 +2980,7 @@ static void psp_work_ui_tick(bool owner_thread)
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             /* Load-time scroll telemetry counts the loading page only; a
                press served during a layout completion is timed instead. */
-            if (cooperate->engine != NULL) psp_load_scroll_note_press();
+            if (cooperate->view != NULL) psp_load_scroll_note_press();
             else if (psp_runtime_cooperate.served_press_us == 0)
                 psp_runtime_cooperate.served_press_us =
                     sceKernelGetSystemTimeWide();
@@ -3099,7 +3088,7 @@ static void psp_work_ui_tick(bool owner_thread)
     }
     /* A live browser loop presents the loading page itself, with its own
        cursor and menus; step in only once it has been busy a while. */
-    if (!owner_thread && cooperate->engine != NULL
+    if (!owner_thread && cooperate->view != NULL
         && cooperate->owner_present_us != 0
         && now_us - cooperate->owner_present_us
                < PSP_NAVIGATION_PRESENT_INTERVAL_US) {
@@ -3170,8 +3159,7 @@ static bool psp_runtime_present_completion_frame(
         uint64_t shown_us = sceKernelGetSystemTimeWide();
         if (psp_runtime_cooperate.served_visible_us == 0)
             psp_runtime_cooperate.served_visible_us = shown_us;
-        if (!browser_engine_completion_frame_pending(
-                psp_runtime_cooperate.engine)) {
+        if (!tilefinch_view_completion(psp_runtime_cooperate.view, TILEFINCH_COMPLETION_PENDING, 0)) {
             printf("tilefinch-scroll-feedback: action=completion "
                    "elapsed=%lluus first-visible=%lluus\n",
                    (unsigned long long) (shown_us - pressed_us),
@@ -3188,7 +3176,7 @@ static bool psp_runtime_present_completion_frame(
 
 /* Applies queued page presses to the committed page; true when it moved. */
 static bool psp_runtime_apply_completion_scrolls(
-    PspNavigationCooperate *cooperate, BrowserEngine *engine)
+    PspNavigationCooperate *cooperate, TilefinchView *view)
 {
     int requests = __sync_lock_test_and_set(
         &cooperate->provisional_scroll_requests, 0);
@@ -3197,7 +3185,7 @@ static bool psp_runtime_apply_completion_scrolls(
     /* A press at the end of the laid-out extent has nowhere to go until
        the completion adopts; it is dropped rather than replayed late. */
     for (int remaining = requests * direction; remaining > 0; remaining--) {
-        if (!browser_engine_completion_scroll_page(engine, direction)) break;
+        if (!tilefinch_view_completion(view, TILEFINCH_COMPLETION_SCROLL, direction)) break;
         moved = true;
     }
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -3218,8 +3206,8 @@ static void psp_runtime_preview_queued_presses(
     int presses = psp_input_queued_page_presses(
         cooperate->pending_page_input, cooperate->pending_page_input_count);
     if (presses == psp_runtime_cooperate.previewed_presses
-        || !browser_engine_preview_page_presses(
-               psp_runtime_cooperate.preview_engine, presses)) return;
+        || !tilefinch_view_completion(psp_runtime_cooperate.preview_view,
+                                      TILEFINCH_PRESS_PREVIEW, presses)) return;
     psp_runtime_cooperate.previewed_presses = presses;
     bool shown = psp_platform_present(
         cooperate, psp_runtime_cooperate.frame, PSP_SCREEN_WIDTH,
@@ -3241,12 +3229,12 @@ static void psp_runtime_preview_queued_presses(
 static void psp_runtime_serve_completion_scroll(
     PspNavigationCooperate *cooperate, uint64_t now_us)
 {
-    BrowserEngine *engine = psp_runtime_cooperate.engine;
-    if (!browser_engine_layout_completion_running(engine)
+    TilefinchView *view = psp_runtime_cooperate.view;
+    if (!tilefinch_view_completion(view, TILEFINCH_COMPLETION_RUNNING, 0)
         || tilefinch_cancellation_requested(&cooperate->cancellation))
         return;
     psp_runtime_cooperate.serving = true;
-    (void) psp_runtime_apply_completion_scrolls(cooperate, engine);
+    (void) psp_runtime_apply_completion_scrolls(cooperate, view);
     /* Then the screen the reader paged to is filled before the completion
        continues: its checkerboard is what they are looking at, and the
        completion's next checkpoint can be hundreds of milliseconds away
@@ -3254,7 +3242,7 @@ static void psp_runtime_serve_completion_scroll(
        presses applied; after 500 ms the completion gets its turn. */
     uint64_t fill_started_us = now_us;
     uint64_t progress_shown_us = now_us;
-    while (browser_engine_completion_frame_pending(engine)
+    while (tilefinch_view_completion(view, TILEFINCH_COMPLETION_PENDING, 0)
            && !tilefinch_cancellation_requested(&cooperate->cancellation)) {
         /* The tile boundary deliberately defers to queued focus/activation.
            Spinning here cannot make progress while that same input waits
@@ -3266,7 +3254,7 @@ static void psp_runtime_serve_completion_scroll(
         /* A partial frame is a full recompose: show one every 50 ms. */
         bool show_progress =
             fill_now_us - progress_shown_us >= UINT64_C(50000);
-        if (browser_engine_completion_raster_step(engine, show_progress)) {
+        if (tilefinch_view_completion(view, TILEFINCH_COMPLETION_RASTER, show_progress)) {
             (void) psp_runtime_present_completion_frame(cooperate);
             progress_shown_us = fill_now_us;
         }
@@ -3274,7 +3262,7 @@ static void psp_runtime_serve_completion_scroll(
                 >= UINT64_C(16000)) {
             psp_runtime_cooperate.last_poll_us = fill_now_us;
             psp_work_ui_tick(true);
-            (void) psp_runtime_apply_completion_scrolls(cooperate, engine);
+            (void) psp_runtime_apply_completion_scrolls(cooperate, view);
         }
     }
     cooperate->provisional_fill_us = now_us;
@@ -3285,11 +3273,11 @@ static void psp_runtime_serve_completion_scroll(
    page that exhausts it keeps its server content but loses JavaScript. Once
    a load has spent a few seconds of it, say so, so a long quiet wait reads
    as work rather than a hang. */
-void psp_show_page_script_clock(PspUiState *ui, const BrowserEngine *engine)
+void psp_show_page_script_clock(PspUiState *ui, const TilefinchView *view)
 {
     uint64_t used_us = 0, limit_us = 0;
     if (ui == NULL
-        || !browser_engine_parser_script_time(engine, &used_us, &limit_us)
+        || !tilefinch_view_parser_time(view, &used_us, &limit_us)
         || limit_us == 0 || used_us < UINT64_C(3000000)) return;
     /* Microseconds >> 10 is ~1.024 ms; 977 of those make a second. Keeps
        software 64-bit division out of the frame path. */
@@ -3318,7 +3306,7 @@ static void psp_runtime_cooperate_activate(PspNavigationCooperate *cooperate)
 /* Resumable owner boundaries: queued page input defers the next unit. */
 #define PSP_COOPERATE_YIELD_BOUNDARY \
     (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_RENDER_INPUT \
-     | TILEFINCH_COOPERATE_IMAGE_ADMISSION)
+     | TILEFINCH_COOPERATE_IMAGE_ADMISSION | TILEFINCH_COOPERATE_RESOURCE)
 
 bool psp_platform_cooperate(
     void *context, const char *phase, size_t completed_work_units,
@@ -3349,9 +3337,9 @@ bool psp_platform_cooperate(
             /* This is often the first safe point of a focus move. The
                ordinary eight-millisecond lazy arm has not fired yet. */
             psp_runtime_cooperate_activate(cooperate);
-            BrowserEngine *engine = psp_runtime_cooperate.engine;
+            TilefinchView *view = psp_runtime_cooperate.view;
             PspUiState *ui = psp_runtime_cooperate.ui;
-            if (engine != NULL && ui != NULL
+            if (view != NULL && ui != NULL
                 && __sync_bool_compare_and_swap(&cooperate->presenting, 0u, 1u)) {
                 __sync_synchronize();
                 /* Use the supervisor's latest menu/cursor state and its
@@ -3359,37 +3347,20 @@ bool psp_platform_cooperate(
                    Updating only focus preserves any priority input already
                    acknowledged while the owner was selecting the target. */
                 PspUiState *shown_ui = &cooperate->supervisor_ui;
-                BrowserFrontendSnapshot snapshot = {0};
-                bool sampled = cooperate->active != 0
-                    && shown_ui->screen == PSP_UI_SCREEN_PAGE
+                TilefinchFocusRect bounds;
+                if (cooperate->active != 0 && shown_ui->screen == PSP_UI_SCREEN_PAGE
                     && !shown_ui->cursor_visible
-                    && browser_engine_frontend_snapshot(engine, &snapshot);
-                const NavigationSession *nav = sampled ? snapshot.navigation : NULL;
-                int entry_scroll = 0;
-                bool has_entry = nav != NULL && browser_engine_current_entry(
-                    engine, NULL, 0u, &entry_scroll);
-                int x = 0, y = 0, width = 0, height = 0;
-                if (has_entry && browser_engine_focus_indicator_rect(
-                        engine, &x, &y, &width, &height)) {
-                    y -= entry_scroll;
-                    /* The incumbent pixels haven't scrolled yet. An offscreen
-                       target is published by the normal reveal/render path. */
-                    if (y >= 0 && (int64_t) y + height <= nav->viewport.css_height) {
-                        psp_ui_set_focus(shown_ui, true,
-                            viewport_css_to_device(&nav->viewport, x),
-                            viewport_css_to_device(&nav->viewport, y),
-                            viewport_css_to_device(&nav->viewport, width),
-                            viewport_css_to_device(&nav->viewport, height));
-                        psp_ui_set_focus(ui, true, shown_ui->focus_x, shown_ui->focus_y,
-                            shown_ui->focus_width, shown_ui->focus_height);
-                        if (psp_present_internal(psp_supervisor_page_frame(cooperate),
-                                                shown_ui, false)) {
-                            uint64_t now_us = sceKernelGetSystemTimeWide();
-                            psp_vprobe_focus_first_visible(engine, nav, now_us);
-                            cooperate->last_present_us = now_us;
-                            cooperate->owner_present_us = now_us;
-                            cooperate->presentations++;
-                        }
+                    && tilefinch_view_visible_focus(view, &bounds)) {
+                    psp_ui_set_focus(shown_ui, true, bounds.x, bounds.y, bounds.width, bounds.height);
+                    psp_ui_set_focus(ui, true, shown_ui->focus_x, shown_ui->focus_y,
+                        shown_ui->focus_width, shown_ui->focus_height);
+                    if (psp_present_internal(psp_supervisor_page_frame(cooperate),
+                                            shown_ui, false)) {
+                        uint64_t now_us = sceKernelGetSystemTimeWide();
+                        psp_vprobe_focus_first_visible(view, now_us);
+                        cooperate->last_present_us = now_us;
+                        cooperate->owner_present_us = now_us;
+                        cooperate->presentations++;
                     }
                 }
                 __sync_synchronize();
@@ -3405,7 +3376,7 @@ bool psp_platform_cooperate(
                served at its checkpoints (the completion's route). */
             psp_runtime_cooperate.completion = completed_work_units != 0;
             if (psp_runtime_cooperate.completion
-                && psp_runtime_cooperate.engine != NULL)
+                && psp_runtime_cooperate.view != NULL)
                 psp_serve_queued_page_scrolls(cooperate);
             return true;
         }
@@ -3452,7 +3423,7 @@ bool psp_platform_cooperate(
             cooperate->page_input_yield_boundary = false;
         }
         bool scroll_served = psp_runtime_cooperate.completion
-            && psp_runtime_cooperate.engine != NULL;
+            && psp_runtime_cooperate.view != NULL;
         if (cooperate->active && scroll_served
             && !psp_runtime_cooperate.serving
             /* Cache preparation borrows the render shell. Never reenter
@@ -3460,7 +3431,7 @@ bool psp_platform_cooperate(
             && (boundary & TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED) == 0)
             psp_runtime_serve_completion_scroll(cooperate, now);
         else if (cooperate->active && !scroll_served
-            && psp_runtime_cooperate.preview_engine != NULL
+            && psp_runtime_cooperate.preview_view != NULL
             /* Tiles are only read between raster units' own checkpoints. */
             && (boundary & (TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED
                             | TILEFINCH_COOPERATE_RENDER_INPUT)) == 0)
@@ -3477,8 +3448,8 @@ bool psp_platform_cooperate(
         }
     }
     if (cooperate == NULL || !cooperate->active) return true;
-    if (cooperate->engine != NULL)
-        psp_show_page_script_clock(cooperate->ui, cooperate->engine);
+    if (cooperate->view != NULL)
+        psp_show_page_script_clock(cooperate->ui, cooperate->view);
     if (psp_home_exit_pending()
         && !tilefinch_cancellation_requested(&cooperate->cancellation)) {
         tilefinch_cancellation_request(&cooperate->cancellation);
@@ -3508,10 +3479,10 @@ bool psp_platform_cooperate(
     cooperate->last_completed_work_units = completed_work_units;
     cooperate->checkpoint_calls++;
     if (cooperate->provisional_present_requested != 0
-        && cooperate->engine != NULL) {
-        BrowserProvisionalViewport viewport = {0};
-        if (browser_engine_provisional_viewport(
-                cooperate->engine, &viewport)
+        && cooperate->view != NULL) {
+        TilefinchPreview viewport = {0};
+        if (tilefinch_view_preview(
+                cooperate->view, &viewport)
             && psp_platform_present(
                 cooperate, viewport.pixels,
                 PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT,
@@ -3521,23 +3492,23 @@ bool psp_platform_cooperate(
     }
     if (PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 2)
         && !tilefinch_cancellation_requested(&cooperate->cancellation))
-        psp_validation_follow_preview(cooperate->engine);
+        psp_validation_follow_preview(cooperate->view);
     else if (PSP_VALIDATION_KNOB(psp_validation_preview_scroll == 1)
         && !cooperate->validation_preview_scroll_injected
-        && cooperate->engine != NULL
+        && cooperate->view != NULL
         && !tilefinch_cancellation_requested(
             &cooperate->cancellation)) {
-        BrowserProvisionalViewport viewport = {0};
-        if (browser_engine_provisional_viewport(
-                cooperate->engine, &viewport)
+        TilefinchPreview viewport = {0};
+        if (tilefinch_view_preview(
+                cooperate->view, &viewport)
             && viewport.maximum_scroll_y > 0
             && viewport.scroll_y == 0
-            && browser_engine_scroll_provisional_page(
-                cooperate->engine, 1)) {
+            && tilefinch_view_preview_scroll(
+                cooperate->view, 1, true)) {
             cooperate->validation_preview_scroll_injected = true;
             cooperate->input_acknowledgements++;
-            (void) browser_engine_provisional_viewport(
-                cooperate->engine, &viewport);
+            (void) tilefinch_view_preview(
+                cooperate->view, &viewport);
             printf("tilefinch-preview-validation: scroll=page-down "
                    "y=%d/%d content-end=%d\n",
                    viewport.scroll_y, viewport.maximum_scroll_y,
@@ -3546,15 +3517,15 @@ bool psp_platform_cooperate(
     }
     int provisional_scroll_requests = __sync_lock_test_and_set(
         &cooperate->provisional_scroll_requests, 0);
-    if (cooperate->engine != NULL
+    if (cooperate->view != NULL
         && provisional_scroll_requests != 0
         && !tilefinch_cancellation_requested(
             &cooperate->cancellation)) {
         int direction = provisional_scroll_requests > 0 ? 1 : -1;
         int remaining = provisional_scroll_requests * direction;
         while (remaining > 0
-               && browser_engine_scroll_provisional_page(
-                      cooperate->engine, direction)) {
+               && tilefinch_view_preview_scroll(
+                      cooperate->view, direction, true)) {
             remaining--;
             psp_load_scroll_note_moved();
         }
@@ -3566,15 +3537,15 @@ bool psp_platform_cooperate(
     /* Fill the tiles a move uncovered: a raster slice, then one recompose
        and present, at most once per frame interval. */
     uint64_t fill_now_us = sceKernelGetSystemTimeWide();
-    if (cooperate->engine != NULL
+    if (cooperate->view != NULL
         && !tilefinch_cancellation_requested(&cooperate->cancellation)
         && fill_now_us - cooperate->provisional_fill_us
                >= UINT64_C(16000)) {
         cooperate->provisional_fill_us = fill_now_us;
-        (void) browser_engine_provisional_raster_step(cooperate->engine);
+        (void) tilefinch_view_preview_raster(cooperate->view);
     }
-    if (cooperate->engine != NULL)
-        psp_navigation_preview_hint_refresh(cooperate->engine, cooperate->ui);
+    if (cooperate->view != NULL)
+        psp_navigation_preview_hint_refresh(cooperate->view, cooperate->ui);
     bool urgent_present = false;
     uint64_t acknowledgement_started_us = 0;
     if (cooperate->supervised == 0 && !cooperate->owner_thread_only) {
@@ -3596,7 +3567,7 @@ bool psp_platform_cooperate(
             } else if ((pressed & (PSP_CTRL_UP | PSP_CTRL_DOWN
                                    | PSP_CTRL_LTRIGGER
                                    | PSP_CTRL_RTRIGGER)) != 0
-                       && cooperate->engine != NULL
+                       && cooperate->view != NULL
                        && !tilefinch_cancellation_requested(
                            &cooperate->cancellation)) {
                 int direction =

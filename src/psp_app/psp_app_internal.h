@@ -40,11 +40,15 @@
 #include <time.h>
 #endif
 
-#include "tilefinch/browser_engine.h"
+#include "tilefinch/device.h"
+#include "tilefinch/page_services.h"
+#include "tilefinch/view_tabs.h"
+#include "tilefinch/storage.h"
+#include "tilefinch/runtime_services.h"
+#include "tilefinch/display_device.h"
 #include "tilefinch/youtube_login.h"
 #include "tilefinch/canvas_ge_presenter.h"
-#include "tilefinch/browser_profile.h"
-#include "tilefinch/browser_tabs.h"
+#include "tilefinch/preferences.h"
 #include "tilefinch/build_version.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/budget_quickjs.h"
@@ -57,7 +61,7 @@
 #include "tilefinch/media_backend.h"
 #include "tilefinch/media_http.h"
 #include "tilefinch/media_mp4.h"
-#include "tilefinch/navigation.h"
+#include "tilefinch/device_defaults.h"
 #include "tilefinch/omnibox.h"
 #include "tilefinch/platform.h"
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
@@ -65,6 +69,8 @@
 #include "tilefinch/psp_network_supervisor.h"
 #endif
 #include "tilefinch/psp_display.h"
+#include "tilefinch/psp_image_gallery.h"
+#include "tilefinch/psp_image_view.h"
 #include "tilefinch/psp_boot_config.h"
 #include "tilefinch/psp_boot_order.h"
 #include "tilefinch/psp_clock_worker.h"
@@ -77,6 +83,8 @@
 #include "tilefinch/psp_offline_store.h"
 #include "tilefinch/psp_power_policy.h"
 #include "tilefinch/psp_profile_store.h"
+#include "tilefinch/psp_bookmarks.h"
+#include "tilefinch/psp_link_actions.h"
 #include "tilefinch/psp_text_input.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_tabs.h"
@@ -90,7 +98,6 @@
 #include "tilefinch/psp_ui_language_repair.h"
 #include "tilefinch/render.h"
 #include "tilefinch/screenshot_png.h"
-#include "tilefinch/session_persistence.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/site_adapter.h"
 #include "tilefinch/update.h"
@@ -202,14 +209,14 @@ const char *psp_wifi_diagnostic_report(void);
 void psp_wifi_diagnostic_clear(void);
 bool psp_write_navigation_failure_report(
     const char *stage, const char *detail, const char *url,
-    const NavigationSession *navigation);
+    const TilefinchView *view);
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
 bool psp_write_network_failure_report(const PspNetwork *network);
 #endif
 bool psp_request_omnibox(
     PspTextInputService *text_input, const uint16_t *engine_frame,
-    PspUiState *ui, const BrowserProfile *profile,
-    const char *current_url, bool use_voice, bool start_empty,
+    PspUiState *ui, const TilefinchSettings *profile,
+    const char *current_url, bool use_voice, bool start_empty, BrowserQuickSearch quick,
     char *destination, size_t destination_capacity);
 
 /* src/psp_app/psp_app_page.c */
@@ -219,11 +226,11 @@ bool psp_request_omnibox(
    have their own text size. `relayout` applies both to the open page in
    one transaction; otherwise they take effect at the next navigation. */
 bool psp_set_presentation_css(
-    BrowserEngine *engine, const PspUiState *ui,
-    const BrowserProfile *profile, bool reader_mode,
+    TilefinchView *view, const PspUiState *ui,
+    const TilefinchSettings *profile, bool reader_mode,
     const char *url, unsigned font_percent, bool relayout);
 void psp_leave_reader_for_navigation(
-    BrowserEngine *engine, PspUiState *ui, const BrowserProfile *profile,
+    TilefinchView *view, PspUiState *ui, const TilefinchSettings *profile,
     const char *url);
 /* Sites whose heavy app runs for this session (psp_app_heavy.c). */
 #define PSP_HEAVY_SESSION_SITE_LIMIT 8u
@@ -234,18 +241,12 @@ typedef struct {
     unsigned destination_percent;
 } PspReaderNavigation;
 bool psp_reader_navigation_prepare(
-    BrowserEngine *engine, PspUiState *ui, const BrowserProfile *profile,
+    TilefinchView *view, PspUiState *ui, const TilefinchSettings *profile,
     PspReaderNavigation *navigation, const char *url);
 void psp_reader_navigation_finish(
-    BrowserEngine *engine, PspUiState *ui, const BrowserProfile *profile,
+    TilefinchView *view, PspUiState *ui, const TilefinchSettings *profile,
     PspReaderNavigation *navigation, const char *current_url,
     bool succeeded);
-bool psp_retry_navigation_action_after_reclaim(
-    BrowserEngine *engine, const ControllerAction *action,
-    size_t maximum_bytes, long timeout_ms);
-bool psp_retry_navigation_url_after_reclaim(
-    BrowserEngine *engine, const char *url, size_t maximum_bytes,
-    long timeout_ms, bool record_history);
 void psp_report_job_failure(
     const char *kind, const char *checkpoint, int status, long http_status,
     const char *error);
@@ -254,26 +255,21 @@ void psp_report_job_failure(
    (browser_basic_default_begin): off when the site opens in Basic view by
    default. Every navigation start uses it; false when the engine refused,
    and the state is unchanged. A start that then fails calls
-   psp_navigation_abandon_javascript. */
-bool psp_navigation_begin_javascript(BrowserEngine *engine,
-                                     const BrowserProfile *profile,
-                                     const char *url, const char *method);
-void psp_navigation_abandon_javascript(BrowserEngine *engine,
-                                       const BrowserProfile *profile);
+   tilefinch_view_abandon_policy. */
 BrowserBasicDefault *psp_app_basic_default(void);
-bool psp_begin_page_load(BrowserEngine *engine, PspUiState *ui,
-                         const BrowserProfile *profile,
+typedef struct PspBrowserResources PspBrowserResources;
+bool psp_begin_page_load(PspBrowserResources *browser, PspUiState *ui,
+                         const TilefinchSettings *profile,
                          const uint16_t *frame,
                          PspTextInputService *text_input,
                          const char *url, bool record_history,
                          size_t maximum_bytes, long timeout_ms);
 bool psp_replace_focused_text(
-    BrowserEngine *engine, const uint16_t *frame, PspUiState *ui,
+    TilefinchView *view, const uint16_t *frame, PspUiState *ui,
     PspTextInputService *text_input, bool voice_requested,
     bool *submit_requested);
-BrowserNavigationJobQuota psp_navigation_quota(void);
 bool psp_run_initial_page_load(
-    BrowserEngine *engine, PspUiState *ui, const uint16_t *frame,
+    PspBrowserResources *browser, PspUiState *ui, const uint16_t *frame,
     const char *url, size_t maximum_bytes, long timeout_ms,
     const char *argv0, bool dump_provisional, bool *stopped);
 /* Chrome glyph cache changes, serialized against a supervisor presentation
@@ -283,29 +279,21 @@ void psp_presentation_rebind_chrome_fonts(
 void psp_presentation_preload_chrome_scale(unsigned scale);
 /* Validation log line for what the last chrome-font binding rasterized. */
 void psp_report_chrome_glyph_preload(void);
-BrowserSessionPersistenceLimits psp_site_data_limits(
-    unsigned cache_megabytes);
 bool psp_site_data_load(
-    BrowserSession *session, const char *path,
-    BrowserSessionPersistenceMask mask,
-    const BrowserSessionPersistenceLimits *limits,
-    BrowserSessionPersistenceStatus *status_out);
+    TilefinchView *view, const char *path, TilefinchSnapshotKind kind,
+    size_t cache_bytes, bool *unread);
 bool psp_site_data_save(
-    const BrowserSession *session, const char *path,
-    BrowserSessionPersistenceMask mask,
-    const BrowserSessionPersistenceLimits *limits);
-void psp_report_blocking_script_samples(
-    const NavigationPerformance *performance);
-void psp_report_background_transport_metrics(void);
+    TilefinchView *view, const char *path, TilefinchSnapshotKind kind,
+    size_t cache_bytes);
 void psp_report_budget_counters(const Budget *budget, const char *phase);
 void psp_profile_record_current(
-    BrowserProfile *profile, PspProfileStore *store,
-    const BrowserEngine *engine, uint64_t now_us);
+    TilefinchSettings *profile, PspProfileStore *store,
+    TilefinchView *page, uint64_t now_us);
 bool psp_profile_open_page(
-    BrowserEngine *engine, PspUiState *ui, BrowserProfile *profile,
+    PspBrowserResources *browser, PspUiState *ui, TilefinchSettings *profile,
     PspProfilePageKind kind);
 bool psp_profile_open_page_history(
-    BrowserEngine *engine, PspUiState *ui, BrowserProfile *profile,
+    PspBrowserResources *browser, PspUiState *ui, TilefinchSettings *profile,
     PspProfilePageKind kind, bool record_history);
 
 /* src/psp_app/psp_app_runtime.c
@@ -355,7 +343,7 @@ typedef struct {
     PspUiMediaPresentation supervisor_presentation;
     PspUiMediaPressQueue media_presses;
     PspUiMediaState *media_owner;
-    BrowserEngine *engine;
+    TilefinchView *view;
     const uint16_t *frame;
     uint64_t last_present_us;
     uint64_t last_checkpoint_us;
@@ -466,22 +454,20 @@ bool psp_present_internal(
     const uint16_t *frame, const PspUiState *ui, bool include_media);
 bool psp_media_menu_feedback_pending(void);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
-void psp_focus_feedback_begin(BrowserEngine *engine, int action, uint64_t started_us);
+void psp_focus_feedback_begin(TilefinchView *page_view, int action, uint64_t started_us);
 /* Validation: a page-up/down press the engine carried out. A moving one
    starts its tilefinch-scroll-feedback record; one that changed nothing
    (the page's edge) reports noop=1 at once, timed to the report. */
-void psp_scroll_feedback_press(BrowserEngine *engine, int action,
+void psp_scroll_feedback_press(TilefinchView *page_view, int action,
     uint64_t started_us, bool changed, const PspUiState *ui);
 /* Validation: report the last focus move's settled frame (tilefinch-focus-frame). */
-void psp_focus_frame_settle(const BrowserEngine *engine);
+void psp_focus_frame_settle(TilefinchView *page_view);
 /* Validation: once per loop iteration before its wait; on the first quiet
    iteration (no page work, input or load) after a present, hashes the frame
    a pending settled record will report. */
-void psp_focus_frame_idle(const BrowserEngine *engine, bool quiet);
+void psp_focus_frame_idle(TilefinchView *page_view, bool quiet);
 void psp_media_menu_feedback_input(const PspUiMediaState *media,
     bool was_open, unsigned old_tab, uint32_t started_us);
-void psp_load_experience_report(const char *scope, BrowserEngine *engine,
-                                const BrowserNavigationJobMetrics *metrics);
 #endif
 bool psp_present(const uint16_t *frame, const PspUiState *ui);
 bool psp_present_cursor_feedback(
@@ -511,7 +497,7 @@ bool psp_platform_copy_pixel_rows(
 void psp_snapshot_validation_vfpu_copy(bool enabled);
 unsigned psp_snapshot_validation_vfpu_copies(void);
 #endif
-void psp_show_page_script_clock(PspUiState *ui, const BrowserEngine *engine);
+void psp_show_page_script_clock(PspUiState *ui, const TilefinchView *view);
 /* The engine's cooperate_at service: BOUNDARY is the checkpoint's
    TilefinchCooperateBoundary flags; PHASE names it for the log only. */
 bool psp_platform_cooperate(
@@ -522,17 +508,17 @@ void psp_work_cooperate_begin(
     PspUiState *ui, const uint16_t *frame,
     bool periodic_present, bool acknowledge_non_cancel_busy,
     bool log_session, const char *cancel_status, const char *phase,
-    BrowserEngine *engine, PspUiMediaState *media_ui);
+    TilefinchView *view, PspUiMediaState *media_ui);
 void psp_navigation_cooperate_begin(
-    PspUiState *ui, const uint16_t *frame, BrowserEngine *engine);
+    PspUiState *ui, const uint16_t *frame, TilefinchView *view);
 void psp_runtime_cooperate_begin(PspUiState *ui, const uint16_t *frame,
                                  PspUiToolbarInputState *toolbar);
 bool psp_runtime_cooperate_end(uint32_t *observed_buttons);
 /* The armed scope runs page-idle work for this engine: while it completes a
    provisional page's layout, page presses scroll that page instead of
    cancelling the completion (browser_engine_completion_scroll_page). */
-void psp_runtime_cooperate_serve_page_scroll(BrowserEngine *engine);
-void psp_runtime_cooperate_preview_page_presses(BrowserEngine *engine);
+void psp_runtime_cooperate_serve_page_scroll(TilefinchView *view);
+void psp_runtime_cooperate_preview_page_presses(TilefinchView *view);
 /* Refreshes the supervisor's player snapshot during a media scope, after
    applying to media_ui the presses its copy took privately. A timeline
    press (scrub, commit, cancel, play/pause) the supervisor holds is moved
@@ -587,11 +573,11 @@ const TilefinchCancellation *psp_navigation_cancellation(void);
 uint32_t psp_navigation_observed_buttons(void);
 /* page: delta is a direction and moves one page; otherwise CSS pixels. */
 bool psp_request_provisional_scroll(
-    BrowserEngine *engine, PspUiState *ui, int delta, bool page);
-/* Browser thread, while `engine` loads: show or retire the load preview's
+    TilefinchView *view, PspUiState *ui, int delta, bool page);
+/* Browser thread, while `view` loads: show or retire the load preview's
    reading hint in `ui` (the loop's own) and, under the presentation fence,
-   in the supervisor's copy, from the engine's provisional viewport. */
-void psp_navigation_preview_hint_refresh(BrowserEngine *engine,
+   in the supervisor's copy, from the view's provisional viewport. */
+void psp_navigation_preview_hint_refresh(TilefinchView *view,
                                          PspUiState *ui);
 void psp_background_ui_tick(void);
 const char *psp_user_visible_error(
@@ -733,7 +719,7 @@ bool psp_power_auto_start(
 typedef struct PspNetworkLifecycle PspNetworkLifecycle;
 #endif
 typedef struct {
-    BrowserEngine *engine;
+    TilefinchView *view;
     PspMediaSession *media;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     PspNetwork *network;
@@ -754,8 +740,8 @@ void psp_text_input_present(
 bool psp_text_input_modal_begin(void *user);
 void psp_text_input_modal_end(void *user, bool begun);
 void psp_find_view_update(PspUiFindView *view,
-                          const BrowserFindSnapshot *snapshot);
-void psp_find_sync(BrowserEngine *engine, PspUiState *ui,
+                          const TilefinchFindResult *snapshot);
+void psp_find_sync(TilefinchView *owner, PspUiState *ui,
                    PspUiFindView *view);
 size_t psp_text_input_prepare_voice(void *user);
 uint32_t psp_ui_buttons(uint32_t buttons);
@@ -786,7 +772,7 @@ PspScreenshotDestination psp_screenshot_destination(
     const char *data_directory,
     char output[SCREENSHOT_PNG_PATH_CAPACITY]);
 bool psp_open_screenshot_list(
-    BrowserEngine *engine, const char *data_directory, bool push_history);
+    PspBrowserResources *browser, const char *data_directory, bool push_history);
 const char *psp_media_action_name(PspUiMediaAction action);
 void psp_sibling_path(char *output, size_t size, const char *argv0,
                       const char *name);
@@ -814,20 +800,17 @@ bool psp_dump_frame_named(
 bool psp_dump_frame_strided_named(
     const char *argv0, const char *name, const uint16_t *frame,
     size_t pixels, size_t stride_pixels);
-bool psp_content_blocker_apply_allowed_sites(
-    BrowserEngine *engine, const BrowserProfile *profile);
 void psp_content_blocker_restore_allowed_site_count(
-    BrowserProfile *profile, size_t count);
-void psp_sync_ui(PspUiState *ui, const BrowserEngine *engine,
-                 const BrowserProfile *profile);
+    TilefinchSettings *profile, size_t count);
+void psp_sync_ui(PspUiState *ui, TilefinchView *page,
+                 const TilefinchSettings *profile);
 
 /* src/psp_app/psp_app_surfaces.c -- tab strip */
 void psp_tabs_sync_ui(
-    PspUiState *ui, const BrowserTabs *tabs, PspUiTabsView *view);
+    PspUiState *ui, const TilefinchView *tabs, PspUiTabsView *view);
 void psp_tabs_capture_thumbnail(
     PspUiTabsView *view, size_t index, const uint16_t *frame,
     int width, int height, int stride);
-void psp_tabs_remove_thumbnail(PspUiTabsView *view, size_t index);
 void psp_tabs_invalidate_thumbnail(PspUiTabsView *view, size_t index);
 /* src/psp_app/psp_app_surfaces.c -- HOME and COLLECTIONS */
 #define PSP_HOME_ROW_LIMIT \
@@ -852,7 +835,10 @@ typedef struct {
     PspUiCollectionsView view;
     /* Only the bounded download section needs synthesized status strings;
        every other row continues borrowing profile/library storage. */
-    char download_detail[OFFLINE_LIBRARY_ITEM_LIMIT][96];
+    union {
+        char download_detail[OFFLINE_LIBRARY_ITEM_LIMIT][96];
+        PspBookmarks bookmarks;
+    };
 } PspCollectionsSurface;
 
 /* Process presentation exists independently of a loaded page. The browser
@@ -877,7 +863,7 @@ typedef struct {
 void psp_presentation_init(PspPresentationResources *presentation);
 /* GE-direct canvas publication: the engine whose frame presents identify,
    the CPU-path switch (validation A/B) and its counters. */
-void psp_present_canvas_engine_bind(BrowserEngine *engine);
+void psp_present_canvas_view_bind(TilefinchView *view);
 void psp_present_canvas_ge_enable(bool enabled, bool verify);
 const CanvasGePresenterStats *psp_present_canvas_ge_stats(void);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -886,7 +872,7 @@ void psp_present_validation_vfpu_copy_counts(
     uint32_t *copies, uint32_t *checks, uint32_t *errors);
 #endif
 void psp_presentation_bind_chrome_fonts(
-    PspPresentationResources *presentation, BrowserEngine *engine);
+    PspPresentationResources *presentation, TilefinchView *view);
 void psp_presentation_unbind_chrome_fonts(
     PspPresentationResources *presentation);
 
@@ -919,30 +905,15 @@ typedef struct {
     unsigned reported_tenth;
 } PspScreenshotJob;
 
-/* Ephemeral view of engine-owned state. `navigation` and `controller` are
-   const aliases of the engine's live records, not copies, so a mutating engine
-   operation can change or invalidate what they point at. Refresh the whole
-   record after every mutating engine operation; its members are never
-   independently sampled or retained across a mutation. */
-typedef struct {
-    const uint16_t *frame;
-    size_t frame_pixels;
-    const NavigationSession *navigation;
-    const BrowserController *controller;
-} PspEngineViews;
-
-bool psp_engine_views_refresh(
-    PspEngineViews *views, const BrowserEngine *engine);
-
-/* The current history entry's URL, copied into `buffer` (size it
-   NAVIGATION_URL_LIMIT), or NULL when there is no current entry. The copy
-   stays valid across engine mutations, unlike a borrowed NavigationEntry. */
-static inline const char *psp_app_current_url(
-    const BrowserEngine *engine, char *buffer, size_t capacity)
+/* Reacquire the borrowed surface after each mutation. */
+typedef TilefinchDisplayBuffer PspEngineViews;
+static inline bool psp_engine_views_refresh(PspEngineViews *views, const TilefinchView *view)
 {
-    return browser_engine_current_entry(engine, buffer, capacity, NULL)
-        ? buffer : NULL;
+    return tilefinch_view_surface(view, views);
 }
+/* The current history entry's URL, copied into `buffer` (size it
+   TILEFINCH_URL_CAPACITY), or NULL when there is no current entry. The copy
+   stays valid across engine mutations, unlike a borrowed NavigationEntry. */
 
 typedef enum {
     PSP_YOUTUBE_PRERESOLVE_IDLE = 0,
@@ -963,7 +934,7 @@ typedef enum {
 typedef struct {
     YoutubeResolveJob *job;
     char video_id[YOUTUBE_VIDEO_ID_CAPACITY];
-    BrowserYoutubeFocus focus;
+    TilefinchVideoFocus focus;
     uint64_t generation;
     uint64_t focus_since_us;
     uint64_t started_us;
@@ -983,15 +954,14 @@ typedef struct {
 void psp_youtube_preresolve_reset(
     PspYoutubePreresolve *preresolve, const char *reason);
 void psp_youtube_preresolve_tick(
-    PspYoutubePreresolve *preresolve, Budget *budget,
-    BrowserSession *session, const char *focused_video_id,
+    PspYoutubePreresolve *preresolve, PspBrowserResources *browser, const char *focused_video_id,
     uint64_t generation, int maximum_height,
     const YoutubeTrackPreferences *track_preferences, uint64_t now_us,
     bool thumbnail_settled, bool eligible, bool transport_capacity,
     bool pump_allowed);
 YoutubeResolveJob **psp_youtube_preresolve_job_for_open(
     PspYoutubePreresolve *preresolve, const char *url,
-    uint64_t generation, int maximum_height, const BrowserProfile *profile,
+    uint64_t generation, int maximum_height, const TilefinchSettings *profile,
     uint64_t now_us);
 void psp_youtube_preresolve_note_taken(PspYoutubePreresolve *preresolve);
 
@@ -1016,19 +986,16 @@ bool psp_app_apply_chrome_theme(
     const char *custom_filename,
     char *error, size_t error_capacity);
 
-/* Resources whose lifetime is bounded by the browser engine. Pointer members
-   are owned handles, not expiring views; service objects live here by value.
-   Their state machines remain the only control authority. */
-typedef struct {
-    BrowserEngine *engine;
-    BrowserSession *session;
+/* Budget and settings are borrowed for the lifetime of the view. */
+struct PspBrowserResources {
+    TilefinchView *view;
     Budget *budget;
-    BrowserProfile *profile;
-    BrowserTabs *tabs;
+    TilefinchSettings *profile;
     PspProfileStore profile_store;
-    uint64_t youtube_login_restored_identity;
+    PspUiShareQr *share_qr;
+    char *link_clipboard;
+    YoutubeLoginBinding youtube_login;
     bool youtube_login_pending;
-    uint64_t youtube_login_offer_identity;
     PspOfflineStore offline_store;
     PspMediaSession media;
     PspYoutubePreresolve youtube_preresolve;
@@ -1043,7 +1010,7 @@ typedef struct {
     /* The once-per-boot missing-language check has run. */
     bool ui_language_repair_checked;
     PspUiThemeCatalog *theme_catalog;
-} PspBrowserResources;
+};
 
 /* Why the interactive loop is ending. The tag owns the handoff policy too:
    restart outcomes relaunch the stable slot launcher, while every other
@@ -1073,7 +1040,8 @@ enum {
     PSP_SHUTDOWN_RETAIN_TRANSPORT = 1u << 2,
     PSP_SHUTDOWN_RETAIN_NETWORK_STACK = 1u << 3,
     PSP_SHUTDOWN_RETAIN_MULTIPLAYER = 1u << 4,
-    PSP_SHUTDOWN_RETAIN_CLOCK = 1u << 5
+    PSP_SHUTDOWN_RETAIN_CLOCK = 1u << 5,
+    PSP_SHUTDOWN_RETAIN_VIEW = 1u << 6
 };
 
 typedef struct {
@@ -1091,9 +1059,8 @@ typedef enum {
    staging session; this record only sequences the two independent files and
    accounts bounded idle slices. */
 typedef struct {
-    BrowserSessionPersistenceLoad *load;
-    BrowserSessionPersistenceLimits cache_limits;
-    BrowserSessionPersistenceLimits storage_limits;
+    TilefinchView *owner;
+    size_t cache_bytes;
     PspSiteDataRestorePhase phase;
     size_t pumps;
     size_t bytes_budgeted;
@@ -1104,6 +1071,9 @@ typedef struct {
     /* Same protection for localStorage, including boot with site data off. */
     bool storage_restore_unread;
 } PspSiteDataRestore;
+
+/* Release read handles before clearing a snapshot or disabling persistence. */
+void psp_site_data_restore_cancel_mask(PspSiteDataRestore *, TilefinchSnapshotKind kind);
 
 typedef struct PspCaptivePortal PspCaptivePortal;
 
@@ -1138,14 +1108,13 @@ typedef struct {
        no activation is waiting on a late focus(). */
     uint64_t script_text_focus_deadline_us;
     PspUiToolbarInputState toolbar_input;
+    PspPagePress page_press;
     TilefinchGamepadCapture gamepad_capture;
     TilefinchGamepadState gamepad_state;
     uint64_t navigation_job_started_us;
     /* Progress watchdog for the navigation started at the time above;
        restarted whenever that start time changes. */
     PspNavigationWatchdog navigation_watchdog;
-    PspTabTransition tab_transition;
-    BrowserRecoveryTracker recovery;
     PspExitPlan exit;
     PspSiteDataRestore site_data_restore;
     /* Declared admission state for this frame's optional pumps. */
@@ -1159,7 +1128,7 @@ typedef struct {
     /* "Reload in Basic view": the next commit of basic_reload_url loaded
        without page JavaScript and is presented in Basic view. */
     bool basic_reload_pending;
-    char basic_reload_url[NAVIGATION_URL_LIMIT];
+    char basic_reload_url[TILEFINCH_URL_CAPACITY];
     /* Settings -> Appearance -> Page zoom re-lays the page out once the
        choice has rested for PSP_PAGE_ZOOM_SETTLE_US, not on every press. */
     bool page_zoom_pending;
@@ -1192,10 +1161,11 @@ typedef struct {
     unsigned heavy_logged_class;
     size_t heavy_logged_waiting;
 #endif
-    char heavy_offer_url[NAVIGATION_URL_LIMIT];
+    char heavy_offer_url[TILEFINCH_URL_CAPACITY];
+    uint64_t script_prompt;
     /* The profile the engine's per-site heavy resolver reads
        (psp_app_heavy_boot). */
-    const BrowserProfile *heavy_profile;
+    const TilefinchSettings *heavy_profile;
     size_t heavy_session_site_count;
     char heavy_session_sites[PSP_HEAVY_SESSION_SITE_LIMIT]
                            [CONTENT_BLOCKER_HOST_LIMIT];
@@ -1203,7 +1173,7 @@ typedef struct {
        page Retry reloads while the offer is not NONE. */
     PspRecoveryOffer recovery_offer;
     uint8_t captive_portal_failure_count;
-    char lifecycle_retry_url[NAVIGATION_URL_LIMIT];
+    char lifecycle_retry_url[TILEFINCH_URL_CAPACITY];
     /* Callback-supervisor input waiting for the browser thread to regain a
        usable media pipeline. This is an input mailbox, not lifecycle state. */
     PspUiMediaIntent deferred_media_intent;
@@ -1211,7 +1181,6 @@ typedef struct {
     /* Direct provider activation commits the player before any pressure
        reclaim. The job is armed only when decoder headroom is actually short
        and advances by one bounded phase per frame after that presentation. */
-    BrowserOptionalMemoryReclaimJob provider_handoff_reclaim;
     uint64_t provider_handoff_reclaim_pump_us;
     bool provider_handoff_present_pending;
     bool validation_media_play_injected;
@@ -1235,6 +1204,8 @@ typedef struct {
 #endif
     PspScreenshotJob screenshot;
 } PspInteractiveState;
+
+#include "psp_app_modal.h"
 
 /* window.alert/confirm/prompt (psp_app_page_dialog.c). Bind the owners the
    modal draws on and reads; they live for the process. */
@@ -1280,16 +1251,16 @@ bool psp_app_dispatch_deferred_media_intent(
     PspMediaSession *media, PspInteractiveState *interactive);
 
 void psp_home_sync_ui(
-    PspUiState *ui, PspHomeSurface *surface, const BrowserProfile *profile,
-    const BrowserTabs *tabs, bool engine_ready);
+    PspUiState *ui, PspHomeSurface *surface, const TilefinchSettings *profile,
+    const TilefinchView *tabs, bool engine_ready);
 PspHomeTargetKind psp_home_target_kind(
     const PspHomeSurface *surface, size_t row, size_t *target);
 const char *psp_home_target_url(
     const PspHomeSurface *surface, size_t row,
-    const BrowserProfile *profile);
+    const TilefinchSettings *profile);
 void psp_collections_sync_ui(
     PspUiState *ui, PspCollectionsSurface *surface,
-    const BrowserProfile *profile, PspOfflineStore *offline_store,
+    const TilefinchSettings *profile, PspOfflineStore *offline_store,
     PspUiCollectionSection section);
 const char *psp_collections_row_url(
     const PspCollectionsSurface *surface, size_t row);
@@ -1323,6 +1294,9 @@ typedef struct {
     PspInteractiveState *interactive;
 } PspApp;
 
+bool psp_app_image_file(PspApp *app, const char *path);
+bool psp_app_view_screenshot(PspApp *app, const char *url);
+
 /* Opens the keyboard when page script focused a text field after an
    activation's frame, while that activation is still live. */
 bool psp_open_keyboard_for_late_script_focus(PspApp *app);
@@ -1330,7 +1304,7 @@ bool psp_open_keyboard_for_late_script_focus(PspApp *app);
 /* The profile asks for update checks and a trusted endpoint exists for its
    channel: the settings half of the update check's eligibility (see
    tilefinch/psp_update_check.h), used at boot and after every change. */
-bool psp_app_update_check_configured(const BrowserProfile *profile,
+bool psp_app_update_check_configured(const TilefinchSettings *profile,
                                      const PspBootConfig *config);
 
 /* Rebuilt every iteration of the interactive loop. */
@@ -1411,13 +1385,19 @@ bool psp_action_network_ready(PspApp *app, const char *method,
 /* Offers a file download for url (NULL: nothing to offer). */
 void psp_app_offer_file(PspApp *app, PspAppFrameState *frame,
                         const char *url, const char *failure_status);
+void psp_app_context(PspApp *, PspAppFrameState *, const TilefinchContextTarget *);
+void psp_app_image_open_page(PspApp *app, PspAppFrameState *frame,
+                             const TilefinchContextTarget *image, bool menu);
+void psp_app_image_action(PspApp *app, PspAppFrameState *frame,
+    PspImagePanel *panel, PspImageChoice choice, const TilefinchContextTarget *target);
 
 /* psp_app_surfaces.c: Opens the selected COLLECTIONS row (bookmark, history entry, saved page, download or offline app). */
 void psp_app_collection_activate(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent, const uint16_t *engine_frame);
 /* psp_app_surfaces.c: Opens, switches to or closes a tab and lands on its destination. */
 void psp_app_tab_request(
-    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent, const uint16_t *engine_frame);
+    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent,
+    const uint16_t *engine_frame, const char *new_tab_url);
 /* psp_app_page.c: Page tools -> Reader: enter or leave the extracted Reader presentation for the current page. */
 void psp_app_toggle_reader(
     PspApp *app, PspAppFrameState *frame);
@@ -1426,7 +1406,7 @@ void psp_app_take_screenshot(
     PspApp *app, const uint16_t *engine_frame);
 /* src/psp_app/psp_app_activation.c: a Cross/Enter press on the page. */
 typedef struct {
-    ControllerAction action;
+    TilefinchAction action;
     bool activated;
     bool preview;
     size_t activations_before;
@@ -1436,7 +1416,7 @@ bool psp_app_activate_page(
     const uint16_t *engine_frame, PspPageActivation *activation);
 void psp_app_route_controller_action(
     PspApp *app, PspAppFrameState *frame, const uint16_t *engine_frame,
-    ControllerAction *action);
+    TilefinchAction *action);
 void psp_app_dispatch_activation(
     PspApp *app, PspAppFrameState *frame, bool enter_only,
     const uint16_t *engine_frame);
@@ -1461,8 +1441,8 @@ void psp_app_pump_provider_handoff_reclaim(
 void psp_app_site_storage_boot(PspProcessResources *process,
                                PspBrowserResources *browser);
 void psp_app_site_storage_sync_ui(PspUiState *ui,
-                                  const BrowserSession *session,
-                                  const BrowserProfile *profile,
+                                  BrowserSiteStorageTier tier,
+                                  const TilefinchSettings *profile,
                                   const char *url);
 /* Shows a pending Memory Stick offer over the page; true when it opened. */
 bool psp_app_site_storage_poll(PspApp *app);
@@ -1474,9 +1454,10 @@ bool psp_app_site_storage_poll(PspApp *app);
    views and focus follow, and *page_dirty is set. A refusal leaves the
    view and the sheet as they were and returns false. */
 bool psp_app_set_basic_view(PspApp *app, const char *url, bool enable,
-                            bool *page_dirty);
+                            bool *page_dirty, ReaderDocumentAnalysis *analysis);
+bool psp_app_change_reader(PspApp *app, const char *url, unsigned percent, bool enable);
 bool psp_app_restore_basic_history_style(
-    BrowserEngine *engine, const char *url, void *opaque);
+    const char *url, BrowserReadingStyle *style, void *opaque);
 /* A bot wall whose page paints nothing (navigation_bot_wall) keeps its
    notice up instead of leaving the reader a blank page: while the notice is
    still the toast on screen it is extended before it runs out. Once the
@@ -1487,7 +1468,7 @@ void psp_app_bot_wall_poll(PspApp *app);
 /* Installs the per-site heavy-page policy on the engine: every page realm
    starts with its own site's choice (remembered, this session's, else the
    setting). */
-void psp_app_heavy_boot(BrowserEngine *engine, const BrowserProfile *profile,
+void psp_app_heavy_boot(TilefinchView *view, const TilefinchSettings *profile,
                         PspInteractiveState *interactive, PspUiState *ui);
 bool psp_app_heavy_poll(PspApp *app);
 /* The reader's answer to the "load without scripts?" offer. */
@@ -1545,9 +1526,9 @@ bool psp_input_script_text_frame(PspUiInput *input);
 void psp_input_script_observe(
     const PspUiIntent *intent, const PspUiState *ui);
 void psp_input_script_observe_page(
-    const PspEngineViews *views, const BrowserEngine *engine);
+    const PspEngineViews *views, TilefinchView *page_view);
 /* Performs the page action (focus-page-media) of a step firing now. */
-void psp_input_script_page_actions(BrowserEngine *engine);
+void psp_input_script_page_actions(TilefinchView *page_view);
 void psp_input_script_observe_media(
     const PspUiMediaIntent *intent, const PspUiMediaState *media);
 void psp_input_script_observe_gamepad(
@@ -1645,7 +1626,7 @@ void psp_app_prepare_transport(PspApp *app, uint32_t facts, bool connection_wait
    ordinary page/video frames pay only this one inactive call. */
 bool psp_voice_component_handle_frame(
     PspApp *app, const PspUiIntent *intent, uint64_t now_us);
-BrowserGlyphLanguage psp_ui_language_glyphs(const BrowserProfile *profile);
+BrowserGlyphLanguage psp_ui_language_glyphs(const TilefinchSettings *profile);
 bool psp_ui_language_font_available(const PspBrowserResources *browser);
 bool psp_ui_language_handle_frame(PspApp *app, const PspUiIntent *intent, uint64_t now_us);
 void psp_ui_language_destroy(PspBrowserResources *browser);

@@ -130,6 +130,28 @@ preference affects only ranking. Caption size, and either an opaque box or a
 text shadow, are profile settings; the opaque player furniture avoids
 importing moving 8888 video into the RGB565 chrome compositor.
 
+### Tracks on ordinary web videos
+
+`page_captions_collect` snapshots up to six direct caption/subtitle
+`<track>` children of the activated video. The element, not the movie URL,
+identifies the catalog: different elements may play the same file. Discovery
+does not fetch the tracks. The first declared default selects a track;
+otherwise the player starts with subtitles off.
+
+The page path uses the fetch scheduler with the video's origin policy.
+Both sources publish a `MediaCaptionSelection` (six menu rows, a selected
+index and one URL) without replacing the live A/V stream. Other URLs stay
+with the page catalog or provider. Neither HTML track discovery nor cue
+lookup depends on a provider resolver.
+
+`webvtt_builder_create` requires a signature and preserves authored blank
+intervals. Only the provider adapter opts into generated timed text with
+an optional signature and short-gap bridging. That choice belongs to each
+document; seeking and retrying use the same bounded window machinery. A track
+switch or teardown cancels the outstanding transfer and drops the partial
+builder. The session owns the resulting timed text, not the page DOM.
+Styles, regions and HLS subtitle rendition discovery are not implemented.
+
 ## Control graph
 
 ```mermaid

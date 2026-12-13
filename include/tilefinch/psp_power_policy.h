@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "tilefinch/browser_profile.h"
+#include "tilefinch/preferences.h"
 
 #define PSP_POWER_POLICY_HIGH_CPU_MHZ 333u
 #define PSP_POWER_POLICY_HIGH_BUS_MHZ 166u

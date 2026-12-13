@@ -1,4 +1,7 @@
 #include "tilefinch/update.h"
+#ifdef TILEFINCH_LIBRARY
+#include "host_scope.h"
+#endif
 
 #include <string.h>
 #include <sys/statvfs.h>
@@ -59,6 +62,12 @@ bool tilefinch_update_query_free_space_with(
 bool tilefinch_update_query_free_space(
     const char *directory, uint64_t *available)
 {
+#ifdef TILEFINCH_LIBRARY
+    TilefinchHostScope *owner = tilefinch_host_scope;
+    if (owner->storage_budget)
+        return directory && available && owner->storage.free_space &&
+               owner->storage.free_space(owner->user, directory, available);
+#endif
     return tilefinch_update_query_free_space_with(
         directory, available, system_space_query, NULL);
 }

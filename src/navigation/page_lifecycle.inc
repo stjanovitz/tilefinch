@@ -2062,6 +2062,25 @@ static void navigation_frame_dispose(NavigationSession *session,
     frame->retired = true;
 }
 
+/* Only a same-page relayout can park work for readmission. When an old
+   page is destroyed after a commit its former address holds the new page;
+   a decoder must never roll that table back to its saved checkpoint. */
+typedef enum {
+    IMAGE_JOB_FINISHED, IMAGE_JOB_REPLAN, IMAGE_JOB_RETIRE
+} NavigationImageRelease;
+
+static void navigation_release_image_job(NavigationPage *page, NavigationImageRelease mode)
+{
+    ImagePriorityLoadJob *job = page->deferred_image_job;
+    page->deferred_image_job = NULL;
+    page->deferred_image_batch_count = 0;
+    if (mode == IMAGE_JOB_RETIRE) images_priority_load_retire(job);
+    else {
+        if (mode == IMAGE_JOB_REPLAN) images_priority_load_commit_progress(job);
+        images_priority_load_destroy(job);
+    }
+}
+
 static void page_destroy_value(NavigationSession *session,
                                NavigationPage *page)
 {
@@ -2082,10 +2101,8 @@ static void page_destroy_value(NavigationSession *session,
     fonts_external_loader_cancel(
         &page->external_font_loader, page->resource_scheduler,
         &page->external_fonts);
-    images_priority_load_destroy(page->deferred_image_job);
+    navigation_release_image_job(page, IMAGE_JOB_RETIRE);
     navigation_destroy_linked_video_preview(session, page);
-    page->deferred_image_job = NULL;
-    page->deferred_image_batch_count = 0;
     budget_free(session->budget, page->deferred_image_targets);
     page->deferred_image_targets = NULL;
     page->deferred_image_count = 0;
@@ -2108,6 +2125,7 @@ static void page_destroy_value(NavigationSession *session,
     script_runtime_destroy(page->runtime);
     fetch_scheduler_destroy(page->resource_scheduler);
     fetch_scheduler_domain_release(page->fetch_domain);
+    budget_free(session->budget, page->feed_xml);
     document_destroy(&page->document);
     memset(page, 0, sizeof(*page));
     session->page_destroys++;

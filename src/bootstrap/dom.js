@@ -3379,6 +3379,7 @@ const __tilefinchObject = (() => {
           installEventHandler(target, type, callable);
         },
       }, "on" + type);
+  domShared.eventHandlerAttribute = eventHandlerAttribute;
   let preparingWindowHandler = false;
   domShared.prepareWindowHandler = (type) => {
     if (preparingWindowHandler || (type !== "load" && type !== "error")) return;
@@ -4237,6 +4238,8 @@ const __tilefinchObject = (() => {
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "details";
     else if (__tilefinchRealmGlobal.__tilefinchLabelDefault?.(this, false))
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "label";
+    else if (domShared.navigateLink && !domShared.navigateLink(this, false))
+      __tilefinchRealmGlobal.__tilefinchLastClickDefault = "navigation";
     else __tilefinchRealmGlobal.__tilefinchLastClickDefault = "none";
     return true;
   };

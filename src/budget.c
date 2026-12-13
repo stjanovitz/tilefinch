@@ -129,8 +129,20 @@ union AllocationHeader {
     max_align_t alignment;
 };
 
+#ifdef __PSP__
 static Budget *lexbor_budget;
 static size_t lexbor_active_allocations;
+#else
+#include "host_scope.h"
+static TilefinchHostScope default_scope;
+TilefinchHostScope *tilefinch_host_scope = &default_scope;
+void tilefinch_host_select(TilefinchHostScope *scope)
+{
+    tilefinch_host_scope = scope ? scope : &default_scope;
+}
+#define lexbor_budget (tilefinch_host_scope->parser)
+#define lexbor_active_allocations (tilefinch_host_scope->parser_allocations)
+#endif
 
 static AllocationHeader *header_from_payload(const void *ptr);
 
@@ -1129,6 +1141,9 @@ typedef union {
 struct BudgetConcurrentPoolState {
     uint32_t magic;
     BudgetReservation reservation;
+#ifndef __PSP__
+    BudgetReservation peer;
+#endif
     size_t limit;
     size_t current;
     size_t peak;
@@ -1418,10 +1433,36 @@ bool budget_concurrent_pool_metrics(const BudgetConcurrentPool *pool,
     return true;
 }
 
+#ifndef __PSP__
+/* Allocator threads touch only the pool counters and never these tokens. */
+bool budget_concurrent_pool_join(BudgetConcurrentPool *pool, Budget *budget)
+{
+    BudgetConcurrentPoolState *s = concurrent_pool_state(pool);
+    return s && budget && s->reservation.budget != budget && !s->peer.budget
+        && budget_reservation_acquire(&s->peer, budget, BUDGET_CATEGORY_RESOURCE, s->limit);
+}
+
+bool budget_concurrent_pool_leave(BudgetConcurrentPool *pool, Budget *budget)
+{
+    BudgetConcurrentPoolState *s = concurrent_pool_state(pool);
+    if (!s || !s->peer.budget) return false;
+    if (s->peer.budget == budget) budget_reservation_release(&s->peer);
+    else if (s->reservation.budget == budget) {
+        budget_reservation_release(&s->reservation);
+        s->reservation = s->peer;
+        s->peer = (BudgetReservation){0};
+    } else return false;
+    return true;
+}
+#endif
+
 bool budget_concurrent_pool_destroy(BudgetConcurrentPool *pool)
 {
     BudgetConcurrentPoolState *state = concurrent_pool_state(pool);
     if (state == NULL) return false;
+#ifndef __PSP__
+    if (state->peer.budget) return false;
+#endif
     if (!concurrent_pool_lock(state)) return false;
     bool clean = state->active && state->current == 0
         && state->active_allocations == 0

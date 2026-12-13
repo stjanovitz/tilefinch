@@ -554,6 +554,9 @@ static bool test_script_form_private_network_admission(unsigned port)
         engine, &attribution)
         && strcmp(attribution.initiator_url,
                   "https://public.example/page") == 0);
+    /* Exhaust optional owners first so the injected failure reaches the
+       caller rather than being recovered by the internal GET retry. */
+    CHECK(browser_engine_reclaim_optional_memory(engine, NULL));
     budget_inject_failure_after(navigation->budget, 1u);
     bool started = browser_engine_begin_navigation_url(
         engine, script_url, 65536, 1000, record_history);
@@ -561,8 +564,15 @@ static bool test_script_form_private_network_admission(unsigned port)
     CHECK(!started && navigation->pending_navigation_referer[0] == '\0');
     browser_engine_restore_script_navigation_attribution(
         engine, &attribution);
-    CHECK(browser_engine_begin_navigation_url(
-        engine, script_url, 65536, 1000, record_history));
+    /* Now exercise that retry too. It must keep the restored initiator. */
+    CHECK(browser_session_cache_put(browser_engine_session(engine),
+        "https://public.example/cache", (const unsigned char *)form_page, strlen(form_page)));
+    size_t injected = navigation->budget->injected_failure_count;
+    budget_inject_failure_after(navigation->budget, 1u);
+    started = browser_engine_begin_navigation_url(
+        engine, script_url, 65536, 1000, record_history);
+    budget_clear_failure_injection(navigation->budget);
+    CHECK(started && navigation->budget->injected_failure_count == injected + 1);
     BrowserNavigationJobStatus script_status = BROWSER_NAVIGATION_JOB_PENDING;
     for (unsigned pump = 0; pump < 256
          && script_status == BROWSER_NAVIGATION_JOB_PENDING; pump++)

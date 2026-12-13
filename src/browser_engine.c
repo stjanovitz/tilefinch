@@ -1,4 +1,6 @@
 #include "tilefinch/browser_engine.h"
+#include "tilefinch/browser_turn.h"
+#include "navigation_resource_work.h"
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/media_failure_message.h"
 #include "tilefinch/file_download.h"
@@ -9,10 +11,10 @@
 #include "tilefinch/utf8_encode.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/site_adapter.h"
+#include "site_provider.h"
 #include "tilefinch/site_identity.h"
-#include "tilefinch/youtube_lite.h"
-#include "tilefinch/youtube_resolver.h"
 #include "tilefinch/ui_language.h"
+#include "tilefinch/url.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -23,7 +25,6 @@
 
 #define KIB (1024u)
 #define MIB (1024u * 1024u)
-#define BROWSER_PAINT_AHEAD_TILE_CAPACITY 24u
 #define BROWSER_PROVISIONAL_FINAL_RESERVE (1u * MIB)
 /* Tile raster between frontend checkpoints while a preview is painted. */
 #define BROWSER_PROVISIONAL_RASTER_SLICE_US UINT64_C(6000)
@@ -67,7 +68,7 @@ typedef struct {
        same Budget between pumps, and its recoverable refusals (cache puts,
        optional decodes) are not the load's. */
     size_t load_budget_failures;
-    /* engine->budget.failure_count when the step now running began. */
+    /* Shared allocation failure counter at the start of this step. */
     size_t budget_failures_mark;
     size_t previous_history_index;
     BrowserHistoryView restore;
@@ -79,6 +80,10 @@ typedef struct {
     /* Active restore and retained job identity have different lifetimes. */
     bool history_move;
     bool history_traversal;
+    size_t requested_limit;
+    long requested_timeout;
+    bool offer_preferred_feed;
+    bool feed_request, feed_cached, feed_automatic;
     bool history_forward;
     bool record_history;
     bool rebind_reload;
@@ -119,108 +124,6 @@ static bool browser_preview_view_live(BrowserPreviewView view)
         || view == BROWSER_PREVIEW_VIEW_FILLING;
 }
 
-/* Nodes a whole-document walk (history controls, provider controls, a
-   restored focus target) visits at most. */
-#define BROWSER_ENGINE_DOM_WALK_LIMIT 8192u
-
-typedef enum {
-    YOUTUBE_SIGNIN_IDLE, YOUTUBE_SIGNIN_ACCOUNT, YOUTUBE_SIGNIN_RECOVERING,
-    YOUTUBE_SIGNIN_HANDOFF, YOUTUBE_SIGNIN_VERIFYING, YOUTUBE_SIGNIN_VERIFIED,
-    YOUTUBE_SIGNIN_FAILED, YOUTUBE_SIGNIN_CANCELLED, YOUTUBE_SIGNIN_MANUAL
-} YoutubeSigninState;
-
-/* What happened on the account pages since diagnostics were turned on.
-   Counts and fixed classes only, never field contents. */
-typedef struct {
-    unsigned auth_navigations;
-    unsigned activations, activations_without_scripts;
-    unsigned form_submits, forms_not_sent;
-    unsigned text_edits;
-    unsigned form_posts;
-    unsigned token_kind;
-    size_t token_length;
-    unsigned post_target, post_landing, post_outcome;
-    long post_http_status;
-    bool post_pending;
-    /* The last POST's redirect chain, and the host class of the hop a
-       failure happened on (browser_engine_youtube_host_class). */
-    FetchChainFacts post_chain;
-    unsigned post_failed_host;
-    /* Google refusing the browser on accounts.google.com
-       (SiteIdentityAccountsRefusal): how often, and the last one's class
-       and reason number. */
-    unsigned refusals, refusal_class, refusal_reason;
-} BrowserSigninTrail;
-
-/* YouTube provider state, owned by browser_engine/youtube.inc. The facade's
-   navigation, commit, finish, cancel and idle paths reach it through that
-   file's hooks; it still reads the compact-results preference for site
-   adapters and the topics-publishing flag when preparing a candidate shell. */
-typedef struct {
-    bool compact_results;
-    bool channel_banners;
-    bool topics;
-    uint64_t login_verified;
-    /* Last identity the provider rejected and reported signed out. */
-    uint64_t login_rejected;
-    unsigned login_events;
-    /* The navigation in flight may end on a /sorry/ page that counts as an
-       accounts.google.com refusal (site_identity_accounts_request). */
-    bool accounts_request;
-    bool signin_diagnostics;
-    BrowserSigninTrail signin_trail;
-    unsigned signin_retries;
-    YoutubeSigninState signin_state;
-    YoutubeLiteFeedDiagnostics signin_feed;
-    long handoff_http_status;
-    bool handoff_service_origin;
-    unsigned feed_build_outcome, feed_publication_outcome;
-    bool header_dirty;
-    unsigned header_attempts;
-    bool topics_attempted;
-    uint64_t topics_page;
-    YoutubeLiteLoadJob *topics_job;
-    YoutubeLiteFeedJob *feed_job;
-    YoutubeLiteFeedJob *like_job;
-    YoutubeLiteFeedJob *account_job;
-    lxb_dom_node_t *account_nodes[16];
-    size_t account_node_count;
-    YoutubeLiteAccountAction account_action;
-    BrowserYoutubeFeedState account_state;
-    BrowserYoutubeFeedState account_painted_state;
-    uint64_t account_page;
-    uint64_t account_shell;
-    size_t account_layout_generation;
-    BrowserYoutubeFeedState like_state;
-    bool like_selected;
-#ifndef __PSP__
-    YoutubeLiteRatingDiagnostics rating_diagnostics;
-    YoutubeLiteAccountDiagnostics account_diagnostics;
-    unsigned history_metadata;
-#endif
-    uint64_t like_page;
-    YoutubeLiteOwner like_owner;
-    BrowserYoutubeFeedState like_painted_state;
-    size_t like_layout_generation;
-    uint64_t like_shell;
-    lxb_dom_node_t *like_node;
-    lxb_dom_node_t *unlike_node;
-    lxb_dom_node_t *signout_node;
-    /* The committed header is the signed-in one (it has the Account menu). */
-    bool account_header;
-    uint64_t controls_page;
-    YoutubeLiteDocument feed_pending;
-    YoutubeLiteOwner feed_owner;
-    BrowserYoutubeFeedState feed_state;
-    uint64_t browsing_page;
-    bool browsing;
-    bool refresh_confirmed;
-    BrowserYoutubeFeedState status_painted_state;
-    size_t status_layout_generation;
-    uint64_t status_shell;
-    bool topics_publishing;
-} BrowserEngineYoutube;
-
 typedef enum {
     BROWSER_EMBED_HOP_PHASE_IDLE = 0,
     BROWSER_EMBED_HOP_PHASE_WAITING,
@@ -239,11 +142,22 @@ typedef struct {
     bool release_pending;
 } BrowserEngineEmbedHop;
 
+typedef struct {
+    bool listing;
+    char *feed;
+    char source[];
+} FeedRoute;
+
 struct BrowserEngine {
     BrowserBasicHistoryStyle basic_history_style;
     void *basic_history_style_opaque;
     BrowserConfig config;
     Budget budget;
+#ifndef __PSP__
+    Budget *shared;
+    BrowserEngine *peer;
+    BrowserSession *profile;
+#endif
     /* The last script form submission's body when it outgrew
        ControllerAction.body; the action points here. */
     BrowserSession session;
@@ -320,6 +234,7 @@ struct BrowserEngine {
     FontSetFaceMask font_failed_faces;
     bool controller_ready;
     bool render_ready;
+    bool paint_requested;
     bool optional_glyph_repaint_pending;
     bool candidate_controller_ready;
     bool candidate_render_ready;
@@ -334,7 +249,9 @@ struct BrowserEngine {
     uint64_t page_dark_document_generation;
     uint64_t page_dark_content_generation;
     uint64_t page_dark_stylesheet_generation;
-    BrowserEngineYoutube youtube;
+#ifdef TILEFINCH_APP_PROVIDER
+    bool provider_publishing;
+#endif
     bool autofocus_pending;
     size_t autofocus_layout_at_commit;
     /* A page update retired the page because memory refused it; taken once
@@ -401,15 +318,44 @@ struct BrowserEngine {
     BrowserEngineCreationMetrics creation_metrics;
 #endif
     BrowserEngineNavigationWork navigation_work;
+    /* Outlives each navigation job, including a synchronous refusal that
+       never installs a job. No second session or copy of the address. */
+    struct {
+        uint64_t turn, previous_document;
+        bool explicit_address, confirmed_departure;
+    } view_controller;
+    PageToolsView page_tools;
+    PageOutline *outline, *preview_headings, *tab_history;
+    uint64_t outline_owner, outline_generation, outline_preview;
+    uint64_t heading_return_owner, preview_revision, reader_view_owner;
+    uint32_t heading_return_position;
+    int heading_return_y;
+    bool heading_return_basic, heading_return_reader;
+    bool prefer_feed;
+    FeedChoices feed_choices;
+    uint64_t feed_document;
+    FeedRoute *feed_routes[4], *feed_pending;
     BrowserTabRestore *tab_restore;
     char last_error[256];
 };
 
-/* Lexbor exposes one process-global allocator table rather than a parser-local
-   allocator context. Keep the facade singleton explicit so a later engine
-   cannot redirect an earlier engine's DOM allocations or leave a dangling
-   allocator owner behind when it is destroyed. */
+/* A context's surviving view becomes its allocator anchor. */
+#ifdef __PSP__
 static BrowserEngine *active_engine;
+#else
+#include "host_scope.h"
+#define active_engine (tilefinch_host_scope->engine)
+#endif
+
+/* Both views of one SDK context share a stable allocation owner.
+   A standalone engine (including PSP) retains its inline budget. */
+#ifdef __PSP__
+#define ENGINE_SESSION(e) (&(e)->session)
+#define ENGINE_MEMORY(e) (&(e)->budget)
+#else
+#define ENGINE_SESSION(e) ((e)->profile ? (e)->profile : &(e)->session)
+#define ENGINE_MEMORY(e) ((e)->shared ? (e)->shared : &(e)->budget)
+#endif
 
 static bool browser_engine_restore_controls(
     NavigationSession *navigation,
@@ -460,41 +406,10 @@ static uint64_t browser_engine_recovery_now_us(void)
     return tilefinch_platform_monotonic_time_us();
 }
 
-static bool browser_engine_input_ready(const BrowserEngine *engine);
 static bool browser_engine_complete_layout(
     BrowserEngine *engine, const lxb_dom_node_t *const *through,
     size_t through_count);
 static bool browser_engine_settle_bounded_layout(BrowserEngine *engine);
-static bool browser_engine_finish_input(BrowserEngine *engine,
-                                        bool succeeded);
-
-/* YouTube provider hooks the facade calls before browser_engine/youtube.inc,
-   which is included ahead of browser_engine_run_idle_work. */
-static void browser_engine_youtube_note_request(
-    BrowserEngine *engine, const char *url, const char *method,
-    const char *body, size_t body_length);
-static void browser_engine_youtube_note_activation(
-    BrowserEngine *engine, const ControllerAction *action);
-static void browser_engine_youtube_note_text_edit(BrowserEngine *engine);
-static void browser_engine_youtube_search_edited(BrowserEngine *engine);
-static void browser_engine_youtube_on_navigation_begin(
-    BrowserEngine *engine, const char *url, bool signin_recovery);
-static const char *browser_engine_youtube_commit_url(const char *url);
-static void browser_engine_clear_youtube_work(BrowserEngine *engine);
-static void browser_engine_youtube_on_commit(BrowserEngine *engine,
-                                             bool committed);
-static void browser_engine_youtube_note_landing(
-    BrowserEngine *engine, BrowserNavigationJobStatus outcome,
-    const FetchChainFacts *handoff_chain, long handoff_http_status);
-static void browser_engine_youtube_on_finish(
-    BrowserEngine *engine, BrowserNavigationJobStatus outcome,
-    const SiteAdapterLoadMetrics *adapter);
-static size_t browser_engine_youtube_cancel(BrowserEngine *engine);
-static void browser_engine_youtube_browsing(BrowserEngine *engine, bool user_input);
-static bool browser_engine_youtube_result_focused(BrowserEngine *engine);
-static bool browser_engine_youtube_activate(BrowserEngine *engine,
-                                            ControllerAction *action,
-                                            bool activated, bool *finished);
 
 static bool browser_engine_find_refresh(BrowserEngine *engine);
 static void browser_engine_deferred_reader_images_ready(
@@ -503,8 +418,8 @@ static void browser_engine_image_table_moved(
     void *opaque, NavigationSession *navigation, uintptr_t previous_base,
     size_t previous_count, const uint8_t *remap);
 
-/* A chain that lands on a site adapter's address (a sign-in that ends on
-   YouTube) is dropped at that response's headers so the native page can
+/* A chain that lands on a site adapter's address is dropped at that
+   response's headers so the native page can
    open instead. It did not fail: its counts stand, without the failure the
    transport read into the drop. */
 static void browser_engine_handoff_chain(FetchChainFacts *chain)
@@ -586,40 +501,6 @@ static void clear_error(BrowserEngine *engine)
     engine->last_error[0] = '\0';
 }
 
-static bool copy_path(char output[BROWSER_ENGINE_PATH_LIMIT],
-                      const char *path)
-{
-    if (path == NULL) path = "";
-    size_t length = strlen(path);
-    if (length >= BROWSER_ENGINE_PATH_LIMIT) return false;
-    memcpy(output, path, length + 1);
-    return true;
-}
-
-static bool fixed_string_terminated(const char *value, size_t capacity)
-{
-    return value != NULL && memchr(value, '\0', capacity) != NULL;
-}
-
-void browser_device_profile_psp3000(BrowserDeviceProfile *profile)
-{
-    if (profile == NULL) return;
-    *profile = (BrowserDeviceProfile) {
-        .name = "psp-3000-333mhz",
-        .target_clock_mhz = 333,
-        .framebuffer_width = 480,
-        .framebuffer_height = 272,
-        .navigation_viewport_width = 480,
-        .recommended_memory_limit = BROWSER_PSP_RECOMMENDED_CONTENT_LIMIT,
-        .minimum_non_page_reserve =
-            BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE,
-        /* One screen (up to sixteen 128 px tiles at 480x272) plus two rows
-           of paint-ahead. Only the first eight are reserved; the rest are
-           admitted with budget headroom and reclaimed first. */
-        .maximum_tile_capacity = 24
-    };
-}
-
 static size_t browser_engine_reclaim_accelerators(void *opaque,
                                                  size_t needed_bytes)
 {
@@ -636,10 +517,10 @@ static size_t browser_engine_reclaim_accelerators(void *opaque,
         reclaimed += tile_cache_reclaim_held_image(caches[i]);
     if (reclaimed < needed_bytes)
         reclaimed += browser_session_script_bytecode_reclaim(
-            &engine->session, needed_bytes - reclaimed);
+            ENGINE_SESSION(engine), needed_bytes - reclaimed);
     if (reclaimed < needed_bytes)
         reclaimed += browser_session_decoded_image_reclaim(
-            &engine->session, needed_bytes - reclaimed);
+            ENGINE_SESSION(engine), needed_bytes - reclaimed);
     /* Then the run measurements. A page that still needs room after the
        session caches (its script heap reaching the page reserve) will need
        it again: they stay off for the page rather than being re-admitted
@@ -666,249 +547,36 @@ static size_t browser_engine_reclaim_accelerators(void *opaque,
     /* Between builds, last, the page's layout reuse cache: a stylesheet
        refused for room it holds would leave the page unstyled, while the
        cache refills as the page restyles. */
-    if (reclaimed < needed_bytes && engine->budget.reclaim_between_builds)
+    if (reclaimed < needed_bytes && ENGINE_MEMORY(engine)->reclaim_between_builds)
         reclaimed += navigation_yield_layout_reuse(
             &engine->navigation, needed_bytes - reclaimed);
     return reclaimed;
 }
 
-static void browser_engine_reclaim_for_full_relayout(void *opaque)
+#ifndef __PSP__
+static size_t reclaim_views(void *opaque, size_t needed)
 {
     BrowserEngine *engine = opaque;
+    size_t reclaimed = browser_engine_reclaim_accelerators(engine, needed);
+    if (engine->peer && reclaimed < needed)
+        reclaimed += browser_engine_reclaim_accelerators(engine->peer, needed - reclaimed);
+    return reclaimed;
+}
+#endif
+
+static void browser_engine_reclaim_for_admission(void *opaque, bool for_navigation)
+{
+    BrowserEngine *engine = opaque;
+    if (for_navigation) {
+        (void)browser_engine_reclaim_optional_memory(engine, NULL);
+        return;
+    }
     /* The required rebuild will replace these accelerators anyway. This is
        an owner boundary, not an allocation hook: cache metadata may be
        retired here without invalidating a loader's borrowed response. */
     if (engine->render_ready) (void)tile_cache_reclaim_optional(&engine->render);
     if (engine->session_ready)
-        (void)browser_session_cache_reclaim(&engine->session, SIZE_MAX);
-}
-
-void browser_config_init(BrowserConfig *config,
-                         const BrowserDeviceProfile *profile)
-{
-    if (config == NULL) return;
-    BrowserDeviceProfile selected;
-    if (profile == NULL) browser_device_profile_psp3000(&selected);
-    else selected = *profile;
-    *config = (BrowserConfig) {
-        .device = selected,
-        .non_page_memory_reserve = selected.minimum_non_page_reserve,
-        .memory_limit = selected.recommended_memory_limit,
-        .history_capacity = 16,
-        .session_cache_limit = 1u * MIB,
-        .module_bytecode_cache_limit = BROWSER_MODULE_BYTECODE_CACHE_BYTES,
-        .classic_bytecode_cache_limit = BROWSER_CLASSIC_BYTECODE_CACHE_BYTES,
-        .maximum_document_bytes = 8u * MIB,
-        .navigation_timeout_ms = 20000,
-        .navigation_replacement_mode =
-            NAVIGATION_REPLACEMENT_TRANSACTIONAL,
-        .declared_css_width = 0,
-        .declared_css_height = 0,
-        .progressive_first_paint = true,
-        .relayout_preview_threshold_us = UINT64_C(150000),
-        .tile_capacity = selected.maximum_tile_capacity
-                             < BROWSER_PAINT_AHEAD_TILE_CAPACITY
-                         ? selected.maximum_tile_capacity
-                         : BROWSER_PAINT_AHEAD_TILE_CAPACITY,
-        .idle_work_budget_us = 500,
-        .idle_work_maximum_units = 8,
-        .canvas_2d = canvas_2d_default_limits(),
-        .javascript = {
-            .enabled = false,
-            .document_scripts_enabled = false,
-            .game_audio_internal_slots = true,
-            .heap_limit = 4u * MIB,
-            .runtime_timeout_ms = 10000,
-            .maximum_scripts = 48,
-            .maximum_total_bytes = 4u * MIB,
-            /* The realistic PSP execution policy admits one bounded Game
-               Profile script up to 512 KiB. Keep the ordinary aggregate
-               quota unchanged; strict mode narrows this unit to 256 KiB. */
-            .maximum_file_bytes = 512u * KIB,
-            .network_timeout_ms = 10000
-        },
-        /* About 22 us per layout work unit on the PSP-3000: a page above
-           200,000 units would spend more than four seconds reflowing for an
-           optional font or image batch. */
-        .startup_resource_deferral_us = 3000000u,
-        .resources = {
-            .maximum_publication_work_units = 200000u,
-            .enabled = false,
-            .web_fonts_enabled = true,
-            .web_font_mode = WEB_FONTS_SMART,
-            .maximum_stylesheets = 16,
-            .maximum_stylesheet_bytes = 2u * MIB,
-            .maximum_stylesheet_file_bytes = 512u * KIB,
-            .maximum_font_attempts = 8,
-            .maximum_font_bytes = 256u * KIB,
-            /* A useful variable subset may exceed 96 KiB. Repartition the
-               unchanged 256 KiB total; this does not enlarge page storage. */
-            .maximum_font_file_bytes = 128u * KIB,
-            .maximum_font_face_backend_bytes = 256u * KIB,
-            .maximum_images = 24,
-            .maximum_image_bytes = 4u * MIB,
-            .maximum_image_file_bytes = 1u * MIB,
-            .maximum_decoded_image_bytes = 4u * MIB,
-            .timeout_ms = 10000
-        },
-        .fonts = {
-            .maximum_publication_work_units = 200000u,
-            .enabled = false,
-            .maximum_total_bytes = 1536u * KIB
-        }
-    };
-    (void) script_execution_policy_for_profile(
-        SCRIPT_EXECUTION_PROFILE_PSP_REALISTIC,
-        &config->javascript.execution_policy);
-}
-
-bool browser_config_apply_psp_memory_profile(
-    BrowserConfig *config, BrowserPspMemoryProfile profile)
-{
-    if (config == NULL) return false;
-    if (profile == BROWSER_PSP_MEMORY_REALISTIC)
-        return browser_config_apply_psp_app_defaults(config);
-    if (profile != BROWSER_PSP_MEMORY_STRICT) return false;
-    config->memory_limit = BROWSER_PSP_STRICT_CONTENT_LIMIT;
-    config->non_page_memory_reserve =
-        BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE;
-    config->history_capacity = 8;
-    config->session_cache_limit = 512u * KIB;
-    config->module_bytecode_cache_limit =
-        BROWSER_MODULE_BYTECODE_CACHE_STRICT_BYTES;
-    config->classic_bytecode_cache_limit =
-        BROWSER_CLASSIC_BYTECODE_CACHE_STRICT_BYTES;
-    config->tile_capacity = config->device.maximum_tile_capacity
-            < BROWSER_PAINT_AHEAD_TILE_CAPACITY
-        ? config->device.maximum_tile_capacity
-        : BROWSER_PAINT_AHEAD_TILE_CAPACITY;
-    config->javascript.heap_limit = 4u * MIB;
-    config->javascript.installed_app_heap_limit =
-        BROWSER_PSP_STRICT_INSTALLED_APP_HEAP;
-    if (config->javascript.maximum_total_bytes > 1u * MIB)
-        config->javascript.maximum_total_bytes = 1u * MIB;
-    if (config->javascript.maximum_file_bytes > 256u * KIB)
-        config->javascript.maximum_file_bytes = 256u * KIB;
-    if (config->resources.maximum_font_file_bytes > 128u * KIB)
-        config->resources.maximum_font_file_bytes = 128u * KIB;
-    return script_execution_policy_for_profile(
-        SCRIPT_EXECUTION_PROFILE_PSP_STRICT,
-        &config->javascript.execution_policy);
-}
-
-bool browser_config_apply_psp_app_defaults(BrowserConfig *config)
-{
-    if (config == NULL) return false;
-    config->memory_limit = (size_t) BROWSER_PSP_APP_MEMORY_LIMIT_MB * MIB;
-    config->history_capacity = BROWSER_PSP_APP_HISTORY_CAPACITY;
-    config->session_cache_limit = BROWSER_PSP_APP_SESSION_CACHE_BYTES;
-    config->maximum_document_bytes = BROWSER_PSP_APP_DOCUMENT_BYTES;
-    config->navigation_timeout_ms = BROWSER_PSP_APP_NAVIGATION_TIMEOUT_MS;
-    /* One screen plus two rows of optional paint-ahead (only the first
-       eight tiles are reserved up front). */
-    config->tile_capacity = config->device.maximum_tile_capacity;
-    config->javascript.enabled = true;
-    config->javascript.document_scripts_enabled = true;
-    config->javascript.heap_limit =
-        (size_t) BROWSER_PSP_APP_SCRIPT_HEAP_MB * MIB;
-    config->javascript.installed_app_heap_limit =
-        (size_t) BROWSER_PSP_APP_INSTALLED_APP_HEAP_MB * MIB;
-    config->javascript.runtime_timeout_ms =
-        BROWSER_PSP_APP_SCRIPT_TIMEOUT_MS;
-    config->javascript.maximum_scripts = BROWSER_PSP_APP_SCRIPT_COUNT;
-    config->javascript.maximum_total_bytes =
-        (size_t) BROWSER_PSP_APP_SCRIPT_TOTAL_MB * MIB;
-    config->javascript.maximum_file_bytes =
-        (size_t) BROWSER_PSP_APP_SCRIPT_FILE_KB * KIB;
-    config->javascript.network_timeout_ms =
-        BROWSER_PSP_APP_NETWORK_TIMEOUT_MS;
-    config->resources.enabled = true;
-    /* A single useful face may use the shared encoded-font allowance.
-       Aggregate downloads and retained decoded-face storage do not grow. */
-    config->resources.maximum_font_file_bytes =
-        config->resources.maximum_font_bytes;
-    /* Modern mobile shells split their critical component rules across many
-       small sheets and occasionally one 700 KiB decoded module. Keep the
-       limits hard, but retain a small tail allowance for late mobile-header
-       and accessibility components. The parse-admission gate still uses
-       actual page headroom. */
-    config->resources.maximum_stylesheets = BROWSER_PSP_APP_STYLESHEETS;
-    config->resources.maximum_stylesheet_bytes =
-        BROWSER_PSP_APP_STYLESHEET_BYTES;
-    config->resources.maximum_stylesheet_file_bytes =
-        BROWSER_PSP_APP_STYLESHEET_FILE_BYTES;
-    config->resources.maximum_images = BROWSER_PSP_APP_IMAGES;
-    config->resources.maximum_image_bytes = BROWSER_PSP_APP_IMAGE_BYTES;
-    /* Keep the aggregate image ceiling, but let one visible mobile hero
-       consume up to a third of it: CDNs commonly produce display-sized PNG
-       fallbacks just above 384 KiB. */
-    config->resources.maximum_image_file_bytes =
-        BROWSER_PSP_APP_IMAGE_FILE_BYTES;
-    config->resources.maximum_decoded_image_bytes =
-        BROWSER_PSP_APP_DECODED_IMAGE_BYTES;
-    config->resources.timeout_ms = BROWSER_PSP_APP_NETWORK_TIMEOUT_MS;
-    return script_execution_policy_for_profile(
-        SCRIPT_EXECUTION_PROFILE_PSP_REALISTIC,
-        &config->javascript.execution_policy);
-}
-
-bool browser_config_apply_script_limits(
-    BrowserConfig *config, ScriptExecutionProfile profile,
-    size_t maximum_scripts, size_t maximum_total_bytes,
-    size_t maximum_file_bytes)
-{
-    if (config == NULL || !script_execution_policy_for_profile(
-            profile, &config->javascript.execution_policy)) return false;
-    config->javascript.maximum_scripts = maximum_scripts;
-    config->javascript.maximum_total_bytes = maximum_total_bytes;
-    if (maximum_file_bytes > maximum_total_bytes)
-        maximum_file_bytes = maximum_total_bytes;
-    size_t maximum_compile_bytes = config->javascript.execution_policy
-                                       .maximum_host_compile_source_bytes;
-    if (maximum_compile_bytes != 0 && maximum_file_bytes > maximum_compile_bytes)
-        maximum_file_bytes = maximum_compile_bytes;
-    config->javascript.maximum_file_bytes = maximum_file_bytes;
-    return true;
-}
-
-bool browser_config_set_font_paths(
-    BrowserConfig *config, const char *sans_path, const char *serif_path,
-    const char *sans_italic_path, const char *sans_bold_path,
-    const char *serif_bold_path, const char *metric_sans_path,
-    const char *metric_sans_bold_path, size_t maximum_total_bytes)
-{
-    if (config == NULL || maximum_total_bytes == 0
-        || ((sans_path == NULL || sans_path[0] == '\0')
-            && (serif_path == NULL || serif_path[0] == '\0')
-            && (sans_italic_path == NULL || sans_italic_path[0] == '\0')
-            && (sans_bold_path == NULL || sans_bold_path[0] == '\0')
-            && (serif_bold_path == NULL || serif_bold_path[0] == '\0')
-            && (metric_sans_path == NULL || metric_sans_path[0] == '\0')
-            && (metric_sans_bold_path == NULL
-                || metric_sans_bold_path[0] == '\0'))) {
-        return false;
-    }
-    BrowserFontConfig candidate = config->fonts;
-    if (!copy_path(candidate.sans_path, sans_path)
-        || !copy_path(candidate.serif_path, serif_path)
-        || !copy_path(candidate.sans_italic_path, sans_italic_path)
-        || !copy_path(candidate.sans_bold_path, sans_bold_path)
-        || !copy_path(candidate.serif_bold_path, serif_bold_path)
-        || !copy_path(candidate.metric_sans_path, metric_sans_path)
-        || !copy_path(candidate.metric_sans_bold_path,
-                      metric_sans_bold_path)) {
-        return false;
-    }
-    candidate.maximum_total_bytes = maximum_total_bytes;
-    candidate.enabled = true;
-    config->fonts = candidate;
-    return true;
-}
-
-void browser_config_set_staged_font_loading(
-    BrowserConfig *config, bool staged)
-{
-    if (config != NULL) config->fonts.staged_loading = staged;
+        (void)browser_session_cache_reclaim(ENGINE_SESSION(engine), SIZE_MAX);
 }
 
 static bool browser_engine_load_font_faces(
@@ -917,7 +585,7 @@ static bool browser_engine_load_font_faces(
     if (engine == NULL || !engine->config.fonts.enabled) return false;
     const BrowserFontConfig *fonts = &engine->config.fonts;
     return font_set_load_selected(
-        &engine->fonts, &engine->budget, fonts->sans_path,
+        &engine->fonts, ENGINE_MEMORY(engine), fonts->sans_path,
         fonts->serif_path, fonts->sans_italic_path,
         fonts->sans_bold_path, fonts->serif_bold_path,
         fonts->metric_sans_path, fonts->metric_sans_bold_path,
@@ -1088,188 +756,13 @@ bool browser_engine_prepare_navigation_fonts(
     return true;
 }
 
-bool browser_config_validate(const BrowserConfig *config,
-                             char *error, size_t error_capacity)
-{
-#define CONFIG_REQUIRE(condition, message) do {                              \
-    if (!(condition)) { copy_error(error, error_capacity, (message));        \
-                       return false; }                                       \
-} while (0)
-    CONFIG_REQUIRE(config != NULL, "configuration is required");
-    CONFIG_REQUIRE(fixed_string_terminated(
-                       config->device.name, sizeof(config->device.name))
-                       && config->device.name[0] != '\0',
-                   "device profile name must be bounded and nonempty");
-    CONFIG_REQUIRE(config->device.framebuffer_width > 0
-                       && config->device.framebuffer_height > 0
-                       && config->device.navigation_viewport_width > 0,
-                   "device dimensions must be positive");
-    CONFIG_REQUIRE(config->device.framebuffer_width <= 4096
-                       && config->device.framebuffer_height <= 4096,
-                   "device dimensions exceed the bounded renderer limit");
-    size_t width = (size_t) config->device.framebuffer_width;
-    size_t height = (size_t) config->device.framebuffer_height;
-    CONFIG_REQUIRE(width <= SIZE_MAX / height
-                       && width * height <= SIZE_MAX / sizeof(uint16_t),
-                   "framebuffer dimensions overflow size_t");
-    CONFIG_REQUIRE(config->memory_limit != 0,
-                   "content memory limit must be nonzero");
-    CONFIG_REQUIRE(config->maximum_detached_image_bytes
-                       <= SCRIPT_DETACHED_IMAGE_BYTES_MAX,
-                   "invalid detached-image byte limit");
-    CONFIG_REQUIRE(canvas_2d_limits_valid(config->canvas_2d),
-                   "Canvas 2D limits must be bounded positive RGBA sizes");
-    CONFIG_REQUIRE(config->non_page_memory_reserve
-                       <= SIZE_MAX - config->memory_limit,
-                   "content limit and non-page reserve overflow size_t");
-    CONFIG_REQUIRE(config->non_page_memory_reserve
-                       >= config->device.minimum_non_page_reserve,
-                   "non-page reserve is below the device profile minimum");
-    CONFIG_REQUIRE(config->history_capacity != 0
-                       && config->history_capacity <= 64,
-                   "history capacity must be between 1 and 64");
-    CONFIG_REQUIRE(config->session_cache_limit != 0
-                       && config->session_cache_limit < config->memory_limit,
-                   "session cache must fit inside the content budget");
-    CONFIG_REQUIRE(config->module_bytecode_cache_limit
-                       < config->memory_limit,
-                   "module bytecode cache must fit inside the content budget");
-    CONFIG_REQUIRE(config->classic_bytecode_cache_limit
-                       < config->memory_limit,
-                   "classic bytecode cache must fit inside the content budget");
-    CONFIG_REQUIRE(config->maximum_document_bytes != 0
-                       && config->navigation_timeout_ms > 0,
-                   "navigation limits must be nonzero");
-    CONFIG_REQUIRE(
-        config->navigation_replacement_mode
-                == NAVIGATION_REPLACEMENT_TRANSACTIONAL
-            || config->navigation_replacement_mode
-                == NAVIGATION_REPLACEMENT_LOW_MEMORY,
-        "navigation replacement mode is invalid");
-    CONFIG_REQUIRE(
-        (config->declared_css_width == 0
-         && config->declared_css_height == 0)
-            || (config->declared_css_width > 0
-                && config->declared_css_width <= 4096
-                && config->declared_css_height > 0
-                && config->declared_css_height <= 4096),
-        "declared CSS viewport must be zero or a bounded dimension pair");
-    CONFIG_REQUIRE(config->device.maximum_tile_capacity == 0
-                       || config->tile_capacity
-                              <= config->device.maximum_tile_capacity,
-                   "tile capacity exceeds the device profile");
-    CONFIG_REQUIRE(config->idle_work_budget_us > 0
-                       && config->idle_work_budget_us <= 1000000
-                       && config->idle_work_maximum_units > 0
-                       && config->idle_work_maximum_units <= 64,
-                   "idle work limits must be bounded and nonzero");
-    CONFIG_REQUIRE(!config->javascript.enabled
-                       || (config->javascript.heap_limit != 0
-                           && config->javascript.runtime_timeout_ms != 0),
-                   "JavaScript heap and runtime limits must be nonzero");
-    CONFIG_REQUIRE(!config->javascript.document_scripts_enabled
-                       || (config->javascript.enabled
-                           && config->javascript.maximum_scripts != 0
-                           && config->javascript.maximum_total_bytes != 0
-                           && config->javascript.maximum_file_bytes != 0
-                           && config->javascript.network_timeout_ms > 0),
-                   "document scripts require complete JavaScript limits");
-    CONFIG_REQUIRE(
-        !config->javascript.document_scripts_enabled
-            || config->javascript.execution_policy
-                       .maximum_host_compile_source_bytes == 0
-            || config->javascript.maximum_file_bytes
-                 <= config->javascript.execution_policy
-                        .maximum_host_compile_source_bytes,
-        "script response limit exceeds the host compile admission limit");
-    CONFIG_REQUIRE(
-        (config->javascript.execution_policy
-                 .maximum_host_compile_projected_us == 0)
-            == (config->javascript.execution_policy
-                    .modeled_compile_bytes_per_ms == 0),
-        "projected compile admission requires both the time budget and the "
-        "modeled throughput");
-    CONFIG_REQUIRE(!config->resources.enabled
-                       || (config->resources.maximum_stylesheets != 0
-                           && config->resources.maximum_stylesheet_bytes != 0
-                           && config->resources.maximum_stylesheet_file_bytes
-                                  != 0
-                           && config->resources.maximum_images != 0
-                           && config->resources.maximum_image_bytes != 0
-                           && config->resources.maximum_image_file_bytes != 0
-                           && config->resources.maximum_decoded_image_bytes
-                                  != 0
-                           && config->resources.timeout_ms > 0),
-                   "external resources require complete bounded limits");
-    CONFIG_REQUIRE(config->resources.web_font_mode >= WEB_FONTS_ON
-                       && config->resources.web_font_mode < WEB_FONTS_MODE_COUNT,
-                   "invalid website font mode");
-    CONFIG_REQUIRE(
-        !config->resources.enabled
-            || !config->resources.web_fonts_enabled
-            || (config->resources.maximum_font_attempts != 0
-                && config->resources.maximum_font_attempts
-                    <= TILEFINCH_WEB_FONT_FAMILY_LIMIT * 2u
-                       * STYLE_WEB_FONT_SOURCE_LIMIT
-                && config->resources.maximum_font_bytes != 0
-                && config->resources.maximum_font_file_bytes != 0
-                && config->resources.maximum_font_file_bytes
-                    <= config->resources.maximum_font_bytes
-                && config->resources.maximum_font_face_backend_bytes != 0),
-        "web fonts require complete bounded limits");
-    CONFIG_REQUIRE(!config->fonts.enabled
-                       || config->fonts.maximum_total_bytes != 0,
-                   "enabled fonts require a nonzero byte limit");
-    CONFIG_REQUIRE(
-        !config->fonts.enabled
-            || (fixed_string_terminated(
-                    config->fonts.sans_path,
-                    sizeof(config->fonts.sans_path))
-                && fixed_string_terminated(
-                    config->fonts.serif_path,
-                    sizeof(config->fonts.serif_path))
-                && fixed_string_terminated(
-                    config->fonts.sans_italic_path,
-                    sizeof(config->fonts.sans_italic_path))
-                && fixed_string_terminated(
-                    config->fonts.sans_bold_path,
-                    sizeof(config->fonts.sans_bold_path))
-                && fixed_string_terminated(
-                    config->fonts.serif_bold_path,
-                    sizeof(config->fonts.serif_bold_path))
-                && fixed_string_terminated(
-                    config->fonts.metric_sans_path,
-                    sizeof(config->fonts.metric_sans_path))
-                && fixed_string_terminated(
-                    config->fonts.metric_sans_bold_path,
-                    sizeof(config->fonts.metric_sans_bold_path))),
-        "font paths must be bounded strings");
-    CONFIG_REQUIRE(
-        !config->fonts.enabled
-            || config->fonts.sans_path[0] != '\0'
-            || config->fonts.serif_path[0] != '\0'
-            || config->fonts.sans_italic_path[0] != '\0'
-            || config->fonts.sans_bold_path[0] != '\0'
-            || config->fonts.serif_bold_path[0] != '\0'
-            || config->fonts.metric_sans_path[0] != '\0'
-            || config->fonts.metric_sans_bold_path[0] != '\0',
-        "enabled fonts require at least one font path");
-    CONFIG_REQUIRE(config->diagnostics.minimum_severity
-                       >= TILEFINCH_DIAGNOSTIC_DEBUG
-                       && config->diagnostics.minimum_severity
-                              <= TILEFINCH_DIAGNOSTIC_ERROR,
-                   "diagnostic severity is invalid");
-    copy_error(error, error_capacity, "");
-    return true;
-#undef CONFIG_REQUIRE
-}
-
 static void browser_engine_reset_render_shell(BrowserEngine *engine)
 {
     if (engine == NULL) return;
     if (engine->render_ready) tile_cache_destroy(&engine->render);
     else memset(&engine->render, 0, sizeof(engine->render));
     engine->render_ready = false;
+    engine->paint_requested = false;
     engine->render_relayout_generation = 0;
     engine->render_focus_paint_generation = 0;
 }
@@ -1302,7 +795,7 @@ static bool browser_engine_init_tile_cache(
 {
     if (engine == NULL || cache == NULL || layout == NULL
         || !tile_cache_init(
-               cache, &engine->budget, layout, tile_capacity)) {
+               cache, ENGINE_MEMORY(engine), layout, tile_capacity)) {
         return false;
     }
     tile_cache_set_forced_dark(cache, engine->forced_dark);
@@ -1345,9 +838,11 @@ static void browser_engine_reset_provisional_viewport(BrowserEngine *engine)
 {
     if (engine == NULL) return;
     browser_engine_drop_provisional_render(engine);
+    budget_free(ENGINE_MEMORY(engine), engine->preview_headings);
+    engine->preview_headings = NULL;
     if (engine->provisional_frame != NULL)
         tilefinch_platform_retire_frame(engine->provisional_frame);
-    budget_free(&engine->budget, engine->provisional_frame);
+    budget_free(ENGINE_MEMORY(engine), engine->provisional_frame);
     engine->provisional_frame = NULL;
     engine->provisional_frame_pixels = 0;
     engine->provisional_scroll_y = 0;
@@ -1368,8 +863,7 @@ static void browser_engine_begin_initial_tile_hold(BrowserEngine *engine)
        checkerboard. This never delays raster work or input. */
     engine->initial_tile_hold = engine->render_ready
         && engine->render.frames_rendered == 0
-        && youtube_lite_route(engine->navigation.page.document_url)
-               == YOUTUBE_LITE_ROUTE_HOME;
+        && provider_home(engine->navigation.page.document_url);
     engine->initial_tile_hold_started_us = engine->initial_tile_hold
         ? tilefinch_platform_monotonic_time_us() : 0;
 }
@@ -1495,7 +989,7 @@ static bool browser_engine_restore_candidate_controls(
     BrowserEngine *engine = opaque;
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready
-        || candidate == NULL || candidate->budget != &engine->budget
+        || candidate == NULL || candidate->budget != ENGINE_MEMORY(engine)
         || !candidate->page.loaded) {
         return false;
     }
@@ -1525,10 +1019,10 @@ static bool browser_engine_prepare_candidate_shell(
     BrowserEngine *engine = opaque;
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready || candidate == NULL
-        || candidate->budget != &engine->budget || !candidate->page.loaded)
+        || candidate->budget != ENGINE_MEMORY(engine) || !candidate->page.loaded)
         return false;
     bool keep_progressive_render = engine->candidate_render_ready
-        && engine->candidate_render.budget == &engine->budget
+        && engine->candidate_render.budget == ENGINE_MEMORY(engine)
         && engine->candidate_render.source_layout
                == &candidate->page.layout;
     if (!keep_progressive_render) {
@@ -1550,12 +1044,12 @@ static bool browser_engine_prepare_candidate_shell(
             "candidate controller initialization failed");
     }
     engine->candidate_controller_ready = true;
-    if (engine->youtube.topics_publishing
+    if (provider_publishing(engine)
         && engine->controller.focus_kind == CONTROLLER_FOCUS_CONTROL
         && engine->controller.focus_index < candidate->page.layout.control_count) {
         (void) controller_restore_focus_node(&engine->candidate_controller,
             candidate->page.layout.controls[engine->controller.focus_index].node);
-    } else if (engine->youtube.topics_publishing
+    } else if (provider_publishing(engine)
         && engine->controller.focus_kind == CONTROLLER_FOCUS_LINK
         && engine->controller.focus_index < candidate->page.layout.link_count) {
         (void) controller_restore_focus_node(&engine->candidate_controller,
@@ -1565,7 +1059,7 @@ static bool browser_engine_prepare_candidate_shell(
         bool injected_refusal =
             browser_engine_test_consume_render_shell_refusal();
         if (injected_refusal)
-            budget_inject_failure_after(&engine->budget, 0u);
+            budget_inject_failure_after(ENGINE_MEMORY(engine), 0u);
         if (engine->framebuffer == NULL
             || !browser_engine_init_tile_cache(
                    engine, &engine->candidate_render,
@@ -1574,7 +1068,7 @@ static bool browser_engine_prepare_candidate_shell(
                    &engine->candidate_render, engine->framebuffer,
                    engine->framebuffer_pixels)) {
             if (injected_refusal)
-                budget_clear_failure_injection(&engine->budget);
+                budget_clear_failure_injection(ENGINE_MEMORY(engine));
             return set_error_code(
                 engine, TILEFINCH_SUBSYSTEM_RENDER,
                 TILEFINCH_DIAGNOSTIC_ALLOCATION_FAILED,
@@ -1620,12 +1114,13 @@ static void browser_engine_commit_candidate_shell(void *opaque)
     engine->candidate_shell_prepared = false;
 }
 
+static void outline_capture_preview(BrowserEngine *, const LayoutDocument *);
 #include "browser_engine/provisional.inc"
 
 static bool browser_engine_configure_navigation(BrowserEngine *engine)
 {
     NavigationSession *navigation = &engine->navigation;
-    navigation->reclaim_optional = browser_engine_reclaim_for_full_relayout;
+    navigation->reclaim_optional = browser_engine_reclaim_for_admission;
     navigation->reclaim_optional_opaque = engine;
     navigation->device_viewport_height = engine->config.device.framebuffer_height;
     navigation->canvas_2d = engine->config.canvas_2d;
@@ -1633,7 +1128,7 @@ static bool browser_engine_configure_navigation(BrowserEngine *engine)
         engine->config.maximum_detached_image_bytes;
     navigation->declared_css_width = engine->config.declared_css_width;
     navigation->declared_css_height = engine->config.declared_css_height;
-    navigation_attach_browser_session(navigation, &engine->session);
+    navigation_attach_browser_session(navigation, ENGINE_SESSION(engine));
     navigation_set_deferred_image_ready_hook(
         navigation, browser_engine_deferred_reader_images_ready, engine);
     navigation_set_image_table_moved_hook(
@@ -1711,8 +1206,8 @@ static bool browser_engine_configure_navigation(BrowserEngine *engine)
     return true;
 }
 
-BrowserEngine *browser_engine_create(const BrowserConfig *config,
-                                     char *error, size_t error_capacity)
+static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared, BrowserSession *profile,
+                                    char *error, size_t error_capacity)
 {
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     uint64_t create_started_us = tilefinch_platform_monotonic_time_us();
@@ -1725,12 +1220,29 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
 #define BROWSER_ENGINE_CREATE_MARK(member_name) do {} while (0)
 #endif
     if (!browser_config_validate(config, error, error_capacity)) return NULL;
+#ifndef __PSP__
+    if (shared && config->memory_limit != shared->limit) {
+        copy_error(error, error_capacity, "view and context budgets must agree");
+        return NULL;
+    }
+    if (active_engine && (!shared || active_engine->shared != shared
+            || active_engine->peer || active_engine->state != BROWSER_ENGINE_ACTIVE)) {
+#else
+    (void) profile;
+    (void) shared;
     if (active_engine != NULL) {
+#endif
         copy_error(error, error_capacity,
                    "another BrowserEngine is already active");
         return NULL;
     }
-    BrowserEngine *engine = calloc(1, sizeof(*engine));
+#ifdef TILEFINCH_APP_PROVIDER
+    if (provider_state_bytes > SITE_PROVIDER_MAX_BYTES) {
+        copy_error(error, error_capacity, "site provider state exceeds device limit");
+        return NULL;
+    }
+#endif
+    BrowserEngine *engine = calloc(1, sizeof(*engine) + provider_state_bytes);
     if (engine == NULL) {
         copy_error(error, error_capacity,
                    "could not allocate the fixed browser control block");
@@ -1738,49 +1250,68 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
     }
     engine->config = *config;
     engine->state = BROWSER_ENGINE_ACTIVE;
-    engine->youtube.topics = true;
-    engine->youtube.compact_results = true;
-    engine->youtube.channel_banners = true;
+    provider_initialize(engine);
     tilefinch_diagnostics_init(
         &engine->diagnostics, config->diagnostics.callback,
         config->diagnostics.opaque, config->diagnostics.minimum_severity);
     clear_error(engine);
-    budget_init(&engine->budget, config->memory_limit);
-    if (!budget_install_lexbor(&engine->budget)) {
+#ifndef __PSP__
+    engine->shared = shared;
+    engine->profile = profile;
+#endif
+    if (!shared) budget_init(ENGINE_MEMORY(engine), config->memory_limit);
+    if (!budget_install_lexbor(ENGINE_MEMORY(engine))) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
                        TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED,
                        "lexbor-owner",
                        "another live Lexbor allocation owner is installed");
         goto failed;
     }
+#ifndef __PSP__
+    if (active_engine) {
+        engine->peer = active_engine;
+        active_engine->peer = engine;
+    }
+#endif
     active_engine = engine;
     BROWSER_ENGINE_CREATE_MARK(control_ready_us);
 
-    if (!browser_session_init(&engine->session, &engine->budget,
-                              config->session_cache_limit)) {
-        set_error_code(engine, TILEFINCH_SUBSYSTEM_STORAGE,
-                       TILEFINCH_DIAGNOSTIC_ALLOCATION_FAILED,
-                       "session-init",
-                       "browser session initialization failed");
-        goto failed;
+    bool joining = false;
+#ifndef __PSP__
+    joining = profile && engine->peer && engine->peer->profile == profile;
+#endif
+    if (!joining) {
+        if (!browser_session_init(ENGINE_SESSION(engine), ENGINE_MEMORY(engine),
+                                  config->session_cache_limit)) {
+            set_error_code(engine, TILEFINCH_SUBSYSTEM_STORAGE,
+                           TILEFINCH_DIAGNOSTIC_ALLOCATION_FAILED,
+                           "session-init",
+                           "browser session initialization failed");
+            goto failed;
+        }
+        provider_attach(ENGINE_SESSION(engine));
+        browser_session_module_bytecode_set_limit(
+            ENGINE_SESSION(engine), config->module_bytecode_cache_limit);
+        browser_session_script_bytecode_set_limit(
+            ENGINE_SESSION(engine), BROWSER_SCRIPT_BYTECODE_CLASSIC,
+            config->classic_bytecode_cache_limit);
+        (void) browser_session_script_disk_configure(
+            ENGINE_SESSION(engine), config->script_cache_dir,
+            config->script_cache_write, config->script_cache_limit);
     }
-    youtube_lite_session_register_credentials(&engine->session);
-    browser_session_module_bytecode_set_limit(
-        &engine->session, config->module_bytecode_cache_limit);
-    browser_session_script_bytecode_set_limit(
-        &engine->session, BROWSER_SCRIPT_BYTECODE_CLASSIC,
-        config->classic_bytecode_cache_limit);
-    (void) browser_session_script_disk_configure(
-        &engine->session, config->script_cache_dir,
-        config->script_cache_write, config->script_cache_limit);
     /* Reproducible accelerators use otherwise-free room, never the required
        page's last bytes. Pixel reclamation leaves response metadata intact:
        an allocating caller may still be borrowing that metadata. */
-    budget_set_reclaim_hook(&engine->budget,
-                            browser_engine_reclaim_accelerators, engine);
+#ifndef __PSP__
+    if (engine->peer)
+        budget_set_reclaim_hook(ENGINE_MEMORY(engine), reclaim_views, engine);
+    else
+#endif
+        budget_set_reclaim_hook(ENGINE_MEMORY(engine), browser_engine_reclaim_accelerators, engine);
     engine->session_ready = true;
     BROWSER_ENGINE_CREATE_MARK(session_ready_us);
-    engine->content_blocker = content_blocker_create(&engine->budget);
+    engine->content_blocker = joining ? ENGINE_SESSION(engine)->content_blocker
+        : content_blocker_create(ENGINE_MEMORY(engine));
     if (engine->content_blocker == NULL) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_STORAGE,
                        TILEFINCH_DIAGNOSTIC_ALLOCATION_FAILED,
@@ -1788,9 +1319,9 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
                        "content blocker control allocation failed");
         goto failed;
     }
-    engine->session.content_blocker = engine->content_blocker;
+    ENGINE_SESSION(engine)->content_blocker = engine->content_blocker;
     BROWSER_ENGINE_CREATE_MARK(blocker_ready_us);
-    if (!navigation_init(&engine->navigation, &engine->budget,
+    if (!navigation_init(&engine->navigation, ENGINE_MEMORY(engine),
                          config->history_capacity)) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
                        TILEFINCH_DIAGNOSTIC_ALLOCATION_FAILED,
@@ -1804,7 +1335,7 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
     if (config->fonts.enabled && !config->fonts.staged_loading) {
         const BrowserFontConfig *fonts = &config->fonts;
         if (!font_set_load(
-                &engine->fonts, &engine->budget, fonts->sans_path,
+                &engine->fonts, ENGINE_MEMORY(engine), fonts->sans_path,
                 fonts->serif_path, fonts->sans_italic_path,
                 fonts->sans_bold_path, fonts->serif_bold_path,
                 fonts->metric_sans_path, fonts->metric_sans_bold_path,
@@ -1823,7 +1354,7 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
             (size_t) config->device.framebuffer_width
             * (size_t) config->device.framebuffer_height;
         engine->framebuffer = budget_calloc_category(
-            &engine->budget, BUDGET_CATEGORY_RENDER,
+            ENGINE_MEMORY(engine), BUDGET_CATEGORY_RENDER,
             engine->framebuffer_pixels, sizeof(*engine->framebuffer));
         if (engine->framebuffer == NULL) {
             set_error_code(engine, TILEFINCH_SUBSYSTEM_RENDER,
@@ -1854,6 +1385,27 @@ failed: {
         return NULL;
     }
 }
+
+BrowserEngine *browser_engine_create(const BrowserConfig *config,
+                                     char *error, size_t error_capacity)
+{
+    return create_engine(config, NULL, NULL, error, error_capacity);
+}
+
+#ifndef __PSP__
+BrowserEngine *browser_engine_create_shared(const BrowserConfig *config, Budget *shared,
+                                            char *error, size_t capacity)
+{
+    return shared ? create_engine(config, shared, NULL, error, capacity) : NULL;
+}
+
+BrowserEngine *browser_engine_create_profiled(const BrowserConfig *config, Budget *shared,
+    BrowserSession *profile, char *error, size_t capacity)
+{
+    if (!shared || !profile) return NULL;
+    return create_engine(config, shared, profile, error, capacity);
+}
+#endif
 
 bool browser_engine_creation_metrics(
     const BrowserEngine *engine, BrowserEngineCreationMetrics *metrics)
@@ -1904,21 +1456,34 @@ bool browser_engine_shutdown(BrowserEngine *engine)
     if (engine == NULL) return false;
     if (engine->state == BROWSER_ENGINE_SHUTDOWN) {
         if (active_engine == engine) {
-            if (!budget_uninstall_lexbor(&engine->budget)) return false;
+            if (!budget_uninstall_lexbor(ENGINE_MEMORY(engine))) return false;
             active_engine = NULL;
         }
-        return engine->budget.current == 0
-            && budget_active_allocations(&engine->budget, NULL) == 0;
+        return ENGINE_MEMORY(engine)->current == 0
+            && budget_active_allocations(ENGINE_MEMORY(engine), NULL) == 0;
     }
     browser_engine_cancel_navigation(engine, "browser engine shutdown");
+    browser_engine_release_outline(engine);
+    budget_free(ENGINE_MEMORY(engine), engine->preview_headings);
+    engine->preview_headings = NULL;
+    budget_free(ENGINE_MEMORY(engine), engine->feed_pending);
+    engine->feed_pending = NULL;
+    for (size_t i = 0; i < 4; i++) {
+        budget_free(ENGINE_MEMORY(engine), engine->feed_routes[i]);
+        engine->feed_routes[i] = NULL;
+    }
     (void) browser_engine_set_tab_restore(engine, NULL);
     browser_engine_release_page_network(engine);
-    (void) browser_engine_youtube_cancel(engine);
+    (void) provider_cancel(engine);
     /* A page cancellation only invalidates the JPEG completion token; it
        deliberately never waits on entropy decoding. Engine teardown is the
        ownership boundary that must join the worker before destroying the
        page Budget and its retained encoded body. */
-    if (!images_decode_worker_shutdown(&engine->budget)) {
+    if (
+#ifndef __PSP__
+        !engine->peer &&
+#endif
+        !images_decode_worker_shutdown(ENGINE_MEMORY(engine))) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
                        TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED,
                        "image-worker-shutdown",
@@ -1935,26 +1500,44 @@ bool browser_engine_shutdown(BrowserEngine *engine)
             &engine->navigation, NULL, NULL, NULL, NULL);
         (void) navigation_set_replacement_hooks(
             &engine->navigation, NULL, NULL, NULL);
-        navigation_destroy(&engine->navigation);
+        navigation_destroy_managed(&engine->navigation);
     }
     engine->navigation_ready = false;
     browser_engine_discard_staged_fonts(engine);
     if (font_set_loaded_bytes(&engine->fonts) != 0)
         font_set_destroy(&engine->fonts);
     engine->fonts_ready = false;
-    if (engine->session_ready) engine->session.content_blocker = NULL;
-    content_blocker_destroy(engine->content_blocker);
+    budget_set_reclaim_hook(ENGINE_MEMORY(engine), NULL, NULL);
+#ifndef __PSP__
+    if (!engine->profile || !engine->peer || engine->peer->profile != engine->profile)
+#endif
+    {
+        if (engine->session_ready) ENGINE_SESSION(engine)->content_blocker = NULL;
+        content_blocker_destroy(engine->content_blocker);
+        if (engine->session_ready) browser_session_destroy(ENGINE_SESSION(engine));
+    }
     engine->content_blocker = NULL;
-    budget_set_reclaim_hook(&engine->budget, NULL, NULL);
-    if (engine->session_ready) browser_session_destroy(&engine->session);
     engine->session_ready = false;
-    budget_free(&engine->budget, engine->framebuffer);
+    budget_free(ENGINE_MEMORY(engine), engine->framebuffer);
     engine->framebuffer = NULL;
     engine->framebuffer_pixels = 0;
     engine->state = BROWSER_ENGINE_SHUTDOWN;
-    bool clean = engine->budget.current == 0
-        && budget_active_allocations(&engine->budget, NULL) == 0
-        && budget_categories_reconcile(&engine->budget);
+#ifndef __PSP__
+    if (engine->peer) {
+        /* Session and page teardown above only touch this view. The final
+           view owns the worker join, balance check and allocator uninstall. */
+        active_engine = engine->peer;
+        active_engine->peer = NULL;
+        engine->peer = NULL;
+        engine->shared = NULL;
+        budget_set_reclaim_hook(ENGINE_MEMORY(active_engine),
+                                browser_engine_reclaim_accelerators, active_engine);
+        return true;
+    }
+#endif
+    bool clean = ENGINE_MEMORY(engine)->current == 0
+        && budget_active_allocations(ENGINE_MEMORY(engine), NULL) == 0
+        && budget_categories_reconcile(ENGINE_MEMORY(engine));
     if (!clean) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
                        TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED,
@@ -1967,7 +1550,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
             "engine-shutdown", "clean bounded teardown", 0, 0);
     }
     if (active_engine == engine && clean) {
-        clean = budget_uninstall_lexbor(&engine->budget);
+        clean = budget_uninstall_lexbor(ENGINE_MEMORY(engine));
         if (clean) active_engine = NULL;
     }
     return clean;
@@ -2029,22 +1612,22 @@ bool browser_engine_metrics(const BrowserEngine *engine,
     if (engine == NULL || metrics == NULL) return false;
     memset(metrics, 0, sizeof(*metrics));
     metrics->state = engine->state;
-    metrics->control_bytes = sizeof(*engine);
+    metrics->control_bytes = sizeof(*engine) + provider_state_bytes;
     metrics->framebuffer_bytes = engine->framebuffer_pixels
                                  * sizeof(*engine->framebuffer);
     metrics->non_page_memory_reserve =
         engine->config.non_page_memory_reserve;
-    metrics->budget_limit = engine->budget.limit;
-    metrics->budget_current = engine->budget.current;
-    metrics->budget_peak = engine->budget.peak;
-    metrics->budget_external_reserved = engine->budget.external_reserved;
+    metrics->budget_limit = ENGINE_MEMORY(engine)->limit;
+    metrics->budget_current = ENGINE_MEMORY(engine)->current;
+    metrics->budget_peak = ENGINE_MEMORY(engine)->peak;
+    metrics->budget_external_reserved = ENGINE_MEMORY(engine)->external_reserved;
     metrics->budget_external_reserved_peak =
-        engine->budget.external_reserved_peak;
+        ENGINE_MEMORY(engine)->external_reserved_peak;
     metrics->session_inline_accounting_bytes =
-        engine->session.accounting_bytes;
+        ENGINE_SESSION(engine)->accounting_bytes;
     metrics->budget_active_allocations = budget_active_allocations(
-        &engine->budget, &metrics->budget_largest_allocation);
-    metrics->allocation_failures = engine->budget.failure_count;
+        ENGINE_MEMORY(engine), &metrics->budget_largest_allocation);
+    metrics->allocation_failures = ENGINE_MEMORY(engine)->failure_count;
     metrics->diagnostics_emitted = engine->diagnostics.emitted;
     metrics->diagnostics_filtered = engine->diagnostics.filtered;
     metrics->last_diagnostic_subsystem = engine->last_diagnostic_subsystem;
@@ -2575,7 +2158,7 @@ static size_t browser_engine_load_budget_failures(const BrowserEngine *engine)
 {
     const BrowserEngineNavigationWork *work = &engine->navigation_work;
     return work->load_budget_failures
-        + (engine->budget.failure_count - work->budget_failures_mark);
+        + (ENGINE_MEMORY(engine)->failure_count - work->budget_failures_mark);
 }
 
 /* A load step ends: what it refused stays counted, and whatever the
@@ -2584,7 +2167,7 @@ static void browser_engine_note_load_step(BrowserEngine *engine)
 {
     BrowserEngineNavigationWork *work = &engine->navigation_work;
     work->load_budget_failures = browser_engine_load_budget_failures(engine);
-    work->budget_failures_mark = engine->budget.failure_count;
+    work->budget_failures_mark = ENGINE_MEMORY(engine)->failure_count;
 }
 
 static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
@@ -2660,12 +2243,13 @@ static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
     work->load = NULL;
     site_adapter_load_destroy(work->adapter);
     work->adapter = NULL;
-    browser_engine_youtube_on_finish(engine,
+    provider_on_finish(engine,
         succeeded ? BROWSER_NAVIGATION_JOB_SUCCEEDED
         : terminal == NAVIGATION_LOAD_CANCELLED
             ? BROWSER_NAVIGATION_JOB_CANCELLED
             : BROWSER_NAVIGATION_JOB_FAILED,
-        adapter_metrics ? &adapter : NULL);
+        adapter_metrics ? &adapter : NULL,
+        work->handoff_chain_kept ? &work->handoff_chain : NULL, work->handoff_http_status);
     if (succeeded) {
         browser_engine_census_page_fonts(engine);
         (void) browser_engine_navigation_restore_view(engine, work);
@@ -2777,8 +2361,40 @@ static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
 typedef enum {
     BROWSER_CAPTURE_VIEW,
     BROWSER_PROTECT_DRAFT,
-    BROWSER_VIEW_CAPTURED
+    BROWSER_VIEW_CAPTURED,
+    BROWSER_FEED_MORE
 } BrowserDeparture;
+
+static bool navigation_start_ready(BrowserEngine *engine, size_t maximum_bytes, long timeout_ms)
+{
+    if (browser_engine_navigation_pending(engine)) return false;
+    if (engine && engine->state == BROWSER_ENGINE_ACTIVE
+        && engine->navigation_ready && maximum_bytes && timeout_ms > 0) {
+        engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_OK;
+        return true;
+    }
+    if (engine) engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
+    return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
+        TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-start",
+        "browser navigation job cannot be started");
+}
+
+void browser_engine_confirmed_departure(BrowserEngine *engine, bool confirmed)
+{
+    engine->view_controller.confirmed_departure = confirmed;
+}
+
+static bool departure_confirmed(BrowserEngine *engine)
+{
+    return engine->view_controller.confirmed_departure || tilefinch_platform_confirm_draft_loss();
+}
+
+static bool navigation_draft_retained(BrowserEngine *engine)
+{
+    engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_CANCELLED;
+    return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
+        TILEFINCH_DIAGNOSTIC_CANCELLED, "navigation-draft", BROWSER_DRAFT_RETAINED_ERROR);
+}
 
 static bool browser_engine_begin_navigation_request(
     BrowserEngine *engine, const char *url, const char *method,
@@ -2786,17 +2402,10 @@ static bool browser_engine_begin_navigation_request(
     size_t maximum_bytes, long timeout_ms, bool record_history,
     bool signin_recovery, BrowserDeparture departure)
 {
-    if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
-        || !engine->navigation_ready || url == NULL || method == NULL
-        || url[0] == '\0' || strlen(url) >= NAVIGATION_URL_LIMIT
-        || maximum_bytes == 0 || timeout_ms <= 0
-        || browser_engine_navigation_pending(engine)) {
-        /* A pending load keeps its own outcome. */
-        if (engine != NULL && !browser_engine_navigation_pending(engine))
-            engine->last_navigation_failure_code =
-                TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
-        return set_error_code(
-            engine, TILEFINCH_SUBSYSTEM_ENGINE,
+    if (!navigation_start_ready(engine, maximum_bytes, timeout_ms)) return false;
+    if (url == NULL || method == NULL || !*url || strlen(url) >= NAVIGATION_URL_LIMIT) {
+        engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
+        return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-start",
             "browser navigation job cannot be started");
     }
@@ -2808,17 +2417,15 @@ static bool browser_engine_begin_navigation_request(
     size_t reload_history_index = engine->navigation.history_index;
     if (departure != BROWSER_VIEW_CAPTURED
         && !browser_engine_capture_page_view(engine) && departure == BROWSER_PROTECT_DRAFT
-        && !tilefinch_platform_confirm_draft_loss()) {
+        && !departure_confirmed(engine)) {
         browser_engine_embed_hop_departure(engine, false);
-        engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
-        return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
-            TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-draft", BROWSER_DRAFT_RETAINED_ERROR);
+        return navigation_draft_retained(engine);
     }
     browser_engine_embed_hop_departure(engine, true);
     bool preserve_incumbent = browser_engine_live_text_draft(engine);
-    browser_engine_youtube_on_navigation_begin(engine, url, signin_recovery);
-    browser_engine_youtube_note_request(engine, url, method, body, body_length);
-    (void) browser_engine_youtube_cancel(engine);
+    provider_on_navigation_begin(engine, url, signin_recovery);
+    provider_note_request(engine, url, method, body, body_length);
+    (void) provider_cancel(engine);
     /* Only the navigation that was refused may fall back. */
     site_identity_clear_google_fallback();
     /* A deferred activation belongs to the page that committed it; one the
@@ -2864,13 +2471,15 @@ static bool browser_engine_begin_navigation_request(
         .status = BROWSER_NAVIGATION_JOB_PENDING,
         .failure_subsystem = TILEFINCH_SUBSYSTEM_NETWORK,
         .failure_code = TILEFINCH_DIAGNOSTIC_NETWORK_FAILED,
-        .budget_failures_mark = engine->budget.failure_count,
+        .budget_failures_mark = ENGINE_MEMORY(engine)->failure_count,
         .previous_history_index = reload_history_index,
         .previous_backing = engine->backing,
         .previous_backing_valid =
             document_backing_valid(&engine->backing),
         .started_us =
             tilefinch_platform_monotonic_time_us(),
+        .requested_limit = maximum_bytes,
+        .requested_timeout = timeout_ms,
         .record_history = record_history,
         .rebind_reload = rebind_reload
     };
@@ -2881,7 +2490,9 @@ static bool browser_engine_begin_navigation_request(
         work->metrics.incumbent_pages_preserved = 1;
     engine->autofocus_pending = false;
     browser_engine_cancel_idle_work(engine);
-    browser_engine_cancel_render_job(engine);
+    /* Stop speculative tile work but keep the incumbent's outstanding
+       paint request in case the replacement is cancelled or fails. */
+    if (engine->render_ready) tile_cache_cancel_frame_work(&engine->render);
     browser_engine_reset_provisional_viewport(engine);
     (void) emit_diagnostic(
         engine, TILEFINCH_DIAGNOSTIC_INFO,
@@ -2913,14 +2524,13 @@ static bool browser_engine_begin_navigation_request(
     if (site_adapter_handles_navigation(method, url)) {
         char error[256] = {0};
         SiteAdapterPreferences preferences = {
-            .youtube_compact_results = engine->youtube.compact_results,
-            .youtube_hide_channel_banners = !engine->youtube.channel_banners,
             .navigation_initiator = engine->navigation.page.loaded
                 ? engine->navigation.page.document_url : NULL,
             .navigation_user_activated = engine->navigation.pending_navigation_user_activated
         };
+        provider_preferences(engine, &preferences);
         work->adapter = site_adapter_load_begin(
-            &engine->budget, &engine->session, method, url, &preferences,
+            ENGINE_MEMORY(engine), ENGINE_SESSION(engine), method, url, &preferences,
             maximum_bytes, timeout_ms, error, sizeof(error));
         if (work->adapter == NULL) {
             snprintf(engine->navigation.last_error,
@@ -2933,15 +2543,29 @@ static bool browser_engine_begin_navigation_request(
         }
         work->provider_faces_pending = engine->config.fonts.enabled
             && site_adapter_navigation_requires_stable_typography(method, url);
-        browser_engine_note_load_step(engine);
+        work->budget_failures_mark = ENGINE_MEMORY(engine)->failure_count;
         return true;
     }
     engine->navigation.replacement_preserve_incumbent = preserve_incumbent;
-    work->load = navigation_load_begin_request(
-        &engine->navigation, generation, url, method, body, body_length,
-        content_type, maximum_bytes, timeout_ms,
-        engine->config.device.navigation_viewport_width,
-        engine->fonts_ready ? &engine->fonts : NULL, NULL, record_history);
+    const NavigationPage *page = &engine->navigation.page;
+    const NavigationEntry *target = departure == BROWSER_VIEW_CAPTURED
+        ? navigation_current(&engine->navigation) : NULL;
+    bool local_history = target && target->feed_view && page->feed_xml
+        && !strcmp(url, page->document_url) && target->feed_start != page->feed_start;
+    if (departure == BROWSER_FEED_MORE || local_history) {
+        work->load = navigation_load_begin_feed_page(&engine->navigation, generation,
+            local_history ? target->feed_start : page->feed_next,
+            maximum_bytes, timeout_ms, engine->config.device.navigation_viewport_width,
+            engine->fonts_ready ? &engine->fonts : NULL, record_history);
+    } else {
+        work->load = navigation_load_begin_request(
+            &engine->navigation, generation, url, method, body, body_length,
+            content_type, maximum_bytes, timeout_ms,
+            engine->config.device.navigation_viewport_width,
+            engine->fonts_ready ? &engine->fonts : NULL, NULL, record_history);
+        if (rebind_reload && browser_engine_feed_active(engine))
+            navigation_load_expect_feed(work->load, false, page->feed_start);
+    }
     engine->navigation.replacement_preserve_incumbent = false;
     if (work->load == NULL) {
         if (engine->navigation.last_error[0] == '\0') {
@@ -2953,7 +2577,9 @@ static bool browser_engine_begin_navigation_request(
             engine, NAVIGATION_LOAD_FAILED);
         return false;
     }
-    browser_engine_note_load_step(engine);
+    /* Admission succeeded. A recovered reservation failure must not
+       turn a later transport error into a memory error. */
+    work->budget_failures_mark = ENGINE_MEMORY(engine)->failure_count;
     return true;
 }
 
@@ -3049,43 +2675,139 @@ bool browser_engine_take_script_form_submission(BrowserEngine *engine,
         && browser_engine_collect_script_form_submission(engine, action);
 }
 
+BrowserDeferredKind browser_engine_take_deferred_navigation(
+    BrowserEngine *engine, BrowserDeferredNavigation *out)
+{
+    if (!engine || !out || browser_engine_navigation_pending(engine))
+        return BROWSER_DEFERRED_NONE;
+    if (browser_engine_take_script_form_submission(engine, &out->form))
+        return BROWSER_DEFERRED_FORM;
+    char *url = out->destination.url;
+    size_t capacity = sizeof(out->destination.url);
+    if (browser_engine_take_script_navigation(engine, url, capacity,
+                                              &out->destination.record_history))
+        return BROWSER_DEFERRED_URL;
+    switch (browser_engine_take_refresh_navigation(engine, url, capacity)) {
+    case NAVIGATION_REFRESH_TAKE_NAVIGATE:
+        out->destination.record_history = false;
+        return BROWSER_DEFERRED_URL;
+    case NAVIGATION_REFRESH_TAKE_STOPPED:
+        return BROWSER_DEFERRED_REFRESH_STOPPED;
+    case NAVIGATION_REFRESH_TAKE_OFFERED:
+        return BROWSER_DEFERRED_REFRESH_OFFERED;
+    default:
+        return BROWSER_DEFERRED_NONE;
+    }
+}
+
+#include "browser_engine/feed.inc"
+
+uint64_t browser_engine_turn_id(const BrowserEngine *engine)
+{
+    return engine ? engine->view_controller.turn : 0;
+}
+
+const char *browser_turn_retry_target(const BrowserEngine *engine)
+{
+    return engine && engine->view_controller.explicit_address
+        ? browser_engine_pending_navigation_url(engine) : NULL;
+}
+
+BrowserViewOutcome browser_view_outcome(const BrowserEngine *engine,
+                                         BrowserNavigationJobStatus status)
+{
+    if (!engine) return (BrowserViewOutcome){.code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT};
+    bool failed = status == BROWSER_NAVIGATION_JOB_FAILED;
+    TilefinchDiagnosticCode code = failed ? browser_engine_navigation_failure_code(engine)
+        : status == BROWSER_NAVIGATION_JOB_CANCELLED ? TILEFINCH_DIAGNOSTIC_CANCELLED
+        : TILEFINCH_DIAGNOSTIC_OK;
+    if (failed && code == TILEFINCH_DIAGNOSTIC_OK) code = TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED;
+    uint64_t document = browser_engine_document_id(engine);
+    return (BrowserViewOutcome){code, document && document == engine->view_controller.previous_document,
+        failed && engine->view_controller.explicit_address && code != TILEFINCH_DIAGNOSTIC_INVALID_INPUT};
+}
+
+BrowserNavigationJobStatus browser_turn_begin(BrowserEngine *engine,
+                                               BrowserTurnRequest request)
+{
+    if (!engine || browser_engine_navigation_pending(engine)
+        || (!!request.action + !!request.url + !!request.history_delta) != 1)
+        return BROWSER_NAVIGATION_JOB_FAILED;
+    ++engine->view_controller.turn;
+    engine->view_controller.previous_document = browser_engine_document_id(engine);
+    engine->view_controller.explicit_address = request.url != NULL ||
+        (request.action && request.action->type == CONTROLLER_ACTION_NAVIGATE
+         && !request.action->feed_more);
+    bool accepted = request.history_delta
+        ? browser_engine_begin_history_by(engine, request.history_delta,
+              request.maximum_bytes, request.timeout_ms)
+        : request.action
+        ? browser_engine_begin_navigation_action(engine, request.action,
+              request.maximum_bytes, request.timeout_ms)
+        : browser_engine_begin_navigation_url(engine, request.url,
+              request.maximum_bytes, request.timeout_ms, request.record_history);
+    /* Report even a synchronously satisfied request through the normal pump.
+       A declined draft prompt is cancellation, not a load failure. */
+    if (accepted) return BROWSER_NAVIGATION_JOB_PENDING;
+    return browser_engine_navigation_failure_code(engine) == TILEFINCH_DIAGNOSTIC_CANCELLED
+        ? BROWSER_NAVIGATION_JOB_CANCELLED : BROWSER_NAVIGATION_JOB_FAILED;
+}
+
 bool browser_engine_begin_navigation_url(
     BrowserEngine *engine, const char *url, size_t maximum_bytes,
     long timeout_ms, bool record_history)
 {
+    if (!navigation_start_ready(engine, maximum_bytes, timeout_ms)) return false;
     browser_engine_embed_hop_navigation(engine, NULL);
     /* An explicit replacement (Reload) requests fresh provider facts.
        History moves use their own entry point and retain bounded reuse. */
-    if (engine != NULL && !record_history && engine->navigation.page.loaded)
-        browser_session_site_adapter_document_cache_clear(&engine->session);
-    if (engine != NULL && !engine->script_navigation_attributed) {
+    if (!record_history && engine->navigation.page.loaded)
+        browser_session_site_adapter_document_cache_clear(ENGINE_SESSION(engine));
+    if (!engine->script_navigation_attributed) {
         engine->navigation.pending_navigation_referer[0] = '\0';
         engine->navigation.pending_navigation_user_activated = false;
         /* A browser-initiated address (typed, bookmarked, restored) is the
            user's: the refresh loop guard starts over. */
         navigation_note_user_input(&engine->navigation);
-    } else if (engine != NULL
-               && engine->navigation.pending_navigation_referer[0] == '\0') {
+    } else if (engine->navigation.pending_navigation_referer[0] == '\0') {
         /* A script without a document initiator is never a typed address. */
         engine->navigation.pending_navigation_user_activated = false;
     }
-    if (engine != NULL) engine->script_navigation_attributed = false;
-    return browser_engine_begin_navigation_request(
+    bool prefer = engine->prefer_feed && record_history
+        && !engine->script_navigation_attributed && url;
+    engine->script_navigation_attributed = false;
+    const char *original = prefer ? browser_engine_feed_original(engine) : NULL;
+    if (original && !strcmp(original, url)) prefer = false;
+    if (prefer && browser_feed_cached(engine, url, maximum_bytes, timeout_ms))
+        return true;
+    if (engine->last_navigation_failure_code == TILEFINCH_DIAGNOSTIC_CANCELLED)
+        return false;
+    bool started = browser_engine_begin_navigation_request(
         engine, url, "GET", NULL, 0, NULL,
         maximum_bytes, timeout_ms, record_history, false, BROWSER_CAPTURE_VIEW);
+    if (started) engine->navigation_work.offer_preferred_feed = prefer;
+    return started;
 }
 
 bool browser_engine_begin_navigation_action(
     BrowserEngine *engine, const ControllerAction *action,
     size_t maximum_bytes, long timeout_ms)
 {
-    if (engine == NULL || action == NULL
-        || (action->type != CONTROLLER_ACTION_NAVIGATE
+    if (!navigation_start_ready(engine, maximum_bytes, timeout_ms)) return false;
+    if (action == NULL || (action->type != CONTROLLER_ACTION_NAVIGATE
             && action->type != CONTROLLER_ACTION_FORM_SUBMIT)) {
+        engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
         return set_error_code(
             engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-action",
             "controller action does not contain a navigation");
+    }
+    if (action->feed_more) {
+        const NavigationPage *page = &engine->navigation.page;
+        return action->type == CONTROLLER_ACTION_NAVIGATE && page->document.feed_view
+            && page->feed_next == action->feed_more && !strcmp(action->url, page->document_url)
+            && browser_engine_begin_navigation_request(engine, action->url, "GET",
+                NULL, 0, NULL, maximum_bytes, timeout_ms, true, false, BROWSER_FEED_MORE);
     }
     browser_engine_embed_hop_navigation(engine, action);
     const char *current_url =
@@ -3123,6 +2845,12 @@ bool browser_engine_begin_navigation_action(
         if (committed) clear_error(engine);
         return committed;
     }
+    bool prefer = engine->prefer_feed && action->type == CONTROLLER_ACTION_NAVIGATE
+        && action->navigation_source == CONTROLLER_NAVIGATION_USER;
+    if (prefer && browser_feed_cached(engine, action->url, maximum_bytes, timeout_ms))
+        return true;
+    if (engine->last_navigation_failure_code == TILEFINCH_DIAGNOSTIC_CANCELLED)
+        return false;
     bool began = browser_engine_begin_navigation_request(
         engine, action->url, method,
         action->body_length == 0 ? NULL : controller_action_body(action),
@@ -3132,6 +2860,7 @@ bool browser_engine_begin_navigation_action(
         action->type == CONTROLLER_ACTION_NAVIGATE
             && action->navigation_source == CONTROLLER_NAVIGATION_USER
                 ? BROWSER_PROTECT_DRAFT : BROWSER_CAPTURE_VIEW);
+    if (began) engine->navigation_work.offer_preferred_feed = prefer;
     if (!began) {
         engine->navigation.pending_navigation_user_activated = false;
         engine->navigation.pending_navigation_referer[0] = '\0';
@@ -3147,28 +2876,80 @@ typedef struct {
     BrowserHistoryView view;
 } BrowserHistoryRestore;
 
+/* The bounded history window can shift on a step, so check document
+   identity on the actual target, not the adjacent array slot. The inverse
+   step recycles the same record and needs no allocation. */
+static const char *history_destination(const NavigationSession *nav, int delta)
+{
+    if (!nav || !delta || delta < -63 || delta > 63) return NULL;
+    if (delta == 1 || delta == -1) return navigation_neighbor_url(nav, delta > 0);
+    int target = (int)nav->history_index + delta;
+    return target >= 0 && (size_t)target < nav->history_count ? nav->history[target].url : NULL;
+}
+
+bool browser_turn_history_local(const BrowserEngine *engine, int delta)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    if (!history_destination(nav, delta)) return false;
+    int target = (int)nav->history_index + delta;
+    /* Outside the resident window only a one-step shift is possible.
+       Spilled script positions are owned by the live page itself. */
+    return target < 0 || (size_t)target >= nav->history_count
+        || navigation_entry_is_same_document(nav, &nav->history[target]);
+}
+
+bool browser_engine_draft_at_risk(BrowserEngine *engine,
+    const ControllerAction *link, int delta, bool replacing)
+{
+    if (!browser_engine_page_loaded(engine) || engine->view_controller.confirmed_departure)
+        return false;
+    if (link && (link->type != CONTROLLER_ACTION_NAVIGATE || link->feed_more
+        || link->navigation_source != CONTROLLER_NAVIGATION_USER
+        || navigation_url_is_same_document(&engine->navigation, link->url))) return false;
+    if (delta && (!history_destination(&engine->navigation, delta)
+        || browser_turn_history_local(engine, delta))) return false;
+    return browser_engine_live_text_draft(engine)
+        && (replacing || !browser_engine_capture_history_controls(engine));
+}
+
+static const NavigationEntry *take_history_target(
+    BrowserEngine *engine, int delta, bool *declined)
+{
+    NavigationSession *nav = &engine->navigation;
+    if (declined) *declined = false;
+    if (!history_destination(nav, delta)) return NULL;
+    bool complete = browser_engine_capture_page_view(engine);
+    browser_engine_cancel_idle_work(engine);
+    const NavigationEntry *entry = NULL;
+    /* Move the cursor only: no intermediate loads, events or draft captures. */
+    if (delta == 1 || delta == -1) {
+        if (!(delta > 0 ? navigation_forward(nav, &entry) : navigation_back(nav, &entry)))
+            return NULL;
+    } else {
+        nav->history_index = (size_t)((int)nav->history_index + delta);
+        entry = navigation_current(nav);
+    }
+    if (!complete && !navigation_entry_is_same_document(nav, entry)
+        && !departure_confirmed(engine)) {
+        if (declined) *declined = true;
+        browser_engine_rollback_same_document_cursor(engine, delta);
+        return NULL;
+    }
+    return entry;
+}
+
 /* Snapshot the target before any navigation preparation can mutate the
    history vector. No borrowed entry pointer survives this preparation. */
-static bool browser_engine_prepare_history(BrowserEngine *engine, bool forward,
+static bool browser_engine_prepare_history(BrowserEngine *engine, int delta,
                                            BrowserHistoryRestore *restore)
 {
-    bool draft_complete = browser_engine_capture_page_view(engine);
-    restore->draft_refused = false;
     restore->previous_index = engine->navigation.history_index;
     const char *active_url = navigation_active_document_url(&engine->navigation);
     snprintf(restore->previous_url, sizeof(restore->previous_url), "%s",
              active_url == NULL ? "" : active_url);
-    const NavigationEntry *entry = NULL;
-    bool moved = forward ? navigation_forward(&engine->navigation, &entry)
-                         : navigation_back(&engine->navigation, &entry);
-    if (!moved || entry == NULL) return false;
+    const NavigationEntry *entry = take_history_target(engine, delta, &restore->draft_refused);
+    if (!entry) return false;
     restore->same_document = navigation_entry_is_same_document(&engine->navigation, entry);
-    if (!draft_complete && !restore->same_document
-        && !tilefinch_platform_confirm_draft_loss()) {
-        restore->draft_refused = true;
-        browser_engine_rollback_same_document_cursor(engine, forward);
-        return false;
-    }
     snprintf(restore->url, sizeof(restore->url), "%s", restore->same_document
         ? navigation_document_url_for_entry(&engine->navigation, entry) : entry->url);
     if (restore->same_document) {
@@ -3189,12 +2970,12 @@ typedef enum {
 } BrowserHistoryRestoreStatus;
 
 static BrowserHistoryRestoreStatus browser_engine_restore_history_document(
-    BrowserEngine *engine, bool forward, const BrowserHistoryRestore *restore)
+    BrowserEngine *engine, int delta, const BrowserHistoryRestore *restore)
 {
     bool automatic;
     if (!navigation_restore_same_document_url(&engine->navigation,
             restore->url, restore->previous_url, &automatic)) {
-        browser_engine_rollback_same_document_cursor(engine, forward);
+        browser_engine_rollback_same_document_cursor(engine, delta);
         return HISTORY_RESTORE_PREFLIGHT_FAILED;
     }
     if (!browser_engine_settle_same_document_events(engine))
@@ -3224,21 +3005,22 @@ bool browser_engine_begin_navigation_history(
     BrowserEngine *engine, bool forward, size_t maximum_bytes,
     long timeout_ms)
 {
-    if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
-        || !engine->navigation_ready
-        || browser_engine_navigation_pending(engine)) {
-        return set_error_code(
-            engine, TILEFINCH_SUBSYSTEM_ENGINE,
-            TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-history",
-            "history navigation cannot be started");
-    }
+    return browser_engine_begin_history_by(engine, forward ? 1 : -1, maximum_bytes, timeout_ms);
+}
+
+bool browser_engine_begin_history_by(
+    BrowserEngine *engine, int delta, size_t maximum_bytes, long timeout_ms)
+{
+    bool forward = delta > 0;
+    if (!navigation_start_ready(engine, maximum_bytes, timeout_ms)) return false;
     browser_engine_embed_hop_navigation(engine, NULL);
     BrowserHistoryRestore restore;
-    if (!browser_engine_prepare_history(engine, forward, &restore)) {
+    if (!browser_engine_prepare_history(engine, delta, &restore)) {
+        if (restore.draft_refused) return navigation_draft_retained(engine);
+        engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_INVALID_INPUT;
         return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT,
-            "navigation-history", restore.draft_refused ? BROWSER_DRAFT_RETAINED_ERROR
-                : forward ? "no forward history entry is available" : "no back history entry is available");
+            "navigation-history", forward ? "no forward history entry is available" : "no back history entry is available");
     }
     size_t previous_index = restore.previous_index;
     const char *url = restore.url;
@@ -3255,7 +3037,7 @@ bool browser_engine_begin_navigation_history(
         };
         snprintf(work->url, sizeof(work->url), "%s", url);
         BrowserHistoryRestoreStatus result =
-            browser_engine_restore_history_document(engine, forward, &restore);
+            browser_engine_restore_history_document(engine, delta, &restore);
         bool restored = result == HISTORY_RESTORE_OK;
         if (result == HISTORY_RESTORE_SETTLE_FAILED) {
             (void) set_error_code(engine, TILEFINCH_SUBSYSTEM_RENDER,
@@ -3278,7 +3060,7 @@ bool browser_engine_begin_navigation_history(
        onto that entry, even temporarily or when starting the load fails. */
     const BrowserHistoryView *view = &restore.view;
     if (!began) {
-        browser_engine_rollback_same_document_cursor(engine, forward);
+        browser_engine_rollback_same_document_cursor(engine, delta);
         return false;
     }
     BrowserEngineNavigationWork *work = &engine->navigation_work;
@@ -3287,6 +3069,8 @@ bool browser_engine_begin_navigation_history(
     work->history_forward = forward;
     work->previous_history_index = previous_index;
     work->restore = *view;
+    if (view->state.feed_view)
+        navigation_load_expect_feed(work->load, false, view->state.feed_start);
     /* The compositor cannot present the unextracted document at the saved
        Basic scroll and focus. Prefer building work that restore can use. */
     if (view->state.basic_view
@@ -3349,8 +3133,7 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
         bool acquired = adapter_status == SITE_ADAPTER_LOAD_SUCCEEDED
             && site_adapter_load_take_document(work->adapter, &document);
         const char *commit_url =
-            acquired ? browser_engine_youtube_commit_url(work->url) : work->url;
-        if (document.youtube_channel.login != 0) commit_url = "https://www.youtube.com/";
+            acquired ? provider_commit_destination(&document, work->url) : work->url;
         if (commit_url != work->url)
             snprintf(work->url, sizeof(work->url), "%s", commit_url);
         uint64_t parse_before = engine->navigation.performance.parse_us;
@@ -3366,9 +3149,8 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
             engine->config.device.navigation_viewport_width,
             engine->fonts_ready ? &engine->fonts : NULL, NULL,
             work->record_history);
-        if (committed && youtube_lite_commit_channel(&engine->session, &document.youtube_channel))
-            browser_engine_clear_youtube_work(engine);
-        browser_engine_youtube_on_commit(engine, committed);
+        if (committed) provider_commit_selection(engine, &document);
+        provider_on_commit(engine, committed);
         uint64_t commit_finished_us = acquired
             ? tilefinch_platform_monotonic_time_us() : 0;
         if (acquired) {
@@ -3457,12 +3239,10 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
                 browser_engine_handoff_chain(&work->handoff_chain);
             navigation_load_destroy(work->load);
             work->load = NULL;
-            SiteAdapterPreferences preferences = {
-                .youtube_compact_results = engine->youtube.compact_results,
-                .youtube_hide_channel_banners = !engine->youtube.channel_banners
-            };
+            SiteAdapterPreferences preferences = {0};
+            provider_preferences(engine, &preferences);
             work->adapter = site_adapter_load_begin(
-                &engine->budget, &engine->session, "GET", work->url,
+                ENGINE_MEMORY(engine), ENGINE_SESSION(engine), "GET", work->url,
                 &preferences, engine->config.maximum_document_bytes,
                 engine->config.navigation_timeout_ms,
                 engine->navigation.last_error,
@@ -3485,8 +3265,10 @@ static BrowserNavigationJobStatus browser_engine_pump_navigation_step(
             return BROWSER_NAVIGATION_JOB_PENDING;
         }
     }
-    return browser_engine_google_fallback(
-        engine, browser_engine_finish_navigation_work(engine, status));
+    BrowserNavigationJobStatus finished = browser_engine_finish_navigation_work(engine, status);
+    if (work->feed_request || (work->offer_preferred_feed && finished == BROWSER_NAVIGATION_JOB_SUCCEEDED))
+        return browser_feed_finish(engine, finished);
+    return browser_engine_google_fallback(engine, finished);
 }
 
 BrowserNavigationJobStatus browser_engine_pump_navigation(
@@ -3496,7 +3278,7 @@ BrowserNavigationJobStatus browser_engine_pump_navigation(
     BrowserEngineNavigationWork *work = &engine->navigation_work;
     if (work->status != BROWSER_NAVIGATION_JOB_PENDING)
         return work->status;
-    work->budget_failures_mark = engine->budget.failure_count;
+    work->budget_failures_mark = ENGINE_MEMORY(engine)->failure_count;
     BrowserNavigationJobStatus status =
         browser_engine_pump_navigation_step(engine, quota);
     if (engine->navigation_work.status == BROWSER_NAVIGATION_JOB_PENDING)
@@ -3504,8 +3286,7 @@ BrowserNavigationJobStatus browser_engine_pump_navigation(
     return status;
 }
 
-void browser_engine_cancel_navigation(BrowserEngine *engine,
-                                      const char *reason)
+static void stop_navigation(BrowserEngine *engine, const char *reason, bool expired)
 {
     if (engine == NULL
         || engine->navigation_work.status
@@ -3520,15 +3301,38 @@ void browser_engine_cancel_navigation(BrowserEngine *engine,
     } else {
         navigation_load_cancel(engine->navigation_work.load, message);
     }
+    if (expired) {
+        engine->navigation_work.failure_code = TILEFINCH_DIAGNOSTIC_TIMEOUT;
+        engine->navigation_work.failure_subsystem = TILEFINCH_SUBSYSTEM_ENGINE;
+    }
     (void) browser_engine_finish_navigation_work(
-        engine, NAVIGATION_LOAD_CANCELLED);
+        engine, expired ? NAVIGATION_LOAD_FAILED : NAVIGATION_LOAD_CANCELLED);
+    budget_free(ENGINE_MEMORY(engine), engine->feed_pending);
+    engine->feed_pending = NULL;
+}
+
+void browser_engine_cancel_navigation(BrowserEngine *engine, const char *reason)
+{
+    stop_navigation(engine, reason, false);
+}
+
+BrowserNavigationJobStatus browser_turn_supervise(BrowserEngine *engine,
+    BrowserNavigationJobStatus status, BrowserWatchdog *watchdog,
+    uint64_t now_us, size_t progress_units)
+{
+    if (status != BROWSER_NAVIGATION_JOB_PENDING
+        || !browser_watchdog_expired(watchdog, now_us, progress_units)) return status;
+    /* The load is cancelled mechanically, but only a user cancellation
+       should suppress the failure and retry UI. Preserve a late commit. */
+    stop_navigation(engine, "navigation watchdog expired", true);
+    return engine ? browser_engine_navigation_status(engine) : BROWSER_NAVIGATION_JOB_IDLE;
 }
 
 size_t browser_engine_cancel_network_work(
     BrowserEngine *engine, const char *reason)
 {
     if (engine == NULL) return 0;
-    size_t cancelled = browser_engine_youtube_cancel(engine);
+    size_t cancelled = provider_cancel(engine);
     return cancelled + navigation_cancel_network_work(&engine->navigation, reason);
 }
 
@@ -3540,7 +3344,7 @@ size_t browser_engine_hold_page_network(
     if (engine->page_network_held && engine->held_page_domain == domain)
         return 0;
     browser_engine_release_page_network(engine);
-    size_t stopped = browser_engine_youtube_cancel(engine)
+    size_t stopped = provider_cancel(engine)
         + navigation_hold_network_work(&engine->navigation, reason);
     /* Retained so the release reaches this domain even after the page
        that owned it is gone. */
@@ -3637,7 +3441,7 @@ BrowserMediaRoomStep browser_engine_make_media_room(
     if (engine == NULL || stage == NULL
         || engine->state != BROWSER_ENGINE_ACTIVE)
         return BROWSER_MEDIA_ROOM_NONE;
-    Budget *budget = &engine->budget;
+    Budget *budget = ENGINE_MEMORY(engine);
     for (;;) {
         if (needed_bytes != 0 && budget_remaining(budget) >= needed_bytes)
             return BROWSER_MEDIA_ROOM_NONE;
@@ -3832,7 +3636,7 @@ static bool browser_engine_run_load(BrowserEngine *engine,
        transport descriptor ahead of the authoritative replacement. A
        failed candidate can still restore the incumbent pixels and document;
        only unfinished network embellishment is superseded. */
-    (void) browser_engine_youtube_cancel(engine);
+    (void) provider_cancel(engine);
     (void) navigation_cancel_network_work(
         &engine->navigation, "superseded by a new navigation");
     navigation_retire_large_incumbent_realm(&engine->navigation);
@@ -3843,7 +3647,7 @@ static bool browser_engine_run_load(BrowserEngine *engine,
         TILEFINCH_SUBSYSTEM_ENGINE, TILEFINCH_DIAGNOSTIC_LIFECYCLE,
         "navigation-start", "candidate load started",
         engine->navigation.loads_started + 1, 0);
-    size_t budget_failures_at_start = engine->budget.failure_count;
+    size_t budget_failures_at_start = ENGINE_MEMORY(engine)->failure_count;
     engine->last_navigation_failure_code = TILEFINCH_DIAGNOSTIC_OK;
     DocumentBacking previous = engine->backing;
     bool previous_valid = document_backing_valid(&previous);
@@ -3882,7 +3686,7 @@ static bool browser_engine_run_load(BrowserEngine *engine,
             : (engine->last_error[0] != '\0'
                ? engine->last_error : "navigation failed");
         engine->last_navigation_failure_code = browser_engine_failure_code(
-            engine, engine->budget.failure_count - budget_failures_at_start,
+            engine, ENGINE_MEMORY(engine)->failure_count - budget_failures_at_start,
             failure_code);
         return set_error_code(engine, subsystem,
                               engine->last_navigation_failure_code,
@@ -4031,21 +3835,20 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
                                        uint64_t generation, void *opaque)
 {
     BrowserEngineUrlLoad *load = opaque;
-    browser_engine_youtube_on_navigation_begin(engine, load->url, false);
+    provider_on_navigation_begin(engine, load->url, false);
 #ifndef __PSP__
     if (site_adapter_handles_navigation("GET", load->url)) {
         SiteAdapterDocument document = {0};
         char error[256] = {0};
         SiteAdapterPreferences preferences = {
-            .youtube_compact_results = engine->youtube.compact_results,
-            .youtube_hide_channel_banners = !engine->youtube.channel_banners,
             .navigation_initiator = engine->navigation.page.loaded
                 ? engine->navigation.page.document_url : NULL,
             .navigation_user_activated = load->adapter_user_activated
         };
+        provider_preferences(engine, &preferences);
         uint64_t started_ns = tilefinch_platform_monotonic_time_ns();
         bool acquired = site_adapter_load_sync(
-                &engine->budget, &engine->session, "GET", load->url,
+                ENGINE_MEMORY(engine), ENGINE_SESSION(engine), "GET", load->url,
                 &preferences,
                 engine->config.maximum_document_bytes,
                 engine->config.navigation_timeout_ms,
@@ -4076,15 +3879,13 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
                  document.adapter);
         bool committed = navigation_commit_static_html(
             &engine->navigation, generation,
-            document.youtube_channel.login != 0 ? "https://www.youtube.com/"
-                : browser_engine_youtube_commit_url(load->url),
+            provider_commit_destination(&document, load->url),
             document.html, document.html_length,
             engine->config.device.navigation_viewport_width,
             engine->fonts_ready ? &engine->fonts : NULL, NULL,
             load->record_history);
-        if (committed && youtube_lite_commit_channel(&engine->session, &document.youtube_channel))
-            browser_engine_clear_youtube_work(engine);
-        browser_engine_youtube_on_commit(engine, committed);
+        if (committed) provider_commit_selection(engine, &document);
+        provider_on_commit(engine, committed);
         site_adapter_document_destroy(&document);
         return committed;
     }
@@ -4158,7 +3959,7 @@ static bool browser_engine_load_url_with_options(
     if (engine != NULL) navigation_note_user_input(&engine->navigation);
     if (engine != NULL && !record_history && engine->navigation.page.loaded
         && !engine->navigation_work.history_move)
-        browser_session_site_adapter_document_cache_clear(&engine->session);
+        browser_session_site_adapter_document_cache_clear(ENGINE_SESSION(engine));
     if (record_history && capture_view && engine != NULL && engine->navigation.page.loaded) {
         (void) browser_engine_capture_page_view(engine);
     }
@@ -4228,27 +4029,43 @@ bool browser_engine_load_url_with_limits(
         engine, url, maximum_bytes, timeout_ms, record_history, true);
 }
 
+static bool browser_engine_finish_feed_job(BrowserEngine *engine)
+{
+    /* Synchronous callers still use the same cancellable transaction. */
+    for (unsigned i = 0; i < 65536 && browser_engine_navigation_pending(engine); i++)
+        browser_engine_pump_navigation(engine, NULL);
+    if (browser_engine_navigation_pending(engine))
+        browser_engine_cancel_navigation(engine, "feed navigation did not settle");
+    return browser_engine_navigation_status(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED;
+}
+
 bool browser_engine_history_move(BrowserEngine *engine, bool forward)
 {
+    if (browser_engine_navigation_pending(engine)) return false;
     browser_engine_embed_hop_navigation(engine, NULL);
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready) return set_error_code(
             engine, TILEFINCH_SUBSYSTEM_ENGINE,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "history-move",
             "browser engine is not active");
+    const NavigationSession *nav = &engine->navigation;
+    size_t index = forward ? nav->history_index + 1 : nav->history_index - 1;
+    if (index < nav->history_count && nav->history[index].feed_view)
+        return browser_engine_begin_navigation_history(engine, forward,
+            engine->config.maximum_document_bytes, engine->config.navigation_timeout_ms)
+            && browser_engine_finish_feed_job(engine);
     browser_engine_cancel_idle_work(engine);
     BrowserHistoryRestore restore;
-    if (!browser_engine_prepare_history(engine, forward, &restore)) {
+    if (!browser_engine_prepare_history(engine, forward ? 1 : -1, &restore)) {
+        if (restore.draft_refused) return navigation_draft_retained(engine);
         return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
-            TILEFINCH_DIAGNOSTIC_INVALID_INPUT,
-            "history-move", restore.draft_refused ? BROWSER_DRAFT_RETAINED_ERROR
-                                                  : "no history entry is available");
+            TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "history-move", "no history entry is available");
     }
     size_t previous_index = restore.previous_index;
     const char *url = restore.url;
     if (restore.same_document) {
         BrowserHistoryRestoreStatus result =
-            browser_engine_restore_history_document(engine, forward, &restore);
+            browser_engine_restore_history_document(engine, forward ? 1 : -1, &restore);
         if (result == HISTORY_RESTORE_SETTLE_FAILED) {
             return set_error_code(engine, TILEFINCH_SUBSYSTEM_RENDER,
                 TILEFINCH_DIAGNOSTIC_RENDER_FAILED, "history-event-settle",
@@ -4274,56 +4091,107 @@ bool browser_engine_history_move(BrowserEngine *engine, bool forward)
     work->restore.control_count = 0u;
     if (!loaded) {
         if (engine->navigation.history_index != previous_index) {
-            browser_engine_rollback_same_document_cursor(engine, forward);
+            browser_engine_rollback_same_document_cursor(engine, forward ? 1 : -1);
         }
         return false;
     }
     return restored;
 }
 
-bool browser_engine_history_step(
-    BrowserEngine *engine, bool forward, BrowserHistoryEntryText *text,
-    int *scroll_y)
+static bool history_step(BrowserEngine *engine, int delta,
+                         BrowserHistoryEntryText *text, int *scroll_y, bool *declined)
 {
-    if (engine == NULL || !engine->navigation_ready) return false;
-    const NavigationSession *navigation = &engine->navigation;
-    size_t index = navigation->history_index;
-    if (!navigation_neighbor_url(navigation, forward)) return false;
-    bool compact = forward ? index + 1 == navigation->history_count : index == 0;
-    /* Native/local history routes use this cursor-only path instead of
-       begin_navigation_history. Protect the same draft before moving it. */
-    if (!browser_engine_capture_page_view(engine)
-        && !compact && !navigation_entry_is_same_document(navigation,
-            &navigation->history[forward ? index + 1 : index - 1])
-        && !tilefinch_platform_confirm_draft_loss())
-        return false;
-    /* An idle step must never run against the moved cursor before the
-       frontend has shown the page it names. */
-    browser_engine_cancel_idle_work(engine);
-    const NavigationEntry *moved = NULL;
-    if (!(forward ? navigation_forward(&engine->navigation, &moved)
-                  : navigation_back(&engine->navigation, &moved)))
-        return false;
+    if (!engine || engine->state != BROWSER_ENGINE_ACTIVE || !engine->navigation_ready
+        || browser_engine_navigation_pending(engine)) return false;
+    const NavigationEntry *moved = take_history_target(engine, delta, declined);
+    if (!moved) return false;
     if (text != NULL) {
         const char *title = moved->title ? moved->title : "";
         if (strlen(moved->url) >= sizeof(text->url) || strlen(title) >= sizeof(text->title)) {
-            browser_engine_rollback_same_document_cursor(engine, forward);
+            browser_engine_rollback_same_document_cursor(engine, delta);
             return false;
         }
         strcpy(text->url, moved->url);
         strcpy(text->title, title);
     }
-    if (scroll_y != NULL) *scroll_y = moved == NULL ? 0 : moved->scroll_y;
+    if (scroll_y != NULL) *scroll_y = moved->scroll_y;
     return true;
+}
+
+bool browser_engine_history_step(
+    BrowserEngine *engine, bool forward, BrowserHistoryEntryText *text, int *scroll_y)
+{
+    return history_step(engine, forward ? 1 : -1, text, scroll_y, NULL);
 }
 
 bool browser_engine_history_step_rollback(BrowserEngine *engine, bool forward)
 {
-    if (engine == NULL || !engine->navigation_ready) return false;
+    if (engine == NULL || !engine->navigation_ready
+        || browser_engine_navigation_pending(engine)) return false;
     browser_engine_cancel_idle_work(engine);
     const NavigationEntry *ignored = NULL;
     return forward ? navigation_back(&engine->navigation, &ignored)
                    : navigation_forward(&engine->navigation, &ignored);
+}
+
+BrowserHistoryOutcome browser_engine_open_local_history(
+    BrowserEngine *engine, bool forward, const char *expected_url,
+    bool restore_scroll, BrowserHistoryOpen open, void *context)
+{
+    return browser_engine_open_local_by(engine, forward ? 1 : -1, expected_url,
+                                         restore_scroll, open, context);
+}
+
+BrowserHistoryOutcome browser_engine_open_local_by(
+    BrowserEngine *engine, int delta, const char *expected_url,
+    bool restore_scroll, BrowserHistoryOpen open, void *context)
+{
+    const char *target = engine && engine->navigation_ready
+        ? history_destination(&engine->navigation, delta) : NULL;
+    if (!target || !expected_url || !open || strcmp(target, expected_url))
+        return BROWSER_HISTORY_UNAVAILABLE;
+    int scroll = 0;
+    bool declined = false;
+    if (!history_step(engine, delta, NULL, &scroll, &declined))
+        return declined ? BROWSER_HISTORY_DECLINED : BROWSER_HISTORY_UNAVAILABLE;
+    const NavigationEntry *entry = navigation_current(&engine->navigation);
+    /* Do not lend the opener a title it could invalidate by publishing. */
+    char title[NAVIGATION_TITLE_LIMIT];
+    const char *source = entry && entry->title ? entry->title : "";
+    if (entry && !strcmp(entry->url, expected_url) && strlen(source) < sizeof(title)) {
+        strcpy(title, source);
+        if (open(engine, expected_url, title, context)) {
+            if (restore_scroll) (void) browser_engine_history_restore_scroll(engine, scroll);
+            return BROWSER_HISTORY_OPENED;
+        }
+    }
+    browser_engine_rollback_same_document_cursor(engine, delta);
+    return BROWSER_HISTORY_OPEN_FAILED;
+}
+
+typedef struct { const char *html; size_t length; } HistoryHtml;
+
+static bool reopen_html(BrowserEngine *engine, const char *url,
+                        const char *title, void *context)
+{
+    (void) title;
+    const HistoryHtml *source = context;
+    return browser_engine_commit_history_html(engine, url, source->html, source->length);
+}
+
+BrowserHistoryOutcome browser_engine_open_history_html(
+    BrowserEngine *engine, bool forward, const char *expected_url,
+    const char *html, size_t length)
+{
+    return browser_engine_open_history_html_by(engine, forward ? 1 : -1, expected_url, html, length);
+}
+
+BrowserHistoryOutcome browser_engine_open_history_html_by(
+    BrowserEngine *engine, int delta, const char *expected_url,
+    const char *html, size_t length)
+{
+    HistoryHtml source = {html, length};
+    return browser_engine_open_local_by(engine, delta, expected_url, false, reopen_html, &source);
 }
 
 bool browser_engine_history_restore_scroll(
@@ -4363,7 +4231,7 @@ static bool browser_engine_capture_controls(BrowserEngine *engine, bool user_dep
     return engine != NULL && engine->navigation_ready
         && !browser_engine_navigation_pending(engine)
         && (!engine->navigation.page.loaded || browser_engine_capture_page_view(engine)
-            || (user_departure && tilefinch_platform_confirm_draft_loss()));
+            || (user_departure && departure_confirmed(engine)));
 }
 
 bool browser_engine_capture_history_controls(BrowserEngine *engine)
@@ -4380,7 +4248,7 @@ bool browser_engine_set_tab_restore(BrowserEngine *engine,
                                     const NavigationHistoryRecord *record)
 {
     if (engine == NULL) return false;
-    budget_free(&engine->budget, engine->tab_restore);
+    budget_free(ENGINE_MEMORY(engine), engine->tab_restore);
     engine->tab_restore = NULL;
     /* Basic controls belong to the projected tree, which does not exist in
        the raw replacement candidate. Apply them only after selecting Basic. */
@@ -4391,7 +4259,7 @@ bool browser_engine_set_tab_restore(BrowserEngine *engine,
     size_t length = strnlen(owner, NAVIGATION_URL_LIMIT);
     if (length == NAVIGATION_URL_LIMIT) return false;
     size_t controls = record->control_count * sizeof(*record->controls);
-    BrowserTabRestore *tab = budget_malloc_category(&engine->budget,
+    BrowserTabRestore *tab = budget_malloc_category(ENGINE_MEMORY(engine),
         BUDGET_CATEGORY_SESSION, sizeof(*tab) + controls + length + 1u);
     if (tab == NULL) return false;
     tab->count = record->control_count;
@@ -4475,7 +4343,7 @@ bool browser_engine_restore_view_with_identity(
     return true;
 }
 
-static bool browser_engine_input_ready(const BrowserEngine *engine)
+bool browser_engine_input_ready(const BrowserEngine *engine)
 {
     return engine != NULL && engine->state == BROWSER_ENGINE_ACTIVE
         && engine->navigation_ready && engine->navigation.page.loaded
@@ -4548,14 +4416,14 @@ static bool browser_engine_finish_input_with_focus(BrowserEngine *engine,
                != engine->navigation.incremental_relayouts
         && !browser_engine_apply_layout_damage(engine)) return false;
     if (!browser_engine_apply_focus_paint(engine)) return false;
-    if (browser_engine_youtube_result_focused(engine))
-        browser_engine_youtube_browsing(engine, user_focus);
+    if (provider_result_focused(engine))
+        provider_browsing(engine, user_focus);
     browser_engine_store_current_focus(engine);
     clear_error(engine);
     return true;
 }
 
-static bool browser_engine_finish_input(BrowserEngine *engine, bool succeeded)
+bool browser_engine_finish_input(BrowserEngine *engine, bool succeeded)
 {
     return browser_engine_finish_input_with_focus(engine, succeeded, false);
 }
@@ -4568,7 +4436,7 @@ static bool browser_engine_finish_focus_input(BrowserEngine *engine, bool succee
 bool browser_engine_focus_move(BrowserEngine *engine, bool forward)
 {
     if (!browser_engine_input_ready(engine)) return false;
-    if (forward) browser_engine_youtube_browsing(engine, false);
+    if (forward) provider_browsing(engine, false);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_for_focus_move(
             engine, true, forward, CONTROLLER_FOCUS_DOWN)) return false;
@@ -4587,7 +4455,7 @@ bool browser_engine_focus_direction(BrowserEngine *engine,
                                     ControllerFocusDirection direction)
 {
     if (!browser_engine_input_ready(engine)) return false;
-    if (direction == CONTROLLER_FOCUS_DOWN) browser_engine_youtube_browsing(engine, false);
+    if (direction == CONTROLLER_FOCUS_DOWN) provider_browsing(engine, false);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_for_focus_move(
             engine, false, false, direction)) return false;
@@ -4625,7 +4493,7 @@ bool browser_engine_pointer_event(BrowserEngine *engine,
     if (page_changed != NULL) *page_changed = false;
     if (!browser_engine_input_ready(engine)) return false;
     if (phase == CONTROLLER_POINTER_MOVE && y > engine->controller.pointer_y)
-        browser_engine_youtube_browsing(engine, false);
+        provider_browsing(engine, false);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     size_t relayouts = engine->navigation.incremental_relayouts;
@@ -4640,7 +4508,7 @@ bool browser_engine_pointer_event(BrowserEngine *engine,
     const NavigationEntry *after_entry =
         navigation_current(&engine->navigation);
     bool scrolled = after_entry != NULL && after_entry->scroll_y != scroll_y;
-    if (scrolled) browser_engine_youtube_browsing(engine, true);
+    if (scrolled) provider_browsing(engine, true);
     if (page_changed != NULL) {
         *page_changed =
             relayouts != engine->navigation.incremental_relayouts || scrolled;
@@ -4666,17 +4534,17 @@ bool browser_engine_focus_node(BrowserEngine *engine, lxb_dom_node_t *node)
         engine, controller_focus_node(&engine->controller, node));
 }
 
-static void browser_engine_youtube_scroll_input(BrowserEngine *engine, int direction)
+static void provider_scroll_input(BrowserEngine *engine, int direction)
 {
     const NavigationEntry *entry = navigation_current(&engine->navigation);
     if (direction > 0 || (direction < 0 && entry != NULL && entry->scroll_y > 0))
-        browser_engine_youtube_browsing(engine, true);
+        provider_browsing(engine, true);
 }
 
 bool browser_engine_scroll_by(BrowserEngine *engine, int delta_y)
 {
     if (!browser_engine_input_ready(engine)) return false;
-    browser_engine_youtube_scroll_input(engine, delta_y);
+    provider_scroll_input(engine, delta_y);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     return browser_engine_finish_input(
@@ -4711,7 +4579,7 @@ bool browser_engine_scroll_step(BrowserEngine *engine, int direction,
                                 unsigned held_frames)
 {
     if (!browser_engine_input_ready(engine)) return false;
-    browser_engine_youtube_scroll_input(engine, direction);
+    provider_scroll_input(engine, direction);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     return browser_engine_finish_input(
@@ -4723,7 +4591,7 @@ bool browser_engine_scroll_step(BrowserEngine *engine, int direction,
 bool browser_engine_scroll_page(BrowserEngine *engine, int direction)
 {
     if (!browser_engine_input_ready(engine)) return false;
-    browser_engine_youtube_scroll_input(engine, direction);
+    provider_scroll_input(engine, direction);
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     return browser_engine_finish_input(
@@ -4915,6 +4783,21 @@ bool browser_engine_keyboard_done_submits(const BrowserEngine *engine)
         && controller_keyboard_done_submits(&engine->controller);
 }
 
+#ifndef __PSP__
+bool browser_engine_edit_text(BrowserEngine *engine, const char *value, size_t length,
+                              const char *data, size_t bytes, bool composition)
+{
+    if (!browser_engine_input_ready(engine)) return false;
+    browser_engine_cancel_idle_work(engine);
+    if (!browser_engine_settle_bounded_layout(engine)) return false;
+    (void)navigation_cancel_refresh(&engine->navigation);
+    provider_note_text_edit(engine);
+    bool edited = controller_edit_text(&engine->controller, value, length, data, bytes, composition);
+    if (edited) provider_search_edited(engine);
+    return browser_engine_finish_input(engine, edited);
+}
+#endif
+
 bool browser_engine_replace_text(BrowserEngine *engine, const char *utf8,
                                  size_t length)
 {
@@ -4924,9 +4807,9 @@ bool browser_engine_replace_text(BrowserEngine *engine, const char *utf8,
     /* Editing a field takes control of the page: a pending refresh would
        discard what was typed. */
     (void) navigation_cancel_refresh(&engine->navigation);
-    browser_engine_youtube_note_text_edit(engine);
+    provider_note_text_edit(engine);
     bool edited = controller_replace_text(&engine->controller, utf8, length);
-    if (edited) browser_engine_youtube_search_edited(engine);
+    if (edited) provider_search_edited(engine);
     return browser_engine_finish_input(engine, edited);
 }
 
@@ -4937,9 +4820,9 @@ bool browser_engine_insert_text(BrowserEngine *engine, const char *utf8,
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     (void) navigation_cancel_refresh(&engine->navigation);
-    browser_engine_youtube_note_text_edit(engine);
+    provider_note_text_edit(engine);
     bool edited = controller_insert_text(&engine->controller, utf8, length);
-    if (edited) browser_engine_youtube_search_edited(engine);
+    if (edited) provider_search_edited(engine);
     return browser_engine_finish_input(engine, edited);
 }
 
@@ -4950,20 +4833,10 @@ bool browser_engine_backspace(BrowserEngine *engine)
     if (!browser_engine_settle_bounded_layout(engine)) return false;
     (void) navigation_cancel_refresh(&engine->navigation);
     bool edited = controller_backspace(&engine->controller);
-    if (edited) browser_engine_youtube_search_edited(engine);
+    if (edited) provider_search_edited(engine);
     return browser_engine_finish_input(engine, edited);
 }
 
-static const char *browser_engine_youtube_watch_play_entry(
-    const BrowserEngine *engine, lxb_dom_node_t *node)
-{
-    /* Only the watch hero inherits a history entry's time. Chapters and
-       other media links use their own authored destinations. */
-    static const lxb_char_t marker[] = "data-tilefinch-youtube-watch-play";
-    return engine->navigation.page.runtime == NULL
-        && browser_engine_attribute_owner(node, marker, sizeof(marker) - 1u) != NULL
-        ? navigation_active_document_url(&engine->navigation) : NULL;
-}
 
 bool browser_engine_activate(BrowserEngine *engine,
                              ControllerAction *action)
@@ -4992,23 +4865,23 @@ bool browser_engine_activate(BrowserEngine *engine,
        Otherwise the next idle turn can return to the search field while a
        provider edit is still being confirmed, moving both focus and scroll. */
     if (activated) engine->autofocus_pending = false;
-    browser_engine_youtube_note_activation(engine, action);
-    bool youtube_finished = false;
-    if (browser_engine_youtube_activate(engine, action, activated,
-                                        &youtube_finished))
-        return youtube_finished;
+    provider_note_activation(engine, action);
+    bool provider_finished = false;
+    if (provider_activate(engine, action, activated,
+                                        &provider_finished))
+        return provider_finished;
     if (activated && action->type == CONTROLLER_ACTION_NAVIGATE
         && action->prefer_native_media) {
-        const char *entry = browser_engine_youtube_watch_play_entry(
+        const char *entry = provider_play_entry(
             engine, controller_focused_node(&engine->controller));
         if (entry != NULL)
-            (void) youtube_lite_watch_playback_url(
+            (void) provider_playback_url(
                 entry, action->url, sizeof(action->url));
     }
     if (activated && action->type == CONTROLLER_ACTION_NAVIGATE
         && navigation_url_is_same_document(
                &engine->navigation, action->url)
-        && !(action->prefer_native_media && youtube_watch_url_supported(action->url))) {
+        && !(action->prefer_native_media && provider_media_supported(action->url))) {
         /* Except for explicit native Play, fragment activation is a local
            HTML default action. Resolve it
            before returning to chrome so the PSP never associates Wi-Fi,
@@ -5079,65 +4952,6 @@ bool browser_engine_restore_autofocus(BrowserEngine *engine)
         engine, browser_engine_apply_autofocus(engine));
 }
 
-static bool copy_result_label(lxb_dom_node_t *span, const char *class_name,
-                              char *out, size_t capacity)
-{
-    size_t n = 0;
-    const char *css = document_attribute(span, "class", &n);
-    if (!css || n != strlen(class_name) || memcmp(css, class_name, n)) return false;
-    const char *text = document_text_data(span->first_child, &n);
-    if (!text || !n) return false;
-    n = tilefinch_utf8_complete_prefix(text, n < capacity ? n : capacity - 1);
-    for (size_t i = 0; i < n; i++)
-        out[i] = (unsigned char)text[i] < 32u ? ' ' : text[i];
-    out[n] = 0;
-    return n != 0;
-}
-
-static lxb_dom_node_t *youtube_selected_details(BrowserEngine *engine, const char *url)
-{
-    if (!url || !browser_engine_input_ready(engine)
-        || youtube_lite_route(engine->navigation.page.document_url) != YOUTUBE_LITE_ROUTE_SEARCH
-        || youtube_lite_route(url) != YOUTUBE_LITE_ROUTE_WATCH) return NULL;
-    lxb_dom_node_t *link = controller_focused_node(&engine->controller);
-    size_t n = 0;
-    const char *role = document_attribute(link, "class", &n);
-    if (!role || n != 7u || memcmp(role, "details", 7u)) return NULL;
-    const char *href = document_attribute(link, "href", &n);
-    return href && n == strlen(url) && !memcmp(href, url, n) ? link : NULL;
-}
-
-bool browser_engine_youtube_preview_play(BrowserEngine *engine, ControllerAction *out)
-{
-    const char *url = browser_engine_pending_navigation_url(engine);
-    if (!out || !youtube_selected_details(engine, url) || !youtube_watch_url_supported(url)
-        || strlen(url) >= sizeof(out->url)) return false;
-    memset(out, 0, sizeof(*out));
-    out->type = CONTROLLER_ACTION_NAVIGATE;
-    out->navigation_source = CONTROLLER_NAVIGATION_USER;
-    out->prefer_native_media = true;
-    strcpy(out->method, "GET");
-    strcpy(out->url, url);
-    return true;
-}
-
-bool browser_engine_youtube_details_summary(BrowserEngine *engine,
-    const ControllerAction *action, char *title, size_t title_capacity,
-    char *channel, size_t channel_capacity)
-{
-    if (!title || !channel || !title_capacity || !channel_capacity) return false;
-    title[0] = channel[0] = 0;
-    if (!browser_engine_input_ready(engine) || !action || browser_engine_navigation_pending(engine)
-        || action->type != CONTROLLER_ACTION_NAVIGATE || action->prefer_native_media
-        || action->navigation_source != CONTROLLER_NAVIGATION_USER) return false;
-    lxb_dom_node_t *link = youtube_selected_details(engine, action->url);
-    if (!link) return false;
-    lxb_dom_node_t *info = link->prev ? link->prev->last_child : NULL;
-    lxb_dom_node_t *heading = info ? info->first_child : NULL;
-    if (!copy_result_label(heading, "title", title, title_capacity)) return false;
-    (void)copy_result_label(heading->next, "meta channel", channel, channel_capacity);
-    return true;
-}
 
 bool browser_engine_focused_provider_media_url(
     const BrowserEngine *engine, char *url, size_t capacity)
@@ -5159,9 +4973,9 @@ bool browser_engine_focused_provider_media_url(
             sizeof(provider_media_attribute) - 1u) == NULL) {
         return false;
     }
-    const char *entry = browser_engine_youtube_watch_play_entry(engine, node);
+    const char *entry = provider_play_entry(engine, node);
     if (entry != NULL)
-        return youtube_lite_watch_playback_url(entry, url, capacity);
+        return provider_playback_url(entry, url, capacity);
     const char *current_url =
         navigation_active_document_url(&engine->navigation);
     if (current_url != NULL
@@ -5229,6 +5043,22 @@ bool browser_engine_prepare_focused_provider_media_thumbnail(
        video resolution forever for pixels the image pipeline has already
        classified as terminal. */
     return true;
+}
+
+long browser_engine_file_target(const BrowserEngine *engine)
+{
+    return browser_engine_input_ready(engine) ? controller_file_target(&engine->controller) : 0;
+}
+
+bool browser_engine_selected_file(BrowserEngine *engine, long handle,
+    const char *name, const char *mime, const void *data, size_t length)
+{
+    if (!handle || browser_engine_file_target(engine) != handle) return false;
+    NavigationPage *page = &engine->navigation.page;
+    if (!script_runtime_node_handle_resolve_connected(page->runtime, handle)) return false;
+    bool sent = script_runtime_selected_file(page->runtime, handle, name, mime, data,
+                                             length, &page->script_result);
+    return browser_engine_finish_input(engine, sent);
 }
 
 bool browser_engine_consume_media_request(
@@ -5407,6 +5237,9 @@ bool browser_engine_execute_action(BrowserEngine *engine,
         clear_error(engine);
         return true;
     }
+    if (action->feed_more)
+        return browser_engine_begin_navigation_action(engine, action, maximum_bytes, timeout_ms)
+            && browser_engine_finish_feed_job(engine);
     browser_engine_embed_hop_navigation(engine, action);
     const char *method = action->type == CONTROLLER_ACTION_FORM_SUBMIT
         ? action->method : "GET";
@@ -5424,8 +5257,7 @@ bool browser_engine_execute_action(BrowserEngine *engine,
         && action->navigation_source == CONTROLLER_NAVIGATION_USER
         && !tilefinch_platform_confirm_draft_loss()) {
         browser_engine_embed_hop_departure(engine, false);
-        return set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
-            TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "navigation-draft", BROWSER_DRAFT_RETAINED_ERROR);
+        return navigation_draft_retained(engine);
     }
     browser_engine_embed_hop_departure(engine, true);
     if (strcasecmp(method, "GET") == 0
@@ -5437,12 +5269,12 @@ bool browser_engine_execute_action(BrowserEngine *engine,
     size_t loads_before = engine->navigation.loads_committed;
     /* The synchronous counterpart of a navigation job's begin and finish:
        the sign-in trail and Google's refusal are noted the same way. */
-    browser_engine_youtube_note_request(
+    provider_note_request(
         engine, action->url, method,
         action->body_length == 0 ? NULL : controller_action_body(action),
         action->body_length);
     /* A chain that lands on a site adapter's address (a sign-in that ends
-       on YouTube) is dropped at that response's headers and its native
+       on a provider site) is dropped at that response's headers and its native
        page opened instead, as a navigation job does
        (browser_engine_pump_navigation). The dropped load is not a failed
        one: its chain keeps what it counted, without the failure the
@@ -5463,13 +5295,13 @@ bool browser_engine_execute_action(BrowserEngine *engine,
         browser_engine_note_adapter_navigation(engine, action);
         bool opened = browser_engine_load_url_with_limits(
             engine, handoff, maximum_bytes, timeout_ms, true);
-        browser_engine_youtube_note_landing(
+        provider_note_landing(
             engine, opened ? BROWSER_NAVIGATION_JOB_SUCCEEDED
                            : BROWSER_NAVIGATION_JOB_FAILED,
             &chain, http_status);
         return opened;
     }
-    browser_engine_youtube_note_landing(
+    provider_note_landing(
         engine, executed ? BROWSER_NAVIGATION_JOB_SUCCEEDED
                          : BROWSER_NAVIGATION_JOB_FAILED, NULL, 0);
     if (!executed) {
@@ -5724,8 +5556,48 @@ BrowserRenderJobStatus browser_engine_render_frame_bounded_cancelable(
 
 void browser_engine_cancel_render_job(BrowserEngine *engine)
 {
-    if (engine == NULL || !engine->render_ready) return;
-    tile_cache_cancel_frame_work(&engine->render);
+    if (!engine) return;
+    engine->paint_requested = false;
+    if (engine->render_ready) tile_cache_cancel_frame_work(&engine->render);
+}
+
+bool browser_engine_page_paint_pending(const BrowserEngine *engine)
+{
+    return engine && engine->paint_requested;
+}
+
+BrowserPaintState browser_engine_schedule_page_paint(
+    BrowserEngine *engine, bool visible, bool changed)
+{
+    if (!visible || !engine || engine->state != BROWSER_ENGINE_ACTIVE
+        || !engine->render_ready || !engine->navigation.page.loaded) {
+        if (browser_engine_page_paint_pending(engine))
+            browser_engine_cancel_render_job(engine);
+        return BROWSER_PAINT_UNAVAILABLE;
+    }
+    if (changed) {
+        engine->paint_requested = true;
+        browser_engine_cancel_idle_work(engine);
+    }
+    if (browser_engine_navigation_pending(engine)) return BROWSER_PAINT_SUSPENDED;
+    return engine->paint_requested ? BROWSER_PAINT_RUNNABLE : BROWSER_PAINT_CLEAN;
+}
+
+BrowserRenderJobStatus browser_engine_paint_scheduled_page(
+    BrowserEngine *engine, uint64_t budget_us, size_t maximum_units,
+    const TilefinchCancellation *cancellation)
+{
+    BrowserPaintState state = browser_engine_schedule_page_paint(engine, true, false);
+    if (state == BROWSER_PAINT_SUSPENDED && engine->paint_requested)
+        return BROWSER_RENDER_JOB_PENDING;
+    if (state != BROWSER_PAINT_RUNNABLE) return BROWSER_RENDER_JOB_CANCELLED;
+    BrowserRenderJobStatus status = browser_engine_render_frame_bounded_cancelable(
+        engine, budget_us, maximum_units, cancellation);
+    if (status == BROWSER_RENDER_JOB_FAILED || status == BROWSER_RENDER_JOB_CANCELLED)
+        browser_engine_cancel_render_job(engine);
+    else if (status == BROWSER_RENDER_JOB_COMPLETE)
+        engine->paint_requested = false;
+    return status;
 }
 
 bool browser_engine_render_frame_pending(const BrowserEngine *engine)
@@ -5775,7 +5647,111 @@ bool browser_engine_runnable_state(BrowserEngine *engine,
 }
 #endif
 
-#include "browser_engine/youtube.inc"
+#ifdef TILEFINCH_APP_PROVIDER
+/* The contiguous tail uses the same alignment and lifetime as the fixed
+   owner. No registry, second allocation or detached state on rollback. */
+_Static_assert(_Alignof(BrowserEngine) >= _Alignof(uint64_t), "provider tail alignment");
+void *site_host_state(const BrowserEngine *engine)
+{
+    return engine ? (void *)(engine + 1) : NULL;
+}
+
+/* Provider cleanup can also run before first commit or after the shell
+   has been dropped. The normal public accessors require a ready view. */
+NavigationSession *site_host_page(const BrowserEngine *engine)
+{
+    return &((BrowserEngine *)engine)->navigation;
+}
+
+BrowserController *site_host_controls(const BrowserEngine *engine)
+{
+    return &((BrowserEngine *)engine)->controller;
+}
+
+BrowserSession *site_host_session(const BrowserEngine *engine)
+{
+    return ENGINE_SESSION((BrowserEngine *)engine);
+}
+
+Budget *site_host_budget(const BrowserEngine *engine)
+{
+    return ENGINE_MEMORY((BrowserEngine *)engine);
+}
+
+void site_host_clear_error(BrowserEngine *engine)
+{
+    clear_error(engine);
+}
+
+bool site_host_active(const BrowserEngine *engine)
+{
+    return engine && engine->state == BROWSER_ENGINE_ACTIVE;
+}
+
+bool site_host_navigate(BrowserEngine *engine, const char *url, bool history, bool recovery)
+{
+    return browser_engine_begin_navigation_request(engine, url,
+        "GET", NULL, 0, NULL, engine->config.maximum_document_bytes,
+        engine->config.navigation_timeout_ms, history, recovery, BROWSER_CAPTURE_VIEW);
+}
+
+bool site_host_replace(BrowserEngine *engine, const char *html, size_t length,
+                       bool preserve_focus, void (*bind)(BrowserEngine *))
+{
+    int focus_kind = CONTROLLER_FOCUS_NONE;
+    size_t focus_ordinal = 0;
+    uint64_t focus_identity = 0;
+    bool focus_has_id = false;
+    if (preserve_focus) {
+        focus_kind = engine->controller.focus_kind;
+        focus_ordinal = browser_engine_focus_ordinal(engine);
+        focus_identity = browser_engine_focus_identity(&engine->navigation,
+            focus_kind, engine->controller.focus_index);
+        size_t id_length = 0;
+        focus_has_id = document_attribute(controller_focused_node(&engine->controller),
+            "id", &id_length) != NULL && id_length != 0;
+    }
+    const NavigationEntry *entry = navigation_current(&engine->navigation);
+    int scroll = preserve_focus && entry != NULL ? entry->scroll_y : 0;
+    DocumentBacking previous = engine->backing;
+    char url[NAVIGATION_URL_LIMIT];
+    snprintf(url, sizeof(url), "%s", engine->navigation.page.document_url);
+    engine->provider_publishing = true;
+    bool hooked = navigation_set_candidate_commit_hooks(&engine->navigation,
+        browser_engine_prepare_candidate_shell, browser_engine_abort_candidate_shell,
+        browser_engine_commit_candidate_shell, engine);
+    bool committed = hooked && navigation_commit_static_html(&engine->navigation,
+        engine->navigation.generation, url, html, length,
+        engine->config.device.navigation_viewport_width, engine->fonts_ready ? &engine->fonts : NULL,
+        NULL, false);
+    (void) navigation_set_candidate_commit_hooks(&engine->navigation, NULL, NULL, NULL, NULL);
+    engine->provider_publishing = false;
+    if (engine->candidate_shell_prepared || engine->candidate_render.budget != NULL)
+        browser_engine_abort_candidate_shell(engine);
+    if (!committed) {
+        engine->backing = previous;
+        clear_error(engine);
+        return false;
+    }
+    bind(engine);
+    (void) browser_engine_bind_current_full_document(engine);
+    navigation_set_scroll(&engine->navigation, scroll);
+    /* Header controls may disappear; never pick an unrelated link by
+       position. Surviving recommendation cards need no DOM id: their exact
+       destination and occurrence still identify them in the retained body. */
+    lxb_dom_node_t *focus = browser_engine_match_history_focus(engine,
+        focus_kind, focus_ordinal, focus_identity);
+    /* Account becomes a Sign-in link (or the reverse), with the same id. */
+    if (focus == NULL && focus_has_id)
+        focus = browser_engine_match_history_focus(engine,
+            focus_kind == CONTROLLER_FOCUS_LINK ? CONTROLLER_FOCUS_CONTROL : CONTROLLER_FOCUS_LINK,
+            focus_ordinal, focus_identity);
+    if (focus != NULL && controller_restore_focus_node(&engine->controller, focus))
+        (void) browser_engine_finish_input(engine, true);
+    return true;
+}
+
+#endif
 
 /* One idle turn runs these steps in order. A step either lets the turn
    continue or stops it with the turn's return value; the order is
@@ -5786,8 +5762,7 @@ typedef struct {
     bool result;
     bool topics_work;
     size_t relayouts_before;
-    bool font_work;
-    bool font_publication;
+    NavigationResourceWork resource;
     bool video_preview_work;
     bool layout_still_settling;
     bool retarget_work;
@@ -5808,35 +5783,20 @@ static BrowserIdleStepResult browser_idle_stop(BrowserIdleTurn *turn,
     return BROWSER_IDLE_STOP;
 }
 
-static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
-browser_idle_youtube_signin_recovery(BrowserEngine *engine,
-                                     BrowserIdleTurn *turn)
+#ifdef TILEFINCH_APP_PROVIDER
+static BrowserIdleStepResult browser_idle_provider_recover(BrowserEngine *engine, BrowserIdleTurn *turn)
 {
-    BrowserEngineNavigationIntent intent = {0};
-    switch (browser_engine_youtube_idle_recovery(engine, &intent)) {
-    case BROWSER_YOUTUBE_RECOVERY_NONE:
-        return BROWSER_IDLE_CONTINUE;
-    case BROWSER_YOUTUBE_RECOVERY_DECLINED:
-        return browser_idle_stop(turn, false);
-    case BROWSER_YOUTUBE_RECOVERY_NAVIGATE:
-        break;
-    }
-    bool started = browser_engine_begin_navigation_request(engine, intent.url,
-        "GET", NULL, 0, NULL, engine->config.maximum_document_bytes,
-        engine->config.navigation_timeout_ms, intent.record_history,
-        intent.signin_recovery, BROWSER_CAPTURE_VIEW);
-    browser_engine_youtube_recovery_started(engine, started);
-    return browser_idle_stop(turn, started);
+    bool started = false;
+    return provider_recover(engine, &started) ? browser_idle_stop(turn, started) : BROWSER_IDLE_CONTINUE;
 }
 
-static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
-browser_idle_youtube_pumps(BrowserEngine *engine, BrowserIdleTurn *turn)
+static BrowserIdleStepResult browser_idle_provider_pump(BrowserEngine *engine, BrowserIdleTurn *turn)
 {
-    bool *visual_changed = turn->visual_changed;
-    turn->topics_work = browser_engine_youtube_idle_pumps(engine, visual_changed);
-    if (visual_changed != NULL && *visual_changed) return browser_idle_stop(turn, true);
-    return BROWSER_IDLE_CONTINUE;
+    turn->topics_work = provider_pump(engine, turn->visual_changed);
+    return turn->visual_changed && *turn->visual_changed
+        ? browser_idle_stop(turn, true) : BROWSER_IDLE_CONTINUE;
 }
+#endif
 
 static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
 browser_idle_web_font_memory(BrowserEngine *engine, BrowserIdleTurn *turn)
@@ -5985,13 +5945,32 @@ browser_idle_layout_completion(BrowserEngine *engine, BrowserIdleTurn *turn)
 }
 
 static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
-browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
+browser_idle_dispatch_page_resource(BrowserEngine *engine, BrowserIdleTurn *turn)
+{
+    NavigationBackgroundWorkOutcome background_outcome =
+        navigation_dispatch_resource(&engine->navigation, turn->resource);
+    if (!engine->navigation.page.loaded) {
+        /* Some optional continuations report a soft refusal after their
+           required, mutation-driven relayout retired the DOM. A soft outcome
+           must not let the controller/render shell keep its borrowed graph. */
+        return browser_idle_stop(turn, browser_engine_report_retired_update(engine, "background-publication"));
+    }
+    if (background_outcome == NAVIGATION_BACKGROUND_WORK_HARD_FAILURE) {
+        return browser_idle_stop(turn, set_error_code(
+            engine, TILEFINCH_SUBSYSTEM_NETWORK,
+            TILEFINCH_DIAGNOSTIC_NETWORK_FAILED, "background-resources",
+            "background resource continuation failed"));
+    }
+    return BROWSER_IDLE_CONTINUE;
+}
+
+static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
+browser_idle_background_resources(BrowserEngine *engine, BrowserIdleTurn *turn)
 {
     bool *visual_changed = turn->visual_changed;
     /* Optional font and image work share one relayout generation: the
        layout-damage step below compares against it. */
     turn->relayouts_before = engine->navigation.incremental_relayouts;
-    bool font_work = false;
     bool font_publication = false;
     FontSetFaceMask optional = engine->font_requested_faces
         & (FontSetFaceMask) ~(BROWSER_BASELINE_FONT_FACES
@@ -6044,7 +6023,19 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
           &engine->staged_fonts.serif_bold,
           engine->config.fonts.serif_bold_path }
     };
-    if (!browser_engine_navigation_pending(engine)) {
+    if (browser_engine_navigation_pending(engine)) return BROWSER_IDLE_CONTINUE;
+    bool local_pending = engine->font_load != NULL;
+    for (size_t i = 0; optional && i < sizeof(font_order) / sizeof(font_order[0]); ++i) {
+        if ((optional & font_order[i].bit) && !font_order[i].face->loaded)
+            local_pending = true;
+    }
+    turn->resource = navigation_choose_resource(&engine->navigation, local_pending, false);
+    if (turn->resource == RESOURCE_YIELD) return browser_idle_stop(turn, true);
+    if (turn->resource != RESOURCE_LOCAL_FONT)
+        return browser_idle_dispatch_page_resource(engine, turn);
+
+    /* One installed-font read, with a single publication for the staged batch. */
+    {
         for (size_t at = 0;
              at < sizeof(font_order) / sizeof(font_order[0]); at++) {
             if ((optional & font_order[at].bit) == 0
@@ -6054,7 +6045,6 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
                     && engine->font_loading_face != font_order[at].bit)) {
                 continue;
             }
-            font_work = true;
             if (engine->font_load == NULL) {
                 size_t loaded = font_set_loaded_bytes(&engine->fonts);
                 size_t staged_bytes = font_set_loaded_bytes(&engine->staged_fonts);
@@ -6064,7 +6054,7 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
                     break;
                 }
                 engine->font_load = font_face_load_begin(
-                    &engine->budget, font_order[at].path,
+                    ENGINE_MEMORY(engine), font_order[at].path,
                     maximum - loaded - staged_bytes);
                 if (engine->font_load == NULL) {
                     engine->font_failed_faces |= font_order[at].bit;
@@ -6095,7 +6085,6 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
                 && !font_order[at].face->loaded
                 && !font_order[at].staged->loaded) batch_ready = false;
         }
-        if (batch_ready && staged != 0) font_work = true;
         if (batch_ready && staged != 0
             && !script_runtime_has_pending_mutations(engine->navigation.page.runtime)
             && tilefinch_platform_monotonic_time_us()
@@ -6164,16 +6153,11 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
                      (unsigned long long) (tilefinch_platform_monotonic_time_us() - font_started_us));
             tilefinch_platform_log_message(message);
 #endif
-            font_work = true;
             (void) tilefinch_platform_cooperate_at(
                 "optional-font-publication", 0,
                 TILEFINCH_COOPERATE_OPTIONAL_PUBLICATION);
         }
-    } else if (engine->font_load != NULL) {
-        font_work = true;
     }
-    turn->font_work = font_work;
-    turn->font_publication = font_publication;
     if (font_publication && !engine->navigation.page.loaded) {
         /* The in-place rebuild path retires the page when its relayout
            fails; that must surface like any other retired page rather than
@@ -6188,31 +6172,9 @@ browser_idle_optional_fonts(BrowserEngine *engine, BrowserIdleTurn *turn)
 }
 
 static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
-browser_idle_background_resources(BrowserEngine *engine,
-                                  BrowserIdleTurn *turn)
-{
-    NavigationBackgroundWorkOutcome background_outcome =
-        turn->font_publication ? NAVIGATION_BACKGROUND_WORK_SUCCESS
-        : navigation_run_background_resources(&engine->navigation);
-    if (!engine->navigation.page.loaded) {
-        /* Some optional continuations report a soft refusal after their
-           required, mutation-driven relayout retired the DOM. A soft outcome
-           must not let the controller/render shell keep its borrowed graph. */
-        return browser_idle_stop(turn, browser_engine_report_retired_update(engine, "background-publication"));
-    }
-    if (background_outcome == NAVIGATION_BACKGROUND_WORK_HARD_FAILURE) {
-        return browser_idle_stop(turn, set_error_code(
-            engine, TILEFINCH_SUBSYSTEM_NETWORK,
-            TILEFINCH_DIAGNOSTIC_NETWORK_FAILED, "background-resources",
-            "background resource continuation failed"));
-    }
-    return BROWSER_IDLE_CONTINUE;
-}
-
-static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
 browser_idle_video_preview(BrowserEngine *engine, BrowserIdleTurn *turn)
 {
-    bool video_preview_work = !turn->font_work
+    bool video_preview_work = turn->resource == RESOURCE_NONE
         && !browser_engine_navigation_pending(engine)
         && !navigation_background_resources_pending(&engine->navigation)
         && navigation_run_linked_video_preview(&engine->navigation);
@@ -6257,7 +6219,7 @@ browser_idle_image_retarget(BrowserEngine *engine, BrowserIdleTurn *turn)
     /* Autofocus is a commitment of the settled layout, not of the earlier
        parser checkpoint. Run it after optional font/resource work so a
        relayout cannot immediately retire the region we just selected. */
-    bool layout_still_settling = turn->font_work || turn->video_preview_work
+    bool layout_still_settling = turn->resource != RESOURCE_NONE || turn->video_preview_work
         || engine->font_load != NULL
         || navigation_background_resources_pending(&engine->navigation);
     turn->layout_still_settling = layout_still_settling;
@@ -6301,15 +6263,16 @@ static TILEFINCH_OUT_OF_LINE BrowserIdleStepResult
 browser_idle_script_cache(BrowserEngine *engine, BrowserIdleTurn *turn)
 {
     bool cache_work = false;
-    bool turn_quiet = !turn->font_work && !turn->video_preview_work && engine->font_load == NULL
+    bool turn_quiet = turn->resource != RESOURCE_LOCAL_FONT && turn->resource != RESOURCE_WEB_FONT
+        && !turn->video_preview_work && engine->font_load == NULL
         && !turn->autofocus_work && !tile_cache_idle_work_pending(&engine->render);
     bool store_pending = navigation_script_bytecode_pending(
         &engine->navigation);
     if (turn_quiet && turn->retarget_changed && !engine->idle_cache_waited
         && (store_pending
             || browser_session_lazy_bundle_pending_count(
-                   &engine->session) != 0
-            || browser_session_script_disk_enabled(&engine->session))) {
+                   ENGINE_SESSION(engine)) != 0
+            || browser_session_script_disk_enabled(ENGINE_SESSION(engine)))) {
         /* A turn that already retargeted an image surface defers the
            compiled-script work (a store or a persistent-tier slice) by one
            turn, and not more: the two alternate while both have work, so
@@ -6336,8 +6299,8 @@ browser_idle_script_cache(BrowserEngine *engine, BrowserIdleTurn *turn)
            waits for images. */
         engine->idle_cache_waited = false;
         cache_work = browser_session_lazy_bundle_record_maintenance(
-                &engine->session)
-            || browser_session_script_disk_maintenance(&engine->session);
+                ENGINE_SESSION(engine))
+            || browser_session_script_disk_maintenance(ENGINE_SESSION(engine));
     }
     turn->cache_work = cache_work;
     return BROWSER_IDLE_CONTINUE;
@@ -6356,12 +6319,13 @@ typedef struct {
    once; retargeting, autofocus, tiles and the script cache run only on the
    settled layout. A new continuation adds a row here. */
 static const BrowserIdleStep browser_engine_idle_steps[] = {
-    { "youtube-signin-recovery", browser_idle_youtube_signin_recovery },
-    { "youtube-pumps", browser_idle_youtube_pumps },
+#ifdef TILEFINCH_APP_PROVIDER
+    { "provider-recovery", browser_idle_provider_recover },
+    { "provider-pump", browser_idle_provider_pump },
+#endif
     { "web-font-memory", browser_idle_web_font_memory },
     { "startup-deferral", browser_idle_startup_deferral },
     { "layout-completion", browser_idle_layout_completion },
-    { "optional-fonts", browser_idle_optional_fonts },
     { "background-resources", browser_idle_background_resources },
     { "video-preview", browser_idle_video_preview },
     { "layout-damage", browser_idle_layout_damage },
@@ -6393,8 +6357,8 @@ bool browser_engine_run_idle_work(
                 == BROWSER_IDLE_STOP)
             return turn.result;
     }
-    return turn.topics_work || turn.cache_work || turn.autofocus_work || turn.font_work
-        || turn.retarget_work || turn.video_preview_work
+    return turn.resource != RESOURCE_NONE || turn.topics_work || turn.cache_work
+        || turn.autofocus_work || turn.retarget_work || turn.video_preview_work
         || navigation_background_resources_pending(&engine->navigation)
         || tile_cache_idle_work_pending(&engine->render);
 }
@@ -6408,7 +6372,10 @@ bool browser_engine_run_deferred_image_work(
         return false;
     }
     size_t relayouts_before = engine->navigation.incremental_relayouts;
-    if (!navigation_run_deferred_image_work(&engine->navigation)) {
+    bool ok = navigation_run_deferred_image_work(&engine->navigation);
+    if (!engine->navigation.page.loaded)
+        return browser_engine_report_retired_update(engine, "deferred-image-work");
+    if (!ok) {
         return set_error_code(
             engine, TILEFINCH_SUBSYSTEM_NETWORK,
             TILEFINCH_DIAGNOSTIC_NETWORK_FAILED, "deferred-image-work",
@@ -6450,9 +6417,9 @@ bool browser_engine_reclaim_optional_memory(
     BrowserOptionalMemoryReclaim result = {0};
     if (engine->font_load != NULL
         || font_set_loaded_bytes(&engine->staged_fonts) != 0) {
-        size_t before = budget_remaining(&engine->budget);
+        size_t before = budget_remaining(ENGINE_MEMORY(engine));
         browser_engine_discard_staged_fonts(engine);
-        size_t after = budget_remaining(&engine->budget);
+        size_t after = budget_remaining(ENGINE_MEMORY(engine));
         result.font_staging_bytes = after > before ? after - before : 0;
     }
     if (engine->navigation_ready && engine->navigation.page.runtime != NULL) {
@@ -6461,7 +6428,7 @@ bool browser_engine_reclaim_optional_memory(
     }
     if (engine->session_ready) {
         result.session_cache_bytes = browser_session_cache_reclaim(
-            &engine->session, SIZE_MAX);
+            ENGINE_SESSION(engine), SIZE_MAX);
     }
     if (engine->render_ready) {
         result.render_cache_bytes = tile_cache_reclaim_optional(
@@ -6488,7 +6455,7 @@ bool browser_engine_reclaim_optional_memory(
         engine, TILEFINCH_DIAGNOSTIC_DEBUG,
         TILEFINCH_SUBSYSTEM_ENGINE, TILEFINCH_DIAGNOSTIC_OK,
         "optional-memory-reclaimed", "", result.total_bytes,
-        budget_remaining(&engine->budget));
+        budget_remaining(ENGINE_MEMORY(engine)));
     return true;
 }
 
@@ -6509,7 +6476,7 @@ void browser_engine_prepare_optional_memory_reclaim(
     job->phase = BROWSER_OPTIONAL_RECLAIM_FONT_STAGING;
     job->active = engine != NULL
         && engine->state == BROWSER_ENGINE_ACTIVE
-        && budget_remaining(&engine->budget) < target_remaining_bytes;
+        && budget_remaining(ENGINE_MEMORY(engine)) < target_remaining_bytes;
 }
 
 bool browser_engine_optional_memory_reclaim_pending(
@@ -6523,7 +6490,7 @@ bool browser_engine_pump_optional_memory_reclaim(
 {
     if (job == NULL || !job->active) return true;
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
-        || budget_remaining(&engine->budget)
+        || budget_remaining(ENGINE_MEMORY(engine))
                >= job->target_remaining_bytes) {
         job->active = false;
         return true;
@@ -6534,9 +6501,9 @@ bool browser_engine_pump_optional_memory_reclaim(
     case BROWSER_OPTIONAL_RECLAIM_FONT_STAGING:
         if (engine->font_load != NULL
             || font_set_loaded_bytes(&engine->staged_fonts) != 0) {
-            size_t before = budget_remaining(&engine->budget);
+            size_t before = budget_remaining(ENGINE_MEMORY(engine));
             browser_engine_discard_staged_fonts(engine);
-            size_t after = budget_remaining(&engine->budget);
+            size_t after = budget_remaining(ENGINE_MEMORY(engine));
             reclaimed = after > before ? after - before : 0;
             job->reclaimed.font_staging_bytes = reclaimed;
         }
@@ -6547,13 +6514,13 @@ bool browser_engine_pump_optional_memory_reclaim(
             /* Bound a frame by reclaimed bytes rather than draining the
                entire cache. One oversized oldest entry may exceed the slice,
                but the fixed entry table keeps lookup/free work finite. */
-            size_t remaining = budget_remaining(&engine->budget);
+            size_t remaining = budget_remaining(ENGINE_MEMORY(engine));
             size_t deficit = remaining < job->target_remaining_bytes
                 ? job->target_remaining_bytes - remaining : 0;
             size_t slice = deficit < 256u * 1024u
                 ? deficit : 256u * 1024u;
             reclaimed = browser_session_cache_reclaim(
-                &engine->session, slice == 0 ? 1u : slice);
+                ENGINE_SESSION(engine), slice == 0 ? 1u : slice);
             browser_optional_reclaim_add(
                 &job->reclaimed.session_cache_bytes, reclaimed);
         }
@@ -6600,14 +6567,14 @@ bool browser_engine_pump_optional_memory_reclaim(
     }
     browser_optional_reclaim_add(
         &job->reclaimed.total_bytes, reclaimed);
-    if (budget_remaining(&engine->budget) >= job->target_remaining_bytes
+    if (budget_remaining(ENGINE_MEMORY(engine)) >= job->target_remaining_bytes
         || job->phase >= BROWSER_OPTIONAL_RECLAIM_PHASE_COUNT) {
         job->active = false;
         (void) emit_diagnostic(
             engine, TILEFINCH_DIAGNOSTIC_DEBUG,
             TILEFINCH_SUBSYSTEM_ENGINE, TILEFINCH_DIAGNOSTIC_OK,
             "optional-memory-reclaim-complete", "",
-            job->reclaimed.total_bytes, budget_remaining(&engine->budget));
+            job->reclaimed.total_bytes, budget_remaining(ENGINE_MEMORY(engine)));
     }
     return !job->active;
 }
@@ -6615,7 +6582,7 @@ bool browser_engine_pump_optional_memory_reclaim(
 bool browser_engine_maintain_background_workers(BrowserEngine *engine)
 {
     return engine == NULL || images_decode_worker_reap_cancelled(
-        &engine->budget);
+        ENGINE_MEMORY(engine));
 }
 
 const DocumentBacking *browser_engine_document_backing(
@@ -6675,6 +6642,7 @@ bool browser_engine_view_snapshot(
                 &engine->controller, &x, &y, &width, &height)) {
             snapshot->has_focus = true;
             snapshot->focus_serial = engine->controller.focus_serial;
+            snapshot->focus_is_link = engine->controller.focus_kind == CONTROLLER_FOCUS_LINK;
             snapshot->focus_x =
                 viewport_css_to_device(&navigation->viewport, x);
             snapshot->focus_y = viewport_css_to_device(
@@ -6706,6 +6674,38 @@ bool browser_engine_view_snapshot(
         }
     }
     return true;
+}
+
+bool browser_engine_reader_view_active(const BrowserEngine *engine)
+{
+    return engine && engine->reader_view_owner != 0
+        && engine->reader_view_owner == browser_engine_document_id(engine);
+}
+
+void browser_engine_suspend_style(BrowserEngine *engine, BrowserSuspendedStyle *saved,
+                                  unsigned normal_zoom)
+{
+    if (!saved || saved->document || (!browser_engine_basic_view_active(engine)
+        && !browser_engine_reader_view_active(engine))) return;
+    NavigationSession *nav = &engine->navigation;
+    *saved = (BrowserSuspendedStyle){nav->page.instance_id, nav->user_css,
+                                    nav->user_css_length, browser_engine_page_zoom(engine)};
+    nav->user_css = NULL;
+    nav->user_css_length = 0;
+    (void)navigation_set_page_zoom(nav, normal_zoom);
+}
+
+void browser_engine_finish_style(BrowserEngine *engine, BrowserSuspendedStyle *saved)
+{
+    if (!saved || !saved->document) return;
+    NavigationSession *nav = &engine->navigation;
+    if (saved->document == browser_engine_document_id(engine) && !nav->user_css) {
+        /* Same-document traversal or a refused replacement. */
+        nav->user_css = saved->css;
+        nav->user_css_length = saved->length;
+        (void)navigation_set_page_zoom(nav, saved->zoom);
+    } else budget_free(nav->budget, saved->css);
+    *saved = (BrowserSuspendedStyle){0};
 }
 
 bool browser_engine_basic_view_active(const BrowserEngine *engine)
@@ -6838,6 +6838,89 @@ bool browser_engine_history_peek(
         return false;
     }
     return true;
+}
+
+#include "browser_engine/targets.inc"
+#include "browser_engine/report.inc"
+#include "tilefinch/browser_tabs.h"
+
+bool browser_engine_capture_tab(const BrowserEngine *engine, BrowserTabs *tabs)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    return nav && browser_tabs_capture_active(tabs, nav);
+}
+
+BrowserTabs *browser_engine_create_tabs(BrowserEngine *engine)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    return nav ? browser_tabs_create(browser_engine_budget(engine), nav) : NULL;
+}
+
+bool browser_engine_restore_tab_entries(BrowserEngine *engine,
+    NavigationHistoryRecord *records, size_t count, size_t current)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    if (!nav || !records || current >= count) return false;
+    const char *old = records[current].title;
+    if (nav->page.document.title) records[current].title = nav->page.document.title;
+    bool restored = browser_engine_replace_history(engine, records, count, current);
+    records[current].title = old;
+    return restored;
+}
+
+bool browser_engine_focus_kind(const BrowserEngine *engine, ControllerFocusKind *out)
+{
+    const BrowserController *controller = browser_engine_controller_view(engine);
+    if (!controller || !out) return false;
+    *out = controller->focus_kind;
+    return true;
+}
+
+size_t browser_engine_activation_count(const BrowserEngine *engine)
+{
+    const BrowserController *controller = browser_engine_controller_view(engine);
+    return controller ? controller->activations : 0;
+}
+
+bool browser_engine_rebind_focus(BrowserEngine *engine)
+{
+    BrowserController *controller = browser_engine_controller(engine);
+    return controller && controller_rebind_focus(controller);
+}
+
+bool browser_engine_background_pending(const BrowserEngine *engine)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    return nav && navigation_background_resources_pending(nav);
+}
+
+bool browser_engine_same_document(const BrowserEngine *engine, const char *url)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    return nav && url && navigation_url_is_same_document(nav, url);
+}
+
+bool browser_engine_bot_wall(const BrowserEngine *engine, NavigationBotWall *wall)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    return nav && wall && navigation_bot_wall(nav, wall);
+}
+
+bool browser_engine_viewport(const BrowserEngine *engine, ViewportContext *out)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    if (!nav || !out) return false;
+    *out = nav->viewport;
+    return true;
+}
+
+size_t browser_engine_image_headroom(const BrowserEngine *engine)
+{
+    const NavigationSession *nav = browser_engine_navigation_view(engine);
+    if (!nav) return 0;
+    size_t limit = nav->maximum_decoded_image_bytes;
+    size_t used = nav->page.images.stats.decoded_bytes;
+    return used < limit ? limit - used : 0;
 }
 
 bool browser_engine_page_document_url(
@@ -7045,9 +7128,57 @@ static bool browser_engine_basic_history_band_exact(
     return height > 0 && y < bottom && (int64_t) y + height > view->scroll_y;
 }
 
+#ifndef __PSP__
+bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
+{
+    BrowserConfig resized;
+    if (!engine || engine->state != BROWSER_ENGINE_ACTIVE || !engine->framebuffer ||
+        browser_engine_navigation_pending(engine) || engine->candidate_shell_prepared ||
+        engine->candidate_render.budget || !browser_config_init_embedded(
+            &resized, width, height, engine->config.memory_limit, false)) return false;
+    BrowserDeviceProfile *device = &engine->config.device;
+    if (width == device->framebuffer_width && height == device->framebuffer_height)
+        return true;
+    Budget *budget = ENGINE_MEMORY(engine);
+    size_t count = (size_t)width * height;
+    uint16_t *frame = budget_calloc_category(budget, BUDGET_CATEGORY_RENDER, count, sizeof(*frame));
+    if (!frame) return false;
+    NavigationSession *nav = &engine->navigation;
+    if (nav->page.loaded) {
+        lxb_dom_node_t *focused = controller_focused_node(&engine->controller);
+        NavigationUserCssTransaction *transaction = navigation_resize_begin(nav, width, height);
+        if (!transaction) goto refused;
+        /* Candidate rendering is not published until all admission checks pass. */
+        size_t old_capacity = engine->config.tile_capacity;
+        engine->config.tile_capacity = resized.tile_capacity;
+        if (!browser_engine_prepare_candidate_shell(engine, nav) ||
+            !tile_cache_set_frame(&engine->candidate_render, frame, count)) {
+            engine->config.tile_capacity = old_capacity;
+            browser_engine_abort_candidate_shell(engine);
+            (void)navigation_apply_user_css_rollback(nav, transaction);
+            goto refused;
+        }
+        if (focused) (void)controller_restore_focus_node(&engine->candidate_controller, focused);
+        browser_engine_commit_candidate_shell(engine);
+        navigation_apply_user_css_commit(nav, transaction);
+    }
+    device->framebuffer_width = device->navigation_viewport_width = width;
+    nav->device_viewport_height = device->framebuffer_height = height;
+    device->maximum_tile_capacity = engine->config.tile_capacity = resized.tile_capacity;
+    budget_free(budget, engine->framebuffer);
+    engine->framebuffer = frame;
+    engine->framebuffer_pixels = count;
+    clear_error(engine);
+    return true;
+refused:
+    budget_free(budget, frame);
+    return false;
+}
+#endif
+
 static bool browser_engine_apply_presentation_transaction(
     BrowserEngine *engine, const char *css, size_t length, bool zoom,
-    unsigned zoom_percent, bool basic)
+    unsigned zoom_percent, bool basic, bool activate)
 {
     bool restoring_basic = engine != NULL && basic
         && engine->navigation_work.history_move
@@ -7139,7 +7270,11 @@ static bool browser_engine_apply_presentation_transaction(
        and the transaction's old layout remain owned. A real Budget refusal
        therefore destroys only candidate ownership; rollback itself performs
        no allocation and the already-painted incumbent remains usable. */
-    if (!browser_engine_prepare_candidate_shell(engine, navigation)) {
+    /* Activate only once all fallible layout and controller work is done,
+       but while a rejected extraction can still roll back allocation-free. */
+    if (!browser_engine_prepare_candidate_shell(engine, navigation)
+        || (activate && !(basic ? browser_engine_activate_basic_view(engine)
+                                 : browser_engine_activate_reader_view(engine)))) {
         browser_engine_abort_candidate_shell(engine);
         browser_engine_basic_rollback_tree(&navigation->page, basic, changed_tree);
         (void) navigation_apply_user_css_rollback(
@@ -7152,6 +7287,8 @@ static bool browser_engine_apply_presentation_transaction(
     }
     browser_engine_commit_candidate_shell(engine);
     navigation_apply_user_css_commit(navigation, transaction);
+    engine->heading_return_owner = 0;
+    if (basic || !length) engine->reader_view_owner = 0;
     if (changed_tree != NULL) {
         PocDocument *document = &navigation->page.document;
         if (!document_refresh(document)) document_note_connected_mutation(document);
@@ -7168,7 +7305,7 @@ bool browser_engine_apply_user_css(
     BrowserEngine *engine, const char *css, size_t length)
 {
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, false, 0u, false);
+        engine, css, length, false, 0u, false, false);
 }
 
 bool browser_engine_set_page_zoom(BrowserEngine *engine, unsigned percent)
@@ -7216,10 +7353,12 @@ bool browser_engine_apply_presentation(
                                              length, zoom_percent))
         return navigation_set_page_zoom(&engine->navigation, zoom_percent);
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, true, zoom_percent, false);
+        engine, css, length, true, zoom_percent, false, false);
 }
 
 #include "browser_engine/reader_recovery.inc"
+#include "browser_engine/page_outline.inc"
+#include "browser_engine/text_selection.inc"
 #include "browser_engine/embed_hop.inc"
 #if defined(TILEFINCH_MEMORY_DIAGNOSTICS)
 #include "browser_engine/memory_report.inc"
@@ -7269,23 +7408,29 @@ const TileCache *browser_engine_render_metrics_view(
 Budget *browser_engine_budget(BrowserEngine *engine)
 {
     return engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
-        ? NULL : &engine->budget;
+        ? NULL : ENGINE_MEMORY(engine);
 }
 
 BrowserSession *browser_engine_session(BrowserEngine *engine)
 {
-    return engine == NULL || !engine->session_ready ? NULL : &engine->session;
+    return engine == NULL || !engine->session_ready ? NULL : ENGINE_SESSION(engine);
 }
 
 const BrowserSession *browser_engine_session_view(const BrowserEngine *engine)
 {
-    return engine == NULL || !engine->session_ready ? NULL : &engine->session;
+    return engine == NULL || !engine->session_ready ? NULL : ENGINE_SESSION(engine);
 }
 
 NavigationSession *browser_engine_navigation(BrowserEngine *engine)
 {
     return engine == NULL || !engine->navigation_ready
         ? NULL : &engine->navigation;
+}
+
+const char *browser_engine_download_offer(const BrowserEngine *engine)
+{
+    return engine && engine->navigation_work.download_filename[0]
+        ? engine->navigation_work.url : NULL;
 }
 
 bool browser_engine_take_download_offer(BrowserEngine *engine,

@@ -109,7 +109,7 @@ static unsigned char *image_jpeg_gray_rows(stbi__jpeg *jpeg,
             sampler.source_y++;
         }
         if (ok && decode_arena == NULL && y + 8 < height
-            && !tilefinch_platform_cooperate("image-jpeg-decode", (size_t) y)) {
+            && !image_decode_progress("image-jpeg-decode", (size_t) y)) {
             *interrupted = true;
             ok = false;
         }
