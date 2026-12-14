@@ -11,6 +11,7 @@ set(TILEFINCH_APPLICATION_SOURCES
     src/zip_install.c
     src/offline_library.c
     src/psp_time_policy.c
+    src/media_h264_psp_compat.c
     src/psp_media_state.c
     src/psp_network_supervisor.c
     src/canvas_ge_presenter.c
@@ -138,7 +139,6 @@ set(TILEFINCH_CORE_SOURCES
     src/script_split.c
     src/script_census.c
     src/media_file.c
-    src/media_h264_psp_compat.c
     src/media_mp4.c
     src/multiplayer.c
     src/multiplayer_protocol.c
@@ -273,6 +273,46 @@ endif()
 # The reusable library deliberately has no built-in video provider.
 if(NOT TILEFINCH_LIBRARY_ONLY)
     target_compile_definitions(tilefinch_core PUBLIC TILEFINCH_APP_PROVIDER=1)
+endif()
+# Set capability defaults here, not in the renderer or script runtime. A
+# small SDK build still has the full view API and may opt back into any
+# individual capability. These are build defaults, not per-page quotas.
+option(TILEFINCH_COMPACT "Default optional view capabilities to off" ${PSP})
+if(TILEFINCH_COMPACT)
+    set(view_default OFF)
+else()
+    set(view_default ON)
+endif()
+set(tilefinch_host_views ON)
+if(PSP)
+    set(tilefinch_host_views OFF)
+endif()
+# Only the host view adapter implements these input and event services.
+# Keep unavailable options masked even in an existing device build tree.
+include(CMakeDependentOption)
+cmake_dependent_option(TILEFINCH_MULTITOUCH "Multi-contact input for opt-in views"
+    ${view_default} "tilefinch_host_views" OFF)
+cmake_dependent_option(TILEFINCH_DRAG_AND_DROP "In-document HTML pointer drag and drop"
+    ${view_default} "tilefinch_host_views" OFF)
+cmake_dependent_option(TILEFINCH_WINDOW_ACTIONS "New window notices and beforeunload requests"
+    ${view_default} "tilefinch_host_views" OFF)
+cmake_dependent_option(TILEFINCH_LOCAL_PAYLOADS "Script file pickers, generated downloads and blob audio"
+    ${view_default} "tilefinch_host_views" OFF)
+option(TILEFINCH_EXTENDED_CANVAS "Extra canvas sampling and vector fast paths" ${view_default})
+option(TILEFINCH_LARGE_IMAGE_PRELOADS "Larger detached image working set on high budgets" ${view_default})
+set(tilefinch_bootstrap_features TILEFINCH_MULTITOUCH TILEFINCH_DRAG_AND_DROP
+    TILEFINCH_WINDOW_ACTIONS TILEFINCH_LOCAL_PAYLOADS)
+foreach(feature IN ITEMS ${tilefinch_bootstrap_features} TILEFINCH_EXTENDED_CANVAS TILEFINCH_LARGE_IMAGE_PRELOADS)
+    if(${feature})
+        target_compile_definitions(tilefinch_core PUBLIC ${feature}=1)
+    endif()
+endforeach()
+if(tilefinch_host_views)
+    # The SDK and host labs support multiple views and resizable viewports.
+    target_compile_definitions(tilefinch_core PUBLIC TILEFINCH_HOST_VIEWS=1)
+endif()
+if(NOT PSP OR TILEFINCH_PSP_VALIDATION_LOG)
+    target_compile_definitions(tilefinch_core PUBLIC TILEFINCH_CANVAS_METRICS=1)
 endif()
 option(TILEFINCH_BUDGET_CALLSITE_TRACE
     "Log injected Budget refusal callsites in a disposable host build" OFF)
@@ -469,7 +509,7 @@ elseif(PSP_BROWSER_LIBCURL_TRANSPORT)
         # Hermetic replay never issues a transfer, so a no-op stub TU can
         # satisfy fetch.c's curl references and drop the SDK's static
         # libcurl + mbedtls + zlib (~1MB of text the 64MB device keeps).
-        target_sources(tilefinch_core PRIVATE src/fetch_curl_stub_psp.c)
+        target_sources(tilefinch_core PRIVATE src/fetch_curl_stub.c)
         target_link_libraries(tilefinch_core PUBLIC lexbor_static qjs)
     elseif(PSP)
         if(NOT EXISTS "${PSP_BROWSER_PSP_CA_BUNDLE}")

@@ -5547,7 +5547,7 @@ int main(void) {
         self.assertNotIn("CURL_IPRESOLVE_V4", shared_state[:
             shared_state.index("static bool curl_easy_attach_shared_state(")])
         policy = (ROOT / "src/fetch/policy.inc").read_text(encoding="utf-8")
-        transport = (ROOT / "src/fetch/transport.inc").read_text(
+        transport = (ROOT / "src/fetch_peer.h").read_text(
             encoding="utf-8")
         self.assertIn(
             "#if defined(AF_INET6) && !defined(__PSP__)", policy)

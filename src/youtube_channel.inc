@@ -512,8 +512,7 @@ static bool lite_channel_about_link(YoutubeLiteHtml *html,
         && lite_html_text(html, "?tilefinch_view=description")
         && (token[0] == '\0' || (lite_html_text(html, "&amp;tilefinch_token=")
             && lite_html_text(html, token)))
-        && lite_html_text(html, "#description\">")
-        && lite_html_escape(html, line) && lite_html_text(html, "</a>");
+        && lite_html_wrapped(html, "#description\">", line, "</a>");
 }
 
 /* Banner, avatar, name, subscriber line, description, subscribe and tabs. */
@@ -527,21 +526,17 @@ static bool lite_build_channel_intro(YoutubeLiteBuildWork *work)
     YoutubeLiteHtml *html = &work->html;
     bool ok = lite_html_text(html, "<section class=channel-head>");
     if (ok && channel->banner[0] != '\0')
-        ok = lite_html_text(html, "<img class=channel-banner src=\"")
-            && lite_html_escape(html, channel->banner)
-            && lite_html_text(html, "\" alt=\"\">");
+        ok = lite_html_wrapped(html, "<img class=channel-banner src=\"",
+                channel->banner, "\" alt=\"\">");
     ok = ok && lite_html_text(html, "<div class=channel-id>");
     if (ok && channel->avatar[0] != '\0')
-        ok = lite_html_text(html, "<img class=channel-avatar src=\"")
-            && lite_html_escape(html, channel->avatar)
-            && lite_html_text(html, "\" width=48 height=48 alt=\"\">");
+        ok = lite_html_wrapped(html, "<img class=channel-avatar src=\"",
+                channel->avatar, "\" width=48 height=48 alt=\"\">");
     ok = ok && lite_html_text(html, "<div class=channel-names>");
     if (ok && channel->name[0] != '\0')
-        ok = lite_html_text(html, "<h1>") && lite_html_escape(html, channel->name)
-            && lite_html_text(html, "</h1>");
+        ok = lite_html_wrapped(html, "<h1>", channel->name, "</h1>");
     if (ok && channel->stats[0] != '\0')
-        ok = lite_html_text(html, "<p class=hint>") && lite_html_escape(html, channel->stats)
-            && lite_html_text(html, "</p>");
+        ok = lite_html_wrapped(html, "<p class=hint>", channel->stats, "</p>");
     /* Signed in, an empty reserved line under the subscriber line, as on
        the watch page, which an account action's result is painted into. */
     if (ok && work->signed_in)
@@ -597,20 +592,17 @@ static bool lite_build_channel_description(YoutubeLiteBuildWork *work)
     for (unsigned i = 0; ok && i < channel->link_count; i++) {
         const char *name = link + strlen(link) + 1u;
         const char *label = name + strlen(name) + 1u;
-        ok = lite_html_text(html, "<li><a href=\"") && lite_html_escape(html, link)
-            && lite_html_text(html, "\">")
+        ok = lite_html_wrapped(html, "<li><a href=\"", link, "\">")
             && lite_html_escape(html, name[0] != '\0' ? name : label)
             && lite_html_text(html, "</a>");
         if (ok && name[0] != '\0' && label[0] != '\0' && strcmp(name, label) != 0)
-            ok = lite_html_text(html, " <span class=hint>")
-                && lite_html_escape(html, label) && lite_html_text(html, "</span>");
+            ok = lite_html_wrapped(html, " <span class=hint>", label, "</span>");
         ok = ok && lite_html_text(html, "</li>");
         link = label + strlen(label) + 1u;
     }
     if (ok && channel->link_count != 0) ok = lite_html_text(html, "</ul>");
     if (ok && channel->facts[0] != '\0')
-        ok = lite_html_text(html, "<p class=hint>") && lite_html_escape(html, channel->facts)
-            && lite_html_text(html, "</p>");
+        ok = lite_html_wrapped(html, "<p class=hint>", channel->facts, "</p>");
     if (ok && path != NULL)
         ok = lite_html_text(html, "<p><a class=comments-link href=\"")
             && lite_channel_home_href(html, path, base)

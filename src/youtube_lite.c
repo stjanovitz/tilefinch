@@ -17,6 +17,7 @@
 #include "tilefinch/youtube_resolver.h"
 #include "tilefinch/ui_language.h"
 #include "youtube_internal.h"
+#include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
 
 #define YOUTUBE_LITE_TITLE_LIMIT 256
@@ -46,7 +47,6 @@
     ? YOUTUBE_LITE_HISTORY_BYTES : (route) == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS \
     ? LITE_CHANNEL_RESPONSE_BYTES : YOUTUBE_LITE_MAXIMUM_COMMENTS_BYTES)
 #define YOUTUBE_LITE_FETCH_URL_CAPACITY 1024
-#define YOUTUBE_LITE_LANGUAGE_LIMIT 8
 #define YOUTUBE_LITE_IDENTITY_CACHE_KEY "youtube-mweb-identity-v1"
 #define YOUTUBE_LITE_IDENTITY_CACHE_VERSION 4u
 #define YOUTUBE_LITE_IDENTITY_CACHE_MAX_AGE_NS \
@@ -145,17 +145,29 @@ typedef struct {
     bool in_shelf, shelf_open, about_scanned;
 } YoutubeLiteChannel;
 
-static const char *lite_preferred_language(void)
+/* These PSP locales need no translated interface catalog. */
+enum {
+    LITE_ITALIAN = TILEFINCH_UI_LANGUAGE_COUNT,
+    LITE_DUTCH, LITE_CHINESE_TRADITIONAL, LITE_LANGUAGE_COUNT
+};
+
+static TILEFINCH_OUT_OF_LINE const char *lite_language_code(unsigned language)
 {
-    static const char *const supported[] = {
-        "ja", "en", "fr", "es", "de", "it", "nl", "pt", "ru", "ko",
-        "zh-TW", "zh-CN"
-    };
-    const char *language = tilefinch_platform_preferred_language();
-    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
-        if (strcmp(language, supported[i]) == 0) return supported[i];
-    }
-    return "en";
+    static const char *const extra[] = {"it", "nl", "zh-TW"};
+    if (language >= TILEFINCH_UI_LANGUAGE_COUNT)
+        return extra[language - TILEFINCH_UI_LANGUAGE_COUNT];
+    return language == TILEFINCH_UI_LANGUAGE_CHINESE_SIMPLIFIED
+        ? "zh-CN" : tilefinch_ui_language_spec(language)->code;
+}
+
+static unsigned lite_metadata_language(const BrowserSession *session)
+{
+    if (!session->provider_system_language) return tilefinch_ui_translation_bound_language();
+    /* Only known language tags may be interpolated into a request. */
+    const char *system = tilefinch_platform_preferred_language();
+    for (unsigned i = 0; i < LITE_LANGUAGE_COUNT; i++)
+        if (!strcmp(lite_language_code(i), system)) return i;
+    return TILEFINCH_UI_LANGUAGE_ENGLISH;
 }
 
 typedef struct {
@@ -959,22 +971,12 @@ enum {
 static bool lite_format_date(unsigned year, unsigned month, unsigned day,
                              char *output, size_t output_size)
 {
-    int written = 0;
-    switch (tilefinch_platform_preferred_date_format()) {
-    case TILEFINCH_DATE_FORMAT_MONTH_DAY_YEAR:
-        written = snprintf(
-            output, output_size, "%02u/%02u/%04u", month, day, year);
-        break;
-    case TILEFINCH_DATE_FORMAT_DAY_MONTH_YEAR:
-        written = snprintf(
-            output, output_size, "%02u/%02u/%04u", day, month, year);
-        break;
-    case TILEFINCH_DATE_FORMAT_YEAR_MONTH_DAY:
-    default:
-        written = snprintf(
-            output, output_size, "%04u/%02u/%02u", year, month, day);
-        break;
-    }
+    TilefinchDateFormat format = tilefinch_platform_preferred_date_format();
+    bool month_first = format == TILEFINCH_DATE_FORMAT_MONTH_DAY_YEAR;
+    int written = format == TILEFINCH_DATE_FORMAT_YEAR_MONTH_DAY
+        ? snprintf(output, output_size, "%04u/%02u/%02u", year, month, day)
+        : snprintf(output, output_size, "%02u/%02u/%04u",
+                   month_first ? month : day, month_first ? day : month, year);
     return written > 0 && (size_t) written < output_size;
 }
 
@@ -1244,27 +1246,6 @@ static bool lite_next_video_renderer(
     return false;
 }
 
-static size_t lite_parse_videos(const char *json, size_t length,
-                                YoutubeLiteVideo *videos, size_t capacity)
-{
-    YoutubeLiteSpan all = {json, json + length};
-    size_t count = 0;
-    const char *after = all.start;
-    while (count < capacity && after < all.end) {
-        YoutubeLiteSpan renderer = {0};
-        size_t selected_kind = 0;
-        if (!lite_next_video_renderer(
-                &all, after, false, &renderer, &selected_kind)) break;
-        after = renderer.end;
-        YoutubeLiteVideo candidate;
-        if (lite_parse_video_renderer(&renderer, selected_kind, &candidate)
-            && !lite_video_duplicate(videos, count, candidate.id)) {
-            videos[count++] = candidate;
-        }
-    }
-    return count;
-}
-
 /* A query parameter, percent-decoded. One that does not fit leaves an empty
    string, unless `truncate` keeps its longest prefix that ends on a UTF-8
    boundary. */
@@ -1456,6 +1437,15 @@ static bool lite_html_escape(YoutubeLiteHtml *html, const char *text)
     return lite_html_escape_bytes(html, text, strlen(text));
 }
 
+/* Only the surrounding markup is trusted. Keep the same escaping and
+   allocation-failure handling for card, channel and detail metadata. */
+static bool lite_html_wrapped(YoutubeLiteHtml *html, const char *before,
+                              const char *value, const char *after)
+{
+    return lite_html_text(html, before) && lite_html_escape(html, value)
+        && lite_html_text(html, after);
+}
+
 /* The icon name is native-template data, never service content. Small vector
    silhouettes have a box-painted fallback when optional images are disabled
    or refused. No font pack or network request is needed for either path. */
@@ -1476,9 +1466,7 @@ static bool lite_html_action_content(YoutubeLiteHtml *html,
         if (strcmp(icon, icons[i].name) == 0) { shape = icons[i].shape; break; }
     if (icon != NULL && shape == NULL) return false;
     const char *translated = tilefinch_ui_logical_text(label);
-    return lite_html_text(html, "aria-label=\"")
-        && lite_html_escape(html, translated)
-        && lite_html_text(html, "\" title=\"")
+    return lite_html_wrapped(html, "aria-label=\"", translated, "\" title=\"")
         && lite_html_escape(html, translated)
         && lite_html_text(html, "\">")
         && (icon == NULL ? lite_html_escape(html, translated)
@@ -1522,17 +1510,18 @@ static bool lite_html_continuation_link(
         && lite_html_text(html, "<p><a class=more href=\"")
         && lite_html_escape(html, base_url)
         && lite_html_text(html, encoded)
-        && lite_html_text(html, "\">")
-        && lite_html_escape(html, tilefinch_ui_logical_text(label))
-        && lite_html_text(html, "</a></p>");
+        && lite_html_wrapped(html, "\">", tilefinch_ui_logical_text(label), "</a></p>");
 }
 
 enum { LITE_PAGE_PLAIN = 0, LITE_PAGE_WATCH, LITE_PAGE_CHANNEL };
 
+static bool lite_html_search_filters(YoutubeLiteHtml *, const char *, const char *);
+
 static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
                              const char *page_title,
                              bool search_autofocus,
-                             bool compact_results, bool signed_in, unsigned page)
+                             bool compact_results, bool signed_in, unsigned page,
+                             const char *filter_url)
 {
     static const char prefix[] =
         "<!doctype html><html><head><meta charset=utf-8>"
@@ -1561,12 +1550,16 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         ".watch-progress-fill{display:block;height:3px;background:#f33}"
         "form{display:flex;gap:6px;width:100%}";
     static const char filters_style[] =
-        /* Filters is one short line under the heading, so the first result
-           starts on the first screen; its fields open in a box beneath. */
-        ".search-filters{margin:-4px 0 10px}.search-filters summary{display:inline-block;"
-        "max-width:100%;color:#fff;font-size:12px;line-height:18px;padding:3px 12px;"
-        "border:1px solid #555;border-radius:13px;white-space:nowrap;overflow:clip;"
-        "text-overflow:ellipsis}"
+        /* The two forms are siblings. Only the disclosure sits in the
+           search row; the open panel pushes the results down normally. */
+        ".search-line{position:relative}.search-line form{gap:50px}"
+        ".search-line input{width:calc(100% - 126px)}"
+        ".search-line button{background:#222;color:#fff;border:1px solid #666}"
+        ".search-filters summary{display:block;list-style:none;position:absolute;"
+        "right:82px;top:0;width:38px;height:32px;border:1px solid #666;border-radius:16px}"
+        ".filtered summary,.search-filters[open] summary{background:#254663;border-color:#75beff}"
+        ".search-filters i{position:absolute;display:block;left:9px;width:18px;height:2px;background:#eee}"
+        ".search-filters b{position:absolute;display:block;top:-2px;width:6px;height:6px;border-radius:3px;background:#eee}"
         ".search-filters form{display:block;border:1px solid #555;border-radius:6px;"
         "margin-top:6px;padding:10px}.filter-fields{display:flex;gap:8px}"
         ".filter-field{flex:1;min-width:0}.filter-label{display:block;font-size:12px;line-height:18px;margin:4px 0 2px}"
@@ -1578,7 +1571,7 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "background:#181818;color:#fff;"
         "border:1px solid #666;border-radius:16px;height:32px;"
         "line-height:16px;padding:8px 11px 6px}"
-        "input:focus,button:focus{outline:3px solid #fff;outline-offset:1px}"
+        "input:focus,button:focus,summary:focus,.icon-action:focus,.comments-link:focus{outline:2px solid #fff;outline-offset:1px}"
         "button,.play{background:#eee;color:#111;border:0;border-radius:16px;"
         "text-decoration:none}.play{padding:7px 13px}"
         "button{flex:none;width:76px;height:32px;padding:0 13px;"
@@ -1587,21 +1580,16 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "h1{font-size:18px;margin:4px 0 12px}h2{font-size:16px}"
         ".hint,.meta,.empty{color:#aaa}.empty{padding:20px 0;line-height:1.5}";
     static const char content_style[] =
-        ".result-row{display:flex;gap:7px;margin:0 0 12px;min-height:90px}"
+        ".result-row{display:flex;gap:7px;align-items:center;margin:0 0 8px;min-height:90px}"
         ".card{display:flex;flex:1;min-width:0;color:#fff;text-decoration:none;"
-        "gap:10px;min-height:90px}.details{display:block;position:relative;"
-        "flex:none;width:54px;min-width:0;color:#ddd;text-decoration:none;"
-        "border:1px solid #606060;border-radius:8px;background:#202020}"
-        ".details-icon{display:block;position:absolute;left:50%;top:29px;"
-        "margin-left:-15px;width:30px;height:30px;border:1px solid #999;"
-        "border-radius:15px;background:#303030}.details-i-dot,.details-i-stem{"
-        "display:block;position:absolute;left:13px;width:3px;background:#eee}"
-        ".details-i-dot{top:6px;height:3px;border-radius:2px}"
-        ".details-i-stem{top:12px;height:11px;border-radius:2px}"
-        ".card:focus,.details:focus{outline:3px solid #fff;outline-offset:1px}"
-        ".details:focus{background:#303030}.details:focus .details-icon{"
-        "background:#eee;border-color:#fff}.details:focus .details-i-dot,"
-        ".details:focus .details-i-stem{background:#111}"
+        "gap:10px;min-height:90px;padding:4px;border-radius:7px}.details{display:block;position:relative;"
+        "flex:none;width:40px;height:38px;color:#ddd;text-decoration:none;"
+        "border:1px solid #666;border-radius:15px}"
+        ".details-icon{display:block;position:absolute;left:10px;top:9px;"
+        "width:18px;height:18px;border:1px solid #eee;border-radius:9px}"
+        ".details-i-dot,.details-i-stem{display:block;position:absolute;left:7px;width:2px;background:#eee}"
+        ".details-i-dot{top:3px;height:2px}.details-i-stem{top:7px;height:6px}"
+        ".card:focus,.details:focus{outline:2px solid #fff}"
         /* Keep the skeleton on the wrapper, behind the replaced image. The
            PSP renderer deliberately flattens replaced-element decoration;
            placing the gradient on <img> can therefore cover decoded pixels
@@ -1646,7 +1634,7 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "align-items:flex-start;margin-bottom:4px}.watch-target{display:block;"
         "position:relative;overflow:hidden;background:#222;"
         "flex:0 0 48%;max-width:230px;border-radius:8px;"
-        "color:#fff;text-decoration:none}.watch-target:focus{outline:3px solid "
+        "color:#fff;text-decoration:none}.watch-target:focus{outline:2px solid "
         "#fff;outline-offset:2px}.watch{display:block;width:100%;min-width:0;"
         "aspect-ratio:16 / 9;object-fit:cover;"
         /* The badge is a painted box, not an inline <svg>: an inline SVG only
@@ -1665,13 +1653,14 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "color:#e4e6e8;font-family:Arial,sans-serif;font-size:22px;"
         "font-weight:normal;z-index:2}"
         ".watch-copy{flex:1;min-width:0}.watch-copy h1{font-size:17px;"
-        "line-height:1.25;margin:0 0 8px}.watch-meta{line-height:1.45;"
+        "line-height:1.25;margin:0 0 5px}.watch-meta{font-size:13px;line-height:16px;color:#ccc;"
         "margin:0}"
-        ".watch-actions{position:relative;margin:4px 0}.watch-actions p{margin:6px 0;line-height:36px}"
+        ".watch-actions{position:relative;margin:8px 0 4px}.watch-actions p{margin:6px 0;line-height:36px}"
         ".watch-actions .comments-link{margin:0 6px 4px 0;line-height:18px}"
         ".watch-actions summary{line-height:28px;color:#ddd}";
     static const char action_row_style[] =
-        ".watch-action-row{display:flex;align-items:center;gap:8px}"
+        ".watch-action-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}"
+        ".watch-action-row details{display:contents}"
         ".watch-action-row .comments-link{margin:0;white-space:nowrap}"
         ".watch-action-row .icon-action{display:block;flex:none;width:40px;height:36px;padding:7px 9px}";
     /* The account menu and the action icons, shared with channel pages. */
@@ -1709,19 +1698,16 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         ".icon-more .a,.icon-more .b,.icon-more .c{top:8px;width:4px;height:4px;border-radius:2px;background:#eee}"
         ".icon-more .a{left:1px}.icon-more .b{left:8px}.icon-more .c{left:15px}";
     static const char watch_channel_style[] =
-        /* Six 40px actions and their gaps leave the name about 140px; the
-           right padding is the ellipsis marker's own width. */
-        ".channel-link{display:block;flex:0 1 auto;min-width:0;max-width:140px;height:36px;"
-        "line-height:36px;color:#eee;text-decoration:none;white-space:nowrap;overflow:clip;"
-        "text-overflow:ellipsis;padding-right:13px}"
-        ".channel-link:focus{outline:3px solid #fff;outline-offset:1px}"
+        "#yt-watch-owner{line-height:16px;margin-bottom:2px;overflow-wrap:anywhere}"
+        ".watch-actions .watch-account-panel{position:static;flex:0 0 100%;display:flex;flex-wrap:wrap;gap:8px}"
+        ".watch-account-panel .comments-link{white-space:normal;overflow-wrap:anywhere}"
         ".channel-avatar{display:inline-block;width:24px;height:24px;border-radius:12px;"
         "vertical-align:middle;margin-right:6px;background:#333}";
     static const char content_tail[] =
         ".playlist-heading{display:flex;align-items:center;gap:10px;margin:0 0 12px}"
         ".playlist-heading h1{flex:1;min-width:0;margin:0;font-size:16px;line-height:20px}"
         ".playlist-heading .comments-link{flex:none}"
-        ".watch-actions .watch-status{font-size:12px;line-height:16px;color:#aaa;min-height:16px;margin:2px 0}"
+        "p.watch-status{font-size:12px;line-height:16px;color:#aaa;min-height:16px;margin:2px 0}"
         ".description{background:#1d1d1d;border-radius:8px;padding:10px;"
         "line-height:1.45;color:#ddd}.comments-link{display:inline-block;"
         "color:#fff;border:1px solid #666;border-radius:16px;padding:7px 13px;"
@@ -1732,12 +1718,6 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "padding:10px 0;line-height:1.4}.comment-author{font-weight:bold}"
         ".comment-meta{color:#aaa;font-size:12px;margin-left:6px}"
         ".comment-text{margin:5px 0}.comment-likes{color:#aaa;font-size:12px}"
-        /* On a narrow page the six fixed-width account actions otherwise
-           squeeze the channel to its ellipsis padding. Keep the buttons
-           together, and anchor the open panel below their actual row. */
-        "@media(max-width:400px){.signed-actions{flex-wrap:wrap;position:relative}"
-        ".signed-actions .channel-link{flex:0 0 100%;max-width:none}"
-        ".signed-actions .watch-account-panel{top:100%}}"
         "@media(max-width:380px){.thumb-wrap{width:136px;height:77px}"
         ".filter-fields{display:block}"
         ".card{min-height:77px}.title{font-size:14px}"
@@ -1746,14 +1726,8 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
     static const char compact_style[] =
         ".compact-results main{padding-top:7px}"
         ".compact-results h1{font-size:15px;margin:3px 0 7px}"
-        ".compact-results .result-row{min-height:60px;margin-bottom:6px;gap:6px}"
-        ".compact-results .card{min-height:60px;gap:8px}"
-        ".compact-results .details{width:46px}"
-        ".compact-results .details-icon{top:17px;width:24px;height:24px;"
-        "margin-left:-12px;border-radius:12px}"
-        ".compact-results .details-i-dot,.compact-results .details-i-stem{"
-        "left:10px;width:3px}.compact-results .details-i-dot{top:5px}"
-        ".compact-results .details-i-stem{top:10px;height:9px}"
+        ".compact-results .result-row{min-height:60px;margin-bottom:3px;gap:6px}"
+        ".compact-results .card{min-height:60px;padding:2px 4px;gap:8px;align-items:center}"
         ".compact-results .thumb-wrap{width:106px;height:60px}"
         ".compact-results .thumb{border-radius:5px}"
         ".compact-results .title{font-size:13px;line-height:1.2;"
@@ -1766,7 +1740,6 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "<a class=brand href=\"https://www.youtube.com/\">"
         "YouTube</a>";
     static const char search_form[] =
-        "</div>"
         "<form action=\"https://www.youtube.com/results\" method=get>"
         /* Its own text decides its direction: this page stays left to right
            in every language, which would put the "YouTube" of an Arabic
@@ -1774,23 +1747,21 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         "<input id=yt-search name=search_query type=search dir=auto"
         " aria-label=\"{{Search YouTube}}\""
         " placeholder=\"{{Search YouTube}}\" value=\"";
-    return lite_html_text(html, prefix)
-        && lite_html_escape(html, page_title)
-        && lite_html_text(html, style)
+    return lite_html_wrapped(html, prefix, page_title, style)
         && (!signed_in || lite_html_text(html, account_header_style))
         && lite_html_text(html, header_tail)
-        && (page != LITE_PAGE_PLAIN || lite_html_text(html, filters_style))
+        && (!filter_url || lite_html_text(html, filters_style))
         && lite_html_text(html, form_style)
         && lite_html_text(html, content_style)
         && (page != LITE_PAGE_WATCH || lite_html_text(html, watch_style))
         && lite_html_text(html, content_tail)
         && (page != LITE_PAGE_WATCH || lite_html_text(html, action_row_style))
         && ((page != LITE_PAGE_WATCH && !(page == LITE_PAGE_CHANNEL && signed_in))
-            || ((!signed_in || lite_html_text(html, account_menu_style))
+            || (lite_html_text(html, account_menu_style)
                 && lite_html_text(html, icon_style)
                 && (!signed_in || lite_html_text(html, account_icon_style))
                 && (page != LITE_PAGE_WATCH || lite_html_text(html, download_icon_style))
-                && (!signed_in || lite_html_text(html, more_icon_style))))
+                && lite_html_text(html, more_icon_style)))
         && (page != LITE_PAGE_WATCH || lite_html_text(html, watch_channel_style))
         && (page != LITE_PAGE_CHANNEL || lite_html_text(html,
             ".channel-banner{display:block;width:100%;height:76px;border-radius:8px;margin-bottom:8px}"
@@ -1816,6 +1787,8 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
                 "input{width:calc(100% - 116px)}button{width:110px;font-size:13px;padding:0 8px}"
                 ".top{gap:6px}.account{padding:4px}.feed-home h1{padding-right:170px}"
                 ".feed-home .feed-refresh.corner{width:160px;text-align:right}"))
+        && (!filter_url || tilefinch_ui_translation_bound_language() == TILEFINCH_UI_LANGUAGE_ENGLISH
+            || lite_html_text(html, ".search-line input{width:calc(100% - 160px)}.search-filters summary{right:116px}"))
         && (!tilefinch_ui_language_right_to_left(
                 tilefinch_ui_translation_bound_language())
             || lite_html_text(html,
@@ -1832,6 +1805,7 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
             && lite_html_ui_markup(html, "\">{{Switch account}}</a><a id=yt-signout-open href=\"" YOUTUBE_LITE_SIGNOUT_CONFIRM_URL "\">{{Sign out}}</a><p>{{Select Account again to close.}}</p></section></details>")))
         && lite_html_ui_markup(html,
             "<a class=account href=\"https://www.youtube.com/feed/subscriptions\">{{Subscriptions}}</a>")
+        && lite_html_text(html, filter_url ? "</div><div class=search-line>" : "</div>")
         && lite_html_ui_markup(html, search_form)
         && lite_html_escape(html, query)
         /* Close the value attribute before autofocus. A quote glued to the
@@ -1841,6 +1815,8 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
         && (!search_autofocus || lite_html_text(html, " autofocus"))
         && lite_html_text(html, ">")
         && lite_html_ui_markup(html, "<button type=submit>{{Search}}</button></form>")
+        && (!filter_url || (lite_html_search_filters(html, filter_url, query)
+            && lite_html_text(html, "</div>")))
         && lite_html_text(html, "</header>")
         && lite_html_text(html, search_autofocus ? "<main class=feed-home>" : "<main>");
 }
@@ -1850,10 +1826,8 @@ static bool lite_html_header(YoutubeLiteHtml *html, const char *query,
 static bool lite_html_unplayable_row(YoutubeLiteHtml *html,
                                      const YoutubeLiteVideo *video)
 {
-    return lite_html_text(html,
-            "<div class=\"result-row unplayable\"><span class=info><span class=title>")
-        && lite_html_escape(html, video->title)
-        && lite_html_text(html, "</span></span></div>");
+    return lite_html_wrapped(html, "<div class=\"result-row unplayable\"><span class=info><span class=title>",
+            video->title, "</span></span></div>");
 }
 
 /* A playlist row's accessible name, which the PSP hint bar shows on focus:
@@ -1905,6 +1879,8 @@ static bool lite_html_video(YoutubeLiteHtml *html,
             && (!lite_html_format(html, "&amp;tilefinch_queue=%zu\" aria-label=\"", queue_index)
                 || !lite_html_queue_label(html, video->title)))
         || !lite_html_text(html, "\"")
+        || (queue_index == SIZE_MAX && video->broadcast != YOUTUBE_LITE_BROADCAST_UPCOMING
+            && !lite_html_ui_markup(html, " aria-label=\"{{Play}}\""))
         || (stable_search_focus && !lite_html_format(html, " id=yt-result-card-%s", video->id))
         || !lite_html_text(html, ">")
         || !lite_html_format(
@@ -1916,43 +1892,34 @@ static bool lite_html_video(YoutubeLiteHtml *html,
             "<span class=watch-progress aria-label=\"%u {{percent watched}}\"><span class=watch-progress-fill style=\"width:%u%%\"></span></span>",
             video->progress_percent, video->progress_percent))
         || (video->duration[0] != '\0'
-            && (!lite_html_text(html,
+            && !lite_html_wrapped(html,
                     video->broadcast == YOUTUBE_LITE_BROADCAST_LIVE
                         ? "<span class=\"duration live\">"
-                        : "<span class=duration>")
-                || !lite_html_escape(html, video->duration)
-                || !lite_html_text(html, "</span>")))
+                        : "<span class=duration>",
+                    video->duration, "</span>"))
         || (video->duration[0] == '\0'
             && video->broadcast == YOUTUBE_LITE_BROADCAST_LIVE
             && !lite_html_ui_markup(
                 html, "<span class=\"duration live\">{{LIVE}}</span>"))
-        || !lite_html_text(
-            html, "</span><span class=info><span class=title>")
-        || !lite_html_escape(html, video->title)
-        || !lite_html_text(html, "</span>")) return false;
+        || !lite_html_wrapped(html, "</span><span class=info><span class=title>",
+                video->title, "</span>")) return false;
     if (video->channel[0] != '\0') {
         /* A result is one semantic link. Nesting a channel anchor inside the
            card anchor is invalid HTML; parser repair split each result into
            several focus targets and made spatial navigation and scrolling do
            redundant work. */
-        if (!lite_html_text(html, "<span class=\"meta channel\">")
-            || !lite_html_escape(html, video->channel)
-            || !lite_html_text(html, "</span>")) {
+        if (!lite_html_wrapped(html, "<span class=\"meta channel\">", video->channel, "</span>")) {
             return false;
         }
     }
     if (video->views[0] != '\0' || video->published[0] != '\0') {
-        if (!lite_html_text(html, "<span class=meta>")
-            || !lite_html_escape(html, video->views)
-            || (video->views[0] != '\0' && video->published[0] != '\0'
-                && !lite_html_text(html, " &middot; "))
+        if (!lite_html_wrapped(html, "<span class=meta>", video->views,
+                video->views[0] && video->published[0] ? " &middot; " : "")
             || !lite_html_escape(html, video->published)
             || !lite_html_text(html, "</span>")) return false;
     }
     if (video->snippet[0] != '\0'
-        && (!lite_html_text(html, "<span class=snippet>")
-            || !lite_html_escape(html, video->snippet)
-            || !lite_html_text(html, "</span>"))) return false;
+        && (!lite_html_wrapped(html, "<span class=snippet>", video->snippet, "</span>"))) return false;
     if (!lite_html_text(
             html, "</span></a><a class=details href=\""
                   "https://www.youtube.com/watch?v=")
@@ -1996,8 +1963,75 @@ static bool lite_html_multiline(YoutubeLiteHtml *html, const char *text)
     return true;
 }
 
+/* Only format the raw decimal fallback. Work on the digits in place:
+   counts can exceed a PSP unsigned long. A language's first power of
+   ten and stride give 3/6/9, 4/8 or 3/5/7 without floating point. */
+static void lite_compact_views(char *views, unsigned language)
+{
+    static const struct {
+        unsigned char first, stride;
+        char decimal;
+        const char *one, *suffix[4];
+    } formats[] = {
+        [TILEFINCH_UI_LANGUAGE_ENGLISH] = {3,3,'.'," view",
+            {" views", "K views", "M views", "B views"}},
+        [TILEFINCH_UI_LANGUAGE_SPANISH] = {3,3,','," vista",
+            {" vistas", " mil vistas", " M de vistas", " mil M de vistas"}},
+        [TILEFINCH_UI_LANGUAGE_FRENCH] = {3,3,','," vue",
+            {" vues", " k vues", " M de vues", " Md de vues"}},
+        [TILEFINCH_UI_LANGUAGE_GERMAN] = {3,3,','," Aufruf",
+            {" Aufrufe", " Tsd. Aufrufe", " Mio. Aufrufe", " Mrd. Aufrufe"}},
+        [TILEFINCH_UI_LANGUAGE_JAPANESE] = {4,4,'.',NULL,
+            {"回視聴", "万回視聴", "億回視聴"}},
+        [TILEFINCH_UI_LANGUAGE_RUSSIAN] = {3,3,',',NULL,
+            {" просм.", " тыс. просм.", " млн просм.", " млрд просм."}},
+        [TILEFINCH_UI_LANGUAGE_UKRAINIAN] = {3,3,',',NULL,
+            {" перегл.", " тис. перегл.", " млн перегл.", " млрд перегл."}},
+        [TILEFINCH_UI_LANGUAGE_CHINESE_SIMPLIFIED] = {4,4,'.',NULL,
+            {"次观看", "万次观看", "亿次观看"}},
+        [TILEFINCH_UI_LANGUAGE_KOREAN] = {4,4,'.',NULL,
+            {"회", "만회", "억회"}},
+        [TILEFINCH_UI_LANGUAGE_HINDI] = {3,2,'.',NULL,
+            {" बार देखा गया", " हज़ार बार देखा गया", " लाख बार देखा गया", " करोड़ बार देखा गया"}},
+        [TILEFINCH_UI_LANGUAGE_ARABIC] = {3,3,'.',NULL,
+            {" مشاهدة", " ألف مشاهدة", " مليون مشاهدة", " مليار مشاهدة"}},
+        [TILEFINCH_UI_LANGUAGE_PORTUGUESE] = {3,3,','," visualização",
+            {" visualizações", " mil visualizações", " mi de visualizações", " bi de visualizações"}},
+        [TILEFINCH_UI_LANGUAGE_BENGALI] = {3,2,'.',NULL,
+            {" ভিউ", " হাজার ভিউ", " লাখ ভিউ", " কোটি ভিউ"}},
+        [TILEFINCH_UI_LANGUAGE_ASSAMESE] = {3,2,'.',NULL,
+            {" দৰ্শন", " হাজাৰ দৰ্শন", " লাখ দৰ্শন", " কোটি দৰ্শন"}},
+        [TILEFINCH_UI_LANGUAGE_HEBREW] = {3,3,'.'," צפייה",
+            {" צפיות", " אלף צפיות", " מיליון צפיות", " מיליארד צפיות"}},
+        [LITE_ITALIAN] = {3,3,','," visualizzazione",
+            {" visualizzazioni", " mila visualizzazioni", " Mln di visualizzazioni", " Mld di visualizzazioni"}},
+        [LITE_DUTCH] = {3,3,','," weergave",
+            {" weergaven", "K weergaven", " mln. weergaven", " mld. weergaven"}},
+        [LITE_CHINESE_TRADITIONAL] = {4,4,'.',NULL,
+            {"次觀看", "萬次觀看", "億次觀看"}}
+    };
+    _Static_assert(sizeof(formats) / sizeof(*formats) == LITE_LANGUAGE_COUNT,
+                   "add a view count format for new metadata languages");
+    size_t n = strlen(views);
+    if (!n || n > 20 || strspn(views, "0123456789") != n) return;
+    size_t unit = 0, end = n;
+    for (size_t exponent = formats[language].first; unit < 3 && exponent < n
+         && formats[language].suffix[unit + 1]; exponent += formats[language].stride) {
+        end = n - exponent;
+        unit++;
+    }
+    char fraction = views[end];
+    if (unit && end == 1 && fraction != '0') {
+        views[end++] = formats[language].decimal;
+        views[end++] = fraction;
+    }
+    const char *suffix = n == 1 && views[0] == '1' && formats[language].one
+        ? formats[language].one : formats[language].suffix[unit];
+    snprintf(views + end, YOUTUBE_LITE_METADATA_LIMIT - end, "%s", suffix);
+}
+
 static void lite_watch_details(
-    const YoutubeLiteSpan *details, YoutubeLiteWatch *watch)
+    const YoutubeLiteSpan *details, YoutubeLiteWatch *watch, unsigned language)
 {
     char channel[YOUTUBE_CHANNEL_ID_CAPACITY] = {0};
     if (lite_json_key_string(details, "channelId", channel, sizeof(channel))
@@ -2009,9 +2043,10 @@ static void lite_watch_details(
         details, "author", watch->video.channel,
         sizeof(watch->video.channel));
     if (!watch->localized_views) {
-        (void) lite_json_key_string(
+        if (lite_json_key_string(
             details, "viewCount", watch->video.views,
-            sizeof(watch->video.views));
+            sizeof(watch->video.views)))
+            lite_compact_views(watch->video.views, language);
     }
     (void) lite_json_key_string_truncated(
         details, "shortDescription", watch->description,
@@ -2034,20 +2069,19 @@ static bool lite_watch_numeric_date(
     if (source == NULL || output == NULL || output_size == 0
         || strlen(source) < 10u
         || source[4] != '-' || source[7] != '-') return false;
-    for (size_t i = 0; i < 10u; i++) {
-        if (i != 4u && i != 7u
-            && !isdigit((unsigned char) source[i])) return false;
-    }
     if (source[10] != '\0' && source[10] != 'T' && source[10] != 't')
         return false;
-    unsigned year = (unsigned) (source[0] - '0') * 1000u
-                  + (unsigned) (source[1] - '0') * 100u
-                  + (unsigned) (source[2] - '0') * 10u
-                  + (unsigned) (source[3] - '0');
-    unsigned month = (unsigned) (source[5] - '0') * 10u
-                   + (unsigned) (source[6] - '0');
-    unsigned day = (unsigned) (source[8] - '0') * 10u
-                 + (unsigned) (source[9] - '0');
+    unsigned parts[3] = {0};
+    for (size_t i = 0, part = 0; i < 10u; i++) {
+        if (i == 4u || i == 7u) {
+            part++;
+            continue;
+        }
+        unsigned digit = (unsigned)(source[i] - '0');
+        if (digit > 9u) return false;
+        parts[part] = parts[part] * 10u + digit;
+    }
+    unsigned year = parts[0], month = parts[1], day = parts[2];
     static const unsigned char days_per_month[] = {
         31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
     };
@@ -2156,20 +2190,14 @@ static bool lite_html_comment(YoutubeLiteHtml *html,
 {
     if (!lite_html_text(html, "<article class=comment><div>")
         || (comment->author[0] != '\0'
-            && (!lite_html_text(html, "<span class=comment-author>")
-                || !lite_html_escape(html, comment->author)
-                || !lite_html_text(html, "</span>")))
+            && (!lite_html_wrapped(html, "<span class=comment-author>", comment->author, "</span>")))
         || (comment->published[0] != '\0'
-            && (!lite_html_text(html, "<span class=comment-meta>")
-                || !lite_html_escape(html, comment->published)
-                || !lite_html_text(html, "</span>")))
+            && (!lite_html_wrapped(html, "<span class=comment-meta>", comment->published, "</span>")))
         || !lite_html_text(html, "</div><p class=comment-text>")
         || !lite_html_multiline(html, comment->text)
         || !lite_html_text(html, "</p>")) return false;
     if (comment->likes[0] != '\0'
-        && (!lite_html_text(html, "<div class=comment-likes>")
-            || !lite_html_escape(html, comment->likes)
-            || !lite_html_text(html, " likes</div>"))) return false;
+        && (!lite_html_wrapped(html, "<div class=comment-likes>", comment->likes, " likes</div>"))) return false;
     return lite_html_text(html, "</article>");
 }
 
@@ -2331,29 +2359,17 @@ static bool lite_html_topics(YoutubeLiteHtml *html,
         "<p class=hint>{{Explore topics are unavailable. Search above to find videos.}}</p>");
     if (!lite_html_ui_markup(html, "<h2>{{Explore YouTube}}</h2><section>")) return false;
     for (size_t at = 0; at < count; at++) {
-        if (!lite_html_text(html, "<p><a class=more href=\"")
-            || !lite_html_escape(html, topics[at].url)
-            || !lite_html_text(html, "\">")
+        if (!lite_html_wrapped(html, "<p><a class=more href=\"", topics[at].url, "\">")
             || !lite_html_escape(html, topics[at].title)
             || !lite_html_text(html, "</a></p>")) return false;
     }
     return lite_html_text(html, "</section>");
 }
 
-static bool lite_html_search_intro(YoutubeLiteHtml *html, const char *query,
-                                   size_t result_count)
+static bool lite_html_search_intro(YoutubeLiteHtml *html, size_t result_count)
 {
-    bool ok = lite_html_ui_markup(html, "<h1>{{Search results}}");
-    if (ok && query[0] != '\0')
-        ok = lite_html_text(html, tilefinch_ui_translation_bound_language() == TILEFINCH_UI_LANGUAGE_ENGLISH
-            ? " for &ldquo;" : " &ldquo;")
-            && lite_html_escape(html, query)
-            && lite_html_text(html, "&rdquo;");
-    ok = ok && lite_html_text(html, "</h1>");
-    if (ok && result_count == 0)
-        ok = lite_html_ui_markup(
-            html, "<p class=empty>{{No videos found. Try another search.}}</p>");
-    return ok;
+    return result_count != 0 || lite_html_ui_markup(
+        html, "<p class=empty>{{No videos found. Try another search.}}</p>");
 }
 
 static bool lite_search_continuation_base(
@@ -2400,31 +2416,23 @@ static bool lite_html_watch_intro(
         autofocus ? " autofocus" : "", watch->video.id)
         && (resume_seconds == 0u || lite_html_format(html, "&amp;t=%u", resume_seconds))
         && lite_html_ui_format(html,
-              "\" aria-label=\"{{Play video}}\"><span class=play-icon aria-hidden=true></span><span class=play-glyph aria-hidden=true>&#9658;</span><img class=watch src=\"https://i.ytimg.com/vi/%s/hqdefault.jpg\" loading=lazy alt=\"\"></a><div class=watch-copy><h1>",
-        watch->video.id)
-        && lite_html_escape(html, watch->video.title)
-        && lite_html_text(html, "</h1><p class=watch-meta>");
-    /* A linked channel name leads the action row instead. */
-    bool plain_channel = watch->video.channel[0] != '\0'
-        && lite_watch_channel_link(watch)[0] == '\0';
-    if (ok && plain_channel)
-        ok = lite_html_escape(html, watch->video.channel);
-    if (ok && watch->video.views[0] != '\0') {
-        if (plain_channel)
-            ok = lite_html_text(html, "<br>");
-        ok = ok && lite_html_escape(html, watch->video.views)
-            && (watch->localized_views
-                || lite_html_text(html, " views"));
-    }
-    if (ok && watch->video.duration[0] != '\0')
-        ok = lite_html_text(html, " &middot; ")
-            && lite_html_escape(html, watch->video.duration);
+              "\" aria-label=\"{{Play video}}\"><span class=play-icon aria-hidden=true></span><span class=play-glyph aria-hidden=true>&#9658;</span><img class=watch src=\"https://i.ytimg.com/vi/%s/hqdefault.jpg\" loading=lazy alt=\"\">",
+              watch->video.id)
+        && (!watch->video.duration[0] || lite_html_format(html,
+            "<span class=duration>%s</span>", watch->video.duration))
+        && lite_html_wrapped(html, "</a><div class=watch-copy><h1>",
+                watch->video.title, "</h1>")
+        && lite_html_watch_owner(html, watch)
+        && lite_html_text(html, "<p class=watch-meta>")
+        && lite_html_escape(html, watch->video.views);
     if (ok && watch->published[0] != '\0')
-        ok = lite_html_ui_markup(html, "<br>{{Published}} ")
+        ok = lite_html_text(html, watch->video.views[0] ? " &middot; " : "")
             && lite_html_escape(html, watch->published);
-    ok = ok && lite_html_text(html, "</p></div></section><section id=yt-watch-actions class=watch-actions>")
-        && lite_html_text(html, signed_in ? "<div class=\"watch-action-row signed-actions\">" : "<div class=watch-action-row>")
-        && lite_html_watch_channel(html, watch);
+    if (ok && watch->category[0])
+        ok = ((!watch->video.views[0] && !watch->published[0]) || lite_html_text(html, "<br>"))
+            && lite_html_escape(html, watch->category);
+    ok = ok && lite_html_text(html, "</p></div></section><section id=yt-watch-actions class=watch-actions>"
+        "<div class=watch-action-row>");
     if (ok && signed_in) {
         ok = (watch->channel_id[0] == '\0'
                 || lite_html_account_action(html, YOUTUBE_LITE_ACTION_SUBSCRIBE,
@@ -2442,21 +2450,23 @@ static bool lite_html_watch_intro(
     ok = ok && lite_html_format(html,
         "<a id=yt-offline-save class=\"comments-link icon-action\" href=\"https://tilefinch.local/offline/youtube?id=%s\" ", watch->video.id)
         && lite_html_action_content(html, "Save video offline", "download") && lite_html_text(html, "</a>");
-    if (ok && signed_in) {
+    if (ok && (signed_in || lite_watch_channel_link(watch)[0])) {
         /* The response does not always expose current membership/rating.
            Keep explicit removal available without presenting contradictory
            primary actions or guessing a user's account state. */
         ok = lite_html_ui_markup(html,
-            "<details id=yt-watch-account class=watch-account-menu><summary class=icon-action ")
-            && lite_html_action_content(html, "Account", "more")
-            && lite_html_text(html, "</summary><div class=watch-account-panel><p>")
-            && (watch->channel_id[0] == '\0'
+            "<details id=yt-watch-account class=watch-account-menu><summary data-yt-popup=1 class=icon-action ")
+            && lite_html_action_content(html, "Select an action.", "more")
+            && lite_html_text(html, "</summary><div class=watch-account-panel>")
+            && lite_html_watch_channel(html, watch);
+        if (ok && signed_in)
+            ok = (watch->channel_id[0] == '\0'
                 || lite_html_account_action(html, YOUTUBE_LITE_ACTION_UNSUBSCRIBE,
                     watch->channel_id, "", "Unsubscribe", "yt-unsubscribe-action", NULL))
             && lite_html_ui_markup(html, "<a id=yt-unlike-action class=comments-link href=\"" YOUTUBE_LITE_FRAGMENT_UNLIKE "\">{{Unlike}}</a> ")
             && lite_html_account_action(html, YOUTUBE_LITE_ACTION_PLAYLIST_REMOVE,
-                "WL", watch->video.id, "Remove from Watch Later", "yt-watch-later-remove", NULL)
-            && lite_html_text(html, "</p></div></details>");
+                "WL", watch->video.id, "Remove from Watch Later", "yt-watch-later-remove", NULL);
+        ok = ok && lite_html_text(html, "</div></details>");
     }
     return ok && lite_html_text(html, "</div>")
         && (!signed_in || lite_html_text(html, "<p id=yt-like-status class=watch-status>&nbsp;</p><p id=yt-library-status class=watch-status>&nbsp;</p>"))
@@ -2526,65 +2536,33 @@ static bool lite_build_document_with_comments_decoded(
         return lite_build_work_sync(budget, url, source, source_length,
             comments_source, comments_length, prepared_decoded,
             prepared_decoded_length, signed_in, channel_switching, document, error, error_size);
-    YoutubeLiteVideo videos[YOUTUBE_LITE_MAXIMUM_RESULTS] = {0};
-    size_t decoded_length = 0;
-    char *decoded = NULL;
-    bool decoded_borrowed = false;
-    if (route != YOUTUBE_LITE_ROUTE_HOME || lite_topics_requested(url)) {
-        bool search_continuation =
-            route != YOUTUBE_LITE_ROUTE_WATCH && route != YOUTUBE_LITE_ROUTE_HOME
-            && comments_source != NULL && comments_length != 0;
-        if (search_continuation) {
-            decoded = budget_malloc_category(
-                budget, BUDGET_CATEGORY_RESOURCE, comments_length + 1u);
-            if (decoded != NULL) {
-                memcpy(decoded, comments_source, comments_length);
-                decoded[comments_length] = '\0';
-                decoded_length = comments_length;
-            }
-        } else if (prepared_decoded != NULL) {
-            decoded = (char *) prepared_decoded;
-            decoded_length = prepared_decoded_length;
-            decoded_borrowed = true;
-        } else {
-            decoded = lite_initial_data(
-                budget, source, source_length, &decoded_length);
-        }
+    /* The only payload this local shell consumes is Home's optional
+       topics. The account picker is session-bound and its rows are built
+       separately by lite_channels_document, never by parsing videos. */
+    size_t display_count = 0, decoded_length = 0;
+    const char *decoded = NULL;
+    bool topics_requested = route == YOUTUBE_LITE_ROUTE_HOME && lite_topics_requested(url);
+    if (topics_requested) {
+        decoded_length = prepared_decoded_length;
+        decoded = prepared_decoded ? prepared_decoded :
+            lite_initial_data(budget, source, source_length, &decoded_length);
     }
-    size_t result_count = decoded == NULL
-        || route == YOUTUBE_LITE_ROUTE_HOME ? 0 : lite_parse_videos(
-        decoded, decoded_length, videos, YOUTUBE_LITE_MAXIMUM_RESULTS);
-    size_t display_count = result_count;
-
     char query[YOUTUBE_LITE_QUERY_LIMIT] = {0};
     lite_search_query(url, query);
     bool compact_results = lite_compact_results_requested(url);
-    char next_continuation[YOUTUBE_LITE_CONTINUATION_LIMIT] = {0};
-    if (decoded != NULL
-        && route == YOUTUBE_LITE_ROUTE_SEARCH) {
-        (void) lite_next_continuation(
-            decoded, decoded_length, next_continuation);
-    }
-
+    /* Search, including continuations, returned through the cooperative
+       builder above. Do not duplicate its filters and paging controls. */
     YoutubeLiteHtml html = {.budget = budget, .channel_switching = channel_switching};
-    char page_title[YOUTUBE_LITE_TITLE_LIMIT + 32] = "YouTube";
-    if (route == YOUTUBE_LITE_ROUTE_HOME) {
-        snprintf(page_title, sizeof(page_title), "YouTube");
-    } else if (route == YOUTUBE_LITE_ROUTE_SEARCH) {
-        snprintf(page_title, sizeof(page_title), "%s%s",
-                 query[0] == '\0' ? "" : query,
-                 query[0] == '\0' ? "YouTube Search" : " - YouTube");
-    }
     bool confirm = signed_in && youtube_lite_signout_confirmation(url);
     bool ok = lite_html_header(
-        &html, query, page_title, route == YOUTUBE_LITE_ROUTE_HOME && !confirm,
-        compact_results, signed_in, LITE_PAGE_PLAIN);
+        &html, query, "YouTube", route == YOUTUBE_LITE_ROUTE_HOME && !confirm,
+        compact_results, signed_in, LITE_PAGE_PLAIN, NULL);
     if (ok && confirm) {
         ok = lite_html_signout_confirm(&html);
     } else if (ok && route == YOUTUBE_LITE_ROUTE_HOME) {
         YoutubeLiteTopic topics[YOUTUBE_LITE_MAXIMUM_TOPICS] = {0};
         size_t count = 0;
-        if (lite_topics_requested(url)) {
+        if (topics_requested) {
             YoutubeLiteSpan scope = {
                 decoded, decoded == NULL ? NULL : decoded + decoded_length
             };
@@ -2601,31 +2579,10 @@ static bool lite_build_document_with_comments_decoded(
         ok = (count != 0 || lite_html_home_hero(&html, signed_in))
             && lite_html_feed_notice(&html, false, signed_in
                 || strcmp(url, "https://www.youtube.com/?tilefinch_signin=1") == 0)
-            && (!lite_topics_requested(url)
-                || lite_html_topics(&html, topics, count));
-    } else if (ok && route == YOUTUBE_LITE_ROUTE_SEARCH) {
-        ok = lite_html_search_intro(&html, query, result_count)
-            && lite_html_search_filters(&html, url, query);
-    }
-    if (ok && route != YOUTUBE_LITE_ROUTE_HOME) {
-        for (size_t i = 0; ok && i < display_count; i++)
-            ok = lite_html_video(
-                &html, &videos[i],
-                route == YOUTUBE_LITE_ROUTE_SEARCH && i == 0,
-                query, SIZE_MAX, route == YOUTUBE_LITE_ROUTE_SEARCH);
-    }
-    if (ok && route == YOUTUBE_LITE_ROUTE_SEARCH
-        && next_continuation[0] != '\0') {
-        char base[1024];
-        if (!lite_search_continuation_base(url, query, base, sizeof(base))) {
-            ok = false;
-        } else {
-            ok = lite_html_continuation_link(
-                &html, base, next_continuation, "Load more results");
-        }
+            && (!topics_requested || lite_html_topics(&html, topics, count));
     }
     ok = ok && lite_html_text(&html, "</main></body></html>");
-    if (decoded != NULL && !decoded_borrowed) budget_free(budget, decoded);
+    if (decoded != prepared_decoded) budget_free(budget, (void *) decoded);
     if (!ok || html.failed || html.data == NULL) {
         budget_free(budget, html.data);
         youtube_error(error, error_size,
@@ -2763,6 +2720,7 @@ typedef struct {
     bool signed_in;
     bool recent_video;
     bool watch_details_found;
+    uint8_t language;
     bool watch_microformat_found;
     bool watch_description_header_found;
     char query[YOUTUBE_LITE_QUERY_LIMIT];
@@ -2993,6 +2951,7 @@ static YoutubeLiteBuildWork *lite_build_work_create(
     work->supplemental = supplemental;
     work->supplemental_length = supplemental_length;
     work->route = route;
+    work->language = tilefinch_ui_translation_bound_language();
     work->html.budget = budget;
     work->comments_requested = route == YOUTUBE_LITE_ROUTE_WATCH
         && lite_comments_view_requested(url);
@@ -3327,7 +3286,7 @@ static void lite_build_watch_key_pump(
     YoutubeLiteSpan value = {0};
     if (lite_json_key(&scope, key, NULL, &value)) {
         if (details) {
-            lite_watch_details(&value, &work->watch);
+            lite_watch_details(&value, &work->watch, work->language);
             work->watch_details_found = true;
             lite_build_seek(work, work->metadata_start);
             work->phase = YOUTUBE_LITE_BUILD_WATCH_MICROFORMAT;
@@ -3426,7 +3385,8 @@ static bool lite_build_emit_header(YoutubeLiteBuildWork *work)
         work->compact_results, work->personalized_feed || work->signed_in,
         work->route == YOUTUBE_LITE_ROUTE_WATCH
             ? LITE_PAGE_WATCH : work->route == YOUTUBE_LITE_ROUTE_CHANNEL
-            ? LITE_PAGE_CHANNEL : LITE_PAGE_PLAIN);
+            ? LITE_PAGE_CHANNEL : LITE_PAGE_PLAIN,
+        work->route == YOUTUBE_LITE_ROUTE_SEARCH ? work->url : NULL);
 }
 
 static bool lite_build_emit_intro(YoutubeLiteBuildWork *work)
@@ -3434,11 +3394,11 @@ static bool lite_build_emit_intro(YoutubeLiteBuildWork *work)
     YoutubeLiteHtml *html = &work->html;
     if (work->route == YOUTUBE_LITE_ROUTE_PLAYLISTS || work->route == YOUTUBE_LITE_ROUTE_PLAYLIST) {
         if (work->route == YOUTUBE_LITE_ROUTE_PLAYLIST) {
-            bool okay = lite_html_text(html, "<div class=playlist-heading><h1>")
-                && lite_html_escape(html, strcmp(work->playlist_id, "WL") == 0
+            bool okay = lite_html_wrapped(html, "<div class=playlist-heading><h1>",
+                strcmp(work->playlist_id, "WL") == 0
                     ? tilefinch_ui_logical_text("Watch Later") : work->watch.video.title[0]
-                    ? work->watch.video.title : tilefinch_ui_logical_text("Playlist"))
-                && lite_html_text(html, "</h1>");
+                    ? work->watch.video.title : tilefinch_ui_logical_text("Playlist"),
+                "</h1>");
             size_t first = 0;
             while (first < work->video_count && work->videos[first].unplayable) first++;
             if (okay && first < work->video_count)
@@ -3491,8 +3451,7 @@ static bool lite_build_emit_intro(YoutubeLiteBuildWork *work)
                     "<p><a id=yt-history-signin autofocus class=comments-link href=\"" YOUTUBE_LITE_SIGNIN_HTML_URL "\">{{Sign in}}</a></p>"));
     }
     if (work->route == YOUTUBE_LITE_ROUTE_SEARCH) {
-        return lite_html_search_intro(html, work->query, work->video_count)
-            && lite_html_search_filters(html, work->url, work->query);
+        return lite_html_search_intro(html, work->video_count);
     }
     if (work->route == YOUTUBE_LITE_ROUTE_CHANNEL)
         return lite_build_channel_intro(work);
@@ -3523,11 +3482,6 @@ static bool lite_build_emit_description(YoutubeLiteBuildWork *work)
                       html, watch->description))
             && lite_html_text(html, "</div>");
     }
-    /* The category closes the details, below the first screen. */
-    if (ok && watch->category[0] != '\0')
-        ok = lite_html_ui_markup(html, "<p class=meta>{{Category}}: ")
-            && lite_html_escape(html, watch->category)
-            && lite_html_text(html, "</p>");
     if (ok && watch->description[0] != '\0') {
         if (!work->description_requested)
             ok = lite_html_ui_format(
@@ -3553,9 +3507,7 @@ static bool lite_build_emit_comments_header(YoutubeLiteBuildWork *work)
     bool ok = lite_html_ui_markup(
         html, "<section id=comments><h2>{{Comments}}");
     if (ok && work->comments_count[0] != '\0')
-        ok = lite_html_text(html, " (")
-            && lite_html_escape(html, work->comments_count)
-            && lite_html_text(html, ")");
+        ok = lite_html_wrapped(html, " (", work->comments_count, ")");
     ok = ok && lite_html_text(html, "</h2>");
     if (ok && work->comment_count == 0)
         ok = lite_html_ui_markup(
@@ -4361,14 +4313,14 @@ typedef struct {
 
 /* Parsed facts only, never a retained HTML/JSON response. Shares the existing
    two-entry, Budget-owned adapter cache and its cookie/portal/expiry rules. */
-#define YOUTUBE_LITE_WATCH_CACHE_ADAPTER "youtube-watch-facts-v4"
+#define YOUTUBE_LITE_WATCH_CACHE_ADAPTER "youtube-watch-facts-v5"
 typedef struct {
     YoutubeLiteWatch watch;
     YoutubeLiteVideo videos[YOUTUBE_LITE_MAXIMUM_RESULTS];
     size_t video_count;
     YoutubeLiteIdentity identity;
     char token[YOUTUBE_LITE_CONTINUATION_LIMIT];
-    char language[YOUTUBE_LITE_LANGUAGE_LIMIT];
+    unsigned language;
     bool comments_ready;
     TilefinchDateFormat date_format;
 } YoutubeLiteWatchFacts;
@@ -4405,7 +4357,7 @@ struct YoutubeLiteLoadJob {
     bool watch_facts_reused;
     char url[TILEFINCH_URL_SERIALIZED_LIMIT];
     char fetch_url[YOUTUBE_LITE_FETCH_URL_CAPACITY];
-    char language[YOUTUBE_LITE_LANGUAGE_LIMIT];
+    unsigned language;
     char supplemental_url[512];
     char error[256];
     FetchResult source;
@@ -4609,7 +4561,8 @@ static bool lite_prepare_supplemental_request(
         channel.page_id[0] ? ",\"user\":{\"onBehalfOfUser\":\"" : "",
         channel.page_id, channel.page_id[0] ? "\"}" : "",
         channels ? "requestType" : token[0] != '\0' ? "continuation" : "browseId",
-        channels ? "\"ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER\""
+        channels ? "\"ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER\","
+                   "\"callCircumstance\":\"SWITCHING_USERS_FULL\""
             : token[0] != '\0' ? token_json : browse_id);
     int extra_length = snprintf(
         prepared->extra_headers, sizeof(prepared->extra_headers),
@@ -4966,9 +4919,10 @@ static bool lite_document_cacheable(
             url, "tilefinch_token", token, sizeof(token));
 }
 
-static uint32_t lite_document_cache_variant(bool compact_results)
+static uint32_t lite_document_cache_variant(const YoutubeLiteLoadJob *job)
 {
-    return (compact_results ? UINT32_C(1) : UINT32_C(0))
+    /* Controls and provider metadata can be in different languages. */
+    return (uint32_t)job->compact_results | (job->language << 8u)
         | (tilefinch_ui_translation_bound_language() << 1u);
 }
 
@@ -4979,7 +4933,7 @@ static void lite_apply_preference_cookies(YoutubeLiteLoadJob *job)
     char preference_cookie[64];
     int preference_length = snprintf(
         preference_cookie, sizeof(preference_cookie),
-        "PREF=hl=%s&tz=UTC; Domain=.youtube.com; Path=/", job->language);
+        "PREF=hl=%s&tz=UTC; Domain=.youtube.com; Path=/", lite_language_code(job->language));
     if (preference_length > 0
         && (size_t) preference_length < sizeof(preference_cookie)) {
         (void) browser_session_cookie_set(
@@ -4999,7 +4953,7 @@ static bool lite_document_cache_get(YoutubeLiteLoadJob *job)
         lite_primary_context(job->url, job->fetch_url);
     if (!browser_session_site_adapter_document_cache_get(
             job->session, YOUTUBE_LITE_DOCUMENT_CACHE_ADAPTER, job->url,
-            lite_document_cache_variant(job->compact_results),
+            lite_document_cache_variant(job),
             &authority,
             tilefinch_platform_monotonic_time_ns(),
             YOUTUBE_LITE_DOCUMENT_CACHE_MAX_AGE_NS, &cached)
@@ -5052,7 +5006,7 @@ static void lite_document_cache_store(YoutubeLiteLoadJob *job)
         lite_primary_context(job->url, job->fetch_url);
     if (browser_session_site_adapter_document_cache_put(
             job->session, YOUTUBE_LITE_DOCUMENT_CACHE_ADAPTER, job->url,
-            lite_document_cache_variant(job->compact_results),
+            lite_document_cache_variant(job),
             &authority,
             job->document.html, job->document.html_length,
             job->document.source_bytes, job->document.result_count,
@@ -5123,6 +5077,7 @@ size_t youtube_lite_copy_chapters(BrowserSession *session, const char *url,
             YOUTUBE_LITE_DOCUMENT_CACHE_MAX_AGE_NS, &cached)
         || cached.length != sizeof(YoutubeLiteWatchFacts)) return 0;
     const YoutubeLiteWatchFacts *facts = (const void *) cached.data;
+    if (facts->language != lite_metadata_language(session)) return 0;
     size_t count = facts->watch.chapter_count;
     if (count > MEDIA_CHAPTER_LIMIT) return 0;
     if (count > capacity) count = capacity;
@@ -5147,7 +5102,7 @@ static bool lite_watch_facts_get(YoutubeLiteLoadJob *job)
         || cached.source_bytes > job->maximum_source_bytes) return false;
     const YoutubeLiteWatchFacts *facts = (const void *) cached.data;
     if (facts->video_count > YOUTUBE_LITE_MAXIMUM_RESULTS
-        || strcmp(facts->language, job->language) != 0
+        || facts->language != job->language
         || facts->date_format != tilefinch_platform_preferred_date_format()
         || (job->supplemental_requested && !facts->comments_ready)) return false;
     job->build = lite_build_work_create(job->budget, job->url, NULL, 0,
@@ -5198,7 +5153,7 @@ static void lite_watch_facts_store(YoutubeLiteLoadJob *job)
     facts->date_format = tilefinch_platform_preferred_date_format();
     facts->comments_ready = job->comments_scan.phase == YOUTUBE_LITE_JOB_PREPARE;
     memcpy(facts->token, job->comments_scan.token, sizeof(facts->token));
-    memcpy(facts->language, job->language, sizeof(facts->language));
+    facts->language = job->language;
     lite_apply_preference_cookies(job);
     TilefinchRequestContext authority = lite_primary_context(job->url, job->fetch_url);
     if (browser_session_site_adapter_document_cache_put(job->session,
@@ -5259,8 +5214,7 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
     snprintf(job->url, sizeof(job->url), "%s",
              lite_canonical_url(url, canonical, sizeof(canonical)));
     url = job->url;
-    snprintf(job->language, sizeof(job->language), "%s",
-             lite_preferred_language());
+    job->language = lite_metadata_language(session);
     if (route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS) {
         job->chooser_login = youtube_lite_session_login_identity(session);
         if (!session->provider_channel_switching) {
@@ -5357,7 +5311,13 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
         job->direct_continuation = true;
         return job;
     }
-    bool can_skip_primary =
+    /* Retry from the picker itself should refresh the bootstrap, not
+       immediately repeat the request with the same cached configuration.
+       A row selection still uses the exact scope it was offered under. */
+    bool retry_picker = route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS &&
+        !job->chooser_target.login && initiator &&
+        youtube_lite_route(initiator) == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS;
+    bool can_skip_primary = !retry_picker &&
         route != YOUTUBE_LITE_ROUTE_WATCH && job->supplemental_requested
         && lite_identity_cache_get(session, &job->identity);
     if (can_skip_primary) {
@@ -5461,7 +5421,7 @@ static bool lite_load_enqueue_supplemental(YoutubeLiteLoadJob *job)
     if (!lite_prepare_supplemental_request(
             job->session, job->url,
             job->identity_available ? &job->identity : NULL,
-            job->language, comments, job->comments_scan.token,
+            lite_language_code(job->language), comments, job->comments_scan.token,
             job->chooser_target.login ? &job->chooser_target : NULL, prepared)) {
         budget_free(job->budget, prepared);
         return false;
@@ -5514,7 +5474,7 @@ static YoutubeLiteLoadStatus lite_load_continuation_failed(
     lite_search_query(job->url, query);
     bool ok = lite_html_header(&html, query, "YouTube", false,
             job->compact_results, youtube_lite_session_signed_in(job->session),
-            LITE_PAGE_PLAIN)
+            LITE_PAGE_PLAIN, NULL)
         && lite_html_ui_markup(&html,
             "<p class=empty>{{More results could not load.}}</p>"
             "<p><a id=yt-continuation-retry autofocus class=comments-link href=\"")
@@ -5631,6 +5591,7 @@ static YoutubeLiteLoadStatus lite_load_pump_step(
                 job->compact_results, false,
                 job->error, sizeof(job->error));
             if (job->build != NULL) {
+                job->build->language = job->language;
                 job->build->signed_in = youtube_lite_session_signed_in(job->session);
                 job->build->html.channel_switching = job->session->provider_channel_switching;
                 if (job->hide_channel_banners) job->build->channel_banners = false;
@@ -5727,7 +5688,7 @@ static YoutubeLiteLoadStatus lite_load_pump_step(
             job->phase = YOUTUBE_LITE_JOB_SUPPLEMENTAL;
         } else {
             if (job->route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS)
-                return lite_channels_document(job, NULL, "{{More results could not load.}}");
+                return lite_channels_document(job, NULL, "{{The page could not be read}} (C1)");
             if (job->watch_facts_reused && job->comments_scan.token[0] != '\0'
                 && lite_load_fallback_to_primary(job)) return job->status;
             if (job->continuation_page)
@@ -5791,7 +5752,7 @@ static YoutubeLiteLoadStatus lite_load_pump_step(
     if (job->route == YOUTUBE_LITE_ROUTE_ACCOUNT_CHANNELS
         && (job->phase == YOUTUBE_LITE_JOB_SUPPLEMENTAL || !fetched)) {
         YoutubeLiteLoadStatus status = fetched ? lite_channels_response(job, result)
-            : lite_channels_document(job, NULL, "{{More results could not load.}}");
+            : lite_channels_document(job, NULL, "{{Could not reach the site}} (C2)");
         lite_secure_release(result);
         return status;
     }

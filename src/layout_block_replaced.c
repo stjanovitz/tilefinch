@@ -45,9 +45,12 @@ bool layout_block_replaced_section(LayoutContext *context,
     }
     if (replaced_image) {
         if (style->has_width && !style->width_max_content) {
-            int styled_width = resolve_declared_length(
-                context->sheet, style->width, style->width_percent,
-                content_width);
+            /* Block layout has already resolved the percentage against
+               the containing block, including any flex/grid assignment.
+               Applying it to the resulting content box shrinks it twice. */
+            int styled_width = style->width_percent ? content_width
+                : resolve_declared_length(context->sheet, style->width,
+                                          false, content_width);
             if (styled_width > 0) {
                 if (!fallback_dimensions) image_height = style->aspect_width > 0
                                && style->aspect_height > 0

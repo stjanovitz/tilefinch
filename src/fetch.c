@@ -4,7 +4,6 @@
 #include "tilefinch/diagnostics.h"
 #include "tilefinch/fetch_fault.h"
 #include "tilefinch/platform.h"
-#include "tilefinch/psp_threads.h"
 #include "tilefinch/session.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/tls_session_store.h"
@@ -92,6 +91,7 @@ _Static_assert(MBEDTLS_X509_BADCERT_BAD_KEY == TILEFINCH_TLS_VERIFY_BAD_KEY,
 #include <time.h>
 
 #if defined(__PSP__)
+#include "tilefinch/psp_threads.h"
 #include <pspiofilemgr.h>
 #endif
 
@@ -152,44 +152,7 @@ static uint32_t fetch_redirect_transition_hash(const char *from,
     return hash;
 }
 
-typedef struct {
-    bool required;
-    bool blocked;
-} FetchPrivateNetworkGuard;
-
-/* The ranges a public page may not reach: this network (0/8), private
-   (RFC 1918), shared (100.64/10), loopback, link-local, benchmarking
-   (198.18/15), multicast (224/4, where SSDP and mDNS answer from the home
-   network) and reserved (240/4, which includes limited broadcast). */
-static bool fetch_private_ipv4(const unsigned char address[4])
-{
-    return address[0] == 0u || address[0] == 10u || address[0] == 127u
-        || address[0] >= 224u
-        || (address[0] == 100u && (address[1] & 0xc0u) == 0x40u)
-        || (address[0] == 169u && address[1] == 254u)
-        || (address[0] == 172u && address[1] >= 16u && address[1] <= 31u)
-        || (address[0] == 192u && address[1] == 168u)
-        || (address[0] == 198u && (address[1] & 0xfeu) == 18u);
-}
-
-#if !defined(__PSP__)
-static bool fetch_private_ipv6(const unsigned char address[16])
-{
-    static const unsigned char unspecified[16] = {0};
-    static const unsigned char loopback[16] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-    };
-    static const unsigned char mapped_prefix[12] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
-    };
-    return memcmp(address, unspecified, sizeof(unspecified)) == 0
-        || memcmp(address, loopback, sizeof(loopback)) == 0
-        || (address[0] & 0xfeu) == 0xfcu
-        || (address[0] == 0xfeu && (address[1] & 0xc0u) == 0x80u)
-        || (memcmp(address, mapped_prefix, sizeof(mapped_prefix)) == 0
-            && fetch_private_ipv4(address + sizeof(mapped_prefix)));
-}
-#endif
+#include "fetch_peer.h"
 
 static bool fetch_private_sockaddr(const struct sockaddr *address)
 {
@@ -469,7 +432,7 @@ typedef struct {
 static size_t receive_data(char *data, size_t size, size_t count,
                            void *opaque);
 
-#if !defined(__PSP__) && !defined(TILEFINCH_PSP_OWNED_TRANSPORT)
+#if defined(TILEFINCH_HOST_VIEWS) && !defined(TILEFINCH_PSP_OWNED_TRANSPORT)
 #include "host_scope.h"
 /* Each host owner has separate handles, session caches and connections.
    libcurl's allocator, including calls on resolver threads, is process-wide. */

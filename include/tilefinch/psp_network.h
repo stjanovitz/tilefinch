@@ -5,6 +5,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tilefinch/diagnostics.h"
+#include "tilefinch/psp_time.h"
+
+TilefinchTlsGuidance tilefinch_tls_verification_guidance(
+    uint32_t verification_flags, bool verification_flags_available,
+    PspTimeStatus clock_status);
+
+/* Presentation only, for a failed certificate verification. The returned
+   headline is static; the original transport error stays in diagnostics. */
+const char *tilefinch_tls_verification_summary(
+    const char *detail, uint32_t verification_flags,
+    bool verification_flags_available, PspTimeStatus clock_status,
+    TilefinchTlsGuidance *guidance);
+
 typedef enum {
     PSP_NETWORK_IDLE = 0,
     PSP_NETWORK_CHECKING_PROFILE,

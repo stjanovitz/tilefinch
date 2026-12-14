@@ -204,7 +204,7 @@ static int test_youtube_page_builder_link_forms(void)
 }
 
 /* A query longer than the search box holds is cut on a character boundary,
-   and the box, heading and next-page link all show that same text. */
+   and the box, filter form and next-page link all retain that same text. */
 static int test_youtube_page_builder_long_query(void)
 {
     /* "a" then 100 x "日" (%E6%97%A5): 301 bytes decoded. */
@@ -224,8 +224,9 @@ static int test_youtube_page_builder_long_query(void)
     char expected[512];
     snprintf(expected, sizeof(expected), "value=\"%s\"", kept);
     CHECK(strstr(document.html, expected) != NULL);
-    snprintf(expected, sizeof(expected), "&ldquo;%s&rdquo;", kept);
+    snprintf(expected, sizeof(expected), "type=hidden name=search_query value=\"%s\"", kept);
     CHECK(strstr(document.html, expected) != NULL);
+    CHECK(strstr(document.html, "&ldquo;") == NULL);
     /* The next page asks for the same, cut query: "a" and 84 characters. */
     char encoded[1024] = "search_query=a";
     for (unsigned i = 0; i < 84u; i++) strcat(encoded, "%E6%97%A5");
@@ -396,10 +397,8 @@ static int test_youtube_page_builder_refresh_layout(void)
     const LayoutNodeBox *link = layout_box_for_node(&nav->page.layout, refresh);
     CHECK(hero != NULL && line != NULL && link != NULL
         && link->y >= hero->y + hero->height && link->y >= line->y + line->height);
-    /* The focused search box draws the page's own 3 px white ring, like
-       the cards, instead of the browser's thin native one. */
-    CHECK(strstr(document.html, "input:focus,button:focus{outline:3px solid #fff;outline-offset:1px}")
-        && strstr(document.html, ".card:focus,.details:focus{outline:3px solid #fff;outline-offset:1px}"));
+    CHECK(strstr(document.html, "input:focus,button:focus,summary:focus,.icon-action:focus,.comments-link:focus{outline:2px solid #fff")
+        && strstr(document.html, ".card:focus,.details:focus{outline:2px solid #fff"));
     CHECK(browser_engine_shutdown(engine));
     youtube_lite_document_destroy(&document);
     CHECK(budget.current == 0);

@@ -211,7 +211,12 @@ inside a timer cancellation. Neither uses the reserved browser timers.
 ### Animation frames and visibility
 
 Animation-frame callbacks run at most once per presented tick and skip
-elapsed frames rather than replaying a backlog. Native surfaces, the media
+elapsed frames rather than replaying a backlog. Live views sample a shared
+frame timestamp from the performance clock even when the frontend caps
+elapsed timer advances. The unpaced interactive lab uses its scripted steps
+for frame timestamps; deterministic replay uses the replay clock instead.
+
+Native surfaces, the media
 player, and suspend drive Page Visibility at a task checkpoint, preserving a
 suspend/resume pair even when both edges arrive before JavaScript resumes.
 Suspend releases native fullscreen immediately. Its notification, like

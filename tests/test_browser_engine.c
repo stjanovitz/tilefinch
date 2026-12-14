@@ -17,6 +17,7 @@
 #include "tilefinch/youtube_resolver.h"
 #include "tilefinch/browser_policy.h"
 #include "tilefinch/psp_basic_fallback.h"
+#include "tilefinch/psp_network.h"
 #include "tilefinch/psp_ui.h"
 #include "tilefinch/psp_ui_settings.h"
 #include "tilefinch/psp_input_page_media.h"
@@ -760,6 +761,7 @@ int main(int argc, char **argv)
             || test_youtube_results_player_handoff()
             || test_youtube_interrupted_playlist()
             || test_youtube_signout_retires_ready_recommendations() || test_youtube_provider_layout_states()
+            || test_youtube_system_language()
             || test_youtube_filters_and_chapters() || test_youtube_watch_timestamps();
     if (argc == 2 && strcmp(argv[1], "--youtube-provider-costs-only") == 0)
         return test_youtube_provider_costs();
@@ -1155,6 +1157,7 @@ int main(int argc, char **argv)
     CHECK(test_youtube_header_refresh_keeps_recommendation_focus() == 0);
     CHECK(test_youtube_signout_retires_ready_recommendations() == 0);
     CHECK(test_youtube_provider_layout_states() == 0);
+    CHECK(test_youtube_system_language() == 0);
     CHECK(test_youtube_filters_and_chapters() == 0);
     CHECK(test_youtube_watch_timestamps() == 0);
     CHECK(test_youtube_watch_next_cards() == 0);

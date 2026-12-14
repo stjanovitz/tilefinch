@@ -750,8 +750,9 @@ author-facing limits are in the [Game Profile](GAME_PROFILE.md) and the
 ### Canvas 2D
 
 Canvas 2D keeps two copies on purpose: an exact, lazily allocated RGBA backing
-array inside the page's QuickJS budget, and at most four budget-owned native
-snapshots. The JavaScript array is the exact mutable state that
+array inside the page's QuickJS budget, and budget-owned native snapshots
+(up to four on PSP, up to sixteen with a large publication allowance).
+The JavaScript array is the exact mutable state that
 `getImageData()`, export, and canvas-to-canvas drawing require; the native
 snapshot is a stable presentation generation the renderer may read while
 author code keeps changing the canvas. Removing either copy without first

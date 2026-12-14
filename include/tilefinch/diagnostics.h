@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "tilefinch/psp_time.h"
-
 typedef enum {
     TILEFINCH_DIAGNOSTIC_DEBUG = 0,
     TILEFINCH_DIAGNOSTIC_INFO,
@@ -109,15 +107,6 @@ typedef enum {
     TILEFINCH_TLS_GUIDANCE_DETAILS
 } TilefinchTlsGuidance;
 
-TilefinchTlsGuidance tilefinch_tls_verification_guidance(
-    uint32_t verification_flags, bool verification_flags_available,
-    PspTimeStatus clock_status);
-
-/* Presentation only, for a failed certificate verification. The returned
-   headline is static; the original transport error stays in diagnostics. */
-const char *tilefinch_tls_verification_summary(
-    const char *detail, uint32_t verification_flags,
-    bool verification_flags_available, PspTimeStatus clock_status,
-    TilefinchTlsGuidance *guidance);
+bool tilefinch_error_is_future_certificate(const char *detail);
 
 #endif

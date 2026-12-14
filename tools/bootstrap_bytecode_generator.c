@@ -46,6 +46,8 @@ typedef struct {
      NULL, 0, NULL, 0, NULL, 0},
 #define BOOTSTRAP_DIAGNOSTIC(source_symbol, file_name, source_name)           \
     {#source_symbol, file_name, source_name, NULL, NULL, 0, NULL, 0, NULL, 0},
+/* Generate every optional module regardless of the build running this tool. */
+#define TILEFINCH_GENERATING_BOOTSTRAP 1
 static BootstrapInput inputs[] = {
 #include "../src/bootstrap/sources.def"
 };
@@ -1456,12 +1458,29 @@ static int emit_c_string_variants(FILE *output, const BootstrapInput *input)
     return !ferror(output);
 }
 
+/* The same checked-in files serve every target. Exclude optional programs
+   in both forms even on linkers that retain entire data sections. */
+static int begin_optional_module(FILE *output, const BootstrapInput *input)
+{
+    if (!strcmp(input->source_symbol, "browser_bootstrap_touch"))
+        fputs("#ifdef TILEFINCH_MULTITOUCH\n", output);
+    else if (!strcmp(input->source_symbol, "browser_bootstrap_drag"))
+        fputs("#ifdef TILEFINCH_DRAG_AND_DROP\n", output);
+    else if (!strcmp(input->source_symbol, "browser_bootstrap_local"))
+        fputs("#ifdef TILEFINCH_LOCAL_PAYLOADS\n", output);
+    else if (!strcmp(input->source_symbol, "browser_bootstrap_window_actions"))
+        fputs("#ifdef TILEFINCH_WINDOW_ACTIONS\n", output);
+    else return 0;
+    return 1;
+}
+
 static int emit_source_file(FILE *output)
 {
     fputs("/* Generated from src/bootstrap/sources.def. Do not edit. */\n"
           "#include \"js_runtime_internal.h\"\n\n", output);
     for (size_t i = 0; i < input_count; i++) {
         const BootstrapInput *input = &inputs[i];
+        int guarded = begin_optional_module(output, input);
         fprintf(output, "const char TILEFINCH_BOOTSTRAP_SYMBOL(%s)[] =\n",
                 input->source_symbol);
         if (!(input->shipping_source != NULL
@@ -1479,6 +1498,7 @@ static int emit_source_file(FILE *output)
                 "ceiling\");\n",
                 input->source_symbol, input->source_symbol,
                 input->source_symbol, input->source_symbol);
+        if (guarded) fputs("#endif\n", output);
         if (i + 1 != input_count) fputc('\n', output);
     }
     return !ferror(output);
@@ -2025,7 +2045,9 @@ static int emit_bytecode_file(FILE *output)
     for (size_t i = 0; ok && i < input_count; i++) {
         if (inputs[i].bytecode_symbol == NULL) continue;
         modules++;
+        int guarded = begin_optional_module(output, &inputs[i]);
         ok = emit_bytecode(output, contexts, &inputs[i], &shared);
+        if (guarded) fputs("#endif\n", output);
     }
     if (ok)
         printf("bootstrap: %zu of %zu modules differ in the shipping copy; "

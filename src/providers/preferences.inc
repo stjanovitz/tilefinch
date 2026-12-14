@@ -37,6 +37,11 @@ bool tilefinch_settings_youtube_channel_banners(const TilefinchSettings *profile
     return profile == NULL || !site_preferences((TilefinchSettings *)profile)->channel_banners_hidden;
 }
 
+bool tilefinch_settings_youtube_system_language(const TilefinchSettings *profile)
+{
+    return profile != NULL && site_preferences((TilefinchSettings *)profile)->system_language;
+}
+
 bool tilefinch_settings_youtube_channel_switching(const TilefinchSettings *profile)
 {
     return profile != NULL && site_preferences((TilefinchSettings *)profile)->channel_switching;
@@ -64,6 +69,11 @@ void tilefinch_settings_set_youtube_channel_banners(
     TilefinchSettings *profile, bool shown)
 {
     if (profile != NULL) site_preferences((TilefinchSettings *)profile)->channel_banners_hidden = !shown;
+}
+
+void tilefinch_settings_set_youtube_system_language(TilefinchSettings *profile, bool enabled)
+{
+    if (profile != NULL) site_preferences(profile)->system_language = enabled;
 }
 
 void tilefinch_settings_set_youtube_channel_switching(TilefinchSettings *profile, bool enabled)

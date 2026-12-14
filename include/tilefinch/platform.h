@@ -211,8 +211,6 @@ void tilefinch_platform_render_shell_borrow_end(void);
 #ifndef __PSP__
 /* True only for two existing, provably distinct directories. */
 bool tilefinch_platform_distinct_directories(const char *left, const char *right);
-void tilefinch_platform_set_wake(void (*wake)(void *), void *context);
-void tilefinch_platform_wake(void);
 #endif
 void tilefinch_platform_log_message(const char *message);
 /* False when no frontend dialog service is installed or it declined. */

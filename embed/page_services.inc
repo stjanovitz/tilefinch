@@ -7,12 +7,12 @@
 TilefinchMediaAccess *tilefinch_view_media_access(TilefinchView *v)
 {
     if (!active(v)) return NULL;
-    v->media_access = (TilefinchMediaAccess) {
+    v->media.access = (TilefinchMediaAccess) {
         .engine = v->engine,
         .budget = browser_engine_budget(v->engine),
         .session = browser_engine_session(v->engine)
     };
-    return &v->media_access;
+    return &v->media.access;
 }
 
 bool tilefinch_view_embed_active(TilefinchView *v)
@@ -43,7 +43,7 @@ bool tilefinch_view_commit_local_html(TilefinchView *v, const char *url,
                                        const char *html, size_t length,
                                        bool record_history, bool reset_style)
 {
-    if (!active(v) || draft_waiting(v) || !html || !url || length > v->document_limit)
+    if (!active(v) || draft_waiting(v) || !html || !url || length > v->load.document_limit)
         return false;
     if (reset_style) (void)browser_engine_set_user_css(v->engine, "", 0);
     if (!browser_engine_commit_html(v->engine, url, html, length, record_history)) return false;
@@ -65,7 +65,7 @@ bool tilefinch_view_refresh_page(TilefinchView *v, bool paint_now)
 
 bool tilefinch_view_restore_selection_frame(TilefinchView *v)
 {
-    return active(v) && v->selection && browser_engine_render_frame(v->engine, NULL);
+    return active(v) && v->input.selection && browser_engine_render_frame(v->engine, NULL);
 }
 
 TilefinchImageLimits tilefinch_view_image_limits(TilefinchView *v)
@@ -134,12 +134,12 @@ bool tilefinch_view_document_matches(TilefinchView *v, const char *url)
 
 bool tilefinch_view_sync_blocker_exceptions(TilefinchView *v)
 {
-    if (!active(v) || !v->records) return false;
+    if (!active(v) || !v->storage.records) return false;
     const char *sites[CONTENT_BLOCKER_ALLOW_SITE_LIMIT];
-    size_t count = tilefinch_settings_content_blocker_allowed_site_count(v->records);
+    size_t count = tilefinch_settings_content_blocker_allowed_site_count(v->storage.records);
     if (count > CONTENT_BLOCKER_ALLOW_SITE_LIMIT) return false;
     for (size_t i = 0; i < count; i++) {
-        sites[i] = tilefinch_settings_content_blocker_allowed_site(v->records, i);
+        sites[i] = tilefinch_settings_content_blocker_allowed_site(v->storage.records, i);
         if (!sites[i]) return false;
     }
     return browser_engine_content_blocker_set_allowed_sites(v->engine, count ? sites : NULL, count);
@@ -188,10 +188,10 @@ unsigned tilefinch_view_context_url(TilefinchView *v, const TilefinchContextTarg
 bool tilefinch_view_queue_link(TilefinchView *v, const TilefinchContextTarget *target,
                                size_t *index)
 {
-    if (!active(v) || !target || !v->tabs || v->temporary_tab) return false;
+    if (!active(v) || !target || !v->tabs.model || v->tabs.temporary) return false;
     BrowserPageTarget t = *target;
-    if (!browser_tabs_queue_link(v->tabs, v->engine, &v->tab, &t, index)) return false;
-    v->tabs_changed = true;
+    if (!browser_tabs_queue_link(v->tabs.model, v->engine, &v->tabs.transition, &t, index)) return false;
+    v->tabs.changed = true;
     return true;
 }
 
@@ -239,9 +239,9 @@ const PageToolsView *tilefinch_view_tools(TilefinchView *v, bool feeds, unsigned
     if (!active(v)) return NULL;
     bool ready = !browser_engine_navigation_pending(v->engine);
     const PageToolsView *tools = browser_engine_page_tools(v->engine, ready && feeds);
-    if (resume && ready && v->records && tilefinch_settings_reading_enabled(v->records)) {
+    if (resume && ready && v->storage.records && tilefinch_settings_reading_enabled(v->storage.records)) {
         ReadingPosition now = browser_engine_reading_position(v->engine);
-        ReadingPosition saved = tilefinch_settings_reading(v->records, now.key);
+        ReadingPosition saved = tilefinch_settings_reading(v->storage.records, now.key);
         if (saved.maximum && (!now.maximum ||
             (int64_t)saved.y * now.maximum != (int64_t)now.y * saved.maximum)) {
             unsigned percent = (unsigned)((int64_t)saved.y * 100 / saved.maximum);
@@ -254,7 +254,7 @@ const PageToolsView *tilefinch_view_tools(TilefinchView *v, bool feeds, unsigned
 void tilefinch_view_dismiss_tools(TilefinchView *v)
 {
     if (!active(v)) return;
-    v->history_ticket = 0;
+    v->load.history_ticket = 0;
     browser_engine_release_outline(v->engine);
 }
 
@@ -291,13 +291,13 @@ bool tilefinch_view_feed_source(TilefinchView *v, char *url, size_t capacity)
 
 bool tilefinch_view_start_feed(TilefinchView *v, unsigned row, size_t limit, long timeout_ms)
 {
-    if (!active(v) || draft_waiting(v) || v->tab.pending ||
-        limit > v->document_limit || timeout_ms < 0 || timeout_ms > v->timeout_ms ||
+    if (!active(v) || draft_waiting(v) || v->tabs.transition.pending ||
+        limit > v->load.document_limit || timeout_ms < 0 || timeout_ms > v->load.timeout_ms ||
         !browser_engine_open_feed(v->engine, row, limit, timeout_ms)) return false;
     invalidate_page_handles(v);
     forget_request(v);
     clear_operation_error(v);
-    v->retry_url[0] = 0;
+    v->load.retry_url[0] = 0;
     return true;
 }
 
@@ -371,10 +371,10 @@ bool tilefinch_view_commit_field(TilefinchView *v, TilefinchField *field,
     if (!field) return false;
     TilefinchField ticket = *field;
     field->owner = NULL;
-    if (!active(v) || draft_waiting(v) || v->composing || !value ||
+    if (!active(v) || draft_waiting(v) || v->input.composing || !value ||
         !field_current(v, &ticket) || !browser_engine_replace_text(v->engine, value, length))
         return false;
-    v->editing = false;
+    v->input.editing = false;
     /* Input/change handlers may have changed the form or moved focus. */
     if (submit && !ticket.multiline && field_current(v, &ticket))
         *submit = enter || browser_engine_keyboard_done_submits(v->engine);

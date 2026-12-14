@@ -79,6 +79,8 @@
      profile before ordinary script state gets a chance to run. */
   const pixelByteLimit = canvasLimit?.(2) ?? 512 * 1024,
     pixelLimit = pixelByteLimit / 4,
+    // Allow longer immediate paths only on expanded canvas profiles.
+    currentPathLimit = pixelByteLimit > 512 * 1024 ? 512 : 256,
     maximumDrawingWidth = canvasLimit?.(0) ?? 480,
     maximumDrawingHeight = canvasLimit?.(1) ?? 272,
     maximumPositiveDrawingWidth = Math.min(maximumDrawingWidth, pixelLimit),
@@ -149,8 +151,7 @@
     flushPaintCommands = (state) => {
       const target = state.paintCommands.length ? surfaceTarget(state) : null;
       if (!target) return true;
-      const payloads = state.paintCommands.map(
-          (command) => [command.kind, ...command.args]),
+      const payloads = state.paintCommands.map((command) => command.args),
         outcome = Number(__tilefinchCanvasRasterPaintBatch(
           target, state.width, state.height, payloads,
         ));
@@ -798,15 +799,18 @@
         right = 0,
         bottom = 0,
         found = false;
-      for (const points of subpaths)
-        for (const point of points) {
-          if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+      for (let i = 0; i < subpaths.length; i++) {
+        const points = subpaths[i];
+        for (let j = 0; j < points.length; j++) {
+          const {x, y} = points[j];
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
           found = true;
-          left = Math.min(left, point.x);
-          top = Math.min(top, point.y);
-          right = Math.max(right, point.x);
-          bottom = Math.max(bottom, point.y);
+          if (x < left) left = x;
+          if (y < top) top = y;
+          if (x > right) right = x;
+          if (y > bottom) bottom = y;
         }
+      }
       if (!found) return null;
       left = Math.max(state.clipRect[0], Math.floor(left - padding));
       top = Math.max(state.clipRect[1], Math.floor(top - padding));
@@ -899,11 +903,15 @@
         determinant = Math.abs(a * d - b * c);
       return Math.max(0.01, Math.min(64, Math.sqrt(determinant)));
     },
-    paintCommandCost = (args) => args.reduce((total, value) => {
-      if (ArrayBuffer.isView(value)) return total + value.length;
-      if (typeof value === "string") return total + Math.ceil(value.length / 4);
-      return total + 1;
-    }, 1),
+    paintCommandCost = (args) => {
+      let total = 1;
+      for (let i = 0; i < args.length; i++) {
+        const value = args[i];
+        total += typeof value === "string" ? Math.ceil(value.length / 4)
+          : typeof value === "object" && ArrayBuffer.isView(value) ? value.length : 1;
+      }
+      return total;
+    },
     queuePaintCommand = (state, command) => {
       const cost = paintCommandCost(command.args);
       if (
@@ -913,6 +921,9 @@
       ) {
         if (!flushPaintCommands(state)) return false;
       }
+      // The queue owns this array after shadow generation. Include the
+      // native tag once, not a second spread copy on every flush attempt.
+      command.args.unshift(command.kind);
       state.paintCommands.push(command);
       state.paintCommandValues = Math.min(
         8192, state.paintCommandValues + cost,
@@ -1049,7 +1060,7 @@
     x: m[0]*x + m[2]*y + m[4], y: m[1]*x + m[3]*y + m[5],
   });
   const pushCurrentPath = (state, command) => {
-    if (state.path.length >= 256) return;
+    if (state.path.length >= currentPathLimit) return;
     if (!state.path.length) state.pathTransform = state.transform;
     if (state.transform !== state.pathTransform) command.matrix = state.transform;
     state.path.push(command);
@@ -1681,13 +1692,12 @@
           current.push(point);
         },
         append = point => appendDevice(transform(point));
-      for (const command of commands) {
+      for (let i = 0; i < commands.length; i++) {
+        const command = commands[i];
         currentMatrix = command.matrix ?? matrix;
-        if (command[0] === "M") {
-          current = []; subpaths.push(current);
-          append({ x: command[1], y: command[2] });
-        } else if (command[0] === "L") {
-          append({ x: command[1], y: command[2] });
+        if (command[0] === "M" || command[0] === "L") {
+          if (command[0] === "M") { current = []; subpaths.push(current); }
+          appendDevice(matrixPoint(currentMatrix, command[1], command[2]));
         } else if (command[0] === "R") {
           const x = command[1], y = command[2],
             width = command[3], height = command[4];
@@ -2276,44 +2286,48 @@
     }
     save() {
       const state = stateFor(this.canvas);
-      if (state.stack.length < 16)
-        state.stack.push({
-          fill: [...state.fill],
-          fillStyle: state.fillStyle,
-          fillPaint: state.fillPaint,
-          stroke: [...state.stroke],
-          strokeStyle: state.strokeStyle,
-          shadow: [...state.shadow],
-          shadowColor: state.shadowColor,
-          shadowBlur: state.shadowBlur,
-          shadowOffsetX: state.shadowOffsetX,
-          shadowOffsetY: state.shadowOffsetY,
-          globalAlpha: state.globalAlpha,
-          globalCompositeOperation: state.globalCompositeOperation,
-          lineWidth: state.lineWidth,
-          lineCap: state.lineCap,
-          lineJoin: state.lineJoin,
-          miterLimit: state.miterLimit,
-          font: state.font,
-          textAlign: state.textAlign,
-          textBaseline: state.textBaseline,
-          direction: state.direction,
-          imageSmoothingEnabled: state.imageSmoothingEnabled,
-          imageSmoothingQuality: state.imageSmoothingQuality,
-          transform: [...state.transform],
-          clipRect: [...state.clipRect],
-          /* Clip records are created whole by clip() and only read after,
-             so a saved or queued state can share them. */
-          clipPaths: [...state.clipPaths],
-          lineDash: [...state.lineDash],
-          lineDashOffset: state.lineDashOffset,
-        });
-      else
+      state.stack.push({
+        fill: [...state.fill],
+        fillStyle: state.fillStyle,
+        fillPaint: state.fillPaint,
+        stroke: [...state.stroke],
+        strokeStyle: state.strokeStyle,
+        shadow: [...state.shadow],
+        shadowColor: state.shadowColor,
+        shadowBlur: state.shadowBlur,
+        shadowOffsetX: state.shadowOffsetX,
+        shadowOffsetY: state.shadowOffsetY,
+        globalAlpha: state.globalAlpha,
+        globalCompositeOperation: state.globalCompositeOperation,
+        lineWidth: state.lineWidth,
+        lineCap: state.lineCap,
+        lineJoin: state.lineJoin,
+        miterLimit: state.miterLimit,
+        font: state.font,
+        textAlign: state.textAlign,
+        textBaseline: state.textBaseline,
+        direction: state.direction,
+        imageSmoothingEnabled: state.imageSmoothingEnabled,
+        imageSmoothingQuality: state.imageSmoothingQuality,
+        transform: [...state.transform],
+        clipRect: [...state.clipRect],
+        /* Clip records are created whole by clip() and only read after,
+           so a saved or queued state can share them. */
+        clipPaths: [...state.clipPaths],
+        lineDash: [...state.lineDash],
+        lineDashOffset: state.lineDashOffset,
+      });
+      /* At capacity, retain the outer eight states and the eight newest.
+         A page leaking saves across frames must still be able to isolate
+         a local transform. Account for the gap when unwinding. */
+      if (state.stack.length > 16) {
+        state.stack.splice(8, 1);
         state.ignoredSaveDepth++;
+      }
     }
     restore() {
       const state = stateFor(this.canvas);
-      if (state.ignoredSaveDepth > 0) {
+      if (state.stack.length === 8 && state.ignoredSaveDepth > 0) {
         state.ignoredSaveDepth--;
         return;
       }
@@ -2467,7 +2481,7 @@
     }
     rect(x, y, width, height) {
       const state = stateFor(this.canvas);
-      if (state.path.length < 256)
+      if (state.path.length < currentPathLimit)
         pushCurrentPath(state, [
           "R",
           Number(x),
@@ -2481,7 +2495,7 @@
       if (radius < 0)
         throw new DOMException("Negative arc radius", "IndexSizeError");
       const state = stateFor(this.canvas);
-      if (state.path.length < 256)
+      if (state.path.length < currentPathLimit)
         pushCurrentPath(state, [
           "A",
           Number(x),
@@ -2519,7 +2533,7 @@
     }
     quadraticCurveTo(controlX, controlY, x, y) {
       const state = stateFor(this.canvas);
-      if (state.path.length < 256)
+      if (state.path.length < currentPathLimit)
         pushCurrentPath(state, [
           "Q",
           Number(controlX),
@@ -2530,7 +2544,7 @@
     }
     bezierCurveTo(controlX1, controlY1, controlX2, controlY2, x, y) {
       const state = stateFor(this.canvas);
-      if (state.path.length < 256)
+      if (state.path.length < currentPathLimit)
         pushCurrentPath(state, [
           "C",
           Number(controlX1),
@@ -2556,7 +2570,7 @@
       if (radiusX < 0 || radiusY < 0)
         throw new DOMException("Negative ellipse radius", "IndexSizeError");
       const state = stateFor(this.canvas);
-      if (state.path.length < 256)
+      if (state.path.length < currentPathLimit)
         pushCurrentPath(state, [
           "E",
           Number(x),

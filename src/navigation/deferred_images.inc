@@ -1413,7 +1413,7 @@ static bool navigation_run_deferred_image(NavigationSession *session)
            back only attempts already lost to failure, so a failed visible
            prefix does not crowd an offscreen thumbnail out while a large
            document still cannot turn the retry rule into extra successes.
-           The image loader also clamps this value to its 128-node hard cap. */
+           The loader also clamps this value to the view's attempt limit. */
         size_t maximum_attempts = session->maximum_images;
         if (page->images.stats.failed <= SIZE_MAX - maximum_attempts) {
             maximum_attempts += page->images.stats.failed;

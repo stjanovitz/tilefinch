@@ -9313,6 +9313,34 @@ static int test_centered_content_sized_grid_rows(void)
     return 0;
 }
 
+static int test_short_icon_references(void)
+{
+    Budget budget; budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0}; Stylesheet sheet = {0};
+    static const char html[] = "<!doctype html><div class=i299 id=target></div>";
+    char css[16000];
+    size_t used = 0;
+    for (unsigned i = 0; i < 300; i++) {
+        int n = snprintf(css + used, sizeof(css) - used,
+                         ".i%u{background-image:url(icons/%u.svg)}", i, i);
+        CHECK(n > 0 && (size_t)n < sizeof(css) - used);
+        used += (size_t)n;
+    }
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480)
+          && stylesheet_add_css_from(&sheet, css, used, "https://styles.test/ui.css"));
+    lxb_dom_node_t *target = find_id(lxb_dom_interface_node(document.html), "target");
+    ComputedStyle style = style_for_node(&sheet, target, NULL);
+    CHECK(style.background_image && !strcmp(style.background_image, "icons/299.svg"));
+    const char *base = NULL;
+    CHECK(stylesheet_image_url_source(&sheet, style.background_image, &base, NULL)
+          && base && !strcmp(base, "https://styles.test/ui.css"));
+    stylesheet_destroy(&sheet); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_external_stylesheet_utf8_signature(void)
 {
     Budget budget; budget_init(&budget, 8u * MIB);
@@ -9597,6 +9625,7 @@ int main(int argc, char **argv)
     CHECK(test_focus_shadow_probe_work(0) == 0);
     if (argc == 2 && strcmp(argv[1], "--external-bom-only") == 0)
         return test_external_stylesheet_utf8_signature();
+    CHECK(test_short_icon_references() == 0);
     CHECK(test_external_stylesheet_utf8_signature() == 0);
     if (argc == 2 && strcmp(argv[1], "--centered-auto-rows-only") == 0)
         return test_centered_content_sized_grid_rows();

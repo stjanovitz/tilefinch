@@ -107,7 +107,22 @@
   const exercise = !!probe && before === between && after > between
     && refArgs === 0 && directArgs > 0 && refSource === 0 && directSource > 0
     && refPacking === 0 && directPacking > 0;
-  const match = current.converted === "xyijklabcdefghmnq"
+  // An empty clip between two visible tiles must not block the batch,
+  // replay a translucent tile twice or poison subsequent drawing.
+  const row = makeCanvas(3, 1).getContext("2d");
+  const tile = makeCanvas(1, 1);
+  tile.getContext("2d").fillRect(0, 0, 1, 1);
+  row.globalAlpha = 0.5;
+  row.drawImage(tile, 0, 0);
+  row.save();
+  row.beginPath();
+  row.clip();
+  row.drawImage(tile, 1, 0);
+  row.restore();
+  row.drawImage(tile, 2, 0);
+  const strip = row.getImageData(0, 0, 3, 1).data;
+  const match = strip[3] === 128 && strip[7] === 0 && strip[11] === 128
+    && current.converted === "xyijklabcdefghmnq"
     && current.converted === reference.converted && current.png === reference.png
     && reference.trapped && current.trapped && reference.invalid && current.invalid
     && CanvasRenderingContext2D.prototype.drawImage.length === 3

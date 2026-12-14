@@ -932,6 +932,12 @@ static ScriptRuntime *navigation_create_runtime(
         .execution_policy = session->script_execution_policy,
         .canvas_2d = session->canvas_2d,
         .maximum_detached_image_bytes = session->maximum_detached_image_bytes,
+#ifdef TILEFINCH_WINDOW_ACTIONS
+        .offer_new_windows = session->offer_new_windows,
+#endif
+#ifdef TILEFINCH_MULTITOUCH
+        .multitouch = session->multitouch,
+#endif
         .maximum_scripts = session->document_scripts_enabled
             ? session->maximum_scripts : 0,
         .maximum_script_bytes = session->document_scripts_enabled

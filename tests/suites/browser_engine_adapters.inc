@@ -1,4 +1,5 @@
 #include "tilefinch/browser_profile.h"
+#include "../src/fnv1a.h"
 #include "../device_view_fixture.h"
 static bool test_navigation_fragment_visible(BrowserEngine *engine, const char *id)
 {
@@ -96,9 +97,10 @@ static int test_watch_reuse_load(Budget *budget, BrowserSession *session,
     return 0;
 }
 
-static const char *test_watch_reuse_language(void *context)
+static TilefinchDateFormat test_watch_reuse_date(void *context)
 {
-    return context;
+    (void)context;
+    return TILEFINCH_DATE_FORMAT_DAY_MONTH_YEAR;
 }
 
 typedef struct { uint64_t ns; unsigned checkpoints; } ReadyPhaseProbe;
@@ -228,7 +230,7 @@ static int test_watch_metadata_reuse(void)
             CHECK(browser_session_cache_reclaim(&session, 1) > 0);
         else {
             TilefinchPlatformServices services = {
-                .preferred_language = test_watch_reuse_language, .context = "fr"
+                .preferred_date_format = test_watch_reuse_date
             };
             tilefinch_platform_set_services(&services);
         }
@@ -2196,6 +2198,7 @@ typedef struct {
     /* The response's Accept-CH value; NULL: none. */
     const char *accept_ch;
     const char *set_cookie;
+    const char *request_body;
 } GoogleIdentityRecord;
 
 static bool write_google_identity_replay(
@@ -2234,6 +2237,13 @@ static bool write_google_identity_replay(
             record->set_cookie == NULL ? 0u : 1u) > 0;
         if (ok && record->set_cookie != NULL)
             ok = fprintf(meta, "set-cookie-0=%s\n", record->set_cookie) > 0;
+        if (ok && record->request_body) {
+            size_t bytes = strlen(record->request_body);
+            /* Version 1 traces use the original nonstandard FNV offset. */
+            uint64_t hash = fnv1a64(UINT64_C(1469598103934665603), record->request_body, bytes);
+            ok = fprintf(meta, "request-body-length=%zu\nrequest-body-hash=%016llx\n",
+                         bytes, (unsigned long long)hash) > 0;
+        }
         ok = meta != NULL && fclose(meta) == 0 && ok;
     }
     snprintf(path, sizeof(path), "%s/trace.meta", directory);
@@ -9056,7 +9066,7 @@ static TilefinchDateFormat test_youtube_preferred_date_format(void *opaque)
 }
 
 static bool test_youtube_watch_metadata_case(
-    Budget *budget, const char *initial_data, const char *machine_date,
+    Budget *budget, const char *initial_data, const char *machine_date, const char *count,
     const char *expected_date, const char *expected_views,
     const char *forbidden)
 {
@@ -9067,10 +9077,10 @@ static bool test_youtube_watch_metadata_case(
         "<script>var ytInitialPlayerResponse={"
         "\"videoDetails\":{\"videoId\":\"TFTEST00001\","
         "\"title\":\"Fixture video\",\"author\":\"Fixture channel\","
-        "\"lengthSeconds\":\"19\",\"viewCount\":\"23\"},"
+        "\"lengthSeconds\":\"19\",\"viewCount\":\"%s\"},"
         "\"microformat\":{\"playerMicroformatRenderer\":{"
         "\"publishDate\":\"%s\"}}};</script>",
-        initial_data, machine_date);
+        initial_data, count, machine_date);
     if (length <= 0 || (size_t) length >= sizeof(source)) return false;
     YoutubeLiteDocument document = {0};
     char error[256] = {0};
@@ -9132,28 +9142,34 @@ static int test_youtube_localized_watch_metadata(void)
     tilefinch_platform_set_services(&services);
     test_youtube_date_format_value = TILEFINCH_DATE_FORMAT_YEAR_MONTH_DAY;
     CHECK(test_youtube_watch_metadata_case(
-              &budget, english, "2014-11-10T06:05:55-08:00",
-              "Published Nov 10, 2014", "23 views", "23 views views")
+              &budget, english, "2014-11-10T06:05:55-08:00", "99999",
+              "23 views &middot; Nov 10, 2014", "23 views", "23 views views")
           && test_youtube_watch_metadata_case(
-              &budget, japanese, "2014-11-10T06:05:55-08:00",
-              "Published 2014/11/10", "23\xe5\x9b\x9e\xe8\xa6\x96\xe8\x81\xb4", "23 views"));
+              &budget, japanese, "2014-11-10T06:05:55-08:00", "99999",
+              " &middot; 2014/11/10", "23\xe5\x9b\x9e\xe8\xa6\x96\xe8\x81\xb4", "23 views"));
     static const struct {
         TilefinchDateFormat format;
         const char *expected;
     } numeric[] = {
-        {TILEFINCH_DATE_FORMAT_YEAR_MONTH_DAY, "Published 2005/04/23"},
-        {TILEFINCH_DATE_FORMAT_MONTH_DAY_YEAR, "Published 04/23/2005"},
-        {TILEFINCH_DATE_FORMAT_DAY_MONTH_YEAR, "Published 23/04/2005"}
+        {TILEFINCH_DATE_FORMAT_YEAR_MONTH_DAY, "23 views &middot; 2005/04/23"},
+        {TILEFINCH_DATE_FORMAT_MONTH_DAY_YEAR, "23 views &middot; 04/23/2005"},
+        {TILEFINCH_DATE_FORMAT_DAY_MONTH_YEAR, "23 views &middot; 23/04/2005"}
     };
     for (size_t i = 0; i < sizeof(numeric) / sizeof(numeric[0]); i++) {
         test_youtube_date_format_value = numeric[i].format;
         CHECK(test_youtube_watch_metadata_case(
-            &budget, "{}", "2005-04-23", numeric[i].expected,
+            &budget, "{}", "2005-04-23", "23", numeric[i].expected,
             "23 views", "23 views views"));
     }
     CHECK(test_youtube_watch_metadata_case(
-        &budget, "{}", "not-a-date", "Published not-a-date",
+        &budget, "{}", "not-a-date", "23", "23 views &middot; not-a-date",
         "23 views", "23 views views"));
+    CHECK(test_youtube_watch_metadata_case(
+        &budget, "{}", "2024-02-29", "1", "1 view &middot; 29/02/2024", NULL, "1 views"));
+    CHECK(test_youtube_watch_metadata_case(
+        &budget, "{}", "2023-02-29", "1000", "1K views &middot; 2023-02-29", NULL, NULL));
+    CHECK(test_youtube_watch_metadata_case(
+        &budget, "{}", "2024-02-09", "5123456789", "5.1B views &middot; 09/02/2024", NULL, NULL));
     tilefinch_platform_set_services(NULL);
     CHECK(budget.current == 0 && budget.external_reserved == 0);
     return 0;
@@ -9209,11 +9225,13 @@ static int test_youtube_cooperative_build_convergence(void)
           && browser_session_cookie_header(
               &session, "https://m.youtube.com/", cookie_header,
               sizeof(cookie_header))
-          && strstr(cookie_header, "PREF=hl=fr&tz=UTC") != NULL
+          /* English UI overrides the French device preference; localized
+             metadata actually supplied by the service still wins. */
+          && strstr(cookie_header, "PREF=hl=en&tz=UTC") != NULL
           && actual.html_length == expected.html_length
           && actual.result_count == expected.result_count
           && actual.route == expected.route
-          && strstr(actual.html, "Published 23 avr. 2005") != NULL
+          && strstr(actual.html, "1 234 vues &middot; 23 avr. 2005") != NULL
           && strstr(actual.html, "1 234 vues") != NULL
           && strstr(actual.html, "1 234 vues views") == NULL
           && memcmp(
@@ -9231,6 +9249,10 @@ static int test_youtube_cooperative_build_convergence(void)
 
 static int test_youtube_home_topics_are_lazy(void)
 {
+    CHECK(site_adapter_quiet_ready("https://m.youtube.com/")
+        && site_adapter_quiet_ready("https://www.youtube.com/results?search_query=fixture")
+        && !site_adapter_quiet_ready("https://example.test/")
+        && !site_adapter_quiet_ready(NULL));
     CHECK(!site_adapter_navigation_requires_network("GET", "https://m.youtube.com/")
           && !site_adapter_navigation_requires_network("GET", "https://www.youtube.com/feed/subscriptions")
           && site_adapter_navigation_requires_network("POST", "https://www.youtube.com/")
@@ -9396,9 +9418,10 @@ static int test_settings_failure_policy_with_engine(void)
           && strcmp(ui.status, "WEBSITE FONTS OFF") == 0);
 
     static const PspUiSettingId engine_rows[] = {
-        PSP_UI_SETTING_YOUTUBE_TOPICS, PSP_UI_SETTING_YOUTUBE_COMPACT_RESULTS
+        PSP_UI_SETTING_YOUTUBE_TOPICS, PSP_UI_SETTING_YOUTUBE_COMPACT_RESULTS,
+        PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE
     };
-    for (size_t row = 0; row < 2u; row++) {
+    for (size_t row = 0; row < sizeof(engine_rows) / sizeof(*engine_rows); row++) {
         const PspBoolSetting *setting = psp_bool_setting_find(engine_rows[row]);
         CHECK(setting != NULL && setting->engine_set != NULL);
         bool wanted = !setting->profile_get(profile);
@@ -9418,7 +9441,7 @@ static int test_settings_failure_policy_with_engine(void)
           && strcmp(ui.status, "NIGHT MODE DARK") == 0);
 
     CHECK(browser_engine_shutdown(engine));
-    for (size_t row = 0; row < 2u; row++) {
+    for (size_t row = 0; row < sizeof(engine_rows) / sizeof(*engine_rows); row++) {
         const PspBoolSetting *setting = psp_bool_setting_find(engine_rows[row]);
         bool before = setting->profile_get(profile);
         setting->ui_set(&ui, !before);
@@ -9490,8 +9513,10 @@ static int test_settings_boot_and_refresh_with_engine(void)
           && !ui.youtube_channel_banners
           && ui.page_dark && ui.status[0] == '\0');
     tilefinch_settings_set_youtube_channel_switching(profile, true);
+    tilefinch_settings_set_youtube_system_language(profile, true);
     psp_app_ui_sync_from_profile(&ui, profile);
     CHECK(psp_engine_settings_boot(profile, view, &ui) == 0u
+          && ui.youtube_system_language && browser_engine_session(engine)->provider_system_language
           && browser_engine_youtube_channel_switching(engine)
           && ui.youtube_channel_switching);
 
@@ -9581,7 +9606,7 @@ static bool youtube_notice_is_single_run(const LayoutDocument *layout,
                 || memcmp(command->text, label, command->text_length) != 0) return false;
             painted++;
         }
-        return painted == 1u;
+        return painted == (*label ? 1u : 0u);
     }
     return false;
 }
@@ -9633,11 +9658,29 @@ static int test_youtube_channel_picker(void)
     static const char browse[] = "https://m.youtube.com/youtubei/v1/browse"
         "?key=fixture-key&prettyPrint=false";
 #define PICKER_RESPONSE "{\"responseContext\":{\"mainAppWebResponseContext\":{\"loggedOut\":false}},\"items\":["
-#define PICKER_ROW(name, user, page, selected, disabled) \
+#define PICKER_ORIGIN_ROW(origin, name, user, page, selected, disabled) \
     "{\"accountItem\":{\"accountName\":{\"simpleText\":\"" name "\"}," \
     "\"channelHandle\":{\"simpleText\":\"@test-" page "\"},\"isSelected\":" selected \
     ",\"isDisabled\":" disabled ",\"serviceEndpoint\":{\"selectActiveIdentityEndpoint\":{\"supportedTokens\":[" \
-    "{\"accountSigninToken\":{\"signinUrl\":\"/signin?authuser=" user "&pageid=" page "\"}}]}}}}"
+    "{\"accountSigninToken\":{\"signinUrl\":\"" origin "/signin?authuser=" user "&pageid=" page "\"}}]}}}}"
+#define PICKER_ROW(name, user, page, selected, disabled) \
+    PICKER_ORIGIN_ROW("", name, user, page, selected, disabled)
+    static const char mobile[] = PICKER_RESPONSE
+        PICKER_ROW("First channel", "2", "111", "false", "false") ","
+        PICKER_ORIGIN_ROW("https://m.youtube.com", "Default channel", "2", "222", "true", "false") ","
+        PICKER_ORIGIN_ROW("https://m.youtube.com:444", "Other port", "2", "987", "true", "false") ","
+        PICKER_ORIGIN_ROW("https://m.youtube.com.example.org", "Other site", "2", "988", "true", "false") ","
+        PICKER_ORIGIN_ROW("http://m.youtube.com", "Insecure", "2", "989", "true", "false") ","
+        PICKER_ORIGIN_ROW("https://www.youtube.com", "Third <channel>", "2", "333", "false", "false") "]}";
+    static const char full_request[] =
+        "{\"context\":{\"client\":{\"clientName\":\"MWEB\",\"clientVersion\":\"fixture-version\","
+        "\"hl\":\"en\",\"gl\":\"US\",\"visitorData\":\"fixture-visitor\"},"
+        "\"user\":{\"onBehalfOfUser\":\"222\"}},"
+        "\"requestType\":\"ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER\","
+        "\"callCircumstance\":\"SWITCHING_USERS_FULL\"}";
+    static const char ambiguous[] = PICKER_RESPONSE
+        PICKER_ROW("First channel", "2", "111", "true", "false") ","
+        PICKER_ROW("Default channel", "2", "222", "true", "false") "]}";
     static const char before[] = ")]}'\n{\"code\":\"SUCCESS\",\"data\":" PICKER_RESPONSE
         PICKER_ROW("First channel", "2", "111", "false", "false") ","
         PICKER_ROW("Default channel", "2", "222", "true", "false") ","
@@ -9648,6 +9691,7 @@ static int test_youtube_channel_picker(void)
         PICKER_ROW("Default channel", "2", "222", "false", "false") ","
         PICKER_ROW("Third <channel>", "2", "333", "true", "false") "]}";
 #undef PICKER_ROW
+#undef PICKER_ORIGIN_ROW
 #undef PICKER_RESPONSE
     static const char playlist[] = "{\"contents\":[{\"playlistVideoRenderer\":{"
         "\"videoId\":\"TFTEST00001\",\"title\":{\"simpleText\":\"Scoped Watch Later\"}}}]}";
@@ -9658,14 +9702,22 @@ static int test_youtube_channel_picker(void)
     config.memory_limit = 16u * MIB;
     config.tile_capacity = 8u;
     config.resources.web_fonts_enabled = false;
-    for (unsigned lane = 0; lane < 6; lane++) {
+    for (unsigned lane = 0; lane < 9; lane++) {
         char directory[128], error[256] = "";
-        const GoogleIdentityRecord records[] = {
+        GoogleIdentityRecord records[] = {
             {"https://m.youtube.com/", NULL, 200, "text/html", bootstrap, false, NULL},
-            {list_url, NULL, 200, "application/json", before, false, "POST"},
+            {list_url, NULL, 200, "application/json", lane == 6 ? mobile : before, false, "POST",
+             .request_body = lane == 7 ? full_request : NULL},
             {list_url, NULL, 200, "application/json", lane == 1 ? before : after, false, "POST"},
             {browse, NULL, 200, "application/json", playlist, false, "POST"},
         };
+        if (lane == 8) {
+            /* An indeterminate active channel must not be guessed. Retry
+               should refresh bootstrap facts rather than repeat a stale POST. */
+            records[2] = records[0];
+            records[3] = records[1];
+            records[1].body = ambiguous;
+        }
         size_t count = sizeof(records) / sizeof(records[0]);
         CHECK(write_google_identity_replay(directory, records, count)
               && fetch_trace_replay_begin(directory, error, sizeof(error)));
@@ -9699,6 +9751,22 @@ static int test_youtube_channel_picker(void)
               && google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
         NavigationSession *navigation = browser_engine_navigation(engine);
         const char *html = document_body_text(&navigation->page.document);
+        if (lane == 8) {
+            CHECK(html && strstr(html, "(C5)") && !strstr(html, "More results") && !strstr(html, "First channel")
+                  && !session->provider_channel.login && faults->replayed_request_count == 2);
+            CHECK(browser_engine_render_frame(engine, NULL)
+                  && youtube_picker_activate(engine, "yt-channel-retry", &action)
+                  && browser_engine_begin_navigation_action(engine, &action, MIB, 8000)
+                  && google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
+            html = document_body_text(&navigation->page.document);
+            CHECK(html && strstr(html, "Active: Default channel") && strstr(html, "Third <channel>")
+                  && !session->provider_channel.login && faults->replayed_request_count == 4);
+            faults->provider_header_prefix = NULL;
+            browser_engine_destroy(engine);
+            fetch_trace_end();
+            remove_google_identity_replay(directory, count);
+            continue;
+        }
         CHECK(html != NULL && strstr(html, "Active: Default channel (@test-222)")
               && strstr(html, "Third <channel> (@test-333)") && !strstr(html, "Other login")
               && !strstr(html, "Disabled channel") && !strstr(html, "pageid="));
@@ -9914,7 +9982,7 @@ static int test_youtube_personalized_home(void)
             }
         }
         CHECK(youtube_notice_is_single_run(&navigation->page.layout, "yt-feed-status",
-            refuse ? "Suggestions unavailable - try Refresh." : "Suggestions up to date."));
+            refuse ? "Suggestions unavailable - try Refresh." : ""));
         size_t length = 0;
         lxb_dom_node_t *retained_search = test_reader_find_id(
             lxb_dom_interface_node(navigation->page.document.html), "yt-search");

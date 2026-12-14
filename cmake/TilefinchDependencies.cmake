@@ -1156,7 +1156,8 @@ set(nanosvg_patches
     "${PSP_BROWSER_NANOSVG_DIVISIONS_PATCH}" "${PSP_BROWSER_NANOSVG_ALLOCATION_PATCH}"
     "${PSP_BROWSER_NANOSVG_COVERAGE_PATCH}"
     "${PSP_BROWSER_NANOSVG_NUMBER_PATCH}" "${PSP_BROWSER_NANOSVG_ROWS_PATCH}"
-    "${PSP_BROWSER_NANOSVG_STYLE_PATCH}" "${PSP_BROWSER_NANOSVG_COLOR_PATCH}")
+    "${PSP_BROWSER_NANOSVG_STYLE_PATCH}" "${PSP_BROWSER_NANOSVG_COLOR_PATCH}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-current-color.patch")
 # The NanoSVG patches form a chain (the row-bounds patch rewrites the
 # bounded-fixed-edges limit), so they go to cmake/apply_patch.cmake as one
 # ordered list: an earlier patch the tree has no record of is checked with
@@ -1170,6 +1171,11 @@ execute_process(
     RESULT_VARIABLE nanosvg_patch_result)
 if(NOT nanosvg_patch_result EQUAL 0)
     message(FATAL_ERROR "Could not prepare the NanoSVG source")
+endif()
+# Upstream configures a standalone C copy before we patch the headers.
+# Refresh it on the same configure, including when upgrading a patched tree.
+if(TARGET nanosvg)
+    configure_file("${nanosvg_SOURCE_DIR}/src/nanosvg.h" "${nanosvg_BINARY_DIR}/nanosvg.c")
 endif()
 
 # Decode-only WebP support.  Sites increasingly sign the requested WebP

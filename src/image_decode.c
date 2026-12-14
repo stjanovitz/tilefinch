@@ -2,7 +2,6 @@
    DOM/resource loader translation unit. They change rarely and are costly to
    compile; ordinary image scheduling edits should not rebuild them. */
 #include <stdatomic.h>
-#include "tilefinch/psp_fpu.h"
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +13,7 @@
 #include "tilefinch/platform.h"
 
 #if defined(__PSP__)
+#include "tilefinch/psp_fpu.h"
 #include <pspkernel.h>
 
 #include "tilefinch/psp_threads.h"
@@ -99,7 +99,7 @@ size_t image_decode_last_peak_bytes(void)
     return decode_peak_bytes;
 }
 static atomic_bool decode_gate = ATOMIC_VAR_INIT(false);
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
 static atomic_bool image_worker_decode_pending = ATOMIC_VAR_INIT(false);
 #else
 #include "host_scope.h"
@@ -736,7 +736,7 @@ typedef struct {
 #endif
 } ImageDecodeWorker;
 
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
 static ImageDecodeWorker image_decode_worker;
 #else
 /* On the host the decode runs synchronously, but a READY token can live

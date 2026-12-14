@@ -41,8 +41,10 @@ static bool lite_html_channel_subscribe(YoutubeLiteHtml *html,
 
 static bool lite_html_account_notice(YoutubeLiteHtml *html)
 {
-    return lite_html_ui_markup(html,
-        "<p id=yt-library-status class=hint style='min-height:32px'>{{Select an action.}}</p>");
+    /* Preserve a paintable run for errors and confirmations without
+       moving the focused row when a request completes. */
+    return lite_html_text(html,
+        "<p id=yt-library-status class=watch-status>&nbsp;</p>");
 }
 
 /* One playlist renderer: its ID, title, count line and a thumbnail video. */
@@ -114,9 +116,8 @@ static bool lite_html_playlist_row(YoutubeLiteHtml *html,
         && lite_html_ui_markup(html, "<span class=duration>{{Playlist}}</span></span>"
             "<span class=info><span class=title>")
         && lite_html_escape(html, record->title)
-        && lite_html_text(html, "</span><span class=meta>")
-        && lite_html_escape(html, record->views)
-        && lite_html_text(html, "</span></span></a></div>");
+        && lite_html_wrapped(html, "</span><span class=meta>",
+                             record->views, "</span></span></a></div>");
 }
 
 static bool lite_html_playlist_card(YoutubeLiteHtml *html,

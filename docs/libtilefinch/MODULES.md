@@ -31,8 +31,14 @@ default) with redistributed copies. See [licensing](../LICENSING.md).
 
 ## Headers
 
-- `<tilefinch/embed.h>` is the step loop and everything most hosts need.
-  It includes `<tilefinch/host.h>`, the host callback tables.
+- `<tilefinch/view.h>` is enough to create a view, navigate, handle input
+  and requests, step and present frames. It includes the host callback
+  tables and the constants in `<tilefinch/view_limits.h>`.
+- `<tilefinch/page_tools.h>` adds inspection, selection, tabs, history
+  lists, saved pages and native text drawing.
+- `<tilefinch/transfers.h>` adds downloads, file selection, playback and captions.
+- `<tilefinch/embed.h>` includes all three groups. Existing clients can
+  keep using it. Header choice does not switch compiled features on or off.
 - `<tilefinch/advanced.h>` adds split scheduling, work limits, previews,
   split tabs and native field tickets.
 - `<tilefinch/gamepad.h>` holds gamepad helpers, with C linkage in C++.
@@ -81,6 +87,33 @@ These switches affect the library and its clients, not the PSP or lab targets.
 The build tree can still configure dependencies needed by other targets.
 The `library-minimal` preset turns off every module in the table except
 the HTTP client.
+
+## Choosing engine capabilities
+
+The following switches configure the engine itself. They default on for
+desktop builds. The PSP and `library-minimal` presets use
+`TILEFINCH_COMPACT=ON` to default them off. This does not change page
+memory limits. For example, build a small SDK for a touchscreen in a fresh
+tree (CMake retains previously selected options):
+
+```sh
+cmake --preset library -DTILEFINCH_COMPACT=ON -DTILEFINCH_MULTITOUCH=ON
+cmake --build --preset library
+```
+
+| Switch | What it adds |
+| --- | --- |
+| `TILEFINCH_MULTITOUCH` | Multi-contact input and Touch Events. Enable separately for each [touch-capable view](INPUT.md#pointer-focus-and-scroll). |
+| `TILEFINCH_DRAG_AND_DROP` | In-document mouse drag events and a string data store, not OS file transfers. Ordinary pointer events and map panning work without it. |
+| `TILEFINCH_WINDOW_ACTIONS` | New-window notices and script-requested exit confirmation. |
+| `TILEFINCH_LOCAL_PAYLOADS` | Script-triggered file selection, generated downloads and blob audio. Ordinary file inputs and HTTP downloads do not depend on it. |
+| `TILEFINCH_EXTENDED_CANVAS` | Additional sampling, text and path drawing optimizations. Canvas 2D remains available without it. |
+| `TILEFINCH_LARGE_IMAGE_PRELOADS` | A larger working set for detached images when the page and image budgets allow it. |
+
+The first four require the host view adapter and are excluded from the
+PSP app. Check the matching bit in `tilefinch_features()` before requesting
+a capability, for example `TILEFINCH_FEATURE_WINDOW_ACTIONS`. A compiled
+feature does not override per-view settings or resource quotas.
 
 ## Offline replay
 

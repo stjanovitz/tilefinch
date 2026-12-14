@@ -1288,10 +1288,50 @@ static __attribute__((noinline)) void rasterize_gradient_mask_image(
     rasterize_image_pixels(cache, target, command, &gradient);
 }
 
+/* Inverse-map only the visible tile, sampling the canvas directly. Local
+   offsets are Q10 and the rotation basis Q14, so u/v are Q24. */
+static void rasterize_rotated_canvas(RasterTarget *target, const DrawCommand *cmd)
+{
+    const ImageResource *image = cmd->image;
+    int w = draw_command_rotated_width(cmd), h = draw_command_rotated_height(cmd);
+    if (!image || !image->is_canvas || !image->pixels || image->width <= 0
+        || image->height <= 0 || !w || !h) return;
+    int c = draw_command_rotated_cosine(cmd), s = draw_command_rotated_sine(cmd);
+    unsigned q = draw_command_rotation_quadrants(cmd);
+    int64_t sx = ((int64_t) image->width << 16) / w;
+    int64_t sy = ((int64_t) image->height << 16) / h;
+    int left, top, right, bottom;
+    raster_command_bounds(target, cmd, &left, &top, &right, &bottom);
+    for (int y = top; y < bottom; y++) {
+        for (int x = left; x < right; x++) {
+            int64_t dx = ((int64_t) x - cmd->x) * 1024 + 512;
+            int64_t dy = ((int64_t) y - cmd->y) * 1024 + 512;
+            int64_t rx = (q & 1u ? dy : dx), ry = (q & 1u ? dx : dy);
+            if (q >= 2) rx = (int64_t) (q == 2 ? cmd->width : cmd->height) * 1024 - rx;
+            if (q == 1 || q == 2)
+                ry = (int64_t) (q == 1 ? cmd->width : cmd->height) * 1024 - ry;
+            rx -= cmd->radius;
+            ry -= cmd->scale;
+            int64_t u = rx * c + ry * s, v = ry * c - rx * s;
+            if (u < 0 || v < 0 || u >> 24 >= w || v >> 24 >= h) continue;
+            unsigned char pixel[4];
+            image_linear_pixel(image->pixels, image->width, image->height,
+                (int) (((u >> 8) * sx) >> 24) - 128,
+                (int) (((v >> 8) * sy) >> 24) - 128, pixel);
+            size_t index;
+            if (pixel[3] && raster_target_index(target, x, y, &index))
+                blend_at_index(target, index, image_pixel_color(image, pixel),
+                               pixel[3] * cmd->opacity_scale / 256u);
+        }
+    }
+}
+
 static void rasterize_image(TileCache *cache, RasterTarget *target,
                             const DrawCommand *command)
 {
-    if (draw_command_mask_gradient(command, NULL))
+    if (command->image_fit == LAYOUT_IMAGE_FIT_ROTATED)
+        rasterize_rotated_canvas(target, command);
+    else if (draw_command_mask_gradient(command, NULL))
         rasterize_gradient_mask_image(cache, target, command);
     else rasterize_image_pixels(cache, target, command, NULL);
 }

@@ -72,6 +72,13 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         budget_free(runtime->bridge.budget, js_rt_dynamic_slot(&runtime->bridge, i));
     runtime->bridge.dynamic_capacity = 0;
     budget_free(runtime->bridge.budget, runtime->bridge.media_source);
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    budget_free(runtime->bridge.budget, runtime->bridge.local_file);
+    budget_free(runtime->bridge.budget, runtime->bridge.local_sound);
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    budget_free(runtime->bridge.budget, runtime->bridge.window_offer);
+#endif
     runtime->bridge.media_source = NULL;
     budget_free(runtime->bridge.budget, runtime->bridge.activation_link_url);
     runtime->bridge.activation_link_url = NULL;

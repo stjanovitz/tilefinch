@@ -22,6 +22,7 @@
   const trustedWrap = __tilefinchRealmGlobal.__tilefinchWrap,
     pageVisible = __tilefinchRealmGlobal.__tilefinchPageVisible,
     schedulerNow = __tilefinchRealmGlobal.__tilefinchSchedulerNow,
+    samplePerformance = __tilefinchRealmGlobal.__tilefinchPerformanceSample,
     createMessageEvent = __tilefinchRealmGlobal.__tilefinchCreateMessageEvent,
     //#if TEST_PROBES
     /* __tilefinchDiagnosticLookup's (below). */
@@ -276,6 +277,7 @@
     timers.splice(low, 0, timer);
     publishTimers();
   }
+  let frameKey = NaN, frameTimestamp = 0;
   function invokeTimer() {
     /* Detach before calling so author callbacks never observe the reusable
        timer record as `this`. */
@@ -288,7 +290,19 @@
          serviced. A late browser tick therefore skips time instead of
          replaying a backlog of synthetic 16 ms frames. Visual timers
          remain queued while the owning document is hidden. */
-      if (this.kind === "animation-frame") callback(now);
+      if (this.kind === "animation-frame") {
+        /* The owner can cap elapsed ticks or pause the wheel. Public rAF
+           timestamps must still share performance.now()'s time origin.
+           Only sample once per frame, including in deterministic replay;
+           internal animations keep using their scheduler deadlines. */
+        if (this.owner === 2) {
+          if (frameKey !== hostState[HOST_NOW]) {
+            frameTimestamp = samplePerformance(8);
+            frameKey = hostState[HOST_NOW];
+          }
+          callback(frameTimestamp);
+        } else callback(now);
+      }
       /* HTML timers invoke callable handlers with the owning Window as their
          callback this-value.  A plain call only happens to work for sloppy
          functions; strict functions observe undefined and real-world state
@@ -1117,7 +1131,7 @@
       event = newEvent(name, {
         ...options,
         pointerType:
-          name === "click" && !clickFromPointer ? "" : "mouse",
+          name === "click" && !clickFromPointer ? "" : options.pointerType || "mouse",
         pointerId: name === "click" && !clickFromPointer ? -1 : options.pointerId,
         isPrimary: name !== "click" || clickFromPointer,
         detail:
@@ -1347,11 +1361,16 @@
       return accepted;
     }
     let target = trustedWrap(Number(handle));
+    if (phase >= 10)
+      return domShared.touchPointer(target || bodyTarget(), phase, buttons,
+        clientX, clientY, offsetX, offsetY);
+    const tap = phase === 5 && buttons === 2;
+    if (tap) buttons = 0;
     if (pointerCaptureTarget && phase >= 1 && phase <= 4)
       target = pointerCaptureTarget;
     if ((!target && phase !== 1) || (target?.disabled && phase !== 1))
       return false;
-    if (phase === 1) {
+    if (phase === 1 && !(buttons && domShared.dragPointer)) {
       const sameTarget = target === pointerHoverTarget,
         moveObserved =
           !!__tilefinchRealmGlobal.__tilefinchPointerMoveEventsObserved?.(),
@@ -1381,6 +1400,8 @@
       point = {
         clientX,
         clientY,
+        screenX: clientX,
+        screenY: clientY,
         pageX: clientX + Number(__tilefinchRealmGlobal.scrollX || 0),
         pageY: clientY + Number(__tilefinchRealmGlobal.scrollY || 0),
         offsetX: Number(offsetX) || 0,
@@ -1392,6 +1413,14 @@
       };
     }
     const fire = (name) => browserDispatch(target, tilefinchEvent(name, point));
+    if (tap) {
+      point.pointerId = 2;
+      point.pointerType = "touch";
+      if (fire("mousedown")) focusElement(target);
+      fire("mouseup");
+    }
+    if (!tap && phase !== 2 && phase > 0 && phase <= 5 &&
+        domShared.dragPointer?.(phase, target, point)) return phase !== 5;
     if (phase === 1) {
       const hoverAccepted =
         target === pointerHoverTarget ||
@@ -1419,8 +1448,12 @@
     if (phase === 2) {
       const pointerAccepted = fire("pointerdown"),
         mouseAccepted = fire("mousedown");
-      if (pointerAccepted && mouseAccepted) focusElement(target);
-      return pointerAccepted && mouseAccepted;
+      const accepted = pointerAccepted && mouseAccepted;
+      if (accepted) focusElement(target);
+      // An application with pointer capture owns this gesture (e.g. map
+      // panning). Also clear any previous drag on a cancelled press.
+      domShared.dragPointer?.(phase, accepted && !pointerCaptureTarget ? target : null, point);
+      return accepted;
     }
     if (phase === 3) {
       const pointerAccepted = fire("pointerup"),
@@ -1453,6 +1486,8 @@
       try {
         accepted = browserDispatch(target, clickEvent);
         completed = true;
+        if (accepted && target.localName === "a" && domShared.localAction?.(target))
+          return false;
         if (
           accepted &&
           !controlState &&

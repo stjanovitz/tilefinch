@@ -66,7 +66,7 @@ size_t tilefinch_media_chapters(TilefinchMediaAccess *access,
 
 typedef enum {
     TILEFINCH_POLICY_DARK, TILEFINCH_POLICY_TOPICS, TILEFINCH_POLICY_COMPACT,
-    TILEFINCH_POLICY_BANNERS, TILEFINCH_POLICY_CHANNELS
+    TILEFINCH_POLICY_BANNERS, TILEFINCH_POLICY_CHANNELS, TILEFINCH_POLICY_SYSTEM_LANGUAGE
 } TilefinchPageOption;
 bool tilefinch_view_set_option(TilefinchView *, TilefinchPageOption, bool);
 bool tilefinch_view_option(TilefinchView *, TilefinchPageOption);

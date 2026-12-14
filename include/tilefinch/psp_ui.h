@@ -705,6 +705,7 @@ typedef struct {
     uint8_t youtube_login_policy : 2;
     uint8_t rotate_hint_always : 1;
     uint8_t youtube_signin_continue : 1;
+    uint8_t youtube_system_language : 1;
     /* The Unencrypted audio row, in this byte's spare bits: a
        BrowserInsecureAudioAnswer (Ask, Allow or Block) for the page's site,
        this session only. */

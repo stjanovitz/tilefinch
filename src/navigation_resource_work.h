@@ -3,11 +3,11 @@
 
 #include "tilefinch/navigation.h"
 
-/* BrowserEngine joins the shared image worker when its final view closes.
-   Discard only this view's navigation state. */
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 NavigationUserCssTransaction *navigation_resize_begin(NavigationSession *, int width, int height);
 #endif
+/* BrowserEngine joins the shared image worker when its final view closes.
+   Discard only this view's navigation state. */
 void navigation_destroy_managed(NavigationSession *session);
 
 /* Owner-thread only. The choice is for immediate dispatch, not a queued

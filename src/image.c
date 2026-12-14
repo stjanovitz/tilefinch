@@ -42,7 +42,6 @@
 #define budget_realloc(b, p, s) \
     budget_realloc_category((b), BUDGET_CATEGORY_RESOURCE, (p), (s))
 
-#define MAX_IMAGE_FETCH_ATTEMPTS 128
 #define MAX_TRACKED_IMAGE_NODES IMAGE_TRACKED_NODE_LIMIT
 /* Image-count policy. The per-page image count (24 on the PSP) bounds the
    work a page can start against the network: every counted attempt may hold
@@ -1027,15 +1026,26 @@ static void image_note_pending_failure(ImageLoadContext *context,
                                pending->target_count, pending->count_exempt);
 }
 
+static size_t image_table_limit(const ImageResources *images)
+{
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    if (images->preload_limit) return images->preload_limit;
+#else
+    (void) images;
+#endif
+    return MAX_TRACKED_IMAGE_NODES;
+}
+
 static bool image_add(ImageResources *images, ImageResource resource)
 {
-    if (images->count >= MAX_TRACKED_IMAGE_NODES) {
+    size_t limit = image_table_limit(images);
+    if (images->count >= limit) {
         images->stats.skipped_limit++;
         return true;
     }
     if (images->count == images->capacity) {
         size_t capacity = images->capacity == 0 ? 16 : images->capacity * 2;
-        if (capacity > MAX_TRACKED_IMAGE_NODES) capacity = MAX_TRACKED_IMAGE_NODES;
+        if (capacity > limit) capacity = limit;
         ImageResource *items = budget_realloc(images->budget, images->items,
                                               capacity * sizeof(*items));
         if (items == NULL) return false;
@@ -1086,6 +1096,15 @@ static bool image_node_already_tracked(const ImageResources *images,
                                        PseudoElement pseudo);
 
 #define IMAGE_CANVAS_SURFACE_LIMIT 4u
+#define IMAGE_CANVAS_LARGE_SURFACE_LIMIT 16u
+
+/* Display lists borrow pointers into this array, including across GC of
+   detached canvases. Keep interior slots stable until a full image rebuild.
+   An owned canvas always has an RGBA allocation, even with native backing. */
+static bool vacant_canvas(const ImageResource *item)
+{
+    return item->is_canvas && item->node == NULL && item->pixels == NULL;
+}
 
 static size_t images_canvas_bytes(const ImageResources *images,
                                   size_t *surface_count)
@@ -1095,7 +1114,7 @@ static size_t images_canvas_bytes(const ImageResources *images,
     if (images != NULL) {
         for (size_t i = 0; i < images->count; i++) {
             const ImageResource *item = &images->items[i];
-            if (!item->is_canvas) continue;
+            if (!item->is_canvas || vacant_canvas(item)) continue;
             count++;
             if (item->width <= 0 || item->height <= 0
                 || (size_t) item->width > SIZE_MAX / (size_t) item->height
@@ -1190,9 +1209,10 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
 
-    ImageResource *existing = NULL;
+    ImageResource *existing = NULL, *vacant = NULL;
     for (size_t i = 0; i < images->count; i++) {
         ImageResource *item = &images->items[i];
+        if (vacant_canvas(item)) vacant = item;
         if (item->node == node && !item->is_mask && !item->is_background
             && item->pseudo == PSEUDO_NONE) {
             existing = item;
@@ -1215,7 +1235,11 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
         old_bytes = (size_t) existing->width
                     * (size_t) existing->height * 4u;
     }
-    if (existing == NULL && surface_count >= IMAGE_CANVAS_SURFACE_LIMIT) {
+    /* Several small charts or backing layers can share a large publication
+       allowance. Count and byte limits both apply, including detached layers. */
+    size_t surface_limit = maximum_publication_bytes >= 8u * 1024u * 1024u
+        ? IMAGE_CANVAS_LARGE_SURFACE_LIMIT : IMAGE_CANVAS_SURFACE_LIMIT;
+    if (existing == NULL && surface_count >= surface_limit) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     if (old_bytes > retained_bytes) return IMAGE_CANVAS_COMMIT_REFUSED;
@@ -1235,16 +1259,13 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
 
     if (existing == NULL) {
         size_t before = images->count;
-        if (!image_add(images, (ImageResource) {
-                .node = node,
-                .pixels = copy,
-                .source_width = width,
-                .source_height = height,
-                .width = width,
-                .height = height,
-                .is_canvas = true,
-                .owns_pixels = true
-            }) || images->count == before) {
+        ImageResource canvas = {
+            .node = node, .pixels = copy, .source_width = width,
+            .source_height = height, .width = width, .height = height,
+            .is_canvas = true, .owns_pixels = true
+        };
+        if (vacant != NULL) *vacant = canvas;
+        else if (!image_add(images, canvas) || images->count == before) {
             budget_free(budget, copy);
             return IMAGE_CANVAS_COMMIT_REFUSED;
         }
@@ -1375,13 +1396,11 @@ bool images_release_canvas(ImageResources *images, Budget *budget,
         if (bytes <= images->stats.decoded_bytes)
             images->stats.decoded_bytes -= bytes;
         else images->stats.decoded_bytes = 0;
-        images->count--;
-        if (i != images->count) {
-            memmove(&images->items[i], &images->items[i + 1u],
-                    (images->count - i) * sizeof(images->items[0]));
-        }
-        memset(&images->items[images->count], 0, sizeof(images->items[0]));
+        *resource = (ImageResource) {.is_canvas = true};
+        i++;
     }
+    while (images->count && vacant_canvas(&images->items[images->count - 1]))
+        images->count--;
     for (size_t i = 0; i < 2u; i++) {
         if (images->canvas_depth[i].node != node) continue;
         budget_free(budget, images->canvas_depth[i].values);
@@ -3613,7 +3632,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
        Never perform that ownership handoff when the bounded node table has no
        slot. Alias additions may still be dropped nonfatally because aliases
        own neither allocation. */
-    if (images->count >= MAX_TRACKED_IMAGE_NODES) {
+    if (images->count >= image_table_limit(images)) {
         images->stats.skipped_limit++;
         fetch_result_destroy(fetched);
         return true;
@@ -3769,7 +3788,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
     int source_height = is_svg ? svg_source_height : height;
     size_t source_decoded = (size_t) source_width * (size_t) source_height * 4u;
     size_t decoded = (size_t) width * (size_t) height * 4u;
-    bool detached = context->priority_target_count == 1u
+    bool detached = context->priority_target_count > 0
         && context->priority_targets[0].kind == IMAGE_PRIORITY_KIND_PRELOAD;
     size_t decoded_limit = is_svg || detached ? decoded_remaining
                                               : context->maximum_decoded_bytes;
@@ -5743,9 +5762,8 @@ static bool images_load_external_impl(
        navigation: the per-image budgets already skip past their ceilings, so
        clamp network attempts rather than returning false. The independently
        bounded node table also admits aliases that share decoded pixels. */
-    if (maximum_count > MAX_IMAGE_FETCH_ATTEMPTS) {
-        maximum_count = MAX_IMAGE_FETCH_ATTEMPTS;
-    }
+    size_t attempts = image_attempt_limit(budget);
+    if (maximum_count > attempts) maximum_count = attempts;
     /* Selected refresh prepared this cache against the stable outgoing table
        before creating its transactional replacement. Never retain a pointer
        to that stack-local temporary in the page's cache. */
@@ -6406,12 +6424,12 @@ static bool image_surface_count_exempt(const ImageResource *item)
                    <= IMAGE_COUNT_EXEMPT_DECODED_BYTES);
 }
 
-static bool image_can_return_counted_slots(const ExternalImageStats *stats,
+static bool image_can_return_counted_slots(const ImageResources *images,
                                            size_t maximum_count)
 {
-    if (maximum_count > MAX_IMAGE_FETCH_ATTEMPTS)
-        maximum_count = MAX_IMAGE_FETCH_ATTEMPTS;
-    return stats->work < maximum_count * IMAGE_SWAP_WORK_FACTOR;
+    size_t attempts = image_attempt_limit(images->budget);
+    if (maximum_count > attempts) maximum_count = attempts;
+    return images->stats.work < maximum_count * IMAGE_SWAP_WORK_FACTOR;
 }
 
 /* Each surface an entry owns took one attempt from the image count when it
@@ -6464,7 +6482,7 @@ static void image_return_retired_slots(
         if (images->failures[i].charged
             && image_node_in_refresh_set(images->failures[i].node, nodes,
                                          node_count)) counted++;
-    if (image_can_return_counted_slots(stats, maximum_count))
+    if (image_can_return_counted_slots(images, maximum_count))
         attempts += counted;
     stats->attempted = attempts <= stats->attempted
         ? stats->attempted - attempts : 0;
@@ -6565,8 +6583,7 @@ void images_discard_stale_failures(
     ImageResources *images, const Stylesheet *sheet, size_t maximum_count)
 {
     if (images == NULL) return;
-    bool refund = image_can_return_counted_slots(&images->stats,
-                                                 maximum_count);
+    bool refund = image_can_return_counted_slots(images, maximum_count);
     size_t kept = 0;
     for (size_t i = 0; i < images->failure_count; i++) {
         struct ImageFailure failure = images->failures[i];
@@ -7066,7 +7083,7 @@ bool images_rasterize_inline_svgs(
         .document_url = "",
         .referrer_policy = "",
         .initiator_opaque = images->initiator_opaque,
-        .maximum_count = MAX_IMAGE_FETCH_ATTEMPTS,
+        .maximum_count = image_attempt_limit(budget),
         .maximum_total_encoded_bytes = maximum_decoded_bytes,
         .maximum_single_encoded_bytes = maximum_decoded_bytes,
         .maximum_decoded_bytes = maximum_decoded_bytes,
@@ -7152,7 +7169,7 @@ static ImagePriorityLoadStatus image_priority_load_fail(
             job->context.images, job->retained_count,
             &job->retained_stats, job->retained_priority_staged,
             job->retained_failure_serial);
-        if (image_can_return_counted_slots(stats,
+        if (image_can_return_counted_slots(job->context.images,
                                            job->context.maximum_count)) {
             stats->attempted -= refund <= stats->attempted
                 ? refund : stats->attempted;
@@ -7209,15 +7226,22 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
                 && targets[at].kind != IMAGE_PRIORITY_KIND_LINKED_VIDEO
                 && targets[at].kind != IMAGE_PRIORITY_KIND_PRELOAD)) return NULL;
     }
-    if (maximum_count > MAX_IMAGE_FETCH_ATTEMPTS) {
-        maximum_count = MAX_IMAGE_FETCH_ATTEMPTS;
-    }
     if (images->budget == NULL) {
         memset(images, 0, sizeof(*images));
         images->budget = budget;
     } else if (images->budget != budget) {
         return NULL;
     }
+    size_t attempts = image_attempt_limit(budget);
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    size_t entries = image_large_preload_limit(budget, maximum_decoded_bytes);
+    if (entries && targets[0].kind == IMAGE_PRIORITY_KIND_PRELOAD
+        && !targets[0].stock_preload) {
+        images->preload_limit = (uint16_t) entries;
+        attempts = entries;
+    }
+#endif
+    if (maximum_count > attempts) maximum_count = attempts;
     ImagePriorityLoadJob *job = budget_calloc(budget, 1, sizeof(*job));
     if (job == NULL) return NULL;
     memcpy(job->targets, targets, target_count * sizeof(*targets));

@@ -13,7 +13,7 @@ the handheld itself, without a proxy.*
 
 | YouTube support | ChatGPT |
 |---|---|
-| ![Sprite Fright in Tilefinch's native YouTube details page, showing Account, Sign out, and the signed-in action icons](docs/youtube-details.png) | ![An anonymous ChatGPT conversation rendered in Tilefinch, replying to hi](docs/chatgpt-reply.png) |
+| ![Sprite Fright on Tilefinch's YouTube details page, with the channel under the title and signed-in actions below the thumbnail](docs/youtube-details.png) | ![An anonymous ChatGPT conversation rendered in Tilefinch, replying to hi](docs/chatgpt-reply.png) |
 
 | WebGL games | Danzeff text entry |
 |---|---|

@@ -99,6 +99,10 @@ typedef struct {
  * commits it without allocating an author-JavaScript realm.
  */
 bool site_adapter_handles_navigation(const char *method, const char *url);
+
+/* A provider can use its own completion feedback. This covers routine
+   success only, never loading, failures, warnings or recovery prompts. */
+bool site_adapter_quiet_ready(const char *url);
 /* Generic network policy for frontends that can defer transport startup.
    Unowned navigations require the ordinary network loader; an owned adapter
    declares whether its implementation needs transport. */

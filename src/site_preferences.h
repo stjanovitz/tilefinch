@@ -9,7 +9,7 @@ typedef struct {
     unsigned quality;
     uint8_t login_policy;
     bool topics, compact_results, channel_banners_hidden;
-    bool channel_switching, audio_only;
+    bool channel_switching, audio_only, system_language;
 } SitePreferences;
 
 static inline bool profile_valid_provider_quality(unsigned quality)

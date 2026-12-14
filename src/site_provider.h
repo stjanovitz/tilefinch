@@ -48,6 +48,10 @@ void provider_on_finish(
 size_t provider_cancel(BrowserEngine *engine);
 void provider_browsing(BrowserEngine *engine, bool user_input);
 bool provider_result_focused(BrowserEngine *engine);
+/* Return true only when the provider handled the authored focus ring.
+   The supplied box and stroke are in device pixels. */
+bool provider_paint_focus(BrowserEngine *, int x, int y, int width, int height,
+                          int stroke, int offset);
 bool provider_activate(BrowserEngine *engine,
                                             ControllerAction *action,
                                             bool activated, bool *finished);
@@ -115,6 +119,7 @@ static inline bool provider_result_focused(BrowserEngine *engine)
 {
     (void)engine; return 0;
 }
+#define provider_paint_focus(...) false
 static inline bool provider_activate(BrowserEngine *engine,
                                             ControllerAction *action,
                                             bool activated, bool *finished)

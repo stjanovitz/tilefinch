@@ -6,9 +6,32 @@ video. Both are opt-in. The library does not decode or play media: the
 host does. Read [native requests](HOST_SERVICES.md#native-requests)
 first, since downloads and media start as requests.
 
+## In-memory requests (non-PSP)
+
+For an offered download or audio request, check `tilefinch_view_request_bytes`
+before opening a network transfer. A true result provides a borrowed buffer,
+including for an empty file. Copy or consume it before answering the request
+or stepping the view. Recheck the request ID when a native dialog returns.
+Use a user-chosen destination, never the suggested name as a path. Answer
+generated downloads directly; do not enqueue them as network URLs.
+
+User-activated file pickers also work for hidden file inputs. File input is
+bounded at 256 KiB; generated Blob or data downloads and Blob audio are
+bounded at 1 MiB each. Hosts still own playback and report completion;
+the page can replay a clip or loop it.
+
 ## Managed downloads
 
-For a built-in download queue, enable `handle_downloads` and open a
+Set `config.download_actions` to the actions the host supports. Combine
+both flags with `|` for both actions. Zero retains the older
+`handle_downloads` behavior (both when true, neither when false).
+
+For Save As without a network queue, set
+`config.download_actions = TILEFINCH_DOWNLOAD_GENERATED`. This requires
+the local payloads module and no persistent directory. Check the effective
+mask with `tilefinch_view_info`. A zero request ID is only a notice.
+
+For a built-in download queue, include `TILEFINCH_DOWNLOAD_NETWORK` and open a
 dedicated writable directory with `tilefinch_view_open_downloads`. Each
 view can own one independent queue. Ask the user before passing an
 offered download ID to `tilefinch_view_queue_download` instead of answering

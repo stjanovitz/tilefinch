@@ -30,6 +30,7 @@ bool tilefinch_settings_youtube_compact_results(
 /* Channel page banners; shown by default. Hidden, the banner is neither
    fetched nor decoded. */
 bool tilefinch_settings_youtube_channel_banners(const TilefinchSettings *profile);
+bool tilefinch_settings_youtube_system_language(const TilefinchSettings *profile);
 bool tilefinch_settings_youtube_channel_switching(const TilefinchSettings *profile);
 /* YouTube-only transport preference. When enabled, the resolver's adaptive
    AAC representation is opened without admitting or fetching its video
@@ -43,6 +44,7 @@ void tilefinch_settings_set_youtube_compact_results(
     TilefinchSettings *profile, bool compact);
 void tilefinch_settings_set_youtube_channel_banners(
     TilefinchSettings *profile, bool shown);
+void tilefinch_settings_set_youtube_system_language(TilefinchSettings *profile, bool enabled);
 void tilefinch_settings_set_youtube_channel_switching(TilefinchSettings *profile, bool enabled);
 void tilefinch_settings_set_youtube_audio_only(
     TilefinchSettings *profile, bool enabled);

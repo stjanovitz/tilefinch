@@ -2893,6 +2893,7 @@ static bool controller_hit_test(const BrowserController *controller,
     ControllerScrollReach reach = prepare_hit_regions(layout, &scrolls, scroll_y,
                                                        controller->viewport_height);
     /* Later-painted overlapping regions are hit first. */
+    unsigned best_order = 0;
     for (size_t i = layout->control_count; i-- > 0;) {
         const ControlRegion *region = &layout->controls[i];
         int region_x = region->x, region_y = region->y;
@@ -2914,9 +2915,21 @@ static bool controller_hit_test(const BrowserController *controller,
         hit->y = region_y;
         hit->width = region->width;
         hit->height = region->height;
+#ifdef TILEFINCH_HOST_VIEWS
+        /* A frame is a surface, not an always-on-top input. A divider
+           or other stacking context painted above it owns the pointer. */
+        if (region->type == CONTROL_FRAME && layout->node_index != NULL
+            && layout->node_index_count == layout->node_box_count) {
+            const LayoutNodeBox *box = layout_box_for_node(layout, hit->node);
+            if (box) {
+                best_order = controller_pointer_order(layout, box);
+                break;
+            }
+        }
+#endif
         return true;
     }
-    for (size_t i = layout->link_count; i-- > 0;) {
+    for (size_t i = hit->node ? 0 : layout->link_count; i-- > 0;) {
         const LinkRegion *region = &layout->links[i];
         int region_x = region->x, region_y = region->y;
         int fixed_dy = 0, shift_y = 0;
@@ -2939,15 +2952,12 @@ static bool controller_hit_test(const BrowserController *controller,
         hit->height = region->height;
         return true;
     }
-    /* The earliest retained containing box is normally the deepest element.
-       When a visible layer is pointer-transparent, another stacking context
-       may be painted above the first eligible box (e.g. a marker above an
-       SVG overlay and map tiles). Compare the retained paint order only at
-       those points to preserve the ordinary pointer fast path. */
-    bool through_layer = false;
+    /* A fixed pane may contain overlapping layers (e.g. a dialog) even
+       when no element opts out of pointer events. Otherwise keep the
+       first-hit fast path until a pointer-transparent layer is crossed. */
+    bool through_layer = hit->node || layout->fixed_count != 0;
     const bool have_order = layout->node_index != NULL
         && layout->node_index_count == layout->node_box_count;
-    unsigned best_order = 0;
     for (size_t at = 0; at < layout->node_box_count; at++) {
         const LayoutNodeBox *box = &layout->node_boxes[at];
         if (box->node == NULL || box->width <= 0 || box->height <= 0)
@@ -3034,6 +3044,39 @@ bool controller_focus_at(BrowserController *controller, int x, int y)
         && controller_select_hit(controller, &hit, true);
 }
 
+#ifdef TILEFINCH_MULTITOUCH
+bool controller_contact(BrowserController *c, unsigned id, ControllerPointerPhase phase,
+                        int x, int y, bool tap, bool *claimed, bool *activate)
+{
+    NavigationSession *nav = c->navigation;
+    ControllerHit hit;
+    bool found = controller_hit_test(c, x, y, &hit);
+    const NavigationEntry *entry = navigation_current(nav);
+    int dx = found ? hit.client_x - hit.x : 0;
+    int dy = found ? hit.client_y + (entry ? entry->scroll_y : 0) - hit.y : 0;
+    if (nav->page.runtime && !nav->page.basic_presentation) {
+        long handle = tap && found ? controller_node_snapshot_handle(c, hit.node) : 0;
+        /* Phases 10..13 use the final argument for a bounded pointer ID.
+           Empty hits still need to reach the original contact target. */
+        if (!navigation_dispatch_node_pointer(nav, found ? hit.node : NULL, 9u + phase,
+                                              hit.client_x, hit.client_y, dx, dy, id)) return false;
+        *claimed = nav->page.script_result.last_event_cancelled;
+        if (!tap || *claimed || !handle || !nav->page.runtime) return true;
+        /* Do not click through after a touchend handler replaces the target. */
+        if (!controller_hit_test(c, x, y, &hit) ||
+            hit.node != controller_node_snapshot_resolve(c, handle, NULL)) return true;
+    }
+    if (tap && found && controller_select_hit(c, &hit, false)) {
+        c->pointer_click_x = hit.client_x;
+        c->pointer_click_y = hit.client_y;
+        c->pointer_click_offset_x = dx;
+        c->pointer_click_offset_y = dy;
+        c->touch_click = c->pointer_click_pending = *activate = true;
+    }
+    return true;
+}
+#endif
+
 bool controller_pointer_event(BrowserController *controller,
                               ControllerPointerPhase phase,
                               int x, int y, bool *activate)
@@ -3067,6 +3110,9 @@ bool controller_pointer_event(BrowserController *controller,
             controller->pointer_down_active ? 1u : 0u);
     }
     if (phase == CONTROLLER_POINTER_DOWN) {
+#ifdef TILEFINCH_MULTITOUCH
+        controller->touch_click = false;
+#endif
         controller->pointer_click_pending = false;
         retain_pointer_down_node(controller, NULL);
         if (!have_hit || !controller_select_hit(controller, &hit, false)) {
@@ -3273,12 +3319,17 @@ static ControllerActivationOutcome controller_dispatch_activation(
         node = controller_node_snapshot_resolve(controller, handle, node);
         if (node == NULL) return CONTROLLER_ACTIVATION_CANCELLED;
     }
+    unsigned click_source = 0;
+#ifdef TILEFINCH_MULTITOUCH
+    if (controller->touch_click) click_source = 2;
+    controller->touch_click = false;
+#endif
     bool dispatched = click_only
         ? navigation_dispatch_node_pointer(
               navigation, node, 5, controller->pointer_click_x,
               controller->pointer_click_y,
               controller->pointer_click_offset_x,
-              controller->pointer_click_offset_y, 0)
+              controller->pointer_click_offset_y, click_source)
         : navigation_dispatch_node_pointer(navigation, node, 0,
                                            0, 0, 0, 0, 0);
     if (!dispatched) {
@@ -4177,11 +4228,16 @@ lxb_dom_node_t *controller_focused_node(
     return retained_focus_node(controller);
 }
 
+bool controller_is_file_input(lxb_dom_node_t *node)
+{
+    return node && document_element_name_is(node, "input") &&
+        attribute_is(node, "type", "file") && !node_effectively_disabled(node);
+}
+
 long controller_file_target(const BrowserController *controller)
 {
     lxb_dom_node_t *node = controller_focused_node(controller);
-    if (!node || !document_element_name_is(node, "input")
-        || !attribute_is(node, "type", "file") || node_effectively_disabled(node)) return 0;
+    if (!controller_is_file_input(node)) return 0;
     ScriptRuntime *runtime = controller->navigation->page.runtime;
     return runtime ? script_runtime_node_weak_handle(runtime, node) : 0;
 }
@@ -5134,7 +5190,7 @@ bool controller_keyboard_done_submits(const BrowserController *controller)
         && (submitter == NULL || !node_effectively_disabled(submitter));
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool controller_edit_text(BrowserController *controller, const char *value, size_t length,
                           const char *data, size_t bytes, bool composition)
 {

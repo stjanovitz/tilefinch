@@ -35,10 +35,10 @@ bool offline_library_commit(
     TilefinchView *v, const char *url, char *html, size_t length,
     bool record_history)
 {
-    if (!active(v) || !v->downloads || !html) return false;
+    if (!active(v) || !v->library.downloads || !html) return false;
     BrowserEngine *engine = v->engine;
     if (!engine || !url) {
-        budget_free(v->downloads->budget, html);
+        budget_free(v->library.downloads->budget, html);
         return false;
     }
     /* Offline routes bypass the ordinary network-navigation entrance, which
@@ -59,7 +59,7 @@ bool offline_library_commit(
         ? browser_engine_commit_html(engine, url, html, length, true)
         : browser_engine_commit_history_html(engine, url, html, length);
     navigation_arm_next_commit_local(navigation, false);
-    budget_free(v->downloads->budget, html);
+    budget_free(v->library.downloads->budget, html);
     if (loaded) invalidate_page_handles(v);
     if (!loaded || !browser_engine_refresh_shell(engine)) return false;
     if (navigation != NULL
@@ -74,19 +74,19 @@ bool offline_library_commit(
 
 void tilefinch_view_discard_app(TilefinchView *v)
 {
-    if (!active(v) || !v->downloads) return;
-    if (v->app_cache_limit)
+    if (!active(v) || !v->library.downloads) return;
+    if (v->library.app_cache_limit)
         (void)browser_session_cache_set_maximum_bytes(browser_engine_session(v->engine),
-                                                       v->app_cache_limit);
-    v->app_cache_limit = 0;
-    offline_library_discard_staged(v->downloads);
-    budget_free(v->downloads->budget, v->app_preparation);
-    v->app_preparation = NULL;
+                                                       v->library.app_cache_limit);
+    v->library.app_cache_limit = 0;
+    offline_library_discard_staged(v->library.downloads);
+    budget_free(v->library.downloads->budget, v->library.app_preparation);
+    v->library.app_preparation = NULL;
 }
 
 const TilefinchAppPreview *tilefinch_view_app_preview(TilefinchView *v)
 {
-    return active(v) && v->app_preparation ? &v->app_preparation->view : NULL;
+    return active(v) && v->library.app_preparation ? &v->library.app_preparation->view : NULL;
 }
 
 static bool offline_fetch_page_resource(
@@ -200,8 +200,8 @@ static bool offline_refetch_source(
             && session->cache_bytes + fetch->length > limit
             && browser_session_cache_ensure_maximum_bytes(
                    session, session->cache_bytes + fetch->length)
-            && store->app_cache_limit == 0)
-            store->app_cache_limit = limit;
+            && store->library.app_cache_limit == 0)
+            store->library.app_cache_limit = limit;
         okay = browser_session_cache_put_http_shared_resource(
                    session, url, fetch->shared_body, fetch->etag,
                    fetch->last_modified, fetch->content_type, cache_control,
@@ -309,12 +309,12 @@ static const OfflineLibraryItem *offline_opened_app(
     const TilefinchView *store, const NavigationSession *navigation,
     const char *url)
 {
-    if (!store->opened_app_document_id || navigation == NULL
+    if (!store->library.opened_app_document_id || navigation == NULL
         || !navigation->page.loaded
-        || navigation->page.instance_id != store->opened_app_document_id) return NULL;
+        || navigation->page.instance_id != store->library.opened_app_document_id) return NULL;
     /* Same-document history can reach another installed app's URL. Bind
        metadata to the item that supplied this document, not any URL match. */
-    const OfflineLibraryItem *item = offline_library_find(store->downloads, store->opened_app_id);
+    const OfflineLibraryItem *item = offline_library_find(store->library.downloads, store->library.opened_app_id);
     return item && item->type == OFFLINE_ITEM_WEB_APP && !strcmp(item->source_url, url)
         ? item : NULL;
 }
@@ -355,7 +355,7 @@ static bool prepare_current_app(TilefinchView *store, TilefinchAppProgress progr
             (TilefinchWebAppDisplayMode) opened->app_display_mode;
         if (opened->icon_bytes != 0
             && offline_library_read_web_app_icon(
-                   store->downloads, opened->id, thumbnail))
+                   store->library.downloads, opened->id, thumbnail))
             thumbnail_length = sizeof(thumbnail);
         goto preview;
     }
@@ -466,7 +466,7 @@ preview: ;
     OfflineWebAppPreview preview = {0};
     bool prepared = preparation != NULL
         && offline_library_preview_web_app(
-            store->downloads, &navigation->page.document, browser_engine_session(store->engine),
+            store->library.downloads, &navigation->page.document, browser_engine_session(store->engine),
             entry->url, &manifest,
             thumbnail_length == 0 ? NULL : thumbnail, thumbnail_length,
             &preview, error, sizeof(error));
@@ -498,7 +498,7 @@ preview: ;
         preparation->view.display_mode = (uint8_t) manifest.display_mode;
         preparation->view.operation = (uint8_t) preview.operation;
         preparation->document = navigation->page.instance_id;
-        store->app_preparation = preparation;
+        store->library.app_preparation = preparation;
     } else {
         budget_free(browser_engine_budget(engine), preparation);
     }
@@ -511,30 +511,30 @@ preview: ;
 
 uint32_t tilefinch_view_install_app(TilefinchView *store, char *status, size_t capacity)
 {
-    if (!active(store) || !store->engine || !store->downloads) return 0;
+    if (!active(store) || !store->engine || !store->library.downloads) return 0;
     BrowserEngine *engine = store->engine;
     NavigationSession *navigation = browser_engine_navigation(engine);
     const NavigationEntry *entry = navigation_current(navigation);
-    if (store == NULL || store->app_preparation == NULL
+    if (store == NULL || store->library.app_preparation == NULL
         || navigation == NULL || !navigation->page.loaded || entry == NULL
         || entry->url == NULL
-        || navigation->page.instance_id != store->app_preparation->document
-        || strcmp(entry->url, store->app_preparation->source_url) != 0) {
+        || navigation->page.instance_id != store->library.app_preparation->document
+        || strcmp(entry->url, store->library.app_preparation->source_url) != 0) {
         app_status(status, capacity, "INSTALL PREVIEW EXPIRED - TRY AGAIN");
         tilefinch_view_discard_app(store);
         return false;
     }
-    AppPreparation *preparation = store->app_preparation;
+    AppPreparation *preparation = store->library.app_preparation;
     uint8_t operation = preparation->view.operation;
     bool reinstall = offline_opened_app(store, navigation, entry->url) != NULL;
     char error[160] = {0};
     uint32_t id = 0;
     bool saved = offline_library_save_web_app(
-        store->downloads, &navigation->page.document, browser_engine_session(store->engine),
+        store->library.downloads, &navigation->page.document, browser_engine_session(store->engine),
         preparation->source_url, &preparation->manifest,
         preparation->icon_length == 0 ? NULL : preparation->icon,
         preparation->icon_length, &id, error, sizeof(error));
-    if (saved && reinstall) store->opened_app_id = id;
+    if (saved && reinstall) store->library.opened_app_id = id;
     tilefinch_view_discard_app(store);
     app_status(status, capacity, saved
                                 ? (operation == OFFLINE_WEB_APP_UPDATE
@@ -550,7 +550,7 @@ uint32_t tilefinch_view_install_app(TilefinchView *store, char *status, size_t c
 
 bool tilefinch_view_save_article(TilefinchView *store, char *status, size_t capacity)
 {
-    if (!active(store) || !store->engine || !store->downloads) return false;
+    if (!active(store) || !store->engine || !store->library.downloads) return false;
     BrowserEngine *engine = store->engine;
     NavigationSession *navigation = browser_engine_navigation(engine);
     const NavigationEntry *entry = navigation_current(navigation);
@@ -563,7 +563,7 @@ bool tilefinch_view_save_article(TilefinchView *store, char *status, size_t capa
     uint32_t id = 0;
     char error[160] = {0};
     bool saved = offline_library_save_article(
-        store->downloads, &navigation->page.document, entry->url,
+        store->library.downloads, &navigation->page.document, entry->url,
         &id, error, sizeof(error));
     app_status(status, capacity, saved ? "ARTICLE SAVED FOR LATER" : error);
     return saved;
@@ -572,14 +572,14 @@ bool tilefinch_view_save_article(TilefinchView *store, char *status, size_t capa
 bool tilefinch_view_open_app(TilefinchView *store, const TilefinchSettings *profile,
                              uint32_t id, bool record_history, char *status, size_t capacity)
 {
-    if (!active(store) || !store->engine || !store->downloads) return false;
+    if (!active(store) || !store->engine || !store->library.downloads) return false;
     BrowserEngine *engine = store->engine;
-    const OfflineLibraryItem *item = offline_library_find(store->downloads, id);
+    const OfflineLibraryItem *item = offline_library_find(store->library.downloads, id);
     char *html = NULL;
     size_t length = 0;
     char error[160] = {0};
     if (item == NULL || !offline_library_read_web_app(
-            store->downloads, browser_engine_budget(engine), browser_engine_session(store->engine),
+            store->library.downloads, browser_engine_budget(engine), browser_engine_session(store->engine),
             id, &html, &length, error, sizeof(error))) {
         app_status(status, capacity, error);
         return false;
@@ -602,8 +602,8 @@ bool tilefinch_view_open_app(TilefinchView *store, const TilefinchSettings *prof
         store, item->source_url, html, length, record_history);
     browser_engine_arm_installed_app_heap(engine, false);
     if (opened) {
-        store->opened_app_id = id;
-        store->opened_app_document_id = browser_engine_document_id(engine);
+        store->library.opened_app_id = id;
+        store->library.opened_app_document_id = browser_engine_document_id(engine);
     }
     /* read_web_app has already authenticated the package and restored every
        indexed response before the document reaches this point.  A zero
@@ -620,7 +620,7 @@ bool tilefinch_view_open_app(TilefinchView *store, const TilefinchSettings *prof
 bool tilefinch_view_prepare_app(TilefinchView *v, TilefinchAppProgress progress,
                                 void *user, char *status, size_t capacity)
 {
-    if (!active(v) || !v->engine || !v->downloads || v->app_preparation) return false;
+    if (!active(v) || !v->engine || !v->library.downloads || v->library.app_preparation) return false;
     if (prepare_current_app(v, progress, user, status, capacity)) return true;
     tilefinch_view_discard_app(v);
     return false;
@@ -634,22 +634,22 @@ struct FileOffer {
 
 void tilefinch_view_discard_file(TilefinchView *v)
 {
-    if (!active(v) || !v->file_offer) return;
-    budget_free(v->downloads->budget, v->file_offer);
-    v->file_offer = NULL;
+    if (!active(v) || !v->library.file_offer) return;
+    budget_free(v->library.downloads->budget, v->library.file_offer);
+    v->library.file_offer = NULL;
 }
 
 bool tilefinch_view_has_file_offer(TilefinchView *v)
 {
-    return active(v) && v->downloads && !v->file_offer && browser_engine_download_offer(v->engine);
+    return active(v) && v->library.downloads && !v->library.file_offer && browser_engine_download_offer(v->engine);
 }
 
 const TilefinchDownloadPreview *tilefinch_view_offer_file(TilefinchView *v, const char *url)
 {
-    if (!active(v) || !v->downloads || !v->engine || v->file_offer) return NULL;
+    if (!active(v) || !v->library.downloads || !v->engine || v->library.file_offer) return NULL;
     const char *address = url ? url : browser_engine_download_offer(v->engine);
     if (!address) return NULL;
-    struct FileOffer *offer = budget_calloc_category(v->downloads->budget,
+    struct FileOffer *offer = budget_calloc_category(v->library.downloads->budget,
         BUDGET_CATEGORY_SESSION, 1, sizeof(*offer));
     if (!offer) return NULL;
     offer->request = browser_native_request(v->engine, 1);
@@ -657,18 +657,18 @@ const TilefinchDownloadPreview *tilefinch_view_offer_file(TilefinchView *v, cons
     if (!offer->request.id || !tilefinch_download_preview(address, &offer->preview)
         || (!url && !browser_engine_take_download_offer(v->engine, offer->url,
             sizeof(offer->url), offer->preview.name, sizeof(offer->preview.name)))) {
-        budget_free(v->downloads->budget, offer);
+        budget_free(v->library.downloads->budget, offer);
         return NULL;
     }
     if (url) strcpy(offer->url, url);
-    v->file_offer = offer;
+    v->library.file_offer = offer;
     return &offer->preview;
 }
 
 TilefinchQueueResult tilefinch_view_accept_file(TilefinchView *v, char *error, size_t capacity)
 {
-    if (!active(v) || !v->file_offer) return TILEFINCH_QUEUE_REFUSED;
-    struct FileOffer *offer = v->file_offer;
+    if (!active(v) || !v->library.file_offer) return TILEFINCH_QUEUE_REFUSED;
+    struct FileOffer *offer = v->library.file_offer;
     TilefinchQueueResult result = TILEFINCH_QUEUE_REFUSED;
     if (browser_native_consume(v->engine, &offer->request, 1))
         result = tilefinch_view_download_file(v, offer->url, offer->preview.name, error, capacity);

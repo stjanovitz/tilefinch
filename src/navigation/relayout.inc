@@ -3814,7 +3814,7 @@ static NavigationUserCssTransaction *navigation_apply_zoomed_presentation_begin(
         mode);
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 NavigationUserCssTransaction *navigation_resize_begin(
     NavigationSession *session, int width, int height)
 {

@@ -3,14 +3,13 @@
    so stylesheet/resource replacement cannot invalidate an in-flight job.
    All storage, encoded bytes and decoder scratch share the page Budget. */
 /* The lane's image table: fetch attempts and encoded/decoded bytes. */
-#define SCRIPT_IMAGE_PRELOAD_LIMIT 128u
 #define SCRIPT_IMAGE_PRELOAD_BYTES (1024u * 1024u)
 /* Images queued for or holding a load. Slots grow on demand up to this
    bound; an image past it (or past a refused growth) is queued for an
    error event instead, as a browser reports a fetch it could not start.
    Each queued error holds a distinct live node handle, so that queue never
    outgrows the handle table. */
-#define SCRIPT_IMAGE_PRELOAD_SLOT_LIMIT 512u
+#define SCRIPT_IMAGE_PRELOAD_SLOT_LIMIT IMAGE_PRELOAD_SLOT_LIMIT
 #define SCRIPT_IMAGE_PRELOAD_SLOT_INITIAL 16u
 #define SCRIPT_IMAGE_PRELOAD_ERROR_LIMIT DOM_BRIDGE_NODE_LIMIT_MAX
 /* Bound the inline URL syntax check performed in the src setter. Longer
@@ -24,6 +23,8 @@ typedef struct {
     bool event_pending;
     bool failed;
     bool finished;
+    /* A rejection filter only. Always compare the full selected source. */
+    uint16_t source_hint;
     /* When the current run of refused job starts began (0: none yet). A
        queued slot waits behind earlier ones; that wait is not its timeout. */
     uint64_t start_attempt_ns;
@@ -45,6 +46,12 @@ typedef struct ScriptImagePreloads {
     ImageResources images;
     ImagePriorityLoadJob *job;
     size_t active;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    /* Optional second request stays queued until commit. Its slot always
+       follows active, so zero means none. */
+    size_t companion;
+    bool serial_next;
+#endif
     /* Entries detached from their node (set to NULL) while a job was open,
        or when the node was released; compacted once no job is open. */
     bool orphans;
@@ -72,6 +79,15 @@ typedef struct ScriptImagePreloads {
     size_t broken_capacity;
 } ScriptImagePreloads;
 
+static bool image_preload_active(const ScriptImagePreloads *loads, size_t at)
+{
+    if (!loads->job) return false;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    if (loads->companion && at == loads->companion) return true;
+#endif
+    return at == loads->active;
+}
+
 static void image_preload_cancel_job(ScriptRuntime *runtime)
 {
     ScriptImagePreloads *loads = runtime->image_preloads;
@@ -79,6 +95,11 @@ static void image_preload_cancel_job(ScriptRuntime *runtime)
     images_priority_load_destroy(loads->job);
     loads->job = NULL;
     loads->slots[loads->active].queued = true;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    /* One source changing repeatedly cannot keep restarting its neighbour. */
+    loads->serial_next = loads->companion != 0;
+    loads->companion = 0;
+#endif
 }
 
 void script_runtime_pause_image_preloads(ScriptRuntime *runtime)
@@ -91,7 +112,8 @@ static void image_preloads_compact(ScriptImagePreloads *loads)
 {
     if (loads->job != NULL || !loads->orphans) return;
     lxb_dom_node_t *orphan = NULL;
-    images_discard_nodes(&loads->images, &orphan, 1u, SCRIPT_IMAGE_PRELOAD_LIMIT);
+    images_discard_nodes(&loads->images, &orphan, 1u,
+                         image_attempt_limit(loads->images.budget));
     loads->orphans = false;
 }
 
@@ -117,11 +139,12 @@ static void image_preload_clear(ScriptRuntime *runtime, size_t at)
        covers the table's count and stats, so while another slot's job is
        open this slot's older entries are only detached from their node (no
        lookup finds them) and compacted after that job ends. */
-    if (loads->job != NULL && loads->active == at)
+    if (image_preload_active(loads, at))
         image_preload_cancel_job(runtime);
     lxb_dom_node_t *node = slot->node;
     if (node != NULL && loads->job == NULL) {
-        images_discard_nodes(&loads->images, &node, 1u, SCRIPT_IMAGE_PRELOAD_LIMIT);
+        images_discard_nodes(&loads->images, &node, 1u,
+                             image_attempt_limit(runtime->budget));
     } else if (node != NULL) {
         image_preload_detach_entries(loads, node);
     }
@@ -179,8 +202,17 @@ bool js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index, size_t ful
         size_t limit = bridge->host->maximum_detached_image_bytes;
         if (!limit) limit = SCRIPT_IMAGE_PRELOAD_BYTES;
         size_t used = loads->images.stats.decoded_bytes;
-        if (used < old || full_bytes > limit || used - old > limit - full_bytes)
-            return false;
+        if (used < old || full_bytes > limit) return false;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+        if (used - old > limit - full_bytes && loads->images.preload_limit) {
+            /* Finish rollback before changing stats covered by its snapshot. */
+            image_preload_cancel_job(bridge->host);
+            images_preload_trim(&loads->images, limit - full_bytes + old,
+                                index, bridge->session);
+            used = loads->images.stats.decoded_bytes;
+        }
+#endif
+        if (used - old > limit - full_bytes) return false;
         if (loads->job != NULL) image_preload_cancel_job(bridge->host);
     }
     return true;
@@ -532,7 +564,8 @@ bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
         return false;
     }
     loads->slots[at] = (ScriptImagePreload) {
-        .handle = handle, .node = node, .owner = owner, .queued = true};
+        .handle = handle, .node = node, .owner = owner, .queued = true,
+        .source_hint = (uint16_t) source_hash};
     return true;
 }
 
@@ -561,7 +594,7 @@ void js_rt_image_preload_forget_released(DomBridge *bridge)
         if (slot->node == NULL
             || js_rt_bridge_node_slot_for_handle(bridge, slot->handle, NULL))
             continue;
-        if (loads->job != NULL && loads->active == i)
+        if (image_preload_active(loads, i))
             image_preload_cancel_job(runtime);
         image_preload_detach_entries(loads, slot->node);
         slot->node = NULL;
@@ -576,6 +609,70 @@ static size_t image_preloads_pending(const ScriptRuntime *runtime)
     if (loads != NULL) for (size_t i = 0; i < loads->slot_capacity; i++)
         pending += loads->slots[i].queued || loads->slots[i].event_pending;
     return pending;
+}
+
+/* A failed detached request is already remembered by its slot. Share its
+   error with identical outstanding requests, never a subsequent retry.
+   Leave dispatch to the usual per-wrapper pump so a src change can still
+   supersede the event. No negative cache or sharing of decoded pixels. */
+static void image_preload_failed(ScriptRuntime *runtime, lxb_dom_node_t *node)
+{
+    ScriptImagePreloads *loads = runtime->image_preloads;
+    size_t length = 0;
+    const char *source = image_select_source(runtime->bridge.stylesheet, node, &length);
+    if (source && length && length <= SCRIPT_IMAGE_URL_PREFLIGHT_LIMIT
+        && images_node_source_failed(&loads->images, node, source, length)) {
+        for (size_t i = 0; i < loads->slot_capacity; i++) {
+            ScriptImagePreload *other = &loads->slots[i];
+            if (!other->queued || other->source_hint != loads->slots[loads->active].source_hint)
+                continue;
+            lxb_dom_node_t *target = script_runtime_node_handle_resolve(runtime, other->handle);
+            if (!target || bridge_node_is_connected(target)) continue;
+            size_t size = 0;
+            const char *url = image_select_source(runtime->bridge.stylesheet, target, &size);
+            if (!url || size != length || memcmp(url, source, size)) continue;
+            other->queued = false;
+            other->failed = other->finished = other->event_pending = true;
+        }
+    }
+    /* Keep the work charge, but don't spend a live surface slot on an
+       error. The standard swap-work cap still limits repeated attempts. */
+    images_discard_nodes(&loads->images, &node, 1u,
+                         image_attempt_limit(runtime->budget));
+}
+
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+/* Only overlap ordinary external requests. Keep data: decodes single and
+   identical requests together in the success/error sharing path. */
+static bool image_preload_external(DomBridge *bridge, lxb_dom_node_t *node)
+{
+    size_t n = 0;
+    const char *s = image_select_source(bridge->stylesheet, node, &n);
+    return s && n && (s[0] == '/' || s[0] == '.'
+        || (n >= 8 && !memcmp(s, "https://", 8))
+        || (n >= 7 && !memcmp(s, "http://", 7)));
+}
+#endif
+
+static void image_preload_complete(ScriptRuntime *runtime, ImagePriorityLoadStatus status)
+{
+    ScriptImagePreloads *loads = runtime->image_preloads;
+    ScriptImagePreload *slot = &loads->slots[loads->active];
+    lxb_dom_node_t *node = script_runtime_node_handle_resolve(runtime, slot->handle);
+    const ImageResource *image = images_find_node(&loads->images, node);
+    bool loaded = status == IMAGE_PRIORITY_LOAD_COMPLETE && image != NULL
+        && image->pixels != NULL;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    /* A new alias can refer to a validated, currently cold raster. */
+    if (loads->images.preload_limit && status == IMAGE_PRIORITY_LOAD_COMPLETE
+        && image_resource_available(image) && (image->retarget_flags & IMAGE_RETARGET_DROPPED))
+        loaded = true;
+#endif
+    if (!loaded && node && images_node_failed(&loads->images, node))
+        image_preload_failed(runtime, node);
+    slot->failed = !loaded;
+    slot->finished = true;
+    slot->event_pending = true;
 }
 
 static void image_preloads_pump(ScriptRuntime *runtime)
@@ -605,21 +702,48 @@ static void image_preloads_pump(ScriptRuntime *runtime)
             if (image_decode_busy()) return;
             /* Larger embedder profiles prefer eager pixels; stock preloads
                validate readiness now and import exact canvas pixels on use. */
-            ImagePriorityTarget target = {.node = node,
+            ImagePriorityTarget targets[IMAGE_PRIORITY_LOAD_BATCH_LIMIT];
+            targets[0] = (ImagePriorityTarget) {.node = node,
                 .weak_handle = slot->handle, .kind = IMAGE_PRIORITY_KIND_PRELOAD,
                 .stock_preload = !runtime->maximum_detached_image_bytes};
+            size_t count = 1;
             const char *base = js_rt_bridge_calculated_base_url(bridge);
             size_t refusals = runtime->budget->failure_count;
             FetchScheduler *scheduler = script_runtime_fetch_scheduler(runtime);
             size_t bytes = runtime->maximum_detached_image_bytes;
             if (bytes == 0) bytes = SCRIPT_IMAGE_PRELOAD_BYTES;
-            loads->job = images_priority_load_begin(bridge->document,
-                (Stylesheet *) bridge->stylesheet, &loads->images, &target,
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+            /* Keep room for one more eager decode. Never change the table
+               during a load: its rollback owns a snapshot of these stats. */
+            if (loads->images.preload_limit && bytes >= SCRIPT_IMAGE_PRELOAD_BYTES)
+                images_preload_trim(&loads->images, bytes - SCRIPT_IMAGE_PRELOAD_BYTES,
+                                    SIZE_MAX, bridge->session);
+            if (!loads->serial_next && image_large_preload_limit(runtime->budget, bytes)
+                && image_preload_external(bridge, node)) {
+                for (size_t j = i + 1; j < loads->slot_capacity; j++) {
+                    ScriptImagePreload *other = &loads->slots[j];
+                    if (!other->queued) continue;
+                    lxb_dom_node_t *next = script_runtime_node_handle_resolve(runtime, other->handle);
+                    if (next && other->source_hint != slot->source_hint
+                        && !bridge_node_is_connected(next) && image_preload_external(bridge, next)) {
+                        targets[count++] = (ImagePriorityTarget){.node = next,
+                            .weak_handle = other->handle, .kind = IMAGE_PRIORITY_KIND_PRELOAD};
+                        loads->companion = j;
+                    }
+                    break;
+                }
+            }
+#endif
+            loads->job = images_priority_load_begin_batch(bridge->document,
+                (Stylesheet *) bridge->stylesheet, &loads->images, targets, count,
                 runtime->budget, base, bridge->document_url, bridge->referrer_policy,
-                SCRIPT_IMAGE_PRELOAD_LIMIT, bytes,
+                IMAGE_PRELOAD_SLOT_LIMIT, bytes,
                 SCRIPT_IMAGE_PRELOAD_BYTES, bytes, runtime->timeout_ms,
                 scheduler, bridge->session);
             if (loads->job == NULL) {
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+                loads->companion = 0;
+#endif
                 /* The timeout runs from this slot's first refused start, not
                    from its enqueue behind earlier slots. */
                 uint64_t now = js_rt_monotonic_time_ns();
@@ -634,6 +758,9 @@ static void image_preloads_pump(ScriptRuntime *runtime)
                 return;
             }
             loads->active = i;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+            loads->serial_next = false;
+#endif
             slot->start_attempt_ns = 0;
             slot->queued = false;
             break;
@@ -646,21 +773,38 @@ static void image_preloads_pump(ScriptRuntime *runtime)
         image_preload_clear(runtime, loads->active);
         return;
     }
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    if (loads->companion) {
+        lxb_dom_node_t *node = script_runtime_node_handle_resolve(
+            runtime, loads->slots[loads->companion].handle);
+        if (!node || bridge_node_is_connected(node)) {
+            image_preload_clear(runtime, loads->companion);
+            return;
+        }
+    }
+#endif
     ImagePriorityLoadStatus status = images_priority_load_pump(loads->job);
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    if (images_priority_load_target_count(loads->job) < 2) loads->companion = 0;
+    if (status == IMAGE_PRIORITY_LOAD_FAILED && loads->companion) {
+        image_preload_cancel_job(runtime);
+        return;
+    }
+#endif
     if (status == IMAGE_PRIORITY_LOAD_PENDING) return;
-    size_t active = loads->active;
-    ScriptImagePreload *slot = &loads->slots[active];
-    lxb_dom_node_t *node = script_runtime_node_handle_resolve(runtime, slot->handle);
-    const ImageResource *image = images_find_node(&loads->images, node);
-    bool loaded = status == IMAGE_PRIORITY_LOAD_COMPLETE && image != NULL
-        && image->pixels != NULL;
     images_priority_load_commit_progress(loads->job);
     images_priority_load_destroy(loads->job);
     loads->job = NULL;
     image_preloads_compact(loads);
-    slot->failed = !loaded;
-    slot->finished = true;
-    slot->event_pending = true;
+    image_preload_complete(runtime, status);
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    if (loads->companion) {
+        loads->active = loads->companion;
+        loads->companion = 0;
+        loads->slots[loads->active].queued = false;
+        image_preload_complete(runtime, status);
+    }
+#endif
 }
 
 /* Fires one image's load or error event; takes `owner`. */

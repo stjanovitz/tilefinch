@@ -626,6 +626,8 @@ RenderFrameWorkResult tile_cache_prepare_frame_bounded_cancelable(
 void tile_cache_cancel_frame_work(TileCache *cache);
 bool tile_cache_frame_work_pending(const TileCache *cache);
 bool tile_cache_canvas_frame_work_pending(const TileCache *cache);
+/* Paint a transient box on the completed device frame, not its cached tiles. */
+void tile_cache_paint_box(TileCache *cache, const DrawCommand *box);
 void render_paint_focus_outline(uint16_t *frame, size_t frame_pixels,
                                 int viewport_width, int viewport_height,
                                 int x, int y, int width, int height);

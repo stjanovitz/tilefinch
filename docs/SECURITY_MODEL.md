@@ -877,12 +877,16 @@ therefore be addressed only with `*`. Source origin and source/target lifecycle
 generations are captured at enqueue, so redirects, detachment, or DOM-handle
 reuse cannot relabel or redirect an older message. Cross-origin WindowProxy
 objects expose only the small messaging/lifecycle surface rather than falling
-through to page globals. Tilefinch does not create auxiliary browsing contexts:
+through to page globals. Tilefinch does not create script-linked browsing contexts:
 `window.open()` returns `null` and every top/child `opener` is immutable `null`.
+An opt-in desktop host can receive an HTTP(S) address requested during a
+top-level user activation. Qt opens it in a separate, transient context
+without sharing the source window's profile. This consumes the activation
+but leaves the popunder guard armed.
 
 ### Popunder navigations
 
-Because there is no second window, the "popunder" pattern would otherwise
+With a single view, the "popunder" pattern would otherwise
 replace the page the user asked for: a page answers a press by opening the
 content in a new window and sending its own (opener) document to another site,
 usually an ad server, often after a short timer. A desktop browser shows the
@@ -934,7 +938,10 @@ without anything appearing on screen. A dialog is refused when:
   parents to the top-level document, and a sandboxed one only with
   `allow-modals`. Workers have no such globals;
 - the page is hidden, which covers `visibilitychange`-to-hidden handlers.
-  Tilefinch never runs `unload`, `pagehide` or `beforeunload` handlers;
+  Tilefinch does not run `unload` or `pagehide` handlers. Desktop hosts
+  opting into draft confirmation can dispatch `beforeunload` on an
+  interacted-with page before departure. The host supplies the prompt
+  text, never the page;
 - another dialog is open;
 - the user has chosen "Don't let this page show dialogs" (offered from the
   second dialog) or left the page from one. Both last for the page load and

@@ -51,6 +51,8 @@
 #define LAYOUT_IMAGE_FIT_SPRITE_TILE_XY UINT8_C(6)
 #define LAYOUT_IMAGE_FIT_NONE UINT8_C(7)
 #define LAYOUT_IMAGE_FIT_SCALE_DOWN UINT8_C(8)
+/* Internal paint encoding: a stretch canvas with the rotated-fill payload. */
+#define LAYOUT_IMAGE_FIT_ROTATED UINT8_C(9)
 /* Image commands do not use the text-family bits. One bit identifies an
    empty, fixed-size inline mask's native paint-only publication slot. */
 #define LAYOUT_IMAGE_SLOT_MASK UINT8_C(1)
@@ -382,6 +384,12 @@ static inline void draw_command_set_stroke_sides(DrawCommand *command,
 /* DRAW_ROTATED_FILL: the unrotated local width/height (uint16 each, packed
    in text_length) and the Q14 cosine/sine basis (int16 each, packed in
    font_size). */
+static inline bool draw_command_has_rotated_basis(const DrawCommand *command)
+{
+    return command->type == DRAW_ROTATED_FILL
+        || (command->type == DRAW_IMAGE && command->image_fit == LAYOUT_IMAGE_FIT_ROTATED);
+}
+
 static inline unsigned draw_command_rotated_width(const DrawCommand *command)
 {
     return command->text_length & 65535u;
@@ -1395,7 +1403,7 @@ typedef struct LayoutDocument {
     size_t untransformed_count;
     LayoutInlineFragments *inline_fragments;
     bool inline_fragments_disabled, untransformed_disabled;
-    bool has_pointer_transparent_boxes;
+    bool needs_pointer_order;
     size_t node_box_count;
     size_t node_box_capacity;
     /* Build-only bounds of the command indices held by node boxes (the
@@ -1957,6 +1965,9 @@ int layout_css_to_visual(const LayoutDocument *layout, int value);
 int layout_visual_to_css(const LayoutDocument *layout, int value);
 void layout_destroy(LayoutDocument *layout);
 const LinkRegion *layout_link_at(const LayoutDocument *layout, int x, int y);
+/* Deepest visible box, with its origin adjusted for ancestor scrolling. */
+lxb_dom_node_t *layout_pointer_node_at(const LayoutDocument *layout, int x, int y,
+                                       int *left, int *top);
 const ControlRegion *layout_control_at(const LayoutDocument *layout,
                                        int x, int y);
 const LayoutNodeBox *layout_box_for_node(const LayoutDocument *layout,

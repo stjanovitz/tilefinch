@@ -952,6 +952,24 @@ static bool test_svg_oversize_initial_raster_preserves_intrinsic_size(void)
         && budget.current == 0;
 }
 
+static bool test_svg_current_color(void)
+{
+    const char svg[] = "<svg width='24' height='8' fill='currentColor'>"
+        "<rect width='8' height='8'/>"
+        "<rect x='8' width='8' height='8' color='#123456'/>"
+        "<path d='M16 4h8' stroke='currentColor' stroke-width='4' color='red'/></svg>";
+    Budget budget;
+    budget_init(&budget, MIB);
+    int width, height;
+    unsigned char *p = image_svg_decode(svg, sizeof(svg)-1, &budget, MIB, &width, &height);
+    bool ok = p && width == 24 && height == 8
+        && !memcmp(p + (4 * 24 + 4) * 4, (unsigned char[]){0,0,0,255}, 4)
+        && !memcmp(p + (4 * 24 + 12) * 4, (unsigned char[]){18,52,86,255}, 4)
+        && !memcmp(p + (4 * 24 + 20) * 4, (unsigned char[]){255,0,0,255}, 4);
+    budget_free(&budget, p);
+    return ok && !budget.current;
+}
+
 static bool test_svg_display_p3_colors(void)
 {
     static const char svg[] =

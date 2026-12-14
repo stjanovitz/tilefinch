@@ -1,10 +1,8 @@
-/* Link stub for libcurl (PSP replay and host-transport-only SDKs).
+/* Link stub for builds without a built-in HTTP client.
  *
- * The script EBOOT replays traces hermetically: fetch.c short-circuits into
- * the replay store before issuing any network transfer, so the only curl
- * calls that can execute are global init/cleanup bookkeeping.  Linking the
- * SDK's static libcurl (+ mbedtls, zlib) costs ~1MB of text that the PSP's
- * 64MB must otherwise absorb.  This TU satisfies the same undefined symbols
+ * Host transport and hermetic replay both handle requests before fetch.c
+ * would issue a curl transfer. Only global init/cleanup bookkeeping needs
+ * to succeed. This file satisfies the same undefined symbols
  * with allocation-free no-ops: init succeeds, handle creation fails, so any
  * unexpected network path degrades into an ordinary fetch error instead of
  * an undefined reference or a dead transfer engine.

@@ -111,9 +111,9 @@ _Static_assert(TILEFINCH_UI_LANGUAGE_COUNT <= 16,
 /* A video still opening after this long says so beside its Cancel. */
 #define UI_MEDIA_SLOW_LOAD_MS 10000u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
-#define UI_OPTIONS_ITEM_COUNT 65u
+#define UI_OPTIONS_ITEM_COUNT 66u
 #else
-#define UI_OPTIONS_ITEM_COUNT 63u
+#define UI_OPTIONS_ITEM_COUNT 64u
 #endif
 #define UI_SITE_DATA_VISIBLE_LINES 8u
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
@@ -319,9 +319,9 @@ typedef enum {
     UI_OPTION_ROTATE_HINT,
     UI_OPTION_WEB_FONTS,
     UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS,
+    UI_OPTION_PAYWALL_SCRIPTS,
     UI_OPTION_YOUTUBE_CHANNEL_BANNERS,
     UI_OPTION_PAGE_ZOOM,
-    UI_OPTION_PAYWALL_SCRIPTS,
     UI_OPTION_SCREEN_TIMEOUT,
     UI_OPTION_PAGE_ARROW_KEYS,
     UI_OPTION_FEED_VIEW,
@@ -330,7 +330,8 @@ typedef enum {
     UI_OPTION_SEARCH_URL,
     UI_OPTION_IMAGE_MODE,
     UI_OPTION_READING,
-    UI_OPTION_LINK_HINT
+    UI_OPTION_LINK_HINT,
+    UI_OPTION_YOUTUBE_LANGUAGE
 } UiOptionId;
 
 _Static_assert(BROWSER_SCREEN_TIMEOUT_MODE_COUNT <= 4,
@@ -345,9 +346,12 @@ _Static_assert(BROWSER_SUBTITLE_SIZE_COUNT <= 2
                && BROWSER_SUBTITLE_BACKGROUND_COUNT <= 2,
                "subtitle style no longer fits PspUiState");
 
-static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
+/* The IDs above are stable selection indices for input scripts. Append new
+   IDs there, and insert them next to their neighbours in this display order. */
+static const uint8_t ui_option_order[] = {
     UI_OPTION_BROWSER_UI_SCALE,
     UI_OPTION_PAGE_FONT_PERCENT,
+    UI_OPTION_PAGE_ZOOM,
     UI_OPTION_READER_FONT,
     UI_OPTION_REMEMBER_READER_SCALE,
     UI_OPTION_CUSTOM_HOMEPAGE,
@@ -360,6 +364,9 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     UI_OPTION_JAVASCRIPT,
     UI_OPTION_SITE_JAVASCRIPT,
     UI_OPTION_SEARCH_ENGINE,
+    UI_OPTION_SEARCH_URL,
+    UI_OPTION_QUICK_LEFT,
+    UI_OPTION_QUICK_RIGHT,
     UI_OPTION_COLOR_MODE,
     UI_OPTION_CHROME_THEME,
     UI_OPTION_LANGUAGE_AND_EMOJI,
@@ -367,6 +374,8 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     UI_OPTION_YOUTUBE_QUALITY,
     UI_OPTION_YOUTUBE_AUDIO_ONLY,
     UI_OPTION_YOUTUBE_RESULTS,
+    UI_OPTION_YOUTUBE_CHANNEL_BANNERS,
+    UI_OPTION_YOUTUBE_LANGUAGE,
     UI_OPTION_VIDEO_STARTUP_BUFFERING,
     UI_OPTION_RESUME_DOWNLOADS,
     UI_OPTION_CONTENT_BLOCKER,
@@ -387,9 +396,6 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     UI_OPTION_UPDATE_CHECK,
     UI_OPTION_UPDATE,
     UI_OPTION_SITE_DATA,
-    /* Appended so existing option indices remain stable for input scripts
-       and deterministic previews. Group navigation still presents each row
-       under its declared category. */
     UI_OPTION_READER_AUTO_MODE,
     UI_OPTION_VIDEO_LANGUAGE,
     UI_OPTION_GAMEPAD_FACE_MAPPING,
@@ -404,63 +410,26 @@ static const UiOptionId ui_option_order[UI_OPTIONS_ITEM_COUNT] = {
     UI_OPTION_ROTATE_HINT,
     UI_OPTION_WEB_FONTS,
     UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS,
-    /* The last row of Privacy & security, after the content blocker's. */
     UI_OPTION_PAYWALL_SCRIPTS,
-    /* Shown right after YouTube results (see below). */
-    UI_OPTION_YOUTUBE_CHANNEL_BANNERS,
-    /* Shown right after the page text size (see below). */
-    UI_OPTION_PAGE_ZOOM,
     UI_OPTION_SCREEN_TIMEOUT,
-    UI_OPTION_PAGE_ARROW_KEYS,
     UI_OPTION_FEED_VIEW,
-    UI_OPTION_QUICK_LEFT,
-    UI_OPTION_QUICK_RIGHT,
-    UI_OPTION_SEARCH_URL,
     UI_OPTION_IMAGE_MODE,
     UI_OPTION_READING,
-    UI_OPTION_LINK_HINT
+    UI_OPTION_LINK_HINT,
+    UI_OPTION_PAGE_ARROW_KEYS,
 };
+_Static_assert(sizeof(ui_option_order) == UI_OPTIONS_ITEM_COUNT
+               && UI_OPTION_YOUTUBE_LANGUAGE + 1 == UI_OPTIONS_ITEM_COUNT,
+               "include every settings row in display order");
 
 static UiOptionId ui_option_id(size_t selection)
 {
-    return ui_option_order[
-        selection < UI_OPTIONS_ITEM_COUNT ? selection : 0u];
+    return selection < UI_OPTIONS_ITEM_COUNT ? (UiOptionId)selection : UI_OPTION_BROWSER_UI_SCALE;
 }
-
-/* Keep existing option indices stable. Show appended options next to
-   their related settings without renumbering input scripts. */
-#define UI_OPTION_FONT_INDEX 1u
-#define UI_OPTION_RESULTS_INDEX 20u
-#define UI_OPTION_QUICK_INDEX (UI_OPTIONS_ITEM_COUNT - 6u)
-#define UI_OPTION_ZOOM_INDEX (UI_OPTION_QUICK_INDEX - 4u)
-#define UI_OPTION_BANNERS_INDEX (UI_OPTION_QUICK_INDEX - 5u)
-#define UI_OPTION_SEARCH_INDEX 13u
-_Static_assert(UI_OPTION_FONT_INDEX < UI_OPTION_RESULTS_INDEX
-               && UI_OPTION_RESULTS_INDEX + 1u < UI_OPTION_BANNERS_INDEX,
-               "Page zoom and Channel banners move up the list");
 
 static size_t ui_option_at_display(size_t position)
 {
-    /* Images, reading progress and the link hint precede Arrow keys. */
-    if (position == UI_OPTIONS_ITEM_COUNT - 1u) position -= 3u;
-    else if (position >= UI_OPTIONS_ITEM_COUNT - 4u) return position + 1u;
-    /* Search URL and both shortcuts follow Search, after the moved zoom row. */
-    if (position == UI_OPTION_SEARCH_INDEX + 2u) return UI_OPTIONS_ITEM_COUNT - 4u;
-    if (position >= UI_OPTION_SEARCH_INDEX + 3u) {
-        if (position < UI_OPTION_SEARCH_INDEX + 5u)
-            return UI_OPTION_QUICK_INDEX + position - (UI_OPTION_SEARCH_INDEX + 3u);
-        position -= 3u;
-    }
-    /* Leave Arrow keys at the end of Browsing without renumbering it. */
-    if (position == UI_OPTION_QUICK_INDEX - 1u) return position - 1u;
-    if (position == UI_OPTION_QUICK_INDEX - 2u) return position + 1u;
-    if (position > UI_OPTION_ZOOM_INDEX) return position;
-    if (position <= UI_OPTION_FONT_INDEX) return position;
-    if (position == UI_OPTION_FONT_INDEX + 1u) return UI_OPTION_ZOOM_INDEX;
-    if (position <= UI_OPTION_RESULTS_INDEX + 1u) return position - 1u;
-    if (position == UI_OPTION_RESULTS_INDEX + 2u)
-        return UI_OPTION_BANNERS_INDEX;
-    return position - 2u;
+    return ui_option_order[position];
 }
 
 static size_t ui_option_display_position(size_t selection)
@@ -611,9 +580,10 @@ static const UiOptionDesc ui_option_descs[] = {
     [UI_OPTION_IMAGE_MODE] = {"Page images", "Page tools", 1},
     [UI_OPTION_READING] = {"Reading progress", "Save to the Memory Stick.", 1},
     [UI_OPTION_LINK_HINT] = {"Link hint", "Hold X for options", 1},
+    [UI_OPTION_YOUTUBE_LANGUAGE] = {"Language", "YouTube results", 2},
 };
 _Static_assert(sizeof(ui_option_descs) / sizeof(ui_option_descs[0])
-                   == (size_t) UI_OPTION_LINK_HINT + 1u,
+                   == (size_t) UI_OPTION_YOUTUBE_LANGUAGE + 1u,
                "every UiOptionId needs a UiOptionDesc");
 
 static const UiOptionDesc *ui_option_desc(UiOptionId option)
@@ -5763,6 +5733,11 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
                     intent.setting.value.boolean =
                         ui->youtube_channel_banners;
                     break;
+                case UI_OPTION_YOUTUBE_LANGUAGE:
+                    ui->youtube_system_language = !ui->youtube_system_language;
+                    intent.setting.id = PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE;
+                    intent.setting.value.boolean = ui->youtube_system_language;
+                    break;
                 case UI_OPTION_YOUTUBE_TOPICS:
                     ui->youtube_topics = !ui->youtube_topics;
                     intent.setting.id = PSP_UI_SETTING_YOUTUBE_TOPICS;
@@ -8462,6 +8437,9 @@ static TILEFINCH_OUT_OF_LINE void ui_option_row_presentation(
             break;
         case UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS:
             *value = ui->youtube_signin_diagnostics ? "On (RAM)" : "Off";
+            break;
+        case UI_OPTION_YOUTUBE_LANGUAGE:
+            *value = ui->youtube_system_language ? "Follow system" : "Interface language";
             break;
         case UI_OPTION_YOUTUBE_TOPICS:
             *value = ui->youtube_topics ? "On" : "Off";

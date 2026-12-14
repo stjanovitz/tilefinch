@@ -13,10 +13,12 @@ and supplies platform services. Engine creation validates the final result.
 
 - The PSP app and realistic lab replay use `browser_config_init_psp`.
   The strict preset is for memory-pressure testing.
-- SDL uses `browser_config_init_desktop`. The installed embedding API uses
-  `browser_config_init_embedded` internally. Both start at 800×480 and
-  32 MiB by default, but only the desktop preset enlarges Canvas 2D and
-  adjusts script limits with the selected memory tier.
+- SDL and Qt select `browser_config_init_desktop` through the embedding
+  API's `desktop` option. Both examples default to 800×480 and 384 MiB.
+  This preset enlarges Canvas 2D and scales script and image limits with
+  the selected memory budget. Other embedders use
+  `browser_config_init_embedded` by default, with the original 32 MiB
+  default and configurable viewport.
 - A custom device can still pass its own `BrowserDeviceProfile` to
   `browser_config_init`. Applying individual limits in place does not
   reset other settings; use a fresh preset when switching devices.

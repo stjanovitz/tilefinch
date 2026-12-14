@@ -24,6 +24,7 @@ typedef void (*SiteAdapterDestroyCallback)(void *implementation);
 
 struct SiteAdapterDefinition {
     const char *name;
+    bool quiet_ready;
     bool (*requires_network)(const char *url);
     bool (*matches)(const char *url);
     bool (*requires_stable_typography)(const char *url);

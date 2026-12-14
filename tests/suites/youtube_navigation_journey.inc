@@ -262,7 +262,26 @@ static int test_youtube_superseded_search_journey(void)
         const LayoutNodeBox *thumb = layout_box_for_node(&nav->page.layout, initial->first_child);
         const LayoutNodeBox *info = layout_box_for_node(&nav->page.layout, initial->last_child);
         CHECK(row_link && thumb && info && info->x >= thumb->x + thumb->width
-            && info->width > 0 && info->x + info->width == row_link->x + row_link->width);
+            && info->width > 0 && thumb->x > row_link->x
+            && info->x + info->width + (thumb->x - row_link->x) == row_link->x + row_link->width);
+        size_t label_bytes = 0;
+        const char *label = document_attribute(initial, "aria-label", &label_bytes);
+        CHECK(label && label_bytes == 4 && !memcmp(label, "Play", 4));
+        ControllerFocusOutline outline;
+        CHECK(controller_focused_outline_style(browser_engine_controller(engine), &outline)
+              && outline.width == 2);
+        if (lane == 0u) {
+            CHECK(browser_engine_render_frame(engine, NULL));
+            size_t pixels = 0;
+            const uint16_t *frame = browser_engine_framebuffer(engine, &pixels);
+            int x = row_link->x - outline.width;
+            int y = row_link->y - navigation_current(nav)->scroll_y - outline.width;
+            int stride = nav->viewport.device_width;
+            CHECK(frame && x >= 0 && y >= 0 && x + row_link->width < stride
+                && (size_t)(y + 1) * stride <= pixels);
+            CHECK(frame[y * stride + x] != 0xffff
+                && frame[y * stride + x + row_link->width / 2] == 0xffff);
+        }
         if (lane == 1u) {
             /* With no user input the authored first-result autofocus still
                owns the initial view, including after the early idle retry. */
@@ -904,7 +923,8 @@ static int test_youtube_provider_layout_states(void)
     static const char watch[] = "<script>var ytInitialData='{}';</script>"
         "<script>var ytInitialPlayerResponse={\"videoDetails\":{\"videoId\":\"TFTEST00001\","
         "\"channelId\":\"UCabcdefghijklmnopqrstuv\",\"title\":\"Big Buck Bunny - Official Short Film\","
-        "\"author\":\"Fixture studio\",\"lengthSeconds\":\"596\",\"viewCount\":\"9428016\"},"
+        "\"author\":\"FixtureStudioWithAnUnbrokenChannelNameThatIsReallyVeryLongWithoutAnySpaces\","
+        "\"lengthSeconds\":\"596\",\"viewCount\":\"9428016\"},"
         "\"microformat\":{\"playerMicroformatRenderer\":{\"publishDate\":\"2021-10-29\","
         "\"category\":\"Film & Animation\"}}};</script>";
     int title_height = 0;
@@ -964,22 +984,54 @@ static int test_youtube_provider_layout_states(void)
         lxb_char_t *text = lxb_dom_node_text_content(
             lxb_dom_interface_node(nav->page.document.html->body), &text_length);
         CHECK(text && !strstr((const char *)text, "Select the thumbnail to retry"));
-        /* The category closes the details, after the actions and before
-           the comments link, not on the first screen. */
-        const char *published = strstr((const char *)text, "Published");
-        const char *category = strstr((const char *)text, "Category: Film & Animation");
+        const char *published = strstr((const char *)text, "9.4M views");
+        const char *category = strstr((const char *)text, "Film & Animation");
         const char *comments_link = strstr((const char *)text, "View comments");
         CHECK(published && category && comments_link
-            && published < category && category < comments_link);
+            && published < category && category < comments_link
+            && !strstr(category + 1, "Film & Animation"));
+        lxb_dom_node_t *play = youtube_journey_link(engine, "TFTEST00001", "watch-target");
+        CHECK(play && play->last_child && play->last_child->local_name == LXB_TAG_SPAN);
+        const LayoutNodeBox *poster = layout_box_for_node(&nav->page.layout, play);
+        const LayoutNodeBox *duration = layout_box_for_node(&nav->page.layout, play->last_child);
+        CHECK(poster && duration && duration->x > poster->x + poster->width / 2
+            && duration->y > poster->y + poster->height / 2
+            && duration->y + duration->height <= poster->y + poster->height);
+        lxb_dom_node_t *owner = test_reader_find_id(root, "yt-watch-owner");
+        const LayoutNodeBox *owner_box = layout_box_for_node(&nav->page.layout, owner);
+        CHECK(owner_box && owner_box->height >= 40 && owner_box->x == title->x
+            && owner_box->x + owner_box->width <= 470 && owner_box->y >= title->y + title->height
+            && owner_box->y + owner_box->height <= offline_box->y
+            && offline_box->y >= poster->y + poster->height + 8);
+        lxb_dom_node_t *channel = test_reader_find_id(root, "yt-watch-channel");
+        CHECK(channel && !layout_box_for_node(&nav->page.layout, channel));
         lxb_dom_document_destroy_text(root->owner_document, text);
+        lxb_dom_node_t *menu = test_reader_find_id(root, "yt-watch-account");
+        ControllerAction action = {0};
+        CHECK(menu && browser_engine_focus_node(engine, menu->first_child)
+            && browser_engine_activate(engine, &action)
+            && controller_focused_node(browser_engine_controller(engine)) == channel
+            && browser_engine_render_frame(engine, NULL));
+        if (signed_in) {
+            /* The second menu row must not overlap a focusable link behind it. */
+            CHECK(browser_engine_focus_direction(engine, CONTROLLER_FOCUS_DOWN)
+                && controller_focused_node(browser_engine_controller(engine))
+                    == test_reader_find_id(root, "yt-watch-later-remove"));
+        }
+        CHECK(browser_engine_focus_node(engine, menu->first_child)
+            && browser_engine_activate(engine, &action)
+            && !layout_box_for_node(&nav->page.layout, channel)
+            && controller_focused_node(browser_engine_controller(engine)) == menu->first_child);
         if (signed_in) {
             CHECK(youtube_header_baselines_match(engine));
-            lxb_dom_node_t *menu = test_reader_find_id(root, "yt-watch-account");
+            box = layout_box_for_node(&nav->page.layout, actions);
+            offline_box = layout_box_for_node(&nav->page.layout, offline);
+            CHECK(box && offline_box);
             lxb_dom_node_t *unlike = test_reader_find_id(root, "yt-unlike-action");
             CHECK(menu && unlike && !layout_box_for_node(&nav->page.layout, unlike));
             static const char *const primary_ids[] = {"yt-subscribe-action", "yt-like-action",
                 "yt-watch-later-add", "yt-playlist-save", "yt-offline-save"};
-            int previous_right = -1;
+            int previous_right = box->x;
             for (unsigned i = 0; i < 5u; i++) {
                 lxb_dom_node_t *node = test_reader_find_id(root, primary_ids[i]);
                 const LayoutNodeBox *action_box = layout_box_for_node(&nav->page.layout, node);
@@ -992,26 +1044,26 @@ static int test_youtube_provider_layout_states(void)
             }
             const LayoutNodeBox *menu_box = layout_box_for_node(&nav->page.layout, menu->first_child);
             CHECK(menu_box && menu_box->y == offline_box->y && menu_box->x >= previous_right);
-            ControllerAction action = {0};
             CHECK(browser_engine_focus_node(engine, menu->first_child)
                 && browser_engine_activate(engine, &action)
+                && controller_focused_node(browser_engine_controller(engine)) == channel
                 && layout_box_for_node(&nav->page.layout, unlike)
                 && browser_engine_focus_node(engine, unlike));
             CHECK(browser_engine_focus_node(engine, menu->first_child)
                 && browser_engine_activate(engine, &action)
                 && !layout_box_for_node(&nav->page.layout, unlike));
-            /* When zoomed in the channel, actions and account menu
+            /* When zoomed in the owner, actions and overflow menu
                must be reachable without a horizontal pan. Check the control
                boxes themselves, not just whether a focus index exists. */
             CHECK(browser_engine_apply_page_zoom(engine, 125));
             const LayoutNodeBox *mid = layout_box_for_node(&nav->page.layout,
-                test_reader_find_id(root,"yt-watch-channel"));
+                test_reader_find_id(root,"yt-watch-owner"));
             CHECK(mid && mid->width >= 90);
             CHECK(browser_engine_apply_page_zoom(engine, 150));
             root = lxb_dom_interface_node(nav->page.document.html);
-            const LayoutNodeBox *channel = layout_box_for_node(&nav->page.layout,
-                test_reader_find_id(root,"yt-watch-channel"));
-            CHECK(channel && channel->width >= 90);
+            const LayoutNodeBox *zoom_owner = layout_box_for_node(&nav->page.layout,
+                test_reader_find_id(root,"yt-watch-owner"));
+            CHECK(zoom_owner && zoom_owner->width >= 90);
             int actions_bottom = 0;
             for (unsigned i = 0; i <= 5; ++i) {
                 lxb_dom_node_t *target = i == 5 ? menu->first_child : test_reader_find_id(root,primary_ids[i]);
@@ -1025,6 +1077,10 @@ static int test_youtube_provider_layout_states(void)
             }
             CHECK(browser_engine_activate(engine,&action));
             const LayoutNodeBox *expanded = layout_box_for_node(&nav->page.layout,unlike);
+            const LayoutNodeBox *visit = layout_box_for_node(&nav->page.layout,
+                test_reader_find_id(root, "yt-watch-channel"));
+            CHECK(visit && visit->y >= actions_bottom && visit->x >= 0
+                && visit->x + visit->width <= nav->viewport.css_width);
             CHECK(expanded && expanded->y >= actions_bottom && browser_engine_focus_node(engine,unlike));
             CHECK(browser_engine_apply_page_zoom(engine,100));
         }
@@ -1114,6 +1170,64 @@ static int test_youtube_watch_timestamps(void)
     return 0;
 }
 
+static const char *test_youtube_device_code(void *context)
+{
+    return context;
+}
+
+static int test_youtube_system_language(void)
+{
+    /* Reload the same video without clearing either cache. No interface
+       catalog is installed, even for the three extra PSP languages. */
+    static const struct {
+        bool follow;
+        const char *system, *pref, *views;
+    } cases[] = {
+        {false, "it", "hl=en&", "9.4M views"},
+        {true, "it", "hl=it&", "9,4 Mln di visualizzazioni"},
+        {true, "nl", "hl=nl&", "9,4 mln. weergaven"},
+        {true, "zh-TW", "hl=zh-TW&", "942萬次觀看"},
+        {true, "zh-CN", "hl=zh-CN&", "942万次观看"},
+        {true, "fr", "hl=fr&", "9,4 M de vues"},
+        {true, "unknown", "hl=en&", "9.4M views"},
+        {false, "nl", "hl=en&", "9.4M views"}
+    };
+    static const char source[] =
+        "<script>var ytInitialPlayerResponse={\"videoDetails\":{"
+        "\"videoId\":\"TFTEST00001\",\"title\":\"Fixture video\","
+        "\"author\":\"Fixture\",\"lengthSeconds\":\"19\",\"viewCount\":\"9428016\"}};</script>";
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    BrowserSession session;
+    char fixture[128], error[256] = {0};
+    CHECK(browser_session_init(&session, &budget, 512u * 1024u)
+          && write_document_replay(fixture,
+              "https://m.youtube.com/watch?v=TFTEST00001&bpctr=9999999999&has_verified=1",
+              source, strlen(source), 200, ""));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        TilefinchPlatformServices services = {
+            .context = (void *)cases[i].system, .preferred_language = test_youtube_device_code
+        };
+        tilefinch_platform_set_services(&services);
+        session.provider_system_language = cases[i].follow;
+        YoutubeLiteDocument document = {0};
+        char cookie[256];
+        CHECK(fetch_trace_replay_begin(fixture, error, sizeof(error))
+              && youtube_lite_load(&budget, &session, "https://www.youtube.com/watch?v=TFTEST00001",
+                  1u * MIB, 1000, &document, error, sizeof(error)));
+        fetch_trace_end();
+        CHECK(browser_session_cookie_header(&session, "https://m.youtube.com/", cookie, sizeof(cookie))
+              && strstr(cookie, cases[i].pref));
+        CHECK(strstr(document.html, cases[i].views));
+        youtube_lite_document_destroy(&document);
+    }
+    tilefinch_platform_set_services(NULL);
+    remove_google_identity_replay(fixture, 1u);
+    browser_session_destroy(&session);
+    CHECK(!budget.current && !budget.external_reserved);
+    return 0;
+}
+
 static int test_youtube_filters_and_chapters(void)
 {
     static const char search[] = "<script>var ytInitialData='{\"contents\":["
@@ -1157,7 +1271,7 @@ static int test_youtube_filters_and_chapters(void)
             const char *end = strstr(reset, "</a>");
             const char *target = strstr(reset, "search_query=fixture\"");
             CHECK(end && target && target < end);
-            const char *summary = strstr(document.html, "<summary>Filters");
+            const char *summary = strstr(document.html, "<summary aria-label=\"Filters");
             CHECK(summary);
             const char *separator = strstr(summary, " &middot; ");
             const char *summary_end = strstr(summary, "</summary>");
@@ -1276,9 +1390,11 @@ static int test_youtube_filters_and_chapters(void)
     lxb_dom_node_t *panel = test_reader_find_id(root, "yt-filter-panel");
     CHECK(panel && !lxb_dom_element_has_attribute(lxb_dom_interface_element(panel),
         (const lxb_char_t *) "open", 4u));
-    /* Closed, Filters is one padded line under the heading. */
-    ComputedStyle summary_style = style_for_node(&nav->page.stylesheet, panel->first_child, NULL);
-    CHECK(summary_style.padding.top >= 3 && summary_style.padding.left >= 12);
+    /* The disclosure shares a single row with search, not a second form row. */
+    const LayoutNodeBox *field = layout_box_for_node(&nav->page.layout, test_reader_find_id(root, "yt-search"));
+    const LayoutNodeBox *toggle = layout_box_for_node(&nav->page.layout, panel->first_child);
+    CHECK(field && toggle && field->y == toggle->y && field->height == toggle->height
+        && field->x + field->width < toggle->x && toggle->x + toggle->width < 400);
     CHECK(!layout_box_for_node(&nav->page.layout,
         test_reader_find_id(root, "tilefinch_date")));
     ControllerAction action = {0};

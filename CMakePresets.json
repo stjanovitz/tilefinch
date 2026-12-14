@@ -37,6 +37,7 @@
         "TILEFINCH_LIBRARY_WASM": "OFF",
         "TILEFINCH_LIBRARY_WEBGL": "OFF",
         "TILEFINCH_LIBRARY_MEDIA_CAPTURE": "OFF",
+        "TILEFINCH_COMPACT": "ON",
         "TILEFINCH_LIBRARY_GIF": "OFF",
         "TILEFINCH_LIBRARY_REPLAY": "OFF"
       }
@@ -76,6 +77,7 @@
       "binaryDir": "${sourceDir}/build-preset-psp",
       "toolchainFile": "$env{PSPDEV}/psp/share/pspdev.cmake",
       "cacheVariables": {
+        "TILEFINCH_COMPACT": "ON",
         "CMAKE_BUILD_TYPE": "MinSizeRel",
         "CMAKE_C_FLAGS": "-G0 -D_DEFAULT_SOURCE",
         "PSP_BROWSER_BUILD_TESTS": "OFF",

@@ -316,6 +316,12 @@ bool site_adapter_handles_navigation(const char *method, const char *url)
     return site_adapter_find(method, url) != NULL;
 }
 
+bool site_adapter_quiet_ready(const char *url)
+{
+    const SiteAdapterDefinition *definition = site_adapter_find("GET", url);
+    return definition && definition->quiet_ready;
+}
+
 bool site_adapter_navigation_requires_network(
     const char *method, const char *url)
 {
@@ -432,14 +438,14 @@ bool site_adapter_load_sync(
     size_t maximum_source_bytes, long timeout_ms,
     SiteAdapterDocument *document, char *error, size_t error_size)
 {
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
     (void) budget; (void) session; (void) method; (void) url;
     (void) preferences; (void) maximum_source_bytes; (void) timeout_ms;
     if (document != NULL) *document = (SiteAdapterDocument) {0};
     if (error != NULL && error_size != 0) {
         snprintf(
             error, error_size,
-            "synchronous site adapters are disabled on PSP");
+            "synchronous site adapters are disabled in this build");
     }
     return false;
 #else

@@ -15,9 +15,9 @@
 #define CANVAS_AUTHOR_FONT_LIMIT 4u
 #define CANVAS_AUTHOR_FONT_BYTES (256u * 1024u)
 
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
-#ifdef __PSP__
-/* The PSP Canvas facade is owned by the browser thread. */
+#ifdef TILEFINCH_CANVAS_METRICS
+#ifndef TILEFINCH_HOST_VIEWS
+/* Single-owner builds only render on the browser thread. */
 #define CANVAS_IMAGE_LOCAL static
 #else
 #define CANVAS_IMAGE_LOCAL static _Thread_local
@@ -254,6 +254,8 @@ static size_t canvas_source_byte_limit(const DomBridge *bridge, size_t fallback)
 {
     size_t detached = bridge->host != NULL
         ? bridge->host->maximum_detached_image_bytes : 0;
+    /* Larger tables do not authorize larger individual canvas imports. */
+    if (detached > 16u * 1024u * 1024u) detached = 16u * 1024u * 1024u;
     return detached > fallback ? detached : fallback;
 }
 
@@ -1563,6 +1565,29 @@ static void canvas_transform_point(const double transform[6],
     *output_y = transform[1] * x + transform[3] * y + transform[5];
 }
 
+#ifdef TILEFINCH_EXTENDED_CANVAS
+/* Inverse sampling avoids dropping ink between forward-rounded pixels.
+   Sample the mask directly, with a transparent one-pixel border. */
+static unsigned canvas_mask_alpha(const FontGlyph *glyph, int x, int y)
+{
+    return x < 0 || y < 0 || x >= glyph->width || y >= glyph->height
+        ? 0 : glyph->pixels[(size_t)y * glyph->width + x];
+}
+
+static unsigned canvas_mask_sample(const FontGlyph *glyph, double x, double y)
+{
+    if (!(x > -1 && y > -1 && x < glyph->width && y < glyph->height))
+        return 0;
+    int i = (int)floor(x), j = (int)floor(y);
+    double fx = x - i, fy = y - j;
+    double upper = (1 - fx) * canvas_mask_alpha(glyph, i, j)
+                  + fx * canvas_mask_alpha(glyph, i + 1, j);
+    double lower = (1 - fx) * canvas_mask_alpha(glyph, i, j + 1)
+                  + fx * canvas_mask_alpha(glyph, i + 1, j + 1);
+    return (unsigned)((1 - fy) * upper + fy * lower + 0.5);
+}
+#endif
+
 static JSValue canvas_raster_text_with_work(
     JSContext *context, JSValueConst this_value,
     int argc, JSValueConst *argv, size_t *work_remaining,
@@ -1769,15 +1794,48 @@ static JSValue canvas_raster_text_with_work(
                                    &tx, &ty);
             mapped = canvas_integer(ty, CANVAS_INTEGER_FLOOR, &sample_y[gy]);
         }
-        for (int gy = -stroke_radius;
-             gy < glyph.height + stroke_radius && !work_exhausted; gy++) {
-            for (int gx = -stroke_radius; gx < glyph.width + stroke_radius;
-                 gx++) {
-                if (!canvas_work_take(work_remaining, sample_cost)) {
+        int left = -stroke_radius, top = -stroke_radius;
+        int right = glyph.width + stroke_radius, bottom = glyph.height + stroke_radius;
+        size_t cost = sample_cost;
+#ifdef TILEFINCH_EXTENDED_CANVAS
+        double cx = 0, cy = 0, inv = 0;
+        if (!stroke && glyph.pixels && (transform[1] || transform[2])
+            && bridge->canvas_2d.maximum_surface_bytes > CANVAS_2D_DEFAULT_SURFACE_BYTES) {
+            double det = transform[0]*transform[3] - transform[1]*transform[2];
+            double w = 0.5 * glyph.width, h = 0.5 * glyph.height;
+            canvas_transform_point(transform,
+                x + (source_left + w - x) * horizontal_scale, source_top + h, &cx, &cy);
+            double dx = fabs(transform[0]) * (w + 0.5) * horizontal_scale
+                      + fabs(transform[2]) * (h + 0.5);
+            double dy = fabs(transform[1]) * (w + 0.5) * horizontal_scale
+                      + fabs(transform[3]) * (h + 0.5);
+            if (isfinite(det) && fabs(det) > 1e-12 && isfinite(cx) && isfinite(cy)) {
+                inv = 1 / det;
+                left = (int)fmin(width, fmax(0, floor(cx - dx)));
+                top = (int)fmin(height, fmax(0, floor(cy - dy)));
+                right = (int)fmin(width, fmax(0, ceil(cx + dx)));
+                bottom = (int)fmin(height, fmax(0, ceil(cy + dy)));
+                cost += 3;
+            }
+        }
+#endif
+        for (int gy = top; gy < bottom && !work_exhausted; gy++) {
+            for (int gx = left; gx < right; gx++) {
+                if (!canvas_work_take(work_remaining, cost)) {
                     work_exhausted = true;
                     break;
                 }
                 unsigned coverage = 0;
+#ifdef TILEFINCH_EXTENDED_CANVAS
+                if (inv != 0) {
+                    double u = gx + 0.5 - cx, v = gy + 0.5 - cy;
+                    coverage = canvas_mask_sample(&glyph,
+                        (u*transform[3] - v*transform[2]) * inv / horizontal_scale
+                            + (glyph.width - 1) * 0.5,
+                        (v*transform[0] - u*transform[1]) * inv
+                            + (glyph.height - 1) * 0.5);
+                } else
+#endif
                 if (!stroke) {
                     if (gx >= 0 && gy >= 0 && gx < glyph.width
                         && gy < glyph.height && glyph.pixels != NULL) {
@@ -1811,6 +1869,12 @@ static JSValue canvas_raster_text_with_work(
                 if (coverage == 0u) continue;
                 int px = 0, py = 0;
                 double tx = 0.0, ty = 0.0;
+#ifdef TILEFINCH_EXTENDED_CANVAS
+                if (inv != 0) {
+                    px = gx; py = gy;
+                    tx = gx + 0.5; ty = gy + 0.5;
+                } else
+#endif
                 if (mapped) {
                     px = sample_x[gx];
                     py = sample_y[gy];
@@ -2094,6 +2158,18 @@ static size_t canvas_path_crossings(const uint8_t *points,
     return count;
 }
 
+static inline bool canvas_expanded_paths(JSContext *context)
+{
+#ifndef TILEFINCH_EXTENDED_CANVAS
+    (void) context;
+    return false;
+#else
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    return bridge && bridge->canvas_2d.maximum_surface_bytes
+        > CANVAS_2D_DEFAULT_SURFACE_BYTES;
+#endif
+}
+
 static bool canvas_raster_path_fill(
     JSContext *context, uint8_t *pixels, int width,
     int left, int top, int right, int bottom,
@@ -2116,8 +2192,16 @@ static bool canvas_raster_path_fill(
     }
     static const double sample[2] = {0.25, 0.75};
     bool valid = true, work_exhausted = false;
-    size_t sample_cost = point_count + clip_path_count / 2u + 1u;
+    /* The scan converter walks and sorts edges per scanline, not per
+       pixel. Budget both subrows and up to ten sort levels (1024 points).
+       Keep the small profile's original conservative accounting. */
+    bool expanded = canvas_expanded_paths(context);
+    size_t sample_cost = (expanded ? 0 : point_count) + clip_path_count / 2u + 1u;
     for (int y = top; y < bottom && valid && !work_exhausted; y++) {
+        if (expanded && !canvas_work_take(work_remaining, 24u * point_count)) {
+            work_exhausted = true;
+            break;
+        }
         memset(coverage, 0, span);
         for (size_t sy = 0; sy < 2u && valid; sy++) {
             double py = y + sample[sy];
@@ -2130,6 +2214,24 @@ static bool canvas_raster_path_fill(
             size_t crossing = 0;
             int winding = 0;
             bool parity = false;
+#ifdef TILEFINCH_EXTENDED_CANVAS
+            /* A pair of crossings covers one interval, regardless of fill
+               rule. Keep the usual subpixel tests at the two ends. */
+            if (!clip_path_count && count <= 2 && (count == 0 ||
+                (count == 2 && crossings[0].winding != crossings[1].winding &&
+                 isfinite(crossings[0].x) && isfinite(crossings[1].x))) &&
+                span <= *work_remaining / sample_cost / 2) {
+                *work_remaining -= span * sample_cost * 2;
+                if (count) {
+                    double a = fmax(left, fmin(right, crossings[0].x));
+                    double b = fmax(left, fmin(right, crossings[1].x));
+                    for (int x = (int)a; x < b; x++)
+                        coverage[x - left] += (x + .25 >= a && x + .25 < b)
+                                             + (x + .75 >= a && x + .75 < b);
+                }
+                continue;
+            }
+#endif
             for (int x = left; x < right && !work_exhausted; x++) {
                 for (size_t sx = 0; sx < 2u; sx++) {
                     if (!canvas_work_take(work_remaining, sample_cost)) {
@@ -2178,8 +2280,14 @@ static bool canvas_raster_path_fill(
     return valid;
 }
 
-static bool canvas_stroke_join_contains(
-    double x, double y, double x0, double y0,
+typedef struct {
+    double x0, y0, x1, y1, mx, my;
+    bool miter;
+} CanvasStrokeJoin;
+
+/* The normals and miter tip depend only on the vertex, not on which
+   coverage sample tests it. A rejected join still pays its work quota. */
+static bool canvas_prepare_join(CanvasStrokeJoin *join, double x0, double y0,
     double px, double py, double x2, double y2,
     double radius, int line_join, double miter_limit)
 {
@@ -2191,21 +2299,30 @@ static bool canvas_stroke_join_contains(
     d1x /= length1; d1y /= length1;
     double cross = d0x * d1y - d0y * d1x;
     if (fabs(cross) <= 1e-9) return false;
-    if (line_join == 1) return hypot(x - px, y - py) <= radius;
+    if (line_join == 1) return true;
     double side = cross > 0.0 ? -1.0 : 1.0;
-    double n0x = -d0y * side, n0y = d0x * side;
-    double n1x = -d1y * side, n1y = d1x * side;
-    double q0x = px + n0x * radius, q0y = py + n0y * radius;
-    double q1x = px + n1x * radius, q1y = py + n1y * radius;
-    if (canvas_point_in_triangle(x, y, px, py, q0x, q0y, q1x, q1y))
-        return true;
-    if (line_join != 0) return false;
-    double denominator = d0x * d1y - d0y * d1x;
-    double rx = q1x - q0x, ry = q1y - q0y;
-    double t = (rx * d1y - ry * d1x) / denominator;
-    double mx = q0x + d0x * t, my = q0y + d0y * t;
-    return hypot(mx - px, my - py) <= miter_limit * radius
-        && canvas_point_in_triangle(x, y, q0x, q0y, mx, my, q1x, q1y);
+    join->x0 = px - d0y * side * radius;
+    join->y0 = py + d0x * side * radius;
+    join->x1 = px - d1y * side * radius;
+    join->y1 = py + d1x * side * radius;
+    join->miter = false;
+    if (line_join == 0) {
+        double rx = join->x1 - join->x0, ry = join->y1 - join->y0;
+        double t = (rx * d1y - ry * d1x) / cross;
+        join->mx = join->x0 + d0x * t;
+        join->my = join->y0 + d0y * t;
+        join->miter = hypot(join->mx - px, join->my - py) <= miter_limit * radius;
+    }
+    return true;
+}
+
+static bool canvas_stroke_join_contains(const CanvasStrokeJoin *join,
+    double x, double y, double px, double py, double radius, int line_join)
+{
+    if (line_join == 1) return hypot(x - px, y - py) <= radius;
+    return canvas_point_in_triangle(x, y, px, py, join->x0, join->y0, join->x1, join->y1)
+        || (join->miter && canvas_point_in_triangle(x, y, join->x0, join->y0,
+            join->mx, join->my, join->x1, join->y1));
 }
 
 static bool canvas_raster_path_stroke(
@@ -2270,8 +2387,25 @@ static bool canvas_raster_path_stroke(
             if (segment_bottom > bottom) segment_bottom = bottom;
             for (int y = segment_top;
                  y < segment_bottom && !work_exhausted; y++) {
-                for (int x = segment_left;
-                     x < segment_right && !work_exhausted; x++) {
+                int first = segment_left, last = segment_right;
+#ifdef TILEFINCH_EXTENDED_CANVAS
+                /* A thin diagonal covers very little of its bounding box.
+                   Project the row onto the infinite line, allowing half a
+                   pixel vertically plus the stroke's perpendicular radius.
+                   Charge the skipped samples too. Leave a partial row to
+                   the scalar loop so the last painted sample is identical. */
+                if (last - first > 16 && fabs(y1 - y0) > 1 &&
+                    (size_t)(last - first) <= *work_remaining / sample_cost / 4) {
+                    double slope = (x1 - x0) / (y1 - y0);
+                    double center = x0 + (y + 0.5 - y0) * slope;
+                    double pad = 1 + .5 * fabs(slope) + radius * length / fabs(y1 - y0);
+                    first = (int)fmax(first, fmin(last, floor(center - pad)));
+                    last = (int)fmax(first, fmin(last, ceil(center + pad)));
+                    *work_remaining -= (size_t)(first - segment_left + segment_right - last)
+                        * 4 * sample_cost;
+                }
+#endif
+                for (int x = first; x < last && !work_exhausted; x++) {
                     size_t mask_at = (size_t) (y - top) * span
                         + (size_t) (x - left);
                     for (size_t sy = 0; sy < 2u; sy++) {
@@ -2343,6 +2477,9 @@ static bool canvas_raster_path_stroke(
             if (join_top < top) join_top = top;
             if (join_right > right) join_right = right;
             if (join_bottom > bottom) join_bottom = bottom;
+            CanvasStrokeJoin join;
+            bool valid_join = canvas_prepare_join(&join, x0, y0, px, py,
+                                                  x2, y2, radius, line_join, miter_limit);
             for (int y = join_top;
                  y < join_bottom && !work_exhausted; y++) {
                 for (int x = join_left;
@@ -2360,9 +2497,8 @@ static bool canvas_raster_path_stroke(
                             if ((coverage[mask_at] & bit) != 0u) continue;
                             double sample_x = x + sample[sx];
                             double sample_y = y + sample[sy];
-                            if (canvas_stroke_join_contains(
-                                    sample_x, sample_y, x0, y0, px, py,
-                                    x2, y2, radius, line_join, miter_limit)
+                            if (valid_join && canvas_stroke_join_contains(
+                                    &join, sample_x, sample_y, px, py, radius, line_join)
                                 && canvas_clip_stack_contains(
                                     clip_paths, clip_path_count,
                                     sample_x, sample_y)) {
@@ -2527,7 +2663,7 @@ static JSValue canvas_raster_path_with_work(
     size_t area = right > left && bottom > top
         ? (size_t) (right - left) * (size_t) (bottom - top) : 0u;
     if (!bounds_ok || finite_points < 2u || area == 0u
-        || (finite_points > 0u
+        || (!canvas_expanded_paths(context) && finite_points > 0u
             && area > (8u * 1024u * 1024u) / finite_points)) {
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, gradient_buffer);
@@ -2661,6 +2797,25 @@ JSValue js_canvas_raster_paint_batch(JSContext *context,
     return JS_NewUint32(context, failed | (clipped << 16u));
 }
 
+#ifdef TILEFINCH_EXTENDED_CANVAS
+static inline void canvas_bilinear(const uint8_t *a, const uint8_t *b,
+                                   const uint8_t *c, const uint8_t *d,
+                                   double fx, double fy, int output[4])
+{
+    /* Flat or clear regions are common on layers and scaled illustrations. */
+    if (!memcmp(a, b, 4) && !memcmp(a, c, 4) && !memcmp(a, d, 4)) {
+        for (size_t k = 0; k < 4u; k++) output[k] = a[k];
+        return;
+    }
+    double wa = (1.0 - fx) * (1.0 - fy), wb = fx * (1.0 - fy);
+    double wc = (1.0 - fx) * fy, wd = fx * fy;
+    for (size_t k = 0; k < 4u; k++) {
+        double value = a[k] * wa + b[k] * wb + c[k] * wc + d[k] * wd;
+        output[k] = (int)(value + 0.5);
+    }
+}
+#endif
+
 static bool canvas_image_sample(const uint8_t *pixels, int width, int height,
                                 double x, double y, bool smooth,
                                 int output[4])
@@ -2682,6 +2837,7 @@ static bool canvas_image_sample(const uint8_t *pixels, int width, int height,
     if (!canvas_integer(sample_x, CANVAS_INTEGER_FLOOR, &x0)
         || !canvas_integer(sample_y, CANVAS_INTEGER_FLOOR, &y0)) return false;
     double fx = sample_x - x0, fy = sample_y - y0;
+#ifndef TILEFINCH_EXTENDED_CANVAS
     for (size_t c = 0; c < 4u; c++) {
         double value = 0.0;
         for (int oy = 0; oy < 2; oy++) {
@@ -2701,6 +2857,19 @@ static bool canvas_image_sample(const uint8_t *pixels, int width, int height,
         if (!canvas_integer(value, CANVAS_INTEGER_NEAREST, &output[c]))
             return false;
     }
+#else
+    /* All four channels use the same clamped neighbours and weights.
+       Preserve the order of the four terms, including on half-byte ties. */
+    int x1 = x0 + 1 < width ? x0 + 1 : width - 1;
+    int y1 = y0 + 1 < height ? y0 + 1 : height - 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    const uint8_t *row0 = pixels + (size_t)y0 * width * 4u;
+    const uint8_t *row1 = pixels + (size_t)y1 * width * 4u;
+    const uint8_t *a = row0 + x0 * 4u, *b = row0 + x1 * 4u;
+    const uint8_t *c = row1 + x0 * 4u, *d = row1 + x1 * 4u;
+    canvas_bilinear(a, b, c, d, fx, fy, output);
+#endif
     return true;
 }
 
@@ -2743,7 +2912,7 @@ static bool canvas_raster_integer_sprite(
     /* Keep the reference's exact partial-write behaviour at the work limit. */
     if (cols > *work_remaining / rows) return false;
     *work_remaining -= cols * rows;
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
     if (canvas_image_measuring) {
         canvas_image_metrics.integer_commands++;
         canvas_image_metrics.integer_pixels += cols * rows;
@@ -2794,17 +2963,189 @@ static bool canvas_raster_integer_sprite(
     return true;
 }
 
+#ifdef TILEFINCH_EXTENDED_CANVAS
+/* Bilinear reconstruction alone skips strokes when many source pixels
+   fall inside one destination pixel. Integrate a bounded footprint, in
+   premultiplied color, without allocating an intermediate scaled surface. */
+static void canvas_filter_icon(const uint8_t *src, int width, int height,
+                               double x, double y, double w, double h,
+                               int out[4])
+{
+    const double left = fmax(0, x - w/2), right = fmin(width, x + w/2);
+    const double top = fmax(0, y - h/2), bottom = fmin(height, y + h/2);
+    double sum[4] = {0};
+    for (int j = (int)top; j < bottom; ++j) {
+        double row = fmin(j + 1, bottom) - fmax(j, top);
+        for (int i = (int)left; i < right; ++i) {
+            const uint8_t *p = src + 4 * ((size_t)j * (size_t)width + (size_t)i);
+            double alpha = row * (fmin(i + 1, right) - fmax(i, left)) * p[3];
+            sum[3] += alpha;
+            for (int c = 0; c < 3; ++c) sum[c] += alpha * p[c];
+        }
+    }
+    out[3] = (int)(sum[3] / ((right-left)*(bottom-top)) + 0.5);
+    for (int c = 0; c < 3; ++c)
+        out[c] = out[3] ? (int)(sum[c] / sum[3] + 0.5) : 0;
+}
+
+/* Only reorder work across columns when the typed views cannot overlap.
+   Subarrays with different base pointers can still share a backing store. */
+static bool canvas_ranges_overlap(const void *a, size_t na,
+                                  const void *b, size_t nb)
+{
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < na : x - y < nb;
+}
+
+enum { IMAGE_STRIP = 256, IMAGE_CLIP_POINTS = 32 };
+typedef struct {
+    const uint8_t *points;
+    size_t count;
+    bool even_odd;
+} CanvasImageClip;
+
+/* Intersect the strip with each small path. Walk from the right to count
+   precisely the crossings strictly to the right of each pixel centre, as
+   in canvas_path_inside. Holes and separate subpaths share one winding. */
+static void canvas_image_coverage(const CanvasImageClip *clips, size_t count,
+                                  int left, int right, double y, uint8_t *mask)
+{
+    memset(mask, 1, (size_t)(right - left));
+    for (size_t i = 0; i < count; i++) {
+        CanvasPathCrossing edges[IMAGE_CLIP_POINTS];
+        size_t n = canvas_path_crossings(clips[i].points, clips[i].count, y,
+                                         edges, IMAGE_CLIP_POINTS);
+        int end = right, winding = 0;
+        while (n && end > left) {
+            CanvasPathCrossing edge = edges[--n];
+            int start = edge.x <= left + 0.5 ? left :
+                        edge.x > end - 0.5 ? end : (int)ceil(edge.x - 0.5);
+            if (!(clips[i].even_odd ? winding % 2 : winding))
+                memset(mask + (start - left), 0, (size_t)(end - start));
+            winding += edge.winding;
+            end = start;
+        }
+        if (!(clips[i].even_odd ? winding % 2 : winding))
+            memset(mask, 0, (size_t)(end - left));
+    }
+}
+
+typedef struct {
+    int first, second;
+    double fraction;
+} CanvasImageAxis;
+
+static inline CanvasImageAxis canvas_image_axis(int at, int from, int src, int dst)
+{
+    double sample = (at + 0.5 - from) * src / dst - 0.5;
+    int i = (int)floor(sample);
+    return (CanvasImageAxis){i < 0 ? 0 : i, i + 1 < src ? i + 1 : src - 1,
+                             sample - i};
+}
+
+static bool canvas_scaled_sprite(
+    uint8_t *target, int width, const uint8_t *source, int sw, int sh,
+    int dx, int dy, int dw, int dh, int left, int top, int right, int bottom,
+    const uint8_t *paths, size_t values, size_t cost, size_t *work, bool *clipped)
+{
+    size_t bytes = (size_t)width * bottom * 4u;
+    if (canvas_ranges_overlap(target, bytes, source, (size_t)sw * sh * 4u))
+        return false;
+    CanvasImageClip clips[4];
+    size_t count = 0;
+    if (values) {
+        if (values > 1 + 4 * (2 + IMAGE_CLIP_POINTS * 2) ||
+            canvas_ranges_overlap(target, bytes, paths, values * sizeof(double)))
+            return false;
+        size_t at = 1;
+        while (at < values) {
+            if (count == 4 || values - at < 2) return false;
+            double rule = canvas_double_at(paths, at++);
+            double len = canvas_double_at(paths, at++);
+            if (!isfinite(rule) || !(len >= 4 && len <= IMAGE_CLIP_POINTS * 2)
+                || (size_t)len != len || ((size_t)len & 1) || len > values - at)
+                return false;
+            clips[count++] = (CanvasImageClip){
+                paths + at * sizeof(double), (size_t)len / 2, rule != 0};
+            for (size_t j = 0; j < (size_t)len; j++) {
+                double v = canvas_double_at(paths, at++);
+                if (isfinite(v) && fabs(v) > 1e12) return false;
+            }
+        }
+        if (canvas_double_at(paths, 0) != (double)count) return false;
+    }
+
+    /* Charge the same row-major prefix as canvas_work_take, including
+       pixels outside the paths. Only the last row can be incomplete. */
+    size_t cols = (size_t)(right - left);
+    size_t pixels = cols * (size_t)(bottom - top);
+    bool partial = pixels > *work / cost;
+    if (partial) pixels = *work / cost;
+    *work -= pixels * cost;
+    if (clipped) *clipped = partial;
+#ifdef TILEFINCH_CANVAS_METRICS
+    if (canvas_image_measuring) {
+        canvas_image_metrics.integer_commands++;
+        canvas_image_metrics.integer_pixels += pixels;
+    }
+#endif
+    int last = top + (int)(pixels / cols);
+    int tail = left + (int)(pixels % cols);
+
+    /* Keep scratch fixed even for a full-window canvas. Identity samples
+       do not need four reads; fully transparent source-over still clears
+       any noncanonical RGB bytes under zero destination alpha. */
+    bool copy = dw == sw && dh == sh;
+    for (int l = left; l < right; l += IMAGE_STRIP) {
+        int r = right - l > IMAGE_STRIP ? l + IMAGE_STRIP : right;
+        CanvasImageAxis columns[IMAGE_STRIP];
+        if (!copy)
+            for (int x = l; x < r; x++)
+                columns[x-l] = canvas_image_axis(x, dx, sw, dw);
+        for (int y = top; y < last || (y == last && l < tail); y++) {
+            int end = y == last && tail < r ? tail : r;
+            uint8_t mask[IMAGE_STRIP];
+            if (count) canvas_image_coverage(clips, count, l, end, y + 0.5, mask);
+            CanvasImageAxis row = canvas_image_axis(y, dy, sh, dh);
+            const uint8_t *a = source + (size_t)row.first * sw * 4u;
+            const uint8_t *b = source + (size_t)row.second * sw * 4u;
+            uint8_t *out = target + ((size_t)y * width + l) * 4u;
+            for (int x = l; x < end; x++, out += 4) {
+                if (count && !mask[x-l]) continue;
+                int color[4];
+                if (copy) {
+                    const uint8_t *p = a + (x - dx) * 4;
+                    for (int k = 0; k < 4; k++) color[k] = p[k];
+                } else {
+                    CanvasImageAxis col = columns[x-l];
+                    int i = col.first * 4, j = col.second * 4;
+                    canvas_bilinear(a+i, a+j, b+i, b+j,
+                                    col.fraction, row.fraction, color);
+                }
+                if (!color[3]) {
+                    if (!out[3]) memset(out, 0, 4);
+                } else {
+                    canvas_blend_pixel(out, 0, color[0], color[1], color[2],
+                                       color[3], 1.0, 1, 1.0);
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 static bool canvas_raster_image_pixels(
     uint8_t *target, int width,
     const uint8_t *source, int source_width, int source_height,
     double sx, double sy, double sw, double sh,
-    double dx, double dy, double dw, double dh, bool smooth,
+    double dx, double dy, double dw, double dh, bool smooth, bool expanded,
     double global_alpha, int operation, const double transform[6],
     const int clip[4], const uint8_t *clip_paths, size_t clip_path_count,
     size_t *work_remaining, bool *clipped_out)
 {
     if (
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
         !canvas_image_reference &&
 #endif
         !smooth && global_alpha == 1.0 && clip_path_count == 0
@@ -2848,6 +3189,42 @@ static bool canvas_raster_image_pixels(
         left = clip[0]; top = clip[1]; right = clip[2]; bottom = clip[3];
     }
     size_t sample_cost = clip_path_count / 2u + (smooth ? 4u : 1u);
+#ifdef TILEFINCH_EXTENDED_CANVAS
+    double fw = 0, fh = 0;
+    bool filter = false;
+    if (expanded && smooth && right > left && bottom > top &&
+        right-left <= 160 && bottom-top <= 160 && dw > 0 && dh > 0) {
+        fw = fmin(8, sw / dw * hypot(transform[3], transform[2]) / fabs(determinant));
+        fh = fmin(8, sh / dh * hypot(transform[1], transform[0]) / fabs(determinant));
+        if (fw >= 1 && fh >= 1 && (fw > 2 || fh > 2)) {
+            size_t cost = clip_path_count / 2u + ((size_t)ceil(fw)+1) * ((size_t)ceil(fh)+1);
+            if (cost <= (*work_remaining / 2u) / (size_t)(right-left) / (size_t)(bottom-top)) {
+                sample_cost = cost;
+                filter = true;
+            }
+        }
+    }
+    /* Whole-source, integral rectangles need no per-pixel affine inverse. */
+    int ix, iy, iw, ih;
+    if (
+#ifdef TILEFINCH_CANVAS_METRICS
+        !canvas_image_reference &&
+#endif
+        smooth && !filter && operation == 1
+        && global_alpha == 1.0 && sx == 0 && sy == 0
+        && sw == source_width && sh == source_height
+        && transform[0] == 1 && transform[1] == 0 && transform[2] == 0
+        && transform[3] == 1 && transform[4] == 0 && transform[5] == 0
+        && right > left && bottom > top && dw > 0 && dh > 0
+        && canvas_sprite_integer(dx, &ix) && canvas_sprite_integer(dy, &iy)
+        && canvas_sprite_integer(dw, &iw) && canvas_sprite_integer(dh, &ih)
+        && canvas_scaled_sprite(target, width, source, source_width, source_height,
+                                ix, iy, iw, ih, left, top, right, bottom,
+                                clip_paths, clip_path_count, sample_cost,
+                                work_remaining, clipped_out)) return true;
+#else
+    (void)expanded;
+#endif
     bool work_exhausted = false;
     for (int y = top; y < bottom && !work_exhausted; y++) {
         for (int x = left; x < right; x++) {
@@ -2877,6 +3254,11 @@ static bool canvas_raster_image_pixels(
                 continue;
             }
             int color[4];
+#ifdef TILEFINCH_EXTENDED_CANVAS
+            if (filter)
+                canvas_filter_icon(source, source_width, source_height, source_x, source_y, fw, fh, color);
+            else
+#endif
             if (!canvas_image_sample(source, source_width, source_height,
                                      source_x, source_y, smooth, color)) {
                 return false;
@@ -2975,15 +3357,15 @@ static JSValue canvas_raster_image(JSContext *context, int argc,
         && clip_path_count <= 8201u) {
         bool smooth = JS_ToBool(context, argv[14]) > 0;
         size_t work_remaining = CANVAS_RASTER_WORK_LIMIT;
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
         uint64_t started = canvas_image_measuring ? js_rt_monotonic_time_ns() : 0u;
 #endif
         rendered = canvas_raster_image_pixels(
             target, width, source.pixels, source.width, source.height,
-            sx, sy, sw, sh, dx, dy, dw, dh, smooth, global_alpha, operation,
+            sx, sy, sw, sh, dx, dy, dw, dh, smooth, canvas_expanded_paths(context), global_alpha, operation,
             transform, clip, clip_paths, clip_path_count, &work_remaining,
             &clipped);
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
         if (canvas_image_measuring) {
             canvas_image_metrics.single_ns += js_rt_monotonic_time_ns() - started;
             canvas_image_metrics.singles++;
@@ -3086,7 +3468,7 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
     }
     bool rendered = true, clipped = false;
     size_t work_remaining = CANVAS_RASTER_WORK_LIMIT;
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
     uint64_t started = canvas_image_measuring ? js_rt_monotonic_time_ns() : 0u;
 #endif
     for (size_t command = 0; command < command_count; command++) {
@@ -3165,18 +3547,20 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
         if (clip[1] < 0) clip[1] = 0;
         if (clip[2] > width) clip[2] = width;
         if (clip[3] > height) clip[3] = height;
-        if (!values_ok || !operation_ok || !clip_ok
-            || clip[2] <= clip[0] || clip[3] <= clip[1]
-            || !canvas_raster_image_pixels(
+        /* An empty clip is a successful no-op. Refusing the whole batch
+           here would replay prior draws and strand every later frame. */
+        if (!values_ok || !operation_ok || !clip_ok) rendered = false;
+        else if (clip[2] > clip[0] && clip[3] > clip[1])
+            rendered = canvas_raster_image_pixels(
                 target, width, source, source_width, source_height,
-                sx, sy, sw, sh, dx, dy, dw, dh, smooth, global_alpha,
+                sx, sy, sw, sh, dx, dy, dw, dh, smooth, canvas_expanded_paths(context), global_alpha,
                 operation, transform, clip, NULL, 0u,
-                &work_remaining, &clipped)) rendered = false;
+                &work_remaining, &clipped);
         js_free(context, source_copy);
         JS_FreeValue(context, source_buffer);
         if (!rendered) break;
     }
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
     if (canvas_image_measuring) {
         canvas_image_metrics.batch_ns += js_rt_monotonic_time_ns() - started;
         canvas_image_metrics.batches++;

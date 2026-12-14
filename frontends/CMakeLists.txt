@@ -60,7 +60,10 @@ if(PSP_BROWSER_BUILD_TESTS)
         --no-home --smoke "${CMAKE_CURRENT_BINARY_DIR}/blank-smoke.txt")
     add_test(NAME tilefinch-sdl-desktop-high-memory-tests COMMAND tilefinch-desktop
         --memory-mib 512 --fixture "${demo}" --smoke "${CMAKE_CURRENT_BINARY_DIR}/high-memory-smoke.txt")
+    add_test(NAME tilefinch-sdl-desktop-small-memory-tests COMMAND tilefinch-desktop
+        --memory-mib 32 --fixture "${demo}" --smoke "${CMAKE_CURRENT_BINARY_DIR}/small-memory-smoke.txt")
     set_tests_properties(tilefinch-sdl-desktop-home-tests
+        tilefinch-sdl-desktop-small-memory-tests
         tilefinch-sdl-desktop-blank-tests tilefinch-sdl-desktop-high-memory-tests PROPERTIES
         ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software"
         LABELS "tilefinch;desktop" TIMEOUT 10)

@@ -243,9 +243,28 @@ typedef struct ImageCanvasNativeSurface {
     bool authoritative;
 } ImageCanvasNativeSurface;
 
-/* The most entries an ImageResources table tracks (one per image node,
+/* The most entries a display-indexed image table tracks (one per image node,
    shared-source aliases included). */
 #define IMAGE_TRACKED_NODE_LIMIT 192u
+/* Detached script images have no byte-sized display list indices. */
+#define IMAGE_PRELOAD_SLOT_LIMIT 512u
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+static inline size_t image_large_preload_limit(const Budget *budget, size_t bytes)
+{
+    if (bytes < 16u * 1024u * 1024u || budget->limit < 128u * 1024u * 1024u)
+        return 0;
+    size_t count = bytes / (64u * 1024u);
+    return count < IMAGE_PRELOAD_SLOT_LIMIT ? count : IMAGE_PRELOAD_SLOT_LIMIT;
+}
+#endif
+/* Leave room for aliases at device budgets. Larger views can spend one
+   more attempt per additional MiB, never more than the byte-indexed table. */
+static inline size_t image_attempt_limit(const Budget *budget)
+{
+    size_t mib = budget ? budget->limit / (1024u * 1024u) : 0;
+    size_t count = mib <= 32u ? 128u : 128u + (mib - 32u);
+    return count < IMAGE_TRACKED_NODE_LIMIT ? count : IMAGE_TRACKED_NODE_LIMIT;
+}
 /* A table's image work (ExternalImageStats.work) may reach this many times
    its image count before replaced images stop returning their slots. Eight
    lets every image of the count (24 on the PSP) be replaced seven times by
@@ -613,6 +632,11 @@ typedef struct ImageResources {
     bool initiator_opaque;
     bool request_authority_bound;
     bool load_requested;
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+    /* Only set on the detached loader's private, non-display table. */
+    uint16_t preload_limit;
+    uint16_t preload_clock;
+#endif
 } ImageResources;
 
 /* A layout's element boxes lent to image loading (tilefinch/layout.h). */

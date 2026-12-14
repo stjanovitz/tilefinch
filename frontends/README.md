@@ -1,5 +1,11 @@
 # Desktop frontends
 
+For a smaller, standalone C++ example on Linux, see the
+[Qt 6 Widgets frontend](qt/README.md). It consumes the installed SDK
+without SDL or Qt WebEngine.
+
+## SDL3 desktop shell
+
 The optional macOS and Linux frontends use the same SDL3 desktop shell and
 public [libtilefinch API](../docs/LIBTILEFINCH.md). They share Home, the address bar, navigation, rendering,
 fonts, and input handling. Only the packaging differs. This is an engine test
@@ -38,11 +44,14 @@ The PSP's native video-site interface is not part of the desktop SDK.
 Use `--no-home` to start blank, `--fixture /path/to/page.html` to load a local
 HTML file, or `--url https://example.org/` to open a URL. Pass these directly
 to the executable on Linux. With macOS `open`, put `--args` before them.
-Use `--memory-mib 512` to give the desktop engine a larger page budget
-(`--args --memory-mib 512` with `open`). The accepted range is 16–512 MiB,
-and the default is 32 MiB. This sets a ceiling, not a reservation. Budgets
-above the default also admit larger, still-bounded script bundles and
-detached images such as raster map tiles.
+Both desktop examples default to a 384 MiB page budget. Use
+`--memory-mib 32` to try a smaller budget (`--args --memory-mib 32` with
+`open`). The accepted range is 16–512 MiB. This sets a ceiling, not a
+reservation. Above 32 MiB the engine allows larger script bundles and
+scales image counts and decoded storage with the view budget. At the
+desktop default, the page and script-created images (such as raster map
+tiles) each have room for up to 192 entries and 48 MiB of decoded pixels.
+Both draw from the same view budget. The per-download limit is unchanged.
 
 - Use the mouse or trackpad to scroll and click, or use Tab and Return for focus and activation.
 - Click the address field to place the caret, or press Ctrl/Cmd+L to select the
@@ -124,8 +133,12 @@ The content viewport stays at 800×480 logical pixels as the window scales. The
 shell advances navigation, JavaScript and painting in bounded steps and uploads
 only completed frames; SDL owns the displayed copy. The app bundles the same
 regular browser fonts as the host build, including their licenses. Native
-PSP chrome, PSP media services and persistent browser profiles are outside this
-prototype. The automated smoke uses SDL's software renderer and checks the
+PSP chrome and PSP media services are outside this prototype. Use
+`--profile DIR --url URL` to persist site storage for the initial origin only;
+use a dedicated existing directory. Generated files use Save As (choose a new
+file), even without `--downloads`. Closing the window asks before discarding
+unsaved edits. The optional FFmpeg backend also handles short Blob audio without
+taking over the page. The automated smoke uses SDL's software renderer and checks the
 default Home, blank startup, and the displayed result of an actual scroll and
 click and a long editable address.
 With trace replay enabled it also checks mouse navigation, HTTPS defaulting,

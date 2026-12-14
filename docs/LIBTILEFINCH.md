@@ -103,7 +103,7 @@ This program has the same shape as a windowed host. Its loop, its click
 and its clock are stand-ins.
 
 ```c
-#include <tilefinch/embed.h>
+#include <tilefinch/view.h>
 
 #include <stdio.h>
 
@@ -164,7 +164,8 @@ shows how to build the library and a program like this one.
 
 The library needs zlib, OpenSSL's libcrypto and, for the built-in HTTP
 client, libcurl 7.85 or later. To see it in a window, build the
-[desktop frontend](../frontends/README.md).
+[SDL3 desktop frontend](../frontends/README.md) or the
+[Qt 6 Widgets example for Linux](../frontends/qt/README.md).
 
 ## Security limits
 
@@ -239,7 +240,6 @@ to ship with a build.
 - [Package, optional modules and compatibility](libtilefinch/MODULES.md).
 - [The example](../examples/embed-sdk/README.md) and the
   [desktop frontend](../frontends/README.md), a complete host.
-- The headers themselves:
-  [embed.h](../include/tilefinch/embed.h),
-  [host.h](../include/tilefinch/host.h) and
-  [advanced.h](../include/tilefinch/advanced.h).
+- Start with [view.h](../include/tilefinch/view.h) for a small host.
+  [embed.h](../include/tilefinch/embed.h) also includes page tools and
+  transfers. See the [header guide](libtilefinch/MODULES.md#headers).

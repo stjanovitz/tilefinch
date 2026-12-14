@@ -34,8 +34,9 @@ using libtilefinch, contributors and maintainers. Tilefinch's documentation has 
   [package, optional modules and compatibility](libtilefinch/MODULES.md).
 - [Example](../examples/embed-sdk/README.md): the small program and the
   SDK test programs.
-- [Desktop frontends](../frontends/README.md): try the public API in a
-  window with the SDL3 test application for macOS and Linux.
+- [Desktop frontends](../frontends/README.md): try the SDL3 test application
+  for macOS and Linux or the [Qt Widgets example](../frontends/qt/README.md)
+  for Linux.
 - [PSP device SDK](DEVELOPMENT.md#build-the-psp-frontend-against-a-local-sdk):
   build the PSP frontend against a relocated static package.
 

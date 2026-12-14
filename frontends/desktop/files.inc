@@ -4,6 +4,7 @@
 static struct {
     SDL_AtomicInt ready;
     uint64_t request;
+    bool save;
     char path[4096];
 } picker;
 
@@ -40,13 +41,30 @@ static void finish_picker(Desktop *app)
 {
     if (!picker.request || !SDL_GetAtomicInt(&picker.ready)) return;
     if (tilefinch_view_pending_request(app->view) == picker.request) {
-        if (!picker.path[0] || !submit_file(app, picker.request, picker.path)) {
+        if (picker.save) {
+            const void *data;
+            size_t length;
+            bool ok = false;
+            if (picker.path[0] && tilefinch_view_request_bytes(app->view, picker.request, &data, &length)) {
+                /* Never truncate a pre-existing file, even if the dialog
+                   allowed replacement. Remove only our own partial write. */
+                FILE *f = fopen(picker.path, "wbx");
+                if (f) {
+                    ok = fwrite(data, 1, length, f) == length;
+                    if (fclose(f)) ok = false;
+                    if (!ok) remove(picker.path);
+                }
+            }
+            tilefinch_view_answer_request(app->view, picker.request, ok);
+            app->notice = ok ? "Saved" : picker.path[0] ? "Cannot save; choose a new file" : NULL;
+        } else if (!picker.path[0] || !submit_file(app, picker.request, picker.path)) {
             (void)tilefinch_view_answer_request(app->view, picker.request, false);
             app->notice = picker.path[0] ? "Cannot attach file (256 KiB maximum)" : NULL;
         } else app->notice = "File selected";
         app->display_dirty = true;
     }
     picker.request = 0;
+    picker.save = false;
     picker.path[0] = 0;
     SDL_SetAtomicInt(&picker.ready, 0);
 }

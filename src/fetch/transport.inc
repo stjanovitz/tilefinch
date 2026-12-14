@@ -1142,43 +1142,6 @@ static curl_socket_t fetch_private_network_open_socket(
         : socket(address->family, address->socktype, address->protocol);
 }
 
-#if LIBCURL_VERSION_NUM >= 0x075000 /* 7.80.0 */
-static int fetch_private_network_prerequisite(
-    void *opaque, char *primary_ip, char *local_ip,
-    int primary_port, int local_port)
-{
-    (void) local_ip; (void) primary_port; (void) local_port;
-    FetchPrivateNetworkGuard *guard = opaque;
-    if (guard == NULL || !guard->required) return CURL_PREREQFUNC_OK;
-    struct sockaddr_storage storage;
-    memset(&storage, 0, sizeof(storage));
-    struct sockaddr_in *ipv4 = (struct sockaddr_in *) &storage;
-    if (primary_ip != NULL
-        && inet_pton(AF_INET, primary_ip, &ipv4->sin_addr) == 1) {
-        ipv4->sin_family = AF_INET;
-    } else {
-#if defined(AF_INET6) && !defined(__PSP__)
-        unsigned char ipv6[16];
-        if (primary_ip != NULL
-            && inet_pton(AF_INET6, primary_ip, ipv6) == 1) {
-            if (fetch_private_ipv6(ipv6)) {
-                guard->blocked = true;
-                return CURL_PREREQFUNC_ABORT;
-            }
-            return CURL_PREREQFUNC_OK;
-        }
-#endif
-        guard->blocked = true;
-        return CURL_PREREQFUNC_ABORT;
-    }
-    if (fetch_private_sockaddr((const struct sockaddr *) &storage)) {
-        guard->blocked = true;
-        return CURL_PREREQFUNC_ABORT;
-    }
-    return CURL_PREREQFUNC_OK;
-}
-#endif
-
 static bool fetch_configure_private_network(
     CURL *easy, FetchPrivateNetworkGuard *guard)
 {

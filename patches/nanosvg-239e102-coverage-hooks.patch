@@ -1,14 +1,13 @@
 --- a/src/nanosvgrast.h
 +++ b/src/nanosvgrast.h
-@@ -1250,3 +1250,7 @@
- 		if (xmax > r->width-1) xmax = r->width-1;
+@@ -1251,2 +1251,6 @@
  		if (xmin <= xmax) {
 +#ifdef NANOSVG_RASTER_COVERAGE
 +            if (!NANOSVG_RASTER_COVERAGE(r, r->scanline, xmin, xmax, y))
 +                continue;
 +#endif
  			nsvg__scanlineSolid(&r->bitmap[y * r->stride] + xmin*4, xmax-xmin+1, &r->scanline[xmin], xmin, y, tx,ty, scale, cache);
-@@ -1450,3 +1454,7 @@
+@@ -1450,4 +1454,8 @@
  			continue;
  
 +#ifdef NANOSVG_RASTER_SHAPE
@@ -16,6 +15,7 @@
 +#endif
 +
          for (j = 0; j < 3; j++) {
+             paintOrder = (shape->paintOrder >> (2 * j)) & 0x03;
 --- a/src/nanosvg.h
 +++ b/src/nanosvg.h
 @@ -1911,4 +1911,4 @@

@@ -5,7 +5,7 @@ This directory is for developers trying
 uses only the installed SDK, and the test programs the SDK check runs.
 
 - [main.c](main.c) and [CMakeLists.txt](CMakeLists.txt) are the example.
-  It includes `<tilefinch/embed.h>` and needs no SDL or PSP SDK. It checks
+  It includes `<tilefinch/view.h>` and needs no SDL or PSP SDK. It checks
   blank startup, local HTML, scrolling, JavaScript click handling, a link,
   and local Back, then prints `PASS: installed Tilefinch API`.
   [Getting started](../../docs/libtilefinch/GETTING_STARTED.md) builds and

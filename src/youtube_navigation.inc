@@ -80,15 +80,17 @@ static bool lite_html_search_filters(YoutubeLiteHtml *html, const char *url, con
     static const char *const durations[] = {"Any duration", "Under 3 minutes", "3-20 minutes", "Over 20 minutes"};
     static const char *const sorts[] = {"Relevance", "Popularity"};
     YoutubeLiteFilters f = lite_search_filters(url);
-    bool ok = lite_html_ui_markup(html,
-        "<details id=yt-filter-panel class=search-filters><summary>{{Filters}}");
+    bool ok = lite_html_text(html, "<details id=yt-filter-panel class=\"search-filters")
+        && (!(f.date || f.duration || f.sort) || lite_html_text(html, " filtered"))
+        && lite_html_ui_markup(html, "\"><summary aria-label=\"{{Filters}}");
     const char *active[] = {f.date ? dates[f.date] : NULL,
         f.duration ? durations[f.duration] : NULL, f.sort ? sorts[f.sort] : NULL};
     for (unsigned at = 0; ok && at < 3; at++)
         if (active[at]) ok = lite_html_text(html, " &middot; ")
             && lite_html_escape(html, tilefinch_ui_logical_text(active[at]));
     ok = ok && lite_html_ui_markup(html,
-        "</summary>"
+        "\"><i style='top:10px'><b style='left:3px'></b></i>"
+        "<i style='top:18px'><b style='left:10px'></b></i></summary>"
         "<form action='https://www.youtube.com/results' method=get>"
         "<input type=hidden name=search_query value=\"")
         && lite_html_escape(html, query) && lite_html_text(html, "\"><div class=filter-fields>")

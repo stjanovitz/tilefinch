@@ -145,5 +145,10 @@ bool images_retarget_pin_full(ImageResources *images, size_t index,
    surface again (changing the table's pixels and decoded-byte stats) rather
    than only mark it pinned. */
 bool images_retarget_pin_full_restores(ImageResources *images, size_t index);
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+/* Detached sources only. Keep the validated bytes and intrinsic size. */
+void images_preload_trim(ImageResources *images, size_t target,
+                         size_t protect, BrowserSession *session);
+#endif
 
 #endif

@@ -112,6 +112,29 @@ static bool run_webgl_budget_refusal_ownership(void)
     ImageResources images = {.budget = &budget};
     size_t baseline = budget.current;
     unsigned char *pixels = NULL;
+    {
+        lxb_dom_node_t layers[17] = {0};
+        for (unsigned i = 0; i < 17; i++) {
+            CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
+                &layers[i], 8, 8, &pixels, 4194304, 8388608)
+                == (i < 16 ? IMAGE_CANVAS_COMMIT_CREATED : IMAGE_CANVAS_COMMIT_REFUSED));
+        }
+        /* Retained paint commands borrow entry addresses. Reclaiming a
+           detached backing layer must never shift the visible surfaces. */
+        const ImageResource *visible = &images.items[1];
+        for (unsigned i = 0; i < 256; i++) {
+            CHECK(images_release_canvas(&images, &budget, &layers[0]));
+            CHECK(visible->node == &layers[1]);
+            CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
+                &layers[0], 8, 8, &pixels, 4194304, 8388608) == IMAGE_CANVAS_COMMIT_CREATED);
+            CHECK(images.count == 16 && visible->node == &layers[1]);
+        }
+        for (unsigned i = 0; i < 16; i++)
+            CHECK(images_release_canvas(&images, &budget, &layers[i]));
+        CHECK(images.count == 0);
+        images_destroy(&images);
+        CHECK(budget.current == baseline);
+    }
     budget_inject_failure_after(&budget, 0);
     CHECK(images_prepare_canvas_surface(
               &images, &budget, canvas, 8, 8, &pixels)
@@ -2259,7 +2282,22 @@ static const char canvas_integer_blit_script[] =
     "if(a!==1||b!==1)fails.push('return:'+a+':'+b);"
     "const diff=fast.findIndex((v,i)=>v!==ref[i]);"
     "if(diff!==-1)fails.push('pixel:'+op+':'+one+':'+diff);"
-    "}globalThis.pocSummary=fails.length?'INTEGER-BLIT-FAIL:'+fails.join(',')"
+    "}"
+    /* Keep the same sample centres but move a pixel of translation into
+       the transform to force the reference path. Include a hole, two
+       intersecting clips, fractional edge crossings and transparent RGB. */
+    "for(const [w,h,path] of [[256,256,[]],[379,183,[]],"
+    "[215,337,[2,1,18,0,0,251,0,251,250,0,250,NaN,NaN,"
+    "20,20,90,20,90,80,20,80,0,8,0,0,255,255,0,255,255,0]],"
+    "...[4,19].map(n=>[407,216,[4,...Array(4).fill([0,2*(5+n),1,1,200,2,"
+    "223,59,225,230,154,237,...Array(n).fill([10,220]).flat()]).flat()]])]){"
+    "const a=seed.slice(),b=seed.slice();"
+    "for(const [dst,t] of [[a,0],[b,1]]){"
+    "if(__tilefinchCanvasRasterImage(dst,W,H,source,W,H,0,0,W,H,"
+    "-7-t,3,w,h,true,1,1,f64([1,0,0,1,t,0]),f64([1,0,241,206]),"
+    "f64(path))!==(path.length>100?2:1))fails.push('smooth return');}"
+    "if(a.some((v,i)=>v!==b[i]))fails.push('smooth:'+w);}"
+    "globalThis.pocSummary=fails.length?'INTEGER-BLIT-FAIL:'+fails.join(',')"
     ":'INTEGER-BLIT-PASS';})()";
 
 static bool run_canvas_integer_blit(void)
@@ -2271,8 +2309,8 @@ static bool run_canvas_integer_blit(void)
     ScriptCanvasImageMetrics m = script_runtime_canvas_image_metrics();
     script_runtime_canvas_image_measure(false, false);
     CHECK(ok);
-    CHECK(m.integer_commands == 10u && m.integer_pixels > 400000u
-          && m.commands == 20u && m.batches == 10u && m.singles == 10u);
+    CHECK(m.integer_commands == 15u && m.integer_pixels > 400000u
+          && m.commands == 30u && m.batches == 10u && m.singles == 20u);
     return true;
 }
 

@@ -1,6 +1,5 @@
 #include "tilefinch/game_audio.h"
 #include "tilefinch/platform.h"
-#include "tilefinch/psp_fpu.h"
 #include "tilefinch_test_faults.h"
 
 #include <math.h>
@@ -9,6 +8,7 @@
 #include <string.h>
 
 #if defined(PSP)
+#include "tilefinch/psp_fpu.h"
 #include "tilefinch/psp_threads.h"
 #include <pspaudio.h>
 #include <pspkernel.h>

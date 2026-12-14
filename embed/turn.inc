@@ -49,7 +49,7 @@ unsigned tilefinch_view_work(const TilefinchView *v, unsigned mask)
     /* A local traversal can already be committed when begin_load returns.
        The host still needs one pump to observe and settle its result. */
     if ((mask & TILEFINCH_WORK_LOADING) &&
-        (v->split_load || browser_engine_navigation_pending(v->engine)))
+        (v->load.split_load || browser_engine_navigation_pending(v->engine)))
         flags |= TILEFINCH_WORK_LOADING;
     if ((mask & TILEFINCH_WORK_PAINT) && browser_engine_page_paint_pending(v->engine))
         flags |= TILEFINCH_WORK_PAINT;
@@ -114,15 +114,15 @@ bool tilefinch_view_navigation_progress(const TilefinchView *v, TilefinchLoadPro
    transitions. Never settle an SDK departure twice on a late stop. */
 static TilefinchNavigation finish_slice(TilefinchView *v, TilefinchNavigation status)
 {
-    if (v->navigation == TILEFINCH_NAV_LOADING && status != TILEFINCH_NAV_LOADING
+    if (v->load.status == TILEFINCH_NAV_LOADING && status != TILEFINCH_NAV_LOADING
         && status != TILEFINCH_NAV_IDLE) {
-        if (v->split_load) {
-            v->split_load = false;
-            v->navigation = status;
+        if (v->load.split_load) {
+            v->load.split_load = false;
+            v->load.status = status;
             record_load_result(v, status, browser_view_outcome(v->engine, status));
             return status;
         }
-        if (status == TILEFINCH_NAV_SUCCEEDED && !v->tab.pending)
+        if (status == TILEFINCH_NAV_SUCCEEDED && !v->tabs.transition.pending)
             (void)browser_engine_schedule_page_paint(v->engine, true, true);
         set_job_status(v, status);
     }
@@ -201,7 +201,7 @@ bool tilefinch_view_retry_address(const TilefinchView *v, char *url, size_t capa
 {
     if (!url || !capacity) return false;
     *url = 0;
-    if (!active(v) || v->tab.pending || !browser_engine_navigation_pending(v->engine)) return false;
+    if (!active(v) || v->tabs.transition.pending || !browser_engine_navigation_pending(v->engine)) return false;
     const char *target = browser_turn_retry_target(v->engine);
     if (!target || !*target || strlen(target) >= capacity) return false;
     strcpy(url, target);
@@ -252,8 +252,8 @@ static TilefinchPaint paint_result(TilefinchView *v, BrowserRenderJobStatus stat
     if (out) {
         size_t count = 0;
         const uint16_t *pixels = browser_engine_framebuffer(v->engine, &count);
-        if (!pixels || count != (size_t)v->width * v->height) return TILEFINCH_PAINT_FAILED;
-        *out = (TilefinchFrame){pixels, v->width, v->height, (size_t)v->width};
+        if (!pixels || count != (size_t)v->display.width * v->display.height) return TILEFINCH_PAINT_FAILED;
+        *out = (TilefinchFrame){pixels, v->display.width, v->display.height, (size_t)v->display.width};
     }
     return TILEFINCH_PAINT_READY;
 }
@@ -268,7 +268,8 @@ TilefinchPaint tilefinch_view_paint(TilefinchView *v, const TilefinchPaintSlice 
     TilefinchPaintSlice s = slice ? *slice : (TilefinchPaintSlice){
         limits->paint_us, limits->paint_us, limits->paint_tiles, limits->paint_tiles};
     if (!s.time_us || s.time_us > limits->paint_us || !s.tiles || s.tiles > limits->paint_tiles
-        || !s.canvas_time_us || s.canvas_time_us > 12000 || !s.canvas_tiles || s.canvas_tiles > 48)
+        || !s.canvas_time_us || s.canvas_time_us > TILEFINCH_MAX_CANVAS_US
+        || !s.canvas_tiles || s.canvas_tiles > TILEFINCH_MAX_CANVAS_TILES)
         return TILEFINCH_PAINT_FAILED;
     return paint_result(v, browser_turn_paint(v->engine, (BrowserPaintSlice){
         s.time_us, s.canvas_time_us, s.tiles, s.canvas_tiles}, cancel), out);

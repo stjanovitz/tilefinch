@@ -4,7 +4,7 @@ TilefinchPreviewAction tilefinch_view_activate_preview(TilefinchView *v, bool po
                                                      int x, int y, TilefinchAction *action)
 {
     if (!active(v) || !action || draft_waiting(v) ||
-        (point && (x < 0 || x >= v->width || y < 0 || y >= v->height)))
+        (point && (x < 0 || x >= v->display.width || y < 0 || y >= v->display.height)))
         return TILEFINCH_PREVIEW_NONE;
     return browser_engine_provisional_activate(v->engine, point, x, y, action);
 }
@@ -27,7 +27,7 @@ bool tilefinch_view_activate_action(TilefinchView *v, TilefinchAction *action)
 
 TilefinchDeferredKind tilefinch_view_take_deferred(TilefinchView *v, TilefinchDeferred *next)
 {
-    if (!active(v) || !next || draft_waiting(v) || v->tab.pending ||
+    if (!active(v) || !next || draft_waiting(v) || v->tabs.transition.pending ||
         browser_engine_navigation_pending(v->engine)) return TILEFINCH_DEFERRED_NONE;
     return browser_engine_take_deferred_navigation(v->engine, next);
 }
@@ -36,7 +36,7 @@ bool tilefinch_view_run_action(TilefinchView *v, const TilefinchAction *action)
 {
     if (!active(v) || !action || draft_waiting(v)) return false;
     if (!tilefinch_action_info(action).navigates)
-        return browser_engine_execute_action(v->engine, action, v->document_limit, v->timeout_ms);
+        return browser_engine_execute_action(v->engine, action, v->load.document_limit, v->load.timeout_ms);
     return begin_host_load(v, (BrowserTurnRequest){.action = action,
-        .maximum_bytes = v->document_limit, .timeout_ms = v->timeout_ms}) == TILEFINCH_NAV_LOADING;
+        .maximum_bytes = v->load.document_limit, .timeout_ms = v->load.timeout_ms}) == TILEFINCH_NAV_LOADING;
 }

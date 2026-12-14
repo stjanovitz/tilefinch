@@ -1665,6 +1665,10 @@ static bool navigation_refresh_frame_presentation(
         frame->runtime, &frame->presentation->stylesheet);
     script_runtime_set_layout(
         frame->runtime, &frame->presentation->layout, height);
+    /* A resized child needs the same deferred notification as the main
+       viewport. Never announce the initial snapshot or a refused resize. */
+    if (retired && (retired->width != width || retired->height != height))
+        script_runtime_notify_viewport_changed(frame->runtime);
     (void) script_runtime_consume_relayout(frame->runtime);
     if (retired != NULL) {
         layout_destroy(&retired->layout);

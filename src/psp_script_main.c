@@ -1871,7 +1871,8 @@ static TILEFINCH_OUT_OF_LINE TilefinchPaint psp_render_page_job(
 {
     return tilefinch_view_paint(view, &(TilefinchPaintSlice){
         .time_us = PSP_RENDER_JOB_BUDGET_US, .tiles = PSP_RENDER_JOB_MAXIMUM_TILES,
-        .canvas_time_us = 12000, .canvas_tiles = 48}, cancellation, NULL);
+        .canvas_time_us = TILEFINCH_MAX_CANVAS_US,
+        .canvas_tiles = TILEFINCH_MAX_CANVAS_TILES}, cancellation, NULL);
 }
 
 /* A page/cursor frame publishes at the next vblank, so another
@@ -4461,15 +4462,14 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_finish_navigation(
                     ? "PAGE READY - 999+ BLOCKED"
                     : "PAGE READY - %zu BLOCKED",
                 page_blocked);
+        } else if (completion.restored && site_adapter_quiet_ready(reader_entry_url)) {
+            ready_status[0] = '\0';
         } else {
-            snprintf(
-                ready_status, sizeof(ready_status), "%s",
-                completion.restored
-                    ? "PAGE READY"
-                    : "PAGE READY - TAB STATE LIMITED");
+            snprintf(ready_status, sizeof(ready_status), "%s",
+                completion.restored ? "PAGE READY" : "PAGE READY - TAB STATE LIMITED");
         }
         psp_ui_show_commit_status(
-            &process->presentation.ui, ready_status, 120,
+            &process->presentation.ui, ready_status[0] ? ready_status : NULL, 120,
             bot_walled ? bot_wall.site : NULL, 480, commit_notice);
     } else {
         TilefinchTabCompletion completion = tilefinch_view_finish_tabs(
@@ -6456,7 +6456,7 @@ report:
             psp_boot_queue_set_ready(&boot_queue, true);
             psp_home_sync_ui(&process.presentation.ui, &process.presentation.home_surface, browser.profile, browser.view, true);
             psp_ui_show_home(&process.presentation.ui);
-        } else {
+        } else if (initial_error_page || !site_adapter_quiet_ready(process.presentation.ui.url)) {
             psp_ui_show_status(
                 &process.presentation.ui,
                 initial_error_page

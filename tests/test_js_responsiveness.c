@@ -5326,7 +5326,8 @@ static int test_host_state_timers_and_scroll(bool sampled_clock)
         .cooperate = timed_cooperate_poll
     };
     tilefinch_platform_set_services(&services);
-    script_runtime_configure_wall_clock_timers(sampled_clock);
+    script_runtime_configure_timer_clock(sampled_clock
+        ? SCRIPT_TIMERS_WALL : SCRIPT_TIMERS_ELAPSED);
     PocDocument document;
     ScriptResult result = {0};
     ScriptRuntime *runtime = host_state_runtime(&budget, &document, &result);
@@ -5405,7 +5406,7 @@ static int test_host_state_timers_and_scroll(bool sampled_clock)
 
     script_runtime_destroy(runtime);
     document_destroy(&document);
-    script_runtime_configure_wall_clock_timers(false);
+    script_runtime_configure_timer_clock(SCRIPT_TIMERS_ELAPSED);
     tilefinch_platform_set_services(NULL);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return 0;
@@ -8101,11 +8102,11 @@ typedef struct {
     ScriptRuntime *runtime;
 } PreloadPage;
 
-static int preload_page_open_with_image_limit(PreloadPage *page,
-                                             size_t detached_image_bytes)
+static int preload_page_open_with_limits(PreloadPage *page, size_t memory,
+                                         size_t detached_image_bytes)
 {
     memset(page, 0, sizeof(*page));
-    budget_init(&page->budget, 16u * MIB);
+    budget_init(&page->budget, memory);
     CHECK(budget_install_lexbor(&page->budget));
     static const char html[] = "<!doctype html><body>Images</body>";
     CHECK(document_parse(&page->document, &page->budget, html,
@@ -8121,6 +8122,12 @@ static int preload_page_open_with_image_limit(PreloadPage *page,
     CHECK(page->runtime != NULL);
     script_runtime_set_stylesheet(page->runtime, &page->sheet);
     return 0;
+}
+
+static int preload_page_open_with_image_limit(PreloadPage *page,
+                                             size_t detached_image_bytes)
+{
+    return preload_page_open_with_limits(page, 16u * MIB, detached_image_bytes);
 }
 
 static int preload_page_open(PreloadPage *page)
@@ -8277,6 +8284,46 @@ static int test_detached_image_source_limit(void)
         CHECK(preload_page_close(&page) == 0);
         CHECK(drawn);
     }
+    return 0;
+}
+
+/* Large views can retain more detached wrappers than fit in the display
+   list. Walk a working set larger than the decoded allowance in both
+   directions, checking pixels rather than just completion events. */
+static int test_detached_image_working_set(void)
+{
+    PreloadPage page;
+    CHECK(preload_page_open_with_limits(&page, 128u * MIB, 16u * MIB) == 0);
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.tiles=[];globalThis.done=0;globalThis.errors=0;"
+        "for(let i=0;i<220;i++){const im=new Image();tiles.push(im);"
+        "im.onload=()=>done++;im.onerror=()=>{errors++;done++};"
+        "im.src=i<20?'" PRELOAD_TEST_TILE "'+'AAAA'.repeat(i):'"
+        PRELOAD_TEST_SVG(1, 1) "'}pocSummary='queued'", "queued", &page.result));
+    CHECK(preload_page_await(&page, 1024, "pocSummary=String(done)", "220"));
+    CHECK(handle_table_eval(page.runtime, "pocSummary=String(errors)", "0", &page.result));
+    ImageResources *images = js_rt_image_preload_resources(&page.runtime->bridge);
+    CHECK(images && images->count == 220 && images->stats.decoded_bytes <= 16u * MIB);
+    /* The first image is cold. An alias should still complete, and its
+       bytes must survive the original losing its source. */
+    CHECK(!images->items[0].pixels && images->items[0].encoded);
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.alias=new Image();alias.src=tiles[0].src;pocSummary='queued'",
+        "queued", &page.result));
+    CHECK(preload_page_await(&page, 64,
+        "pocSummary=alias.complete+':'+alias.naturalWidth", "true:512"));
+    CHECK(handle_table_eval(page.runtime,
+        "tiles[0].removeAttribute('src');tiles[0]=alias;"
+        "const c=document.createElement('canvas');c.width=2;c.height=1;"
+        "const g=c.getContext('2d');globalThis.drawn=0;"
+        "for(let i=0;i<40;i++){const im=tiles[i<20?i:39-i];"
+        "g.clearRect(0,0,2,1);g.drawImage(im,400,400,1,1,0,0,1,1);"
+        "g.drawImage(im,400,100,1,1,1,0,1,1);"
+        "if(im.complete&&im.naturalWidth===512&&"
+        "Array.from(g.getImageData(0,0,2,1).data).join(',')==='255,0,0,255,0,0,255,255')drawn++}"
+        "pocSummary=String(drawn)", "40", &page.result));
+    CHECK(images->stats.decoded_bytes <= 16u * MIB && images->retarget.drops > 0);
+    CHECK(preload_page_close(&page) == 0);
     return 0;
 }
 
@@ -8459,10 +8506,10 @@ typedef struct {
     ScriptRuntime *runtime;
 } PreloadReplayPage;
 
-static int preload_replay_open(PreloadReplayPage *page)
+static int preload_replay_open_budget(PreloadReplayPage *page, size_t memory)
 {
     memset(page, 0, sizeof(*page));
-    budget_init(&page->budget, 16u * MIB);
+    budget_init(&page->budget, memory);
     CHECK(budget_install_lexbor(&page->budget));
     char trace_error[256] = {0};
     CHECK(fetch_trace_replay_begin(
@@ -8478,6 +8525,11 @@ static int preload_replay_open(PreloadReplayPage *page)
     CHECK(page->runtime != NULL);
     script_runtime_set_stylesheet(page->runtime, &page->sheet);
     return 0;
+}
+
+static int preload_replay_open(PreloadReplayPage *page)
+{
+    return preload_replay_open_budget(page, 16u * MIB);
 }
 
 static int preload_replay_close(PreloadReplayPage *page)
@@ -8518,6 +8570,61 @@ static int test_detached_image_preload_drawn_while_loading(void)
     if (!ok || requests != 1u)
         fprintf(stderr, "drawn preload: requests=%zu\n", requests);
     CHECK(ok && requests == 1u);
+    CHECK(preload_replay_close(&page) == 0);
+    return 0;
+}
+
+static int test_detached_image_overlap(void)
+{
+    for (int replace = 0; replace <= 2; replace++) {
+        PreloadReplayPage page;
+        CHECK(preload_replay_open_budget(&page, 128u * MIB) == 0);
+        page.runtime->maximum_detached_image_bytes = 16u * MIB;
+        CHECK(handle_table_eval(page.runtime,
+            "globalThis.events=[];globalThis.a=new Image();globalThis.b=new Image();"
+            "a.onload=()=>events.push('a');b.onload=()=>events.push('b');"
+            "a.onerror=b.onerror=()=>events.push('error');"
+            "a.src='/a.svg';b.src='/b.svg';pocSummary='queued'", "queued", &page.result));
+        CHECK(script_runtime_advance(page.runtime, 16u, 4u, &page.result));
+        CHECK(preload_replay_requests() == 2);
+        if (replace)
+            CHECK(handle_table_eval(page.runtime, replace == 1
+                ? "a.removeAttribute('src');pocSummary='cleared'"
+                : "b.removeAttribute('src');pocSummary='cleared'", "cleared", &page.result));
+        for (size_t i = 0; i < 32; i++)
+            CHECK(script_runtime_advance(page.runtime, 16u, 4u, &page.result));
+        CHECK(handle_table_eval(page.runtime, "pocSummary=events.join()",
+            replace == 1 ? "b" : replace == 2 ? "a" : "a,b", &page.result));
+        CHECK(preload_replay_close(&page) == 0);
+    }
+    return 0;
+}
+
+static int test_detached_image_failed_batch(void)
+{
+    PreloadReplayPage page;
+    CHECK(preload_replay_open(&page) == 0);
+    /* A missing response in a strict replay is a fetch failure. Hold the
+       broken wrappers alive while a different, valid request loads. */
+    CHECK(handle_table_eval(page.runtime,
+        "globalThis.errors=0;globalThis.ok=0;globalThis.keep=[];"
+        "for(let i=0;i<140;i++){let img=new Image();keep.push(img);"
+        "img.onerror=()=>{if(img.complete&&!img.naturalWidth)errors++};"
+        "img.src='/missing.svg'}"
+        "globalThis.good=new Image();good.onload=()=>ok++;good.src='/a.svg';"
+        "pocSummary='QUEUED'", "QUEUED", &page.result));
+    for (size_t i = 0; i < 512; i++)
+        CHECK(script_runtime_advance(page.runtime, 16u, 4u, &page.result));
+    FetchTraceReplayStats stats = {0};
+    CHECK(fetch_trace_replay_stats(&stats));
+    CHECK(stats.unmatched_request_count == 1 && stats.matched_request_count == 1);
+    CHECK(handle_table_eval(page.runtime,
+        "pocSummary=errors+','+ok;keep[0].src='/missing.svg';keep[1].src='/b.svg';"
+        "keep[1].onload=()=>ok++", "140,1", &page.result));
+    for (size_t i = 0; i < 32; i++)
+        CHECK(script_runtime_advance(page.runtime, 16u, 4u, &page.result));
+    CHECK(fetch_trace_replay_stats(&stats) && stats.unmatched_request_count == 2);
+    CHECK(handle_table_eval(page.runtime, "pocSummary=errors+','+ok", "141,2", &page.result));
     CHECK(preload_replay_close(&page) == 0);
     return 0;
 }
@@ -11024,6 +11131,7 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--static-shell-fallback-only") == 0)
         return test_static_shell_fallback_keeps_wrapped_children();
     if (argc == 2 && strcmp(argv[1], "--image-preloads-only") == 0) {
+        CHECK(test_detached_image_working_set() == 0);
         int crop = test_detached_image_source_limit();
         int alias = test_detached_inline_alias_at_quota();
         CHECK(crop == 0 && alias == 0);
@@ -11031,6 +11139,8 @@ int main(int argc, char **argv)
         CHECK(test_detached_image_crop() == 0);
         CHECK(test_detached_image_preloads() == 0);
         CHECK(test_detached_image_preload_drawn_while_loading() == 0);
+        CHECK(test_detached_image_failed_batch() == 0);
+        CHECK(test_detached_image_overlap() == 0);
         CHECK(test_detached_image_preload_unrelated_clear() == 0);
         CHECK(test_detached_image_preload_busy_decoder() == 0);
         CHECK(test_detached_image_preloads_settle_past_lane() == 0);
@@ -11042,10 +11152,13 @@ int main(int argc, char **argv)
     }
     CHECK(test_invalid_inline_image_error() == 0);
     CHECK(test_detached_image_crop() == 0);
+    CHECK(test_detached_image_working_set() == 0);
     CHECK(test_detached_image_source_limit() == 0);
     CHECK(test_detached_inline_alias_at_quota() == 0);
     CHECK(test_detached_image_preloads() == 0);
     CHECK(test_detached_image_preload_drawn_while_loading() == 0);
+    CHECK(test_detached_image_failed_batch() == 0);
+    CHECK(test_detached_image_overlap() == 0);
     CHECK(test_detached_image_preload_unrelated_clear() == 0);
     CHECK(test_detached_image_preload_busy_decoder() == 0);
     CHECK(test_detached_image_preloads_settle_past_lane() == 0);
@@ -13573,8 +13686,9 @@ int main(int argc, char **argv)
     static const char canvas_save_overflow_probe[] =
         "(()=>{const canvas=document.createElement('canvas'),"
         "context=canvas.getContext('2d');context.fillStyle='red';"
-        "for(let i=0;i<17;i++)context.save();context.fillStyle='blue';"
-        "context.restore();const paired=context.fillStyle==='#0000ff';"
+        "for(let i=0;i<16;i++)context.save();context.fillStyle='lime';"
+        "context.save();context.fillStyle='blue';"
+        "context.restore();const paired=context.fillStyle==='#00ff00';"
         "for(let i=0;i<16;i++)context.restore();const restored="
         "context.fillStyle==='#ff0000';globalThis.pocSummary=paired&&restored"
         "?'CANVAS-SAVE-OVERFLOW-OK':'CANVAS-SAVE-OVERFLOW-FAILED';})()";

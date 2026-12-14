@@ -1126,6 +1126,12 @@ struct NavigationSession {
     int device_viewport_height;
     Canvas2DLimits canvas_2d;
     size_t maximum_detached_image_bytes;
+#ifdef TILEFINCH_MULTITOUCH
+    bool multitouch;
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    bool offer_new_windows;
+#endif
     /* Optional declared layout viewport (the fidelity oracle's emulated
        CSS viewport).  When nonzero it overrides the document's
        meta-derived resolution; the device frame keeps its size. */

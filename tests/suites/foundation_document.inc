@@ -4021,7 +4021,7 @@
     size_t registration_clock_baseline = budget.current;
     ScriptResult registration_clock_result;
     script_runtime_configure_deterministic_replay(false, 0);
-    script_runtime_configure_wall_clock_timers(true);
+    script_runtime_configure_timer_clock(SCRIPT_TIMERS_WALL);
     /* Wall-clock timers sample the platform monotonic clock. With the real
        clock a loaded host could stall 20 ms between the registering turn
        and the next advance, and the timer then fires for the right reason
@@ -4082,7 +4082,28 @@
     script_runtime_destroy(registration_clock_runtime);
     tilefinch_platform_set_services(NULL);
     CHECK(budget.current == registration_clock_baseline);
-    script_runtime_configure_wall_clock_timers(false);
+    script_runtime_configure_timer_clock(SCRIPT_TIMERS_ELAPSED);
+    puts("test: live frame timestamps share the performance clock despite capped ticks");
+    tilefinch_platform_set_services(&registration_clock_services);
+    registration_clock_runtime = script_runtime_create_configured(
+        &deterministic_tick_document, &budget, 4u * MIB, 1000,
+        "https://frame-clock.test/", &deterministic_tick_options,
+        &registration_clock_result);
+    registration_clock.now_ns += UINT64_C(3000000000);
+    CHECK(registration_clock_runtime != NULL
+          && script_runtime_evaluate_diagnostic(
+              registration_clock_runtime,
+              "const start=performance.now();let first;"
+              "requestAnimationFrame(t=>{first=t;performance.now()});"
+              "requestAnimationFrame(t=>{globalThis.pocSummary="
+              "t===first&&t>=start&&t<=performance.now()?'aligned':'drift'});",
+              "<frame-clock>", &registration_clock_result)
+          && script_runtime_advance(
+              registration_clock_runtime, 20, 8, &registration_clock_result)
+          && strcmp(registration_clock_result.summary, "aligned") == 0);
+    script_runtime_destroy(registration_clock_runtime);
+    tilefinch_platform_set_services(NULL);
+    CHECK(budget.current == registration_clock_baseline);
     script_runtime_configure_deterministic_replay(true, 42);
 
     puts("test: motion-free class changes reuse a negative inline hint");

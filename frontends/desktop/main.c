@@ -50,7 +50,7 @@ typedef struct {
     SDL_Renderer *renderer;
     SDL_Texture *texture, *toolbar, *popup;
     SDL_PixelFormat format;
-    bool running, display_dirty, shown, loading, address_edit, finding;
+    bool running, quit_requested, display_dirty, shown, loading, address_edit, finding;
     char find_status[80];
     char address[TILEFINCH_URL_CAPACITY];
     char current[TILEFINCH_URL_CAPACITY];
@@ -59,6 +59,7 @@ typedef struct {
     int pan;
     int toolbar_pressed;
     bool address_drag, composing, downloads, restoring, smoke_test;
+    SDL_TouchID screen;
     const char *session;
     const char *local_fixture;
     const char *notice;
@@ -160,12 +161,11 @@ static void open_url(Desktop *app, const char *url)
     nav_started(app, tilefinch_view_navigate(app->view, url));
 }
 
-static bool show_home(Desktop *app, const bool *forward)
+static bool show_home(Desktop *app)
 {
-    bool ok = forward != NULL
-        ? tilefinch_view_history_html(app->view, *forward, home_url, home_html,
-                                      sizeof(home_html) - 1u)
-        : tilefinch_view_load_html(app->view, home_url, home_html, sizeof(home_html) - 1u);
+    /* An explicit Home command replaces the page (and its open picker).
+       Ordinary URL navigation deliberately waits for a pending answer. */
+    bool ok = tilefinch_view_load_html(app->view, home_url, home_html, sizeof(home_html) - 1u);
     if (ok) {
         app->notice = NULL;
         sync_page(app);
@@ -183,32 +183,22 @@ static void submit_address(Desktop *app, const char *text, bool interactive)
     }
     leave_address(app);
     if (strcmp(url, home_url) == 0) {
-        if (!app->loading && strcmp(app->current, home_url) != 0 && !show_home(app, false)) {
+        if (!app->loading && strcmp(app->current, home_url) != 0 && !show_home(app)) {
             app->notice = "Could not show Home";
             app->display_dirty = true;
         }
     } else open_url(app, url);
 }
 
-static bool fixture(Desktop *app, const char *path, const bool *forward);
-
 static void history(Desktop *app, bool forward)
 {
-    char url[TILEFINCH_URL_CAPACITY];
     if (!app->loading && !forward && tilefinch_view_jump_back(app->view)) {
         leave_address(app);
         return;
     }
-    if (app->loading || !tilefinch_view_history_target(
-        app->view, forward, url, sizeof(url))) return;
+    if (app->loading || !tilefinch_view_history_target(app->view, forward, NULL, 0)) return;
     leave_address(app);
-    bool home = strcmp(url, home_url) == 0;
-    if (home || (app->local_fixture && strcmp(url, local_url) == 0)) {
-        if (!(home ? show_home(app, &forward) : fixture(app, app->local_fixture, &forward))) {
-            app->notice = "Could not reopen local page";
-        } else app->notice = NULL;
-        sync_page(app);
-    } else nav_started(app, tilefinch_view_history(app->view, forward));
+    nav_started(app, tilefinch_view_history(app->view, forward));
 }
 
 static size_t address_left(const Desktop *app, size_t pos)
@@ -362,9 +352,6 @@ static void key(Desktop *app, const SDL_KeyboardEvent *event)
         app->display_dirty = true;
     } else if (code == SDLK_F5 && !app->loading) {
         if (tilefinch_view_can_retry(app->view)) nav_started(app, tilefinch_view_retry(app->view));
-        else if (strcmp(app->current, home_url) == 0) (void)show_home(app, NULL);
-        else if (app->local_fixture && strcmp(app->current, local_url) == 0)
-            (void)fixture(app, app->local_fixture, NULL);
         else nav_started(app, tilefinch_view_reload(app->view));
     } else if (app->address_edit) {
         address_key(app, code, command, (event->mod & SDL_KMOD_SHIFT) != 0);
@@ -485,8 +472,7 @@ static void toolbar_pointer(Desktop *app, int tool, float x, bool down, bool mov
 
 static void cancel_pointer(Desktop *app)
 {
-    if (!tilefinch_view_touch(app->view, TILEFINCH_POINTER_CANCEL, 0, 0))
-        (void)tilefinch_view_pointer(app->view, TILEFINCH_POINTER_CANCEL, 0, 0);
+    tilefinch_view_cancel_input(app->view);
 }
 
 static void pointer(Desktop *app, SDL_Event *event)
@@ -496,6 +482,11 @@ static void pointer(Desktop *app, SDL_Event *event)
     bool down = event->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
     float x = move ? event->motion.x : event->button.x;
     float y = move ? event->motion.y : event->button.y;
+    /* SDL's compatibility mouse still operates the native toolbar and
+       menus. Never replay a screen contact as a second page action. */
+    bool from_touch = (move ? event->motion.which : event->button.which) == SDL_TOUCH_MOUSEID;
+    if (from_touch && app->screen && !app->menu.count &&
+        app->toolbar_pressed == TOOL_NONE && (!down || tool_at(x,y) == TOOL_NONE)) return;
     if (!move && event->button.button != SDL_BUTTON_LEFT) {
         if (down && event->button.button == SDL_BUTTON_RIGHT) {
             cancel_pointer(app);
@@ -527,7 +518,7 @@ static void pointer(Desktop *app, SDL_Event *event)
     }
     TilefinchPointer phase = move ? TILEFINCH_POINTER_MOVE
         : down ? TILEFINCH_POINTER_DOWN : TILEFINCH_POINTER_UP;
-    if ((move ? event->motion.which : event->button.which) == SDL_TOUCH_MOUSEID)
+    if (from_touch)
         (void)tilefinch_view_touch(app->view, phase, (int)x, (int)y - BAR);
     else (void)tilefinch_view_pointer(app->view, phase, (int)x, (int)y - BAR);
     update_input(app);
@@ -536,7 +527,7 @@ static void pointer(Desktop *app, SDL_Event *event)
 static void handle_event(Desktop *app, SDL_Event *event)
 {
 #ifdef DESKTOP_MEDIA
-    if (app->player.decoder && event->type >= SDL_EVENT_KEY_DOWN &&
+    if (app->player.decoder && !app->player.inline_audio && event->type >= SDL_EVENT_KEY_DOWN &&
         event->type <= SDL_EVENT_MOUSE_WHEEL) {
         if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) media_key(app, event->key.key);
         return;
@@ -544,7 +535,7 @@ static void handle_event(Desktop *app, SDL_Event *event)
 #endif
     switch (event->type) {
     case SDL_EVENT_QUIT:
-    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: app->running = false; break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: app->quit_requested = true; break;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: app->display_dirty = true; break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -579,6 +570,32 @@ static void handle_event(Desktop *app, SDL_Event *event)
         if (!(wheel >= -30)) wheel = -30;
         if (wheel > 30) wheel = 30;
         (void) tilefinch_view_scroll(app->view, (int) (-wheel * 80));
+        break;
+    }
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED: {
+        if (!app->screen || event->tfinger.touchID != app->screen) break;
+#ifdef DESKTOP_MEDIA
+        if (app->player.decoder && !app->player.inline_audio) break;
+#endif
+        TilefinchPointer phase = event->type == SDL_EVENT_FINGER_DOWN ? TILEFINCH_POINTER_DOWN :
+            event->type == SDL_EVENT_FINGER_MOTION ? TILEFINCH_POINTER_MOVE :
+            event->type == SDL_EVENT_FINGER_UP ? TILEFINCH_POINTER_UP : TILEFINCH_POINTER_CANCEL;
+        if (phase == TILEFINCH_POINTER_DOWN && (app->menu.count ||
+            app->toolbar_pressed != TOOL_NONE)) break;
+        if (!SDL_ConvertEventToRenderCoordinates(app->renderer, event)) {
+            tilefinch_view_cancel_contacts(app->view);
+            break;
+        }
+        int x = SDL_floorf(event->tfinger.x), y = SDL_floorf(event->tfinger.y) - BAR;
+        if (phase == TILEFINCH_POINTER_DOWN) {
+            if (x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT) break;
+            if (app->address_edit) leave_address(app);
+        }
+        (void)tilefinch_view_contact(app->view, event->tfinger.fingerID, phase, x, y);
+        update_input(app);
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
@@ -673,7 +690,7 @@ static bool paint_toolbar(Desktop *app)
 static bool paint(Desktop *app, bool verify_green)
 {
 #ifdef DESKTOP_MEDIA
-    if (app->player.decoder) {
+    if (app->player.decoder && !app->player.inline_audio) {
         if (!player_paint(&app->player, app->renderer, WIDTH, HEIGHT + BAR)) return false;
         if (app->smoke_test && !app->smoke_phase && app->player.frames >= 2) {
             SDL_Surface *out = SDL_RenderReadPixels(app->renderer, NULL);
@@ -754,6 +771,9 @@ static bool service(Desktop *app, unsigned dt)
     TilefinchEvent event;
     for (unsigned i = 0; i < 4 && tilefinch_view_poll_event(app->view, &event); ++i) {
         switch (event.kind) {
+        case TILEFINCH_EVENT_NEW_WINDOW:
+            /* This single-window shell does not opt in to new windows. */
+            continue;
         case TILEFINCH_EVENT_LINK:
             nav_started(app, tilefinch_view_answer_link(app->view, event.request_id, true));
             continue;
@@ -765,6 +785,12 @@ static bool service(Desktop *app, unsigned dt)
         case TILEFINCH_EVENT_REFRESH_OFFERED: app->notice = "Page update available - F5 to reload"; break;
         case TILEFINCH_EVENT_REFRESH_STOPPED: app->notice = "Automatic reload stopped"; break;
         case TILEFINCH_EVENT_DOWNLOAD:
+            if (!event.url[0] && event.request_id && !picker.request && !app->smoke_test) {
+                picker.save = true;
+                picker.request = event.request_id;
+                SDL_ShowSaveFileDialog(file_chosen, NULL, app->window, NULL, 0, NULL);
+                continue;
+            }
             if (app->downloads && event.request_id) {
                 ask(app, event.request_id, SAVE_FILE, 0, "Cancel", "Save file to downloads");
                 continue;
@@ -803,15 +829,6 @@ static bool service(Desktop *app, unsigned dt)
     if (step.changes & TILEFINCH_CHANGE_LOCATION) sync_page(app);
     if (step.changes & TILEFINCH_CHANGE_HISTORY) app->display_dirty = true;
     return true;
-}
-
-static bool fixture(Desktop *app, const char *path, const bool *forward)
-{
-    bool ok = forward
-        ? tilefinch_view_history_html_file(app->view, *forward, local_url, path)
-        : tilefinch_view_load_html_file(app->view, local_url, path);
-    if (ok) sync_page(app);
-    return ok;
 }
 
 /* Exercise the same event queue and compositor used by the interactive
@@ -902,7 +919,7 @@ static bool smoke_file(Desktop *app)
             || !tilefinch_view_poll_event(app->view, &e) || e.kind != TILEFINCH_EVENT_FILE_INPUT
             || !e.request_id) return false;
         picker.request = e.request_id;
-        if (i && !show_home(app, NULL)) return false;
+        if (i && !show_home(app)) return false;
         file_chosen(NULL, files, 0);
         finish_picker(app);
         char title[256];
@@ -914,6 +931,38 @@ static bool smoke_file(Desktop *app)
     return true;
 }
 
+/* SDL can send both CLOSE_REQUESTED and QUIT for the last window.
+   Decide once per batch, without stepping the document during the prompt. */
+static bool confirm_exit(SDL_Window *window)
+{
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,
+         0, "Stay"},
+        {0, 1, "Discard and quit"}
+    };
+    const SDL_MessageBoxData box = {
+        .flags = SDL_MESSAGEBOX_WARNING, .window = window,
+        .title = "Quit Tilefinch?", .message = "Changes you made may not be saved.",
+        .numbuttons = 2, .buttons = buttons
+    };
+    int choice = -1;
+    return SDL_ShowMessageBox(&box, &choice) && choice == 1;
+}
+
+static void finish_exit(Desktop *app, bool (*confirm)(SDL_Window *))
+{
+    if (!app->quit_requested) return;
+    app->quit_requested = false;
+    if (!tilefinch_view_should_confirm_close(app->view) || confirm(app->window))
+        app->running = false;
+}
+
+static bool stay_in_smoke(SDL_Window *window)
+{
+    (void)window;
+    return false;
+}
+
 static bool smoke_draft(Desktop *app)
 {
     const char editor[] = "<input name=editor>";
@@ -922,8 +971,13 @@ static bool smoke_draft(Desktop *app)
     if (!tilefinch_view_load_html(app->view, local_url, editor, sizeof(editor)-1)
         || !tilefinch_view_focus(app->view, true)
         || !tilefinch_view_insert_text(app->view, text, sizeof(text))) return false;
+    handle_event(app, &(SDL_Event){.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED});
+    handle_event(app, &(SDL_Event){.type = SDL_EVENT_QUIT});
+    if (!app->quit_requested) return false;
+    finish_exit(app, stay_in_smoke);
+    if (!app->running || app->quit_requested) return false;
     for (int leave = 0; leave <= 1; leave++) {
-        if (!show_home(app, NULL) || !service(app, 1) || !app->menu.request
+        if (!show_home(app) || !service(app, 1) || !app->menu.request
             || app->menu.count != 2 || app->menu.rows[1].command != DISCARD_DRAFT
             || !paint(app, false) || !service(app, 1)) return false;
         if (leave) key(app, &(SDL_KeyboardEvent){.key = SDLK_DOWN});
@@ -1108,6 +1162,7 @@ int main(int argc, char **argv)
     }
     const char *url = NULL, *path = NULL, *receipt = NULL, *trace = NULL;
     const char *session = NULL, *downloads = NULL, *media = NULL;
+    TilefinchProfile profile = {0};
     unsigned memory_mib = 0;
     bool blank = false, expect_bundle = false, expect_autofocus = false;
     for (int i = 1; i < argc; i++) {
@@ -1127,6 +1182,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--trace") == 0 && !trace) trace = argv[i + 1];
         else if (!strcmp(argv[i], "--session") && !session && argv[i+1][0]) session = argv[i+1];
         else if (!strcmp(argv[i], "--downloads") && !downloads && argv[i+1][0]) downloads = argv[i+1];
+        else if (!strcmp(argv[i], "--profile") && !profile.site_directory && argv[i+1][0])
+            profile.site_directory = argv[i+1];
 #ifdef DESKTOP_MEDIA
         else if (!strcmp(argv[i], "--media") && !media && argv[i+1][0]) media = argv[i+1];
 #endif
@@ -1137,13 +1194,14 @@ int main(int argc, char **argv)
         else goto usage;
         i++;
     }
-    if ((session && (url || blank || path || receipt)) || (receipt && downloads)
+    if ((profile.site_directory && !url) ||
+        (session && (url || blank || path || receipt)) || (receipt && downloads)
         || (receipt && url) || (trace && !receipt) || (expect_bundle && !trace)
         || (expect_autofocus && (!trace || path || expect_bundle))
         || (blank && (url || path || trace))
         || (media && (url || path || trace || blank || session)))
         goto usage;
-    if (!memory_mib) memory_mib = TILEFINCH_DEFAULT_MIB;
+    if (!memory_mib) memory_mib = TILEFINCH_DESKTOP_DEFAULT_MIB;
     DesktopSmoke mode = blank ? SMOKE_BLANK : expect_autofocus ? SMOKE_AUTOFOCUS :
                         trace ? (path ? SMOKE_HISTORY : SMOKE_HOME_HISTORY) :
                         path ? SMOKE_DEMO : SMOKE_HOME;
@@ -1173,14 +1231,28 @@ int main(int argc, char **argv)
     TilefinchViewConfig config;
     tilefinch_view_config_init(&config);
     config.tab_source = tab_source;
+    config.resolve_pages = true;
     config.tab_user = &app;
-    config.handle_downloads = downloads != NULL;
+    config.download_actions = TILEFINCH_DOWNLOAD_GENERATED |
+        (downloads ? TILEFINCH_DOWNLOAD_NETWORK : 0);
 #ifdef DESKTOP_MEDIA
-    config.handle_media = media || downloads;
+    config.handle_media = true;
 #endif
     config.handle_file_inputs = true;
     config.defer_draft_loss = true;
     config.desktop = true;
+    if (tilefinch_features() & TILEFINCH_FEATURE_MULTITOUCH) {
+        int count = 0;
+        SDL_TouchID *devices = SDL_GetTouchDevices(&count);
+        for (int i = 0; devices && i < count; ++i)
+            if (SDL_GetTouchDeviceType(devices[i]) == SDL_TOUCH_DEVICE_DIRECT) {
+                app.screen = devices[i];
+                config.multitouch = true;
+                break;
+            }
+        SDL_free(devices);
+    }
+    if (profile.site_directory) config.profile = &profile;
     config.memory_bytes = memory_mib * (size_t) MIB;
     config.replay_directory = trace;
     Uint32 wake_event = SDL_RegisterEvents(1);
@@ -1217,6 +1289,12 @@ int main(int argc, char **argv)
         failure = "engine initialization";
         goto cleanup;
     }
+    if (profile.site_directory) {
+        failure = "open persistent storage for initial site";
+        char resolved[TILEFINCH_URL_CAPACITY];
+        if (!tilefinch_resolve_address(url, false, resolved, sizeof(resolved)) ||
+            !tilefinch_view_persist_site(app.view, resolved, true)) goto cleanup;
+    }
     if (downloads) {
         failure = "open download directory";
         if (!tilefinch_view_open_downloads(app.view, downloads)) goto cleanup;
@@ -1234,7 +1312,7 @@ int main(int argc, char **argv)
         if (!app.loading) {
             app.session = NULL;
             app.restoring = false;
-            if (!show_home(&app, NULL)) { failure = "default Home"; goto cleanup; }
+            if (!show_home(&app)) { failure = "default Home"; goto cleanup; }
         }
     }
 #ifdef DESKTOP_MEDIA
@@ -1245,11 +1323,11 @@ int main(int argc, char **argv)
     else if (url) submit_address(&app, url, false);
     else if (path) {
         app.local_fixture = path;
-        if (!fixture(&app, path, NULL)) {
+        if (!tilefinch_view_navigate(app.view, local_url)) {
             failure = "local fixture";
             goto cleanup;
         }
-    } else if (!blank && !show_home(&app, NULL)) {
+    } else if (!blank && !show_home(&app)) {
         failure = "default Home";
         goto cleanup;
     }
@@ -1265,10 +1343,11 @@ int main(int argc, char **argv)
         if (SDL_WaitEventTimeout(&event, (Sint32)app.sleep_ms)) handle_event(&app, &event);
         for (unsigned i = 0; i < 63 && SDL_PollEvent(&event); i++)
             handle_event(&app, &event);
+        finish_exit(&app, confirm_exit);
         if (!app.running) break;
         Uint64 now = SDL_GetTicks(), dt = now - previous;
         previous = now;
-        if (!service(&app, dt > 100 ? 100u : (unsigned) dt)) {
+        if (!service(&app, dt > TILEFINCH_MAX_STEP_MS ? TILEFINCH_MAX_STEP_MS : (unsigned) dt)) {
             failure = "texture upload";
             break;
         }
@@ -1321,7 +1400,7 @@ usage:
 #ifdef DESKTOP_MEDIA
                     " [--media FILE]"
 #endif
-                    " [--session FILE] [--downloads DIR]"
+                    " [--session FILE] [--downloads DIR] [--profile DIR with --url URL]"
                     " [--memory-mib %u..%u] [--smoke RECEIPT [--trace DIR [--expect-bundle]]]\n",
             argv[0], TILEFINCH_MIN_MIB, TILEFINCH_MAX_MIB);
     return 2;

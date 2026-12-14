@@ -1025,6 +1025,45 @@ done:
     return outcome;
 }
 
+#ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
+/* No display commands borrow these pixels. A canvas import is synchronous,
+   so PINNED means recently used here, not a permanent lease. Give a used
+   raster a second chance and bound the search to two clock revolutions.
+   Avoid shared buffers, vector rasterizations and external producers. */
+void images_preload_trim(ImageResources *images, size_t target,
+                         size_t protect, BrowserSession *session)
+{
+    if (!images->preload_limit) return;
+    for (size_t n = 0; n < 2u * images->count
+            && images->stats.decoded_bytes > target; n++) {
+        if (images->preload_clock >= images->count) images->preload_clock = 0;
+        size_t i = images->preload_clock++;
+        ImageResource *item = &images->items[i];
+        if (i == protect || !item->pixels || !item->owns_pixels
+            || !item->owns_encoded || !item->encoded || !item->encoded_length
+            || item->adopted_surface || item->is_canvas
+            || (item->retarget_flags & (IMAGE_RETARGET_VECTOR | IMAGE_RETARGET_REFUSED)))
+            continue;
+        if (item->retarget_flags & IMAGE_RETARGET_PINNED) {
+            item->retarget_flags &= ~IMAGE_RETARGET_PINNED;
+            continue;
+        }
+        bool shared = false;
+        for (size_t j = 0; j < images->count; j++) {
+            if (j != i && (images->items[j].pixels == item->pixels
+                        || images->items[j].encoded == item->encoded)) {
+                shared = true;
+                break;
+            }
+        }
+        if (shared) continue;
+        retarget_replace(images, item->pixels, item, NULL, item->width,
+                         item->height, IMAGE_RETARGET_DROPPED, session);
+        images->retarget.drops++;
+    }
+}
+#endif
+
 /* Whether the surface owned by `owner` is below its decoded size. */
 static bool retarget_reduced(const ImageResource *owner)
 {

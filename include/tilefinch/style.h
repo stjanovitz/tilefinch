@@ -56,7 +56,8 @@
 #define STYLE_BACKGROUND_IMAGE_GRADIENT UINT8_C(2)
 
 #define STYLE_IMAGE_URL_CAPACITY 256
-#define STYLE_IMAGE_REFERENCE_LIMIT 128
+#define STYLE_IMAGE_FULL_LENGTH_REFERENCES 128u
+#define STYLE_IMAGE_REFERENCE_LIMIT 512u
 #define STYLE_IMAGE_SOURCE_LIMIT 32
 /* Rewriting/nesting scratch stays small, independently of the admission limit
    for ordinary selectors. Retained selectors charge only their actual bytes

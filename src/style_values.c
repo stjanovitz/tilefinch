@@ -1453,15 +1453,23 @@ static const char *store_image_url(Stylesheet *sheet, const char *text,
             return stored;
         }
     }
+    /* Icon sheets often name hundreds of short paths. Share the original
+       worst-case storage (including the pointer table) among them, with
+       a separate bound on the linear lookup above. */
+    const size_t bytes = sizeof(StyleImageReference) + length + 1u;
+    const size_t allowance = STYLE_IMAGE_FULL_LENGTH_REFERENCES
+        * (sizeof(StyleImageReference) + STYLE_IMAGE_URL_CAPACITY + sizeof(char *));
     if (sheet->image_url_count >= STYLE_IMAGE_REFERENCE_LIMIT) return NULL;
-    if (sheet->image_url_count == sheet->image_url_capacity) {
-        size_t capacity = sheet->image_url_capacity == 0
-                          ? 8 : sheet->image_url_capacity * 2u;
-        if (capacity > STYLE_IMAGE_REFERENCE_LIMIT) {
-            capacity = STYLE_IMAGE_REFERENCE_LIMIT;
-        }
-        if (capacity < sheet->image_url_capacity
-            || capacity > SIZE_MAX / sizeof(*sheet->image_urls)) return NULL;
+    size_t capacity = sheet->image_url_capacity;
+    if (sheet->image_url_count == capacity) {
+        size_t limit = capacity < STYLE_IMAGE_FULL_LENGTH_REFERENCES
+            ? STYLE_IMAGE_FULL_LENGTH_REFERENCES : STYLE_IMAGE_REFERENCE_LIMIT;
+        capacity = capacity == 0 ? 8 : capacity * 2u;
+        if (capacity > limit) capacity = limit;
+    }
+    if (sheet->image_url_bytes > allowance - capacity * sizeof(char *) - bytes)
+        return NULL;
+    if (capacity != sheet->image_url_capacity) {
         char **urls = budget_realloc(
             sheet->budget, sheet->image_urls,
             capacity * sizeof(*sheet->image_urls));
@@ -1469,17 +1477,12 @@ static const char *store_image_url(Stylesheet *sheet, const char *text,
         sheet->image_urls = urls;
         sheet->image_url_capacity = capacity;
     }
-    size_t bytes = sizeof(StyleImageReference) + length + 1u;
     StyleImageReference *reference = budget_malloc(sheet->budget, bytes);
     if (reference == NULL) return NULL;
     reference->source_slot = source_slot;
     reference->length = (uint8_t) length;
     memcpy(reference->reference, text, length);
     reference->reference[length] = '\0';
-    if (sheet->image_url_bytes > SIZE_MAX - bytes) {
-        budget_free(sheet->budget, reference);
-        return NULL;
-    }
     sheet->image_urls[sheet->image_url_count++] = reference->reference;
     sheet->image_url_bytes += bytes;
     return reference->reference;

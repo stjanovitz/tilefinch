@@ -1,7 +1,7 @@
 /* A leave question is a continuation of a user command, not an invitation
    to dispatch a second click. Keep only the resolved intent, in the same
    budget and single-use request slot as the other native services. */
-typedef struct {
+struct DraftDeparture {
     enum { DRAFT_REQUEST, DRAFT_HTML, DRAFT_HISTORY, DRAFT_TAB } kind;
     int delta;
     bool record;
@@ -9,7 +9,7 @@ typedef struct {
     size_t index, length;
     const char *url, *html;
     const ControllerAction *link;
-} DraftDeparture;
+};
 
 static bool hold_request(TilefinchView *, TilefinchEventKind, const ControllerAction *, int64_t);
 
@@ -18,7 +18,7 @@ static bool hold_departure(TilefinchView *v, DraftDeparture d)
     /* Only ordinary links, never a borrowed form body, can be held. */
     if (request_blocks_input(v) || (d.link && (d.link->external_body || d.link->body_length))) return false;
     size_t n = d.url ? strnlen(d.url, TILEFINCH_URL_CAPACITY) + 1 : 0;
-    if (n > TILEFINCH_URL_CAPACITY || d.length > v->document_limit) return false;
+    if (n > TILEFINCH_URL_CAPACITY || d.length > v->load.document_limit) return false;
     size_t bytes = sizeof(d) + (d.link ? sizeof(*d.link) : 0) + n;
     if (d.length > SIZE_MAX - bytes) return false;
     Budget *budget = browser_engine_budget(v->engine);
@@ -43,7 +43,7 @@ static bool hold_departure(TilefinchView *v, DraftDeparture d)
         budget_free(budget, copy);
         return false;
     }
-    v->payload = copy;
+    v->native.draft = copy;
     return true;
 }
 

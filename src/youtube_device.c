@@ -178,6 +178,12 @@ bool tilefinch_view_set_option(TilefinchView *v, TilefinchPageOption option, boo
     case TILEFINCH_POLICY_COMPACT: return browser_engine_set_youtube_compact_results(access->engine, enabled);
     case TILEFINCH_POLICY_BANNERS: return browser_engine_set_youtube_channel_banners(access->engine, enabled);
     case TILEFINCH_POLICY_CHANNELS: return browser_engine_set_youtube_channel_switching(access->engine, enabled);
+    case TILEFINCH_POLICY_SYSTEM_LANGUAGE: {
+        BrowserSession *session = browser_engine_session(access->engine);
+        if (!session) return false;
+        session->provider_system_language = enabled;
+        return true;
+    }
     case TILEFINCH_POLICY_TOPICS: return browser_engine_set_youtube_topics(access->engine, enabled);
     default: return false;
     }
@@ -193,6 +199,10 @@ bool tilefinch_view_option(TilefinchView *v, TilefinchPageOption option)
     case TILEFINCH_POLICY_COMPACT: return browser_engine_youtube_compact_results(engine);
     case TILEFINCH_POLICY_BANNERS: return browser_engine_youtube_channel_banners(engine);
     case TILEFINCH_POLICY_CHANNELS: return browser_engine_youtube_channel_switching(engine);
+    case TILEFINCH_POLICY_SYSTEM_LANGUAGE: {
+        BrowserSession *session = engine ? browser_engine_session(engine) : NULL;
+        return session && session->provider_system_language;
+    }
     case TILEFINCH_POLICY_TOPICS: return browser_engine_youtube_topics(engine);
     default: return false;
     }

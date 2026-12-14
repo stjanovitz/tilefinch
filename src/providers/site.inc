@@ -157,6 +157,7 @@ static void youtube_destroy(void *implementation)
 const SiteAdapterDefinition app_adapter =
     {
         .name = "youtube-lite",
+        .quiet_ready = true,
         .matches = youtube_matches,
         .requires_network = youtube_lite_navigation_requires_network,
         .requires_stable_typography = youtube_requires_stable_typography,

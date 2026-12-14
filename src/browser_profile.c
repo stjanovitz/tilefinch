@@ -56,7 +56,7 @@ typedef struct {
 
 struct TilefinchSettings {
     Budget *budget;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     void *owner;
     bool (*activate)(void *);
 #endif
@@ -218,7 +218,7 @@ typedef struct {
 /* A desktop caller can keep two settings handles and alternate between
    them. Disk operations must select the right host storage context even if
    an unrelated view was used since the handle was obtained. */
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 void browser_profile_bind(TilefinchSettings *profile, void *owner, bool (*activate)(void *))
 {
     profile->owner = owner;
@@ -229,7 +229,7 @@ void browser_profile_bind(TilefinchSettings *profile, void *owner, bool (*activa
 static bool settings_active(const TilefinchSettings *profile)
 {
     if (!profile) return false;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (profile->activate) return profile->activate(profile->owner);
 #endif
     return true;
@@ -803,6 +803,7 @@ typedef enum {
     PROFILE_BOOL_HIDE_LINK_HINT,
 #ifdef TILEFINCH_APP_PROVIDER
     PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING,
+    PROFILE_BOOL_PROVIDER_SYSTEM_LANGUAGE,
 #endif
     PROFILE_BOOL_COUNT
 } ProfileBoolId;
@@ -847,7 +848,9 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
         PROFILE_BOOL_RECORD("NOLINKHINT", hide_link_hint, DIGIT),
 #ifdef TILEFINCH_APP_PROVIDER
     [PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING] =
-        PROFILE_BOOL_RECORD("YTCHSWITCH", provider.channel_switching, DIGIT)
+        PROFILE_BOOL_RECORD("YTCHSWITCH", provider.channel_switching, DIGIT),
+    [PROFILE_BOOL_PROVIDER_SYSTEM_LANGUAGE] =
+        PROFILE_BOOL_RECORD("YTSYSLANG", provider.system_language, DIGIT)
 #endif
 };
 #undef PROFILE_BOOL_RECORD
@@ -859,7 +862,9 @@ static TILEFINCH_OUT_OF_LINE bool profile_write_booleans(
     for (unsigned i = first; i <= (unsigned) last; i++) {
         const ProfileBoolRecord *record = &profile_bool_records[i];
         bool enabled = *(const bool *) ((const char *) profile + record->offset);
-        if (!enabled && record->grammar == PROFILE_BOOL_OPTIONAL) continue;
+        /* Appended opt-ins default to off; omit them from old profiles. */
+        if (!enabled && (record->grammar == PROFILE_BOOL_OPTIONAL
+                         || i >= PROFILE_BOOL_PAGE_ARROW_KEYS)) continue;
         char line[sizeof(record->key) + 3u];
         size_t length = record->key_length;
         memcpy(line, record->key, length);
@@ -1061,16 +1066,9 @@ static bool profile_serialize(ProfileWriter *writer,
     if (ok && profile->screen_timeout_mode != BROWSER_SCREEN_TIMEOUT_SMART)
         ok = profile_writef(writer, "SCREENTIMEOUT\t%u\n",
                             (unsigned) profile->screen_timeout_mode);
-    if (ok && profile->page_arrow_keys)
-        ok = profile_write_booleans(writer, profile,
-            PROFILE_BOOL_PAGE_ARROW_KEYS, PROFILE_BOOL_PAGE_ARROW_KEYS);
-    if (ok && profile->hide_link_hint)
-        ok = profile_write_booleans(writer, profile,
-            PROFILE_BOOL_HIDE_LINK_HINT, PROFILE_BOOL_HIDE_LINK_HINT);
+    if (ok) ok = profile_write_booleans(writer, profile,
+        PROFILE_BOOL_PAGE_ARROW_KEYS, PROFILE_BOOL_COUNT - 1);
 #ifdef TILEFINCH_APP_PROVIDER
-    if (ok && profile->provider.channel_switching)
-        ok = profile_write_booleans(writer, profile,
-            PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING, PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING);
     if (ok) {
         /* Append-only; Ask is the safe default for old profiles. */
         ok = profile_writef(writer, "YTLOGIN\t%u\n", (unsigned) profile->provider.login_policy);
@@ -1321,7 +1319,7 @@ static ProfileRead profile_load_internal(
         return PROFILE_READ_UNAVAILABLE;
     }
     *loaded = (TilefinchSettings) {
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
         .owner = profile->owner,
         .activate = profile->activate,
 #endif

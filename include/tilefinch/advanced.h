@@ -95,6 +95,7 @@ typedef struct {
     size_t tiles, canvas_tiles;
 } TilefinchPaintSlice;
 struct TilefinchCancellation;
+enum { TILEFINCH_MAX_CANVAS_US = 12000, TILEFINCH_MAX_CANVAS_TILES = 48 };
 /* Nonzero reductions from the ordinary work limits. A canvas slice can
    spend up to 12000 us / 48 tiles on a completed animation. Pass NULL for
    defaults. Optional C11-only cancellation latch: <tilefinch/cancellation.h>.

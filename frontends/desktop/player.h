@@ -10,6 +10,9 @@ typedef struct {
     uint64_t request, position_ms, duration_ms;
     unsigned frames, audio_blocks;
     bool paused, dirty;
+    bool inline_audio;
+    const void *pending;
+    size_t pending_size;
 } DesktopPlayer;
 
 bool player_open(DesktopPlayer *p, const char *path);

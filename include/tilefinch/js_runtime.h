@@ -18,7 +18,7 @@
 #include "tilefinch/validation_cpu.h"
 #include "tilefinch/frame_lite.h"
 
-#define SCRIPT_DETACHED_IMAGE_BYTES_MAX (16u * 1024u * 1024u)
+#define SCRIPT_DETACHED_IMAGE_BYTES_MAX (48u * 1024u * 1024u)
 
 /* QuickJS parsing/bytecode generation is a dependency call. The vendored
    parser polls the watchdog, but admission still needs a hard byte ceiling
@@ -624,7 +624,7 @@ bool script_runtime_webgl_native_counters(
     ScriptWebglNativeMetrics *metrics);
 void script_runtime_webgl_native_metrics_reset(void);
 
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#ifdef TILEFINCH_CANVAS_METRICS
 /* Validation only. Batch timing covers resolution/validation of each draw
    and raster work, not the surrounding JS or framebuffer publication. */
 typedef struct {
@@ -1334,6 +1334,12 @@ typedef struct {
     /* Zero keeps the 1 MiB preload and default canvas image-source ceilings.
        A nonzero limit can extend imports but not destination surfaces. */
     size_t maximum_detached_image_bytes;
+#ifdef TILEFINCH_MULTITOUCH
+    bool multitouch;
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    bool offer_new_windows;
+#endif
     /* Zero selects the bounded standalone defaults. Navigation supplies the
        same limits used by its parser-oriented document script pipeline. */
     size_t maximum_scripts;
@@ -1392,10 +1398,15 @@ void script_runtime_set_canvas_author_font_policy(
    unrelated runtime scheduling cannot alter replay entropy. */
 void script_runtime_configure_deterministic_replay(bool enabled,
                                                    unsigned long long seed);
-/* Selects monotonic registration-time timer deadlines for subsequently
-   created live host runtimes. Device and deterministic runners retain the
-   owner-supplied elapsed clock unless they opt in explicitly. */
-void script_runtime_configure_wall_clock_timers(bool enabled);
+/* Live views can cap timer advances without changing the time origin
+   of public animation callbacks. Scripted steps instead own both clocks.
+   Deterministic replay always uses its recorded performance timeline. */
+typedef enum {
+    SCRIPT_TIMERS_ELAPSED,
+    SCRIPT_TIMERS_WALL,
+    SCRIPT_TIMERS_SCRIPTED
+} ScriptTimerClock;
+void script_runtime_configure_timer_clock(ScriptTimerClock clock);
 /* Pure, allocation-free reference for the native
    `splitmix64-url-scope-v1` derivation. Exposing the initial state keeps lab
    capture tooling and C/JavaScript conformance vectors pinned to one exact
@@ -2754,6 +2765,21 @@ size_t script_runtime_cancel_network(
    admits requests again. Run before script_runtime_cancel_network, which
    would otherwise settle those requests as failures. */
 size_t script_runtime_requeue_dynamic_scripts(ScriptRuntime *runtime);
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+/* One outstanding local offer per kind. Ownership passes to the view;
+   free with the originating page's Budget, including on stale answers. */
+typedef struct {
+    int64_t handle;
+    size_t length;
+    char filename[128];
+    unsigned char bytes[];
+} ScriptLocalPayload;
+ScriptLocalPayload *script_runtime_take_local(ScriptRuntime *runtime, bool audio);
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+bool script_runtime_confirm_leave(ScriptRuntime *runtime);
+bool script_runtime_take_window(ScriptRuntime *runtime, char *url, size_t capacity);
+#endif
 void script_runtime_destroy(ScriptRuntime *runtime);
 
 bool scripts_run_document(PocDocument *document, Budget *budget,

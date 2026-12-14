@@ -88,7 +88,7 @@ static void change_tab(Desktop *app, Command cmd, size_t index)
     if (app->address_edit) leave_address(app);
     bool ok;
     if (cmd == NEW_TAB && !tilefinch_view_tabs(app->view, NULL, 0))
-        ok = show_home(app, NULL);
+        ok = show_home(app);
     else if (cmd == CLOSE_TAB) ok = tilefinch_view_close_tab(app->view, index);
     else if (cmd == NEW_TAB) ok = tilefinch_view_new_tab(app->view, home_url);
     else ok = tilefinch_view_switch_tab(app->view, index);

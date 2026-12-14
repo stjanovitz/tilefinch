@@ -5,7 +5,7 @@ add_library(tilefinch_embed SHARED embed/view.c ${TILEFINCH_CORE_SOURCES}
     src/browser_services.c src/session_persistence.c src/page_captions.c src/webvtt.c)
 add_library(Tilefinch::Tilefinch ALIAS tilefinch_embed)
 add_custom_target(libtilefinch DEPENDS tilefinch_embed)
-file(STRINGS "${PROJECT_SOURCE_DIR}/include/tilefinch/embed.h" api_version
+file(STRINGS "${PROJECT_SOURCE_DIR}/include/tilefinch/view.h" api_version
     REGEX "^#define TILEFINCH_EMBED_API_VERSION [0-9]+$")
 string(REGEX MATCH "[0-9]+$" api_version "${api_version}")
 set_target_properties(tilefinch_embed PROPERTIES OUTPUT_NAME tilefinch SOVERSION "${api_version}")
@@ -16,7 +16,8 @@ endforeach()
 foreach(prop IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS LINK_LIBRARIES)
     get_target_property(values tilefinch_core ${prop})
     if(values)
-        list(REMOVE_ITEM values JS_RT_BOOTSTRAP_SHIPPING_TWIN=1 TILEFINCH_APP_PROVIDER=1)
+        list(REMOVE_ITEM values JS_RT_BOOTSTRAP_SHIPPING_TWIN=1 TILEFINCH_APP_PROVIDER=1
+             TILEFINCH_CANVAS_METRICS=1)
         if(NOT TILEFINCH_LIBRARY_CURL)
             list(REMOVE_ITEM values CURL::libcurl)
         endif()
@@ -28,7 +29,7 @@ foreach(prop IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS LI
 endforeach()
 target_compile_definitions(tilefinch_embed PRIVATE TILEFINCH_LIBRARY=1)
 if(NOT TILEFINCH_LIBRARY_CURL)
-    target_sources(tilefinch_embed PRIVATE src/fetch_curl_stub_psp.c)
+    target_sources(tilefinch_embed PRIVATE src/fetch_curl_stub.c)
     target_compile_definitions(tilefinch_embed PRIVATE TILEFINCH_NO_BUILTIN_HTTP=1)
 endif()
 foreach(module IN ITEMS WASM WEBGL MEDIA_CAPTURE GIF)
@@ -44,7 +45,8 @@ if(TARGET check_tilefinch_bootstrap_generated)
 endif()
 
 # Export the public C functions only, including when dependencies are static.
-set(TILEFINCH_API_HEADERS advanced.h cancellation.h embed.h gamepad.h host.h turn.h view_tabs.h)
+set(TILEFINCH_API_HEADERS advanced.h cancellation.h embed.h gamepad.h host.h
+    page_tools.h transfers.h turn.h view.h view_limits.h view_tabs.h)
 set(api_lines)
 foreach(name IN LISTS TILEFINCH_API_HEADERS)
     set(api_header "${PROJECT_SOURCE_DIR}/include/tilefinch/${name}")

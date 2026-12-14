@@ -307,23 +307,9 @@ bool navigation_activate_frame_at(NavigationSession *session,
                 target_y = link->y;
             }
         }
-        if (target == NULL) {
-            /* Layout stores the deepest painted containing box first, which
-               is the pointer target used by the top-level controller too. */
-            for (size_t i = 0; i < layout->node_box_count; i++) {
-                const LayoutNodeBox *box = &layout->node_boxes[i];
-                if (box->node != NULL && box->width > 0 && box->height > 0
-                    && offset_x >= box->x
-                    && offset_x < box->x + box->width
-                    && offset_y >= box->y
-                    && offset_y < box->y + box->height) {
-                    target = box->node;
-                    target_x = box->x;
-                    target_y = box->y;
-                    break;
-                }
-            }
-        }
+        if (target == NULL)
+            target = layout_pointer_node_at(layout, offset_x, offset_y,
+                                            &target_x, &target_y);
         return target != NULL
             && navigation_finish_frame_pointer_click(
                 session, frame, target, offset_x, offset_y,
@@ -338,7 +324,11 @@ bool navigation_dispatch_node_pointer(
     unsigned buttons)
 {
     if (session == NULL || session->page.runtime == NULL
-        || !session->page.loaded || (node == NULL && phase != 1u)) return false;
+        || !session->page.loaded || (node == NULL && phase != 1u
+#ifdef TILEFINCH_MULTITOUCH
+            && (phase < 10u || phase > 13u)
+#endif
+            )) return false;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     uint64_t pointer_started = navigation_now_us();
 #endif

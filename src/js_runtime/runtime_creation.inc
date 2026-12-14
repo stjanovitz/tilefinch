@@ -3101,6 +3101,9 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchUserActivationState",
       js_user_activation_state, 0, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchRequestMedia", js_request_media, 4, 0 },
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    { "__tilefinchLocalFile", js_local_file, 1, 0 },
+#endif
     { "__tilefinchRequestScroll", js_request_scroll, 1, 0 },
     { "__tilefinchGeometry", js_element_geometry, 1, 0 },
     { "__tilefinchSetElementScroll", js_set_element_scroll, 3, 0 },
@@ -3569,6 +3572,12 @@ static bool runtime_create_bind_bridge(
     host->bridge.canvas_2d =
         canvas_2d_limits_default_requested(options->canvas_2d)
         ? canvas_2d_default_limits() : options->canvas_2d;
+#ifdef TILEFINCH_MULTITOUCH
+    host->multitouch = options->multitouch;
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    host->offer_new_windows = options->offer_new_windows;
+#endif
     host->maximum_detached_image_bytes =
         options->maximum_detached_image_bytes <= SCRIPT_DETACHED_IMAGE_BYTES_MAX
         ? options->maximum_detached_image_bytes : SCRIPT_DETACHED_IMAGE_BYTES_MAX;
@@ -3663,7 +3672,8 @@ static bool runtime_create_bind_bridge(
     host->bridge.deterministic_clock = deterministic;
     host->bridge.fixed_wall_clock = deterministic && fetch_trace_fixed_wall_clock();
     host->bridge.wall_clock_timers =
-        !deterministic && wall_clock_timers_enabled;
+        !deterministic && timer_clock == SCRIPT_TIMERS_WALL;
+    host->bridge.scripted_frames = !deterministic && timer_clock == SCRIPT_TIMERS_SCRIPTED;
     host->bridge.replay_seed = replay_seed;
     host->bridge.clock_origin_ms = replay_clock_origin_ms;
     host->bridge.entropy_state = host->bridge.deterministic_entropy
@@ -3891,6 +3901,7 @@ typedef enum {
    TILEFINCH_TRACE_DPU. */
 typedef enum {
     RUNTIME_BOOTSTRAP_ALWAYS,
+    RUNTIME_BOOTSTRAP_IF_TOUCH,
     RUNTIME_BOOTSTRAP_IF_DETERMINISTIC_CLOCK,
     RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN,
     RUNTIME_BOOTSTRAP_IF_TRACE_DPU
@@ -3937,6 +3948,14 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
        private helpers, so it must be evaluated in between. */
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
         browser_bootstrap_frames, "<browser-frames>", false),
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
+        browser_bootstrap_local, "<browser-local-actions>", false),
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
+        browser_bootstrap_window_actions, "<browser-window-actions>", false),
+#endif
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
         browser_bootstrap_platform, "<browser-platform>", false),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
@@ -3990,6 +4009,14 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
 #endif
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
         browser_bootstrap_scheduler, "<browser-scheduler>", false),
+#ifdef TILEFINCH_MULTITOUCH
+    RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_IF_TOUCH,
+        browser_bootstrap_touch, "<browser-touch>", false),
+#endif
+#ifdef TILEFINCH_DRAG_AND_DROP
+    RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
+        browser_bootstrap_drag, "<browser-drag>", false),
+#endif
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_IF_DETERMINISTIC_CLOCK,
         browser_deterministic_scheduler_clock_bootstrap,
         "<browser-deterministic-scheduler-clock>", false),
@@ -4012,6 +4039,10 @@ static bool runtime_bootstrap_step_applies(
     const ScriptRuntime *host, const RuntimeBootstrapStep *step)
 {
     switch ((RuntimeBootstrapStepCondition) step->condition) {
+#ifdef TILEFINCH_MULTITOUCH
+    case RUNTIME_BOOTSTRAP_IF_TOUCH:
+        return host->multitouch;
+#endif
     case RUNTIME_BOOTSTRAP_IF_DETERMINISTIC_CLOCK:
         return host->bridge.deterministic_clock;
     case RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN:

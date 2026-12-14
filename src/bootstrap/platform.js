@@ -5971,6 +5971,9 @@
       if (!(node instanceof HTMLMediaElement)) return null;
       return stateFor(node);
     };
+    const requestMedia = domShared.installLocal?.(blobURLs, trustedMapGet,
+      blobStateOf, blobBytes, trustedTypedArrayBuffer, TrustedUint8Array, stateFor)
+      || ((node, cmd, src, time) => __tilefinchRequestMedia(node.__handle, cmd, src, time));
     Object.defineProperties(HTMLMediaElement.prototype, {
       src: reflectString("src"),
       currentSrc: {
@@ -6027,8 +6030,8 @@
           state.ended = false;
           browserDispatch(this, newEvent("seeking"));
           if (
-            !__tilefinchRequestMedia(
-              this.__handle,
+            !requestMedia(
+              this,
               3,
               this.currentSrc,
               value,
@@ -6184,7 +6187,7 @@
       state.currentTime = 0;
       browserDispatch(this, newEvent("emptied"));
       const source = this.currentSrc;
-      if (source && __tilefinchRequestMedia(this.__handle, 0, source, 0)) {
+      if (source && requestMedia(this, 0, source, 0)) {
         state.networkState = HTMLMediaElement.NETWORK_LOADING;
       } else {
         state.networkState = source
@@ -6197,7 +6200,7 @@
         source = this.currentSrc;
       if (
         !source ||
-        !__tilefinchRequestMedia(this.__handle, 1, source, 0)
+        !requestMedia(this, 1, source, 0)
       ) {
         state.paused = true;
         return Promise.reject(
@@ -6215,7 +6218,7 @@
     };
     HTMLMediaElement.prototype.pause = function pause() {
       const state = stateFor(this);
-      __tilefinchRequestMedia(this.__handle, 2, this.currentSrc, 0);
+      requestMedia(this, 2, this.currentSrc, 0);
       if (!state.paused) {
         state.paused = true;
         browserDispatch(this, newEvent("pause"));
@@ -7215,10 +7218,8 @@
     writable: false,
     value: null,
   });
-  /* Tilefinch does not create auxiliary browsing contexts. Explicitly
-     returning null keeps links/forms from acquiring an opener relationship
-     through a partial window.open implementation. The host notes the
-     requested URL for its popunder guard. */
+  /* A host may open the URL independently. Never expose an opener or a
+     partial WindowProxy; still pass the URL through the popunder guard. */
   const noteNewWindow = __tilefinchRealmGlobal.__tilefinchNoteNewWindow;
   Object.defineProperty(__tilefinchRealmGlobal, "open", {
     configurable: false,
@@ -7227,7 +7228,8 @@
     value: {
       open: (url = undefined, target = undefined) => {
         const href = url === undefined ? "" : String(url);
-        if (noteNewWindow) noteNewWindow(href);
+        if (noteNewWindow) noteNewWindow(href, target == null ||
+          !/^_(self|top|parent)$/i.test(String(target)));
         return null;
       },
     }.open,
@@ -8045,7 +8047,7 @@
       }
       get maxTouchPoints() {
         if (!platformNavigatorBrand(this)) throw new TypeError("Illegal invocation");
-        return values.maxTouchPoints;
+        return domShared.maxTouchPoints || values.maxTouchPoints;
       }
       get cookieEnabled() {
         if (!platformNavigatorBrand(this)) throw new TypeError("Illegal invocation");

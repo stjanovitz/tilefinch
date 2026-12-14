@@ -129,7 +129,7 @@ union AllocationHeader {
     max_align_t alignment;
 };
 
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
 static Budget *lexbor_budget;
 static size_t lexbor_active_allocations;
 #else

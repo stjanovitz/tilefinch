@@ -8,6 +8,7 @@
 
 #include "tilefinch/budget.h"
 #include "tilefinch/turn.h"
+#include "tilefinch/view_limits.h"
 
 typedef TilefinchNavigationPhase BrowserNavigationPhase;
 #define BROWSER_NAVIGATION_PHASE_CONNECTING TILEFINCH_NAVIGATION_PHASE_CONNECTING
@@ -91,6 +92,9 @@ typedef struct {
     size_t maximum_total_bytes;
     size_t maximum_file_bytes;
     long network_timeout_ms;
+#ifdef TILEFINCH_MULTITOUCH
+    bool multitouch;
+#endif
 } BrowserJavaScriptConfig;
 
 typedef struct {
@@ -390,14 +394,12 @@ void browser_config_init(BrowserConfig *config,
 /* Fresh, independent configurations. Supply fonts, platform services and
    explicit overrides afterwards. No device probing or allocation here. */
 bool browser_config_init_psp(BrowserConfig *config, BrowserPspMemoryProfile profile);
-enum {
-    BROWSER_VIEW_DEFAULT_WIDTH = 800, BROWSER_VIEW_DEFAULT_HEIGHT = 480,
-    BROWSER_VIEW_MIN_MIB = 16, BROWSER_VIEW_DEFAULT_MIB = 32,
-    BROWSER_VIEW_MAX_MIB = 512, BROWSER_VIEW_DOCUMENT_BYTES = 2 * 1024 * 1024
-};
+enum { BROWSER_VIEW_DOCUMENT_BYTES = 2 * 1024 * 1024 };
 bool browser_config_init_embedded(BrowserConfig *config, int width, int height,
                                   size_t memory_bytes, bool javascript);
 bool browser_config_init_desktop(BrowserConfig *config, size_t memory_bytes);
+bool browser_config_init_view(BrowserConfig *config, int width, int height,
+                              size_t memory_bytes, bool javascript, bool desktop);
 /* Unlike the initializers, these apply only the named limits in place. */
 bool browser_config_apply_psp_memory_profile(
     BrowserConfig *config, BrowserPspMemoryProfile profile);
@@ -432,7 +434,7 @@ bool browser_config_validate(const BrowserConfig *config,
  */
 BrowserEngine *browser_engine_create(const BrowserConfig *config,
                                      char *error, size_t error_capacity);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height);
 /* Adapter-only. Up to two owner-thread engines with one long-lived Budget. */
 BrowserEngine *browser_engine_create_profiled(const BrowserConfig *config, Budget *shared,
@@ -818,6 +820,10 @@ bool browser_engine_focus_direction(BrowserEngine *engine,
 bool browser_engine_press_arrow(BrowserEngine *engine,
                                 ControllerFocusDirection direction);
 bool browser_engine_focus_at(BrowserEngine *engine, int x, int y);
+#ifdef TILEFINCH_MULTITOUCH
+bool browser_engine_contact(BrowserEngine *engine, unsigned id, ControllerPointerPhase phase,
+                            int x, int y, bool tap, bool *claimed, bool *activate);
+#endif
 bool browser_engine_pointer_event(BrowserEngine *engine,
                                   ControllerPointerPhase phase,
                                   int x, int y, bool *activate,
@@ -953,7 +959,7 @@ bool browser_engine_text_input_info(
     const BrowserEngine *engine, ControllerTextInputInfo *info);
 /* controller_keyboard_done_submits for the page's focused field. */
 bool browser_engine_keyboard_done_submits(const BrowserEngine *engine);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_edit_text(BrowserEngine *, const char *value, size_t length,
                               const char *data, size_t bytes, bool composition);
 #endif
@@ -1053,6 +1059,10 @@ bool browser_engine_prepare_focused_provider_media_thumbnail(
    The facade keeps DOM/CSP ownership on the engine side and exposes only an
    already-resolved, bounded request plus state feedback. */
 long browser_engine_file_target(const BrowserEngine *engine);
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+ScriptLocalPayload *browser_engine_take_local(BrowserEngine *engine, bool audio);
+bool browser_engine_file_connected(BrowserEngine *engine, long handle);
+#endif
 bool browser_engine_selected_file(BrowserEngine *engine, long handle,
     const char *name, const char *mime, const void *data, size_t length);
 

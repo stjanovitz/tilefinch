@@ -182,12 +182,38 @@ static int test_device_defaults(void)
           && c.resources.maximum_font_file_bytes == 256u * KIB
           && c.javascript.maximum_file_bytes == 4u * MIB
           && c.javascript.maximum_scripts == 48 && c.javascript.heap_limit == 4u * MIB
-          && !c.maximum_detached_image_bytes);
+          && !c.maximum_detached_image_bytes && c.resources.maximum_images == 24);
+    CHECK(browser_config_init_desktop(&c, 64u * MIB)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.maximum_document_bytes == 4u * MIB
+          && c.resources.maximum_stylesheet_bytes == 4u * MIB
+          && c.resources.maximum_font_bytes == 512u * KIB
+          && c.javascript.maximum_total_bytes == 16u * MIB);
+    CHECK(browser_config_init_desktop(&c, 128u * MIB)
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.maximum_document_bytes == 8u * MIB
+          && c.resources.maximum_stylesheet_bytes == 8u * MIB
+          && c.resources.maximum_font_bytes == MIB
+          && c.javascript.maximum_total_bytes == 32u * MIB
+          && c.session_cache_limit == 2u * MIB
+          && c.resources.maximum_images == 96
+          && c.resources.maximum_decoded_image_bytes == 16u * MIB
+          && c.maximum_detached_image_bytes == 16u * MIB);
     CHECK(browser_config_init_desktop(&c, 33u * MIB)
           && browser_config_validate(&c, error, sizeof(error))
           && c.javascript.heap_limit == 8u * MIB && c.javascript.maximum_scripts == 128
           && c.javascript.maximum_total_bytes == 16u * MIB
           && c.maximum_detached_image_bytes == 12u * MIB);
+    CHECK(browser_config_init_desktop(&c, 384u * MIB)
+          && c.canvas_2d.maximum_width >= 932 && c.canvas_2d.maximum_height >= 932
+          && c.canvas_2d.maximum_surface_bytes >= 932u * 932u * 4u
+          && c.canvas_2d.maximum_publication_bytes >= 932u * 932u * 8u
+          && browser_config_validate(&c, error, sizeof(error))
+          && c.resources.maximum_images == IMAGE_TRACKED_NODE_LIMIT
+          && c.resources.maximum_decoded_image_bytes == 48u * MIB
+          && c.resources.maximum_image_bytes == 24u * MIB
+          && c.resources.maximum_image_file_bytes == MIB
+          && c.maximum_detached_image_bytes == 48u * MIB);
     CHECK(browser_config_init_psp(&c, BROWSER_PSP_MEMORY_STRICT)
           && browser_config_validate(&c, error, sizeof(error))
           && c.memory_limit == 16u * MIB && c.tile_capacity == 24
@@ -207,7 +233,18 @@ static int test_device_defaults(void)
           && c.resources.enabled && c.resources.maximum_font_file_bytes == 128u * KIB);
     CHECK(browser_config_init_embedded(&c, 1920, 1080, 512u * MIB, true)
           && browser_config_validate(&c, error, sizeof(error))
-          && c.tile_capacity == 165 && c.javascript.heap_limit == 4u * MIB);
+          && c.tile_capacity == 165 && c.javascript.heap_limit == 8u * MIB
+          && c.maximum_document_bytes == 8u * MIB
+          && c.javascript.maximum_scripts == 256u
+          && c.javascript.maximum_total_bytes == 64u * MIB
+          && c.resources.maximum_stylesheets == STYLESHEET_DOCUMENT_RESOURCE_LIMIT
+          && c.resources.maximum_stylesheet_bytes == 8u * MIB
+          && c.resources.maximum_font_bytes == 2u * MIB
+          && c.resources.maximum_font_face_backend_bytes == MIB
+          && c.resources.maximum_images == IMAGE_TRACKED_NODE_LIMIT
+          && c.resources.maximum_image_file_bytes == MIB
+          && c.canvas_2d.maximum_surface_bytes == 4u * MIB
+          && c.session_cache_limit == 4u * MIB);
     CHECK(!browser_config_init_desktop(&c, 16u * MIB - 1)
           && !browser_config_init_embedded(&c, 1, 1, 512u * MIB + 1, false)
           && !browser_config_init_embedded(&c, 1921, 1, 32u * MIB, true)

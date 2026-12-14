@@ -74,6 +74,25 @@ static int test_pointer_transparent_map_layer(void)
             fprintf(stderr, "pointer hits: got %s, expected %s\n", result.summary, expected);
         CHECK(strcmp(result.summary, expected) == 0);
     }
+    /* A fixed application pane can put a dialog after the pane's page
+       contents without using pointer-events:none anywhere. */
+    static const char dialog[] =
+        "<style>main{position:fixed;inset:0}section{position:absolute;inset:0;"
+        "z-index:10;background:white}div{height:50px}</style>"
+        "<main><div id=under>behind</div><section><div id=close>close</div></section></main>"
+        "<script>var clicked='';document.addEventListener('click',e=>clicked=e.target.id)</script>";
+    CHECK(browser_engine_commit_html(engine, "https://drawing.test/dialog",
+        dialog, sizeof(dialog) - 1, true));
+    bool activate = false, changed = false;
+    ScriptResult hit = {0};
+    CHECK(browser_engine_pointer_event(engine, CONTROLLER_POINTER_DOWN, 22, 18,
+              &activate, &changed)
+          && browser_engine_pointer_event(engine, CONTROLLER_POINTER_UP, 22, 18,
+              &activate, &changed)
+          && activate && browser_engine_pointer_commit_click(engine)
+          && script_runtime_evaluate_diagnostic(nav->page.runtime,
+              "pocSummary=clicked", "<dialog-hit>", &hit)
+          && strcmp(hit.summary, "close") == 0);
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;

@@ -81,17 +81,17 @@ bool tilefinch_view_update_zoom(TilefinchView *v, unsigned percent, bool *change
 bool tilefinch_view_begin_policy(TilefinchView *v, BrowserBasicDefault *state,
                                  const char *url, const char *method)
 {
-    if (!active(v) || !v->records || !state || !url ||
-        !browser_basic_default_begin(state, v->records, v->engine, url, method)) return false;
-    browser_engine_prefer_feed(v->engine, tilefinch_settings_feed_mode(v->records, url) == FEED_PREFER
-        && !tilefinch_settings_reader_site_always(v->records, url));
+    if (!active(v) || !v->storage.records || !state || !url ||
+        !browser_basic_default_begin(state, v->storage.records, v->engine, url, method)) return false;
+    browser_engine_prefer_feed(v->engine, tilefinch_settings_feed_mode(v->storage.records, url) == FEED_PREFER
+        && !tilefinch_settings_reader_site_always(v->storage.records, url));
     return true;
 }
 
 void tilefinch_view_abandon_policy(TilefinchView *v, BrowserBasicDefault *state)
 {
-    if (active(v) && state && v->records)
-        browser_basic_default_abandon(state, v->records, v->engine);
+    if (active(v) && state && v->storage.records)
+        browser_basic_default_abandon(state, v->storage.records, v->engine);
 }
 
 bool tilefinch_view_stop_scripts(TilefinchView *v)

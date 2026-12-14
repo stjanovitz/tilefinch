@@ -506,6 +506,9 @@ static const char *const runtime_host_callback_names[] = {
     [SCRIPT_HOST_RELEASE_EVENT_HOLDERS] = "__tilefinchReleaseEventHolders",
     [SCRIPT_HOST_PERMISSIONS_CHANGED] = "__tilefinchPermissionsChanged",
     [SCRIPT_HOST_SELECTED_FILE] = "__tilefinchSelectedFile",
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    [SCRIPT_HOST_BEFORE_UNLOAD] = "__tilefinchBeforeUnload",
+#endif
     [SCRIPT_HOST_POST_PARENT_MESSAGE] = "__tilefinchPostParentMessage",
     [SCRIPT_HOST_POST_TOP_MESSAGE] = "__tilefinchPostTopMessage"
 };

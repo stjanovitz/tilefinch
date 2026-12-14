@@ -1020,6 +1020,7 @@ typedef struct DomBridge {
     bool deterministic_clock;
     bool fixed_wall_clock;
     bool wall_clock_timers;
+    bool scripted_frames;
     uint64_t clock_origin_ms;
     uint64_t clock_host_elapsed_ms;
     uint64_t clock_wall_elapsed_ms;
@@ -1036,6 +1037,12 @@ typedef struct DomBridge {
     bool navigation_user_activated;
     char navigation_url[2048];
     bool media_requested;
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    ScriptLocalPayload *local_file, *local_sound;
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    char *window_offer;
+#endif
     bool media_audio_only;
     ScriptMediaCommand media_command;
     TilefinchRequestMode media_mode;
@@ -1327,6 +1334,9 @@ typedef enum {
     /* compat.js: a microphone permission changed; statuses re-read. */
     SCRIPT_HOST_PERMISSIONS_CHANGED,
     SCRIPT_HOST_SELECTED_FILE,
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    SCRIPT_HOST_BEFORE_UNLOAD,
+#endif
     /* platform.js's parent and top senders, kept last: deleted from the
        global once captured and handed only to the child messaging set-up
        (script_runtime_configure_messaging). */
@@ -1718,6 +1728,12 @@ struct ScriptRuntime {
     size_t image_load_pending;
     struct ScriptImagePreloads *image_preloads;
     size_t maximum_detached_image_bytes;
+#ifdef TILEFINCH_MULTITOUCH
+    bool multitouch;
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    bool offer_new_windows;
+#endif
     struct ScriptImageDecodeTickets *image_decode_tickets;
     /* Created lazily as a private callable, never published to page script. */
     JSValue media_update;

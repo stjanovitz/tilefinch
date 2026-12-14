@@ -68,12 +68,15 @@
 +        return FT_THROW( Invalid_Table );
        FT_Byte  flag     = flags_in[i];
        FT_Bool  on_curve = !( flag >> 7 );
-@@ -541,3 +567,5 @@
+@@ -540,6 +566,8 @@
+
      for ( i = 0; i < n_points; ++i )
      {
 +      if ( ( i & 255U ) == 0 && !tilefinch_font_woff2_cooperate( i ) )
 +        return FT_THROW( Invalid_Table );
        const WOFF2_PointRec  point = points[i];
+
+       FT_Byte  flag = point.on_curve ? GLYF_ON_CURVE : 0;
 @@ -618,4 +646,6 @@
      for ( i = 0; i < n_points; ++i )
      {
@@ -81,7 +84,7 @@
 +        return FT_THROW( Invalid_Table );
        FT_Int  dx = points[i].x - last_x;
        FT_Int  dy = points[i].y - last_y;
-@@ -941,5 +971,10 @@
+@@ -941,6 +971,11 @@
  
      for ( i = 0; i < num_glyphs; ++i )
      {
@@ -92,6 +95,7 @@
 +      }
        FT_ULong   glyph_size = 0;
        FT_UShort  n_contours = 0;
+       FT_Bool    have_bbox  = FALSE;
 @@ -2265,7 +2300,8 @@
        goto Exit;
  

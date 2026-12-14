@@ -620,6 +620,27 @@ static void layout_block_apply_transform(
         node_control_start, node_box_start,
         origin_x_twice, origin_y_twice,
         style->individual_rotate_quadrants, node);
+    if (document_node_is_tag(node, LXB_TAG_CANVAS)) {
+        const StylePaintStack *paint = stylesheet_paint_stack(
+            context->sheet, computed_style_paint_stack_id(style));
+        LayoutDocument *layout = context->layout;
+        if (paint && paint->rotation_q6 && layout->count == node_command_start + 1
+            && layout->commands[node_command_start].type == DRAW_IMAGE
+            && layout_rotate_solid_command_span(layout, node_command_start,
+                layout->count, origin_x_twice, origin_y_twice, paint->rotation_q6)) {
+            /* Subsequent paint-only updates invalidate the node box. Keep
+               its visual bounds in sync without changing offsetWidth. */
+            LayoutNodeBox *box = layout_box_for_node_mutable(layout, node);
+            const DrawCommand *cmd = &layout->commands[node_command_start];
+            if (box) {
+                layout_record_box_transform(layout, box, cmd->x, cmd->y);
+                box->x = cmd->x;
+                box->y = cmd->y;
+                box->width = cmd->width;
+                box->height = cmd->height;
+            }
+        }
+    }
     int dx, dy;
     style_transform_resolve_translation(context->sheet, style,
         outer_width, border_height, &dx, &dy);
@@ -1071,6 +1092,7 @@ typedef struct LayoutBlockFlowState {
     bool grid;
     bool replaced_content;
     bool margin_collapse_context;
+    bool contains_floats;
     bool after_flex_item;
     /* In and out. */
     CollapsedMargin trailing_margin;
@@ -2090,7 +2112,7 @@ static bool layout_block_flow_children(LayoutContext *context,
     /* CSS 2.1 10.6.7: an auto-height formatting context root extends to
        the bottom margin edge of the floats placed inside it. Floats the
        caller passed in belong to the enclosing context. */
-    if (!column_flex && block_contains_own_floats(style)) {
+    if (!column_flex && flow->contains_floats) {
         int float_bottom = INT_MIN;
         for (size_t i = 0; i < line->float_count; i++) {
             const FloatExclusion *candidate = &line->floats[i];
@@ -2144,6 +2166,12 @@ static bool layout_block_flow_children(LayoutContext *context,
         maximum_height_clamped
         && natural_content_height > maximum_content_height;
     if (maximum_height_clamped) {
+        /* An auto-height column can reach its max only after measuring
+           the children. Fit its scroll viewport before clipping the box. */
+        if (column_flex && !column_planned && !flow->definite_height
+            && column_item_count && !style->flex_wrap)
+            layout_fit_column_grower(context, node, style, column_order,
+                                     flow->content_width, maximum_content_height);
         /* A clamping max-height establishes the used flow bottom and keeps a
            child's end margin from escaping past it. Overflow still paints,
            but the following sibling starts at the constrained border box. */
@@ -2869,8 +2897,11 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
        into a formatting context root (the root itself was already placed
        beside them), so its lines start with no exclusions. Passing them in
        let unrelated earlier floats shift its content and use up the
-       bounded active-float slots, dropping the root's own floats. */
-    size_t inherited_float_count = block_contains_own_floats(style)
+       bounded active-float slots, dropping the root's own floats.
+       A flex/grid item establishes an independent formatting context
+       even if its own children use ordinary block layout. */
+    bool contains_floats = flex_or_grid_item || block_contains_own_floats(style);
+    size_t inherited_float_count = contains_floats
         ? 0 : positioned_box->float_count;
     if (inherited_float_count > ACTIVE_FLOAT_LIMIT) {
         inherited_float_count = ACTIVE_FLOAT_LIMIT;
@@ -3189,6 +3220,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         .grid = grid,
         .replaced_content = replaced_content,
         .margin_collapse_context = margin_collapse_context,
+        .contains_floats = contains_floats,
         .after_flex_item = after_flex_item,
         .trailing_margin = trailing_margin,
         .first_flow_content = first_flow_content,
@@ -3241,8 +3273,18 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         layout_add_coordinate(line->y, style->padding.bottom),
         content_border_bottom);
     int painted_content_bottom = content_bottom;
+    int text_right = outer_x;
     for (size_t i = node_command_start; i < context->layout->count; i++) {
         if (layout_command_is_fixed_descendant(context->layout, i)) continue;
+        /* A text-only block has no child box to report overflow. Measure
+           the line runs here; ancestors inherit this through the normal
+           clipped-subtree walk, never through an overflow:hidden child. */
+        const DrawCommand *run = &context->layout->commands[i];
+        if (node_box_start == context->layout->node_box_count
+            && run->type == DRAW_TEXT && !draw_command_is_text_shadow(run)) {
+            int end = layout_add_coordinate(run->x, run->width);
+            if (end > text_right) text_right = end;
+        }
         /* A box-shadow is ink overflow only: it never extends scrollable
            overflow (CSS Backgrounds 3 7.1, CSS Overflow 3 2.2). Counting it
            let weather.gov's shadowed <main> scroll 6px of body past its
@@ -3395,6 +3437,11 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int scroll_width = client_width;
     bool scroll_rtl = style->overflow_x_scroll && !style->overflow_x_clip_only
         && computed_style_direction_rtl(style);
+    if (!scroll_rtl && text_right > outer_x) {
+        int extent = layout_subtract_coordinate(text_right, outer_x + content_border_left);
+        extent = layout_add_coordinate(extent, style->padding.right);
+        if (extent > scroll_width) scroll_width = extent;
+    }
     /* Node boxes are appended in DOM post-order. Scan them backwards so a
        clipping descendant is seen before its children and can suppress that
        child's otherwise-visible overflow from the ancestor scroll extent.
@@ -3663,9 +3710,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     if (float_output != NULL && float_output_count != NULL
         && float_output_capacity != 0
         && style->display == DISPLAY_BLOCK
-        && style->float_mode == FLOAT_NONE
-        && !style->out_of_flow && !style->fixed_position
-        && !block_establishes_formatting_context(style)) {
+        && !contains_floats) {
         size_t emitted = 0;
         for (size_t i = 0; i < line->float_count
                            && emitted < float_output_capacity; i++) {

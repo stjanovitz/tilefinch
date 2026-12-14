@@ -96,6 +96,39 @@ bool browser_engine_youtube_account_diagnostics(const BrowserEngine *engine,
 }
 #endif
 
+bool provider_paint_focus(BrowserEngine *engine, int x, int y, int width,
+                          int height, int stroke, int offset)
+{
+    const SiteProviderState *state = provider_state(engine);
+    if (!state || !state->controls_page
+        || state->controls_page != site_host_page(engine)->page.instance_id)
+        return false;
+    /* Focus changes must not invalidate the result layout or its thumbnails.
+       Keep the authored outline as the fallback, including on other pages. */
+    const ViewportContext *viewport = &site_host_page(engine)->viewport;
+    int outset = stroke + offset;
+    int radius = height > viewport_css_to_device(viewport, 48) ? 7 : 15;
+    DrawCommand box = {
+        .type = DRAW_STROKE_RECT, .color = 0xffffff, .opacity_scale = 256,
+        .x = x - outset, .y = y - outset, .scale = stroke,
+        .width = width + 2 * outset, .height = height + 2 * outset,
+        .radius = viewport_css_to_device(viewport, radius) + outset
+    };
+    TileCache *cache = browser_engine_render_shell(engine);
+    tile_cache_paint_box(cache, &box);
+    if (radius == 7) {
+        size_t n = 0;
+        const char *name = document_attribute(
+            controller_focused_node(site_host_controls(engine)), "class", &n);
+        if (name && n == 4 && memcmp(name, "card", 4) == 0) {
+            box.type = DRAW_FILL_RECT;
+            box.opacity_scale = 20;
+            tile_cache_paint_box(cache, &box);
+        }
+    }
+    return true;
+}
+
 /* Bind account mutations only to a control we committed from the native
    provider, never to an author-supplied fragment or public DOM marker. */
 static void browser_engine_bind_youtube_controls(BrowserEngine *engine)
@@ -105,9 +138,10 @@ static void browser_engine_bind_youtube_controls(BrowserEngine *engine)
     provider_state(engine)->signout_node = NULL;
     provider_state(engine)->account_header = false;
     provider_state(engine)->account_node_count = 0;
-    provider_state(engine)->controls_page = site_host_page(engine)->page.instance_id;
+    provider_state(engine)->controls_page = 0;
     if (youtube_lite_route(site_host_page(engine)->page.document_url) == YOUTUBE_LITE_ROUTE_NONE)
         return;
+    provider_state(engine)->controls_page = site_host_page(engine)->page.instance_id;
     /* Bind the committed provider tree, including controls in disclosures.
        Opening them later changes visibility, not provenance. */
     lxb_dom_node_t *root = lxb_dom_interface_node(site_host_page(engine)->page.document.html);
@@ -213,11 +247,12 @@ static bool browser_engine_youtube_status_paint(BrowserEngine *engine)
         && provider_state(engine)->status_shell == browser_engine_render_shell_serial(engine)) return false;
     static const char *const labels[] = {
         "Search above or select Refresh.", "Reloading suggestions...",
-        "New suggestions ready - select Refresh.", "Suggestions up to date.",
+        "New suggestions ready - select Refresh.", "",
         "Suggestions unavailable - try Refresh.", "Sign in to view your subscriptions."
     };
+    const char *label = labels[provider_state(engine)->feed_state];
     bool changed = browser_engine_youtube_notice_paint(engine, "yt-feed-status",
-        tilefinch_ui_text(labels[provider_state(engine)->feed_state]));
+        *label ? tilefinch_ui_text(label) : "");
     provider_state(engine)->status_painted_state = provider_state(engine)->feed_state;
     provider_state(engine)->status_layout_generation = site_host_page(engine)->incremental_relayouts;
     provider_state(engine)->status_shell = browser_engine_render_shell_serial(engine);
@@ -854,7 +889,27 @@ bool provider_activate(BrowserEngine *engine,
 #ifdef TILEFINCH_DISABLE_YOUTUBE
     return false;
 #endif
-    if (!activated || action->type != CONTROLLER_ACTION_NAVIGATE) return false;
+    if (!activated) return false;
+    if (action->type != CONTROLLER_ACTION_NAVIGATE) {
+        /* This popup starts below the video. Reveal the first item when
+           opening it; closing it must leave focus on the summary. */
+        if (provider_state(engine)->controls_page
+            && provider_state(engine)->controls_page == site_host_page(engine)->page.instance_id
+            && site_host_page(engine)->page.runtime == NULL) {
+            BrowserController *controls = site_host_controls(engine);
+            lxb_dom_node_t *node = controller_focused_node(controls);
+            if (node && node->local_name == LXB_TAG_SUMMARY && node->parent
+                && node->next && node->next->first_child
+                && document_attribute(node, "data-yt-popup", NULL)
+                && lxb_dom_element_has_attribute(lxb_dom_interface_element(node->parent),
+                    (const lxb_char_t *) "open", 4u)) {
+                lxb_dom_node_t *first = node->next->first_child;
+                if (first->local_name == LXB_TAG_A)
+                    (void) controller_focus_node(controls, first);
+            }
+        }
+        return false;
+    }
     const char *fragment = strchr(action->url, '#');
     if (fragment == NULL) return false;
     const SiteProviderStateCommand *command = NULL;

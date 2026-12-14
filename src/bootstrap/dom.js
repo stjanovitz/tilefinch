@@ -1137,7 +1137,10 @@ const __tilefinchObject = (() => {
             return;
           }
           const returned = ancestorApply(current, this, [event]);
-          if (returned === false) event.preventDefault();
+          if (type === "beforeunload" && returned != null && node === __tilefinchRealmGlobal) {
+            event.preventDefault();
+            if (!event.returnValue) event.returnValue = returned;
+          } else if (returned === false) event.preventDefault();
         };
         handlerListener(node, true, type, record.wrapper);
       } else if (!wantsWrapper && record.wrapper !== null) {
@@ -3393,7 +3396,15 @@ const __tilefinchObject = (() => {
   /* GlobalEventHandlers (HTML, with the Pointer Events, Selection API and
      CSS Containment additions). The Touch Events ones are left out: the
      device has no touch screen, as a desktop browser leaves them out. */
-  for (const type of (
+  domShared.installEventHandlers = types => {
+    for (const type of types) {
+      const descriptor = eventHandlerAttribute(type);
+      for (const prototype of globalEventHandlerPrototypes)
+        if (!(("on" + type) in prototype))
+          Object.defineProperty(prototype, "on" + type, descriptor);
+    }
+  };
+  domShared.installEventHandlers((
     "abort animationcancel animationend animationiteration " +
     "animationstart auxclick beforeinput beforetoggle blur cancel " +
     "canplay change click close contextmenu copy cut dblclick drag " +
@@ -3414,12 +3425,7 @@ const __tilefinchObject = (() => {
     "pointerrawupdate progress resize scrollend " +
     "securitypolicyviolation selectstart slotchange " +
     "webkitanimationend webkitanimationiteration " +
-    "webkitanimationstart webkittransitionend").split(" ")) {
-    const descriptor = eventHandlerAttribute(type);
-    for (const prototype of globalEventHandlerPrototypes)
-      if (!(("on" + type) in prototype))
-        Object.defineProperty(prototype, "on" + type, descriptor);
-  }
+    "webkitanimationstart webkittransitionend").split(" "));
   /* Fullscreen puts its two on Element and Document; Pointer Lock's and
      Page Visibility's are Document's alone. (The composition and focusin
      events have no handler attribute in HTML.) */
@@ -4199,7 +4205,7 @@ const __tilefinchObject = (() => {
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "cancelled";
       return false;
     }
-    if (controlHandled) __tilefinchRealmGlobal.__tilefinchLastClickDefault = "control";
+    if (controlHandled || domShared.localAction?.(this)) __tilefinchRealmGlobal.__tilefinchLastClickDefault = "control";
     else if (
       this instanceof HTMLInputElement &&
       String(this.getAttribute("type") || "text").toLowerCase() === "reset"
@@ -7787,13 +7793,7 @@ const __tilefinchObject = (() => {
       },
     });
     define(HTMLElement.prototype, {
-      /* HTML's reflection of the content attribute (#dom-draggable). HTML
-         exempts no user agent without drag-and-drop input, which Tilefinch
-         has none of, and leaves what a drag is to the input modality
-         (#dnd), so the attribute stays, as it did in iOS Safari before
-         iPhones could drag. Pages that take `'draggable' in element` for
-         drag and drop (Amazon's AUI; Modernizr 2 also accepts the ondrag
-         handler attributes) see true. */
+      /* HTML reflects this attribute even without drag-and-drop input. */
       get draggable() {
         const value = asciiLower(this.getAttribute("draggable") ?? "");
         if (value === "true" || value === "false") return value === "true";

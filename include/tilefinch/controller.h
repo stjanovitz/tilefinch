@@ -79,6 +79,9 @@ typedef struct {
     int pointer_click_offset_y;
     bool pointer_down_active;
     bool pointer_click_pending;
+#ifdef TILEFINCH_MULTITOUCH
+    bool touch_click;
+#endif
     bool pointer_resize_active;
     /* An Enter press whose keyup is still owed: X's keydown went to the
        page and its keyup follows the press's defaults (a form's submit).
@@ -143,6 +146,10 @@ bool controller_focus_move_within(const BrowserController *controller,
                                   bool relative, bool forward,
                                   ControllerFocusDirection direction,
                                   int region_end);
+#ifdef TILEFINCH_MULTITOUCH
+bool controller_contact(BrowserController *controller, unsigned id, ControllerPointerPhase phase,
+                        int x, int y, bool tap, bool *claimed, bool *activate);
+#endif
 bool controller_pointer_event(BrowserController *controller,
                               ControllerPointerPhase phase,
                               int x, int y, bool *activate);
@@ -154,6 +161,7 @@ bool controller_focus_node(BrowserController *controller,
                            lxb_dom_node_t *node);
 /* Resolve the retained semantic focus while its document is unchanged. */
 long controller_file_target(const BrowserController *controller);
+bool controller_is_file_input(lxb_dom_node_t *node);
 lxb_dom_node_t *controller_focused_node(
     const BrowserController *controller);
 /* Restore focus after controller-side state is rebuilt without dispatching a
@@ -227,7 +235,7 @@ bool controller_build_form_action(
     ControllerAction *action);
 bool controller_insert_text(BrowserController *controller,
                             const char *utf8, size_t length);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool controller_edit_text(BrowserController *, const char *value, size_t length,
                           const char *data, size_t bytes, bool composition);
 #endif

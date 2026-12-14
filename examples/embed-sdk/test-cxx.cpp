@@ -2,6 +2,8 @@
 enum PageDialogKind { PAGE_DIALOG_CONFIRM };
 enum BrowserNavigationPhase { BROWSER_NAVIGATION_PHASE_CONNECTING };
 
+#include <tilefinch/transfers.h>
+#include <tilefinch/page_tools.h>
 #include <tilefinch/gamepad.h>
 #include <tilefinch/advanced.h>
 

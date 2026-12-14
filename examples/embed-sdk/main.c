@@ -1,4 +1,4 @@
-#include <tilefinch/embed.h>
+#include <tilefinch/view.h>
 
 #include <stdio.h>
 #include <string.h>

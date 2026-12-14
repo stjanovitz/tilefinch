@@ -153,7 +153,7 @@ struct BrowserEngine {
     void *basic_history_style_opaque;
     BrowserConfig config;
     Budget budget;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     Budget *shared;
     BrowserEngine *peer;
     BrowserSession *profile;
@@ -340,7 +340,7 @@ struct BrowserEngine {
 };
 
 /* A context's surviving view becomes its allocator anchor. */
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
 static BrowserEngine *active_engine;
 #else
 #include "host_scope.h"
@@ -349,7 +349,7 @@ static BrowserEngine *active_engine;
 
 /* Both views of one SDK context share a stable allocation owner.
    A standalone engine (including PSP) retains its inline budget. */
-#ifdef __PSP__
+#ifndef TILEFINCH_HOST_VIEWS
 #define ENGINE_SESSION(e) (&(e)->session)
 #define ENGINE_MEMORY(e) (&(e)->budget)
 #else
@@ -553,7 +553,7 @@ static size_t browser_engine_reclaim_accelerators(void *opaque,
     return reclaimed;
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 static size_t reclaim_views(void *opaque, size_t needed)
 {
     BrowserEngine *engine = opaque;
@@ -1126,6 +1126,9 @@ static bool browser_engine_configure_navigation(BrowserEngine *engine)
     navigation->canvas_2d = engine->config.canvas_2d;
     navigation->maximum_detached_image_bytes =
         engine->config.maximum_detached_image_bytes;
+#ifdef TILEFINCH_MULTITOUCH
+    navigation->multitouch = engine->config.javascript.multitouch;
+#endif
     navigation->declared_css_width = engine->config.declared_css_width;
     navigation->declared_css_height = engine->config.declared_css_height;
     navigation_attach_browser_session(navigation, ENGINE_SESSION(engine));
@@ -1220,7 +1223,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
 #define BROWSER_ENGINE_CREATE_MARK(member_name) do {} while (0)
 #endif
     if (!browser_config_validate(config, error, error_capacity)) return NULL;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (shared && config->memory_limit != shared->limit) {
         copy_error(error, error_capacity, "view and context budgets must agree");
         return NULL;
@@ -1255,7 +1258,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
         &engine->diagnostics, config->diagnostics.callback,
         config->diagnostics.opaque, config->diagnostics.minimum_severity);
     clear_error(engine);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     engine->shared = shared;
     engine->profile = profile;
 #endif
@@ -1267,7 +1270,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
                        "another live Lexbor allocation owner is installed");
         goto failed;
     }
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (active_engine) {
         engine->peer = active_engine;
         active_engine->peer = engine;
@@ -1277,7 +1280,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
     BROWSER_ENGINE_CREATE_MARK(control_ready_us);
 
     bool joining = false;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     joining = profile && engine->peer && engine->peer->profile == profile;
 #endif
     if (!joining) {
@@ -1302,7 +1305,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
     /* Reproducible accelerators use otherwise-free room, never the required
        page's last bytes. Pixel reclamation leaves response metadata intact:
        an allocating caller may still be borrowing that metadata. */
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (engine->peer)
         budget_set_reclaim_hook(ENGINE_MEMORY(engine), reclaim_views, engine);
     else
@@ -1392,7 +1395,7 @@ BrowserEngine *browser_engine_create(const BrowserConfig *config,
     return create_engine(config, NULL, NULL, error, error_capacity);
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 BrowserEngine *browser_engine_create_shared(const BrowserConfig *config, Budget *shared,
                                             char *error, size_t capacity)
 {
@@ -1480,7 +1483,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
        ownership boundary that must join the worker before destroying the
        page Budget and its retained encoded body. */
     if (
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
         !engine->peer &&
 #endif
         !images_decode_worker_shutdown(ENGINE_MEMORY(engine))) {
@@ -1508,7 +1511,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
         font_set_destroy(&engine->fonts);
     engine->fonts_ready = false;
     budget_set_reclaim_hook(ENGINE_MEMORY(engine), NULL, NULL);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (!engine->profile || !engine->peer || engine->peer->profile != engine->profile)
 #endif
     {
@@ -1522,7 +1525,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
     engine->framebuffer = NULL;
     engine->framebuffer_pixels = 0;
     engine->state = BROWSER_ENGINE_SHUTDOWN;
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (engine->peer) {
         /* Session and page teardown above only touch this view. The final
            view owns the worker join, balance check and allocator uninstall. */
@@ -2898,6 +2901,12 @@ bool browser_turn_history_local(const BrowserEngine *engine, int delta)
         || navigation_entry_is_same_document(nav, &nav->history[target]);
 }
 
+const char *browser_turn_history_url(const BrowserEngine *engine, int delta)
+{
+    return browser_turn_history_local(engine, delta) ? NULL :
+        history_destination(browser_engine_navigation_view(engine), delta);
+}
+
 bool browser_engine_draft_at_risk(BrowserEngine *engine,
     const ControllerAction *link, int delta, bool replacing)
 {
@@ -2908,6 +2917,9 @@ bool browser_engine_draft_at_risk(BrowserEngine *engine,
         || navigation_url_is_same_document(&engine->navigation, link->url))) return false;
     if (delta && (!history_destination(&engine->navigation, delta)
         || browser_turn_history_local(engine, delta))) return false;
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    if (script_runtime_confirm_leave(engine->navigation.page.runtime)) return true;
+#endif
     return browser_engine_live_text_draft(engine)
         && (replacing || !browser_engine_capture_history_controls(engine));
 }
@@ -3836,7 +3848,7 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
 {
     BrowserEngineUrlLoad *load = opaque;
     provider_on_navigation_begin(engine, load->url, false);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (site_adapter_handles_navigation("GET", load->url)) {
         SiteAdapterDocument document = {0};
         char error[256] = {0};
@@ -3911,7 +3923,7 @@ static bool browser_engine_do_load_url(BrowserEngine *engine,
         && navigation_load_status(navigation) == NAVIGATION_LOAD_READY_TO_FINISH
         && navigation_load_finish(navigation, NULL);
     navigation_load_destroy(navigation);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
     if (destination[0] != '\0') {
         const char *previous = load->url;
         load->url = destination;
@@ -4484,6 +4496,18 @@ bool browser_engine_focus_at(BrowserEngine *engine, int x, int y)
         engine, controller_focus_at(&engine->controller, x, y));
 }
 
+#ifdef TILEFINCH_MULTITOUCH
+bool browser_engine_contact(BrowserEngine *engine, unsigned id, ControllerPointerPhase phase,
+                            int x, int y, bool tap, bool *claimed, bool *activate)
+{
+    if (!browser_engine_input_ready(engine)) return false;
+    browser_engine_cancel_idle_work(engine);
+    if (!browser_engine_settle_bounded_layout(engine)) return false;
+    return browser_engine_finish_focus_input(engine,
+        controller_contact(&engine->controller, id, phase, x, y, tap, claimed, activate));
+}
+#endif
+
 bool browser_engine_pointer_event(BrowserEngine *engine,
                                   ControllerPointerPhase phase,
                                   int x, int y, bool *activate,
@@ -4783,7 +4807,7 @@ bool browser_engine_keyboard_done_submits(const BrowserEngine *engine)
         && controller_keyboard_done_submits(&engine->controller);
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_edit_text(BrowserEngine *engine, const char *value, size_t length,
                               const char *data, size_t bytes, bool composition)
 {
@@ -5045,6 +5069,21 @@ bool browser_engine_prepare_focused_provider_media_thumbnail(
     return true;
 }
 
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+ScriptLocalPayload *browser_engine_take_local(BrowserEngine *engine, bool audio)
+{
+    return browser_engine_input_ready(engine)
+        ? script_runtime_take_local(engine->navigation.page.runtime, audio) : NULL;
+}
+
+bool browser_engine_file_connected(BrowserEngine *engine, long handle)
+{
+    return browser_engine_input_ready(engine) && handle &&
+        controller_is_file_input(script_runtime_node_handle_resolve_connected(
+            engine->navigation.page.runtime, handle));
+}
+#endif
+
 long browser_engine_file_target(const BrowserEngine *engine)
 {
     return browser_engine_input_ready(engine) ? controller_file_target(&engine->controller) : 0;
@@ -5053,7 +5092,11 @@ long browser_engine_file_target(const BrowserEngine *engine)
 bool browser_engine_selected_file(BrowserEngine *engine, long handle,
     const char *name, const char *mime, const void *data, size_t length)
 {
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    if (!browser_engine_file_connected(engine, handle)) return false;
+#else
     if (!handle || browser_engine_file_target(engine) != handle) return false;
+#endif
     NavigationPage *page = &engine->navigation.page;
     if (!script_runtime_node_handle_resolve_connected(page->runtime, handle)) return false;
     bool sent = script_runtime_selected_file(page->runtime, handle, name, mime, data,
@@ -5393,14 +5436,17 @@ bool browser_engine_render_frame(BrowserEngine *engine,
         if (outline_width < 1) outline_width = 1;
         int outline_offset = viewport_css_to_device(
             viewport, focus_outline.offset);
-        render_paint_authored_focus_outline(
-            engine->render.frame, engine->render.frame_pixels,
-            engine->config.device.framebuffer_width,
-            engine->config.device.framebuffer_height,
-            left, top, right - left, bottom - top,
-            outline_width, outline_offset,
-            focus_outline.style,
-            focus_outline.color, focus_outline.alpha);
+        if (!provider_paint_focus(engine, left, top, right - left, bottom - top,
+                                  outline_width, outline_offset)) {
+            render_paint_authored_focus_outline(
+                engine->render.frame, engine->render.frame_pixels,
+                engine->config.device.framebuffer_width,
+                engine->config.device.framebuffer_height,
+                left, top, right - left, bottom - top,
+                outline_width, outline_offset,
+                focus_outline.style,
+                focus_outline.color, focus_outline.alpha);
+        }
     }
     if (optional_ppm_path != NULL)
         (void) tile_cache_canvas_materialize(&engine->render);
@@ -7128,7 +7174,7 @@ static bool browser_engine_basic_history_band_exact(
     return height > 0 && y < bottom && (int64_t) y + height > view->scroll_y;
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
 {
     BrowserConfig resized;

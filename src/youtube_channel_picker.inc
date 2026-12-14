@@ -47,7 +47,8 @@ static bool lite_channel_list_receipt(const YoutubeLiteSpan *item, unsigned *aut
         TilefinchUrl parsed;
         char account[4];
         if (n <= 0 || (size_t) n >= sizeof(url) || !tilefinch_url_parse(url, &parsed)
-            || !tilefinch_url_same_origin(url, "https://www.youtube.com/")
+            || !(tilefinch_url_same_origin(url, "https://www.youtube.com/")
+                 || tilefinch_url_same_origin(url, "https://m.youtube.com/"))
             || !lite_path_is(&parsed, "/signin")
             || !lite_query_value(url, "authuser", account, sizeof(account))
             || !lite_decimal_id(account)) return false;
@@ -117,7 +118,7 @@ static YoutubeLiteLoadStatus lite_channels_document(YoutubeLiteLoadJob *job,
     YoutubeLiteHtml html = {.budget = job->budget,
         .channel_switching = job->session->provider_channel_switching};
     bool ok = lite_html_header(&html, "", "YouTube", false, job->compact_results,
-        youtube_lite_session_signed_in(job->session), LITE_PAGE_PLAIN)
+        youtube_lite_session_signed_in(job->session), LITE_PAGE_PLAIN, NULL)
         && lite_html_ui_markup(&html, "<h1>{{Switch account}}</h1>");
     if (notice != NULL) ok = ok && lite_html_ui_markup(&html, "<p class=empty>")
         && lite_html_ui_markup(&html, notice) && lite_html_text(&html, "</p>");
@@ -134,7 +135,7 @@ static YoutubeLiteLoadStatus lite_channels_document(YoutubeLiteLoadJob *job,
                 && lite_html_text(&html, "</a></p>");
     }
     if (list == NULL && notice != NULL && job->chooser_login != 0)
-        ok = ok && lite_html_ui_markup(&html, "<p><a autofocus class=comments-link href=\""
+        ok = ok && lite_html_ui_markup(&html, "<p><a id=yt-channel-retry autofocus class=comments-link href=\""
             YOUTUBE_LITE_CHANNELS_URL "\">{{Try again}}</a></p>");
     ok = ok && lite_html_ui_markup(&html, job->chooser_login != 0
         ? "<p><a class=comments-link href=\"" YOUTUBE_LITE_ACCOUNT_CHOOSER_URL "\">"
@@ -155,8 +156,10 @@ static YoutubeLiteLoadStatus lite_channels_document(YoutubeLiteLoadJob *job,
 static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
                                                      const FetchResult *result)
 {
+    /* Fixed stage codes only: a screenshot can identify a failing step
+       without including service responses or channel identifiers. */
     const char *failure = job->chooser_target.login
-        ? "{{Not confirmed. Select again to retry.}}" : "{{More results could not load.}}";
+        ? "{{Not confirmed. Select again to retry.}}" : "{{The page could not be read}} (C3)";
     if (!job->session->provider_channel_switching)
         return lite_channels_document(job, NULL, NULL);
     if (result->data == NULL || result->length > LITE_CHANNEL_RESPONSE_BYTES
@@ -172,7 +175,7 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
     if (lite_json_member(&root, "data", &wrapper)) root = wrapper;
     if (!lite_json_member(&root, "responseContext", &context)
         || !lite_feed_authenticated(&context))
-        return lite_channels_document(job, NULL, failure);
+        return lite_channels_document(job, NULL, "{{Not confirmed. Select again to retry.}} (C4)");
 
     LiteChannelList list = {.stamp = tilefinch_platform_monotonic_time_ns(), .login = job->chooser_login};
     BrowserProviderChannel authority = job->chooser_target.login
@@ -222,9 +225,11 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
         return job->status = YOUTUBE_LITE_LOAD_SUCCEEDED;
     }
     TilefinchRequestContext cache_context = lite_channel_cache_context();
-    if (list.count == 0u || selected != 1u || !list.stamp
+    if (list.count == 0u || selected != 1u)
+        return lite_channels_document(job, NULL, "{{No entries were returned. Sign in or try again.}} (C5)");
+    if (!list.stamp
         || !browser_session_site_adapter_document_cache_put(job->session, LITE_CHANNEL_CACHE,
             YOUTUBE_LITE_CHANNELS_URL, 0, &cache_context, &list, sizeof(list), 0, list.count,
-            200, NULL, NULL, list.stamp)) return lite_channels_document(job, NULL, failure);
+            200, NULL, NULL, list.stamp)) return lite_channels_document(job, NULL, "{{Error}} (C6)");
     return lite_channels_document(job, &list, NULL);
 }

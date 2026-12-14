@@ -244,6 +244,7 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
     FlatItem child;
     size_t count = 0;
     size_t auto_margins = 0;
+    size_t growers = 0;
     int used = 0;
     if (column) {
         flex_iterator_init(&iterator, context, item->node, &style, &order);
@@ -252,6 +253,7 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             const LayoutNodeBox *child_box = flex_item_box(context->layout, &child);
             if (child_box == NULL) continue;
             if (count++) used = layout_add_coordinate(used, style.row_gap);
+            if (child.style.flex_grow) growers++;
             used = layout_add_coordinate(used, child_box->height
                 + child.style.margin.top + child.style.margin.bottom);
             auto_margins += child.style.margin_top_auto
@@ -292,6 +294,17 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             stretch_definite_item(context, &child, height, depth + 1,
                                   flex_cross, flex_cross || column_growth,
                                   column_growth);
+        } else if (column_growth && column && growers == 1
+                   && child.style.flex_grow >= 1000 && !child.style.has_height
+                   && !child.style.out_of_flow && !child.anonymous_text
+                   && child.generated_pseudo == PSEUDO_NONE
+                   && child.style.max_height == STYLE_LENGTH_NONE
+                   && content > used) {
+            /* A nested column that just acquired a definite size can
+               distribute its surplus to a single auto-sized grower. */
+            stretch_definite_item(context, &child,
+                layout_add_coordinate(old_child_height, content - used),
+                depth + 1, false, false, true);
         } else if (row && !child.style.out_of_flow && !child.style.has_height
                    && !child.style.margin_top_auto && !child.style.margin_bottom_auto
                    && flex_item_alignment(&style, &child.style) == ALIGN_STRETCH) {
@@ -301,6 +314,10 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
         }
         child_box = flex_item_box(context->layout, &child);
         int added = child_box != NULL ? child_box->height - old_child_height : 0;
+        if (column_growth && positioned && !child.style.has_top
+            && child.style.has_bottom
+            && !(child.style.inset_percent_mask & STYLE_INSET_BOTTOM_PERCENT))
+            translate_flex_item(context->layout, &child, 0, content - old_content - added);
         /* An absolutely positioned child of a flex box keeps its static
            cross alignment when the box and its own percentages change. */
         if (column_growth && positioned && row
@@ -536,7 +553,7 @@ int layout_fit_column_grower(LayoutContext *context, lxb_dom_node_t *node,
                Only grow here; never shrink retained panel content. */
             if (style->flex_direction != FLEX_COLUMN
                 || item.style.flex_grow < 1000 || item.style.min_height_auto
-                || !item.style.has_flex_basis || item.style.flex_basis_percent
+                || !item.style.has_flex_basis
                 || item.style.flex_basis != 0) return 0;
             expand_panel = true;
         }

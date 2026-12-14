@@ -1068,6 +1068,13 @@ static bool test_settings_descriptions_language(PspUiState *ui, TilefinchGlyphPr
                       && shown_whole(tilefinch_ui_text(feed_modes[mode])));
             }
             ui->feed_mode = 0;
+        } else if (id == UI_OPTION_YOUTUBE_LANGUAGE) {
+            for (unsigned enabled = 0; enabled < 2; enabled++) {
+                ui->youtube_system_language = enabled;
+                CHECK(paint(ui, provider) && shown_whole(tilefinch_ui_text("Language"))
+                      && shown_whole(tilefinch_ui_text(
+                          enabled ? "Follow system" : "Interface language")));
+            }
         } else if (id == UI_OPTION_LINK_HINT) {
             CHECK(translated("Link hint") && shown_whole(tilefinch_ui_text("Link hint")));
             for (unsigned enabled = 0; enabled < 2u; enabled++) {
@@ -2641,11 +2648,11 @@ static bool settings_rows_follow_language(PspUiState *ui, TilefinchGlyphProvider
     CHECK(chevrons == UI_SETTINGS_GROUP_COUNT && !run_with_text(mirrored ? ">" : "<"));
     /* One item row: the label at the start edge, its value at the other. */
     ui->screen = PSP_UI_SCREEN_OPTION_ITEMS;
-    ui->options_selection = UI_OPTION_ZOOM_INDEX;
+    ui->options_selection = UI_OPTION_PAGE_ZOOM;
     CHECK(paint(ui, provider));
     const char *label = "", *value = "";
     char formatted[32];
-    ui_option_row_presentation(ui, UI_OPTION_ZOOM_INDEX, &label, &value,
+    ui_option_row_presentation(ui, UI_OPTION_PAGE_ZOOM, &label, &value,
                                formatted, sizeof(formatted));
     const TextRun *label_run = run_with_text(tilefinch_ui_text(label));
     const TextRun *value_run = run_with_text(tilefinch_ui_text(value));
@@ -3477,8 +3484,17 @@ static bool test_offline_pages_direction(TilefinchGlyphProvider *provider)
     return true;
 }
 
-static bool test_provider_language(const FontSet *fonts, TilefinchGlyphProvider *provider)
+static bool test_provider_language(const FontSet *fonts, TilefinchGlyphProvider *provider,
+                                   const TilefinchUiTranslation *translation)
 {
+    static const char *const compact[] = {
+        "9.4M views", "9,4 M de vistas", "9,4 M de vues", "9,4 Mio. Aufrufe",
+        "942万回視聴", "9,4 млн просм.", "9,4 млн перегл.", "942万次观看",
+        "942만회", "94 लाख बार देखा गया", "9.4 مليون مشاهدة", "9,4 mi de visualizações",
+        "94 লাখ ভিউ", "94 লাখ দৰ্শন", "9.4 מיליון צפיות"
+    };
+    _Static_assert(sizeof(compact) / sizeof(*compact) == TILEFINCH_UI_LANGUAGE_COUNT,
+                   "cover each provider language");
     static const char *const notices[] = {
         "Search above or select Refresh.", "Reloading suggestions...",
         "New suggestions ready - select Refresh.", "Suggestions up to date.",
@@ -3528,12 +3544,48 @@ static bool test_provider_language(const FontSet *fonts, TilefinchGlyphProvider 
                 CHECK(browser_engine_youtube_feed_state(engine) == BROWSER_YOUTUBE_FEED_CURRENT);
             }
         } else if (lane == 2) {
+            /* The same request path that builds the watch page must use
+               the active catalog rather than the firmware's language. */
+            YoutubeLiteDocument replay = {0};
+            char headers[256], expected[40];
+            snprintf(expected, sizeof(expected), "PREF=hl=%s&tz=UTC",
+                     !strcmp(language_code, "zh-hans") ? "zh-CN" : language_code);
+            CHECK(fetch_trace_replay_begin(TILEFINCH_TEST_ROOT
+                "/tests/fixtures/http-site-adapter-youtube", error, sizeof(error)));
+            CHECK(youtube_lite_load(browser_engine_budget(engine), browser_engine_session(engine),
+                "https://www.youtube.com/watch?v=TFTEST00001&tilefinch_view=comments",
+                1024u * 1024u, 1000, &replay, error, sizeof(error)));
+            CHECK(browser_session_cookie_header(browser_engine_session(engine),
+                "https://m.youtube.com/", headers, sizeof(headers))
+                && strstr(headers, expected));
+            CHECK(strstr(replay.html, "1 234 vues &middot; 23 avr. 2005"));
+            youtube_lite_document_destroy(&replay);
+            fetch_trace_end();
+            if (!strcmp(language_code, "es")) {
+                /* Reusing a session with a different UI language must
+                   not reuse the previous language's watch metadata. */
+                tilefinch_ui_translation_bind(NULL);
+                CHECK(fetch_trace_replay_begin(TILEFINCH_TEST_ROOT
+                    "/tests/fixtures/http-site-adapter-youtube", error, sizeof(error)));
+                YoutubeLiteLoadJob *job = youtube_lite_load_begin(browser_engine_budget(engine),
+                    browser_engine_session(engine),
+                    "https://www.youtube.com/watch?v=TFTEST00001&tilefinch_view=description",
+                    1024u * 1024u, 1000, error, sizeof(error));
+                YoutubeLiteLoadMetrics metrics;
+                CHECK(job && youtube_lite_load_metrics(job, &metrics)
+                    && metrics.document_cache_hits == 0 && metrics.requests_started == 1);
+                youtube_lite_load_destroy(job);
+                fetch_trace_end();
+                tilefinch_ui_translation_bind(translation);
+            }
             static const char watch[] = "<script>var ytInitialData='{\"chapterRenderer\":{"
                 "\"title\":{\"simpleText\":\"A long chapter title that wraps safely on the PSP screen\"},"
                 "\"timeRangeStartMillis\":60000}}';</script>"
                 "<script>var ytInitialPlayerResponse={\"videoDetails\":{\"videoId\":\"TFTEST00001\","
                 "\"channelId\":\"UCabcdefghijklmnopqrstuv\","
-                "\"title\":\"Account\",\"shortDescription\":\"Account\",\"lengthSeconds\":\"200\"}};</script>";
+                "\"title\":\"Account\",\"shortDescription\":\"Account\",\"lengthSeconds\":\"200\","
+                "\"viewCount\":\"9428016\"},\"microformat\":{\"playerMicroformatRenderer\":{"
+                "\"publishDate\":\"2021-10-29\"}}};</script>";
             YoutubeLiteDocument document = {0};
             CHECK(youtube_lite_build_document(browser_engine_budget(engine),
                 "https://www.youtube.com/watch?v=TFTEST00001&tilefinch_view=details",
@@ -3541,6 +3593,8 @@ static bool test_provider_language(const FontSet *fonts, TilefinchGlyphProvider 
             /* Author text coinciding with a UI key must not be translated. */
             CHECK(strstr(document.html, "<h1>Account</h1>") != NULL
                 && strstr(document.html, "{{") == NULL);
+            CHECK(strstr(document.html, compact[tilefinch_ui_translation_bound_language()])
+                && strstr(document.html, " &middot; 2021/10/29"));
             CHECK(browser_engine_commit_html(engine,
                 "https://www.youtube.com/watch?v=TFTEST00001&tilefinch_view=details",
                 document.html, document.html_length, true));
@@ -4111,7 +4165,7 @@ static bool test_all_languages(void)
                 }
             }
         }
-        CHECK(test_provider_language(&fonts, provider));
+        CHECK(test_provider_language(&fonts, provider, translation));
         if (!strcmp(language_code, "en") || ui_rtl())
             CHECK(test_offline_pages_direction(provider));
         CHECK(test_reading_order_join());
@@ -4238,10 +4292,10 @@ static bool test_all_languages(void)
             /* Appearance with Page zoom, the row after the text size,
                selected. */
             ui.options_group_selection = 0;
-            ui.options_selection = UI_OPTION_ZOOM_INDEX;
+            ui.options_selection = UI_OPTION_PAGE_ZOOM;
             ui.page_zoom_percent = 75;
             CHECK(ui_option_display_position(ui.options_selection)
-                      == UI_OPTION_FONT_INDEX + 1u
+                      == UI_OPTION_PAGE_FONT_PERCENT + 1u
                   && paint(&ui, provider));
             CHECK(snapshot(theme ? "appearance-light" : "appearance-dark"));
             ui.page_zoom_percent = VIEWPORT_PAGE_ZOOM_DEFAULT;
@@ -4544,6 +4598,12 @@ static bool test_menu_metadata_equivalence(void)
         [UI_OPTION_YOUTUBE_QUALITY] = 2, [UI_OPTION_VIDEO_LANGUAGE] = 2,
         [UI_OPTION_YOUTUBE_AUDIO_ONLY] = 2, [UI_OPTION_YOUTUBE_RESULTS] = 2,
         [UI_OPTION_VIDEO_STARTUP_BUFFERING] = 2, [UI_OPTION_YOUTUBE_TOPICS] = 2,
+        [UI_OPTION_SCREEN_TIMEOUT] = 4, [UI_OPTION_PAGE_ARROW_KEYS] = 1,
+        [UI_OPTION_FEED_VIEW] = 1, [UI_OPTION_QUICK_LEFT] = 1, [UI_OPTION_QUICK_RIGHT] = 1,
+        [UI_OPTION_SEARCH_URL] = 1, [UI_OPTION_IMAGE_MODE] = 1, [UI_OPTION_READING] = 1,
+        [UI_OPTION_LINK_HINT] = 1, [UI_OPTION_YOUTUBE_LANGUAGE] = 2,
+        [UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS] = 4, [UI_OPTION_YOUTUBE_CHANNEL_BANNERS] = 2,
+        [UI_OPTION_PAYWALL_SCRIPTS] = 3,
         [UI_OPTION_YOUTUBE_LOGIN] = 2, [UI_OPTION_RESUME_DOWNLOADS] = 2,
         [UI_OPTION_SAVE_PLAYBACK_POSITIONS] = 2, [UI_OPTION_CLEAR_PLAYBACK_POSITIONS] = 2,
         [UI_OPTION_CONTENT_BLOCKER] = 3, [UI_OPTION_COSMETIC_HIDING] = 3,
@@ -4566,9 +4626,11 @@ static bool test_menu_metadata_equivalence(void)
     for (size_t option = 0; option < sizeof(groups); option++)
         CHECK(ui_option_group_index((UiOptionId)option) == groups[option]);
     CHECK(ui_option_group_index((UiOptionId)-1) == 0);
-    CHECK(ui_option_group_index(UI_OPTION_YOUTUBE_SIGNIN_DIAGNOSTICS) == 4);
-    CHECK(ui_option_group_index(UI_OPTION_YOUTUBE_CHANNEL_BANNERS) == 2);
-    CHECK(ui_option_group_index((UiOptionId)(UI_OPTION_YOUTUBE_CHANNEL_BANNERS + 1)) == 0);
+    for (size_t position = 0; position < UI_OPTIONS_ITEM_COUNT; position++) {
+        size_t selection = ui_option_at_display(position);
+        CHECK(selection < UI_OPTIONS_ITEM_COUNT
+              && ui_option_display_position(selection) == position);
+    }
 
     static const unsigned flags[] = {
         PSP_UI_FAILURE_BASIC_VIEW, PSP_UI_FAILURE_RELOAD_BASIC,

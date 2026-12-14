@@ -1014,8 +1014,8 @@
      and never fires cross-document `storage` events, but pages construct
      them (Firebase's localStorage polling builds StorageEvents); same-
      document navigation fires the other two. `fields` maps each attribute
-     to its default and its conversion. PageTransitionEvent and
-     BeforeUnloadEvent are left out: nothing fires them. */
+     to its default and its conversion. Desktop beforeunload uses a
+     cancelable Event with its own string returnValue. */
   const initEventState = (event) => {
       const state = eventStateGet(event)?.init;
       if (!state) throw new TypeError("Illegal invocation");

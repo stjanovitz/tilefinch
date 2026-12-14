@@ -35,6 +35,7 @@ struct YoutubeLiteFeedJob {
     bool subscriptions;
     bool history_attempted;
     bool history_request;
+    uint8_t language;
     char like_video_id[YOUTUBE_VIDEO_ID_CAPACITY];
     bool like_selected;
     YoutubeLiteAccountAction action;
@@ -370,7 +371,8 @@ static bool lite_feed_enqueue(YoutubeLiteFeedJob *job, bool api)
         count = snprintf(body, sizeof(body),
             "{\"context\":{\"client\":{\"clientName\":\"MWEB\",\"clientVersion\":\"%s\","
             "\"hl\":\"%s\",\"gl\":\"US\",\"visitorData\":%s}%s%s%s},%s}",
-            job->identity.client_version, lite_preferred_language(), okay ? visitor : "\"\"",
+            job->identity.client_version, lite_language_code(job->language),
+            okay ? visitor : "\"\"",
             channel.page_id[0] ? ",\"user\":{\"onBehalfOfUser\":\"" : "",
             channel.page_id, channel.page_id[0] ? "\"}" : "", payload);
         okay = okay && count > 0 && (size_t) count < sizeof(body);
@@ -434,6 +436,7 @@ static YoutubeLiteFeedJob *lite_feed_create(Budget *budget,
         BUDGET_CATEGORY_RESOURCE, 1, sizeof(*job));
     if (job == NULL) return NULL;
     job->budget = budget; job->session = session;
+    job->language = lite_metadata_language(session);
     job->timeout_ms = timeout_ms;
     job->began_us = tilefinch_platform_monotonic_time_us();
     job->identity.version = YOUTUBE_LITE_IDENTITY_CACHE_VERSION;

@@ -11,6 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import generate_ui_translations as generator
+import indic_sequences
 
 PROBE = ROOT / "_resource_identity_probe"
 _OUTPUTS = {}
@@ -402,7 +403,16 @@ class ResourceTests(unittest.TestCase):
                 text = (ROOT / f"translations/ui/v{version}" / name).read_text()
                 return {line for line in text.splitlines()
                         if line and not line.startswith("#")}
-            missing = sorted(entries(active) - entries(built_from))
+            # The provider formats raw counts locally. Those few unit
+            # labels also have to work with the already shipped packs.
+            script = "hi" if glyphs == "DEVANAGARI" else "bn"
+            source = (ROOT / "src/youtube_lite.c").read_text()
+            clusters = {" ".join(f"{ord(c):04X}" for c in cluster)
+                        for line in source.splitlines() if not line.isascii()
+                        for cluster in indic_sequences.clusters(line, script)
+                        if len(cluster) > 1}
+            self.assertTrue(clusters)
+            missing = sorted((entries(active) | clusters) - entries(built_from))
             self.assertEqual([], missing, (glyphs, required, built_from))
 
     def test_download_labels_have_translations(self):

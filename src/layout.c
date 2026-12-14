@@ -1235,7 +1235,10 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          size_t control_start, size_t control_end)
 {
     if (node == NULL || width < 0 || height < 0) return false;
-    if (pointer_events_none) layout->has_pointer_transparent_boxes = true;
+    if (pointer_events_none) layout->needs_pointer_order = true;
+#ifdef TILEFINCH_HOST_VIEWS
+    if (node->local_name == LXB_TAG_IFRAME) layout->needs_pointer_order = true;
+#endif
     if (command_start > UINT32_MAX || command_end > UINT32_MAX
         || scroll_command_start > UINT32_MAX
         || scroll_command_end > UINT32_MAX
@@ -3096,7 +3099,7 @@ bool layout_clone_visual(LayoutDocument *visual,
                 command->font_size, numerator, denominator);
             command->radius = viewport_scale_floor(
                 command->radius, numerator, denominator);
-        } else if (command->type == DRAW_ROTATED_FILL) {
+        } else if (draw_command_has_rotated_basis(command)) {
             unsigned w = (unsigned) viewport_scale_ceil(
                 (int) draw_command_rotated_width(command),
                 numerator, denominator);
@@ -3139,6 +3142,7 @@ bool layout_clone_visual(LayoutDocument *visual,
                 command->radius, numerator, denominator);
         }
         if (command->type == DRAW_IMAGE
+            && command->image_fit != LAYOUT_IMAGE_FIT_ROTATED
             && style_border_radius_maximum(command->scale) > 0) {
             command->scale = layout_scale_radius_code(
                 command->scale, numerator, denominator);
@@ -3380,14 +3384,17 @@ const char *layout_retain_generated_text(
     return retained;
 }
 
-static bool point_in_rounded_clip(const LayoutDocument *layout,
-                                  const LayoutNodeBox *box, int x, int y)
+static bool point_in_box_clip(const LayoutDocument *layout,
+                              const LayoutNodeBox *box, int x, int y)
 {
-    if (box == NULL || !box->clips_x || !box->clips_y
-        || layout_node_box_clip_radius(box) == 0) return true;
+    if (!box->clips_x && !box->clips_y) return true;
     int left, top, right, bottom;
     layout_node_box_clip_rect(box, box->x, box->y,
                               &left, &top, &right, &bottom);
+    if ((box->clips_x && (x < left || x >= right))
+        || (box->clips_y && (y < top || y >= bottom))) return false;
+    if (!box->clips_x || !box->clips_y
+        || layout_node_box_clip_radius(box) == 0) return true;
     int radius_code =
         layout_node_box_effective_clip_radius_code(layout, box);
     int width = right - left;
@@ -3395,41 +3402,18 @@ static bool point_in_rounded_clip(const LayoutDocument *layout,
     int radii[4];
     style_border_radius_resolve_corners(
         radius_code, width, height, radii);
-    if (style_border_radius_maximum(radius_code) <= 0) return true;
-    int64_t px = x;
-    int64_t py = y;
-    int radius = 0;
-    int64_t cx = px;
-    int64_t cy = py;
-    if (px < left + radii[0] && py < top + radii[0]) {
-        radius = radii[0];
-        cx = left + radius - 1;
-        cy = top + radius - 1;
-    } else if (px >= right - radii[1] && py < top + radii[1]) {
-        radius = radii[1];
-        cx = right - radius;
-        cy = top + radius - 1;
-    } else if (px >= right - radii[2] && py >= bottom - radii[2]) {
-        radius = radii[2];
-        cx = right - radius;
-        cy = bottom - radius;
-    } else if (px < left + radii[3] && py >= bottom - radii[3]) {
-        radius = radii[3];
-        cx = left + radius - 1;
-        cy = bottom - radius;
-    } else {
-        return true;
+    /* Already inside the rectangle. Distances from its inclusive edges
+       are nonnegative; test corners in CSS order, with 64-bit squares. */
+    for (unsigned i = 0; i < 4; i++) {
+        int r = radii[i];
+        int u = i == 1 || i == 2 ? right - 1 - x : x - left;
+        int v = i >= 2 ? bottom - 1 - y : y - top;
+        if (u >= r || v >= r) continue;
+        uint32_t dx = (uint32_t) (r - 1 - u);
+        uint32_t dy = (uint32_t) (r - 1 - v);
+        return (uint64_t) dx * dx + (uint64_t) dy * dy < (uint64_t) r * r;
     }
-    if (radius <= 0) return true;
-    int64_t dx = px - cx;
-    int64_t dy = py - cy;
-    uint64_t absolute_x = dx < 0 ? (uint64_t) (-dx) : (uint64_t) dx;
-    uint64_t absolute_y = dy < 0 ? (uint64_t) (-dy) : (uint64_t) dy;
-    uint64_t limit = (uint64_t) radius;
-    if (absolute_x >= limit || absolute_y >= limit) return false;
-    uint64_t x_squared = absolute_x * absolute_x;
-    uint64_t radius_squared = limit * limit;
-    return absolute_y * absolute_y < radius_squared - x_squared;
+    return true;
 }
 
 /* Whether (x, y) lands on a region laid out at (region_x, region_y) inside
@@ -3439,27 +3423,42 @@ static bool point_in_rounded_clip(const LayoutDocument *layout,
 static bool layout_region_hit(const LayoutDocument *layout,
                               const lxb_dom_node_t *node,
                               int region_x, int region_y,
-                              int width, int height, int x, int y)
+                              int width, int height, int x, int y,
+                              int *left, int *top)
 {
+    /* Scroll offsets can move a raw miss into view. Otherwise skip the
+       ancestor walk entirely for boxes far from the pointer. */
+    bool scrolled = layout->scroll_generation != 0;
+    if (!scrolled && (x < region_x || x >= region_x + width
+                      || y < region_y || y >= region_y + height)) return false;
     for (lxb_dom_node_t *parent = node == NULL ? NULL : node->parent;
          parent != NULL; parent = parent->parent) {
         const LayoutNodeBox *box = layout_box_for_node(layout, parent);
         if (box == NULL) continue;
-        int clip_left, clip_top, clip_right, clip_bottom;
-        layout_node_box_clip_rect(
-            box, box->x, box->y,
-            &clip_left, &clip_top, &clip_right, &clip_bottom);
-        bool outside = (box->clips_x
-                        && (x < clip_left || x >= clip_right))
-                       || (box->clips_y
-                           && (y < clip_top || y >= clip_bottom));
-        if (outside || !point_in_rounded_clip(layout, box, x, y))
-            return false;
+        if (!point_in_box_clip(layout, box, x, y)) return false;
         region_x -= box->scroll_x;
         region_y -= box->scroll_y;
     }
-    return x >= region_x && x < region_x + width
-        && y >= region_y && y < region_y + height;
+    if (scrolled && (x < region_x || x >= region_x + width
+                     || y < region_y || y >= region_y + height)) return false;
+    if (left) {
+        *left = region_x;
+        *top = region_y;
+    }
+    return true;
+}
+
+lxb_dom_node_t *layout_pointer_node_at(const LayoutDocument *layout, int x, int y,
+                                       int *left, int *top)
+{
+    /* Deepest first, as in the main document. */
+    for (size_t i = 0; i < layout->node_box_count; i++) {
+        const LayoutNodeBox *box = &layout->node_boxes[i];
+        if (box->pointer_events_none) continue;
+        if (layout_region_hit(layout, box->node, box->x, box->y, box->width,
+                              box->height, x, y, left, top)) return box->node;
+    }
+    return NULL;
 }
 
 const LinkRegion *layout_link_at(const LayoutDocument *layout, int x, int y)
@@ -3470,7 +3469,7 @@ const LinkRegion *layout_link_at(const LayoutDocument *layout, int x, int y)
         const LinkRegion *link = &layout->links[i];
         if ((hit == NULL || link->z_index >= hit->z_index)
             && layout_region_hit(layout, link->node, link->x, link->y,
-                                 link->width, link->height, x, y))
+                                 link->width, link->height, x, y, NULL, NULL))
             hit = link;
     }
     return hit;
@@ -3486,7 +3485,7 @@ const ControlRegion *layout_control_at(const LayoutDocument *layout,
         if ((hit == NULL || control->z_index >= hit->z_index)
             && layout_region_hit(layout, control->node, control->x,
                                  control->y, control->width,
-                                 control->height, x, y))
+                                 control->height, x, y, NULL, NULL))
             hit = control;
     }
     return hit;

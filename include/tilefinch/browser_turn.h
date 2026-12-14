@@ -14,6 +14,8 @@ typedef struct {
 uint64_t browser_engine_turn_id(const BrowserEngine *engine);
 /* A traversal within this live document needs no transport or loading UI. */
 bool browser_turn_history_local(const BrowserEngine *engine, int delta);
+/* Borrowed until mutation. NULL for invalid or same-document steps. */
+const char *browser_turn_history_url(const BrowserEngine *engine, int delta);
 BrowserNativeRequest browser_native_request(const BrowserEngine *engine, uint64_t id);
 bool browser_native_current(const BrowserEngine *engine, const BrowserNativeRequest *request);
 bool browser_native_consume(const BrowserEngine *engine, BrowserNativeRequest *request, uint64_t id);

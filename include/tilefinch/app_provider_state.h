@@ -7,7 +7,7 @@ typedef struct {
     unsigned auth_user;
     char page_id[32];
 } BrowserProviderChannel;
-#define TILEFINCH_APP_SESSION_FIELDS BrowserProviderChannel provider_channel; bool provider_channel_switching;
+#define TILEFINCH_APP_SESSION_FIELDS BrowserProviderChannel provider_channel; bool provider_channel_switching, provider_system_language;
 #define TILEFINCH_APP_DOCUMENT_FIELDS BrowserProviderChannel provider_channel;
 
 #endif

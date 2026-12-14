@@ -180,7 +180,7 @@ _Static_assert(TILEFINCH_SNAPSHOT_MAX_BYTES == BROWSER_SESSION_PERSIST_MAX_FILE_
 static bool snapshot_ready(TilefinchView *v, TilefinchSnapshotKind kind)
 {
     return (kind == TILEFINCH_SNAPSHOT_CACHE || kind == TILEFINCH_SNAPSHOT_LOCAL)
-        && active(v) && !v->restore && !tilefinch_view_in_portal(v);
+        && active(v) && !v->storage.restore && !tilefinch_view_in_portal(v);
 }
 
 static BrowserSessionPersistenceLimits snapshot_limits(size_t cache_bytes)
@@ -213,7 +213,7 @@ bool tilefinch_view_clear_session_storage(TilefinchView *v)
 
 bool tilefinch_view_snapshot_can_save(TilefinchView *v, const char *path, bool unread)
 {
-    return active(v) && path && *path && !v->restore && !tilefinch_view_in_portal(v)
+    return active(v) && path && *path && !v->storage.restore && !tilefinch_view_in_portal(v)
         && browser_session_persistence_can_save(path, unread);
 }
 
@@ -249,16 +249,16 @@ bool tilefinch_view_restore_begin(TilefinchView *v, const char *path, TilefinchS
 {
     if (!path || !*path || !snapshot_ready(v, kind)) return false;
     BrowserSessionPersistenceLimits limits = snapshot_limits(cache_bytes);
-    v->restore = browser_engine_persistence_load_begin(v->engine, path, kind, &limits);
-    return v->restore != NULL;
+    v->storage.restore = browser_engine_persistence_load_begin(v->engine, path, kind, &limits);
+    return v->storage.restore != NULL;
 }
 
 TilefinchSnapshotResult tilefinch_view_restore_step(TilefinchView *v, size_t bytes)
 {
-    if (!active(v) || !v->restore)
+    if (!active(v) || !v->storage.restore)
         return snapshot_result(BROWSER_SESSION_PERSISTENCE_INVALID_ARGUMENT);
     BrowserSessionPersistenceStatus status = BROWSER_SESSION_PERSISTENCE_INVALID_ARGUMENT;
-    if (browser_session_persistence_load_pump(v->restore, bytes, &status)
+    if (browser_session_persistence_load_pump(v->storage.restore, bytes, &status)
             == BROWSER_SESSION_PERSISTENCE_LOAD_PENDING)
         return (TilefinchSnapshotResult){.message = "pending", .pending = true, .unread = true};
     tilefinch_view_cancel_restore(v);
@@ -267,9 +267,9 @@ TilefinchSnapshotResult tilefinch_view_restore_step(TilefinchView *v, size_t byt
 
 void tilefinch_view_cancel_restore(TilefinchView *v)
 {
-    if (!active(v) || !v->restore) return;
-    browser_session_persistence_load_destroy(v->restore);
-    v->restore = NULL;
+    if (!active(v) || !v->storage.restore) return;
+    browser_session_persistence_load_destroy(v->storage.restore);
+    v->storage.restore = NULL;
 }
 
 bool tilefinch_view_clear_snapshot(TilefinchView *v, TilefinchSnapshotKind kind)
@@ -280,6 +280,6 @@ bool tilefinch_view_clear_snapshot(TilefinchView *v, TilefinchSnapshotKind kind)
 
 bool tilefinch_view_remove_snapshot(TilefinchView *v, const char *path)
 {
-    return active(v) && path && *path && !v->restore && !tilefinch_view_in_portal(v)
+    return active(v) && path && *path && !v->storage.restore && !tilefinch_view_in_portal(v)
         && browser_session_persistence_remove(path) == BROWSER_SESSION_PERSISTENCE_OK;
 }

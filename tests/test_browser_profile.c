@@ -719,6 +719,8 @@ int main(void)
     CHECK(tilefinch_settings_link_hint(profile));
     tilefinch_settings_set_link_hint(profile, false);
     tilefinch_settings_set_page_arrow_keys(profile, true);
+    CHECK(!tilefinch_settings_youtube_system_language(profile));
+    tilefinch_settings_set_youtube_system_language(profile, true);
     CHECK(!tilefinch_settings_youtube_channel_switching(profile));
     tilefinch_settings_set_youtube_channel_switching(profile, true);
     tilefinch_settings_set_video_startup_buffering(profile, false);
@@ -994,6 +996,7 @@ int main(void)
           && tilefinch_settings_page_arrow_keys(loaded)
           && !tilefinch_settings_link_hint(loaded)
           && tilefinch_settings_youtube_channel_switching(loaded)
+          && tilefinch_settings_youtube_system_language(loaded)
           && !tilefinch_settings_video_startup_buffering(loaded)
           && tilefinch_settings_resume_offline_downloads(loaded)
           && tilefinch_settings_text_entry_mode(loaded)
@@ -1108,6 +1111,7 @@ int main(void)
           && !tilefinch_settings_page_arrow_keys(legacy_loaded)
           && tilefinch_settings_link_hint(legacy_loaded)
           && !tilefinch_settings_youtube_channel_switching(legacy_loaded)
+          && !tilefinch_settings_youtube_system_language(legacy_loaded)
           && !tilefinch_settings_custom_homepage_enabled(legacy_loaded)
           && !tilefinch_settings_experimental_voice_input(legacy_loaded)
           && !tilefinch_settings_adaptive_voice_memory(legacy_loaded)

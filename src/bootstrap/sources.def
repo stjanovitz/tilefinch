@@ -15,6 +15,10 @@ BOOTSTRAP_SOURCE(browser_deterministic_clock_bootstrap,
                  browser_deterministic_clock_bootstrap_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap, "dom.js", "<browser-bootstrap>",
                  browser_bootstrap_bytecode)
+#if defined(TILEFINCH_LOCAL_PAYLOADS) || defined(TILEFINCH_GENERATING_BOOTSTRAP)
+BOOTSTRAP_SOURCE(browser_bootstrap_local, "local-actions.js",
+                 "<browser-local-actions>", browser_bootstrap_local_bytecode)
+#endif
 BOOTSTRAP_SOURCE(browser_bootstrap_platform, "platform.js",
                  "<browser-platform>", browser_bootstrap_platform_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_canvas, "canvas.js",
@@ -26,6 +30,14 @@ BOOTSTRAP_SOURCE(browser_bootstrap_compat, "compat.js", "<browser-compat>",
                  browser_bootstrap_compat_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_scheduler, "scheduler.js",
                  "<browser-scheduler>", browser_bootstrap_scheduler_bytecode)
+#if defined(TILEFINCH_MULTITOUCH) || defined(TILEFINCH_GENERATING_BOOTSTRAP)
+BOOTSTRAP_SOURCE(browser_bootstrap_touch, "touch.js",
+                 "<browser-touch>", browser_bootstrap_touch_bytecode)
+#endif
+#if defined(TILEFINCH_DRAG_AND_DROP) || defined(TILEFINCH_GENERATING_BOOTSTRAP)
+BOOTSTRAP_SOURCE(browser_bootstrap_drag, "drag.js",
+                 "<browser-drag>", browser_bootstrap_drag_bytecode)
+#endif
 BOOTSTRAP_SOURCE(browser_bootstrap_motion, "motion.js",
                  "<browser-motion>", browser_bootstrap_motion_bytecode)
 BOOTSTRAP_SOURCE(browser_deterministic_scheduler_clock_bootstrap,
@@ -115,6 +127,10 @@ BOOTSTRAP_SOURCE(browser_bootstrap_multiplayer,
                  browser_bootstrap_multiplayer_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_gpu, "gpu.js", "<browser-gpu>",
                  browser_bootstrap_gpu_bytecode)
+#if defined(TILEFINCH_WINDOW_ACTIONS) || defined(TILEFINCH_GENERATING_BOOTSTRAP)
+BOOTSTRAP_SOURCE(browser_bootstrap_window_actions, "window-actions.js",
+                 "<browser-window-actions>", browser_bootstrap_window_actions_bytecode)
+#endif
 BOOTSTRAP_DIAGNOSTIC(browser_dpu_diagnostic, "dpu-diagnostic.js",
                      "<dpu-diagnostic>")
 BOOTSTRAP_DIAGNOSTIC(browser_eval_source_diagnostic,

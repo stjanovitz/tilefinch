@@ -570,20 +570,26 @@ The YouTube homepage shows its search box first, without waiting for a feed.
 Signed out, the homepage is just the header and the search box.
 **Menu → Settings → Video → YouTube home topics** (On by default) then loads
 up to eight Explore categories from YouTube; turn it Off to skip that
-request. If topics fail to load, the search box still works. Topic names and
-video details follow the PSP's system language where YouTube supplies them,
-while Tilefinch's own controls use your interface language.
+request. If topics fail to load, the search box still works.
+
+**Menu → Settings → Video → Language** controls the language requested
+for YouTube results, topics and video details. The default is **Interface
+language**. Choose **Follow system** to use the PSP language instead, even
+if Tilefinch has no matching interface translation. Reload the page to
+apply the change. This does not change the controls, audio or subtitles.
+Tilefinch keeps the text YouTube supplies. For raw numbers and dates, it
+formats views in the requested language and dates in the PSP's preferred order.
 
 Search results are listed as compact rows by default. **Menu → Settings →
 Video → YouTube results** switches between **Compact** and **Detailed**
 (larger cards with a description line); the change applies when the page
 is reloaded and is kept from then on.
 
-Search results offer a collapsible **Filters** control, one short line under
-the heading, for upload date, duration and relevance/popularity ordering.
-Select a row to cycle its choices, then **Apply filters**. The collapsed
-heading summarizes the active choices; **Filters: Off** clears them while
-keeping the search text, and **Load more results** keeps them.
+On the results page, select the sliders beside the search box to open
+**Filters**. Choose an upload date, duration or sort order, then select
+**Apply filters**. The sliders turn blue when a filter is active. Focus
+them to see your choices. **Filters: Off** clears them without changing the
+search text, and **Load more results** keeps them.
 
 Search results, channel pages and feeds mark a live stream with a red
 **LIVE** label in place of its length, with the number watching, and a
@@ -634,12 +640,13 @@ devices.
 
 #### Videos and channels
 
-A video's page plays it from its thumbnail. Below it, the action row starts
-with the channel name, which opens the channel, and always includes **Save
-video offline**. Signed in, it also offers the subscription bell, Like,
-Watch Later and **Save to playlist**, and its **Account** menu holds
-**Unsubscribe**, Unlike and **Remove from Watch Later**; signed out, it
-offers **Sign in**. The bottom hint bar names the focused icon's action;
+A video's page plays it from its thumbnail. The channel name appears under
+the video title. When a channel link is available, choose **… → View channel**
+to visit it, even when signed out. The row below the thumbnail always includes
+**Save video offline**. Signed in, it also offers the subscription bell, Like,
+Watch Later and **Save to playlist**. The **…** menu also holds **Unsubscribe**,
+Unlike and **Remove from Watch Later** when applicable. The header offers
+**Sign in** when signed out. The bottom hint bar names the focused icon's action;
 when the bars have hidden themselves, moving to another icon brings the hint
 bar back until the controls go idle again. The player's buttons are those
 of the [native video player](#native-video-player), and its hints list them.
@@ -661,7 +668,7 @@ arranges, each under its own heading with **See all** where the shelf has one,
 named after the shelf; Videos lists the latest uploads, with **More videos**
 for the next page.
 
-Signed in, the bell beside the channel name subscribes. On a channel page a
+Signed in, the bell subscribes. On a channel page a
 lit bell means you are subscribed, and selecting it unsubscribes; when
 YouTube does not say whether you are subscribed, the bell subscribes and
 **Unsubscribe** is in the **Account** menu beside it. Signed out, a channel

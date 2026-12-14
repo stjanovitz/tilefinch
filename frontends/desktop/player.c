@@ -13,6 +13,7 @@ enum {
 
 struct Decoder {
     SDL_IOStream *file;
+    void *owned;
     AVIOContext *io;
     AVFormatContext *format;
     AVCodecContext *video, *audio;
@@ -74,8 +75,11 @@ void player_stop(void *context, uint64_t request)
     if (d->io) av_freep(&d->io->buffer);
     avio_context_free(&d->io);
     if (d->file) SDL_CloseIO(d->file);
+    SDL_free(d->owned);
     SDL_free(d);
-    *p = (DesktopPlayer){.dirty = true};
+    /* Replacement dispatch stops the previous source before opening the
+       next one. Keep only the synchronous borrow for that command. */
+    *p = (DesktopPlayer){.dirty = true, .pending = p->pending, .pending_size = p->pending_size};
 }
 
 static bool open_track(Decoder *d, int stream, AVCodecContext **out)
@@ -109,17 +113,21 @@ static bool open_track(Decoder *d, int stream, AVCodecContext **out)
     return d->sink != NULL;
 }
 
-bool player_open(DesktopPlayer *p, const char *path)
+static bool open_stream(DesktopPlayer *p, const char *path, const void *data, size_t size)
 {
-    SDL_PathInfo info;
-    if (p->decoder || !path || !SDL_GetPathInfo(path, &info) ||
-        info.type != SDL_PATHTYPE_FILE || !info.size || info.size > MAX_FILE_BYTES) return false;
+    if (p->decoder) return false;
     Decoder *d = SDL_calloc(1, sizeof(*d));
     if (!d) return false;
     /* Metadata and rejected references aren't suitable diagnostic output. */
     av_log_set_level(AV_LOG_QUIET);
     *p = (DesktopPlayer){.decoder = d, .dirty = true};
-    d->file = SDL_IOFromFile(path, "rb");
+    if (data) {
+        p->inline_audio = true;
+        d->owned = SDL_malloc(size);
+        if (!d->owned) goto fail;
+        SDL_memcpy(d->owned, data, size);
+        d->file = SDL_IOFromConstMem(d->owned, size);
+    } else d->file = SDL_IOFromFile(path, "rb");
     d->format = avformat_alloc_context();
     d->packet = av_packet_alloc();
     d->frame = av_frame_alloc();
@@ -136,7 +144,8 @@ bool player_open(DesktopPlayer *p, const char *path)
     d->format->max_streams = 16;
     d->format->probesize = 1024 * 1024;
     d->format->max_analyze_duration = AV_TIME_BASE;
-    d->format->format_whitelist = av_strdup("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,mp3,ogg");
+    d->format->format_whitelist = av_strdup(data ? "wav,mp3,ogg" :
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,mp3,ogg");
     d->format->protocol_whitelist = av_strdup("");
     if (!d->format->format_whitelist || !d->format->protocol_whitelist ||
         avformat_open_input(&d->format, NULL, NULL, NULL) < 0 ||
@@ -144,7 +153,8 @@ bool player_open(DesktopPlayer *p, const char *path)
         d->format->duration <= 0 || d->format->duration > MAX_MS * (int64_t)1000) goto fail;
     d->probe_deadline = 0;
     p->duration_ms = (uint64_t)(d->format->duration + 999) / 1000;
-    d->video_index = av_find_best_stream(d->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    d->video_index = data ? AVERROR_STREAM_NOT_FOUND :
+        av_find_best_stream(d->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (d->video_index >= 0 &&
         d->format->streams[d->video_index]->disposition & AV_DISPOSITION_ATTACHED_PIC)
         d->video_index = AVERROR_STREAM_NOT_FOUND;
@@ -157,6 +167,13 @@ bool player_open(DesktopPlayer *p, const char *path)
 fail:
     player_stop(p, 0);
     return false;
+}
+
+bool player_open(DesktopPlayer *p, const char *path)
+{
+    SDL_PathInfo info;
+    return path && SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_FILE &&
+        info.size && info.size <= MAX_FILE_BYTES && open_stream(p, path, NULL, 0);
 }
 
 bool player_pause(DesktopPlayer *p, bool pause)
@@ -201,6 +218,8 @@ bool player_seek(DesktopPlayer *p, uint64_t ms)
 bool player_command(void *context, const TilefinchEvent *event, uint64_t previous)
 {
     DesktopPlayer *p = context;
+    if (!previous && p->pending && !open_stream(p, NULL, p->pending, p->pending_size))
+        return false;
     if (!p->decoder || previous != p->request) return false;
     bool ok = event->command == TILEFINCH_MEDIA_SEEK
         ? event->seconds >= 0 && event->seconds <= MAX_MS / 1000 &&

@@ -228,7 +228,7 @@ void layout_scale_range(LayoutDocument *layout, size_t command_start,
             command->font_size = scale_dimension(command->font_size, scale_q14);
             command->radius = scale_dimension(command->radius, scale_q14);
         }
-        if (command->type == DRAW_ROTATED_FILL) {
+        if (draw_command_has_rotated_basis(command)) {
             unsigned w = (unsigned) scale_dimension(
                 draw_command_rotated_width(command), scale_q14);
             unsigned h = (unsigned) scale_dimension(
@@ -256,7 +256,8 @@ void layout_scale_range(LayoutDocument *layout, size_t command_start,
         if (command->type == DRAW_TEXT
             || command->type == DRAW_STROKE_RECT
             || command->type == DRAW_SHADOW_RECT
-            || command->type == DRAW_IMAGE) {
+            || (command->type == DRAW_IMAGE
+                && command->image_fit != LAYOUT_IMAGE_FIT_ROTATED)) {
             if (command->type == DRAW_TEXT) {
                 int scale = scale_dimension(draw_command_text_scale(command), scale_q14);
                 if (scale > TILEFINCH_BITMAP_FONT_SCALE_LIMIT)
@@ -1037,15 +1038,20 @@ bool layout_positioned_command_escapes_clip_indexed(
     }
     if (positioned_owner != NULL) {
         const LayoutNodeBox *positioned = positioned_owner;
-        uint8_t containing_distance =
-            positioned->positioned_ancestor_distance;
-        unsigned clip_distance = 1;
+        /* A positioned descendant cannot re-enter a clip escaped by
+           its containing block (e.g. an icon in a fixed toolbar).
+           Carry the remaining distance just as scroll placement does. */
+        unsigned distance = positioned->positioned_ancestor_distance;
+        unsigned steps = 0;
         for (lxb_dom_node_t *ancestor = positioned->node->parent;
-             ancestor != NULL && clip_distance < UINT8_MAX;
-             ancestor = ancestor->parent, clip_distance++) {
-            if (ancestor != clip_box->node) continue;
-            if (clip_distance < containing_distance) return true;
-            break;
+             ancestor != NULL && steps < UINT8_MAX;
+             ancestor = ancestor->parent, steps++) {
+            if (ancestor == clip_box->node) return distance > 1;
+            if (distance > 0) distance--;
+            if (distance == 0) {
+                const LayoutNodeBox *parent = layout_box_for_node(layout, ancestor);
+                if (parent) distance = parent->positioned_ancestor_distance;
+            }
         }
     }
     return false;
@@ -1633,7 +1639,8 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
     unsigned pointer_order = 0;
     /* If memory pressure refused the box index, don't fall back to a full
        box scan for every context. The hit test can still skip the layer. */
-    const bool retain_pointer_order = layout->has_pointer_transparent_boxes
+    const bool retain_pointer_order = (layout->needs_pointer_order
+        || layout->fixed_count != 0)
         && layout->node_index != NULL
         && layout->node_index_count == layout->node_box_count;
     uint32_t at = nodes[root].first_child;
@@ -2422,16 +2429,19 @@ void layout_translate_range(LayoutDocument *layout, size_t command_start,
     }
 }
 
-/* Filled generated decorations retain a horizontal shear without a surface
-   allocation or a larger command. Reject the whole span before any write
-   if another primitive would require a general affine surface. */
+/* A solid fill or an already rasterized canvas can rotate without another
+   surface. Decline other primitives before mutating any command. */
 static bool rotated_solid_command(const DrawCommand *source,
     int origin_x_twice, int origin_y_twice, int cosine, int sine,
     DrawCommand *result)
 {
-    if (source->type != DRAW_FILL_RECT || source->radius != 0
-        || source->font_size != 0 || draw_command_backdrop_blur(source) != 0
-        || source->width <= 0 || source->height <= 0
+    if (source->type == DRAW_IMAGE) {
+        if (!source->image || !source->image->is_canvas || source->scale
+            || source->image_fit != LAYOUT_IMAGE_FIT_STRETCH) return false;
+    } else if (source->type != DRAW_FILL_RECT || source->radius != 0
+               || source->font_size != 0 || draw_command_backdrop_blur(source) != 0)
+        return false;
+    if (source->width <= 0 || source->height <= 0
         || source->width > 32767 || source->height > 32767) return false;
     int64_t dx = (int64_t) source->x * 2 - origin_x_twice;
     int64_t dy = (int64_t) source->y * 2 - origin_y_twice;
@@ -2455,7 +2465,8 @@ static bool rotated_solid_command(const DrawCommand *source,
     if (left < INT_MIN || top < INT_MIN || right > INT_MAX || bottom > INT_MAX
         || right - left > 65535 || bottom - top > 65535) return false;
     *result = *source;
-    result->type = DRAW_ROTATED_FILL;
+    if (source->type == DRAW_IMAGE) result->image_fit = LAYOUT_IMAGE_FIT_ROTATED;
+    else result->type = DRAW_ROTATED_FILL;
     draw_command_set_rotated_extent(result, (unsigned) source->width,
                                     (unsigned) source->height);
     draw_command_set_rotated_basis(result, cosine, sine);

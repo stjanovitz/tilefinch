@@ -26,12 +26,20 @@ Use up to two explicit contexts (`TILEFINCH_HOST_CONTEXT_LIMIT`) or one
 standalone view, never both. Each context has its own services, budget,
 profiles and connection cache. All calls across **both** contexts must be
 serialized on one owner thread, without calling back into the library from
-a host callback. Use one event loop for all contexts: a worker wake signals
-the currently selected host, not necessarily the context that started the
-transfer. On a wake, service all views. Network users share one bounded curl allocation pool;
+a host callback. On a wake, service the views of the signaled context.
+Network users share one bounded curl allocation pool;
 each participating budget must reserve the full pool. This can cause a
 request to be refused even when the peer has spare budget. Replay still
 requires exclusive use across all views.
+
+The only worker-thread exception is `tilefinch_wake`. For example, an
+asynchronous HTTP driver can capture `tilefinch_context_waker(context)`
+on the owner thread after creating the context, and pass that value to
+its workers. Call `tilefinch_wake(waker)` after publishing data. The wake
+callback must only post a coalesced event; don't wait for the owner thread.
+An absent callback or a retired handle returns false, even if another
+context has reused the same slot. Destruction waits for an in-flight signal.
+Join workers before unloading the library. Poll-only hosts still work.
 
 The optional WebAssembly interpreter can hold live instances for only one
 budget at a time. Use two views of the same context if both need live
@@ -61,8 +69,9 @@ new document. Keep these configuration options off unless you implement them:
 | Option | Host responsibility |
 | --- | --- |
 | `defer_links` | Answer true to follow the original user link, false to decline or handle elsewhere. Does not intercept script navigations or form bodies. |
-| `defer_draft_loss` | Ask whether to discard edits the browser cannot retain. Accept to resume the held departure, decline to stay. The event contains no form text. |
-| `handle_downloads` | Ask the user where to save. Accept only after taking ownership. A suggested filename is not a path. |
+| `defer_draft_loss` | Ask before losing edits. With `TILEFINCH_FEATURE_WINDOW_ACTIONS`, also ask when an interacted-with page cancels `beforeunload`. Accept to resume the held departure, decline to stay. The event contains no form text or page-supplied prompt. |
+| `handle_new_windows` | Requires `TILEFINCH_FEATURE_WINDOW_ACTIONS`. Handle `TILEFINCH_EVENT_NEW_WINDOW` as a notice (ID zero). Open its HTTP(S) URL independently or ignore it. |
+| `download_actions` | Select `TILEFINCH_DOWNLOAD_NETWORK`, `TILEFINCH_DOWNLOAD_GENERATED` or both. Zero keeps the original `handle_downloads` behavior (true selects both). Ask where to save. A suggested filename is not a path. |
 | `handle_media` | Handle video/audio commands, including seek in seconds. After accepting, use the latest request ID with `tilefinch_view_player_state` for a page player. No built-in player or cookie export. |
 | `handle_file_inputs` | For a live script-backed file control, return one user-selected basename, MIME type and up to 256 KiB with `tilefinch_view_answer_file`. Decline with the ordinary false answer. No automatic filesystem access. |
 | `ask_large_scripts` | Present separate decisions for the main page and child frames. The answer lasts for that page load only. |
@@ -76,6 +85,17 @@ downloads still advance. Cancellation (including before polling) reports
 `TILEFINCH_NAV_CANCELLED`. Even if resuming fails, the answer is consumed.
 This policy does not suspend or replay JavaScript to handle synchronous
 script dialogs.
+
+For a native close attempt, call `tilefinch_view_should_confirm_close`
+once with `defer_draft_loss` enabled. If true, pause stepping while you ask
+the user. Resume on cancellation or destroy the view on approval. This
+check can run page code. Destruction itself never prompts. The check covers
+the active top-level document; it is not a veto over script redirects.
+
+New-window notices require transient user activation in the top-level
+document. One URL can wait at a time. No opener or scriptable window
+handle is exposed: `window.open()` still returns `null`. Blank windows,
+named-window reuse and cross-window messaging are not implemented.
 
 The host is responsible for permission UI and for validating destinations
 before launching an external handler. File selection delivers a FileList

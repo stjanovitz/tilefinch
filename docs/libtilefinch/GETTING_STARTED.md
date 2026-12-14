@@ -5,7 +5,8 @@ This page is for C developers who want to try
 library on macOS or Linux, installs it in a temporary directory, runs the
 example, and then builds a small program of your own. No PSP SDK, SDL,
 display or live website is needed. To try a windowed browser instead, use
-the [SDL3 frontend](../../frontends/README.md).
+the [SDL3 frontend](../../frontends/README.md) or the
+[Qt Widgets example for Linux](../../frontends/qt/README.md).
 
 The C API is experimental. Build the headers, library and example from the
 same revision. See the [license summary](../LIBTILEFINCH.md#license)
@@ -75,7 +76,7 @@ mkdir -p "$work/hello"
 Save this program as `$work/hello/main.c`. It draws a page into a picture file.
 
 ```c
-#include <tilefinch/embed.h>
+#include <tilefinch/view.h>
 
 #include <stdio.h>
 
@@ -178,7 +179,7 @@ Two things in this program matter in every host:
 | Send pointer down and up in `click` | Map window coordinates to the content viewport and forward input, then step again. |
 | Check `tilefinch_view_destroy` | If shutdown fails, the view still owns resources. Only inspect the error and retry destruction. |
 
-Start with `<tilefinch/embed.h>` and the single `tilefinch_view_step`
+Start with `<tilefinch/view.h>` and the single `tilefinch_view_step`
 loop. The [event loop page](EVENT_LOOP.md) is the next thing to read. The
 [SDL event loop](../../frontends/desktop/main.c) is a complete consumer.
 

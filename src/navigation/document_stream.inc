@@ -852,7 +852,7 @@ static unsigned navigation_page_zoom(const NavigationSession *session)
         ? VIEWPORT_PAGE_ZOOM_DEFAULT : session->page_zoom_percent;
 }
 
-/* The page's layout viewport: its own metadata (or the 980px legacy width),
+/* The page's layout viewport: its own metadata (or at least 980px for legacy pages),
    then the user's page zoom. A declared viewport (the fidelity oracle's
    emulated CSS viewport) replaces both; the device frame keeps its size. */
 static bool navigation_resolve_page_viewport(
@@ -861,8 +861,9 @@ static bool navigation_resolve_page_viewport(
     ViewportContext *viewport)
 {
     ViewportContext resolved;
+    int legacy_width = device_width > 980 ? device_width : 980;
     if (!viewport_context_resolve(&resolved, document, device_width,
-                                  device_height, 980)) return false;
+                                  device_height, legacy_width)) return false;
     if (session->declared_css_width > 0
         && session->declared_css_height > 0) {
         ViewportContext declared;

@@ -4,24 +4,36 @@
    Keep a ControllerAction only when an actual link may need to be followed. */
 static bool current_request(TilefinchView *view)
 {
-    if (!view->request.id) return false;
-    if (browser_native_current(view->engine, &view->request) &&
-        (view->kind != TILEFINCH_EVENT_FILE_INPUT ||
-         view->target == browser_engine_file_target(view->engine))) return true;
+    if (!view->native.ticket.id) return false;
+    if (browser_native_current(view->engine, &view->native.ticket)) {
+        if (view->native.kind != TILEFINCH_EVENT_FILE_INPUT) return true;
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+        if (view->native.local) {
+            if (browser_engine_file_connected(view->engine, view->native.target)) return true;
+        } else
+#endif
+        if (view->native.target == browser_engine_file_target(view->engine)) return true;
+    }
     forget_request(view);
     return false;
 }
 
 uint64_t tilefinch_view_pending_request(TilefinchView *view)
 {
-    return active(view) && current_request(view) && view->offered ? view->request.id : 0;
+    return active(view) && current_request(view) && view->native.stage == REQUEST_OFFERED
+        ? view->native.ticket.id : 0;
+}
+
+static bool offered_request(TilefinchView *view, uint64_t id)
+{
+    return id && tilefinch_view_pending_request(view) == id;
 }
 
 static bool hold_request(TilefinchView *view, TilefinchEventKind kind,
                          const ControllerAction *action, int64_t target)
 {
-    if (view->navigation == TILEFINCH_NAV_LOADING || current_request(view)
-        || (view->navigation == TILEFINCH_NAV_CANCELLED && view->navigation_changed)
+    if (view->load.status == TILEFINCH_NAV_LOADING || current_request(view)
+        || (view->load.status == TILEFINCH_NAV_CANCELLED && view->load.changed)
         || next_request == UINT64_MAX)
         return false;
     BrowserNativeRequest request = browser_native_request(view->engine, ++next_request);
@@ -29,19 +41,20 @@ static bool hold_request(TilefinchView *view, TilefinchEventKind kind,
     if (action) {
         if (strlen(action->url) >= TILEFINCH_URL_CAPACITY) return false;
         size_t bytes = kind == TILEFINCH_EVENT_LINK ? sizeof(*action) : strlen(action->url) + 1;
-        view->payload = budget_malloc_category(browser_engine_budget(view->engine),
+        void *copy = budget_malloc_category(browser_engine_budget(view->engine),
                                                 BUDGET_CATEGORY_NAVIGATION, bytes);
-        if (!view->payload) {
+        if (!copy) {
             return view_failure(view, TILEFINCH_OPERATION_NATIVE, TILEFINCH_FAILURE_MEMORY,
                                 "not enough memory to hold a native request");
         }
-        if (kind == TILEFINCH_EVENT_LINK) *(ControllerAction *)view->payload = *action;
-        else memcpy(view->payload, action->url, bytes);
+        if (kind == TILEFINCH_EVENT_LINK) view->native.link = memcpy(copy, action, bytes);
+        else view->native.url = memcpy(copy, action->url, bytes);
     }
-    view->kind = kind;
-    view->request = request;
+    view->native.stage = REQUEST_HELD;
+    view->native.kind = kind;
+    view->native.ticket = request;
     view->request_changed = true;
-    view->target = target;
+    view->native.target = target;
     return true;
 }
 
@@ -50,13 +63,13 @@ static bool dispatch_action(TilefinchView *view, const ControllerAction *action)
     BrowserNativeAction native = browser_native_action(action);
     if (native.media) {
         if (native.protected_media)
-            view->media_unavailable = media_failure_headline(MEDIA_FAILURE_COPY_PROTECTED);
+            view->media.unavailable = media_failure_headline(MEDIA_FAILURE_COPY_PROTECTED);
         else if (view->handle_media && action->url[0])
             return hold_request(view, native.audio ? TILEFINCH_EVENT_AUDIO : TILEFINCH_EVENT_VIDEO,
                                 action, action->media_node_handle);
-        else view->media_unavailable = "Native media playback unavailable";
+        else view->media.unavailable = "Native media playback unavailable";
         return view_failure(view, TILEFINCH_OPERATION_NATIVE, TILEFINCH_FAILURE_UNAVAILABLE,
-                            view->media_unavailable);
+                            view->media.unavailable);
     }
     if (!native.navigates) return true;
     if (action->type == CONTROLLER_ACTION_NAVIGATE &&
@@ -72,8 +85,8 @@ static bool dispatch_action(TilefinchView *view, const ControllerAction *action)
 const char *tilefinch_view_take_unsupported_media(TilefinchView *view)
 {
     if (!active(view)) return NULL;
-    const char *result = view->media_unavailable;
-    view->media_unavailable = NULL;
+    const char *result = view->media.unavailable;
+    view->media.unavailable = NULL;
     return result;
 }
 
@@ -111,6 +124,41 @@ static bool media_command(TilefinchView *view, TilefinchEvent *event)
     return hold_request(view, event->kind, NULL, request.node_handle);
 }
 
+bool tilefinch_view_request_bytes(TilefinchView *view, uint64_t id,
+                                  const void **bytes, size_t *length)
+{
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    if (bytes && length && offered_request(view, id) && view->native.local &&
+        view->native.kind != TILEFINCH_EVENT_FILE_INPUT) {
+        *bytes = view->native.local->bytes;
+        *length = view->native.local->length;
+        return true;
+    }
+#else
+    (void)view; (void)id; (void)bytes; (void)length;
+#endif
+    return false;
+}
+
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+static bool local_offer(TilefinchView *view, TilefinchEvent *event)
+{
+    ScriptLocalPayload *p = browser_engine_take_local(view->engine, false);
+    if (!p) return false;
+    bool download = p->filename[0] != 0;
+    event->kind = download ? TILEFINCH_EVENT_DOWNLOAD : TILEFINCH_EVENT_FILE_INPUT;
+    if ((download ? view->handle_generated : view->handle_file_inputs &&
+         browser_engine_file_connected(view->engine, p->handle)) &&
+        hold_request(view, event->kind, NULL, p->handle)) {
+        view->native.local = p;
+        strcpy(event->filename, p->filename);
+        return true;
+    }
+    budget_free(browser_engine_budget(view->engine), p);
+    return false;
+}
+#endif
+
 bool tilefinch_view_poll_event(TilefinchView *view, TilefinchEvent *event)
 {
     if (!active(view) || !event) return false;
@@ -119,24 +167,33 @@ bool tilefinch_view_poll_event(TilefinchView *view, TilefinchEvent *event)
     event->url[0] = event->filename[0] = 0;
     event->seconds = 0;
     event->command = TILEFINCH_MEDIA_PLAY;
-    if (current_request(view) && !view->offered) {
-        event->kind = view->kind;
-        if (view->payload && view->kind != TILEFINCH_EVENT_DRAFT_LOSS) {
-            const ControllerAction *link = view->payload;
-            strcpy(event->url, view->kind == TILEFINCH_EVENT_LINK ? link->url : view->payload);
-        }
-    } else if (view->refresh) {
-        event->kind = view->refresh == BROWSER_DEFERRED_REFRESH_OFFERED
+    if (current_request(view) && view->native.stage == REQUEST_HELD) {
+        event->kind = view->native.kind;
+        if (event->kind == TILEFINCH_EVENT_LINK) strcpy(event->url, view->native.link->url);
+        else if (event->kind != TILEFINCH_EVENT_DRAFT_LOSS && view->native.url)
+            strcpy(event->url, view->native.url);
+    } else if (view->load.refresh) {
+        event->kind = view->load.refresh == BROWSER_DEFERRED_REFRESH_OFFERED
             ? TILEFINCH_EVENT_REFRESH_OFFERED : TILEFINCH_EVENT_REFRESH_STOPPED;
-        view->refresh = BROWSER_DEFERRED_NONE;
+        view->load.refresh = BROWSER_DEFERRED_NONE;
         return true;
-    } else if (view->media_unavailable) {
+    } else if (view->media.unavailable) {
         event->kind = TILEFINCH_EVENT_MEDIA_UNAVAILABLE;
         event->message = tilefinch_view_take_unsupported_media(view);
         return true;
-    } else if (view->request.id || view->navigation == TILEFINCH_NAV_LOADING ||
-               (view->navigation == TILEFINCH_NAV_CANCELLED && view->navigation_changed)) {
+    } else if (view->native.ticket.id || view->load.status == TILEFINCH_NAV_LOADING ||
+               (view->load.status == TILEFINCH_NAV_CANCELLED && view->load.changed)) {
         return false;
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    } else if (script_runtime_take_window(browser_engine_navigation(view->engine)->page.runtime,
+                                          event->url, sizeof(event->url))) {
+        event->kind = TILEFINCH_EVENT_NEW_WINDOW;
+        return true;
+#endif
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    } else if (local_offer(view, event)) {
+        /* Already held for this document. */
+#endif
     } else if (browser_engine_take_download_offer(view->engine, event->url, sizeof(event->url),
                                                  event->filename, sizeof(event->filename))) {
         event->kind = TILEFINCH_EVENT_DOWNLOAD;
@@ -146,56 +203,65 @@ bool tilefinch_view_poll_event(TilefinchView *view, TilefinchEvent *event)
         if (!view->handle_media) return true;
     } else if (!(view->handle_media && media_command(view, event))
                && !(view->ask_large_scripts && script_question(view, event))) return false;
-    if (!view->request.id && !hold_request(view, event->kind, NULL, 0)) return false;
+    if (!view->native.ticket.id && !hold_request(view, event->kind, NULL, 0)) return false;
     bool media = event->kind == TILEFINCH_EVENT_VIDEO || event->kind == TILEFINCH_EVENT_AUDIO;
-    if ((event->kind == TILEFINCH_EVENT_DOWNLOAD || media) && !view->payload) {
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    if (media && !strncmp(event->url, "blob:", 5)) {
+        view->native.local = browser_engine_take_local(view->engine, true);
+        if (!view->native.local || view->native.local->handle != view->native.target) {
+            forget_request(view);
+            return false;
+        }
+    }
+#endif
+    if ((event->kind == TILEFINCH_EVENT_DOWNLOAD || media) && !view->native.url) {
         size_t bytes = strlen(event->url) + 1;
-        view->payload = budget_malloc_category(browser_engine_budget(view->engine),
+        view->native.url = budget_malloc_category(browser_engine_budget(view->engine),
                                                 BUDGET_CATEGORY_NAVIGATION, bytes);
-        if (!view->payload) {
+        if (!view->native.url) {
             forget_request(view);
             return view_failure(view, TILEFINCH_OPERATION_NATIVE, TILEFINCH_FAILURE_MEMORY,
                                 "cannot hold native request address");
         }
-        memcpy(view->payload, event->url, bytes);
+        memcpy(view->native.url, event->url, bytes);
     }
-    view->command = event->command;
-    view->seek = event->seconds;
-    view->offered = true;
-    event->request_id = view->request.id;
+    view->native.command = event->command;
+    view->native.seek = event->seconds;
+    view->native.stage = REQUEST_OFFERED;
+    event->request_id = view->native.ticket.id;
     return true;
 }
 
 static bool start_player(TilefinchView *v, uint64_t id, const TilefinchMediaBackend *backend)
 {
-    bool same = v->target && v->target == v->player_target &&
-        current_player(v, v->player) && v->command != TILEFINCH_MEDIA_LOAD;
+    bool same = v->native.target && v->native.target == v->media.player_target &&
+        current_player(v, v->media.player) && v->native.command != TILEFINCH_MEDIA_LOAD;
     if (backend) {
-        if (!same || v->backend.context != backend->context ||
-            v->backend.command != backend->command || v->backend.stop != backend->stop ||
-            !v->player_source || strcmp(v->player_source, v->payload)) forget_player(v);
-        TilefinchEvent event = { .kind = v->kind, .request_id = id,
-                                 .command = v->command, .seconds = v->seek };
-        strcpy(event.url, v->payload);
-        if (!backend->command(backend->context, &event, v->player)) return false;
-        v->backend = *backend;
-        if (v->player_source) budget_free(browser_engine_budget(v->engine), v->player_source);
-        v->player_source = v->payload;
-        v->payload = NULL;
-    } else if (!same || v->backend.stop) forget_player(v);
-    v->player = id;
-    v->player_target = v->target;
-    v->player_document = browser_engine_document_id(v->engine);
-    if (v->kind == TILEFINCH_EVENT_VIDEO && !v->tracks)
-        v->tracks = page_captions_collect(v->engine, v->target);
+        if (!same || v->media.backend.context != backend->context ||
+            v->media.backend.command != backend->command || v->media.backend.stop != backend->stop ||
+            !v->media.player_source || strcmp(v->media.player_source, v->native.url)) forget_player(v);
+        TilefinchEvent event = { .kind = v->native.kind, .request_id = id,
+                                 .command = v->native.command, .seconds = v->native.seek };
+        strcpy(event.url, v->native.url);
+        if (!backend->command(backend->context, &event, v->media.player)) return false;
+        v->media.backend = *backend;
+        if (v->media.player_source) budget_free(browser_engine_budget(v->engine), v->media.player_source);
+        v->media.player_source = v->native.url;
+        v->native.url = NULL;
+    } else if (!same || v->media.backend.stop) forget_player(v);
+    v->media.player = id;
+    v->media.player_target = v->native.target;
+    v->media.player_document = browser_engine_document_id(v->engine);
+    if (v->native.kind == TILEFINCH_EVENT_VIDEO && !v->media.tracks)
+        v->media.tracks = page_captions_collect(v->engine, v->native.target);
     return true;
 }
 
 static bool answer_departure(TilefinchView *v, bool accept)
 {
     if (!accept) return decline_departure(v);
-    DraftDeparture *d = v->payload;
-    v->payload = NULL;
+    DraftDeparture *d = v->native.draft;
+    v->native.draft = NULL;
     forget_request(v);
     /* Only the resumed preflight may consume this approval. Never leave
        it armed across a network step, error, or subsequent navigation. */
@@ -218,27 +284,34 @@ static bool answer_departure(TilefinchView *v, bool accept)
 static bool answer_request(TilefinchView *view, uint64_t id, bool accept,
                            const TilefinchMediaBackend *backend)
 {
-    if (!active(view) || !current_request(view) || !view->offered || view->request.id != id)
-        return false;
-    TilefinchEventKind kind = view->kind;
+    if (!offered_request(view, id)) return false;
+    TilefinchEventKind kind = view->native.kind;
     bool media = kind == TILEFINCH_EVENT_AUDIO || kind == TILEFINCH_EVENT_VIDEO;
     if (backend && !media) return false;
     if (kind == TILEFINCH_EVENT_FILE_INPUT && accept) return false;
     if (kind == TILEFINCH_EVENT_PAGE_SCRIPTS || kind == TILEFINCH_EVENT_FRAME_SCRIPTS) {
-        BrowserNativeRequest request = view->request;
+        BrowserNativeRequest request = view->native.ticket;
         forget_request(view);
         return changed_page(view, browser_native_scripts(view->engine, &request, id,
             kind == TILEFINCH_EVENT_FRAME_SCRIPTS, accept));
     }
-    if (!browser_native_consume(view->engine, &view->request, id)) return false;
+    if (!browser_native_consume(view->engine, &view->native.ticket, id)) return false;
     if (kind == TILEFINCH_EVENT_DRAFT_LOSS) return answer_departure(view, accept);
-    if (kind == TILEFINCH_EVENT_LINK && accept)
-        return start_request(view, NULL, false, view->payload);
-    int64_t target = view->target;
+    if (kind == TILEFINCH_EVENT_LINK && accept) {
+        /* Retire the offer before starting its successor (possibly another
+           request), but keep its resolved action alive through dispatch. */
+        ControllerAction *link = view->native.link;
+        view->native.link = NULL;
+        forget_request(view);
+        bool started = start_request(view, NULL, false, link);
+        budget_free(browser_engine_budget(view->engine), link);
+        return started;
+    }
+    int64_t target = view->native.target;
     if (media && accept) accept = start_player(view, id, backend);
     forget_request(view);
     if (media && !accept && target) {
-        if (view->player_target == target) forget_player(view);
+        if (view->media.player_target == target) forget_player(view);
         (void)changed_page(view, browser_engine_update_media_state(
             view->engine, target, SCRIPT_MEDIA_STATE_ERROR, 0, 0));
     }
@@ -258,19 +331,19 @@ bool tilefinch_view_dispatch_media(TilefinchView *view, uint64_t id,
 
 bool tilefinch_view_answer_link(TilefinchView *view, uint64_t id, bool follow)
 {
-    return active(view) && view->kind == TILEFINCH_EVENT_LINK
+    return active(view) && view->native.kind == TILEFINCH_EVENT_LINK
         && tilefinch_view_answer_request(view, id, follow);
 }
 
 bool tilefinch_view_answer_file(TilefinchView *view, uint64_t id, const char *name,
                                 const char *mime, const void *bytes, size_t length)
 {
-    if (!active(view) || !current_request(view) || view->kind != TILEFINCH_EVENT_FILE_INPUT
-        || !view->offered || id != view->request.id || !name || !*name || strlen(name) > 255
+    if (!offered_request(view, id) || view->native.kind != TILEFINCH_EVENT_FILE_INPUT
+        || !name || !*name || strlen(name) > 255
         || strpbrk(name, "/\\:\r\n") || !mime || strlen(mime) > 127 || strpbrk(mime, "\r\n")
         || length > TILEFINCH_FILE_LIMIT || (length && !bytes)) return false;
-    if (!browser_native_consume(view->engine, &view->request, id)) return false;
-    long handle = (long)view->target;
+    if (!browser_native_consume(view->engine, &view->native.ticket, id)) return false;
+    long handle = (long)view->native.target;
     forget_request(view);
     return changed_page(view, browser_engine_selected_file(view->engine,
         handle, name, mime, bytes ? bytes : "", length));
@@ -285,8 +358,8 @@ bool tilefinch_view_player_state(TilefinchView *view, uint64_t id, TilefinchPlay
     if (!active(view) || !current_player(view, id) ||
         (unsigned)state > TILEFINCH_PLAYER_FAILED || !isfinite(seconds) || seconds < 0 ||
         !isfinite(duration) || duration < 0) return false;
-    bool ok = !view->player_target || changed_page(view, browser_native_player(view->engine,
-        view->player_document, view->player_target, states[state], seconds, duration));
+    bool ok = !view->media.player_target || changed_page(view, browser_native_player(view->engine,
+        view->media.player_document, view->media.player_target, states[state], seconds, duration));
     if (state == TILEFINCH_PLAYER_ENDED || state == TILEFINCH_PLAYER_FAILED) forget_player(view);
     return ok;
 }

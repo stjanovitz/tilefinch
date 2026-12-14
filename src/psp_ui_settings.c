@@ -23,6 +23,7 @@ PSP_UI_BOOL_MIRROR(rotate_hint_always)
 PSP_UI_BOOL_MIRROR(youtube_compact_results)
 PSP_UI_BOOL_MIRROR(youtube_channel_banners)
 PSP_UI_BOOL_MIRROR(youtube_channel_switching)
+PSP_UI_BOOL_MIRROR(youtube_system_language)
 PSP_UI_BOOL_MIRROR(youtube_audio_only)
 PSP_UI_BOOL_MIRROR(video_startup_buffering)
 PSP_UI_BOOL_MIRROR(resume_offline_downloads)
@@ -115,6 +116,18 @@ static const PspBoolSetting psp_bool_setting_table[] = {
         .on_status = "CHANNEL BANNERS SHOWN - RELOAD TO APPLY",
         .off_status = "CHANNEL BANNERS HIDDEN - RELOAD TO APPLY",
         .status_frames = 240
+    },
+    {
+        .id = PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE,
+        .profile_get = tilefinch_settings_youtube_system_language,
+        .profile_set = tilefinch_settings_set_youtube_system_language,
+        .ui_set = psp_ui_mirror_youtube_system_language,
+        .option = TILEFINCH_POLICY_SYSTEM_LANGUAGE,
+        .engine_set = tilefinch_view_set_option,
+        .engine_get = tilefinch_view_option,
+        .on_status = "Follow system",
+        .off_status = "Interface language",
+        .status_frames = 120
     },
     {
         .id = PSP_UI_SETTING_YOUTUBE_CHANNEL_SWITCHING,

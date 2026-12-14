@@ -216,6 +216,15 @@ static int test_embedder_canvas_2d_limits(bool expanded)
         CHECK(!browser_config_validate(&config, error, sizeof(error)));
         config.canvas_2d.maximum_publication_bytes = publication_bytes;
     }
+    CHECK(browser_config_set_font_paths(&config,
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Oblique-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Regular.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Bold.ttf",
+        1536u * 1024u));
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
     if (engine == NULL) fprintf(stderr, "canvas engine setup: %s\n", error);
     CHECK(engine != NULL);
@@ -241,6 +250,51 @@ static int test_embedder_canvas_2d_limits(bool expanded)
           && image->width == (expanded ? 800 : 453)
           && image->height == (expanded ? 480 : 272));
     ScriptResult result = {0};
+    /* Long polygons and inverse-sampled text on expanded profiles. */
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "(()=>{const c=document.createElement('canvas');c.width=c.height=80;"
+        "const p=c.getContext('2d');p.beginPath();p.moveTo(0,0);"
+        "for(let i=0;i<440;i++)p.lineTo(i/10,0);"
+        "p.lineTo(44,44);p.lineTo(0,44);p.closePath();p.fill();"
+        "const alpha=p.getImageData(20,20,1,1).data[3];"
+        "p.beginPath();p.moveTo(0,0);"
+        "for(let i=0;i<230;i++)p.lineTo(i/3,0);"
+        "p.lineTo(77,77);p.lineTo(0,77);p.closePath();p.fill();"
+        "const bottom=p.getImageData(70,70,1,1).data[3];"
+        "p.clearRect(0,0,80,80);p.font='bold 48px sans-serif';"
+        "p.translate(10,42);p.rotate(Math.PI/4);p.fillText('H',0,0);"
+        "const data=p.getImageData(0,0,80,80).data;let holes=0,ink=0;"
+        "for(let i=327;i<data.length-328;i+=4){if(data[i]>128)ink++;"
+        "if(!data[i]&&data[i-4]>128&&data[i+4]>128&&"
+        "data[i-320]>128&&data[i+320]>128)holes++}"
+        "pocSummary=[alpha,bottom,ink>100,holes].join(':')})()",
+        "<canvas-long-polygon>", &result));
+    if (expanded && strcmp(result.summary, "255:255:true:0"))
+        fprintf(stderr, "polygon:bottom:ink:holes %s\n", result.summary);
+    CHECK(expanded ? !strcmp(result.summary, "255:255:true:0")
+                   : result.summary[0] == '0');
+    if (expanded) {
+        CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+            "(()=>{const src=document.createElement('canvas'),dst=document.createElement('canvas');"
+            "src.width=src.height=8;dst.width=dst.height=1;"
+            "const s=src.getContext('2d'),d=dst.getContext('2d');"
+            "s.fillStyle='red';s.fillRect(0,0,2,8);"
+            "d.drawImage(src,0,0,1,1);const c=d.getImageData(0,0,1,1).data;"
+            "d.clearRect(0,0,1,1);d.imageSmoothingEnabled=false;d.drawImage(src,0,0,1,1);"
+            "pocSummary=[c[0],c[3],d.getImageData(0,0,1,1).data[3]].join(':')})()",
+            "<canvas-small-icon>", &result));
+        CHECK(!strcmp(result.summary, "255:64:0"));
+    }
+    /* Deep nesting must not disable local save/rotate/restore pairs,
+       and unwinding still reaches the original state. */
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "ctx.save();ctx.translate(7,0);"
+        "for(let i=0;i<96;i++)ctx.save();"
+        "for(let i=0;i<32;i++){ctx.save();ctx.rotate(.1);ctx.restore()}"
+        "const local=ctx.getTransform();"
+        "for(let i=0;i<97;i++)ctx.restore();"
+        "pocSummary=[local.a,local.b,local.e,ctx.getTransform().e].join(':');",
+        "<canvas-save-depth>", &result) && !strcmp(result.summary, "1:0:7:0"));
     CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
         "let pixel;try{"
         "const full=ctx.getImageData(0,0,800,480).data;"

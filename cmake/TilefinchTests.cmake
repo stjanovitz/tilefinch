@@ -1198,6 +1198,11 @@ if(PSP_BROWSER_BUILD_TESTS)
         TIMEOUT 30)
 
     if(NOT PSP)
+        tilefinch_add_test_binary(tilefinch-fetch-peer-tests tests/test_fetch_peer.c)
+        target_link_libraries(tilefinch-fetch-peer-tests PRIVATE tilefinch_core)
+        add_test(NAME tilefinch-fetch-peer-tests COMMAND tilefinch-fetch-peer-tests)
+        set_tests_properties(tilefinch-fetch-peer-tests PROPERTIES LABELS "tilefinch;unit;network")
+
         tilefinch_add_test_binary(tilefinch-fetch-trace-disabled-tests
             tests/test_fetch_trace_disabled.c src/fetch.c)
         target_compile_definitions(tilefinch-fetch-trace-disabled-tests PRIVATE
@@ -1707,6 +1712,12 @@ if(PSP_BROWSER_BUILD_TESTS)
             PRIVATE $<TARGET_PROPERTY:tilefinch_core,INCLUDE_DIRECTORIES>)
         target_link_libraries(tilefinch-bootstrap-${copy}-copy-tests
             PRIVATE qjs lexbor_static)
+        foreach(feature IN LISTS tilefinch_bootstrap_features)
+            if(${feature})
+                target_compile_definitions(tilefinch-bootstrap-${copy}-copy-tests
+                    PRIVATE ${feature}=1)
+            endif()
+        endforeach()
         if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
             target_compile_options(tilefinch-bootstrap-${copy}-copy-tests
                 PRIVATE -Wno-overlength-strings)

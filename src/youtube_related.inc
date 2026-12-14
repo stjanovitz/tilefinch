@@ -77,27 +77,35 @@ static const char *lite_watch_channel_link(const YoutubeLiteWatch *watch)
         : watch->channel_id[0] != '\0' ? watch->channel_id : watch->owner_id;
 }
 
-/* The channel name, linked to the channel route, leads the action row:
-   down from the play target reaches it, and Subscribe follows it. A handle
-   or avatar is used only from an owner card naming the same channel as the
-   player response. */
+/* Keep the byline in the wrapping column, not in the fixed-width action row.
+   Only trust a handle or avatar from a card matching the player channel. */
+static bool lite_html_watch_owner(YoutubeLiteHtml *html, const YoutubeLiteWatch *watch)
+{
+    if (!watch->video.channel[0]) return true;
+    return lite_html_text(html, "<div id=yt-watch-owner>")
+        && (!watch->owner_avatar[0] || !watch->owner_id[0]
+            || strcmp(watch->owner_id, lite_watch_channel_link(watch)) != 0
+            || lite_html_wrapped(html, "<img class=channel-avatar src=\"",
+                    watch->owner_avatar, "\" width=24 height=24 loading=lazy alt=\"\">"))
+        && lite_html_escape(html, watch->video.channel)
+        && lite_html_text(html, "</div>");
+}
+
 static bool lite_html_watch_channel(YoutubeLiteHtml *html, const YoutubeLiteWatch *watch)
 {
     const char *id = lite_watch_channel_link(watch);
     if (id[0] == '\0') return true;
     bool owner = strcmp(watch->owner_id, id) == 0;
-    return lite_html_text(html, "<a id=yt-watch-channel class=channel-link "
+    return lite_html_text(html, "<a id=yt-watch-channel class=comments-link "
             "href=\"https://www.youtube.com")
         && (owner && watch->owner_handle[0] != '\0'
             ? lite_html_escape(html, watch->owner_handle)
             : lite_html_format(html, "/channel/%s", id))
         && lite_html_text(html, "\">")
-        && (!owner || watch->owner_avatar[0] == '\0'
-            || (lite_html_text(html, "<img class=channel-avatar src=\"")
-                && lite_html_escape(html, watch->owner_avatar)
-                && lite_html_text(html, "\" width=24 height=24 loading=lazy alt=\"\">")))
-        && lite_html_escape(html, watch->video.channel)
-        && lite_html_text(html, "</a>");
+        && (tilefinch_ui_translation_bound_language() == TILEFINCH_UI_LANGUAGE_ENGLISH
+            ? lite_html_text(html, "View channel")
+            : lite_html_ui_markup(html, "{{Open}}: ") && lite_html_escape(html, watch->video.channel))
+        && lite_html_text(html, "</a> ");
 }
 
 /* Library pages link each other: Watch Later, Playlists and History. */

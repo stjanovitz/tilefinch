@@ -3,8 +3,10 @@
 #include "tilefinch/browser_services.h"
 #include "tilefinch/browser_turn.h"
 #include "../tests/script_replay_fixture.h"
+#include <pthread.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char old_url[] = "https://embedder.test/";
@@ -64,10 +66,23 @@ static bool await_navigation(TilefinchView *view)
     return await_navigation_at(view, next_url);
 }
 
+static void signal_loop(void *user)
+{
+    ++*(unsigned *)user;
+}
+
+static void *late_signal(void *user)
+{
+    tilefinch_wake(*(TilefinchWaker *)user);
+    return NULL;
+}
+
 /* Exercise both orders of departure from the shared curl allocator without
    making a request. A failed join must not strand either reservation. */
 static bool independent_transports(unsigned first)
 {
+    TilefinchWaker signal[2];
+    unsigned wakes[2] = {0};
     TilefinchContext *ctx[2];
     TilefinchView *v[2];
     FetchScheduler *scheduler[2];
@@ -75,8 +90,11 @@ static bool independent_transports(unsigned first)
     tilefinch_view_config_init(&cfg);
     size_t reserved[2];
     for (unsigned i = 0; i < 2; ++i) {
-        cfg.context = ctx[i] = tilefinch_context_create(16u << 20, NULL);
+        TilefinchHostServices host = {.struct_size = sizeof(host), .context = &wakes[i],
+                                       .wake = signal_loop};
+        cfg.context = ctx[i] = tilefinch_context_create(16u << 20, &host);
         if (!ctx[i] || !(v[i] = tilefinch_view_create(&cfg, NULL, 0))) return false;
+        signal[i] = tilefinch_context_waker(ctx[i]);
         Budget *b = browser_engine_budget(tilefinch_view_engine(v[i]));
         reserved[i] = b->external_reserved;
         if (i) {
@@ -90,12 +108,21 @@ static bool independent_transports(unsigned first)
         scheduler[i] = fetch_scheduler_create(b, 1, 65536);
         if (!scheduler[i] || b->external_reserved <= reserved[i]) return false;
     }
+    /* Context 0's worker finishes after context 1 took the last turn. */
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, late_signal, &signal[0]) || pthread_join(worker, NULL) ||
+        wakes[0] != 1 || wakes[1]) return false;
     for (unsigned j = 0; j < 2; ++j) {
         unsigned i = first ^ j;
         Budget *b = browser_engine_budget(tilefinch_view_engine(v[i]));
         fetch_scheduler_destroy(scheduler[i]);
         if (b->external_reserved != reserved[i] || !tilefinch_view_destroy(v[i])
             || !tilefinch_context_destroy(ctx[i])) return false;
+        TilefinchHostServices host = {.struct_size=sizeof(host), .context=&wakes[i], .wake=signal_loop};
+        TilefinchContext *replacement = tilefinch_context_create(16u << 20, &host);
+        if (!replacement || tilefinch_wake(signal[i]) ||
+            !tilefinch_wake(tilefinch_context_waker(replacement)) ||
+            wakes[i] != (i ? 1u : 2u) || !tilefinch_context_destroy(replacement)) return false;
     }
     return true;
 }
@@ -121,6 +148,12 @@ int main(int argc, char **argv)
     char script_dir[128] = {0};
 #define CHECK(condition) do { if (!(condition)) { failed = #condition; goto cleanup; } } while (0)
     const BrowserConfig *defaults = browser_engine_config(tilefinch_view_engine(view));
+    TilefinchViewInfo info;
+    CHECK(tilefinch_view_info(view, &info) && !info.desktop && info.javascript
+          && info.subresources && info.web_fonts && !info.max_contacts
+          && !info.download_actions && info.width == 800 && info.height == 480
+          && info.maximum_images == defaults->resources.maximum_images
+          && info.maximum_script_bytes == defaults->javascript.maximum_total_bytes);
     CHECK(defaults && defaults->device.framebuffer_width == 800
           && defaults->device.framebuffer_height == 480
           && defaults->memory_limit == 32u * 1024u * 1024u
@@ -130,6 +163,242 @@ int main(int argc, char **argv)
           && defaults->canvas_2d.maximum_width == 480
           && defaults->maximum_document_bytes == 2u * 1024u * 1024u
           && defaults->navigation_timeout_ms == 10000);
+    if (argc == 3) {
+        CHECK(!tilefinch_check_api(TILEFINCH_EMBED_API_VERSION, 0, sizeof(config),
+              offsetof(TilefinchHostServices, storage) + 1, sizeof(TilefinchStep),
+              sizeof(TilefinchEvent)));
+        CHECK(tilefinch_view_destroy(view));
+        config.handle_file_inputs = config.handle_media = config.handle_downloads = true;
+        config.defer_draft_loss = true;
+        config.handle_new_windows = (tilefinch_features() & TILEFINCH_FEATURE_WINDOW_ACTIONS) != 0;
+#ifdef TILEFINCH_MULTITOUCH
+        config.multitouch = true;
+#endif
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        TilefinchEvent e;
+        char title[64];
+        const char external[] =
+            "<button onclick=\"window.open('/first','plugin');window.open('/second')\">Open</button>"
+            "<script>open('/early');let asked=0;window.onbeforeunload=e=>{"
+            "document.title='asked'+(++asked);return 'leave'}</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, external, sizeof(external)-1));
+        CHECK(!tilefinch_view_should_confirm_close(view) && !tilefinch_view_poll_event(view, &e));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+#ifdef TILEFINCH_WINDOW_ACTIONS
+        CHECK(config.handle_new_windows);
+        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_NEW_WINDOW
+              && !e.request_id && !strcmp(e.url, "https://embedder.test/first"));
+        CHECK(!tilefinch_view_poll_event(view, &e) && location_is(view, old_url));
+        CHECK(tilefinch_view_should_confirm_close(view));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "asked1"));
+        const char leave[] = "<button>Touch</button><script>addEventListener('beforeunload',"
+            "e=>{e.returnValue='unsaved'})</script>";
+        for (int accept = 0; accept <= 1; accept++) {
+            if (!accept) CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 12, 12));
+            CHECK(tilefinch_view_load_html(view, next_url, leave, sizeof(leave)-1));
+            CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_DRAFT_LOSS);
+            if (!accept) tilefinch_view_cancel_input(view);
+            CHECK(tilefinch_view_answer_request(view, e.request_id, accept));
+            if (!accept) CHECK(!tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 12, 12));
+            CHECK(location_is(view, accept ? next_url : old_url));
+            if (!accept) tilefinch_view_step(view, 0);
+        }
+        CHECK(!tilefinch_view_should_confirm_close(view));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+        CHECK(tilefinch_view_should_confirm_close(view));
+#else
+        CHECK(!config.handle_new_windows && !tilefinch_view_poll_event(view, &e));
+        CHECK(!tilefinch_view_should_confirm_close(view));
+#endif
+        CHECK(tilefinch_view_destroy(view));
+        config.defer_draft_loss = config.handle_new_windows = false;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view && tilefinch_view_load_html(view, old_url, external, sizeof(external)-1));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+        CHECK(!tilefinch_view_should_confirm_close(view) && !tilefinch_view_poll_event(view, &e));
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+        CHECK(tilefinch_features() & TILEFINCH_FEATURE_LOCAL_PAYLOADS);
+        const char picker[] = "<button onclick='pick.click()'>Choose</button>"
+            "<input hidden id=pick type=file onchange='document.title=this.files[0].name'>"
+            "<script>pick.click()</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, picker, sizeof(picker)-1));
+        CHECK(!tilefinch_view_poll_event(view, &e));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_FILE_INPUT);
+        CHECK(tilefinch_view_answer_file(view, e.request_id, "track.gpx", "", "abc", 3));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "track.gpx"));
+        CHECK(tilefinch_view_activate(view) && tilefinch_view_poll_event(view, &e));
+        const char save[] = "<button onclick='save.click()'>Export</button>"
+            "<a hidden download='track.gpx' id=save href='data:application/octet-stream;base64,YQBi'></a>";
+        CHECK(tilefinch_view_load_html(view, old_url, save, sizeof(save)-1));
+        CHECK(!tilefinch_view_answer_file(view, e.request_id, "late", "", "x", 1));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_DOWNLOAD);
+        CHECK(!strcmp(e.filename, "track.gpx"));
+        const void *data;
+        size_t length;
+        CHECK(tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+        CHECK(length == 3 && !memcmp(data, "a\0b", 3));
+        CHECK(tilefinch_view_answer_request(view, e.request_id, true));
+        CHECK(!tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+        const char sound[] = "<audio id=s></audio><script>s.onended=()=>s.play();"
+            "s.src=URL.createObjectURL(new Blob(['sound']));s.play().catch(()=>{});"
+            "URL.revokeObjectURL(s.src)</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, sound, sizeof(sound)-1));
+        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_AUDIO);
+        CHECK(tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+        CHECK(length == 5 && !memcmp(data,"sound",5));
+        CHECK(tilefinch_view_answer_request(view, e.request_id, true));
+        CHECK(tilefinch_view_player_state(view, e.request_id, TILEFINCH_PLAYER_ENDED, 1, 1));
+        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_AUDIO);
+        CHECK(tilefinch_view_answer_request(view, e.request_id, false));
+        const char looping[] = "<title>Playing</title><script>const a=new Audio();"
+            "a.loop=true;a.onended=()=>document.title='Ended';"
+            "a.src=URL.createObjectURL(new Blob(['tone']));a.play()</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, looping, sizeof(looping)-1));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_AUDIO);
+            CHECK(tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+            CHECK(length == 4 && !memcmp(data, "tone", 4));
+            CHECK(tilefinch_view_answer_request(view, e.request_id, true));
+            CHECK(tilefinch_view_player_state(view, e.request_id, TILEFINCH_PLAYER_ENDED, 1, 1));
+            CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "Playing"));
+        }
+        CHECK(tilefinch_view_poll_event(view, &e) && tilefinch_view_answer_request(view, e.request_id, false));
+#else
+        CHECK(!(tilefinch_features() & TILEFINCH_FEATURE_LOCAL_PAYLOADS));
+#endif
+#ifdef TILEFINCH_MULTITOUCH
+        const char pinch[] = "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<body style='margin:0;height:2000px'><button id=m "
+            "style='width:240px;height:140px;touch-action:none' onclick='document.title=event.pointerType'>map</button>"
+            "<script>let ids=[],s=0;document.title='ready:'+navigator.maxTouchPoints;"
+            "m.onpointerdown=e=>{if(e.isTrusted&&e.pointerType==='touch'&&e.isPrimary===(!ids.length)){"
+            "ids.push(e.pointerId);m.setPointerCapture(e.pointerId)}};"
+            "m.ontouchstart=e=>{if(e.touches.length===2)s=e.touches[1].clientX-e.touches[0].clientX};"
+            "m.ontouchmove=e=>{let t=e.touches;if(e.isTrusted&&t.length===2&&e.targetTouches.length===2&&"
+            "e.changedTouches.item(0)===t[1]&&ids[0]!==ids[1]&&m.hasPointerCapture(ids[1]))"
+            "document.title='zoom:'+Math.round((t[1].clientX-t[0].clientX)/s)};"
+            "m.ontouchcancel=e=>document.title='cancel:'+e.touches.length;</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, pinch, sizeof(pinch)-1));
+        CHECK(tilefinch_view_title(view,title,sizeof(title)) && !strcmp(title,"ready:5"));
+        CHECK(tilefinch_view_contact(view, 10, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(tilefinch_view_contact(view, 11, TILEFINCH_POINTER_DOWN, 130, 20));
+        CHECK(tilefinch_view_resize(view, 640, 360));
+        CHECK(tilefinch_view_info(view, &info) && info.width == 640 && info.height == 360
+              && info.max_contacts == TILEFINCH_MAX_CONTACTS);
+        CHECK(!tilefinch_view_contact(view, 11, TILEFINCH_POINTER_UP, 130, 20));
+        CHECK(tilefinch_view_title(view,title,sizeof(title)) && !strcmp(title,"cancel:0"));
+        CHECK(tilefinch_view_resize(view, 800, 480));
+        CHECK(tilefinch_view_load_html(view, old_url, pinch, sizeof(pinch)-1));
+        CHECK(tilefinch_view_contact(view, 0, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(!tilefinch_view_contact(view, 0, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(tilefinch_view_contact(view, UINT64_MAX, TILEFINCH_POINTER_DOWN, 160, 20));
+        CHECK(tilefinch_view_contact(view, UINT64_MAX, TILEFINCH_POINTER_MOVE, 300, 90));
+        CHECK(tilefinch_view_contact(view, 0, TILEFINCH_POINTER_UP, 20, 20));
+        CHECK(tilefinch_view_contact(view, UINT64_MAX, TILEFINCH_POINTER_UP, 300, 90));
+        CHECK(tilefinch_view_title(view,title,sizeof(title)));
+        CHECK(!strcmp(title,"zoom:2"));
+        for (unsigned i=0; i<TILEFINCH_MAX_CONTACTS; ++i)
+            CHECK(tilefinch_view_contact(view, i, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(!tilefinch_view_contact(view, 7, TILEFINCH_POINTER_DOWN, 20, 20));
+        tilefinch_view_cancel_contacts(view);
+        CHECK(tilefinch_view_title(view,title,sizeof(title)) && !strcmp(title,"cancel:0"));
+        CHECK(tilefinch_view_contact(view, 4, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(tilefinch_view_contact(view, 4, TILEFINCH_POINTER_UP, 20, 20));
+        CHECK(tilefinch_view_title(view,title,sizeof(title)) && !strcmp(title,"touch"));
+        CHECK(tilefinch_view_contact(view, 8, TILEFINCH_POINTER_DOWN, 20, 20));
+        CHECK(tilefinch_view_load_html(view, old_url, pinch, sizeof(pinch)-1));
+        CHECK(!tilefinch_view_contact(view, 8, TILEFINCH_POINTER_UP, 20, 20));
+        const char scroll[] = "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<body style='margin:0;height:2000px'><div style='height:200px;touch-action:none'>map</div>"
+            "<div style='height:120px' ontouchmove='event.preventDefault()'>slider</div>"
+            "<div style='height:1500px'>article</div>";
+        CHECK(tilefinch_view_load_html(view, old_url, scroll, sizeof(scroll)-1));
+        for (int y=120; y<=400; y+=140) {
+            CHECK(tilefinch_view_contact(view, 9, TILEFINCH_POINTER_DOWN, 24, y));
+            CHECK(tilefinch_view_contact(view, 9, TILEFINCH_POINTER_MOVE, 24, y-40));
+            CHECK(tilefinch_view_contact(view, 9, TILEFINCH_POINTER_UP, 24, y-60));
+            TilefinchViewState state;
+            CHECK(tilefinch_view_state(view,&state));
+            CHECK(y < 400 ? state.scroll_y == 0 : state.scroll_y > 0);
+        }
+        /* A native scroll consumes its gesture, not the next one. */
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK(tilefinch_view_contact(view, 9, TILEFINCH_POINTER_DOWN, 24, 400));
+            CHECK(tilefinch_view_contact(view, 9, TILEFINCH_POINTER_MOVE, 24, 360));
+            CHECK(!tilefinch_view_contact(view, 10, TILEFINCH_POINTER_DOWN, 24, 400));
+            tilefinch_view_cancel_contacts(view);
+        }
+#endif
+#ifdef TILEFINCH_DRAG_AND_DROP
+        CHECK(tilefinch_features() & TILEFINCH_FEATURE_DRAG_AND_DROP);
+        const char drag[] = "<body style='margin:0'><button draggable=true style='width:80px;height:50px'"
+            " ondragstart=\"event.dataTransfer.setData('application-x-text','payload')\""
+            " onclick=\"document.title='click'\">Drag</button>"
+            "<button style='width:100px;height:50px' ondragover='event.preventDefault()'"
+            " ondrop=\"document.title=event.dataTransfer.getData('application-x-text')\">Drop</button>";
+        CHECK(tilefinch_view_load_html(view, old_url, drag, sizeof(drag)-1));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 24, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_MOVE, 124, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 124, 24));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "payload"));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 24, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_MOVE, 125, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_CANCEL, 0, 0));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 24, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 24, 24));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "click"));
+        /* Delegated dashboard drop: the last move was over another child. */
+        const char reorder[] = "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<body style='margin:0'><button draggable=true style='width:80px;height:50px'>A</button>"
+            "<button style='width:80px;height:50px'>B</button><button style='width:80px;height:50px'>C</button>"
+            "<script>const fmt='application-x-widget';let startX;"
+            "document.addEventListener('dragstart',e=>startX=e.screenX);"
+            "document.addEventListener('dragend',e=>document.title+=':'+ (e.screenX-startX)+':'+e.screenY);"
+            "document.addEventListener('dragstart',e=>e.dataTransfer.setData(fmt,JSON.stringify({id:e.target.textContent})));"
+            "document.addEventListener('dragover',e=>{if(e.dataTransfer.types.includes(fmt)&&!e.dataTransfer.getData(fmt))e.preventDefault()});"
+            "document.addEventListener('drop',e=>{e.preventDefault();document.title=JSON.parse(e.dataTransfer.getData(fmt)).id+e.target.textContent+e.clientX});</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, reorder, sizeof(reorder)-1));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 24, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_MOVE, 124, 24));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 200, 24));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "AC200:176:24"));
+        const char splitter[] = "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<body style='margin:0;display:flex'>"
+            "<iframe style='border:0;width:50%;height:160px'></iframe>"
+            "<iframe style='border:0;width:50%;height:160px'></iframe>"
+            "<p style='position:absolute;left:100px;top:0;margin:0;width:40px;height:40px;"
+            "opacity:.6;background:gray' draggable=true id=bar>drag</p>"
+            "<script>let x;bar.ondragstart=e=>x=e.screenX;"
+            "bar.ondragend=e=>document.title='moved:'+(e.screenX-x)</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, splitter, sizeof(splitter)-1));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 110, 20));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_MOVE, 160, 20));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 280, 20));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "moved:170"));
+#else
+        CHECK(!(tilefinch_features() & TILEFINCH_FEATURE_DRAG_AND_DROP));
+        const char no_drag[] = "<script>document.title=typeof DragEvent+':'+typeof DataTransfer</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, no_drag, sizeof(no_drag)-1));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title,"undefined:undefined"));
+#endif
+        CHECK(tilefinch_view_destroy(view));
+        tilefinch_view_config_init(&config);
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view && tilefinch_view_load_html(view, old_url, external, sizeof(external)-1));
+        CHECK(tilefinch_view_touch(view, TILEFINCH_POINTER_DOWN, 16, 16));
+        CHECK(tilefinch_view_load_html(view, old_url, external, sizeof(external)-1));
+        CHECK(tilefinch_view_touch(view, TILEFINCH_POINTER_DOWN, 16, 16));
+        CHECK(tilefinch_view_touch(view, TILEFINCH_POINTER_CANCEL, 16, 16));
+        CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_DOWN, 16, 16));
+        tilefinch_view_cancel_input(view);
+        CHECK(!tilefinch_view_pointer(view, TILEFINCH_POINTER_UP, 16, 16));
+        CHECK(tilefinch_view_destroy(view));
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+    }
     if (argc == 4 && !strcmp(argv[3], "tab-parity")) {
         const char page[] = "<a href='https://async-engine.test/page'>Read this</a><input>";
         CHECK(tilefinch_view_load_html(view, old_url, page, sizeof(page)-1));
@@ -378,16 +647,103 @@ int main(int argc, char **argv)
         CHECK(tilefinch_view_destroy(view));
         view = NULL;
         CHECK(tilefinch_context_destroy(ctx));
+        /* Available memory sizes new views; it must never resize the pool,
+           the incumbent view, or the existing shared session caches. */
+        const size_t mib = 1024u * 1024u;
+        ctx = tilefinch_context_create(128u * mib, NULL);
+        TilefinchProfile shared = {.shared = true};
+        CHECK(ctx && tilefinch_context_set_profile(ctx, &shared));
+        config.context = ctx;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        defaults = browser_engine_config(tilefinch_view_engine(view));
+        pool = browser_engine_budget(tilefinch_view_engine(view));
+        CHECK(budget_remaining(pool) > 24u * mib && budget_reservation_acquire(
+            &pressure, pool, BUDGET_CATEGORY_RESOURCE, budget_remaining(pool) - 24u * mib));
+        other = tilefinch_view_create(&config, error, sizeof(error));
+        budget_reservation_release(&pressure);
+        CHECK(other);
+        const BrowserConfig *small = browser_engine_config(tilefinch_view_engine(other));
+        CHECK(pool->limit == 128u * mib && small->memory_limit == pool->limit
+              && small->maximum_document_bytes == 2u * mib
+              && small->resources.maximum_images == 24u
+              && defaults->resources.maximum_images == 96u
+              && small->session_cache_limit == defaults->session_cache_limit);
+        CHECK(tilefinch_view_destroy(other) && tilefinch_view_destroy(view));
+        view = NULL;
+        CHECK(tilefinch_context_destroy(ctx));
         goto cleanup;
     }
     if (argc == 4 && strcmp(argv[3], "desktop") == 0) {
         CHECK(tilefinch_view_destroy(view));
         view = NULL;
+        const size_t mib = 1024u * 1024u;
+        config.memory_bytes = 384u * mib;
+        config.resource_budget_bytes = 15u * mib;
+        CHECK(!tilefinch_view_create(&config, error, sizeof(error)));
+        config.resource_budget_bytes = config.memory_bytes + 1;
+        CHECK(!tilefinch_view_create(&config, error, sizeof(error)));
+        /* Old callers have no hint. Never inspect an absent tail. */
+        config.struct_size = offsetof(TilefinchViewConfig, resource_budget_bytes);
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        size_t length = 2u * mib + 1;
+        char *large = malloc(length);
+        CHECK(large);
+        memset(large, ' ', length);
+        memcpy(large, "<!--", 4);
+        memcpy(large + length - 3, "-->", 3);
+        bool accepted = tilefinch_view_load_html(view, old_url, large, length);
+        free(large);
+        CHECK(accepted && tilefinch_view_destroy(view));
+        view = NULL;
+        config.struct_size = sizeof(config);
+        config.desktop = true;
+        config.resource_budget_bytes = 0;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        /* Hold live elements beyond the compact handle table. */
+        CHECK(tilefinch_view_info(view, &info) && info.desktop && info.maximum_images > 128
+              && info.memory_bytes == config.memory_bytes && info.canvas_width == 1024);
+        const char walk[] = "<!doctype html><body><script>"
+            "let kept=[]; for(let i=0;i<8300;i++) kept.push(document.createElement('b'));"
+            "document.title='walk '+kept.length;</script>";
+        char title[32];
+        CHECK(tilefinch_view_load_html(view, old_url, walk, sizeof(walk)-1)
+              && tilefinch_view_title(view, title, sizeof(title))
+              && !strcmp(title, "walk 8300"));
+        CHECK(tilefinch_view_destroy(view));
+        view = NULL;
+        config.resource_budget_bytes = 32u * mib;
+        config.disable_subresources = true;
+        config.javascript = false;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        CHECK(tilefinch_view_info(view, &info) && info.maximum_images == 24
+              && info.memory_bytes == config.memory_bytes && info.canvas_width == 800
+              && !info.javascript && !info.subresources && !info.web_fonts);
+        defaults = browser_engine_config(tilefinch_view_engine(view));
+        CHECK(defaults->memory_limit == config.memory_bytes
+              && defaults->maximum_document_bytes == 2u * mib
+              && defaults->resources.maximum_images == 24u);
+        CHECK(tilefinch_view_destroy(view));
+        view = NULL;
+        tilefinch_view_config_init(&config);
         config.desktop = true;
         config.defer_links = true;
-        config.width++;
+        config.width = 960;
+        config.height = 540;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        defaults = browser_engine_config(tilefinch_view_engine(view));
+        CHECK(defaults->device.framebuffer_width == 960 && defaults->device.framebuffer_height == 540
+              && defaults->canvas_2d.maximum_width == 800);
+        CHECK(tilefinch_view_destroy(view));
+        view = NULL;
+        config.width = 1921;
         CHECK(!tilefinch_view_create(&config, error, sizeof(error)));
-        config.width--;
+        config.width = TILEFINCH_DEFAULT_WIDTH;
+        config.height = TILEFINCH_DEFAULT_HEIGHT;
         config.replay_directory = "no-such-directory/invalid-trace";
         CHECK(!tilefinch_view_create(&config, error, sizeof(error)) && !fetch_trace_active());
         config.replay_directory = argv[1];

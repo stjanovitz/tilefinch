@@ -17,10 +17,44 @@ int main(int argc, char **argv)
     TilefinchContext *owner = cfg.context;
     if (!strcmp(test, "sizes")) {
         TilefinchViewConfig short_config = cfg;
+        for (size_t n = offsetof(TilefinchHostServices, http); n <= sizeof(TilefinchHostServices); n++) {
+            bool valid = n == offsetof(TilefinchHostServices, http) ||
+                n == offsetof(TilefinchHostServices, storage) || n == sizeof(TilefinchHostServices);
+            CHECK(tilefinch_check_api(TILEFINCH_EMBED_API_VERSION, 0, sizeof(cfg), n,
+                                      sizeof(TilefinchStep), sizeof(TilefinchEvent)) == valid);
+        }
         CHECK(!tilefinch_view_config_init_sized(&short_config, sizeof(cfg)-1));
         CHECK(short_config.context == owner);
         short_config.struct_size--;
         CHECK(!tilefinch_view_create(&short_config, error, sizeof(error)) && *error);
+        /* Old clients end after resource_budget_bytes. The library must
+           neither read nor write the appended capability for those clients. */
+        short_config.multitouch = true;
+        CHECK(tilefinch_view_config_init_sized(&short_config,
+              offsetof(TilefinchViewConfig, multitouch)) && short_config.multitouch);
+        short_config.context = owner;
+        TilefinchView *legacy = tilefinch_view_create(&short_config, error, sizeof(error));
+        CHECK(legacy && tilefinch_view_destroy(legacy));
+        short_config = cfg;
+        short_config.struct_size = offsetof(TilefinchViewConfig, download_actions);
+        short_config.download_actions = SIZE_MAX;
+        legacy = tilefinch_view_create(&short_config, error, sizeof(error));
+        TilefinchViewInfo info;
+        CHECK(legacy && tilefinch_view_info(legacy, &info) && !info.download_actions);
+        CHECK(!tilefinch_view_info_sized(legacy, &info, sizeof(info)-1));
+        CHECK(tilefinch_view_destroy(legacy));
+        short_config.struct_size = sizeof(cfg);
+        CHECK(!tilefinch_view_create(&short_config, error, sizeof(error)));
+        TilefinchViewConfig touch = cfg;
+        touch.multitouch = true;
+        TilefinchView *mobile = tilefinch_view_create(&touch, error, sizeof(error));
+        if (tilefinch_features() & TILEFINCH_FEATURE_MULTITOUCH) {
+            const char html[] = "<script>document.title=typeof TouchEvent+':'+navigator.maxTouchPoints</script>";
+            char title[32];
+            CHECK(mobile && tilefinch_view_load_html(mobile, url, html, sizeof(html)-1));
+            CHECK(tilefinch_view_title(mobile, title, sizeof(title)) && !strcmp(title,"function:5"));
+            CHECK(tilefinch_view_destroy(mobile));
+        } else CHECK(!mobile && *error);
         TilefinchStorage invalid = {0};
         TilefinchHostServices host = {.struct_size = sizeof(host), .storage = &invalid};
         CHECK(!tilefinch_context_create(16u << 20, &host));
@@ -33,6 +67,56 @@ int main(int argc, char **argv)
         struct { TilefinchViewConfig config; int sentinel; } future = {.sentinel = 7};
         CHECK(tilefinch_view_config_init_sized(&future.config, sizeof(future)));
         CHECK(future.sentinel == 7 && future.config.struct_size == sizeof(cfg));
+    } else if (!strcmp(test, "capabilities")) {
+        bool windows = (tilefinch_features() & TILEFINCH_FEATURE_WINDOW_ACTIONS) != 0;
+        bool payloads = (tilefinch_features() & TILEFINCH_FEATURE_LOCAL_PAYLOADS) != 0;
+        cfg.defer_links = false;
+        cfg.defer_draft_loss = cfg.handle_new_windows = cfg.handle_downloads = true;
+        TilefinchView *v = tilefinch_view_create(&cfg, error, sizeof(error));
+        if (!windows) {
+            CHECK(!v && *error);
+            cfg.handle_new_windows = false;
+            v = tilefinch_view_create(&cfg, error, sizeof(error));
+        }
+        const char page[] = "<button onclick=\"window.open('/other')\">Open</button>"
+            "<script>window.onbeforeunload=e=>e.preventDefault()</script>";
+        TilefinchEvent e;
+        CHECK(v && tilefinch_view_load_html(v, url, page, sizeof(page)-1));
+        CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+        CHECK(tilefinch_view_poll_event(v, &e) == windows);
+        if (windows) CHECK(e.kind == TILEFINCH_EVENT_NEW_WINDOW && !e.request_id
+            && !strcmp(e.url, "https://local.test/other"));
+        CHECK(tilefinch_view_should_confirm_close(v) == windows);
+        TilefinchViewInfo info;
+        CHECK(tilefinch_view_info(v, &info) && info.new_windows == windows &&
+              info.confirm_departure && (info.download_actions & TILEFINCH_DOWNLOAD_NETWORK));
+        CHECK(!!(info.download_actions & TILEFINCH_DOWNLOAD_GENERATED) == payloads);
+        CHECK(tilefinch_view_destroy(v));
+        cfg.handle_downloads = false;
+        cfg.download_actions = TILEFINCH_DOWNLOAD_GENERATED;
+        v = tilefinch_view_create(&cfg, error, sizeof(error));
+        CHECK(v && tilefinch_view_info(v, &info));
+        CHECK(info.download_actions == (payloads ? TILEFINCH_DOWNLOAD_GENERATED : 0));
+        const char generated[] = "<button onclick='link.click()'>Save</button>"
+            "<a hidden id=link download='a.txt' href='data:text/plain,abc'></a>";
+        CHECK(v && tilefinch_view_load_html(v, url, generated, sizeof(generated)-1));
+        CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+        CHECK(tilefinch_view_poll_event(v, &e) == payloads);
+        if (payloads) {
+            const void *bytes;
+            size_t size;
+            CHECK(e.kind == TILEFINCH_EVENT_DOWNLOAD && e.request_id);
+            CHECK(tilefinch_view_request_bytes(v, e.request_id, &bytes, &size));
+            CHECK(size == 3 && !memcmp(bytes, "abc", size));
+            CHECK(tilefinch_view_answer_request(v, e.request_id, false));
+        }
+        CHECK(tilefinch_view_destroy(v));
+        cfg.download_actions = TILEFINCH_DOWNLOAD_NETWORK;
+        v = tilefinch_view_create(&cfg, error, sizeof(error));
+        CHECK(v && tilefinch_view_load_html(v, url, generated, sizeof(generated)-1));
+        CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+        CHECK(!tilefinch_view_poll_event(v, &e) && !tilefinch_view_pending_request(v));
+        CHECK(tilefinch_view_destroy(v));
     } else if (!strcmp(test, "directories")) {
         TilefinchProfile profile = {.site_directory="profile", .script_cache_directory="./profile/."};
         CHECK(!tilefinch_context_set_profile(cfg.context, &profile));
@@ -110,10 +194,17 @@ int main(int argc, char **argv)
             CHECK(tilefinch_view_copy_selection(v, copy, sizeof(copy)) && !strcmp(copy, full));
         } else if (!strcmp(test, "wake")) {
             CHECK(tilefinch_view_step(NULL, 0).next_wakeup_ms > 0);
-            CHECK(tilefinch_view_begin_load(v, (TilefinchLoad){.url=url}) == TILEFINCH_NAV_LOADING);
-            TilefinchStep s = tilefinch_view_step(v, 0);
-            CHECK(s.navigation == TILEFINCH_NAV_LOADING && s.next_wakeup_ms > 0);
-            CHECK(tilefinch_view_cancel(v));
+            TilefinchNavigation nav = tilefinch_view_begin_load(v, (TilefinchLoad){.url=url});
+            if (tilefinch_features() & TILEFINCH_FEATURE_BUILTIN_HTTP) {
+                CHECK(nav == TILEFINCH_NAV_LOADING);
+                TilefinchStep s = tilefinch_view_step(v, 0);
+                CHECK(s.navigation == TILEFINCH_NAV_LOADING && s.next_wakeup_ms > 0);
+                CHECK(tilefinch_view_cancel(v));
+            } else {
+                /* No built-in client and this context has no HTTP driver. */
+                CHECK(nav == TILEFINCH_NAV_FAILED && *tilefinch_view_error(v));
+                CHECK(tilefinch_view_step(v, 0).next_wakeup_ms > 0);
+            }
         } else {
             const char page[] = "<a href='/next'>Next</a>";
             CHECK(tilefinch_view_load_html(v, url, page, sizeof(page)-1));

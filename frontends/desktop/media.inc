@@ -20,6 +20,23 @@ static bool media_offer(Desktop *app, TilefinchEvent *event)
     if (!event->request_id) return false;
     TilefinchSnapshot page;
     DesktopPlayer *p = &app->player;
+    const void *bytes;
+    size_t size;
+    if (event->kind == TILEFINCH_EVENT_AUDIO &&
+        tilefinch_view_request_bytes(app->view, event->request_id, &bytes, &size)) {
+        if (!size || (p->decoder && !p->inline_audio)) return false;
+        TilefinchMediaBackend backend = {p, player_command, player_stop};
+        p->pending = bytes;
+        p->pending_size = size;
+        if (!tilefinch_view_dispatch_media(app->view, event->request_id, &backend)) {
+            if (p->inline_audio && !p->request) player_stop(p, 0);
+            app->notice = "Cannot play sound";
+        }
+        p->pending = NULL;
+        p->pending_size = 0;
+        app->media_report = 0;
+        return true;
+    }
     if (app->local_media && !strcmp(event->url, "https://local.invalid/clip.mp4") &&
         tilefinch_view_snapshot(app->view, &page) && page.document == app->media_document) {
         TilefinchMediaBackend backend = {p, player_command, player_stop};

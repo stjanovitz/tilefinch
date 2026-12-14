@@ -88,15 +88,13 @@ static int test_youtube_watch_next_cards(void)
     CHECK(document.result_count == 5u);
     /* The owner card links by handle, with its avatar; the second card
        (another channel) is ignored and the player's author names it. */
-    CHECK(strstr(html, "<div class=watch-action-row><a id=yt-watch-channel class=channel-link "
-        "href=\"https://www.youtube.com/@fixture.handle\">"
-        "<img class=channel-avatar src=\"https://yt3.ggpht.com/fixture-avatar=s48\" "
-        "width=24 height=24 loading=lazy alt=\"\">Fixture &lt;Channel&gt;</a><a id=yt-offline-save")
-        && !strstr(html, "<p class=watch-meta>Fixture")
+    CHECK(strstr(html, "<img class=channel-avatar src=\"https://yt3.ggpht.com/fixture-avatar=s48\" "
+        "width=24 height=24 loading=lazy alt=\"\">Fixture &lt;Channel&gt;</div><p class=watch-meta>")
+        && strstr(html, "href=\"https://www.youtube.com/@fixture.handle\">View channel</a>")
+        && !strstr(html, "id=yt-unsubscribe-action")
         && !strstr(html, "@second") && !strstr(html, "Owner title"));
 
-    /* d-pad: down from the play target reaches the channel link, which
-       leads the action row; right moves on to the next action. */
+    /* Signed out: Save and More remain available without account actions. */
     BrowserDeviceProfile device;
     browser_device_profile_psp3000(&device);
     BrowserConfig config;
@@ -116,21 +114,26 @@ static int test_youtube_watch_next_cards(void)
     lxb_dom_node_t *actions = test_reader_find_id(root, "yt-watch-actions");
     CHECK(channel != NULL && actions != NULL);
 #define WATCH_NEXT_FOCUSED() controller_focused_node(browser_engine_controller(engine))
-    /* channel-link < div.watch-action-row < section.watch-actions, which
-       follows section.watch-hero, whose first child is the play target. */
-    lxb_dom_node_t *play = channel->parent->parent->prev->first_child;
+    lxb_dom_node_t *play = actions->prev->first_child;
     CHECK(browser_engine_focus_node(engine, play) && WATCH_NEXT_FOCUSED() == play);
     size_t class_length = 0;
     const char *play_class = play == NULL ? NULL : document_attribute(play, "class", &class_length);
     CHECK(play_class != NULL && class_length >= 12u && memcmp(play_class, "watch-target", 12u) == 0);
+    lxb_dom_node_t *more = test_reader_find_id(root, "yt-watch-account");
+    lxb_dom_node_t *save = test_reader_find_id(root, "yt-offline-save");
+    CHECK(more && save && !layout_box_for_node(&nav->page.layout, channel));
     CHECK(browser_engine_focus_direction(engine, CONTROLLER_FOCUS_DOWN)
-        && WATCH_NEXT_FOCUSED() == channel);
-    CHECK(browser_engine_focus_direction(engine, CONTROLLER_FOCUS_RIGHT)
-        && WATCH_NEXT_FOCUSED() == test_reader_find_id(root, "yt-offline-save"));
+        && (WATCH_NEXT_FOCUSED() == save || WATCH_NEXT_FOCUSED() == more->first_child));
+    CHECK(browser_engine_focus_node(engine, save)
+        && browser_engine_focus_direction(engine, CONTROLLER_FOCUS_RIGHT)
+        && WATCH_NEXT_FOCUSED() == more->first_child);
+    ControllerAction action = {0};
+    CHECK(browser_engine_activate(engine, &action));
     const LayoutNodeBox *link_box = layout_box_for_node(&nav->page.layout, channel);
     const LayoutNodeBox *row_box = layout_box_for_node(&nav->page.layout, actions);
-    CHECK(link_box && row_box && link_box->height == 36 && link_box->width <= 140
-        && link_box->x >= row_box->x && link_box->y >= row_box->y);
+    CHECK(link_box && row_box && link_box->x >= row_box->x && link_box->y >= row_box->y + 36
+        && link_box->x + link_box->width <= row_box->x + row_box->width
+        && browser_engine_focus_node(engine, channel) && WATCH_NEXT_FOCUSED() == channel);
 #undef WATCH_NEXT_FOCUSED
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
@@ -142,7 +145,7 @@ static int test_youtube_watch_next_cards(void)
         "\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCzzzzzzzzzzzzzzzzzzzzzz\","
         "\"canonicalBaseUrl\":\"/@other\"}}}}]}";
     CHECK(watch_next_build(foreign, WATCH_NEXT_CHANNEL, &document) == 0);
-    CHECK(strstr(document.html, "href=\"https://www.youtube.com/channel/" WATCH_NEXT_CHANNEL "\">Fixture &lt;Channel&gt;</a>")
+    CHECK(strstr(document.html, "href=\"https://www.youtube.com/channel/" WATCH_NEXT_CHANNEL "\">View channel</a>")
         && !strstr(document.html, "@other") && !strstr(document.html, "<img class=channel-avatar")
         && !strstr(document.html, "<h2>Up next</h2>") && document.result_count == 0u);
     CHECK(watch_next_release(&document) == 0);
@@ -159,8 +162,9 @@ static int test_youtube_watch_next_cards(void)
 
     /* Without a channel ID the name stays plain text. */
     CHECK(watch_next_build("{}", "", &document) == 0);
-    CHECK(!strstr(document.html, "yt-watch-channel")
-        && strstr(document.html, "<p class=watch-meta>Fixture &lt;Channel&gt;"));
+    CHECK(!strstr(document.html, "id=yt-watch-channel")
+        && !strstr(document.html, "id=yt-watch-account")
+        && strstr(document.html, "Fixture &lt;Channel&gt;</div><p class=watch-meta>"));
     CHECK(watch_next_release(&document) == 0);
 
     /* The list holds every retained entry, up to the provider's bound. */
@@ -268,7 +272,7 @@ static int test_youtube_watch_commit_defers_avatar(void)
     FetchTraceReplayStats replay = {0};
     CHECK(fetch_trace_replay_stats(&replay));
     lxb_dom_node_t *channel = test_reader_find_id(
-        lxb_dom_interface_node(navigation->page.document.html), "yt-watch-channel");
+        lxb_dom_interface_node(navigation->page.document.html), "yt-watch-owner");
     lxb_dom_node_t *avatar = channel == NULL ? NULL : channel->first_child;
     CHECK(avatar != NULL && avatar->type == LXB_DOM_NODE_TYPE_ELEMENT);
     bool avatar_queued = false;

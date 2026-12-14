@@ -437,7 +437,11 @@ def shipped_toasts():
 # catalog is immutable (translations/README.md), so they stay until the next
 # catalog version lists them in generate_ui_translations.RETIRED_KEYS and
 # drops them; then remove them here.
-AWAITING_RETIREMENT = {"Tilefinch is MIT licensed."}
+AWAITING_RETIREMENT = {
+    "Tilefinch is MIT licensed.",
+    "Search results",
+    "Suggestions up to date.",
+}
 
 
 def active_catalog():

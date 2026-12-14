@@ -1312,6 +1312,17 @@ static bool test_input_mapping_and_menu(void)
     intent = psp_ui_update(&ui, &input);
     input.pressed = PSP_UI_BUTTON_DOWN;
     intent = psp_ui_update(&ui, &input);
+    CHECK(!ui.youtube_system_language);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.youtube_system_language && intent.setting.value.boolean
+          && intent.setting.id == PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE);
+    input.pressed = PSP_UI_BUTTON_LEFT;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(!ui.youtube_system_language && !intent.setting.value.boolean
+          && intent.setting.id == PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    intent = psp_ui_update(&ui, &input);
     CHECK(ui.options_selection == 21);
     input.pressed = PSP_UI_BUTTON_CONFIRM;
     intent = psp_ui_update(&ui, &input);
@@ -9205,6 +9216,7 @@ static void settings_refusing_profile_set(TilefinchSettings *profile, bool enabl
 static bool settings_engine_row_mirror(PspUiSettingId id, const PspUiState *ui)
 {
     return id == PSP_UI_SETTING_YOUTUBE_TOPICS ? ui->youtube_topics
+        : id == PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE ? ui->youtube_system_language
         : id == PSP_UI_SETTING_YOUTUBE_CHANNEL_BANNERS
         ? ui->youtube_channel_banners : ui->youtube_compact_results;
 }
@@ -9218,9 +9230,9 @@ static bool test_bool_setting_failures_keep_one_value(void)
     static PspUiState ui;
     static const PspUiSettingId engine_rows[] = {
         PSP_UI_SETTING_YOUTUBE_TOPICS, PSP_UI_SETTING_YOUTUBE_COMPACT_RESULTS,
-        PSP_UI_SETTING_YOUTUBE_CHANNEL_BANNERS
+        PSP_UI_SETTING_YOUTUBE_CHANNEL_BANNERS, PSP_UI_SETTING_YOUTUBE_SYSTEM_LANGUAGE
     };
-    for (size_t row = 0; row < 3u; row++) {
+    for (size_t row = 0; row < sizeof(engine_rows) / sizeof(*engine_rows); row++) {
         PspUiSettingId id = engine_rows[row];
         const PspBoolSetting *real = psp_bool_setting_find(id);
         CHECK(real != NULL && real->engine_set != NULL && real->ui_set != NULL);

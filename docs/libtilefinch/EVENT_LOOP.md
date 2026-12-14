@@ -14,18 +14,25 @@ initialize `TilefinchViewConfig` with `tilefinch_view_config_init`, set a
 viewport and page memory limit, and create a view. Use the creating thread
 for all calls, without reentry.
 
-- `width` and `height` default to 800×480 and may be up to 1920×1080.
+- `width` and `height` default to 800×480 and may be up to 1920×1080
+  (`TILEFINCH_MAX_WIDTH` and `TILEFINCH_MAX_HEIGHT`).
 - `memory_bytes` defaults to 32 MiB and must be between 16 and 512 MiB.
   This is a ceiling, not a reservation.
+- `resource_budget_bytes` optionally sizes resource limits below that
+  ceiling. Zero (default) uses available memory. For example, set it to
+  `32u * 1024u * 1024u` to use compact quotas in a larger context.
+  A nonzero hint must be at least 16 MiB and fit the view or context budget.
 - `javascript` defaults to on.
 - To supply a local TrueType/OpenType sans fallback, set `sans_font_path`
   before creating the view. Leaving it unset uses the built-in fallback,
   which has no lowercase Latin letters. The supplied file counts against
   the view's memory budget; creation fails if it cannot load the specified
   font. The other font paths in the config work the same way.
-- Set `config.desktop = true` to select the initial 800×480 viewport and
-  desktop resource quotas. Leave it false for a custom viewport. Both
-  profiles accept local font paths.
+- Set `config.desktop = true` to select desktop resource defaults. This
+  doesn't choose the dimensions or memory ceiling. Both profiles accept
+  custom viewports and scale resource limits on larger budgets. Qt and
+  SDL opt into `TILEFINCH_DESKTOP_DEFAULT_MIB`; the SDK still defaults to
+  `TILEFINCH_DEFAULT_MIB`.
 - Set `timeout_ms` (at most 120000; zero uses the default) for requests.
   `disable_web_fonts`, `disable_subresources` and `defer_images` control
   page resources. Call `tilefinch_view_load_images` to request deferred
@@ -36,6 +43,51 @@ Creation writes a diagnostic into the caller's error buffer when it fails.
 One view needs no context. For shared budgets, host callbacks or a second
 view, see [host services](HOST_SERVICES.md).
 
+### Inspecting an active view
+
+Use `tilefinch_features()` for compiled modules and `tilefinch_view_info` for
+the current dimensions, effective quotas and host actions of a particular
+view. The latter copies a snapshot without stepping the page or consuming
+requests. For example:
+
+```c
+TilefinchViewInfo info;
+if (tilefinch_view_info(view, &info)) {
+    printf("%dx%d, %zu image slots, %u touch contacts\n",
+           info.width, info.height, info.maximum_images, info.max_contacts);
+}
+```
+
+Quotas are ceilings, even when the corresponding feature is disabled. Check
+the capability fields separately. For instance, `maximum_script_bytes` is the
+aggregate script source allowance, not the JavaScript heap size. The limits
+compete for the same pool; use `tilefinch_context_memory` for actual usage.
+
+`memory_bytes` is the whole pool's ceiling, not the sizing hint.
+`max_contacts` counts simultaneous contacts through `tilefinch_view_contact`;
+zero doesn't disable mouse or primary-touch input.
+
+### Resource sizing
+
+At creation, the library sizes each view from the smaller of its hint
+and the available budget. In a context this includes pressure from
+existing views. Below 16 MiB free it uses the smallest quotas; creation
+can still fail. Limits stay fixed until the view is destroyed. A shared
+session keeps the cache limits chosen for its first view.
+
+| Sizing budget | Document | Scripts total | External CSS total | Web font downloads total | Decoded images |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16–32 MiB | 2 MiB | 4 MiB | 2 MiB | 256 KiB | 4 MiB |
+| Over 32 to below 64 MiB | 2 MiB | 16 MiB | 2 MiB | 256 KiB | ⅛ budget |
+| 64 to below 128 MiB | 4 MiB | 16 MiB | 4 MiB | 512 KiB | ⅛ budget |
+| 128 to below 256 MiB | 8 MiB | 32 MiB | 8 MiB | 1 MiB | ⅛ budget |
+| 256–512 MiB | 8 MiB | 64 MiB | 8 MiB | 2 MiB | ⅛ budget, up to 48 MiB |
+
+These are admission limits, not separate memory pools or guarantees.
+All allocations still compete for the same budget. Image count grows
+to 192; a single image download stays capped at 1 MiB. The hint does
+not change network concurrency, timeouts or the PSP device profiles.
+
 ## Step the view
 
 Submit navigation or send content-relative pointer, keyboard, or scroll
@@ -44,7 +96,7 @@ scripts, optional idle work and bounded tile painting.
 
 - The elapsed milliseconds drive page timers and the navigation watchdog.
   Repeated zero-time steps do not advance either clock. Each step admits
-  at most 100 ms of virtual time.
+  at most `TILEFINCH_MAX_STEP_MS` (100 ms) of virtual time.
 - A custom HTTP driver must enforce the request's own `timeout_ms`.
 - Sleep at most `step.next_wakeup_ms`, interrupting on input and the
   optional host `wake` signal. Post a coalesced event from that callback;
@@ -72,7 +124,10 @@ destination; pass false for a new buffer, a write-only texture lock, or after
 a size change. Pass true only if the destination retains the previous image.
 The `changed` output is required. The returned rectangle bounds changed
 pixels; zero width means no update. Comparison scans the image but requires
-no additional saved copy.
+no additional saved copy. For deferred painting, accumulate the rectangles
+until the next repaint. If the image is scaled or letterboxed, transform
+the rectangle to widget coordinates or repaint the full widget, as in
+the [Qt frontend](../../frontends/qt/browser.cpp).
 
 ## Resize and zoom
 

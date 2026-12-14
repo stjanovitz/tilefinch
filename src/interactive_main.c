@@ -1413,7 +1413,8 @@ int main(int argc, char **argv)
     char trace_error[256] = {0};
     script_runtime_configure_deterministic_replay(
         deterministic_replay_requested, deterministic_replay_seed);
-    script_runtime_configure_wall_clock_timers(pace_real_time);
+    script_runtime_configure_timer_clock(pace_real_time
+        ? SCRIPT_TIMERS_WALL : SCRIPT_TIMERS_SCRIPTED);
     if ((capture_http != NULL
          && !fetch_trace_capture_begin(capture_http, trace_error,
                                        sizeof(trace_error)))

@@ -36,12 +36,12 @@ bool tilefinch_view_set_mode(TilefinchView *view, TilefinchPageMode mode)
         .mode = mode == TILEFINCH_PAGE_NORMAL ? BROWSER_READING_NORMAL
             : mode == TILEFINCH_PAGE_BASIC ? BROWSER_READING_BASIC : BROWSER_READING_READER,
         .url = mode == TILEFINCH_PAGE_NORMAL ? NULL : url,
-        .normal_zoom = view->normal_zoom, .font_percent = 100
+        .normal_zoom = view->load.normal_zoom, .font_percent = 100
     };
     if (!browser_engine_change_reading_mode(view->engine, &style, NULL)) return false;
     tilefinch_view_selection_end(view);
-    view->history_ticket = 0;
-    view->inspection.id = 0;
+    view->load.history_ticket = 0;
+    view->input.inspection.id = 0;
     forget_request(view);
     forget_player(view);
     return changed_page(view, true);
@@ -61,8 +61,8 @@ bool tilefinch_view_find(TilefinchView *view, const char *query, int direction,
     _Static_assert(sizeof(result->query) == sizeof(s.query), "Find query capacity");
     *result = (TilefinchFindResult){s.match_count, s.selected, s.truncated, s.wrapped, {0}};
     memcpy(result->query, s.query, sizeof(s.query));
-    if (query && *query && view->tabs && !view->tab.pending)
-        (void)browser_tabs_set_active_find_query(view->tabs, s.query);
+    if (query && *query && view->tabs.model && !view->tabs.transition.pending)
+        (void)browser_tabs_set_active_find_query(view->tabs.model, s.query);
     if (query || direction) (void)changed_page(view, true);
     return true;
 }

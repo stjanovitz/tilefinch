@@ -8,7 +8,7 @@ of the rest.
 
 ## Load a page
 
-- `tilefinch_view_navigate` starts HTTP(S) navigation. It is asynchronous:
+- `tilefinch_view_navigate` starts HTTP(S) navigation. Network loads are asynchronous:
   keep [stepping](EVENT_LOOP.md#step-the-view) and watch
   `step.navigation`.
 - `tilefinch_view_load_html` uses your HTML instead of fetching the main
@@ -41,8 +41,17 @@ reload loops are notifications, not instructions to navigate automatically.
 
 ## Back and Forward
 
-Ordinary Back/Forward (`tilefinch_view_history`) can fetch. For your own
-local documents, peek with `tilefinch_view_history_target` and supply
+Ordinary Back/Forward (`tilefinch_view_history`) can fetch. To serve a local
+Home or fixture consistently, set `config.tab_source` and opt in with
+`config.resolve_pages = true`. The same resolver then handles explicit
+navigation, ordinary link activation, reload, and cross-document history
+(including jumps) as well as tab changes. It runs after any required
+departure approval. Local HTML commits synchronously. Return
+`TILEFINCH_TAB_REFUSE` for an unavailable local page, not
+`TILEFINCH_TAB_NETWORK`. Only map exact trusted URLs; this is not a request
+filter for redirects, forms, page scripts or subresources.
+
+Alternatively, peek with `tilefinch_view_history_target` and supply
 fresh HTML for the exact peeked history URL with
 `tilefinch_view_history_html`. The view does not keep a separate copy of
 that HTML. A failed restoration leaves the previous page and history
@@ -121,8 +130,8 @@ Use `tilefinch_view_new_tab` to open and select a tab in one operation.
 Set `config.tab_source` if your host owns a local Home or fixture. On
 creation, switch or close, the resolver can return HTML bytes, a trusted
 local file, ordinary network navigation or a refusal. Never turn arbitrary
-page addresses into file paths. Keep the returned data valid until the tab
-operation returns. Refusing a load preserves the current tab.
+page addresses into file paths. Keep the returned data valid until the
+enclosing view call returns. Refusing a load preserves the current tab.
 
 To save and restore tabs across runs, see
 [session files](HOST_SERVICES.md#profile-and-session-files).

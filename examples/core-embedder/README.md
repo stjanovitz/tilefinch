@@ -67,8 +67,15 @@ This allows one full-size published snapshot. Each dimension may be at most
 published surfaces. These settings grant no memory up front: the existing
 script heap and page Budget can still refuse an allocation. WebGL retains
 its per-surface drawing limits and shares the configured publication allowance.
-There are still at most four retained snapshots per document. Decoded image
-import and ImageBitmap storage remain separately bounded.
+The document may retain four snapshots, or sixteen when the publication
+allowance is at least 8 MiB. Both the count and the byte ceiling apply.
+Desktop profiles with at least 128 MiB allow a 1024×1024 canvas and
+8 MiB of published surfaces, so rotated layers can extend beyond the
+800×480 viewport. Raising the per-surface allowance above 512 KiB also
+allows 512 commands in the current drawing path instead of 256. On desktop
+it enables inverse sampling for rotated filled text and scanline-based
+work accounting for complex paths. The raster work ceiling is unchanged.
+Decoded image import and ImageBitmap storage remain separately bounded.
 
 ## 32-bit ARM Linux smoke test
 

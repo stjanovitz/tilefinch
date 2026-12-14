@@ -227,7 +227,7 @@ static int test_frame_image_source_swaps(void)
 /* A frame narrower than the screen lays out at its own width, while its
    device-* media features describe the screen, in its stylesheet as in its
    matchMedia and screen. */
-static int test_frame_media_device_features(void)
+static int frame_media_device_features_case(const char *parent)
 {
     Budget budget;
     budget_init(&budget, 48 * MIB);
@@ -238,11 +238,11 @@ static int test_frame_media_device_features(void)
         "@media (width:200px){#probe{height:33px}}"
         "@media (device-height:272px){#probe{margin-left:5px}}"
         "@media (device-aspect-ratio:30/17){#probe{margin-top:3px}}"
-        "</style><body style='margin:0'><div id=probe></div></body>";
-    static const char parent[] =
-        "<!doctype html><body style='margin:0'><iframe id=host "
-        "src='/child.html' style='border:0;width:200px;height:100px'>"
-        "</iframe></body>";
+        "</style><body style='margin:0'><div id=probe></div>"
+        "<div style='position:absolute;top:50px;width:100px;height:30px;overflow:hidden'>"
+        "<div style='width:200px;height:30px' onclick='window.picked=1'>Wide</div></div>"
+        "<div style='position:absolute;left:100px;top:50px;width:50px;height:30px'"
+        " onclick='window.picked=2'>Next</div></body>";
     static BrowserSession browser;
     static NavigationSession navigation;
     CHECK(browser_session_init(&browser, &budget, 64 * 1024)
@@ -276,9 +276,58 @@ static int test_frame_media_device_features(void)
         fprintf(stderr, "frame media features: %s\n",
                 frame->script_result.summary);
     CHECK(strcmp(frame->script_result.summary, expected) == 0);
+    const ImageResource *image = frame_media_snapshot(&navigation, frame);
+    const LayoutDocument *layout = &navigation.page.layout;
+    const ControlRegion *hit = layout_control_at(layout, 199, 20);
+    CHECK(image && image->width == 200 && hit && hit->node == frame->element);
+    bool painted = false;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *cmd = &layout->commands[i];
+        if (cmd->type != DRAW_IMAGE || cmd->image != image) continue;
+        CHECK(cmd->width == hit->width && cmd->height == hit->height);
+        painted = true;
+    }
+    CHECK(painted);
+    /* The first widget extends under the toolbar, but its parent clips it. */
+    CHECK(navigation_activate_frame_at(&navigation, frame->element, 120, 62));
+    CHECK(script_runtime_evaluate_diagnostic(
+        frame->runtime, "globalThis.pocSummary=String(window.picked)",
+        "https://frame-media.test/click.js", &frame->script_result));
+    CHECK(!strcmp(frame->script_result.summary, "2"));
+    CHECK(script_runtime_evaluate_diagnostic(
+        frame->runtime,
+        "globalThis.sizes=[];addEventListener('resize',()=>sizes.push(innerWidth))",
+        "https://frame-media.test/listen.js", &frame->script_result));
+    CHECK(script_runtime_evaluate_diagnostic(
+        navigation.page.runtime,
+        "document.getElementById('host').style.width='160px'",
+        "https://frame-media.test/move.js", &navigation.page.script_result));
+    for (int tick = 0; tick < 8; tick++)
+        CHECK(navigation_advance_runtime(&navigation, 16, 8));
+    CHECK(navigation_test_refresh_frame_presentation(&navigation, frame));
+    CHECK(navigation_advance_runtime(&navigation, 16, 8));
+    CHECK(script_runtime_evaluate_diagnostic(
+        frame->runtime, "globalThis.pocSummary=[innerWidth,...sizes].join()",
+        "https://frame-media.test/check.js", &frame->script_result));
+    if (strcmp(frame->script_result.summary, "160,160"))
+        fprintf(stderr, "resized child: %s\n", frame->script_result.summary);
+    CHECK(!strcmp(frame->script_result.summary, "160,160"));
     navigation_destroy(&navigation);
     browser_session_destroy(&browser);
     CHECK(budget.current == 0);
+    return 0;
+}
+
+static int test_frame_media_device_features(void)
+{
+    CHECK(frame_media_device_features_case(
+        "<!doctype html><body style='margin:0'><iframe id=host "
+        "src='/child.html' style='border:0;width:200px;height:100px'>"
+        "</iframe></body>") == 0);
+    CHECK(frame_media_device_features_case(
+        "<!doctype html><body style='margin:0'><div style='display:flex;width:400px'>"
+        "<iframe id=host src='/child.html' style='border:0;width:50%;height:100px'>"
+        "</iframe><div style='width:50%'></div></div></body>") == 0);
     return 0;
 }
 

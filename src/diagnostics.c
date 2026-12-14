@@ -1,5 +1,4 @@
 #include "tilefinch/diagnostics.h"
-#include "site_preferences.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -98,15 +97,24 @@ static bool diagnostic_contains_ascii_folded(
     return false;
 }
 
+static bool diagnostic_mentions_certificate(const char *detail)
+{
+    return diagnostic_contains_ascii_folded(detail, "certificate")
+        || diagnostic_contains_ascii_folded(detail, "x.509")
+        || diagnostic_contains_ascii_folded(detail, "x509");
+}
+
+static bool diagnostic_mentions_future_date(const char *detail)
+{
+    return diagnostic_contains_ascii_folded(detail, "not yet valid")
+        || diagnostic_contains_ascii_folded(detail, "validity starts in the future");
+}
+
 bool tilefinch_error_is_certificate_verification_failure(
     const char *detail)
 {
-    if (detail == NULL || detail[0] == '\0') return false;
-    bool certificate = diagnostic_contains_ascii_folded(
-                           detail, "certificate")
-        || diagnostic_contains_ascii_folded(detail, "x.509")
-        || diagnostic_contains_ascii_folded(detail, "x509");
-    bool verification = diagnostic_contains_ascii_folded(detail, "mbedtls")
+    if (!diagnostic_mentions_certificate(detail)) return false;
+    return diagnostic_contains_ascii_folded(detail, "mbedtls")
         || diagnostic_contains_ascii_folded(detail, "ssl")
         || diagnostic_contains_ascii_folded(detail, "tls")
         || diagnostic_contains_ascii_folded(detail, "trusted ca")
@@ -115,61 +123,12 @@ bool tilefinch_error_is_certificate_verification_failure(
         || diagnostic_contains_ascii_folded(detail, "peer verification")
         || diagnostic_contains_ascii_folded(detail, "verification failed")
         || diagnostic_contains_ascii_folded(detail, "verify failed")
-        || diagnostic_contains_ascii_folded(detail, "not yet valid")
-        || diagnostic_contains_ascii_folded(
-               detail, "validity starts in the future")
+        || diagnostic_mentions_future_date(detail)
         || diagnostic_contains_ascii_folded(detail, "expired");
-    return certificate && verification;
 }
 
-TilefinchTlsGuidance tilefinch_tls_verification_guidance(
-    uint32_t flags, bool flags_available, PspTimeStatus clock_status)
+bool tilefinch_error_is_future_certificate(const char *detail)
 {
-    if (clock_status != PSP_TIME_OK) {
-        return TILEFINCH_TLS_GUIDANCE_TIME;
-    }
-    if (!flags_available) return TILEFINCH_TLS_GUIDANCE_DETAILS;
-    if ((flags & (TILEFINCH_TLS_VERIFY_EXPIRED
-                  | TILEFINCH_TLS_VERIFY_FUTURE)) != 0)
-        return TILEFINCH_TLS_GUIDANCE_TIME;
-    if ((flags & TILEFINCH_TLS_VERIFY_HOSTNAME) != 0)
-        return TILEFINCH_TLS_GUIDANCE_REDIRECTED;
-    if ((flags & TILEFINCH_TLS_VERIFY_NOT_TRUSTED) != 0)
-        return TILEFINCH_TLS_GUIDANCE_UNTRUSTED;
-    if ((flags & (TILEFINCH_TLS_VERIFY_BAD_MD
-                  | TILEFINCH_TLS_VERIFY_BAD_PK
-                  | TILEFINCH_TLS_VERIFY_BAD_KEY)) != 0) {
-        return TILEFINCH_TLS_GUIDANCE_UNSUPPORTED;
-    }
-    return TILEFINCH_TLS_GUIDANCE_DETAILS;
-}
-
-const char *tilefinch_tls_verification_summary(
-    const char *detail, uint32_t flags, bool flags_available,
-    PspTimeStatus clock_status, TilefinchTlsGuidance *guidance)
-{
-    TilefinchTlsGuidance recovery = tilefinch_tls_verification_guidance(
-        flags, flags_available, clock_status);
-    /* Some transport versions provide the certificate error sentence but no
-       verification flags. Recognize date failures without guessing from an
-       unrelated timeout, and never change the verification decision. */
-    bool future = flags_available
-        && (flags & TILEFINCH_TLS_VERIFY_FUTURE) != 0;
-    if ((!flags_available || flags == 0)
-        && tilefinch_error_is_certificate_verification_failure(detail)
-        && (diagnostic_contains_ascii_folded(detail, "not yet valid")
-            || diagnostic_contains_ascii_folded(
-                   detail, "validity starts in the future"))) {
-        future = true;
-        recovery = TILEFINCH_TLS_GUIDANCE_TIME;
-    }
-    if (guidance != NULL) *guidance = recovery;
-    if (clock_status != PSP_TIME_OK) return "PSP clock unavailable";
-    if (future) return "Certificate not yet valid";
-#ifdef TILEFINCH_APP_PROVIDER
-    if (detail && strstr(detail, provider_fetch_error)) return provider_fetch_error;
-#else
-    (void)detail;
-#endif
-    return "Secure page fetch failed";
+    return diagnostic_mentions_certificate(detail)
+        && diagnostic_mentions_future_date(detail);
 }

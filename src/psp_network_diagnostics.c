@@ -1,7 +1,58 @@
 #include "tilefinch/psp_network.h"
+#include "site_preferences.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
+
+TilefinchTlsGuidance tilefinch_tls_verification_guidance(
+    uint32_t flags, bool flags_available, PspTimeStatus clock_status)
+{
+    if (clock_status != PSP_TIME_OK) {
+        return TILEFINCH_TLS_GUIDANCE_TIME;
+    }
+    if (!flags_available) return TILEFINCH_TLS_GUIDANCE_DETAILS;
+    if ((flags & (TILEFINCH_TLS_VERIFY_EXPIRED
+                  | TILEFINCH_TLS_VERIFY_FUTURE)) != 0)
+        return TILEFINCH_TLS_GUIDANCE_TIME;
+    if ((flags & TILEFINCH_TLS_VERIFY_HOSTNAME) != 0)
+        return TILEFINCH_TLS_GUIDANCE_REDIRECTED;
+    if ((flags & TILEFINCH_TLS_VERIFY_NOT_TRUSTED) != 0)
+        return TILEFINCH_TLS_GUIDANCE_UNTRUSTED;
+    if ((flags & (TILEFINCH_TLS_VERIFY_BAD_MD
+                  | TILEFINCH_TLS_VERIFY_BAD_PK
+                  | TILEFINCH_TLS_VERIFY_BAD_KEY)) != 0) {
+        return TILEFINCH_TLS_GUIDANCE_UNSUPPORTED;
+    }
+    return TILEFINCH_TLS_GUIDANCE_DETAILS;
+}
+
+const char *tilefinch_tls_verification_summary(
+    const char *detail, uint32_t flags, bool flags_available,
+    PspTimeStatus clock_status, TilefinchTlsGuidance *guidance)
+{
+    TilefinchTlsGuidance recovery = tilefinch_tls_verification_guidance(
+        flags, flags_available, clock_status);
+    /* Some transport versions provide the certificate error sentence but no
+       verification flags. Recognize date failures without guessing from an
+       unrelated timeout, and never change the verification decision. */
+    bool future = flags_available
+        && (flags & TILEFINCH_TLS_VERIFY_FUTURE) != 0;
+    if ((!flags_available || flags == 0)
+        && tilefinch_error_is_future_certificate(detail)) {
+        future = true;
+        recovery = TILEFINCH_TLS_GUIDANCE_TIME;
+    }
+    if (guidance != NULL) *guidance = recovery;
+    if (clock_status != PSP_TIME_OK) return "PSP clock unavailable";
+    if (future) return "Certificate not yet valid";
+#ifdef TILEFINCH_APP_PROVIDER
+    if (detail && strstr(detail, provider_fetch_error)) return provider_fetch_error;
+#else
+    (void)detail;
+#endif
+    return "Secure page fetch failed";
+}
 
 static bool enabled;
 void psp_network_diagnostics_enable(bool value) { enabled = value; }

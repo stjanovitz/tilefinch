@@ -17,6 +17,25 @@ Send a primary touch through `tilefinch_view_touch` **instead of** a
 synthesized mouse event. Cancel an outstanding contact when the host loses
 focus. A vertical drag cancels tap activation.
 
+For a direct touchscreen, check `tilefinch_features() & TILEFINCH_FEATURE_MULTITOUCH`
+and set `config.multitouch = true` before creating the view. Send each changed
+contact to `tilefinch_view_contact(view, id, phase, x, y)` instead of sending
+mouse or primary-touch copies. Keep the host ID stable through its last
+move and release; an ID may be reused after release. For a touchscreen-only
+cancel event, call `tilefinch_view_cancel_contacts`.
+
+On focus loss call `tilefinch_view_cancel_input` once to cancel mouse,
+primary touch and multiple contacts together. Drop the host's pressed state.
+A request to change to a valid viewport size also cancels gestures before
+replacing the old layout, even if allocation later fails. Start a fresh
+gesture after a resize or document replacement.
+
+The opt-in view exposes up to five contacts as DOM Touch and Pointer Events.
+The page interprets gestures such as pinch zoom. A single unclaimed vertical
+drag scrolls the page; multiple fingers never activate a link. Set
+`touch-action: none` on a map that handles its own panning. Existing hosts
+that do not opt in retain their non-touch browser surface.
+
 Call `tilefinch_view_note_user_input` when the user interacts with native
 controls.
 

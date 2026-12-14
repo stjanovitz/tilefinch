@@ -4,7 +4,12 @@
 
 #define CHECK(e) do { if (!(e)) { fprintf(stderr, "line %d: %s\n", __LINE__, #e); return 1; } } while (0)
 
-typedef struct { int opened, closed, stage; bool redirect, fail, pending; } Driver;
+typedef struct { int opened, closed, stage, wakes; bool redirect, fail, pending; } Driver;
+
+static void wake_driver(void *ctx)
+{
+    ((Driver *)ctx)->wakes++;
+}
 
 static void *start(void *ctx, const TilefinchHttpRequest *r)
 {
@@ -45,8 +50,10 @@ static int transport(TilefinchViewConfig cfg)
     TilefinchHostServices host = {.struct_size = sizeof(host), .context=&d, .http={start, pull, NULL}};
     CHECK(!tilefinch_context_create(16u<<20, &host));
     host.http.close = finish;
+    host.wake = wake_driver;
     cfg.context = tilefinch_context_create(16u<<20, &host);
     CHECK(cfg.context);
+    TilefinchWaker signal = tilefinch_context_waker(cfg.context);
     TilefinchView *v = tilefinch_view_create(&cfg, NULL, 0);
     CHECK(v && tilefinch_view_navigate(v, "https://local.test/start"));
     for (unsigned i = 0; i < 128 && tilefinch_view_step(v, 16).navigation == TILEFINCH_NAV_LOADING; i++) {}
@@ -57,6 +64,8 @@ static int transport(TilefinchViewConfig cfg)
     d.pending = true;
     CHECK(tilefinch_view_reload(v));
     for (unsigned i = 0; i < 32 && d.opened == 2; i++) (void)tilefinch_view_step(v, 16);
+    TilefinchStep pending = tilefinch_view_step(v, 0);
+    CHECK(pending.navigation == TILEFINCH_NAV_LOADING && pending.next_wakeup_ms > 0);
     CHECK(d.opened == 3 && tilefinch_view_cancel(v) && d.closed == 3);
     CHECK(tilefinch_view_step(v, 16).navigation == TILEFINCH_NAV_CANCELLED);
     d.pending = false;
@@ -84,7 +93,9 @@ static int transport(TilefinchViewConfig cfg)
     CHECK(second && tilefinch_view_navigate(second, "https://local.test/end"));
     for (unsigned i = 0; i < 128 && tilefinch_view_step(second, 16).navigation == TILEFINCH_NAV_LOADING; i++) {}
     CHECK(peer.opened == 1 && peer.closed == 1 && d.closed == 5);
+    CHECK(tilefinch_wake(signal) && d.wakes == 1 && !peer.wakes);
     CHECK(tilefinch_view_destroy(v) && d.closed == 6 && tilefinch_context_destroy(cfg.context));
+    CHECK(!tilefinch_wake(signal) && !tilefinch_wake(tilefinch_context_waker(NULL)));
     CHECK(tilefinch_view_destroy(second) && tilefinch_context_destroy(other.context));
     return 0;
 }
@@ -96,6 +107,45 @@ static TilefinchTabSource local_tab(void *user, const char *url, const char **da
     *data = "<title>Local reply</title>";
     *bytes = strlen(*data);
     return TILEFINCH_TAB_HTML;
+}
+
+static int local_navigation(TilefinchViewConfig cfg)
+{
+    Driver d = {0};
+    TilefinchHostServices host = {.struct_size=sizeof(host), .context=&d, .http={start,pull,finish}};
+    cfg.context = tilefinch_context_create(32u<<20, &host);
+    bool allow = true;
+    cfg.tab_source = local_tab;
+    cfg.tab_user = &allow;
+    cfg.resolve_pages = true;
+    cfg.defer_draft_loss = true;
+    const char *home = "https://local.test/later";
+    const char page[] = "<title>Second</title><a href='/later'>Link</a>";
+    char title[64];
+    TilefinchView *v = tilefinch_view_create(&cfg, NULL, 0);
+    CHECK(cfg.context && v && tilefinch_view_navigate(v, home));
+    CHECK(tilefinch_view_title(v, title, sizeof(title)) && !strcmp(title, "Local reply"));
+    CHECK(tilefinch_view_reload(v) && !tilefinch_view_history_target(v, false, NULL, 0));
+    CHECK(tilefinch_view_load_html(v, "https://local.test/second", page, sizeof(page)-1));
+    allow = false;
+    CHECK(!tilefinch_view_history(v, false));
+    CHECK(tilefinch_view_title(v, title, sizeof(title)) && !strcmp(title, "Second"));
+    allow = true;
+    CHECK(tilefinch_view_history(v, false) && tilefinch_view_reload(v));
+    CHECK(tilefinch_view_history_target(v, true, NULL, 0));
+    CHECK(tilefinch_view_load_html(v, "https://local.test/second", page, sizeof(page)-1));
+    CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+    CHECK(tilefinch_view_title(v, title, sizeof(title)) && !strcmp(title, "Local reply"));
+    if (tilefinch_features() & TILEFINCH_FEATURE_WINDOW_ACTIONS) {
+        const char guard[] = "<button>Activate</button><script>let asks=0;"
+            "onbeforeunload=e=>{if(++asks>1)e.returnValue='twice'}</script>";
+        CHECK(tilefinch_view_load_html(v, "https://local.test/second", guard, sizeof(guard)-1));
+        CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+        CHECK(tilefinch_view_history(v, false));
+        CHECK(tilefinch_view_title(v, title, sizeof(title)) && !strcmp(title, "Local reply"));
+    }
+    CHECK(!d.opened && tilefinch_view_destroy(v) && tilefinch_context_destroy(cfg.context));
+    return 0;
 }
 
 static int draft_prompts(TilefinchViewConfig config)
@@ -135,8 +185,13 @@ static int draft_prompts(TilefinchViewConfig config)
 
     CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
     CHECK(tilefinch_view_poll_event(v, &e) && e.kind == TILEFINCH_EVENT_LINK);
+    uint64_t link = e.request_id;
     CHECK(tilefinch_view_answer_link(v, e.request_id, true));
     CHECK(tilefinch_view_poll_event(v, &e) && e.kind == TILEFINCH_EVENT_DRAFT_LOSS);
+    CHECK(link != e.request_id && !tilefinch_view_answer_link(v, link, true));
+    CHECK(!tilefinch_view_answer_request(v, link, true));
+    CHECK(!tilefinch_view_answer_file(v, e.request_id, "note.txt", "text/plain", NULL, 0));
+    CHECK(tilefinch_view_pending_request(v) == e.request_id);
     CHECK(!tilefinch_view_answer_request(v, old, true));
     CHECK(tilefinch_view_step(v, 100).navigation != TILEFINCH_NAV_LOADING);
     CHECK(tilefinch_view_title(v, value, sizeof(value)) && !strcmp(value, "Draft!"));
@@ -300,6 +355,7 @@ int main(void)
     cfg.width = 320;
     cfg.height = 180;
     CHECK(!transport(cfg));
+    CHECK(!local_navigation(cfg));
     CHECK(!draft_prompts(cfg));
     CHECK(!persistence(&cfg));
     if (!(tilefinch_features() & TILEFINCH_FEATURE_REPLAY)) return 0;

@@ -309,7 +309,11 @@ bool script_runtime_dispatch_pointer_node(
     int client_x, int client_y, int offset_x, int offset_y,
     unsigned buttons, ScriptResult *result)
 {
-    if (runtime == NULL || (node == NULL && phase != 1u && phase != 9u))
+    if (runtime == NULL || (node == NULL && phase != 1u && phase != 9u
+#ifdef TILEFINCH_MULTITOUCH
+        && (phase < 10u || phase > 13u)
+#endif
+        ))
         return false;
     runtime_begin_cancelable_dispatch(runtime, result);
     runtime->result.event_dispatch_entered = false;
@@ -331,6 +335,9 @@ bool script_runtime_dispatch_pointer_node(
        The matching release is dispatched inside that same directional tap. */
     bool trusted_activation = phase == 0u || phase == 2u || phase == 5u
         || phase == 6u || phase == 7u || phase == 9u;
+#ifdef TILEFINCH_MULTITOUCH
+    if (phase == 12u) js_rt_bridge_notify_user_activation(&runtime->bridge);
+#endif
     if (trusted_activation) {
         js_rt_bridge_notify_user_activation(&runtime->bridge);
         if (phase != 9u)
@@ -399,6 +406,32 @@ bool script_runtime_exit_page_fullscreen(ScriptRuntime *runtime)
     js_rt_runtime_finish_slice_state(runtime);
     return status == EVENT_COMPLETE;
 }
+
+#ifdef TILEFINCH_WINDOW_ACTIONS
+bool script_runtime_take_window(ScriptRuntime *runtime, char *url, size_t capacity)
+{
+    if (!runtime || !runtime->bridge.window_offer) return false;
+    DomBridge *bridge = &runtime->bridge;
+    size_t n = strlen(bridge->window_offer);
+    if (n < capacity) memcpy(url, bridge->window_offer, n + 1);
+    budget_free(bridge->budget, bridge->window_offer);
+    bridge->window_offer = NULL;
+    return n < capacity;
+}
+
+bool script_runtime_confirm_leave(ScriptRuntime *runtime)
+{
+    if (!runtime || !runtime->bridge.user_activation_has_been_active) return false;
+    js_rt_runtime_arm_watchdog(runtime);
+    JSValue result = JS_UNDEFINED;
+    bool called = runtime_call_host(runtime, SCRIPT_HOST_BEFORE_UNLOAD, 0, NULL, &result);
+    bool confirm = called && JS_ToBool(runtime->context, result) == 0;
+    JS_FreeValue(runtime->context, result);
+    runtime_complete_event(runtime, called, NULL);
+    js_rt_runtime_finish_slice_state(runtime);
+    return confirm;
+}
+#endif
 
 bool script_runtime_set_page_visibility(ScriptRuntime *runtime, bool visible)
 {
@@ -673,6 +706,10 @@ static const char media_update_bootstrap[] =
     "node.dispatchEvent(new Event('playing'));"
     "node.dispatchEvent(new Event('timeupdate'))}else if("
     "nativeState===3){state.paused=true;state.ended=true;"
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    "if(!previousEnded&&state.blob&&node.loop){state.currentTime=0;"
+    "node.play().catch(()=>{});return true}"
+#endif
     "if(!previousEnded){node.dispatchEvent(new Event('timeupdate'));"
     "node.dispatchEvent(new Event('ended'))}}else{state.paused=true;"
     "state.ended=false;if(!previousPaused)"
@@ -740,8 +777,11 @@ bool script_runtime_update_media_state(
     js_rt_runtime_arm_watchdog(runtime);
     bool called = runtime_call_media_update(
         runtime, node_handle, state, current_time, duration);
-    if (state == SCRIPT_MEDIA_STATE_ENDED
-        || state == SCRIPT_MEDIA_STATE_ERROR) {
+    /* An ended/error handler can already have replayed the same detached
+       element. Its new request still needs the native pin. */
+    if ((state == SCRIPT_MEDIA_STATE_ENDED || state == SCRIPT_MEDIA_STATE_ERROR)
+        && !(runtime->bridge.media_requested &&
+             runtime->bridge.media_node_handle == node_handle)) {
         bridge_release_native_node_pin(
             &runtime->bridge, node_handle);
     }

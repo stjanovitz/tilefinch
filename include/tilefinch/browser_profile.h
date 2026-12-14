@@ -20,7 +20,7 @@ _Static_assert(BROWSER_GLYPH_LANGUAGE_COUNT <= 16,
 
 TilefinchSettings *browser_profile_create(Budget *budget);
 void browser_profile_destroy(TilefinchSettings *profile);
-#ifndef __PSP__
+#ifdef TILEFINCH_HOST_VIEWS
 void browser_profile_bind(TilefinchSettings *profile, void *owner, bool (*activate)(void *));
 #endif
 /* Reads the unread generations again. One now absent or damaged no longer

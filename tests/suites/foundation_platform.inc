@@ -2254,7 +2254,7 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
            Details link, where it restores the search form on the watch page. */
         && strstr(document.html,
                   "data-tilefinch-provider-media href=\""
-                  "https://www.youtube.com/watch?v=abc_DEF-123\" id=yt-result-card-abc_DEF-123>")
+                  "https://www.youtube.com/watch?v=abc_DEF-123\" aria-label=\"Play\" id=yt-result-card-abc_DEF-123>")
                != NULL
         && strstr(document.html,
                   "class=details href=\"https://www.youtube.com/watch?v=")
@@ -2318,8 +2318,8 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
         && strstr(document.html, "tilefinch_layout") == NULL;
     bool compact_card_css = strstr(document.html,
                   ".compact-results .result-row{min-height:60px;"
-                  "margin-bottom:6px;gap:6px}"
-                  ".compact-results .card{min-height:60px;gap:8px}")
+                  "margin-bottom:3px;gap:6px}"
+                  ".compact-results .card{min-height:60px;padding:2px 4px;gap:8px;align-items:center}")
                != NULL;
     bool compact_thumb_css = strstr(document.html,
                   ".compact-results .thumb-wrap{width:106px;height:60px}")
@@ -2338,7 +2338,7 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
         && compact_hide_css && compact_duration_overlay
         && strstr(document.html, "<a class=card autofocus") != NULL
         && strstr(document.html,
-                  ".compact-results .details{width:46px}")
+                  "flex:none;width:40px;height:38px;")
                != NULL;
     if (!compact_search_ok) {
         fprintf(stderr, "youtube compact markup: body=%d no-switch=%d "
@@ -2371,7 +2371,9 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
             || memcmp(link->url, watch_prefix,
                       sizeof(watch_prefix) - 1u) != 0) continue;
         if (compact_first == NULL) compact_first = link;
-        else if (link->y != compact_first->y) {
+        /* The centered details button has the same destination prefix
+           but a different top edge within the first row. */
+        else if (link->y >= compact_first->y + compact_first->height) {
             compact_second = link;
             break;
         }
@@ -2507,8 +2509,7 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
         && strstr(document.html, "Fixture video &amp; friends") != NULL
         && strstr(document.html, "Fixture channel") != NULL
         && strstr(document.html, "0:19") != NULL
-        && strstr(document.html, "Published 2005/04/23") != NULL
-        && strstr(document.html, "Category: People &amp; Blogs") != NULL
+        && strstr(document.html, "350M views &middot; 2005/04/23<br>People &amp; Blogs") != NULL
         && strstr(document.html,
                   "The first line.<br>Second &lt;line&gt;.") != NULL
         && strstr(document.html, "View full description") != NULL

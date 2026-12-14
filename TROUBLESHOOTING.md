@@ -242,6 +242,17 @@ and numeric status codes, stays in RAM, and is cleared when you turn the
 option off. It never includes usernames, passwords, cookies, tokens,
 addresses, page content, or error text.
 
+## YouTube doesn't list my other channels
+
+With experimental channel switching enabled, choose **Account → Switch
+account → Try again** to refresh the channel list. This does not change
+your active channel. **Switch account (Google)** is for a different login.
+
+If it still fails, report the short code, not your account details:
+**C1** request setup, **C2** connection, **C3** unreadable or unexpected
+response, **C4** sign-in not confirmed, **C5** no usable list or no single
+active channel, **C6** couldn't keep the list in memory.
+
 ## A site forgets your settings, saved games, or logins
 
 Tilefinch keeps what sites store (`localStorage`, `sessionStorage`, and site

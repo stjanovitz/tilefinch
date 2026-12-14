@@ -214,6 +214,9 @@ static JSValue js_performance_sample(JSContext *context,
         return JS_EXCEPTION;
     }
     DomBridge *bridge = JS_GetContextOpaque(context);
+    if (source == SCRIPT_CLOCK_SOURCE_ANIMATION_FRAME && bridge
+        && bridge->scripted_frames && bridge->host)
+        return JS_NewFloat64(context, bridge->host->host_state[SCRIPT_HOST_STATE_NOW]);
     return JS_NewFloat64(
         context, performance_clock_value(bridge, false, source));
 }
@@ -615,7 +618,8 @@ static void js_rt_bridge_filter_popunder(DomBridge *bridge)
     bridge->navigation_follows_link = true;
 }
 
-/* window.open() opens nothing (it returns null). During a user activation,
+/* window.open() returns null even when the host offers a separate window.
+   During a user activation,
    a request for an HTTP(S) document arms the popunder guard. A blank
    window, which the page would fill itself, does not: pages commonly fall
    back to navigating in place when such a window fails to open. */
@@ -642,6 +646,19 @@ static JSValue js_note_new_window(JSContext *context,
     bridge->new_window_site = js_rt_popunder_site(resolved);
     bridge->new_window_expires_ms = bridge->user_activation_expires_ms;
     js_rt_bridge_filter_popunder(bridge);
+#ifdef TILEFINCH_WINDOW_ACTIONS
+    if (argc > 1 && JS_IsBool(argv[1]) && JS_ToBool(context, argv[1])
+        && bridge->host && bridge->host->offer_new_windows
+        && bridge->host->document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL
+        && !bridge->window_offer) {
+        size_t bytes = strlen(resolved) + 1;
+        bridge->window_offer = budget_malloc(bridge->budget, bytes);
+        if (bridge->window_offer) {
+            memcpy(bridge->window_offer, resolved, bytes);
+            js_rt_bridge_consume_user_activation(bridge);
+        }
+    }
+#endif
     return JS_UNDEFINED;
 }
 
@@ -702,6 +719,66 @@ static JSValue js_user_activation_state(JSContext *context,
     return JS_NewInt32(context, (int32_t) state);
 }
 
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+ScriptLocalPayload *script_runtime_take_local(ScriptRuntime *runtime, bool audio)
+{
+    if (!runtime) return NULL;
+    ScriptLocalPayload **slot = audio ? &runtime->bridge.local_sound : &runtime->bridge.local_file;
+    ScriptLocalPayload *result = *slot;
+    *slot = NULL;
+    return result;
+}
+
+static ScriptLocalPayload *local_bytes(JSContext *ctx, DomBridge *bridge, JSValueConst buffer)
+{
+    size_t length = 0;
+    uint8_t *bytes = JS_GetArrayBuffer(ctx, &length, buffer);
+    if (!bytes && JS_HasException(ctx)) return NULL;
+    if (length > 1024u * 1024u) return NULL;
+    ScriptLocalPayload *p = budget_malloc(bridge->budget, sizeof(*p) + length);
+    if (p) {
+        p->length = length;
+        p->filename[0] = 0;
+        if (length) memcpy(p->bytes, bytes, length);
+    }
+    return p;
+}
+
+static JSValue js_local_file(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv)
+{
+    (void)self;
+    DomBridge *b = JS_GetContextOpaque(ctx);
+    int64_t handle;
+    size_t slot;
+    if (!b || !b->host || b->host->document_scope != SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL ||
+        b->local_file || argc < 1 || !js_rt_bridge_user_activation_is_active(b) ||
+        JS_ToInt64(ctx, &handle, argv[0]) < 0 ||
+        !js_rt_bridge_node_slot_for_handle(b, handle, &slot)) return JS_FALSE;
+    lxb_dom_node_t *node = b->nodes[slot];
+    ScriptLocalPayload *p = NULL;
+    if (argc == 1 && node && node->local_name == LXB_TAG_INPUT &&
+        bridge_node_is_connected(node)) {
+        p = budget_calloc(b->budget, 1, sizeof(*p));
+    } else if (argc == 3 && node && node->local_name == LXB_TAG_A && JS_IsString(argv[1])) {
+        size_t length;
+        const char *name = JS_ToCStringLen(ctx, &length, argv[1]);
+        if (!name) return JS_EXCEPTION;
+        p = local_bytes(ctx, b, argv[2]);
+        if (p) {
+            const bool use_name = length && length < sizeof(p->filename) &&
+                strlen(name) == length && !strpbrk(name, "/\\:\r\n") && name[0] != '.';
+            strcpy(p->filename, use_name ? name : "download.bin");
+        }
+        JS_FreeCString(ctx, name);
+    }
+    if (!p) return JS_HasException(ctx) ? JS_EXCEPTION : JS_FALSE;
+    js_rt_bridge_consume_user_activation(b);
+    p->handle = handle;
+    b->local_file = p;
+    return JS_TRUE;
+}
+#endif
+
 static JSValue js_request_media(JSContext *context,
                                 JSValueConst this_value,
                                 int argc, JSValueConst *argv)
@@ -761,7 +838,11 @@ static JSValue js_request_media(JSContext *context,
         bool valid = length == 0
             || (length < sizeof(request.source)
                 && (strncmp(source, "https://", 8) == 0
-                    || strncmp(source, "http://", 7) == 0));
+                    || strncmp(source, "http://", 7) == 0
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+                    || (request.audio_only && argc >= 5 && !strncmp(source, "blob:", 5))
+#endif
+                    ));
         if (valid) memcpy(request.source, source, length + 1u);
         JS_FreeCString(context, source);
         if (!valid) return JS_FALSE;
@@ -785,6 +866,19 @@ static JSValue js_request_media(JSContext *context,
             return JS_ThrowOutOfMemory(context);
         }
     }
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+    ScriptLocalPayload *sound = NULL;
+    if (!strncmp(request.source, "blob:", 5)) {
+        sound = local_bytes(context, bridge, argv[4]);
+        if (!sound) {
+            budget_free(bridge->budget, source_copy);
+            return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
+        }
+        sound->handle = handle;
+    }
+    budget_free(bridge->budget, bridge->local_sound);
+    bridge->local_sound = sound;
+#endif
     budget_free(bridge->budget, bridge->media_source);
     bridge->media_command = request.command;
     bridge->media_audio_only = request.audio_only;
@@ -1132,8 +1226,9 @@ static JSValue js_element_geometry(JSContext *context,
         x += placement.dx;
         y += placement.dy;
     } else if (!untransformed && layout != NULL && node != NULL && box != NULL
-               && box->cssom_geometry_authoritative
-               && box->positioned_ancestor_distance != 0) {
+               && (layout->fixed_count != 0
+                   || (box->cssom_geometry_authoritative
+                       && box->positioned_ancestor_distance != 0))) {
         if (layout_node_scroll_placement(layout, NULL, node, &placement)) {
             x += placement.dx;
             y += placement.dy;

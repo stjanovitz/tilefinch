@@ -128,11 +128,15 @@ bool browser_config_init_psp(BrowserConfig *config, BrowserPspMemoryProfile prof
     return browser_config_apply_psp_memory_profile(config, profile);
 }
 
+/* Admission ceilings for larger non-device views. Do not reserve the
+   amounts up front, or scale timeouts, concurrency or parser work limits. */
+static bool scale_view_resources(BrowserConfig *config, bool desktop);
+
 static bool init_view(BrowserConfig *config, const BrowserDeviceProfile *device,
                       bool javascript)
 {
-    if (!config || device->recommended_memory_limit < BROWSER_VIEW_MIN_MIB * MIB
-        || device->recommended_memory_limit > BROWSER_VIEW_MAX_MIB * MIB) return false;
+    if (!config || device->recommended_memory_limit < TILEFINCH_MIN_MIB * MIB
+        || device->recommended_memory_limit > TILEFINCH_MAX_MIB * MIB) return false;
     browser_config_init(config, device);
     config->tile_capacity = device->maximum_tile_capacity;
     config->javascript.enabled = javascript;
@@ -143,48 +147,98 @@ static bool init_view(BrowserConfig *config, const BrowserDeviceProfile *device,
     return true;
 }
 
-bool browser_config_init_embedded(BrowserConfig *config, int width, int height,
-                                  size_t memory_bytes, bool javascript)
+bool browser_config_init_view(BrowserConfig *config, int width, int height,
+                              size_t memory_bytes, bool javascript, bool desktop)
 {
-    if (width <= 0 || width > 1920 || height <= 0 || height > 1080) return false;
+    if (width <= 0 || width > TILEFINCH_MAX_WIDTH || height <= 0 || height > TILEFINCH_MAX_HEIGHT) return false;
     /* At the worst vertical scroll offset a partial row is visible at
        both edges. Keep one additional full row for paint-ahead. */
     size_t columns = ((size_t) width + TILEFINCH_TILE_SIZE - 1u) / TILEFINCH_TILE_SIZE;
     size_t rows = ((size_t) height + 2u * TILEFINCH_TILE_SIZE - 2u) / TILEFINCH_TILE_SIZE;
     const BrowserDeviceProfile device = {
-        .name = "Tilefinch embedder", .framebuffer_width = width,
+        .name = "Tilefinch view",
+        .framebuffer_width = width,
         .framebuffer_height = height, .navigation_viewport_width = width,
         .recommended_memory_limit = memory_bytes,
-        .maximum_tile_capacity = columns * (rows + 1u)
+        /* Keep the measured default desktop paint-ahead allowance. */
+        .maximum_tile_capacity = desktop && width == TILEFINCH_DEFAULT_WIDTH
+            && height == TILEFINCH_DEFAULT_HEIGHT ? 40u : columns * (rows + 1u)
     };
-    return init_view(config, &device, javascript);
+    return init_view(config, &device, javascript)
+        && scale_view_resources(config, desktop);
+}
+
+bool browser_config_init_embedded(BrowserConfig *config, int width, int height,
+                                  size_t memory_bytes, bool javascript)
+{
+    return browser_config_init_view(config, width, height, memory_bytes, javascript, false);
 }
 
 bool browser_config_init_desktop(BrowserConfig *config, size_t memory_bytes)
 {
-    /* The fixed desktop viewport has a smaller paint-ahead allowance
-       than the general embedding adapter and a larger authored canvas. */
-    const BrowserDeviceProfile device = {
-        .name = "SDL3 desktop", .framebuffer_width = BROWSER_VIEW_DEFAULT_WIDTH,
-        .framebuffer_height = BROWSER_VIEW_DEFAULT_HEIGHT,
-        .navigation_viewport_width = BROWSER_VIEW_DEFAULT_WIDTH,
-        .recommended_memory_limit = memory_bytes, .maximum_tile_capacity = 40
-    };
-    if (!init_view(config, &device, true)) return false;
+    return browser_config_init_view(config, TILEFINCH_DEFAULT_WIDTH,
+                                    TILEFINCH_DEFAULT_HEIGHT, memory_bytes, true, true);
+}
+
+static bool scale_view_resources(BrowserConfig *config, bool desktop)
+{
+    size_t memory_bytes = config->memory_limit;
+    if (!desktop && memory_bytes <= TILEFINCH_DEFAULT_MIB * MIB) return true;
     config->canvas_2d = (Canvas2DLimits) {
-        BROWSER_VIEW_DEFAULT_WIDTH, BROWSER_VIEW_DEFAULT_HEIGHT,
-        BROWSER_VIEW_DEFAULT_WIDTH * BROWSER_VIEW_DEFAULT_HEIGHT * 4u, 4u * MIB
+        TILEFINCH_DEFAULT_WIDTH, TILEFINCH_DEFAULT_HEIGHT,
+        TILEFINCH_DEFAULT_WIDTH * TILEFINCH_DEFAULT_HEIGHT * 4u, 4u * MIB
     };
     config->fonts.maximum_total_bytes = 3u * MIB;
-    if (memory_bytes >= BROWSER_VIEW_DEFAULT_MIB * MIB) {
+    if (memory_bytes >= TILEFINCH_DEFAULT_MIB * MIB) {
         config->javascript.maximum_file_bytes = BROWSER_PSP_APP_SCRIPT_FILE_KB * KIB;
         config->resources.maximum_font_file_bytes = config->resources.maximum_font_bytes;
     }
-    if (memory_bytes <= BROWSER_VIEW_DEFAULT_MIB * MIB) return true;
+    if (memory_bytes <= TILEFINCH_DEFAULT_MIB * MIB) return true;
+    /* A rotated layer can need the viewport diagonal on either axis.
+       Admit two such surfaces only on larger budgets. */
+    if (memory_bytes >= 128u * MIB)
+        config->canvas_2d = (Canvas2DLimits) {1024, 1024, 4u * MIB, 8u * MIB};
     config->javascript.heap_limit = 8u * MIB;
-    config->maximum_detached_image_bytes = 12u * MIB;
-    return browser_config_apply_script_limits(
-        config, SCRIPT_EXECUTION_PROFILE_LAB, 128u, 16u * MIB, 4u * MIB);
+    /* Double the aggregate allowances at 128 and 256 MiB. Single
+       resources and fixed-size tracking tables reach their caps earlier. */
+    size_t factor = memory_bytes >= 256u * MIB ? 4u :
+                    memory_bytes >= 128u * MIB ? 2u : 1u;
+    if (!browser_config_apply_script_limits(config,
+            desktop ? SCRIPT_EXECUTION_PROFILE_LAB : SCRIPT_EXECUTION_PROFILE_PSP_REALISTIC,
+            factor > 1 ? 256u : 128u, 16u * factor * MIB, 4u * MIB)) return false;
+    if (memory_bytes >= 64u * MIB) {
+        /* The desktop execution policy otherwise stops at 8192 live DOM
+           handles. Keep the small initial table and allow budgeted growth. */
+        config->javascript.execution_policy.dom_handle_slot_capacity =
+            SCRIPT_DOM_HANDLE_SLOT_CAPACITY_MAX;
+        size_t unit = factor > 1 ? 2u : 1u;
+        config->maximum_document_bytes = 4u * unit * MIB;
+        config->resources.maximum_stylesheets = STYLESHEET_DOCUMENT_RESOURCE_LIMIT;
+        config->resources.maximum_stylesheet_bytes = 4u * unit * MIB;
+        config->resources.maximum_stylesheet_file_bytes = unit * MIB;
+        config->resources.maximum_font_attempts = 16u * unit;
+        config->resources.maximum_font_bytes = 512u * factor * KIB;
+        config->resources.maximum_font_file_bytes = 512u * unit * KIB;
+        config->resources.maximum_font_face_backend_bytes = 512u * unit * KIB;
+        config->fonts.maximum_total_bytes = 3u * unit * MIB;
+        config->session_cache_limit *= factor;
+        config->module_bytecode_cache_limit *= factor;
+        config->classic_bytecode_cache_limit *= factor;
+    }
+    /* Scale live images, not simultaneous transfers or single downloads.
+       A full table of 256px RGBA tiles needs 48 MiB. These are ceilings,
+       not allocations; all tables still share the same view Budget. */
+    size_t count = memory_bytes / MIB * 3u / 4u;
+    if (count > IMAGE_TRACKED_NODE_LIMIT) count = IMAGE_TRACKED_NODE_LIMIT;
+    config->resources.maximum_images = count;
+    size_t pixels = memory_bytes / 8u;
+    if (pixels > SCRIPT_DETACHED_IMAGE_BYTES_MAX)
+        pixels = SCRIPT_DETACHED_IMAGE_BYTES_MAX;
+    config->resources.maximum_decoded_image_bytes = pixels;
+    config->resources.maximum_image_bytes = pixels / 2u > 4u * MIB
+        ? pixels / 2u : 4u * MIB;
+    config->maximum_detached_image_bytes = pixels > 12u * MIB ? pixels : 12u * MIB;
+    return true;
 }
 
 bool browser_config_apply_psp_memory_profile(

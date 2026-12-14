@@ -696,6 +696,13 @@ static void paint_overlay_command(TileCache *cache, uint16_t *frame,
     rasterize_command(cache, &target, command);
 }
 
+void tile_cache_paint_box(TileCache *cache, const DrawCommand *box)
+{
+    paint_overlay_command(cache, cache->frame, box, 0,
+                          cache->last_frame_viewport_width,
+                          cache->last_frame_viewport_height);
+}
+
 bool tile_cache_set_frame(TileCache *cache, uint16_t *frame,
                           size_t frame_pixels)
 {

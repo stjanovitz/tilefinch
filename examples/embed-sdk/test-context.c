@@ -60,6 +60,50 @@ static int output(void)
     return 0;
 }
 
+static int retained_rows(void)
+{
+    /* Exercise both sides of a block boundary, odd pitch, unaligned output
+       and untouched padding. The reported rectangle must remain exact. */
+    uint16_t src[3][196] = {{0}};
+    unsigned char dst[1 + 3 * 389] = {0};
+    TilefinchFrame frame = {src[0], 193, 3, 196};
+    TilefinchRect r;
+    for (int x = 0; x < frame.width; ++x) {
+        src[1][x] = 0xf800;
+        REQUIRE(tilefinch_frame_copy(&frame, TILEFINCH_RGB565, dst+1, 389, sizeof(dst)-1, true, &r));
+        REQUIRE(r.x == x && r.y == 1 && r.width == 1 && r.height == 1);
+        REQUIRE(!memcmp(dst+390, src[1], 386));
+        REQUIRE(tilefinch_frame_copy(&frame, TILEFINCH_RGB565, dst+1, 389, sizeof(dst)-1, true, &r));
+        REQUIRE(!r.width && !r.height);
+    }
+    src[0][64] = src[2][128] = 1;
+    REQUIRE(tilefinch_frame_copy(&frame, TILEFINCH_RGB565, dst+1, 389, sizeof(dst)-1, true, &r));
+    REQUIRE(r.x == 64 && r.width == 65 && r.y == 0 && r.height == 3);
+    REQUIRE(!dst[0] && !dst[387] && !dst[389] && !dst[776] && !dst[778]);
+    return 0;
+}
+
+static int wide_view(void)
+{
+    TilefinchViewConfig cfg;
+    tilefinch_view_config_init(&cfg);
+    cfg.width = TILEFINCH_MAX_WIDTH;
+    cfg.height = TILEFINCH_MAX_HEIGHT;
+    cfg.memory_bytes = 64u << 20;
+    cfg.desktop = true;
+    TilefinchView *v = tilefinch_view_create(&cfg, NULL, 0);
+    const char html[] = "<style>body{background:red}@media(min-width:1200px){body{background:blue}}</style>";
+    REQUIRE(v && tilefinch_view_load_html(v, "https://local.test/wide", html, sizeof(html)-1));
+    REQUIRE(painted(v, 0x001f));
+    REQUIRE(tilefinch_view_resize(v, 981, 480) && painted(v, 0xf800));
+    REQUIRE(tilefinch_view_resize(v, 1280, 720) && painted(v, 0x001f));
+    REQUIRE(!tilefinch_view_resize(v, TILEFINCH_MAX_WIDTH + 1, 720));
+    REQUIRE(!tilefinch_view_resize(v, 800, TILEFINCH_MAX_HEIGHT + 1));
+    REQUIRE(tilefinch_view_step(v, UINT32_MAX).next_wakeup_ms <= TILEFINCH_MAX_STEP_MS);
+    REQUIRE(tilefinch_view_destroy(v));
+    return 0;
+}
+
 static int profile_test(bool shared)
 {
     TilefinchContext *ctx = tilefinch_context_create(16u * 1024u * 1024u, NULL);
@@ -101,11 +145,13 @@ static int profile_test(bool shared)
         "if((typeof WebAssembly==='object')===%s && "
         "(typeof WebGLRenderingContext==='function')===%s && "
         "(typeof MediaStream==='function')===%s && "
+        "(typeof DragEvent==='function' && typeof DataTransfer==='function')===%s && "
         "(%s || canvas.getContext('webgl')===null) && canvas.getContext('2d'))"
         "document.body.style.backgroundColor='blue'</script>",
         f & TILEFINCH_FEATURE_WASM ? "true" : "false",
         f & TILEFINCH_FEATURE_WEBGL ? "true" : "false",
         f & TILEFINCH_FEATURE_MEDIA_CAPTURE ? "true" : "false",
+        f & TILEFINCH_FEATURE_DRAG_AND_DROP ? "true" : "false",
         f & TILEFINCH_FEATURE_WEBGL ? "true" : "false");
     REQUIRE(n > 0 && (size_t)n < sizeof(modules));
     REQUIRE(tilefinch_view_load_html(a, "https://local.test/modules", modules, (size_t)n));
@@ -425,7 +471,8 @@ int main(void)
     REQUIRE(!tilefinch_check_api(TILEFINCH_EMBED_API_VERSION, 0,
         sizeof(TilefinchViewConfig) - 1, sizeof(TilefinchHostServices), sizeof(TilefinchStep),
         sizeof(TilefinchEvent)));
-    REQUIRE(!output() && !profile_test(false) && !profile_test(true));
+    REQUIRE(!output() && !retained_rows() && !wide_view());
+    REQUIRE(!profile_test(false) && !profile_test(true));
     REQUIRE(!persistent_profile());
     REQUIRE(!custom_assets());
     REQUIRE(!independent_contexts(false) && !independent_contexts(true));

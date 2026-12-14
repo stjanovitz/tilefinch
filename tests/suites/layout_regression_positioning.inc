@@ -1,3 +1,22 @@
+    {
+        const char page[] = "<!doctype html><style>body{margin:0}</style>"
+            "<div id=row style='display:flex'><div>"
+            "<div style='height:10px;width:50px'></div>"
+            "<div style='float:right;position:relative;top:-10px;"
+            "width:1px;height:15px'></div></div></div>";
+        PocDocument doc;
+        Stylesheet sheet;
+        LayoutDocument layout;
+        CHECK(document_parse(&doc, &budget, page, sizeof(page)-1, 41)
+              && stylesheet_build(&sheet, &budget, &doc, 480)
+              && layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+        const LayoutNodeBox *row = layout_box_for_node(&layout,
+            find_id(lxb_dom_interface_node(doc.html), "row"));
+        CHECK(row && row->height == 25);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&doc);
+    }
     puts("test: root cascade and definite percentage heights");
     static const char root_height_page[] =
         "<!doctype html><style>"
@@ -1706,6 +1725,82 @@
         layout_destroy(&visual);
     }
 
+    {
+        const char html[] =
+            "<style>body{margin:0}section{display:flex;height:200px}"
+            "main{display:flex;flex-direction:column;flex:1}"
+            "article{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}"
+            "#inner{position:relative;flex-grow:1}aside{position:absolute;bottom:0;height:30px}"
+            "footer{display:flex}footer div{height:50px}</style>"
+            "<section><main><article id=panel><aside id=bar></aside>"
+            "<div id=inner><div style='position:absolute;inset:0'></div></div>"
+            "</article><footer id=foot><div>footer</div></footer></main></section>"
+            "<section style='align-items:center'><main style='max-height:100%;overflow:auto'>"
+            "<article id=list style='overflow-y:auto'><div style='height:240px;flex-shrink:0'></div>"
+            "</article><footer id=buttons><div>buttons</div></footer></main></section>"
+            "<div id=meter style='width:90px;display:flex;flex-direction:column'>"
+            "<div style='text-align:center;min-width:0;max-width:100%'>"
+            "0123456789012345678901234567890123456</div></div>";
+        PocDocument doc;
+        Stylesheet sheet;
+        LayoutDocument layout;
+        CHECK(document_parse(&doc, &budget, html, strlen(html), strlen(html))
+            && stylesheet_build(&sheet, &budget, &doc, 480)
+            && layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+        lxb_dom_node_t *root = lxb_dom_interface_node(doc.html);
+        static const struct { const char *id; int y, height; } expected[] = {
+            {"panel", 0, 150}, {"inner", 0, 150}, {"bar", 120, 30},
+            {"foot", 150, 50}, {"list", 200, 150}, {"buttons", 350, 50}
+        };
+        for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+            const LayoutNodeBox *box = layout_box_for_node(&layout, find_id(root, expected[i].id));
+            CHECK(box && box->y == expected[i].y && box->height == expected[i].height);
+        }
+        const LayoutNodeBox *meter = layout_box_for_node(&layout, find_id(root, "meter"));
+        CHECK(meter && meter->content_width > meter->client_width);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&doc);
+    }
+    {
+        unsigned char rgba[] = {255,0,0,255, 0,0,255,255};
+        ImageResource layer = {.is_canvas = true, .width = 2, .height = 1, .pixels = rgba};
+        const char html[] =
+            "<style>canvas{position:absolute;top:10px;left:20px;width:20px;height:10px;"
+            "transform-origin:left top;transform:rotate(45deg)}</style>"
+            "<canvas id=layer width=2 height=1></canvas>";
+        PocDocument doc;
+        Stylesheet sheet;
+        LayoutDocument layout;
+        CHECK(document_parse(&doc, &budget, html, strlen(html), strlen(html)));
+        layer.node = find_id(lxb_dom_interface_node(doc.html), "layer");
+        ImageResources images = {.items = &layer, .count = 1};
+        CHECK(stylesheet_build(&sheet, &budget, &doc, 480)
+            && layout_build(&layout, &budget, &doc, &sheet, NULL, &images, 480));
+        const LayoutNodeBox *box = layout_box_for_node(&layout, layer.node);
+        CHECK(box && box->x == 12 && box->y == 10 && box->width == 23 && box->height == 22);
+        LayoutNodeBox original;
+        layout_box_untransformed(&layout, box, &original);
+        CHECK(original.x == 20 && original.y == 10 && original.width == 20 && original.height == 10);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&doc);
+        DrawCommand cmd = {.type = DRAW_IMAGE, .image = &layer,
+            .x = 10, .y = 15, .width = 20, .height = 10, .opacity_scale = 256};
+        uint8_t flags = 0;
+        LayoutDocument span = {.budget = &budget, .commands = &cmd,
+            .command_flags = &flags, .count = 1, .capacity = 1,
+            .width = 40, .height = 40, .page_background = 0xffffff};
+        CHECK(layout_rotate_solid_command_span(&span, 0, 1, 40, 40, 45 * 64));
+        TileCache cache = {0};
+        uint16_t pixels[40u * 40u];
+        CHECK(tile_cache_init(&cache, &budget, &span, 4)
+            && tile_cache_set_frame(&cache, pixels, 40u * 40u)
+            && tile_cache_render_frame(&cache, 0, 40, 40, NULL));
+        CHECK(pixels[14 * 40 + 14] == 0xf800 && pixels[25 * 40 + 25] == 0x001f
+            && pixels[24 * 40 + 11] == 0xffff);
+        tile_cache_destroy(&cache);
+    }
     /* CSS 2.1 10.4: a float's percentage min/max-width refer to its
        containing block, not to the float's own shrink-to-fit width.
        weather.gov's header logos are floats with max-width 7% / 17.7%
@@ -2905,6 +3000,31 @@
     CHECK(budget.current == 0);
 
     puts("test: transforms establish absolute and fixed containing blocks");
+    {
+        const char html[] =
+            "<div id=outer style='position:relative;height:40px;overflow:hidden'>"
+            "<div style='height:100px'></div>"
+            "<div style='position:fixed;top:0;left:0;width:90px;height:80px'>"
+            "<div id=frame style='position:relative;overflow:hidden;height:20px'>"
+            "<div id=glyph style='position:absolute;inset:0;background:red'></div>"
+            "</div></div></div>";
+        PocDocument doc;
+        Stylesheet sheet;
+        LayoutDocument layout;
+        CHECK(document_parse(&doc, &budget, html, strlen(html), strlen(html))
+            && stylesheet_build(&sheet, &budget, &doc, 480)
+            && layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+        lxb_dom_node_t *root = lxb_dom_interface_node(doc.html);
+        const LayoutNodeBox *outer = layout_box_for_node(&layout, find_id(root, "outer"));
+        const LayoutNodeBox *frame = layout_box_for_node(&layout, find_id(root, "frame"));
+        const LayoutNodeBox *glyph = layout_box_for_node(&layout, find_id(root, "glyph"));
+        CHECK(outer && frame && glyph && glyph->command_end > glyph->command_start);
+        CHECK(layout_positioned_command_escapes_clip(&layout, glyph->command_start, outer));
+        CHECK(!layout_positioned_command_escapes_clip(&layout, glyph->command_start, frame));
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&doc);
+    }
     static const char transformed_containing_page[] =
         "<!doctype html><style>body{margin:0}"
         "#host{width:160px;height:100px;margin-left:20px;margin-top:30px;"

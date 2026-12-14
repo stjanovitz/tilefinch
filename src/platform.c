@@ -24,7 +24,6 @@
 static TilefinchPlatformServices installed_services;
 
 #ifndef __PSP__
-#include <pthread.h>
 bool tilefinch_platform_distinct_directories(const char *left, const char *right)
 {
     /* stat follows symlinks and resolves relative components. A string
@@ -35,26 +34,6 @@ bool tilefinch_platform_distinct_directories(const char *left, const char *right
         && (a.st_dev != b.st_dev || a.st_ino != b.st_ino);
 }
 
-/* A cancelled background transport can outlive a view. Unregistering
-   waits for any in-flight signal before the host frees its event loop. */
-static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
-static void (*wake_owner)(void *);
-static void *wake_context;
-
-void tilefinch_platform_set_wake(void (*wake)(void *), void *context)
-{
-    pthread_mutex_lock(&wake_lock);
-    wake_owner = wake;
-    wake_context = context;
-    pthread_mutex_unlock(&wake_lock);
-}
-
-void tilefinch_platform_wake(void)
-{
-    pthread_mutex_lock(&wake_lock);
-    if (wake_owner) wake_owner(wake_context);
-    pthread_mutex_unlock(&wake_lock);
-}
 #endif
 
 int tilefinch_platform_file_printf(FILE *file, const char *format, ...)
