@@ -513,6 +513,10 @@ void psp_update_session_pump(
         }
     } else {
         (void) tilefinch_update_client_pump(update->client, 2000u);
+        /* Hidden checks have no Update screen to collect the result. */
+        if (ui == NULL || ui->screen != PSP_UI_SCREEN_UPDATE)
+            (void) tilefinch_update_client_snapshot(
+                update->client, &update->client_snapshot);
     }
     psp_update_session_refresh_ui(update, ui);
 }
@@ -756,8 +760,12 @@ bool psp_update_session_begin_check(
        the build that has since passed its trial as new. */
     (void) psp_update_session_reload_state(session);
     session->install_refused = false;
-    return tilefinch_update_client_begin_check(
+    bool started = tilefinch_update_client_begin_check(
         session->client, wall_time_seconds, wall_time_valid);
+    /* Scheduling reads this snapshot even on Home and ordinary pages. */
+    (void) tilefinch_update_client_snapshot(
+        session->client, &session->client_snapshot);
+    return started;
 }
 
 bool psp_update_session_begin_history(

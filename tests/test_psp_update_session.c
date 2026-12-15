@@ -210,6 +210,26 @@ int main(void)
           && strcmp(
                  ui.update_status,
                  "DEVELOPER URL - UNSIGNED TRIAL") == 0);
+    /* Off-screen checks must progress independently of the UI union.
+       Cancel immediately so neither attempt needs a live server. */
+    ui.screen = PSP_UI_SCREEN_OPTIONS;
+    snprintf(ui.network_profile_label, sizeof(ui.network_profile_label),
+             "Home Wi-Fi");
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        CHECK(psp_update_session_begin_check(&developer_session, 100, true));
+        psp_update_session_refresh_ui(&developer_session, &ui);
+        CHECK(psp_update_session_active(&developer_session));
+        CHECK(psp_update_session_cancel(&developer_session));
+        for (unsigned i = 0; i < 2000
+             && psp_update_session_active(&developer_session); ++i) {
+            psp_update_session_pump(&developer_session, &ui);
+            usleep(1000);
+        }
+        CHECK(!psp_update_session_active(&developer_session));
+        CHECK(developer_session.client_snapshot.status == TILEFINCH_UPDATE_CANCELLED);
+        CHECK(strcmp(ui.network_profile_label, "Home Wi-Fi") == 0);
+    }
+    ui.screen = PSP_UI_SCREEN_UPDATE;
     psp_update_session_destroy(&developer_session);
     CHECK(budget.current == 0);
 

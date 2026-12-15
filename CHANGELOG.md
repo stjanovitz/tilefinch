@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.63 — 2026-12-15
+
+- Updated trusted certificates for HTTPS websites and browser updates.
+- Fixed automatic update checks failing when the Updates screen was closed.
+
 ## 0.1.62 — 2026-12-15
 
 - Complex pages spend less time repeating style and layout work while

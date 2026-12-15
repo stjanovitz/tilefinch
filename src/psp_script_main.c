@@ -4162,10 +4162,6 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_fire_update_check(
                 && psp_update_session_begin_check(
                        &browser->update_session,
                        (uint64_t) update_check_now, true)) {
-                /* Refresh the snapshot so the shared pump below
-                   adopts the new CHECKING phase this frame. */
-                psp_update_session_refresh_ui(
-                    &browser->update_session, &process->presentation.ui);
                 update_check_outcome = PSP_UPDATE_CHECK_STARTED;
                 printf(
                     "tilefinch-update-check: started "

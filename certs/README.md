@@ -1,27 +1,26 @@
 # PSP TLS trust bundle
 
 `roots.pem` is the deliberately compact trust bundle staged beside the live
-PSP EBOOT. It contains twenty-seven public root certificates:
+PSP EBOOT. It contains twenty-six public root certificates:
 
 - Amazon Root CA 1 (expires 2038-01-17)
 - DigiCert Global Root G2 (expires 2038-01-15)
 - DigiCert Global Root G3 (expires 2038-01-15)
+- DigiCert TLS ECC P384 Root G5 (expires 2046-01-14)
 - DigiCert TLS RSA4096 Root G5 (expires 2046-01-14)
 - GlobalSign ECC Root CA - R5 (expires 2038-01-19)
 - GlobalSign ECC Root CA - R4 (expires 2038-01-19)
-- GlobalSign Root CA R1 (expires 2028-01-28)
 - GlobalSign Root CA R3 (expires 2029-03-18)
 - GlobalSign Root R46 (expires 2046-03-20)
 - Go Daddy Root Certificate Authority - G2 (expires 2037-12-31)
 - GTS Root R1 (expires 2036-06-22)
-- GTS Root R2 (expires 2036-06-22)
 - GTS Root R3 (expires 2036-06-22)
 - GTS Root R4 (expires 2036-06-22)
 - HARICA TLS RSA Root CA 2021 (expires 2045-02-13)
 - IdenTrust Commercial Root CA 1 (expires 2034-01-16)
 - ISRG Root X1 (expires 2035-06-04)
-- Microsoft TLS RSA Root G2 (expires 2040-04-10)
 - QuoVadis Root CA 2 G3 (expires 2042-01-12)
+- Sectigo Public Server Authentication Root E46 (expires 2046-03-21)
 - Sectigo Public Server Authentication Root R46 (expires 2046-03-21)
 - SSL.com Root Certification Authority ECC (expires 2041-02-12)
 - SSL.com TLS ECC Root CA 2022 (expires 2046-08-19)
@@ -36,10 +35,8 @@ PSP EBOOT. It contains twenty-seven public root certificates:
 Certificate data is not automatically covered by the project licenses.
 Keep the [CA-bundle provenance and redistribution notice](../third_party/notices/ca-bundle/NOTICE.md)
 with distributions of `roots.pem`. It records the fingerprints and
-redistribution basis for all 27 roots: Mozilla CA-store data and Microsoft's
-Azure Linux CA package (MPL-2.0), plus direct CA redistribution grants. The
-Microsoft anchor is byte-identical to its issuer's pinned, MPL-2.0-licensed
-Azure Linux source linked from that notice. The complete MPL text
+redistribution basis for all 26 roots: Mozilla CA-store data (MPL-2.0)
+as distributed in curl's bundle. The complete MPL text
 is in [LICENSE.MPL-2.0](../third_party/public_suffix/LICENSE.MPL-2.0).
 The install-tree manifest requires both the notice and that license text.
 
@@ -50,26 +47,20 @@ Preserve each certificate's complete signed DER bytes when encoding it as PEM.
 
 ## Trust policy and qualification
 
-The PEM encodings come from the CAs' authoritative repositories and are
+The PEM encodings come from the Mozilla store via curl and are
 checked by fingerprint. Qualification uses Mbed TLS 3.6.x with this file as
 its only trust store. System curl is not an acceptable substitute on macOS:
 its SecureTransport backend can consult the operating system's roots and hide
-an anchor missing from the PSP bundle. The PSP Mbed TLS backend has also
-verified the alternate chain `WR2 -> GTS Root R1 -> GlobalSign Root CA R1`.
-The legacy R1 anchor is retained specifically for old TLS chain
-builders and must be reviewed or replaced before its 2028 expiry.
+an anchor missing from the PSP bundle. Compare fingerprints against the
+[Mozilla website trust records](https://github.com/mozilla-firefox/firefox/blob/release/security/nss/lib/ckfw/builtins/certdata.txt).
+Verify server authentication trust and check distrust dates separately:
+a CA can still publish a valid certificate after website trust is withdrawn.
 
-The current GTS R2-R4 roots and GlobalSign R4 compatibility anchor are the
-digitalSignature variants published by Google Trust Services. GlobalSign R2
-is intentionally not retained: that compatibility root expired in 2021, so
-adding it would spend bundle space without making a currently valid chain
-acceptable.
-
-The USERTrust ECC anchor verifies Sectigo's E46 chain, including the one the
-signed-update host serves. Its DER certificate is published by Sectigo at
-`crt.sectigo.com/USERTrustECCCertificationAuthority.crt`; the retained
-SHA-256 fingerprint is
-`4F:F4:60:D5:4B:9C:86:DA:BF:BC:FC:57:12:E0:40:0D:2B:ED:3F:BC:4D:4F:BD:AA:86:E0:6A:DC:D2:A9:AD:7A`.
+The bundle includes direct Sectigo E46 and R46 anchors. Before retiring
+older cross-signing roots, test the update hosts and representative browsing
+chains with the proposed bundle on both native Mbed TLS and the PSP. Check
+[Mozilla's planned website trust changes](https://bugzilla.mozilla.org/show_bug.cgi?id=2037523)
+for the USERTrust, Starfield, Go Daddy and GlobalSign R3 roots.
 
 The compatibility anchors cover current chains observed in the top-site and
 resource-origin census when verified with Mbed TLS rather than the host
@@ -87,11 +78,6 @@ the acceptance-site TLS probe. Adding roots is a security decision as well as
 a compatibility decision, so keep this file curated instead of silently
 copying the host's full store into the PSP package.
 
-Last full revalidation of every retained anchor against the authoritative CA
-repositories and the Mozilla bundle: v0.1.29. Each anchor added since
-(SSL.com TLS RSA Root CA 2022 and Starfield Services Root Certificate
-Authority - G2) was checked against its CA's repository and the Mozilla bundle
-when it was added, and `tests/test_ca_bundle.py` pins its fingerprint. The
 [CHANGELOG](../CHANGELOG.md) records each release's bundle changes.
 
 After the PSP dependency build has unpacked Mbed TLS, build its native client

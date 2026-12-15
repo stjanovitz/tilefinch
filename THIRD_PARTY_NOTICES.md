@@ -212,16 +212,14 @@ notice in this file.
   download of the [matching release](https://github.com/stjanovitz/tilefinch/releases);
   the kernel import library's source is in that release's relink ZIP,
   beside the pthread-embedded source and the rebuild instructions.
-- **TLS trust bundle**: the PSP package stages the 27 public CA root
+- **TLS trust bundle**: the PSP package stages the 26 public CA root
   certificates listed in `certs/README.md`; they contain no private keys.
-  Mozilla- and Microsoft Azure Linux-derived CA-store data is MPL-2.0,
+  Mozilla-derived CA-store data is MPL-2.0,
   not covered by the project licenses. The license text is included at
   `third_party/public_suffix/LICENSE.MPL-2.0`. Certificate sources,
-  issuer-specific terms, and a fingerprint inventory covering all 27 roots
+  issuer-specific terms, and a fingerprint inventory covering all 26 roots
   are recorded in `third_party/notices/ca-bundle/NOTICE.md`, staged as
-  `NOTICES/ca-bundle/NOTICE.md`. The Microsoft root matches its issuer's
-  MPL-2.0 Azure Linux CA package, not a license inferred from a website or
-  policy document.
+  `NOTICES/ca-bundle/NOTICE.md`.
 - **PPSSPP** 1.20.4 was used only to execute the EBOOT during validation and
   is not redistributed.
 
