@@ -538,12 +538,8 @@ static unsigned rounded_rect_coverage_quarters(
      * A radius past the bound falls back to that exact binary predicate,
      * which is overflow-free and answers the same question at whole-pixel
      * resolution -- subpixel coverage on a 67-million-pixel corner arc
-     * cannot differ from it anyway. Below the bound, a sample farther from
-     * the centre than the radius on either axis is outside the circle, so
-     * skipping it before squaring cannot change the count: the strict `>`
-     * keeps the |dx| == radius, dy == 0 sample that the original inequality
-     * counts. Every authored box is orders of magnitude inside this, so no
-     * real frame moves a pixel and the fidelity floors do not shift.
+     * cannot differ from it anyway. Below the bound we reject entire
+     * pixels outside the radius on either axis before squaring.
      */
     static const int64_t COVERAGE_SCALED_RADIUS_LIMIT = INT64_C(1) << 30;
     int64_t radius_scaled = (int64_t) radius * 4;
@@ -551,26 +547,23 @@ static unsigned rounded_rect_coverage_quarters(
         return point_inside_rounded_rect_radii(
                    x, y, rect_x, rect_y, width, height, radii) ? 4u : 0u;
     }
-    static const int offsets[2] = {1, 3};
-    uint64_t radius_limit = (uint64_t) radius_scaled;
-    uint64_t radius_squared = radius_limit * radius_limit;
-    unsigned covered = 0;
-    for (unsigned sy = 0; sy < 2u; sy++) {
-        int64_t sample_y = (int64_t) y * 4 + offsets[sy];
-        int64_t dy = sample_y - center_y;
-        uint64_t absolute_y = dy < 0 ? (uint64_t) -dy : (uint64_t) dy;
-        if (absolute_y > radius_limit) continue;
-        uint64_t dy_squared = absolute_y * absolute_y;
-        for (unsigned sx = 0; sx < 2u; sx++) {
-            int64_t sample_x = (int64_t) x * 4 + offsets[sx];
-            int64_t dx = sample_x - center_x;
-            uint64_t absolute_x = dx < 0 ? (uint64_t) -dx : (uint64_t) dx;
-            if (absolute_x > radius_limit) continue;
-            uint64_t dx_squared = absolute_x * absolute_x;
-            if (dy_squared <= radius_squared - dx_squared) covered++;
-        }
-    }
-    return covered;
+    /* The pixel centre is 2 mod 4 relative to each circle axis. If its
+       distance exceeds the scaled radius (a multiple of 4), even the
+       nearer sample is outside. Otherwise 2 <= distance <= 2^30 - 2.
+       The farther sample adds (d+1)^2 - (d-1)^2 = 4d to the square. */
+    int64_t dx = (int64_t) x * 4 + 2 - center_x;
+    int64_t dy = (int64_t) y * 4 + 2 - center_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx > radius_scaled || dy > radius_scaled) return 0;
+    uint64_t nearest = (uint64_t) (dx - 1) * (dx - 1)
+                     + (uint64_t) (dy - 1) * (dy - 1);
+    uint64_t limit = (uint64_t) radius_scaled * radius_scaled;
+    if (nearest > limit) return 0;
+    uint64_t margin = limit - nearest;
+    uint64_t step_x = (uint64_t) dx * 4, step_y = (uint64_t) dy * 4;
+    return 1u + (step_x <= margin) + (step_y <= margin)
+              + (step_x + step_y <= margin);
 }
 
 /* A rounded stroke is the annulus between two rounded rectangles, so its

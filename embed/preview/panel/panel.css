@@ -1,0 +1,7 @@
+body { background:#0b2331; color:#adc9d3; font:16px sans-serif; margin:28px 32px }
+header, footer { letter-spacing:2px }
+span, img { float:right }
+main { margin:16px 0; border:solid #2e505e; border-width:1px 0; padding:20px 0;
+       color:#edffff; font-size:30px }
+strong { font:80px sans-serif }
+#humidity { color:#79e7c5 }

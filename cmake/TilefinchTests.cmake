@@ -305,6 +305,11 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_perf_journey_metrics.py)
         set_tests_properties(tilefinch-perf-journey-metrics-tests PROPERTIES
             LABELS "tilefinch;unit;performance;tooling" TIMEOUT 10)
+        add_test(NAME tilefinch-library-benchmark-tests
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libtilefinch_benchmark.py)
+        set_tests_properties(tilefinch-library-benchmark-tests PROPERTIES
+            LABELS "tilefinch;unit;performance;tooling" TIMEOUT 10)
         add_test(NAME tilefinch-census-tools-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_census_tools.py)

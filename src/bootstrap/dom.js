@@ -5391,8 +5391,8 @@ const __tilefinchObject = (() => {
       if (value === null) return "";
       try {
         const owner = this.ownerDocument;
-        return new URL(value, (this.localName === "base" ? owner?.URL : owner?.baseURI)
-          || location.href).href;
+        return domShared.resolveLink(value,
+          (this.localName === "base" ? owner?.URL : owner?.baseURI) || location.href);
       } catch {
         return value;
       }

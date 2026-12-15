@@ -8,6 +8,53 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.62 — 2026-12-15
+
+- Complex pages spend less time repeating style and layout work while
+  loading. Larger memory profiles also avoid repeated JavaScript heap scans.
+- WebGL keeps the last complete frame and its drawing state when a page
+  rebuilds its images.
+- Tapping outside a menu on a touchscreen dismisses it just like clicking.
+- Embedded application updates count only foreground time toward a trial
+  and preserve the host's visibility on rollback. A pending input can
+  interrupt work between stream reads.
+- Refreshed the Public Suffix List.
+- A click on empty page area, below the content or on the body's margin,
+  now reaches the page as a click on the root element, as in other
+  browsers, so menus and pop-ups that close on a click outside them close.
+- The optional libtilefinch SDK has a host bridge: a trusted local page can
+  call named native methods, receive events and state, and read ordered
+  binary streams from the host. The library API is at revision 15.
+- The optional libtilefinch SDK can bundle offline HTML applications,
+  preview them without a web server and report script and asset errors.
+- Embedded applications can reload edited files without restarting the host,
+  try an update before confirming it and roll back if startup fails.
+  Hosts can supply their own storage and memory allocator.
+- The SDK can generate C and TypeScript bindings from one device contract,
+  test applications without a display and send native graphics to a canvas.
+  New panel and appliance presets omit the built-in HTTP client.
+- Embedded hosts can opt into fairer message delivery, budget each step,
+  copy frames in bands and measure input through presentation.
+- Packaged SDK applications can signal readiness, sleep when idle, suspend
+  and restart after a failure while the host displays the last good frame.
+- Embedded hosts with slow or partial-update displays can send only the
+  changed parts of a frame, read any rectangle into a small buffer in the
+  panel's pixel format and rotation, and hold the frame during a transfer.
+  After a panel reset or a failed transfer, the host can ask for the whole
+  frame again, and the view paints it even when the page is still.
+- Text that changes beside an animating canvas, and a canvas drawn in the
+  same script turn as a text, title or attribute change, now reach every
+  frame.
+- A canvas no longer turns blank when a script sets another element's
+  `background`, removes or edits a style sheet, or does so in the turn
+  that draws the canvas.
+- Moving focus beside an animating canvas no longer leaves the old focus
+  outline on screen. Find highlights beside an animating canvas no longer
+  darken with each frame, and they clear when find closes.
+- An SDK application's report callback no longer changes what the page
+  sees: reporting an unhandled promise rejection runs none of the page's
+  own code, such as a custom `toString`, a getter or a proxy trap.
+
 ## 0.1.61 — 2026-12-13
 
 - YouTube search keeps your query visible, puts filters beside the search

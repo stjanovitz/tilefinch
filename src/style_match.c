@@ -1059,8 +1059,12 @@ static const StyleFunctionalArgument *functional_argument_prepared(
         sheet->functional_option_count = 0;
         sheet->functional_argument_generation = sheet->build_generation;
     }
-    uintptr_t key = (uintptr_t) text;
-    size_t slot = (size_t) ((key >> 2) ^ (key >> 9) ^ length)
+    /* Generated rule families repeat the same long argument at different
+       addresses. Probe by content; the stored spans are relative to the
+       argument, so exact matches can share them across rules. */
+    size_t slot = (length * 7u + (unsigned char) text[0]
+                   + (unsigned char) text[length / 2] * 3u
+                   + (unsigned char) text[length - 1] * 11u)
         % STYLE_FUNCTIONAL_ARGUMENT_CAPACITY;
     StyleFunctionalArgument *entry = NULL;
     for (size_t probe = 0; probe < STYLE_FUNCTIONAL_ARGUMENT_CAPACITY;
@@ -1071,12 +1075,22 @@ static const StyleFunctionalArgument *functional_argument_prepared(
             entry = candidate;
             break;
         }
-        if (candidate->text == text && candidate->length == length) {
+        if (candidate->length == length
+            && (candidate->text == text
+                || memcmp(candidate->text, text, length) == 0)) {
             return candidate->state == FUNCTIONAL_ARGUMENT_PREPARED
                 ? candidate : NULL;
         }
     }
     if (entry == NULL) return NULL;
+    /* Only check ownership on admission. A caller's temporary selector
+       may hit a stored key but must never become one. */
+    const StyleTextChunk *chunk = sheet->selector_chunks;
+    for (; chunk != NULL; chunk = chunk->next) {
+        uintptr_t offset = (uintptr_t) text - (uintptr_t) chunk->data;
+        if (offset < chunk->used && length <= chunk->used - offset) break;
+    }
+    if (chunk == NULL) return NULL;
     entry->text = text;
     entry->length = (uint16_t) length;
     entry->first_option = sheet->functional_option_count;
@@ -1125,10 +1139,26 @@ static bool selector_list_matches_node(
     const StyleFunctionalArgument *prepared =
         functional_argument_prepared(sheet, text, length);
     if (prepared != NULL) {
+        /* Matching is immutable for the same scope as compiled results.
+           UINT16_MAX is not a program address. Use it to share a list's
+           raw answer (before :not inversion) across different programs. */
+        StyleAncestorBloomCache *cache =
+            scope != NULL || sheet->resolve_scratch == NULL ? NULL
+                : sheet->resolve_scratch->ancestor_bloom_cache;
+        StyleSelectorResultCacheEntry *memo = NULL;
+        uint32_t index = (uint32_t) (prepared - sheet->functional_arguments);
+        if (cache != NULL && cache->results != NULL) {
+            size_t slot = (((uintptr_t) node >> 4) ^ (index * 2654435761u))
+                & (STYLE_SELECTOR_RESULT_CACHE_CAPACITY - 1u);
+            memo = &cache->results[slot];
+            if (memo->node == node && memo->instruction == UINT16_MAX
+                && memo->rule_index == index && memo->depth == functional_depth)
+                return memo->matched;
+        }
         /* Each option's fast key rejects an element the full matcher would
            reject, and matching starts at its located rightmost compound. */
         StyleMatchSubject subject;
-        bool subject_ready = false;
+        bool subject_ready = false, matched = false;
         for (size_t i = 0; i < prepared->option_count; i++) {
             const StyleFunctionalOption *option =
                 &sheet->functional_options[prepared->first_option + i];
@@ -1156,9 +1186,16 @@ static bool selector_list_matches_node(
             if (style_selector_matches_internal(
                     sheet, node, text + option->offset, option->length,
                     located ? option->rightmost : 0, located,
-                    functional_depth, 0, scope)) return true;
+                    functional_depth, 0, scope)) {
+                matched = true;
+                break;
+            }
         }
-        return false;
+        if (memo != NULL && !sheet->selector_cooperate_cancelled)
+            *memo = (StyleSelectorResultCacheEntry) {
+                node, index, UINT16_MAX, (uint8_t) functional_depth, matched
+            };
+        return matched;
     }
     for (size_t at = 0; at < length;) {
         size_t end = style_selector_list_option_end(text, length, at);
@@ -1761,6 +1798,12 @@ static bool compound_matches_depth(
             if (at < length && text[at] == '(') {
                 int depth = 1;
                 size_t close = ++at;
+                if (length - at >= 32) {
+                    const char *end = memchr(text + at, ')', length - at);
+                    if (end == NULL) return false;
+                    if (!memchr(text + at, '(', (size_t) (end - (text + at))))
+                        close = (size_t) (end - text);
+                }
                 while (close < length && depth != 0) {
                     if (text[close] == '(') depth++;
                     else if (text[close] == ')') depth--;
@@ -1929,6 +1972,17 @@ static bool style_selector_matches_internal(const Stylesheet *sheet,
                    sheet, sibling, text, prefix_length, 0, false,
                    functional_depth, relationship_depth + 1u, scope);
     }
+    /* Every candidate in a sibling/ancestor walk tests the same prefix.
+       Locate its rightmost compound once, particularly for long :is()
+       lists. As in the prepared rule path, zero means a single compound. */
+    size_t rightmost = 0, boundary;
+    char relation;
+    if (style_selector_last_combinator(text, prefix_length,
+                                       &boundary, &relation)) {
+        rightmost = boundary + 1;
+        while (rightmost < prefix_length
+               && isspace((unsigned char) text[rightmost])) rightmost++;
+    }
     if (combinator == '~') {
         size_t visits = 0;
         for (lxb_dom_node_t *sibling = node->prev;
@@ -1938,7 +1992,7 @@ static bool style_selector_matches_internal(const Stylesheet *sheet,
             if (!style_selector_cooperate_visit(sheet, sibling)) return false;
             if (sibling->type == LXB_DOM_NODE_TYPE_ELEMENT
                 && style_selector_matches_internal(
-                    sheet, sibling, text, prefix_length, 0, false,
+                    sheet, sibling, text, prefix_length, rightmost, true,
                     functional_depth, relationship_depth + 1u, scope)) {
                 return true;
             }
@@ -1959,7 +2013,7 @@ static bool style_selector_matches_internal(const Stylesheet *sheet,
         if (!style_selector_cooperate_visit(sheet, parent)) return false;
         if (parent->type == LXB_DOM_NODE_TYPE_ELEMENT
             && style_selector_matches_internal(
-                sheet, parent, text, prefix_length, 0, false,
+                sheet, parent, text, prefix_length, rightmost, true,
                 functional_depth, relationship_depth + 1u, scope)) return true;
     }
     return false;
@@ -2163,9 +2217,10 @@ static bool style_selector_program_matches_uncached(
                        wanted, wanted_length, false)) return false;
             continue;
         }
-        if (op->opcode == STYLE_SELECTOR_COMPOUND) {
+        if (style_instruction_opcode(op) == STYLE_SELECTOR_COMPOUND) {
             if (!compound_matches_depth(
-                    sheet, node, wanted, wanted_length, 0, NULL, subject)) {
+                    sheet, node, wanted, style_instruction_length(op),
+                    0, NULL, subject)) {
                 return false;
             }
             continue;

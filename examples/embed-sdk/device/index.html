@@ -1,0 +1,24 @@
+<!doctype html><meta name="viewport" content="width=device-width"><title>Waiting</title>
+<style>body{margin:0;background:red}button{width:150px;height:80px}</style>
+<button>Apply</button>
+<canvas width="16" height="16" style="position:absolute;left:10px;top:120px"></canvas>
+<script src="/device.js"></script>
+<script>
+Device.reading(({value}) => {
+    if (value !== -7) return;
+    document.title = 'Reading';
+    document.body.style.background = '#00ff00';
+});
+document.querySelector('button').onclick = async () => {
+    let invalid = false;
+    try { await Device.setPoint({channel:-1, value:0, enabled:false}); }
+    catch (_) { invalid = true; }
+    const {accepted} = await Device.setPoint({channel:3,value:19.5,enabled:true});
+    if (invalid && accepted) {
+        document.title = 'Applied';
+        document.body.style.background = '#0000ff';
+    }
+};
+tilefinch.surface("scope",document.querySelector("canvas"));
+tilefinch.ready();
+</script>

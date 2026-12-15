@@ -712,6 +712,28 @@ static void bridge_mutated_summarized(
        keeps its already-bound selection. */
     media_declared_video_cache_invalidate(bridge->document);
     document_note_connected_mutation(bridge->document);
+    /* The publication journal may already be full. Invalidate the parser's
+       separate scratch styles at the write, not by replaying that journal.
+       Bound the extra work if the script stops reading geometry. */
+    if (bridge->parser_styles != NULL) {
+        if (++bridge->parser_style_changes > 8 || bridge->shadow_root_count
+            || bridge->stylesheet == NULL
+            || bridge->host->geometry_sheet_generation
+                != bridge->stylesheet->build_generation) {
+            script_runtime_end_parser_layouts(bridge->host);
+        } else if (kind == SCRIPT_MUTATION_ATTRIBUTE && changed_tokens != NULL
+                   && attribute != NULL && attribute_length == 5
+                   && !strncasecmp(attribute, "class", 5)) {
+            layout_reuse_cache_invalidate_attribute(
+                bridge->parser_styles, node, changed_tokens, changed_token_count,
+                false, relational_selector_sensitive);
+        } else if (kind == SCRIPT_MUTATION_INLINE_STYLE) {
+            layout_reuse_cache_invalidate_inline_style(bridge->parser_styles,
+                node, NULL, relational_selector_sensitive);
+        } else {
+            script_runtime_end_parser_layouts(bridge->host);
+        }
+    }
     js_rt_bridge_computed_style_note_mutation(
         bridge, kind, node, attribute, attribute_length,
         relational_selector_sensitive, changed_tokens, changed_token_count);

@@ -26,6 +26,15 @@ using libtilefinch, contributors and maintainers. Tilefinch's documentation has 
   and license.
 - [Getting started](libtilefinch/GETTING_STARTED.md): build the SDK, run
   the example and write a first host in an independent C project.
+- [Embedded applications](libtilefinch/APPLICATION.md): package a local
+  UI, preview it and connect it to the [native bridge](libtilefinch/BRIDGE.md).
+  Start with [choosing a preset](libtilefinch/MODULES.md#choose-a-preset).
+- [Device contracts and tests](libtilefinch/DEVICE.md): generate bindings,
+  simulate hardware and check frames. See also
+  [hot reload](libtilefinch/APPLICATION.md#developer-hot-reload) and the
+  [Linux panel example](../frontends/panel/README.md).
+- [Predictable responsiveness](libtilefinch/RESPONSIVENESS.md): opt-in SDK
+  turn budgets, task fairness, presentation timing and design limits.
 - Reference: [event loop and frames](libtilefinch/EVENT_LOOP.md),
   [navigation, history and page tools](libtilefinch/NAVIGATION.md),
   [input](libtilefinch/INPUT.md),
@@ -139,6 +148,8 @@ These pages sit beside the code or data they describe:
   offline games.
 - [PSP hardware validation](../psp-validation/README.md): the qualification
   EBOOT.
+- [libtilefinch resource benchmark](../benchmarks/libtilefinch/README.md):
+  compare SDK presets on a common interactive dashboard.
 - [Top-sites census](../benchmarks/top-sites/README.md) and
   [site census and replay harness](../tools/site-census/README.md): the
   compatibility census tools.

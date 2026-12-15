@@ -341,6 +341,9 @@ static bool preview_find_candidate(NavigationSession *session, int scroll_y)
     if (page->linked_video_preview_attempts >= LINKED_VIDEO_PREVIEW_ATTEMPTS
         || page->resource_scheduler == NULL
         || !navigation_image_publication_allowed(session)) return false;
+    /* Layout may still point at nodes a failed script turn removed. */
+    if (page->runtime != NULL && script_runtime_has_pending_mutations(page->runtime))
+        return false;
     if (!page->linked_video_preview_scan_valid
         || page->linked_video_preview_scan_generation != session->incremental_relayouts
         || page->linked_video_preview_scan_content != page->document.content_generation

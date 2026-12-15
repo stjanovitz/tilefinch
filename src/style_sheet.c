@@ -542,7 +542,7 @@ static StyleTokenBloom style_rule_ancestor_bloom(
     while (instruction < sheet->selector_program_instruction_count) {
         const StyleSelectorInstruction *op =
             &sheet->selector_program[instruction++];
-        switch ((StyleSelectorOpcode) op->opcode) {
+        switch (style_instruction_opcode(op)) {
         case STYLE_SELECTOR_PARENT:
         case STYLE_SELECTOR_ANCESTOR:
             in_ancestor = true;
@@ -581,13 +581,13 @@ static StyleTokenBloom style_rule_ancestor_bloom(
         case STYLE_SELECTOR_COMPOUND:
             if (!in_ancestor) break;
             if (op->text_offset > rule->selector_length
-                || op->text_length
+                || style_instruction_length(op)
                     > rule->selector_length - op->text_offset) {
                 return style_token_bloom_empty();
             }
             style_token_bloom_merge(
                 &bloom, style_selector_compound_bloom(
-                    rule->selector + op->text_offset, op->text_length));
+                    rule->selector + op->text_offset, style_instruction_length(op)));
             break;
         case STYLE_SELECTOR_ATTRIBUTE_PRESENT:
         case STYLE_SELECTOR_ATTRIBUTE_NAME:
@@ -785,7 +785,8 @@ static void style_rule_program_ancestor_tokens(
     while (instruction < sheet->selector_program_instruction_count) {
         const StyleSelectorInstruction *op =
             &sheet->selector_program[instruction++];
-        switch ((StyleSelectorOpcode) op->opcode) {
+        StyleSelectorOpcode opcode = style_instruction_opcode(op);
+        switch (opcode) {
         case STYLE_SELECTOR_PARENT:
         case STYLE_SELECTOR_ANCESTOR:
             in_ancestor = true;
@@ -799,11 +800,11 @@ static void style_rule_program_ancestor_tokens(
         case STYLE_SELECTOR_COMPOUND:
             if (!in_ancestor) break;
             if (op->text_offset > rule->selector_length
-                || op->text_length
+                || style_instruction_length(op)
                     > rule->selector_length - op->text_offset) return;
-            if ((StyleSelectorOpcode) op->opcode == STYLE_SELECTOR_COMPOUND) {
+            if (opcode == STYLE_SELECTOR_COMPOUND) {
                 const char *compound = rule->selector + op->text_offset;
-                size_t compound_length = op->text_length;
+                size_t compound_length = style_instruction_length(op);
                 trim(&compound, &compound_length);
                 style_compound_leading_tokens(
                     compound, compound_length, tokens);

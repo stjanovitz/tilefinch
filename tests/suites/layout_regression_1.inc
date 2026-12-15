@@ -28,6 +28,7 @@
     CHECK(test_level_four_selector_matching(&budget) == 0);
     CHECK(test_prepared_query_selectors_match_direct(&budget) == 0);
     CHECK(test_selector_walk_bounds(&budget) == 0);
+    CHECK(test_relative_walk_scope(&budget) == 0);
     CHECK(test_has_unrelated_scoped_reuse_converges(&budget) == 0);
     CHECK(test_deep_layout_case(&budget, DEEP_LAYOUT_BLOCK, 16, true));
     /* Ordinary framework wrapper depth must retain real layout boxes rather

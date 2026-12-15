@@ -32,7 +32,10 @@ each participating budget must reserve the full pool. This can cause a
 request to be refused even when the peer has spare budget. Replay still
 requires exclusive use across all views.
 
-The only worker-thread exception is `tilefinch_wake`. For example, an
+Workers can call `tilefinch_wake` and, in SDKs with the optional
+[application bridge](BRIDGE.md), `tilefinch_bridge_complete`.
+[Stream workers](BRIDGE.md#ordered-streams) can also call
+`tilefinch_stream_ready` or `tilefinch_stream_complete`. For example, an
 asynchronous HTTP driver can capture `tilefinch_context_waker(context)`
 on the owner thread after creating the context, and pass that value to
 its workers. Call `tilefinch_wake(waker)` after publishing data. The wake

@@ -26,6 +26,29 @@ wrote it to a file.*
 This page is for developers deciding whether to use the library. To try
 it, go to [Getting started](libtilefinch/GETTING_STARTED.md).
 
+## Building an embedded application
+
+If you own the HTML and want to ship it with a device, start with the
+[panel or appliance preset](libtilefinch/MODULES.md#choose-a-preset).
+[Preview a bundled UI](libtilefinch/APPLICATION.md#try-it-without-writing-c)
+without a server, then use the [managed runner](libtilefinch/APPLICATION.md#managed-lifecycle)
+to decide when the screen is ready for input.
+
+- [Device contracts](libtilefinch/DEVICE.md): generate C and TypeScript
+  bindings, simulate hardware and test the rendered result.
+- [Native bridge](libtilefinch/BRIDGE.md): send readings, commands,
+  [canvas frames](libtilefinch/BRIDGE.md#native-canvas-frames) or
+  [ordered streams](libtilefinch/BRIDGE.md#ordered-streams).
+- [Responsiveness](libtilefinch/RESPONSIVENESS.md) and
+  [display transfer](libtilefinch/DISPLAY.md): budget the work in each
+  step and send changed pixels to the screen.
+- [Hot reload](libtilefinch/APPLICATION.md#developer-hot-reload) for development;
+  [trial updates and rollback](libtilefinch/APPLICATION.md#replace-an-application-without-rebuilding-the-host)
+  for deployment.
+
+See the [Linux panel frontend](../frontends/panel/README.md) for a complete
+host without a desktop window system.
+
 ## Why it exists
 
 The Tilefinch browser runs on a PSP with 64 MB of memory and a 333 MHz
@@ -59,7 +82,14 @@ Use something else when:
   WebSockets, workers, cookies, `localStorage` and IndexedDB.
 - Fetches over HTTP and HTTPS with a built-in client, or through a
   client the host supplies.
-- Draws Canvas 2D. Optional modules add WebAssembly, WebGL, GIF and
+- Runs a [packaged application](libtilefinch/APPLICATION.md) without
+  a server. The SDK includes a build-time packer and a headless preview.
+  Its optional [managed lifecycle](libtilefinch/APPLICATION.md#managed-lifecycle)
+  supports readiness, idle sleep, suspension and restart.
+- Lets a [trusted local application](libtilefinch/BRIDGE.md) call named
+  native services and receive updates without polling from JavaScript.
+  Ordinary web pages don't get this interface.
+- Draws Canvas 2D. Optional modules add WebAssembly, WebGL, GIF, WebP and
   media capture; see [optional modules](libtilefinch/MODULES.md#optional-modules).
 - Offers Reader mode and Basic view, find in page, a heading outline,
   history, up to five tabs in a view and a download queue.
@@ -167,6 +197,10 @@ client, libcurl 7.85 or later. To see it in a window, build the
 [SDL3 desktop frontend](../frontends/README.md) or the
 [Qt 6 Widgets example for Linux](../frontends/qt/README.md).
 
+Use the [resource benchmark](../benchmarks/libtilefinch/README.md) to compare
+the [four SDK presets](libtilefinch/MODULES.md#choose-a-preset) on your host. It measures installed binary size,
+process and engine memory, startup and input-to-frame latency.
+
 ## Security limits
 
 Read these before you show a page you did not write.
@@ -210,6 +244,17 @@ The C API is experimental. It has a revision number,
 headers, the library and your application from the same revision, and
 check `TILEFINCH_COMPATIBLE` at startup.
 
+### Structure sizes
+
+Structures that the host fills in follow one size rule. A structure that
+may grow starts with `struct_size`. Set it to `sizeof` the structure from
+your headers, or fill it with the matching `*_init` function. The library
+accepts the current size or a size from an earlier release, and refuses
+any other size. `TilefinchViewConfig`, `TilefinchHostServices` and
+`TilefinchStorage` predate this rule and also accept a larger size. A
+record without `struct_size`, such as `TilefinchAppAsset`, has a fixed
+layout and never grows.
+
 ## License
 
 The engine and libtilefinch are source-available under the
@@ -232,6 +277,8 @@ to ship with a build.
   the example and write a first host.
 - [Event loop and frames](libtilefinch/EVENT_LOOP.md): create, step,
   present, resize and handle failures.
+- [Display transfer](libtilefinch/DISPLAY.md): changed regions, partial
+  reads and held frames for slow or partial-update displays.
 - [Navigation, history and page tools](libtilefinch/NAVIGATION.md).
 - [Input](libtilefinch/INPUT.md): pointer, touch, keys and text fields.
 - [Host services and storage](libtilefinch/HOST_SERVICES.md): contexts,

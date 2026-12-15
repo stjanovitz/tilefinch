@@ -928,6 +928,8 @@ static void navigation_remove_frame_snapshot(NavigationSession *session,
     if (!parent) {
         navigation_damage_frame_snapshot(session, snapshot);
         session->canvas_paint_damage_pending = false;
+        memset(session->painted_canvas_damage, 0,
+               sizeof(session->painted_canvas_damage));
         session->incremental_relayouts++;
         if (session->image_table_moved)
             session->image_table_moved(session->image_table_moved_opaque,

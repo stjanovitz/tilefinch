@@ -959,6 +959,9 @@ static ScriptRuntime *navigation_create_runtime(
     ScriptRuntime *runtime = script_runtime_create_configured(
         document, session->budget, js_memory_limit,
         session->js_timeout_ms, url, &options, result);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    tf_app_document(runtime);
+#endif
     if (runtime != NULL && canvas_images != NULL) {
         script_runtime_set_images(runtime, canvas_images);
     }
@@ -1433,7 +1436,8 @@ static bool draw_command_equal(const DrawCommand *left,
     /* Layout text may point directly into DOM storage. A mutation can retire
        the old node string before damage comparison, so content comparison
        would dereference stale Lexbor memory. Different storage is safely and
-       conservatively treated as damaged; pointer identity remains exact. */
+       conservatively treated as damaged. In-place edits are covered by
+       the mutation journal in navigation_measure_damage. */
     return left->type == right->type && left->x == right->x
         && left->y == right->y && left->width == right->width
         && left->height == right->height && left->color == right->color
@@ -1713,7 +1717,8 @@ static bool navigation_fixed_focus_context_equal(
 
 static void navigation_measure_damage(NavigationSession *session,
                                       const LayoutDocument *old_layout,
-                                      const LayoutDocument *new_layout)
+                                      const LayoutDocument *new_layout,
+                                      const ScriptMutationJournal *journal)
 {
     int left = 0, top = 0, right = 0, bottom = 0;
     if (old_layout->page_background != new_layout->page_background) {
@@ -1840,6 +1845,33 @@ static void navigation_measure_damage(NavigationSession *session,
             if (taller > from)
                 damage_add_rect(&left, &top, &right, &bottom, 0, from,
                                 width, taller - from);
+        }
+    }
+    /* CharacterData may overwrite the exact bytes borrowed by a retained
+       command. Cover the live spans with one conservative address interval,
+       never reading the old pointers or comparing every command to every
+       write. A journal without a complete set of identities can't narrow it. */
+    if (journal) {
+        uintptr_t lo = UINTPTR_MAX, hi = 0;
+        if (journal->overflowed || journal->retirement_unobserved) {
+            lo = 0;
+            hi = UINTPTR_MAX;
+        } else for (size_t i = 0; i < journal->count; i++) {
+            const ScriptMutationRecord *r = &journal->records[i];
+            if (r->kind != SCRIPT_MUTATION_TEXT) continue;
+            if (!r->node) { lo = 0; hi = UINTPTR_MAX; break; }
+            if (r->node->type != LXB_DOM_NODE_TYPE_TEXT) continue;
+            size_t len = 0;
+            const char *p = document_text_data(r->node, &len);
+            if (!p || !len) continue;
+            if ((uintptr_t)p < lo) lo = (uintptr_t)p;
+            if ((uintptr_t)(p + len) > hi) hi = (uintptr_t)(p + len);
+        }
+        if (lo < hi) for (size_t i = 0; i < new_layout->count; i++) {
+            const DrawCommand *cmd = &new_layout->commands[i];
+            if (cmd->type == DRAW_TEXT && (uintptr_t)cmd->text >= lo
+                && (uintptr_t)cmd->text < hi)
+                damage_add(&left, &top, &right, &bottom, cmd);
         }
     }
     session->relayout_damage_valid = right > left && bottom > top;

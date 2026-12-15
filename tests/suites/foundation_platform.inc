@@ -2730,6 +2730,7 @@ static int test_foundation(void)
     puts("test: mutation refresh reuses unchanged inline SVG rasters");
     CHECK(test_inline_svg_refresh_reuses_unchanged_rasters(&budget));
     puts("test: committed page shares the loading preview's SVG rasters");
+    CHECK(test_inline_svg_preview_abort(&budget));
     CHECK(test_inline_svg_preview_rasters_shared(&budget));
     CHECK(test_image_rebuild_near_budget_releases_unlent_images(&budget));
     CHECK(test_inline_svg_refresh_shares_style_memos(&budget));

@@ -972,6 +972,9 @@ static bool runtime_task_slice_available(const ScriptRuntime *runtime,
     /* This is a task boundary, after the preceding microtask checkpoint.
        A frontend refusal means defer, not an author exception or watchdog
        cancellation. Never interrupt an executing task to dispatch input. */
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn && !tf_turn_admit(TILEFINCH_PHASE_RUNTIME)) return false;
+#endif
     if (!tilefinch_platform_cooperate_at("page-task-boundary",
                                          budget - remaining,
                                          TILEFINCH_COOPERATE_PAGE_TASK))
@@ -984,6 +987,35 @@ static bool runtime_task_slice_available(const ScriptRuntime *runtime,
     uint64_t now = js_rt_monotonic_time_ns();
     return now < started_ns || (now - started_ns) / UINT64_C(1000) < limit;
 }
+
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+/* The cursor survives exhaustion even when a turn admits only one task.
+   An empty probe doesn't consume a turn. Always checkpoint before switching. */
+static bool runtime_app_task(ScriptRuntime *runtime, size_t *remaining,
+                             unsigned *deliveries, bool *ok)
+{
+    JSValue fn, args[2];
+    if (!*deliveries || !tf_bridge_take(runtime->app_bridge, &fn, args)) {
+        *deliveries = 0; /* No rescanning an empty bridge on every timer. */
+        return false;
+    }
+    --*deliveries;
+    --*remaining;
+    if (tf_turn) ++tf_turn->report->bridge_callbacks;
+    runtime->app_page_next = true;
+    *ok = runtime_call_captured(runtime, fn, "application message", 2, args, NULL);
+    /* Only a fatal stop fails the turn; an author exception is contained. */
+    if (!*ok && !runtime_job_exception_is_fatal(runtime)) {
+        runtime_record_author_job_exception(runtime);
+        *ok = true;
+    }
+    JS_FreeValue(runtime->context, fn);
+    JS_FreeValue(runtime->context, args[0]);
+    JS_FreeValue(runtime->context, args[1]);
+    if (*ok) *ok = js_rt_runtime_run_jobs(runtime);
+    return true;
+}
+#endif
 
 /* Low-priority author finalization tasks: never spend the promise-job quota
    on cleanup, and never run it inside a continued task. Each cleanup
@@ -1178,6 +1210,10 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
        classic script must remain the only author task until it completes. */
     if (!classic_continuation
         && runtime->host_state[SCRIPT_HOST_STATE_SCROLL_PENDING] != 0
+#ifdef TILEFINCH_LIBRARY
+        && (!tf_turn || (!js_rt_runtime_checkpoint_pending(runtime)
+                         && tf_turn_admit(TILEFINCH_PHASE_RUNTIME)))
+#endif
         && !runtime_call_captured(
                runtime, runtime->host_callbacks[SCRIPT_HOST_FLUSH_PAGE_SCROLL],
                "page scroll dispatch", 0, NULL, NULL)) {
@@ -1197,6 +1233,16 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         microtask_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
     }
     size_t remaining = callback_budget;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    unsigned deliveries = runtime->app_bridge ? 4 : 0;
+    while (deliveries && (!tf_turn || !runtime->app_page_next) && ok && !classic_continuation
+         && !js_rt_runtime_checkpoint_pending(runtime) && remaining
+         && runtime_task_slice_available(runtime, task_slice_started_ns,
+                                         remaining, callback_budget))
+        if (!runtime_app_task(runtime, &remaining, &deliveries, &ok)) break;
+    if (!tf_turn) deliveries = 0;
+    size_t page_start = remaining;
+#endif
     for (unsigned stage = 0; stage < 2u && ok && !classic_continuation
         && !js_rt_runtime_checkpoint_pending(runtime)
         && runtime->viewport_resize_phase != 0u && remaining != 0
@@ -1257,17 +1303,27 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
     }
     size_t callbacks = 0;
     bool image_task_ran = false;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (remaining < page_start) runtime->app_page_next = false;
+#endif
     while (ok && remaining != 0
            && runtime_task_slice_available(runtime, task_slice_started_ns,
                                            remaining, callback_budget)
            && (classic_continuation
                || !js_rt_runtime_checkpoint_pending(runtime))) {
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+        if (!classic_continuation && !runtime->app_page_next && deliveries &&
+            runtime_app_task(runtime, &remaining, &deliveries, &ok)) continue;
+#endif
         size_t network_tasks = 0;
         phase_started = js_rt_monotonic_time_ns();
         ok = runtime_pump_network(runtime, 1, 0, &network_tasks);
         network_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
         if (!ok) break;
         if (network_tasks != 0) {
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+            runtime->app_page_next = false;
+#endif
             remaining--;
             classic_continuation =
                 js_rt_dynamic_classic_continuation_pending(runtime);
@@ -1291,12 +1347,21 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
             if (!ok) break;
             if (dispatched) {
                 image_task_ran = true;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+                runtime->app_page_next = false;
+#endif
                 remaining--;
                 ok = js_rt_runtime_run_jobs(runtime);
                 continue;
             }
         }
-        if (classic_continuation || !runtime_timer_due(runtime)) break;
+        if (classic_continuation || !runtime_timer_due(runtime)) {
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+            if (!classic_continuation && runtime->app_page_next && deliveries &&
+                runtime_app_task(runtime, &remaining, &deliveries, &ok)) continue;
+#endif
+            break;
+        }
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         /* The head of the sorted wheel is the task this pump runs (a
            hidden page may skip visual timers; then this is approximate). */
@@ -1351,6 +1416,9 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
 #endif
         if (!ok) break;
         if (timer_callbacks == 0) break;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+        runtime->app_page_next = false;
+#endif
         callbacks += timer_callbacks;
         remaining -= timer_callbacks;
         phase_started = js_rt_monotonic_time_ns();
@@ -1377,6 +1445,9 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
                && runtime->cleanup_starved_advances < UINT8_MAX) {
         runtime->cleanup_starved_advances++;
     }
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn) tf_turn->report->callbacks += (unsigned)(callback_budget - remaining);
+#endif
     if (trace_steps) {
         if (cleanups != 0)
             fprintf(stderr, "runtime-cleanup tasks=%zu us=%llu pending=%d\n",

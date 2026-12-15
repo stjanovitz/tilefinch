@@ -274,6 +274,9 @@ void style_variable_cache_invalidate_node(
 {
     /* Focus classification temporarily edits a live attribute even inside a
        layout build. Exact selector answers must not cross either edit. */
+    if (sheet != NULL && sheet->relative_selector_cache_depth != 0)
+        memset(sheet->relative_selector_cache, 0,
+               sizeof(sheet->relative_selector_cache));
     if (sheet != NULL && sheet->resolve_scratch != NULL
         && sheet->resolve_scratch->ancestor_bloom_cache != NULL) {
         StyleAncestorBloomCache *cache = sheet->resolve_scratch->ancestor_bloom_cache;

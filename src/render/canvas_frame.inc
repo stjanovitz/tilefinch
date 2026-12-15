@@ -290,7 +290,9 @@ static bool canvas_fast_frame_candidate_impl(
     /* The frame still holds this page at this scroll position, so a canvas
        frame need only repaint the canvas and what is drawn over it. */
     bool frame_valid = cache != NULL && cache->last_frame_scroll_valid
-        && cache->last_frame_scroll_y == scroll_y;
+        && cache->last_frame_scroll_y == scroll_y
+        /* Only a frame decision reads it: overlay upkeep keeps the frame. */
+        && !(require_pending && cache->canvas_frame_outside_stale);
     if (cache == NULL || candidate == NULL
         /* No new canvas pixels, but a decoration painted after
            composition (a focus outline, a find highlight) moved: while
@@ -1053,6 +1055,11 @@ static void canvas_overlay_blit(TileCache *cache, uint16_t *frame,
     for (size_t i = 0; i < cache->canvas_overlay_region_count; i++) {
         const RenderCanvasOverlayRegion *region =
             &cache->canvas_overlay_regions[i];
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        damage_ink(cache, region->left, region->top,
+                   (int64_t) region->left + region->width,
+                   (int64_t) region->top + region->height);
+#endif
         int first_x = region->left < 0 ? -region->left : 0;
         int end_x = region->width;
         if (region->left + end_x > viewport_width)
@@ -1476,6 +1483,9 @@ bool tile_cache_canvas_materialize(TileCache *cache)
         .right = deferral.width,
         .bottom = deferral.height
     };
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_untracked_write(cache);
+#endif
     if (deferral.serial != image_canvas_native_serial()
         || deferral.epoch != canvas_defer_epoch() || cache->frame == NULL
         || !canvas_setup_render(&target, &command, &image, deferral.source,
@@ -1531,6 +1541,13 @@ RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(
     }
 
     uint64_t started = render_now_us();
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_compose_begin(cache, cache->frame, scroll_y, viewport_width,
+                         viewport_height, TF_COMPOSE_CANVAS, false);
+    damage_ink_command(cache, &candidate.command, candidate.clip_left,
+                       candidate.clip_top, candidate.clip_right,
+                       candidate.clip_bottom, scroll_y);
+#endif
     RasterTarget target = {
         .pixels = cache->frame,
         .stride = (size_t) viewport_width,
@@ -1602,6 +1619,11 @@ RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(
             }
             if (flags != 0) continue;
             cache->command_candidates++;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            damage_ink_command(cache, &cache->layout->commands[index],
+                               target.left, target.top, target.right,
+                               target.bottom, scroll_y);
+#endif
             rasterize_command(
                 cache, &target, &cache->layout->commands[index]);
         }
@@ -1631,6 +1653,9 @@ RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(
     }
     paint_scroll_indicator(cache, cache->frame, scroll_y,
                            viewport_width, viewport_height);
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_compose_end(cache, cache->frame, true, TF_COMPOSE_CANVAS);
+#endif
     cache->last_frame_scroll_y = scroll_y;
     cache->last_frame_viewport_width = viewport_width;
     cache->last_frame_viewport_height = viewport_height;

@@ -2363,7 +2363,12 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
         break;
     case LAYOUT_JOB_FLOW:
         layout_flow_profile_begin(job->context);
+        /* Descendants repeatedly ask about the same ancestor's :has().
+           The DOM and sheet-owned selector strings are stable for this
+           synchronous traversal, not across pumps or script turns. */
+        style_relative_selector_cache_begin((Stylesheet *) job->stylesheet);
         okay = layout_job_flow(job);
+        style_relative_selector_cache_end((Stylesheet *) job->stylesheet);
         layout_flow_profile_end(job->context);
         if (okay) {
             job->layout.performance.flow_us =

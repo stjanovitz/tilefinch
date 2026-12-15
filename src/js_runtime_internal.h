@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <stddef.h>
 #include "diagnostic_trace.h"
+#include "sdk_turn.h"
 #include "tilefinch_test_faults.h"
 
 #include "tilefinch/media_capture.h"
@@ -29,6 +30,11 @@ bool js_rt_audio_slot_test_snapshot(ScriptRuntime *runtime, unsigned counts[5]);
 #endif
 
 #include <quickjs.h>
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#include "app_bridge.h"
+void tf_app_console(JSContext *, int, JSValueConst *);
+bool tf_bridge_take(struct AppBridge *, JSValue *function, JSValue args[2]);
+#endif
 #include <lexbor/dom/interface.h>
 
 #if defined(CONFIG_PROPERTY_FAULT_TRACE)
@@ -941,7 +947,7 @@ typedef struct DomBridge {
     /* Set while the transition watcher snapshots an element: computed
        values resolve from the cascade as it stands rather than forcing the
        synchronous layout a class change would otherwise cost. */
-    bool computed_style_without_layout;
+    uint8_t transition_read;
     /* Connected mutations that can change document statistics (anything
        but attribute, inline-style and canvas-pixel changes); the runtime
        refreshes the document only when this advances. */
@@ -1084,6 +1090,7 @@ typedef struct DomBridge {
     int layout_region_end;
     ImageResources *images;
     ScriptSynchronousLayoutCallback synchronous_layout;
+    LayoutReuseCache *parser_styles;
     void *synchronous_layout_opaque;
     bool synchronous_layout_images_only;
     /* The load lifecycle's layout allowance (script_runtime_finish_loading):
@@ -1100,6 +1107,7 @@ typedef struct DomBridge {
     bool loading_count_valid;
     bool synchronous_layout_loading;
     bool synchronous_layout_geometry_only;
+    uint8_t parser_style_changes;
     bool expect_navigation_layout;
     /* script_runtime_set_sheet_settle_callback; a refusal stands until
        dom_version moves past `sheet_settle_refused_version`. */
@@ -1436,6 +1444,10 @@ typedef struct {
 } ScriptRunningSource;
 
 struct ScriptRuntime {
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    struct AppBridge *app_bridge;
+    bool app_page_next;
+#endif
     Budget *budget;
     PocDocument *document;
     /* A forced geometry read must not replace the browser's presentation

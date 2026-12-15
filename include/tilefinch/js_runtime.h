@@ -2651,6 +2651,12 @@ void script_runtime_pause_image_preloads(ScriptRuntime *runtime);
 bool script_runtime_has_shadow_roots(const ScriptRuntime *runtime);
 void script_runtime_set_stylesheet(ScriptRuntime *runtime,
                                    const Stylesheet *stylesheet);
+/* Temporary style answers for synchronous reads in one parser script.
+   Borrow before detaching the last layout. End before changing the
+   cascade or resuming the parser. Never consumes publication mutations. */
+LayoutReuseCache *script_runtime_parser_layout_reuse(
+    ScriptRuntime *runtime, const ViewportContext *viewport);
+void script_runtime_end_parser_layouts(ScriptRuntime *runtime);
 void script_runtime_set_synchronous_layout_callback(
     ScriptRuntime *runtime, ScriptSynchronousLayoutCallback callback,
     void *opaque);

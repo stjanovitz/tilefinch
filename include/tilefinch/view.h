@@ -14,9 +14,10 @@ extern "C" {
 #endif
 
 /* Experimental source API, not a stable binary interface. Except for
-   tilefinch_wake, call on one owner thread without reentry. Use explicit contexts or one
+   tilefinch_wake and documented worker ticket operations, call on one owner
+   thread without reentry. Use explicit contexts or one
    standalone view, not both. Replay is process-exclusive. */
-#define TILEFINCH_EMBED_API_VERSION 14
+#define TILEFINCH_EMBED_API_VERSION 15
 #define TILEFINCH_HOST_CONTEXT_LIMIT 2u
 unsigned tilefinch_api_version(void);
 bool tilefinch_check_api(unsigned version, unsigned required_features,
@@ -31,7 +32,14 @@ enum {
     TILEFINCH_FEATURE_WINDOW_ACTIONS = 512,
     TILEFINCH_FEATURE_LOCAL_PAYLOADS = 1024,
     TILEFINCH_FEATURE_EXTENDED_CANVAS = 2048,
-    TILEFINCH_FEATURE_LARGE_IMAGE_PRELOADS = 4096
+    TILEFINCH_FEATURE_LARGE_IMAGE_PRELOADS = 4096,
+    TILEFINCH_FEATURE_BRIDGE = 8192,
+    TILEFINCH_FEATURE_STREAMS = 16384,
+    TILEFINCH_FEATURE_APPLICATION = 32768,
+    TILEFINCH_FEATURE_SCHEDULING = 65536,
+    TILEFINCH_FEATURE_APP_LIFECYCLE = 131072,
+    TILEFINCH_FEATURE_DISPLAY = 262144,
+    TILEFINCH_FEATURE_WEBP = 524288
 };
 /* Compiled modules, not a guarantee of hardware or host permissions. */
 unsigned tilefinch_features(void);
@@ -45,10 +53,16 @@ typedef struct TilefinchContext TilefinchContext;
 TilefinchContext *tilefinch_context_create(size_t memory_bytes,
                                            const TilefinchHostServices *host);
 bool tilefinch_context_destroy(TilefinchContext *context);
+/* Optional, before first use. Like realloc, except that size zero always
+   frees. Return max_align_t-aligned blocks and preserve the old block on
+   refusal. Applies to context ledger allocations, not independent worker
+   pools, host control blocks or allocations reserved as external bytes. */
+bool tilefinch_context_set_allocator(TilefinchContext *context, void *arena,
+    void *(*resize)(void *arena, void *block, size_t bytes));
 /* Capture on the owner thread. A worker may copy and signal this value
    without retaining the context. No effect after destruction. Never
    signal from inside a host callback. Stop workers before unloading the
-   library. This is the only SDK call allowed on a worker thread. */
+   library. */
 typedef struct { uint64_t id; } TilefinchWaker;
 TilefinchWaker tilefinch_context_waker(const TilefinchContext *context);
 bool tilefinch_wake(TilefinchWaker waker);
@@ -241,7 +255,8 @@ enum {
     TILEFINCH_CHANGE_ERROR = 64, TILEFINCH_CHANGE_SCROLL = 128,
     TILEFINCH_CHANGE_DOCUMENT = 256, TILEFINCH_CHANGE_REQUEST = 512,
     TILEFINCH_CHANGE_TABS = 1024, TILEFINCH_CHANGE_DOWNLOAD = 2048,
-    TILEFINCH_CHANGE_CAPTIONS = 4096
+    TILEFINCH_CHANGE_CAPTIONS = 4096,
+    TILEFINCH_CHANGE_BRIDGE = 8192 /* poll, and re-check tilefinch_bridge_document */
 };
 typedef enum {
     TILEFINCH_CURSOR_AUTO, TILEFINCH_CURSOR_POINTER, TILEFINCH_CURSOR_TEXT,

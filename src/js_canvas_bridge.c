@@ -786,11 +786,22 @@ JSValue js_canvas_commit_surface(JSContext *context,
         length = required;
     }
     ImageCanvasCommitResult committed = IMAGE_CANVAS_COMMIT_REFUSED;
-    if (valid) {
+    for (unsigned attempt = 0; valid && attempt < 2; ++attempt) {
         committed = images_commit_canvas_surface_bounded(
             bridge->images, bridge->budget, commit_node,
             bytes, length, width, height, left, top, right, bottom,
             &bridge->canvas_2d);
+        if (committed != IMAGE_CANVAS_COMMIT_REFUSED || attempt || !bridge->images) break;
+        /* A detached 2D canvas retains its own bitmap, not a right to a
+           scarce presentation slot. Only scan on refusal. Reconnection
+           republishes the bitmap; WebGL owns its actual drawing buffer. */
+        bool reclaimed = false;
+        for (size_t i = bridge->images->count; i-- > 0;) {
+            const ImageResource *item = &bridge->images->items[i];
+            if (item->canvas_2d_snapshot && item->node && !bridge_node_is_connected(item->node))
+                reclaimed |= images_release_canvas(bridge->images, bridge->budget, item->node);
+        }
+        if (!reclaimed) break;
     }
     JS_FreeValue(context, buffer);
     if (committed == IMAGE_CANVAS_COMMIT_REFUSED) return JS_FALSE;

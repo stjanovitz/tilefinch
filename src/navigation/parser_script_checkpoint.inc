@@ -701,6 +701,7 @@ navigation_stream_prepare_parser_script_allowance(
 static void navigation_stream_finish_parser_script_allowance(
     ScriptRuntime *runtime)
 {
+    script_runtime_end_parser_layouts(runtime);
     script_runtime_clear_execution_limit(runtime);
 }
 

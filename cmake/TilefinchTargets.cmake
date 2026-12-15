@@ -797,10 +797,10 @@ if(PSP)
             set(TILEFINCH_PSP_TEXT_LIMIT 6200000)
         else()
             # Allow a public rebuild without private profile data. The
-            # startup module measured 5,626,304 bytes with a marked pthread
-            # replacement. Approved 4 KiB above 5,623,072 on 2026-12-13;
+            # startup module measured 5,630,616 bytes with a marked pthread
+            # replacement. Approved 4 KiB above 5,627,168 on 2026-12-15;
             # page-memory, cache, download and validation limits unchanged.
-            set(TILEFINCH_PSP_TEXT_LIMIT 5627168)
+            set(TILEFINCH_PSP_TEXT_LIMIT 5631264)
         endif()
         # Recorded before any override below, for
         # scripts/check-quickjs-pgo-size.sh.

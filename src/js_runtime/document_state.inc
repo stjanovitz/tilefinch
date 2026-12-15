@@ -1030,15 +1030,26 @@ static size_t js_rt_gc_pacing(void *opaque, size_t live, size_t limit,
         return proposed;
     }
     runtime->gc_task_starved++;
-    /* A realm that can still grow collects next one growth step past its
-       current limit: the step is granted on demand (the check above), and
-       a collection then comes before the step after it, so garbage never
-       buys more than one step of limit and a refused step is not preceded
-       by a pointless collection. (A threshold at the limit itself fired at
-       every object allocation once live data sat a few bytes below it.) */
-    if (growable)
+    /* Normally collect one step past the current limit. On large heaps
+       scanning the entire graph every fixed increment becomes quadratic.
+       Only space ineffective scans by a sixteenth of live when that spans
+       more than four increments and twice that much room remains above
+       the reserve. Growth itself is still granted one step at a time.
+       The small-heap and near-refusal paths are unchanged. */
+    if (growable) {
+        size_t step = js_rt_gc_amortized_step(live);
+        if (step > 4u * SCRIPT_HEAP_GROWTH_STEP && step <= available / 2u) {
+            /* A sustained burst of live allocations can otherwise scan the
+               growing graph many times inside one author callback. Back off
+               only after repeated misses, and keep a second interval free. */
+            if (runtime->gc_task_starved >= 2 && step <= available / 4u)
+                step *= 2u;
+            if (step > SIZE_MAX - live) return SIZE_MAX;
+            return live + step;
+        }
         return limit > SIZE_MAX - SCRIPT_HEAP_GROWTH_STEP
             ? SIZE_MAX : limit + SCRIPT_HEAP_GROWTH_STEP;
+    }
     /* JS_SetGCThreshold semantics: a threshold at the limit collects only
        when an object allocation would otherwise not fit. */
     if (runtime->gc_task_starved <= SCRIPT_GC_STARVED_STAGE) return proposed;

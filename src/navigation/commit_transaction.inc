@@ -1317,6 +1317,7 @@ typedef struct {
     int relayout_damage_right;
     int relayout_damage_bottom;
     bool canvas_paint_damage_pending;
+    int painted_canvas_damage[4];
 } NavigationCommitSnapshot;
 
 static void commit_snapshot_capture(const NavigationSession *session,
@@ -1335,6 +1336,8 @@ static void commit_snapshot_capture(const NavigationSession *session,
         .relayout_damage_bottom = session->relayout_damage_bottom,
         .canvas_paint_damage_pending = session->canvas_paint_damage_pending
     };
+    memcpy(snapshot->painted_canvas_damage, session->painted_canvas_damage,
+           sizeof(snapshot->painted_canvas_damage));
 }
 
 static void commit_snapshot_restore(NavigationSession *session,
@@ -1352,6 +1355,8 @@ static void commit_snapshot_restore(NavigationSession *session,
     session->relayout_damage_bottom = snapshot->relayout_damage_bottom;
     session->canvas_paint_damage_pending =
         snapshot->canvas_paint_damage_pending;
+    memcpy(session->painted_canvas_damage, snapshot->painted_canvas_damage,
+           sizeof(session->painted_canvas_damage));
 }
 
 /* The transaction state navigation_commit_document carries across its
@@ -1416,6 +1421,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
              "%s", session->pending_response_referrer_policy);
     session->pending_response_referrer_policy[0] = '\0';
     session->canvas_paint_damage_pending = false;
+    memset(session->painted_canvas_damage, 0,
+           sizeof(session->painted_canvas_damage));
     memset(&session->page, 0, sizeof(session->page));
     session->page.history_document_id = txn->generation;
     /* Available already to frame messages during construction. Uncommitted
@@ -1864,6 +1871,10 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
                 txn->fonts,
                 &session->page.script_result);
             navigation_bind_node_retirement(session);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+            if (session->pending_bridge &&
+                !tf_bridge_attach(session->page.runtime, session->pending_bridge)) return false;
+#endif
         }
         if (session->page.runtime == NULL) {
             if (session->budget->failure_count == runtime_failure_count) {
@@ -3040,6 +3051,9 @@ static bool navigation_commit_document(
     if (!commit_final_style(session, &txn)) goto fail;
     if (!commit_fonts(session, &txn)) goto fail;
     if (!commit_images(session, &txn)) goto fail;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (session->pending_bridge && !tf_bridge_get(session->page.runtime)) goto fail;
+#endif
     switch (commit_layout(session, &txn)) {
     case NAVIGATION_COMMIT_LAYOUT_FAILED:
         goto fail;

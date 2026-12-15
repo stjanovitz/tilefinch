@@ -178,6 +178,12 @@ static bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
         SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL, stream->fetch_domain,
         NULL, &stream->canvas_images, stream->fonts,
         &stream->script_result);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    /* Only the runner's explicit entry navigation carries this grant.
+       Parser-blocking scripts run before the final commit transaction. */
+    if (session->pending_bridge && session->pending_bridge->managed &&
+        !tf_bridge_attach(stream->runtime, session->pending_bridge)) return false;
+#endif
     if (stream->runtime != NULL) {
         if (stream->response_headers_elapsed_us != 0) {
             const FetchTransportTiming *hop =

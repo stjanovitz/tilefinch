@@ -2079,8 +2079,8 @@ typedef struct {
 /* Selector-list arguments of :is(), :where(), :not() and the nth
    "of S" filters, prepared once per sheet build: each option's span, the
    offset of its rightmost compound and the fast key that compound needs.
-   Keyed by the argument's address in the sheet's selector storage, which
-   does not move until the sheet is destroyed or rebuilt. */
+   Shared by identical argument text. Only the sheet's selector arena
+   supplies retained keys, valid for the current build generation. */
 #define STYLE_FUNCTIONAL_ARGUMENT_CAPACITY 64u
 #define STYLE_FUNCTIONAL_OPTION_CAPACITY 256u
 typedef struct {

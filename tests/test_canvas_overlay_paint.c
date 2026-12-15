@@ -332,7 +332,8 @@ static bool run_variant(PageVariant kind)
 
     static const struct {
         const char *name;
-        int kind; /* 0 focus down, 1 focus up, 2 text, 3 script */
+        int kind; /* 0 focus down, 1 focus up, 2 text, 3 script,
+                     4 script that also draws the canvas (a game frame) */
         const char *text;
     } steps[] = {
         /* Another menu screen: a panel of a different height. */
@@ -350,6 +351,12 @@ static bool run_variant(PageVariant kind)
         {"text-1", 2, "Clear three arenas before your last redeploy."},
         {"text-2", 2, "Score x1.80 | Deploy at half armor."},
         {"text-3", 2, "Ready"},
+        /* The HUD text and the canvas change in one turn: the canvas frame
+           draws the canvas; the overlay patch stays within the text. */
+        {"text-and-canvas", 4, "{const k=document.getElementById('c');"
+         "if(k){const x=k.getContext('2d');x.fillStyle='#e04';"
+         "x.fillRect(0,0,320,181)}}document.getElementById('message')"
+         ".textContent='Wave 4';globalThis.pocSummary='ok'"},
     };
     size_t tile_jobs = 0;
     for (size_t at = 0; at < sizeof(steps) / sizeof(steps[0]); at++) {
@@ -364,7 +371,7 @@ static bool run_variant(PageVariant kind)
             .jobs_before = cache->frame_jobs_scheduled
         };
         uint64_t update_started = tilefinch_platform_monotonic_time_us();
-        if (steps[at].kind == 3) {
+        if (steps[at].kind >= 3) {
             CHECK(run_page_script(engine, steps[at].text));
         } else if (steps[at].kind == 2) {
             CHECK(set_message(engine, steps[at].text));
@@ -593,6 +600,108 @@ static bool full_viewport_canvas_relayout(bool covering)
     return true;
 }
 
+/* A canvas drawn in the turn that sets a neighbour's background shorthand
+   keeps its pixels in the frame. The shorthand can name an image, so the
+   change rebuilds the image table, which script publishes a canvas into
+   only when it draws. */
+static bool canvas_survives_image_rebuild(void)
+{
+    BrowserEngine *engine = make_engine();
+    CHECK(engine != NULL);
+    static const char html[] = "<!doctype html><html><head>"
+        "<meta name=viewport content=\"width=480\"></head>"
+        "<body style=\"margin:0;background:#fff\"><div id=b style=\""
+        "position:absolute;left:20px;top:20px;width:100px;height:60px;"
+        "background:#f00\"></div><canvas id=c width=200 height=120 style=\""
+        "position:absolute;left:260px;top:140px\"></canvas><script>"
+        "const g=document.getElementById('c').getContext('2d');"
+        "function draw(){g.fillStyle='#00f';g.fillRect(0,0,200,120)}draw();"
+        "</script></body></html>";
+    CHECK(browser_engine_commit_html(
+        engine, "https://game.test/index.html", html, sizeof(html) - 1u,
+        true));
+    while (!browser_engine_baseline_fonts_ready(engine))
+        CHECK(browser_engine_pump_baseline_fonts(engine));
+    for (int frame = 0; frame < 3; frame++)
+        CHECK(advance_and_render(engine));
+    TileCache *cache = render_cache(engine);
+    CHECK(cache->frame[200 * FRAME_W + 360] == 0x001f);
+    /* The canvas is the page's only image; the image count limit spends
+       attempted. A carried canvas counts as its draw counted it. */
+    const ExternalImageStats *stats =
+        &browser_engine_navigation(engine)->page.images.stats;
+    CHECK(stats->discovered == 1u && stats->attempted == 1u
+          && stats->loaded == 1u && stats->decoded_bytes == 200u * 120u * 4u);
+    CHECK(run_page_script(engine, "document.getElementById('b').style"
+                                  ".background='#0f0';draw();"
+                                  "globalThis.pocSummary='ok'"));
+    CHECK(advance_and_render(engine));
+    CHECK(cache->frame[50 * FRAME_W + 70] == 0x07e0);
+    CHECK(cache->frame[200 * FRAME_W + 360] == 0x001f);
+    CHECK(stats->discovered == 1u && stats->attempted == 1u
+          && stats->loaded == 1u && stats->decoded_bytes == 200u * 120u * 4u);
+    browser_engine_destroy(engine);
+    return true;
+}
+
+/* One allocation failure at the n-th budget allocation after a neighbour's
+   background change (which rebuilds the image table, carrying the canvas).
+   Whatever fails, the page may lose the canvas or retire, but the engine
+   must shut down owning nothing. *fired is false once n passes the last
+   allocation of that change. */
+static bool canvas_image_rebuild_fault_at(size_t n, bool *fired, bool *kept)
+{
+    BrowserEngine *engine = make_engine();
+    CHECK(engine != NULL);
+    static const char html[] = "<!doctype html><html><head>"
+        "<meta name=viewport content=\"width=480\"></head>"
+        "<body style=\"margin:0;background:#fff\"><div id=b style=\""
+        "position:absolute;left:20px;top:20px;width:100px;height:60px;"
+        "background:#f00\"></div><canvas id=c width=200 height=120 style=\""
+        "position:absolute;left:260px;top:140px\"></canvas><script>"
+        "const g=document.getElementById('c').getContext('2d');"
+        "g.fillStyle='#00f';g.fillRect(0,0,200,120)</script></body></html>";
+    CHECK(browser_engine_commit_html(
+        engine, "https://game.test/index.html", html, sizeof(html) - 1u,
+        true));
+    while (!browser_engine_baseline_fonts_ready(engine))
+        CHECK(browser_engine_pump_baseline_fonts(engine));
+    for (int frame = 0; frame < 3; frame++)
+        CHECK(advance_and_render(engine));
+    TileCache *cache = render_cache(engine);
+    CHECK(cache->frame[200 * FRAME_W + 360] == 0x001f);
+    Budget *budget = browser_engine_budget(engine);
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    ScriptResult result;
+    CHECK(script_runtime_evaluate_diagnostic(
+        navigation->page.runtime, "b.style.background='#0f0'", "<step>",
+        &result));
+    size_t injected = budget->injected_failure_count;
+    budget_inject_failure_after(budget, n);
+    bool changed = false;
+    (void) browser_engine_advance_runtime(engine, 0, 8, &changed);
+    budget_clear_failure_injection(budget);
+    *fired = budget->injected_failure_count != injected;
+    *kept = navigation->page.loaded && advance_and_render(engine)
+        && cache->frame[200 * FRAME_W + 360] == 0x001f;
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return true;
+}
+
+static bool canvas_image_rebuild_fault(void)
+{
+    size_t lost = 0, n = 0;
+    for (bool fired = true; fired; n++) {
+        bool kept = false;
+        CHECK(n < 4096u && canvas_image_rebuild_fault_at(n, &fired, &kept));
+        if (fired && !kept) lost++;
+    }
+    /* Most points fail before the rebuild and retire the page. */
+    CHECK(n > 2u && lost != 0);
+    return true;
+}
+
 /* Fill spans in page tiles: a page of rounded, translucent and opaque
    fills (and the paint fixture) rasterized with spans and pixel by pixel
    must give identical frames, scrolled through the whole page. */
@@ -772,6 +881,8 @@ int main(int argc, char **argv)
     if (!timing_mode && !plain_page_in_place_repaint()) return 1;
     if (!timing_mode && (!full_viewport_canvas_relayout(true)
                          || !full_viewport_canvas_relayout(false))) return 1;
+    if (!timing_mode && !canvas_survives_image_rebuild()) return 1;
+    if (!timing_mode && !canvas_image_rebuild_fault()) return 1;
     puts("canvas-overlay-paint-tests: ok");
     return 0;
 }

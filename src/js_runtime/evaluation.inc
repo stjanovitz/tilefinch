@@ -1383,6 +1383,15 @@ static int interrupt_handler(JSRuntime *runtime, void *opaque)
 static int interrupt_handler_service(JSRuntime *runtime, Watchdog *watchdog,
                                      uint64_t now_ns, uint64_t now)
 {
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    ScriptRuntime *owner = (ScriptRuntime *) (void *)
+        ((char *) watchdog - offsetof(ScriptRuntime, watchdog));
+    if (owner->app_bridge &&
+        tf_app_watchdog_expired(tf_bridge_runner(owner->app_bridge), watchdog->started_ms, now)) {
+        watchdog->interrupted = true;
+        return 1;
+    }
+#endif
 #if !defined(CONFIG_EXECUTION_PROFILE)
     (void) runtime;
 #endif
@@ -1787,6 +1796,11 @@ bool js_rt_record_script_exception(JSContext *context, const char *name,
         memcpy(result->error, out_of_memory, sizeof(out_of_memory));
     bool host_failure = strncmp(result->error, out_of_memory,
                                 sizeof(out_of_memory) - 1) == 0;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    /* Host refusals do not fire Window.error. Keep this terminal outcome
+       even if a later script replaces the public navigation diagnostic. */
+    if (host_failure && bridge) tf_app_script_oom(bridge->host);
+#endif
     bool reported = !host_failure
         && js_rt_report_script_error(context, exception, name, source_kind);
     JS_FreeValue(context, exception);

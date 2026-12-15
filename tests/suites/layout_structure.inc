@@ -2968,6 +2968,41 @@ static int test_level_four_selector_matching(Budget *budget)
     return 0;
 }
 
+static int test_relative_walk_scope(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><body><main><p id=first>A</p><p>B</p><p>C</p>"
+        "<p>D</p><p>E</p><p>F</p><p>G</p><p>H</p><i id=last></i></main>";
+    static const char css[] = "main:has(.flag) p{display:none}";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, budget, page, sizeof(page) - 1, 39)
+          && stylesheet_build(&sheet, budget, &document, 480)
+          && stylesheet_add_css(&sheet, css, sizeof(css) - 1));
+    lxb_dom_node_t *tree = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *first = find_id(tree, "first");
+    lxb_dom_node_t *last = find_id(tree, "last");
+    CHECK(first && last);
+    for (unsigned pass = 0; pass < 3; pass++) {
+        const char *value = pass == 1 ? "flag" : "gone";
+        CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(last),
+                  (const lxb_char_t *) "class", 5,
+                  (const lxb_char_t *) value, 4) != NULL);
+        uint64_t before = sheet.selector_relative_walks;
+        CHECK(layout_build(&layout, budget, &document, &sheet, NULL, NULL, 480));
+        CHECK((layout_box_for_node(&layout, first) != NULL)
+              == (pass != 1));
+        CHECK(sheet.relative_selector_cache_depth == 0
+              && sheet.selector_relative_walks - before <= 2);
+        layout_destroy(&layout);
+    }
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
 static int test_selector_walk_bounds(Budget *budget)
 {
     char page[4096];

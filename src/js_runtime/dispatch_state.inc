@@ -889,6 +889,46 @@ static bool geometry_environment_current(const ScriptRuntime *runtime,
         && layout->viewport.scale_denominator == viewport->scale_denominator;
 }
 
+void script_runtime_end_parser_layouts(ScriptRuntime *runtime)
+{
+    if (runtime == NULL || runtime->bridge.parser_styles == NULL) return;
+    layout_reuse_cache_destroy(runtime->bridge.parser_styles);
+    runtime->bridge.parser_styles = NULL;
+}
+
+LayoutReuseCache *script_runtime_parser_layout_reuse(
+    ScriptRuntime *runtime, const ViewportContext *viewport)
+{
+    if (runtime == NULL || viewport == NULL) return NULL;
+    DomBridge *bridge = &runtime->bridge;
+    /* A second set of styles is optional; leave a full small-device page
+       free for the authoritative layout and ongoing script allocations. */
+    if (budget_remaining(runtime->budget) <= 32u * 1024u * 1024u
+        || !runtime->execution_deadline_cap_ms || bridge->shadow_root_count
+        || bridge->document == NULL || bridge->stylesheet == NULL
+        || bridge->layout == NULL) {
+        script_runtime_end_parser_layouts(runtime);
+        return NULL;
+    }
+    /* Do not carry answers across unobserved writes (including host-side
+       changes), even if all the writes we did see were scoped. */
+    if (bridge->parser_styles != NULL
+        && (!geometry_environment_current(runtime, viewport, bridge->layout)
+            || bridge->document->content_generation
+                - runtime->geometry_content_generation
+                    != bridge->parser_style_changes))
+        script_runtime_end_parser_layouts(runtime);
+    if (bridge->parser_styles == NULL) {
+        bridge->parser_styles = layout_reuse_cache_create(runtime->budget);
+        /* The parser's element census can lag behind its current tree.
+           Size for the observed walk, not a second scan of the DOM. */
+        layout_reuse_cache_expect_elements(bridge->parser_styles,
+            (size_t) bridge->layout->performance.style_cache_misses);
+    }
+    bridge->parser_style_changes = 0;
+    return bridge->parser_styles;
+}
+
 static bool geometry_layout_current(const ScriptRuntime *runtime,
                                      const ViewportContext *viewport)
 {

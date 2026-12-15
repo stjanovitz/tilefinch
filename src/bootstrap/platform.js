@@ -1491,6 +1491,24 @@
     },
   }));
   __tilefinchRealmGlobal.URL = TilefinchURL;
+  /* Repeated reads of the same link (e.g. comparing it with a list of
+     sheets) need only its serialization. Keep one bounded string tuple,
+     never a node or mutable URL. Read the live base before every lookup. */
+  {
+    let lastValue, lastBase, lastHref;
+    domShared.resolveLink = (value, base) => {
+      if (lastHref !== undefined && lastValue === value && lastBase === base)
+        return lastHref;
+      const href = new TilefinchURL(value, base)._href;
+      if (typeof value === "string" && typeof base === "string" &&
+          value.length <= 1024 && base.length <= 1024 && href.length <= 1024) {
+        lastValue = value;
+        lastBase = base;
+        lastHref = href;
+      }
+      return href;
+    };
+  }
   domShared.reflectSourceURL = (element, value) => {
     /* SVG and generic elements don't have HTML's URL-reflecting src. */
     if (element.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
@@ -9022,12 +9040,15 @@
   const performanceMeasureToken = {};
   class PerformanceMark extends PerformanceEntry {
     constructor(name, options = {}) {
+      name = String(name);
+      if (Object.hasOwn(performanceTimingState, name))
+        throw new DOMException("Reserved timing name", "SyntaxError");
       options = Object(options);
       const start = options.startTime === undefined
         ? __tilefinchPerformanceNow(4) : Number(options.startTime);
       if (!Number.isFinite(start) || start < 0)
         throw new TypeError("startTime must be a finite nonnegative number");
-      super(String(name), "mark", start, 0);
+      super(name, "mark", start, 0);
       requirePerformanceEntryState(this).detail = cloneWorkerValue(
         options.detail === undefined ? null : options.detail,
         ownerWorkerCloneIntrinsics,
@@ -9414,6 +9435,15 @@
     },
     performanceMarkTime = (name) => {
       name = String(name);
+      /* Window User Timing also accepts legacy navigation timestamps.
+         These are absolute, unlike a user mark's relative startTime. */
+      if (name === "navigationStart") return 0;
+      if (Object.hasOwn(performanceTimingState, name)) {
+        const time = performanceTimingState[name];
+        if (!time)
+          throw new DOMException("Timing not available", "InvalidAccessError");
+        return time - performanceTimingState.navigationStart;
+      }
       const marks = performanceBuffers.mark;
       for (let at = marks.length - 1; at >= 0; at--)
         if (marks[at].name === name) return marks[at].startTime;

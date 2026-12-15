@@ -289,6 +289,9 @@ bool tilefinch_view_compose_resident(TilefinchView *v, size_t *missing, Tilefinc
 {
     if (out) *out = (TilefinchFrame){0};
     if (missing) *missing = 0;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (active(v) && browser_engine_frame_held(v->engine)) return false;
+#endif
     return active(v) && !draft_waiting(v) && !browser_engine_navigation_pending(v->engine)
         && browser_engine_render_placeholder_frame(v->engine, missing)
         && paint_result(v, BROWSER_RENDER_JOB_COMPLETE, out) == TILEFINCH_PAINT_READY;

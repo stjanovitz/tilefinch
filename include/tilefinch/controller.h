@@ -121,6 +121,9 @@ bool controller_configure_viewport(BrowserController *controller,
                                    int viewport_height, int focus_margin);
 bool controller_focus_next(BrowserController *controller);
 bool controller_focus_previous(BrowserController *controller);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+bool controller_focus_dial(BrowserController *controller, bool forward, bool groups);
+#endif
 /* Moves through the retained, rendered focus map. Directional geometry is
    preferred; sequential focus order is the deterministic edge fallback. */
 bool controller_focus_direction(BrowserController *controller,

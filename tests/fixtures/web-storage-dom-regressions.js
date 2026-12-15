@@ -390,6 +390,22 @@ const cases = {
         expectThrow(() => s.get(),'TypeError');
     });
   },
+  linkAddressUsesLiveInputsAndTheBrowserParser() {
+    const a = item('<link href="site.css">'), base = document.createElement('base'),
+      original = Object.getOwnPropertyDescriptor(URL.prototype, 'href');
+    base.href = 'https://example.invalid/a/'; document.head.append(base);
+    try {
+      Object.defineProperty(URL.prototype, 'href', { get() { return 'not the browser parser'; } });
+      for (let i = 0; i < 16; i++)
+        if (a.href !== 'https://example.invalid/a/site.css') return false;
+      a.href = 'page.css';
+      if (a.href !== 'https://example.invalid/a/page.css') return false;
+      base.href = 'https://example.invalid/b/';
+      if (a.href !== 'https://example.invalid/b/page.css') return false;
+      a.removeAttribute('href');
+      return a.href === '';
+    } finally { Object.defineProperty(URL.prototype, 'href', original); base.remove(); }
+  },
   liveBaseAlsoChangesLinkProperties() {
     const a = item('<a href="page">link</a>'), base = document.createElement('base');
     base.href = 'https://example.invalid/first/'; document.head.append(base);

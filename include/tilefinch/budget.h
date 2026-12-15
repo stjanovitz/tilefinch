@@ -92,6 +92,10 @@ typedef struct {
     bool reclaim_between_builds;
     size_t reclaim_calls;
     size_t reclaimed_bytes;
+#ifdef TILEFINCH_LIBRARY
+    void *arena;
+    void *(*resize)(void *, void *, size_t);
+#endif
 #if defined(TILEFINCH_OWNER_CHECKS)
     /* The first thread to mutate the ledger owns it. */
 #if defined(__PSP__)

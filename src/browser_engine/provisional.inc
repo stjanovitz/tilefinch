@@ -571,12 +571,24 @@ static bool browser_engine_paint_progressive_preview(
         return browser_engine_capture_provisional_viewport(
             engine, candidate, layout, width, height);
     }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) {
+        /* The host holds the frame: leave it and repaint after the release. */
+        engine->held_repaint = true;
+        if (layout != NULL) return false;
+        browser_engine_abort_candidate_shell(engine);
+        return true;
+    }
+#endif
     if (layout == NULL) {
         /* A failed cold-start candidate has no incumbent frame to restore.
            Clear its already-presented preview immediately; the frontend can
            then overlay the navigation error without retaining dead content. */
         if (engine->framebuffer != NULL
             && engine->framebuffer_pixels >= pixels) {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            tf_damage_reset(&engine->damage);
+#endif
             for (size_t i = 0; i < pixels; i++)
                 engine->framebuffer[i] = UINT16_C(0xffff);
             (void) tilefinch_platform_present_rgb565(
@@ -597,6 +609,9 @@ static bool browser_engine_paint_progressive_preview(
             && tile_cache_set_frame(
                 &engine->candidate_render, engine->framebuffer,
                 engine->framebuffer_pixels)
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            && browser_engine_display_bind(engine, &engine->candidate_render)
+#endif
             && tile_cache_render_frame(
                 &engine->candidate_render, 0, (int) width, (int) height,
                 NULL);
@@ -644,6 +659,9 @@ static bool browser_engine_paint_progressive_preview(
             && tile_cache_set_frame(
                    &preview, engine->framebuffer,
                    engine->framebuffer_pixels)
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            && browser_engine_display_bind(engine, &preview)
+#endif
             && tile_cache_render_frame(
                    &preview, 0, (int) width, (int) height, NULL);
         if (painted) {

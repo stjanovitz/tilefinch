@@ -448,6 +448,10 @@ typedef struct {
     /* Per frame, from the engine: nothing (find highlight, authored focus
        outline) will be painted into the frame after the canvas pass. */
     bool canvas_defer_allowed;
+    /* Per frame, from the engine: something painted into the frame after
+       composition (focus outline, find highlights) changed since the last
+       frame, so a canvas frame cannot keep the last frame. */
+    bool canvas_frame_outside_stale;
     /* The frame's canvas rectangle was not rasterized for this frame. */
     bool canvas_deferred;
     RenderCanvasDeferral canvas_deferral;
@@ -554,6 +558,11 @@ typedef struct {
     const LayoutDocument *overflow_scroll_layout;
     uint32_t overflow_scroll_generation;
     bool overflow_scroll_active;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    struct TfFrameDamage *damage; /* Tracker of the frame this cache paints, or NULL. */
+    uint32_t damage_owner;        /* Identity of this cache for the tracker. */
+    uint32_t damage_fixed_epoch;  /* Changes with the cached fixed layer. */
+#endif
 } TileCache;
 
 bool tile_cache_init(TileCache *cache, Budget *budget,
@@ -689,6 +698,10 @@ bool tile_cache_sync_layout_paint(TileCache *cache, int left, int top,
    those accelerators while invalidating tiles that retain the old pixels. */
 bool tile_cache_sync_canvas_paint(TileCache *cache, int left, int top,
                                   int right, int bottom);
+/* The same for canvases painted in a turn that also relaid out: the frame
+   choice (canvas frame or tiles) stays the one the layout replacement made. */
+bool tile_cache_sync_canvas_pixels(TileCache *cache, int left, int top,
+                                   int right, int bottom);
 /* Decoded document images also replace placeholders in retained overlays. */
 bool tile_cache_sync_document_image_paint(TileCache *cache, int left, int top,
                                           int right, int bottom);

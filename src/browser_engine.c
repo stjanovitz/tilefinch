@@ -1,5 +1,6 @@
 #include "tilefinch/browser_engine.h"
 #include "tilefinch/browser_turn.h"
+#include "sdk_turn.h"
 #include "navigation_resource_work.h"
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/media_failure_message.h"
@@ -13,8 +14,14 @@
 #include "tilefinch/site_adapter.h"
 #include "site_provider.h"
 #include "tilefinch/site_identity.h"
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#include "app_bridge.h"
+#endif
 #include "tilefinch/ui_language.h"
 #include "tilefinch/url.h"
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "frame_damage.h"
+#endif
 
 #include <limits.h>
 #include <stdio.h>
@@ -206,6 +213,12 @@ struct BrowserEngine {
     TilefinchDiagnostics diagnostics;
     uint16_t *framebuffer;
     size_t framebuffer_pixels;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    TfFrameDamage damage;
+    bool frame_held;          /* Between hold and release. */
+    bool held_paint_waiting;  /* A paint was refused because of the hold. */
+    bool held_repaint;        /* A direct write was skipped during the hold. */
+#endif
     BrowserEngineState state;
     bool session_ready;
     bool navigation_ready;
@@ -262,6 +275,12 @@ struct BrowserEngine {
     uint64_t initial_tile_hold_started_us;
     bool initial_tile_hold;
     size_t render_focus_paint_generation;
+    /* The focus region whose outline the last frame drew (x, y, width,
+       height in page pixels), when it drew one. */
+    int focus_outline_drawn[4];
+    bool focus_outline_shown;
+    bool focus_outline_blended;
+    bool find_highlights_shown;
     size_t unchanged_runtime_frames_suppressed;
     PageFindIndex find;
     uint64_t find_page;
@@ -756,6 +775,9 @@ bool browser_engine_prepare_navigation_fonts(
     return true;
 }
 
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "browser_engine/display.inc"
+#endif
 static void browser_engine_reset_render_shell(BrowserEngine *engine)
 {
     if (engine == NULL) return;
@@ -898,6 +920,9 @@ static bool browser_engine_initialize_render_shell(
             failure_message);
     }
     engine->render_ready = true;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    tf_damage_bind(&engine->damage, &engine->render);
+#endif
     engine->render_shell_serial++;
     browser_engine_begin_initial_tile_hold(engine);
     engine->render_relayout_generation =
@@ -917,6 +942,13 @@ static void browser_engine_paint_replacement_failure(BrowserEngine *engine)
     if (width == 0 || height == 0
         || width > engine->framebuffer_pixels / height) return;
     uint16_t *frame = engine->framebuffer;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) {
+        engine->held_repaint = true;
+        return;
+    }
+    tf_damage_reset(&engine->damage);
+#endif
     if (!engine->replacement_frame_frozen) {
         for (size_t i = 0; i < width * height; i++) frame[i] = UINT16_C(0xef7d);
     }
@@ -1075,6 +1107,9 @@ static bool browser_engine_prepare_candidate_shell(
                 "candidate-render",
                 "candidate render shell exceeded its bounded memory");
         }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        tf_damage_bind(&engine->damage, &engine->candidate_render);
+#endif
         engine->candidate_render_ready = true;
     }
     engine->candidate_shell_prepared = true;
@@ -1099,6 +1134,9 @@ static void browser_engine_commit_candidate_shell(void *opaque)
         engine->render.layout = engine->render.source_layout;
     }
     engine->render_ready = engine->candidate_render_ready;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    tf_damage_bind(&engine->damage, &engine->render);
+#endif
     engine->render_shell_serial++;
     browser_engine_begin_initial_tile_hold(engine);
     engine->render_relayout_generation =
@@ -1366,6 +1404,9 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
                            "bounded framebuffer allocation failed");
             goto failed;
         }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        tf_damage_reset(&engine->damage);
+#endif
     }
     BROWSER_ENGINE_CREATE_MARK(framebuffer_ready_us);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -1454,6 +1495,16 @@ bool browser_engine_set_javascript_enabled(
     return true;
 }
 
+static bool engine_memory_returned(const Budget *budget)
+{
+    size_t retained = 0;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    retained = tf_app_bundle_charge(budget);
+#endif
+    return budget->current == retained &&
+           budget_active_allocations(budget, NULL) == (retained ? 1u : 0u);
+}
+
 bool browser_engine_shutdown(BrowserEngine *engine)
 {
     if (engine == NULL) return false;
@@ -1462,8 +1513,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
             if (!budget_uninstall_lexbor(ENGINE_MEMORY(engine))) return false;
             active_engine = NULL;
         }
-        return ENGINE_MEMORY(engine)->current == 0
-            && budget_active_allocations(ENGINE_MEMORY(engine), NULL) == 0;
+        return engine_memory_returned(ENGINE_MEMORY(engine));
     }
     browser_engine_cancel_navigation(engine, "browser engine shutdown");
     browser_engine_release_outline(engine);
@@ -1538,8 +1588,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
         return true;
     }
 #endif
-    bool clean = ENGINE_MEMORY(engine)->current == 0
-        && budget_active_allocations(ENGINE_MEMORY(engine), NULL) == 0
+    bool clean = engine_memory_returned(ENGINE_MEMORY(engine))
         && budget_categories_reconcile(ENGINE_MEMORY(engine));
     if (!clean) {
         set_error_code(engine, TILEFINCH_SUBSYSTEM_ENGINE,
@@ -1759,6 +1808,16 @@ bool browser_engine_refresh_render_shell(BrowserEngine *engine)
         engine, "render-shell-refresh", "render shell refresh failed");
 }
 
+static void browser_engine_evict_canvas_rasters(BrowserEngine *engine)
+{
+    const ImageResources *images = &engine->navigation.page.images;
+    for (size_t i = 0; i < images->count; i++) {
+        if (images->items[i].is_canvas)
+            tile_cache_invalidate_image_identity(&engine->render,
+                image_resource_backing_identity(&images->items[i]));
+    }
+}
+
 bool browser_engine_apply_layout_damage(BrowserEngine *engine)
 {
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
@@ -1776,15 +1835,7 @@ bool browser_engine_apply_layout_damage(BrowserEngine *engine)
     }
     browser_engine_cancel_idle_work(engine);
     if (engine->navigation.canvas_paint_damage_pending) {
-        const ImageResources *images = &engine->navigation.page.images;
-        for (size_t i = 0; i < images->count; i++) {
-            const ImageResource *image = &images->items[i];
-            if (image->is_canvas) {
-                tile_cache_invalidate_image_identity(
-                    &engine->render,
-                    image_resource_backing_identity(image));
-            }
-        }
+        browser_engine_evict_canvas_rasters(engine);
         /* The fixed-image proof only admits script-free pages. Runtime canvas
            updates retain their unrelated overlay caches on every frame. */
         bool (*sync_pixels)(TileCache *, int, int, int, int) =
@@ -1829,6 +1880,18 @@ bool browser_engine_apply_layout_damage(BrowserEngine *engine)
             TILEFINCH_DIAGNOSTIC_RENDER_FAILED, "render-layout-damage",
             "render shell could not apply layout damage");
     }
+    /* Canvases painted in this turn: their tiles and rasters. With other
+       visible damage, whether the canvas frame or the tiles draw the next
+       frame stays the replacement's decision; without it, the turn painted
+       only canvases and asks for a canvas frame. */
+    int *canvas = engine->navigation.painted_canvas_damage;
+    if (canvas[2] > canvas[0] && canvas[3] > canvas[1]) {
+        browser_engine_evict_canvas_rasters(engine);
+        (void) (damaged ? tile_cache_sync_canvas_pixels
+                        : tile_cache_sync_canvas_paint)(&engine->render,
+            canvas[0], canvas[1], canvas[2], canvas[3]);
+    }
+    memset(canvas, 0, sizeof(engine->navigation.painted_canvas_damage));
     engine->render_relayout_generation =
         engine->navigation.incremental_relayouts;
     engine->render_focus_paint_generation =
@@ -4463,6 +4526,17 @@ bool browser_engine_focus_move(BrowserEngine *engine, bool forward)
     return browser_engine_finish_focus_input(engine, moved);
 }
 
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+bool browser_engine_focus_dial(BrowserEngine *engine, bool forward, bool groups)
+{
+    if (!browser_engine_input_ready(engine)) return false;
+    browser_engine_cancel_idle_work(engine);
+    if (!browser_engine_settle_bounded_layout(engine)) return false;
+    return browser_engine_finish_focus_input(
+        engine, controller_focus_dial(&engine->controller, forward, groups));
+}
+#endif
+
 bool browser_engine_focus_direction(BrowserEngine *engine,
                                     ControllerFocusDirection direction)
 {
@@ -4651,6 +4725,9 @@ bool browser_engine_completion_scroll_page(BrowserEngine *engine,
 
 bool browser_engine_preview_page_presses(BrowserEngine *engine, int presses)
 {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine != NULL && engine->frame_held) return false;
+#endif
     if (engine == NULL || !engine->render_ready
         || !engine->navigation.page.loaded) return false;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
@@ -5362,7 +5439,28 @@ bool browser_engine_execute_action(BrowserEngine *engine,
 
 bool browser_engine_canvas_materialize(BrowserEngine *engine)
 {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine != NULL && engine->frame_held) return false;
+#endif
     return engine == NULL || tile_cache_canvas_materialize(&engine->render);
+}
+
+/* The focus outline and find highlights are drawn into the frame after
+   composition, and a canvas frame keeps the last frame outside the canvas.
+   Until a frame shows them as they are now, a partial canvas frame is
+   refused (an opaque canvas covering the view still composes it alone).
+   True while there is a focus region. */
+static bool browser_engine_check_decorations(BrowserEngine *engine)
+{
+    int at[4] = {0};
+    bool focus = browser_engine_focus_indicator_rect(
+        engine, &at[0], &at[1], &at[2], &at[3]);
+    engine->render.canvas_frame_outside_stale = engine->focus_outline_blended
+        || engine->find_highlights_shown
+        || engine->find.query[0] != '\0'
+        || (engine->focus_outline_shown
+            && (!focus || memcmp(at, engine->focus_outline_drawn, sizeof(at))));
+    return focus;
 }
 
 static void browser_engine_prepare_frame_palette(BrowserEngine *engine)
@@ -5382,6 +5480,14 @@ bool browser_engine_render_frame(BrowserEngine *engine,
             TILEFINCH_DIAGNOSTIC_INVALID_INPUT, "frame-render",
             "render shell is not ready");
     }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) {
+        /* The host holds the frame: paint in a step after the release. */
+        engine->paint_requested = true;
+        engine->held_paint_waiting = true;
+        return true;
+    }
+#endif
     if (engine->render_relayout_generation
             != engine->navigation.incremental_relayouts
         && !browser_engine_apply_layout_damage(engine)) return false;
@@ -5392,14 +5498,9 @@ bool browser_engine_render_frame(BrowserEngine *engine,
     bool previous_scroll_valid = engine->render.last_frame_scroll_valid;
     int previous_scroll_y = viewport_device_to_css(
         &engine->navigation.viewport, engine->render.last_frame_scroll_y);
-    {
-        /* Defer only when nothing below paints into this frame. */
-        int focus_x = 0, focus_y = 0, focus_width = 0, focus_height = 0;
-        engine->render.canvas_defer_allowed =
-            engine->find.query[0] == '\0'
-            && !browser_engine_focus_indicator_rect(
-                   engine, &focus_x, &focus_y, &focus_width, &focus_height);
-    }
+    /* Defer only when nothing below paints into this frame. */
+    engine->render.canvas_defer_allowed = !browser_engine_check_decorations(engine)
+        && engine->find.query[0] == '\0';
     RenderCanvasFrameResult canvas_frame =
         tile_cache_render_canvas_frame_fast(
             &engine->render, scroll_y,
@@ -5417,12 +5518,19 @@ bool browser_engine_render_frame(BrowserEngine *engine,
             "frame rendering failed");
     }
     browser_engine_paint_find_highlights(engine, scroll_y);
+    engine->find_highlights_shown = engine->find.query[0] != '\0';
     int focus_x = 0, focus_y = 0, focus_width = 0, focus_height = 0;
     ControllerFocusOutline focus_outline = {0};
-    if (browser_engine_focus_indicator_rect(
+    engine->focus_outline_shown = browser_engine_focus_indicator_rect(
             engine, &focus_x, &focus_y, &focus_width, &focus_height)
         && controller_focused_outline_style(
-            &engine->controller, &focus_outline)) {
+            &engine->controller, &focus_outline);
+    /* A translucent outline must blend against clean pixels every time. */
+    engine->focus_outline_blended = engine->focus_outline_shown && focus_outline.alpha < 255;
+    memcpy(engine->focus_outline_drawn,
+           (int[4]) {focus_x, focus_y, focus_width, focus_height},
+           sizeof(engine->focus_outline_drawn));
+    if (engine->focus_outline_shown) {
         const ViewportContext *viewport = &engine->navigation.viewport;
         int left = viewport_css_to_device(viewport, focus_x);
         int top = viewport_css_to_device(
@@ -5446,6 +5554,11 @@ bool browser_engine_render_frame(BrowserEngine *engine,
                 outline_width, outline_offset,
                 focus_outline.style,
                 focus_outline.color, focus_outline.alpha);
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            int outset = outline_width + (outline_offset > 0 ? outline_offset : 0) + 2;
+            tf_damage_mark(engine->render.damage, left - outset, top - outset,
+                           right + outset, bottom + outset);
+#endif
         }
     }
     if (optional_ppm_path != NULL)
@@ -5510,6 +5623,9 @@ bool browser_engine_render_placeholder_frame(BrowserEngine *engine,
     if (placeholders != NULL) *placeholders = 0;
     if (engine == NULL || !engine->render_ready
         || !engine->navigation.page.loaded) return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) return false;
+#endif
     if (engine->initial_tile_hold) {
         uint64_t now = tilefinch_platform_monotonic_time_us();
         const NavigationEntry *entry = navigation_current(&engine->navigation);
@@ -5548,6 +5664,13 @@ BrowserRenderJobStatus browser_engine_render_frame_bounded_cancelable(
             "render shell is not ready");
         return BROWSER_RENDER_JOB_FAILED;
     }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) {
+        /* No tile is prepared for a frame that may never be shown. */
+        engine->held_paint_waiting = true;
+        return BROWSER_RENDER_JOB_PENDING;
+    }
+#endif
     if (tilefinch_cancellation_requested(cancellation)) {
         browser_engine_cancel_render_job(engine);
         return BROWSER_RENDER_JOB_CANCELLED;
@@ -5561,6 +5684,7 @@ BrowserRenderJobStatus browser_engine_render_frame_bounded_cancelable(
     browser_engine_prepare_frame_palette(engine);
     const NavigationEntry *entry = navigation_current(&engine->navigation);
     int scroll_y = entry == NULL ? 0 : entry->scroll_y;
+    (void) browser_engine_check_decorations(engine);
     if (tile_cache_canvas_frame_fast_eligible(
             &engine->render, scroll_y,
             engine->config.device.framebuffer_width,
@@ -5591,6 +5715,11 @@ BrowserRenderJobStatus browser_engine_render_frame_bounded_cancelable(
     if (prepared == RENDER_FRAME_WORK_PENDING) {
         return BROWSER_RENDER_JOB_PENDING;
     }
+#ifdef TILEFINCH_LIBRARY
+    /* Completed tiles remain ready; composition is atomic and can wait. */
+    if (tf_turn && tf_turn->phase == TILEFINCH_PHASE_PAINT &&
+        !tf_turn_admit(TILEFINCH_PHASE_PAINT)) return BROWSER_RENDER_JOB_PENDING;
+#endif
     bool rendered = browser_engine_render_frame(engine, NULL);
     if (tilefinch_cancellation_requested(cancellation)) {
         browser_engine_cancel_render_job(engine);
@@ -7110,6 +7239,10 @@ bool browser_engine_fill_frame(BrowserEngine *engine, uint16_t color)
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || engine->framebuffer == NULL)
         return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) return false;
+    tf_damage_reset(&engine->damage);
+#endif
     for (size_t index = 0; index < engine->framebuffer_pixels; index++)
         engine->framebuffer[index] = color;
     return true;
@@ -7178,6 +7311,9 @@ static bool browser_engine_basic_history_band_exact(
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
 {
     BrowserConfig resized;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine != NULL && engine->frame_held) return false;
+#endif
     if (!engine || engine->state != BROWSER_ENGINE_ACTIVE || !engine->framebuffer ||
         browser_engine_navigation_pending(engine) || engine->candidate_shell_prepared ||
         engine->candidate_render.budget || !browser_config_init_embedded(
@@ -7214,6 +7350,9 @@ bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
     budget_free(budget, engine->framebuffer);
     engine->framebuffer = frame;
     engine->framebuffer_pixels = count;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    tf_damage_reset(&engine->damage);
+#endif
     clear_error(engine);
     return true;
 refused:

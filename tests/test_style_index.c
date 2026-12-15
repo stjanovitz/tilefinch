@@ -485,6 +485,13 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
         "[type='submit']::-moz-focus-inner{color:#bbbbbb}"
         "a:first-child{padding-top:2px}"
         "p:first-child{padding-top:9px}"
+        "#root > a.k:is(.absent0000000000000000000000000000000000000000,"
+        ".absent1000000000000000000000000000000000000000,"
+        ".absent2000000000000000000000000000000000000000,"
+        ".absent3000000000000000000000000000000000000000,"
+        ".absent4000000000000000000000000000000000000000,"
+        ".absent5000000000000000000000000000000000000000,"
+        "#a2){margin-bottom:7px}"
         "</style><div id=root data-kind=\"note book\">"
         "<a id=a1 href=/x rel=\"nofollow mw:referencedBy\" class=k>a</a>"
         "<a id=a2 class=\"k other\" title=Title>b</a>"
@@ -496,8 +503,8 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
     (void) unsetenv("TILEFINCH_DISABLE_COMPILED_SELECTORS");
     (void) unsetenv("TILEFINCH_DISABLE_COMPILED_COMPLEX_SELECTORS");
     stylesheet_prepare_selector_program(&sheet);
-    /* Thirteen matchable rules; the vendor pseudo-element rule is dropped. */
-    CHECK(sheet.count == 13u && sheet.selector_program_ready
+    /* The vendor pseudo-element rule is dropped. */
+    CHECK(sheet.count == 14u && sheet.selector_program_ready
           && sheet.selector_program_offsets != NULL
           && find_rule(&sheet, "[type='submit']::-moz-focus-inner") == NULL);
     lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
@@ -523,6 +530,9 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
     ComputedStyle i1 = style_for_node(&sheet, nodes[3], NULL);
     ComputedStyle p1 = style_for_node(&sheet, nodes[4], NULL);
     ComputedStyle rootstyle = style_for_node(&sheet, nodes[0], NULL);
+    CHECK(a1.margin.bottom == 0 && a2.margin.bottom == 7);
+    CHECK(sheet.rules[13].selector_length > UINT8_MAX
+          && sheet.selector_program_offsets[13] != UINT16_MAX);
     CHECK(a1.color == 0x555555 && a1.padding.top == 2
           && a2.color == 0x999999 && a2.padding.top == 0
           && i1.color == 0x777777 && p1.color == 0x444444
@@ -556,6 +566,48 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
     CHECK(ops[at + 1].opcode == STYLE_SELECTOR_PSEUDO
           && ops[at + 1].text_offset == STYLE_PSEUDO_LAST
           && ops[at + 2].opcode == STYLE_SELECTOR_END);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
+static int test_shared_selector_arguments(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    static const char html[] = "<style>"
+        "a:is(.one,.two){margin-left:3px}"
+        "a:not(.one,.two){margin-right:4px}"
+        "a:is(.one,.too){margin-top:5px}"
+        "</style><a id=item class=two>item</a>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *item = find_id(lxb_dom_interface_node(document.html), "item");
+    CHECK(item != NULL && sheet.count == 3);
+    StyleAncestorBloomCache *cache = budget_calloc(&budget, 1, sizeof(*cache));
+    CHECK(cache != NULL && style_selector_cooperation_begin(
+        &sheet, cache_test_cooperate, NULL, cache));
+    /* Supply the memo a larger sheet gets during flow. */
+    CHECK(sheet.resolve_scratch != NULL && cache->results == NULL);
+    cache->results = budget_calloc(&budget, STYLE_SELECTOR_RESULT_CACHE_CAPACITY,
+                                  sizeof(*cache->results));
+    CHECK(cache->results != NULL);
+    for (size_t r = 0; r < sheet.count; r++)
+        CHECK(style_rule_selector_matches(&sheet, r, item) == (r == 0));
+    CHECK(sheet.functional_option_count == 4);
+    style_selector_cooperation_end(&sheet);
+    budget_free(&budget, cache);
+    /* Probe text belongs to the caller, not the sheet. Its address may
+       immediately be reused for different option boundaries. */
+    char query[] = ":is(.two,.x)";
+    CHECK(style_selector_matches_profiled(&sheet, item, query, strlen(query)));
+    memcpy(query, ":is(.x,.two)", sizeof(query));
+    CHECK(style_selector_matches_profiled(&sheet, item, query, strlen(query)));
+    CHECK(sheet.functional_option_count == 4);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0);
@@ -9810,6 +9862,7 @@ int main(int argc, char **argv)
     CHECK(test_trailing_keys_reach_halves() == 0);
     CHECK(test_has_argument_keys_reach() == 0);
     CHECK(test_compiled_attribute_and_pseudo_instructions() == 0);
+    CHECK(test_shared_selector_arguments() == 0);
     CHECK(test_quoted_declaration_boundaries() == 0);
     CHECK(test_pseudo_state_work() == 0);
     CHECK(test_layout_scoped_selector_work() == 0);

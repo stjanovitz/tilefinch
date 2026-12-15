@@ -44,6 +44,40 @@ controls.
 Use `tilefinch_view_key` for editing/navigation keys. Step again after
 input to see its result.
 
+## Panel controls
+
+For local packaged applications, include `<tilefinch/application.h>`.
+Send the signed encoder delta to `tilefinch_view_dial(view, delta, false)`.
+Positive steps move forward; the return value is the number consumed
+(up to 16 per call). Use `tilefinch_view_activate(view)` for a push, not
+for switch release or repeat. Use the ordinary arrow input for directional
+navigation.
+
+Wrap related buttons in an element with `data-tf-group`. Turning stays
+inside the nearest such container and wraps; ungrouped controls form
+one group. Pass `true` instead of `false` to jump to the next or previous
+group. This doesn't change Tab order or require a separate focus map.
+
+For short labels, put `@keyboard` on its own line in the app manifest.
+Load `<script src="/tilefinch-keyboard.js"></script>` before your app script.
+Wrap the whole panel in one element directly under the body; it's hidden
+while the editor owns input.
+
+```js
+const page = document.querySelector('main');
+const label = document.querySelector('#name');
+label.onclick = () => TilefinchKeyboard.open(page, label.textContent, value => {
+    if (value !== null) label.textContent = value;
+}, 16);
+```
+
+`open` returns false for an invalid or already open editor. The last
+argument limits Unicode code points (default 32, maximum 128). Cancel,
+Escape or `TilefinchKeyboard.cancel()` returns null to the callback.
+This is a visible single-line keypad, not a password editor or an IME.
+The [Linux example](../../frontends/panel/README.md) combines touch,
+directional keys, a dial and physical buttons.
+
 ## Text fields
 
 The standalone SDK edits fields up to `TILEFINCH_FIELD_BYTE_LIMIT`

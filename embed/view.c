@@ -1,4 +1,19 @@
 #include "view_internal.h"
+#ifdef TILEFINCH_LIBRARY
+#include "../src/sdk_turn.h"
+#endif
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "../src/frame_damage.h"
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#include "../src/app_bridge.h"
+#include "tilefinch/application.h"
+#include "tilefinch/sha256.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #ifdef TILEFINCH_DEVICE_VIEW
 #include "tilefinch/offline_download.h"
 #include "tilefinch/offline_library.h"
@@ -79,6 +94,19 @@ bool tilefinch_check_api(unsigned version, unsigned required_features,
 unsigned tilefinch_features(void)
 {
     unsigned features = 0;
+#ifdef TILEFINCH_LIBRARY
+    features |= TILEFINCH_FEATURE_SCHEDULING;
+#endif
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    features |= TILEFINCH_FEATURE_DISPLAY;
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    features |= TILEFINCH_FEATURE_BRIDGE | TILEFINCH_FEATURE_APPLICATION |
+                TILEFINCH_FEATURE_APP_LIFECYCLE;
+#ifdef TILEFINCH_LIBRARY_STREAMS
+    features |= TILEFINCH_FEATURE_STREAMS;
+#endif
+#endif
 #ifdef TILEFINCH_HAVE_WAMR
     features |= TILEFINCH_FEATURE_WASM;
 #endif
@@ -90,6 +118,9 @@ unsigned tilefinch_features(void)
 #endif
 #ifndef TILEFINCH_DISABLE_GIF
     features |= TILEFINCH_FEATURE_GIF;
+#endif
+#if defined(TILEFINCH_LIBRARY) && !defined(TILEFINCH_DISABLE_WEBP)
+    features |= TILEFINCH_FEATURE_WEBP;
 #endif
 #ifndef TILEFINCH_NO_FETCH_TRACE
     features |= TILEFINCH_FEATURE_REPLAY;
@@ -127,6 +158,27 @@ typedef struct {
 static uint64_t next_request;
 
 #ifndef TILEFINCH_DEVICE_VIEW
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+/* The host handle survives a zero-balance page shutdown and retry. */
+struct TilefinchApp {
+    TilefinchViewConfig config;
+    TilefinchBridgeConfig bridge;
+    TilefinchAppStatus status;
+    TilefinchView *view;
+    unsigned timeout, remaining, background_ms;
+    bool resume, ready_paint, throttle;
+    bool starting;
+    unsigned watchdog_ms;
+    unsigned probation_left;
+    bool watchdog_expired;
+    TilefinchTurnReport last_turn;
+    uint64_t turns, over_budget, worst_overrun_us;
+    TilefinchBundleSource source;
+    TilefinchUpdateResult result;
+    TilefinchAppFault rejected_fault;
+    TilefinchAppAsset *bundle;
+};
+#endif
 struct TilefinchContext {
     Budget budget;
     TilefinchHostScope scope;
@@ -135,6 +187,18 @@ struct TilefinchContext {
     TilefinchWaker waker;
     TilefinchView *members[2];
     TilefinchAssetReader read_asset;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    TilefinchAppConfig app;
+    TilefinchAppConfig builtin;
+    int directory, store_lock;
+    TilefinchAppStore store;
+    uint32_t contract;
+    unsigned probation_ms;
+    TilefinchApp runner;
+    TfAllowance reports[2]; /* logs, errors */
+    uint64_t diagnostics[TILEFINCH_APP_LIMIT + 1];
+    uint64_t report_clock; /* stepped milliseconds */
+#endif
     unsigned views;
     bool replaying;
     BrowserSession *profile;
@@ -258,10 +322,30 @@ TilefinchContext *tilefinch_context_create(size_t bytes, const TilefinchHostServ
     return ctx;
 }
 
+#ifdef TILEFINCH_LIBRARY
+bool tilefinch_context_set_allocator(TilefinchContext *context, void *arena,
+    void *(*resize)(void *, void *, size_t))
+{
+    if (!registered(context) || context->views || context->budget.allocation_count ||
+        context->budget.current || !resize) return false;
+    context->budget.arena = arena;
+    context->budget.resize = resize;
+    return true;
+}
+#endif
+
 bool tilefinch_context_destroy(TilefinchContext *context)
 {
     if (!registered(context) || context->views || context->budget.current ||
         context->scope.parser || context->scope.engine || context->scope.transport) return false;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (context->runner.config.context) return false;
+    if (context->store.release) context->store.release(context->store.user);
+    else if (context->builtin.count) {
+        close(context->store_lock);
+        close(context->directory);
+    }
+#endif
     if (selected == context) select_context(NULL);
     pthread_mutex_lock(&wake_lock);
     contexts[context->scope.slot] = NULL;
@@ -461,6 +545,17 @@ struct TilefinchView {
     const char *error;
     TilefinchFailure failure;
     bool closing, replaying, request_changed;
+#ifdef TILEFINCH_LIBRARY
+    unsigned service_due;
+    bool page_first;
+    uint64_t turn_frame;
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    /* Last bridge document the host knows of, and the page it was granted
+       to. bridge_launch marks a host launch since the last step. */
+    uint64_t bridge_document, bridge_page;
+    bool bridge_launch;
+#endif
     bool defer_links, handle_downloads, handle_media, handle_file_inputs;
     bool ask_large_scripts, defer_draft_loss;
 #ifdef TILEFINCH_LOCAL_PAYLOADS
@@ -620,6 +715,10 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
     bool conflict = standalone || (owner && !registered(owner))
         || (owner && (owner->scope.http.open || owner->scope.storage_budget)
             && options->replay_directory);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (!conflict && owner && owner->builtin.count && options != &owner->runner.config)
+        conflict = true;
+#endif
     for (unsigned i = 0; !conflict && i < TILEFINCH_HOST_CONTEXT_LIMIT; ++i) {
         const TilefinchContext *ctx = contexts[i];
         if (ctx) conflict = !owner || ctx->replaying || (options->replay_directory && ctx->views);
@@ -751,6 +850,9 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
         view->replaying = true;
     }
     view->defer_links = options->defer_links;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (owner && owner->app.count) view->defer_links = true;
+#endif
     view->load.tab_source = options->tab_source;
     view->load.tab_user = options->tab_user;
     view->load.resolve_pages = options->resolve_pages;
@@ -1018,6 +1120,9 @@ static void navigation_status(TilefinchView *view, TilefinchNavigation status)
 bool tilefinch_view_resize(TilefinchView *view, int width, int height)
 {
     if (!idle_navigation(view)) return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (browser_engine_frame_held(view->engine)) return false;
+#endif
     if (view->display.width == width && view->display.height == height) return true;
     /* Cancel before the old layout and capture targets are replaced. */
     if (width > 0 && width <= TILEFINCH_MAX_WIDTH && height > 0 && height <= TILEFINCH_MAX_HEIGHT)
@@ -1131,6 +1236,11 @@ static bool start_request(TilefinchView *view, const char *url, bool record,
 bool tilefinch_view_reload(TilefinchView *view)
 {
     char url[TILEFINCH_URL_CAPACITY];
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    /* A reload can't carry the grant. The host relaunches instead. */
+    if (active(view) && view->bridge_page &&
+        view->bridge_page == browser_engine_document_id(view->engine)) return false;
+#endif
     if (!idle_navigation(view) || !tilefinch_view_location(view, url, sizeof(url))) return false;
     if (view->load.local_document == browser_engine_document_id(view->engine)) {
 #ifdef TILEFINCH_DEVICE_VIEW
@@ -1217,6 +1327,94 @@ static bool commit_local(TilefinchView *view, const char *url, const char *html,
     navigation_status(view, TILEFINCH_NAV_SUCCEEDED);
     return true;
 }
+
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+static void *offline_open(void *user, const TilefinchHttpRequest *request)
+{
+    (void)user; (void)request;
+    return NULL;
+}
+
+static TilefinchHttpState offline_read(void *user, void *handle, void *data,
+    size_t capacity, size_t *written, unsigned *status, unsigned wait)
+{
+    (void)user; (void)handle; (void)data; (void)capacity;
+    (void)written; (void)status; (void)wait;
+    return TILEFINCH_HTTP_ERROR;
+}
+
+static void offline_close(void *user, void *handle) { (void)user; (void)handle; }
+
+TilefinchContext *tilefinch_bridge_context_create(size_t bytes, const TilefinchHostServices *host)
+{
+    TilefinchHostServices services = {0};
+    if (host) {
+        size_t n = host->struct_size;
+        if (!valid_services_size(n)) return NULL;
+        memcpy(&services, host, n < sizeof(services) ? n : sizeof(services));
+        if (services.http.open || services.http.read || services.http.close) return NULL;
+    }
+    services.struct_size = sizeof(services);
+    services.http = (TilefinchHttpTransport){offline_open, offline_read, offline_close};
+    return tilefinch_context_create(bytes, &services);
+}
+
+struct AppBridge *tf_bridge_for_view(TilefinchView *view)
+{
+    return active(view) ? tf_bridge_get(browser_engine_navigation(view->engine)->page.runtime) : NULL;
+}
+
+static bool launch_html(TilefinchView *v, const char *url, const char *html,
+                        size_t size, const TilefinchBridgeConfig *config)
+{
+    if (!idle_navigation(v) || !url || !*url || !check_html(v, html, size) ||
+        (v->defer_draft_loss && browser_engine_draft_at_risk(v->engine, NULL, 0, false)))
+        return false;
+    NavigationSession *ns = browser_engine_navigation(v->engine);
+    if (config && (!tf_bridge_valid(config) || !ns->scripts_enabled ||
+                   !ns->document_scripts_enabled)) return false;
+    struct BridgeLoad load = {.config=config, .waker=tilefinch_context_waker(v->context)};
+    if (config) ns->pending_bridge = &load;
+    bool ok = commit_local(v, url, html, size, true);
+    ns->pending_bridge = NULL;
+    /* The host knows about its own launch: no BRIDGE change or report. */
+    v->bridge_launch = true;
+    v->bridge_document = tilefinch_bridge_document(v);
+    if (!ok || (config && !v->bridge_document)) return false;
+    if (config) v->bridge_page = browser_engine_document_id(v->engine);
+    return true;
+}
+
+/* Raise BRIDGE on the step in which the bridge document ends or changes.
+   Packaged apps also report an ending that no host launch caused. */
+static void bridge_watch(TilefinchView *v, TilefinchStep *step)
+{
+    uint64_t now = tilefinch_bridge_document(v);
+    bool launched = v->bridge_launch;
+    v->bridge_launch = false;
+    if (now == v->bridge_document) return;
+    step->changes |= TILEFINCH_CHANGE_BRIDGE;
+    if (now) v->bridge_page = browser_engine_document_id(v->engine);
+    else if (!launched && v->bridge_document)
+        tf_app_report(TILEFINCH_APP_ERROR,
+            browser_engine_navigation_view(v->engine)->page.script_memory_limited
+            ? "app script stopped at its memory limit; host API ended"
+            : "app left its launched document; host API ended");
+    v->bridge_document = now;
+}
+
+bool tilefinch_view_load_app_html(TilefinchView *v, const char *url, const char *html,
+                                  size_t size, const TilefinchBridgeConfig *config)
+{
+    return config && active(v) && v->context && v->context->scope.http.open == offline_open &&
+           launch_html(v, url, html, size, config);
+}
+
+#include "application.inc"
+#include "app_store.inc"
+#include "bundle.inc"
+#include "checkpoint.inc"
+#endif
 
 static bool history_by(TilefinchView *view, int delta)
 {
@@ -1632,6 +1830,16 @@ bool tilefinch_view_set_work_limits(TilefinchView *view, const TilefinchWorkLimi
 
 #include "turn.inc"
 
+#ifdef TILEFINCH_LIBRARY
+#include "scheduling.inc"
+#endif
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "display.inc"
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#include "lifecycle.inc"
+#endif
+
 TilefinchStep tilefinch_view_step(TilefinchView *view, unsigned elapsed_ms)
 {
     TilefinchStep result = {.next_wakeup_ms = TILEFINCH_MAX_STEP_MS};
@@ -1647,6 +1855,20 @@ TilefinchStep tilefinch_view_step(TilefinchView *view, unsigned elapsed_ms)
     const TilefinchWorkLimits *v = &view->limits;
     BrowserNavigationJobQuota quota = navigation_quota(v);
     bool loading = view->load.status == TILEFINCH_NAV_LOADING;
+#ifdef TILEFINCH_LIBRARY
+    unsigned serviced = 0;
+    if (tf_turn && !view->page_first && view->service_due) {
+        serviced = view->service_due;
+        view->service_due = 0;
+        turn_service(view, serviced);
+    }
+    view->page_first = serviced != 0;
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (view->context) view->context->report_clock += elapsed_ms;
+    if (!draft_waiting(view) && !view->tabs.transition.pending)
+        tf_bridge_tick(tf_bridge_get(browser_engine_navigation(engine)->page.runtime), elapsed_ms);
+#endif
     /* Restore the incoming tab's history and scroll before scripting or
        publishing the first frame. A terminal tab step schedules a repaint. */
     /* Keep the exact history target and draft still while the host
@@ -1700,17 +1922,44 @@ TilefinchStep tilefinch_view_step(TilefinchView *view, unsigned elapsed_ms)
     result.navigation_changed = view->load.changed;
     view->load.changed = false;
     if (view->media.player && !current_player(view, view->media.player)) forget_player(view);
-    if (view->media.builder) pump_captions(view);
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn) {
+        if (serviced != TURN_CAPTIONS) turn_service(view, TURN_CAPTIONS);
+        if (serviced != TURN_TRANSFER) turn_service(view, TURN_TRANSFER);
+    } else
+#endif
+    {
+        if (view->media.builder) pump_captions(view);
+#ifndef TILEFINCH_DEVICE_VIEW
+        (void)tilefinch_view_pump_download(view);
+#endif
+    }
     if (view->media.captions_changed) result.changes |= TILEFINCH_CHANGE_CAPTIONS;
     view->media.captions_changed = false;
 #ifndef TILEFINCH_DEVICE_VIEW
-    (void)tilefinch_view_pump_download(view);
     if (view->library.changed) result.changes |= TILEFINCH_CHANGE_DOWNLOAD;
     view->library.changed = false;
+#endif
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn) turn_sample(TILEFINCH_PHASE_REPORT);
 #endif
     report_changes(view, &result);
     result.next_wakeup_ms = draft_waiting(view) ? TILEFINCH_MAX_STEP_MS
                                                : next_wakeup(view, &result, turn.idle_work);
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (!draft_waiting(view) && result.paint == TILEFINCH_PAINT_PENDING
+        && browser_engine_frame_held(engine)) {
+        /* The release wakes the host, not a paint that cannot run yet. */
+        TilefinchStep idle = result;
+        idle.paint = TILEFINCH_PAINT_IDLE;
+        result.next_wakeup_ms = next_wakeup(view, &idle, turn.idle_work);
+    }
+#endif
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (!draft_waiting(view))
+        tf_bridge_schedule(tf_bridge_get(browser_engine_navigation(engine)->page.runtime), &result);
+    bridge_watch(view, &result);
+#endif
     if ((view->media.builder || file_download_active(view->library.transfer, NULL))
         && result.next_wakeup_ms > ACTIVE_WAKE_MS)
         result.next_wakeup_ms = ACTIVE_WAKE_MS;

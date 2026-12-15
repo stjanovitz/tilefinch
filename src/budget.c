@@ -390,6 +390,19 @@ size_t budget_malloc_charge(size_t size)
         ? SIZE_MAX : sizeof(AllocationHeader) + size;
 }
 
+/* Allocator selection is per ledger, never per current thread or view.
+   Keep independent worker pools on their own allocator and reservation. */
+static inline void *ledger_resize(Budget *budget, void *block, size_t n)
+{
+#ifdef TILEFINCH_LIBRARY
+    if (budget->resize) return budget->resize(budget->arena, block, n);
+#else
+    (void)budget;
+#endif
+    if (!n) { free(block); return NULL; }
+    return block ? realloc(block,n) : malloc(n);
+}
+
 void *budget_malloc_category(Budget *budget, BudgetCategory category,
                              size_t size)
 {
@@ -414,7 +427,7 @@ void *budget_malloc_category(Budget *budget, BudgetCategory category,
         return NULL;
     }
 
-    AllocationHeader *header = malloc(sizeof(*header) + size);
+    AllocationHeader *header = ledger_resize(budget, NULL, charge);
     if (header == NULL) {
         budget->failure_count++;
         return NULL;
@@ -472,7 +485,7 @@ void *budget_malloc_cacheline_category(Budget *budget,
         return NULL;
     }
 
-    unsigned char *raw = malloc(charge);
+    unsigned char *raw = ledger_resize(budget, NULL, charge);
     if (raw == NULL) {
         budget->failure_count++;
         return NULL;
@@ -525,7 +538,7 @@ static void *budget_reserve_external(Budget *budget, BudgetCategory category,
         budget->failure_count++;
         return NULL;
     }
-    AllocationHeader *header = malloc(sizeof(*header));
+    AllocationHeader *header = ledger_resize(budget, NULL, sizeof(*header));
     if (header == NULL) {
         budget->failure_count++;
         return NULL;
@@ -648,7 +661,7 @@ void *budget_realloc_category(Budget *budget, BudgetCategory category,
         }
     }
 
-    AllocationHeader *new_header = realloc(old_header, sizeof(*new_header) + size);
+    AllocationHeader *new_header = ledger_resize(budget, old_header, new_charge);
     if (new_header == NULL) {
         budget->failure_count++;
         return NULL;
@@ -755,7 +768,7 @@ void budget_free(Budget *budget, void *ptr)
         }
     }
     budget->free_count++;
-    free(allocation);
+    ledger_resize(budget, allocation, 0);
 }
 
 #if defined(TILEFINCH_MEMORY_DIAGNOSTICS)

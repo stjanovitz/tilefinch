@@ -717,6 +717,14 @@ synthetic spacer scenes are contained. Layout records the first coordinate
 clamp and confines a saturated non-root subtree, so the coordinate sentinel
 cannot blank every later scroll viewport.
 
+Library builds record which pixels of the frame each compose changes, for
+[display transfer](libtilefinch/DISPLAY.md). The tile copy compares each
+row with the frame before it overwrites it, and every layer painted over
+the tiles marks its box. Every other writer of the frame marks what it
+paints or resets the record, which then reports the whole frame. The code
+is in `src/frame_damage.h` and `src/render/frame_damage.inc`, and the PSP
+build does not compile it. A new writer of the frame must do the same.
+
 Mixed-direction page text is a sparse extension of the same retained layout,
 not a second document representation. Ordinary left-to-right paragraphs
 bypass it; admitted right-to-left paragraphs keep their logical DOM text while

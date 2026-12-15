@@ -305,6 +305,7 @@ typedef struct ImageResource {
        a 2D commit keeps the bit exact by scanning only what it changed. */
     bool canvas_opaque;
     bool canvas_premultiplied;
+    bool canvas_2d_snapshot; /* Reproducible from the 2D context, unlike WebGL. */
     /* 2D only, while canvas_opaque is false: 1 + the index of a pixel known
        to be translucent, or 0 when none is known. A commit that leaves that
        pixel alone needs no scan to stay translucent. */

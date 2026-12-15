@@ -676,6 +676,12 @@ static int test_legacy_events(void)
 static const char performance_buffers_probe[] =
     PROBE_PRELUDE
     "(async()=>{try{const p=performance;"
+    "t('navigation start as mark',()=>p.measure('boot','navigationStart').startTime===0"
+    "&&p.measure('boot2',{start:'navigationStart',end:'domLoading'}).duration"
+    "===p.timing.domLoading-p.timing.navigationStart);"
+    "t('unavailable timing',()=>throwsName(()=>p.measure('r','redirectEnd'),'InvalidAccessError'));"
+    "t('reserved marks',()=>throwsName(()=>p.mark('navigationStart'),'SyntaxError')"
+    "&&throwsName(()=>new PerformanceMark('responseEnd'),'SyntaxError'));"
     "p.mark('start-a');for(let i=0;i<130;i++)p.mark('m'+i);"
     "t('measure after 130 marks',()=>p.measure('x','start-a').duration>=0);"
     "p.mark('start-b');"

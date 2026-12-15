@@ -1,0 +1,4 @@
+{
+  "setPoint": {"request":{"channel":"u32","value":"f64","enabled":"bool"},"reply":{"accepted":"bool"}},
+  "reading": {"state":{"value":"i32"}}
+}

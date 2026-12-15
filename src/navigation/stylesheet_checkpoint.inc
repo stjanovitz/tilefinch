@@ -824,6 +824,8 @@ static bool navigation_stream_flush_cssom_layout(void *opaque)
     NavigationSession *session = stream->session;
     PocDocument *document = &stream->parser->document;
 
+    LayoutReuseCache *reuse = script_runtime_parser_layout_reuse(
+        stream->runtime, &stream->viewport);
     script_runtime_set_layout(
         stream->runtime, NULL, stream->viewport.css_height);
     if (stream->cssom_layout_ready) {
@@ -835,6 +837,7 @@ static bool navigation_stream_flush_cssom_layout(void *opaque)
     uint64_t fingerprint = 0;
     if (!navigation_stream_stylesheet_fingerprint(
             stream, document, &fingerprint)) {
+        script_runtime_end_parser_layouts(stream->runtime);
         navigation_stream_mark_parser_refusal(
             stream, NAVIGATION_PARSER_REFUSAL_CSSOM);
         return false;
@@ -843,6 +846,8 @@ static bool navigation_stream_flush_cssom_layout(void *opaque)
         && stream->blocking_stylesheet_fingerprint_valid
         && stream->blocking_stylesheet_fingerprint == fingerprint;
     if (!current) {
+        script_runtime_end_parser_layouts(stream->runtime);
+        reuse = NULL;
         bool refreshed = navigation_stream_try_continue_stylesheet(
             stream, document, fingerprint);
         if (!refreshed) {
@@ -866,15 +871,36 @@ static bool navigation_stream_flush_cssom_layout(void *opaque)
     if (document_body_node(document) == NULL) return true;
 
     LayoutDocument fresh = {0};
-    if (!layout_build_context(
-            &fresh, session->budget, document,
-            &stream->blocking_stylesheet, stream->fonts, stream->images,
-            &stream->viewport)) {
+    LayoutReuseStats before, after;
+    navigation_layout_reuse_sample(reuse, &before);
+    size_t failures = session->budget->failure_count;
+    size_t injections = session->budget->injected_failure_count;
+    bool built = layout_build_context_reuse(
+        &fresh, session->budget, document,
+        &stream->blocking_stylesheet, stream->fonts, stream->images,
+        &stream->viewport, reuse);
+    /* Optional reuse must not cost a page its layout. Only retry real
+       memory pressure, never cancellation or an injected failure. */
+    if (!built && reuse != NULL && !fresh.performance.cancelled
+        && session->budget->failure_count > failures
+        && session->budget->injected_failure_count == injections) {
         layout_destroy(&fresh);
+        script_runtime_end_parser_layouts(stream->runtime);
+        reuse = NULL;
+        fresh = (LayoutDocument) {0};
+        built = layout_build_context(&fresh, session->budget, document,
+            &stream->blocking_stylesheet, stream->fonts, stream->images,
+            &stream->viewport);
+    }
+    if (!built) {
+        layout_destroy(&fresh);
+        script_runtime_end_parser_layouts(stream->runtime);
         navigation_stream_mark_parser_refusal(
             stream, NAVIGATION_PARSER_REFUSAL_CSSOM);
         return false;
     }
+    navigation_layout_reuse_sample(reuse, &after);
+    navigation_record_layout_reuse(session, &before, &after);
     stream->cssom_layout = fresh;
     stream->cssom_layout_ready = true;
     script_runtime_set_stylesheet(

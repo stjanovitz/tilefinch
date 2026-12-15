@@ -1,5 +1,9 @@
 #include "tilefinch/browser_turn.h"
 #include "tilefinch/platform.h"
+#include "sdk_turn.h"
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "frame_damage.h"
+#endif
 #include <math.h>
 
 BrowserNativeRequest browser_native_request(const BrowserEngine *engine, uint64_t id)
@@ -67,6 +71,21 @@ BrowserNavigationJobStatus browser_turn_cancel(BrowserEngine *engine, const char
 BrowserNavigationJobStatus browser_turn_pump(BrowserEngine *engine,
     const BrowserNavigationJobQuota *quota, size_t *boundaries)
 {
+#ifdef TILEFINCH_LIBRARY
+    BrowserNavigationJobQuota limited;
+    if (tf_turn && quota) {
+        if (!tf_turn_admit(TILEFINCH_PHASE_NAVIGATION)) return BROWSER_NAVIGATION_JOB_PENDING;
+        unsigned us = tf_turn_remaining();
+        limited = *quota;
+        if (!limited.load.fetch.maximum_time_us || limited.load.fetch.maximum_time_us > us)
+            limited.load.fetch.maximum_time_us = us;
+        if (!limited.load.maximum_parser_time_us || limited.load.maximum_parser_time_us > us)
+            limited.load.maximum_parser_time_us = us;
+        if (!limited.load.maximum_finalize_time_us || limited.load.maximum_finalize_time_us > us)
+            limited.load.maximum_finalize_time_us = us;
+        quota = &limited;
+    }
+#endif
     BrowserNavigationJobStatus status = browser_engine_pump_navigation(engine, quota);
     /* Even yielding downloads must sample HOME. A cancellation arriving
        after the commit point cannot turn that commit into a failed load. */
@@ -79,6 +98,9 @@ BrowserNavigationJobStatus browser_turn_pump(BrowserEngine *engine,
 
 bool browser_turn_idle(BrowserEngine *engine, bool *changed)
 {
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn && !tf_turn_admit(TILEFINCH_PHASE_IDLE)) return false;
+#endif
     bool visual = false;
     bool work = browser_engine_run_idle_work(engine, &visual);
     if (browser_engine_take_press_preview(engine)) visual = true;
@@ -92,6 +114,14 @@ BrowserRenderJobStatus browser_turn_paint(BrowserEngine *engine,
     BrowserPaintSlice slice, const TilefinchCancellation *cancel)
 {
     bool canvas = browser_engine_canvas_frame_pending(engine);
+#ifdef TILEFINCH_LIBRARY
+    if (tf_turn) {
+        if (!tf_turn_admit(TILEFINCH_PHASE_PAINT)) return BROWSER_RENDER_JOB_PENDING;
+        unsigned us = tf_turn_remaining();
+        if (!slice.time_us || slice.time_us > us) slice.time_us = us;
+        if (!slice.canvas_time_us || slice.canvas_time_us > us) slice.canvas_time_us = us;
+    }
+#endif
     return browser_engine_paint_scheduled_page(engine,
         canvas ? slice.canvas_time_us : slice.time_us,
         canvas ? slice.canvas_tiles : slice.tiles, cancel);
@@ -146,10 +176,22 @@ BrowserTurnResult browser_turn_run(BrowserEngine *engine,
     bool changed = false;
     /* Like the PSP, finish an in-flight frame before another animation can
        invalidate its tiles. Never accumulate elapsed time behind a paint. */
-    if (browser_turn_runtime_ready(engine)) {
+    if (browser_turn_runtime_ready(engine)
+#ifdef TILEFINCH_LIBRARY
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        /* A paint that waits for a held frame does not hold back scripts. */
+        && (!tf_turn || ((!browser_engine_page_paint_pending(engine) || loading
+                          || browser_engine_frame_held(engine))
+#else
+        && (!tf_turn || ((!browser_engine_page_paint_pending(engine) || loading)
+#endif
+                         && tf_turn_admit(TILEFINCH_PHASE_RUNTIME)))
+#endif
+    ) {
         result.runtime_failed = !browser_engine_advance_runtime(
             engine, elapsed_ms, callbacks, &changed);
-        /* A terminal navigation must be observable before another starts. */
+        /* Consume the task's deferred action even on overrun. Retrying the
+           author task first could replace it. The load pump is separate. */
         if (!terminal_notice && !loading && browser_engine_page_loaded(engine))
             dispatch_next(engine, &result, maximum_bytes, timeout_ms, style, normal_zoom);
     }

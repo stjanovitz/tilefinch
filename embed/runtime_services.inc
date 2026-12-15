@@ -353,6 +353,11 @@ bool tilefinch_view_visible_focus(TilefinchView *v, TilefinchFocusRect *out)
 bool tilefinch_view_completion(TilefinchView *v, TilefinchCompletionStep step, int value)
 {
     if (!active(v)) return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    /* These steps paint the frame at once. */
+    if (browser_engine_frame_held(v->engine) && (step == TILEFINCH_COMPLETION_SCROLL
+        || step == TILEFINCH_COMPLETION_RASTER || step == TILEFINCH_PRESS_PREVIEW)) return false;
+#endif
     switch (step) {
     case TILEFINCH_COMPLETION_RUNNING: return browser_engine_layout_completion_running(v->engine);
     case TILEFINCH_COMPLETION_PENDING: return browser_engine_completion_frame_pending(v->engine);

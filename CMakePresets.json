@@ -43,6 +43,29 @@
       }
     },
     {
+      "name": "library-panel",
+      "displayName": "Offline embedded application SDK",
+      "inherits": "library-minimal",
+      "binaryDir": "${sourceDir}/build-preset-library-panel",
+      "cacheVariables": {
+        "TILEFINCH_LIBRARY_CURL": "OFF",
+        "TILEFINCH_LIBRARY_BRIDGE": "ON",
+        "TILEFINCH_LIBRARY_STREAMS": "ON",
+        "TILEFINCH_LIBRARY_DISPLAY": "ON"
+      }
+    },
+    {
+      "name": "library-appliance",
+      "displayName": "Compact offline appliance SDK without WebP or streams",
+      "inherits": "library-panel",
+      "binaryDir": "${sourceDir}/build-preset-library-appliance",
+      "cacheVariables": {
+        "TILEFINCH_LIBRARY_WEBP": "OFF",
+        "TILEFINCH_LIBRARY_STREAMS": "OFF",
+        "PSP_BROWSER_DISABLE_TRACE": "ON"
+      }
+    },
+    {
       "name": "dev",
       "displayName": "Tilefinch development",
       "inherits": "tilefinch-base",
@@ -171,6 +194,18 @@
     {
       "name": "library-minimal",
       "configurePreset": "library-minimal",
+      "targets": ["libtilefinch"],
+      "jobs": 0
+    },
+    {
+      "name": "library-appliance",
+      "configurePreset": "library-appliance",
+      "targets": ["libtilefinch"],
+      "jobs": 0
+    },
+    {
+      "name": "library-panel",
+      "configurePreset": "library-panel",
       "targets": ["libtilefinch"],
       "jobs": 0
     },

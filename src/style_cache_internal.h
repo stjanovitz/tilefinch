@@ -599,6 +599,8 @@ size_t style_has_plan_summarize(const Stylesheet *sheet,
 StyleRetainedMatches *style_retained_matches_attach(
     const Stylesheet *sheet, StyleRetainedMatches *table);
 
+void style_relative_selector_cache_begin(Stylesheet *sheet);
+void style_relative_selector_cache_end(Stylesheet *sheet);
 bool style_selector_cooperation_begin(
     Stylesheet *sheet, StyleSelectorCooperate cooperate, void *opaque,
     StyleAncestorBloomCache *ancestor_cache);

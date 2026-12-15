@@ -1,0 +1,6 @@
+{
+  "reply": {"request": {}, "reply": {"ok": "bool"}},
+  "request": {"request": {}, "reply": {}},
+  "send": {"event": {}},
+  "value": {"state": {"value": "i32"}}
+}

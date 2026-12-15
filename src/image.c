@@ -1530,6 +1530,7 @@ ImageCanvasCommitResult images_commit_canvas_surface_bounded(
     }
     if (resource != NULL) {
         image_canvas_native_forget(resource);
+        resource->canvas_2d_snapshot = true;
     }
     image_canvas_copy_rect(destination, rgba_pixels, width,
                            dirty_left, dirty_top,
@@ -2141,9 +2142,14 @@ static bool load_inline_svg_source(
     uint64_t serialize_started = image_profile_enabled()
         ? image_profile_now_us() : 0;
     InlineSvgBuffer source = {.budget = context->budget};
+    /* Cloning an inline SVG can grow the source document's Lexbor pools.
+       An aborted streaming parser reclaims those pools by document owner. */
+    BudgetAllocationOwner previous = document_allocation_owner_enter(
+        context->document);
     bool serialized = sprite == NULL
         ? inline_svg_serialize_expanded(context, node, style, &source)
         : external_svg_materialize_symbol(context, node, sprite, &source);
+    document_allocation_owner_leave(context->document, previous);
     if (!serialized) {
         budget_free(context->budget, source.data);
         if (context->budget->failure_count != failures_before) return false;
@@ -2570,7 +2576,9 @@ static bool supported_picture_type(lxb_dom_node_t *node)
     const char *type = document_attribute(node, "type", &length);
     return type == NULL || length == 0
         || (length == 9 && memcmp(type, "image/png", 9) == 0)
+#ifndef TILEFINCH_DISABLE_WEBP
         || (length == 10 && memcmp(type, "image/webp", 10) == 0)
+#endif
         || (length == 10 && memcmp(type, "image/jpeg", 10) == 0)
         || (length == 13 && memcmp(type, "image/svg+xml", 13) == 0);
 }
@@ -4903,13 +4911,14 @@ static bool load_image_node_with_provenance_impl(
     FetchRequest transport = {
         .send_low_client_hints = true,
         /* Advertise only formats the decoders actually handle. */
-#if defined(TILEFINCH_DISABLE_GIF)
-        .accept = "image/png,image/jpeg,image/webp,image/svg+xml,"
-                  "image/*;q=0.8,*/*;q=0.5",
-#else
-        .accept = "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,"
-                  "image/*;q=0.8,*/*;q=0.5",
+        .accept = "image/png,image/jpeg,"
+#ifndef TILEFINCH_DISABLE_GIF
+                  "image/gif,"
 #endif
+#ifndef TILEFINCH_DISABLE_WEBP
+                  "image/webp,"
+#endif
+                  "image/svg+xml,image/*;q=0.8,*/*;q=0.5",
     };
     if (!fetch_prepare_page_request_context(
             &request_context, referrer_source, referrer_policy,
@@ -6121,8 +6130,8 @@ static bool image_refresh_lenders_present(
     const ImageResources *images, const ImageResources *replacement);
 
 /* Before the rebuild loads its replacement, the outgoing table keeps only
-   what the load can lend: plain inline-SVG rasters. Every other entry (an
-   external image, a background, a mask, a canvas) is decoded or rebuilt
+   plain inline-SVG rasters it can lend and published canvas surfaces it
+   must carry. Other entries (external images, backgrounds, masks) are rebuilt
    again by the load, exactly as after the destroy-first rebuild, so its
    resources are released now rather than held beside their replacements;
    the rebuild's peak then exceeds the destroy-first one by at most the
@@ -6130,6 +6139,11 @@ static bool image_refresh_lenders_present(
    raster shares passes to the kept entry first. */
 static bool image_rebuild_lendable(const ImageResource *item, bool video_only)
 {
+    /* Kept, not lent: no load finds a canvas, which script publishes only
+       when it draws, so the rebuild carries it into the new table. */
+    if (item->is_canvas)
+        return item->node != NULL && item->pixels != NULL
+            && item->pixel_body == NULL && !item->owns_encoded;
     return image_refresh_svg_lendable(item)
         && (!video_only || document_node_is_tag(item->node, LXB_TAG_VIDEO));
 }
@@ -6168,11 +6182,22 @@ static void image_rebuild_release_unlendable(ImageResources *images,
         }
     }
     images->count = write;
+    /* Keep the drawing state of a surviving WebGL canvas. A held frame
+       is the only presentable bitmap during a partial flush; an idle
+       spare, on the other hand, can be reclaimed before the reload. */
     for (size_t i = 0; i < 2u; i++) {
-        budget_free(images->budget, images->canvas_depth[i].values);
-        memset(&images->canvas_depth[i], 0, sizeof(images->canvas_depth[i]));
+        if (images->canvas_depth[i].node &&
+            !images_find_canvas(images, images->canvas_depth[i].node)) {
+            budget_free(images->budget, images->canvas_depth[i].values);
+            memset(&images->canvas_depth[i], 0, sizeof(images->canvas_depth[i]));
+        }
+        const lxb_dom_node_t *node = images->canvas_held[i].node;
+        if (node != NULL) {
+            const ImageResource *canvas = images_find_canvas(images, node);
+            if (!canvas || !canvas->canvas_held_frame)
+                images_canvas_held_release(images, images->budget, node);
+        }
     }
-    images_canvas_held_release(images, images->budget, NULL);
 }
 
 void images_prepare_external_rebuild(ImageResources *images)
@@ -6261,11 +6286,11 @@ bool images_rebuild_external_reusing_rasters(
         .request_authority_bound = images->request_authority_bound
     };
     const ImageResources *lenders = images->count == 0 ? NULL : images;
+    if (lenders == NULL) images_destroy(images);
+    else image_rebuild_release_unlendable(images, false);
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_SVG_REFRESH_REUSE") != NULL) lenders = NULL;
 #endif
-    if (lenders == NULL) images_destroy(images);
-    else image_rebuild_release_unlendable(images, false);
     bool loaded = images_load_external_impl(
         document, stylesheet, &replacement, NULL, 0, NULL, 0, true, false,
         false, budget, base_url, document_url, referrer_policy, maximum_count,
@@ -6302,6 +6327,32 @@ bool images_rebuild_external_reusing_rasters(
                 break;
             }
         }
+    }
+    for (size_t i = 0; i < images->count; i++) {
+        ImageResource *canvas = &images->items[i];
+        size_t before = replacement.count;
+        if (!canvas->is_canvas || !image_rebuild_lendable(canvas, false)
+            || !image_add(&replacement, *canvas) || replacement.count == before)
+            continue;
+        canvas->owns_pixels = false;
+        /* Transfer only after successful admission. Unadmitted canvases
+           and their buffers are released with the outgoing table. */
+        for (size_t slot = 0; slot < 2u; slot++) {
+            if (images->canvas_depth[slot].node == canvas->node) {
+                replacement.canvas_depth[slot] = images->canvas_depth[slot];
+                images->canvas_depth[slot].values = NULL;
+            }
+            if (images->canvas_held[slot].node == canvas->node) {
+                replacement.canvas_held[slot] = images->canvas_held[slot];
+                images->canvas_held[slot].pixels = NULL;
+            }
+        }
+        /* As images_prepare_canvas_surface_bounded counts a new canvas. */
+        replacement.stats.discovered++;
+        replacement.stats.attempted++;
+        replacement.stats.loaded++;
+        replacement.stats.decoded_bytes +=
+            (size_t) canvas->width * (size_t) canvas->height * 4u;
     }
     replacement.retarget = images->retarget;
     images_destroy(images);

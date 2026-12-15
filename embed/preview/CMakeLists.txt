@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.21)
+project(tilefinch_preview LANGUAGES C)
+find_package(Tilefinch CONFIG REQUIRED)
+set(APP "${CMAKE_CURRENT_SOURCE_DIR}/panel/app.files" CACHE FILEPATH "Application asset list")
+add_executable(tilefinch-preview main.c)
+target_link_libraries(tilefinch-preview PRIVATE Tilefinch::Tilefinch)
+tilefinch_embed_app(tilefinch-preview "${APP}")

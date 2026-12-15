@@ -6,6 +6,26 @@ a project links it, the optional modules, the startup compatibility check
 and offline replay. Build steps are in
 [Getting started](GETTING_STARTED.md#1-build-and-install).
 
+## Choose a preset
+
+| Preset | Best for | Built-in HTTP | App bridge and tools | Ordered streams | WebP |
+| --- | --- | --- | --- | --- | --- |
+| `library` | General browser or full SDK development | Yes | Yes | Yes | Yes |
+| `library-minimal` | Smaller browser with network access | Yes | No | No | Yes |
+| `library-panel` | Local UI with sensor readings and streamed data | No | Yes | Yes | Yes |
+| `library-appliance` | Local UI with commands, readings and small native graphics | No | Yes | No | No |
+
+All four include Canvas 2D, scheduling and display transfer. Only `library`
+enables WebAssembly, WebGL, media capture, GIF and network replay by default.
+The appliance preset also disables engine trace logging.
+[Native canvas frames](BRIDGE.md#native-canvas-frames) use the bridge's
+latest-value queue, not ordered streams.
+
+Use the [build instructions](GETTING_STARTED.md#1-build-and-install) with
+your chosen preset in a fresh directory. A host can still supply a transport
+without built-in HTTP; use an [application context](APPLICATION.md) to load
+only bundled assets.
+
 ## The installed package
 
 An independent CMake project uses:
@@ -41,9 +61,22 @@ default) with redistributed copies. See [licensing](../LICENSING.md).
   keep using it. Header choice does not switch compiled features on or off.
 - `<tilefinch/advanced.h>` adds split scheduling, work limits, previews,
   split tabs and native field tickets.
+- `<tilefinch/scheduling.h>` adds [budgeted steps](RESPONSIVENESS.md),
+  frame bands and presentation timing. All SDK profiles include it;
+  using the normal step does not opt in.
 - `<tilefinch/gamepad.h>` holds gamepad helpers, with C linkage in C++.
+- `<tilefinch/bridge.h>` and `share/tilefinch/bridge.d.ts` are installed
+  only with the optional [application bridge](BRIDGE.md).
+- `<tilefinch/application.h>` adds [packaged applications](APPLICATION.md)
+  with a CMake helper, packer and preview when the bridge is built.
+- `<tilefinch/testing.h>` provides application test helpers with the bridge.
+- `<tilefinch/streams.h>` and `share/tilefinch/streams.d.ts` add optional
+  [ordered binary streams](BRIDGE.md#ordered-streams) to that bridge.
 - `<tilefinch/cancellation.h>` is an optional C11-only cancellation latch
   for split painting.
+- `<tilefinch/display.h>` adds [display transfer](DISPLAY.md): changed
+  regions, partial reads and held frames. It is installed only with
+  `TILEFINCH_LIBRARY_DISPLAY`.
 
 The installed SDK exposes no PSP application settings, raw PSP actions or
 late directory setters. The library does not supply browser chrome, a
@@ -56,7 +89,8 @@ Before initializing a config or passing any structures, check
 `TILEFINCH_FEATURE_*` bits (zero if none). A false result means the header
 revision, required input prefixes, output sizes or required modules do not match.
 Use `tilefinch_api_version()` and `tilefinch_features()` for diagnostics and
-optional features. This is an early mismatch check, not an ABI promise:
+optional features, for example `TILEFINCH_FEATURE_DISPLAY` for
+[display transfer](DISPLAY.md). This is an early mismatch check, not an ABI promise:
 rebuild with the matching SDK when the API revision changes. The shared
 library carries its API revision in its file name.
 
@@ -80,18 +114,22 @@ the underlying toolchain or project configuration. Query the result with
 | `TILEFINCH_LIBRARY_WEBGL` | No WebGL constructors; `getContext("webgl")` returns null. Canvas 2D still works |
 | `TILEFINCH_LIBRARY_MEDIA_CAPTURE` | No MediaStream or mediaDevices capture module |
 | `TILEFINCH_LIBRARY_GIF` | No GIF decoder |
+| `TILEFINCH_LIBRARY_WEBP` | No WebP decoder or WebP picture selection. Check `TILEFINCH_FEATURE_WEBP` |
 | `TILEFINCH_LIBRARY_REPLAY` | No network trace replay |
+| `TILEFINCH_LIBRARY_BRIDGE` | No application bridge, bundle loader or preview tools. Defaults off with `TILEFINCH_COMPACT`. |
+| `TILEFINCH_LIBRARY_STREAMS` | No stream sources or async iterators. Requires the bridge and defaults off with `TILEFINCH_COMPACT`. |
 | `TILEFINCH_LIBRARY_CURL` | No built-in HTTP client. Use a [host transport](HOST_SERVICES.md#supplying-http-and-storage) or work offline |
+| `TILEFINCH_LIBRARY_DISPLAY` | No changed-region report, partial read or frame hold. The complete-frame calls remain. |
 
 These switches affect the library and its clients, not the PSP or lab targets.
 The build tree can still configure dependencies needed by other targets.
-The `library-minimal` preset turns off every module in the table except
-the HTTP client.
+See [Choose a preset](#choose-a-preset) for the default combinations.
 
 ## Choosing engine capabilities
 
 The following switches configure the engine itself. They default on for
-desktop builds. The PSP and `library-minimal` presets use
+desktop builds. The PSP, `library-minimal`, `library-panel` and
+`library-appliance` presets use
 `TILEFINCH_COMPACT=ON` to default them off. This does not change page
 memory limits. For example, build a small SDK for a touchscreen in a fresh
 tree (CMake retains previously selected options):

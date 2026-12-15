@@ -4487,6 +4487,35 @@ static bool svg_preview_shared(const ImageResources *page,
    rasters instead of drawing the same markup again, and each table keeps
    its own reference, so either can go first (the stream drops the preview
    after the commit; a cancelled or replaced page goes before it). */
+/* A response can be refused after an SVG preview, before the parser has
+   committed a document. Cloning enough nodes grows the parser's DOM pools. */
+static bool test_inline_svg_preview_abort(Budget *budget)
+{
+    static const char prefix[] =
+        "<!doctype html><meta charset=utf-8><body><svg id=icon width=16 height=16>";
+    static const char path[] = "<path d='M0 0h8v8z'/>";
+    size_t baseline = budget->current;
+    DocumentParser parser = {0};
+    Stylesheet sheet = {0};
+    ImageResources images = {0};
+    bool ok = document_parser_begin(&parser, budget)
+        && document_parser_feed(&parser, prefix, sizeof(prefix) - 1);
+    for (unsigned i = 0; ok && i < 128; i++)
+        ok = document_parser_feed(&parser, path, sizeof(path) - 1);
+    ok = ok && document_parser_feed(&parser, "</svg>", 6)
+        && stylesheet_build(&sheet, budget, &parser.document, 480);
+    lxb_dom_node_t *node = ok
+        ? find_id(lxb_dom_interface_node(parser.document.html), "icon") : NULL;
+    size_t added = 0;
+    ok = ok && node && images_rasterize_inline_svgs(
+        &parser.document, &sheet, &images, &node, 1, budget, 128u * 1024u, &added)
+        && added == 1;
+    images_destroy(&images);
+    stylesheet_destroy(&sheet);
+    document_parser_abort(&parser);
+    return ok && budget->current == baseline;
+}
+
 static bool test_inline_svg_preview_rasters_shared(Budget *budget)
 {
     static const char html[] =

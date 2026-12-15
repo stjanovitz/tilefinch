@@ -1,4 +1,8 @@
-# Desktop frontends
+# Desktop and embedded frontends
+
+For a dedicated touchscreen without a desktop, see the
+[Linux DRM/KMS panel example](panel/README.md). It runs a packaged
+application using the installed SDK, libdrm and libevdev.
 
 For a smaller, standalone C++ example on Linux, see the
 [Qt 6 Widgets frontend](qt/README.md). It consumes the installed SDK

@@ -2,6 +2,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
 {
     if (runtime == NULL) return;
     Budget *budget = runtime->budget;
+    script_runtime_end_parser_layouts(runtime);
     script_runtime_bind_history(runtime, NULL, NULL, NULL);
     budget_free(budget, runtime->bridge.heavy.frame_completed_scripts);
     runtime->bridge.heavy.frame_completed_scripts = NULL;
@@ -39,6 +40,9 @@ void script_runtime_destroy(ScriptRuntime *runtime)
     if (runtime->bridge.stylesheet != NULL)
         ((Stylesheet *) runtime->bridge.stylesheet)->fullscreen_node = NULL;
     runtime->bridge.fullscreen_node_handle = 0;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    tf_bridge_destroy(runtime);
+#endif
     audio_slots_retire(runtime);
     js_rt_media_capture_release(runtime);
     document_body_snapshot_destroy(&runtime->memory_rescue);

@@ -1,4 +1,7 @@
 #include "tilefinch/navigation.h"
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#include "app_bridge.h"
+#endif
 #include "tilefinch/feed_view.h"
 #include "tilefinch/file_download.h"
 #include "tilefinch/preview_policy.h"

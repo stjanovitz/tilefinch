@@ -1082,13 +1082,14 @@
         ? TRANSITION_SAMPLE.concat(
             state.explicit.filter((name) => !TRANSITION_SAMPLE.includes(name)))
         : TRANSITION_SAMPLE,
-    transitionSnapshot = (element, names) => {
+    transitionSnapshot = (element, names, historical = false) => {
       //#if TEST_PROBES
       transitionSnapshots++;
       transitionSnapshotReads += names.length;
       //#endif
       try {
-        return globalThis.__tilefinchTransitionSnapshot(element.__handle, names);
+        return globalThis.__tilefinchTransitionSnapshot(
+          element.__handle, names, false, historical);
       } catch {
         return null;
       }
@@ -1096,8 +1097,8 @@
     /* Records the element's current values as the baseline. The snapshot's
        own values array is kept, with the name list it answers (state.names
        only changes when a class names a new property). */
-    transitionBaseline = (element, state) => {
-      let snapshot = transitionSnapshot(element, state.names);
+    transitionBaseline = (element, state, historical = false) => {
+      let snapshot = transitionSnapshot(element, state.names, historical);
       if (!snapshot) return;
       const explicit = snapshot[0].filter((name) =>
         name !== "all" && name !== "none" && !TRANSITION_SAMPLE.includes(name));
@@ -1105,7 +1106,7 @@
         state.explicit = Array.from(new Set(state.explicit.concat(explicit)))
           .slice(0, 8);
         state.names = transitionNames(state);
-        snapshot = transitionSnapshot(element, state.names);
+        snapshot = transitionSnapshot(element, state.names, historical);
         if (!snapshot) return;
       }
       state.values = snapshot[3];
@@ -1321,7 +1322,7 @@
         for (let at = relevant.length - 1; at >= 0; at--)
           write(relevant[at].target.__handle, relevant[at].name,
             relevant[at].oldValue);
-        transitionBaseline(element, state);
+        transitionBaseline(element, state, true);
       } finally {
         for (const change of current)
           write(change.handle, change.name, change.value);

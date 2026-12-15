@@ -814,6 +814,9 @@ bool browser_engine_same_document(const BrowserEngine *engine, const char *url);
 bool browser_engine_bot_wall(const BrowserEngine *engine, NavigationBotWall *wall);
 bool browser_engine_viewport(const BrowserEngine *engine, ViewportContext *out);
 bool browser_engine_focus_move(BrowserEngine *engine, bool forward);
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+bool browser_engine_focus_dial(BrowserEngine *engine, bool forward, bool groups);
+#endif
 bool browser_engine_focus_direction(BrowserEngine *engine,
                                     ControllerFocusDirection direction);
 /* Hardware arrow tap: let the page cancel the normal focus/scroll action. */

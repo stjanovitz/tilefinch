@@ -118,11 +118,24 @@ if(TILEFINCH_BUILD_EMBED_API)
     configure_package_config_file(TilefinchEmbedConfig.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/TilefinchEmbedConfig.cmake"
         INSTALL_DESTINATION "${embed_package_dir}"
-        PATH_VARS CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_INCLUDEDIR)
+        PATH_VARS CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_DATADIR)
     # Keep the original package discoverable for existing embedders.
     install(FILES TilefinchConfig.cmake
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Tilefinch" COMPONENT tilefinch-embed)
     tilefinch_install_embed_runtime(tilefinch-embed)
+    if(TILEFINCH_LIBRARY_BRIDGE)
+        install(FILES bridge.d.ts tilefinch-pack.py tilefinch-keyboard.js TilefinchApp.cmake
+            tilefinch-bind.py device.js
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/tilefinch" COMPONENT tilefinch-embed)
+        install(FILES preview/CMakeLists.txt preview/main.c
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/tilefinch/preview" COMPONENT tilefinch-embed)
+        install(FILES preview/panel/app.files preview/panel/index.html preview/panel/panel.css
+            preview/panel/panel.js preview/panel/data.json preview/panel/sun.svg
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/tilefinch/preview/panel" COMPONENT tilefinch-embed)
+        if(TILEFINCH_LIBRARY_STREAMS)
+            install(FILES streams.d.ts DESTINATION "${CMAKE_INSTALL_DATADIR}/tilefinch" COMPONENT tilefinch-embed)
+        endif()
+    endif()
     install(FILES ${sdk_headers}
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/tilefinch" COMPONENT tilefinch-embed)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/TilefinchEmbedConfig.cmake" "${embed_location}"
@@ -142,6 +155,9 @@ if(TILEFINCH_BUILD_EMBED_API)
     if(embed_test_can_stage AND (NOT CMAKE_CROSSCOMPILING OR
             (TILEFINCH_LIBRARY_ONLY AND CMAKE_CROSSCOMPILING_EMULATOR)))
         set(sdk_check
+            "-DTEST_BRIDGE=${TILEFINCH_LIBRARY_BRIDGE}"
+            "-DTEST_STREAMS=${TILEFINCH_LIBRARY_STREAMS}"
+            "-DTEST_DISPLAY=${TILEFINCH_LIBRARY_DISPLAY}"
             "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>"
             "-DSAMPLE_DIR=${PROJECT_SOURCE_DIR}/examples/embed-sdk" "-DDATADIR=${CMAKE_INSTALL_DATADIR}"
             "-DTEST_FONT=${PROJECT_SOURCE_DIR}/fonts/DejaVuSans-Latin.ttf"

@@ -10,6 +10,21 @@ uses only the installed SDK, and the test programs the SDK check runs.
   and local Back, then prints `PASS: installed Tilefinch API`.
   [Getting started](../../docs/libtilefinch/GETTING_STARTED.md) builds and
   runs it.
+- [dashboard.c](dashboard.c) uses the optional [application bridge](../../docs/libtilefinch/BRIDGE.md).
+  It sends simulated temperatures to JavaScript, clicks a button to call
+  the host, and can write the resulting frame to a PPM file.
+- [test-device.c](test-device.c) uses a [device contract](device/services.json)
+  to generate typed bindings, simulate a device and verify input and
+  [canvas frames](../../docs/libtilefinch/BRIDGE.md#native-canvas-frames).
+- [test-watch.py](test-watch.py) and [test-store.c](test-store.c) show
+  [developer hot reload](../../docs/libtilefinch/APPLICATION.md#developer-hot-reload),
+  trial updates and rollback with a directory or host-provided storage.
+- [display.c](display.c) feeds a simulated SPI panel through an 8-row
+  buffer with [display transfer](../../docs/libtilefinch/DISPLAY.md): it
+  sends only the changed rectangles, rotated and in the panel's byte order,
+  and holds the frame while the bands go out.
+- [test-streams.c](test-streams.c) exercises [ordered streams](../../docs/libtilefinch/BRIDGE.md#ordered-streams)
+  with a generated recording, a paused consumer and worker completions.
 - The `test-*` files check local fonts, host callbacks, link requests,
   views sharing a budget, two independent contexts, host storage and C++
   use. The [SDK check](../../docs/libtilefinch/MODULES.md#testing-the-sdk)

@@ -216,7 +216,10 @@ typedef enum {
     STYLE_SELECTOR_PSEUDO,
     /* Complete standard :is() union of class-attribute prefix tests at
        start and after all five HTML spaces; text carries the prefix. */
-    STYLE_SELECTOR_CLASS_TOKEN_PREFIX
+    STYLE_SELECTOR_CLASS_TOKEN_PREFIX,
+    /* High-bit opcodes carry the upper seven length bits of a text
+       compound. The byte offset and four-byte instruction stay intact. */
+    STYLE_SELECTOR_LONG_COMPOUND = 0x80
 } StyleSelectorOpcode;
 
 /* Pseudo-class classification shared by the string matcher and the
@@ -268,6 +271,20 @@ struct StyleSelectorInstruction {
     uint8_t text_length;
     uint8_t opcode;
 };
+
+static inline StyleSelectorOpcode style_instruction_opcode(
+    const StyleSelectorInstruction *op)
+{
+    return op->opcode >= STYLE_SELECTOR_LONG_COMPOUND
+        ? STYLE_SELECTOR_COMPOUND : (StyleSelectorOpcode) op->opcode;
+}
+
+static inline size_t style_instruction_length(const StyleSelectorInstruction *op)
+{
+    return op->opcode < STYLE_SELECTOR_LONG_COMPOUND ? op->text_length
+        : ((size_t) (op->opcode - STYLE_SELECTOR_LONG_COMPOUND) << 8)
+            | op->text_length;
+}
 
 _Static_assert(sizeof(StyleSelectorInstruction) == 4,
                "selector instructions must remain PSP-compact");
@@ -368,8 +385,6 @@ bool style_register_container_query(Stylesheet *sheet,
                                     uint8_t *query_id);
 bool style_container_query_matches(const Stylesheet *sheet, uint8_t query,
                                    lxb_dom_node_t *node);
-void style_relative_selector_cache_begin(Stylesheet *sheet);
-void style_relative_selector_cache_end(Stylesheet *sheet);
 bool stylesheet_prepare_focus_rule_index(Stylesheet *sheet);
 bool stylesheet_prepare_has_rule_index(Stylesheet *sheet);
 /* The sheet's classified :has() rules (style_has_invalidation.c). */

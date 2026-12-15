@@ -311,6 +311,9 @@ bool browser_engine_selection_move(BrowserEngine *e, PageSelection *s, PageSelec
 
 bool browser_engine_selection_render(BrowserEngine *e, const PageSelection *s)
 {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (e != NULL && e->frame_held) return false;
+#endif
     /* Never call navigation_set_scroll for a temporary selection preview:
        the page could react to the scroll or start a lazy image update. */
     return browser_engine_selection_current(e, s) && e->render_ready

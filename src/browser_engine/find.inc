@@ -476,6 +476,9 @@ static void browser_engine_paint_find_highlights(BrowserEngine *engine,
                 viewport_width, viewport_height,
                 left, top, right - left, bottom - top,
                 match_index == engine->find.selected);
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            tf_damage_mark(engine->render.damage, left, top, right, bottom);
+#endif
         }
     }
 }

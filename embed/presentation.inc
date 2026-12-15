@@ -1,8 +1,8 @@
 /* Compare only against storage supplied by the host. Never retain another
    framebuffer just to report damage. Returned coordinates are in pixels. */
-bool tilefinch_frame_copy(const TilefinchFrame *frame, TilefinchPixelFormat format,
+static bool frame_copy_region(const TilefinchFrame *frame, TilefinchPixelFormat format,
                           void *pixels, size_t pitch, size_t capacity,
-                          bool retained, TilefinchRect *changed)
+                          bool retained, int first, int count, TilefinchRect *changed)
 {
     if (!frame || !frame->pixels || !pixels || !changed ||
         (format != TILEFINCH_RGB565 && format != TILEFINCH_RGBA8888) ||
@@ -14,7 +14,7 @@ bool tilefinch_frame_copy(const TilefinchFrame *frame, TilefinchPixelFormat form
     if (pitch < bytes || capacity < bytes ||
         (size_t)(frame->height - 1) > (capacity - bytes) / pitch) return false;
     int left = frame->width, right = 0, top = frame->height, bottom = 0;
-    for (int y = 0; y < frame->height; ++y) {
+    for (int y = first; y < first + count; ++y) {
         const uint16_t *src = frame->pixels + y * frame->stride_pixels;
         unsigned char *dst = (unsigned char *)pixels + y * pitch;
         int x0 = 0, x1 = frame->width;
@@ -55,6 +55,26 @@ bool tilefinch_frame_copy(const TilefinchFrame *frame, TilefinchPixelFormat form
                      : (TilefinchRect){0};
     return true;
 }
+
+bool tilefinch_frame_copy(const TilefinchFrame *frame, TilefinchPixelFormat format,
+                          void *pixels, size_t pitch, size_t capacity,
+                          bool retained, TilefinchRect *changed)
+{
+    return frame_copy_region(frame, format, pixels, pitch, capacity, retained,
+                             0, frame ? frame->height : 0, changed);
+}
+
+#ifdef TILEFINCH_LIBRARY
+bool tilefinch_frame_copy_rows(const TilefinchFrame *frame, TilefinchPixelFormat format,
+    void *pixels, size_t pitch, size_t capacity, bool retained,
+    int first, int count, TilefinchRect *changed)
+{
+    if (!frame || first < 0 || count < 1 || first >= frame->height ||
+        count > frame->height - first) return false;
+    return frame_copy_region(frame, format, pixels, pitch, capacity, retained,
+                             first, count, changed);
+}
+#endif
 
 /* Keep the clock quantum as a ceiling: a longer wait would lose virtual
    time. Frames have their own wheels and need a conservative fallback. */

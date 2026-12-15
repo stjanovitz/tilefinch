@@ -426,6 +426,7 @@ static size_t bridge_discard_subtree_marking(DomBridge *bridge,
             released++;
         }
     }
+    script_runtime_end_parser_layouts(bridge->host);
     images_retire_subtree(bridge->images, root);
     js_rt_bridge_canvas_taints_retire_subtree(bridge, root);
     /* Every handle in the subtree, template contents included, is retired
@@ -1692,6 +1693,7 @@ void js_rt_bridge_note_parser_writes(DomBridge *bridge)
     if (bridge == NULL || bridge->document == NULL
         || bridge->parser_writes_seen == bridge->document->parser_writes)
         return;
+    script_runtime_end_parser_layouts(bridge->host);
     bridge->parser_writes_seen = bridge->document->parser_writes;
     bridge->dom_version++;
     bridge->dom_structure_version++;

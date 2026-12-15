@@ -20,7 +20,9 @@
 #include "psp_thread_contract.h"
 #endif
 
+#ifndef TILEFINCH_DISABLE_WEBP
 #include <webp/decode.h>
+#endif
 
 #undef budget_malloc
 #undef budget_realloc
@@ -215,6 +217,7 @@ static bool image_decode_is_webp(const unsigned char *encoded, size_t length)
         && memcmp(encoded + 8, "WEBP", 4) == 0;
 }
 
+#ifndef TILEFINCH_DISABLE_WEBP
 /* libwebp allocates only through WebPSafeMalloc/WebPSafeCalloc/WebPSafeFree,
    and cmake/TilefinchDependencies.cmake compiles its utils.c with malloc,
    calloc and free renamed to these. They charge the decode's Budget while a
@@ -327,6 +330,7 @@ static unsigned char *image_decode_webp_scaled(
     if (components != NULL) *components = config.input.has_alpha ? 4 : 3;
     return output;
 }
+#endif
 
 static void *image_malloc(size_t size)
 {
@@ -392,11 +396,15 @@ ImageDecodeProbeResult image_decode_probe_info(
     bool webp = image_decode_is_webp(encoded, encoded_length);
     if (is_webp != NULL) *is_webp = webp;
     if (webp) {
+#ifdef TILEFINCH_DISABLE_WEBP
+        return IMAGE_DECODE_PROBE_UNSUPPORTED;
+#else
         bool supported = WebPGetInfo(
             encoded, encoded_length, width, height) != 0;
         if (supported && components != NULL) *components = 4;
         return supported ? IMAGE_DECODE_PROBE_SUPPORTED
                          : IMAGE_DECODE_PROBE_UNSUPPORTED;
+#endif
     }
     if (!image_decode_begin_budget(budget)) return IMAGE_DECODE_PROBE_BUSY;
     bool supported = encoded_length <= INT32_MAX
@@ -1298,11 +1306,13 @@ ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *bud
     bool at_target = false;
     unsigned char *pixels = NULL;
     if (webp) {
+#ifndef TILEFINCH_DISABLE_WEBP
         pixels = image_decode_webp_scaled(
             image->encoded, image->encoded_length,
             image->width, image->height,
             &width, &height, &components, &interrupted);
         at_target = true;
+#endif
     } else if (scaled_jpeg) {
         pixels = image_decode_jpeg_scaled(
             image->encoded, (int) image->encoded_length,

@@ -24,9 +24,9 @@ Running the built frontends is documented in
 ### Build just libtilefinch
 
 [Getting started](libtilefinch/GETTING_STARTED.md#1-build-and-install)
-holds the build and install steps, the prerequisites and the `library` and
-`library-minimal` presets. Both SDKs omit the PSP application's native
-site provider and build without SDL or PSPDEV.
+has the build steps and prerequisites. All four
+[SDK presets](libtilefinch/MODULES.md#choose-a-preset) omit the PSP
+application's native site provider and build without SDL or PSPDEV.
 
 Contributors check the SDK with one more target, in the same build
 directory:
@@ -36,7 +36,7 @@ cmake --preset library-minimal
 cmake --build build-preset-library-minimal --target check-libtilefinch
 ```
 
-Substitute `library` for `library-minimal` for the full SDK. The check
+For another preset, replace `library-minimal` in both commands. The check
 stages a stripped copy, moves it to a new prefix and builds and runs an
 independent consumer using the installed headers and library. It does not
 install anything into the system prefix.
@@ -117,7 +117,9 @@ explicit gates rather than part of every edit.
 |---|---|---|---|
 | `release` | `build-preset-release` | Release | the canonical host gate |
 | `library` | `build-preset-library` | Release | [standalone SDK](#build-just-libtilefinch) only |
-| `library-minimal` | `build-preset-library-minimal` | MinSizeRel | SDK with optional modules disabled |
+| `library-minimal` | `build-preset-library-minimal` | MinSizeRel | compact browser SDK without the app bridge |
+| `library-panel` | `build-preset-library-panel` | MinSizeRel | compact application SDK with ordered streams |
+| `library-appliance` | `build-preset-library-appliance` | MinSizeRel | panel SDK without ordered streams, WebP or engine trace logging |
 | `desktop` | `build-preset-desktop` | Release | the opt-in [macOS and Linux SDL frontend](../frontends/README.md) and its smoke tests |
 | `release-lto` | `build-preset-release-lto` | Release + LTO | optimized host build with link-time optimization |
 | `sanitize` | `build-preset-sanitize` | Debug, ASan + UBSan | sanitizer gate |
@@ -135,7 +137,7 @@ explicit gates rather than part of every edit.
 | `build-preset-psp-validation` | `cmake --preset psp -B ... -DTILEFINCH_PSP_VALIDATION_LOG=ON` | the PSP validation build every PPSSPP, PSPLink and device script runs ([below](#psp-validation-tree)) |
 
 All presets disable the macOS-only JavaScriptCore diagnostic runner and use
-a compiler cache when available; the two library presets omit the application tests.
+a compiler cache when available; the standalone library presets omit the browser test suite.
 `release`, `sanitize`, and `hostile` have matching build and test presets;
 the PSP build presets build `psp-browser-script`.
 

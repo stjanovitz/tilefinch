@@ -1,4 +1,5 @@
 #include "tilefinch/render.h"
+#include "sdk_turn.h"
 #include "tilefinch/integer_math.h"
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/platform.h"
@@ -65,6 +66,10 @@ static void overlay_index_release(TileCache *cache);
 #include "render/raster_primitives.inc"
 #include "render/glyph_raster.inc"
 #include "render/visual_raster.inc"
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+#include "frame_damage.h"
+#include "render/frame_damage.inc"
+#endif
 
 /* Rasterizes a moved copy of layout->commands[source]. */
 static void rasterize_command_copy(TileCache *cache, RasterTarget *target,
@@ -77,6 +82,9 @@ static void rasterize_command_copy(TileCache *cache, RasterTarget *target,
 
 static void rasterize_tile(TileCache *cache, RenderTile *tile)
 {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_rastered(cache, tile);
+#endif
     /* A decoder or font checkpoint reached while painting this tile must
        not reenter the shell, whatever it is called. */
     tilefinch_platform_render_shell_borrow_begin();
@@ -536,6 +544,10 @@ static void paint_overflow_command(TileCache *cache, uint16_t *frame,
         .rounded_clips = rounded_clips,
         .rounded_clip_count = rounded_clip_count
     };
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_ink_command(cache, &command, visible_left, visible_top,
+                       visible_right, visible_bottom, scroll_y);
+#endif
     rasterize_command_copy(cache, &target, &command, index);
     cache->overflow_direct_commands++;
 }
@@ -693,6 +705,10 @@ static void paint_overlay_command(TileCache *cache, uint16_t *frame,
         .right = viewport_width,
         .bottom = scroll_y + viewport_height
     };
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_ink_command(cache, command, 0, scroll_y, viewport_width,
+                       scroll_y + viewport_height, scroll_y);
+#endif
     rasterize_command(cache, &target, command);
 }
 
@@ -1124,6 +1140,9 @@ static bool build_fixed_cache(TileCache *cache, int viewport_width,
         && cache->fixed_viewport_width == viewport_width
         && cache->fixed_viewport_height == viewport_height
         && cache->fixed_font_generation == font_generation()) return true;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_fixed_changed(cache);
+#endif
 
     budget_free(cache->budget, cache->fixed_alpha);
     budget_free(cache->budget, cache->fixed_pixels);
@@ -1304,6 +1323,9 @@ static bool fixed_cache_patch(TileCache *cache, int left, int top,
     if (!cache->fixed_ready || cache->fixed_backdrop
         || cache->fixed_pixels == NULL || cache->fixed_alpha == NULL)
         return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_fixed_changed(cache);
+#endif
     enum { FIXED_DAMAGE_MARGIN = 2 };
     left = render_saturating_subtract_int(left, FIXED_DAMAGE_MARGIN);
     top = render_saturating_subtract_int(top, FIXED_DAMAGE_MARGIN);
@@ -1409,6 +1431,9 @@ static void paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
 {
     if (!cache->fixed_ready || cache->fixed_pixels == NULL
         || cache->fixed_alpha == NULL) return;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_fixed_blit(cache);
+#endif
     /* The root canvas can be covered by an opaque body background (a dark
        hero shell is one example), so LayoutDocument::page_background
        is not necessarily the color visible beneath the staged backdrop.
@@ -1417,12 +1442,19 @@ static void paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
     uint16_t canvas = frame[0];
     bool mask_backdrop = cache->fixed_backdrop
         && !cache->fixed_backdrop_masked;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    DamageSpanRun fixed_run = {0};
+#endif
     for (int y = 0; y < cache->fixed_height; y++) {
         int screen_y = cache->fixed_top + y;
         if (screen_y < 0 || screen_y >= viewport_height) continue;
         uint16_t first = cache->fixed_row_first[y];
         if (first == UINT16_MAX) continue;
         uint16_t last = cache->fixed_row_last[y];
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        damage_span(cache, &fixed_run, cache->fixed_left + first,
+                    cache->fixed_left + last + 1, screen_y);
+#endif
         int content_first = cache->fixed_width;
         int content_last = -1;
         if (mask_backdrop) {
@@ -1447,6 +1479,9 @@ static void paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
         for (int x = first; x <= last; x++) {
             int screen_x = cache->fixed_left + x;
             if (screen_x < 0 || screen_x >= viewport_width) continue;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            if (damage_parked_at(cache, screen_x, screen_y)) continue;
+#endif
             size_t source = (size_t) y * cache->fixed_width + x;
             if (x >= content_first && x <= content_last) {
                 cache->fixed_alpha[source] = 0;
@@ -1472,6 +1507,10 @@ static void paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
             cache->fixed_cache_pixels++;
         }
     }
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_span_flush(cache, &fixed_run);
+    if (mask_backdrop) damage_fixed_changed(cache);
+#endif
     if (mask_backdrop) cache->fixed_backdrop_masked = true;
     cache->fixed_cache_blits++;
 }
@@ -1706,6 +1745,10 @@ static void paint_sticky_command(TileCache *cache, uint16_t *frame, size_t i,
         .rounded_clips = clips,
         .rounded_clip_count = rounded_clip_count
     };
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_ink_command(cache, &command, visible_left, visible_top,
+                       visible_right, visible_bottom, scroll_y);
+#endif
     rasterize_command_copy(cache, &target, &command, i);
 }
 
@@ -1869,6 +1912,10 @@ static void paint_fixed_overlays(TileCache *cache, uint16_t *frame,
             clipped.bottom = fixed.clip_bottom;
             clipped.rounded_clips = fixed.rounded_clips;
             clipped.rounded_clip_count = fixed.rounded_clip_count;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+            damage_ink_command(cache, &fixed.command, clipped.left,
+                               clipped.top, clipped.right, clipped.bottom, 0);
+#endif
             rasterize_command_copy(cache, &clipped, &fixed.command, i);
         }
     }
@@ -1909,6 +1956,10 @@ static void paint_scroll_indicator(const TileCache *cache, uint16_t *frame,
     int thumb_y = scroll_y * (viewport_height - thumb_height)
                   / maximum_scroll;
     int thumb_x = viewport_width - 8;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_ink(cache, thumb_x, thumb_y, thumb_x + 7,
+               (int64_t) thumb_y + thumb_height);
+#endif
     uint16_t color = rgb565(0x888888);
     for (int y = 0; y < thumb_height; y++) {
         for (int x = 0; x < 7; x++) {
@@ -2103,6 +2154,13 @@ static void copy_tile_to_frame(const RenderTile *tile, uint16_t *frame,
                                int scroll_y, int viewport_width,
                                int viewport_height)
 {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (damage_composing != NULL && frame == damage_composing->frame) {
+        damage_copy_tile(damage_composing, tile, frame, scroll_y,
+                         viewport_width, viewport_height);
+        return;
+    }
+#endif
     int tile_left = tile->tile_x * TILEFINCH_TILE_SIZE;
     int tile_top = tile->tile_y * TILEFINCH_TILE_SIZE;
     int x0 = tile_left < 0 ? 0 : tile_left;
@@ -2323,6 +2381,10 @@ static RenderFrameWorkResult frame_work_run(
             return RENDER_FRAME_WORK_CANCELLED;
         }
         if (visits != 0 && render_now_us() - started >= budget_us) break;
+#ifdef TILEFINCH_LIBRARY
+        if (tf_turn && tf_turn->phase == TILEFINCH_PHASE_PAINT &&
+            !tf_turn_admit(TILEFINCH_PHASE_PAINT)) break;
+#endif
         size_t ordinal = work->next_ordinal;
         int tx = work->first_tx + (int) (ordinal % work->columns);
         int ty = work->first_ty + (int) (ordinal / work->columns);
@@ -2352,6 +2414,9 @@ static RenderFrameWorkResult frame_work_run(
         }
         units++;
         cache->frame_job_units++;
+#ifdef TILEFINCH_LIBRARY
+        if (tf_turn) ++tf_turn->report->raster_tiles;
+#endif
         if (tilefinch_cancellation_requested(cancellation)) {
             tile_cache_cancel_frame_work(cache);
             return RENDER_FRAME_WORK_CANCELLED;
@@ -2387,6 +2452,9 @@ bool tile_cache_compose_resident(TileCache *cache, int scroll_y,
     int last_tx = (viewport_width - 1) / TILEFINCH_TILE_SIZE;
     int first_ty = scroll_y / TILEFINCH_TILE_SIZE;
     int last_ty = (scroll_y + viewport_height - 1) / TILEFINCH_TILE_SIZE;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_untracked_write(cache);
+#endif
     for (int ty = first_ty; ty <= last_ty; ty++) {
         for (int tx = 0; tx <= last_tx; tx++) {
             const RenderTile *tile = find_tile(cache, tx, ty);
@@ -2464,6 +2532,11 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
     size_t columns = (size_t) (last_tx - first_tx + 1);
     size_t rows = (size_t) (last_ty - first_ty + 1);
     size_t required_tiles = columns * rows;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_compose_begin(cache, frame, scroll_y, viewport_width,
+                         viewport_height, TF_COMPOSE_TILES,
+                         cache->layout->fixed_count != 0 && fixed_cached);
+#endif
     if (required_tiles > cache->tile_capacity && required_tiles <= 64u) {
         uint64_t resident = 0;
         size_t ordinal = 0;
@@ -2659,6 +2732,9 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
                                    viewport_height);
     phase_finished = render_now_us();
     cache->frame_indicator_us += phase_finished - phase_started;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    damage_compose_end(cache, frame, ok, TF_COMPOSE_TILES);
+#endif
     if (ok) {
         cache->last_frame_scroll_y = scroll_y;
         cache->last_frame_maximum_scroll = maximum_scroll;
@@ -3285,6 +3361,10 @@ static bool idle_work_run(TileCache *cache, uint64_t budget_us,
     bool startup = cache->idle_work.startup;
     size_t units = 0;
     while (cache->idle_work.pending && units < maximum_units) {
+#ifdef TILEFINCH_LIBRARY
+        if (!startup && tf_turn && tf_turn->phase == TILEFINCH_PHASE_IDLE &&
+            !tf_turn_admit(TILEFINCH_PHASE_IDLE)) break;
+#endif
         /* A tile itself is unbreakable. Input queued during it must defer
            the next unit, without reentering this borrowed render shell. */
         if (!startup && !render_platform_cooperate(
@@ -3292,6 +3372,9 @@ static bool idle_work_run(TileCache *cache, uint64_t budget_us,
                 TILEFINCH_COOPERATE_RENDER_INPUT)) break;
         uint64_t unit_started = render_now_us();
         tile_cache_run_idle_unit(cache);
+#ifdef TILEFINCH_LIBRARY
+        if (tf_turn) ++tf_turn->report->idle_units;
+#endif
         uint64_t unit_elapsed = render_now_us() - unit_started;
         if (startup) {
             if (unit_elapsed > cache->max_startup_visual_unit_us) {
@@ -3498,7 +3581,7 @@ bool tile_cache_sync_layout_paint(TileCache *cache, int left, int top,
 
 static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
                                          int right, int bottom,
-                                         bool document_images)
+                                         bool document_images, bool arm_canvas)
 {
     if (cache == NULL || cache->source_layout == NULL || cache->layout == NULL
         || cache->source_layout->count != cache->layout->count) return false;
@@ -3559,7 +3642,7 @@ static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
     }
     tile_cache_invalidate_rect(
         cache, visual_left, visual_top, visual_right, visual_bottom);
-    cache->canvas_paint_pending = true;
+    if (arm_canvas) cache->canvas_paint_pending = true;
     if (document_images && cache->canvas_overlay_ready)
         canvas_overlay_cache_clear(cache);
     return true;
@@ -3568,13 +3651,19 @@ static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
 bool tile_cache_sync_canvas_paint(TileCache *cache, int left, int top,
                                   int right, int bottom)
 {
-    return tile_cache_sync_image_pixels(cache, left, top, right, bottom, false);
+    return tile_cache_sync_image_pixels(cache, left, top, right, bottom, false, true);
+}
+
+bool tile_cache_sync_canvas_pixels(TileCache *cache, int left, int top,
+                                   int right, int bottom)
+{
+    return tile_cache_sync_image_pixels(cache, left, top, right, bottom, false, false);
 }
 
 bool tile_cache_sync_document_image_paint(TileCache *cache, int left, int top,
                                           int right, int bottom)
 {
-    return tile_cache_sync_image_pixels(cache, left, top, right, bottom, true);
+    return tile_cache_sync_image_pixels(cache, left, top, right, bottom, true, true);
 }
 
 void tile_cache_invalidate_image_identity(TileCache *cache,
@@ -3772,6 +3861,32 @@ static bool tile_cache_replace_layout_damage_internal(TileCache *cache,
         visual_top = viewport_css_to_device(&layout->viewport, top);
         visual_right = viewport_css_to_device(&layout->viewport, right) + 1;
         visual_bottom = viewport_css_to_device(&layout->viewport, bottom) + 1;
+    }
+    /* A canvas frame repaints only the canvas and what is drawn over it.
+       Visible damage beside the canvas (text next to an animation) needs
+       the tile path, so the previous frame must not be reused. The damage
+       edge's extra rounding pixel may pass the canvas's own edge. Damage
+       is in unscrolled layout coordinates: a canvas a scrolled box has
+       moved is never taken to contain it. */
+    if (preserve_canvas_overlay) {
+        const DrawCommand *canvas = &old_canvas.command;
+        const DrawCommand *placed = &cache->layout->commands[old_canvas.command_index];
+        int view_top = cache->canvas_overlay_scroll_y;
+        int view_right = cache->canvas_overlay_viewport_width;
+        int view_bottom = view_top + cache->canvas_overlay_viewport_height;
+        int l = visual_left > 0 ? visual_left : 0;
+        int t = visual_top > view_top ? visual_top : view_top;
+        int r = visual_right < view_right ? visual_right : view_right;
+        int b = visual_bottom < view_bottom ? visual_bottom : view_bottom;
+        if (r > l && b > t
+            && (placed->x != canvas->x || placed->y != canvas->y
+                || l < canvas->x || l < old_canvas.clip_left
+                || t < canvas->y || t < old_canvas.clip_top
+                || r > (int64_t) canvas->x + canvas->width + 1
+                || r > old_canvas.clip_right
+                || b > (int64_t) canvas->y + canvas->height + 1
+                || b > old_canvas.clip_bottom))
+            preserve_canvas_overlay = false;
     }
     tile_cache_commit_layout(cache, layout, &visual, retain_fixed);
     if (preserve_canvas_overlay) {

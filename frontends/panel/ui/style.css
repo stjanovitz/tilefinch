@@ -1,0 +1,25 @@
+body { margin:0; background:#10212b; color:#edf6f5; font:22px sans-serif }
+header, section, canvas, footer { position:absolute; left:5%; width:90% }
+header { top:6%; border-bottom:1px solid #40545c; padding-bottom:3vh }
+#status, aside { position:absolute; right:0; color:#abc9cd; font-size:18px }
+section { top:23% }
+.label { color:#abc9cd; font-size:15px; letter-spacing:2px }
+strong { font-size:64px; color:#75ebcc }
+.unit { color:#75ebcc; font-size:32px }
+aside { bottom:3vh; font-size:24px }
+canvas { top:49%; height:25%; background:#182f3a }
+footer { top:80% }
+button { width:47%; height:13vh; text-align:center; border-radius:7px; border:1px solid #597782;
+         background:#21404e; color:#f2fafb; font:20px sans-serif }
+#pause { background:#75ebcc; color:#10212b; border-color:#75ebcc }
+#reset { position:absolute; right:0 }
+#name { width:55%; height:10vh; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#status { top:2vh }
+button:focus { outline:3px solid #fff; outline-offset:3px }
+@media (max-height:400px) {
+    header, button, aside { font-size:17px }
+    #status { font-size:14px }
+    .label { font-size:12px }
+    strong { font-size:36px }
+    .unit { font-size:20px }
+}

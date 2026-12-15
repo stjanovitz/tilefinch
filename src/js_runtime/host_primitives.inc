@@ -2093,8 +2093,20 @@ static JSValue js_console_log(JSContext *context, JSValueConst this_value,
         }
     }
 #endif
-    if (bridge == NULL || !tilefinch_trace_console()
-        || bridge->console_messages >= 64) return JS_UNDEFINED;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    if (bridge == NULL) return JS_UNDEFINED;
+    /* A packaged app's report callback is rate limited, not capped: errors
+       keep reaching the host for the life of the document. */
+    const TilefinchAppConfig *app = tf_active_app();
+    if (app && app->report) {
+        tf_app_console(context, argc, argv);
+        if (!tilefinch_trace_console()) return JS_UNDEFINED;
+    }
+    if (bridge->console_messages >= 64) return JS_UNDEFINED;
+#else
+    if (bridge == NULL || bridge->console_messages >= 64) return JS_UNDEFINED;
+#endif
+    if (!tilefinch_trace_console()) return JS_UNDEFINED;
     bridge->console_messages++;
     const char *level = argc > 0 ? JS_ToCString(context, argv[0]) : NULL;
     fprintf(stderr, "page-console[%s]", level == NULL ? "log" : level);

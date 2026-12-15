@@ -1944,7 +1944,9 @@ static size_t computed_transition_value(ComputedStylePropertyId id,
     return used;
 }
 
-/* __tilefinchTransitionSnapshot(handle, names) ->
+enum { TRANSITION_LIVE = 1, TRANSITION_HISTORICAL };
+
+/* __tilefinchTransitionSnapshot(handle, names, probe, historical) ->
    [properties, durations_ms, delays_ms, values, rendered]: transitions whose delay
    plus duration is positive (empty when there are none) and the computed
    values of names, resolved without a synchronous layout. The watcher needs
@@ -2149,8 +2151,9 @@ JS_RT_GUARDED_NATIVE(, js_transition_snapshot)(JSContext *context,
         return js_rt_throw_task_interruption(
             context, "transition style interrupted");
     }
-    bool saved = bridge->computed_style_without_layout;
-    bridge->computed_style_without_layout = true;
+    uint8_t saved = bridge->transition_read;
+    bridge->transition_read = argc > 3 && JS_ToBool(context, argv[3])
+        ? TRANSITION_HISTORICAL : TRANSITION_LIVE;
     for (uint32_t i = 0; ok && i < name_count; i++) {
         JSValue name = JS_GetPropertyUint32(context, argv[1], i);
         if (JS_IsException(name)) { ok = false; break; }
@@ -2161,7 +2164,7 @@ JS_RT_GUARDED_NATIVE(, js_transition_snapshot)(JSContext *context,
         if (JS_IsException(value)) { ok = false; break; }
         ok = js_rt_define_index(context, values, i, value) >= 0;
     }
-    bridge->computed_style_without_layout = saved;
+    bridge->transition_read = saved;
     /* js_rt_define_index consumes its value whether or not the insertion
        succeeds, so a list is released here only if it was never offered. */
     JSValue *lists[4] = { &properties, &durations, &delays, &values };
@@ -2814,7 +2817,7 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
        geometry: only a stylesheet change waiting to be applied forces the
        flush. */
     bool cascade_only = computed_style_transition_id(id)
-        || bridge->computed_style_without_layout;
+        || bridge->transition_read;
     bool sheet_stale = bridge->relayout_dirty != NULL
         && *bridge->relayout_dirty
         && (bridge->mutations_unrecorded
@@ -2826,8 +2829,14 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
        geometry-only callback cannot install those sources. Rebuilding the
        same scratch flow for every transition property cannot freshen the
        cascade. Container-dependent rules still need their geometry. */
+    /* The watcher temporarily rewinds attributes, not the whole document.
+       A geometry callback cannot install a pending sheet or reconstruct
+       historical containers. Keep the last container state until the live
+       DOM is restored. Real reads and sheet-installing callbacks still flush. */
     bool cascade_refresh = sheet_stale
-        && (!bridge->synchronous_layout_geometry_only || !geometry_independent);
+        && (!bridge->synchronous_layout_geometry_only
+            || (!geometry_independent
+                && bridge->transition_read != TRANSITION_HISTORICAL));
     /* A value from the cascade alone never consults the layout, so a
        truncated one has nothing to hide from it: the style-only
        properties (but transform, whose percentage translation reads the

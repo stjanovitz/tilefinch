@@ -129,6 +129,9 @@ until the next repaint. If the image is scaled or letterboxed, transform
 the rectangle to widget coordinates or repaint the full widget, as in
 the [Qt frontend](../../frontends/qt/browser.cpp).
 
+A display that is slow to fill or that updates in parts uses
+[Display transfer](DISPLAY.md).
+
 ## Resize and zoom
 
 Use `tilefinch_view_resize` for a new content size, including swapping width
@@ -176,6 +179,10 @@ slower device. This limits network, parser, callback and tile work per
 turn, not the length of a single script or layout. Leave a pending render
 alone and keep stepping. The PSP uses the same turn phases, with its own
 controller and presentation checkpoints.
+
+For a shared soft deadline use the SDK's [budgeted step](RESPONSIVENESS.md)
+instead of the ordinary step. This is a per-call choice, not a change to
+the device profile, work limits or the split API below.
 
 ## Splitting a browser turn
 

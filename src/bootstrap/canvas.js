@@ -3820,7 +3820,8 @@
         continue;
       }
       const state = states.get(canvas);
-      if (state?.dirty) scheduleCanvasCommit(state, state.dirty);
+      // A disconnected 2D presentation copy may have yielded its slot.
+      if (state) markCanvasFull(state);
     }
   });
   Object.assign(globalThis, {

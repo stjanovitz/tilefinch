@@ -1118,6 +1118,9 @@ struct NavigationSession {
     size_t page_destroys;
     size_t history_pruned;
     bool scripts_enabled;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    const struct BridgeLoad *pending_bridge;
+#endif
     size_t js_memory_limit;
     unsigned js_timeout_ms;
     ScriptExecutionPolicy script_execution_policy;
@@ -1195,6 +1198,11 @@ struct NavigationSession {
        browser engine uses this to invalidate mutable image derivatives and
        the affected tiles without cloning the display list. */
     bool canvas_paint_damage_pending;
+    /* Canvases painted in a turn that also relaid out (left, top, right,
+       bottom; empty unless right > left). Command comparison cannot see
+       their new pixels, and the layout damage must not grow to cover them:
+       a retained canvas overlay repaints everything inside that damage. */
+    int painted_canvas_damage[4];
     /* A successful outline-only focus relayout gate already resolved the
        focused style. Preserve its compact paint result so the controller
        does not repeat the same bounded selector/style work before present. */

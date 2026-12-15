@@ -1,0 +1,25 @@
+<!doctype html><style>
+#target{width:41px}.wide #target{width:62px}.wide + div{width:85px}
+</style><body><section><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p><p>unchanged</p></section>
+<div id="parent"><div id="target"></div></div><div id="next"></div>
+<script>
+const parentBox=document.getElementById("parent"), sibling=document.getElementById("next");
+let box=document.getElementById("target");
+for(let i=0;i<700;i++) sibling.setAttribute("data-k"+i,i);
+const width=()=>box.getBoundingClientRect().width;
+let widths=[width()];
+parentBox.className="wide";
+widths.push(width(),sibling.getBoundingClientRect().width);
+parentBox.className="";
+widths.push(width());
+box.style.width="77px";
+widths.push(width());
+parentBox.innerHTML="<div id='target'></div>";
+box=document.getElementById("target");
+widths.push(width());
+const sheet=document.createElement("style");
+sheet.textContent="#target{width:98px}";
+document.head.appendChild(sheet);
+widths.push(width());
+globalThis.pocSummary=widths.join("|");
+</script>

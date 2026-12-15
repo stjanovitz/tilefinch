@@ -1,0 +1,20 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cabin monitor</title>
+<link rel="stylesheet" href="style.css">
+<main id="dashboard">
+<header data-tf-group><button id="name" aria-label="Edit panel name">Cabin monitor</button>
+  <span id="status">Simulated sensor</span></header>
+<section>
+  <div class="label">TEMPERATURE</div>
+  <strong id="value">--</strong> <span class="unit">°C</span>
+  <aside>Peak <span id="peak">--</span> °C</aside>
+</section>
+<canvas width="480" height="120"></canvas>
+<footer data-tf-group>
+  <button id="pause">Pause</button>
+  <button id="reset">Reset peak</button>
+</footer>
+</main>
+<script src="tilefinch-keyboard.js"></script>
+<script src="panel.js"></script>

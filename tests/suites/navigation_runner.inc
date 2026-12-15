@@ -195,6 +195,7 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "--parser-head-cssom-only") == 0) {
         RUN_TEST(test_parser_head_cssom_preserves_initialization);
+        RUN_TEST(test_parser_style_reuse);
         puts("parser head CSSOM tests passed");
         return 0;
     }
@@ -400,6 +401,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_commit_appends_late_body_style);
     RUN_TEST(test_parser_checkpoint_refusals_preserve_server_dom);
     RUN_TEST(test_parser_head_cssom_preserves_initialization);
+    RUN_TEST(test_parser_style_reuse);
     RUN_TEST(test_streamed_declarations_survive_head_wipe);
     RUN_TEST(test_streamed_body_declaration_survives_removal);
     RUN_TEST(test_parser_script_stage_circuit_preserves_actions);

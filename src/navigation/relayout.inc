@@ -1366,7 +1366,7 @@ static NavigationLayoutCompletion navigation_complete_layout_step(
     session->page.layout_completion_failures = 0;
     session->page.layout_completion_retry_us = 0;
     layout_transfer_scroll_state(&session->page.layout, &next);
-    navigation_measure_damage(session, &session->page.layout, &next);
+    navigation_measure_damage(session, &session->page.layout, &next, NULL);
     layout_destroy(&session->page.layout);
     session->page.layout = next;
     session->incremental_relayouts++;
@@ -2368,7 +2368,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         session->relayout_damage_bottom = incumbent_height > next.height
             ? incumbent_height : next.height;
     } else {
-        navigation_measure_damage(session, &session->page.layout, &next);
+        navigation_measure_damage(session, &session->page.layout, &next, mutations);
         const int *image = pass->image_damage;
         if (image[2] > image[0] && image[3] > image[1]) {
             bool valid = session->relayout_damage_valid;
@@ -2928,6 +2928,8 @@ static bool navigation_relayout_body(NavigationSession *session,
         }
     }
     session->canvas_paint_damage_pending = false;
+    memset(session->painted_canvas_damage, 0,
+           sizeof(session->painted_canvas_damage));
     NavigationRelayoutPlan plan =
         navigation_relayout_plan(session, &mutations, mutation_driven);
     if (plan.rebuild_bounded_out_sheet)
@@ -3102,6 +3104,17 @@ static bool navigation_relayout_body(NavigationSession *session,
 #endif
     }
     int image_damage[4] = {0};
+    /* A canvas painted in a turn that also changed the DOM: its pixels
+       changed in place, which no comparison of commands can see. */
+    int *canvas = session->painted_canvas_damage;
+    for (size_t i = 0; i < mutations.count; i++) {
+        const LayoutNodeBox *box = mutations.records[i].kind
+            == SCRIPT_MUTATION_CANVAS ? layout_box_for_node(
+                &session->page.layout, mutations.records[i].node) : NULL;
+        if (box != NULL)
+            damage_add_rect(&canvas[0], &canvas[1], &canvas[2], &canvas[3],
+                            box->x, box->y, box->width, box->height);
+    }
     if (!plan.full_rebuild && !plan.image_rebuild && session->external_resources_enabled
         && (plan.image_resource_scan || plan.image_resource_refresh)) {
         /* The loads below refuse while a decode they did not start holds the
@@ -3415,7 +3428,9 @@ static bool navigation_relayout_retaining_incumbent(
        the replacement is ready to adopt. A refused build must leave that
        damage visible to the next frame/retry rather than losing it. */
     session->canvas_paint_damage_pending = false;
-    navigation_measure_damage(session, &session->page.layout, &next);
+    memset(session->painted_canvas_damage, 0,
+           sizeof(session->painted_canvas_damage));
+    navigation_measure_damage(session, &session->page.layout, &next, NULL);
     layout_destroy(&session->page.layout);
     session->page.layout = next;
     session->incremental_relayouts++;

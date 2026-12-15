@@ -199,6 +199,15 @@ static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime)
     uint64_t continuation_us = 0, continuation_max_us = 0;
     uint64_t recovery_us = 0;
     while (work < 64) {
+#ifdef TILEFINCH_LIBRARY
+        /* Like the existing 64-job boundary, leave jobs in the VM queue;
+           no later task may pass an unfinished checkpoint. Only yield in
+           the runtime pump, never midway through startup or nested input. */
+        if (tf_turn && tf_turn->phase == TILEFINCH_PHASE_RUNTIME &&
+            (JS_IsJobPending(runtime->runtime) || runtime->checkpoint_continuation_count) &&
+            (tf_turn->report->stop != TILEFINCH_TURN_COMPLETE ||
+             (work && !tf_turn_admit(TILEFINCH_PHASE_RUNTIME)))) break;
+#endif
         if (!JS_IsJobPending(runtime->runtime)) {
             if (runtime->checkpoint_continuation_count == 0u) break;
             size_t slot = runtime->checkpoint_continuation_head;

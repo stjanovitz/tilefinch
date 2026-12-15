@@ -31,7 +31,7 @@ void stylesheet_drop_selector_program(Stylesheet *sheet)
 #define STYLE_SELECTOR_INTERN_CAPACITY 8192u
 #define STYLE_SELECTOR_INTERN_PROBES 8u
 #define STYLE_COMPILED_FRAGMENT_MAGIC UINT32_C(0x54465346)
-#define STYLE_COMPILED_FRAGMENT_VERSION UINT16_C(3)
+#define STYLE_COMPILED_FRAGMENT_VERSION UINT16_C(4)
 #define STYLE_COMPILED_FRAGMENT_MAX_BYTES (256u * 1024u)
 
 typedef struct {
@@ -76,7 +76,13 @@ static bool style_selector_builder_emit(StyleSelectorBuilder *builder,
                                         StyleSelectorOpcode opcode,
                                         const char *text, size_t length)
 {
-    if (builder == NULL || length > UINT8_MAX
+    if (length > UINT8_MAX) {
+        if (opcode != STYLE_SELECTOR_COMPOUND || length > INT16_MAX)
+            return false;
+        opcode = (StyleSelectorOpcode) (STYLE_SELECTOR_LONG_COMPOUND
+                                       | (length >> 8));
+    }
+    if (builder == NULL
         || (text != NULL
             && (text < builder->selector
                 || (size_t) (text - builder->selector) > UINT16_MAX))) {

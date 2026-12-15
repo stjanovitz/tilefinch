@@ -122,6 +122,48 @@ static bool test_resumable_layout_cancel_preserves_incumbent(void)
     return ok && clean;
 }
 
+/* A full publication journal must neither force a cold cascade on every
+   subsequent read nor conceal changes from the parser's local layout. */
+static bool parser_style_reuse_at_limit(size_t limit)
+{
+    Budget budget;
+    budget_init(&budget, limit);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession navigation = {0};
+    bool ready = installed && navigation_init(&navigation, &budget, 2);
+    char error[256] = {0};
+    bool replay = ready && fetch_trace_replay_begin(
+        TILEFINCH_TEST_SOURCE_DIR "/fixtures/http-parser-style-reuse",
+        error, sizeof(error));
+    if (replay) {
+        navigation_enable_scripts(&navigation, 4 * MIB, 2000);
+        navigation_enable_document_scripts(
+            &navigation, 4, 32 * 1024, 16 * 1024, 2000);
+    }
+    bool loaded = replay && navigation_load_url(
+        &navigation, navigation_begin(&navigation),
+        "https://parser-style.test/document", 4096, 2000, 480,
+        NULL, NULL, true);
+    size_t hits = navigation.performance.layout_reuse_style_hits;
+    bool ok = loaded && navigation.page.runtime != NULL
+        && strcmp(navigation.page.script_result.summary,
+                  "41|62|85|41|77|41|98") == 0
+        && (limit <= 32 * MIB ? hits == 0 : hits >= 60);
+    if (!ok) fprintf(stderr, "parser CSSOM: loaded=%d hits=%zu widths=%s %s\n",
+                     loaded, hits, navigation.page.script_result.summary, error);
+    if (replay) fetch_trace_end();
+    if (ready) navigation_destroy(&navigation);
+    bool clean = budget.current == 0 && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
+static bool test_parser_style_reuse(void)
+{
+    return parser_style_reuse_at_limit(32 * MIB)
+        && parser_style_reuse_at_limit(96 * MIB);
+}
+
 static bool test_parser_head_cssom_preserves_initialization(void)
 {
     Budget budget;

@@ -15,7 +15,7 @@ before you ship anything.
 ## 1. Build and install
 
 Start in the root of a Tilefinch source checkout. Install CMake 3.21+,
-Make, a C11 compiler, Python 3, and the development files for libcurl
+Make, a C11 compiler, Python 3.8+, and the development files for libcurl
 7.85+, OpenSSL and zlib. The first configure downloads pinned dependencies.
 Run these blocks in the same terminal.
 
@@ -27,10 +27,11 @@ cmake --install "$work/lib" --component tilefinch-embed --prefix "$work/sdk"
 ```
 
 This is a local prefix, not a system install. The PSP application ZIP is
-not an SDK. For a smaller build, replace `library` with `library-minimal`
-in the configure command, using a fresh directory. It optimizes for size
-and leaves out WebAssembly, WebGL, media capture, GIF and trace replay.
-See [optional modules](MODULES.md#optional-modules). To keep the SDK, pass
+not an SDK. For a smaller browser or an embedded application, replace
+`library` in the configure command with the appropriate
+[SDK preset](MODULES.md#choose-a-preset) and use a fresh build directory.
+The build still needs curl headers even without the built-in HTTP client.
+To keep the SDK, pass
 a permanent `--prefix` such as `"$HOME/tilefinch-sdk"`, and add `--strip`
 for a smaller library file.
 

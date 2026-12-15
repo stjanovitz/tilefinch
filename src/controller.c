@@ -2227,15 +2227,24 @@ static bool controller_basic_focus_relative(BrowserController *controller,
     return current != NULL && !nav->page.layout_provisional;
 }
 
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+static lxb_dom_node_t *dial_group(lxb_dom_node_t *node)
+{
+    for (unsigned depth = 0; node && depth < 512; ++depth, node = node->parent)
+        if (has_attribute(node, "data-tf-group")) return node;
+    return NULL;
+}
+#endif
+
 static bool controller_focus_relative(BrowserController *controller,
-                                      bool forward)
+                                      bool forward, int dial)
 {
     size_t count = focus_count(controller);
     if (count == 0) return false;
     bool had_focus = controller->focus_kind == CONTROLLER_FOCUS_LINK
         || controller->focus_kind == CONTROLLER_FOCUS_CONTROL;
     size_t card = 0u;
-    if (!had_focus && forward
+    if (!dial && !had_focus && forward
         && controller_visible_media_card(controller, &card))
         return select_flat_focus(controller, card);
     if (controller->navigation->page.basic_presentation)
@@ -2244,6 +2253,9 @@ static bool controller_focus_relative(BrowserController *controller,
         controller, retained_focus_node(controller));
     lxb_dom_node_t *current = had_focus
         ? retained_focus_node(controller) : NULL;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+    lxb_dom_node_t *group = dial && resolved ? dial_group(current) : NULL;
+#endif
     size_t candidate = forward ? count - 1u : 0u;
     if (had_focus) {
         const LayoutDocument *layout = &controller->navigation->page.layout;
@@ -2285,6 +2297,12 @@ static bool controller_focus_relative(BrowserController *controller,
         lxb_dom_node_t *node = flat_focus_node(
             layout, candidate);
         if (node == NULL || (current != NULL && node == current)) continue;
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+        if (dial) {
+            if (candidate >= layout->link_count && node_effectively_disabled(node)) continue;
+            if (current && resolved && (dial_group(node) == group) != (dial == 1)) continue;
+        }
+#endif
         return select_flat_focus(controller, candidate);
     }
     /* A page with one semantic focus target has nowhere to move. Treat the
@@ -2325,13 +2343,20 @@ bool controller_configure_viewport(BrowserController *controller,
 
 bool controller_focus_next(BrowserController *controller)
 {
-    return controller_focus_relative(controller, true);
+    return controller_focus_relative(controller, true, 0);
 }
 
 bool controller_focus_previous(BrowserController *controller)
 {
-    return controller_focus_relative(controller, false);
+    return controller_focus_relative(controller, false, 0);
 }
+
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+bool controller_focus_dial(BrowserController *controller, bool forward, bool groups)
+{
+    return controller_focus_relative(controller, forward, groups ? 2 : 1);
+}
+#endif
 
 /* A link or control region where the reader sees it: moved by the scroll
    containers around it (as paint moves it) and, for viewport-fixed
@@ -3044,13 +3069,36 @@ bool controller_focus_at(BrowserController *controller, int x, int y)
         && controller_select_hit(controller, &hit, true);
 }
 
+/* Only presses and releases gain an empty-area target. Hover, keyboard
+   focus and inspection still require a box. Use the same fallback when
+   checking a tap again after the page has handled touchend. */
+static bool controller_event_hit(BrowserController *c, ControllerPointerPhase phase,
+                                 int x, int y, ControllerHit *hit)
+{
+    if (controller_hit_test(c, x, y, hit)) return true;
+    if (phase != CONTROLLER_POINTER_DOWN && phase != CONTROLLER_POINTER_UP)
+        return false;
+    const NavigationPage *page = &c->navigation->page;
+    if (!page->loaded || !page->document.html || hit->client_x < 0 ||
+        hit->client_x >= page->layout.viewport.css_width || hit->client_y < 0 ||
+        hit->client_y >= c->viewport_height) return false;
+    lxb_dom_element_t *root = lxb_dom_document_element(&page->document.html->dom_document);
+    if (!root) return false;
+    const NavigationEntry *entry = navigation_current(c->navigation);
+    hit->kind = CONTROLLER_FOCUS_POINTER;
+    hit->node = lxb_dom_interface_node(root);
+    hit->width = page->layout.viewport.css_width;
+    hit->height = (entry ? entry->scroll_y : 0) + c->viewport_height;
+    return true;
+}
+
 #ifdef TILEFINCH_MULTITOUCH
 bool controller_contact(BrowserController *c, unsigned id, ControllerPointerPhase phase,
                         int x, int y, bool tap, bool *claimed, bool *activate)
 {
     NavigationSession *nav = c->navigation;
     ControllerHit hit;
-    bool found = controller_hit_test(c, x, y, &hit);
+    bool found = controller_event_hit(c, phase, x, y, &hit);
     const NavigationEntry *entry = navigation_current(nav);
     int dx = found ? hit.client_x - hit.x : 0;
     int dy = found ? hit.client_y + (entry ? entry->scroll_y : 0) - hit.y : 0;
@@ -3063,7 +3111,7 @@ bool controller_contact(BrowserController *c, unsigned id, ControllerPointerPhas
         *claimed = nav->page.script_result.last_event_cancelled;
         if (!tap || *claimed || !handle || !nav->page.runtime) return true;
         /* Do not click through after a touchend handler replaces the target. */
-        if (!controller_hit_test(c, x, y, &hit) ||
+        if (!controller_event_hit(c, phase, x, y, &hit) ||
             hit.node != controller_node_snapshot_resolve(c, handle, NULL)) return true;
     }
     if (tap && found && controller_select_hit(c, &hit, false)) {
@@ -3085,10 +3133,9 @@ bool controller_pointer_event(BrowserController *controller,
     if (controller == NULL || controller->navigation == NULL
         || !controller->navigation->page.loaded) return false;
     ControllerHit hit;
-    bool have_hit = controller_hit_test(controller, x, y, &hit);
+    bool have_hit = controller_event_hit(controller, phase, x, y, &hit);
     const LayoutDocument *layout = &controller->navigation->page.layout;
-    int client_x = viewport_device_to_css(&layout->viewport, x);
-    int client_y = viewport_device_to_css(&layout->viewport, y);
+    int client_x = hit.client_x, client_y = hit.client_y;
     int offset_x = 0, offset_y = 0;
     if (have_hit) {
         const NavigationEntry *entry =

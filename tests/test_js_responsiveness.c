@@ -1768,7 +1768,7 @@ static int gc_thrash_open(GcThrashRealm *realm, size_t keep_bytes,
                           size_t headroom, size_t ceiling_above_live)
 {
     memset(realm, 0, sizeof(*realm));
-    budget_init(&realm->budget, 32u * MIB);
+    budget_init(&realm->budget, keep_bytes > 32u * MIB ? 96u * MIB : 32u * MIB);
     CHECK(budget_install_lexbor(&realm->budget));
     static const char html[] = "<!doctype html><body>Ready</body>";
     CHECK(document_parse(&realm->document, &realm->budget, html,
@@ -1780,7 +1780,7 @@ static int gc_thrash_open(GcThrashRealm *realm, size_t keep_bytes,
     CHECK(runtime != NULL);
     CHECK(script_runtime_advance(runtime, 16, 4, &realm->result));
     runtime->boot_window_active = false;
-    runtime->base_memory_limit = 16u * MIB;
+    runtime->base_memory_limit = realm->budget.limit / 2;
     JS_SetMemoryLimit(runtime->runtime, runtime->base_memory_limit);
     char keep[96];
     snprintf(keep, sizeof(keep), "globalThis.__keep=new ArrayBuffer(%zu);1",
@@ -2023,6 +2023,26 @@ static int test_gc_thrash_array_growth_amortized(void)
     return gc_thrash_close(&realm);
 }
 
+/* Large embeddings still grant growth in small increments. A full scan
+   per increment is quadratic when almost everything survives. */
+static int test_gc_thrash_large_live_growth(void)
+{
+    GcThrashRealm realm;
+    CHECK(gc_thrash_open(&realm, 40u * MIB, 512u * 1024u, 24u * MIB) == 0);
+    bool threw = false;
+    char message[128];
+    size_t collections = gc_thrash_run(&realm,
+        "const pinned=[];for(let i=0;i<80;i++)pinned.push(new ArrayBuffer(131072));",
+        &threw, message, sizeof(message));
+    printf("gc-thrash large: collections=%zu error=\"%s\"\n", collections, message);
+    bool passed = !threw && collections > 0 && collections <= 5
+        && realm.runtime->base_memory_limit <= realm.live + 11u * MIB
+        && budget_remaining(&realm.budget) >= 4u * MIB;
+    CHECK(gc_thrash_close(&realm) == 0);
+    CHECK(passed);
+    return 0;
+}
+
 static int test_gc_thrash(void)
 {
     /* Every case runs (and prints its counts) even after a failure. */
@@ -2031,6 +2051,22 @@ static int test_gc_thrash(void)
     failed |= test_gc_thrash_starved_churn_completes();
     failed |= test_gc_thrash_compile_pressure_amortized();
     failed |= test_gc_thrash_array_growth_amortized();
+    failed |= test_gc_thrash_large_live_growth();
+    /* A long, uninterrupted allocation burst with ample reserve. Multiple
+       fruitless scans should back off without pre-granting that space. */
+    GcThrashRealm realm;
+    CHECK(gc_thrash_open(&realm, 40u * MIB, 512u * 1024u, 40u * MIB) == 0);
+    bool threw = false;
+    char message[128];
+    size_t collections = gc_thrash_run(&realm,
+        "const pinned=[];for(let i=0;i<144;i++)pinned.push(new ArrayBuffer(131072));",
+        &threw, message, sizeof(message));
+    printf("gc-thrash sustained: collections=%zu error=\"%s\"\n", collections, message);
+    bool passed = !threw && collections > 0 && collections <= 4
+        && realm.runtime->base_memory_limit <= realm.live + 19u * MIB
+        && budget_remaining(&realm.budget) >= 4u * MIB;
+    CHECK(gc_thrash_close(&realm) == 0);
+    CHECK(passed);
     return failed;
 }
 
@@ -4823,6 +4859,20 @@ static int test_computed_style_keywords_without_layout(void)
         "__tilefinchTransitionSnapshot(p.__handle,['display','opacity','transform']);"
         "pocSummary='CASCADE-SNAPSHOT'", "CASCADE-SNAPSHOT"));
     CHECK(flushes == 0);
+    /* A rewound transition baseline must not replace the live container
+       dimensions with those of a temporary DOM. A normal read still can. */
+    static const char container[] = "@container (min-width:1px){.other{color:red}}";
+    CHECK(stylesheet_add_css(&sheet, container, sizeof(container) - 1)
+          && stylesheet_has_container_queries(&sheet));
+    CHECK(var_cache_eval(runtime,
+        "pocSummary=__tilefinchTransitionSnapshot(p.__handle,"
+        "['display','opacity','transform'],false,true)[3][0]", "flex"));
+    CHECK(flushes == 0);
+    CHECK(var_cache_eval(runtime,
+        "pocSummary=__tilefinchTransitionSnapshot(p.__handle,"
+        "['display'])[3][0]", "flex"));
+    CHECK(flushes != 0);
+    flushes = 0;
     CHECK(var_cache_eval(runtime, "pocSummary=cs.width", "auto"));
     CHECK(flushes != 0);
     script_runtime_destroy(runtime);

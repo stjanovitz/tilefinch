@@ -51,12 +51,56 @@ static bool test_reused_svg_keeps_attempt_budget(Budget *budget)
     return ok && budget->current == baseline;
 }
 
+/* A stylesheet can change between partial WebGL flushes. The replacement
+   table must present the completed frame and resume the same drawing state. */
+static int test_canvas_rebuild_in_progress(Budget *budget)
+{
+    static const char html[] = "<body><canvas id=c width=8 height=8></canvas>";
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    ImageResources images = {0};
+    size_t baseline = budget->current;
+    CHECK(document_parse(&doc, budget, html, sizeof(html)-1, 17));
+    CHECK(stylesheet_build(&sheet, budget, &doc, 480));
+    lxb_dom_node_t *node = find_id(lxb_dom_interface_node(doc.html), "c");
+    unsigned char *rgba = NULL;
+    uint16_t *depth = NULL;
+    uint8_t *stencil = NULL;
+    CHECK(images_prepare_canvas_surface(&images, budget, node, 8, 8, &rgba)
+          == IMAGE_CANVAS_COMMIT_CREATED);
+    CHECK(images_prepare_canvas_attachments(&images, budget, node, 8, 8,
+                                            &depth, &stencil, false));
+    depth[5] = 321;
+    stencil[5] = 7;
+    rgba[0] = 42;
+    (void) images_canvas_frame_publish(&images, node);
+    images_canvas_frame_hold(&images, budget, node);
+    rgba[0] = 99;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) images_prepare_external_rebuild(&images);
+        CHECK(image_rebuild_near_budget_rebuild(&doc, &sheet, &images, budget));
+        const ImageResource *canvas = images_find_node(&images, node);
+        CHECK(canvas && canvas->canvas_frame_open && canvas->canvas_held_frame
+              && canvas->canvas_held_frame[0] == 42 && canvas->pixels[0] == 99);
+        CHECK(images_prepare_canvas_attachments(&images, budget, node, 8, 8,
+                                                &depth, &stencil, false));
+        CHECK(depth[5] == 321 && stencil[5] == 7);
+    }
+    CHECK(images_canvas_frame_publish(&images, node));
+    images_destroy(&images);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget->current == baseline);
+    return 0;
+}
+
 /* Separate entry point for sanitizer checks without unrelated VM benchmarks. */
 static int test_image_rebuild_pressure(void)
 {
     Budget budget;
     budget_init(&budget, 16 * MIB);
     budget_install_lexbor(&budget);
+    CHECK(test_canvas_rebuild_in_progress(&budget) == 0);
     CHECK(test_reused_svg_keeps_attempt_budget(&budget));
     puts("test: a real image-rebuild refusal preserves static content");
     static const char page[] =
