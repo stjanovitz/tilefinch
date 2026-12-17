@@ -2825,14 +2825,14 @@ int main(void) {
     def test_boot_heap_line_is_validation_only_and_sampled_before_the_heap(self):
         # The heap's size is the largest free block _sbrk sees less the
         # threshold, so the sample must follow the threshold choice and come
-        # before the real init claims the heap. Sample, report and call are
-        # all compiled out of shipping builds.
+        # before the real init claims the heap. Both validation reporting and
+        # the shipping media-pool admission probe read this single sample,
+        # while the report and its call stay compiled out of shipping builds.
         reserve = without_comments(
             (ROOT / "src/psp_heap_reserve.c").read_text(encoding="utf-8"))
         wrapper = reserve[reserve.index("void __wrap___libcglue_init("):]
-        sample = ("#ifdef TILEFINCH_PSP_VALIDATION_LOG\n"
-                  "    heap_reserve_largest_free_before_heap = "
-                  "sceKernelMaxFreeMemSize();\n#endif\n")
+        sample = ("    heap_reserve_largest_free_before_heap = "
+                  "sceKernelMaxFreeMemSize();\n")
         self.assertEqual(reserve.count("sceKernelMaxFreeMemSize()"), 1)
         self.assertIn(sample, wrapper)
         self.assertLess(wrapper.index("sce_newlib_heap_threshold_kb_size ="),

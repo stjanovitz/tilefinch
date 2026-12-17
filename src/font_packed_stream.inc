@@ -109,6 +109,10 @@ static unsigned long font_packed_read(FT_Stream stream, unsigned long offset,
         if (raw > FONT_PACKED_BLOCK)
             raw = FONT_PACKED_BLOCK;
         if (packed->cached != block) {
+            /* Invalidate cached index before inflating into scratch so a
+               partial inflate failure cannot leave stale bytes mapped to the
+               previous block. */
+            packed->cached = SIZE_MAX;
             if (inflateReset(&packed->inflater) != Z_OK)
                 return 0;
             packed->inflater.next_in = packed->blocks + packed->index[block].offset;

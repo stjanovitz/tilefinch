@@ -1055,7 +1055,7 @@ static bool style_parse_color_mix(const Stylesheet *sheet, const char *value,
                 char *parsed_end = NULL;
                 double parsed = strtod(percentage, &parsed_end);
                 if (parsed_end != percentage && *parsed_end == '%'
-                    && parsed >= 0.0) {
+                    && isfinite(parsed) && parsed >= 0.0) {
                     parsed_end++;
                     while (isspace((unsigned char) *parsed_end)) parsed_end++;
                     if (*parsed_end == '\0') {
@@ -1086,8 +1086,9 @@ static bool style_parse_color_mix(const Stylesheet *sheet, const char *value,
     if (weights[0] < 0.0) weights[0] = 0.0;
     if (weights[1] < 0.0) weights[1] = 0.0;
     double total = weights[0] + weights[1];
-    if (total <= 0.0) return false;
+    if (!isfinite(total) || total <= 0.0) return false;
     double mix = weights[1] / total;
+    if (!isfinite(mix)) return false;
     double first_alpha = alphas[0] / 255.0;
     double second_alpha = alphas[1] / 255.0;
     double mixed_alpha = first_alpha * (1.0 - mix) + second_alpha * mix;
@@ -3983,6 +3984,7 @@ bool style_parse_text_underline_offset(const Stylesheet *sheet,
                   && tolower((unsigned char) end[0]) == 'p'
                   && tolower((unsigned char) end[1]) == 'x';
     if (!unitless_zero && !pixels) return false;
+    if (number < -15.5 || number > 15.5) return false;
     int rounded = (int) (number < 0.0 ? number - 0.5 : number + 0.5);
     if (rounded < -15 || rounded > 15) return false;
     *offset_code = (unsigned) (rounded + 16);
@@ -4083,14 +4085,17 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
     if (end == value || !isfinite(number) || number < 0.0) return 14;
     while (isspace((unsigned char) *end)) end++;
     if (strcmp(end, "%") == 0) {
+        if (number > 10000.0) number = 10000.0;
         *unit = FONT_SIZE_UNIT_PERCENT;
         return (int) (number * 10.0 + 0.5);
     }
     if (strcmp(end, "em") == 0) {
+        if (number > 100.0) number = 100.0;
         *unit = FONT_SIZE_UNIT_EM;
         return (int) (number * 1000.0 + 0.5);
     }
     if (strcmp(end, "rem") == 0) {
+        if (number > 100.0) number = 100.0;
         *unit = FONT_SIZE_UNIT_REM;
         return (int) (number * 1000.0 + 0.5);
     }
@@ -4874,7 +4879,7 @@ bool style_parse_grid_track(const Stylesheet *sheet, const char *text,
     double number = strtod(token, &end);
     while (end != NULL && isspace((unsigned char) *end)) end++;
     if (end != NULL && end != token && strcmp(end, "fr") == 0) {
-        if (number < 0.0) return false;
+        if (!isfinite(number) || number < 0.0) return false;
         /* Zero is meaningful: accordions and carousels commonly animate
            grid rows between 0fr and 1fr to collapse overflow exactly. */
         if (number > 0.0 && number < 0.001) number = 0.001;
@@ -4884,6 +4889,7 @@ bool style_parse_grid_track(const Stylesheet *sheet, const char *text,
         return true;
     }
     if (end != NULL && end != token && strcmp(end, "%") == 0) {
+        if (!isfinite(number)) return false;
         if (number < 0.0) number = 0.0;
         if (number > 655.35) number = 655.35;
         *type = GRID_TRACK_PERCENT;

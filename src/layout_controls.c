@@ -274,8 +274,19 @@ bool layout_paint_special_input(
     }
     if (value < minimum) value = minimum;
     if (value > maximum) value = maximum;
-    double fraction = maximum > minimum
-        ? (value - minimum) / (maximum - minimum) : 0.0;
+    double fraction = 0.0;
+    if (maximum > minimum) {
+        double span = maximum - minimum;
+        if (isfinite(span) && span > 0.0) {
+            fraction = (value - minimum) / span;
+        } else {
+            double half_span = maximum * 0.5 - minimum * 0.5;
+            fraction = half_span > 0.0
+                ? (value * 0.5 - minimum * 0.5) / half_span : 0.0;
+        }
+    }
+    if (!isfinite(fraction) || fraction < 0.0) fraction = 0.0;
+    if (fraction > 1.0) fraction = 1.0;
     int filled_width = (int) (fraction * track_width + 0.5);
     if (filled_width > 0) {
         DrawCommand filled = track;

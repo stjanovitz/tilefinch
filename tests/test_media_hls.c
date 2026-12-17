@@ -695,6 +695,8 @@ static int test_unsupported_tags_refused_by_both_parsers(void)
     } cases[] = {
         { "#EXT-X-KEY:METHOD=AES-128,URI=\"k\"",
           "encrypted HLS is unsupported" },
+        { "#EXT-X-KEY:METHOD=AES-128,URI=\"https://media.invalid/METHOD=NONE\"",
+          "encrypted HLS is unsupported" },
         { "#EXT-X-MAP:URI=\"init.mp4\"",
           "fragmented or byte-range HLS is unsupported" },
         { "#EXT-X-BYTERANGE:100@0",

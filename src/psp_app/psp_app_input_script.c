@@ -250,8 +250,7 @@ static void psp_input_script_load_probe(
     bool resolved = install_paths != NULL
         ? tilefinch_install_program_path(
               install_paths, probe_name, probe_path, sizeof(probe_path))
-        : (psp_sibling_path(probe_path, sizeof(probe_path), argv0,
-                            probe_name), true);
+        : psp_sibling_path(probe_path, sizeof(probe_path), argv0, probe_name);
     FILE *probe = resolved ? fopen(probe_path, "rb") : NULL;
     if (probe == NULL) return;
     size_t read = fread(buffer, 1, capacity - 1u, probe);
@@ -317,8 +316,10 @@ bool psp_input_script_begin(
                    "reason=unresolvable\n", name);
             return false;
         }
-    } else {
-        psp_sibling_path(path, sizeof(path), argv0, name);
+    } else if (!psp_sibling_path(path, sizeof(path), argv0, name)) {
+        printf("tilefinch-input-script: rejected path=\"%s\" line=0 "
+               "reason=unresolvable\n", name);
+        return false;
     }
     if (!psp_input_script_load(
             &psp_input_script, path, psp_input_script_warning, NULL))
@@ -1341,8 +1342,7 @@ static bool psp_subtitle_burst_path(
         return tilefinch_install_data_path(
             &psp_input_script_install_paths, name, path, path_size);
     }
-    psp_sibling_path(path, path_size, psp_input_script_argv0, name);
-    return path[0] != '\0';
+    return psp_sibling_path(path, path_size, psp_input_script_argv0, name);
 }
 
 static bool psp_subtitle_burst_write_frame(
@@ -1444,9 +1444,8 @@ static bool psp_input_script_write_capture(
         resolved = tilefinch_install_data_path(
             &psp_input_script_install_paths, name, path, sizeof(path));
     } else {
-        psp_sibling_path(
+        resolved = psp_sibling_path(
             path, sizeof(path), psp_input_script_argv0, name);
-        resolved = path[0] != '\0';
     }
     if (!resolved) return false;
     FILE *file = fopen(path, "wb");

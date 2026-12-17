@@ -344,12 +344,25 @@ static bool parse_cookie_url(const char *url, CookieURL *parsed)
         return false;
     parsed->secure = tilefinch_url_is_secure(&view);
     size_t host_length = view.host_length;
-    if (host_length == 0 || host_length >= sizeof(parsed->host)) return false;
-    for (size_t i = 0; i < host_length; i++) {
-        parsed->host[i] = (char) tolower(
-            (unsigned char) url[view.host_offset + i]);
+    if (host_length == 0) return false;
+    unsigned char ipv4[4];
+    if (!view.ipv6_literal
+        && tilefinch_host_ipv4(url + view.host_offset, host_length, ipv4)
+               == TILEFINCH_HOST_IPV4_ADDRESS) {
+        int written = snprintf(parsed->host, sizeof(parsed->host),
+                               "%u.%u.%u.%u", (unsigned) ipv4[0],
+                               (unsigned) ipv4[1], (unsigned) ipv4[2],
+                               (unsigned) ipv4[3]);
+        if (written <= 0 || (size_t) written >= sizeof(parsed->host))
+            return false;
+    } else {
+        if (host_length >= sizeof(parsed->host)) return false;
+        for (size_t i = 0; i < host_length; i++) {
+            parsed->host[i] = (char) tolower(
+                (unsigned char) url[view.host_offset + i]);
+        }
+        parsed->host[host_length] = '\0';
     }
-    parsed->host[host_length] = '\0';
     parsed->path = view.path_length == 0 ? "/" : url + view.path_offset;
     parsed->path_length = view.path_length == 0 ? 1 : view.path_length;
     return true;
@@ -632,6 +645,25 @@ bool browser_session_cookie_get(const BrowserSession *session,
         (BrowserSession *) session);
     return cookie_string(
         &store, url, NULL, NULL, false, output, output_capacity, NULL);
+}
+
+bool browser_session_cookie_get_context(const BrowserSession *session,
+                                        const TilefinchRequestContext *context,
+                                        char *output, size_t output_capacity)
+{
+    if (context == NULL || context->target_url == NULL) {
+        if (output != NULL && output_capacity != 0) output[0] = '\0';
+        return false;
+    }
+    if (session != NULL && !session->site_data_allowed) {
+        if (output == NULL || output_capacity == 0) return false;
+        output[0] = '\0';
+        return true;
+    }
+    BrowserCookieStore store = browser_session_cookie_store(
+        (BrowserSession *) session);
+    return cookie_string(&store, context->target_url, context, NULL, false,
+                         output, output_capacity, NULL);
 }
 
 bool browser_session_cookie_header(const BrowserSession *session,

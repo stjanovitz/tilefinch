@@ -222,7 +222,8 @@
         text += " " + attributeName + '="' + escape(attribute.value, 3) + '"';
       }
       text = "<" + name + declared + text;
-      const children = childrenOf(node);
+      /* XML serialization walks actual childNodes (not HTML template content). */
+      const children = node.childNodes;
       if (!children.length)
         return text + (ns !== XHTML ? "/>"
           : voids.has(local) ? " />" : "></" + name + ">");
@@ -232,6 +233,7 @@
     },
     method = (target, name, value) =>
       defineProperty(target, name, {
+        __proto__: null,
         configurable: true,
         writable: true,
         value,
@@ -293,6 +295,7 @@
     }
   };
   defineProperty(HTMLElement.prototype, "outerText", {
+    __proto__: null,
     configurable: true,
     enumerable: true,
     get() {

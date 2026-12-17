@@ -793,9 +793,17 @@ static void psp_site_data_restore_pause(PspSiteDataRestore *restore)
 
 static TILEFINCH_OUT_OF_LINE bool psp_site_data_restore_idle_pump(
     PspApp *app, const PspUiInput *input, bool page_dirty,
-    bool render_job_pending)
+    bool render_job_pending, bool *visual_changed)
 {
     if (app == NULL || input == NULL) return false;
+    if (app->interactive->deferred_boot_services_pending) {
+        if (psp_boot_run_deferred_services(
+                app->process, app->browser, app->interactive,
+                app->process->presentation.ui.url)
+            && visual_changed != NULL)
+            *visual_changed = true;
+        return true;
+    }
     if (app->interactive->site_data_restore.phase
             == PSP_SITE_DATA_RESTORE_DISABLED
         || app->interactive->site_data_restore.phase
@@ -2420,8 +2428,13 @@ static TILEFINCH_COLD_PATH bool psp_pump_screenshot(PspApp *app)
    (only when the import took effect). */
 static TILEFINCH_COLD_PATH bool psp_load_content_blocker_allowlist(
     PspProcessResources *process, PspBrowserResources *browser,
-    PspEngineViews *engine_views, uint64_t now_us)
+    PspInteractiveState *interactive, PspEngineViews *engine_views,
+    uint64_t now_us)
 {
+    if (interactive != NULL && interactive->deferred_boot_services_pending) {
+        (void) psp_boot_run_deferred_services(
+            process, browser, interactive, process->presentation.ui.url);
+    }
     TilefinchSettingsAllowlistImport imported = {0};
     size_t previous_allowed =
         tilefinch_settings_content_blocker_allowed_site_count(
@@ -3489,7 +3502,7 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     PSP_LOOP_PHASE(LOOP_NAVIGATION);
     if (intent.load_content_blocker_allowlist_requested) {
         if (psp_load_content_blocker_allowlist(
-                process, browser, engine_views, frame.ui_sample_us))
+                process, browser, interactive, engine_views, frame.ui_sample_us))
             frame.page_dirty = true;
     }
     if (intent.clear_cache_requested
@@ -3579,7 +3592,7 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
         psp_app_embed_hop_tick(app, &frame);
     bool paint_pending = tilefinch_view_work(browser->view, TILEFINCH_WORK_PAINT);
     (void) psp_site_data_restore_idle_pump(
-        app, &input, frame.page_dirty, paint_pending);
+        app, &input, frame.page_dirty, paint_pending, &intent.visual_changed);
     bool page_input_active = input.pressed != 0 || input.held != 0
         || psp_navigation_cooperate_page_input_pending()
         || intent.action != PSP_UI_ACTION_NONE
@@ -3770,6 +3783,10 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_start_boot_navigation(
 #endif
     char deferred[TILEFINCH_URL_CAPACITY];
     snprintf(deferred, sizeof(deferred), "%s", deferred_url);
+    if (interactive->deferred_boot_services_pending) {
+        (void) psp_boot_run_deferred_services(
+            process, browser, interactive, deferred);
+    }
     bool deferred_started = false;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     if (strcmp(process->config.trace, "none") != 0
@@ -5579,7 +5596,10 @@ static TILEFINCH_OUT_OF_LINE void psp_begin_trace_capture(
     const char *argv0, const char *name)
 {
     char capture_path[768];
-    psp_sibling_path(capture_path, sizeof(capture_path), argv0, name);
+    if (!psp_sibling_path(capture_path, sizeof(capture_path), argv0, name)) {
+        printf("tilefinch-psp-script: trace capture failed: path too long\n");
+        return;
+    }
     char capture_error[256] = {0};
     bool capturing = fetch_trace_capture_begin(
         capture_path, capture_error, sizeof(capture_error));
@@ -5598,30 +5618,6 @@ static bool psp_platform_secure_random(void *context, void *data,
 {
     (void) context;
     return length == 0 || psp_entropy_fill(data, length);
-}
-
-/* Boot-only download recovery must not expand main when player-owned
-   metadata changes the browser owner's layout. */
-static TILEFINCH_COLD_PATH void psp_boot_resume_download(
-    TilefinchSettings *profile, PspOfflineStore *store, PspUiState *ui)
-{
-    if (!tilefinch_settings_resume_offline_downloads(profile)
-        || !offline_library_load(store->library)) return;
-    uint32_t resumed_id = 0;
-    for (size_t index = 0; index < store->library->count; index++) {
-        OfflineLibraryItem *item = &store->library->items[index];
-        if (item->type == OFFLINE_ITEM_YOUTUBE
-            && (item->state == OFFLINE_ITEM_PAUSED
-                || item->state == OFFLINE_ITEM_QUEUED)
-            && tilefinch_view_start_download(store->view, item->id)) {
-            resumed_id = item->id;
-            break;
-        }
-    }
-    if (resumed_id != 0) {
-        printf("tilefinch-offline: event=auto-resume id=%u\n", (unsigned) resumed_id);
-        psp_ui_show_status(ui, "RESUMING SAVED VIDEO", 240);
-    }
 }
 
 
@@ -5756,7 +5752,12 @@ int main(int argc, char *argv[])
     psp_network_lifecycle_bind(&network_lifecycle);
 #endif
     callback_result = psp_setup_callbacks();
-    int clock_result = scePowerSetClockFrequency(333, 333, 166);
+    /* scePowerSetClockFrequency blocks ~150 ms even when already at 333/166 MHz
+       (e.g. after launcher handoff or under CFW/PSPLink). Keep it after first
+       scanout and skip it when the target clock is already active. */
+    int clock_result = (scePowerGetCpuClockFrequency() == 333
+                        && scePowerGetBusClockFrequency() == 166)
+        ? 0 : scePowerSetClockFrequency(333, 333, 166);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /*
      * Battery-aware clocking remains a validation experiment until matched,
@@ -5966,8 +5967,13 @@ int main(int argc, char *argv[])
             &browser, &process, argv0, &validation_exit))
         return validation_exit;
     /* Native HOME's one page face loads before its first frame; the profile
-       sets TLS-session policy before the first network request. */
-    PspBootProfileState boot_profile = {0};
+       sets TLS-session policy before the first network request. Non-HOME
+       startup I/O (content blocker, allowlist, non-UI glyph packs, YouTube
+       login, offline auto-resume) defers past interactive-ready on native HOME. */
+    PspBootProfileState boot_profile = {
+        .defer_non_home = !boot_url_overridden && !boot_trace_replay
+            && !boot_validation_mode
+    };
     boot_step = psp_boot_open_profile_services(
         &process, &browser, &boot_profile);
     if (boot_step.detail != NULL) goto boot_step_failed;
@@ -6161,19 +6167,25 @@ int main(int argc, char *argv[])
         /* A device path (e.g. a read-only copy staged on ms0:) is used as
            given; a bare name is a sibling of the executable. Replay only
            reads the trace. */
+        bool trace_path_ok = false;
         if (strstr(process.config.trace, ":/") != NULL) {
-            snprintf(trace_path, sizeof(trace_path), "%s",
-                     process.config.trace);
+            int written = snprintf(trace_path, sizeof(trace_path), "%s",
+                                   process.config.trace);
+            trace_path_ok = written > 0 && (size_t) written < sizeof(trace_path);
         } else {
-            psp_sibling_path(trace_path, sizeof(trace_path), argv0,
-                             process.config.trace);
+            trace_path_ok = psp_sibling_path(
+                trace_path, sizeof(trace_path), argv0, process.config.trace);
         }
         char trace_error[256] = {0};
-        bool replay_begun = process.config.trace_keyed != 0
-            ? fetch_trace_replay_begin_response_keyed(
-                  trace_path, trace_error, sizeof(trace_error))
-            : fetch_trace_replay_begin(
-                  trace_path, trace_error, sizeof(trace_error));
+        if (!trace_path_ok) {
+            snprintf(trace_error, sizeof(trace_error), "trace path too long");
+        }
+        bool replay_begun = trace_path_ok
+            && (process.config.trace_keyed != 0
+                ? fetch_trace_replay_begin_response_keyed(
+                      trace_path, trace_error, sizeof(trace_error))
+                : fetch_trace_replay_begin(
+                      trace_path, trace_error, sizeof(trace_error)));
         if (!replay_begun) {
             printf("tilefinch-psp-script: replay setup failed: %s\n",
                    trace_error);
@@ -6264,7 +6276,6 @@ int main(int argc, char *argv[])
     psp_refresh_page_color_mode(&process.presentation.ui);
     (void) psp_engine_settings_boot(
         browser.profile, browser.view, &process.presentation.ui);
-    const char *youtube_login_notice = psp_app_youtube_login_boot(&process, &browser);
     (void) psp_set_presentation_css(
         browser.view, &process.presentation.ui, browser.profile, false, startup_url,
         process.presentation.ui.page_font_percent, false);
@@ -6277,33 +6288,14 @@ int main(int argc, char *argv[])
         psp_present(engine_views.frame, &process.presentation.ui);
     }
 
-    /* The first stable frame is already visible. Activate saved site
-       exceptions only now so profile growth never delays visible chrome. */
-    TilefinchSettingsAllowlistImport startup_allowlist = {0};
-    if (tilefinch_settings_import_content_blocker_allowed_sites(
-            browser.profile, process.storage.profile, &startup_allowlist)) {
-        if (!tilefinch_view_sync_blocker_exceptions(browser.view)) {
-            /* Keep the imported profile entries even if this session cannot
-               allocate the engine-side exception table. A later unrelated
-               profile save must never erase durable user state. */
-            printf(
-                "tilefinch-content-blocker: deferred allowlist retained; "
-                "session apply refused\n");
-        } else {
-            process.presentation.ui.content_blocker_site_allowed =
-                content_blocker_mode != CONTENT_BLOCKER_OFF
-                && tilefinch_settings_content_blocker_site_allowed(
-                       browser.profile, startup_url);
-            (void) psp_set_presentation_css(
-                browser.view, &process.presentation.ui, browser.profile, false, startup_url,
-                process.presentation.ui.page_font_percent, false);
-            printf(
-                "tilefinch-content-blocker: deferred-sites=%zu "
-                "duplicate=%zu ignored=%zu full=%s\n",
-                startup_allowlist.added, startup_allowlist.duplicate,
-                startup_allowlist.ignored,
-                startup_allowlist.resident_full ? "yes" : "no");
-        }
+    const char *youtube_login_notice = NULL;
+    if (native_home_boot) {
+        interactive.deferred_boot_services_pending = true;
+    } else {
+        /* Direct initial-page boots activate saved YouTube login and
+           content-blocker site exceptions before the first network load. */
+        youtube_login_notice = psp_boot_sync_non_home_services(
+            &process, &browser, startup_url, content_blocker_mode);
     }
 
     /* Direct page boots need their storage before author code can observe it.
@@ -6367,7 +6359,7 @@ int main(int argc, char *argv[])
     const bool initial_download_offer = initial_navigation.download_offer;
     const bool initial_error_page = initial_navigation.error_page;
     const uint64_t load_started_us = initial_navigation.load_started_us;
-    if (loaded && tilefinch_view_render_initial(browser.view)) {
+    if (loaded && !native_home_boot && tilefinch_view_render_initial(browser.view)) {
         psp_sync_ui(&process.presentation.ui, browser.view, browser.profile);
         if (initial_download_offer)
             psp_ui_show_file_download(&process.presentation.ui,
@@ -6423,7 +6415,8 @@ report:
     psp_log_checkpoint("compact-report-complete");
 
     if (loaded) {
-        if (!tilefinch_view_refresh_page(browser.view, true)) {
+        if ((!native_home_boot || PSP_VALIDATION_KNOB(process.config.ticks) > 0)
+            && !tilefinch_view_refresh_page(browser.view, !native_home_boot)) {
             printf("tilefinch-psp-script: frame render failed: %s\n",
                    tilefinch_view_error(browser.view));
             startup_failure_detail = tilefinch_view_error(browser.view);
@@ -6472,15 +6465,20 @@ report:
             browser.view, media_url, sizeof(media_url));
         psp_media_prepare_route(
             &browser.media, document_id ? media_url : NULL, document_id);
-        psp_boot_resume_download(browser.profile, &browser.offline_store,
-                                  &process.presentation.ui);
-        if (youtube_login_notice != NULL)
-            psp_ui_show_status(&process.presentation.ui, youtube_login_notice, 360);
+        if (!native_home_boot) {
+            (void) psp_boot_resume_download(
+                browser.profile, &browser.offline_store,
+                &process.presentation.ui);
+            if (youtube_login_notice != NULL)
+                psp_ui_show_status(&process.presentation.ui, youtube_login_notice, 360);
+        }
 
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
         printf("tilefinch-psp-script: frame-hash=%016llx ui-state=%zuB\n",
                (unsigned long long)
                    psp_frame_hash(engine_views.frame, engine_views.frame_pixels),
                psp_ui_state_bytes());
+#endif
         /* Presenting is not the same as being seen.  Publish the scanout
            outcome so a display the panel never accepted cannot be reported as
            a healthy run. */

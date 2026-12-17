@@ -428,21 +428,32 @@ static bool script_cors_content_type_safelisted(const char *value)
 static bool script_cors_range_value_safelisted(const char *value,
                                                 size_t length)
 {
+    /* Fetch CORS-safelisted Range header: exact lowercase "bytes=",
+       non-empty start digits, '-', optional end digits with start <= end. */
     if (length > 128 || length < 8
-        || strncasecmp(value, "bytes=", 6) != 0) return false;
+        || strncmp(value, "bytes=", 6) != 0) return false;
     const char *at = value + 6;
     const char *end = value + length;
-    bool before = false, after = false;
-    while (at < end && isdigit((unsigned char) *at)) {
-        before = true;
-        at++;
+    const char *start_begin = at;
+    while (at < end && isdigit((unsigned char) *at)) at++;
+    const char *start_end = at;
+    if (start_end == start_begin || at == end || *at++ != '-') return false;
+    const char *finish_begin = at;
+    while (at < end && isdigit((unsigned char) *at)) at++;
+    const char *finish_end = at;
+    if (at != end) return false;
+    if (finish_end != finish_begin) {
+        while (start_begin + 1 < start_end && *start_begin == '0') start_begin++;
+        while (finish_begin + 1 < finish_end && *finish_begin == '0') finish_begin++;
+        size_t start_len = (size_t) (start_end - start_begin);
+        size_t finish_len = (size_t) (finish_end - finish_begin);
+        if (start_len > finish_len
+            || (start_len == finish_len
+                && memcmp(start_begin, finish_begin, start_len) > 0)) {
+            return false;
+        }
     }
-    if (at == end || *at++ != '-') return false;
-    while (at < end && isdigit((unsigned char) *at)) {
-        after = true;
-        at++;
-    }
-    return at == end && (before || after);
+    return true;
 }
 
 static bool script_cors_add_header_name(
@@ -603,7 +614,7 @@ bool js_rt_script_resource_timing_allowed(
        only the final header block, so a cross-origin redirect chain cannot be
        proven to have opted in at every hop and must fail closed. */
     if (fetched->redirect_origin_tainted) return false;
-    if (!bridge->opaque_origin
+    if (!bridge->opaque_origin && !fetched->redirect_origin_tainted
         && tilefinch_url_same_origin(bridge->document_url, response_url)) {
         return true;
     }
@@ -672,6 +683,10 @@ bool js_rt_resource_timing_minimize_content_type(
     }
     output[length] = '\0';
     if (script_module_mime_type_allowed(output)) {
+        if (sizeof("text/javascript") > capacity) {
+            output[0] = '\0';
+            return true;
+        }
         memcpy(output, "text/javascript", sizeof("text/javascript"));
     } else {
         const char *subtype = output + (slash - start) + 1;
@@ -680,6 +695,10 @@ bool js_rt_resource_timing_minimize_content_type(
             || strcmp(output, "text/json") == 0
             || (subtype_length > 5
                 && strcmp(subtype + subtype_length - 5, "+json") == 0)) {
+            if (sizeof("application/json") > capacity) {
+                output[0] = '\0';
+                return true;
+            }
             memcpy(output, "application/json", sizeof("application/json"));
         } else if (strcmp(output, "image/svg+xml") != 0
                    && (strcmp(output, "text/xml") == 0
@@ -687,6 +706,10 @@ bool js_rt_resource_timing_minimize_content_type(
                        || (subtype_length > 4
                            && strcmp(subtype + subtype_length - 4,
                                      "+xml") == 0))) {
+            if (sizeof("application/xml") > capacity) {
+                output[0] = '\0';
+                return true;
+            }
             memcpy(output, "application/xml", sizeof("application/xml"));
         }
     }
@@ -827,6 +850,7 @@ static bool script_cors_preflight_prepare(
         .method = "OPTIONS", .extra_headers = headers,
         .cors_preflight = true, .allow_http_errors = true,
         .send_low_client_hints = true, .accept = "*/*",
+        .page_redirect_mode = FETCH_PAGE_REDIRECT_ERROR,
         .redirect_same_origin_only = true
     };
     const FetchRequest *authorized = script_request_policy_apply(
@@ -848,6 +872,7 @@ static bool script_cors_preflight_allows(
     bool credentials_included = credentials == TILEFINCH_CREDENTIALS_INCLUDE;
     bool allowed = ok && fetched->status_code >= 200
         && fetched->status_code < 300
+        && !fetched->redirected && fetched->chain.redirects == 0
         && fetched->effective_url[0] != '\0'
         && tilefinch_url_same_origin(url, fetched->effective_url)
         && fetch_cors_response_allows(fetched, origin, credentials_included);
@@ -1251,7 +1276,7 @@ TilefinchCredentialsMode credentials)
         || !tilefinch_url_origin(response_url, response_origin,
                               sizeof(response_origin))
         || strcmp(target_origin, response_origin) != 0) return false;
-    if (!bridge->opaque_origin
+    if (!bridge->opaque_origin && !fetched->redirect_origin_tainted
         && tilefinch_url_same_origin(bridge->document_url, response_url)) {
         return true;
     }
@@ -1298,6 +1323,7 @@ TilefinchCredentialsMode credentials, char *output, size_t capacity)
     output[0] = '\0';
     const char *response_url = fetched->effective_url;
     bool same_origin = bridge != NULL && !bridge->opaque_origin
+        && !fetched->redirect_origin_tainted
         && bridge->document_url != NULL
         && response_url[0] != '\0'
         && tilefinch_url_same_origin(bridge->document_url, response_url);
@@ -1453,33 +1479,42 @@ static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
     size_t method_length = 0, reference_length = 0;
     const char *method = JS_ToCStringLen(
         context, &method_length, argv[0]);
-    const char *reference = JS_ToCStringLen(
-        context, &reference_length, argv[1]);
+    const char *reference = method != NULL
+        ? JS_ToCStringLen(context, &reference_length, argv[1]) : NULL;
     const char *body = NULL;
     size_t body_length = 0;
     bool body_is_cstring = false;
-    if (argc > 2 && !JS_IsUndefined(argv[2])) {
+    bool body_provided = argc > 2 && !JS_IsUndefined(argv[2]);
+    bool body_ok = true;
+    if (reference != NULL && body_provided) {
         if (JS_IsString(argv[2])) {
             body = JS_ToCStringLen(context, &body_length, argv[2]);
             body_is_cstring = true;
+            body_ok = body != NULL;
         } else {
             body = (const char *) JS_GetArrayBuffer(context, &body_length,
                                                     argv[2]);
+            body_ok = body != NULL || (body_length == 0 && !JS_HasException(context));
+            if (body == NULL && body_ok) body = "";
         }
     }
     size_t content_type_length = 0, extra_headers_length = 0;
-    const char *content_type = argc > 3 && !JS_IsUndefined(argv[3])
+    const char *content_type = reference != NULL && body_ok
+            && argc > 3 && !JS_IsUndefined(argv[3])
         ? JS_ToCStringLen(context, &content_type_length, argv[3]) : NULL;
-    const char *extra_headers = argc > 4 && !JS_IsUndefined(argv[4])
+    bool content_type_ok = argc <= 3 || JS_IsUndefined(argv[3])
+        || content_type != NULL;
+    const char *extra_headers = reference != NULL && body_ok && content_type_ok
+            && argc > 4 && !JS_IsUndefined(argv[4])
         ? JS_ToCStringLen(context, &extra_headers_length, argv[4]) : NULL;
-    if (method == NULL || reference == NULL
-        || (argc > 2 && !JS_IsUndefined(argv[2]) && body == NULL)
-        || (argc > 3 && !JS_IsUndefined(argv[3]) && content_type == NULL)
+    if (method == NULL || reference == NULL || !body_ok || !content_type_ok
         || (argc > 4 && !JS_IsUndefined(argv[4]) && extra_headers == NULL)) {
         script_fetch_strings_free(
             context, method, reference, body, body_is_cstring,
             content_type, extra_headers);
-        return JS_EXCEPTION;
+        return JS_HasException(context)
+            ? JS_EXCEPTION
+            : JS_ThrowTypeError(context, "Invalid fetch arguments");
     }
     TilefinchRequestMode request_mode;
     TilefinchCredentialsMode credentials;
@@ -1810,7 +1845,9 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
         if (!cache_mode_valid && !cache_mode_conversion_failed) {
             return JS_ThrowTypeError(context, "Invalid cache mode");
         }
-        return JS_EXCEPTION;
+        return JS_HasException(context)
+            ? JS_EXCEPTION
+            : JS_ThrowTypeError(context, "Invalid fetch arguments");
     }
     bool method_exact = strlen(method) == method_length;
     bool reference_exact = strlen(reference) == reference_length;

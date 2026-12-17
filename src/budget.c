@@ -777,7 +777,14 @@ size_t budget_allocation_charge(const void *ptr, BudgetCategory *category)
     const AllocationHeader *header = header_from_payload(ptr);
     if (header == NULL || header->data.magic != BUDGET_MAGIC) return 0;
     if (category != NULL) *category = header_category(header);
-    return sizeof(*header) + header->data.size;
+    size_t size = header->data.size;
+    if (header_is_cacheline(header)) {
+        size_t padded = (size + BUDGET_CACHE_LINE_BYTES - 1u)
+            & ~(size_t) (BUDGET_CACHE_LINE_BYTES - 1u);
+        return sizeof(void *) + sizeof(*header)
+            + BUDGET_CACHE_LINE_BYTES - 1u + padded;
+    }
+    return sizeof(*header) + size;
 }
 #endif
 
@@ -831,7 +838,7 @@ const char *budget_pressure_reason_name(BudgetPressureReason reason)
 void budget_record_pressure(Budget *budget, BudgetPressureReason reason,
                             size_t avoided_bytes, size_t saved_bytes)
 {
-    if (budget == NULL || reason >= BUDGET_PRESSURE_COUNT) return;
+    if (budget == NULL || (unsigned) reason >= BUDGET_PRESSURE_COUNT) return;
     BudgetPressureStats *stats = &budget->pressure[reason];
     stats->decisions = saturating_add(stats->decisions, 1);
     stats->avoided_bytes = saturating_add(stats->avoided_bytes,
@@ -1364,8 +1371,8 @@ void *budget_concurrent_pool_realloc(BudgetConcurrentPool *pool, void *ptr,
     size_t growth = new_charge > old_charge ? new_charge - old_charge : 0;
 #if defined(__PSP__)
     if (!concurrent_pool_lock(state)) return NULL;
-    if (growth != 0
-        && (!state->active || growth > state->limit - state->current)) {
+    if (!state->active
+        || (growth != 0 && growth > state->limit - state->current)) {
         state->failure_count++;
         concurrent_pool_unlock(state);
         return NULL;
@@ -1375,17 +1382,18 @@ void *budget_concurrent_pool_realloc(BudgetConcurrentPool *pool, void *ptr,
         if (state->current > state->peak) state->peak = state->current;
     }
 #else
+    if (!concurrent_pool_lock(state)) return NULL;
+    if (!state->active
+        || (growth != 0 && growth > state->limit - state->current)) {
+        state->failure_count++;
+        concurrent_pool_unlock(state);
+        return NULL;
+    }
     if (growth != 0) {
-        if (!concurrent_pool_lock(state)) return NULL;
-        if (!state->active || growth > state->limit - state->current) {
-            state->failure_count++;
-            concurrent_pool_unlock(state);
-            return NULL;
-        }
         state->current += growth;
         if (state->current > state->peak) state->peak = state->current;
-        concurrent_pool_unlock(state);
     }
+    concurrent_pool_unlock(state);
 #endif
     BudgetConcurrentHeader *new_header = realloc(old_header, new_charge);
     if (new_header == NULL) {
@@ -1451,8 +1459,12 @@ bool budget_concurrent_pool_metrics(const BudgetConcurrentPool *pool,
 bool budget_concurrent_pool_join(BudgetConcurrentPool *pool, Budget *budget)
 {
     BudgetConcurrentPoolState *s = concurrent_pool_state(pool);
-    return s && budget && s->reservation.budget != budget && !s->peer.budget
-        && budget_reservation_acquire(&s->peer, budget, BUDGET_CATEGORY_RESOURCE, s->limit);
+    if (!s || !budget || s->reservation.budget == budget || s->peer.budget)
+        return false;
+    const AllocationHeader *header = header_from_payload(s->reservation.token);
+    BudgetCategory category = header != NULL && header->data.magic == BUDGET_MAGIC
+        ? header_category(header) : BUDGET_CATEGORY_RESOURCE;
+    return budget_reservation_acquire(&s->peer, budget, category, s->limit);
 }
 
 bool budget_concurrent_pool_leave(BudgetConcurrentPool *pool, Budget *budget)
@@ -2247,17 +2259,17 @@ static size_t bellard_pool_prefix_count;
 static void bellard_pool_capture_prefix(const void *pointer, size_t old_size,
                                         size_t size)
 {
-#if !defined(__PSP__)
-    (void) old_size;
-#endif
     if (pointer == NULL || size < BELLARD_POOL_PREFIX_FLOOR
         || bellard_pool_prefix_count
                >= sizeof(bellard_pool_prefix_sizes)
                       / sizeof(bellard_pool_prefix_sizes[0])) {
         return;
     }
-    memcpy(bellard_pool_prefixes[bellard_pool_prefix_count], pointer,
-           sizeof(bellard_pool_prefixes[0]));
+    unsigned char *dst = bellard_pool_prefixes[bellard_pool_prefix_count];
+    size_t copy = old_size < sizeof(bellard_pool_prefixes[0])
+        ? old_size : sizeof(bellard_pool_prefixes[0]);
+    memset(dst, 0, sizeof(bellard_pool_prefixes[0]));
+    if (copy != 0) memcpy(dst, pointer, copy);
     bellard_pool_prefix_sizes[bellard_pool_prefix_count++] = size;
     /* The buffer is a JSValue fast-array on 32-bit: {u32 ptr, i32 tag}
        pairs.  Sample the first string-tagged elements and copy the raw
@@ -2266,7 +2278,7 @@ static void bellard_pool_capture_prefix(const void *pointer, size_t old_size,
     /* Consecutive elements of the per-character array are consecutive
        characters of the source string: reassemble a readable fragment
        from two offsets so the report shows what text was exploded. */
-    {
+    if (((uintptr_t) pointer & 3u) == 0u) {
         const uint32_t *words = (const uint32_t *) pointer;
         size_t pairs = old_size / 8;
         static const size_t origins[] = { 0, 0 }; /* second slot patched below */
@@ -2281,8 +2293,8 @@ static void bellard_pool_capture_prefix(const void *pointer, size_t old_size,
                 uint32_t value = words[(origin + at) * 2];
                 uint32_t tag = words[(origin + at) * 2 + 1];
                 unsigned char c = '?';
-                if (tag == 0xfffffff9u && value >= 0x08800000u
-                    && value < 0x0c000000u) {
+                if (tag == 0xfffffff9u && (value & 3u) == 0u
+                    && value >= 0x08800000u && value <= 0x0bfffff0u) {
                     const uint32_t *str = (const uint32_t *) (uintptr_t) value;
                     uint32_t len = str[0] & 0x7fffffffu;
                     int wide = (int) (str[0] >> 31);

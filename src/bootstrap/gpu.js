@@ -86,7 +86,7 @@
   Object.defineProperty(
     WGSLLanguageFeatures.prototype,
     Symbol.toStringTag,
-    { configurable: true, value: "WGSLLanguageFeatures" },
+    { __proto__: null, configurable: true, value: "WGSLLanguageFeatures" },
   );
   class GPU {
     constructor() {
@@ -136,6 +136,7 @@
     }
   }
   Object.defineProperty(GPU.prototype, Symbol.toStringTag, {
+    __proto__: null,
     configurable: true,
     value: "GPU",
   });

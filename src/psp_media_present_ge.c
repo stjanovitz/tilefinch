@@ -185,9 +185,22 @@ static bool psp_media_present_ge_ready(void)
     return true;
 }
 
+/* The rows the submitted draw owns, retained so the completion half can hand
+   them back without being told again. */
+static void *psp_media_present_ge_pending_rows;
+static unsigned psp_media_present_ge_pending_bytes;
+static uint64_t psp_media_present_ge_submitted_us;
+static bool psp_media_present_ge_pending;
+
 bool psp_media_present_ge_context_acquire(void)
 {
     return psp_media_present_ge_ready();
+}
+
+void psp_media_present_ge_context_invalidate(void)
+{
+    if (psp_media_present_ge_state > 0) psp_media_present_ge_state = 0;
+    psp_media_present_ge_pending = false;
 }
 
 static bool psp_media_present_ge_offset(
@@ -350,13 +363,6 @@ bool psp_media_present_ge_draw(
     }
     return psp_media_present_ge_draw_plan(plan, texture, destination, cost);
 }
-
-/* The rows the submitted draw owns, retained so the completion half can hand
-   them back without being told again. */
-static void *psp_media_present_ge_pending_rows;
-static unsigned psp_media_present_ge_pending_bytes;
-static uint64_t psp_media_present_ge_submitted_us;
-static bool psp_media_present_ge_pending;
 
 bool psp_media_present_ge_context_idle(void)
 {
@@ -751,9 +757,14 @@ bool psp_media_present_ge_stage_dma_submit(
         return false;
     if (!psp_media_dma_worker_start()) return false;
     /* Never two copies into the destination at once. The paired flow has
-       already joined by here; this only guards a misuse. */
-    if (psp_media_dma_in_flight)
-        (void) psp_media_present_ge_stage_dma_join();
+       already joined by here; this only guards a misuse. If the prior
+       transfer timed out and entered quarantine, refuse to submit. */
+    if (psp_media_dma_in_flight) {
+        if (psp_media_present_ge_stage_dma_join()
+                != PSP_MEDIA_DMA_JOIN_SUCCESS
+            || atomic_load_explicit(&psp_media_dma_dead, memory_order_acquire))
+            return false;
+    }
     /* A stale completion cannot outlive its join (join clears it, and so does
        the guard above), but clear the done bit before arming so a lost wakeup
        can never be read as this copy's completion. */
@@ -1030,7 +1041,8 @@ bool psp_media_present_ge_submit(
     }
     if (plan == NULL || texture == NULL || texture->pixels == NULL
         || destination == NULL || plan->quad_count == 0
-        || texture->stride_pixels <= 0) return false;
+        || texture->stride_pixels <= 0
+        || psp_media_present_ge_pending) return false;
     if (!psp_media_present_ge_ready()) return false;
     unsigned offset = 0;
     if (!psp_media_present_ge_offset(destination, &offset)) {
@@ -1595,10 +1607,12 @@ bool psp_media_present_ge_probe(
     uint32_t drawn = 0;
     uint32_t source_pixel = 0;
     psp_media_present_ge_passthrough(&drawn, &source_pixel);
+    bool restore_passthrough_failure = false;
     if (psp_media_present_ge_state < 0
         && psp_media_present_ge_failure != NULL
         && strcmp(psp_media_present_ge_failure,
                   "passthrough-mismatch") == 0) {
+        restore_passthrough_failure = true;
         psp_media_present_ge_state = 1;
         psp_media_present_ge_failure = NULL;
     }
@@ -1653,6 +1667,10 @@ bool psp_media_present_ge_probe(
             slot, true, true, &cases[slot * PSP_MEDIA_PRESENT_PROBE_GEOMETRIES + 5u],
             detail, detail_size);
     }
+    if (restore_passthrough_failure) {
+        psp_media_present_ge_state = -1;
+        psp_media_present_ge_failure = "passthrough-mismatch";
+    }
     if (passed && !copied) {
         snprintf(detail, detail_size,
                  "geometry passed; the engine wrote 0x%08x for source "
@@ -1693,6 +1711,10 @@ uint32_t psp_media_present_ge_stage_rows_copies(void)
 bool psp_media_present_ge_context_acquire(void)
 {
     return false;
+}
+
+void psp_media_present_ge_context_invalidate(void)
+{
 }
 
 bool psp_media_present_ge_context_idle(void)

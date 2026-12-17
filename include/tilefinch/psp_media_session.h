@@ -177,6 +177,7 @@ typedef struct {
        pump phase. Lifecycle authority lives in machine.state. */
     bool open_service_pending;
     bool open_network_pending;
+    bool force_route_reload;
     bool system_suspended;
     bool system_resume_playing;
     bool suspended_for_internal_view;

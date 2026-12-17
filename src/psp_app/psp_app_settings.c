@@ -1774,6 +1774,11 @@ void psp_app_apply_setting(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     if (intent == NULL || intent->setting.id == PSP_UI_SETTING_NONE) return;
+    if (app->interactive->deferred_boot_services_pending) {
+        (void) psp_boot_run_deferred_services(
+            app->process, app->browser, app->interactive,
+            app->process->presentation.ui.url);
+    }
     if (psp_app_site_storage_setting(app, frame, intent)) return;
     if (psp_app_heavy_setting(app, frame, intent)) return;
     const PspBoolSetting *bool_setting =

@@ -965,17 +965,19 @@ static bool mp4_fragment_record(
             (unsigned long long) offset, size);
         return false;
     }
-    if (plan->samples >= demux->limits.maximum_samples_per_track) {
-        mp4_fragment_error(
-            demux, "MP4 fragment sample limit reached: %u/%u",
-            plan->samples, demux->limits.maximum_samples_per_track);
-        return false;
-    }
-    if (plan->samples >= demux->limits.maximum_chunks_per_track) {
-        mp4_fragment_error(
-            demux, "MP4 fragment chunk limit reached: %u/%u",
-            plan->samples, demux->limits.maximum_chunks_per_track);
-        return false;
+    if (fill == NULL) {
+        if (plan->samples >= demux->limits.maximum_samples_per_track) {
+            mp4_fragment_error(
+                demux, "MP4 fragment sample limit reached: %u/%u",
+                plan->samples, demux->limits.maximum_samples_per_track);
+            return false;
+        }
+        if (plan->samples >= demux->limits.maximum_chunks_per_track) {
+            mp4_fragment_error(
+                demux, "MP4 fragment chunk limit reached: %u/%u",
+                plan->samples, demux->limits.maximum_chunks_per_track);
+            return false;
+        }
     }
     bool sync = track->info.kind == MEDIA_MP4_TRACK_VIDEO
         && (flags & UINT32_C(0x00010000)) == 0;
@@ -1586,29 +1588,23 @@ static bool mp4_load_sidx_window(
         mp4_track_clear_fragment_window(demux, track);
         if (!mp4_fragment_window_allocate(
                 demux, track, &plans[at], at)) {
+            for (size_t j = 0; j < demux->track_count; j++) {
+                if (demux->tracks[j].fragmented)
+                    mp4_track_clear_fragment_window(demux, &demux->tracks[j]);
+            }
             budget_free(demux->budget, moof);
             return false;
         }
-        if (!track->have_fragment_decode_origin) {
-            track->fragment_decode_origin =
-                plans[at].decode_time_origin;
-            track->have_fragment_decode_origin = true;
-            /* Lazy fragments already normalize their first tfdt to zero.
-               Express the edit in that same coordinate system once. */
-            track->presentation_origin = track->presentation_origin
-                    > track->fragment_decode_origin
-                ? track->presentation_origin - track->fragment_decode_origin
-                : 0;
-        }
-        track->window_dts_base =
-            plans[at].decode_time_origin
-            - track->fragment_decode_origin;
     }
     if (!mp4_parse_fragment_moof(
             demux, moof, moof_length, moof_offset, plans, fills)) {
         mp4_fragment_error(
             demux, "MP4 lazy fragment fill invalid at %llu",
             (unsigned long long) moof_offset);
+        for (size_t j = 0; j < demux->track_count; j++) {
+            if (demux->tracks[j].fragmented)
+                mp4_track_clear_fragment_window(demux, &demux->tracks[j]);
+        }
         budget_free(demux->budget, moof);
         return false;
     }
@@ -1625,8 +1621,30 @@ static bool mp4_load_sidx_window(
             mp4_fragment_error(
                 demux, "MP4 lazy fragment table mismatch for track %zu",
                 at);
+            for (size_t j = 0; j < demux->track_count; j++) {
+                if (demux->tracks[j].fragmented)
+                    mp4_track_clear_fragment_window(demux, &demux->tracks[j]);
+            }
             return false;
         }
+    }
+    for (size_t at = 0; at < demux->track_count; at++) {
+        Mp4Track *track = &demux->tracks[at];
+        if (!track->fragmented) continue;
+        if (!track->have_fragment_decode_origin) {
+            track->fragment_decode_origin =
+                plans[at].decode_time_origin;
+            track->have_fragment_decode_origin = true;
+            /* Lazy fragments already normalize their first tfdt to zero.
+               Express the edit in that same coordinate system once. */
+            track->presentation_origin = track->presentation_origin
+                    > track->fragment_decode_origin
+                ? track->presentation_origin - track->fragment_decode_origin
+                : 0;
+        }
+        track->window_dts_base =
+            plans[at].decode_time_origin
+            - track->fragment_decode_origin;
     }
     demux->fragment_index_at = index;
     for (size_t at = 0; at < demux->track_count; at++) {
@@ -2587,6 +2605,8 @@ bool media_mp4_peek_track_sample(const MediaMp4Demux *demux,
                                  MediaMp4Sample *sample)
 {
     if (demux == NULL || sample == NULL) return false;
+    if (demux->lazy_fragmented && demux->fragment_index_at == SIZE_MAX)
+        return false;
     for (size_t i = 0; i < demux->track_count; i++) {
         if (demux->tracks[i].info.kind != kind) continue;
         MediaMp4Sample candidate;
@@ -2604,6 +2624,8 @@ bool media_mp4_take_track_sample(MediaMp4Demux *demux,
 {
     if (demux == NULL || sample == NULL || destination == NULL
         || sample->track_index >= demux->track_count) return false;
+    if (demux->lazy_fragmented && demux->fragment_index_at == SIZE_MAX)
+        return false;
     Mp4Track *track = &demux->tracks[sample->track_index];
     MediaMp4Sample current;
     if (!mp4_track_peek(track, sample->track_index, &current)

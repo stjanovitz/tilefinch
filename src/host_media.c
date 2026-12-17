@@ -873,6 +873,26 @@ static bool media_audio_clock_master_active(
         declared_end_reached, output_pending);
 }
 
+#ifdef TILEFINCH_APP_PROVIDER
+static bool host_media_host_is(const TilefinchUrl *url, const char *host)
+{
+    size_t length = strlen(host);
+    return url->host_length == length
+        && strncasecmp(url->value + url->host_offset, host, length) == 0;
+}
+
+static bool host_media_is_youtube_url(const char *source)
+{
+    TilefinchUrl parsed;
+    if (!tilefinch_url_parse(source, &parsed)) return false;
+    return host_media_host_is(&parsed, "youtube.com")
+        || host_media_host_is(&parsed, "www.youtube.com")
+        || host_media_host_is(&parsed, "m.youtube.com")
+        || host_media_host_is(&parsed, "youtu.be")
+        || host_media_host_is(&parsed, "www.youtu.be");
+}
+#endif
+
 HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
                                    const char *source,
                                    int maximum_width, int maximum_height,
@@ -909,8 +929,7 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
     bool direct_stream = false;
 #ifdef TILEFINCH_APP_PROVIDER
     YoutubeStream youtube = {0};
-    if (strstr(source, "youtube.com/") != NULL
-        || strstr(source, "youtu.be/") != NULL) {
+    if (host_media_is_youtube_url(source)) {
         if (session == NULL
             || !youtube_resolve_progressive_mp4(
                 budget, session, source, maximum_height, 30000,
@@ -975,6 +994,8 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
             &options, "max_redirects",
             direct_stream ? "0" : "3", 0);
         av_dict_set(&options, "rw_timeout", "15000000", 0);
+    } else {
+        av_dict_set(&options, "protocol_whitelist", "file", 0);
     }
     const AVInputFormat *input_format = NULL;
     MediaResponseKind response = MEDIA_RESPONSE_UNKNOWN;

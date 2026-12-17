@@ -375,6 +375,7 @@ bool psp_media_present_ge_drawing(void);
    and media presentation are route-exclusive and share this initializer
    rather than independently calling sceGuInit(). */
 bool psp_media_present_ge_context_acquire(void);
+void psp_media_present_ge_context_invalidate(void);
 bool psp_media_present_ge_context_idle(void);
 
 /*

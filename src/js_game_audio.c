@@ -39,8 +39,15 @@ JSValue js_game_audio_decode(JSContext *context,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     size_t length = 0;
-    uint8_t *bytes = argc > 0
-        ? JS_GetArrayBuffer(context, &length, argv[0]) : NULL;
+    uint8_t *bytes = NULL;
+    if (argc > 0) {
+        bytes = JS_GetArrayBuffer(context, &length, argv[0]);
+        if (bytes == NULL) {
+            JSValue exception = JS_GetException(context);
+            JS_FreeValue(context, exception);
+            return JS_NULL;
+        }
+    }
     if (bytes == NULL || length == 0) return JS_NULL;
     TilefinchGameAudioBufferInfo info = {0};
     if (!tilefinch_game_audio_decode_wav(
@@ -102,12 +109,13 @@ JSValue js_game_audio_command(JSContext *context,
     case TILEFINCH_GAME_AUDIO_COMMAND_START_OSCILLATOR: {
         int32_t type = 0;
         double frequency = 0, gain_left = 1, gain_right = 1, delay = 0;
-        if (argc < 6 || JS_ToInt32(context, &type, argv[1]) < 0
+        if (argc < 6) return JS_FALSE;
+        if (JS_ToInt32(context, &type, argv[1]) < 0
             || JS_ToFloat64(context, &frequency, argv[2]) < 0
             || JS_ToFloat64(context, &gain_left, argv[3]) < 0
             || JS_ToFloat64(context, &gain_right, argv[4]) < 0
             || JS_ToFloat64(context, &delay, argv[5]) < 0)
-            return JS_FALSE;
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         if (bridge == NULL || bridge->host == NULL) return JS_FALSE;
         uint32_t voice = 0;
@@ -131,7 +139,7 @@ JSValue js_game_audio_command(JSContext *context,
     case TILEFINCH_GAME_AUDIO_COMMAND_STOP: {
         double delay = 0;
         if (argc > 2 && JS_ToFloat64(context, &delay, argv[2]) < 0)
-            return JS_FALSE;
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         if (bridge == NULL || bridge->host == NULL) return JS_FALSE;
         tilefinch_game_audio_stop(bridge->host->game_audio, handle, delay);
@@ -139,10 +147,10 @@ JSValue js_game_audio_command(JSContext *context,
     }
     case TILEFINCH_GAME_AUDIO_COMMAND_SET_GAIN: {
         double gain_left = 1, gain_right = 1;
-        if (argc < 4
-            || JS_ToFloat64(context, &gain_left, argv[2]) < 0
+        if (argc < 4) return JS_FALSE;
+        if (JS_ToFloat64(context, &gain_left, argv[2]) < 0
             || JS_ToFloat64(context, &gain_right, argv[3]) < 0)
-            return JS_FALSE;
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         return bridge != NULL && bridge->host != NULL
             && tilefinch_game_audio_update_voice(
@@ -151,9 +159,9 @@ JSValue js_game_audio_command(JSContext *context,
     }
     case TILEFINCH_GAME_AUDIO_COMMAND_SET_FREQUENCY: {
         double frequency = 0;
-        if (argc < 3
-            || JS_ToFloat64(context, &frequency, argv[2]) < 0)
-            return JS_FALSE;
+        if (argc < 3) return JS_FALSE;
+        if (JS_ToFloat64(context, &frequency, argv[2]) < 0)
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         return bridge != NULL && bridge->host != NULL
             && tilefinch_game_audio_update_oscillator(
@@ -163,12 +171,12 @@ JSValue js_game_audio_command(JSContext *context,
     case TILEFINCH_GAME_AUDIO_COMMAND_GAIN_TARGET: {
         double gain_left = 0, gain_right = 0;
         double delay = 0, time_constant = 0;
-        if (argc < 6
-            || JS_ToFloat64(context, &gain_left, argv[2]) < 0
+        if (argc < 6) return JS_FALSE;
+        if (JS_ToFloat64(context, &gain_left, argv[2]) < 0
             || JS_ToFloat64(context, &gain_right, argv[3]) < 0
             || JS_ToFloat64(context, &delay, argv[4]) < 0
             || JS_ToFloat64(context, &time_constant, argv[5]) < 0)
-            return JS_FALSE;
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         return bridge != NULL && bridge->host != NULL
             && tilefinch_game_audio_schedule_envelope_target(
@@ -205,6 +213,10 @@ JSValue js_game_audio_command(JSContext *context,
             context, argv[3], &offset, &length, &element_size);
         if (JS_IsException(buffer)) return JS_EXCEPTION;
         uint8_t *bytes = JS_GetArrayBuffer(context, &storage, buffer);
+        if (bytes == NULL) {
+            JSValue exception = JS_GetException(context);
+            JS_FreeValue(context, exception);
+        }
         float values[TILEFINCH_GAME_AUDIO_CURVE_POINT_LIMIT];
         bool valid = bytes != NULL && element_size == sizeof(float)
             && offset <= storage && length <= storage - offset
@@ -233,8 +245,8 @@ JSValue js_game_audio_command(JSContext *context,
         double gain_left = 1, gain_right = 1;
         double loop_start = 0, loop_end = 0, delay = 0;
         int loop = 0;
-        if (argc < 11
-            || JS_ToFloat64(context, &offset, argv[2]) < 0
+        if (argc < 11) return JS_FALSE;
+        if (JS_ToFloat64(context, &offset, argv[2]) < 0
             || JS_ToFloat64(context, &duration, argv[3]) < 0
             || JS_ToFloat64(context, &rate, argv[4]) < 0
             || JS_ToFloat64(context, &gain_left, argv[5]) < 0
@@ -242,7 +254,8 @@ JSValue js_game_audio_command(JSContext *context,
             || (loop = JS_ToBool(context, argv[7])) < 0
             || JS_ToFloat64(context, &loop_start, argv[8]) < 0
             || JS_ToFloat64(context, &loop_end, argv[9]) < 0
-            || JS_ToFloat64(context, &delay, argv[10]) < 0) return JS_FALSE;
+            || JS_ToFloat64(context, &delay, argv[10]) < 0)
+            return JS_EXCEPTION;
         bridge = JS_GetContextOpaque(context);
         if (bridge == NULL || bridge->host == NULL) return JS_FALSE;
         uint32_t voice = 0;

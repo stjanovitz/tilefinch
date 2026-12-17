@@ -24,6 +24,8 @@ struct TilefinchUpdateClient {
     Budget *budget;
     FetchScheduler *scheduler;
     TilefinchUpdateRoot embedded_root;
+    TilefinchUpdateRoot trusted_root;
+    bool has_trusted_root;
     uint64_t installed_sequence;
     uint8_t installed_sha256[32];
     bool installed_sequence_valid;
@@ -296,6 +298,12 @@ TilefinchUpdateClient *tilefinch_update_client_create(
     client->budget = budget;
     if (options->embedded_root != NULL)
         client->embedded_root = *options->embedded_root;
+    if (options->trusted_root != NULL
+        && options->embedded_root != NULL
+        && options->trusted_root->version > options->embedded_root->version) {
+        client->trusted_root = *options->trusted_root;
+        client->has_trusted_root = true;
+    }
     client->trust = options->trust;
     client->expected_target = options->expected_target;
     client->artifact = options->artifact;
@@ -342,6 +350,13 @@ TilefinchUpdateClient *tilefinch_update_client_create(
                 client->metadata_url, sizeof(client->metadata_url),
                 "https://github.com/%s/%s/releases/download/%s/%s",
                 client->owner, client->repository, client->release_tag,
+                "tilefinch-update-v1.tfum")
+        : client->artifact == TILEFINCH_UPDATE_ARTIFACT_BROWSER
+                  && client->expected_target == TILEFINCH_UPDATE_TARGET_BETA
+          ? snprintf(
+                client->metadata_url, sizeof(client->metadata_url),
+                "https://github.com/%s/%s/releases/download/beta/%s",
+                client->owner, client->repository,
                 "tilefinch-update-v1.tfum")
         : snprintf(
               client->metadata_url, sizeof(client->metadata_url),
@@ -682,6 +697,8 @@ static void update_classify_envelope(TilefinchUpdateClient *client)
     } else {
         TilefinchUpdateVerifyOptions options = {
             .embedded_root = &client->embedded_root,
+            .trusted_root = client->has_trusted_root
+                ? &client->trusted_root : NULL,
             .crypto = tilefinch_update_default_crypto(),
             .now_unix = client->now_unix,
             .clock_valid = client->clock_valid,

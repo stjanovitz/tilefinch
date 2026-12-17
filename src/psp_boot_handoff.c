@@ -57,10 +57,19 @@ bool psp_boot_module_decode(const char *text, PspBootModuleArgument *arg)
 
 bool psp_boot_module_format(const uint8_t *h, size_t n)
 {
-    return h != NULL && n >= 20u && h[0] == 0x7fu && h[1] == 'E'
-        && h[2] == 'L' && h[3] == 'F' && h[4] == 1u && h[5] == 1u
-        && h[6] == 1u && h[16] == 0xa0u && h[17] == 0xffu
-        && h[18] == 8u && h[19] == 0u;
+    if (h == NULL || n < 20u) return false;
+    /* Raw relocatable Allegrex PRX ELF (ET_PRX = 0xffa0, EM_MIPS = 8). */
+    if (h[0] == 0x7fu && h[1] == 'E' && h[2] == 'L' && h[3] == 'F'
+        && h[4] == 1u && h[5] == 1u && h[6] == 1u
+        && h[16] == 0xa0u && h[17] == 0xffu
+        && h[18] == 8u && h[19] == 0u) return true;
+    /* ~PSP gzip-compressed user PRX (e.g. produced by psp-packer):
+       magic "~PSP", user mode (mod_attr bit 12 clear), gzip compression
+       (comp_attr == 0x0001), and a non-empty module name at offset 0x0a. */
+    return h[0] == '~' && h[1] == 'P' && h[2] == 'S' && h[3] == 'P'
+        && (h[5] & 0x10u) == 0u
+        && h[6] == 1u && h[7] == 0u
+        && h[10] != '\0';
 }
 
 PspBootModuleResult psp_boot_module_receive(

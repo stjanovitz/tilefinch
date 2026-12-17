@@ -39,10 +39,21 @@ static bool fetch_private_ipv6(const unsigned char address[16])
     static const unsigned char mapped_prefix[12] = {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
     };
+    static const unsigned char nat64_well_known[12] = {
+        0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    static const unsigned char nat64_local[6] = {
+        0x00, 0x64, 0xff, 0x9b, 0x00, 0x01
+    };
     return memcmp(address, unspecified, sizeof(unspecified)) == 0
         || memcmp(address, loopback, sizeof(loopback)) == 0
         || (address[0] & 0xfeu) == 0xfcu
         || (address[0] == 0xfeu && (address[1] & 0xc0u) == 0x80u)
+        || (address[0] == 0xfeu && (address[1] & 0xc0u) == 0xc0u)
+        || address[0] == 0xffu
+        || memcmp(address, nat64_local, sizeof(nat64_local)) == 0
+        || (memcmp(address, nat64_well_known, sizeof(nat64_well_known)) == 0
+            && fetch_private_ipv4(address + sizeof(nat64_well_known)))
         || (memcmp(address, mapped_prefix, sizeof(mapped_prefix)) == 0
             && fetch_private_ipv4(address + sizeof(mapped_prefix)));
 }

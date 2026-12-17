@@ -35,15 +35,19 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     trustedObjectTag,
     trustedObjectKeys,
     trustedObjectPrototype,
+    trustedObjectDescriptor,
     trustedDefineProperty,
     trustedArrayIsArray,
+    trustedArrayBufferByteLength,
     trustedArrayBufferIsView,
     trustedDateTime,
     trustedRegExpSource,
     trustedRegExpFlags,
+    trustedMapSize,
     trustedMapForEach,
     trustedMapGet,
     trustedMapSet,
+    trustedSetSize,
     trustedSetForEach,
     trustedSetAdd,
     trustedTypedArrayBuffer,
@@ -167,8 +171,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             keyBytes += keySize;
             return ["r", id];
           }
-          const tag = trustedObjectTag(item);
-          if (tag === "[object ArrayBuffer]") {
+          let arrayBufferLength;
+          try {
+            arrayBufferLength = trustedArrayBufferByteLength(item);
+          } catch (_) {}
+          if (arrayBufferLength !== undefined) {
             nodes[id] = {
               t: "b",
               v: frameCloneBytesToBase64(new TrustedUint8Array(item)),
@@ -191,17 +198,30 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             };
             return ["r", id];
           }
-          if (tag === "[object Date]") {
-            nodes[id] = { t: "d", v: trustedDateTime(item) };
+          let dateTime;
+          try {
+            dateTime = trustedDateTime(item);
+          } catch (_) {}
+          if (dateTime !== undefined) {
+            nodes[id] = { t: "d", v: dateTime };
             return ["r", id];
           }
-          if (tag === "[object RegExp]") {
+          let regexpSource, regexpFlags;
+          try {
+            regexpSource = trustedRegExpSource(item);
+            regexpFlags = trustedRegExpFlags(item);
+          } catch (_) {}
+          if (regexpSource !== undefined) {
             nodes[id] = {
-              t: "x", s: trustedRegExpSource(item), f: trustedRegExpFlags(item),
+              t: "x", s: regexpSource, f: regexpFlags,
             };
             return ["r", id];
           }
-          if (tag === "[object Map]") {
+          let mapSize;
+          try {
+            mapSize = trustedMapSize(item);
+          } catch (_) {}
+          if (mapSize !== undefined) {
             const entries = [];
             trustedMapForEach(item, (entryValue, entryKey) => {
               if (++propertyCount > frameClonePropertyLimit)
@@ -213,7 +233,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             nodes[id] = { t: "m", e: entries };
             return ["r", id];
           }
-          if (tag === "[object Set]") {
+          let setSize;
+          try {
+            setSize = trustedSetSize(item);
+          } catch (_) {}
+          if (setSize !== undefined) {
             const entries = [];
             trustedSetForEach(item, (entry) => {
               if (++propertyCount > frameClonePropertyLimit)
@@ -223,23 +247,25 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             nodes[id] = { t: "s", e: entries };
             return ["r", id];
           }
-          if (trustedStringSlice(tag, -6) === "Error]") {
+          const isArray = trustedArrayIsArray(item),
+            prototype = trustedObjectPrototype(item),
+            prototypeKind = isArray ? 1 : ordinaryClonePrototypeKind(prototype);
+          if (!isArray && prototypeKind === 1 &&
+              !trustedObjectDescriptor(item, Symbol.toStringTag) &&
+              trustedObjectTag(item) === "[object Error]") {
             nodes[id] = {
               t: "e", n: String(item.name || "Error"),
               m: String(item.message || ""), s: String(item.stack || ""),
             };
             return ["r", id];
           }
-          const isArray = trustedArrayIsArray(item),
-            prototype = trustedObjectPrototype(item);
           /* Structured clone serializes ordinary class instances as ordinary
              objects in the receiving realm. Requiring Object.prototype or a
              null prototype incorrectly rejected those instances even though
              their enumerable data is cloneable. Keep platform/native objects
              outside the bounded profile through the same prototype classifier
              used by the Worker clone path. */
-          if (!isArray && !(tag === "[object Object]" &&
-                            ordinaryClonePrototypeKind(prototype) !== 0))
+          if (!isArray && prototypeKind === 0)
             throw frameCloneError("message contains an unsupported object");
           if (isArray && item.length > frameClonePropertyLimit)
             throw frameCloneError("message array length exceeds bounded size");

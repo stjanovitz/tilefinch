@@ -232,18 +232,26 @@ bool tilefinch_glyph_component_resolve(
 }
 
 static bool identity_from_directory(
-    Budget *budget, const char *directory, const char *expected_id,
+    Budget *budget, const char *directory, const TilefinchGlyphPackSpec *spec,
     const TilefinchUpdateRoot *root, uint64_t *sequence,
-    uint8_t package_sha256[32])
+    uint8_t package_sha256[32], TilefinchUpdateRoot *terminal_root,
+    char *output, size_t output_size)
 {
-    if (!component_directory_complete(budget, directory, expected_id))
+    if (!component_directory_complete(budget, directory, spec->id))
         return false;
     char metadata[TILEFINCH_INSTALL_PATH_LIMIT];
     char ready[TILEFINCH_INSTALL_PATH_LIMIT];
+    char pack_path[TILEFINCH_INSTALL_PATH_LIMIT];
     if (!tilefinch_component_store_join(
             directory, "component.tfgm", metadata, sizeof(metadata))
         || !tilefinch_component_store_join(
-               directory, "READY", ready, sizeof(ready))) return false;
+               directory, "READY", ready, sizeof(ready))
+        || !directory_pack_path(directory, pack_path, sizeof(pack_path)))
+        return false;
+    struct stat pack_info;
+    if (stat(pack_path, &pack_info) != 0 || !S_ISREG(pack_info.st_mode)
+        || pack_info.st_size < 0)
+        return false;
     size_t length = 0;
     uint8_t *envelope = tilefinch_component_store_read_file(
         budget, metadata, TILEFINCH_UPDATE_MAX_ENVELOPE_BYTES, &length);
@@ -260,25 +268,38 @@ static bool identity_from_directory(
         : TILEFINCH_UPDATE_IO;
     budget_free(budget, envelope);
     if (status != TILEFINCH_UPDATE_OK
+        || strcmp(verified.manifest.asset, spec->pack_asset) != 0
+        || (uint64_t) pack_info.st_size != verified.manifest.package_size
         || !tilefinch_component_store_file_matches(
                ready, verified.manifest_digest, 32)) return false;
-    *sequence = verified.manifest.release_sequence;
-    memcpy(package_sha256, verified.manifest.package_sha256, 32);
+    if (output != NULL && output_size != 0) {
+        int written = snprintf(output, output_size, "%s", pack_path);
+        if (written <= 0 || (size_t) written >= output_size) {
+            output[0] = '\0';
+            return false;
+        }
+    }
+    if (sequence != NULL) *sequence = verified.manifest.release_sequence;
+    if (package_sha256 != NULL)
+        memcpy(package_sha256, verified.manifest.package_sha256, 32);
+    if (terminal_root != NULL) *terminal_root = verified.terminal_root;
     return true;
 }
 
-bool tilefinch_glyph_component_installed_identity(
+bool tilefinch_glyph_component_resolve_verified(
     Budget *budget, const TilefinchInstallPaths *paths,
     TilefinchGlyphPack pack, const TilefinchUpdateRoot *root,
-    uint64_t *sequence, uint8_t package_sha256[32])
+    uint64_t *sequence, uint8_t package_sha256[32],
+    TilefinchUpdateRoot *terminal_root,
+    char *output, size_t output_size)
 {
+    if (output != NULL && output_size != 0) output[0] = '\0';
     const TilefinchGlyphPackSpec *spec = tilefinch_glyph_pack_spec(pack);
     char component[TILEFINCH_INSTALL_PATH_LIMIT];
     char active[TILEFINCH_INSTALL_PATH_LIMIT];
     char previous[TILEFINCH_INSTALL_PATH_LIMIT];
     char marker[TILEFINCH_INSTALL_PATH_LIMIT];
-    if (budget == NULL || root == NULL || sequence == NULL
-        || package_sha256 == NULL || spec == NULL
+    if (budget == NULL || root == NULL || spec == NULL
         || !component_paths(paths, pack, component, active, previous, marker))
         return false;
     bool removed = tilefinch_component_store_exists(marker);
@@ -288,10 +309,22 @@ bool tilefinch_glyph_component_installed_identity(
         && tilefinch_component_store_exists(activated);
     if (removed && !active_supersedes_removal) return false;
     return identity_from_directory(
-               budget, active, spec->id, root, sequence, package_sha256)
+               budget, active, spec, root, sequence, package_sha256,
+               terminal_root, output, output_size)
         || (!active_supersedes_removal
             && identity_from_directory(
-                budget, previous, spec->id, root, sequence, package_sha256));
+                budget, previous, spec, root, sequence, package_sha256,
+                terminal_root, output, output_size));
+}
+
+bool tilefinch_glyph_component_installed_identity(
+    Budget *budget, const TilefinchInstallPaths *paths,
+    TilefinchGlyphPack pack, const TilefinchUpdateRoot *root,
+    uint64_t *sequence, uint8_t package_sha256[32])
+{
+    if (sequence == NULL || package_sha256 == NULL) return false;
+    return tilefinch_glyph_component_resolve_verified(
+        budget, paths, pack, root, sequence, package_sha256, NULL, NULL, 0);
 }
 
 static void install_fail(TilefinchGlyphComponentInstall *job,

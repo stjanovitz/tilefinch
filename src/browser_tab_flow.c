@@ -1,4 +1,5 @@
 #include "tilefinch/browser_tab_flow.h"
+#include "store_io.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -73,7 +74,8 @@ BrowserTabRequestResult browser_tabs_request(
             bool hibernated = browser_tabs_hibernated(
                 tabs, requested_index);
             bool removed = browser_tabs_remove(tabs, requested_index);
-            if (removed && hibernated && hibernation_path) (void) remove(hibernation_path);
+            if (removed && hibernated && hibernation_path)
+                (void) store_remove(hibernation_path);
             return removed ? BROWSER_TAB_REQUEST_COMPLETE
                            : BROWSER_TAB_REQUEST_REFUSED;
         }

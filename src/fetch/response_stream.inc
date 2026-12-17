@@ -2143,6 +2143,9 @@ struct FetchHopState {
     bool fetch_site_none;
     /* The chain has left the initiator's origin: no later hop is same-origin. */
     bool fetch_site_crossed;
+    /* An opaque initiator (e.g. sandboxed iframe) is never same-origin with
+       any URL, even its nominal host. */
+    bool initiator_opaque;
     /* A POST became GET on a navigation, which carries no Origin. */
     bool origin_dropped;
     bool origin_tainted;
@@ -2202,7 +2205,7 @@ static bool fetch_hop_url_is_long(const FetchHopState *hop)
 static bool fetch_hop_cors_response_required(const FetchHopState *hop)
 {
     return hop != NULL && hop->base != NULL && hop->base->enforce_cors
-        && (hop->origin_tainted
+        && (hop->initiator_opaque || hop->origin_tainted
             || !tilefinch_url_same_origin(hop->initiator, hop->url));
 }
 

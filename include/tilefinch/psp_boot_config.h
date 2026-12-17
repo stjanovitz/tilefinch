@@ -359,6 +359,13 @@ typedef enum {
     PSP_BOOT_CONFIG_MIGRATION_FAILED
 } PspBootConfigMigration;
 PspBootConfigMigration psp_boot_config_migrate_file_kb(const char *path);
+/* Single-pass load for user-owned boot config files: reads PATH once and only
+   runs psp_boot_config_migrate_file_kb when the file actually carries the
+   legacy unmigrated file_kb=512 default. */
+bool psp_boot_config_load_migrated(
+    PspBootConfig *config, const char *path,
+    PspBootConfigWarning warning, void *warning_context,
+    PspBootConfigMigration *migration_out);
 /* The value a migrated file now carries (the app default). */
 long psp_boot_config_default_file_kb(void);
 

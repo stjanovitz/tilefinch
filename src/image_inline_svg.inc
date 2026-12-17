@@ -428,6 +428,7 @@ static lxb_dom_node_t *inline_svg_resolve_target(
     if (reference == NULL) return NULL;
     lxb_dom_node_t *target = validation->expanding
         ? reference->instance : reference->target;
+    if (target == NULL) return NULL;
     /* A <use> inside its own target would copy itself on every round. */
     for (lxb_dom_node_t *at = use->parent; at != NULL; at = at->parent) {
         if (at == target) return NULL;
@@ -664,6 +665,12 @@ static bool inline_svg_expand_one_use(InlineSvgUseValidation *validation,
             != LXB_DOM_EXCEPTION_OK) {
         lxb_dom_node_destroy_deep(group_node);
         return false;
+    }
+    for (size_t i = 0; i < validation->reference_count; i++) {
+        lxb_dom_node_t *instance = validation->references[i].instance;
+        if (instance != NULL && inline_svg_node_within(instance, use)) {
+            validation->references[i].instance = NULL;
+        }
     }
     lxb_dom_node_destroy_deep(use);
     return true;

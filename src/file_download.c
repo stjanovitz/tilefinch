@@ -223,6 +223,12 @@ static void sanitize_filename(const char *input,
     }
     memcpy(output + used, base + stem_bytes, extension);
     used += extension;
+    size_t lead = 0;
+    while (lead < used && output[lead] == ' ') lead++;
+    if (lead != 0) {
+        used -= lead;
+        memmove(output, output + lead, used);
+    }
     while (used != 0 && (output[used - 1] == '.' || output[used - 1] == ' ')) used--;
     output[used] = '\0';
     if (used == 0 || output[0] == '.') {
@@ -280,9 +286,31 @@ bool file_download_stored_name(const char *name,
     }
     while (cut && used != 0 && (output[used - 1] == '.' || output[used - 1] == ' '))
         used--;
+    if (used == 0) {
+        static const char fallback[] = "download";
+        size_t fallback_length = sizeof(fallback) - 1u;
+        if (fallback_length + extension < FILE_DOWNLOAD_FILENAME_LIMIT) {
+            memcpy(output, fallback, fallback_length);
+            used = fallback_length;
+        } else {
+            snprintf(output, FILE_DOWNLOAD_FILENAME_LIMIT, "download.bin");
+            return name_ascii_valid(output);
+        }
+    }
     memcpy(output + used, name + stem, extension);
     used += extension;
     output[used] = '\0';
+    if (output[0] == '.') {
+        snprintf(output, FILE_DOWNLOAD_FILENAME_LIMIT, "download.bin");
+        return name_ascii_valid(output);
+    }
+    size_t stem_length = strcspn(output, ".");
+    bool reserved = (stem_length == 3 && (!strncasecmp(output, "CON", 3)
+        || !strncasecmp(output, "PRN", 3) || !strncasecmp(output, "AUX", 3)
+        || !strncasecmp(output, "NUL", 3)))
+        || (stem_length == 4 && (!strncasecmp(output, "COM", 3)
+            || !strncasecmp(output, "LPT", 3)) && output[3] >= '1' && output[3] <= '9');
+    if (reserved) output[0] = '_';
     return name_ascii_valid(output);
 }
 
@@ -428,10 +456,11 @@ bool file_download_enqueue(OfflineLibrary *library, const char *url,
         return false;
     }
     uint32_t previous_id = library->next_id;
+    uint32_t allocated = offline_library_allocate_id(library);
+    if (allocated == 0) goto refuse;
     OfflineLibraryItem *item = &library->items[library->count++];
-    *item = (OfflineLibraryItem) {.id = library->next_id++,
+    *item = (OfflineLibraryItem) {.id = allocated,
         .type = OFFLINE_ITEM_FILE, .state = OFFLINE_ITEM_QUEUED};
-    if (item->id == 0) item->id = library->next_id++;
     snprintf(item->source_url, sizeof(item->source_url), "%s", normalized);
     snprintf(item->title, sizeof(item->title), "%s", filename);
     if (offline_library_save(library)) {

@@ -10,8 +10,9 @@
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { TypeError, RangeError, WeakMap, Array, Date } =
+  const { TypeError, RangeError, WeakMap, Array, Date, claimHooks } =
     globalThis.__tilefinchEventInterfaces;
+  const publish = claimHooks?.();
   if (globalThis.Intl === undefined) {
     const localeTag = (value) =>
       String(value === undefined ? "en-US" : value).replace(/_/g, "-");
@@ -52,11 +53,13 @@
           .test(code) ? 0
           : /^(?:BHD|IQD|JOD|KWD|LYD|OMR|TND)$/.test(code) ? 3 : 2,
       currencySymbols = {
+        __proto__: null,
         USD: "$", EUR: "€", GBP: "£", JPY: "¥", INR: "₹", CNY: "CN¥",
         KRW: "₩", CAD: "CA$", AUD: "A$", MXN: "MX$", BRL: "R$", HKD: "HK$",
         NZD: "NZ$", ILS: "₪", VND: "₫", TWD: "NT$", PHP: "₱", XAF: "FCFA",
       },
       narrowSymbols = {
+        __proto__: null,
         CAD: "$", AUD: "$", MXN: "$", HKD: "$", NZD: "$", TWD: "$",
         CNY: "¥", RUB: "₽", UAH: "₴", TRY: "₺", PLN: "zł", THB: "฿",
         NGN: "₦", KZT: "₸", SEK: "kr", NOK: "kr", DKK: "kr",
@@ -65,6 +68,7 @@
       compactLong = ["", "thousand", "million", "billion", "trillion"],
       /* Short unit labels; "" joins the label to the number. */
       unitLabels = {
+        __proto__: null,
         percent: "%", celsius: "°C", fahrenheit: "°F", degree: "deg",
         kilometer: " km", meter: " m", centimeter: " cm", millimeter: " mm",
         mile: " mi", foot: " ft", inch: " in", kilogram: " kg", gram: " g",
@@ -672,10 +676,11 @@
     const dateKeys = ["weekday", "year", "month", "day"],
       timeKeys = ["dayPeriod", "hour", "minute", "second",
         "fractionalSecondDigits"];
-    globalThis.__tilefinchRegisterLocaleFormat?.(
-      (value, locales, options) =>
+    publish?.("__tilefinchLocaleFormat", {
+      __proto__: null,
+      number: (value, locales, options) =>
         new NumberFormat(locales, options).format(value),
-      (time, locales, options, required, defaults) => {
+      date: (time, locales, options, required, defaults) => {
         if (!Number.isFinite(time)) return "Invalid Date";
         const source = options === undefined ? {} : Object(options),
           merged = {};
@@ -693,7 +698,8 @@
         if (needDefaults && defaults !== "date")
           merged.hour = merged.minute = merged.second = "numeric";
         return new DateTimeFormat(locales, merged).format(time);
-      });
+      },
+    });
   }
   if (typeof globalThis.Intl.Collator !== "function") {
     const canonicalLocale = (value) => {
@@ -960,6 +966,7 @@
     }
     if (typeof Intl.DisplayNames !== "function") {
       const languages = {
+          __proto__: null,
           en: "English",
           es: "Spanish",
           fr: "French",
@@ -974,6 +981,7 @@
           hi: "Hindi",
         },
         regions = {
+          __proto__: null,
           US: "United States",
           GB: "United Kingdom",
           CA: "Canada",
@@ -982,6 +990,23 @@
           JP: "Japan",
           CN: "China",
           IN: "India",
+        },
+        currencies = {
+          __proto__: null,
+          USD: "US Dollar",
+          EUR: "Euro",
+          GBP: "British Pound",
+          JPY: "Japanese Yen",
+        },
+        dateTimeFields = {
+          __proto__: null,
+          year: "year",
+          month: "month",
+          week: "week",
+          day: "day",
+          hour: "hour",
+          minute: "minute",
+          second: "second",
         };
       class DisplayNames {
         constructor(locales, options = {}) {
@@ -1003,22 +1028,9 @@
             value = languages[code.toLowerCase().split("-")[0]];
           else if (this.type === "region") value = regions[code.toUpperCase()];
           else if (this.type === "currency")
-            value = {
-              USD: "US Dollar",
-              EUR: "Euro",
-              GBP: "British Pound",
-              JPY: "Japanese Yen",
-            }[code.toUpperCase()];
+            value = currencies[code.toUpperCase()];
           else if (this.type === "dateTimeField")
-            value = {
-              year: "year",
-              month: "month",
-              week: "week",
-              day: "day",
-              hour: "hour",
-              minute: "minute",
-              second: "second",
-            }[code];
+            value = dateTimeFields[code];
           else if (this.type === "script" || this.type === "calendar")
             value = undefined;
           else throw new RangeError("Invalid type");

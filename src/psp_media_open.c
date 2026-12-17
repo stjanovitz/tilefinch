@@ -1726,8 +1726,7 @@ static bool psp_media_open_pump_step(PspMediaSession *media)
                     psp_media_page_content_security_policy(media),
                     media->page_mp3_length, media->page_mp3_seekable,
                     error, sizeof(error));
-            }
-            if (media->hls == NULL) {
+            } else if (media->hls == NULL) {
                 media->hls = psp_media_hls_create(
                     media->access,
                     provider_live ? media->stream.media_url : media->source,

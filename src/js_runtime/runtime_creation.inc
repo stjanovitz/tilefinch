@@ -584,7 +584,9 @@ typedef enum {
 
 _Static_assert(LAZY_BOOTSTRAP_INDEXED_DB == 1 && LAZY_BOOTSTRAP_MOTION == 2
                && LAZY_BOOTSTRAP_WEBGL == 5 && LAZY_BOOTSTRAP_WASM == 7
+               && LAZY_BOOTSTRAP_INTL == 9
                && LAZY_BOOTSTRAP_TRAVERSAL == 11
+               && LAZY_BOOTSTRAP_MEDIA_CAPTURE == 16
                && LAZY_BOOTSTRAP_WEBGL_INTERFACES == 19
                && LAZY_BOOTSTRAP_DOM_ATTRIBUTES == 23
                && LAZY_BOOTSTRAP_EVENT_SOURCE == 25
@@ -1276,8 +1278,8 @@ static const JsRtNative runtime_canvas_private_natives[] = {
      / sizeof(runtime_canvas_private_natives[0]))
 #ifdef TILEFINCH_GAME_AUDIO_REFERENCE
 static const JsRtNative runtime_game_audio_reference_natives[] = {
-    { "__tilefinchGameAudioDecode", js_game_audio_decode, 1, 0 },
-    { "__tilefinchGameAudioCommand", js_game_audio_command, 11, 0 },
+    { "__tilefinchGameAudioDecode", js_game_audio_decode, 1, JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchGameAudioCommand", js_game_audio_command, 11, JS_RT_NATIVE_TRANSIENT },
 };
 #endif
 
@@ -1481,6 +1483,20 @@ static bool runtime_load_lazy_bootstrap_module(
                 "<browser-game-audio-lazy>",
                 &browser_bootstrap_game_audio_bytecode, false, trace,
                 &total_us, &compile_us);
+            if (!runtime->test_probes) {
+                for (size_t i = 0;
+                     !JS_IsException(global)
+                     && i < sizeof(runtime_game_audio_reference_natives)
+                                / sizeof(runtime_game_audio_reference_natives[0]);
+                     i++) {
+                    JSAtom atom = JS_NewAtom(
+                        runtime->context,
+                        runtime_game_audio_reference_natives[i].name);
+                    if (atom == JS_ATOM_NULL) continue;
+                    (void) JS_DeleteProperty(runtime->context, global, atom, 0);
+                    JS_FreeAtom(runtime->context, atom);
+                }
+            }
             JS_FreeValue(runtime->context, global);
         }
 #endif
@@ -1772,7 +1788,7 @@ static bool runtime_load_lazy_bootstrap_module(
     } else if (feature == LAZY_BOOTSTRAP_EVENT_SOURCE
                || feature == LAZY_BOOTSTRAP_FILE_READER) {
         bool reader = feature == LAZY_BOOTSTRAP_FILE_READER;
-        if (runtime_lazy_privileges(runtime, reader, true)) {
+        if (runtime_lazy_privileges(runtime, true, true)) {
             evaluated = reader
                 ? runtime_evaluate_bootstrap_profiled(
                       runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1789,7 +1805,7 @@ static bool runtime_load_lazy_bootstrap_module(
                       &browser_bootstrap_event_source_bytecode, false, trace,
                       &total_us, &compile_us);
         }
-        if (!runtime_lazy_privileges(runtime, reader, false))
+        if (!runtime_lazy_privileges(runtime, true, false))
             evaluated = false;
     } else if (feature == LAZY_BOOTSTRAP_MULTIPLAYER) {
         evaluated = runtime_evaluate_bootstrap_profiled(
@@ -2447,6 +2463,7 @@ static JSValue js_runtime_create_worker_realm(
 #ifndef __PSP__
     if (tilefinch_test_faults()->refuse_next_worker_realm) {
         tilefinch_test_faults()->refuse_next_worker_realm = false;
+        if (initializer != NULL) JS_FreeCString(context, initializer);
         return JS_ThrowOutOfMemory(context);
     }
 #endif
@@ -2454,8 +2471,10 @@ static JSValue js_runtime_create_worker_realm(
     for (size_t i = 0; i < SCRIPT_WORKER_REALM_LIMIT; i++) {
         if (host->worker_realms[i].context == NULL) { slot = i; break; }
     }
-    if (slot == SCRIPT_WORKER_REALM_LIMIT)
+    if (slot == SCRIPT_WORKER_REALM_LIMIT) {
+        if (initializer != NULL) JS_FreeCString(context, initializer);
         return JS_ThrowRangeError(context, "worker realm quota exceeded");
+    }
     JSContext *realm = JS_NewContext(host->runtime);
     if (realm == NULL) {
         if (initializer != NULL) JS_FreeCString(context, initializer);

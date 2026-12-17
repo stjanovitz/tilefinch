@@ -322,10 +322,10 @@ static const OfflineLibraryItem *offline_opened_app(
 static bool prepare_current_app(TilefinchView *store, TilefinchAppProgress progress,
                                 void *user, char *status, size_t capacity)
 {
-    BrowserEngine *engine = store->engine;
+    BrowserEngine *engine = store != NULL ? store->engine : NULL;
     NavigationSession *navigation = browser_engine_navigation(engine);
     const NavigationEntry *entry = navigation_current(navigation);
-    if (store == NULL || browser_engine_session(store->engine) == NULL || navigation == NULL
+    if (store == NULL || browser_engine_session(engine) == NULL || navigation == NULL
         || !navigation->page.loaded || entry == NULL || entry->url == NULL
         || strncmp(entry->url, "https://", 8u) != 0
         || offline_internal_url(entry->url)) {

@@ -1638,7 +1638,9 @@ bool youtube_watch_url_video_id(
         if (url.path_length > 8u && memcmp(path, "/shorts/", 8u) == 0) {
             start = path + 8u;
             end = path + url.path_length;
-        } else {
+        } else if ((url.path_length == 6u
+                    || (url.path_length == 7u && path[6] == '/'))
+                   && memcmp(path, "/watch", 6u) == 0) {
             if (!url.has_query) return false;
             const char *query = url.value + url.query_offset;
             const char *query_end = query + url.query_length;
@@ -1651,6 +1653,8 @@ bool youtube_watch_url_video_id(
                     break;
                 }
             }
+        } else {
+            return false;
         }
     }
     if (start == NULL || end == NULL || start == end
@@ -2306,7 +2310,7 @@ static bool youtube_resolve_job_poll_response(
         if (fetch_background_transport_take_chunk(
                 job->request_id,
                 (unsigned char *) job->response.data + job->response.length,
-                job->response.capacity - job->response.length, &taken)) {
+                job->response.capacity - job->response.length - 1u, &taken)) {
             job->response.length += taken;
             job->response.data[job->response.length] = '\0';
             job->request_chunks++;
@@ -2890,6 +2894,17 @@ check_cancel_and_deadline:
         fetch_result_destroy(&job->response);
         if (!parsed && job->enriched_from_cached_identity
             && !youtube_playability_is_globally_terminal(classified)) {
+            snprintf(job->last_error, sizeof(job->last_error), "%s",
+                     job->error);
+            job->last_playability = classified;
+            if (youtube_playability_actionable(classified)
+                && job->actionable_error[0] == '\0') {
+                snprintf(job->actionable_error,
+                         sizeof(job->actionable_error), "%s",
+                         job->last_error);
+                job->actionable_playability = classified;
+            }
+            job->error[0] = '\0';
             job->enriched_from_cached_identity = false;
             job->client_index = 0;
             job->phase = YOUTUBE_RESOLVE_PHASE_DIRECT_START;

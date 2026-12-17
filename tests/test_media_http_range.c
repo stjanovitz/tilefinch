@@ -3117,7 +3117,21 @@ int main(int argc, char **argv)
           && complete_length == 4096
           && !media_http_parse_content_range(
                  "bytes 17-38/4096", 17, 39, 23,
-                 &complete_length));
+                 &complete_length)
+          && !media_http_parse_content_range(
+                 "bytes 17-39/-1", 17, 39, 23,
+                 &complete_length)
+          && !media_http_parse_content_range(
+                 "bytes  17-39/4096", 17, 39, 23,
+                 &complete_length)
+          && !media_http_parse_content_range(
+                 "bytes +17-39/4096", 17, 39, 23,
+                 &complete_length)
+          && !media_http_parse_content_range(
+                 "bytes 17-39/99999999999999999999999", 17, 39, 23,
+                 &complete_length)
+          && !media_http_parse_content_range(
+                 "bytes 17-39/4096", 17, 39, 23, NULL));
     test_range_route_policy();
     test_buffering_policy_hysteresis();
     test_buffering_burst_and_slow_recovery_scenario();

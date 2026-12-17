@@ -292,13 +292,20 @@ static void lite_channel_link(const YoutubeLiteSpan *scope, char output[160])
     if (lite_find_bytes(scope->start, scope->end, "Panel") != NULL
         || !lite_json_key_string(scope, "url", url, sizeof(url)) || url[0] != '/')
         return;
-    snprintf(full, sizeof(full), "https://www.youtube.com%s", url);
+    int full_len = snprintf(full, sizeof(full), "https://www.youtube.com%s", url);
+    if (full_len <= 0 || (size_t) full_len >= sizeof(full)) return;
     YoutubeLiteRoute route = youtube_lite_route(full);
     if (route == YOUTUBE_LITE_ROUTE_PLAYLIST && lite_query_value(full, "list", id, sizeof(id))
-        && lite_valid_account_id(id, false))
-        snprintf(output, 160, "https://www.youtube.com/playlist?list=%s", id);
-    else if (route == YOUTUBE_LITE_ROUTE_CHANNEL)
-        snprintf(output, 160, "%.*s", (int) strcspn(full, "?#"), full);
+        && lite_valid_account_id(id, false)) {
+        int written = snprintf(output, 160, "https://www.youtube.com/playlist?list=%s", id);
+        if (written <= 0 || (size_t) written >= 160u) output[0] = '\0';
+    } else if (route == YOUTUBE_LITE_ROUTE_CHANNEL) {
+        size_t base_len = strcspn(full, "?#");
+        if (base_len < 160u) {
+            memcpy(output, full, base_len);
+            output[base_len] = '\0';
+        }
+    }
 }
 
 static void lite_channel_shelf_begin(YoutubeLiteChannel *channel,

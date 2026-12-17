@@ -407,7 +407,7 @@ static void browser_engine_basic_text_anchors(
         size_t length = draw->text_length;
         if (length > BROWSER_TEXT_ANCHOR_LIMIT)
             length = BROWSER_TEXT_ANCHOR_LIMIT;
-        while (length < draw->text_length
+        while (length != 0 && length < draw->text_length
                && ((unsigned char) draw->text[length] & 0xc0u) == 0x80u) length--;
         if (length <= best[slot]) continue;
         memcpy(out[slot].text, draw->text, length);

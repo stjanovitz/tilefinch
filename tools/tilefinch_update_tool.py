@@ -15,8 +15,30 @@ import re
 import struct
 import subprocess
 
+P256_PRIME = (1 << 256) - (1 << 224) + (1 << 192) + (1 << 96) - 1
+P256_B = int(
+    "5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B", 16
+)
 P256_ORDER = int(
     "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16
+)
+P256_SPKI_PREFIXES = (
+    # RFC 5480 namedCurve prime256v1 (OID 1.2.840.10045.3.1.7)
+    bytes.fromhex(
+        "3059301306072a8648ce3d020106082a8648ce3d030107034200"
+    ),
+    # Explicit NIST P-256 domain parameters (emitted by LibreSSL genpkey
+    # without ec_param_enc:named_curve)
+    bytes.fromhex(
+        "3082014b3082010306072a8648ce3d02013081f7020101302c06072a8648ce3d0101"
+        "022100ffffffff00000001000000000000000000000000ffffffffffffffffffffff"
+        "ff305b0420ffffffff00000001000000000000000000000000ffffffffffffffffff"
+        "fffffc04205ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27"
+        "d2604b031500c49d360886e704936a6678e1139d26b7819f7e900441046b17d1f2e1"
+        "2c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f"
+        "9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5022100ffffffff0000"
+        "0000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551020101034200"
+    ),
 )
 MAX_PACKAGE = 32 * 1024 * 1024
 MAX_FILES = 64
@@ -41,9 +63,20 @@ def public_point(key: Path, public_only: bool = False) -> bytes:
         command.append("-pubin")
     command += ["-pubout", "-outform", "DER"]
     der = run(*command)
-    point = der[-65:]
-    if len(point) != 65 or point[0] != 4:
+    point = None
+    for prefix in P256_SPKI_PREFIXES:
+        if len(der) == len(prefix) + 65 and der.startswith(prefix):
+            point = der[len(prefix):]
+            break
+    if point is None or point[0] != 4:
         raise ValueError(f"{key}: expected an uncompressed P-256 public key")
+    x = int.from_bytes(point[1:33], "big")
+    y = int.from_bytes(point[33:65], "big")
+    if (
+        not (0 <= x < P256_PRIME and 0 <= y < P256_PRIME)
+        or (y * y - (x * x * x - 3 * x + P256_B)) % P256_PRIME != 0
+    ):
+        raise ValueError(f"{key}: public key point is not on P-256")
     return point
 
 
@@ -52,12 +85,12 @@ def key_id(point: bytes) -> bytes:
 
 
 def der_integer(data: bytes, at: int) -> tuple[int, int]:
-    if at >= len(data) or data[at] != 2:
+    if at + 2 > len(data) or data[at] != 2:
         raise ValueError("invalid ECDSA DER integer")
     length = data[at + 1]
     start = at + 2
     end = start + length
-    if end > len(data) or length == 0:
+    if length == 0 or length >= 0x80 or end > len(data):
         raise ValueError("truncated ECDSA DER integer")
     return int.from_bytes(data[start:end], "big"), end
 
@@ -134,7 +167,14 @@ def command_root(args: argparse.Namespace) -> None:
 
 def command_pack(args: argparse.Namespace) -> None:
     root = Path(args.directory).resolve()
-    files = sorted(path for path in root.rglob("*") if path.is_file())
+    entries = sorted(root.rglob("*"))
+    for entry in entries:
+        if entry.is_symlink():
+            raise ValueError(
+                f"symlinks are not allowed in TFUP input: "
+                f"{entry.relative_to(root).as_posix()}"
+            )
+    files = [path for path in entries if path.is_file()]
     # First-install ZIPs carry a second, content-addressed executable. Never
     # introduce it into protocol-1 packages (older clients reject new paths).
     # Skip only an exact matching bundle, not arbitrary unknown files.
@@ -300,8 +340,11 @@ def command_envelope(args: argparse.Namespace) -> None:
 def command_developer_envelope(args: argparse.Namespace) -> None:
     """Emit an explicitly unsigned TFUM for the opt-in Developer channel."""
     manifest = Path(args.manifest).read_bytes()
-    if not manifest or len(manifest) > 1024:
-        raise ValueError("developer manifest is empty or exceeds limits")
+    if (
+        len(manifest) < 28 or len(manifest) > 1024
+        or struct.unpack(">H", manifest[26:28])[0] != 1
+    ):
+        raise ValueError("developer manifest is empty, invalid, or exceeds limits")
     output = b"TFUMv1\0\0" + struct.pack(">HBH", 1, 0, len(manifest))
     output += manifest + b"\0"
     if len(output) > 16 * 1024:

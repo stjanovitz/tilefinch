@@ -393,10 +393,22 @@ static bool host_source_matches(const char *token, size_t length,
     if (wildcard) host_start += 2;
     size_t host_end = authority_end;
     size_t port_start = authority_end;
-    for (size_t i = host_start; i < authority_end; i++) {
-        if (token[i] == ':') {
-            host_end = i;
-            port_start = i + 1;
+    if (host_start < authority_end && token[host_start] == '[') {
+        size_t close = host_start + 1;
+        while (close < authority_end && token[close] != ']') close++;
+        if (close >= authority_end) return false;
+        host_end = close + 1;
+        if (host_end < authority_end) {
+            if (token[host_end] != ':') return false;
+            port_start = host_end + 1;
+        }
+    } else {
+        for (size_t i = host_start; i < authority_end; i++) {
+            if (token[i] == ':') {
+                host_end = i;
+                port_start = i + 1;
+                break;
+            }
         }
     }
     size_t host_length = host_end - host_start;

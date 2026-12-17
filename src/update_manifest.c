@@ -415,6 +415,34 @@ static TilefinchUpdateStatus verify_signatures(
         ? TILEFINCH_UPDATE_OK : TILEFINCH_UPDATE_THRESHOLD;
 }
 
+static bool update_roots_equal(
+    const TilefinchUpdateRoot *left, const TilefinchUpdateRoot *right)
+{
+    if (left == NULL || right == NULL
+        || left->version != right->version
+        || left->expires_unix != right->expires_unix
+        || left->root_threshold != right->root_threshold
+        || left->release_threshold != right->release_threshold
+        || left->root_key_count != right->root_key_count
+        || left->release_key_count != right->release_key_count)
+        return false;
+    for (size_t index = 0; index < left->root_key_count; index++) {
+        if (memcmp(left->root_keys[index].point,
+                   right->root_keys[index].point, 65) != 0
+            || memcmp(left->root_keys[index].id,
+                      right->root_keys[index].id, 32) != 0)
+            return false;
+    }
+    for (size_t index = 0; index < left->release_key_count; index++) {
+        if (memcmp(left->release_keys[index].point,
+                   right->release_keys[index].point, 65) != 0
+            || memcmp(left->release_keys[index].id,
+                      right->release_keys[index].id, 32) != 0)
+            return false;
+    }
+    return true;
+}
+
 static TilefinchUpdateStatus verify_root_update(
     UpdateCursor *cursor, const TilefinchUpdateRoot *old_root,
     const TilefinchUpdateCrypto *crypto, TilefinchUpdateRoot *new_root)
@@ -482,14 +510,47 @@ static TilefinchUpdateStatus verify_envelope_kind(
     if (schema != 1) return TILEFINCH_UPDATE_UNSUPPORTED_SCHEMA;
     if (root_count > TILEFINCH_UPDATE_MAX_ROOT_ROTATIONS)
         return TILEFINCH_UPDATE_LIMIT;
+    const TilefinchUpdateRoot *trusted = options->trusted_root;
+    bool enforce_trusted = trusted != NULL
+        && trusted->version > options->embedded_root->version;
     TilefinchUpdateRoot current = *options->embedded_root;
+    bool reached_trusted = !enforce_trusted;
+    if (enforce_trusted && root_count == 0) {
+        current = *trusted;
+        reached_trusted = true;
+    } else if (enforce_trusted && root_count > 0) {
+        UpdateCursor peek = cursor;
+        uint16_t first_length = 0;
+        const uint8_t *first_bytes = NULL;
+        TilefinchUpdateRoot first_root = {0};
+        if (cursor_u16(&peek, &first_length)
+            && first_length != 0 && first_length <= 2048u
+            && cursor_take(&peek, first_length, &first_bytes)
+            && tilefinch_update_parse_root(
+                   first_bytes, first_length, &first_root)
+                   == TILEFINCH_UPDATE_OK
+            && trusted->version != UINT32_MAX
+            && first_root.version == trusted->version + 1u) {
+            current = *trusted;
+            reached_trusted = true;
+        }
+    }
     for (size_t index = 0; index < root_count; index++) {
         TilefinchUpdateRoot next = {0};
         TilefinchUpdateStatus status = verify_root_update(
             &cursor, &current, &options->crypto, &next);
         if (status != TILEFINCH_UPDATE_OK) return status;
+        if (enforce_trusted && !reached_trusted
+            && next.version == trusted->version) {
+            if (!update_roots_equal(&next, trusted))
+                return TILEFINCH_UPDATE_ROOT_CHAIN;
+            reached_trusted = true;
+        }
         current = next;
     }
+    if (!reached_trusted
+        || (enforce_trusted && current.version < trusted->version))
+        return TILEFINCH_UPDATE_ROOT_CHAIN;
     uint16_t manifest_length = 0;
     const uint8_t *manifest_bytes = NULL;
     if (!cursor_u16(&cursor, &manifest_length)

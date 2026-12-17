@@ -22,9 +22,12 @@ static bool submit_file(Desktop *app, uint64_t request, const char *path)
 {
     SDL_PathInfo info;
     if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE ||
-        info.size > TILEFINCH_FILE_LIMIT) return false;
-    const char *name = strrchr(path, '/');
-    name = name ? name + 1 : path;
+        info.size < 0 || info.size > TILEFINCH_FILE_LIMIT) return false;
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *sep = slash && backslash ? (slash > backslash ? slash : backslash)
+                                         : (slash ? slash : backslash);
+    const char *name = sep ? sep + 1 : path;
     SDL_IOStream *in = SDL_IOFromFile(path, "rb");
     if (!in) return false;
     size_t length = (size_t)info.size;

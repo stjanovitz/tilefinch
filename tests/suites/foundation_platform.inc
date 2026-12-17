@@ -2171,7 +2171,27 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
         || !youtube_watch_url_video_id(
                "https://www.youtube.com/watch?v=TFTEST00001&list=x",
                video_id)
-        || strcmp(video_id, "TFTEST00001") != 0) return false;
+        || strcmp(video_id, "TFTEST00001") != 0
+        || youtube_watch_url_video_id(
+               "https://www.youtube.com/results?search_query=test&v=TFTEST00001",
+               video_id)
+        || youtube_lite_route(
+               "https://www.youtube.com/results?search_query=test&v=TFTEST00001")
+            != YOUTUBE_LITE_ROUTE_SEARCH
+        || youtube_watch_url_video_id(
+               "https://www.youtube.com/signin?v=TFTEST00001&next=%2F",
+               video_id)
+        || youtube_lite_route(
+               "https://www.youtube.com/signin?v=TFTEST00001&next=%2F")
+            != YOUTUBE_LITE_ROUTE_HOME
+        || youtube_watch_url_video_id(
+               "https://www.youtube.com:8443/watch?v=TFTEST00001",
+               video_id)
+        || youtube_lite_route(
+               "https://www.youtube.com:8443/watch?v=TFTEST00001")
+            != YOUTUBE_LITE_ROUTE_NONE
+        || youtube_lite_signin_handoff_url(
+               "https://www.youtube.com:8443/signin?next=%2F")) return false;
 
     static const char search_source[] =
         "<!doctype html><script>var ytInitialData = '"

@@ -1857,14 +1857,12 @@
           const grow = this.getPropertyValue("flex-grow"),
             shrink = this.getPropertyValue("flex-shrink"),
             basis = this.getPropertyValue("flex-basis");
-          if (!grow && !shrink && !basis) return "";
-          return (
-            (grow || "0") +
-            " " +
-            (shrink || "1") +
-            " " +
-            (basis || "auto")
-          );
+          if (!grow || !shrink || !basis) return "";
+          const gp = this.getPropertyPriority("flex-grow"),
+            sp = this.getPropertyPriority("flex-shrink"),
+            bp = this.getPropertyPriority("flex-basis");
+          if (gp !== sp || gp !== bp) return "";
+          return grow + " " + shrink + " " + basis;
         }
         if (placeLonghands[name]) {
           const longhands = placeLonghands[name],
@@ -1930,9 +1928,12 @@
             this.getPropertyPriority(longhand) === "important")
             ? "important" : "";
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-          match = state.authoredStyle().match(
-            new RegExp("(?:^|;)\\s*" + escaped +
-              "\\s*:[^;]*!\\s*important\\s*(?:;|$)", "i"));
+          pattern = name.startsWith("--")
+            ? new RegExp("(?:^|;)\\s*" + escaped +
+                "\\s*:[^;]*!\\s*[iI][mM][pP][oO][rR][tT][aA][nN][tT]\\s*(?:;|$)")
+            : new RegExp("(?:^|;)\\s*" + escaped +
+                "\\s*:[^;]*!\\s*important\\s*(?:;|$)", "i"),
+          match = state.authoredStyle().match(pattern);
         return match ? "important" : "";
       },
       removeProperty(name) {
@@ -1990,21 +1991,48 @@
     let text = "", values = Object.create(null), priorities = Object.create(null),
       count = 0;
     const limit = 128,
+      splitDeclarations = (source) => {
+        const parts = [];
+        let start = 0, depth = 0, quote = "";
+        for (let i = 0; i < source.length; i++) {
+          const ch = source[i];
+          if (quote) {
+            if (ch === "\\" && i + 1 < source.length) { i++; continue; }
+            if (ch === quote) quote = "";
+            continue;
+          }
+          if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === "(") depth++;
+          else if (ch === ")" && depth > 0) depth--;
+          else if (ch === ";" && depth === 0) {
+            parts.push(source.slice(start, i));
+            start = i + 1;
+          }
+        }
+        if (start < source.length) parts.push(source.slice(start));
+        return parts;
+      },
       parse = (source) => {
         text = String(source).slice(0, 16 * 1024);
         values = Object.create(null);
         priorities = Object.create(null);
         count = 0;
-        for (const part of text.split(";")) {
+        for (const part of splitDeclarations(text)) {
           const at = part.indexOf(":"), name = cssName(part.slice(0, at).trim());
-          if (at > 0 && name && !(name in values) && count < limit) {
+          if (at > 0 && name) {
+            const exists = name in values;
+            if (!exists && count >= limit) continue;
             let value = part.slice(at + 1).trim();
+            let important = false;
             if (/!\s*important\s*$/i.test(value)) {
-              priorities[name] = "important";
+              important = true;
               value = value.replace(/!\s*important\s*$/i, "").trim();
             }
+            if (exists && priorities[name] && !important) continue;
             values[name] = value;
-            count++;
+            if (important) priorities[name] = "important";
+            else delete priorities[name];
+            if (!exists) count++;
           }
         }
       },

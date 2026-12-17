@@ -151,6 +151,7 @@ bool offline_library_fence_acquire(const OfflineLibrary *library);
 void offline_library_fence_release(const OfflineLibrary *library, bool held);
 bool offline_library_load(OfflineLibrary *library);
 bool offline_library_save(const OfflineLibrary *library);
+uint32_t offline_library_allocate_id(OfflineLibrary *library);
 const OfflineLibraryItem *offline_library_find(
     const OfflineLibrary *library, uint32_t id);
 OfflineLibraryItem *offline_library_find_mutable(

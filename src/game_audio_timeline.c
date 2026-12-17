@@ -364,14 +364,15 @@ TilefinchAudioTimelineStatus tilefinch_audio_timeline_cancel(
     while (after < timeline->count && timeline->events[after].time <= time)
         after++;
     float held = (float) timeline_raw_value(timeline, time);
-    bool ramp_after = after < timeline->count
+    bool running_curve = after > 0u
+        && timeline->events[after - 1u].kind == TILEFINCH_AUDIO_EVENT_CURVE
+        && timeline->curve_end > time;
+    bool ramp_after = !running_curve && after < timeline->count
         && timeline_is_ramp(timeline->events[after].kind);
     bool insert = false;
     if (!ramp_after && after > 0u) {
         const TilefinchAudioEvent *e1 = &timeline->events[after - 1u];
-        insert = e1->kind == TILEFINCH_AUDIO_EVENT_TARGET
-            || (e1->kind == TILEFINCH_AUDIO_EVENT_CURVE
-                && timeline->curve_end > time);
+        insert = e1->kind == TILEFINCH_AUDIO_EVENT_TARGET || running_curve;
     }
     /* Everything after E2 (or after E1) goes; then the bound cannot fail
        for the one inserted event unless the list was already full up to

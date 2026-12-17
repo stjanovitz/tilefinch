@@ -81,17 +81,19 @@ static void psp_apply_engine_env_knobs(const PspBootConfig *config)
     setenv("TILEFINCH_JS_ARRAY_CAP_KB", scratch, 1);
 }
 
-/* The one-time file_kb migration (psp_boot_config_migrate_file_kb) of a
-   user-owned boot configuration file, before it is read. Shipping builds
-   only: validation harnesses write their own boot.cfg for each run, and
-   staged games keep their deliberate 512 KiB Game Profile ceiling. The
-   slot's signed boot-defaults.cfg is never rewritten. */
-static TILEFINCH_COLD_PATH void psp_migrate_boot_file_kb(const char *path)
+/* Single-pass load + one-time file_kb migration for a user-owned boot
+   configuration file. Shipping builds only: validation harnesses write their
+   own boot.cfg for each run, and staged games keep their deliberate 512 KiB
+   Game Profile ceiling. The slot's signed boot-defaults.cfg is never rewritten. */
+static TILEFINCH_COLD_PATH bool psp_load_user_boot_config(
+    PspBootConfig *config, const char *path)
 {
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
-    (void) path;
+    return psp_boot_config_load(config, path, psp_config_warning, NULL);
 #else
-    PspBootConfigMigration migration = psp_boot_config_migrate_file_kb(path);
+    PspBootConfigMigration migration = PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
+    bool loaded = psp_boot_config_load_migrated(
+        config, path, psp_config_warning, NULL, &migration);
     if (migration == PSP_BOOT_CONFIG_MIGRATION_DONE
         || migration == PSP_BOOT_CONFIG_MIGRATION_FAILED) {
         printf("tilefinch-config: file_kb-migration=%s file_kb=%ld\n",
@@ -99,6 +101,7 @@ static TILEFINCH_COLD_PATH void psp_migrate_boot_file_kb(const char *path)
                                                            : "failed",
                psp_boot_config_default_file_kb());
     }
+    return loaded;
 #endif
 }
 
@@ -120,23 +123,16 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_load_config(
         bool have_overrides_path = tilefinch_install_data_path(
             &process->install_paths, "boot-overrides.cfg",
             overrides_path, sizeof(overrides_path));
-        if (have_overrides_path)
-            psp_migrate_boot_file_kb(overrides_path);
         bool overrides_loaded = have_overrides_path
-            && psp_boot_config_load(
-                &process->config, overrides_path, psp_config_warning, NULL);
+            && psp_load_user_boot_config(&process->config, overrides_path);
         if (!overrides_loaded) {
             char legacy_path[TILEFINCH_INSTALL_PATH_LIMIT];
             int legacy_length = snprintf(
                 legacy_path, sizeof(legacy_path), "%s/boot-live.cfg",
                 process->install_paths.install_root);
             if (legacy_length > 0
-                && (size_t) legacy_length < sizeof(legacy_path))
-                psp_migrate_boot_file_kb(legacy_path);
-            if (legacy_length > 0
                 && (size_t) legacy_length < sizeof(legacy_path)
-                && psp_boot_config_load(
-                    &process->config, legacy_path, psp_config_warning, NULL)) {
+                && psp_load_user_boot_config(&process->config, legacy_path)) {
                 overrides_loaded = have_overrides_path
                     && psp_boot_config_write_overrides(
                         &process->config, overrides_path,
@@ -146,11 +142,8 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_load_config(
             }
         }
         config_loaded = config_loaded || overrides_loaded;
-    } else {
-        psp_sibling_path(path, sizeof(path), argv0, "boot.cfg");
-        psp_migrate_boot_file_kb(path);
-        config_loaded = psp_boot_config_load(
-            &process->config, path, psp_config_warning, NULL);
+    } else if (psp_sibling_path(path, sizeof(path), argv0, "boot.cfg")) {
+        config_loaded = psp_load_user_boot_config(&process->config, path);
     }
 #ifndef TILEFINCH_PSP_VALIDATION_LOG
     /* A shipping EBOOT never executes a copied validation scenario. This is
@@ -488,12 +481,22 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
         tilefinch_settings_tls_session_persistence(browser->profile);
     (void) fetch_set_tls_session_persistence_enabled(
         tls_session_persistence);
+    BrowserGlyphLanguage ui_glyphs = psp_ui_language_glyphs(browser->profile);
+    /* Native HOME needs only the UI language pack before its first frame.
+       Page glyph packs and color emoji attach after interactive-ready (keeping
+       page-before-interface priority whenever a non-Latin UI is active). */
+    bool defer_page_glyphs = state->defer_non_home
+        && ui_glyphs == BROWSER_GLYPH_LANGUAGE_EMBEDDED;
+    BrowserGlyphLanguage boot_page_glyphs = defer_page_glyphs
+        ? BROWSER_GLYPH_LANGUAGE_EMBEDDED
+        : tilefinch_settings_glyph_language(browser->profile);
+    bool boot_color_emoji = state->defer_non_home
+        ? false
+        : tilefinch_settings_color_emoji(browser->profile);
     if (!psp_glyph_component_session_attach_selected(
             browser->glyph_component_session, browser->budget,
-            &process->install_paths,
-            tilefinch_settings_glyph_language(browser->profile),
-            psp_ui_language_glyphs(browser->profile),
-            tilefinch_settings_color_emoji(browser->profile))) {
+            &process->install_paths, boot_page_glyphs,
+            ui_glyphs, boot_color_emoji)) {
         printf("tilefinch-glyph-component: selected packs unavailable\n");
     }
     unsigned locale = tilefinch_settings_ui_language(browser->profile);
@@ -507,16 +510,10 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
     return psp_startup_failure(NULL, NULL);
 }
 
-TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
-    PspProcessResources *process, PspBrowserResources *browser,
-    PspBootProfileState *state)
+static TILEFINCH_COLD_PATH ContentBlockerMode psp_boot_start_content_blocker(
+    const PspProcessResources *process, PspBrowserResources *browser,
+    size_t *requests_blocked_out)
 {
-    bool javascript_enabled =
-        tilefinch_settings_javascript_enabled(browser->profile);
-    bool site_data_allowed =
-        tilefinch_settings_site_data_allowed(browser->profile);
-    tilefinch_view_allow_site_data(browser->view, site_data_allowed);
-    psp_profile_store_init(&browser->profile_store, browser->profile, process->storage.profile);
     ContentBlockerMode content_blocker_mode = tilefinch_view_start_blocker(
         browser->view, process->storage.content_blocker);
     if (content_blocker_mode != tilefinch_settings_content_blocker_mode(browser->profile)) {
@@ -539,6 +536,135 @@ TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
             startup_blocker_metrics.allowed_site_count,
             startup_blocker_metrics.retained_bytes);
     }
+    if (requests_blocked_out != NULL)
+        *requests_blocked_out = startup_blocker_metrics.requests_blocked;
+    return content_blocker_mode;
+}
+
+static TILEFINCH_COLD_PATH void psp_boot_import_profile_blocker_allowlist(
+    PspProcessResources *process, PspBrowserResources *browser,
+    const char *current_url, ContentBlockerMode content_blocker_mode)
+{
+    TilefinchSettingsAllowlistImport startup_allowlist = {0};
+    if (!tilefinch_settings_import_content_blocker_allowed_sites(
+            browser->profile, process->storage.profile, &startup_allowlist))
+        return;
+    if (!tilefinch_view_sync_blocker_exceptions(browser->view)) {
+        /* Keep the imported profile entries even if this session cannot
+           allocate the engine-side exception table. A later unrelated
+           profile save must never erase durable user state. */
+        printf(
+            "tilefinch-content-blocker: deferred allowlist retained; "
+            "session apply refused\n");
+        return;
+    }
+    const char *url = current_url != NULL ? current_url : "";
+    process->presentation.ui.content_blocker_site_allowed =
+        content_blocker_mode != CONTENT_BLOCKER_OFF
+        && tilefinch_settings_content_blocker_site_allowed(
+               browser->profile, url);
+    if (url[0] != '\0') {
+        (void) psp_set_presentation_css(
+            browser->view, &process->presentation.ui, browser->profile, false,
+            url, process->presentation.ui.page_font_percent, false);
+    }
+    printf(
+        "tilefinch-content-blocker: deferred-sites=%zu "
+        "duplicate=%zu ignored=%zu full=%s\n",
+        startup_allowlist.added, startup_allowlist.duplicate,
+        startup_allowlist.ignored,
+        startup_allowlist.resident_full ? "yes" : "no");
+}
+
+TILEFINCH_COLD_PATH const char *psp_boot_sync_non_home_services(
+    PspProcessResources *process, PspBrowserResources *browser,
+    const char *startup_url, ContentBlockerMode content_blocker_mode)
+{
+    const char *youtube_login_notice = psp_app_youtube_login_boot(process, browser);
+    psp_boot_import_profile_blocker_allowlist(
+        process, browser, startup_url, content_blocker_mode);
+    return youtube_login_notice;
+}
+
+/* Boot-only download recovery must not expand main when player-owned
+   metadata changes the browser owner's layout. */
+TILEFINCH_COLD_PATH bool psp_boot_resume_download(
+    TilefinchSettings *profile, PspOfflineStore *store, PspUiState *ui)
+{
+    if (!tilefinch_settings_resume_offline_downloads(profile)
+        || !offline_library_load(store->library)) return false;
+    uint32_t resumed_id = 0;
+    for (size_t index = 0; index < store->library->count; index++) {
+        OfflineLibraryItem *item = &store->library->items[index];
+        if (item->type == OFFLINE_ITEM_YOUTUBE
+            && (item->state == OFFLINE_ITEM_PAUSED
+                || item->state == OFFLINE_ITEM_QUEUED)
+            && tilefinch_view_start_download(store->view, item->id)) {
+            resumed_id = item->id;
+            break;
+        }
+    }
+    if (resumed_id != 0) {
+        printf("tilefinch-offline: event=auto-resume id=%u\n", (unsigned) resumed_id);
+        psp_ui_show_status(ui, "RESUMING SAVED VIDEO", 240);
+        return true;
+    }
+    return false;
+}
+
+TILEFINCH_COLD_PATH bool psp_boot_run_deferred_services(
+    PspProcessResources *process, PspBrowserResources *browser,
+    PspInteractiveState *interactive, const char *current_url)
+{
+    if (process == NULL || browser == NULL || interactive == NULL
+        || !interactive->deferred_boot_services_pending)
+        return false;
+    interactive->deferred_boot_services_pending = false;
+    bool visual_changed = false;
+    ContentBlockerMode mode = psp_boot_start_content_blocker(
+        process, browser, NULL);
+    process->presentation.ui.content_blocker_mode = (uint8_t) mode;
+    psp_boot_import_profile_blocker_allowlist(
+        process, browser, current_url, mode);
+    if (psp_glyph_component_session_attach_deferred(
+            browser->glyph_component_session, &process->install_paths,
+            tilefinch_settings_glyph_language(browser->profile),
+            tilefinch_settings_color_emoji(browser->profile))) {
+        psp_ui_set_glyph_component(
+            &process->presentation.ui,
+            browser->glyph_component_session->installed_mask, 0,
+            PSP_UI_GLYPH_COMPONENT_UNKNOWN, -1);
+        (void) tilefinch_view_glyph_update(browser->view, TILEFINCH_GLYPH_ATTACH);
+        visual_changed = true;
+    }
+    const char *youtube_login_notice = psp_app_youtube_login_boot(process, browser);
+    if (youtube_login_notice != NULL) {
+        psp_ui_show_status(&process->presentation.ui, youtube_login_notice, 360);
+        visual_changed = true;
+    }
+    if (psp_boot_resume_download(
+            browser->profile, &browser->offline_store,
+            &process->presentation.ui)) {
+        visual_changed = true;
+    }
+    return visual_changed;
+}
+
+TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
+    PspProcessResources *process, PspBrowserResources *browser,
+    PspBootProfileState *state)
+{
+    bool javascript_enabled =
+        tilefinch_settings_javascript_enabled(browser->profile);
+    bool site_data_allowed =
+        tilefinch_settings_site_data_allowed(browser->profile);
+    tilefinch_view_allow_site_data(browser->view, site_data_allowed);
+    psp_profile_store_init(&browser->profile_store, browser->profile, process->storage.profile);
+    size_t startup_requests_blocked = 0;
+    ContentBlockerMode content_blocker_mode = state->defer_non_home
+        ? tilefinch_settings_content_blocker_mode(browser->profile)
+        : psp_boot_start_content_blocker(
+              process, browser, &startup_requests_blocked);
     unsigned persistent_cache_mb =
         tilefinch_settings_persistent_cache_mb(browser->profile);
     unsigned live_cache_kib =
@@ -559,7 +685,7 @@ TILEFINCH_COLD_PATH void psp_boot_apply_profile_policy(
     state->javascript_enabled = javascript_enabled;
     state->site_data_allowed = site_data_allowed;
     state->content_blocker_mode = content_blocker_mode;
-    state->startup_requests_blocked = startup_blocker_metrics.requests_blocked;
+    state->startup_requests_blocked = startup_requests_blocked;
     state->persistent_cache_mb = persistent_cache_mb;
     state->live_cache_kib = live_cache_kib;
     state->live_cache_limit_set = live_cache_limit_set;

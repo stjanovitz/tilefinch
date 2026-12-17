@@ -403,14 +403,18 @@ static inline size_t swdec_aac_sample_bound(
 static inline size_t swdec_arena_estimate(
     int max_width, int max_height, int max_refs)
 {
-    if (max_width <= 0 || max_height <= 0 || max_refs < 0) return 0;
-    size_t w = (size_t) ((max_width + 31) & ~31);
-    size_t h = (size_t) ((max_height + 31) & ~31);
-    size_t pic = (w + 64) * (h + 64) * 3 / 2;
-    size_t pics = pic * (size_t) (max_refs + 2);
-    size_t mbs = ((size_t) max_width / 16 + 1)
-        * ((size_t) max_height / 16 + 1);
-    return pics + mbs * 1024 + 1024 * 1024;
+    if (max_width <= 0 || max_height <= 0 || max_refs < 0
+        || max_width > 65536 || max_height > 65536 || max_refs > 64)
+        return 0;
+    uint64_t w = ((uint64_t) max_width + 31u) & ~(uint64_t) 31u;
+    uint64_t h = ((uint64_t) max_height + 31u) & ~(uint64_t) 31u;
+    uint64_t pic = (w + 64u) * (h + 64u) * 3u / 2u;
+    uint64_t pics = pic * (uint64_t) (max_refs + 2);
+    uint64_t mbs = ((uint64_t) max_width / 16u + 1u)
+        * ((uint64_t) max_height / 16u + 1u);
+    uint64_t total = pics + mbs * 1024u + 1024u * 1024u;
+    if (total > (uint64_t) SIZE_MAX) return 0;
+    return (size_t) total;
 }
 
 /* How many held pictures to size the arena for. A stream's SPS declares

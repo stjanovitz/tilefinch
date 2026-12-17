@@ -34,7 +34,24 @@
     return pixels;
   };
   const textureElementSnapshot = (source) => {
-    const snapshot = source instanceof HTMLCanvasElement
+    if (source && typeof source === "object" &&
+        source.data instanceof Uint8ClampedArray &&
+        Number.isInteger(source.width) && Number.isInteger(source.height) &&
+        source.width >= 0 && source.height >= 0 &&
+        source.data.byteLength === source.width * source.height * 4) {
+      return {
+        width: source.width,
+        height: source.height,
+        pixels: source.data.slice().buffer,
+        originClean: true,
+      };
+    }
+    const CanvasElement = globalThis.__tilefinchEventInterfaces?.HTMLCanvasElement ||
+        globalThis.HTMLCanvasElement,
+      OffscreenCtor = globalThis.OffscreenCanvas,
+      isCanvas = (CanvasElement && source instanceof CanvasElement) ||
+        (OffscreenCtor && source instanceof OffscreenCtor);
+    const snapshot = isCanvas
       ? globalThis.__tilefinchCanvasReadbackState?.(source)
       : source?.__handle ? __tilefinchCanvasImageSource(source.__handle) : null;
     if (!snapshot || snapshot.sameOrigin === false || snapshot.originClean === false)
@@ -4599,7 +4616,9 @@
       const buffer = target === constants.ARRAY_BUFFER ? this._arrayBuffer
         : target === constants.ELEMENT_ARRAY_BUFFER ? this._elementBuffer : false;
       if (!buffer) { this._setError(buffer === false ? constants.INVALID_ENUM : constants.INVALID_OPERATION); return; }
-      if (!Number.isSafeInteger(offset) || offset < 0 || !ArrayBuffer.isView(value)) {
+      const isBuffer = value instanceof ArrayBuffer;
+      if (!Number.isSafeInteger(offset) || offset < 0 ||
+          (!isBuffer && !ArrayBuffer.isView(value))) {
         this._setError(constants.INVALID_VALUE); return;
       }
       const flushOutcome = this._flushForMutation();
@@ -4608,7 +4627,8 @@
          commonly retain one such view over a changing Float32 instance
          prefix; wrapping it again every frame only creates QuickJS garbage
          and can turn an otherwise bounded frame into a collection spike. */
-      const bytes = value instanceof Uint8Array ? value
+      const bytes = isBuffer ? new Uint8Array(value)
+        : value instanceof Uint8Array ? value
         : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
       if (offset > buffer._data.byteLength || bytes.byteLength > buffer._data.byteLength - offset) {
         this._setError(constants.INVALID_VALUE); return;
@@ -4967,8 +4987,25 @@
           || location._type !== acceptedType) {
         this._setError(constants.INVALID_OPERATION); return;
       }
-      const values = location._program._uniformValues,
-        unchanged = this._watchesMaterialInput(location._program,
+      const values = location._program._uniformValues;
+      if (location._size > 1 || location._offset) {
+        const isInt = acceptedType === "int" || acceptedType === "bool"
+          || acceptedType === "sampler2D";
+        const ArrayCtor = isInt ? Int32Array : Float32Array;
+        let retained = values.get(location._name), unchanged = false;
+        if (!(retained instanceof ArrayCtor) || retained.length !== location._size) {
+          retained = new ArrayCtor(location._size);
+          values.set(location._name, retained);
+        } else if (this._watchesMaterialInput(location._program, location._name)) {
+          unchanged = sameMaterialValue(
+            retained[location._offset], isInt ? value : Math.fround(value));
+        }
+        retained[location._offset] = value;
+        this._touchProgramUniformState(location._program, location._name,
+          unchanged);
+        return;
+      }
+      const unchanged = this._watchesMaterialInput(location._program,
           location._name) && sameMaterialValue(values.get(location._name), value);
       values.set(location._name, value);
       this._touchProgramUniformState(location._program, location._name,
@@ -4982,26 +5019,36 @@
           || location._type !== acceptedType) {
         this._setError(constants.INVALID_OPERATION); return;
       }
-      x = Number(x); y = Number(y); z = Number(z); w = Number(w);
-      if (!Number.isFinite(x) || (count > 1 && !Number.isFinite(y))
-          || (count > 2 && !Number.isFinite(z))
-          || (count > 3 && !Number.isFinite(w))) {
-        this._setError(constants.INVALID_VALUE); return;
+      const isInt = acceptedType === "ivec2" || acceptedType === "ivec3"
+        || acceptedType === "ivec4";
+      if (isInt) {
+        x = toWebGLInt32(x); y = toWebGLInt32(y);
+        z = toWebGLInt32(z); w = toWebGLInt32(w);
+      } else {
+        x = Number(x); y = Number(y); z = Number(z); w = Number(w);
+        if (!Number.isFinite(x) || (count > 1 && !Number.isFinite(y))
+            || (count > 2 && !Number.isFinite(z))
+            || (count > 3 && !Number.isFinite(w))) {
+          this._setError(constants.INVALID_VALUE); return;
+        }
       }
+      const ArrayCtor = isInt ? Int32Array : Float32Array,
+        totalLength = count * (location._size || 1),
+        base = (location._offset || 0) * count;
       let retained = location._program._uniformValues.get(location._name),
         unchanged = false;
-      if (!(retained instanceof Float32Array) || retained.length !== count) {
-        retained = new Float32Array(count);
+      if (!(retained instanceof ArrayCtor) || retained.length !== totalLength) {
+        retained = new ArrayCtor(totalLength);
         location._program._uniformValues.set(location._name, retained);
       } else if (this._watchesMaterialInput(location._program, location._name))
-        unchanged = sameMaterialValue(retained[0], Math.fround(x))
-          && (count < 2 || sameMaterialValue(retained[1], Math.fround(y)))
-          && (count < 3 || sameMaterialValue(retained[2], Math.fround(z)))
-          && (count < 4 || sameMaterialValue(retained[3], Math.fround(w)));
-      retained[0] = x;
-      if (count > 1) retained[1] = y;
-      if (count > 2) retained[2] = z;
-      if (count > 3) retained[3] = w;
+        unchanged = sameMaterialValue(retained[base], isInt ? x : Math.fround(x))
+          && (count < 2 || sameMaterialValue(retained[base + 1], isInt ? y : Math.fround(y)))
+          && (count < 3 || sameMaterialValue(retained[base + 2], isInt ? z : Math.fround(z)))
+          && (count < 4 || sameMaterialValue(retained[base + 3], isInt ? w : Math.fround(w)));
+      retained[base] = x;
+      if (count > 1) retained[base + 1] = y;
+      if (count > 2) retained[base + 2] = z;
+      if (count > 3) retained[base + 3] = w;
       this._touchProgramUniformState(location._program, location._name,
         unchanged);
     }
@@ -5019,33 +5066,39 @@
           || value.length < count) {
         this._setError(constants.INVALID_VALUE); return;
       }
-      const nativeCopy = value instanceof Float32Array
+      const isInt = acceptedType === "ivec2" || acceptedType === "ivec3"
+        || acceptedType === "ivec4" || acceptedType === "int"
+        || acceptedType === "bool" || acceptedType === "sampler2D";
+      const nativeCopy = !isInt && value instanceof Float32Array
         && value.length === count
         && typeof nativeFiniteFloat32 === "function";
-      if (nativeCopy) {
-        if (!nativeFiniteFloat32(value, count)) {
-          this._setError(constants.INVALID_VALUE); return;
-        }
-      } else {
-        for (let index = 0; index < count; index++)
-          if (!Number.isFinite(Number(value[index]))) {
+      if (!isInt) {
+        if (nativeCopy) {
+          if (!nativeFiniteFloat32(value, count)) {
             this._setError(constants.INVALID_VALUE); return;
           }
+        } else {
+          for (let index = 0; index < count; index++)
+            if (!Number.isFinite(Number(value[index]))) {
+              this._setError(constants.INVALID_VALUE); return;
+            }
+        }
       }
+      const ArrayCtor = isInt ? Int32Array : Float32Array;
       let retained = location._program._uniformValues.get(location._name),
         unchanged = false;
-      if (!(retained instanceof Float32Array) || retained.length !== count) {
-        retained = new Float32Array(count);
+      if (!(retained instanceof ArrayCtor) || retained.length !== count) {
+        retained = new ArrayCtor(count);
         location._program._uniformValues.set(location._name, retained);
       } else if (this._watchesMaterialInput(location._program, location._name)) {
         unchanged = true;
         for (let index = 0; index < count && unchanged; index++)
           unchanged = sameMaterialValue(retained[index],
-            Math.fround(Number(value[index])));
+            isInt ? toWebGLInt32(value[index]) : Math.fround(Number(value[index])));
       }
       if (nativeCopy) retained.set(value);
       else for (let index = 0; index < count; index++)
-        retained[index] = Number(value[index]);
+        retained[index] = isInt ? toWebGLInt32(value[index]) : Number(value[index]);
       this._touchProgramUniformState(location._program, location._name,
         unchanged);
       if (acceptedType === "mat4")
@@ -5060,17 +5113,23 @@
           || value.length < count || value.length % count) {
         this._setError(constants.INVALID_VALUE); return;
       }
+      const isInt = acceptedType === "ivec2" || acceptedType === "ivec3"
+        || acceptedType === "ivec4" || acceptedType === "int"
+        || acceptedType === "bool" || acceptedType === "sampler2D";
       const length = Math.min(value.length,
         (location._size - location._offset) * count);
-      for (let index = 0; index < length; index++)
-        if (!Number.isFinite(Number(value[index]))) {
-          this._setError(constants.INVALID_VALUE); return;
-        }
+      if (!isInt) {
+        for (let index = 0; index < length; index++)
+          if (!Number.isFinite(Number(value[index]))) {
+            this._setError(constants.INVALID_VALUE); return;
+          }
+      }
+      const ArrayCtor = isInt ? Int32Array : Float32Array;
       let retained = location._program._uniformValues.get(location._name),
         unchanged = false;
-      if (!(retained instanceof Float32Array)
+      if (!(retained instanceof ArrayCtor)
           || retained.length !== count * location._size) {
-        retained = new Float32Array(count * location._size);
+        retained = new ArrayCtor(count * location._size);
         location._program._uniformValues.set(location._name, retained);
       } else unchanged = this._watchesMaterialInput(location._program,
         location._name);
@@ -5078,12 +5137,14 @@
       if (unchanged)
         for (let index = 0; index < length; index++) {
           const previous = retained[base + index];
-          retained[base + index] = Number(value[index]);
+          retained[base + index] = isInt
+            ? toWebGLInt32(value[index]) : Number(value[index]);
           if (unchanged)
             unchanged = sameMaterialValue(previous, retained[base + index]);
         }
       else for (let index = 0; index < length; index++)
-        retained[base + index] = Number(value[index]);
+        retained[base + index] = isInt
+          ? toWebGLInt32(value[index]) : Number(value[index]);
       this._touchProgramUniformState(location._program, location._name,
         unchanged);
     }
@@ -5141,6 +5202,18 @@
         return null;
       }
       const value = program._uniformValues.get(location._name);
+      if (value === undefined) return null;
+      const width = materialTypeWidth[location._type] || 1;
+      if ((location._size > 1 || location._offset) && ArrayBuffer.isView(value)) {
+        const base = (location._offset || 0) * width;
+        if (width === 1) {
+          const item = value[base];
+          return location._type === "bool" ? Boolean(item) : item;
+        }
+        return new value.constructor(value.subarray(base, base + width));
+      }
+      if (location._type === "bool" && typeof value === "number")
+        return Boolean(value);
       /* WebGL returns a value snapshot. Exposing the retained typed array
          would let page code mutate a matrix without a uniform setter and
          bypass the draw-time state/accounting boundary. */

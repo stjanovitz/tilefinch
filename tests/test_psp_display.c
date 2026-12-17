@@ -570,10 +570,18 @@ static bool test_video_entry_avoids_visible_page_buffer(void)
         CHECK(fake.last_address == video_start);
         CHECK(psp_display_video_end(&display));
         unsigned decoded_video = expected_video ^ 1u;
-        unsigned restored_page = decoded_video == 0u ? 0u : 2u;
-        CHECK(fake.last_address == (unsigned char *) fake.memory
+        unsigned restored_page = decoded_video == 0u ? 2u : 0u;
+        unsigned char *restored_start = (unsigned char *) fake.memory
             + (size_t) restored_page * PSP_DISPLAY_BUFFER_PIXELS
-                * sizeof(uint16_t));
+                * sizeof(uint16_t);
+        unsigned char *restored_end = restored_start
+            + PSP_DISPLAY_BUFFER_PIXELS * sizeof(uint16_t);
+        unsigned char *video_end = video_start + PSP_DISPLAY_VIDEO_BUFFER_BYTES;
+        /* The cleared 16-bit page buffer must be disjoint from the live
+           scanned-out 32-bit video buffer so memset never tears it. */
+        CHECK(restored_end <= video_start || video_end <= restored_start);
+        CHECK(fake.last_address == restored_start);
+        CHECK(psp_display_front_buffer(&display) == (uint16_t *) restored_start);
     }
     return true;
 }

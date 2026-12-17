@@ -54,13 +54,17 @@ bool psp_voice_component_session_initialize(
             sizeof(session->package_path))) return false;
     uint64_t installed_sequence = 0;
     uint8_t installed_digest[32] = {0};
+    TilefinchUpdateRoot terminal_root = {0};
     bool have_installed_identity =
-        tilefinch_voice_component_installed_identity(
+        tilefinch_voice_component_installed_identity_ex(
             budget, paths, &session->root, &installed_sequence,
-            installed_digest);
+            installed_digest, &terminal_root);
     session->client = tilefinch_update_client_create(
         budget, &(TilefinchUpdateClientOptions) {
             .embedded_root = &session->root,
+            .trusted_root = have_installed_identity
+                && terminal_root.version > session->root.version
+                ? &terminal_root : NULL,
             .installed_sequence = installed_sequence,
             .installed_package_sha256 = installed_digest,
             .installed_sequence_valid = have_installed_identity,

@@ -14,7 +14,7 @@ typedef struct {
     TilefinchHostScope *owner;
     void *file;
     uint64_t length, position;
-    bool failed;
+    bool failed, append;
     char buffer[1024];
 } Stream;
 
@@ -44,6 +44,7 @@ static IoSize write_bytes(void *opaque, const char *buf, IoCount count)
 {
     Stream *s = opaque;
     if (count <= 0) return 0;
+    if (s->append) s->position = s->length;
     if (s->failed || (size_t)count > INT64_MAX - s->position ||
         !s->owner->storage.write(s->owner->user, s->file, s->position, buf, count)) {
         s->failed = true;
@@ -113,6 +114,10 @@ FILE *store_open(const char *path, const char *mode)
     TilefinchStoreKind kind = info(path, &n, &id);
     if (kind == TILEFINCH_STORE_ERROR || (kind == TILEFINCH_STORE_MISSING && mode[0] == 'r'))
         return NULL;
+    if (mode[0] == 'w' && strchr(mode, 'x') != NULL && kind != TILEFINCH_STORE_MISSING) {
+        errno = EEXIST;
+        return NULL;
+    }
     if (kind == TILEFINCH_STORE_DIRECTORY || n > INT64_MAX) { errno = EIO; return NULL; }
     Stream *s = budget_calloc_category(o->storage_budget, BUDGET_CATEGORY_RESOURCE, 1, sizeof(*s));
     if (!s) { errno = ENOMEM; return NULL; }
@@ -120,7 +125,8 @@ FILE *store_open(const char *path, const char *mode)
     s->file = o->storage.open(o->user, path, mode);
     if (!s->file) { budget_free(o->storage_budget, s); errno = EIO; return NULL; }
     s->length = (mode[0] == 'w' || kind == TILEFINCH_STORE_MISSING) ? 0 : n;
-    s->position = mode[0] == 'a' ? s->length : 0;
+    s->append = mode[0] == 'a';
+    s->position = s->append ? s->length : 0;
 #if defined(__APPLE__)
     FILE *f = funopen(s, mode[0] == 'r' || strchr(mode, '+') ? read_bytes : NULL,
                       mode[0] != 'r' || strchr(mode, '+') ? write_bytes : NULL,
@@ -160,7 +166,7 @@ int store_mkdir(const char *path, int mode)
     uint64_t n, id;
     TilefinchStoreKind kind = info(path, &n, &id);
     if (kind == TILEFINCH_STORE_MISSING && o->storage.make_directory(o->user, path)) return 0;
-    errno = kind == TILEFINCH_STORE_DIRECTORY ? EEXIST : EIO;
+    errno = (kind == TILEFINCH_STORE_DIRECTORY || kind == TILEFINCH_STORE_FILE) ? EEXIST : EIO;
     return -1;
 }
 

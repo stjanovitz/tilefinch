@@ -181,12 +181,20 @@ typedef struct {
 _Static_assert(sizeof(SwdecMeTicks) % 64u == 0, "ME ticks must own whole cache lines");
 static SwdecMeTicks me_ticks_storage __attribute__((aligned(64)));
 #define ME_TICKS ((volatile SwdecMeTicks *) UNC(&me_ticks_storage))
-/* The ME's own bookkeeping, in its cache only (the CPU never touches it). */
-static struct {
+/* The ME's own bookkeeping, in its cache only (the CPU never touches it).
+   Padded to whole 64-byte cache lines so no CPU-written .bss neighbor can
+   share its tail cache line. */
+typedef struct {
     unsigned phase, since, seq, counting;
     unsigned before_deblock, before_wait, ping_seen;
     unsigned long long ticks[ME_PHASES];
-} me_acct __attribute__((aligned(64)));
+} SwdecMeAcct;
+static union {
+    SwdecMeAcct acct;
+    unsigned char lines[(sizeof(SwdecMeAcct) + 63u) & ~(size_t) 63u];
+} me_acct_box __attribute__((aligned(64)));
+_Static_assert(sizeof(me_acct_box) % 64u == 0, "ME acct must own whole cache lines");
+#define me_acct (me_acct_box.acct)
 /* Row-ready-to-resume timing. The CPU arms `armed` before it sleeps for a
    row; the ME's next row publish stamps its Count into `first_pub`. To put
    ME Count on the CPU's clock, the CPU pings the idle ME before each slice
@@ -554,6 +562,7 @@ int swdec_me_noinv = 0;   /* diagnostics: 1 = skip the per-row cache maintenance
 #define swdec_me_noinv 0
 #endif
 static int me_dead;
+static volatile int me_watchdog_tripped;
 
 /* CPU: invalidate the cached copies of the tables the parser wrote for row mb_y */
 static void cpu_pre_consume(const H264Context *h, int mb_y)
@@ -636,7 +645,14 @@ static union {
 static SwdecCscClaim csc_claim_box __attribute__((aligned(64))) = { -1, -1, 0, 0, {0} };
 #define CSC_CLAIM ((SwdecCscClaim *) UNC(&csc_claim_box))
 _Static_assert(sizeof(csc_slots_box) % 64u == 0, "csc slots must fill whole cache lines");
-static volatile unsigned csc_me_batches, csc_cpu_batches;
+typedef struct {
+    volatile unsigned me_batches;
+    unsigned pad[15];
+} SwdecCscMeBatches;
+_Static_assert(sizeof(SwdecCscMeBatches) == 64u, "csc me batches must own one cache line");
+static SwdecCscMeBatches csc_me_batches_box __attribute__((aligned(64)));
+#define CSC_ME_BATCHES (((volatile SwdecCscMeBatches *) UNC(&csc_me_batches_box))->me_batches)
+static unsigned csc_cpu_batches;
 /* Main-CPU conversions use the VFPU once swdec_csc_vfpu_verified() agreed
    with the portable converter on this machine (checked at the first
    CPU-side conversion, on the decoding thread, which holds the VFPU). */
@@ -682,6 +698,11 @@ static void me_csc_row(const H264Context *h, int batch)
         if (f == NULL || sps == NULL || sps->crop_left != 0
             || sps->crop_top != 0 || w <= 0 || ht <= 0
             || w > f->width || ht > f->height
+            || (f->format != AV_PIX_FMT_YUV420P
+                && f->format != AV_PIX_FMT_YUVJ420P)
+            || f->data[0] == NULL || f->data[1] == NULL || f->data[2] == NULL
+            || f->linesize[0] < w || f->linesize[1] < (w + 1) / 2
+            || f->linesize[2] != f->linesize[1]
             || !swdec_rgb565_destination_fits(
                 w, ht, s->dst_stride, s->dst_capacity)) {
             s->rejected = 1;
@@ -711,6 +732,8 @@ static void me_csc_idle_one_ex(int wb)
     if (slot < 0) return;
     SwdecCscSlot *s = (SwdecCscSlot *) UNC(&csc_slots[slot]);
     if (!s->recorded || s->rejected
+        || s->y == NULL || s->u == NULL || s->v == NULL
+        || s->ys < s->w || s->uvs < (s->w + 1) / 2
         || !swdec_rgb565_destination_fits(
             s->w, s->h, s->dst_stride, s->dst_capacity)) {
         swdec_csc_claim_release(claim);
@@ -743,7 +766,7 @@ static void me_csc_idle_one_ex(int wb)
     if (wb) me_dcache_writeback_all();
     s->done.words[0] = s->done.words[0] | did.words[0];
     s->done.words[1] = s->done.words[1] | did.words[1];
-    *(volatile unsigned *) UNC(&csc_me_batches) += (unsigned) n;
+    CSC_ME_BATCHES = CSC_ME_BATCHES + (unsigned) n;
     STAGE_ME_PHASE(stage_phase);
     swdec_csc_claim_release(claim);
 }
@@ -874,7 +897,7 @@ int swdec_me_csc_picture(int slot, void *dst_rgb565, int stride_pixels,
 {
     unsigned units = swdec_csc_unit_count(height);
     if (dst_rgb565 == NULL || y == NULL || u == NULL || v == NULL
-        || units == 0u
+        || units == 0u || y_stride < width || uv_stride < (width + 1) / 2
         || !swdec_rgb565_destination_fits(
             width, height, stride_pixels, capacity_bytes)) return 0;
     if (slot >= 0 && slot < CSC_SLOTS
@@ -917,12 +940,10 @@ int swdec_me_csc_picture(int slot, void *dst_rgb565, int stride_pixels,
        its completion mask while both cores convert disjoint row ranges. */
     SwdecCscSlot local = *s;
     if (split < units) csc_cpu_init();
-    /* The ME reads the planes from RAM. This core may still hold dirty
-       lines of them: the tail rows it reconstructed and deblocked itself
-       at the end of the slice are written back only by later eviction.
-       Push them out (the whole 16 KiB D-cache costs less than walking the
-       picture's ~150 KiB) before the ME may convert a row. */
-    sceKernelDcacheWritebackAll();
+    /* The ME reads the planes from RAM, and the CPU converts rows [split, units)
+       after the ME deblocked them in RAM. Writeback AND invalidate the 16 KiB
+       D-cache so neither core sees stale lines. */
+    sceKernelDcacheWritebackInvalidateAll();
     __asm__ volatile ("sync" ::: "memory");
     s->recorded = 1;
     /* This path binds conversion after receive_frame has identified the
@@ -1001,6 +1022,8 @@ static void csc_cpu_init(void)
 static int csc_finish_on_cpu(SwdecCscSlot *s, unsigned completed_cpu)
 {
     if (!s->recorded || s->rejected
+        || s->y == NULL || s->u == NULL || s->v == NULL
+        || s->ys < s->w || s->uvs < (s->w + 1) / 2
         || !swdec_rgb565_destination_fits(
             s->w, s->h, s->dst_stride, s->dst_capacity)) return 0;
     int nb = (int) swdec_csc_unit_count(s->h);
@@ -1032,12 +1055,12 @@ static int csc_finish_on_cpu(SwdecCscSlot *s, unsigned completed_cpu)
 unsigned swdec_me_csc_stats(unsigned *cpu_batches)
 {
     if (cpu_batches) *cpu_batches = csc_cpu_batches;
-    return *(volatile unsigned *) UNC(&csc_me_batches);
+    return CSC_ME_BATCHES;
 }
 void swdec_me_csc_stats_reset(void)
 {
     csc_cpu_batches = 0;
-    *(volatile unsigned *) UNC(&csc_me_batches) = 0;
+    CSC_ME_BATCHES = 0;
 }
 #endif
 
@@ -1099,6 +1122,7 @@ static void me_fail(const char *why)
     me_dispatching = 0;
     me_say("swdec-me: %s - stopping the ME\n", why);
     swdec_me_stop();            /* hold the ME in reset before anything else can go wrong */
+    *(void (**)(void)) UNC(&swdec_me_aux) = NULL;
     swdec_me_enabled = 0;       /* later slices (if any) decode on the CPU, sequential pipeline */
     swdec_me_run_slice = NULL;  /* and without any ME hooks */
     swdec_me_pre_publish = NULL; swdec_cpu_pre_consume = NULL; swdec_cpu_post_consume = NULL;
@@ -1144,6 +1168,8 @@ static int swdec_me_run_slice_impl(struct AVCodecContext *avctx, void *slv)
     unsigned long long t0 = (unsigned long long) sceKernelGetSystemTimeWide();
     unsigned spins = 0;
     int tail_done = 0;
+    me_watchdog_tripped = 0;
+    __sync_synchronize();
 #ifdef SWDEC_STAGE_DIAG
     unsigned stage_tail_end = 0;
 #endif
@@ -1181,6 +1207,11 @@ static int swdec_me_run_slice_impl(struct AVCodecContext *avctx, void *slv)
                          swdec_pipe_bad_info[4], swdec_pipe_bad_info[5], pp[0], pp[1]);
             SWDEC_LOG_TO(me_log, "swdec-me: rec0={%d %d %d %d %d} rec1={%d %d %d %d %d}\n", pp[3], pp[4], pp[5], pp[6], pp[7], pp[8], pp[9], pp[10], pp[11], pp[12]);
             me_fail("inconsistent row record/job");
+            return AVERROR_EXTERNAL;
+        }
+        if (me_watchdog_tripped) {
+            me_watchdog_tripped = 0;
+            me_fail("watchdog stall");
             return AVERROR_EXTERNAL;
         }
         if (b->done == want) break;
@@ -1364,7 +1395,10 @@ static int watchdog_thread(SceSize args, void *argp)
             sceKernelDelayThread(1000 * 1000);
             me_dispatching = 0;   /* report once */
 #else
-            me_fail("watchdog stall");
+            /* Signal the decode worker to tear down and fail cleanly on its
+               own thread instead of clearing shared hooks concurrently. */
+            me_watchdog_tripped = 1;
+            __sync_synchronize();
 #endif
         }
     }
@@ -1408,7 +1442,13 @@ static struct { SwdecPcmSlot *volatile ring; unsigned pad[15]; }
 #define ME_PCM_RING (((volatile typeof(me_pcm_ring_box) *) UNC(&me_pcm_ring_box))->ring)
 static const short me_pcm_silence[2048] __attribute__((aligned(64)));
 #if SWDEC_DIAG_ENABLED
-static volatile int me_poison_flag __attribute__((aligned(64)));
+typedef struct {
+    volatile int flag;
+    unsigned pad[15];
+} SwdecMePoisonBox;
+_Static_assert(sizeof(SwdecMePoisonBox) == 64u, "ME poison flag must own one cache line");
+static SwdecMePoisonBox me_poison_box __attribute__((aligned(64)));
+#define ME_POISON_FLAG (((volatile SwdecMePoisonBox *) UNC(&me_poison_box))->flag)
 #endif
 
 #if SWDEC_DIAG_ENABLED
@@ -1421,8 +1461,16 @@ static unsigned me_acrc(unsigned crc, const unsigned char *p, unsigned n)
 #endif
 
 /* runs on the ME from the pipeline's idle hooks */
-/* ME-only: consecutive failed frames, and decoder flushes made for them. */
-static unsigned me_audio_error_run, me_audio_flushes;
+/* Consecutive failed frames and decoder flushes, isolated in its own cache
+   line and accessed strictly through the uncached alias by both cores. */
+typedef struct {
+    volatile unsigned error_run;
+    volatile unsigned flushes;
+    unsigned pad[14];
+} SwdecMeAudioDiag;
+_Static_assert(sizeof(SwdecMeAudioDiag) == 64u, "ME audio diag must own one cache line");
+static SwdecMeAudioDiag me_audio_diag_box __attribute__((aligned(64)));
+#define ME_AUDIO_DIAG ((volatile SwdecMeAudioDiag *) UNC(&me_audio_diag_box))
 static void me_audio_service(void)
 {
     SwdecAudioQ *q = UNC(&audioq_storage);
@@ -1431,10 +1479,9 @@ static void me_audio_service(void)
     {   /* fault-injection test: fault here, with audio state live. The
            target is read through a volatile pointer so the compiler neither
            folds nor warns about the deliberately invalid store. */
-        volatile int *poison = UNC(&me_poison_flag);
-        if (*poison) {
+        if (ME_POISON_FLAG) {
             volatile int *volatile target = (volatile int *) 5;
-            *poison = 0;
+            ME_POISON_FLAG = 0;
             *target = 0x0DEAD;
         }
     }
@@ -1483,7 +1530,7 @@ static void me_audio_service(void)
                 for (int s = ns; s < 1024; s++) dst[s] = 0;
             }
             q->out[i].crc = crc; q->out[i].samples = (unsigned) out.nb_samples;
-            me_audio_error_run = 0;
+            ME_AUDIO_DIAG->error_run = 0;
         } else {
             /* A frame that failed to decode plays as silence, not as
                whatever this slot held from an earlier lap of the ring. */
@@ -1493,21 +1540,22 @@ static void me_audio_service(void)
             q->errors = q->errors + 1;
             /* A run of failures: start the decoder afresh (ADTS frames
                carry their own configuration, so the next one resyncs). */
-            if (++me_audio_error_run == SWDEC_AUDIO_RESET_RUN) {
+            unsigned run = ME_AUDIO_DIAG->error_run + 1u;
+            if (run == SWDEC_AUDIO_RESET_RUN) {
                 swdec_audio_flush(me_audio);
-                me_audio_error_run = 0;
-                me_audio_flushes++;
+                ME_AUDIO_DIAG->error_run = 0;
+                ME_AUDIO_DIAG->flushes = ME_AUDIO_DIAG->flushes + 1u;
+            } else {
+                ME_AUDIO_DIAG->error_run = run;
             }
         }
+        /* Push dirty ME decoder state to RAM before publishing q->acons so
+           swdec_me_audio_wait_idle() strictly implies writeback completion. */
+        me_dcache_writeback_all();
         __asm__ volatile ("sync" ::: "memory");
         q->acons = q->acons + 1;
     }
-    /* the decoder's internal state (arena metadata, frame refs) must reach RAM:
-       a reset discards dirty ME lines, and a rebooted ME would otherwise resume
-       from a half-old aux arena and unref stale buffers (AdEL on first decode) */
-    if (decoded_any) {
-        me_dcache_writeback_all();
-    }
+    (void) decoded_any;
 #ifdef SWDEC_STAGE_DIAG
     if (stage_phase != me_acct.phase) me_phase_enter(stage_phase);
 #endif
@@ -1517,6 +1565,7 @@ static void me_audio_service(void)
 int swdec_me_audio_setup(void *arena_unused)
 {
     (void) arena_unused;
+    if (me_dead) return -1;
     if (me_audio) {
         *(void (**)(void)) UNC(&swdec_me_aux) = me_audio_service;
         return 0;   /* reinstall the hook (audio_shutdown clears it) */
@@ -1545,8 +1594,10 @@ int swdec_me_audio_setup(void *arena_unused)
     if (!me_audio) return -1;
     SwdecAudioQ *q = UNC(&audioq_storage);
     memset((void *) q, 0, sizeof *q);
-    sceKernelDcacheWritebackInvalidateRange(
-        swdec_arena_aux_base(), (unsigned) swdec_arena_aux_bytes());
+    /* Flush and invalidate the entire 16 KiB D-cache so the ME sees the
+       aux arena contents as well as cached .bss globals (ar[1], aux_sp_lo/hi,
+       me_audio) even during audio-only playback without video slices. */
+    sceKernelDcacheWritebackInvalidateAll();
     *(void (**)(void)) UNC(&swdec_me_aux) = me_audio_service;
     return 0;
 }
@@ -1638,6 +1689,19 @@ int swdec_me_audio_shutdown(unsigned timeout_us)
         swdec_arena_unbind_aux();
         return 0;
     }
+    if (me_dead) {
+        /* The ME is held in reset: q->acons can never advance and the aux
+           arena may have been torn mid-frame. Discard the aux state cleanly
+           without walking torn decoder structures or timing out. */
+        *(void (**)(void)) UNC(&swdec_me_aux) = NULL;
+        me_audio = NULL;
+        ME_PCM_RING = NULL;
+        memset((void *) q, 0, sizeof *q);
+        ME_AUDIO_DIAG->error_run = 0;
+        ME_AUDIO_DIAG->flushes = 0;
+        swdec_arena_unbind_aux();
+        return 0;
+    }
     if (swdec_me_audio_wait_idle(timeout_us) != 0) return -1;
     *(void (**)(void)) UNC(&swdec_me_aux) = NULL;
     /* The ME publishes queue completion before its final whole-cache
@@ -1646,6 +1710,8 @@ int swdec_me_audio_shutdown(unsigned timeout_us)
     sceKernelDelayThread(5000);
     sceKernelDcacheInvalidateRange(
         swdec_arena_aux_base(), (unsigned) swdec_arena_aux_bytes());
+    sceKernelDcacheInvalidateRange(
+        swdec_arena_aux_state_addr(), (unsigned) swdec_arena_aux_state_bytes());
     swdec_arena_route_aux(1);
     swdec_audio_close(me_audio);
     me_audio = NULL;
@@ -1661,11 +1727,10 @@ int swdec_me_audio_shutdown(unsigned timeout_us)
     me_say("swdec-me: aux arena peak %u/%u bytes, audio errors %u, decoder flushes %u\n",
            (unsigned) swdec_arena_aux_peak(),
            (unsigned) swdec_arena_aux_bytes(),
-           audio_errors, *(volatile unsigned *) UNC(&me_audio_flushes));
+           audio_errors, ME_AUDIO_DIAG->flushes);
     (void) audio_errors;
-    /* ME-written: through the uncached alias (idle now, written back). */
-    *(volatile unsigned *) UNC(&me_audio_error_run) = 0;
-    *(volatile unsigned *) UNC(&me_audio_flushes) = 0;
+    ME_AUDIO_DIAG->error_run = 0;
+    ME_AUDIO_DIAG->flushes = 0;
     swdec_arena_unbind_aux();
     return 0;
 }
@@ -1689,9 +1754,43 @@ const short *swdec_me_audio_pcm(unsigned idx)
     return (const short *) UNC(ring[idx & (AQ - 1)]);
 }
 #if SWDEC_DIAG_ENABLED
-void swdec_me_poison_arm(void) { *(volatile int *) UNC(&me_poison_flag) = 1; }
+void swdec_me_poison_arm(void) { ME_POISON_FLAG = 1; }
 void swdec_me_mark_dead(void) { me_dead = 1; swdec_me_enabled = 0; }
 #endif
+
+static void swdec_me_clear_hooks(void)
+{
+    swdec_me_pre_publish   = NULL;
+    swdec_cpu_pre_consume  = NULL;
+    swdec_cpu_post_consume = NULL;
+    swdec_me_run_slice     = NULL;
+#ifdef SWDEC_ME_DEBLOCK
+    swdec_me_deblock       = 0;
+    swdec_cpu_flush_row    = NULL;
+    swdec_me_post_deblock  = NULL;
+    swdec_me_csc_row       = NULL;
+#endif
+#ifdef SWDEC_STAGE_DIAG
+    swdec_stage_mark       = NULL;
+#endif
+}
+
+static void swdec_me_install_hooks(void)
+{
+    swdec_me_pre_publish   = me_pre_publish;
+    swdec_cpu_pre_consume  = cpu_pre_consume;
+    swdec_cpu_post_consume = cpu_post_consume;
+    swdec_me_run_slice     = swdec_me_run_slice_impl;
+#ifdef SWDEC_ME_DEBLOCK
+    swdec_me_deblock       = 1;
+    swdec_cpu_flush_row    = cpu_flush_row;
+    swdec_me_post_deblock  = me_post_deblock;
+    swdec_me_csc_row       = me_csc_row;
+#endif
+#ifdef SWDEC_STAGE_DIAG
+    swdec_stage_mark       = stage_mark;
+#endif
+}
 
 int swdec_me_attach_path(
     const char *helper_path,
@@ -1726,28 +1825,24 @@ int swdec_me_attach_path(
 #endif
     SwdecMeBox *b = UNC(&me_box_storage);
     memset((void *) b, 0, sizeof *b);
+    *(void (**)(void)) UNC(&swdec_me_aux) = NULL;
     swdec_csc_claim_init(CSC_CLAIM);   /* nothing offered to the booting ME */
     csc_quarantine = 0;
     swdec_pipe_set(UNC(swdec_pipe_get()));
     swdec_pipe_reset();
-    swdec_me_pre_publish   = me_pre_publish;
-    swdec_cpu_pre_consume  = cpu_pre_consume;
-    swdec_cpu_post_consume = cpu_post_consume;
-    swdec_me_run_slice     = swdec_me_run_slice_impl;
-#ifdef SWDEC_ME_DEBLOCK
-    swdec_me_deblock       = 1;
-    swdec_cpu_flush_row    = cpu_flush_row;
-    swdec_me_post_deblock  = me_post_deblock;
-    swdec_me_csc_row       = me_csc_row;
-#endif
-#ifdef SWDEC_STAGE_DIAG
-    swdec_stage_mark       = stage_mark;
-#endif
+    swdec_me_install_hooks();
     unsigned stack_top = (((unsigned) me_stack + sizeof me_stack) & 0x1FFFFFFFu) | 0x80000000u;
     sceKernelDcacheWritebackInvalidateAll();
     int r = swdec_me_boot((unsigned) swdec_me_worker, (unsigned) b, stack_top);
     sceKernelDelayThread(20000);
-    if (r != 0 || b->heartbeat == 0) { SWDEC_LOG_TO(log, "swdec-me: ME boot failed r=%d heartbeat=%u\n", r, b->heartbeat); return -2; }
+    if (r != 0 || b->heartbeat == 0) {
+        if (r == 0) swdec_me_stop();
+        swdec_me_clear_hooks();
+        SWDEC_LOG_TO(log, "swdec-me: ME boot failed r=%d heartbeat=%u\n", r, b->heartbeat);
+        return -2;
+    }
+    me_dead = 0;
+    swdec_me_failed = 0;
     swdec_me_enabled = 1;
     me_attached = 1;
     watchdog_on = 1;
@@ -1778,28 +1873,22 @@ int swdec_me_recover(void)
     if (!me_dead && swdec_me_enabled) return 0;
     SwdecMeBox *b = UNC(&me_box_storage);
     memset((void *) b, 0, sizeof *b);
+    *(void (**)(void)) UNC(&swdec_me_aux) = NULL;
     swdec_csc_claim_init(CSC_CLAIM);   /* nothing offered to the booting ME */
     csc_quarantine = 0;
     swdec_pipe_set(UNC(swdec_pipe_get()));
     swdec_pipe_reset();
-    swdec_me_pre_publish   = me_pre_publish;
-    swdec_cpu_pre_consume  = cpu_pre_consume;
-    swdec_cpu_post_consume = cpu_post_consume;
-    swdec_me_run_slice     = swdec_me_run_slice_impl;
-#ifdef SWDEC_ME_DEBLOCK
-    swdec_me_deblock       = 1;
-    swdec_cpu_flush_row    = cpu_flush_row;
-    swdec_me_post_deblock  = me_post_deblock;
-    swdec_me_csc_row       = me_csc_row;
-#endif
-#ifdef SWDEC_STAGE_DIAG
-    swdec_stage_mark       = stage_mark;
-#endif
+    swdec_me_install_hooks();
     unsigned stack_top = (((unsigned) me_stack + sizeof me_stack) & 0x1FFFFFFFu) | 0x80000000u;
     sceKernelDcacheWritebackInvalidateAll();
     int r = swdec_me_boot((unsigned) swdec_me_worker, (unsigned) b, stack_top);
     sceKernelDelayThread(20000);
-    if (r != 0 || b->heartbeat == 0) { SWDEC_LOG_TO(me_log, "swdec-me: recover boot failed r=%d hb=%u\n", r, b->heartbeat); return -1; }
+    if (r != 0 || b->heartbeat == 0) {
+        if (r == 0) swdec_me_stop();
+        swdec_me_clear_hooks();
+        SWDEC_LOG_TO(me_log, "swdec-me: recover boot failed r=%d hb=%u\n", r, b->heartbeat);
+        return -1;
+    }
     me_dead = 0;
     swdec_me_failed = 0;
     swdec_me_enabled = 1;

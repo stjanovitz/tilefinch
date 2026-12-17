@@ -434,7 +434,10 @@ void Browser::reportSound()
     else if (sound->playbackState() == QMediaPlayer::PausedState) state = TILEFINCH_PLAYER_PAUSED;
     if (state == TILEFINCH_PLAYER_FAILED) statusBar()->showMessage("Audio playback failed", 4000);
     if (state != TILEFINCH_PLAYER_LOADING)
-        tilefinch_view_player_state(view, soundId, state, sound->position()/1000., sound->duration()/1000.);
+        tilefinch_view_player_state(
+            view, soundId, state,
+            qMax<qint64>(0, sound->position()) / 1000.,
+            qMax<qint64>(0, sound->duration()) / 1000.);
 }
 #endif
 

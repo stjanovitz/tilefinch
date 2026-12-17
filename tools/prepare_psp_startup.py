@@ -14,6 +14,21 @@ MAGIC = b'TFBOOT01'
 LIMIT = 16 * 1024 * 1024
 
 
+def _is_valid_startup_module(body: bytes) -> bool:
+    # Raw relocatable Allegrex PRX ELF (ET_PRX = 0xffa0, EM_MIPS = 8).
+    if len(body) >= 20 and body[:7] == b'\x7fELF\x01\x01\x01' and body[16:20] == b'\xa0\xff\x08\0':
+        return True
+    # ~PSP gzip-compressed user PRX (e.g. produced by psp-packer).
+    if len(body) >= 0x152 and body[:4] == b'~PSP':
+        mod_attr, comp_attr = struct.unpack_from('<HH', body, 4)
+        elf_size, psp_size = struct.unpack_from('<II', body, 0x28)
+        if ((mod_attr & 0x1000) == 0 and comp_attr == 0x0001
+                and body[10] != 0 and elf_size >= 20
+                and psp_size == len(body) and body[0x150:0x152] == b'\x1f\x8b'):
+            return True
+    return False
+
+
 def prepare(pbp: Path, module: Path, header: Path) -> None:
     if not 60 <= pbp.stat().st_size <= LIMIT or not 20 <= module.stat().st_size <= LIMIT:
         raise ValueError('startup executable exceeds bounds')
@@ -25,8 +40,8 @@ def prepare(pbp: Path, module: Path, header: Path) -> None:
     if offsets != tuple(sorted(offsets)) or offsets[0] < 40 or offsets[-1] > len(package):
         raise ValueError('invalid PBP offsets')
     begin, end = offsets[-2:]
-    if body[:7] != b'\x7fELF\x01\x01\x01' or body[16:20] != b'\xa0\xff\x08\0':
-        raise ValueError('startup module is not relocatable Allegrex ELF')
+    if not _is_valid_startup_module(body):
+        raise ValueError('startup module is not relocatable Allegrex ELF or ~PSP gzip PRX')
     if package[begin:end] != body:
         raise ValueError('PBP and module differ')
     digest = hashlib.sha256(body).digest()

@@ -52,9 +52,10 @@
       super();
       const stream = options === null || typeof options !== "object"
         ? undefined : options.mediaStream;
-      if (typeof MediaStream !== "function" || !(stream instanceof MediaStream))
+      const ms = globalThis.__tilefinchMediaStreamInterface;
+      if (!ms || !(stream instanceof ms.MediaStream))
         throw new TypeError("MediaStreamAudioSourceNode needs options.mediaStream");
-      if (stream.getAudioTracks().length === 0)
+      if (ms.getAudioTracks.call(stream).length === 0)
         throw new DOMException("The MediaStream has no audio track", "InvalidStateError");
       return cap.node(context, new.target.prototype, 6, { mediaStream: stream });
     }
@@ -102,8 +103,11 @@
     }
     decodeAudioData(buffer, success, failure) {
       const promise = Promise.resolve().then(() => cap.buffer(this, buffer));
-      if (typeof success === "function") promise.then(success);
-      if (typeof failure === "function") promise.catch(failure);
+      if (typeof success === "function" || typeof failure === "function")
+        promise.then(
+          typeof success === "function" ? success : undefined,
+          typeof failure === "function" ? failure : () => {},
+        );
       return promise;
     }
   }

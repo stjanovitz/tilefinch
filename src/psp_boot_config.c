@@ -250,16 +250,30 @@ static FILE *boot_config_open(const char *path, const char *mode,
     return file;
 }
 
+static bool boot_config_line_is(const char *line, size_t length,
+                                const char *text)
+{
+    while (length != 0
+           && (line[length - 1u] == '\n' || line[length - 1u] == '\r'))
+        length--;
+    return strlen(text) == length && memcmp(line, text, length) == 0;
+}
+
 static BootConfigLoad psp_boot_config_load_one(
     PspBootConfig *config, const char *path,
-    PspBootConfigWarning warning, void *warning_context)
+    PspBootConfigWarning warning, void *warning_context,
+    bool *may_need_file_kb_migration)
 {
+    if (may_need_file_kb_migration != NULL) *may_need_file_kb_migration = false;
     if (config == NULL || path == NULL) return BOOT_CONFIG_UNREADABLE;
     bool absent = false;
     FILE *file = boot_config_open(path, "r", &absent);
     if (file == NULL)
         return absent ? BOOT_CONFIG_NOT_FOUND : BOOT_CONFIG_UNREADABLE;
     PspBootConfig loaded = *config;
+    bool saw_migrated_mark = false;
+    bool effective_file_kb_512 = false;
+    long file_total_mb = PSP_DEFAULT_SCRIPT_TOTAL_MB;
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     long loaded_js_heap_detail = boot_config_js_heap_detail;
     long loaded_preconnect = boot_config_preconnect;
@@ -290,8 +304,15 @@ static BootConfigLoad psp_boot_config_load_one(
             complete = false;
             break;
         }
+        if (line[0] == '#') {
+            if (may_need_file_kb_migration != NULL
+                && boot_config_line_is(line, raw_length,
+                                       PSP_BOOT_CONFIG_FILE_KB_MIGRATED_MARK))
+                saw_migrated_mark = true;
+            continue;
+        }
         char *equals = strchr(line, '=');
-        if (equals == NULL || line[0] == '#') continue;
+        if (equals == NULL) continue;
         *equals = '\0';
         char *value = equals + 1;
         value[strcspn(value, "\r\n")] = '\0';
@@ -335,8 +356,10 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded.app_heap_mb = atol(value);
         } else if (strcmp(line, "total_mb") == 0) {
             loaded.total_mb = atol(value);
+            file_total_mb = loaded.total_mb;
         } else if (strcmp(line, "file_kb") == 0) {
             loaded.file_kb = atol(value);
+            effective_file_kb_512 = strcmp(value, "512") == 0;
         } else if (strcmp(line, "count") == 0) {
             loaded.count = atol(value);
         } else if (strcmp(line, "window_kb") == 0) {
@@ -507,6 +530,11 @@ static BootConfigLoad psp_boot_config_load_one(
     boot_config_rule_tree_groups = loaded_rule_tree_groups;
     boot_config_slice_parser_progress = loaded_slice_parser_progress;
 #endif
+    if (may_need_file_kb_migration != NULL) {
+        *may_need_file_kb_migration = !saw_migrated_mark
+            && effective_file_kb_512
+            && file_total_mb * 1024L >= PSP_DEFAULT_SCRIPT_FILE_KB;
+    }
     return BOOT_CONFIG_LOADED;
 }
 
@@ -515,12 +543,40 @@ bool psp_boot_config_load(
     PspBootConfigWarning warning, void *warning_context)
 {
     if (config == NULL || path == NULL) return false;
-    if (psp_boot_config_load_one(config, path, warning, warning_context)
+    if (psp_boot_config_load_one(config, path, warning, warning_context, NULL)
         == BOOT_CONFIG_LOADED) return true;
     char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
     return tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))
         && psp_boot_config_load_one(
-               config, backup, warning, warning_context)
+               config, backup, warning, warning_context, NULL)
+               == BOOT_CONFIG_LOADED;
+}
+
+bool psp_boot_config_load_migrated(
+    PspBootConfig *config, const char *path,
+    PspBootConfigWarning warning, void *warning_context,
+    PspBootConfigMigration *migration_out)
+{
+    if (migration_out != NULL)
+        *migration_out = PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
+    if (config == NULL || path == NULL) return false;
+    bool may_need_migration = false;
+    if (psp_boot_config_load_one(config, path, warning, warning_context,
+                                 &may_need_migration)
+        == BOOT_CONFIG_LOADED) {
+        if (may_need_migration) {
+            PspBootConfigMigration migration =
+                psp_boot_config_migrate_file_kb(path);
+            if (migration_out != NULL) *migration_out = migration;
+            if (migration == PSP_BOOT_CONFIG_MIGRATION_DONE)
+                config->file_kb = PSP_DEFAULT_SCRIPT_FILE_KB;
+        }
+        return true;
+    }
+    char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
+    return tilefinch_platform_transaction_paths(path, NULL, backup, sizeof(backup))
+        && psp_boot_config_load_one(
+               config, backup, warning, warning_context, NULL)
                == BOOT_CONFIG_LOADED;
 }
 
@@ -622,7 +678,7 @@ bool psp_boot_config_write_overrides(
         PspBootConfig probe;
         psp_boot_config_defaults(&probe);
         BootConfigLoad loaded =
-            psp_boot_config_load_one(&probe, sources[at], NULL, NULL);
+            psp_boot_config_load_one(&probe, sources[at], NULL, NULL, NULL);
         if (loaded == BOOT_CONFIG_UNREADABLE) return false;
         if (loaded != BOOT_CONFIG_LOADED) continue;
         if (boot_config_read_edit_text(sources[at], &length)
@@ -1036,15 +1092,6 @@ long psp_boot_config_default_file_kb(void)
     return PSP_DEFAULT_SCRIPT_FILE_KB;
 }
 
-static bool boot_config_line_is(const char *line, size_t length,
-                                const char *text)
-{
-    while (length != 0
-           && (line[length - 1u] == '\n' || line[length - 1u] == '\r'))
-        length--;
-    return strlen(text) == length && memcmp(line, text, length) == 0;
-}
-
 PspBootConfigMigration psp_boot_config_migrate_file_kb(const char *path)
 {
     if (path == NULL) return PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
@@ -1053,11 +1100,6 @@ PspBootConfigMigration psp_boot_config_migrate_file_kb(const char *path)
                            "%s.tilefinch-game-stage", path);
     if (written <= 0 || (size_t) written >= sizeof(sibling))
         return PSP_BOOT_CONFIG_MIGRATION_FAILED;
-    FILE *marker = fopen(sibling, "rb");
-    if (marker != NULL) {
-        (void) fclose(marker);
-        return PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
-    }
     FILE *file = fopen(path, "rb");
     if (file == NULL) return PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
     char *text = boot_config_edit_text;
@@ -1092,6 +1134,11 @@ PspBootConfigMigration psp_boot_config_migrate_file_kb(const char *path)
         || !boot_config_line_is(effective, effective_length, "file_kb=512")
         || total_mb * 1024L < PSP_DEFAULT_SCRIPT_FILE_KB)
         return PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
+    FILE *marker = fopen(sibling, "rb");
+    if (marker != NULL) {
+        (void) fclose(marker);
+        return PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED;
+    }
 
     char temporary[TILEFINCH_INSTALL_PATH_LIMIT + 8u];
     char backup[TILEFINCH_INSTALL_PATH_LIMIT + 8u];

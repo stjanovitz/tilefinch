@@ -27,6 +27,7 @@ static inline PspStartupFailure psp_startup_failure(
 
 /* Profile and site-data facts the rest of boot reads. */
 typedef struct {
+    bool defer_non_home;
     bool tls_session_persistence;
     bool javascript_enabled;
     bool site_data_allowed;
@@ -68,5 +69,19 @@ PspBootNavigation psp_boot_initial_navigation(
     PspEngineViews *engine_views, const char *startup_url,
     bool native_home_boot, bool restoring_last_page,
     const TilefinchRecoveryCheckpoint *startup_recovery, const char *argv0);
+/* Synchronous non-HOME boot services (YouTube login + profile content-blocker
+   allowlist import) for direct initial-page boots. */
+const char *psp_boot_sync_non_home_services(
+    PspProcessResources *process, PspBrowserResources *browser,
+    const char *startup_url, ContentBlockerMode content_blocker_mode);
+/* Resumes any paused/queued offline YouTube download when profile permits. */
+bool psp_boot_resume_download(
+    TilefinchSettings *profile, PspOfflineStore *store, PspUiState *ui);
+/* Runs deferred non-HOME startup services (content blocker, allowlist,
+   non-UI glyph packs, YouTube login, offline download auto-resume) once
+   native HOME is interactive or immediately before any action/navigation. */
+bool psp_boot_run_deferred_services(
+    PspProcessResources *process, PspBrowserResources *browser,
+    PspInteractiveState *interactive, const char *current_url);
 
 #endif

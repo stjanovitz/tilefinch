@@ -591,7 +591,7 @@ PspOfflineRouteResult psp_offline_store_handle_url(
         bool changed = is_active
             ? tilefinch_view_pause_download(store->view, id)
             : tilefinch_view_start_download(store->view, id);
-        store->last_active_id = is_active ? 0 : id;
+        if (changed) store->last_active_id = is_active ? 0 : id;
         (void) psp_offline_store_open_library(
             store, record_history);
         offline_status(store, changed

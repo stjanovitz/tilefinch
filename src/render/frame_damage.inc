@@ -515,9 +515,18 @@ static void damage_compose_begin(TileCache *cache, const uint16_t *frame,
     damage->width = viewport_width;
     damage->height = viewport_height;
     damage->first_ty = first_ty;
-    damage->columns = (uint8_t) ((viewport_width + TILEFINCH_TILE_SIZE - 1)
-                                 / TILEFINCH_TILE_SIZE);
-    damage->rows = (uint8_t) (last_ty - first_ty + 1);
+    int cols = (viewport_width + TILEFINCH_TILE_SIZE - 1)
+               / TILEFINCH_TILE_SIZE;
+    int rows = last_ty - first_ty + 1;
+    if (cols <= 0 || rows <= 0 || cols > 255 || rows > 255
+        || (size_t) cols * (size_t) rows > TF_DAMAGE_CELLS) {
+        damage->columns = 0;
+        damage->rows = 0;
+        damage->composing = false;
+        return;
+    }
+    damage->columns = (uint8_t) cols;
+    damage->rows = (uint8_t) rows;
     memset(damage->ink_prev, 0, sizeof(damage->ink_prev));
     memset(damage->other_prev, 0, sizeof(damage->other_prev));
     memset(damage->rastered, 0, sizeof(damage->rastered));

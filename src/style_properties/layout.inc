@@ -694,11 +694,15 @@ static bool style_property_flex_grow(const StylePropertyParse *parse)
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            double grow = strtod(resolved, NULL);
-            if (grow < 0.0) grow = 0.0;
-            if (grow > 100.0) grow = 100.0;
-            style->flex_grow = (int) (grow * 1000.0 + 0.5);
-            *mask |= S_FLEX_GROW;
+            char *end = NULL;
+            double grow = strtod(resolved, &end);
+            while (end != NULL && isspace((unsigned char) *end)) end++;
+            if (end != resolved && end != NULL && *end == '\0'
+                && isfinite(grow) && grow >= 0.0) {
+                if (grow > 100.0) grow = 100.0;
+                style->flex_grow = (int) (grow * 1000.0 + 0.5);
+                *mask |= S_FLEX_GROW;
+            }
         }
     
     return true;
@@ -714,12 +718,16 @@ static bool style_property_flex_shrink(const StylePropertyParse *parse)
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            double shrink = strtod(resolved, NULL);
-            if (shrink < 0.0) shrink = 0.0;
-            if (shrink > 100.0) shrink = 100.0;
-            style->flex_shrink =
-                (uint16_t) (shrink * 512.0 + 0.5);
-            *mask |= S_FLEX_SHRINK;
+            char *end = NULL;
+            double shrink = strtod(resolved, &end);
+            while (end != NULL && isspace((unsigned char) *end)) end++;
+            if (end != resolved && end != NULL && *end == '\0'
+                && isfinite(shrink) && shrink >= 0.0) {
+                if (shrink > 100.0) shrink = 100.0;
+                style->flex_shrink =
+                    (uint16_t) (shrink * 512.0 + 0.5);
+                *mask |= S_FLEX_SHRINK;
+            }
         }
     
     return true;
@@ -2234,6 +2242,8 @@ static bool style_property_border_spacing(const StylePropertyParse *parse)
     const StylePaintStack *old = stylesheet_paint_stack(
         parse->sheet, old_id);
     if (old != NULL) stack = *old;
+    if (first > 255.0) first = 255.0;
+    if (second > 255.0) second = 255.0;
     unsigned x = (unsigned) (first + 0.5);
     unsigned y = (unsigned) (second + 0.5);
     stack.table_spacing_x = (uint8_t) (x > 255u ? 255u : x);

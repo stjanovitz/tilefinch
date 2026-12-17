@@ -175,23 +175,41 @@ struct MediaHttpRange {
 
 #define media_http_error tilefinch_format_error
 
+static bool parse_u64_decimal(const char **cursor, uint64_t *output)
+{
+    const char *at = *cursor;
+    if (at == NULL || *at < '0' || *at > '9') return false;
+    uint64_t value = 0;
+    while (*at >= '0' && *at <= '9') {
+        uint64_t digit = (uint64_t) (*at - '0');
+        if (value > (UINT64_MAX - digit) / 10u) return false;
+        value = value * 10u + digit;
+        at++;
+    }
+    *cursor = at;
+    *output = value;
+    return true;
+}
+
 bool media_http_parse_content_range(
     const char *value, uint64_t expected_first,
     uint64_t expected_last, size_t body_length,
     uint64_t *complete_length)
 {
-    if (value == NULL || strncmp(value, "bytes ", 6) != 0) return false;
-    unsigned long long first = 0, last = 0, complete = 0;
-    char tail = '\0';
-    if (sscanf(value + 6, "%llu-%llu/%llu%c",
-               &first, &last, &complete, &tail) != 3
+    if (value == NULL || complete_length == NULL
+        || strncmp(value, "bytes ", 6) != 0) return false;
+    const char *at = value + 6;
+    uint64_t first = 0, last = 0, complete = 0;
+    if (!parse_u64_decimal(&at, &first) || *at++ != '-'
+        || !parse_u64_decimal(&at, &last) || *at++ != '/'
+        || !parse_u64_decimal(&at, &complete) || *at != '\0'
         || first != expected_first || last < first
         || last > expected_last || complete == 0
         || last >= complete
         || last - first + 1u != body_length) {
         return false;
     }
-    *complete_length = (uint64_t) complete;
+    *complete_length = complete;
     return true;
 }
 
@@ -337,7 +355,11 @@ MediaHttpProbeRoute media_http_probe_route(
     char content_range[128];
     TilefinchResourceGrant grant;
     TilefinchResourceDeniedReason denied;
-    if (kind == MEDIA_RESPONSE_HLS && hls_allowed) {
+    if (kind == MEDIA_RESPONSE_HLS && hls_allowed
+        && fetch_resource_grant_create(
+               result, context,
+               context->mode == TILEFINCH_REQUEST_MODE_CORS,
+               true, false, &grant, &denied)) {
         route = MEDIA_HTTP_PROBE_HLS;
     } else if (result->status_code == 206 && result->length != 0u
         && fetch_response_header_value(
@@ -1082,7 +1104,7 @@ static TILEFINCH_OUT_OF_LINE void range_take_background_stream(
     taken->http_version = result.negotiated_http_version;
     taken->connection_id = result.connection_id;
     taken->tls12_retry = result.tls12_compatibility_retry;
-    bool values_admitted = range_admit_values(
+    bool values_admitted = wanted != 0 && range_admit_values(
         range, aligned, aligned + wanted - 1u,
         result.status_code, taken->received, result.content_range,
         result.effective_url, result.error, success,
@@ -1205,11 +1227,10 @@ static bool range_fill_install_into(
                 range_stream_drain_background(range);
                 if (range->fill_streamed_bytes == before) break;
             }
-            if (range->fill_streamed_bytes != wanted) return false;
-        }
-        if (range_uses_background(range)) {
+            bool short_stream = range->fill_streamed_bytes != wanted;
             range_take_background_stream(
                 range, id, aligned, wanted, &taken);
+            if (short_stream && taken.admitted) taken.admitted = false;
         } else {
             result_ready = range_take_scheduler_stream(
                 range, id, aligned, wanted, &taken);
@@ -2027,11 +2048,11 @@ static MediaRangeReadStatus range_read_bounded(
         bool streamed = !may_wait && range->fill_streaming
             && range->fill_stream_headers_admitted
             && range->lookahead_slots != 0
-            && offset >= range->fill_offset;
+            && offset >= range->fill_offset
+            && offset - range->fill_offset <= range->fill_streamed_bytes;
         size_t stream_at = streamed
             ? (size_t) (offset - range->fill_offset) : 0;
         size_t stream_available = streamed
-            && stream_at <= range->fill_streamed_bytes
             ? range->fill_streamed_bytes - stream_at : 0;
         if (streamed && length <= stream_available) {
             memcpy(output, range->lookahead[range->fill_stream_slot]

@@ -12,6 +12,7 @@
 #include "swdec_bounds.h"
 #include "swdec_diag.h"
 
+#include <limits.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
@@ -41,13 +42,12 @@ size_t swdec_arena_bytes(int max_width, int max_height, int max_refs)
 swdec *swdec_open(void *arena, size_t arena_bytes,
                   int max_width, int max_height, int max_refs)
 {
-#ifdef SWDEC_POISON
-    memset(arena, 0xAA, arena_bytes);   /* diagnosis: make uninitialized heap reads deterministic and loud */
-#endif
-
     (void) max_refs;
     if (arena == NULL || arena_bytes < 512 * 1024
         || max_width <= 0 || max_height <= 0) return NULL;
+#ifdef SWDEC_POISON
+    memset(arena, 0xAA, arena_bytes);   /* diagnosis: make uninitialized heap reads deterministic and loud */
+#endif
     swdec_arena_bind(arena, arena_bytes);
     av_log_set_level(AV_LOG_QUIET);
 
@@ -79,7 +79,15 @@ static int publish_picture(swdec *d, swdec_picture *out)
 {
     if (!swdec_dimensions_admitted(
             d->frame->width, d->frame->height,
-            d->max_width, d->max_height)) {
+            d->max_width, d->max_height)
+        || (d->frame->format != AV_PIX_FMT_YUV420P
+            && d->frame->format != AV_PIX_FMT_YUVJ420P)
+        || d->frame->data[0] == NULL
+        || d->frame->data[1] == NULL
+        || d->frame->data[2] == NULL
+        || d->frame->linesize[0] < d->frame->width
+        || d->frame->linesize[1] < (d->frame->width + 1) / 2
+        || d->frame->linesize[2] != d->frame->linesize[1]) {
         d->acct.errors++;
         return -5;
     }
@@ -122,7 +130,8 @@ int swdec_decode(swdec *d, const uint8_t *au, size_t au_bytes,
         /* libavcodec wants AV_INPUT_BUFFER_PADDING_SIZE bytes of zeroed
            slack after the payload; the caller's buffer may not have it, so
            we copy into a padded packet (one memcpy of a few KB per AU). */
-        if (av_new_packet(d->pkt, (int) au_bytes) < 0) return -2;
+        if (au_bytes > (size_t) INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE
+            || av_new_packet(d->pkt, (int) au_bytes) < 0) return -2;
         memcpy(d->pkt->data, au, au_bytes);
         d->pkt->pts = (int64_t) pts;
         rc = avcodec_send_packet(d->ctx, d->pkt);
@@ -233,7 +242,8 @@ int swdec_audio_decode(swdec_audio *a, const uint8_t *adts, size_t adts_bytes, s
     if (a == NULL || out == NULL) return -1;
     memset(out, 0, sizeof(*out));
     if (adts != NULL && adts_bytes > 0) {
-        if (av_new_packet(a->pkt, (int) adts_bytes) < 0) return -2;
+        if (adts_bytes > (size_t) INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE
+            || av_new_packet(a->pkt, (int) adts_bytes) < 0) return -2;
         memcpy(a->pkt->data, adts, adts_bytes);
         rc = avcodec_send_packet(a->ctx, a->pkt);
         av_packet_unref(a->pkt);
@@ -245,10 +255,14 @@ int swdec_audio_decode(swdec_audio *a, const uint8_t *adts, size_t adts_bytes, s
     if (rc == 0) {
         int channels = a->frame->ch_layout.nb_channels;
         if (!swdec_audio_channels_admitted(channels)
+            || a->frame->format != AV_SAMPLE_FMT_S32P
+            || a->frame->nb_samples <= 0
             || a->frame->data[0] == NULL
             || (channels == 2 && a->frame->data[1] == NULL)) return -5;
         out->plane[0] = (const int32_t *) a->frame->data[0];
-        out->plane[1] = (const int32_t *) (a->frame->data[1] ? a->frame->data[1] : a->frame->data[0]);
+        out->plane[1] = channels > 1
+            ? (const int32_t *) a->frame->data[1]
+            : (const int32_t *) a->frame->data[0];
         out->nb_samples = a->frame->nb_samples;
         out->channels = channels;
         out->sample_rate = a->frame->sample_rate;

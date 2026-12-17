@@ -2502,6 +2502,8 @@ static void abandon_stylesheet_batch(ResourceContext *context,
         if (pending->request_id != 0) {
             (void) fetch_scheduler_cancel(context->scheduler,
                                           pending->request_id, reason);
+            (void) fetch_scheduler_discard(context->scheduler,
+                                           pending->request_id);
         }
         pending_stylesheet_release(context, pending);
     }
@@ -2551,6 +2553,8 @@ static bool flush_stylesheet_batch(ResourceContext *context)
                     (void) fetch_scheduler_cancel(
                         context->scheduler, remaining->request_id,
                         "stylesheet result allocation failed");
+                    (void) fetch_scheduler_discard(
+                        context->scheduler, remaining->request_id);
                 }
                 pending_stylesheet_release(context, remaining);
             }
@@ -2832,15 +2836,8 @@ static bool flush_stylesheet_batch(ResourceContext *context)
                     (void) fetch_scheduler_cancel(
                         context->scheduler, remaining->request_id,
                         "stylesheet pipeline aborted");
-                    bool ignored_success = false;
-                    FetchResult *ignored = fetch_result_create(
-                        context->budget);
-                    if (ignored != NULL) {
-                        (void) fetch_scheduler_take(context->scheduler,
-                                                    remaining->request_id,
-                                                    &ignored_success, ignored);
-                    }
-                    fetch_result_free(ignored);
+                    (void) fetch_scheduler_discard(
+                        context->scheduler, remaining->request_id);
                 }
                 pending_stylesheet_release(context, remaining);
             }

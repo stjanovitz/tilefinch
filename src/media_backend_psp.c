@@ -573,6 +573,9 @@ typedef struct {
     unsigned video_reposition_drain_units;
 
     unsigned long *audio_codec;
+    void *audio_edram_memory;
+    bool flush_audio_failed;
+    char flush_audio_error[128];
     int16_t *audio_pcm;
     int16_t *audio_queue;
     /*
@@ -1516,6 +1519,7 @@ static int psp_media_pool_audiocodec_edram(
     if (needed == 0) return -1;
     void *block = psp_media_alloc64((size_t) needed);
     if (block == NULL) return -1;
+    backend->audio_edram_memory = block;
     backend->audio_codec[3] = (unsigned long) (uintptr_t) block;
     return 0;
 }
@@ -1548,20 +1552,27 @@ static void psp_media_quarantine(void)
  * Cold and noinline: this is called once, from boot, and its block array must
  * not sit in the caller's frame.
  */
+extern size_t psp_heap_reserve_heap_bytes(void) __attribute__((weak));
+
 __attribute__((noinline, cold))
 static size_t psp_media_probe_heap_capacity(void)
 {
-    void *blocks[PSP_MEDIA_POOL_PROBE_BLOCKS];
-    size_t taken = 0;
-    while (taken < PSP_MEDIA_POOL_PROBE_BLOCKS) {
-        blocks[taken] = malloc(PSP_MEDIA_POOL_PROBE_BLOCK_BYTES);
-        if (blocks[taken] == NULL) break;
-        taken++;
+    size_t capacity = psp_heap_reserve_heap_bytes != NULL
+        ? psp_heap_reserve_heap_bytes() : 0u;
+    if (capacity == 0u) {
+        void *blocks[PSP_MEDIA_POOL_PROBE_BLOCKS];
+        size_t taken = 0;
+        while (taken < PSP_MEDIA_POOL_PROBE_BLOCKS) {
+            blocks[taken] = malloc(PSP_MEDIA_POOL_PROBE_BLOCK_BYTES);
+            if (blocks[taken] == NULL) break;
+            taken++;
+        }
+        /* Ascending, so the blocks coalesce back into one run rather than leaving
+           the reservation to squeeze past a freed hole. */
+        for (size_t index = 0; index < taken; index++) free(blocks[index]);
+        capacity = taken * PSP_MEDIA_POOL_PROBE_BLOCK_BYTES;
     }
-    /* Ascending, so the blocks coalesce back into one run rather than leaving
-       the reservation to squeeze past a freed hole. */
-    for (size_t index = 0; index < taken; index++) free(blocks[index]);
-    return taken * PSP_MEDIA_POOL_PROBE_BLOCK_BYTES;
+    return capacity;
 }
 
 /*
@@ -3141,11 +3152,15 @@ bool media_psp_backend_borrow_surface(unsigned slot, uint32_t generation)
             /* Longer than any conversion this device performs. Read anyway --
                refusing would only mean presenting nothing -- and let the count
                say a frame may have torn. */
+            atomic_store(&psp_media_surface_borrowed[slot], 0);
             atomic_fetch_add_explicit(
                 &psp_media_surface_borrow_timeouts, 1u, memory_order_relaxed);
             return false;
         }
-        if (sceKernelDelayThread(500) < 0) return false;
+        if (sceKernelDelayThread(500) < 0) {
+            atomic_store(&psp_media_surface_borrowed[slot], 0);
+            return false;
+        }
     }
 }
 
@@ -5187,6 +5202,25 @@ static MediaBackendResult psp_media_prepare_staged_audio(
             active, PSP_MEDIA_CODEC_KIND_AUDIO))
         return MEDIA_BACKEND_WOULD_BLOCK;
 
+    /* Never overwrite backend->codec_prepared while an earlier prepared job
+       is READY or CLAIMED by the higher-priority codec worker. Only EMPTY
+       belongs exclusively to the browser thread. */
+    int current_prepared = atomic_load_explicit(
+        &backend->codec_prepared_state, memory_order_acquire);
+    if (current_prepared == PSP_MEDIA_CODEC_PREPARED_READY
+        || current_prepared == PSP_MEDIA_CODEC_PREPARED_CLAIMED)
+        return MEDIA_BACKEND_ACCEPTED;
+    if (current_prepared == PSP_MEDIA_CODEC_PREPARED_CLOSED) {
+        int collected = psp_media_collect_codec_job(
+            backend, error, error_size);
+        if (collected < 0) return MEDIA_BACKEND_ERROR;
+        if (collected == 0)
+            return psp_media_queue_codec_job(
+                backend, PSP_MEDIA_CODEC_KIND_AUDIO,
+                error, error_size);
+        return MEDIA_BACKEND_ACCEPTED;
+    }
+
     /* audio_staging is disjoint from the packet buffer and decoded surfaces
        used by the active video job. Fill the descriptor before READY is
        published; if the worker closes EMPTY first, the CAS simply refuses the
@@ -5660,9 +5694,14 @@ static void psp_media_flush_staged_audio(PspMediaBackend *backend)
        dispatched: while paused or buffering nothing drains the queue, and
        the job would come back refused on every frame (MB-08). */
     if (!psp_media_audio_unit_fits_queue(queue_depth, mp3)) return;
-    char error[128] = {0};
+    backend->flush_audio_failed = false;
+    backend->flush_audio_error[0] = '\0';
     backend->stats.audio_batch_flushes++;
-    (void) psp_media_queue_staged_audio(backend, error, sizeof(error));
+    if (psp_media_queue_staged_audio(
+            backend, backend->flush_audio_error,
+            sizeof(backend->flush_audio_error)) == MEDIA_BACKEND_ERROR) {
+        backend->flush_audio_failed = true;
+    }
 }
 
 /* Close the per-picture period and the interval since the presenter let go.
@@ -6227,6 +6266,14 @@ static bool psp_media_advance(void *opaque, uint64_t clock_us,
     /* An access unit held for a partner that never came, or one a job's time
        budget left behind. Either way the pump is ending and it goes now. */
     psp_media_flush_staged_audio(backend);
+    if (backend->flush_audio_failed) {
+        backend->flush_audio_failed = false;
+        psp_media_error(
+            error, error_size, "%s",
+            backend->flush_audio_error[0] != '\0'
+                ? backend->flush_audio_error : "PSP audio flush failed");
+        return false;
+    }
     int worker_error = psp_media_audio_worker_health(backend);
     if (worker_error < 0) {
         backend->stats.last_native_error =
@@ -6315,8 +6362,6 @@ static bool psp_media_reset(void *opaque, char *error, size_t error_size)
      * failing the seek.
     */
     backend->admissions_closed = true;
-    atomic_store_explicit(
-        &backend->video_refusal_dirty, false, memory_order_release);
     psp_media_cancel_prepared_job(backend);
     backend->session_epoch = psp_media_epoch_advance(
         backend->session_epoch, PSP_MEDIA_EPOCH_WIDTH_MASK);
@@ -6649,6 +6694,8 @@ static bool psp_media_reset(void *opaque, char *error, size_t error_size)
     }
     atomic_store_explicit(
         &backend->audio_resetting, false, memory_order_release);
+    atomic_store_explicit(
+        &backend->video_refusal_dirty, false, memory_order_release);
     /* Last, and only here: the pipeline is coherent again, so it may be fed.
        A failed reset re-opens it too -- the session retries the seek, and a
        stream that could never be fed again would be a worse answer than one
@@ -7814,10 +7861,18 @@ static void psp_media_destroy(void *opaque)
     (void) codec_thread_delete;
     (void) codec_event_delete;
     (void) codec_emergency_event_delete;
-    for (unsigned slot = 0; slot < PSP_MEDIA_SURFACE_SLOTS; slot++)
+    bool surface_live = false;
+    for (unsigned slot = 0; slot < PSP_MEDIA_SURFACE_SLOTS; slot++) {
+        if (atomic_load(&psp_media_surface_quarantined[slot]) != 0
+            || atomic_load(&psp_media_surface_borrowed[slot]) != 0) {
+            surface_live = true;
+            continue;
+        }
         psp_media_release(backend->surfaces[slot]);
+    }
     psp_media_release(backend->audio_queue);
     psp_media_release(backend->audio_pcm);
+    psp_media_release(backend->audio_edram_memory);
     psp_media_release(backend->audio_codec);
     psp_media_release(backend->audio_pending);
     psp_media_release(backend->audio_staging);
@@ -7829,8 +7884,15 @@ static void psp_media_destroy(void *opaque)
     /* Only a teardown that ran to completion reaches this line: every
        quarantine returns earlier and has already poisoned the pool. Rewinding
        here is what lets the next stream reuse the same low, Media Engine
-       visible storage instead of allocating wherever the heap has grown to. */
-    if (!psp_media_pool_claimed) (void) psp_media_pool_reset(&psp_media_pool);
+       visible storage instead of allocating wherever the heap has grown to.
+       If a hardware staging DMA still holds a quarantined surface, poison the
+       pool instead of rewinding it so the live DMA never aliases a later
+       allocation. */
+    if (surface_live) {
+        psp_media_pool_poison(&psp_media_pool);
+    } else if (!psp_media_pool_claimed) {
+        (void) psp_media_pool_reset(&psp_media_pool);
+    }
     budget_reservation_release(&backend->external);
     Budget *budget = backend->budget;
     memset(backend, 0, sizeof(*backend));

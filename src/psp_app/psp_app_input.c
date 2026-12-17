@@ -688,15 +688,26 @@ bool psp_app_dispatch_deferred_media_intent(
 }
 
 /* Files ship beside the EBOOT; derive their directory from argv[0]. */
-void psp_sibling_path(char *output, size_t size, const char *argv0,
-                             const char *name)
+bool psp_sibling_path(char *output, size_t size, const char *argv0,
+                      const char *name)
 {
+    if (output == NULL || size == 0) return false;
+    output[0] = '\0';
+    if (name == NULL || name[0] == '\0') return false;
     const char *slash = argv0 == NULL ? NULL : strrchr(argv0, '/');
+    int written = -1;
     if (slash == NULL) {
-        snprintf(output, size, "%s", name);
-        return;
+        written = snprintf(output, size, "%s", name);
+    } else {
+        size_t prefix = (size_t) (slash - argv0);
+        if (prefix > (size_t) INT_MAX) return false;
+        written = snprintf(output, size, "%.*s/%s", (int) prefix, argv0, name);
     }
-    snprintf(output, size, "%.*s/%s", (int) (slash - argv0), argv0, name);
+    if (written <= 0 || (size_t) written >= size) {
+        output[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -777,7 +788,8 @@ bool psp_dump_frame_strided_named(
         || pixels < stride_pixels * (size_t) PSP_SCREEN_HEIGHT)
         return false;
     char dump_path[768];
-    psp_sibling_path(dump_path, sizeof(dump_path), argv0, name);
+    if (!psp_sibling_path(dump_path, sizeof(dump_path), argv0, name))
+        return false;
     FILE *dump = fopen(dump_path, "wb");
     if (dump == NULL) return false;
     bool okay = fprintf(

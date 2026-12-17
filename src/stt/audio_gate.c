@@ -20,7 +20,9 @@ CaptureStatus inspect_and_condition_capture(
 
     if (!samples || !count)
         return CAPTURE_EMPTY;
-    if (!sample_rate || count * 1000U < sample_rate * MIN_UTTERANCE_MILLISECONDS)
+    if (!sample_rate
+        || (uint64_t)count * 1000ULL
+            < (uint64_t)sample_rate * MIN_UTTERANCE_MILLISECONDS)
         return CAPTURE_TOO_SHORT;
     for (index = 0; index < count; ++index) {
         int32_t value = samples[index];
@@ -40,11 +42,12 @@ CaptureStatus inspect_and_condition_capture(
     }
     if (centered_squares < (uint64_t)count * MIN_CENTERED_RMS * MIN_CENTERED_RMS)
         return CAPTURE_TOO_QUIET;
-    if (clipped * 100U > count * MAX_CLIPPED_PERCENT)
+    if ((uint64_t)clipped * 100ULL > (uint64_t)count * MAX_CLIPPED_PERCENT)
         return CAPTURE_TOO_CLIPPED;
     if (
         count > 1
-        && zero_crossings * 100U > (count - 1U) * MAX_ZERO_CROSSING_PERCENT
+        && (uint64_t)zero_crossings * 100ULL
+            > (uint64_t)(count - 1U) * MAX_ZERO_CROSSING_PERCENT
     )
         return CAPTURE_TOO_NOISY;
     for (index = 0; index < count; ++index) {

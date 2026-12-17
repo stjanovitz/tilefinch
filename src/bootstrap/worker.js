@@ -16,7 +16,7 @@ globalThis.__tilefinchInstallWorker = (
   share,
   fontShorthandValid,
 ) => {
-  const { stopCryptoScope, cancelTimer } = share;
+  const { stopCryptoScope, cancelTimer, eventState } = share;
   /* Dispatch passes Event's phase numbers (1 capturing, 2 at target,
      3 bubbling) as literals instead of reading them from the global Event,
      which a page can replace. */
@@ -539,6 +539,36 @@ globalThis.__tilefinchInstallWorker = (
         workerURL=root.__tilefinchWorkerScriptURL;
       delete root.__tilefinchRegisterWorkerXHR;
       delete root.__tilefinchWorkerScriptURL;
+      {
+        let cachedEventSource;
+        Object.defineProperty(root,'EventSource',{
+          configurable:true,enumerable:false,
+          get(){
+            if(cachedEventSource!==undefined)return cachedEventSource;
+            const BaseES=Object.getPrototypeOf(root).EventSource;
+            if(typeof BaseES!=='function')return undefined;
+            function WorkerEventSource(url,options){
+              if(!new.target)throw new TypeError('constructor requires new');
+              const init=options&&typeof options==='object'
+                ?Object.assign({},options,{__tilefinchBaseURL:workerURL})
+                :{__tilefinchBaseURL:workerURL};
+              return Reflect.construct(BaseES,[url,init],new.target);
+            }
+            WorkerEventSource.prototype=Object.create(BaseES.prototype);
+            Object.defineProperty(WorkerEventSource.prototype,'constructor',{
+              configurable:true,writable:true,value:WorkerEventSource});
+            Object.defineProperty(WorkerEventSource,'name',{
+              configurable:true,value:'EventSource'});
+            installConstants(WorkerEventSource,[['CONNECTING',0],['OPEN',1],['CLOSED',2]]);
+            cachedEventSource=WorkerEventSource;
+            return cachedEventSource;
+          },
+          set(value){
+            Object.defineProperty(root,'EventSource',{
+              configurable:true,enumerable:true,writable:true,value});
+          }
+        });
+      }
       let at=Base.prototype,responseType;
       while(at&&!responseType){
         responseType=Object.getOwnPropertyDescriptor(at,'responseType');
@@ -925,8 +955,9 @@ globalThis.__tilefinchInstallWorker = (
       if (type === "message")
         traceWorkerMessage("deliver-to-owner", event.data);
       globalThis.__tilefinchPrepareEvent(event, owner, [owner]);
-      event.currentTarget = owner;
-      event.eventPhase = 2;
+      const es = eventState(event);
+      es.currentTarget = owner;
+      es.eventPhase = 2;
       state.dispatchType = type;
       state.dispatchMessageData = type === "message" ? event.data : undefined;
       state.dispatchOwner = owner;
@@ -944,7 +975,7 @@ globalThis.__tilefinchInstallWorker = (
       };
       if (type === "message") {
         try {
-          if (!event.__stopped)
+          if (!es.stopped)
             invokeEventTargetCheckpointed(
               owner,
               event,
@@ -961,10 +992,10 @@ globalThis.__tilefinchInstallWorker = (
         return true;
       }
       try {
-        if (!event.__stopped) {
+        if (!es.stopped) {
           globalThis.__tilefinchInvokeEventTarget(
             owner, event, true, 2, state.errorObserver);
-          if (!event.__stopped)
+          if (!es.stopped)
             globalThis.__tilefinchInvokeEventTarget(
               owner, event, false, 2, state.errorObserver);
         }
@@ -986,13 +1017,14 @@ globalThis.__tilefinchInstallWorker = (
     dispatchWorkerGlobalError = (state, error, url) => {
       if (!state || !state.active || !state.scope) return false;
       const event = workerErrorEvent(error, url, true),
+        es = eventState(event),
         target = state.scope;
       globalThis.__tilefinchPrepareEvent(event, target, [target]);
       try {
-        if (!event.__stopped) {
+        if (!es.stopped) {
           globalThis.__tilefinchInvokeEventTarget(
             target, event, true, 2);
-          if (!event.__stopped)
+          if (!es.stopped)
             globalThis.__tilefinchInvokeEventTarget(
               target, event, false, 2);
         }
@@ -1263,13 +1295,20 @@ globalThis.__tilefinchInstallWorker = (
         throw new TypeError("unsupported Worker credentials mode");
       if (!blob && !networkWorker)
         throw new DOMException("Invalid Worker URL", "SyntaxError");
+      const workerLocationURL = new URL(workerURL);
+      if (networkWorker
+          && (workerOrigin === "null" || workerLocationURL._origin !== workerOrigin))
+        throw new DOMException(
+          "Script at '" + workerURL + "' cannot be accessed from origin '" +
+            workerOrigin + "'",
+          "SecurityError",
+        );
       if (activeWorkers >= 2) throw new RangeError("worker quota exceeded");
       activeWorkers++;
       workerProgress.starts++;
       let state = null;
       try {
       const owner = this,
-        workerLocationURL = new URL(workerURL),
         WorkerGlobalScope = class WorkerGlobalScope extends EventTarget {
           constructor() {
             super();
@@ -2569,22 +2608,37 @@ globalThis.__tilefinchInstallWorker = (
       scope.__tilefinchOwnerWorkerPrototype = globalThis.Worker.prototype;
       scope.__tilefinchCreateNestedWorker = (url, options) => {
         const nestedURL = new URL(trustedString(url), workerURL).href,
-          child = new globalThis.Worker(nestedURL, options);
+          child = new globalThis.Worker(nestedURL, options),
+          childState = workerStates.get(child);
         state.children.add(child);
+        if (childState) {
+          childState.parentChildren = state.children;
+          childState.selfWorker = child;
+        }
         return child;
+      };
+      const trackWeak = (set, value) => {
+        if (set.size >= 32) {
+          for (const entry of set) if (!entry.deref()) set.delete(entry);
+        }
+        const ref = typeof WeakRef === "function"
+          ? new WeakRef(value)
+          : { deref: () => value };
+        set.add(ref);
+        return ref;
       };
       /* These two construction hooks exist only while the fresh realm builds
          its Worker-local XHR facade. The facade closes over their values and
          they are removed from the inherited scope before author code runs. */
       scope.__tilefinchRegisterWorkerXHR = (newTarget) => {
-        const xhr = createWorkerXHR(newTarget);
-        state.xhrs.add(xhr);
-        addListener(xhr, "loadend", () => state.xhrs.delete(xhr));
+        const xhr = createWorkerXHR(newTarget),
+          ref = trackWeak(state.xhrs, xhr);
+        addListener(xhr, "loadend", () => state.xhrs.delete(ref));
         return xhr;
       };
       scope.__tilefinchRegisterWorkerFileReader = (reader) => {
-        state.fileReaders.add(reader);
-        addListener(reader, "loadend", () => state.fileReaders.delete(reader));
+        const ref = trackWeak(state.fileReaders, reader);
+        addListener(reader, "loadend", () => state.fileReaders.delete(ref));
       };
       scope.__tilefinchRegisterWorkerWebSocket = (socket) => {
         state.webSockets.add(socket);
@@ -2613,8 +2667,10 @@ globalThis.__tilefinchInstallWorker = (
           let database = null;
           try { database = request.result; } catch (_) {}
           if (!database) return;
-          if (state.active) state.idbConnections.add(database);
-          else {
+          if (state.active) {
+            const ref = trackWeak(state.idbConnections, database);
+            addListener(database, "close", () => state.idbConnections.delete(ref));
+          } else {
             try { abortIndexedDBForWorker(database); } catch (_) {}
           }
         }, { once: true });
@@ -2698,7 +2754,7 @@ globalThis.__tilefinchInstallWorker = (
             workerProgress.lastId = state.id;
             workerProgress.lastTaskMs = workerProgressClock.now();
           },
-          failWorkerStart = (error) => {
+          failWorkerStart = (error, terminateAfter = false) => {
             if (!state.active) return;
             workerProgress.startFailures++;
             if (state.startupInbound) {
@@ -2709,6 +2765,7 @@ globalThis.__tilefinchInstallWorker = (
             }
             // Keep replies already queued by a worker-global error handler.
             reportWorkerError(this, error, workerURL);
+            if (terminateAfter) shutdownWorkerState(state, 3);
           };
         /* Snapshot a retained Blob before revokeObjectURL can remove its URL.
            Network Workers instead use the ordinary bounded fetch scheduler,
@@ -2729,6 +2786,7 @@ globalThis.__tilefinchInstallWorker = (
                 workerStarted, failWorkerStart);
               return;
             }
+            let scriptLoaded = false;
             const evaluatedScript = fetchWorkerScript(workerURL, {
               mode: workerType === "module" ? "cors" : "same-origin",
               credentials: workerType === "module"
@@ -2739,8 +2797,13 @@ globalThis.__tilefinchInstallWorker = (
                 throw new DOMException(
                   "Worker script could not be loaded", "NetworkError");
               return response.text();
-            }).then(evaluateWorkerSource);
-            promiseThen(evaluatedScript, workerStarted, failWorkerStart);
+            }).then(source => {
+              scriptLoaded = true;
+              return evaluateWorkerSource(source);
+            });
+            promiseThen(evaluatedScript, workerStarted, (error) => {
+              failWorkerStart(error, !scriptLoaded);
+            });
           } catch (error) {
             failWorkerStart(error);
           }
@@ -2828,7 +2891,7 @@ globalThis.__tilefinchInstallWorker = (
           globalThis.__tilefinchRecordEvent();
         };
         try {
-          if (!event.__stopped)
+          if (!eventState(event).stopped)
             invokeEventTargetCheckpointed(
               state.scope, event, 2,
               state.scopeErrorObserver, null, finish);
@@ -2941,20 +3004,26 @@ globalThis.__tilefinchInstallWorker = (
     workerProgress.pendingTimers = Math.max(
       0, workerProgress.pendingTimers - state.timers.size);
     state.timers.clear();
-    for (const xhr of state.xhrs) {
-      try { abortXHRForWorker(xhr); } catch (_) {}
+    state.parentChildren?.delete(state.selfWorker);
+    state.parentChildren = null;
+    state.selfWorker = null;
+    for (const ref of state.xhrs) {
+      const xhr = ref.deref();
+      if (xhr) try { abortXHRForWorker(xhr); } catch (_) {}
     }
     state.xhrs.clear();
-    for (const reader of state.fileReaders) {
-      try { abortFileReaderForWorker(reader); } catch (_) {}
+    for (const ref of state.fileReaders) {
+      const reader = ref.deref();
+      if (reader) try { abortFileReaderForWorker(reader); } catch (_) {}
     }
     state.fileReaders.clear();
     for (const socket of state.webSockets) {
       try { closeWebSocketForWorker(socket); } catch (_) {}
     }
     state.webSockets.clear();
-    for (const database of state.idbConnections) {
-      try { abortIndexedDBForWorker(database); } catch (_) {}
+    for (const ref of state.idbConnections) {
+      const database = ref.deref();
+      if (database) try { abortIndexedDBForWorker(database); } catch (_) {}
     }
     state.idbConnections.clear();
     for (const child of state.children) {

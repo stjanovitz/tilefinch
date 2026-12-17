@@ -63,8 +63,15 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
     const char *initiator = request != NULL
         && request->initiator_url != NULL
         ? request->initiator_url : logical_url;
+    bool initiator_opaque = request != NULL
+        && ((request->cookie_context != NULL
+             && request->cookie_context->initiator_opaque)
+            || (request->origin != NULL
+                && strcmp(request->origin, "null") == 0));
+    hop->initiator_opaque = initiator_opaque;
     const char *wire_origin = request == NULL ? NULL : request->origin;
     if (request != NULL && request->enforce_cors
+        && !initiator_opaque
         && fetch_method_omits_same_origin_origin(method)
         && tilefinch_url_same_origin(initiator, url)) {
         /* request->origin remains the validated CORS security context. A safe
@@ -153,6 +160,7 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
     hop->fetch_site_none = request != NULL
         && request->sec_fetch_site != NULL
         && strcasecmp(request->sec_fetch_site, "none") == 0;
+    hop->fetch_site_crossed = hop->initiator_opaque;
     hop->credentials_tainted = request != NULL
         && request->credentials == FETCH_CREDENTIALS_SAME_ORIGIN
         && !tilefinch_url_same_origin(request->credential_origin, url);
@@ -461,6 +469,7 @@ static bool fetch_hop_advance(FetchHopState *hop,
                               const FetchResult *response)
 {
     if (hop == NULL || response == NULL
+        || (hop->base != NULL && hop->base->cors_preflight)
         || hop->redirects >= FETCH_REDIRECT_LIMIT) return false;
     /* The cookie context's mode is the hop's own copy: a scheduled request
        drops its session pointers once the hop is built. */
@@ -614,6 +623,7 @@ static bool fetch_hop_advance_with(FetchHopState *hop,
     hop->origin_tainted = hop->origin_tainted || cross_origin;
     const char *origin = NULL;
     bool omit_same_origin_origin = base != NULL && base->enforce_cors
+        && !hop->initiator_opaque
         && fetch_method_omits_same_origin_origin(hop->method)
         && !hop->origin_tainted
         && tilefinch_url_same_origin(hop->initiator, next);
@@ -623,6 +633,7 @@ static bool fetch_hop_advance_with(FetchHopState *hop,
     }
     if (!hop_replace(hop->budget, &hop->origin, origin, 2047)) return false;
     hop->fetch_site_crossed = hop->fetch_site_crossed
+        || hop->initiator_opaque
         || !tilefinch_url_same_origin(hop->initiator, next);
     const char *site = hop->fetch_site_none ? "none"
         : hop->fetch_site_crossed ? "cross-site" : "same-origin";

@@ -3,8 +3,8 @@
      errors, promises and platform objects with the constructors
      hardening.js captured, and publish private hooks with its
      defineProperty. */
-  const { defineProperty, TypeError, RangeError, DOMException, Promise, Map,
-    WeakMap, Array, ArrayBuffer, Float32Array } =
+  const { defineProperty, TypeError, RangeError,
+    DOMException, Promise, Map, WeakMap, Array, ArrayBuffer, Float32Array } =
     globalThis.__tilefinchEventInterfaces;
   /* A deliberately small Web Audio subset for game effects. Decoded PCM is
      native and budget-charged; JavaScript retains only fixed metadata and a
@@ -14,8 +14,9 @@
        EventTarget: build and extend what hardening.js captured. */
     createEvent = globalThis.__tilefinchCreateEvent,
     { EventTarget } = globalThis.__tilefinchEventInterfaces,
-    nativeCommand = globalThis.__tilefinchGameAudioCommand,
-    nodeLimit = 16,
+    nativeCommand = globalThis.__tilefinchGameAudioCommand;
+  delete globalThis.__tilefinchGameAudioDecode;
+  const nodeLimit = 16,
     contextStates = new WeakMap(),
     nodeMixSources = new WeakMap(),
     stateFor = (context) => contextStates.get(context),
@@ -54,14 +55,18 @@
   class AudioParam {
     constructor(value, minimum, maximum, changed = null,
                 target = null, cancel = null, curve = null) {
-      this._value = value;
+      value = Number(value);
+      const clamped = Number.isFinite(value)
+        ? Math.max(minimum, Math.min(maximum, value))
+        : Math.max(minimum, Math.min(maximum, 0));
+      this._value = clamped;
       this._changed = changed;
       this._target = target;
       this._cancel = cancel;
       this._curve = curve;
       this.minValue = minimum;
       this.maxValue = maximum;
-      this.defaultValue = value;
+      this.defaultValue = clamped;
     }
     get value() { return this._value; }
     set value(value) {
@@ -455,8 +460,11 @@
           "Only bounded PCM WAV audio is supported", "EncodingError");
         return new AudioBuffer(token, this);
       });
-      if (typeof success === "function") promise.then(success);
-      if (typeof failure === "function") promise.catch(failure);
+      if (typeof success === "function" || typeof failure === "function")
+        promise.then(
+          typeof success === "function" ? success : undefined,
+          typeof failure === "function" ? failure : () => {},
+        );
       return promise;
     }
     resume() {
@@ -509,12 +517,17 @@
       activeContext = this;
     }
   }
-  Object.assign(globalThis, {
-    AudioBuffer, AudioBufferSourceNode, AudioContext, AudioDestinationNode,
-    AudioNode, AudioParam, BaseAudioContext, GainNode, OscillatorNode,
-    StereoPannerNode,
-    webkitAudioContext: AudioContext,
-  });
+  globalThis.AudioBuffer = AudioBuffer;
+  globalThis.AudioBufferSourceNode = AudioBufferSourceNode;
+  globalThis.AudioContext = AudioContext;
+  globalThis.AudioDestinationNode = AudioDestinationNode;
+  globalThis.AudioNode = AudioNode;
+  globalThis.AudioParam = AudioParam;
+  globalThis.BaseAudioContext = BaseAudioContext;
+  globalThis.GainNode = GainNode;
+  globalThis.OscillatorNode = OscillatorNode;
+  globalThis.StereoPannerNode = StereoPannerNode;
+  globalThis.webkitAudioContext = AudioContext;
   /* Native media and PSP suspend release the audio channel without running
      author callbacks on a lifecycle deadline. Keep the observable state in
      sync; a later trusted resume still dispatches the normal statechange. */

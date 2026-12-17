@@ -66,10 +66,16 @@ class UpdateOrigin:
             return None
         return resolved, selected[1]
 
-    def record(self, **fields: object) -> None:
+    def admit_request(self) -> int | None:
         with self.lock:
+            if self.requests >= MAX_REQUESTS:
+                return None
             self.requests += 1
-            fields["request"] = self.requests
+            return self.requests
+
+    def record(self, request_number: int, **fields: object) -> None:
+        with self.lock:
+            fields["request"] = request_number
             fields["time_ns"] = time.time_ns()
             line = json.dumps(fields, sort_keys=True, separators=(",", ":"))
             if self.log_path is not None:
@@ -97,13 +103,14 @@ class UpdateHandler(BaseHTTPRequestHandler):
         del args
 
     def _send_artifact(self, include_body: bool) -> None:
-        if self.origin.requests >= MAX_REQUESTS:
+        request_number = self.origin.admit_request()
+        if request_number is None:
             self.send_error(429, "request bound exceeded")
             return
         selected = self.origin.artifact(self.path)
         if selected is None:
-            self.origin.record(method=self.command, path=self.path,
-                               outcome="not-found")
+            self.origin.record(request_number, method=self.command,
+                               path=self.path, outcome="not-found")
             self.send_error(404)
             return
         artifact, kind = selected
@@ -161,9 +168,9 @@ class UpdateHandler(BaseHTTPRequestHandler):
             else:
                 self.wfile.write(body)
                 sent = len(body)
-        self.origin.record(method=self.command, path=self.path, kind=kind,
-                           status=status, range=range_value or "", sent=sent,
-                           declared=len(body), outcome=outcome)
+        self.origin.record(request_number, method=self.command, path=self.path,
+                           kind=kind, status=status, range=range_value or "",
+                           sent=sent, declared=len(body), outcome=outcome)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._send_artifact(True)
@@ -172,6 +179,9 @@ class UpdateHandler(BaseHTTPRequestHandler):
         self._send_artifact(False)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        if self.origin.admit_request() is None:
+            self.send_error(429, "request bound exceeded")
+            return
         self.send_error(405)
 
 

@@ -9,6 +9,7 @@
  * when the optional software decoder is installed, before anything has
  * allocated. A browser without the add-on keeps the whole heap. */
 #include <pspiofilemgr.h>
+#include <pspsysmem.h>
 
 #include "psp_boot_module.h"
 #include "psp_heap_reserve.h"
@@ -18,21 +19,19 @@ extern int sce_newlib_heap_threshold_kb_size;
 extern void __real___libcglue_init(int, char **);
 
 static bool heap_reserve_swdec_found;
-
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-#include <malloc.h>
-#include <pspsysmem.h>
-#include <stdint.h>
-#include <unistd.h>
-
-#include "tilefinch/budget.h"
-#include "tilefinch/psp_log.h"
-
 /* The largest free partition block just before libc's init. _sbrk sizes the
    heap from the same call on the init's first allocation (pte_osInit's
    malloc; the init steps before it only create lightweight mutexes and fill
    the descriptor table), so the heap is this less the threshold. */
 static size_t heap_reserve_largest_free_before_heap;
+
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+#include <malloc.h>
+#include <stdint.h>
+#include <unistd.h>
+
+#include "tilefinch/budget.h"
+#include "tilefinch/psp_log.h"
 
 /* Defined by both PSP link scripts (the EBOOT's and linkfile.prx). */
 extern char _ftext[];
@@ -154,6 +153,13 @@ int psp_heap_reserve_threshold_kb(void)
     return sce_newlib_heap_threshold_kb_size;
 }
 
+size_t psp_heap_reserve_heap_bytes(void)
+{
+    return tilefinch_psp_newlib_heap_bytes(
+        heap_reserve_largest_free_before_heap,
+        sce_newlib_heap_threshold_kb_size);
+}
+
 void __wrap___libcglue_init(int argc, char **argv)
 {
     /* The launcher handoff first: it returns once the launcher is gone,
@@ -172,8 +178,6 @@ void __wrap___libcglue_init(int argc, char **argv)
                < tilefinch_psp_heap_threshold_kb(true))
         sce_newlib_heap_threshold_kb_size =
             tilefinch_psp_heap_threshold_kb(true);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
     heap_reserve_largest_free_before_heap = sceKernelMaxFreeMemSize();
-#endif
     __real___libcglue_init(argc, argv);
 }

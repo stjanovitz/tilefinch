@@ -13,6 +13,7 @@ struct PspCaptivePortal {
     size_t body_length;
     unsigned probe_count;
     uint64_t started_us;
+    bool cancelling;
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
 #endif
     unsigned char body[TILEFINCH_CAPTIVE_PORTAL_PROBE_BODY_LIMIT];
@@ -249,7 +250,16 @@ static bool portal_return(PspApp *app, PspAppFrameState *frame,
     }
     tilefinch_view_end_portal(tabs);
     app->process->presentation.ui.captive_portal_active = false;
-    if (!tilefinch_view_return_temporary_tab(tabs)) return false;
+    if (!tilefinch_view_return_temporary_tab(tabs)) {
+        tilefinch_view_drop_temporary_tab(tabs);
+        psp_tabs_sync_ui(
+            &app->process->presentation.ui, tabs,
+            &app->process->presentation.tab_view);
+        psp_show_native_home(app);
+        frame->page_dirty = true;
+        portal_release(app);
+        return false;
+    }
     portal->phase = PSP_CAPTIVE_PORTAL_RETURN_PENDING;
     psp_tabs_sync_ui(
         &app->process->presentation.ui, tabs,
@@ -359,7 +369,8 @@ void psp_captive_portal_pump(PspApp *app, PspAppFrameState *frame)
         return;
     }
     uint64_t now_us = psp_time_us(NULL);
-    if (now_us - portal->started_us >= PSP_CAPTIVE_PORTAL_SESSION_LIMIT_US) {
+    if (!portal->cancelling && now_us >= portal->started_us
+        && now_us - portal->started_us >= PSP_CAPTIVE_PORTAL_SESSION_LIMIT_US) {
         psp_ui_show_status(
             &app->process->presentation.ui,
             "WI-FI SIGN-IN TIME LIMIT REACHED", 240);
@@ -378,6 +389,15 @@ void psp_captive_portal_pump(PspApp *app, PspAppFrameState *frame)
         if (remaining == 0) {
             (void) fetch_background_transport_cancel(
                 portal->request_id, "captive portal probe body exceeded limit");
+            portal->request_id = 0;
+            portal->body_length = 0;
+            if (portal->phase == PSP_CAPTIVE_PORTAL_VERIFYING) {
+                portal->phase = PSP_CAPTIVE_PORTAL_ACTIVE;
+                psp_ui_show_status(
+                    &app->process->presentation.ui,
+                    "COULD NOT VERIFY INTERNET - SIGN-IN STAYS OPEN", 240);
+                return;
+            }
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 "WI-FI SIGN-IN RESPONSE WAS TOO LARGE", 240);
@@ -397,6 +417,14 @@ void psp_captive_portal_pump(PspApp *app, PspAppFrameState *frame)
     if (!fetch_background_transport_take_fetch_result_consumed(
             request_id, app->browser->budget, &result,
             portal->body_length)) {
+        portal->body_length = 0;
+        if (portal->phase == PSP_CAPTIVE_PORTAL_VERIFYING) {
+            portal->phase = PSP_CAPTIVE_PORTAL_ACTIVE;
+            psp_ui_show_status(
+                &app->process->presentation.ui,
+                "COULD NOT VERIFY INTERNET - SIGN-IN STAYS OPEN", 240);
+            return;
+        }
         psp_ui_show_status(
             &app->process->presentation.ui,
             "WI-FI SIGN-IN CHECK FAILED - RETRY", 180);
@@ -425,7 +453,11 @@ void psp_captive_portal_navigation_settled(
     if (portal->phase == PSP_CAPTIVE_PORTAL_OPENING) {
         if (!succeeded) {
             tilefinch_view_end_portal(app->browser->view);
+            tilefinch_view_drop_temporary_tab(app->browser->view);
             app->process->presentation.ui.captive_portal_active = false;
+            psp_tabs_sync_ui(
+                &app->process->presentation.ui, app->browser->view,
+                &app->process->presentation.tab_view);
             psp_ui_show_status(
                 &app->process->presentation.ui,
                 cancelled ? "WI-FI SIGN-IN CANCELLED"
@@ -457,6 +489,9 @@ void psp_captive_portal_navigation_settled(
     if (portal->phase == PSP_CAPTIVE_PORTAL_RETURNING) {
         if (!succeeded) {
             tilefinch_view_drop_temporary_tab(app->browser->view);
+            psp_tabs_sync_ui(
+                &app->process->presentation.ui, app->browser->view,
+                &app->process->presentation.tab_view);
             psp_show_native_home(app);
             frame->page_dirty = true;
         }
@@ -500,6 +535,31 @@ bool psp_captive_portal_cancel(PspApp *app, PspAppFrameState *frame)
     if (portal->phase == PSP_CAPTIVE_PORTAL_ACTIVE
         || portal->phase == PSP_CAPTIVE_PORTAL_VERIFYING) {
         (void) portal_return(app, frame, portal);
+        return true;
+    }
+    if (portal->phase == PSP_CAPTIVE_PORTAL_OPENING
+        || portal->phase == PSP_CAPTIVE_PORTAL_RETURNING) {
+        TilefinchView *tabs = app->browser == NULL ? NULL : app->browser->view;
+        if (tabs != NULL && tilefinch_view_work(tabs, TILEFINCH_WORK_LOADING)) {
+            if (!portal->cancelling) {
+                portal->cancelling = true;
+                (void) tilefinch_view_cancel(tabs);
+            }
+            return true;
+        }
+        if (tabs != NULL) {
+            if (portal->phase == PSP_CAPTIVE_PORTAL_OPENING) {
+                tilefinch_view_end_portal(tabs);
+                app->process->presentation.ui.captive_portal_active = false;
+            }
+            tilefinch_view_drop_temporary_tab(tabs);
+            psp_tabs_sync_ui(
+                &app->process->presentation.ui, tabs,
+                &app->process->presentation.tab_view);
+        }
+        psp_show_native_home(app);
+        frame->page_dirty = true;
+        portal_release(app);
         return true;
     }
     return false;

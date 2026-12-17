@@ -459,7 +459,14 @@
     schedule(callback, 16, false, EMPTY_TIMER_ARGS, "render-fixup");
   {
     const token = {},
-      portBrands = new WeakSet(),
+      portStates = new WeakMap(),
+      portGet = Function.call.bind(WeakMap.prototype.get),
+      portSet = Function.call.bind(WeakMap.prototype.set),
+      portState = (port) => {
+        const state = portGet(portStates, port);
+        if (!state) throw new TypeError("Illegal invocation");
+        return state;
+      },
       channelLimit = 8,
       messageQueueLimit = 32,
       blockedDrains = new Set();
@@ -467,15 +474,17 @@
     const scheduleEndpointDrain = (endpoint) => {
       if (endpoint.drainPending || endpoint.deliveryInProgress ||
           endpoint.queue.length === 0) return true;
-      const receiver = endpoint.receiver;
-      if (!receiver || receiver._closed || !receiver._started) {
+      const receiver = endpoint.receiver,
+        receiverState = receiver ? portGet(portStates, receiver) : null;
+      if (!receiverState || receiverState.closed || !receiverState.started) {
         blockedDrains.delete(endpoint);
         return true;
       }
       const id = schedule(() => {
         endpoint.drainPending = false;
-        const current = endpoint.receiver;
-        if (!current || current._closed || !current._started) return;
+        const current = endpoint.receiver,
+          currentState = current ? portGet(portStates, current) : null;
+        if (!currentState || currentState.closed || !currentState.started) return;
         const item = endpoint.queue.shift();
         if (!item) return;
         endpoint.deliveryInProgress = true;
@@ -505,79 +514,95 @@
       constructor(key, owner, endpoint = null) {
         super();
         if (key !== token) throw new TypeError("Illegal constructor");
-        portBrands.add(this);
-        this._owner = owner;
         /* Scheduled tasks belong to the transferable endpoint, not to one
            JavaScript wrapper. Transfer redirects the endpoint atomically so
            tasks queued before the move reach the receiving port. */
-        this._endpoint = endpoint || {
-          receiver: this,
-          queue: [],
-          drainPending: false,
-          deliveryInProgress: false,
+        const state = {
+          owner,
+          endpoint: endpoint || {
+            receiver: this,
+            queue: [],
+            drainPending: false,
+            deliveryInProgress: false,
+          },
+          peer: null,
+          closed: false,
+          transferPending: false,
+          started: false,
+          onmessage: null,
+          onmessageerror: null,
+          onmessageListener: null,
+          onmessageerrorListener: null,
         };
-        this._peer = null;
-        this._closed = false;
-        this._transferPending = false;
-        this._started = false;
-        this._onmessage = null;
-        this._onmessageerror = null;
-        this._onmessageListener = (event) =>
-          this._onmessage?.call(this, event);
-        this._onmessageerrorListener = (event) =>
-          this._onmessageerror?.call(this, event);
+        state.onmessageListener = (event) =>
+          state.onmessage?.call(this, event);
+        state.onmessageerrorListener = (event) =>
+          state.onmessageerror?.call(this, event);
+        portSet(portStates, this, state);
+//#if TEST_PROBES
+        Object.defineProperty(this, "_closed", {
+          configurable: true,
+          enumerable: false,
+          get() { return state.closed; },
+        });
+//#endif
       }
       get onmessage() {
-        return this._onmessage;
+        return portState(this).onmessage;
       }
       set onmessage(callback) {
-        const next = typeof callback === "function" ? callback : null;
-        if (this._onmessage === null && next !== null)
-          trustedAddListener(this, "message", this._onmessageListener);
-        else if (this._onmessage !== null && next === null)
-          trustedRemoveListener(this, "message", this._onmessageListener);
-        this._onmessage = next;
-        if (this._onmessage) this.start();
+        const state = portState(this),
+          next = typeof callback === "function" ? callback : null;
+        if (state.onmessage === null && next !== null)
+          trustedAddListener(this, "message", state.onmessageListener);
+        else if (state.onmessage !== null && next === null)
+          trustedRemoveListener(this, "message", state.onmessageListener);
+        state.onmessage = next;
+        if (state.onmessage) this.start();
       }
       get onmessageerror() {
-        return this._onmessageerror;
+        return portState(this).onmessageerror;
       }
       set onmessageerror(callback) {
-        const next = typeof callback === "function" ? callback : null;
-        if (this._onmessageerror === null && next !== null)
+        const state = portState(this),
+          next = typeof callback === "function" ? callback : null;
+        if (state.onmessageerror === null && next !== null)
           trustedAddListener(
-            this, "messageerror", this._onmessageerrorListener);
-        else if (this._onmessageerror !== null && next === null)
+            this, "messageerror", state.onmessageerrorListener);
+        else if (state.onmessageerror !== null && next === null)
           trustedRemoveListener(
-            this, "messageerror", this._onmessageerrorListener);
-        this._onmessageerror = next;
+            this, "messageerror", state.onmessageerrorListener);
+        state.onmessageerror = next;
       }
       start() {
-        if (this._closed || this._started) return;
-        this._started = true;
-        scheduleEndpointDrain(this._endpoint);
+        const state = portState(this);
+        if (state.closed || state.started) return;
+        state.started = true;
+        scheduleEndpointDrain(state.endpoint);
       }
       close() {
-        if (this._closed) return;
-        this._closed = true;
-        if (this._endpoint.receiver === this) {
-          this._endpoint.receiver = null;
-          this._endpoint.queue.length = 0;
-          blockedDrains.delete(this._endpoint);
+        const state = portState(this);
+        if (state.closed) return;
+        state.closed = true;
+        if (state.endpoint && state.endpoint.receiver === this) {
+          state.endpoint.receiver = null;
+          state.endpoint.queue.length = 0;
+          blockedDrains.delete(state.endpoint);
         }
-        if (this._onmessage !== null)
-          trustedRemoveListener(this, "message", this._onmessageListener);
-        if (this._onmessageerror !== null)
+        if (state.onmessage !== null)
+          trustedRemoveListener(this, "message", state.onmessageListener);
+        if (state.onmessageerror !== null)
           trustedRemoveListener(
-            this, "messageerror", this._onmessageerrorListener);
-        this._onmessage = null;
-        this._onmessageerror = null;
-        this._owner.closed++;
-        if (this._owner.closed === 2) channelCount--;
+            this, "messageerror", state.onmessageerrorListener);
+        state.onmessage = null;
+        state.onmessageerror = null;
+        state.owner.closed++;
+        if (state.owner.closed === 2) channelCount--;
       }
       _enqueue(data, ports = []) {
-        if (this._closed) return;
-        const endpoint = this._endpoint;
+        const state = portGet(portStates, this);
+        if (!state || state.closed) return;
+        const endpoint = state.endpoint;
         if (endpoint.queue.length >= messageQueueLimit) return;
         endpoint.queue.push({ data, ports });
         /* A refused scheduler slot leaves the bounded FIFO intact. The timer
@@ -585,7 +610,8 @@
         scheduleEndpointDrain(endpoint);
       }
       _deliver(data, ports = [], complete = null) {
-        if (this._closed || !this._started) {
+        const state = portGet(portStates, this);
+        if (!state || state.closed || !state.started) {
           if (typeof complete === "function") complete();
           return;
         }
@@ -595,14 +621,17 @@
           this, event, complete);
       }
       postMessage(value, transfer = []) {
+        const state = portState(this);
         requireMessage(arguments.length, "MessagePort");
-        if (this._closed) return;
+        if (state.closed) return;
         const ports = [],
           copied = __tilefinchRealmGlobal.__tilefinchCloneWorkerValue(
             value, __tilefinchRealmGlobal.__tilefinchWorkerCloneIntrinsics.owner,
             transfer, ports),
-          target = this._peer;
-        if (target && !target._closed) portSteps.enqueue.call(target, copied, ports);
+          target = state.peer,
+          targetState = target ? portGet(portStates, target) : null;
+        if (targetState && !targetState.closed)
+          portSteps.enqueue.call(target, copied, ports);
       }
     }
     class MessageChannel {
@@ -613,8 +642,8 @@
         const owner = { closed: 0 };
         this.port1 = new MessagePort(token, owner);
         this.port2 = new MessagePort(token, owner);
-        this.port1._peer = this.port2;
-        this.port2._peer = this.port1;
+        portGet(portStates, this.port1).peer = this.port2;
+        portGet(portStates, this.port2).peer = this.port1;
       }
     }
     /* Delivery steps are not members of the interface. */
@@ -632,11 +661,13 @@
       enumerable: false,
       writable: false,
       value(port, targetPrototype) {
-        if (!portBrands.has(port) || port._closed || port._transferPending)
+        const state = portGet(portStates, port);
+        if (!state || state.closed || state.transferPending)
           return null;
-        const peer = port._peer,
-          endpoint = port._endpoint,
-          copy = new MessagePort(token, port._owner, endpoint);
+        const peer = state.peer,
+          endpoint = state.endpoint,
+          copy = new MessagePort(token, state.owner, endpoint),
+          copyState = portGet(portStates, copy);
         if (targetPrototype && typeof targetPrototype === "object")
           Object.setPrototypeOf(copy, targetPrototype);
         let committed = false;
@@ -645,28 +676,30 @@
           peer,
           copy,
           canCommit() {
-            return !committed && !port._closed && port._peer === peer;
+            return !committed && !state.closed && state.peer === peer;
           },
           commit() {
             if (!this.canCommit()) return false;
             committed = true;
-            port._transferPending = true;
-            copy._peer = peer;
+            state.transferPending = true;
+            copyState.peer = peer;
             /* Transfer creates a new receiving port whose message queue is
                disabled until onmessage is assigned or start() is called. */
-            copy._started = false;
+            copyState.started = false;
             endpoint.receiver = copy;
-            if (peer && peer._peer === port) peer._peer = copy;
-            port._peer = null;
-            port._closed = true;
-            if (port._onmessage !== null)
+            const peerState = peer ? portGet(portStates, peer) : null;
+            if (peerState && peerState.peer === port) peerState.peer = copy;
+            state.peer = null;
+            state.endpoint = null;
+            state.closed = true;
+            if (state.onmessage !== null)
               trustedRemoveListener(
-                port, "message", port._onmessageListener);
-            if (port._onmessageerror !== null)
+                port, "message", state.onmessageListener);
+            if (state.onmessageerror !== null)
               trustedRemoveListener(
-                port, "messageerror", port._onmessageerrorListener);
-            port._onmessage = null;
-            port._onmessageerror = null;
+                port, "messageerror", state.onmessageerrorListener);
+            state.onmessage = null;
+            state.onmessageerror = null;
             return true;
           },
         };
@@ -676,6 +709,14 @@
   {
     /* Delivery reads no page-patchable collection method or global. */
     const channels = new Map(),
+      bcStates = new WeakMap(),
+      bcGet = Function.call.bind(WeakMap.prototype.get),
+      bcSet = Function.call.bind(WeakMap.prototype.set),
+      bcState = (channel) => {
+        const state = bcGet(bcStates, channel);
+        if (!state) throw new TypeError("Illegal invocation");
+        return state;
+      },
       cloneMessage = structuredClone,
       channelGet = Function.call.bind(Map.prototype.get),
       channelSet = Function.call.bind(Map.prototype.set),
@@ -704,8 +745,7 @@
             "Broadcast channel limit reached",
             "QuotaExceededError",
           );
-        this.__name = name;
-        this.__closed = false;
+        bcSet(bcStates, this, { name, closed: false });
         this.onmessage = null;
         this.onmessageerror = null;
         let group = channelGet(channels, name);
@@ -717,29 +757,31 @@
         channelCount++;
       }
       get name() {
-        return this.__name;
+        return bcState(this).name;
       }
       postMessage(value) {
+        const state = bcState(this);
         requireMessage(arguments.length, "BroadcastChannel");
-        if (this.__closed)
+        if (state.closed)
           throw new DOMException(
             "Broadcast channel is closed",
             "InvalidStateError",
           );
         if (arguments.length === 0)
           throw new TypeError("Broadcast message required");
-        const group = channelGet(channels, this.__name);
+        const group = channelGet(channels, state.name);
         if (!group) return;
         const message = cloneMessage(value), targets = [];
         groupForEach(group, (target) => { targets[targets.length] = target; });
         for (let at = 0; at < targets.length; at++) {
-          const target = targets[at];
-          if (target === this || target.__closed) continue;
+          const target = targets[at],
+            targetState = bcGet(bcStates, target);
+          if (target === this || !targetState || targetState.closed) continue;
           const data = cloneMessage(message);
           if (
             !schedule(
               () => {
-                if (target.__closed) return;
+                if (targetState.closed) return;
                 const event = trusted(createMessageEvent(
                   "message", data,
                   String(__tilefinchRealmGlobal.location?.origin || ""), null, []));
@@ -769,12 +811,13 @@
         }
       }
       close() {
-        if (this.__closed) return;
-        this.__closed = true;
-        const group = channelGet(channels, this.__name);
+        const state = bcState(this);
+        if (state.closed) return;
+        state.closed = true;
+        const group = channelGet(channels, state.name);
         if (group) {
           groupDelete(group, this);
-          if (groupSize(group) === 0) channelDelete(channels, this.__name);
+          if (groupSize(group) === 0) channelDelete(channels, state.name);
         }
         channelCount--;
       }
@@ -1309,7 +1352,7 @@
   const dispatchHoverTransition = (next, point) => {
     const previous = pointerHoverTarget;
     if (previous === next) return true;
-    const eventPath = __tilefinchRealmGlobal.__tilefinchShadowEventPath,
+    const eventPath = domShared.shadowEventPath,
       previousPath = previous ? eventPath(previous, true) : [],
       nextPath = next ? eventPath(next, true) : [];
     let shared = 0;

@@ -479,18 +479,19 @@
       if (state.cancelable && !state.passive) state.defaultPrevented = true;
     }
     stopPropagation() {
-      this.__stopped = true;
+      eventState(this).stopped = true;
     }
     stopImmediatePropagation() {
-      this.__stopped = true;
-      this.__immediateStopped = true;
+      const state = eventState(this);
+      state.stopped = true;
+      state.immediateStopped = true;
     }
     composedPath() {
-      const path = this.__path;
+      const state = eventState(this), path = state.path;
       if (!path) return [];
       return globalThis.__tilefinchVisibleShadowEventPath
-        ? globalThis.__tilefinchVisibleShadowEventPath(path, this.currentTarget)
-        : this.currentTarget
+        ? globalThis.__tilefinchVisibleShadowEventPath(path, state.currentTarget)
+        : state.currentTarget
           ? path.slice()
           : [];
     }
@@ -519,46 +520,20 @@
     } : {
       get [name]() { return eventState(this)[name]; },
     }, name);
+  domShared.eventState = eventState;
+  domShared.jsonParse = JSON.parse;
+  domShared.textDecode = TextDecoder.prototype.decode;
+  domShared.stringCharCodeAt = String.prototype.charCodeAt;
   Object.defineProperties(Event.prototype, {
     type: eventField("type", String, false),
     bubbles: eventField("bubbles", Boolean, false),
     cancelable: eventField("cancelable", Boolean, false),
     composed: eventField("composed", Boolean, false),
     defaultPrevented: eventField("defaultPrevented", Boolean, false),
-    eventPhase: eventField("eventPhase", (value) => Number(value) || 0),
-    currentTarget: eventField("currentTarget", (value) => value ?? null),
-    target: eventField("target", (value) => value ?? null),
+    eventPhase: eventField("eventPhase", (value) => Number(value) || 0, false),
+    currentTarget: eventField("currentTarget", (value) => value ?? null, false),
+    target: eventField("target", (value) => value ?? null, false),
     timeStamp: eventField("timeStamp", Number, false),
-    __initialized: {
-      configurable: true,
-      get() { return eventState(this).initialized; },
-      set(value) { eventState(this).initialized = !!value; },
-    },
-    __dispatching: {
-      configurable: true,
-      get() { return eventState(this).dispatching; },
-      set(value) { eventState(this).dispatching = !!value; },
-    },
-    __stopped: {
-      configurable: true,
-      get() { return eventState(this).stopped; },
-      set(value) { eventState(this).stopped = !!value; },
-    },
-    __immediateStopped: {
-      configurable: true,
-      get() { return eventState(this).immediateStopped; },
-      set(value) { eventState(this).immediateStopped = !!value; },
-    },
-    __passive: {
-      configurable: true,
-      get() { return eventState(this).passive; },
-      set(value) { eventState(this).passive = !!value; },
-    },
-    __path: {
-      configurable: true,
-      get() { return eventState(this).path; },
-      set(value) { eventState(this).path = value; },
-    },
     returnValue: {
       configurable: true,
       enumerable: true,
@@ -573,7 +548,7 @@
       configurable: true,
       enumerable: true,
       get() {
-        return !!this.__stopped;
+        return !!eventState(this).stopped;
       },
       set(value) {
         if (value) this.stopPropagation();
@@ -626,7 +601,7 @@
       event = Constructor === TextEventInterface
         ? new TextEventInterface("", textEventToken)
         : new Constructor("");
-    event.__initialized = false;
+    eventState(event).initialized = false;
     return event;
   };
   document.createEvent = createEvent;
@@ -670,7 +645,7 @@
     initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
       if (arguments.length < 1)
         throw new TypeError("CustomEvent type is required");
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
       this.detail = detail;
     }
@@ -687,7 +662,7 @@
       detail = 0) {
       if (arguments.length < 1)
         throw new TypeError("UIEvent type is required");
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
       this.view = view;
       this.detail = Number(detail) || 0;
@@ -753,7 +728,7 @@
       button = 0, relatedTarget = null) {
       if (arguments.length < 1)
         throw new TypeError("MouseEvent type is required");
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initUIEvent(type, bubbles, cancelable, view, detail);
       this.screenX = Number(screenX) || 0;
       this.screenY = Number(screenY) || 0;
@@ -826,7 +801,7 @@
       shiftKey = false, metaKey = false) {
       if (arguments.length < 1)
         throw new TypeError("KeyboardEvent type is required");
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initUIEvent(type, bubbles, cancelable, view, 0);
       this.key = String(key);
       this.location = Number(location) || 0;
@@ -870,7 +845,7 @@
     }
     initTextEvent(type, bubbles = false, cancelable = false, view = null,
                   data = "") {
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
       this.view = view;
       this.data = String(data);
@@ -1070,7 +1045,7 @@
       oldValue = null, newValue = null, url = "", storageArea = null) {
       if (arguments.length < 1)
         throw new TypeError("StorageEvent type is required");
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
       initEventStore(this, { key, oldValue, newValue, url, storageArea },
         storageEventFields);
@@ -1184,7 +1159,7 @@
     initMessageEvent(type, bubbles = false, cancelable = false, data = null,
                      origin = "", lastEventId = "", source = null,
                      ports = []) {
-      if (this.__dispatching) return;
+      if (eventState(this).dispatching) return;
       this.initEvent(type, bubbles, cancelable);
       messageEventStateSet(this, {
         data,
@@ -1491,7 +1466,7 @@
       return true;
     };
   const focusElement = function focus(options = undefined) {
-    const shadow = globalThis.__tilefinchShadowRootForHost?.(this);
+    const shadow = domShared.shadowRootForHost?.(this);
     if (shadow?.delegatesFocus) {
       let delegated = null;
       for (const candidate of __tilefinchArrayFrom(shadow.querySelectorAll("*")).slice(
@@ -1683,7 +1658,7 @@
           )
             return candidate;
           const internals =
-            globalThis.__tilefinchElementInternalsFor?.(candidate);
+            domShared.elementInternalsFor?.(candidate);
           if (
             !internals &&
             globalThis.__tilefinchFormAssociatedCustomElement?.(candidate)
@@ -1705,7 +1680,7 @@
         if (!control) return null;
         if ("form" in control) return control.form;
         try {
-          return globalThis.__tilefinchElementInternalsFor?.(control)?.form ||
+          return domShared.elementInternalsFor?.(control)?.form ||
             null;
         } catch (_) {
           return null;
@@ -2357,27 +2332,43 @@
           }
         }
         setStartBefore(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const parent = node.parentNode;
+          if (!parent)
+            throw new DOMException("Node has no parent", "InvalidNodeTypeError");
           this.setStart(
-            node.parentNode,
-            Array.prototype.indexOf.call(node.parentNode.childNodes, node),
+            parent,
+            Array.prototype.indexOf.call(parent.childNodes, node),
           );
         }
         setStartAfter(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const parent = node.parentNode;
+          if (!parent)
+            throw new DOMException("Node has no parent", "InvalidNodeTypeError");
           this.setStart(
-            node.parentNode,
-            Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
+            parent,
+            Array.prototype.indexOf.call(parent.childNodes, node) + 1,
           );
         }
         setEndBefore(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const parent = node.parentNode;
+          if (!parent)
+            throw new DOMException("Node has no parent", "InvalidNodeTypeError");
           this.setEnd(
-            node.parentNode,
-            Array.prototype.indexOf.call(node.parentNode.childNodes, node),
+            parent,
+            Array.prototype.indexOf.call(parent.childNodes, node),
           );
         }
         setEndAfter(node) {
+          if (!(node instanceof Node)) throw new TypeError("Node required");
+          const parent = node.parentNode;
+          if (!parent)
+            throw new DOMException("Node has no parent", "InvalidNodeTypeError");
           this.setEnd(
-            node.parentNode,
-            Array.prototype.indexOf.call(node.parentNode.childNodes, node) + 1,
+            parent,
+            Array.prototype.indexOf.call(parent.childNodes, node) + 1,
           );
         }
         collapse(toStart = false) {
@@ -2469,6 +2460,9 @@
           if (!(source instanceof Range)) throw new TypeError("Range required");
           if (!(how >= 0 && how <= 3 && Number.isInteger(how)))
             throw new DOMException("Invalid comparison", "NotSupportedError");
+          if (this.startContainer.getRootNode?.() !==
+              source.startContainer.getRootNode?.())
+            throw new DOMException("Ranges are in different trees", "WrongDocumentError");
           const ownEnd = how === 1 || how === 2,
             sourceEnd = how === 2 || how === 3;
           return compareBoundaryPoints(
@@ -3044,10 +3038,11 @@
                 this,
                 (at) => at.__tilefinchDetachedParent || at.parentNode,
               );
+              const es = eventState(event);
               globalThis.__tilefinchPrepareEvent(event, this, path, true);
               for (
                 let at = path.length - 1;
-                at >= 1 && !event.__stopped;
+                at >= 1 && !es.stopped;
                 at--
               )
                 globalThis.__tilefinchInvokeEventTarget(
@@ -3056,14 +3051,14 @@
                   true,
                   1,
                 );
-              if (!event.__stopped) {
+              if (!es.stopped) {
                 globalThis.__tilefinchInvokeEventTarget(
                   this,
                   event,
                   true,
                   2,
                 );
-                if (!event.__stopped)
+                if (!es.stopped)
                   globalThis.__tilefinchInvokeEventTarget(
                     this,
                     event,
@@ -3071,8 +3066,8 @@
                     2,
                   );
               }
-              if (event.bubbles && !event.__stopped)
-                for (let at = 1; at < path.length && !event.__stopped; at++)
+              if (event.bubbles && !es.stopped)
+                for (let at = 1; at < path.length && !es.stopped; at++)
                   globalThis.__tilefinchInvokeEventTarget(
                     path[at],
                     event,
@@ -3470,6 +3465,12 @@
           return nativeDocuments().parseNativeSVGDocument(source, mime);
         return nativeDocuments().parseNativeXMLDocument(source, mime);
       }
+    };
+    domShared.parseHTMLString = (input) => {
+      const source = String(input);
+      if (source.length > 256 * 1024)
+        throw new RangeError("parsed document exceeds bounded size");
+      return nativeDocuments().parseNativeHTMLDocument(source);
     };
     domShared.createHTMLDocument = (title) =>
       nativeDocuments().createNativeHTMLDocument(title);
@@ -6357,7 +6358,7 @@
     }
     emit(type, loaded = 0, total = 0) {
       const event = browserEvent(EventInterface, type);
-      event.target = this;
+      eventState(event).target = this;
       event.loaded = loaded;
       event.total = total;
       event.lengthComputable = total > 0;
@@ -7548,12 +7549,12 @@ storage-access window-management ";
      the engine's (or the deterministic clock's) text and loads nothing. */
   {
     let formatNumber = null, formatDate = null;
-    trustedDefineProperty(globalThis, "__tilefinchRegisterLocaleFormat", {
-      configurable: false, enumerable: false, writable: false,
-      value: (number, date) => {
-        if (formatNumber) return;
-        formatNumber = number;
-        formatDate = date;
+    trustedDefineProperty(globalThis, "__tilefinchSetLocaleFormat", {
+      configurable: true, enumerable: false, writable: false,
+      value: (formatters) => {
+        if (formatNumber || !formatters) return;
+        formatNumber = formatters.number;
+        formatDate = formatters.date;
       },
     });
     const loadIntl = TrustedObject.getOwnPropertyDescriptor(globalThis, "Intl")

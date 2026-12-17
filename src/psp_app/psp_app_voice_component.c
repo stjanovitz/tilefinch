@@ -43,6 +43,18 @@ bool psp_voice_component_handle_frame(
             (void) psp_text_input_set_voice_enabled(&app->process->text_input, false);
             removed = psp_voice_component_session_remove(
                 session, &app->process->install_paths);
+            if (!removed && was_requested) {
+                tilefinch_settings_set_experimental_voice_input(
+                    app->browser->profile, true);
+                psp_profile_store_mark_dirty(&app->browser->profile_store, now_us);
+                (void) psp_profile_store_flush(&app->browser->profile_store);
+                if (session->installed) {
+                    (void) psp_text_input_set_voice_model_root(
+                        &app->process->text_input, session->model_path);
+                    ui->experimental_voice_input = psp_text_input_set_voice_enabled(
+                        &app->process->text_input, true);
+                }
+            }
         }
         if (removed) {
             psp_ui_show_status(ui, "VOICE MODEL REMOVED", 180);

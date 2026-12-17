@@ -2480,17 +2480,17 @@ JSValue js_dom_document_child_nodes(JSContext *context,
 static JSValue bridge_tag_name_value(JSContext *context,
                                     lxb_dom_node_t *node);
 
-JSValue js_dom_tag_name(JSContext *context,
-                        JSValueConst this_value,
-                        int argc, JSValueConst *argv)
+JS_RT_GUARDED_NATIVE(, js_dom_tag_name)(JSContext *context,
+                                        JSValueConst this_value,
+                                        int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    lxb_dom_node_t *node = argc > 0
-        ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
     int32_t part = 0;
     if (argc > 1 && JS_ToInt32(context, &part, argv[1]) != 0)
         return JS_EXCEPTION;
+    lxb_dom_node_t *node = argc > 0
+        ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
     if (part == 0) return bridge_tag_name_value(context, node);
     /* Part 1 is the local name (undefined for a node that is not an
        element, which has no localName member) and part 2 the prefix (or
@@ -2632,9 +2632,11 @@ JSValue js_dom_node_identity(JSContext *context,
     bool may_be_custom = element && bridge_element_may_be_custom(node);
     /* The caller may pass its own array to refill, sparing an allocation
        per wrapper. */
-    JSValue identity = JS_IsException(namespace_uri) ? JS_EXCEPTION
-        : argc > 1 && JS_IsArray(context, argv[1]) > 0
-        ? JS_DupValue(context, argv[1]) : JS_NewArray(context);
+    int is_array = !JS_IsException(namespace_uri) && argc > 1
+        ? JS_IsArray(context, argv[1]) : 0;
+    JSValue identity = (JS_IsException(namespace_uri) || is_array < 0)
+        ? JS_EXCEPTION
+        : is_array > 0 ? JS_DupValue(context, argv[1]) : JS_NewArray(context);
     if (JS_IsException(identity)) {
         JS_FreeValue(context, tag);
         JS_FreeValue(context, namespace_uri);
@@ -4928,19 +4930,22 @@ JSValue js_dom_set_control_value(JSContext *context,
     return JS_NewBool(context, set);
 }
 
-JSValue js_dom_control_checked(JSContext *context, JSValueConst this_value,
-                              int argc, JSValueConst *argv)
+JS_RT_GUARDED_NATIVE(, js_dom_control_checked)(JSContext *context,
+                                               JSValueConst this_value,
+                                               int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
+    int32_t state = 0;
+    if (argc >= 2 && JS_ToInt32(context, &state, argv[1]) < 0)
+        return JS_EXCEPTION;
     lxb_dom_node_t *node = argc != 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (argc < 2) return JS_NewInt32(context, document_control_checked_state(node));
-    int32_t state;
     if (node == NULL || node->ns != LXB_NS_HTML
         || node->local_name != LXB_TAG_INPUT || bridge == NULL)
         return JS_FALSE;
-    if (JS_ToInt32(context, &state, argv[1]) < 0) return JS_EXCEPTION;
     bool before = document_control_checked(node);
     bool set = document_control_checked_set(bridge->document, node, state);
     if (set && before != document_control_checked(node))

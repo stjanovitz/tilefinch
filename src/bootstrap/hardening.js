@@ -190,6 +190,9 @@
   captured.construct = Reflect.construct;
   captured.freeze = freeze;
   captured.push = Function.call.bind(Array.prototype.push);
+  const nativeApply = Reflect.apply,
+    stringStartsWith = String.prototype.startsWith;
+  captured.queueMicrotask = globalThis.queueMicrotask;
   /* AbortController's own abort() and signal getter, and AbortSignal's
      reason getter, call-bound: worker.js ends a worker's lifetime signal
      with these, never with a page's patch of them. */
@@ -232,6 +235,7 @@
       __tilefinchIndexedDBKeySizeReader: globalThis.__tilefinchSetIndexedDBKeySizeReader,
       __tilefinchDOMAttributesFactory: globalThis.__tilefinchSetDOMAttributesFactory,
       __tilefinchNavigationFactory: globalThis.__tilefinchSetNavigationFactory,
+      __tilefinchLocaleFormat: globalThis.__tilefinchSetLocaleFormat,
       __tilefinchEventSourceInterface: (value) => { late.EventSource = value; },
       __tilefinchFileReaderInterface: (value) => { late.FileReader = value; },
       __tilefinchGPUHooks: ((setGPUHooks) => (hooks) => {
@@ -246,6 +250,7 @@
   deleteProperty(globalThis, "__tilefinchSetNavigationFactory");
   deleteProperty(globalThis, "__tilefinchSetIndexedDBKeySizeReader");
   deleteProperty(globalThis, "__tilefinchSetGPUHooks");
+  deleteProperty(globalThis, "__tilefinchSetLocaleFormat");
   if (typeof lazyLoading === "function") {
     const hooks = { __proto__: null }, owner = { __proto__: null },
       features = [
@@ -258,7 +263,9 @@
           "WebGLMethods", "WebGLReadback", "WebGLResize"],
         [7, "CloneWasmModule"],
         [8, "CanvasAuthorFontMatch"],
+        [9, "LocaleFormat"],
         [11, "NodeIteratorHooks"],
+        [16, "MediaStreamInterface"],
         [19, "WebGLInterfaces"],
         [23, "DOMAttributesFactory"],
         [25, "DeliverEventSource", "EventSourceInterface"],
@@ -404,13 +411,13 @@
         deleteProperty(mainDocument, key);
         moved.push(key, previous);
       }
-    const secondaryPrototypes = new Map();
+    const secondaryPrototypes = new NativeWeakMap();
     defineProperty(globalThis, "__tilefinchSecondaryDocumentPrototype", {
       configurable: false,
       enumerable: false,
       writable: false,
       value: (base) => {
-        let prototype = secondaryPrototypes.get(base);
+        let prototype = privateWeakMapGet(secondaryPrototypes, base);
         if (!prototype) {
           prototype = createObject(base);
           for (let at = 0; at < moved.length; at += 2)
@@ -423,7 +430,7 @@
                 configurable: true,
               },
             );
-          secondaryPrototypes.set(base, prototype);
+          privateWeakMapSet(secondaryPrototypes, base, prototype);
         }
         return prototype;
       },
@@ -436,9 +443,12 @@
      groups and native callbacks. */
   const authorGlobalKeys = (keys) => {
       const visible = [];
-      for (const key of keys)
-        if (typeof key !== "string" || !key.startsWith("__tilefinch"))
-          visible.push(key);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== "string"
+            || !nativeApply(stringStartsWith, key, ["__tilefinch"]))
+          visible[visible.length] = key;
+      }
       return visible;
     },
     reflectedOwnKeys = function ownKeys(target) {
@@ -453,10 +463,15 @@
       target,
     ) {
       const descriptors = ownPropertyDescriptors(target);
-      if (target === globalThis)
-        for (const key of nativeOwnKeys(descriptors))
-          if (typeof key === "string" && key.startsWith("__tilefinch"))
+      if (target === globalThis) {
+        const keys = nativeOwnKeys(descriptors);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (typeof key === "string"
+              && nativeApply(stringStartsWith, key, ["__tilefinch"]))
             deleteProperty(descriptors, key);
+        }
+      }
       return descriptors;
     };
   for (const value of [

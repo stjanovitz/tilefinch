@@ -13,7 +13,9 @@
      and dom.js's private share for the reserved timer slots and their
      cancel. */
   const nativeMotionSource = globalThis.__tilefinchMotionSourceBridge,
-    { scheduleReservedTask, cancelTimer } = globalThis.__tilefinchDomShared;
+    hostChannel = globalThis.__tilefinchHostChannel,
+    { scheduleReservedTask, cancelTimer, shadowRootForHost } =
+      globalThis.__tilefinchDomShared;
   delete globalThis.__tilefinchMotionSourceBridge;
   delete globalThis.__tilefinchDomShared;
   /* Loaded on first use, after the page may have replaced Event and
@@ -698,7 +700,7 @@
           /* Native query results are handles. Shadow-root lookup accepts that
              identity directly, so discovering roots must not retain wrappers
              for thousands of unrelated hosts. */
-          const shadow = globalThis.__tilefinchShadowRootForHost?.(
+          const shadow = shadowRootForHost?.(
             hosts[index],
           );
           if (shadow && !roots.includes(shadow)) {
@@ -1434,7 +1436,7 @@
   /* A reveal followed by a forced geometry/style read establishes the
      before-change style immediately. A later change in this same author task
      can transition; waiting until its microtask would lose that baseline. */
-  globalThis.__tilefinchHostChannel.styleFlushed = () => {
+  hostChannel.styleFlushed = () => {
     if (transitionCheckQueued) checkTransitions();
   };
 })();

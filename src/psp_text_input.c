@@ -4,6 +4,7 @@
 #include <pspdisplay.h>
 #include <pspgu.h>
 #include <psputility.h>
+#include <psputils.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 #include "tilefinch/danzeff_input.h"
 #include "tilefinch/media_capture.h"
 #include "tilefinch/psp_log.h"
+#include "tilefinch/psp_media_present.h"
 #include "tilefinch/work_ledger.h"
 
 /* The modal frames' vblank waits are the owner thread sleeping: the
@@ -36,7 +38,18 @@ typedef enum {
 } TranscriptAction;
 
 static unsigned int psp_text_input_gu_list[PSP_GU_LIST_WORDS]
-    __attribute__((aligned(16)));
+    __attribute__((aligned(64)));
+static bool psp_text_input_gu_list_flushed;
+
+static void *psp_text_input_uncached_gu_list(void)
+{
+    if (!psp_text_input_gu_list_flushed) {
+        sceKernelDcacheWritebackInvalidateRange(
+            psp_text_input_gu_list, sizeof(psp_text_input_gu_list));
+        psp_text_input_gu_list_flushed = true;
+    }
+    return (void *) ((uintptr_t) psp_text_input_gu_list | UINT32_C(0x40000000));
+}
 
 static bool text_input_cancel_requested(
     const PspTextInputService *service);
@@ -129,23 +142,47 @@ static size_t utf8_to_ucs2(
     while (input != NULL && input[in] != '\0' && out + 1 < capacity) {
         unsigned char first = (unsigned char) input[in++];
         unsigned codepoint = first;
-        if ((first & 0xe0u) == 0xc0u && input[in] != '\0') {
-            codepoint = (first & 0x1fu) << 6;
-            codepoint |= (unsigned char) input[in++] & 0x3fu;
-        } else if ((first & 0xf0u) == 0xe0u && input[in] != '\0'
-                   && input[in + 1] != '\0') {
-            codepoint = (first & 0x0fu) << 12;
-            codepoint |= ((unsigned char) input[in++] & 0x3fu) << 6;
-            codepoint |= (unsigned char) input[in++] & 0x3fu;
-        } else if (first >= 0x80u) {
-            output[out] = 0;
+        if (first < 0x80u) {
+            codepoint = first;
+        } else if (first >= 0xc2u && first <= 0xdfu) {
+            unsigned char second = (unsigned char) input[in];
+            if ((second & 0xc0u) != 0x80u) {
+                output[0] = 0;
+                return SIZE_MAX;
+            }
+            in++;
+            codepoint = ((first & 0x1fu) << 6) | (second & 0x3fu);
+        } else if ((first & 0xf0u) == 0xe0u) {
+            unsigned char second = (unsigned char) input[in];
+            if ((second & 0xc0u) != 0x80u) {
+                output[0] = 0;
+                return SIZE_MAX;
+            }
+            unsigned char third = (unsigned char) input[in + 1];
+            if ((third & 0xc0u) != 0x80u) {
+                output[0] = 0;
+                return SIZE_MAX;
+            }
+            in += 2;
+            codepoint = ((first & 0x0fu) << 12)
+                | ((second & 0x3fu) << 6) | (third & 0x3fu);
+            if (codepoint < 0x800u
+                || (codepoint >= 0xd800u && codepoint <= 0xdfffu)) {
+                output[0] = 0;
+                return SIZE_MAX;
+            }
+        } else {
+            output[0] = 0;
             return SIZE_MAX;
         }
-        output[out++] = (unsigned short)
-            (codepoint <= 0xffffu ? codepoint : '?');
+        output[out++] = (unsigned short) codepoint;
     }
     output[out] = 0;
-    return input && input[in] ? SIZE_MAX : out;
+    if (input != NULL && input[in] != '\0') {
+        output[0] = 0;
+        return SIZE_MAX;
+    }
+    return out;
 }
 
 static size_t ucs2_to_utf8(
@@ -157,14 +194,23 @@ static size_t ucs2_to_utf8(
     while (input != NULL && input[in] != 0) {
         unsigned value = input[in++];
         if (value < 0x80u) {
-            if (out + 1 >= capacity) return SIZE_MAX;
+            if (out + 1 >= capacity) {
+                output[0] = '\0';
+                return SIZE_MAX;
+            }
             output[out++] = (char) value;
         } else if (value < 0x800u) {
-            if (out + 2 >= capacity) return SIZE_MAX;
+            if (out + 2 >= capacity) {
+                output[0] = '\0';
+                return SIZE_MAX;
+            }
             output[out++] = (char) (0xc0u | (value >> 6));
             output[out++] = (char) (0x80u | (value & 0x3fu));
         } else {
-            if (out + 3 >= capacity || (value >= 0xd800 && value <= 0xdfff)) return SIZE_MAX;
+            if (out + 3 >= capacity || (value >= 0xd800u && value <= 0xdfffu)) {
+                output[0] = '\0';
+                return SIZE_MAX;
+            }
             output[out++] = (char) (0xe0u | (value >> 12));
             output[out++] = (char) (0x80u | ((value >> 6) & 0x3fu));
             output[out++] = (char) (0x80u | (value & 0x3fu));
@@ -220,8 +266,9 @@ static bool open_keyboard(
 
     const int buffer_bytes =
         PSP_VRAM_STRIDE * PSP_SCREEN_HEIGHT * (int) sizeof(uint16_t);
+    void *gu_list = psp_text_input_uncached_gu_list();
     sceGuInit();
-    sceGuStart(GU_DIRECT, psp_text_input_gu_list);
+    sceGuStart(GU_DIRECT, gu_list);
     sceGuDrawBuffer(
         GU_PSM_5650, (void *) (uintptr_t) buffer_bytes, PSP_VRAM_STRIDE);
     sceGuDispBuffer(
@@ -245,12 +292,17 @@ static bool open_keyboard(
     bool shutdown_requested = false;
     while (!done) {
         psp_log_heartbeat();
-        sceGuStart(GU_DIRECT, psp_text_input_gu_list);
+        sceGuStart(GU_DIRECT, gu_list);
         sceGuClearColor(0x001c1207u);
         sceGuClear(GU_COLOR_BUFFER_BIT);
         sceGuFinish();
         sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
         int status = sceUtilityOskGetStatus();
+        if (status < 0) {
+            cancelled = true;
+            done = true;
+            break;
+        }
         if (!shutdown_requested && text_input_cancel_requested(service)) {
             cancelled = true;
             if (status == PSP_UTILITY_DIALOG_VISIBLE) {
@@ -282,6 +334,9 @@ static bool open_keyboard(
     }
     sceGuDisplay(GU_FALSE);
     sceGuTerm();
+    /* sceGuTerm tears down the shared process-wide GU context; mark the
+       media/canvas/WebGL GU initializer dirty so the next draw re-inits it. */
+    psp_media_present_ge_context_invalidate();
 
     if (!initialized || cancelled
         || data.result == PSP_UTILITY_OSK_RESULT_CANCELLED)
@@ -870,6 +925,7 @@ bool psp_text_input_request_voice(
     bool accepted = text_input_collect_voice(
         service, frame, ui, request, output, capacity);
     present(service, frame, ui);
+    text_input_retire_modal_latch();
     modal_end(service, modal);
     return accepted;
 }

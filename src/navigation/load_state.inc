@@ -1812,6 +1812,7 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
             return false;
         }
         *candidate = *session;
+        candidate->form_submission_body = NULL;
         memset(&candidate->compiled_stylesheet_cache, 0,
                sizeof(candidate->compiled_stylesheet_cache));
         memset(&candidate->compiled_stylesheet_cache_external_stats, 0,
@@ -2017,6 +2018,7 @@ static void navigation_page_relocate_runtime_storage(
         NavigationFrame *frame = &session->page.frames[i];
         script_runtime_set_canvas_author_font_policy(frame->runtime,
             navigation_canvas_author_fonts_allowed, session);
+        script_runtime_set_images(frame->runtime, &frame->images);
         script_runtime_relocate_document_storage(frame->runtime,
                                                  &frame->document);
         script_runtime_relocate_messaging_opaque(frame->runtime, session);
@@ -2107,6 +2109,9 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
     size_t history_count = session->history_count;
     size_t history_index = session->history_index;
     size_t history_pruned = session->history_pruned;
+    char *user_css = session->user_css;
+    size_t user_css_length = session->user_css_length;
+    char *form_submission_body = session->form_submission_body;
     /* The live session's refresh run: user input during the load reset it
        after the candidate copied the session. */
     NavigationRefreshStats refresh_stats = session->refresh;
@@ -2141,6 +2146,9 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
     session->history_count = history_count;
     session->history_index = history_index;
     session->history_pruned = history_pruned;
+    session->user_css = user_css;
+    session->user_css_length = user_css_length;
+    session->form_submission_body = form_submission_body;
     session->refresh = refresh_stats;
     if (candidate_uses_page_images) {
         /* images is a convenience pointer used by later relayouts. The

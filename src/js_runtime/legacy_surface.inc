@@ -269,6 +269,7 @@ static JSValue legacy_all_named(JSContext *context,
     size_t length = 0;
     const char *text = JS_ToCStringLen(context, &length, name);
     if (text == NULL) return JS_EXCEPTION;
+    DomBridge *guarded = js_rt_native_enter(context);
     LegacyAllCursor cursor;
     JSValue matches = length > 0 && legacy_all_open(context, collection, &cursor)
         ? JS_NewArray(context) : length > 0 ? JS_EXCEPTION : JS_NULL;
@@ -295,6 +296,7 @@ static JSValue legacy_all_named(JSContext *context,
         }
     }
     if (length > 0) legacy_all_close(context, &cursor);
+    js_rt_native_leave(context, guarded);
     JS_FreeCString(context, text);
     if (!JS_IsObject(matches) || found > 1) return matches;
     JSValue result = found == 1

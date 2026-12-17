@@ -3,9 +3,21 @@
      errors, promises and platform objects with the constructors
      hardening.js captured, and publish private hooks with its
      defineProperty. */
-  const { defineProperty, Error, TypeError, DOMException, Promise, Map, Set,
-    Array, ArrayBuffer, Uint8Array, Date, RegExp, Blob, claimHooks,
-    apply: intrinsicApply } = globalThis.__tilefinchEventInterfaces;
+  const { defineProperty, getOwnPropertyDescriptor, freeze, Event, Error,
+    TypeError, DOMException, Promise, Map, Set, Array, ArrayBuffer, Uint8Array,
+    Date, RegExp, Blob, claimHooks, apply: intrinsicApply,
+    queueMicrotask: nativeQueueMicrotask } =
+    globalThis.__tilefinchEventInterfaces;
+  const arrayIncludes = (list, item) => {
+      for (let i = 0; i < list.length; i++) if (list[i] === item) return true;
+      return false;
+    };
+  const hostChannel = globalThis.__tilefinchHostChannel,
+    trustedQueueCheckpointContinuation =
+      globalThis.__tilefinchQueueCheckpointContinuation,
+    cancelBubbleGet = getOwnPropertyDescriptor(Event.prototype, "cancelBubble").get,
+    eventStopped = (event) => !!intrinsicApply(cancelBubbleGet, event, []);
+  delete globalThis.__tilefinchQueueCheckpointContinuation;
   /* This module's hook publisher, claimed first (hardening.js); a realm
      without reserved hooks takes plain globals. */
   const privatePublish = claimHooks?.(),
@@ -44,19 +56,9 @@
   const KEY_BINARY_BYTE_LIMIT = 4096;
   const databases = new Map();
   const connectionQueues = new Map();
-  const arrayIncludes = Array.prototype.includes;
-  const arrayJoin = Array.prototype.join;
-  /* Record identity must not be author-controllable. A page that replaces
-     JSON.stringify makes records.delete(keyToken(...)) miss the entry while
-     the byte and record subtraction still runs, so stats.bytes and
-     stats.records walk negative and the 16 MiB quota stops bounding
-     anything. */
-  const trustedJSONStringify = JSON.stringify;
   const trustedStructuredClone = globalThis.__tilefinchCloneWorkerValue,
     trustedCloneIntrinsics = globalThis.__tilefinchWorkerCloneIntrinsics.owner,
-    trustedScheduleTask = globalThis.__tilefinchScheduleTask,
-    trustedQueueCheckpointContinuation =
-      globalThis.__tilefinchQueueCheckpointContinuation;
+    trustedScheduleTask = globalThis.__tilefinchScheduleTask;
   const { arrayBufferByteLength, bufferSourceBacking, dateTime, isView,
     objectTag, prototypeOf } = globalThis.__tilefinchWorkerCloneIntrinsics;
   /* A live worker realm's constructors (workerFactory), by its
@@ -67,7 +69,6 @@
   const realmReaders = globalThis.__tilefinchCreatePrivateWeakMap(),
     realmReader = (realm) => typeof realm === "function"
       && realmReaders.get(prototypeOf(realm)) || trustedCloneIntrinsics;
-  delete globalThis.__tilefinchQueueCheckpointContinuation;
   let activityCloses = [];
   let activityCloseScheduled = false;
   /* Every database step is a task of its own, queued here in order. The
@@ -144,7 +145,7 @@
     }
     closing.length = 0;
   }, scheduleActivityClose = (transaction) => {
-    if (!intrinsicApply(arrayIncludes, activityCloses, [transaction])) {
+    if (!arrayIncludes(activityCloses, transaction)) {
       if (activityCloses.length >= TRANSACTION_QUEUE_LIMIT) return false;
       activityCloses[activityCloses.length] = transaction;
     }
@@ -179,7 +180,7 @@
         enumerable: true,
         get: () => stats[key],
       });
-    Object.freeze(statsView);
+    freeze(statsView);
     defineProperty(globalThis, "__tilefinchIndexedDBStats", { __proto__: null,
       value: statsView,
       writable: false,
@@ -188,7 +189,7 @@
   }
   //#endif
   /* Read directly by the native result snapshot (see compat.js). */
-  globalThis.__tilefinchHostChannel.indexedDBStats = stats;
+  hostChannel.indexedDBStats = stats;
 
   const fail = (message, name) => new DOMException(message, name);
   /* A read through transaction builds values and keys with its
@@ -358,31 +359,38 @@
   const binaryKeyBytes = (key) => isView(key)
     ? new Uint8Array(bufferSourceBacking(key), key.byteOffset, key.byteLength)
     : new Uint8Array(key);
-  const keyTokenValue = (key) => {
-    if (typeof key === "string") return ["string", key];
+  /* Canonical key encoding using no JSON.stringify or prototype toJSON hooks,
+     so author code cannot desynchronize records.delete() from quota counters. */
+  const encodeKeyToken = (key) => {
+    if (typeof key === "string") return "s" + key.length + ":" + key;
     if (typeof key === "number")
-      return [
-        "number",
-        key === Infinity
-          ? "+infinity"
-          : key === -Infinity
-            ? "-infinity"
-            : key === 0 ? 0 : key,
-      ];
+      return key === Infinity ? "n+inf"
+        : key === -Infinity ? "n-inf"
+        : key === 0 ? "n0" : "n" + key;
     const rank = keyTypeRank(key);
-    if (rank === 1) return ["date", keyTime];
-    if (rank === 3)
-      return ["binary", intrinsicApply(arrayJoin, binaryKeyBytes(key), [","])];
+    if (rank === 1) return "d" + keyTime;
+    if (rank === 3) {
+      const bytes = binaryKeyBytes(key);
+      let out = "b" + bytes.length + ":";
+      for (let i = 0; i < bytes.length; i++) {
+        if (i) out += ",";
+        out += bytes[i];
+      }
+      return out;
+    }
     if (rank === 4) {
-      const parts = [];
-      for (let at = 0; at < key.length; at++) parts[at] = keyTokenValue(key[at]);
-      return ["array", parts];
+      let out = "a" + key.length + "[";
+      for (let at = 0; at < key.length; at++) {
+        const part = encodeKeyToken(key[at]);
+        out += part.length + ":" + part + ";";
+      }
+      return out + "]";
     }
     /* validateKey runs before every caller reaches keyToken. Keep this
        branch fail-closed if a future caller bypasses that contract. */
     throw fail("The key is not a supported IndexedDB key", "DataError");
   };
-  const keyToken = (key) => trustedJSONStringify(keyTokenValue(key));
+  const keyToken = (key) => encodeKeyToken(key);
   const validateKey = (key, depth = 0) => {
     if (typeof key === "string") return key;
     if (typeof key === "number" && !Number.isNaN(key)) return key;
@@ -529,7 +537,7 @@
 
   class DOMStringList extends Array {
     contains(value) {
-      return intrinsicApply(arrayIncludes, this, [String(value)]);
+      return arrayIncludes(this, String(value));
     }
     item(index) {
       return this[Number(index)] ?? null;
@@ -584,12 +592,12 @@
     const observeError = () => { outcome |= IDB_EVENT_HANDLER_THREW; };
     const invoke = globalThis.__tilefinchInvokeEventTarget;
     try {
-      for (let i = parents.length - 1; i >= 0 && !event.__stopped; i--)
+      for (let i = parents.length - 1; i >= 0 && !eventStopped(event); i--)
         invoke(parents[i], event, true, 1, observeError);
-      if (!event.__stopped) invoke(target, event, true, 2, observeError);
-      if (!event.__stopped) invoke(target, event, false, 2, observeError);
+      if (!eventStopped(event)) invoke(target, event, true, 2, observeError);
+      if (!eventStopped(event)) invoke(target, event, false, 2, observeError);
       if (event.bubbles)
-        for (let i = 0; i < parents.length && !event.__stopped; i++)
+        for (let i = 0; i < parents.length && !eventStopped(event); i++)
           invoke(parents[i], event, false, 3, observeError);
       return outcome | (event.defaultPrevented ? IDB_EVENT_CANCELED : 0);
     } finally {
@@ -617,11 +625,14 @@
       return dispatchIDBEvent(this, event);
     }
   }
-  for (const type of [
+  const idbEventTypes = [
     "abort", "blocked", "close", "complete", "error", "success",
     "upgradeneeded", "versionchange",
-  ])
+  ];
+  for (let i = 0; i < idbEventTypes.length; i++) {
+    const type = idbEventTypes[i];
     defineProperty(TilefinchIDBEventTarget.prototype, `on${type}`, {
+      __proto__: null,
       configurable: true,
       enumerable: true,
       get() {
@@ -645,6 +656,7 @@
         } else if (entry) entry.callback = next;
       },
     });
+  }
 
   const setIDBRequestTransaction = (request, transaction) => {
     idbRequestState(request).transaction = transaction;
@@ -790,11 +802,11 @@
     }
     static lowerBound(value, open = false) {
       value = validateKey(value);
-      return new IDBKeyRange(value, undefined, open, false, this);
+      return new IDBKeyRange(value, undefined, open, true, this);
     }
     static upperBound(value, open = false) {
       value = validateKey(value);
-      return new IDBKeyRange(undefined, value, false, open, this);
+      return new IDBKeyRange(undefined, value, true, open, this);
     }
     static bound(lower, upper, lowerOpen = false, upperOpen = false) {
       lower = validateKey(lower);
@@ -1020,7 +1032,7 @@
         }
         throw fail("Database task quota exceeded", "QuotaExceededError");
       }
-      if (upgrade) queueMicrotask(() => this._maybeComplete());
+      if (upgrade) nativeQueueMicrotask(() => this._maybeComplete());
       else runTransactionQueue(state);
     }
     get objectStoreNames() {
@@ -1405,7 +1417,7 @@
       }
       this._lockedStores = [];
       finishIDBClose(this.db);
-      queueMicrotask(() => runTransactionQueue(state));
+      nativeQueueMicrotask(() => runTransactionQueue(state));
     }
   }
 
@@ -1637,7 +1649,7 @@
                   Boolean,
                 );
           for (const record of records) {
-            this._store.records.delete(keyToken(record.key));
+            if (!this._store.records.delete(keyToken(record.key))) continue;
             this._store.bytes -= record.bytes;
             if (!this._store.deleted) {
               stats.bytes -= record.bytes;
@@ -2384,19 +2396,17 @@
     }
   }
 
-  Object.assign(globalThis, {
-    DOMStringList,
-    IDBRequest,
-    IDBOpenDBRequest,
-    IDBKeyRange,
-    IDBTransaction,
-    IDBObjectStore,
-    IDBIndex,
-    IDBCursor,
-    IDBCursorWithValue,
-    IDBDatabase,
-    IDBFactory,
-  });
+  globalThis.DOMStringList = DOMStringList;
+  globalThis.IDBRequest = IDBRequest;
+  globalThis.IDBOpenDBRequest = IDBOpenDBRequest;
+  globalThis.IDBKeyRange = IDBKeyRange;
+  globalThis.IDBTransaction = IDBTransaction;
+  globalThis.IDBObjectStore = IDBObjectStore;
+  globalThis.IDBIndex = IDBIndex;
+  globalThis.IDBCursor = IDBCursor;
+  globalThis.IDBCursorWithValue = IDBCursorWithValue;
+  globalThis.IDBDatabase = IDBDatabase;
+  globalThis.IDBFactory = IDBFactory;
   globalThis.indexedDB = new IDBFactory();
   publish("__tilefinchAbortIndexedDBForWorker", (database) => {
     if (!(database instanceof IDBDatabase)

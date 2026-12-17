@@ -319,7 +319,11 @@ static bool media_capture_track_argument(JSContext *context, int argc,
                                          JSValueConst *argv, uint32_t *track)
 {
     *track = 0;
-    return argc > 1 && JS_ToUint32(context, track, argv[1]) == 0;
+    if (argc <= 1) {
+        (void) JS_ThrowTypeError(context, "media capture track required");
+        return false;
+    }
+    return JS_ToUint32(context, track, argv[1]) == 0;
 }
 
 JSValue js_media_capture_command(JSContext *context, JSValueConst this_value,
@@ -327,7 +331,9 @@ JSValue js_media_capture_command(JSContext *context, JSValueConst this_value,
 {
     (void) this_value;
     int32_t operation = -1;
-    if (argc < 1 || JS_ToInt32(context, &operation, argv[0]) != 0)
+    if (argc < 1)
+        return JS_ThrowTypeError(context, "media capture command required");
+    if (JS_ToInt32(context, &operation, argv[0]) != 0)
         return JS_EXCEPTION;
     ScriptRuntime *runtime = media_capture_runtime(context);
     uint32_t track = 0;

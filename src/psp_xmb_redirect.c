@@ -165,8 +165,10 @@ int module_start(SceSize argument_size, void *argument)
         return 0;
     }
 
-    /* Register only after the worker is ready. From this point the loader
-       callback merely chains and signals an event; it never allocates. */
+    /* Register only after the worker is ready. Suspend interrupts across the
+       swap so an incoming module start cannot observe a NULL previous_start_handler
+       between registration and saving the prior handler. */
+    unsigned int intr = sceKernelCpuSuspendIntr();
     STMOD_HANDLER previous =
         sctrlHENSetStartModuleHandler(on_module_start);
     /* SINGLE_LOAD should make this impossible, but a warm VSH restart may
@@ -174,5 +176,6 @@ int module_start(SceSize argument_size, void *argument)
        into an infinitely recursive handler chain. A full reboot remains the
        supported way to replace this resident PRX. */
     previous_start_handler = previous == on_module_start ? NULL : previous;
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }

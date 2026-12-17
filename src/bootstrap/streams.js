@@ -524,7 +524,11 @@
     const stop = (error) => {
       if (finishing || failure) return;
       failure = { error };
-      if (rejectRead) rejectRead(error);
+      if (rejectRead) {
+        const reject = rejectRead;
+        rejectRead = null;
+        reject(error);
+      }
     };
     /* One subscription per endpoint, not a growing Promise.race chain
        attached to the same pending terminal promise for every chunk. */
@@ -561,7 +565,12 @@
         rejectRead = null;
         if (failure) throw failure.error;
         if (done) break;
-        await writer.write(value);
+        await new Promise((resolve, reject) => {
+          rejectRead = reject;
+          writer.write(value).then(resolve, reject);
+        });
+        rejectRead = null;
+        if (failure) throw failure.error;
       }
       finishing = true;
       if (!preventClose) await writer.close();
@@ -990,7 +999,7 @@
       if (signal) {
         abortAlgorithm = () => {
           aborted = true;
-          try { reader.cancel(signal.reason); } catch (_) {}
+          try { reader.cancel(signal.reason).catch(() => {}); } catch (_) {}
         };
         globalThis.__tilefinchAddAbortAlgorithm(signal, abortAlgorithm);
       }
@@ -1073,9 +1082,36 @@
   globalThis.TransformStream = TransformStream;
   globalThis.TextEncoderStream = class TextEncoderStream extends TransformStream {
     constructor() {
+      const encoder = new TextEncoder();
+      let lead = "";
       super({
         transform(value, controller) {
-          controller.enqueue(new TextEncoder().encode(String(value)));
+          let input = String(value);
+          if (!input.length) return;
+          if (lead) {
+            const first = input.charCodeAt(0);
+            if (first >= 0xdc00 && first <= 0xdfff) {
+              input = lead + input;
+              lead = "";
+            } else {
+              input = "\uFFFD" + input;
+              lead = "";
+            }
+          }
+          const last = input.charCodeAt(input.length - 1);
+          if (last >= 0xd800 && last <= 0xdbff) {
+            lead = input.slice(-1);
+            input = input.slice(0, -1);
+          }
+          if (!input.length) return;
+          const bytes = encoder.encode(input);
+          if (bytes.byteLength) controller.enqueue(bytes);
+        },
+        flush(controller) {
+          if (lead) {
+            lead = "";
+            controller.enqueue(encoder.encode("\uFFFD"));
+          }
         },
       });
       this.encoding = "utf-8";
@@ -1086,7 +1122,8 @@
       const decoder = new TextDecoder(label, options);
       super({
         transform(value, controller) {
-          controller.enqueue(decoder.decode(value, { stream: true }));
+          const text = decoder.decode(value, { stream: true });
+          if (text) controller.enqueue(text);
         },
         flush(controller) {
           const tail = decoder.decode();

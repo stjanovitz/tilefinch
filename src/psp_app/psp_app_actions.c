@@ -1370,6 +1370,11 @@ static void psp_app_dispatch_heavy_action(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
     if (intent == NULL || intent->action == PSP_UI_ACTION_NONE) return;
+    if (app->interactive->deferred_boot_services_pending) {
+        (void) psp_boot_run_deferred_services(
+            app->process, app->browser, app->interactive,
+            app->process->presentation.ui.url);
+    }
     app->interactive->script_text_focus_deadline_us = 0;
     PspUiIntent resolved_home_tab;
     if (psp_app_resolve_home_tab_action(
@@ -1723,19 +1728,23 @@ static void psp_app_dispatch_heavy_action(
                 break;
             }
 #endif
-            psp_reader_mark_engaged(&app->process->presentation.ui, false);
             bool prepared = psp_reader_navigation_prepare(
                 app->browser->view, &app->process->presentation.ui, profile,
                 &app->interactive->reader_navigation,
                 lifecycle_retry_url);
+            if (!prepared) {
+                psp_ui_show_status(
+                    &app->process->presentation.ui,
+                    "READER MODE UNAVAILABLE", 240);
+                break;
+            }
+            psp_reader_mark_engaged(&app->process->presentation.ui, false);
             psp_ui_set_navigation_target(
                 &app->process->presentation.ui, lifecycle_retry_url);
             psp_ui_set_loading(&app->process->presentation.ui, true, -1);
             psp_ui_show_status(
                 &app->process->presentation.ui,
-                prepared ? "LOADING READER PAGE" : "READER MODE UNAVAILABLE",
-                240);
-            if (!prepared) break;
+                "LOADING READER PAGE", 240);
             psp_navigation_cooperate_begin(
                 &app->process->presentation.ui, engine_frame, app->browser->view);
             psp_text_input_before_navigation(&app->process->text_input);

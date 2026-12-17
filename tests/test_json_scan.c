@@ -246,6 +246,22 @@ static int test_manifest(void)
     for (unsigned i = 0; i < 17u; i++) strcat(deeper, "]");
     strcat(deeper, "}");
     CHECK(!manifest(deeper, &parsed));
+    /* Cross-origin higher-scoring icon must not clobber a valid same-origin
+       icon; long unknown keys, null optional members, and >32 icons parse. */
+    CHECK(manifest("{\"name\":\"App\",\"short_name\":null,"
+                   "\"theme_color\":null,\"display\":null,"
+                   "\"very_long_unknown_manifest_extension_key_over_32_bytes\":true,"
+                   "\"icons\":["
+                   "{\"src\":\"small.png\",\"sizes\":\"16x16\",\"type\":\"image/png\"},"
+                   "{\"src\":\"https://cdn.other.test/big.png\",\"sizes\":\"64x64\","
+                   "\"type\":\"image/png\"}]}", &parsed)
+          && strcmp(parsed.icon_url, "https://app.test/small.png") == 0
+          && parsed.icon_size == 16u);
+    char many_icons[1024] = "{\"icons\":[{\"src\":\"ok.png\",\"sizes\":\"64x64\"}";
+    for (unsigned i = 0; i < 36u; i++) strcat(many_icons, ",{}");
+    strcat(many_icons, "]}");
+    CHECK(manifest(many_icons, &parsed)
+          && strcmp(parsed.icon_url, "https://app.test/ok.png") == 0);
     return 0;
 }
 

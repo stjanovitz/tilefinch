@@ -124,7 +124,7 @@
       pending.length--;
       values[values.length] = node;
       pushChildren(node.children || []);
-      const shadow = globalThis.__tilefinchShadowRootForHost?.(node);
+      const shadow = domShared.shadowRootForHost?.(node);
       pushChildren(shadow?.children || []);
     }
     return values;
@@ -271,7 +271,7 @@
       return node;
     if (
       definition.disabled?.has("shadow") &&
-      globalThis.__tilefinchShadowRootForHost?.(node)
+      domShared.shadowRootForHost?.(node)
     ) {
       return failUpgrade(
         node,
@@ -317,7 +317,7 @@
         else {
           /* The native carrier is a shadow root, not a light-DOM child.
              Attaching a shadow tree is permitted during construction. */
-          const shadowHandle = globalThis.__tilefinchShadowRootForHost?.(node)?.__handle,
+          const shadowHandle = domShared.shadowRootForHost?.(node)?.__handle,
             children = __tilefinchChildNodes(node.__handle) || [];
           if (shadowHandle === undefined) createdChildCount = children.length;
           else for (let index = 0; index < children.length; index++)
@@ -693,7 +693,7 @@
         });
       }
       get shadowRoot() {
-        return globalThis.__tilefinchShadowRootForHost?.(this.__target) || null;
+        return domShared.shadowRootForHost?.(this.__target) || null;
       }
       get form() {
         requireFormAssociation(this.__target);
@@ -867,14 +867,8 @@
         return internals;
       },
     });
-    Object.defineProperty(globalThis, "__tilefinchElementInternalsFor", {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-      value(element) {
-        return internalsByElement.get(element) || null;
-      },
-    });
+    domShared.elementInternalsFor = (element) =>
+      internalsByElement.get(element) || null;
     /* Candidate tag names for form.elements' native query; each candidate
        is still checked against its own definition. */
     Object.defineProperty(globalThis, "__tilefinchFormAssociatedSelector", {
@@ -1120,11 +1114,16 @@
       return this.__node;
     }
     replaceSync(text) {
+      if (!this.__constructed)
+        throw new DOMException(
+          "Can't call replaceSync on non-constructed CSSStyleSheets",
+          "NotAllowedError",
+        );
       const split = splitConstructedRules(
         String(text),
         constructedSheetTextLimit,
       );
-      this.__commit(split.rules);
+      this.__commit(split.rules.filter((rule) => !constructedImportRule(rule)));
       this.__truncated = split.truncated;
     }
     replace(text) {
@@ -1170,6 +1169,7 @@
       this.__commit(rules, true);
     }
     addRule(selector = "undefined", style = "undefined", index) {
+      this.__assertWholeAuthorSheet();
       this.insertRule(String(selector) + " { " + String(style) + " }",
         index === undefined ? this.__rules.length : index);
       return -1;
@@ -1272,10 +1272,18 @@
         const revision = sheet.__authorRevision === undefined
           ? undefined : nativeSheetRevision(node.__handle);
         if (sheet.__authorSource !== source || sheet.__authorRevision !== revision) {
-          sheet.__constructed = true;
           const override = nativeSheetText(node.__handle);
-          sheet.replaceSync(typeof override === "string" ? override : source);
-          sheet.__constructed = false;
+          sheet.__constructed = true;
+          try {
+            const split = splitConstructedRules(
+              String(typeof override === "string" ? override : source),
+              constructedSheetTextLimit,
+            );
+            sheet.__commit(split.rules);
+            sheet.__truncated = split.truncated;
+          } finally {
+            sheet.__constructed = false;
+          }
           sheet.__authorSource = source;
           if (revision !== undefined || typeof override === "string")
             sheet.__authorRevision = revision === undefined
@@ -1469,7 +1477,7 @@
         && !nativeCandidates(root.__handle, true))
       return;
     for (let dIndex = 0, dList = descendants(root), node = dList[0]; dIndex < dList.length; node = dList[++dIndex]) {
-      globalThis.__tilefinchShadowRootForHost?.(node, true);
+      domShared.shadowRootForHost?.(node, true);
       const definition = definitionFor(node);
       upgradeOne(node, definition);
       synchronizeFormOwner(node, definition);
@@ -1509,7 +1517,7 @@
     if (!definedAnywhere) return;
     for (let dIndex = 0, dList = descendants(root), node = dList[0]; dIndex < dList.length; node = dList[++dIndex])
       if (node.__tilefinchCustomElementState === "custom") {
-        globalThis.__tilefinchShadowRootForHost?.(node, false);
+        domShared.shadowRootForHost?.(node, false);
         const definition = definitionFor(node);
         if (node.__tilefinchCustomElementConnectedState) {
         node.__tilefinchCustomElementConnectedState = false;

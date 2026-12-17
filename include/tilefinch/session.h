@@ -858,6 +858,9 @@ void browser_site_storage_remove_session_files(const char *directory);
 bool browser_session_cookie_get(const BrowserSession *session,
                                 const char *url, char *output,
                                 size_t output_capacity);
+bool browser_session_cookie_get_context(const BrowserSession *session,
+                                        const TilefinchRequestContext *context,
+                                        char *output, size_t output_capacity);
 bool browser_session_cookie_header(const BrowserSession *session,
                                    const char *url, char *output,
                                    size_t output_capacity);

@@ -72,15 +72,32 @@ bool tilefinch_update_voice_package_path_allowed(const char *path)
         || strncmp(path, "LICENSES/", 9) == 0;
 }
 
+static unsigned char path_ascii_lower(unsigned char character)
+{
+    return (character >= 'A' && character <= 'Z')
+        ? (unsigned char) (character - 'A' + 'a') : character;
+}
+
+static bool path_equal_ci(const char *left, const char *right, size_t length)
+{
+    for (size_t index = 0; index < length; index++) {
+        if (path_ascii_lower((unsigned char) left[index])
+            != path_ascii_lower((unsigned char) right[index]))
+            return false;
+    }
+    return true;
+}
+
 static bool paths_collide(const char *left, const char *right)
 {
     size_t left_length = strlen(left), right_length = strlen(right);
-    if (strcmp(left, right) == 0) return true;
+    if (left_length == right_length && path_equal_ci(left, right, left_length))
+        return true;
     return (left_length < right_length
-            && memcmp(left, right, left_length) == 0
+            && path_equal_ci(left, right, left_length)
             && right[left_length] == '/')
         || (right_length < left_length
-            && memcmp(left, right, right_length) == 0
+            && path_equal_ci(left, right, right_length)
             && left[right_length] == '/');
 }
 

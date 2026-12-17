@@ -422,7 +422,8 @@
           });
         },
         abort() {
-          releaseWriter(writerState(stream));
+          const state = writerStates.get(stream);
+          if (state && !state.closed) releaseWriter(state);
         },
       });
       stream = this;

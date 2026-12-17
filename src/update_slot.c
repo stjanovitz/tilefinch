@@ -144,6 +144,7 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
     } else {
         TilefinchUpdateVerifyOptions verify_options = {
             .embedded_root = options->embedded_root,
+            .trusted_root = options->trusted_root,
             .crypto = tilefinch_update_default_crypto(),
             .now_unix = options->now_unix,
             .clock_valid = options->clock_valid,
@@ -229,6 +230,45 @@ TilefinchUpdateStatus tilefinch_update_verify_slot(
         return TILEFINCH_UPDATE_PACKAGE_MISMATCH;
     if (verified != NULL) *verified = candidate;
     return TILEFINCH_UPDATE_OK;
+}
+
+bool tilefinch_update_slot_verified_root(
+    const char *slot_dir, const TilefinchUpdateRoot *embedded_root,
+    uint16_t launcher_protocol, TilefinchUpdateRoot *terminal_root)
+{
+    if (slot_dir == NULL || embedded_root == NULL || terminal_root == NULL)
+        return false;
+    if (tilefinch_update_slot_is_developer(slot_dir)) return false;
+    char path[SLOT_PATH_LIMIT];
+    uint8_t envelope[TILEFINCH_UPDATE_MAX_ENVELOPE_BYTES + 1u];
+    size_t envelope_length = 0;
+    if (!slot_path(path, sizeof(path), slot_dir, "slot.tfum")
+        || !slot_read_bounded(
+               path, envelope, sizeof(envelope), &envelope_length))
+        return false;
+    TilefinchUpdateVerifiedEnvelope verified = {0};
+    TilefinchUpdateVerifyOptions verify_options = {
+        .embedded_root = embedded_root,
+        .crypto = tilefinch_update_default_crypto(),
+        .now_unix = 0,
+        .clock_valid = true,
+        .launcher_protocol = launcher_protocol
+    };
+    if (tilefinch_update_verify_staged_envelope(
+            envelope, envelope_length, &verify_options, &verified)
+            != TILEFINCH_UPDATE_OK)
+        return false;
+    uint8_t ready[33];
+    size_t ready_length = 0;
+    if (!slot_path(path, sizeof(path), slot_dir, "READY")
+        || !slot_read_bounded(path, ready, sizeof(ready), &ready_length)
+        || ready_length != 32
+        || memcmp(ready, verified.manifest_digest, 32) != 0)
+        return false;
+    if (verified.terminal_root.version <= embedded_root->version)
+        return false;
+    *terminal_root = verified.terminal_root;
+    return true;
 }
 
 bool tilefinch_update_slot_is_developer(const char *slot_dir)

@@ -1203,7 +1203,7 @@ JSValue js_canvas_raster_rect(JSContext *context,
             double destination_alpha = (double) pixels[at + 3u] / 255.0;
             double source_factor = 1.0;
             double destination_factor = 1.0 - source_alpha;
-            switch (operation) {
+            switch (base_op) {
                 case 2: /* copy */
                     destination_factor = 0.0;
                     break;
@@ -1441,7 +1441,11 @@ static bool canvas_read_transform_clip(JSContext *context,
     size_t count = 0;
     if (!canvas_typed_bytes(context, transform_value, sizeof(double),
                             &bytes, &count, transform_buffer)
-        || count < 6u) return false;
+        || count < 6u) {
+        JS_FreeValue(context, *transform_buffer);
+        *transform_buffer = JS_UNDEFINED;
+        return false;
+    }
     for (size_t i = 0; i < 6u; i++) {
         transform[i] = canvas_double_at(bytes, i);
         if (!isfinite(transform[i])) {
@@ -1455,6 +1459,8 @@ static bool canvas_read_transform_clip(JSContext *context,
     if (!canvas_typed_bytes(context, clip_value, sizeof(double),
                             &bytes, &count, clip_buffer)
         || count < 4u) {
+        JS_FreeValue(context, *clip_buffer);
+        *clip_buffer = JS_UNDEFINED;
         JS_FreeValue(context, *transform_buffer);
         *transform_buffer = JS_UNDEFINED;
         return false;
@@ -3494,7 +3500,7 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
                               &source_width)
             && canvas_integer(raw_source_height, CANVAS_INTEGER_TRUNCATE,
                               &source_height);
-        CanvasSource resolved_source;
+        CanvasSource resolved_source = { .buffer = JS_UNDEFINED };
         uint8_t *source_copy = NULL;
         bool source_ok = source_dimensions_ok && canvas_source_pixels(
                 context, source_value, source_width, source_height,

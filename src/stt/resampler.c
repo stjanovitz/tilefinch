@@ -78,7 +78,7 @@ size_t resample_22050_to_16000(
 
     if (!input || !output || input_count == 0 || output_capacity == 0)
         return 0;
-    output_count = (input_count * 16000U) / 22050U;
+    output_count = (size_t)(((uint64_t)input_count * 16000ULL) / 22050ULL);
     if (output_count > output_capacity)
         output_count = output_capacity;
 
@@ -116,7 +116,7 @@ size_t resample_22050_to_16000_inplace(
     prefix_count = input_count < 64 ? input_count : 64;
     for (i = 0; i < prefix_count; ++i)
         prefix[i] = buffer[i];
-    output_count = (input_count * 16000U) / 22050U;
+    output_count = (size_t)(((uint64_t)input_count * 16000ULL) / 22050ULL);
 
     for (i = 0; i < output_count; ++i) {
         size_t source = phase >> 16;

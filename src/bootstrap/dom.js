@@ -3807,13 +3807,9 @@ const __tilefinchObject = (() => {
         queueMicrotask(flushShadowSlotChanges);
       }
     };
+  domShared.shadowEventPath = shadowEventPath;
+  domShared.shadowRootForHost = shadowRootForHost;
   Object.defineProperties(__tilefinchRealmGlobal, {
-    __tilefinchShadowEventPath: {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-      value: shadowEventPath,
-    },
     __tilefinchRetargetShadowEvent: {
       configurable: false,
       enumerable: false,
@@ -3825,12 +3821,6 @@ const __tilefinchObject = (() => {
       enumerable: false,
       writable: false,
       value: visibleShadowEventPath,
-    },
-    __tilefinchShadowRootForHost: {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-      value: shadowRootForHost,
     },
     /* Whether attachShadow has created any root on this page. */
     __tilefinchShadowRootsExist: {
@@ -4145,8 +4135,7 @@ const __tilefinchObject = (() => {
      attribute or a disabled fieldset ancestor), whatever its class's own
      disabled accessor says; null for any other element. */
   const formAssociatedCustomDisabled = (element) => {
-    const internals =
-      __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(element);
+    const internals = domShared.elementInternalsFor?.(element);
     if (
       !__tilefinchRealmGlobal.__tilefinchFormAssociatedCustomElement?.(element)
     )
@@ -6252,8 +6241,9 @@ const __tilefinchObject = (() => {
           }
         }
       }
+      const es = domShared.eventState(value);
       const invoke = (target, capture, phase) => {
-        value.target = retargetShadowEvent(this, target);
+        es.target = retargetShadowEvent(this, target);
         if (related) value.relatedTarget = retargetShadowEvent(related, target);
         if (target === __tilefinchRealmGlobal)
           __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent(value, capture);
@@ -6271,27 +6261,27 @@ const __tilefinchObject = (() => {
       };
       __tilefinchRealmGlobal.__tilefinchPrepareEvent(
         value, this, path, token !== internalNodeEvent);
-      for (let i = path.length - 1; i >= 1 && !value.__stopped; i--)
+      for (let i = path.length - 1; i >= 1 && !es.stopped; i--)
         invoke(path[i], true, 1);
-      if (!value.__stopped) {
+      if (!es.stopped) {
         invoke(path[0], true, 2);
-        if (!value.__stopped)
+        if (!es.stopped)
           invoke(path[0], false, 2);
       }
-      if (!value.__stopped) {
+      if (!es.stopped) {
         if (value.bubbles) {
-          for (let i = 1; i < path.length && !value.__stopped; i++)
+          for (let i = 1; i < path.length && !es.stopped; i++)
             invoke(path[i], false, 3);
         } else if (value.composed && shadowRootCreated) {
           /* A retargeted shadow host is AT_TARGET, even when the event
              doesn't bubble through ordinary ancestors. */
-          for (let i = 1; i < path.length && !value.__stopped; i++)
+          for (let i = 1; i < path.length && !es.stopped; i++)
             if (retargetShadowEvent(this, path[i]) === path[i])
               invoke(path[i], false, 2);
         }
       }
       __tilefinchRealmGlobal.__tilefinchFinishEventDispatch(value);
-      value.target = retargetShadowEvent(
+      es.target = retargetShadowEvent(
         this,
         path[path.length - 1] || this,
       );
@@ -7943,8 +7933,9 @@ const __tilefinchObject = (() => {
         );
     },
     __invokeEvent(value, capture) {
-      value.currentTarget = this;
-      value.eventPhase = this === value.target ? 2 : capture ? 1 : 3;
+      const es = domShared.eventState(value);
+      es.currentTarget = this;
+      es.eventPhase = this === es.target ? 2 : capture ? 1 : 3;
       if (!capture) inlineEventHandler(this, value.type, "on" + value.type);
       const listeners = this[wrapperListeners];
       if (listeners)
@@ -8384,13 +8375,37 @@ const __tilefinchObject = (() => {
         (!normalized.characterData && normalized.characterDataOldValue)
       )
         throw new TypeError("Invalid MutationObserver options");
-      const registration = {
-        target,
-        /* For the native subtree check; see mutationAncestor. */
-        handle: target.__handle > 0 ? target.__handle : 0,
-        options: normalized,
-      };
-      const at = state.targets.findIndex((item) => item.target === target);
+      const targetHandle = target.__handle > 0 ? target.__handle : 0,
+        isDocument = target === document,
+        registration = {
+          isDocument,
+          targetRef: weakNodeCache && !isDocument ? new WeakRef(target) : null,
+          strongTarget: !weakNodeCache || isDocument ? target : null,
+          /* For the native subtree check; see mutationAncestor. */
+          handle: targetHandle,
+          options: normalized,
+        };
+      const watchedTarget = (item) =>
+        item.isDocument
+          ? document
+          : item.targetRef
+            ? derefReference(item.targetRef)
+            : item.strongTarget;
+      const docElHandle = document.documentElement?.__handle || 0;
+      let at = -1;
+      for (let i = state.targets.length - 1; i >= 0; i--) {
+        const item = state.targets[i],
+          live = watchedTarget(item);
+        if (!live && (item.handle === 0 ||
+            (item.handle !== docElHandle && !__tilefinchRelation(item.handle, 8)))) {
+          state.targets.splice(i, 1);
+          continue;
+        }
+        if ((isDocument && item.isDocument) ||
+            (targetHandle > 0 && item.handle === targetHandle) ||
+            live === target)
+          at = i;
+      }
       if (at >= 0) {
         const previous = state.targets[at];
         state.targets[at] = registration;
@@ -9543,8 +9558,16 @@ const __tilefinchObject = (() => {
             (type === "characterData" && options.characterData),
           transient = removal && options.subtree;
         if (!wanted && !transient) continue;
-        let within = target === watched.target;
-        if (!within && options.subtree && watched.target === document) {
+        const watchedNode = watched.isDocument
+          ? document
+          : watched.targetRef
+            ? derefReference(watched.targetRef)
+            : watched.strongTarget;
+        if (!watchedNode && watched.handle === 0) continue;
+        let within = (watchedNode && target === watchedNode) ||
+          (watched.handle > 0 && targetHandle > 0 &&
+           targetHandle === watched.handle);
+        if (!within && options.subtree && watched.isDocument) {
           if (connected === null)
             connected = !!target?.isConnected &&
               (!shadowRootCreated || target.getRootNode() === document);
@@ -9552,7 +9575,7 @@ const __tilefinchObject = (() => {
         }
         if (!within && options.subtree) {
           /* Native ancestry, like parentNode, stops at a shadow root. */
-          let found = watched.target === document
+          let found = watched.isDocument
               ? document.documentElement
                 ? mutationAncestor(
                     document.documentElement.__handle,
@@ -9566,8 +9589,8 @@ const __tilefinchObject = (() => {
             if (ancestors === null)
               ancestors = collectMutationAncestors(target);
             found =
-              ancestors.nodes.has(watched.target) ||
-              (watched.target === document &&
+              (watchedNode && ancestors.nodes.has(watchedNode)) ||
+              (watched.isDocument &&
                 ancestors.nodes.has(document.documentElement));
           }
           within = found;

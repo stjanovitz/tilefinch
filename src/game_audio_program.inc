@@ -923,12 +923,12 @@ static bool game_audio_program_mix_voice(
         /* The microphone: mono, at the output rate. A voice starts reading
            once a prefill has gathered, and after an underrun waits for one
            again; one that fell too far behind skips to the newest. */
-        const int16_t *ring = audio->stream;
+        const _Atomic int16_t *ring = audio->stream;
         uint32_t written = atomic_load_explicit(&audio->stream_written,
                                                 memory_order_acquire);
         uint32_t cursor = voice->position_frame, waiting = written - cursor;
         bool primed = voice->fraction_q16 != 0u;
-        if (waiting > TILEFINCH_GAME_AUDIO_STREAM_SAMPLES
+        if (waiting > TILEFINCH_GAME_AUDIO_STREAM_SAMPLES / 2u
                           - TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES) {
             cursor = written - TILEFINCH_GAME_AUDIO_STREAM_PREFILL;
             waiting = TILEFINCH_GAME_AUDIO_STREAM_PREFILL;
@@ -936,8 +936,10 @@ static bool game_audio_program_mix_voice(
         if (waiting >= TILEFINCH_GAME_AUDIO_STREAM_PREFILL) primed = true;
         size_t take = ring == NULL || !primed ? 0u : waiting < n ? waiting : n;
         for (size_t f = 0; f < take; f++)
-            left[f] = (float) ring[(cursor + (uint32_t) f)
-                                   & (TILEFINCH_GAME_AUDIO_STREAM_SAMPLES - 1u)]
+            left[f] = (float) atomic_load_explicit(
+                                  &ring[(cursor + (uint32_t) f)
+                                        & (TILEFINCH_GAME_AUDIO_STREAM_SAMPLES - 1u)],
+                                  memory_order_relaxed)
                 * (1.0f / 32768.0f);
         for (size_t f = take; f < n; f++) left[f] = 0.0f;
         if (take < n) primed = false;
@@ -1481,8 +1483,10 @@ void tilefinch_game_audio_stream_write(TilefinchGameAudio *audio,
         float value = samples[at] * 32768.0f;
         if (!(value > -32768.0f)) value = value != value ? 0.0f : -32768.0f;
         if (value > 32767.0f) value = 32767.0f;
-        audio->stream[(written + (uint32_t) at) & (TILEFINCH_GAME_AUDIO_STREAM_SAMPLES - 1u)]
-            = (int16_t) value;
+        atomic_store_explicit(
+            &audio->stream[(written + (uint32_t) at)
+                           & (TILEFINCH_GAME_AUDIO_STREAM_SAMPLES - 1u)],
+            (int16_t) value, memory_order_relaxed);
     }
     atomic_store_explicit(&audio->stream_written, written + (uint32_t) count,
                           memory_order_release);
@@ -1494,7 +1498,8 @@ bool tilefinch_game_audio_stream_reset(TilefinchGameAudio *audio)
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_VOICE_LIMIT; i++)
         if (audio->voices[i].kind == 2u && game_audio_voice_busy(&audio->voices[i]))
             return false;
-    memset(audio->stream, 0, TILEFINCH_GAME_AUDIO_STREAM_SAMPLES * sizeof(*audio->stream));
+    for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_STREAM_SAMPLES; i++)
+        atomic_store_explicit(&audio->stream[i], 0, memory_order_relaxed);
     return true;
 }
 

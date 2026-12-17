@@ -47,8 +47,9 @@ if(_browser_offset LESS 40 OR _browser_offset GREATER _browser_last_header
     message(FATAL_ERROR "Browser package payload is out of bounds")
 endif()
 file(READ "${BROWSER_EBOOT}" _module_header OFFSET ${_browser_offset} LIMIT 20 HEX)
-if(NOT _module_header MATCHES "^7f454c46010101[0-9a-f]+a0ff0800$")
-    message(FATAL_ERROR "Browser package must contain the relocatable browser, not the static diagnostic executable")
+if(NOT _module_header MATCHES "^7f454c46010101[0-9a-f]+a0ff0800$"
+        AND NOT _module_header MATCHES "^7e505350[0-9a-f]{2}[02468ace][0-9a-f]0100[0-9a-f]{4}[1-9a-f][0-9a-f]")
+    message(FATAL_ERROR "Browser package must contain the relocatable browser or ~PSP gzip PRX, not the static diagnostic executable")
 endif()
 file(REMOVE_RECURSE "${OUTPUT}")
 file(MAKE_DIRECTORY

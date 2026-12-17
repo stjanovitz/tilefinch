@@ -409,11 +409,9 @@ static void multiplayer_receive(PspMultiplayerSession *session,
     }
     if (kind == TILEFINCH_MULTIPLAYER_PACKET_PUNCH && !session->opened) {
         if (session->request.mode == TILEFINCH_MULTIPLAYER_MODE_JOIN
-            || session->request.mode == TILEFINCH_MULTIPLAYER_MODE_DISCOVER) {
-            session->request.mode = TILEFINCH_MULTIPLAYER_MODE_JOIN;
+            && session->remote_valid && session->remote_nonce == 0
+            && source->sin_addr.s_addr == session->remote.sin_addr.s_addr) {
             session->remote = *source;
-            session->remote_valid = true;
-            session->remote_nonce = 0;
             session->cookie = 0;
             session->last_handshake_us = 0;
         }
@@ -426,16 +424,21 @@ static void multiplayer_receive(PspMultiplayerSession *session,
         return;
     }
     if (kind == TILEFINCH_MULTIPLAYER_PACKET_APPROVE
-        && session->request.mode != TILEFINCH_MULTIPLAYER_MODE_HOST
-        && receiver == session->local_nonce && cookie != 0) {
-        session->remote = *source;
-        session->remote_valid = true;
-        session->remote_nonce = sender;
-        session->cookie = cookie;
-        size_t copy = payload_length < TILEFINCH_MULTIPLAYER_PEER_NAME_LIMIT
-            ? payload_length : TILEFINCH_MULTIPLAYER_PEER_NAME_LIMIT;
-        memcpy(session->candidate_name, payload, copy);
-        session->candidate_name[copy] = '\0';
+        && session->request.mode == TILEFINCH_MULTIPLAYER_MODE_JOIN
+        && session->remote_valid && !session->opened
+        && multiplayer_same_endpoint(source, &session->remote)
+        && sender != 0 && receiver == session->local_nonce && cookie != 0
+        && (session->remote_nonce == 0
+            || (sender == session->remote_nonce
+                && cookie == session->cookie))) {
+        if (session->remote_nonce == 0) {
+            session->remote_nonce = sender;
+            session->cookie = cookie;
+            size_t copy = payload_length < TILEFINCH_MULTIPLAYER_PEER_NAME_LIMIT
+                ? payload_length : TILEFINCH_MULTIPLAYER_PEER_NAME_LIMIT;
+            memcpy(session->candidate_name, payload, copy);
+            session->candidate_name[copy] = '\0';
+        }
         (void) multiplayer_send_packet(
             session, &session->remote, TILEFINCH_MULTIPLAYER_PACKET_CONFIRM,
             false, NULL, 0);

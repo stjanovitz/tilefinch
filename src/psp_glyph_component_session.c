@@ -81,9 +81,24 @@ static bool pack_signed_and_resolved(
     PspGlyphComponentSession *session, const TilefinchInstallPaths *paths,
     TilefinchGlyphPack pack, char path[TILEFINCH_INSTALL_PATH_LIMIT])
 {
-    return session != NULL && installed_identity(session, paths, pack)
-        && tilefinch_glyph_component_resolve(
-               paths, pack, path, TILEFINCH_INSTALL_PATH_LIMIT);
+    if (session == NULL || (unsigned) pack >= TILEFINCH_GLYPH_PACK_COUNT)
+        return false;
+#ifdef TILEFINCH_GLYPH_SESSION_TEST_SEAM
+    if (psp_glyph_component_session_test_identity != NULL) {
+        return installed_identity(session, paths, pack)
+            && tilefinch_glyph_component_resolve(
+                   paths, pack, path, TILEFINCH_INSTALL_PATH_LIMIT);
+    }
+#endif
+    session->installed_sequences[pack] = 0;
+    uint64_t sequence = 0;
+    uint8_t digest[32];
+    bool verified = session->budget != NULL && ensure_root(session)
+        && tilefinch_glyph_component_resolve_verified(
+               session->budget, paths, pack, &session->root,
+               &sequence, digest, NULL, path, TILEFINCH_INSTALL_PATH_LIMIT);
+    if (verified) session->installed_sequences[pack] = sequence;
+    return verified;
 }
 
 static bool attach_pack(
@@ -163,6 +178,38 @@ bool psp_glyph_component_session_attach_selected(
         tilefinch_glyph_provider_destroy(session->provider);
         session->provider = NULL;
         session->attached_mask = 0;
+        return false;
+    }
+    return true;
+}
+
+bool psp_glyph_component_session_attach_deferred(
+    PspGlyphComponentSession *session,
+    const TilefinchInstallPaths *paths, BrowserGlyphLanguage language,
+    bool color_emoji)
+{
+    if (session == NULL || paths == NULL || !paths->slotted
+        || session->budget == NULL || installer_owns_runtime(session))
+        return false;
+    TilefinchGlyphPack regional = TILEFINCH_GLYPH_PACK_JAPANESE;
+    bool need_regional = tilefinch_glyph_pack_for_language(
+            (unsigned) language, &regional)
+        && (session->attached_mask & pack_bit(regional)) == 0;
+    bool need_emoji = color_emoji
+        && (session->attached_mask
+            & pack_bit(TILEFINCH_GLYPH_PACK_COLOR_EMOJI)) == 0;
+    if (!need_regional && !need_emoji) return false;
+    uint16_t before = session->attached_mask;
+    if (!ensure_provider(session)) return false;
+    if (need_regional) (void) attach_pack(session, paths, regional);
+    if (need_emoji)
+        (void) attach_pack(session, paths, TILEFINCH_GLYPH_PACK_COLOR_EMOJI);
+    if (session->attached_mask == before) {
+        if (tilefinch_glyph_provider_pack_count(session->provider) == 0) {
+            (void) font_optional_glyph_provider_uninstall(session->provider);
+            tilefinch_glyph_provider_destroy(session->provider);
+            session->provider = NULL;
+        }
         return false;
     }
     return true;
@@ -465,11 +512,16 @@ bool psp_glyph_component_session_select_operation(
     }
     uint64_t sequence = 0;
     uint8_t digest[32] = {0};
-    bool installed = tilefinch_glyph_component_installed_identity(
-        budget, paths, pack, &session->root, &sequence, digest);
+    TilefinchUpdateRoot terminal_root = {0};
+    bool installed = tilefinch_glyph_component_resolve_verified(
+        budget, paths, pack, &session->root, &sequence, digest,
+        &terminal_root, NULL, 0);
     session->client = tilefinch_update_client_create(
         budget, &(TilefinchUpdateClientOptions) {
             .embedded_root = &session->root,
+            .trusted_root = installed
+                && terminal_root.version > session->root.version
+                ? &terminal_root : NULL,
             .installed_sequence = sequence,
             .installed_package_sha256 = digest,
             .installed_sequence_valid = installed,

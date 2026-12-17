@@ -1,28 +1,39 @@
 /* EventSource, built the first time a page reads the global (a ROM-backed
    lazy module; see Module boundaries in README.md). The host lends the
-   dom.js share for this evaluation only: a source's reconnect tasks are
-   cancelled with the cancel that reaches every timer. Native code delivers
-   a stream's open, chunks and end through the hook this publishes. */
+   dom.js share and trusted-event marker for this evaluation only: a source's
+   reconnect tasks are cancelled with the cancel that reaches every timer, and
+   network-delivered events are trusted. Native code delivers a stream's open,
+   chunks and end through the hook this publishes. */
 (() => {
   /* Loaded after the page may have replaced these globals: build errors,
      events and platform objects with what hardening.js captured. URL is
      the platform's: its _origin field is not a page-replaceable getter. */
-  const { defineProperty, dispatch, EventTarget, DOMException, URL, Map, Set,
-    TextDecoder, Uint8Array, ArrayBuffer, Error, TypeError, claimHooks } =
-    globalThis.__tilefinchEventInterfaces;
+  const { defineProperty, dispatch, EventTarget, DOMException,
+    URL, Map, Set, TextDecoder, Uint8Array, ArrayBuffer, Error, TypeError,
+    claimHooks } = globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.(),
     domShared = globalThis.__tilefinchDomShared,
-    createEvent = globalThis.__tilefinchCreateEvent;
+    trustedEvent = globalThis.__tilefinchTrustedEvent,
+    createEvent = globalThis.__tilefinchCreateEvent,
+    createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap;
+  delete globalThis.__tilefinchDomShared;
+  delete globalThis.__tilefinchTrustedEvent;
   const eventSources = new Map(),
-    eventSourceLimit = 2;
+    eventSourceLimit = 2,
+    sourceStates = createPrivateWeakMap();
+  const stateOf = (source) => {
+    const state = sourceStates.get(source);
+    if (!state) throw new TypeError("Illegal invocation");
+    return state;
+  };
   let deferredSources = null;
-  const scheduleSourceReconnect = (source) => {
-    if (source._closed || source._nativeId || source._reconnectTask) return true;
-    source._reconnectTask = __tilefinchRealmGlobal.__tilefinchScheduleTask(() => {
-      source._reconnectTask = 0;
+  const scheduleSourceReconnect = (source, state) => {
+    if (state.closed || state.nativeId || state.reconnectTask) return true;
+    state.reconnectTask = __tilefinchRealmGlobal.__tilefinchScheduleTask(() => {
+      state.reconnectTask = 0;
       source._connect();
-    }, Math.max(0, source._reconnectAt - __tilefinchRealmGlobal.__tilefinchSchedulerTime()));
-    return !!source._reconnectTask;
+    }, Math.max(0, state.reconnectAt - __tilefinchRealmGlobal.__tilefinchSchedulerTime()));
+    return !!state.reconnectTask;
   };
   const deferSourceReconnect = (source) => {
     if (!deferredSources) {
@@ -31,7 +42,9 @@
         let remaining = 128;
         for (const pending of deferredSources) {
           if (!remaining--) break;
-          if (scheduleSourceReconnect(pending)) deferredSources.delete(pending);
+          const pendingState = sourceStates.get(pending);
+          if (!pendingState || scheduleSourceReconnect(pending, pendingState))
+            deferredSources.delete(pending);
         }
         if (deferredSources.size) __tilefinchTimerCapacity[4] |= 16;
       };
@@ -49,33 +62,42 @@
       super();
       if (arguments.length < 1)
         throw new TypeError("EventSource requires a URL");
-      this.url = new URL(String(url), location.href).href;
+      const base = options !== null && typeof options === "object" &&
+        typeof options.__tilefinchBaseURL === "string"
+        ? options.__tilefinchBaseURL : location.href;
+      const parsed = new URL(String(url), base);
+      this.url = parsed.href;
       if (!/^https?:/.test(this.url))
         throw new DOMException(
           "EventSource requires HTTP or HTTPS",
           "SecurityError",
         );
-      this.withCredentials = !!options.withCredentials;
+      this.withCredentials = !!(options && options.withCredentials);
       this.readyState = EventSource.CONNECTING;
       this.onopen = null;
       this.onmessage = null;
       this.onerror = null;
-      this._nativeId = 0;
-      this._closed = false;
-      this._lastEventId = "";
-      this._retry = 3000;
-      this._decoder = null;
-      this._text = "";
-      this._data = [];
-      this._dataBytes = 0;
-      this._eventType = "";
-      this._idBuffer = "";
-      this._skipLF = false;
-      this._reconnectTask = 0;
-      this._reconnectAt = 0;
+      sourceStates.set(this, {
+        __proto__: null,
+        nativeId: 0,
+        closed: false,
+        lastEventId: "",
+        origin: parsed._origin,
+        retry: 3000,
+        decoder: null,
+        text: "",
+        data: [],
+        dataBytes: 0,
+        eventType: "",
+        idBuffer: "",
+        skipLF: false,
+        reconnectTask: 0,
+        reconnectAt: 0,
+      });
       this._connect();
     }
     _emit(event) {
+      trustedEvent(event);
       dispatch(this, event);
       try {
         const handler = this["on" + event.type];
@@ -87,55 +109,57 @@
         globalThis.__tilefinchReportUncaught(error, "event-source:" + event.type);
       }
     }
-    _resetParser() {
-      this._decoder = null;
-      this._text = "";
-      this._data = [];
-      this._dataBytes = 0;
-      this._eventType = "";
-      this._idBuffer = "";
-      this._skipLF = false;
+    _resetParser(state) {
+      state.decoder = null;
+      state.text = "";
+      state.data = [];
+      state.dataBytes = 0;
+      state.eventType = "";
+      /* Keep the last event ID buffer across reconnects per HTML spec. */
+      state.idBuffer = state.lastEventId;
+      state.skipLF = false;
     }
     _connect() {
-      if (this._closed || this._nativeId) return;
+      const state = stateOf(this);
+      if (state.closed || state.nativeId) return;
       deferredSources?.delete(this);
-      const task = this._reconnectTask;
-      this._reconnectTask = 0;
+      const task = state.reconnectTask;
+      state.reconnectTask = 0;
       domShared.cancelTimer(task);
-      this._resetParser();
+      this._resetParser(state);
       if (eventSources.size >= eventSourceLimit) {
         this._failAndReconnect();
         return;
       }
       try {
-        this._decoder = new TextDecoder();
+        state.decoder = new TextDecoder();
         const id = Number(
           __tilefinchEventSourceStart(
             this.url,
             this.withCredentials,
-            this._lastEventId,
+            state.lastEventId,
           ),
         );
         if (!(id > 0)) throw new Error("EventSource admission failed");
-        this._nativeId = id;
+        state.nativeId = id;
         eventSources.set(id, this);
       } catch (_) {
         this._failAndReconnect();
       }
     }
-    _line(line) {
+    _line(state, line) {
       if (line === "") {
-        this._lastEventId = this._idBuffer;
-        const data = this._data, type = this._eventType;
+        state.lastEventId = state.idBuffer;
+        const data = state.data, type = state.eventType;
         /* Consume the event before author code can throw or reenter. */
-        this._data = [];
-        this._dataBytes = 0;
-        this._eventType = "";
+        state.data = [];
+        state.dataBytes = 0;
+        state.eventType = "";
         if (data.length) {
           const event = createEvent(type || "message", {
             data: data.join("\n"),
-            origin: new URL(this.url)._origin,
-            lastEventId: this._lastEventId,
+            origin: state.origin,
+            lastEventId: state.lastEventId,
             source: null,
           }, "MessageEvent");
           this._emit(event);
@@ -148,92 +172,114 @@
       let value = colon < 0 ? "" : line.slice(colon + 1);
       if (value.startsWith(" ")) value = value.slice(1);
       if (field === "data") {
-        const separator = this._data.length ? 1 : 0;
+        const separator = state.data.length ? 1 : 0;
         if (
           value.length > 64 * 1024 - separator ||
-          this._dataBytes > 64 * 1024 - separator - value.length
+          state.dataBytes > 64 * 1024 - separator - value.length
         ) {
-          this._data = [];
-          this._dataBytes = 0;
+          state.data = [];
+          state.dataBytes = 0;
           this.close();
           this._emit(createEvent("error"));
           return;
         }
-        this._data.push(value);
-        this._dataBytes += separator + value.length;
+        state.data.push(value);
+        state.dataBytes += separator + value.length;
       }
-      else if (field === "event") this._eventType = value;
+      else if (field === "event") state.eventType = value;
       else if (field === "id" && !value.includes("\0"))
-        this._idBuffer = value;
+        state.idBuffer = value;
       else if (field === "retry" && /^\d+$/.test(value))
-        this._retry = Math.min(30000, Math.max(250, Number(value)));
+        state.retry = Math.min(30000, Math.max(250, Number(value)));
     }
     _chunk(bytes) {
+      const state = stateOf(this);
+      if (state.closed) return;
       let text =
         bytes instanceof ArrayBuffer
-          ? this._decoder.decode(new Uint8Array(bytes), { stream: true })
+          ? state.decoder.decode(new Uint8Array(bytes), { stream: true })
           : String(bytes);
-      if (this._skipLF && text.length) {
+      if (state.skipLF && text.length) {
         if (text[0] === "\n") text = text.slice(1);
-        this._skipLF = false;
+        state.skipLF = false;
       }
-      this._text += text;
+      state.text += text;
       for (;;) {
         let newline = -1;
-        for (let index = 0; index < this._text.length; index++) {
-          if (this._text[index] === "\n" || this._text[index] === "\r") {
+        for (let index = 0; index < state.text.length; index++) {
+          if (state.text[index] === "\n" || state.text[index] === "\r") {
             newline = index;
             break;
           }
         }
         if (newline < 0) {
-          if (this._text.length > 64 * 1024) {
+          if (state.text.length > 64 * 1024) {
             this.close();
             this._emit(createEvent("error"));
           }
           return;
         }
-        this._skipLF = this._text[newline] === "\r" &&
-          newline + 1 === this._text.length;
-        const line = this._text.slice(0, newline),
+        state.skipLF = state.text[newline] === "\r" &&
+          newline + 1 === state.text.length;
+        const line = state.text.slice(0, newline),
           consumed =
-            this._text[newline] === "\r" &&
-            this._text[newline + 1] === "\n"
+            state.text[newline] === "\r" &&
+            state.text[newline + 1] === "\n"
               ? newline + 2
               : newline + 1;
-        this._text = this._text.slice(consumed);
-        this._line(line);
-        if (this._closed) return;
+        state.text = state.text.slice(consumed);
+        this._line(state, line);
+        if (state.closed) return;
       }
     }
     _failAndReconnect() {
-      if (this._closed) return;
-      this._resetParser();
+      const state = stateOf(this);
+      if (state.closed) return;
+      this._resetParser(state);
       this.readyState = EventSource.CONNECTING;
-      this._reconnectAt = __tilefinchRealmGlobal.__tilefinchSchedulerTime() + this._retry;
-      if (!scheduleSourceReconnect(this)) deferSourceReconnect(this);
+      state.reconnectAt = __tilefinchRealmGlobal.__tilefinchSchedulerTime() + state.retry;
+      if (!scheduleSourceReconnect(this, state)) deferSourceReconnect(this);
       this._emit(createEvent("error"));
     }
     close() {
-      if (this._closed) return;
-      this._closed = true;
+      const state = stateOf(this);
+      if (state.closed) return;
+      state.closed = true;
       this.readyState = EventSource.CLOSED;
       deferredSources?.delete(this);
-      const task = this._reconnectTask;
-      this._reconnectTask = 0;
-      this._resetParser();
+      const task = state.reconnectTask;
+      state.reconnectTask = 0;
+      this._resetParser(state);
       domShared.cancelTimer(task);
-      if (this._nativeId) {
-        eventSources.delete(this._nativeId);
-        __tilefinchEventSourceClose(this._nativeId);
-        this._nativeId = 0;
+      if (state.nativeId) {
+        eventSources.delete(state.nativeId);
+        __tilefinchEventSourceClose(state.nativeId);
+        state.nativeId = 0;
       }
     }
   }
-  for (const [name, value] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSED", 2]]) {
-    defineProperty(EventSource, name, { __proto__: null, value });
-    defineProperty(EventSource.prototype, name, { __proto__: null, value });
+  defineProperty(EventSource, "CONNECTING", { __proto__: null, value: 0 });
+  defineProperty(EventSource.prototype, "CONNECTING", { __proto__: null, value: 0 });
+  defineProperty(EventSource, "OPEN", { __proto__: null, value: 1 });
+  defineProperty(EventSource.prototype, "OPEN", { __proto__: null, value: 1 });
+  defineProperty(EventSource, "CLOSED", { __proto__: null, value: 2 });
+  defineProperty(EventSource.prototype, "CLOSED", { __proto__: null, value: 2 });
+//#if TEST_PROBES
+  if (globalThis.__tilefinchTestProbes) {
+    defineProperty(EventSource.prototype, "_closed", {
+      __proto__: null, configurable: true, enumerable: false,
+      get() { return stateOf(this).closed; },
+    });
+    defineProperty(EventSource.prototype, "_data", {
+      __proto__: null, configurable: true, enumerable: false,
+      get() { return stateOf(this).data; },
+    });
+    defineProperty(EventSource.prototype, "_dataBytes", {
+      __proto__: null, configurable: true, enumerable: false,
+      get() { return stateOf(this).dataBytes; },
+    });
   }
+//#endif
   globalThis.EventSource = EventSource;
   publish?.("__tilefinchEventSourceInterface", EventSource);
   publish?.("__tilefinchDeliverEventSource", (
@@ -243,15 +289,19 @@
     origin,
   ) => {
     const source = eventSources.get(Number(id));
-    if (!source || source._closed) return false;
+    if (!source) return false;
+    const state = sourceStates.get(source);
+    if (!state || state.closed) return false;
     if (kind === "open") {
+      if (typeof origin === "string" && origin.length > 0)
+        state.origin = origin;
       source.readyState = EventSource.OPEN;
       source._emit(createEvent("open"));
     } else if (kind === "chunk") {
       source._chunk(payload);
     } else {
       eventSources.delete(Number(id));
-      source._nativeId = 0;
+      state.nativeId = 0;
       if (kind === "terminal") {
         source.close();
         source._emit(createEvent("error"));

@@ -117,6 +117,11 @@ typedef struct {
 
 typedef struct {
     const TilefinchUpdateRoot *embedded_root;
+    /* Optional rotated root verified from the installed active slot/component.
+       When its version exceeds embedded_root->version, verification requires
+       the envelope's root chain to pass through (or start at) this exact root
+       and never accept manifests signed under older roots. */
+    const TilefinchUpdateRoot *trusted_root;
     TilefinchUpdateCrypto crypto;
     uint64_t now_unix;
     bool clock_valid;
@@ -309,6 +314,7 @@ bool tilefinch_update_state_raise_installed_floor(
 
 typedef struct {
     const TilefinchUpdateRoot *embedded_root;
+    const TilefinchUpdateRoot *trusted_root;
     uint64_t now_unix;
     bool clock_valid;
     uint16_t launcher_protocol;
@@ -327,6 +333,9 @@ typedef struct {
 TilefinchUpdateStatus tilefinch_update_verify_slot(
     const char *slot_dir, const TilefinchUpdateSlotVerifyOptions *options,
     TilefinchUpdateVerifiedEnvelope *verified);
+bool tilefinch_update_slot_verified_root(
+    const char *slot_dir, const TilefinchUpdateRoot *embedded_root,
+    uint16_t launcher_protocol, TilefinchUpdateRoot *terminal_root);
 bool tilefinch_update_slot_is_developer(const char *slot_dir);
 
 typedef enum {
@@ -350,6 +359,7 @@ typedef enum {
 
 typedef struct {
     const TilefinchUpdateRoot *embedded_root;
+    const TilefinchUpdateRoot *trusted_root;
     uint64_t installed_sequence;
     const uint8_t *installed_package_sha256;
     bool installed_sequence_valid;

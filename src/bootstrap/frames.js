@@ -13,7 +13,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
      and throws with stays the realm's own when a page replaces the
      global. */
   const { String, Number, Map, Set, Error, TypeError, RangeError,
-    HTMLIFrameElement } = globalThis;
+    HTMLIFrameElement, URL, TextDecoder, queueMicrotask } = globalThis;
   const trustedEvent =
       __tilefinchRealmGlobal.__tilefinchTrustedEventShare.trustedEvent,
     newEvent =
@@ -86,10 +86,18 @@ globalThis.__tilefinchInstallFrames = (support) => {
     evictFrameWindow = () => {
       let candidate = null;
       for (const entry of frameWindows) {
-        if (candidate === null) candidate = entry;
-        if (!entry[1].active) {
+        if (!entry[1].active && !entry[1].managed) {
           candidate = entry;
           break;
+        }
+        if (!entry[1].active && candidate === null) candidate = entry;
+      }
+      if (candidate === null) {
+        for (const entry of frameWindows) {
+          if (!entry[1].managed) {
+            candidate = entry;
+            break;
+          }
         }
       }
       if (candidate === null) return;
@@ -204,10 +212,12 @@ globalThis.__tilefinchInstallFrames = (support) => {
     if (!state) {
       if (frameWindows.size >= frameWindowLimit) evictFrameWindow();
       try {
+      const initialSandbox = frameSandboxPolicy(element),
+        initialOpaque = initialSandbox.present && !initialSandbox.sameOrigin;
       state = {
         active: !!element?.isConnected,
-        sameOrigin: true,
-        opaqueOrigin: false,
+        sameOrigin: !initialOpaque,
+        opaqueOrigin: initialOpaque,
         managed: false,
         initialAboutBlank: true,
         targetName: null,
@@ -396,7 +406,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
         : blob ? new TextDecoder().decode(blobBytes(blob)) : "",
       standards = /^\s*<!doctype\s+html(?:\s|>)/i.test(text),
       frameDocument = text
-        ? new DOMParser().parseFromString(text, "text/html")
+        ? domShared.parseHTMLString(text)
         : globalThis.__tilefinchCreateFrameDocument(standards),
       generation = ++state.loadGeneration;
     const frameHref =
@@ -535,6 +545,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
       keyed = typeof encoded !== "string";
     if (
       normalizedTarget !== "*" &&
+      normalizedTarget !== "/" &&
       normalizedTarget !== String(senderOrigin)
     ) {
       if (keyed) discardFrameKeyBytes(encoded.keys, 0);

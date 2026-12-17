@@ -4934,8 +4934,11 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->stylesheet == NULL || argc < 2
-        || !JS_IsArray(context, argv[1])) return JS_UNDEFINED;
+    if (bridge == NULL || bridge->stylesheet == NULL || argc < 2)
+        return JS_UNDEFINED;
+    int is_array = JS_IsArray(context, argv[1]);
+    if (is_array < 0) return JS_EXCEPTION;
+    if (is_array == 0) return JS_UNDEFINED;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !bridge_node_is_connected(node)) return JS_UNDEFINED;

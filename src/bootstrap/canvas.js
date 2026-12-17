@@ -2,10 +2,10 @@
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { defineProperty, TypeError, RangeError, DOMException, Promise, Map,
-    WeakMap, Array, ArrayBuffer, Uint8Array, Uint8ClampedArray, Float32Array,
-    Float64Array, Blob, TextEncoder, claimHooks } =
-    globalThis.__tilefinchEventInterfaces;
+  const { defineProperty, freeze, TypeError, RangeError,
+    DOMException, Promise, Map, WeakMap, Array, ArrayBuffer, Uint8Array,
+    Uint8ClampedArray, Float32Array, Float64Array, Blob, TextEncoder,
+    claimHooks } = globalThis.__tilefinchEventInterfaces;
   /* Private hooks other modules call, reserved by hardening.js: this
      module's publisher, claimed before any page code can run (a realm
      without reserved hooks takes plain globals). */
@@ -2022,7 +2022,9 @@
         "The image is not decoded", "InvalidStateError");
       let sx = 0, sy = 0, sw = input.width, sh = input.height, options = {};
       if (args.length === 1) options = args[0] || {};
-      else if (args.length === 5) {
+      else if (args.length === 4) {
+        [sx, sy, sw, sh] = args;
+      } else if (args.length === 5) {
         [sx, sy, sw, sh, options] = args;
         options ||= {};
       } else if (args.length !== 0)
@@ -2748,10 +2750,33 @@
         Math.min(state.clipRect[2], Math.ceil(right)),
         Math.min(state.clipRect[3], Math.ceil(bottom)),
       ];
-      const rectangle = subpaths.length === 1 && subpaths[0].length >= 4 &&
-        subpaths[0].every((point) =>
-          (point.x === left || point.x === right) &&
-          (point.y === top || point.y === bottom));
+      let rectangle = false;
+      if (subpaths.length === 1 && left < right && top < bottom) {
+        const raw = subpaths[0], verts = [];
+        for (let i = 0; i < raw.length; i++) {
+          const pt = raw[i], prev = verts[verts.length - 1];
+          if (!prev || prev.x !== pt.x || prev.y !== pt.y) verts.push(pt);
+        }
+        if (verts.length > 1 &&
+            verts[0].x === verts[verts.length - 1].x &&
+            verts[0].y === verts[verts.length - 1].y)
+          verts.pop();
+        if (verts.length === 4) {
+          let corners = 0, axisAligned = true;
+          for (let i = 0; i < 4; i++) {
+            const p = verts[i], q = verts[(i + 1) & 3];
+            const xBit = p.x === left ? 0 : p.x === right ? 1 : -1;
+            const yBit = p.y === top ? 0 : p.y === bottom ? 2 : -1;
+            if (xBit < 0 || yBit < 0 ||
+                !((p.x === q.x && p.y !== q.y) || (p.y === q.y && p.x !== q.x))) {
+              axisAligned = false;
+              break;
+            }
+            corners |= 1 << (xBit | yBit);
+          }
+          rectangle = axisAligned && corners === 15;
+        }
+      }
       if (!rectangle) {
         if (state.clipPaths.length < 4)
           state.clipPaths.push({
@@ -2845,16 +2870,24 @@
     }
     setTransform(a, b, c, d, e, f) {
       const state = stateFor(this.canvas);
+      if (arguments.length === 0 || (arguments.length === 1 && (a === undefined || a === null))) {
+        state.transform = [1, 0, 0, 1, 0, 0];
+        return;
+      }
       if (typeof a === "object") {
-        const matrix = a instanceof DOMMatrix ? a : new DOMMatrix([
-          a.a,
-          a.b,
-          a.c,
-          a.d,
-          a.e,
-          a.f,
-        ]);
-        state.transform = [
+        let matrix;
+        if (a instanceof DOMMatrix) {
+          matrix = a;
+        } else {
+          const ma = a.a !== undefined ? a.a : a.m11 !== undefined ? a.m11 : 1,
+            mb = a.b !== undefined ? a.b : a.m12 !== undefined ? a.m12 : 0,
+            mc = a.c !== undefined ? a.c : a.m21 !== undefined ? a.m21 : 0,
+            md = a.d !== undefined ? a.d : a.m22 !== undefined ? a.m22 : 1,
+            me = a.e !== undefined ? a.e : a.m41 !== undefined ? a.m41 : 0,
+            mf = a.f !== undefined ? a.f : a.m42 !== undefined ? a.m42 : 0;
+          matrix = new DOMMatrix([ma, mb, mc, md, me, mf]);
+        }
+        const values = [
           matrix.a,
           matrix.b,
           matrix.c,
@@ -2862,6 +2895,7 @@
           matrix.e,
           matrix.f,
         ];
+        if (values.every(Number.isFinite)) state.transform = values;
         return;
       }
       const values = [a, b, c, d, e, f].map(Number);
@@ -3557,26 +3591,26 @@
       return btoa(binary);
     };
 
-  Object.defineProperties(HTMLCanvasElement.prototype, {
-    width: {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return dimensions(this).width;
-      },
-      set(value) {
-        this.setAttribute("width", String(Number(value) >>> 0));
-      },
+  defineProperty(HTMLCanvasElement.prototype, "width", {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get() {
+      return dimensions(this).width;
     },
-    height: {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return dimensions(this).height;
-      },
-      set(value) {
-        this.setAttribute("height", String(Number(value) >>> 0));
-      },
+    set(value) {
+      this.setAttribute("width", String(Number(value) >>> 0));
+    },
+  });
+  defineProperty(HTMLCanvasElement.prototype, "height", {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    get() {
+      return dimensions(this).height;
+    },
+    set(value) {
+      this.setAttribute("height", String(Number(value) >>> 0));
     },
   });
   HTMLCanvasElement.prototype.getContext = function getContext(type, attributes = undefined) {
@@ -3768,7 +3802,8 @@
   /* webgl.js's texImage2D(canvas) source. It is page-callable, so it hands
      out a copy of an origin-clean canvas only, never the live state. */
   publish("__tilefinchCanvasReadbackState", (canvas) => {
-    if (!(canvas instanceof HTMLCanvasElement)) return null;
+    if (!(canvas instanceof HTMLCanvasElement) &&
+        !(canvas instanceof OffscreenCanvas)) return null;
     const state = canvasReadbackState(canvas);
     if (!state || state.originClean === false ||
         !canvasElementOriginClean(canvas)) return null;
@@ -3824,14 +3859,12 @@
       if (state) markCanvasFull(state);
     }
   });
-  Object.assign(globalThis, {
-    CanvasGradient,
-    CanvasPattern,
-    CanvasRenderingContext2D,
-    DOMMatrix,
-    DOMMatrixReadOnly,
-    ImageData,
-    ImageBitmap,
-    Path2D,
-  });
+  globalThis.CanvasGradient = CanvasGradient;
+  globalThis.CanvasPattern = CanvasPattern;
+  globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  globalThis.DOMMatrix = DOMMatrix;
+  globalThis.DOMMatrixReadOnly = DOMMatrixReadOnly;
+  globalThis.ImageData = ImageData;
+  globalThis.ImageBitmap = ImageBitmap;
+  globalThis.Path2D = Path2D;
 })();

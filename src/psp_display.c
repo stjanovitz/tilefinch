@@ -636,14 +636,17 @@ bool psp_display_video_end(PspDisplay *display)
      * and a panel still latched on the video surface while they do is the
      * whole screen turned to noise.
      *
-     * The video layout is written over the page buffers, so the one about to
-     * be reasserted holds video bytes rather than the page frame it held
-     * before. Clear it: one frame of black while the next present composes
-     * the page, instead of one frame of a 32-bit picture read as 565. The
-     * cost is one memset of a quarter megabyte, once, on the way out of a
-     * video session.
+     * The video layout overlays the page triple: video slot 0 covers page
+     * slots 0 and 1, while video slot 1 covers page slot 2. While video is
+     * active, the live scanned-out frame is video slot `back_buffer ^ 1`.
+     * Clear and latch a 16-bit page slot that is disjoint from that live
+     * video front buffer: when video back is 0 (live front is video 1),
+     * page slot 0 is disjoint; when video back is 1 (live front is video 0),
+     * page slot 2 is disjoint. Update back_buffer to the next page slot so
+     * front/back accessors remain consistent.
      */
-    unsigned front_index = page_previous_buffer(display->back_buffer);
+    unsigned front_index = display->back_buffer == 0u ? 0u : 2u;
+    display->back_buffer = (front_index + 1u) % PSP_DISPLAY_PAGE_BUFFER_COUNT;
     uint16_t *front = buffer_at(display, front_index);
     if (front != NULL)
         memset(front, 0, PSP_DISPLAY_BUFFER_PIXELS * sizeof(*front));

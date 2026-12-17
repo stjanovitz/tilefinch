@@ -4140,6 +4140,7 @@ static bool lite_bootstrap_scan_pump(const char *data, size_t length,
             && identity->client_version[0] != '\0'
             && identity->visitor[0] != '\0'
             && (!need_auth_user || identity->auth_user_known)
+            && (!need_auth_user || !channel_switching || identity->page_id_known)
             && (account == NULL
                 || (account->client_name[0] != '\0'
                     && account->login_known)));
@@ -5283,7 +5284,7 @@ YoutubeLiteLoadJob *youtube_lite_load_begin_navigation(
                                     sizeof(token_probe), true)
         && token_probe[0] != '\0');
     if (!job->signin_handoff && lite_document_cache_get(job)) return job;
-    bool reused_watch = lite_watch_facts_get(job);
+    bool reused_watch = !job->signin_handoff && lite_watch_facts_get(job);
     if (reused_watch && !job->supplemental_requested) return job;
     size_t reservation = maximum_source_bytes;
     if (reservation < LITE_SUPPLEMENTAL_LIMIT(route))

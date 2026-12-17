@@ -3439,32 +3439,64 @@ static bool whole_document_run(const WholeDocumentScripts *scripts,
     size_t length = 0;
     char *written =
         script_runtime_whole_document_write_end(scripts->runtime, &length);
-    lxb_dom_node_t *parent = node->parent, *end = node->next;
+    /* Script execution may have detached and destroyed `node`; re-resolve
+       its handle before reading tree links or inserting written markup. */
+    node = script_runtime_node_handle_resolve(scripts->runtime, handle);
+    lxb_dom_node_t *parent = node != NULL ? node->parent : NULL;
+    lxb_dom_node_t *end = node != NULL ? node->next : NULL;
     bool inserted = ok && written != NULL && parent != NULL
         && document_insert_markup_after(scripts->document, node, written,
                                         length);
     budget_free(scripts->budget, written);
     if (!inserted || depth >= WHOLE_DOCUMENT_WRITE_DEPTH_LIMIT) return ok;
+    long parent_handle = script_runtime_node_weak_handle(
+        scripts->runtime, parent);
+    long end_handle = end != NULL
+        ? script_runtime_node_weak_handle(scripts->runtime, end) : 0;
     ExternalScriptMetrics *metrics = scripts->metrics;
     for (lxb_dom_node_t *at = node->next; at != NULL && at != end;) {
         bool script = document_element_name_is(at, "script");
         ScriptKind kind = script ? script_kind(at) : SCRIPT_KIND_INERT;
-        long handle = kind == SCRIPT_KIND_INERT ? 0
+        long at_handle = kind == SCRIPT_KIND_INERT ? 0
             : script_runtime_node_weak_handle(scripts->runtime, at);
-        if (handle != 0 && *scripts->script_count < EXTERNAL_SCRIPT_HARD_LIMIT
-            && script_plan_record_handle(scripts->plan, handle,
+        if (at_handle != 0 && *scripts->script_count < EXTERNAL_SCRIPT_HARD_LIMIT
+            && script_plan_record_handle(scripts->plan, at_handle,
                                          *scripts->script_count)) {
-            scripts->plan->scripts[(*scripts->script_count)++] = handle;
+            scripts->plan->scripts[(*scripts->script_count)++] = at_handle;
             metrics->discovered++;
             metrics->parser_blocking++;
             bool written_module = kind == SCRIPT_KIND_MODULE;
             if (written_module) metrics->modules++;
             size_t source_length = 0;
             const char *source = script_source_attribute(at, &source_length);
+            lxb_dom_node_t *fallback_next = whole_document_next(
+                parent, at, false);
+            long fallback_handle = fallback_next != NULL
+                ? script_runtime_node_weak_handle(
+                      scripts->runtime, fallback_next)
+                : 0;
             if (!whole_document_run(
-                    scripts, at, handle, source != NULL && source_length != 0,
+                    scripts, at, at_handle, source != NULL && source_length != 0,
                     written_module, false, !written_module, depth + 1u))
                 return false;
+            parent = script_runtime_node_handle_resolve(
+                scripts->runtime, parent_handle);
+            end = end_handle == 0 ? NULL
+                : script_runtime_node_handle_resolve(
+                      scripts->runtime, end_handle);
+            if (parent == NULL || (end_handle != 0 && end == NULL)) break;
+            lxb_dom_node_t *live_at = script_runtime_node_handle_resolve(
+                scripts->runtime, at_handle);
+            if (live_at != NULL && document_node_within(live_at, parent)) {
+                at = whole_document_next(parent, live_at, false);
+            } else {
+                lxb_dom_node_t *live_next = fallback_handle == 0 ? NULL
+                    : script_runtime_node_handle_resolve(
+                          scripts->runtime, fallback_handle);
+                at = live_next != NULL && document_node_within(live_next, parent)
+                    ? live_next : NULL;
+            }
+            continue;
         }
         at = whole_document_next(parent, at, !script);
     }

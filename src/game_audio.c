@@ -8,10 +8,12 @@
 #include <string.h>
 
 #if defined(PSP)
+#include "psp_thread_contract.h"
 #include "tilefinch/psp_fpu.h"
 #include "tilefinch/psp_threads.h"
 #include <pspaudio.h>
 #include <pspkernel.h>
+#include <psputils.h>
 #endif
 
 typedef struct {
@@ -193,6 +195,12 @@ typedef struct {
 } GameAudioBuffer;
 
 typedef struct {
+    uint32_t start_output_frame;
+    uint32_t targets_q12;
+    uint32_t coefficient_q15;
+} GameAudioEnvelopeSnapshot;
+
+typedef struct {
     /* 0 = free, 1 = ready, 2 = browser initialization,
        3 = mixer-owned, 4 = stop requested while mixer-owned,
        5 = generation-tagged completion awaiting browser consumption. */
@@ -212,6 +220,8 @@ typedef struct {
     _Atomic uint32_t gains_q8;
     GameAudioEnvelopeSegment
         envelope[TILEFINCH_GAME_AUDIO_ENVELOPE_SEGMENT_LIMIT];
+    GameAudioEnvelopeSnapshot
+        mixer_envelope[TILEFINCH_GAME_AUDIO_ENVELOPE_SEGMENT_LIMIT];
     _Atomic uint32_t envelope_count;
     _Atomic uint32_t envelope_generation;
     uint32_t mixer_envelope_generation;
@@ -259,7 +269,7 @@ struct TilefinchGameAudio {
     GameAudioAnalyser analysers[TILEFINCH_GAME_AUDIO_ANALYSER_LIMIT];
     /* Microphone samples for stream voices: the browser thread writes and
        publishes stream_written; each stream voice keeps its own cursor. */
-    int16_t *stream;
+    _Atomic int16_t *stream;
     _Atomic uint32_t stream_written;
     _Atomic bool stream_audible;
     /* Odd while tilefinch_game_audio_mix runs: a retired lane is freed only
@@ -286,6 +296,8 @@ struct TilefinchGameAudio {
     SceUID thread;
     int channel;
     _Atomic bool worker_exited;
+    int16_t output_block[TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u]
+        __attribute__((aligned(64)));
 #endif
 #if defined(PSP) || defined(TILEFINCH_GAME_AUDIO_MIX_TEST)
     /* One output writer; a browser read never waits for it. Use native
@@ -350,7 +362,7 @@ TilefinchGameAudio *tilefinch_game_audio_create(Budget *budget)
         atomic_init(&audio->voices[i].step_fraction, 0u);
         atomic_init(&audio->voices[i].gains_q8, 0u);
         atomic_init(&audio->voices[i].envelope_count, 0u);
-        atomic_init(&audio->voices[i].envelope_generation, 1u);
+        atomic_init(&audio->voices[i].envelope_generation, 2u);
         GameAudioCurve *curves[] = {
             &audio->voices[i].gain_curve, &audio->voices[i].pitch_curve};
         for (size_t at = 0; at < 2; at++) {
@@ -616,7 +628,7 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
     if (arguments != NULL && argument_size == sizeof(audio))
         memcpy(&audio, arguments, sizeof(audio));
     if (audio == NULL) return -1;
-    int16_t block[TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u];
+    int16_t *block = audio->output_block;
     while (!atomic_load_explicit(&audio->stop, memory_order_acquire)) {
         if (atomic_load_explicit(&audio->suspended, memory_order_acquire)
             || !game_audio_any_voice(audio)) {
@@ -648,6 +660,7 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
             output_volume = 0;
 #endif
         uint64_t submit_ns = tilefinch_platform_monotonic_time_ns();
+        sceKernelDcacheWritebackRange(block, sizeof(audio->output_block));
         int output_result = sceAudioOutputBlocking(audio->channel, output_volume, block);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         if (measure) {
@@ -726,13 +739,43 @@ static void game_audio_platform_suspend(TilefinchGameAudio *audio)
     atomic_store_explicit(&audio->stop, true, memory_order_release);
     if (audio->event >= 0)
         (void) sceKernelSetEventFlag(audio->event, GAME_AUDIO_EVENT_STOP);
-    (void) sceKernelWaitThreadEnd(audio->thread, NULL);
-    (void) sceKernelDeleteThread(audio->thread);
+    int waited = psp_thread_wait_end_bounded(audio->thread, 500000u);
+    if (waited >= 0) {
+        (void) sceKernelDeleteThread(audio->thread);
+    } else {
+        (void) sceKernelTerminateDeleteThread(audio->thread);
+        uint32_t epoch = atomic_load_explicit(
+            &audio->mix_epoch, memory_order_relaxed);
+        if ((epoch & 1u) != 0u) {
+            atomic_store_explicit(
+                &audio->mix_epoch, epoch + 1u, memory_order_release);
+        }
+        for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_VOICE_LIMIT; i++) {
+            uint32_t state = atomic_load_explicit(
+                &audio->voices[i].active, memory_order_acquire);
+            if (state == 3u || state == 4u) {
+                atomic_store_explicit(
+                    &audio->voices[i].active, 5u, memory_order_release);
+            }
+        }
+    }
     audio->thread = -1;
     if (audio->event >= 0) (void) sceKernelDeleteEventFlag(audio->event);
     audio->event = -1;
-    if (audio->channel >= 0) (void) sceAudioChRelease(audio->channel);
-    audio->channel = -1;
+    if (audio->channel >= 0) {
+        for (unsigned attempt = 0; attempt < 20u; attempt++) {
+            int rest = sceAudioGetChannelRestLen(audio->channel);
+            if (rest <= 0 && sceAudioChRelease(audio->channel) >= 0) {
+                audio->channel = -1;
+                break;
+            }
+            sceKernelDelayThread(5000);
+        }
+        if (audio->channel >= 0) {
+            (void) sceAudioChRelease(audio->channel);
+            audio->channel = -1;
+        }
+    }
     atomic_store_explicit(&audio->stop, false, memory_order_release);
     atomic_store_explicit(&audio->worker_exited, false, memory_order_release);
 }
@@ -839,8 +882,8 @@ static GameAudioVoice *game_audio_claim_voice(
         atomic_store_explicit(
             &voice->envelope_count, 0u, memory_order_relaxed);
         uint32_t envelope_generation = atomic_load_explicit(
-            &voice->envelope_generation, memory_order_relaxed) + 1u;
-        if (envelope_generation == 0u) envelope_generation = 1u;
+            &voice->envelope_generation, memory_order_relaxed) + 2u;
+        if (envelope_generation == 0u) envelope_generation = 2u;
         atomic_store_explicit(
             &voice->envelope_generation, envelope_generation,
             memory_order_release);
@@ -1063,12 +1106,15 @@ bool tilefinch_game_audio_cancel_envelope(
     atomic_store_explicit(&voice->gain_curve.count, 0u, memory_order_relaxed);
     atomic_store_explicit(&voice->gain_curve.generation,
         curve_generation + 2u, memory_order_release);
-    atomic_store_explicit(&voice->envelope_count, 0u, memory_order_release);
     uint32_t generation = atomic_load_explicit(
-        &voice->envelope_generation, memory_order_relaxed) + 1u;
-    if (generation == 0u) generation = 1u;
+        &voice->envelope_generation, memory_order_relaxed);
     atomic_store_explicit(
-        &voice->envelope_generation, generation, memory_order_release);
+        &voice->envelope_generation, generation + 1u, memory_order_seq_cst);
+    atomic_store_explicit(&voice->envelope_count, 0u, memory_order_relaxed);
+    uint32_t next_generation = generation + 2u;
+    if (next_generation == 0u) next_generation = 2u;
+    atomic_store_explicit(
+        &voice->envelope_generation, next_generation, memory_order_release);
     return true;
 }
 
@@ -1110,9 +1156,10 @@ bool tilefinch_game_audio_schedule_envelope_target(
        output resolution here and avoids pulling exponential evaluation into
        a browser-thread command that exists to keep the mixer cheap. */
     double coefficient = 1.0 / (time_constant_seconds * 44100.0);
-    uint32_t coefficient_q15 = (uint32_t) (coefficient * 32768.0 + 0.5);
-    if (coefficient_q15 == 0u) coefficient_q15 = 1u;
-    if (coefficient_q15 > 32767u) coefficient_q15 = 32767u;
+    double scaled = coefficient * 32768.0 + 0.5;
+    if (!(scaled >= 1.0)) scaled = 1.0;
+    if (scaled > 32767.0) scaled = 32767.0;
+    uint32_t coefficient_q15 = (uint32_t) scaled;
     GameAudioEnvelopeSegment *segment = &voice->envelope[count];
     atomic_store_explicit(
         &segment->start_output_frame, start, memory_order_relaxed);
@@ -1737,18 +1784,33 @@ bool tilefinch_game_audio_mix(TilefinchGameAudio *audio, int16_t *stereo,
             uint32_t envelope_generation = 0u;
             uint32_t envelope_count = 0u;
             bool envelope_snapshot_stable = false;
-            /* A cancellation publishes a new generation separately from the
-               replacement segment count. Take a bounded seqlock-style
-               snapshot so a browser-thread reschedule cannot splice the old
-               generation to the new segment array. A racing update waits at
-               most one 512-frame output block. */
+            GameAudioEnvelopeSnapshot snapshot[
+                TILEFINCH_GAME_AUDIO_ENVELOPE_SEGMENT_LIMIT];
+            /* A cancellation uses an odd/even seqlock generation around
+               clearing the segment array. Snapshot the segments at block start
+               so a concurrent cancel + reschedule cannot tear reads mid-block.
+               A racing update waits at most one 512-frame output block. */
             for (size_t attempt = 0u; attempt < 2u; attempt++) {
                 envelope_generation = atomic_load_explicit(
                     &audio->voices[i].envelope_generation,
                     memory_order_acquire);
+                if ((envelope_generation & 1u) != 0u) continue;
                 envelope_count = atomic_load_explicit(
                     &audio->voices[i].envelope_count,
                     memory_order_acquire);
+                if (envelope_count > TILEFINCH_GAME_AUDIO_ENVELOPE_SEGMENT_LIMIT)
+                    envelope_count = TILEFINCH_GAME_AUDIO_ENVELOPE_SEGMENT_LIMIT;
+                for (uint32_t s = 0u; s < envelope_count; s++) {
+                    GameAudioEnvelopeSegment *segment =
+                        &audio->voices[i].envelope[s];
+                    snapshot[s].start_output_frame = atomic_load_explicit(
+                        &segment->start_output_frame, memory_order_relaxed);
+                    snapshot[s].targets_q12 = atomic_load_explicit(
+                        &segment->targets_q12, memory_order_relaxed);
+                    snapshot[s].coefficient_q15 = atomic_load_explicit(
+                        &segment->coefficient_q15, memory_order_relaxed);
+                }
+                atomic_thread_fence(memory_order_acquire);
                 uint32_t generation_after = atomic_load_explicit(
                     &audio->voices[i].envelope_generation,
                     memory_order_acquire);
@@ -1757,9 +1819,15 @@ bool tilefinch_game_audio_mix(TilefinchGameAudio *audio, int16_t *stereo,
                     break;
                 }
             }
-            if (!envelope_snapshot_stable) envelope_count = 0u;
+            if (!envelope_snapshot_stable) {
+                envelope_count = 0u;
+            } else {
+                for (uint32_t s = 0u; s < envelope_count; s++)
+                    audio->voices[i].mixer_envelope[s] = snapshot[s];
+            }
             envelope_counts[i] = envelope_count;
-            if (audio->voices[i].mixer_envelope_generation
+            if (envelope_snapshot_stable
+                && audio->voices[i].mixer_envelope_generation
                     != envelope_generation) {
                 audio->voices[i].mixer_envelope_generation =
                     envelope_generation;
@@ -2019,19 +2087,16 @@ bool tilefinch_game_audio_mix(TilefinchGameAudio *audio, int16_t *stereo,
                     output_frame, voice->start_output_frame)) continue;
             uint32_t envelope_count = envelope_counts[i];
             while (voice->mixer_envelope_cursor < envelope_count) {
-                GameAudioEnvelopeSegment *segment =
-                    &voice->envelope[voice->mixer_envelope_cursor];
-                uint32_t start = atomic_load_explicit(
-                    &segment->start_output_frame, memory_order_relaxed);
-                if (!game_audio_frame_reached(output_frame, start)) break;
-                uint32_t targets = atomic_load_explicit(
-                    &segment->targets_q12, memory_order_relaxed);
+                const GameAudioEnvelopeSnapshot *segment =
+                    &voice->mixer_envelope[voice->mixer_envelope_cursor];
+                if (!game_audio_frame_reached(
+                        output_frame, segment->start_output_frame)) break;
+                uint32_t targets = segment->targets_q12;
                 voice->mixer_target_left_q12 =
                     (int32_t) (targets & 0xffffu);
                 voice->mixer_target_right_q12 =
                     (int32_t) (targets >> 16);
-                voice->mixer_coefficient_q15 = atomic_load_explicit(
-                    &segment->coefficient_q15, memory_order_relaxed);
+                voice->mixer_coefficient_q15 = segment->coefficient_q15;
                 voice->mixer_envelope_cursor++;
             }
             if (voice->mixer_coefficient_q15 != 0u) {
@@ -2190,9 +2255,11 @@ void tilefinch_game_audio_destroy(TilefinchGameAudio *audio)
     for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_ANALYSER_LIMIT; i++)
         budget_free(audio->budget, audio->analysers[i].history);
     /* Microphone samples never outlive the engine, even in freed memory. */
-    if (audio->stream != NULL)
-        memset(audio->stream, 0, TILEFINCH_GAME_AUDIO_STREAM_SAMPLES * sizeof(*audio->stream));
-    budget_free(audio->budget, audio->stream);
+    if (audio->stream != NULL) {
+        for (size_t i = 0; i < TILEFINCH_GAME_AUDIO_STREAM_SAMPLES; i++)
+            atomic_store_explicit(&audio->stream[i], 0, memory_order_relaxed);
+    }
+    budget_free(audio->budget, (void *) audio->stream);
     Budget *budget = audio->budget;
     budget_free(budget, audio->scratch);
     budget_free(budget, audio->constant_accum);

@@ -220,11 +220,16 @@ static unsigned char *svg_rasterize(Budget *budget,
         float scale_x = (float) output_width / svg->width;
         float scale_y = (float) output_height / svg->height;
         float scale = scale_x < scale_y ? scale_x : scale_y;
-        nsvgRasterize(rasterizer, svg, 0.0f, 0.0f, scale, pixels,
-                      output_width, output_height, output_width * 4);
+        if (isfinite(scale) && scale > 0.0f) {
+            nsvgRasterize(rasterizer, svg, 0.0f, 0.0f, scale, pixels,
+                          output_width, output_height, output_width * 4);
+            if (context != NULL && context->shadows != NULL
+                && !svg_allocation_failed) {
+                svg_shadow_paint(context, svg, pixels, output_width,
+                                 output_height, scale);
+            }
+        }
         nsvgDeleteRasterizer(rasterizer);
-        if (context != NULL && context->shadows != NULL && !svg_allocation_failed)
-            svg_shadow_paint(context, svg, pixels, output_width, output_height, scale);
     }
     svg_profile_add(&svg_profile.raster_us, raster_started);
     if (raster_started != 0) svg_profile.rasters++;

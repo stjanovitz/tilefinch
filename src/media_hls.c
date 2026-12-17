@@ -230,6 +230,7 @@ struct MediaHlsSource {
     size_t queue_consumed;
     size_t queue_write;
     size_t queue_used;
+    uint64_t total_bytes_received;
     uint64_t next_identity;
     HlsRequest requests[2];
     MediaHlsPlaylist *pending_playlist;
@@ -494,7 +495,7 @@ static HlsLineKind hls_line_kind(char *line, char **value,
         || strcmp(line, "#EXT-X-PLAYLIST-TYPE:VOD") == 0)
         return HLS_LINE_END_LIST;
     if (strncmp(line, "#EXT-X-KEY:", 11u) == 0
-        && strstr(line + 11u, "METHOD=NONE") == NULL) {
+        && !hls_attribute_is(line + 11u, "METHOD", "NONE")) {
         hls_error(error, error_size, "encrypted HLS is unsupported");
         return HLS_LINE_UNSUPPORTED;
     }
@@ -2353,6 +2354,7 @@ static bool hls_pump(MediaHlsSource *source, uint64_t now_us)
         source->stats.bytes_received = length
                 > SIZE_MAX - source->stats.bytes_received
             ? SIZE_MAX : source->stats.bytes_received + length;
+        source->total_bytes_received += (uint64_t) length;
         size_t total = source->transport_tail + length;
         if (source->track_selection == MEDIA_HLS_TRACK_AUDIO
             && source->audio_segment_kind == HLS_AUDIO_SEGMENT_UNKNOWN) {
@@ -2623,9 +2625,12 @@ bool media_hls_source_align_live_start(MediaHlsSource *video,
            && audio->queue[audio->queue_head].raw_pts90k < (uint64_t) -d)
         hls_release_head(audio);
     audio->seek_pristine = pristine;
-    for (size_t i = 0; i < audio->queue_count; i++)
-        audio->queue[(audio->queue_head + i) % HLS_SAMPLE_LIMIT].raw_pts90k
-            += (uint64_t) d;
+    for (size_t i = 0; i < audio->queue_count; i++) {
+        uint64_t *pts =
+            &audio->queue[(audio->queue_head + i) % HLS_SAMPLE_LIMIT].raw_pts90k;
+        if (d < 0 && *pts < (uint64_t) -d) *pts = 0;
+        else *pts += (uint64_t) d;
+    }
     return !hls_source_ready(audio);
 }
 
@@ -2651,10 +2656,10 @@ MediaHlsPrimeStatus media_hls_source_prime(
        Take steps until the source is ready, the transport waits, or
        HLS_DELIVERY_VISIT_BYTES have been parsed; the step bound covers steps
        that finish a segment without consuming bytes. */
-    size_t start = source->stats.bytes_received;
+    uint64_t start = source->total_bytes_received;
     for (unsigned step = 0; step < HLS_PRIME_VISIT_STEPS; step++) {
         if (!hls_pump(source, 0) || hls_source_ready(source)
-            || source->stats.bytes_received - start
+            || source->total_bytes_received - start
                    >= HLS_DELIVERY_VISIT_BYTES) break;
     }
     if (source->failed) {
@@ -2688,10 +2693,10 @@ void media_hls_source_pump(MediaHlsSource *source, uint64_t now_us)
        A visit takes steps until the transport waits or HLS_DELIVERY_VISIT_BYTES
        arrive: one TS packet per frame-loop visit is slower than the wire rate
        of ordinary streams, which starved playback. */
-    size_t start = source->stats.bytes_received;
+    uint64_t start = source->total_bytes_received;
     while (!source->failed && !source->ended
            && !hls_queue_holding(source)
-           && source->stats.bytes_received - start
+           && source->total_bytes_received - start
                 < HLS_DELIVERY_VISIT_BYTES) {
         if (!hls_pump(source, now_us)) break;
     }

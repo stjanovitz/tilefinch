@@ -173,6 +173,27 @@ static int test_formats(void)
     CHECK(!psp_boot_module_format(header, sizeof(header)));
     memcpy(header, "\0PBP", 4);
     CHECK(!psp_boot_module_format(header, sizeof(header)));
+    /* ~PSP gzip-compressed user PRX (e.g. produced by psp-packer). */
+    uint8_t packed[20] = {'~', 'P', 'S', 'P', 0, 0, 1, 0, 1, 0, 'T', 'i', 'l', 'e', 'f', 'i', 'n', 'c', 'h', 0};
+    CHECK(psp_boot_module_format(packed, sizeof(packed)));
+    for (size_t at = 0; at < sizeof(packed); at++)
+        CHECK(!psp_boot_module_format(packed, at));
+    /* Kernel-mode ~PSP module must be rejected. */
+    packed[5] = 0x10;
+    CHECK(!psp_boot_module_format(packed, sizeof(packed)));
+    packed[5] = 0;
+    /* Uncompressed or unknown ~PSP compression attributes must be rejected. */
+    packed[6] = 0;
+    CHECK(!psp_boot_module_format(packed, sizeof(packed)));
+    packed[6] = 3;
+    CHECK(!psp_boot_module_format(packed, sizeof(packed)));
+    packed[6] = 1;
+    packed[7] = 1;
+    CHECK(!psp_boot_module_format(packed, sizeof(packed)));
+    packed[7] = 0;
+    /* Empty module name must be rejected. */
+    packed[10] = 0;
+    CHECK(!psp_boot_module_format(packed, sizeof(packed)));
     return 0;
 }
 

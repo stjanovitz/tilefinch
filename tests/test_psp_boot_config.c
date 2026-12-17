@@ -393,13 +393,41 @@ static int test_file_kb_migration(void)
           && strcmp(text, "file_kb=512\n") == 0);
     CHECK(remove(staged) == 0);
 
-    /* No file, nothing to do. */
-    CHECK(remove(path) == 0);
-    CHECK(psp_boot_config_migrate_file_kb(path)
-          == PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED);
+    /* Single-pass load_migrated: migrates legacy file_kb=512 once and leaves
+       already-migrated or non-512 files untouched without re-reading. */
+    CHECK(write_text(path, "url=https://example.org/\nfile_kb=512\n") == 0);
+    psp_boot_config_defaults(&config);
+    PspBootConfigMigration migrated = PSP_BOOT_CONFIG_MIGRATION_FAILED;
+    CHECK(psp_boot_config_load_migrated(&config, path, NULL, NULL, &migrated)
+          && migrated == PSP_BOOT_CONFIG_MIGRATION_DONE
+          && config.file_kb == current
+          && strcmp(config.url, "https://example.org/") == 0);
+    /* Second load sees the migrated mark and does not run migration again. */
+    psp_boot_config_defaults(&config);
+    migrated = PSP_BOOT_CONFIG_MIGRATION_FAILED;
+    CHECK(psp_boot_config_load_migrated(&config, path, NULL, NULL, &migrated)
+          && migrated == PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED
+          && config.file_kb == current);
+    /* Staged game file keeps file_kb=512 under load_migrated too. */
+    CHECK(write_text(staged, "name=treadline\n") == 0);
+    CHECK(write_text(path, "file_kb=512\n") == 0);
+    psp_boot_config_defaults(&config);
+    migrated = PSP_BOOT_CONFIG_MIGRATION_FAILED;
+    CHECK(psp_boot_config_load_migrated(&config, path, NULL, NULL, &migrated)
+          && migrated == PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED
+          && config.file_kb == 512L);
+    CHECK(remove(staged) == 0);
+
+    /* No file (and no backup), nothing to do. */
     char backup[sizeof(path) + 8u];
     snprintf(backup, sizeof(backup), "%s.bak", path);
     (void) remove(backup);
+    CHECK(remove(path) == 0);
+    CHECK(psp_boot_config_migrate_file_kb(path)
+          == PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED);
+    psp_boot_config_defaults(&config);
+    CHECK(!psp_boot_config_load_migrated(&config, path, NULL, NULL, &migrated)
+          && migrated == PSP_BOOT_CONFIG_MIGRATION_NOT_NEEDED);
     return 0;
 }
 

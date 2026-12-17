@@ -61,6 +61,42 @@ class StartupBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'offsets'):
                 startup.prepare(pbp, module, header)
 
+    def test_pair_packed_psp_prx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            module, pbp, header = [directory/name for name in ('browser.prx', 'browser.PBP', 'bundle.h')]
+            payload = b'\x1f\x8b\x08\0' + b'compressed-prx'*32
+            packed = bytearray(0x150 + len(payload))
+            packed[0:4] = b'~PSP'
+            struct.pack_into('<HH', packed, 4, 0x0000, 0x0001)
+            packed[10:19] = b'Tilefinch'
+            struct.pack_into('<II', packed, 0x28, 4096, len(packed))
+            packed[0x150:] = payload
+            body = bytes(packed)
+            package = b'\0PBP\0\0\1\0' + struct.pack('<8I', *([40]*7), 40+len(body)) + body
+            module.write_bytes(body)
+            pbp.write_bytes(package)
+            startup.prepare(pbp, module, header)
+            digest = hashlib.sha256(body).digest()
+            self.assertEqual(pbp.read_bytes(), package + b'TFBOOT01' + digest)
+            self.assertIn('startup-'+digest.hex()+'.prx', header.read_text())
+            # Kernel-mode ~PSP module must be rejected.
+            bad = bytearray(body)
+            struct.pack_into('<H', bad, 4, 0x1000)
+            bad_bytes = bytes(bad)
+            module.write_bytes(bad_bytes)
+            pbp.write_bytes(b'\0PBP\0\0\1\0' + struct.pack('<8I', *([40]*7), 40+len(bad_bytes)) + bad_bytes)
+            with self.assertRaisesRegex(ValueError, '~PSP gzip PRX'):
+                startup.prepare(pbp, module, header)
+            # Non-gzip payload after ~PSP header must be rejected.
+            bad = bytearray(body)
+            bad[0x150:0x152] = b'PK'
+            bad_bytes = bytes(bad)
+            module.write_bytes(bad_bytes)
+            pbp.write_bytes(b'\0PBP\0\0\1\0' + struct.pack('<8I', *([40]*7), 40+len(bad_bytes)) + bad_bytes)
+            with self.assertRaisesRegex(ValueError, '~PSP gzip PRX'):
+                startup.prepare(pbp, module, header)
+
     def test_shortcut_is_fresh_only_and_recovery_bypasses_it(self):
         source = (ROOT/'src/update_launcher_psp.c').read_text()
         self.assertIn('allow_module && fresh_install && slot == TILEFINCH_UPDATE_SLOT_A', source)

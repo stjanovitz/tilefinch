@@ -182,6 +182,11 @@ FontFaceLoad *font_face_load_begin(
         || maximum_bytes == 0) return NULL;
     FILE *file = fopen(path, "rb");
     if (file == NULL) return NULL;
+#ifdef __PSP__
+    /* Progressive loads read multi-kilobyte slices directly into load->data;
+       bypass newlib's 1 KiB stdio buffer to avoid redundant Memory Stick reads. */
+    (void) setvbuf(file, NULL, _IONBF, 0);
+#endif
     if (fseek(file, 0, SEEK_END) != 0) {
         fclose(file);
         return NULL;
@@ -1105,7 +1110,8 @@ size_t font_utf8_next(const char *text, size_t remaining,
         }
         value = (value << 6) | (bytes[i] & 0x3fu);
     }
-    if ((count == 2 && value < 0x80u) || (count == 3 && value < 0x800u)
+    if ((count == 1 && bytes[0] >= 0x80u)
+        || (count == 2 && value < 0x80u) || (count == 3 && value < 0x800u)
         || (count == 4 && value < 0x10000u) || value > 0x10ffffu
         || (value >= 0xd800u && value <= 0xdfffu)) {
         *codepoint = 0xfffdu;

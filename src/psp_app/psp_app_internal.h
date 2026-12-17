@@ -774,7 +774,7 @@ PspScreenshotDestination psp_screenshot_destination(
 bool psp_open_screenshot_list(
     PspBrowserResources *browser, const char *data_directory, bool push_history);
 const char *psp_media_action_name(PspUiMediaAction action);
-void psp_sibling_path(char *output, size_t size, const char *argv0,
+bool psp_sibling_path(char *output, size_t size, const char *argv0,
                       const char *name);
 /* Replaces this process with another Memory Stick EBOOT. Modern CFW's VSH
    handoff is required on hardware; the standard call remains the PPSSPP and
@@ -1117,6 +1117,10 @@ typedef struct {
     PspNavigationWatchdog navigation_watchdog;
     PspExitPlan exit;
     PspSiteDataRestore site_data_restore;
+    /* Native-HOME boot defers non-HOME startup I/O (content blocker, allowlist,
+       non-UI glyph packs, YouTube login, offline auto-resume) until after
+       interactive-ready or immediately before the first user action/load. */
+    bool deferred_boot_services_pending;
     /* Declared admission state for this frame's optional pumps. */
     FramePumpFrame frame_pumps;
     bool transport_prepare_pending;
@@ -1353,6 +1357,9 @@ bool psp_captive_portal_active(const PspInteractiveState *interactive);
 
 /* src/psp_app/psp_app_youtube.c */
 const char *psp_app_youtube_login_boot(PspProcessResources *, PspBrowserResources *);
+bool psp_boot_run_deferred_services(
+    PspProcessResources *process, PspBrowserResources *browser,
+    PspInteractiveState *interactive, const char *current_url);
 bool psp_app_youtube_login_poll(PspApp *app);
 void psp_app_youtube_login_action(PspApp *, PspAppFrameState *, const PspUiIntent *);
 void psp_app_youtube_login_setting(PspApp *, PspAppFrameState *, unsigned policy);

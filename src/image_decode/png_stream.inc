@@ -370,11 +370,14 @@ static ImagePngStreamResult image_decode_png_stream(
             }
             stream.next_in = (Bytef *) data;
             stream.avail_in = length;
-            while (stream.avail_in != 0 && y < format->height) {
+            bool output_full = false;
+            while ((stream.avail_in != 0 || output_full)
+                   && y < format->height) {
                 stream.next_out = rows + filled;
                 stream.avail_out = (uInt) (batch - filled);
                 int status = inflate(&stream, Z_NO_FLUSH);
                 filled = batch - stream.avail_out;
+                output_full = stream.avail_out == 0;
                 if (status != Z_OK && status != Z_STREAM_END
                     && status != Z_BUF_ERROR) goto done;
                 size_t used = 0;
@@ -410,6 +413,8 @@ static ImagePngStreamResult image_decode_png_stream(
                     }
                 }
                 if (status == Z_STREAM_END) break;
+                if (status == Z_BUF_ERROR && stream.avail_in == 0
+                    && !output_full) break;
             }
             if (y == format->height) break;
             continue;

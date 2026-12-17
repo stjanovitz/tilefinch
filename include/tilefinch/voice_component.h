@@ -35,6 +35,10 @@ bool tilefinch_voice_component_installed_identity(
     Budget *budget, const TilefinchInstallPaths *paths,
     const TilefinchUpdateRoot *root, uint64_t *sequence,
     uint8_t package_sha256[32]);
+bool tilefinch_voice_component_installed_identity_ex(
+    Budget *budget, const TilefinchInstallPaths *paths,
+    const TilefinchUpdateRoot *root, uint64_t *sequence,
+    uint8_t package_sha256[32], TilefinchUpdateRoot *terminal_root);
 
 typedef struct TilefinchVoiceComponentInstall TilefinchVoiceComponentInstall;
 

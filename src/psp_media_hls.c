@@ -532,6 +532,7 @@ static MediaHlsTransportPollResult psp_hls_poll(
     FetchResult *result = fetch_result_create(context->budget);
     if (result == NULL) {
         context->last_transport_retryable = false;
+        psp_hls_request_cancel(request, "HLS completion budget refused");
         snprintf(error, error_size, "%s", "HLS completion budget refused");
         return MEDIA_HLS_TRANSPORT_ERROR;
     }
@@ -1299,10 +1300,15 @@ bool psp_media_hls_stats(
     }
     stats->ended = true;
     stats->holding = context->source_count != 0;
+    bool have_active_buffer = false;
+    uint64_t min_active_buffered = 0;
+    uint64_t max_buffered = 0;
     for (size_t i = 0; i < context->source_count; i++) {
         if (context->source[i] == NULL) {
             stats->ended = false;
             stats->holding = false;
+            have_active_buffer = true;
+            min_active_buffered = 0;
             continue;
         }
         MediaHlsStats one = {0};
@@ -1324,12 +1330,20 @@ bool psp_media_hls_stats(
         stats->ts_malformed_packets += one.ts_malformed_packets;
         stats->ts_malformed_psi += one.ts_malformed_psi;
         stats->active_requests += one.active_requests;
-        if (one.buffered_until_us > stats->buffered_until_us)
-            stats->buffered_until_us = one.buffered_until_us;
+        if (one.buffered_until_us > max_buffered)
+            max_buffered = one.buffered_until_us;
+        if (!one.ended
+            && (!have_active_buffer
+                || one.buffered_until_us < min_active_buffered)) {
+            min_active_buffered = one.buffered_until_us;
+            have_active_buffer = true;
+        }
         stats->live = stats->live || one.live;
         stats->ended = stats->ended && one.ended;
         stats->holding = stats->holding && (one.holding || one.ended);
     }
+    stats->buffered_until_us =
+        have_active_buffer ? min_active_buffered : max_buffered;
     if (context->playlist_request_id != 0) stats->active_requests++;
     return true;
 }

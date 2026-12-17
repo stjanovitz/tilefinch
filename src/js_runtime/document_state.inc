@@ -1413,8 +1413,13 @@ bool script_runtime_commit_same_document(ScriptRuntime *runtime,
     /* Native history is authoritative and has already committed. A throwing
        hashchange listener may fail the advisory callback, but rolling only
        the bridge URL back would split location/baseURI from native history. */
-    if (!committed && runtime->result.error[0] == '\0') {
-        js_rt_record_exception(runtime->context, &runtime->result);
+    if (!committed) {
+        if (runtime->result.error[0] == '\0') {
+            js_rt_record_exception(runtime->context, &runtime->result);
+        } else if (JS_HasException(runtime->context)) {
+            JSValue exception = JS_GetException(runtime->context);
+            JS_FreeValue(runtime->context, exception);
+        }
     }
     js_rt_runtime_update_result(runtime, result);
     return committed;

@@ -939,7 +939,14 @@ bool fetch_origin_blocked(const char *url)
     if (!tilefinch_url_origin(url, origin, sizeof(origin))) return false;
     const char *host = strstr(origin, "://");
     host = host == NULL ? origin : host + 3;
-    size_t host_length = strcspn(host, ":");
+    size_t host_length = 0;
+    if (host[0] == '[') {
+        const char *close = strchr(host, ']');
+        host_length = close != NULL ? (size_t) (close - host) + 1u
+                                    : strlen(host);
+    } else {
+        host_length = strcspn(host, ":");
+    }
     TilefinchUrl parsed;
     bool have_path = false;
     for (size_t i = 0; i < fetch_blocked_origin_count; i++) {

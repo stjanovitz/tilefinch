@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.64 — 2026-12-16
+
+- Faster startup from the launcher to the Home screen.
+- Improved reliability.
+
 ## 0.1.63 — 2026-12-15
 
 - Updated trusted certificates for HTTPS websites and browser updates.

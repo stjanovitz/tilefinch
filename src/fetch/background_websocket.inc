@@ -158,7 +158,7 @@ static bool fetch_background_websocket_append_header(
     FetchBackgroundWebSocket *socket, const char *name, const char *value)
 {
     if (socket == NULL || name == NULL || value == NULL) return false;
-    char line[FETCH_WEBSOCKET_PROTOCOLS_LIMIT + 32u];
+    char line[FETCH_BACKGROUND_COOKIE_CAPACITY + 32u];
     int written = snprintf(line, sizeof(line), "%s: %s", name, value);
     if (written <= 0 || (size_t) written >= sizeof(line)) return false;
     struct curl_slist *next = curl_slist_append(socket->headers, line);
@@ -604,25 +604,27 @@ static void fetch_background_websocket_service(void)
             && atomic_load_explicit(
                    &socket->event_state, memory_order_acquire)
                    == FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY) {
-            if (atomic_exchange_explicit(
-                    &socket->close_pending, 0, memory_order_acq_rel)) {
-                memset(&socket->event, 0, sizeof(socket->event));
-                socket->event.kind = FETCH_WEBSOCKET_EVENT_CLOSE;
-                socket->event.close_code = socket->pending_close_code;
-                socket->event.was_clean = socket->pending_close_clean;
-                socket->event.reason_length =
-                    socket->pending_close_reason_length;
-                if (socket->event.reason_length != 0) {
-                    memcpy(socket->event.reason,
-                           socket->pending_close_reason,
-                           socket->event.reason_length);
-                }
-                socket->event.reason[socket->event.reason_length] = '\0';
-                atomic_store_explicit(
-                    &socket->event_state,
-                    FETCH_BACKGROUND_WEBSOCKET_EVENT_READY,
-                    memory_order_release);
+            /* Publish the close event (event_state = READY) BEFORE clearing
+               close_pending so browser-thread reap_closed() never observes
+               CLOSED + EMPTY + !close_pending while event is being written. */
+            memset(&socket->event, 0, sizeof(socket->event));
+            socket->event.kind = FETCH_WEBSOCKET_EVENT_CLOSE;
+            socket->event.close_code = socket->pending_close_code;
+            socket->event.was_clean = socket->pending_close_clean;
+            socket->event.reason_length =
+                socket->pending_close_reason_length;
+            if (socket->event.reason_length != 0) {
+                memcpy(socket->event.reason,
+                       socket->pending_close_reason,
+                       socket->event.reason_length);
             }
+            socket->event.reason[socket->event.reason_length] = '\0';
+            atomic_store_explicit(
+                &socket->event_state,
+                FETCH_BACKGROUND_WEBSOCKET_EVENT_READY,
+                memory_order_release);
+            atomic_store_explicit(
+                &socket->close_pending, 0, memory_order_release);
             continue;
         }
         if (state == FETCH_BACKGROUND_WEBSOCKET_HANDSHAKING

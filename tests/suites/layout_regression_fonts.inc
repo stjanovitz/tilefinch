@@ -1139,7 +1139,11 @@
             }
         }
     }
-    CHECK(metric_digest == UINT64_C(16510425944139442387));
+    CHECK(font_text_width_at_size_fixed_mode(
+              &fonts.sans, "A\xffV", 3, 16 * 64, false, false)
+          == font_text_width_at_size_fixed_mode(
+              &fonts.sans, "A\xef\xbf\xbdV", 5, 16 * 64, false, false));
+    CHECK(metric_digest == UINT64_C(7520134358854870130));
     FontFamily web_humanist = FONT_SANS;
     WebFontSet metric_web_fonts = {0};
     CHECK(font_family_web(1, FONT_HUMANIST_SANS, &web_humanist)

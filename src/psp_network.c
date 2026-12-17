@@ -157,14 +157,24 @@ static uint32_t psp_network_now_ms(void)
     return (uint32_t) (sceKernelGetSystemTimeWide() / 1000u);
 }
 
+static volatile int psp_dns_guard_busy;
+
 void psp_network_dns_guard(void)
 {
+    if (psp_dns_active_resolver < 0) return;
+    psp_dns_guard_busy = 1;
+    __sync_synchronize();
     int resolver_id = psp_dns_active_resolver;
-    if (!psp_network_dns_lookup_overdue(
+    __sync_synchronize();
+    if (psp_network_dns_lookup_overdue(
             resolver_id >= 0, psp_dns_started_ms, psp_network_now_ms(),
-            psp_dns_stop_sent != 0)) return;
-    psp_dns_stop_sent = 1;
-    if (sceNetResolverStop(resolver_id) >= 0) psp_dns_forced_stops++;
+            psp_dns_stop_sent != 0)) {
+        psp_dns_stop_sent = 1;
+        __sync_synchronize();
+        if (sceNetResolverStop(resolver_id) >= 0) psp_dns_forced_stops++;
+    }
+    __sync_synchronize();
+    psp_dns_guard_busy = 0;
 }
 
 unsigned psp_network_dns_forced_stops(void)
@@ -420,6 +430,8 @@ static bool psp_dns_firmware_resolve(const char *name)
         resolved = started >= 0;
         psp_dns_active_resolver = -1;
         __sync_synchronize();
+        for (unsigned wait = 0; psp_dns_guard_busy != 0 && wait < 50u; wait++)
+            sceKernelDelayThread(1000);
         int deleted = sceNetResolverDelete(resolver_id);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         if (!resolved || deleted < 0 || psp_dns_stop_sent != 0) {
@@ -530,6 +542,7 @@ struct hostent *gethostbyname(const char *name)
        transfer; this covers a process that resolves without it. Should the
        kernel refuse the semaphore, lookups run unserialized as before. */
     psp_dns_lock_create();
+    if (psp_dns_lock < 0) return NULL;
     if (psp_dns_lock >= 0) {
         SceUInt wait_us = PSP_DNS_LOCK_WAIT_US;
         if (sceKernelWaitSema(psp_dns_lock, 1, &wait_us) < 0) return NULL;

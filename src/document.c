@@ -2388,6 +2388,22 @@ void document_parser_abort(DocumentParser *parser)
     if (parser == NULL) return;
     document_parser_release_prescan(parser);
     document_parser_pending_release(parser);
+    /* Parser-blocking scripts run against parser->document before abort and
+       can populate non-DOM side tables (JAVASCRIPT, STYLE, RESOURCE). Free
+       them before rolling back BUDGET_CATEGORY_DOM so nothing leaks. */
+    if (parser->document.budget != NULL) {
+        media_declared_video_cache_destroy(&parser->document);
+        (void) media_json_responses_release(&parser->document);
+        document_cssom_sheets_destroy(&parser->document);
+        document_adopted_sheets_destroy(&parser->document);
+        while (parser->document.registered_properties != NULL) {
+            DocumentRegisteredProperty *property =
+                parser->document.registered_properties;
+            parser->document.registered_properties = property->next;
+            budget_free(parser->document.budget, property);
+        }
+        parser->document.registered_property_count = 0;
+    }
     BudgetAllocationOwner allocation_owner =
         parser->document.allocation_owner;
     /* Lexbor can retain inconsistent internal pointers after an OOM. The
@@ -4878,8 +4894,8 @@ static bool document_control_authored_value(
 bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
                                 const char *value, size_t length)
 {
-    if (document == NULL || document->budget == NULL || node == NULL
-        || (value == NULL && length != 0)
+    if (document == NULL || document->budget == NULL || document->html == NULL
+        || node == NULL || (value == NULL && length != 0)
         || length > DOCUMENT_CONTROL_VALUE_LIMIT
         || node->owner_document
                != &document->html->dom_document) return false;
@@ -5160,7 +5176,8 @@ bool document_control_default_value(
 {
     if (value != NULL) *value = NULL;
     if (length != NULL) *length = 0;
-    if (document == NULL || node == NULL || value == NULL || length == NULL
+    if (document == NULL || document->html == NULL || node == NULL
+        || value == NULL || length == NULL
         || node->owner_document != &document->html->dom_document) return false;
     DocumentControlState *state = document_control_state_of(node);
     if (state != NULL
@@ -5290,8 +5307,8 @@ bool document_control_checked_set(
 bool document_control_resize_set(PocDocument *document, lxb_dom_node_t *node,
                                  int width, int height)
 {
-    if (document == NULL || node == NULL || width < 1 || height < 1
-        || width > 2048 || height > 2048
+    if (document == NULL || document->html == NULL || node == NULL
+        || width < 1 || height < 1 || width > 2048 || height > 2048
         || node->owner_document
                != &document->html->dom_document) return false;
     DocumentControlState *state = document_control_state_ensure(

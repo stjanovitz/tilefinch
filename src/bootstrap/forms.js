@@ -64,8 +64,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       liveList = (form, name) => {
         const all = name === undefined, target = [],
           values = all ? () => controls(form) : () => groups(form).get(name) ?? [],
-          namedKey = key => all && typeof key === "string" && !(key in target)
-            && !isIndex(key),
+          namedKey = key => all && typeof key === "string" &&
+            key !== "length" && key !== "item" && key !== "namedItem" &&
+            !isIndex(key),
           radio = predicate => values().find(control =>
             control instanceof HTMLInputElement && controlType(control) === "radio"
             && predicate(control));
@@ -86,7 +87,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         return new ProxyType(target, {
           get(object, key) {
             if (key === "length" || isIndex(key)) return values()[key];
-            return namedKey(key) ? named(form, key) : object[key];
+            if (namedKey(key)) {
+              const found = named(form, key);
+              if (found !== undefined) return found;
+            }
+            return object[key];
           },
           has(object, key) {
             if (isIndex(key)) return Number(key) < values().length;
@@ -108,10 +113,10 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             return keys;
           },
           getOwnPropertyDescriptor(object, key) {
-            if (key in object) {
-              const prop = descriptor(object, key);
-              if (key === "length") prop.value = values().length;
-              return prop;
+            const own = descriptor(object, key);
+            if (own) {
+              if (key === "length") own.value = values().length;
+              return own;
             }
             const index = isIndex(key),
               value = index ? values()[key] : namedKey(key) ? named(form, key) : undefined;
@@ -234,6 +239,38 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             if (key === "length" || key === "selectedIndex") return true;
             if (isIndex(key)) return Number(key) < values().length;
             return key in object || (typeof key === "string" && !!object.namedItem(key));
+          },
+          ownKeys(object) {
+            const keys = ownKeys(object), list = values(), seen = new MapType();
+            for (let i = 0; i < keys.length; i++) seen.set(keys[i], true);
+            for (let i = 0; i < list.length; i++) {
+              const k = String(i);
+              if (!seen.has(k)) { seen.set(k, true); keys.push(k); }
+            }
+            for (let i = 0; i < list.length; i++) {
+              const option = list[i];
+              for (const name of [option.id, option.getAttribute("name")]) {
+                if (name && !isIndex(name) && !(name in object) && !seen.has(name)) {
+                  seen.set(name, true);
+                  keys.push(name);
+                }
+              }
+            }
+            return keys;
+          },
+          getOwnPropertyDescriptor(object, key) {
+            const own = descriptor(object, key);
+            if (own) return own;
+            if (isIndex(key)) {
+              const index = Number(key), list = values();
+              if (index < list.length)
+                return { value: list[index], configurable: true, enumerable: true };
+            }
+            if (typeof key === "string" && !(key in object)) {
+              const found = object.namedItem(key);
+              if (found)
+                return { value: found, configurable: true, enumerable: false };
+            }
           },
         });
         optionsCollections.set(select, collection);
@@ -461,8 +498,17 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         if (filename !== undefined)
           append('; filename="' + quote(filename) + '"');
         append("\r\n");
-        if (value instanceof Blob)
-          append("Content-Type: " + (value.type || "application/octet-stream") + "\r\n");
+        if (value instanceof Blob) {
+          const typeGetter = descriptor(Blob.prototype, "type")?.get;
+          let mime = "";
+          try {
+            mime = typeGetter ? typeGetter.call(value) : value.type;
+          } catch (_) {
+            mime = value.type;
+          }
+          mime = String(mime || "").replace(/[\r\n]+/g, "");
+          append("Content-Type: " + (mime || "application/octet-stream") + "\r\n");
+        }
         append("\r\n");
         append(entry.bytes);
         append("\r\n");
@@ -515,9 +561,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       } catch (_) {
         return false;
       }
+      const base = url._origin === "null"
+        ? String(url._href || url.href).split(/[?#]/, 1)[0]
+        : url._origin + url._pathname;
       frame.src =
-        url._origin +
-        url._pathname +
+        base +
         "?" + serialized +
         url._hash;
       return true;

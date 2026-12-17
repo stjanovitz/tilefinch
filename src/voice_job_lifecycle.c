@@ -79,8 +79,9 @@ VoiceJobLifecycleResult voice_job_lifecycle_pump(
     }
     if (!lifecycle->timed_out) {
         uint64_t now = platform->now_microseconds(platform->user);
-        if (now - lifecycle->started_microseconds
-            >= lifecycle->timeout_microseconds) {
+        if (now >= lifecycle->started_microseconds
+            && now - lifecycle->started_microseconds
+                >= lifecycle->timeout_microseconds) {
             lifecycle->timed_out = true;
             voice_job_lifecycle_request_cancel(lifecycle);
             return VOICE_JOB_LIFECYCLE_CANCEL_REQUESTED;

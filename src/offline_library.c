@@ -18,6 +18,7 @@
 #include "tilefinch/platform.h"
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/update.h"
+#include "tilefinch/utf8_encode.h"
 
 /* 6: the index holds a downloaded file. 7: a downloaded file's title is not
    printable ASCII, so its Memory Stick name differs from it; a release that
@@ -34,6 +35,46 @@
 #define OFFLINE_APP_BYTECODE_SOURCE_LIMIT (1024u * 1024u)
 
 #define offline_error tilefinch_format_error
+
+static void offline_copy_utf8(char *output, size_t capacity, const char *text)
+{
+    if (output == NULL || capacity == 0) return;
+    if (text == NULL) {
+        output[0] = '\0';
+        return;
+    }
+    size_t length = strnlen(text, capacity - 1u);
+    if (length == capacity - 1u && text[length] != '\0')
+        length = tilefinch_utf8_complete_prefix(text, length);
+    memcpy(output, text, length);
+    output[length] = '\0';
+}
+
+static bool offline_library_id_in_use(
+    const OfflineLibrary *library, uint32_t id)
+{
+    for (size_t index = 0; index < library->count; index++)
+        if (library->items[index].id == id) return true;
+    return false;
+}
+
+uint32_t offline_library_allocate_id(OfflineLibrary *library)
+{
+    if (library == NULL || library->recovery_floor == UINT32_MAX) return 0;
+    uint32_t min_id = library->recovery_floor + 1u;
+    uint32_t candidate = library->next_id < min_id ? min_id : library->next_id;
+    uint32_t span = UINT32_MAX - min_id;
+    size_t limit = library->count + 1u;
+    for (size_t step = 0; step < limit; step++) {
+        if (!offline_library_id_in_use(library, candidate)) {
+            library->next_id = candidate == UINT32_MAX ? min_id : candidate + 1u;
+            return candidate;
+        }
+        if ((uint64_t) step >= (uint64_t) span) return 0;
+        candidate = candidate == UINT32_MAX ? min_id : candidate + 1u;
+    }
+    return 0;
+}
 
 static uint64_t offline_now_unix(void)
 {
@@ -573,7 +614,7 @@ static bool offline_library_decode_index_with_buffer(
         decoded->next_id = 1;
     }
     uint32_t seen_ids[OFFLINE_LIBRARY_ITEM_LIMIT] = {0};
-    uint32_t next_id = 1;
+    uint32_t max_id = 0;
     used = OFFLINE_INDEX_HEADER_BYTES;
     for (size_t index = 0; index < count; index++) {
         OfflineLibraryItem item = {0};
@@ -581,17 +622,30 @@ static bool offline_library_decode_index_with_buffer(
         for (size_t prior = 0; prior < index; prior++)
             if (seen_ids[prior] == item.id) return false;
         seen_ids[index] = item.id;
-        if (item.id >= next_id) {
-            next_id = item.id == UINT32_MAX ? 1u : item.id + 1u;
-        }
+        if (item.id > max_id) max_id = item.id;
         if (decoded != NULL) {
             decoded->items[index] = item;
             decoded->count++;
-            decoded->next_id = next_id;
         }
     }
     if (used != length) return false;
-    if (decoded != NULL) decoded->loaded = true;
+    if (decoded != NULL) {
+        uint32_t next_id = max_id == UINT32_MAX ? 1u : max_id + 1u;
+        if (next_id == 0) next_id = 1u;
+        for (size_t step = 0; step <= count; step++) {
+            bool used_id = false;
+            for (size_t prior = 0; prior < count; prior++) {
+                if (seen_ids[prior] == next_id) {
+                    used_id = true;
+                    break;
+                }
+            }
+            if (!used_id) break;
+            next_id = next_id == UINT32_MAX ? 1u : next_id + 1u;
+        }
+        decoded->next_id = next_id;
+        decoded->loaded = true;
+    }
     return true;
 }
 
@@ -1252,25 +1306,32 @@ bool offline_library_save_article(
             "offline library is full; delete its oldest saved item");
         return false;
     }
-    uint32_t id = slot < library->count
-        ? library->items[slot].id : library->next_id++;
-    if (id == 0) id = library->next_id++;
     bool replacing = slot < library->count;
+    uint32_t previous_next_id = library->next_id;
+    uint32_t id = replacing
+        ? library->items[slot].id : offline_library_allocate_id(library);
+    if (id == 0) {
+        offline_error(error, error_size, "offline library has no free identifier");
+        return false;
+    }
     OfflineLibraryItem previous = {0};
     if (replacing) previous = library->items[slot];
     if (!offline_directory_ready(library)) {
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "offline directory is unavailable");
         return false;
     }
     uint64_t free_bytes = 0;
     if (!tilefinch_update_query_free_space(
             library->directory, &free_bytes)) {
+        library->next_id = previous_next_id;
         offline_error(error, error_size,
                       "free Memory Stick space is unavailable");
         return false;
     }
     if (free_bytes < OFFLINE_LIBRARY_ARTICLE_LIMIT
                          + OFFLINE_ARTICLE_FREE_SPACE_RESERVE) {
+        library->next_id = previous_next_id;
         offline_error(error, error_size,
                       "not enough free Memory Stick space");
         return false;
@@ -1283,10 +1344,13 @@ bool offline_library_save_article(
         || !offline_library_item_path(
             library, id, ".article.tmp", temporary, sizeof(temporary))
         || !offline_library_item_path(
-            library, id, ".article.bak", backup, sizeof(backup)))
+            library, id, ".article.bak", backup, sizeof(backup))) {
+        library->next_id = previous_next_id;
         return false;
+    }
     FILE *file = store_open(temporary, "wb");
     if (file == NULL) {
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "article file could not be opened");
         return false;
     }
@@ -1313,6 +1377,7 @@ bool offline_library_save_article(
     if (fclose(file) != 0) okay = false;
     if (!okay || !have_content) {
         store_remove(temporary);
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "article exceeded storage or write bound");
         return false;
     }
@@ -1321,6 +1386,7 @@ bool offline_library_save_article(
         path, previous.content_bytes, previous.article_hash, &unavailable);
     if (unavailable) {
         store_remove(temporary);
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "prior article could not be read");
         return false;
     }
@@ -1330,6 +1396,7 @@ bool offline_library_save_article(
     if (!tilefinch_platform_replace_file(
             temporary, path, backed_up ? backup : NULL)) {
         store_remove(temporary);
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "article could not be published");
         return false;
     }
@@ -1341,7 +1408,7 @@ bool offline_library_save_article(
         .article_hash = hash,
         .saved_at_unix = offline_now_unix()
     };
-    snprintf(replacement.title, sizeof(replacement.title), "%s", title);
+    offline_copy_utf8(replacement.title, sizeof(replacement.title), title);
     snprintf(replacement.source_url, sizeof(replacement.source_url), "%s",
              source_url);
     size_t count = library->count;
@@ -1350,6 +1417,7 @@ bool offline_library_save_article(
     if (!offline_library_save(library)) {
         offline_index_put(library, slot, replacing ? &previous : NULL,
                           count);
+        library->next_id = previous_next_id;
         store_remove(path);
         if (backed_up) (void) store_rename(backup, path);
         offline_error(error, error_size, "offline index could not be saved");
@@ -2043,8 +2111,11 @@ bool offline_library_save_web_app(
     OfflineLibraryItem previous = {0};
     if (replacing) previous = library->items[slot];
     uint32_t previous_next_id = library->next_id;
-    uint32_t id = library->next_id++;
-    if (id == 0) id = library->next_id++;
+    uint32_t id = offline_library_allocate_id(library);
+    if (id == 0) {
+        offline_error(error, error_size, "offline library has no free identifier");
+        goto release;
+    }
     OfflineBlob icon_blob = {
         .budget = library->budget, .data = (unsigned char *) icon,
         .length = icon_length, .capacity = icon_length,
@@ -2079,9 +2150,10 @@ bool offline_library_save_web_app(
     };
     const char *name = manifest->short_name[0] != '\0'
         ? manifest->short_name : manifest->name;
-    snprintf(item.title, sizeof(item.title), "%s", name[0] == '\0'
-             ? (document->title == NULL ? "Offline app" : document->title)
-             : name);
+    const char *fallback = document->title != NULL && document->title[0] != '\0'
+        ? document->title : "Offline app";
+    offline_copy_utf8(item.title, sizeof(item.title),
+                      name[0] != '\0' ? name : fallback);
     snprintf(item.source_url, sizeof(item.source_url), "%s", source_url);
     if (!offline_app_publish(library, slot, replacing, &previous, &item,
                              error, error_size)) {
@@ -2540,8 +2612,11 @@ bool offline_library_recompile_web_app(
         return false;
     }
     uint32_t previous_next_id = library->next_id;
-    uint32_t fresh = library->next_id++;
-    if (fresh == 0) fresh = library->next_id++;
+    uint32_t fresh = offline_library_allocate_id(library);
+    if (fresh == 0) {
+        offline_error(error, error_size, "offline library has no free identifier");
+        return false;
+    }
     OfflinePackReader reader = {0};
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
     uint32_t version = 0, count = 0;
@@ -2685,21 +2760,28 @@ bool offline_library_enqueue_youtube(
             "offline library is full; delete its oldest saved item");
         return false;
     }
+    uint32_t previous_next_id = library->next_id;
+    uint32_t id = offline_library_allocate_id(library);
+    if (id == 0) {
+        offline_error(error, error_size, "offline library has no free identifier");
+        return false;
+    }
     OfflineLibraryItem *item = &library->items[library->count++];
     *item = (OfflineLibraryItem) {
-        .id = library->next_id++,
+        .id = id,
         .type = OFFLINE_ITEM_YOUTUBE,
         .state = OFFLINE_ITEM_QUEUED,
         .saved_at_unix = offline_now_unix()
     };
-    if (item->id == 0) item->id = library->next_id++;
-    snprintf(item->title, sizeof(item->title), "%s",
-             title == NULL || title[0] == '\0' ? "YouTube video" : title);
+    offline_copy_utf8(item->title, sizeof(item->title),
+                      title == NULL || title[0] == '\0'
+                          ? "YouTube video" : title);
     snprintf(item->source_url, sizeof(item->source_url), "%s", watch_url);
     snprintf(item->video_id, sizeof(item->video_id), "%s", video_id);
     if (!offline_library_save(library)) {
         memset(item, 0, sizeof(*item));
         library->count--;
+        library->next_id = previous_next_id;
         offline_error(error, error_size, "download queue could not be saved");
         return false;
     }
@@ -2727,8 +2809,7 @@ bool offline_library_apply_youtube_stream(
     item->audio_itag = stream->audio_itag;
     item->split_streams = stream->split_streams;
     if (stream->title[0] != '\0')
-        snprintf(item->title, sizeof(item->title), "%.*s",
-                 (int) sizeof(item->title) - 1, stream->title);
+        offline_copy_utf8(item->title, sizeof(item->title), stream->title);
     offline_library_fence_release(library, held);
     if (offline_library_save(library)) return true;
     held = offline_library_fence_acquire(library);

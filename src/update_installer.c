@@ -399,16 +399,18 @@ static bool install_prepare(TilefinchUpdateInstallJob *job)
         job->status = TILEFINCH_UPDATE_INVALID_ARGUMENT;
         return false;
     }
-    if (!install_has_free_space(job->install_root, required)) {
-        job->status = TILEFINCH_UPDATE_NO_SPACE;
-        return false;
-    }
-    /* remove_tree_bounded already treats a missing tree as removed; errno
+    /* Reclaim any stale temporary or old slot trees before checking free
+       space, so an interrupted previous install does not block a retry.
+       remove_tree_bounded already treats a missing tree as removed; errno
        after a failure is whatever its last call left, so it is not read. */
     if (install_fault(job, "before-remove-temporary")) return false;
     if (!remove_tree_rounds(job->temporary_path)) return false;
     if (install_fault(job, "before-remove-old")) return false;
     if (!remove_tree_rounds(job->old_path)) return false;
+    if (!install_has_free_space(job->install_root, required)) {
+        job->status = TILEFINCH_UPDATE_NO_SPACE;
+        return false;
+    }
     if (install_fault(job, "before-create-temporary")) return false;
     return mkdir(job->temporary_path, 0777) == 0;
 }

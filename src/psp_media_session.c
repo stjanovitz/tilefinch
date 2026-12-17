@@ -1639,7 +1639,9 @@ static void psp_media_prepare_route_kind(
             return;
         }
     }
-    if (strcmp(media->source, url) == 0) {
+    bool force_reload = media->force_route_reload;
+    media->force_route_reload = false;
+    if (!force_reload && strcmp(media->source, url) == 0) {
         if (media->generation != generation) {
             media->generation = generation;
             psp_media_set_transport_priority(media, true);
@@ -1665,9 +1667,9 @@ static void psp_media_prepare_route_kind(
                     || (!direct_page_route && !offline_route
                         && tilefinch_settings_youtube_audio_only(media->profile));
                 media->quality_fallback_attempted = false;
-                media->open_service_pending = true;
                 psp_media_dispatch(media, (PspMediaEvent) {
-                    .type = PSP_MEDIA_EVENT_OPEN,
+                    .type = media->machine.state == PSP_MEDIA_SESSION_FAILED
+                        ? PSP_MEDIA_EVENT_RETRY : PSP_MEDIA_EVENT_OPEN,
                     /* A new navigation generation is an explicit activation
                        of the provider's play surface, not a passive document
                        restore.  Resume/reopen paths preserve their recorded
@@ -1676,9 +1678,12 @@ static void psp_media_prepare_route_kind(
                     .has_separate_audio = false,
                     .audio_only = media->audio_only
                 }, "same-video-open");
-                psp_ui_media_set_resolving(
-                    &media->ui,
-                    offline_route ? "Saved video" : "YouTube video");
+                if (media->machine.state == PSP_MEDIA_SESSION_OPENING) {
+                    media->open_service_pending = true;
+                    psp_ui_media_set_resolving(
+                        &media->ui,
+                        offline_route ? "Saved video" : "YouTube video");
+                }
             }
         }
         return;
@@ -1979,6 +1984,7 @@ static bool psp_media_open_page_source_kind(
         }
         return media->open_service_pending;
     }
+    media->force_route_reload = reload_source;
     psp_media_prepare_route_kind(
         media, source_url, generation,
         audio_only ? PSP_MEDIA_ROUTE_PAGE_AUDIO : PSP_MEDIA_ROUTE_PAGE_VIDEO,
@@ -2060,7 +2066,7 @@ bool psp_media_open_page_hls(
     const TilefinchContentSecurityPolicy *content_security_policy,
     bool autoplay, bool reload_source)
 {
-    if (media == NULL
+    if (media == NULL || source_url == NULL || document_url == NULL
         || !psp_media_snapshot_page_policy(
                media, content_security_policy)) return false;
     bool same_route = !reload_source && media->page_source && media->page_hls
@@ -3048,6 +3054,8 @@ static bool psp_media_refusal_reset_recover(
         psp_media_dispatch(media, psp_media_service_completion(
             media, PSP_MEDIA_EVENT_RECOVERY_FAILED),
             "recovery-no-room");
+        psp_media_pipeline_destroy(media);
+        psp_media_finish_synchronous_quiesce(media, "recovery-failed-released");
         psp_media_session_checkpoint(media, "recovery-failed");
         return true;
     }
@@ -3088,6 +3096,8 @@ static bool psp_media_refusal_reset_recover(
         psp_media_dispatch(media, psp_media_service_completion(
             media, PSP_MEDIA_EVENT_RECOVERY_FAILED),
             "recovery-reset-failed");
+        psp_media_pipeline_destroy(media);
+        psp_media_finish_synchronous_quiesce(media, "recovery-failed-released");
         psp_media_session_checkpoint(media, "recovery-failed");
         return true;
     }
@@ -3187,6 +3197,11 @@ static bool psp_media_pump_dma_quarantine(PspMediaSession *media)
     psp_media_retire_first_frame(media);
     psp_media_raise_error(
         media, "VIDEO STAGING TRANSFER DID NOT COMPLETE", NULL);
+    psp_media_dispatch(media, psp_media_service_completion(
+        media, PSP_MEDIA_EVENT_PLAYBACK_FAILED),
+        "dma-quarantine-failed");
+    psp_media_pipeline_destroy(media);
+    psp_media_finish_synchronous_quiesce(media, "dma-quarantine-released");
     return true;
 }
 
@@ -3644,6 +3659,12 @@ bool psp_media_advance(
                 media, "VIDEO START CANCELLED", NULL);
             printf("tilefinch-media: first-frame decode cancelled; "
                    "surfaced closeable failure\n");
+            psp_media_dispatch(media, psp_media_service_completion(
+                media, PSP_MEDIA_EVENT_PLAYBACK_FAILED),
+                "first-frame-cancelled");
+            psp_media_pipeline_destroy(media);
+            psp_media_finish_synchronous_quiesce(
+                media, "first-frame-cancelled-released");
         }
         return true;
     }
@@ -4151,6 +4172,11 @@ bool psp_media_advance(
                (unsigned long long) media->clock_us,
                psp_media_startup_active(&media->startup) ? 1 : 0,
                media->pause_boundary_pending ? 1 : 0);
+        psp_media_dispatch(media, psp_media_service_completion(
+            media, PSP_MEDIA_EVENT_PLAYBACK_FAILED),
+            "decode-stalled-failed");
+        psp_media_pipeline_destroy(media);
+        psp_media_finish_synchronous_quiesce(media, "decode-stalled-released");
         return true;
     }
     uint64_t presented_audio_us = 0;
@@ -4234,6 +4260,12 @@ bool psp_media_advance(
                            media->audio_only),
                 network ? "Check Wi-Fi, then press X to retry"
                         : "Retry, or restart Tilefinch", reason);
+            psp_media_dispatch(media, psp_media_service_completion(
+                media, PSP_MEDIA_EVENT_PLAYBACK_FAILED),
+                "first-frame-timeout-failed");
+            psp_media_pipeline_destroy(media);
+            psp_media_finish_synchronous_quiesce(
+                media, "first-frame-timeout-released");
             return true;
         }
     }

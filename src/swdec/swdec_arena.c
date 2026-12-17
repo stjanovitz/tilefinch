@@ -53,7 +53,7 @@ static arena_state *by_sp(void)
 #endif
     if (route_aux || (sp >= lo && sp < hi)) {
 #if SWDEC_DIAG_ENABLED
-        swdec_arena_aux_routed_cpu++;      /* counted on both cores; the CPU share dominates when misrouting */
+        if (route_aux) swdec_arena_aux_routed_cpu++;
 #endif
         return &ar[1];
     }
@@ -74,12 +74,25 @@ static size_t round_up(size_t n) { return (n + ALIGN - 1u) & ~(ALIGN - 1u); }
 
 static void bind_state(arena_state *s, void *base, size_t bytes)
 {
-    s->arena_base = (uint8_t *) base;
-    s->arena_bytes = bytes;
     s->in_use = 0;
     s->peak = 0;
+    if (base == NULL || (uintptr_t) base > UINTPTR_MAX - (ALIGN - 1u)) {
+        s->arena_base = NULL;
+        s->arena_bytes = 0;
+        s->free_head = NULL;
+        return;
+    }
     uintptr_t start = ((uintptr_t) base + ALIGN - 1u) & ~(uintptr_t) (ALIGN - 1u);
-    size_t usable = bytes - (size_t) (start - (uintptr_t) base);
+    size_t lead = (size_t) (start - (uintptr_t) base);
+    if (bytes < lead + HDR) {
+        s->arena_base = NULL;
+        s->arena_bytes = 0;
+        s->free_head = NULL;
+        return;
+    }
+    s->arena_base = (uint8_t *) base;
+    s->arena_bytes = bytes;
+    size_t usable = bytes - lead;
     s->free_head = (block *) start;
     s->free_head->size = usable & ~(size_t) 1u;
     s->free_head->next = NULL;
@@ -103,15 +116,20 @@ size_t swdec_arena_in_use(void) { return ar[0].in_use; }
 size_t swdec_arena_aux_peak(void) { return ar[1].peak; }
 void *swdec_arena_aux_base(void) { return ar[1].arena_base; }
 size_t swdec_arena_aux_bytes(void) { return ar[1].arena_bytes; }
+void *swdec_arena_aux_state_addr(void) { return &ar[1]; }
+size_t swdec_arena_aux_state_bytes(void) { return sizeof(ar[1]); }
 
 /* Payload for `align` may need up to align-16 extra bytes past HDR. */
 static block *carve(size_t payload, size_t align)
 {
     arena_state *s = by_sp();
+    if (s->arena_base == NULL || payload > SIZE_MAX - 63u) return NULL;
     payload = (payload + 63u) & ~(size_t) 63u;   /* whole cache lines per object */
-    if (s->arena_base == NULL) return NULL;
+    if (payload == 0) payload = ALIGN;
     size_t slack = align > ALIGN ? align - ALIGN : 0;
-    size_t need = HDR + slack + round_up(payload == 0 ? 1u : payload);
+    size_t rounded = round_up(payload);
+    if (slack > SIZE_MAX - HDR || rounded > SIZE_MAX - HDR - slack) return NULL;
+    size_t need = HDR + slack + rounded;
     block **link = &s->free_head;
     for (block *b = s->free_head; b != NULL; link = &b->next, b = b->next) {
         size_t bsize = b->size & ~(size_t) 1u;
@@ -128,6 +146,8 @@ static block *carve(size_t payload, size_t align)
         }
         uintptr_t p = (uintptr_t) b + HDR;
         p = (p + align - 1u) & ~(uintptr_t) (align - 1u);
+        if (p > (uintptr_t) b + HDR)
+            memset((uint8_t *) b + HDR, 0, (size_t) (p - ((uintptr_t) b + HDR)));
         b->user = (void *) p;
         s->in_use += b->size & ~(size_t) 1u;
         if (s->in_use > s->peak) s->peak = s->in_use;
@@ -141,10 +161,16 @@ static block *carve(size_t payload, size_t align)
    contiguous, scanning backwards from p-HDR over 16-byte steps finds it. */
 static block *owner(arena_state *s, void *pointer)
 {
+    if (s == NULL || s->arena_base == NULL || s->arena_bytes < HDR) return NULL;
+    uintptr_t base = ((uintptr_t) s->arena_base + ALIGN - 1u)
+        & ~(uintptr_t) (ALIGN - 1u);
+    uintptr_t end = (uintptr_t) s->arena_base + s->arena_bytes;
     uintptr_t p = (uintptr_t) pointer;
-    for (uintptr_t h = p - HDR; h >= (uintptr_t) s->arena_base; h -= ALIGN) {
+    if (p < base + HDR || p >= end || (p & (ALIGN - 1u)) != 0) return NULL;
+    for (uintptr_t h = p - HDR; ; h -= ALIGN) {
         block *b = (block *) h;
         if ((b->size & 1u) && b->user == pointer) return b;
+        if (h < base + ALIGN) break;
     }
     return NULL;
 }
@@ -173,6 +199,8 @@ void *swdec_malloc(size_t bytes)
 
 void *swdec_memalign(size_t align, size_t bytes)
 {
+    if (align == 0 || (align & (align - 1u)) != 0 || align > SIZE_MAX / 2u)
+        return NULL;
     if (align < ALIGN) align = ALIGN;
     block *b = carve(bytes, align);
     return b ? b->user : NULL;
@@ -180,6 +208,8 @@ void *swdec_memalign(size_t align, size_t bytes)
 
 int swdec_posix_memalign(void **out, size_t align, size_t bytes)
 {
+    if (out == NULL || align < sizeof(void *) || (align & (align - 1u)) != 0)
+        return 22; /* EINVAL */
     void *p = swdec_memalign(align, bytes);
     if (p == NULL) return 12; /* ENOMEM */
     *out = p;
@@ -219,7 +249,9 @@ void *swdec_realloc(void *pointer, size_t bytes)
 {
     if (pointer == NULL) return swdec_malloc(bytes);
     if (bytes == 0) { swdec_free(pointer); return NULL; }
-    block *b = owner(by_ptr(pointer), pointer);
+    arena_state *s = by_ptr(pointer);
+    if (s->arena_base == NULL) return NULL;
+    block *b = owner(s, pointer);
     if (b == NULL) return NULL;
     size_t old_payload = (b->size & ~(size_t) 1u) - (size_t) ((uint8_t *) b->user - (uint8_t *) b);
     if (old_payload >= bytes) return pointer;

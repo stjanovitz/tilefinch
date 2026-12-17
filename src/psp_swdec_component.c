@@ -231,7 +231,7 @@ static bool psp_swdec_component_load(
     int status = -1;
     int result = sceKernelStartModule(
         module, sizeof(start), &start, &status, NULL);
-    component->module_started = result >= 0;
+    component->module_started = result >= 0 && status == 0;
     bool api_valid = result >= 0 && status == 0
         && component->api.magic == TILEFINCH_SWDEC_COMPONENT_MAGIC
         && component->api.abi_version

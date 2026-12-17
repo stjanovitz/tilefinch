@@ -174,15 +174,13 @@ globalThis.__tilefinchEventInterfaces.claimHooks()?.("__tilefinchDOMAttributesFa
 
         if (namespace === null) {
           realmGlobal.__tilefinchCanvasAttributeChanged?.(owner, localName);
-          if (supplied || byName) {
-            if (localName === "id") realmGlobal.__tilefinchExposeNamedProperty(value);
-            if (localName === "style" && owner.__detachedOwner)
-              realmGlobal.__tilefinchInvalidateDetachedStyle(owner);
-            invalidateInlineEventHandler(owner, localName);
-            if (owner instanceof HTMLIFrameElement && owner.isConnected &&
-                (localName === "srcdoc" || (localName === "src" && !owner.hasAttribute("srcdoc"))))
-              realmGlobal.__tilefinchLoadLocalFrame?.(owner, true);
-          }
+          if (localName === "id") realmGlobal.__tilefinchExposeNamedProperty(value);
+          if (localName === "style" && owner.__detachedOwner)
+            realmGlobal.__tilefinchInvalidateDetachedStyle(owner);
+          invalidateInlineEventHandler(owner, localName);
+          if (owner instanceof HTMLIFrameElement && owner.isConnected &&
+              (localName === "srcdoc" || (localName === "src" && !owner.hasAttribute("srcdoc"))))
+            realmGlobal.__tilefinchLoadLocalFrame?.(owner, true);
         }
         realmGlobal.__tilefinchCustomElementAttributeChanged?.(
           owner, localName, oldValue, value, namespace);

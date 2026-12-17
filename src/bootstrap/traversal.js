@@ -628,14 +628,20 @@
         for (const reference of liveIterators.slice()) {
           const state = reference.deref();
           if (!state) continue;
-          for (let index = 0; index < count; index++)
+          for (let index = 0; index < count; index++) {
+            const removed = removedNodes[index];
+            if (removed === state.root ||
+                !isInclusiveAncestor(removed, state.reference))
+              continue;
             preRemove(
               state,
-              removedNodes[index],
+              removed,
               parent,
               previousSibling ?? null,
-              index + 1 < count ? removedNodes[index + 1] : nextSibling ?? null,
+              nextSibling ?? null,
             );
+            break;
+          }
         }
       },
     });

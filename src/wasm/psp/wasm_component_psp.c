@@ -68,3 +68,10 @@ int module_start(SceSize argument_size, void *argument_data)
     memcpy(start->api, &api, sizeof(api));
     return 0;
 }
+
+int module_stop(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    return 0;
+}

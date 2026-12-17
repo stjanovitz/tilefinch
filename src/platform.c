@@ -377,6 +377,11 @@ bool tilefinch_platform_read_asset(Budget *budget, const char *path,
     }
     FILE *file = store_open(path, "rb");
     if (file == NULL) return false;
+#ifdef __PSP__
+    /* Full-file read straight into the caller buffer: disable newlib's 1 KiB
+       stdio buffer so Memory Stick transfers run as one contiguous sceIoRead. */
+    (void) setvbuf(file, NULL, _IONBF, 0);
+#endif
     if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return false; }
     long end = ftell(file);
     if (end <= 0 || (size_t) end > maximum_bytes

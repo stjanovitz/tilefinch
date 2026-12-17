@@ -385,26 +385,29 @@ bool psp_update_session_initialize(
         }
         metadata_url = selected_metadata_url;
         package_relative = true;
-    } else if (update->channel != BROWSER_UPDATE_CHANNEL_STABLE) {
+    } else if (update->channel == BROWSER_UPDATE_CHANNEL_DEVELOPER) {
         if (!psp_update_session_metadata_url(
                 session_options, selected_metadata_url,
                 sizeof(selected_metadata_url))) {
             snprintf(update->unavailable_message,
                      sizeof(update->unavailable_message),
-                     update->channel == BROWSER_UPDATE_CHANNEL_DEVELOPER
-                         ? "SET DEVELOPER URL IN BOOT CONFIG"
-                         : "BETA UPDATE URL IS INVALID");
+                     "SET DEVELOPER URL IN BOOT CONFIG");
             psp_update_session_refresh_ui(update, ui);
             return false;
         }
         metadata_url = selected_metadata_url;
-        if (update->channel == BROWSER_UPDATE_CHANNEL_DEVELOPER) {
-            package_url = session_options != NULL
-                    && session_options->developer_package_url != NULL
-                    && session_options->developer_package_url[0] != '\0'
-                ? session_options->developer_package_url : NULL;
-            package_relative = package_url == NULL;
-        }
+        package_url = session_options != NULL
+                && session_options->developer_package_url != NULL
+                && session_options->developer_package_url[0] != '\0'
+            ? session_options->developer_package_url : NULL;
+        package_relative = package_url == NULL;
+    } else if (update->channel != BROWSER_UPDATE_CHANNEL_STABLE
+               && update->channel != BROWSER_UPDATE_CHANNEL_BETA) {
+        snprintf(update->unavailable_message,
+                 sizeof(update->unavailable_message),
+                 "BETA UPDATE URL IS INVALID");
+        psp_update_session_refresh_ui(update, ui);
+        return false;
     }
     bool developer_unsigned =
         update->channel == BROWSER_UPDATE_CHANNEL_DEVELOPER;
@@ -413,10 +416,28 @@ bool psp_update_session_initialize(
         psp_update_session_refresh_ui(update, ui);
         return false;
     }
+    TilefinchUpdateRoot trusted_root = {0};
+    bool have_trusted_root = false;
+    if (!developer_unsigned && have_root
+        && (update->state.active_slot == TILEFINCH_UPDATE_SLOT_A
+            || update->state.active_slot == TILEFINCH_UPDATE_SLOT_B)) {
+        char active_slot_dir[TILEFINCH_INSTALL_PATH_LIMIT];
+        int written = snprintf(
+            active_slot_dir, sizeof(active_slot_dir), "%s/%s",
+            paths->install_root,
+            update->state.active_slot == TILEFINCH_UPDATE_SLOT_A
+                ? "slot-a" : "slot-b");
+        if (written > 0 && (size_t) written < sizeof(active_slot_dir)) {
+            have_trusted_root = tilefinch_update_slot_verified_root(
+                active_slot_dir, &update->root,
+                TILEFINCH_UPDATE_LAUNCHER_PROTOCOL, &trusted_root);
+        }
+    }
     bool pair_valid =
         psp_update_hash_is_nonzero(update->state.installed_sha256);
     TilefinchUpdateClientOptions options = {
         .embedded_root = have_root ? &update->root : NULL,
+        .trusted_root = have_trusted_root ? &trusted_root : NULL,
         .installed_sequence = update->state.installed_sequence,
         .installed_package_sha256 = update->state.installed_sha256,
         .installed_sequence_valid =

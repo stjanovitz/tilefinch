@@ -391,6 +391,7 @@ void psp_ui_media_composite_8888_cached(
         || menu_pixels == NULL || menu_pixel_capacity < required
         || menu_cache == NULL
         || width < (int) PSP_UI_MEDIA_TRACK_MENU_WIDTH
+        || top < 0 || menu_height <= 0
         || height < top + menu_height) {
         ui_media_composite_8888(
             media, preview, pixels, width, height, stride, scratch, false, false,

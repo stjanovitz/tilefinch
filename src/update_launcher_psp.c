@@ -1,6 +1,7 @@
 #include <pspctrl.h>
 #include <pspkernel.h>
 #include <psploadexec.h>
+#include <psppower.h>
 
 #include "psp_systemctrl_stubs.h"
 
@@ -548,8 +549,22 @@ static bool launcher_verify_pending(
         && launcher_hash_is_nonzero(state->installed_sha256);
     bool developer_unsigned = state->candidate_sequence
         == TILEFINCH_UPDATE_DEVELOPER_SEQUENCE;
+    TilefinchUpdateRoot trusted_root = {0};
+    const TilefinchUpdateRoot *active_trusted_root = NULL;
+    if (!developer_unsigned && root != NULL) {
+        char active_slot_dir[TILEFINCH_INSTALL_PATH_LIMIT];
+        if (launcher_slot_path(
+                paths, state->active_slot, active_slot_dir,
+                sizeof(active_slot_dir))
+            && tilefinch_update_slot_verified_root(
+                   active_slot_dir, root,
+                   TILEFINCH_UPDATE_LAUNCHER_PROTOCOL, &trusted_root)) {
+            active_trusted_root = &trusted_root;
+        }
+    }
     TilefinchUpdateSlotVerifyOptions options = {
         .embedded_root = developer_unsigned ? NULL : root,
+        .trusted_root = developer_unsigned ? NULL : active_trusted_root,
         .now_unix = now > 0 ? (uint64_t) now : 0,
         .clock_valid = now > 0,
         .launcher_protocol = TILEFINCH_UPDATE_LAUNCHER_PROTOCOL,
@@ -655,15 +670,19 @@ static bool launcher_recover(
         ? 10000u : 0u;
     uint32_t pressed = launcher_wait_pressed(wait_ms);
     if (pressed & PSP_CTRL_CROSS) {
-        if (tilefinch_update_state_retry_trial(state)
+        TilefinchUpdateState next = *state;
+        if (tilefinch_update_state_retry_trial(&next)
             && tilefinch_update_journal_store(
-                   paths->data_dir, state, NULL, NULL)) {
+                   paths->data_dir, &next, NULL, NULL)) {
+            *state = next;
             return true;
         }
     } else if (pressed & PSP_CTRL_SQUARE) {
-        if (tilefinch_update_state_discard_trial(state)) {
-            (void) tilefinch_update_journal_store(
-                paths->data_dir, state, NULL, NULL);
+        TilefinchUpdateState next = *state;
+        if (tilefinch_update_state_discard_trial(&next)
+            && tilefinch_update_journal_store(
+                   paths->data_dir, &next, NULL, NULL)) {
+            *state = next;
         }
     } else if (wait_ms != 0u) {
         /* O or the timeout on a screen the user saw: ask once. Later boots
@@ -698,6 +717,14 @@ int main(int argc, char **argv)
     bool controller_sample_observed = launcher_sample_button(
         PSP_CTRL_LTRIGGER, &recovery_button);
     LAUNCHER_TIMING_MARK("splash-presented");
+    /* Boost to 333/166 MHz after the splash is visible so first scanout stays
+       immediate, and overlap the ~150 ms PLL lock with the safe-start window.
+       Skip the call when already at 333/166 MHz: scePowerSetClockFrequency
+       still blocks ~150 ms even when the frequency does not change. */
+    if (scePowerGetCpuClockFrequency() != 333
+        || scePowerGetBusClockFrequency() != 166) {
+        (void) scePowerSetClockFrequency(333, 333, 166);
+    }
 
     const char *argv0 = argv != NULL && argv[0] != NULL
         ? argv[0] : "EBOOT.PBP";
@@ -749,7 +776,7 @@ int main(int argc, char **argv)
     bool pending_verified = state.trial == TILEFINCH_UPDATE_TRIAL_PENDING
         && (have_root || pending_is_developer)
         && launcher_verify_pending(
-               &paths, &root, &state, &verify_status);
+               &paths, have_root ? &root : NULL, &state, &verify_status);
     TilefinchUpdateSlot slot = state.active_slot;
     bool retry_declined = state.trial == TILEFINCH_UPDATE_TRIAL_STARTED
         && tilefinch_update_decline_recorded(paths.data_dir, &state);
@@ -762,19 +789,28 @@ int main(int argc, char **argv)
             pending_is_developer
                 ? "UNSIGNED DEVELOPER FILES: OK\nSTARTING TRIAL...\n"
                 : "VERIFYING UPDATE: OK\nSTARTING TRIAL...\n");
-        if (!tilefinch_update_state_start_trial(&state)
-            || !tilefinch_update_journal_store(
-                   paths.data_dir, &state, NULL, NULL)) {
-            action = TILEFINCH_UPDATE_BOOT_RECOVERY;
+        TilefinchUpdateState next = state;
+        if (tilefinch_update_state_start_trial(&next)
+            && tilefinch_update_journal_store(
+                   paths.data_dir, &next, NULL, NULL)) {
+            state = next;
+        } else {
+            launcher_puts("COULD NOT RECORD UPDATE TRIAL.\n"
+                          "STARTING CURRENT VERSION...\n");
+            slot = state.active_slot;
+            action = TILEFINCH_UPDATE_BOOT_ACTIVE;
+            sceKernelDelayThread(1500000);
         }
     } else if (state.trial == TILEFINCH_UPDATE_TRIAL_PENDING
                && !pending_verified) {
         launcher_puts("UPDATE REJECTED: ");
         launcher_puts(tilefinch_update_status_name(verify_status));
         launcher_puts("\nSTARTING CURRENT VERSION...\n");
-        if (tilefinch_update_state_discard_trial(&state)) {
-            (void) tilefinch_update_journal_store(
-                paths.data_dir, &state, NULL, NULL);
+        TilefinchUpdateState next = state;
+        if (tilefinch_update_state_discard_trial(&next)
+            && tilefinch_update_journal_store(
+                   paths.data_dir, &next, NULL, NULL)) {
+            state = next;
         }
         slot = state.active_slot;
         action = TILEFINCH_UPDATE_BOOT_ACTIVE;
@@ -789,14 +825,17 @@ int main(int argc, char **argv)
                 == TILEFINCH_UPDATE_DEVELOPER_SEQUENCE;
             bool retry_verified = (have_root || retry_is_developer)
                 && launcher_verify_pending(
-                       &paths, &root, &state, &retry_status);
+                       &paths, have_root ? &root : NULL, &state,
+                       &retry_status);
             bool retry_started = false;
             if (retry_verified) {
+                TilefinchUpdateState next = state;
                 retry_started =
-                    tilefinch_update_state_start_trial(&state)
+                    tilefinch_update_state_start_trial(&next)
                     && tilefinch_update_journal_store(
-                           paths.data_dir, &state, NULL, NULL);
-                if (!retry_started) retry_status = TILEFINCH_UPDATE_IO;
+                           paths.data_dir, &next, NULL, NULL);
+                if (retry_started) state = next;
+                else retry_status = TILEFINCH_UPDATE_IO;
             }
             if (retry_started) {
                 launcher_puts(
@@ -811,10 +850,13 @@ int main(int argc, char **argv)
                     tilefinch_update_status_name(retry_status));
                 launcher_puts("\nSTARTING CURRENT VERSION...\n");
                 if (!retry_verified
-                    && state.trial == TILEFINCH_UPDATE_TRIAL_PENDING
-                    && tilefinch_update_state_discard_trial(&state)) {
-                    (void) tilefinch_update_journal_store(
-                        paths.data_dir, &state, NULL, NULL);
+                    && state.trial == TILEFINCH_UPDATE_TRIAL_PENDING) {
+                    TilefinchUpdateState next = state;
+                    if (tilefinch_update_state_discard_trial(&next)
+                        && tilefinch_update_journal_store(
+                               paths.data_dir, &next, NULL, NULL)) {
+                        state = next;
+                    }
                 }
                 slot = state.active_slot;
                 sceKernelDelayThread(1500000);

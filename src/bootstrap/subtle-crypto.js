@@ -38,8 +38,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     domShared,
   ) {
     const { TypeError, DOMException, Uint8Array, ArrayBuffer, TextEncoder,
-      TextDecoder, Promise, defineProperty,
-      getOwnPropertyDescriptor } = globalThis.__tilefinchEventInterfaces;
+      TextDecoder, Promise, defineProperty, getOwnPropertyDescriptor,
+      apply: intrinsicApply } = globalThis.__tilefinchEventInterfaces;
+    const { jsonParse, textDecode, stringCharCodeAt } = domShared;
     /* Algorithm kinds, in this order, and the kinds each operation
        supports (bit = kind). */
     const NAMES = ["AES-GCM", "AES-CBC", "AES-CTR", "HMAC", "PBKDF2", "HKDF"],
@@ -497,13 +498,18 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       let binary;
       try {
         if (!/^[A-Za-z0-9_-]*$/.test(text)) throw 0;
-        binary = __tilefinchBase64DecodeString(
-          text.replace(/-/g, "+").replace(/_/g, "/"));
+        let standard = "";
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          standard += ch === "-" ? "+" : ch === "_" ? "/" : ch;
+        }
+        binary = __tilefinchBase64DecodeString(standard);
       } catch (_) {
         fail("DataError", "The JWK k member is not base64url");
       }
       const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      for (let i = 0; i < binary.length; i++)
+        bytes[i] = intrinsicApply(stringCharCodeAt, binary, [i]);
       return bytes;
     };
     /* A JsonWebKey dictionary's members this module reads. */
@@ -659,7 +665,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           kind > 5 || hash > 4 || extractable > 1)
         fail("DataCloneError", "Invalid message key state");
       const secret = new Uint8Array(bufferOfView(bytes),
-        offset + FRAME_KEY_HEADER, length);
+        bytes.byteOffset + offset + FRAME_KEY_HEADER, length);
       return makeKey(keyNative(secret), length, kind,
         hash ? hash - 1 : undefined, bits, !!extractable, uses);
     };
@@ -680,7 +686,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           key_ops: usageList(state.uses),
           kty: "oct",
         };
-      raw.fill(0);
+      fillBytes(raw, 0);
       return jwk;
     };
     const bytesOf = (value, maximum) => {
@@ -792,7 +798,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         try {
           return cipher(params, wrapping, bytes, true, subtle);
         } finally {
-          bytes.fill(0);
+          fillBytes(bytes, 0);
         }
       },
       unwrapKey: (args, subtle) => {
@@ -807,12 +813,12 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             let data = bytes;
             if (form === "jwk") {
               try {
-                data = jwkOf(JSON.parse(new TextDecoder("utf-8",
-                  { fatal: true }).decode(bytes)));
+                data = jwkOf(jsonParse(intrinsicApply(textDecode,
+                  new TextDecoder("utf-8", { fatal: true }), [bytes])));
               } catch (_) {
                 fail("DataError", "The unwrapped key is not a JWK");
               } finally {
-                bytes.fill(0);
+                fillBytes(bytes, 0);
               }
             }
             return importKey(form, data, target, extractable, mask);

@@ -33,9 +33,24 @@ static bool request_destination_valid(TilefinchRequestDestination destination)
 static bool parsed_same_origin(const TilefinchUrl *left,
                                const TilefinchUrl *right)
 {
-    return left != NULL && right != NULL
-        && left->scheme == right->scheme && left->port == right->port
-        && left->host_length == right->host_length
+    if (left == NULL || right == NULL
+        || left->scheme != right->scheme || left->port != right->port) {
+        return false;
+    }
+    unsigned char left_ip[4], right_ip[4];
+    bool left_v4 = !left->ipv6_literal
+        && tilefinch_host_ipv4(left->value + left->host_offset,
+                               left->host_length, left_ip)
+               == TILEFINCH_HOST_IPV4_ADDRESS;
+    bool right_v4 = !right->ipv6_literal
+        && tilefinch_host_ipv4(right->value + right->host_offset,
+                               right->host_length, right_ip)
+               == TILEFINCH_HOST_IPV4_ADDRESS;
+    if (left_v4 || right_v4) {
+        return left_v4 && right_v4
+            && memcmp(left_ip, right_ip, sizeof(left_ip)) == 0;
+    }
+    return left->host_length == right->host_length
         && strncasecmp(left->value + left->host_offset,
                        right->value + right->host_offset,
                        left->host_length) == 0;

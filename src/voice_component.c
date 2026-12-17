@@ -187,7 +187,8 @@ TilefinchVoiceComponentSource tilefinch_voice_component_resolve(
 
 static bool component_identity_from_directory(
     Budget *budget, const char *directory, const TilefinchUpdateRoot *root,
-    uint64_t *sequence, uint8_t package_sha256[32])
+    uint64_t *sequence, uint8_t package_sha256[32],
+    TilefinchUpdateRoot *terminal_root)
 {
     if (!component_directory_complete(directory)) return false;
     char metadata[TILEFINCH_INSTALL_PATH_LIMIT];
@@ -222,13 +223,14 @@ static bool component_identity_from_directory(
                ready_path, verified.manifest_digest, 32)) return false;
     *sequence = verified.manifest.release_sequence;
     memcpy(package_sha256, verified.manifest.package_sha256, 32);
+    if (terminal_root != NULL) *terminal_root = verified.terminal_root;
     return true;
 }
 
-bool tilefinch_voice_component_installed_identity(
+bool tilefinch_voice_component_installed_identity_ex(
     Budget *budget, const TilefinchInstallPaths *paths,
     const TilefinchUpdateRoot *root, uint64_t *sequence,
-    uint8_t package_sha256[32])
+    uint8_t package_sha256[32], TilefinchUpdateRoot *terminal_root)
 {
     if (budget == NULL || paths == NULL || !paths->slotted || root == NULL
         || sequence == NULL || package_sha256 == NULL) return false;
@@ -238,13 +240,24 @@ bool tilefinch_voice_component_installed_identity(
             paths->install_root, "components/voice-en-us/active",
             directory, sizeof(directory))
         && component_identity_from_directory(
-               budget, directory, root, sequence, package_sha256))
+               budget, directory, root, sequence, package_sha256,
+               terminal_root))
         return true;
     return tilefinch_component_store_join(
                paths->install_root, "components/voice-en-us/previous",
                directory, sizeof(directory))
         && component_identity_from_directory(
-               budget, directory, root, sequence, package_sha256);
+               budget, directory, root, sequence, package_sha256,
+               terminal_root);
+}
+
+bool tilefinch_voice_component_installed_identity(
+    Budget *budget, const TilefinchInstallPaths *paths,
+    const TilefinchUpdateRoot *root, uint64_t *sequence,
+    uint8_t package_sha256[32])
+{
+    return tilefinch_voice_component_installed_identity_ex(
+        budget, paths, root, sequence, package_sha256, NULL);
 }
 
 static void install_fail(
@@ -265,6 +278,7 @@ TilefinchVoiceComponentInstall *tilefinch_voice_component_install_create(
 {
     if (budget == NULL || options == NULL || options->package_path == NULL
         || options->envelope == NULL || options->envelope_length == 0
+        || options->envelope_length > TILEFINCH_UPDATE_MAX_ENVELOPE_BYTES
         || options->manifest == NULL || options->manifest_digest == NULL
         || options->install_root == NULL
         || options->manifest->package_format
@@ -285,9 +299,18 @@ TilefinchVoiceComponentInstall *tilefinch_voice_component_install_create(
     job->envelope_length = options->envelope_length;
     job->manifest = *options->manifest;
     memcpy(job->manifest_digest, options->manifest_digest, 32);
-    snprintf(job->package_path, sizeof(job->package_path), "%s",
-             options->package_path);
-    snprintf(job->root, sizeof(job->root), "%s", options->install_root);
+    int package_written = snprintf(
+        job->package_path, sizeof(job->package_path), "%s",
+        options->package_path);
+    int root_written = snprintf(
+        job->root, sizeof(job->root), "%s", options->install_root);
+    if (package_written <= 0
+        || (size_t) package_written >= sizeof(job->package_path)
+        || root_written <= 0
+        || (size_t) root_written >= sizeof(job->root)) {
+        tilefinch_voice_component_install_destroy(job);
+        return NULL;
+    }
     if (!tilefinch_component_store_join(
             job->root, "components/voice-en-us", job->component,
             sizeof(job->component))

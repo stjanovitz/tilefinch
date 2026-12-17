@@ -49,6 +49,7 @@ static TilefinchAppStoreResult slot_read(TilefinchContext *ctx, TilefinchAppSlot
         size_t done=0;
         while (ok && done<*size) {
             ssize_t n=read(fd,(uint8_t *)data+done,*size-done);
+            if (n<0 && errno==EINTR) continue;
             if (n<=0) break;
             done+=(size_t)n;
         }

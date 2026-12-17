@@ -932,25 +932,33 @@ static bool image_jpeg_worker_scratch(
         }
         int shift = image_jpeg_scale_shift(
             width, height, target_width, target_height);
-        size_t mcu_x = ((size_t) width + (size_t) h_max * 8u - 1u)
-                       / ((size_t) h_max * 8u);
-        size_t mcu_y = ((size_t) height + (size_t) v_max * 8u - 1u)
-                       / ((size_t) v_max * 8u);
-        size_t total = IMAGE_DECODE_WORKER_SCRATCH_FLOOR;
+        uint64_t mcu_x = ((uint64_t) width + (uint64_t) h_max * 8u - 1u)
+                         / ((uint64_t) h_max * 8u);
+        uint64_t mcu_y = ((uint64_t) height + (uint64_t) v_max * 8u - 1u)
+                         / ((uint64_t) v_max * 8u);
+        uint64_t total = IMAGE_DECODE_WORKER_SCRATCH_FLOOR;
         for (int i = 0; i < count; i++) {
-            size_t plane_w = mcu_x * (size_t) h[i] * 8u;
-            size_t plane_h = mcu_y * (size_t) v[i] * 8u;
-            total += (plane_w >> shift) * (plane_h >> shift) + 16u;
+            uint64_t plane_w = mcu_x * (uint64_t) h[i] * 8u;
+            uint64_t plane_h = mcu_y * (uint64_t) v[i] * 8u;
+            uint64_t plane = (plane_w >> shift) * (plane_h >> shift) + 16u;
+            if (plane > UINT64_MAX - total) return false;
+            total += plane;
             if (marker == 0xc2u) {
-                size_t size = 8u >> shift;
-                total += (plane_w / 8u) * (plane_h / 8u)
+                uint64_t size = 8u >> shift;
+                uint64_t coeff = (plane_w / 8u) * (plane_h / 8u)
                     * (shift == 0 ? 64u : size * size + 4u) * 2u + 16u;
+                if (coeff > UINT64_MAX - total) return false;
+                total += coeff;
             }
         }
-        size_t reduced_width = ((size_t) width + (1u << shift) - 1u) >> shift;
-        total += reduced_width * (4u + 4u + (size_t) count)
-            + (size_t) target_width * 64u;
-        *scratch_bytes = total;
+        uint64_t reduced_width = ((uint64_t) width + (UINT64_C(1) << shift) - 1u)
+                                 >> shift;
+        uint64_t line_scratch = reduced_width * (4u + 4u + (uint64_t) count)
+            + (uint64_t) target_width * 64u;
+        if (line_scratch > UINT64_MAX - total) return false;
+        total += line_scratch;
+        if (total > SIZE_MAX) return false;
+        *scratch_bytes = (size_t) total;
         return true;
     }
     return false;
@@ -963,19 +971,27 @@ static bool image_jpeg_decode_charge(const ImageResource *image, int width,
                                      int height, bool worker,
                                      size_t *working, size_t *kept)
 {
+    if (width <= 0 || height <= 0) return false;
     size_t scratch = 0;
     if (!image_jpeg_worker_scratch(image->encoded, image->encoded_length,
                                    width, height, &scratch))
         return false;
-    size_t output = (size_t) width * (size_t) height * 4u;
+    uint64_t output64 = (uint64_t) width * (uint64_t) height * 4u;
+    if (output64 > SIZE_MAX) return false;
+    size_t output = (size_t) output64;
     *kept = budget_malloc_charge(output);
     /* A worker's arena aligns the output ahead of its scratch, as
        image_decode_worker_submit sizes it. */
     size_t align = _Alignof(max_align_t);
-    *working = budget_malloc_charge(scratch
-        + (worker ? (output + align - 1u) / align * align
-                        + image->encoded_length
-                  : output));
+    uint64_t extra = output64;
+    if (worker) {
+        extra = ((output64 + align - 1u) / align) * align;
+        if ((uint64_t) image->encoded_length > UINT64_MAX - extra) return false;
+        extra += (uint64_t) image->encoded_length;
+    }
+    if (extra > UINT64_MAX - (uint64_t) scratch
+        || (uint64_t) scratch + extra > SIZE_MAX) return false;
+    *working = budget_malloc_charge((size_t) ((uint64_t) scratch + extra));
     return true;
 }
 

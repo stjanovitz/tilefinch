@@ -96,7 +96,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       set selectorText(value) {
         value = String(value).trim();
         try {
-          document.documentElement.matches(value);
+          assertSelector(value);
         } catch (_) {
           return;
         }
@@ -182,9 +182,34 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule,
       CSSKeyframeRule,
     };
+    const findRuleBlockOpen = (source) => {
+      let quote = "", bracket = 0, paren = 0;
+      for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (quote) {
+          if (ch === "\\" && i + 1 < source.length) { i++; continue; }
+          if (ch === quote) quote = "";
+          continue;
+        }
+        if (ch === "/" && source[i + 1] === "*") {
+          const end = source.indexOf("*/", i + 2);
+          if (end < 0) return -1;
+          i = end + 1;
+          continue;
+        }
+        if (ch === "\\" && i + 1 < source.length) { i++; continue; }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === "[") bracket++;
+        else if (ch === "]" && bracket > 0) bracket--;
+        else if (ch === "(") paren++;
+        else if (ch === ")" && paren > 0) paren--;
+        else if (ch === "{" && bracket === 0 && paren === 0) return i;
+      }
+      return -1;
+    };
     const parseRule = (text, sheet, parent) => {
       const source = text.trim(),
-        open = source.indexOf("{"),
+        open = findRuleBlockOpen(source),
         block = open < 0 ? "" : source.slice(open + 1, source.lastIndexOf("}")),
         at = source[0] === "@",
         name = at ? (/^@([-\w]+)/.exec(source)?.[1] || "").toLowerCase() : "",

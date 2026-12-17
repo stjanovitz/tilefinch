@@ -1460,6 +1460,7 @@ static int parse_length_depth(const Stylesheet *sheet, const char *text,
     }
     else if (*end != '\0' && strcmp(end, "px") != 0
              && strcmp(end, "%") != 0) return fallback;
+    if (!isfinite(number)) return fallback;
     if (number > 32767.0) number = 32767.0;
     if (number < -32767.0) number = -32767.0;
     return (int) (number < 0.0 ? number - 0.5 : number + 0.5);

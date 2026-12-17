@@ -43,11 +43,59 @@ void js_wasm_component_configure(const char *program_directory)
         wasm_component_path[0] = '\0';
 }
 
+static bool wasm_component_api_complete(const TilefinchWasmComponentApi *api)
+{
+    return api != NULL
+        && api->runtime_full_init != NULL
+        && api->runtime_destroy != NULL
+        && api->runtime_set_log_level != NULL
+        && api->runtime_load != NULL
+        && api->runtime_load_ex != NULL
+        && api->runtime_unload != NULL
+        && api->runtime_instantiate_ex != NULL
+        && api->runtime_deinstantiate != NULL
+        && api->runtime_create_exec_env != NULL
+        && api->runtime_destroy_exec_env != NULL
+        && api->runtime_set_instruction_count_limit != NULL
+        && api->runtime_get_import_count != NULL
+        && api->runtime_get_import_type != NULL
+        && api->runtime_get_export_count != NULL
+        && api->runtime_get_export_type != NULL
+        && api->module_get_export_function_index != NULL
+        && api->module_get_imported_start_function_index != NULL
+        && api->runtime_register_natives_raw != NULL
+        && api->runtime_unregister_natives != NULL
+        && api->runtime_lookup_function != NULL
+        && api->runtime_lookup_memory != NULL
+        && api->runtime_get_export_global_inst != NULL
+        && api->func_get_param_count != NULL
+        && api->func_get_result_count != NULL
+        && api->func_get_param_types != NULL
+        && api->func_get_result_types != NULL
+        && api->runtime_call_wasm_a != NULL
+        && api->runtime_get_exception != NULL
+        && api->runtime_set_exception != NULL
+        && api->runtime_get_function_attachment != NULL
+        && api->func_type_get_param_count != NULL
+        && api->func_type_get_result_count != NULL
+        && api->func_type_get_param_valkind != NULL
+        && api->func_type_get_result_valkind != NULL
+        && api->memory_get_base_address != NULL
+        && api->memory_get_bytes_per_page != NULL
+        && api->memory_get_cur_page_count != NULL
+        && api->memory_get_max_page_count != NULL
+        && api->memory_enlarge != NULL
+        && api->runtime_resolve_symbols != NULL
+        && api->runtime_is_underlying_binary_freeable != NULL
+        && api->runtime_get_module_inst != NULL;
+}
+
 static bool wasm_component_load(void)
 {
     if (wasm_component_api.magic == TILEFINCH_WASM_COMPONENT_MAGIC
         && wasm_component_api.abi_version == TILEFINCH_WASM_COMPONENT_ABI_VERSION
-        && wasm_component_api.struct_size >= sizeof(wasm_component_api)) return true;
+        && wasm_component_api.struct_size >= sizeof(wasm_component_api)
+        && wasm_component_api_complete(&wasm_component_api)) return true;
     if (wasm_component_path[0] == '\0') return false;
     SceUID module = sceKernelLoadModule(wasm_component_path, 0, NULL);
     if (module < 0) return false;
@@ -64,7 +112,12 @@ static bool wasm_component_load(void)
     if (started < 0 || status != 0
         || wasm_component_api.magic != TILEFINCH_WASM_COMPONENT_MAGIC
         || wasm_component_api.abi_version != TILEFINCH_WASM_COMPONENT_ABI_VERSION
-        || wasm_component_api.struct_size < sizeof(wasm_component_api)) {
+        || wasm_component_api.struct_size < sizeof(wasm_component_api)
+        || !wasm_component_api_complete(&wasm_component_api)) {
+        if (started >= 0 && status == 0) {
+            int stop_status = 0;
+            (void)sceKernelStopModule(module, 0, NULL, &stop_status, NULL);
+        }
         (void)sceKernelUnloadModule(module);
         memset(&wasm_component_api, 0, sizeof(wasm_component_api));
         return false;
@@ -133,6 +186,9 @@ JSValue js_wasm_detach_buffer(
         JS_FreeValue(context, exception);
         return JS_ThrowTypeError(context, "ArrayBuffer expected");
     }
+    if (js_wasm_buffer_aliases_memory(context, argv[0]))
+        return JS_ThrowTypeError(
+            context, "cannot detach WebAssembly memory buffer");
     JS_DetachArrayBuffer(context, argv[0]);
     return JS_UNDEFINED;
 }
@@ -149,6 +205,7 @@ JSValue js_wasm_detach_buffer(
 #define TILEFINCH_WASM_MAX_IMPORTS 32u
 #define TILEFINCH_WASM_MAX_IMPORT_NAME_BYTES 4096u
 #define TILEFINCH_WASM_MAX_CUSTOM_SECTIONS 32u
+#define TILEFINCH_WASM_MAX_CALL_DEPTH 64u
 /* Native WebAssembly executes outside QuickJS's interrupt handler.  This is
    therefore the browser-thread responsiveness boundary, not merely a memory
    quota.  Fifty million interpreter dispatches is still an explicit per-call
@@ -162,7 +219,6 @@ typedef struct TilefinchWasmInstance TilefinchWasmInstance;
 
 typedef struct {
     TilefinchWasmInstance *owner;
-    JSContext *context;
     JSValue function;
     NativeSymbol symbol;
     const char *module_name;
@@ -227,6 +283,7 @@ struct TilefinchWasmInstance {
     bool owns_runtime_operation;
     /* The finite interpreter ceiling bounds a single call; the host realm's
        existing watchdog bounds aggregate task time across calls/instances. */
+    JSContext *active_context;
     uint32_t call_depth;
     /* Recently used exported globals. WAMR resolves an export by comparing
        names across the export table; a game reading a global per frame
@@ -346,15 +403,22 @@ static char wasm_signature_kind(wasm_valkind_t kind)
 }
 
 static void wasm_import_fail(
-    TilefinchWasmImport *imported, JSValue exception, const char *message)
+    TilefinchWasmImport *imported, wasm_exec_env_t execution,
+    JSValue exception, const char *message)
 {
     if (imported == NULL || imported->owner == NULL) return;
     TilefinchWasmInstance *owner = imported->owner;
-    if (!JS_IsUndefined(owner->pending_import_exception))
-        JS_FreeValue(imported->context, owner->pending_import_exception);
-    owner->pending_import_exception = exception;
-    if (owner->instance != NULL)
-        wasm_runtime_set_exception(owner->instance, message);
+    JSContext *context = owner->active_context;
+    if (context != NULL) {
+        if (!JS_IsUndefined(owner->pending_import_exception))
+            JS_FreeValue(context, owner->pending_import_exception);
+        owner->pending_import_exception = exception;
+    }
+    wasm_module_inst_t module_inst = owner->instance != NULL
+        ? owner->instance
+        : (execution != NULL ? wasm_runtime_get_module_inst(execution) : NULL);
+    if (module_inst != NULL)
+        wasm_runtime_set_exception(module_inst, message);
 }
 
 static bool wasm_task_checkpoint(JSContext *context)
@@ -385,27 +449,29 @@ static void wasm_import_raw_callback(
 {
     TilefinchWasmImport *imported = wasm_runtime_get_function_attachment(
         execution);
-    if (imported == NULL || imported->context == NULL
-        || imported->owner == NULL || raw_arguments == NULL) return;
+    if (imported == NULL || imported->owner == NULL
+        || imported->owner->active_context == NULL
+        || raw_arguments == NULL) return;
+    JSContext *context = imported->owner->active_context;
     /* Every import callback is a point where a wasm->JS->wasm trampoline
        could earn another instruction allowance. Trap the whole task once
        the outermost export call's deadline has passed. */
-    if (!wasm_task_checkpoint(imported->context)) {
-        wasm_import_fail(imported, JS_GetException(imported->context),
+    if (!wasm_task_checkpoint(context)) {
+        wasm_import_fail(imported, execution, JS_GetException(context),
                          "WebAssembly task deadline exceeded");
-        wasm_runtime_set_exception(wasm_runtime_get_module_inst(execution),
-                                   "WebAssembly task deadline exceeded");
         return;
     }
-    JSContext *context = imported->context;
     /* The wasm frame calling this import may have grown its memory; refresh
        the alias so the callback observes the live memory, never a detached
        or stale buffer. */
     if (!wasm_memory_refresh(context, imported->owner, false)) {
         JS_FreeValue(context, JS_GetException(context));
-        if (imported->owner->instance != NULL)
+        wasm_module_inst_t module_inst = imported->owner->instance != NULL
+            ? imported->owner->instance
+            : wasm_runtime_get_module_inst(execution);
+        if (module_inst != NULL)
             wasm_runtime_set_exception(
-                imported->owner->instance,
+                module_inst,
                 "WebAssembly memory growth exceeds Tilefinch limits");
         return;
     }
@@ -439,10 +505,20 @@ static void wasm_import_raw_callback(
             break;
         }
         default:
+            for (uint32_t j = 0; j < i; j++)
+                JS_FreeValue(context, arguments[j]);
             JS_ThrowTypeError(context, "unsupported import type");
             wasm_import_fail(
-                imported, JS_GetException(context),
+                imported, execution, JS_GetException(context),
                 "unsupported JavaScript import type");
+            return;
+        }
+        if (JS_IsException(arguments[i])) {
+            for (uint32_t j = 0; j < i; j++)
+                JS_FreeValue(context, arguments[j]);
+            wasm_import_fail(
+                imported, execution, JS_GetException(context),
+                "WebAssembly import argument failed");
             return;
         }
     }
@@ -453,16 +529,14 @@ static void wasm_import_raw_callback(
         JS_FreeValue(context, arguments[i]);
     if (JS_IsException(result)) {
         wasm_import_fail(
-            imported, JS_GetException(context),
+            imported, execution, JS_GetException(context),
             "JavaScript WebAssembly import threw");
         return;
     }
     if (!wasm_task_checkpoint(context)) {
         JS_FreeValue(context, result);
-        wasm_import_fail(imported, JS_GetException(context),
+        wasm_import_fail(imported, execution, JS_GetException(context),
                          "WebAssembly task deadline exceeded");
-        wasm_runtime_set_exception(wasm_runtime_get_module_inst(execution),
-                                   "WebAssembly task deadline exceeded");
         return;
     }
     if (imported->result_count != 0) {
@@ -506,7 +580,7 @@ static void wasm_import_raw_callback(
         if (failed < 0) {
             JS_FreeValue(context, result);
             wasm_import_fail(
-                imported, JS_GetException(context),
+                imported, execution, JS_GetException(context),
                 "invalid JavaScript WebAssembly import result");
             return;
         }
@@ -534,11 +608,18 @@ static void wasm_runtime_count(size_t released, size_t taken)
 
 static void *wasm_runtime_malloc_budget(unsigned int size)
 {
-    if (size > TILEFINCH_WASM_RUNTIME_BYTES - wasm_runtime_state.bytes)
+    if (wasm_runtime_state.bytes >= TILEFINCH_WASM_RUNTIME_BYTES
+        || size > TILEFINCH_WASM_RUNTIME_BYTES - wasm_runtime_state.bytes)
         return NULL;
     void *memory = budget_malloc_category(
         wasm_runtime_state.budget, BUDGET_CATEGORY_JAVASCRIPT, size);
-    if (memory != NULL) wasm_runtime_count(0, budget_usable_size(memory));
+    if (memory == NULL) return NULL;
+    size_t usable = budget_usable_size(memory);
+    if (usable > TILEFINCH_WASM_RUNTIME_BYTES - wasm_runtime_state.bytes) {
+        budget_free(wasm_runtime_state.budget, memory);
+        return NULL;
+    }
+    wasm_runtime_count(0, usable);
     return memory;
 }
 
@@ -556,7 +637,10 @@ static void *wasm_runtime_realloc_budget(void *memory, unsigned int size)
         return NULL;
     }
     size_t held = memory != NULL ? budget_usable_size(memory) : 0;
-    if (size > TILEFINCH_WASM_RUNTIME_BYTES - (wasm_runtime_state.bytes - held))
+    size_t base = wasm_runtime_state.bytes >= held
+        ? wasm_runtime_state.bytes - held : 0;
+    if (base >= TILEFINCH_WASM_RUNTIME_BYTES
+        || size > TILEFINCH_WASM_RUNTIME_BYTES - base)
         return NULL;
     void *moved = budget_realloc_category(
         wasm_runtime_state.budget, BUDGET_CATEGORY_JAVASCRIPT, memory, size);
@@ -576,6 +660,9 @@ static void wasm_runtime_release_if_idle(void)
 static bool wasm_runtime_enter(Budget *budget)
 {
     if (budget == NULL) return false;
+#if defined(TILEFINCH_HAVE_WAMR_COMPONENT)
+    if (!wasm_component_load()) return false;
+#endif
     if (wasm_runtime_state.initialized
         && wasm_runtime_state.budget != budget) {
         /* The runtime was kept warm for another realm's Budget. Hand it
@@ -1066,6 +1153,7 @@ static bool wasm_memory_refresh(
         && js_rt_define_field(
                context, instance->memory_object, "buffer",
                JS_DupValue(context, replacement)) < 0) {
+        instance->memory_needs_refresh = true;
         JS_FreeValue(context, replacement);
         return false;
     }
@@ -1146,14 +1234,17 @@ static JSValue js_wasm_call_export(
         wasm_runtime_set_instruction_count_limit(
             instance->execution, TILEFINCH_WASM_INSTRUCTION_LIMIT);
     }
-    if (instance->call_depth == UINT32_MAX)
+    if (instance->call_depth >= TILEFINCH_WASM_MAX_CALL_DEPTH)
         return wasm_throw_execution_runtime(
             context, "WebAssembly re-entrancy limit", NULL);
+    JSContext *previous_context = instance->active_context;
+    instance->active_context = context;
     instance->call_depth++;
     bool called = wasm_runtime_call_wasm_a(
             instance->execution, function, result_count, results,
             parameter_count, arguments);
     instance->call_depth--;
+    instance->active_context = previous_context;
     if (trace) {
         fprintf(stderr,
                 "tilefinch-wasm: return export=%s called=%u elapsed-us=%llu\n",
@@ -2042,7 +2133,6 @@ static bool wasm_prepare_function_imports(
         target->symbol.symbol = name_at;
         name_at += name_length;
         target->owner = instance;
-        target->context = context;
         target->symbol.func_ptr = (void *) wasm_import_raw_callback;
         target->symbol.attachment = target;
 
@@ -2233,8 +2323,11 @@ JSValue js_wasm_instantiate(
         wasm_instance_destroy(JS_GetRuntime(context), instance);
         return JS_EXCEPTION;
     }
+    JSContext *previous_context = instance->active_context;
+    instance->active_context = context;
     instance->instance = wasm_runtime_instantiate_ex(
         instance->module, &instantiate, error, sizeof(error));
+    instance->active_context = previous_context;
     if (instance->instance == NULL) {
         /* An import invoked by the start function may have thrown. Surface
            that author exception rather than a LinkError built from WAMR's

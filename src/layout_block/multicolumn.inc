@@ -58,7 +58,7 @@ static bool multicolumn_parse_length(const ComputedStyle *style,
     copy[length] = '\0';
     char *end = NULL;
     double value = strtod(copy, &end);
-    if (end == copy || value < 0.0) return false;
+    if (end == copy || !isfinite(value) || value < 0.0) return false;
     double scale = 1.0;
     if (*end == '\0' || strcasecmp(end, "px") == 0) {
         scale = 1.0;
@@ -72,7 +72,7 @@ static bool multicolumn_parse_length(const ComputedStyle *style,
         return false;
     }
     double used = value * scale;
-    if (used > INT_MAX) return false;
+    if (!isfinite(used) || used > (double) LAYOUT_COORDINATE_LIMIT) return false;
     *pixels = (int) (used + 0.5);
     return true;
 }
@@ -177,12 +177,13 @@ static MulticolumnLayout multicolumn_prepare(
                 style, gap_value, strlen(gap_value), &parsed)) gap = parsed;
     }
     if (gap < 0) gap = 0;
-    int fit = requested_width > 0
-        ? (content_width + gap) / (requested_width + gap) : requested_count;
-    if (fit < 1) fit = 1;
-    if (fit > (int) LAYOUT_MULTICOLUMN_LIMIT) {
-        fit = LAYOUT_MULTICOLUMN_LIMIT;
-    }
+    int64_t fit64 = requested_width > 0
+        ? ((int64_t) content_width + (int64_t) gap)
+              / ((int64_t) requested_width + (int64_t) gap)
+        : (int64_t) requested_count;
+    int fit = fit64 < 1 ? 1
+        : fit64 > (int64_t) LAYOUT_MULTICOLUMN_LIMIT
+            ? (int) LAYOUT_MULTICOLUMN_LIMIT : (int) fit64;
     int count = requested_count > 0
         ? requested_count : fit;
     if (requested_width > 0 && count > fit) count = fit;
@@ -208,9 +209,10 @@ static MulticolumnLayout multicolumn_prepare(
     }
     if (result.item_count < 2) return (MulticolumnLayout) {0};
     if ((size_t) count > result.item_count) count = (int) result.item_count;
-    int available = content_width - gap * (count - 1);
-    if (available < count * 8) return (MulticolumnLayout) {0};
-    result.column_width = available / count;
+    int64_t available64 = (int64_t) content_width
+        - (int64_t) gap * (int64_t) (count - 1);
+    if (available64 < (int64_t) count * 8) return (MulticolumnLayout) {0};
+    result.column_width = (int) (available64 / count);
     result.gap = gap;
     result.count = (uint8_t) count;
     result.active = true;

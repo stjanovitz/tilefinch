@@ -39,6 +39,9 @@ int swdec_me_boot(unsigned entry, unsigned arg, unsigned stack_top)
     }
     unsigned box = UNC(&faultbox);
     memset(&faultbox, 0, sizeof faultbox);
+    /* Hold the ME in reset before patching its boot and exception vectors so
+       an active firmware/worker ME never fetches half-patched instructions. */
+    sceSysregMeResetEnable();
     for (int i = 0x10; i < 0x18; i++) ba[i] = 0;                       /* +0x40..+0x5c: fall through */
     ba[0x18] = 0x24090002u;                                             /* li t1,2 */
     ba[0x19] = 0x3c040000u | (arg >> 16);   ba[0x1a] = 0x34840000u | (arg & 0xFFFFu);       /* a0 = arg */
@@ -52,7 +55,6 @@ int swdec_me_boot(unsigned entry, unsigned arg, unsigned stack_top)
     memcpy((void *) 0xBFC00380u, exc, me_exc_end - me_exc);
     sceKernelDcacheWritebackInvalidateAll();
     sceKernelIcacheInvalidateAll();
-    sceSysregMeResetEnable();
     sceSysregMeBusClockEnable();
     sceSysregMeResetDisable();
     sceSysregVmeResetDisable();
@@ -99,12 +101,14 @@ int swdec_me_fault(unsigned *cause, unsigned *epc)
 {
     unsigned k1 = pspSdkSetK1(0);
     volatile MeFaultBox *b = (volatile MeFaultBox *) UNC(&faultbox);
-    if (cause) *cause = b->fault_cause;
-    if (epc) *epc = b->fault_epc;
+    unsigned fault_cause = b->fault_cause;
+    unsigned fault_epc = b->fault_epc;
     int f = (int) b->fault;
     pspSdkSetK1(k1);
+    if (cause && (uintptr_t) cause < 0x80000000u) *cause = fault_cause;
+    if (epc && (uintptr_t) epc < 0x80000000u) *epc = fault_epc;
     return f;
 }
 
 int module_start(SceSize args, void *argp) { (void) args; (void) argp; return 0; }
-int module_stop(SceSize args, void *argp) { (void) args; (void) argp; swdec_me_stop(); return 0; }
+int module_stop(SceSize args, void *argp) { (void) args; (void) argp; swdec_me_restore(); return 0; }

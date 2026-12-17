@@ -457,12 +457,13 @@ static JSValue js_post_message_impl(JSContext *context,
     if (JS_ToInt64(context, &target, argv[0]) < 0) return JS_EXCEPTION;
     size_t json_length = 0, origin_length = 0, task_kind_length = 0;
     const char *json = JS_ToCStringLen(context, &json_length, argv[1]);
-    const char *origin = JS_ToCStringLen(context, &origin_length, argv[2]);
-    const char *task_kind = argc >= 4
+    const char *origin = json != NULL
+        ? JS_ToCStringLen(context, &origin_length, argv[2]) : NULL;
+    const char *task_kind = origin != NULL && argc >= 4
         ? JS_ToCStringLen(context, &task_kind_length, argv[3]) : NULL;
     int64_t task_sequence = 0;
-    bool task_valid = argc < 4 || (task_kind != NULL
-        && (argc < 5 || JS_ToInt64(context, &task_sequence, argv[4]) == 0));
+    bool task_valid = origin != NULL && (argc < 4 || (task_kind != NULL
+        && (argc < 5 || JS_ToInt64(context, &task_sequence, argv[4]) == 0)));
     if (json == NULL || origin == NULL || !task_valid) {
         if (json != NULL) JS_FreeCString(context, json);
         if (origin != NULL) JS_FreeCString(context, origin);
@@ -779,19 +780,21 @@ static JSValue js_local_file(JSContext *ctx, JSValueConst self, int argc, JSValu
 }
 #endif
 
-static JSValue js_request_media(JSContext *context,
-                                JSValueConst this_value,
-                                int argc, JSValueConst *argv)
+JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
+                                               JSValueConst this_value,
+                                               int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
     int32_t command = -1;
     size_t slot = 0;
-    if (bridge == NULL || argc < 2
-        || JS_ToInt64(context, &handle, argv[0]) < 0
-        || JS_ToInt32(context, &command, argv[1]) < 0
-        || command < SCRIPT_MEDIA_COMMAND_LOAD
+    if (bridge == NULL || argc < 2) return JS_FALSE;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0
+        || JS_ToInt32(context, &command, argv[1]) < 0) {
+        return JS_EXCEPTION;
+    }
+    if (command < SCRIPT_MEDIA_COMMAND_LOAD
         || command > SCRIPT_MEDIA_COMMAND_SEEK
         || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) {
         return JS_FALSE;
@@ -852,11 +855,18 @@ static JSValue js_request_media(JSContext *context,
          || command == SCRIPT_MEDIA_COMMAND_SEEK)
         && request.source[0] == '\0') return JS_FALSE;
     if (command == SCRIPT_MEDIA_COMMAND_SEEK) {
-        if (argc < 4
-            || JS_ToFloat64(context, &request.value, argv[3]) < 0
-            || !(request.value >= 0)) {
-            return JS_FALSE;
-        }
+        if (argc < 4) return JS_FALSE;
+        if (JS_ToFloat64(context, &request.value, argv[3]) < 0)
+            return JS_EXCEPTION;
+        if (!(request.value >= 0)) return JS_FALSE;
+    }
+    /* Re-validate handle->slot after JS coercions (argv[2]/argv[3]) before
+       allocating or pinning the slot. */
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)
+        || bridge->nodes[slot] == NULL
+        || (bridge->nodes[slot]->local_name != LXB_TAG_VIDEO
+            && bridge->nodes[slot]->local_name != LXB_TAG_AUDIO)) {
+        return JS_FALSE;
     }
     char *source_copy = NULL;
     if (request.source[0] != '\0') {
@@ -889,7 +899,9 @@ static JSValue js_request_media(JSContext *context,
     bridge->media_source = source_copy;
     memcpy(bridge->media_title, request.title, sizeof(bridge->media_title));
     bridge->media_requested = true;
-    bridge_pin_node_slot(bridge, slot);
+    if (js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) {
+        bridge_pin_node_slot(bridge, slot);
+    }
     return JS_TRUE;
 }
 
@@ -1074,14 +1086,12 @@ static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
     return result;
 }
 
-static JSValue js_element_geometry(JSContext *context,
-                                   JSValueConst this_value,
-                                   int argc, JSValueConst *argv)
+JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
+                                                  JSValueConst this_value,
+                                                  int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    lxb_dom_node_t *node = bridge == NULL || argc < 1 ? NULL
-                           : js_rt_bridge_node_arg(context, bridge, argv[0]);
     /* Optional private array-refill modes: -4 adds client fragments,
        -1 is pre-transform layout
        geometry; -2 is an observer root; non-negative is an observer
@@ -1092,6 +1102,25 @@ static JSValue js_element_geometry(JSContext *context,
     bool observe = mode >= 0;
     bool untransformed = mode == -1;
     bool fragments_requested = mode == -4;
+    /* Coerce all JS margin arguments before resolving DOM nodes or flushing
+       layout so user valueOf() callbacks cannot invalidate retained layout
+       or node pointers mid-query. */
+    LayoutObserverMargin margins = {0};
+    bool has_margins = observe && argc >= 8;
+    if (has_margins) {
+        for (unsigned side = 0; side < 4; side++) {
+            int32_t value = 0;
+            if (JS_ToInt32(context, &value, argv[3 + side]) < 0)
+                return JS_EXCEPTION;
+            margins.values[side] = value;
+        }
+        uint32_t mask = 0;
+        if (JS_ToUint32(context, &mask, argv[7]) < 0) return JS_EXCEPTION;
+        margins.percent_mask = mask;
+    }
+    lxb_dom_node_t *node = bridge == NULL || argc < 1 ? NULL
+                           : js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (bridge != NULL && bridge->result != NULL) {
         bridge->result->geometry_queries++;
     }
@@ -1205,22 +1234,10 @@ static JSValue js_element_geometry(JSContext *context,
     LayoutScrollPlacement placement;
     bool in_root = false;
     if (observe && node != NULL && layout != NULL) {
-        LayoutObserverMargin margins = {0};
-        if (argc >= 8) {
-            for (unsigned side = 0; side < 4; side++) {
-                int32_t value = 0;
-                if (JS_ToInt32(context, &value, argv[3 + side]) < 0)
-                    return JS_EXCEPTION;
-                margins.values[side] = value;
-            }
-            uint32_t mask;
-            if (JS_ToUint32(context, &mask, argv[7]) < 0) return JS_EXCEPTION;
-            margins.percent_mask = mask;
-        }
         lxb_dom_node_t *root = mode == 0 ? NULL
             : js_rt_bridge_node_arg(context, bridge, argv[2]);
         bool found = layout_node_observer_placement(layout, node, root,
-                                                    argc >= 8 ? &margins : NULL,
+                                                    has_margins ? &margins : NULL,
                                                     &placement);
         in_root = mode == 0 || (root != NULL && found);
         x += placement.dx;
@@ -1368,8 +1385,12 @@ static JSValue js_element_geometry(JSContext *context,
     /* getBoundingClientRect passes its own array to refill, indexed in
        geometry_field_names order, sparing an object and twelve named properties per
        call; every other caller takes the object. */
-    bool refill = !fragments_requested && argc > 1
-        && JS_IsArray(context, argv[1]) > 0;
+    bool refill = false;
+    if (!fragments_requested && argc > 1) {
+        int is_array = JS_IsArray(context, argv[1]);
+        if (is_array < 0) return JS_EXCEPTION;
+        refill = is_array > 0;
+    }
     /* Fragment publication walks retained layout storage. Use a fresh
        native array, not a script-supplied proxy that can replace layout. */
     JSValue result = fragments_requested ? JS_NewArray(context)
@@ -2017,10 +2038,22 @@ static JSValue js_cookie_get(JSContext *context, JSValueConst this_value,
     (void) this_value; (void) argc; (void) argv;
     DomBridge *bridge = JS_GetContextOpaque(context);
     char cookies[BROWSER_COOKIE_HEADER_CAPACITY];
-    if (bridge->session == NULL || bridge->opaque_origin
-        || !browser_session_cookie_get(bridge->session,
-                                       bridge->document_url, cookies,
-                                       sizeof(cookies))) {
+    if (bridge == NULL || bridge->session == NULL || bridge->opaque_origin) {
+        return JS_NewString(context, "");
+    }
+    TilefinchRequestContext request = {
+        .target_url = bridge->document_url,
+        .initiator_url = bridge->document_url,
+        .top_level_url = bridge->top_level_url != NULL
+            && bridge->top_level_url[0] != '\0'
+            ? bridge->top_level_url : bridge->document_url,
+        .method = "GET",
+        .mode = TILEFINCH_REQUEST_MODE_SAME_ORIGIN,
+        .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
+        .destination = TILEFINCH_DESTINATION_OTHER
+    };
+    if (!browser_session_cookie_get_context(
+            bridge->session, &request, cookies, sizeof(cookies))) {
         return JS_NewString(context, "");
     }
     return JS_NewString(context, cookies);
@@ -2718,13 +2751,17 @@ static JSValue js_blob_utf8_chunk(JSContext *context, JSValueConst this_value,
     if (argc >= 3 && length != 0u) {
         size_t capacity = 0u;
         uint32_t offset = 0u;
-        uint8_t *out = JS_GetArrayBuffer(context, &capacity, argv[1]);
-        if (out == NULL || JS_ToUint32(context, &offset, argv[2]) < 0)
+        if (JS_ToUint32(context, &offset, argv[2]) < 0) {
             result = JS_EXCEPTION;
-        else if (offset > capacity || length > capacity - offset)
-            result = JS_ThrowRangeError(context, "Blob text exceeds allocation");
-        else
-            memcpy(out + offset, text, length);
+        } else {
+            uint8_t *out = JS_GetArrayBuffer(context, &capacity, argv[1]);
+            if (out == NULL)
+                result = JS_EXCEPTION;
+            else if (offset > capacity || length > capacity - offset)
+                result = JS_ThrowRangeError(context, "Blob text exceeds allocation");
+            else
+                memcpy(out + offset, text, length);
+        }
     }
     JS_FreeCString(context, text);
     return result;

@@ -21,6 +21,7 @@
 #include "fnv1a.h"
 #include "session_cookies.h"
 #include "session_site_storage.h"
+#include "store_io.h"
 #include "tilefinch_compiler.h"
 
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_SESSION, (s))
@@ -3822,7 +3823,7 @@ static BrowserSharedBody *offline_deferred_materialize(
     unsigned char *data = budget_malloc_category(
         session->budget, BUDGET_CATEGORY_SESSION, script->length + 1u);
     if (data == NULL) return NULL;
-    FILE *file = fopen(set->pack_path, "rb");
+    FILE *file = store_open(set->pack_path, "rb");
     bool okay = file != NULL && script->offset <= (uint64_t) LONG_MAX
         && fseek(file, (long) script->offset, SEEK_SET) == 0
         && fread(data, 1, script->length, file) == script->length

@@ -1404,18 +1404,30 @@ static bool stylesheet_parse_style_element(
 }
 
 static bool collect_styles(
-    StyleCssParseContext *context, lxb_dom_node_t *node,
+    StyleCssParseContext *context, lxb_dom_node_t *root,
     const TilefinchContentSecurityPolicy *content_security_policy)
 {
-    for (; node != NULL; node = node->next) {
+    lxb_dom_node_t *node = root;
+    while (node != NULL) {
         size_t name_length = 0;
         const char *name = document_element_name(node, &name_length);
         if (name != NULL && span_equal(name, name_length, "style")
             && !stylesheet_parse_style_element(
                    context, node, content_security_policy)) return false;
-        if (node->first_child != NULL
-            && !collect_styles(context, node->first_child,
-                               content_security_policy)) return false;
+        if (node->first_child != NULL) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) {
+            node = node->parent;
+            if (node == NULL) return true;
+        }
+        if (node == root) {
+            node = node->next;
+            root = node;
+        } else {
+            node = node->next;
+        }
     }
     return true;
 }

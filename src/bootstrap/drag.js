@@ -1,7 +1,9 @@
 /* Optional, in-document only. No access to the OS clipboard or file system. */
 (() => {
   const shared = __tilefinchRealmGlobal.__tilefinchDomShared;
-  const dispatch = __tilefinchRealmGlobal.__tilefinchTrustedEventShare.dispatchBrowser;
+  const trustedShare = __tilefinchRealmGlobal.__tilefinchTrustedEventShare,
+    dispatch = trustedShare.dispatchBrowser,
+    trustedEvent = trustedShare.trustedEvent;
   const { Map, String, MouseEvent, DOMException } = globalThis;
   const stores = new WeakMap();
   const format = name => {
@@ -50,8 +52,8 @@
   globalThis.DataTransfer = DataTransfer;
   let pending, active, suppressClick = false;
   const send = (d, node, name, point, cancelable = true) =>
-    dispatch(node, new DragEvent(name, { ...point, dataTransfer:d.transfer,
-      bubbles:true, composed:true, cancelable }));
+    dispatch(node, trustedEvent(new DragEvent(name, { ...point, dataTransfer:d.transfer,
+      bubbles:true, composed:true, cancelable })));
   const over = (d, target, pt) => {
     if (target !== d.target) {
       if (target) send(d,target,'dragenter',pt);

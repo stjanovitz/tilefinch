@@ -859,7 +859,9 @@ static StickLogState stick_log_intact(const char *name, const char *site_origin)
             && (key_length = get_u16(record + 2)) < sizeof(key)
             && (value_length = get_u32(record + 4))
                    <= BROWSER_SITE_STORAGE_STICK_VALUE_BYTES
-            && (long) (offset + record_bytes(key_length, value_length)) <= end
+            && end >= 0
+            && record_bytes(key_length, value_length)
+                   <= (size_t) end - offset
             && fread(key, 1, key_length, file) == key_length
             && fnv32(fnv32(UINT32_C(2166136261), record, 20), key,
                      key_length) == get_u32(record + 20)

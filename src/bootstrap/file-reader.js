@@ -14,9 +14,11 @@
     domShared = globalThis.__tilefinchDomShared,
     trustedEvent = globalThis.__tilefinchTrustedEvent,
     createEvent = globalThis.__tilefinchCreateEvent,
-    fileReaderDispatch = domShared.dispatchSimpleEvent,
     tilefinchBlobBytes = globalThis.__tilefinchBlobBytes,
-    tilefinchBlobText = globalThis.__tilefinchBlobText,
+    tilefinchBlobText = globalThis.__tilefinchBlobText;
+  delete globalThis.__tilefinchDomShared;
+  delete globalThis.__tilefinchTrustedEvent;
+  const fileReaderDispatch = domShared.dispatchSimpleEvent,
     tilefinchBlobSize = getOwnPropertyDescriptor(Blob.prototype, "size").get,
     fromCharCode = String.fromCharCode;
   let fileReaderState;
@@ -156,10 +158,12 @@
         this.#emit("loadend");
     }
   }
-  for (const [name, value] of [["EMPTY", 0], ["LOADING", 1], ["DONE", 2]]) {
-    defineProperty(FileReader, name, { __proto__: null, value });
-    defineProperty(FileReader.prototype, name, { __proto__: null, value });
-  }
+  defineProperty(FileReader, "EMPTY", { __proto__: null, value: 0 });
+  defineProperty(FileReader.prototype, "EMPTY", { __proto__: null, value: 0 });
+  defineProperty(FileReader, "LOADING", { __proto__: null, value: 1 });
+  defineProperty(FileReader.prototype, "LOADING", { __proto__: null, value: 1 });
+  defineProperty(FileReader, "DONE", { __proto__: null, value: 2 });
+  defineProperty(FileReader.prototype, "DONE", { __proto__: null, value: 2 });
   globalThis.FileReader = FileReader;
   publish?.("__tilefinchFileReaderInterface", FileReader);
   /* Worker teardown must cancel an owner-backed FileReader without emitting

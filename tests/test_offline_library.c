@@ -1,6 +1,7 @@
 #include "tilefinch/offline_library.h"
 #include "tilefinch/file_download.h"
 #include "tilefinch/media_file.h"
+#include "tilefinch/text_encoding.h"
 #include "offline_store_fixture.h"
 
 #include "offline_library_fence_probe.h"
@@ -1203,6 +1204,58 @@ int main(void)
           && strstr(listing, "/offline/app?id=") != NULL);
     budget_free(&budget, listing);
     CHECK(offline_library_remove(&loaded, app_id));
+
+    /* Empty manifest name + empty document title falls back to "Offline app",
+       and UTF-8 title truncation stays on a code-point boundary. */
+    PocDocument untitled_doc;
+    static const char untitled_html[] = "<!doctype html><main><p>App</p></main>";
+    CHECK(document_parse(&untitled_doc, &budget, untitled_html,
+                         sizeof(untitled_html) - 1u, 256u));
+    CHECK(untitled_doc.title != NULL && untitled_doc.title[0] == '\0');
+    BrowserSession untitled_session;
+    CHECK(browser_session_init(&untitled_session, &budget, 2u * 1024u * 1024u));
+    uint32_t untitled_app_id = 0;
+    CHECK(offline_library_save_web_app(
+              &loaded, &untitled_doc, &untitled_session,
+              "https://example.test/untitled", &empty_manifest,
+              NULL, 0, &untitled_app_id, error, sizeof(error))
+          && untitled_app_id != 0
+          && strcmp(offline_library_find(&loaded, untitled_app_id)->title,
+                    "Offline app") == 0);
+    CHECK(offline_library_remove(&loaded, untitled_app_id));
+    browser_session_destroy(&untitled_session);
+    document_destroy(&untitled_doc);
+
+    /* Multi-byte UTF-8 title truncated at OFFLINE_LIBRARY_TITLE_LIMIT stays valid. */
+    char utf8_title[OFFLINE_LIBRARY_TITLE_LIMIT + 32u];
+    memset(utf8_title, 'A', OFFLINE_LIBRARY_TITLE_LIMIT - 2u);
+    utf8_title[OFFLINE_LIBRARY_TITLE_LIMIT - 2u] = '\xe2';
+    utf8_title[OFFLINE_LIBRARY_TITLE_LIMIT - 1u] = '\x98';
+    utf8_title[OFFLINE_LIBRARY_TITLE_LIMIT] = '\x83';
+    utf8_title[OFFLINE_LIBRARY_TITLE_LIMIT + 1u] = '\0';
+    uint32_t utf8_video_id = 0;
+    CHECK(offline_library_enqueue_youtube(
+              &loaded, "https://www.youtube.com/watch?v=UTF8TEST001",
+              utf8_title, &utf8_video_id, error, sizeof(error))
+          && utf8_video_id != 0);
+    const OfflineLibraryItem *utf8_item =
+        offline_library_find(&loaded, utf8_video_id);
+    CHECK(utf8_item != NULL
+          && strlen(utf8_item->title) == OFFLINE_LIBRARY_TITLE_LIMIT - 2u
+          && tilefinch_utf8_valid((const unsigned char *) utf8_item->title,
+                                  strlen(utf8_item->title)));
+    CHECK(offline_library_remove(&loaded, utf8_video_id));
+
+    /* ID wrap-around past UINT32_MAX skips in-use IDs instead of colliding. */
+    OfflineLibrary wrap_lib;
+    offline_library_init(&wrap_lib, &budget, directory);
+    wrap_lib.loaded = true;
+    wrap_lib.count = 2u;
+    wrap_lib.items[0].id = 1u;
+    wrap_lib.items[1].id = UINT32_MAX;
+    wrap_lib.next_id = UINT32_MAX;
+    CHECK(offline_library_allocate_id(&wrap_lib) == 2u
+          && wrap_lib.next_id == 3u);
 
     char index[200], video[200], audio[200];
     snprintf(index, sizeof(index), "%s/library.bin", directory);

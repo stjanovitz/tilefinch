@@ -243,12 +243,18 @@ if [ -n "$query" ]; then
 else
     stage_url=$stage_url?stage=$short_digest
 fi
-temporary_config=$boot_config.tmp.$$
+temporary_config=$(mktemp "$boot_config.tmp.XXXXXX")
+temporary_managed=
+cleanup_temps() {
+    [ -n "$temporary_config" ] && rm -f "$temporary_config"
+    [ -n "$temporary_managed" ] && rm -f "$temporary_managed"
+}
+trap cleanup_temps EXIT HUP INT TERM
 # The Game Profile permits one bounded 512 KiB authored script. Make direct
 # device staging exercise that same contract, including with a stale lower
 # boot override. Strict mode still applies its own 256 KiB compile ceiling.
-awk -v staged_url="$stage_url" '
-    BEGIN { replaced = 0; file_replaced = 0 }
+STAGE_URL="$stage_url" awk '
+    BEGIN { staged_url = ENVIRON["STAGE_URL"]; replaced = 0; file_replaced = 0 }
     /^url=/ && !replaced { print "url=" staged_url; replaced = 1; next }
     /^file_kb=/ && !file_replaced {
         print "file_kb=512"; file_replaced = 1; next
@@ -260,9 +266,10 @@ awk -v staged_url="$stage_url" '
     }
 ' "$boot_config" >"$temporary_config"
 mv "$temporary_config" "$boot_config"
+temporary_config=
 
 managed=$boot_config.tilefinch-game-stage
-temporary_managed=$managed.tmp.$$
+temporary_managed=$(mktemp "$managed.tmp.XXXXXX")
 {
     printf 'source=%s\n' "$source_dir"
     printf 'stage-root=%s\n' "$stage_root"
@@ -272,5 +279,7 @@ temporary_managed=$managed.tmp.$$
     printf 'url=%s\n' "$stage_url"
 } >"$temporary_managed"
 mv "$temporary_managed" "$managed"
+temporary_managed=
+trap - EXIT HUP INT TERM
 
 printf 'stage-digest=%s\nstage-url=%s\n' "$digest" "$stage_url"

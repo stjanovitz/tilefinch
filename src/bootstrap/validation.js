@@ -21,9 +21,13 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     userEditedValues,
     isChecked,
     radioPeers,
+    URL,
+    RegExp,
   }) {
     const htmlEmailPattern =
         /^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i,
+      stripAsciiWhitespace = (text) =>
+        text.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""),
       controlValidity = (control, only = "valid") => {
         const value = String(control.value || ""),
           type = String(control.type || "text").toLowerCase(),
@@ -50,7 +54,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           try {
             const regex = new RegExp("^(?:" + pattern + ")$", "u");
             patternMismatch = type === "email" && control.multiple
-              ? value.split(",").some(address => !regex.test(address))
+              ? value.split(",").some(address => !regex.test(stripAsciiWhitespace(address)))
               : !regex.test(value);
           } catch (_) {}
         }
@@ -66,7 +70,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         if (!all && only !== "typeMismatch") {
         } else if (value && type === "email") {
           typeMismatch = control.multiple
-            ? value.split(",").some(address => !htmlEmailPattern.test(address))
+            ? value.split(",").some(address => !htmlEmailPattern.test(stripAsciiWhitespace(address)))
             : !htmlEmailPattern.test(value);
         }
         else if (value && type === "url") {

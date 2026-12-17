@@ -500,9 +500,11 @@ static bool download_finish_resolve(
     if (offline_download_manager_adopt_resolved(
             manager, &manager->stream))
         return true;
-    download_set_state(manager, OFFLINE_ITEM_FAILED,
-                       "resolved video failed download policy");
-    download_reset_active(manager);
+    if (manager->active_id != 0) {
+        download_set_state(manager, OFFLINE_ITEM_FAILED,
+                           "resolved video failed download policy");
+        download_reset_active(manager);
+    }
     return false;
 }
 

@@ -204,10 +204,16 @@ static void rp_collect(void)
         unsigned t0 = rp_now();
         sceKernelDcacheInvalidateRange(box_out, (unsigned) rp.posted_mbs * 128u);
         const int s = rp.posted_stride;
-        for (int mb = 0; mb < rp.posted_mbs; mb++)
-            for (int p = 0; p < 2; p++)
-                for (int y = 0; y < 8; y++)
-                    memcpy(copy_target[p] + y * s + (8 * mb) % s, box_out[mb][p] + 8 * y, 8);
+        if (s >= 8 && s <= 512) {
+            for (int mb = 0; mb < rp.posted_mbs && mb < SWDEC_CR_MAX_MBS; mb++) {
+                int col = (8 * mb) % s;
+                if (col + 8 > s) col = 0;
+                for (int p = 0; p < 2; p++)
+                    for (int y = 0; y < 8; y++)
+                        memcpy(copy_target[p] + y * s + col,
+                               box_out[mb][p] + 8 * y, 8);
+            }
+        }
         rp.collect_us += rp_now() - t0;
         rp.me_bad_mbs += rp_mismatched_mbs(box_out, &box_rec);
         rp.me_exec += c->exec; rp.me_sweep_in += c->sweep_in; rp.me_sweep_out += c->sweep_out;

@@ -1356,14 +1356,8 @@ static void navigation_stream_progress_preloads(
             (void) fetch_scheduler_cancel(stream->scheduler,
                                           preload->request_id,
                                           "preload stage deadline exceeded");
-            FetchResult *result = fetch_result_create(session->budget);
-            bool ignored = false;
-            if (result != NULL) {
-                (void) fetch_scheduler_take(stream->scheduler,
-                                            preload->request_id,
-                                            &ignored, result);
-            }
-            fetch_result_free(result);
+            (void) fetch_scheduler_discard(stream->scheduler,
+                                           preload->request_id);
             preload->request_id = 0;
             preload->complete = true;
             session->preloads_deferred++;
@@ -1398,15 +1392,7 @@ static void navigation_stream_cancel_style_preloads(
         (void) fetch_scheduler_cancel(
             stream->scheduler, preload->request_id,
             "stylesheet speculation deadline exceeded");
-        FetchResult *result =
-            fetch_result_create(stream->session->budget);
-        bool ignored = false;
-        if (result != NULL) {
-            (void) fetch_scheduler_take(
-                stream->scheduler, preload->request_id,
-                &ignored, result);
-        }
-        fetch_result_free(result);
+        (void) fetch_scheduler_discard(stream->scheduler, preload->request_id);
         preload->request_id = 0;
         preload->complete = true;
         stream->session->preloads_deferred++;
@@ -1505,15 +1491,8 @@ static void navigation_stream_settle_script_preload(
                     : no_transport
                     ? "parser-blocking script preload has no transport"
                     : "parser-blocking script preload deadline exceeded");
-            FetchResult *result =
-                fetch_result_create(stream->session->budget);
-            bool ignored = false;
-            if (result != NULL) {
-                (void) fetch_scheduler_take(
-                    stream->scheduler, target->request_id,
-                    &ignored, result);
-            }
-            fetch_result_free(result);
+            (void) fetch_scheduler_discard(stream->scheduler,
+                                           target->request_id);
             target->request_id = 0;
             target->complete = true;
             stream->session->preloads_deferred++;

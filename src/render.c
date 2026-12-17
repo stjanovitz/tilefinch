@@ -3,6 +3,7 @@
 #include "tilefinch/integer_math.h"
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/view_limits.h"
 #include "tilefinch/work_vector.h"
 #include "tilefinch_test_faults.h"
 #include "diagnostic_trace.h"
@@ -1953,8 +1954,12 @@ static void paint_scroll_indicator(const TileCache *cache, uint16_t *frame,
     if (thumb_height < 20) thumb_height = 20;
     if (thumb_height > viewport_height) thumb_height = viewport_height;
     int maximum_scroll = cache->layout->height - viewport_height;
-    int thumb_y = scroll_y * (viewport_height - thumb_height)
-                  / maximum_scroll;
+    int max_thumb_y = viewport_height - thumb_height;
+    int64_t thumb_y64 = (int64_t) scroll_y * (int64_t) max_thumb_y
+                        / (int64_t) maximum_scroll;
+    if (thumb_y64 < 0) thumb_y64 = 0;
+    if (thumb_y64 > max_thumb_y) thumb_y64 = max_thumb_y;
+    int thumb_y = (int) thumb_y64;
     int thumb_x = viewport_width - 8;
 #ifdef TILEFINCH_LIBRARY_DISPLAY
     damage_ink(cache, thumb_x, thumb_y, thumb_x + 7,
@@ -2477,7 +2482,9 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
 {
     if (cache != NULL && cache->preparation_polling) return false;
     if (cache == NULL || cache->tiles == NULL || viewport_width <= 0
-        || viewport_height <= 0 || scroll_y < 0) return false;
+        || viewport_height <= 0 || viewport_width > TILEFINCH_MAX_WIDTH
+        || viewport_height > TILEFINCH_MAX_HEIGHT
+        || scroll_y < 0) return false;
     /* Tile composition may keep unchanged frame rows; give them the
        deferred canvas pixels first (or force a full repaint). */
     (void) tile_cache_canvas_materialize(cache);

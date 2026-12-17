@@ -40,7 +40,11 @@ static inline bool youtube_api_token_safe(const char *value, bool allow_dot)
 
 static inline bool youtube_host_is(const TilefinchUrl *url, const char *host)
 {
-    return strlen(host) == url->host_length
+    bool default_port =
+        (url->scheme == TILEFINCH_URL_SCHEME_HTTPS && url->port == 443u)
+        || (url->scheme == TILEFINCH_URL_SCHEME_HTTP && url->port == 80u);
+    return default_port && !url->ipv6_literal
+        && strlen(host) == url->host_length
         && strncasecmp(url->value + url->host_offset,
                        host, url->host_length) == 0;
 }

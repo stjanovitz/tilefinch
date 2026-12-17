@@ -1306,6 +1306,13 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
                        TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED,
                        "lexbor-owner",
                        "another live Lexbor allocation owner is installed");
+        if (shared) {
+            /* Do not run browser_engine_shutdown() before linking engine->peer:
+               it would tear down the live sibling's decode worker and reclaim
+               hook and leak `engine` because shared->current != 0. */
+            free(engine);
+            return NULL;
+        }
         goto failed;
     }
 #ifdef TILEFINCH_HOST_VIEWS

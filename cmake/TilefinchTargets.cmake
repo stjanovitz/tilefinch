@@ -328,7 +328,7 @@ if(PSP)
         tilefinch_psp_display tilefinch_psp_systemctrl_imports tilefinch_boot_handoff
         ${TILEFINCH_PSP_CRYPTO_LIBRARIES}
         tilefinch_psp_entropy
-        pspdisplay pspge pspctrl psprtc)
+        pspdisplay pspge pspctrl psppower psprtc)
     set_target_properties(tilefinch-launcher PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/launcher")
     if(TILEFINCH_STRIP_RELEASE_EBOOT)
@@ -797,10 +797,10 @@ if(PSP)
             set(TILEFINCH_PSP_TEXT_LIMIT 6200000)
         else()
             # Allow a public rebuild without private profile data. The
-            # startup module measured 5,630,616 bytes with a marked pthread
-            # replacement. Approved 4 KiB above 5,627,168 on 2026-12-15;
+            # unprofiled startup module measured 5,647,456 bytes after
+            # startup and reliability fixes. Approved 16 KiB above 5,631,264;
             # page-memory, cache, download and validation limits unchanged.
-            set(TILEFINCH_PSP_TEXT_LIMIT 5631264)
+            set(TILEFINCH_PSP_TEXT_LIMIT 5647648)
         endif()
         # Recorded before any override below, for
         # scripts/check-quickjs-pgo-size.sh.
@@ -1196,26 +1196,61 @@ if(PSP)
                     $<TARGET_FILE:psp-browser-script-dev-prx>
                     "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx"
                 COMMENT "Generating psp-browser-script-dev.prx for PSPLink")
-            add_custom_target(psp-browser-script-module
-                COMMAND "${PSPDEV}/bin/mksfoex" -d MEMSIZE=1
-                    "Tilefinch" "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
-                COMMAND "${PSPDEV}/bin/pack-pbp"
-                    "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
-                    "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/tilefinch-icon0-144x82.png"
-                    NULL NULL NULL NULL
-                    "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx" NULL
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx"
-                    "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
-                COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
-                    --pbp "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
-                    --module "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
-                    --header "${CMAKE_CURRENT_BINARY_DIR}/generated/psp_startup_bundle.h"
-                DEPENDS psp-browser-script-dev-prx
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
-                COMMENT "Staging the compatible relocatable browser entry")
+            option(TILEFINCH_PSP_PACK_PRX
+                "Compress tilefinch-browser.prx into a ~PSP gzip PRX via psp-packer"
+                OFF)
+            if(TILEFINCH_PSP_PACK_PRX)
+                find_program(TILEFINCH_PSP_PACKER
+                    NAMES psp-packer
+                    HINTS "${PSPDEV}/bin")
+                if(NOT TILEFINCH_PSP_PACKER)
+                    message(FATAL_ERROR
+                        "TILEFINCH_PSP_PACK_PRX=ON requires psp-packer in PATH or ${PSPDEV}/bin")
+                endif()
+                add_custom_target(psp-browser-script-module
+                    COMMAND "${PSPDEV}/bin/mksfoex" -d MEMSIZE=1
+                        "Tilefinch" "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
+                    COMMAND ${CMAKE_COMMAND} -E copy
+                        "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx"
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
+                    COMMAND "${TILEFINCH_PSP_PACKER}"
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
+                    COMMAND "${PSPDEV}/bin/pack-pbp"
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
+                        "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/tilefinch-icon0-144x82.png"
+                        NULL NULL NULL NULL
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx" NULL
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
+                        --pbp "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
+                        --module "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
+                        --header "${CMAKE_CURRENT_BINARY_DIR}/generated/psp_startup_bundle.h"
+                    DEPENDS psp-browser-script-dev-prx
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
+                    COMMENT "Packing and staging ~PSP gzip-compressed browser entry")
+            else()
+                add_custom_target(psp-browser-script-module
+                    COMMAND "${PSPDEV}/bin/mksfoex" -d MEMSIZE=1
+                        "Tilefinch" "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
+                    COMMAND "${PSPDEV}/bin/pack-pbp"
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
+                        "${CMAKE_CURRENT_BINARY_DIR}/browser-module.sfo"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/tilefinch-icon0-144x82.png"
+                        NULL NULL NULL NULL
+                        "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx" NULL
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.prx"
+                        "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
+                        --pbp "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.PBP"
+                        --module "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-browser.prx"
+                        --header "${CMAKE_CURRENT_BINARY_DIR}/generated/psp_startup_bundle.h"
+                    DEPENDS psp-browser-script-dev-prx
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_psp_startup.py"
+                    COMMENT "Staging the compatible relocatable browser entry")
+            endif()
         add_dependencies(tilefinch-launcher psp-browser-script-module)
 
         # Exact first-install tree. The stable launcher is the only root

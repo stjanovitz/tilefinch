@@ -114,7 +114,7 @@ static bool navigation_queue_frame_message(void *opaque,
         return false;
     }
     if (strcmp(target_origin, "*") != 0
-        && strcmp(target_origin, "null") != 0) {
+        && strcmp(target_origin, "/") != 0) {
         char canonical[TILEFINCH_ORIGIN_SERIALIZED_LIMIT] = {0};
         if (!tilefinch_url_origin(
                 target_origin, canonical, sizeof(canonical))
@@ -505,18 +505,24 @@ static bool navigation_deliver_frame_messages(NavigationSession *session)
         const char *drop_reason = !lifecycle_valid
             ? "lifecycle" : target == NULL ? "target-missing" : NULL;
         if (target_allowed && strcmp(message.target_origin, "*") != 0) {
-            char receiver_origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT] = {0};
-            if (target_owner_frame != NULL
-                && target_owner_frame->opaque_origin) {
-                snprintf(receiver_origin, sizeof(receiver_origin), "null");
+            if (strcmp(message.target_origin, "/") == 0) {
+                /* Opaque-origin targetOrigin "/" matches only the sender's
+                   own opaque origin, never another browsing context. */
+                target_allowed = target == message.source;
             } else {
-                const char *receiver_url = target == session->page.runtime
-                    ? session->page.document_url : target_owner_frame->url;
-                (void) url_origin(receiver_url, receiver_origin,
-                                  sizeof(receiver_origin));
+                char receiver_origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT] = {0};
+                if (target_owner_frame != NULL
+                    && target_owner_frame->opaque_origin) {
+                    snprintf(receiver_origin, sizeof(receiver_origin), "null");
+                } else {
+                    const char *receiver_url = target == session->page.runtime
+                        ? session->page.document_url : target_owner_frame->url;
+                    (void) url_origin(receiver_url, receiver_origin,
+                                      sizeof(receiver_origin));
+                }
+                target_allowed = strcmp(message.target_origin,
+                                        receiver_origin) == 0;
             }
-            target_allowed = strcmp(message.target_origin,
-                                    receiver_origin) == 0;
             if (!target_allowed) drop_reason = "origin";
         }
         session->last_frame_message_sequence = message.sequence;

@@ -90,60 +90,35 @@
     trustedEventTargetPrototype = EventTarget.prototype,
     TrustedUint8Array = Uint8Array;
   const TrustedMap = Map, TrustedWeakMap = WeakMap,
-    trustedMapGet = Function.call.bind(Map.prototype.get),
-    trustedMapSet = Function.call.bind(Map.prototype.set),
-    trustedMapHas = Function.call.bind(Map.prototype.has),
-    trustedMapDelete = Function.call.bind(Map.prototype.delete),
+    bindCall = (fn) => Function.call.bind(fn),
+    protoGetter = (p, k) => bindCall(Object.getOwnPropertyDescriptor(p, k).get),
+    trustedMapGet = bindCall(Map.prototype.get),
+    trustedMapSet = bindCall(Map.prototype.set),
+    trustedMapHas = bindCall(Map.prototype.has),
+    trustedMapDelete = bindCall(Map.prototype.delete),
     /* forEach, not entries()/values(): an iterator's next() is a
        page-patchable prototype method. */
-    trustedMapForEach = Function.call.bind(Map.prototype.forEach),
-    trustedSetForEach = Function.call.bind(Set.prototype.forEach),
-    trustedSetAdd = Function.call.bind(Set.prototype.add),
-    trustedDateTime = Function.call.bind(Date.prototype.getTime),
-    trustedRegExpSource = Function.call.bind(
-      Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get,
-    ),
-    trustedRegExpFlags = Function.call.bind(
-      Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get,
-    ),
-    trustedArrayBufferByteLength = Function.call.bind(
-      Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get,
-    ),
-    trustedDataViewBuffer = Function.call.bind(
-      Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get,
-    ),
-    trustedDataViewByteOffset = Function.call.bind(
-      Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get,
-    ),
-    trustedDataViewByteLength = Function.call.bind(
-      Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get,
-    ),
+    trustedMapForEach = bindCall(Map.prototype.forEach),
+    trustedSetForEach = bindCall(Set.prototype.forEach),
+    trustedSetAdd = bindCall(Set.prototype.add),
+    trustedDateTime = bindCall(Date.prototype.getTime),
+    trustedRegExpSource = protoGetter(RegExp.prototype, "source"),
+    trustedRegExpFlags = protoGetter(RegExp.prototype, "flags"),
+    trustedArrayBufferByteLength = protoGetter(ArrayBuffer.prototype, "byteLength"),
+    trustedDataViewBuffer = protoGetter(DataView.prototype, "buffer"),
+    trustedDataViewByteOffset = protoGetter(DataView.prototype, "byteOffset"),
+    trustedDataViewByteLength = protoGetter(DataView.prototype, "byteLength"),
     trustedTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype),
-    trustedTypedArrayName = Function.call.bind(
-      Object.getOwnPropertyDescriptor(
-        trustedTypedArrayPrototype, Symbol.toStringTag,
-      ).get,
-    ),
-    trustedTypedArrayBuffer = Function.call.bind(
-      Object.getOwnPropertyDescriptor(trustedTypedArrayPrototype, "buffer").get,
-    ),
-    trustedTypedArrayByteOffset = Function.call.bind(
-      Object.getOwnPropertyDescriptor(
-        trustedTypedArrayPrototype, "byteOffset",
-      ).get,
-    ),
-    trustedTypedArrayLength = Function.call.bind(
-      Object.getOwnPropertyDescriptor(trustedTypedArrayPrototype, "length").get,
-    ),
-    trustedBooleanValue = Function.call.bind(Boolean.prototype.valueOf),
-    trustedNumberValue = Function.call.bind(Number.prototype.valueOf),
-    trustedStringValue = Function.call.bind(String.prototype.valueOf),
-    trustedMapSize = Function.call.bind(
-      Object.getOwnPropertyDescriptor(Map.prototype, "size").get,
-    ),
-    trustedSetSize = Function.call.bind(
-      Object.getOwnPropertyDescriptor(Set.prototype, "size").get,
-    ),
+    trustedTypedArrayName = protoGetter(trustedTypedArrayPrototype, Symbol.toStringTag),
+    trustedTypedArrayBuffer = protoGetter(trustedTypedArrayPrototype, "buffer"),
+    trustedTypedArrayByteOffset = protoGetter(trustedTypedArrayPrototype, "byteOffset"),
+    trustedTypedArrayByteLength = protoGetter(trustedTypedArrayPrototype, "byteLength"),
+    trustedTypedArrayLength = protoGetter(trustedTypedArrayPrototype, "length"),
+    trustedBooleanValue = bindCall(Boolean.prototype.valueOf),
+    trustedNumberValue = bindCall(Number.prototype.valueOf),
+    trustedStringValue = bindCall(String.prototype.valueOf),
+    trustedMapSize = protoGetter(Map.prototype, "size"),
+    trustedSetSize = protoGetter(Set.prototype, "size"),
     trustedWeakMapGet = Function.call.bind(WeakMap.prototype.get),
     trustedWeakMapSet = Function.call.bind(WeakMap.prototype.set),
     trustedWeakMapDelete = Function.call.bind(WeakMap.prototype.delete),
@@ -155,17 +130,17 @@
     trustedObjectPrototype = Object.getPrototypeOf,
     trustedObjectDescriptor = Object.getOwnPropertyDescriptor,
     trustedDefineProperty = Object.defineProperty,
-    trustedObjectTag = Function.call.bind(Object.prototype.toString),
+    trustedObjectTag = bindCall(Object.prototype.toString),
     trustedObjectIs = Object.is,
     trustedArrayIsArray = Array.isArray,
     trustedArrayFrom = Array.from,
     trustedArrayBufferIsView = ArrayBuffer.isView,
     trustedNumberIsNaN = Number.isNaN,
     trustedNumberIsInteger = Number.isInteger,
-    trustedStringSplit = Function.call.bind(String.prototype.split),
-    trustedStringIndexOf = Function.call.bind(String.prototype.indexOf),
-    trustedArrayJoin = Function.call.bind(Array.prototype.join),
-    trustedFunctionApply = Function.call.bind(Function.prototype.apply);
+    trustedStringSplit = bindCall(String.prototype.split),
+    trustedStringIndexOf = bindCall(String.prototype.indexOf),
+    trustedArrayJoin = bindCall(Array.prototype.join),
+    trustedFunctionApply = bindCall(Function.prototype.apply);
   const trustedIsArrayBuffer = (value) => {
     try {
       trustedArrayBufferByteLength(value);
@@ -358,7 +333,7 @@
       },
       invalidElement = (element) => {
         const internals =
-          __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(element);
+          domShared.elementInternalsFor?.(element);
         if (internals)
           try {
             return internals.willValidate && !internals.validity.valid;
@@ -375,7 +350,7 @@
         if (/^(?:fieldset|form)$/.test(String(element.localName || "")))
           return trustedArrayFrom(element.querySelectorAll("*")).some((control) => {
             const custom =
-              __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control);
+              domShared.elementInternalsFor?.(control);
             if (custom)
               try {
                 return custom.willValidate && !custom.validity.valid;
@@ -412,7 +387,7 @@
         if (trimmed === ":invalid") return invalidElement(element);
         if (trimmed === ":valid") {
           const internals =
-            __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(element);
+            domShared.elementInternalsFor?.(element);
           return (
               !!internals ||
               /^(?:button|fieldset|form|input|select|textarea)$/.test(
@@ -1225,14 +1200,13 @@
       if (!parsed) throw new TypeError("Invalid URL");
       const pathname = parsed[1],
         search = parsed[2] || "",
-        hash = parsed[3] || "",
-        embedded = pathname.match(
-          /^([A-Za-z][A-Za-z0-9+.-]*:)\/\/([^\/?#:]+)(?::([0-9]+))?/,
-        ),
-        origin = embedded
-          ? embedded[1].toLowerCase() + "//" + embedded[2] +
-            (embedded[3] ? ":" + embedded[3] : "")
-          : "null";
+        hash = parsed[3] || "";
+      let origin = "null";
+      try {
+        const embedded = new TilefinchURL(pathname);
+        if (embedded._protocol === "http:" || embedded._protocol === "https:")
+          origin = embedded._origin;
+      } catch (_) {}
       this._protocol = "blob:";
       this._hostname = "";
       this._port = "";
@@ -1899,31 +1873,28 @@
           bytes = blobState.bytes;
           byteLength = blobState.length;
         } else if (trustedIsArrayBuffer(part)) {
-          /* ArrayBuffer is a realm-specific constructor. Check its internal
-             slot through the captured getter so Worker and frame buffers are
-             copied as bytes rather than silently stringified. */
           bytes = new TrustedUint8Array(part);
-          byteLength = bytes.byteLength;
-        } else if (ArrayBuffer.isView(part)) {
-          bytes = new Uint8Array(
-            part.buffer, part.byteOffset, part.byteLength);
-          byteLength = bytes.byteLength;
+          byteLength = trustedArrayBufferByteLength(part);
+        } else if (trustedArrayBufferIsView(part)) {
+          const ta = trustedTypedArrayName(part) !== undefined;
+          byteLength = ta
+            ? trustedTypedArrayByteLength(part)
+            : trustedDataViewByteLength(part);
+          bytes = new TrustedUint8Array(
+            ta ? trustedTypedArrayBuffer(part) : trustedDataViewBuffer(part),
+            ta ? trustedTypedArrayByteOffset(part) : trustedDataViewByteOffset(part),
+            byteLength,
+          );
         } else {
-          /* Coerce once, and keep the primitive rather than all encoded
-             bytes. UTF-8 uses at least one byte per UTF-16 code unit. */
           text = trustedString(part);
           if (text.length) {
             const units = text.length < blobTextChunkUnits
-              ? text.length : blobTextChunkUnits + 1;
-            /* A UTF-16 slice, its well-formed replacement and the UTF-8
-               conversion may overlap. Leave room for only one chunk. */
-            const needed = units * 7 + 2048;
+                ? text.length : blobTextChunkUnits + 1,
+              needed = units * 7 + 2048;
             if (needed > scratch) scratch = needed;
             const charge = size + text.length + scratch;
             if (!blobFitsNative(charge))
               throw new RangeError("Blob exceeds the page's memory");
-            /* String.slice and charCodeAt flatten ropes. Do it at most once,
-               and only when its backing and the result can both fit. */
             text = blobUtf8ChunkNative(text, charge);
           }
           byteLength = blobStringBytes(text);
@@ -1933,15 +1904,14 @@
       }
       if (!blobFitsNative(size + scratch))
         throw new RangeError("Blob exceeds the page's memory");
-      const retained = new TrustedUint8Array(size);
-      const buffer = trustedTypedArrayBuffer(retained);
+      const retained = new TrustedUint8Array(size),
+        buffer = trustedTypedArrayBuffer(retained);
       let at = 0;
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
         if (chunk.text === undefined)
           trustedUint8ArraySet(retained, chunk.bytes, at);
-        else
-          blobStringBytes(chunk.text, buffer, at);
+        else blobStringBytes(chunk.text, buffer, at);
         at += chunk.length;
       }
       trustedWeakMapSet(blobStates, this, {
@@ -2148,7 +2118,7 @@
         __tilefinchRealmGlobal.__tilefinchFormAssociatedSelector?.() || "",
       ownerOf = (child) => {
         const internals =
-          __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(child);
+          domShared.elementInternalsFor?.(child);
         if (internals) {
           try {
             return internals.form;
@@ -3290,7 +3260,8 @@
     return (validation = create({
       String, Number, HTMLTextAreaElement, textValueTypes, numberValueTypes,
       inputNumber, constraintNumber, controlStateHas, userEditedValues,
-      isChecked, radioPeers,
+      isChecked, radioPeers, URL: TilefinchURL,
+      RegExp: ownerWorkerCloneIntrinsics.RegExp,
     }));
   };
   const reflectedInteger = (name, fallback) => ({
@@ -3422,7 +3393,7 @@
     )
       return true;
     const internals =
-      __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(element);
+      domShared.elementInternalsFor?.(element);
     if (
       !internals &&
       !__tilefinchRealmGlobal.__tilefinchFormAssociatedCustomElement?.(element)
@@ -3462,7 +3433,7 @@
         if (!control) return null;
         if ("form" in control) return control.form;
         try {
-          return __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control)?.form ||
+          return domShared.elementInternalsFor?.(control)?.form ||
             null;
         } catch (_) {
           return null;
@@ -3628,7 +3599,7 @@
       let valid = true;
       for (const control of formControls(this)) {
         const internals =
-          __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control);
+          domShared.elementInternalsFor?.(control);
         if (
           (typeof control.checkValidity === "function" &&
             !control.checkValidity()) ||
@@ -3778,7 +3749,7 @@
           }
           if (!name) continue;
           const internals =
-            __tilefinchRealmGlobal.__tilefinchElementInternalsFor?.(control);
+            domShared.elementInternalsFor?.(control);
           if (internals) {
             const value = internals.__formValue;
             if (value instanceof FormData)
@@ -4684,7 +4655,7 @@
             list[at].__tilefinchAttributeOwnerDocument = owner;
         if (previousOwner && previousOwner !== owner)
           records[records.length] = { node, oldDocument: previousOwner, newDocument: owner };
-        const shadow = __tilefinchRealmGlobal.__tilefinchShadowRootForHost?.(node);
+        const shadow = domShared.shadowRootForHost?.(node);
         if (shadow) {
           if ("__detachedOwner" in shadow) shadow.__detachedOwner = owner;
           else setNodeOwner(shadow, owner);
@@ -5017,10 +4988,11 @@
               this,
               (at) => at.__tilefinchDetachedParent || at.parentNode,
             );
+            const es = domShared.eventState(event);
             __tilefinchRealmGlobal.__tilefinchPrepareEvent(event, this, path);
             for (
               let at = path.length - 1;
-              at >= 1 && !event.__stopped;
+              at >= 1 && !es.stopped;
               at--
             )
               __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
@@ -5029,14 +5001,14 @@
                 true,
                 1,
               );
-            if (!event.__stopped) {
+            if (!es.stopped) {
               __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
                 this,
                 event,
                 true,
                 2,
               );
-              if (!event.__stopped)
+              if (!es.stopped)
                 __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
                   this,
                   event,
@@ -5044,8 +5016,8 @@
                   2,
                 );
             }
-            if (event.bubbles && !event.__stopped)
-              for (let at = 1; at < path.length && !event.__stopped; at++)
+            if (event.bubbles && !es.stopped)
+              for (let at = 1; at < path.length && !es.stopped; at++)
                 __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
                   path[at],
                   event,
@@ -6529,7 +6501,8 @@
         item.callback,
         item.capture,
       );
-    event.__passive = item.passive;
+    const es = domShared.eventState(event);
+    es.passive = !!item.passive;
     try {
       if (typeof item.callback === "function") {
         __tilefinchRealmGlobal.__tilefinchRecordEventHandler();
@@ -6564,7 +6537,7 @@
           (target === __tilefinchRealmGlobal.visualViewport
             ? "visualViewport " : "event ") + event.type);
     } finally {
-      event.__passive = false;
+      es.passive = false;
     }
     return null;
   };
@@ -6594,42 +6567,45 @@
   ) => {
     const list = trustedMapGet(map, trustedString(event.type)) || [];
     /* A snapshot, copied and walked by index: no page-patchable iterator. */
-    const items = copyList(list);
+    const items = copyList(list), es = domShared.eventState(event);
     for (let index = 0; index < items.length; index++) {
       const item = items[index];
       if (!item.active || item.capture !== capture) continue;
       invokeListenerItem(map, list, target, event, item, errorObserver);
-      if (event.__immediateStopped) break;
+      if (es.immediateStopped) break;
     }
   };
   __tilefinchRealmGlobal.__tilefinchPrepareEvent = (event, target, path, author) => {
     if (!isEvent(event)) throw new TypeError("Event required");
-    if (!event.__initialized)
+    const es = domShared.eventState(event);
+    if (!es.initialized)
       throw new DOMException("Event is not initialized", "InvalidStateError");
-    if (event.__dispatching)
+    if (es.dispatching)
       throw new DOMException("Event is already dispatching", "InvalidStateError");
     if (author) trustedEvent(event, false);
-    event.__dispatching = true;
-    event.type = trustedString(event.type);
-    event.target = target;
-    event.currentTarget = null;
-    event.eventPhase = 0;
-    event.__passive = false;
-    event.__path = path;
+    es.dispatching = true;
+    es.type = trustedString(es.type);
+    es.target = target ?? null;
+    es.currentTarget = null;
+    es.eventPhase = 0;
+    es.passive = false;
+    es.path = path;
   };
   __tilefinchRealmGlobal.__tilefinchFinishEventDispatch = (event) => {
-    event.currentTarget = null;
-    event.eventPhase = 0;
-    event.__dispatching = false;
+    const es = domShared.eventState(event);
+    es.currentTarget = null;
+    es.eventPhase = 0;
+    es.dispatching = false;
     /* Propagation flags belong to one dispatch. Keep defaultPrevented, which
        remains observable when the same Event is dispatched again. */
-    event.__stopped = false;
-    event.__immediateStopped = false;
-    event.__passive = false;
+    es.stopped = false;
+    es.immediateStopped = false;
+    es.passive = false;
   };
   __tilefinchRealmGlobal.__tilefinchInvokeDocumentEvent = (event, capture) => {
-    event.currentTarget = document;
-    event.eventPhase = document === event.target ? 2 : capture ? 1 : 3;
+    const es = domShared.eventState(event);
+    es.currentTarget = document;
+    es.eventPhase = document === es.target ? 2 : capture ? 1 : 3;
     __tilefinchRealmGlobal.__tilefinchInvokeListenerList(
       documentListeners,
       document,
@@ -6639,18 +6615,19 @@
   };
   const dispatchDocument = (event, author = false) => {
     const value = event,
+      es = domShared.eventState(value),
       /* No global on the path of a "load" (DOM "get the parent"). */
       toWindow = value.type !== "load",
       path = toWindow ? [document, __tilefinchRealmGlobal] : [document];
     __tilefinchRealmGlobal.__tilefinchPrepareEvent(value, document, path, author);
-    if (toWindow && !value.__stopped)
+    if (toWindow && !es.stopped)
       __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent?.(value, true);
-    if (!value.__stopped) {
+    if (!es.stopped) {
       __tilefinchRealmGlobal.__tilefinchInvokeDocumentEvent(value, true);
-      if (!value.__stopped)
+      if (!es.stopped)
         __tilefinchRealmGlobal.__tilefinchInvokeDocumentEvent(value, false);
     }
-    if (toWindow && value.bubbles && !value.__stopped)
+    if (toWindow && value.bubbles && !es.stopped)
       __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent?.(value, false);
     __tilefinchRealmGlobal.__tilefinchFinishEventDispatch(value);
     __tilefinchRecordEvent();
@@ -6682,8 +6659,9 @@
       phase,
       errorObserver = null,
     ) => {
-      event.currentTarget = target;
-      event.eventPhase = phase;
+      const es = domShared.eventState(event);
+      es.currentTarget = target ?? null;
+      es.eventPhase = Number(phase) || 0;
       __tilefinchRealmGlobal.__tilefinchInvokeListenerList(
         mapFor(target),
         target,
@@ -6738,7 +6716,8 @@
             reportListenerException(pending, event, errorObserver);
             return queueResume();
           }
-          if (event.__immediateStopped) {
+          const es = domShared.eventState(event);
+          if (es.immediateStopped) {
             finish();
             return;
           }
@@ -6751,7 +6730,7 @@
               return queueResume();
             }
           }
-          if (listenerPhase === 2 && event.__stopped) {
+          if (listenerPhase === 2 && es.stopped) {
             finish();
             return;
           }
@@ -6768,8 +6747,8 @@
           while (index < listeners.length) {
             const item = listeners[index++];
             if (!item.active || item.capture !== capture) continue;
-            event.currentTarget = target;
-            event.eventPhase = phase;
+            es.currentTarget = target ?? null;
+            es.eventPhase = Number(phase) || 0;
             pendingException = invokeListenerItem(
               map, live, target, event, item, errorObserver, true);
             /* The continuation is also the HTML cleanup-after-script
@@ -6778,7 +6757,7 @@
             return queueResume();
           }
           if (listenerPhase === 0) {
-            if (event.__stopped || onlyCapture === true) {
+            if (es.stopped || onlyCapture === true) {
               finish();
               return;
             }
@@ -6839,7 +6818,7 @@
         if (typeof complete === "function") complete();
       };
       try {
-        if (value.__stopped) finish();
+        if (domShared.eventState(value).stopped) finish();
         else __tilefinchRealmGlobal.__tilefinchInvokeEventTargetCheckpointed(
           target,
           value,
@@ -6992,13 +6971,14 @@
       if (this === __tilefinchRealmGlobal) return dispatchWindowEvent(event, author);
       if (this === document) return dispatchDocument(event, author);
       const value = event,
+        es = domShared.eventState(value),
         map = mapFor(this);
       __tilefinchRealmGlobal.__tilefinchPrepareEvent(value, this, [this], author);
-      if (!value.__stopped) {
-        value.currentTarget = this;
-        value.eventPhase = 2;
+      if (!es.stopped) {
+        es.currentTarget = this;
+        es.eventPhase = 2;
         __tilefinchRealmGlobal.__tilefinchInvokeListenerList(map, this, value, true);
-        if (!value.__stopped)
+        if (!es.stopped)
           __tilefinchRealmGlobal.__tilefinchInvokeListenerList(map, this, value, false);
       }
       __tilefinchRealmGlobal.__tilefinchFinishEventDispatch(value);
@@ -7406,15 +7386,19 @@
         trustedObjectTag,
         trustedObjectKeys,
         trustedObjectPrototype,
+        trustedObjectDescriptor,
         trustedDefineProperty,
         trustedArrayIsArray,
+        trustedArrayBufferByteLength,
         trustedArrayBufferIsView,
         trustedDateTime,
         trustedRegExpSource,
         trustedRegExpFlags,
+        trustedMapSize,
         trustedMapForEach,
         trustedMapGet,
         trustedMapSet,
+        trustedSetSize,
         trustedSetForEach,
         trustedSetAdd,
         trustedTypedArrayBuffer,
@@ -7469,7 +7453,10 @@
          list is still fully useful and is the form used by current web apps. */
       if (value !== null && typeof value === "object")
         value = value.targetOrigin;
-      if (value === undefined || value === "/") return trustedString(senderOrigin);
+      if (value === undefined || value === "/") {
+        const origin = trustedString(senderOrigin);
+        return origin === "null" ? "/" : origin;
+      }
       const text = trustedString(value);
       if (text === "*") return text;
       if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text))
@@ -7742,26 +7729,28 @@
       set(value) { setWindowMessageHandler(type, value); },
     });
   __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent = (event, capture) => {
-    event.currentTarget = __tilefinchRealmGlobal;
-    event.eventPhase = __tilefinchRealmGlobal === event.target ? 2 : capture ? 1 : 3;
+    const es = domShared.eventState(event);
+    es.currentTarget = __tilefinchRealmGlobal;
+    es.eventPhase = __tilefinchRealmGlobal === es.target ? 2 : capture ? 1 : 3;
     __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
       __tilefinchRealmGlobal,
       event,
       capture,
-      event.eventPhase,
+      es.eventPhase,
     );
   };
   /* window has no own dispatchEvent: EventTarget.prototype.dispatchEvent
      routes the Window target here, as browsers expose it. */
   const dispatchWindowEvent = (event, author = false) => {
     const value = event,
+      es = domShared.eventState(value),
       path = [__tilefinchRealmGlobal];
     __tilefinchRealmGlobal.__tilefinchPrepareEvent(
       value, __tilefinchRealmGlobal, path, author);
     domShared.prepareWindowHandler(value.type);
-    if (!value.__stopped) {
+    if (!es.stopped) {
       __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent(value, true);
-      if (!value.__stopped)
+      if (!es.stopped)
         __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent(value, false);
     }
     __tilefinchRealmGlobal.__tilefinchFinishEventDispatch(value);
@@ -7791,8 +7780,9 @@
         if (trustedMapHas(windowMessageHandlers, trustedString(value.type))) return;
         const handler = __tilefinchRealmGlobal["on" + value.type];
         if (typeof handler !== "function") return;
-        value.currentTarget = __tilefinchRealmGlobal;
-        value.eventPhase = 2;
+        const es = domShared.eventState(value);
+        es.currentTarget = __tilefinchRealmGlobal;
+        es.eventPhase = 2;
         try {
           __tilefinchRealmGlobal.__tilefinchRecordEventHandler();
           __tilefinchRealmGlobal.__tilefinchRunTask(

@@ -379,7 +379,10 @@ int psp_setup_callbacks(void)
         ? thread_id : sceKernelStartThread(thread_id, 0, NULL);
     printf("tilefinch-callback: thread=%d started=0x%08x\n",
            thread_id, (unsigned) started);
-    if (started < 0) return started;
+    if (started < 0) {
+        if (thread_id >= 0) (void) sceKernelDeleteThread(thread_id);
+        return started;
+    }
 
     /* StartThread only proves that the callback worker was admitted. The
        registration calls execute asynchronously inside it and can fail for
@@ -2622,8 +2625,13 @@ void psp_navigation_cooperate_end(const char *scope)
     }
     /* The reading hint belongs to the load this scope supervised. */
     psp_ui_set_preview_hint(psp_navigation_cooperate.ui, false);
+    bool keep_presenting = psp_presentation_fence_held_here();
     memset(&psp_navigation_cooperate, 0,
            sizeof(psp_navigation_cooperate));
+    if (keep_presenting) {
+        psp_navigation_cooperate.presenting = 1u;
+        __sync_synchronize();
+    }
 }
 
 bool psp_navigation_cooperate_take_media_intent(
@@ -3073,18 +3081,15 @@ static void psp_work_ui_tick(bool owner_thread)
     if (!urgent_present && owner_thread
         && cooperate->page_input_yield_boundary
         && cooperate->pending_page_input_count != 0) {
-        cooperate->presenting = 0;
-        return;
+        goto release;
     }
     if (!urgent_present && !cooperate->periodic_present) {
-        cooperate->presenting = 0;
-        return;
+        goto release;
     }
     if (!urgent_present && cooperate->last_present_us != 0
         && now_us - cooperate->last_present_us
                < PSP_NAVIGATION_PRESENT_INTERVAL_US) {
-        cooperate->presenting = 0;
-        return;
+        goto release;
     }
     /* A live browser loop presents the loading page itself, with its own
        cursor and menus; step in only once it has been busy a while. */
@@ -3092,8 +3097,7 @@ static void psp_work_ui_tick(bool owner_thread)
         && cooperate->owner_present_us != 0
         && now_us - cooperate->owner_present_us
                < PSP_NAVIGATION_PRESENT_INTERVAL_US) {
-        cooperate->presenting = 0;
-        return;
+        goto release;
     }
     if (cooperate->active != 0) {
         PspUiInput idle = {
@@ -3113,8 +3117,7 @@ static void psp_work_ui_tick(bool owner_thread)
                      &cooperate->supervisor_ui)) {
             /* Input remains queued, but a refused latch is not visible
                feedback and must not produce a successful latency sample. */
-            cooperate->presenting = 0;
-            return;
+            goto release;
         }
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         if (scripted
@@ -3136,6 +3139,7 @@ static void psp_work_ui_tick(bool owner_thread)
                 cooperate->maximum_input_ack_us = elapsed_us;
         }
     }
+release:
     __sync_synchronize();
     cooperate->presenting = 0;
 }
@@ -3581,7 +3585,8 @@ bool psp_platform_cooperate(
                 urgent_present = true;
             }
         }
-        if (urgent_present) {
+        if (urgent_present
+            && tilefinch_cancellation_requested(&cooperate->cancellation)) {
             psp_ui_show_status(
                 cooperate->ui, "STOPPING PAGE LOAD...", 600);
         }

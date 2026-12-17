@@ -3,15 +3,9 @@
      errors, promises and platform objects with the constructors
      hardening.js captured, and publish private hooks with its
      defineProperty. */
-  const { defineProperty, Error, TypeError, Promise, Set, Array } =
-    globalThis.__tilefinchEventInterfaces;
-  /* Media Capture and Streams for the PSP microphone: one mono audio input,
-     no camera. Every admission decision (secure context, frame policy,
-     visibility, the user's stored choice and the browser-owned prompt) is
-     native (src/js_media_capture.c); this module keeps the bounded track and
-     stream objects. Audio never passes through JavaScript except when a page
-     asks Web Audio for the newest samples. Loaded only in secure contexts,
-     the first time a page names one of these interfaces. */
+  const { defineProperty, freeze, Error, TypeError,
+    Promise, Set, Array, claimHooks } = globalThis.__tilefinchEventInterfaces;
+  const publish = claimHooks?.();
   const command = globalThis.__tilefinchMediaCaptureCommand,
     createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap,
     createEvent = globalThis.__tilefinchCreateEvent,
@@ -20,6 +14,7 @@
        Navigator. Handler attributes register through its listener pair. */
     { Event, EventTarget, DOMException, Navigator: NavigatorInterface,
       addListener, removeListener } = globalThis.__tilefinchEventInterfaces;
+  delete globalThis.__tilefinchMediaCaptureCommand;
   if (typeof command !== "function" || typeof createPrivateWeakMap !== "function" ||
       typeof createEvent !== "function")
     throw new Error("Media capture bridge is unavailable");
@@ -61,7 +56,7 @@
   };
 
   /* ---- constraints ---------------------------------------------------- */
-  const supported = Object.freeze({
+  const supported = freeze({ __proto__: null,
     deviceId: true, groupId: true, sampleRate: true, sampleSize: true,
     channelCount: true, latency: true, echoCancellation: true,
     autoGainControl: true, noiseSuppression: true,
@@ -123,14 +118,31 @@
     }
     return "";
   };
+  const cloneConstraintValue = (value, depth = 0) => {
+    if (value === null || typeof value !== "object") return value;
+    if (depth >= 8) throw new TypeError("Constraints nesting limit exceeded");
+    if (Array.isArray(value)) {
+      const out = [];
+      for (let i = 0; i < value.length; i++)
+        out[i] = cloneConstraintValue(value[i], depth + 1);
+      return out;
+    }
+    const out = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      out[key] = cloneConstraintValue(value[key], depth + 1);
+    }
+    return out;
+  };
   const copyConstraints = (constraints) => {
     const copy = {};
     if (constraints === null || typeof constraints !== "object") return copy;
-    for (const name of Object.keys(constraints)) {
+    const keys = Object.keys(constraints);
+    for (let i = 0; i < keys.length; i++) {
+      const name = keys[i];
       if (!supported[name] && name !== "advanced") continue;
-      const value = constraints[name];
-      copy[name] = value !== null && typeof value === "object"
-        ? JSON.parse(JSON.stringify(value)) : value;
+      copy[name] = cloneConstraintValue(constraints[name], 0);
     }
     return copy;
   };
@@ -226,17 +238,19 @@
       let state;
       try {
         state = trackState(this);
+        const copied = copyConstraints(constraints);
+        const name = unmet(copied, settingsFor(state.format));
+        if (name) return Promise.reject(overconstrained(name));
+        state.constraints = copied;
+        return Promise.resolve();
       } catch (error) {
         return Promise.reject(error);
       }
-      const name = unmet(constraints, settingsFor(state.format));
-      if (name) return Promise.reject(overconstrained(name));
-      state.constraints = copyConstraints(constraints);
-      return Promise.resolve();
     }
   }
-  for (const type of ["ended", "mute", "unmute"])
-    handlerAttribute(MediaStreamTrack.prototype, type);
+  handlerAttribute(MediaStreamTrack.prototype, "ended");
+  handlerAttribute(MediaStreamTrack.prototype, "mute");
+  handlerAttribute(MediaStreamTrack.prototype, "unmute");
 
   class MediaStream extends EventTarget {
     constructor(init = undefined) {
@@ -302,8 +316,8 @@
       return copy;
     }
   }
-  for (const type of ["addtrack", "removetrack"])
-    handlerAttribute(MediaStream.prototype, type);
+  handlerAttribute(MediaStream.prototype, "addtrack");
+  handlerAttribute(MediaStream.prototype, "removetrack");
 
   class MediaStreamTrackEvent extends Event {
     constructor(type, init) {
@@ -332,7 +346,10 @@
       devices.set(this, { deviceId, label });
     }
     get deviceId() { return devices.get(this).deviceId; }
-    get kind() { devices.get(this); return "audioinput"; }
+    get kind() {
+      if (!devices.get(this)) throw new TypeError("Illegal invocation");
+      return "audioinput";
+    }
     get label() { return devices.get(this).label; }
     get groupId() { return devices.get(this).deviceId; }
     toJSON() {
@@ -384,7 +401,12 @@
           "At least one of audio and video must be requested"));
       if (audioRequested(video))
         return reject("NotFoundError", "Requested device not found");
-      const wanted = typeof audio === "object" ? copyConstraints(audio) : {};
+      let wanted;
+      try {
+        wanted = typeof audio === "object" ? copyConstraints(audio) : {};
+      } catch (error) {
+        return Promise.reject(error);
+      }
       const name = unmet(wanted, settingsFor(nominal));
       if (name) return Promise.reject(overconstrained(name));
       const result = command(REQUEST);
@@ -411,7 +433,7 @@
   }
   handlerAttribute(MediaDevices.prototype, "devicechange");
 
-  for (const [constructor, tag] of [
+  const tagged = [
     [MediaStreamTrack, "MediaStreamTrack"],
     [MediaStream, "MediaStream"],
     [MediaStreamTrackEvent, "MediaStreamTrackEvent"],
@@ -419,15 +441,20 @@
     [MediaDeviceInfo, "MediaDeviceInfo"],
     [InputDeviceInfo, "InputDeviceInfo"],
     [MediaDevices, "MediaDevices"],
-  ])
-    defineProperty(constructor.prototype, Symbol.toStringTag, {
+  ];
+  for (let i = 0; i < tagged.length; i++)
+    defineProperty(tagged[i][0].prototype, Symbol.toStringTag, {
+      __proto__: null,
       configurable: true,
-      value: tag,
+      value: tagged[i][1],
     });
-  Object.assign(globalThis, {
-    MediaStreamTrack, MediaStream, MediaStreamTrackEvent, OverconstrainedError,
-    MediaDeviceInfo, InputDeviceInfo, MediaDevices,
-  });
+  globalThis.MediaStreamTrack = MediaStreamTrack;
+  globalThis.MediaStream = MediaStream;
+  globalThis.MediaStreamTrackEvent = MediaStreamTrackEvent;
+  globalThis.OverconstrainedError = OverconstrainedError;
+  globalThis.MediaDeviceInfo = MediaDeviceInfo;
+  globalThis.InputDeviceInfo = InputDeviceInfo;
+  globalThis.MediaDevices = MediaDevices;
   if (typeof NavigatorInterface === "function")
     defineProperty(NavigatorInterface.prototype, "mediaDevices", {
       configurable: true,
@@ -446,6 +473,11 @@
   /* Native code captures this too: the serial of the track a
      MediaStreamAudioSourceNode of STREAM plays (the first audio track by id,
      as Web Audio chooses), or 0 when that track is not live. */
+  publish?.("__tilefinchMediaStreamInterface", freeze({
+    __proto__: null,
+    MediaStream,
+    getAudioTracks: MediaStream.prototype.getAudioTracks,
+  }));
   defineProperty(globalThis, "__tilefinchMediaCaptureStreamTrack", { __proto__: null,
     configurable: true,
     writable: false,

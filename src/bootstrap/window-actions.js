@@ -4,7 +4,8 @@
   const toString = String;
   __tilefinchRealmGlobal.__tilefinchBeforeUnload = () => {
     const { Event } = trusted.interfaces();
-    const event = new Event("beforeunload", { cancelable: true });
+    const event = trusted.trustedEvent(
+      new Event("beforeunload", { cancelable: true }));
     let message = "";
     defineProperty(event, "returnValue", {
       get: () => message, set: value => { message = toString(value); }

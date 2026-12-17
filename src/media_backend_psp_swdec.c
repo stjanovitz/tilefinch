@@ -2130,18 +2130,20 @@ static MediaBackendResult swdec_submit(
     }
     if (sample->kind != MEDIA_MP4_TRACK_VIDEO)
         return MEDIA_BACKEND_ACCEPTED;
-    if (sample->keyframe) {
-        /* A new SPS takes effect only at an IDR picture. One asking for more
-           held pictures than the arena was sized for at open is refused
-           here, before the decoder could run its arena dry. */
+    {
+        /* Any in-band SPS (even on a sample not flagged as keyframe by the
+           container) asking for more held pictures than the arena was sized
+           for at open, or an unreadable SPS, is refused here before the
+           decoder could run its arena dry. */
         unsigned frames = 0;
         MediaH264SpsFramesStatus status = media_h264_sample_sps_frames(
             payload, length,
             sample->packet_format == MEDIA_PACKET_FORMAT_H264_ANNEX_B
                 ? 0u : backend->nal_length_size,
             &frames);
-        if (status != MEDIA_H264_SPS_FRAMES_ABSENT
-            && !swdec_sps_frames_admitted(frames, backend->arena_refs)) {
+        if (status == MEDIA_H264_SPS_FRAMES_UNREADABLE
+            || (status == MEDIA_H264_SPS_FRAMES_KNOWN
+                && !swdec_sps_frames_admitted(frames, backend->arena_refs))) {
             swdec_error(error, error_size,
                         MEDIA_H264_UNSUPPORTED_STREAM
                         " (reference frames grew from %d to %u)",

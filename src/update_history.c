@@ -60,9 +60,10 @@ static bool history_hex(unsigned char value, unsigned *digit)
     return true;
 }
 
-static bool history_string(
-    UpdateHistoryJson *json, char *output, size_t capacity)
+static bool history_string_read(
+    UpdateHistoryJson *json, char *output, size_t capacity, bool *truncated)
 {
+    if (truncated != NULL) *truncated = false;
     history_skip_space(json);
     if (json->at >= json->end || *json->at++ != '"') return false;
     size_t used = 0;
@@ -70,11 +71,18 @@ static bool history_string(
     while (json->at < json->end) {
         unsigned char value = *json->at++;
         if (value == '"') {
-            if (output != NULL) {
-                if (!fits || used >= capacity) return false;
-                output[used] = '\0';
+            if (output != NULL && capacity != 0) {
+                size_t end = used < capacity ? used : capacity - 1u;
+                output[end] = '\0';
             }
-            return fits;
+            if (!fits) {
+                if (truncated != NULL) {
+                    *truncated = true;
+                    return true;
+                }
+                return false;
+            }
+            return true;
         }
         if (value < 0x20u) return false;
         if (value == '\\') {
@@ -96,6 +104,7 @@ static bool history_string(
                             || !history_hex(*json->at++, &digit)) return false;
                         codepoint = (codepoint << 4u) | digit;
                     }
+                    if (codepoint == 0u) return false;
                     value = codepoint <= 0x7fu
                         ? (unsigned char) codepoint : '?';
                     break;
@@ -110,6 +119,12 @@ static bool history_string(
         used++;
     }
     return false;
+}
+
+static bool history_string(
+    UpdateHistoryJson *json, char *output, size_t capacity)
+{
+    return history_string_read(json, output, capacity, NULL);
 }
 
 static bool history_skip_value(UpdateHistoryJson *json, unsigned depth);
@@ -184,12 +199,16 @@ static bool history_asset_object(UpdateHistoryJson *json, bool *found)
     }
     for (;;) {
         char key[32];
-        if (!history_string(json, key, sizeof(key))
+        bool key_truncated = false;
+        if (!history_string_read(json, key, sizeof(key), &key_truncated)
             || !history_take(json, ':')) return false;
-        if (strcmp(key, "name") == 0) {
+        if (!key_truncated && strcmp(key, "name") == 0) {
             char name[64];
-            if (!history_string(json, name, sizeof(name))) return false;
-            if (strcmp(name, "tilefinch-update-v1.tfum") == 0) *found = true;
+            bool name_truncated = false;
+            if (!history_string_read(json, name, sizeof(name), &name_truncated))
+                return false;
+            if (!name_truncated && strcmp(name, "tilefinch-update-v1.tfum") == 0)
+                *found = true;
         } else if (!history_skip_value(json, 1u)) {
             return false;
         }
@@ -286,16 +305,19 @@ static bool history_release(
     }
     for (;;) {
         char key[32];
-        if (!history_string(json, key, sizeof(key))
+        bool key_truncated = false;
+        if (!history_string_read(json, key, sizeof(key), &key_truncated)
             || !history_take(json, ':')) return false;
-        if (strcmp(key, "tag_name") == 0) {
-            if (!history_string(json, tag, sizeof(tag))) return false;
-            tag_present = true;
-        } else if (strcmp(key, "draft") == 0) {
+        if (!key_truncated && strcmp(key, "tag_name") == 0) {
+            bool tag_truncated = false;
+            if (!history_string_read(json, tag, sizeof(tag), &tag_truncated))
+                return false;
+            tag_present = !tag_truncated;
+        } else if (!key_truncated && strcmp(key, "draft") == 0) {
             if (!history_boolean(json, &draft)) return false;
-        } else if (strcmp(key, "prerelease") == 0) {
+        } else if (!key_truncated && strcmp(key, "prerelease") == 0) {
             if (!history_boolean(json, &prerelease)) return false;
-        } else if (strcmp(key, "assets") == 0) {
+        } else if (!key_truncated && strcmp(key, "assets") == 0) {
             if (!history_assets(json, &asset)) return false;
         } else if (!history_skip_value(json, 1u)) {
             return false;

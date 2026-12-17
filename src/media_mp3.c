@@ -298,6 +298,30 @@ static void mp3_restart_at(MediaMp3Source *source, uint64_t offset)
     source->scanned_without_frame = 0;
 }
 
+static uint64_t mp3_mul_div_u64(uint64_t value, uint64_t num, uint64_t den)
+{
+    if (den == 0) return UINT64_MAX;
+    uint64_t quotient = value / den;
+    uint64_t remainder = value % den;
+    if (num != 0 && quotient > UINT64_MAX / num) return UINT64_MAX;
+    uint64_t base = quotient * num;
+    uint64_t fraction = 0;
+    if (remainder != 0 && num != 0) {
+        if (remainder <= UINT64_MAX / num) {
+            fraction = (remainder * num) / den;
+        } else {
+            uint64_t scaled_r = remainder;
+            uint64_t scaled_d = den;
+            while (scaled_r > UINT64_MAX / num && scaled_d > 1u) {
+                scaled_r >>= 1;
+                scaled_d >>= 1;
+            }
+            fraction = scaled_d == 0 ? 0 : (scaled_r * num) / scaled_d;
+        }
+    }
+    return fraction > UINT64_MAX - base ? UINT64_MAX : base + fraction;
+}
+
 /* Establishes the frame at the ring head. False means more bytes are
    needed, the stream ended, or it failed. */
 static bool mp3_find_head(MediaMp3Source *source)
@@ -416,8 +440,8 @@ static bool mp3_find_head(MediaMp3Source *source)
                 source->duration_samples =
                     (uint64_t) source->vbr.frames * frame.samples;
             } else if (frame.bitrate != 0) {
-                source->duration_samples = span * 8u
-                    * frame.sample_rate / frame.bitrate;
+                source->duration_samples = mp3_mul_div_u64(
+                    span, (uint64_t) frame.sample_rate * 8u, frame.bitrate);
             }
         }
         source->head = frame;
@@ -725,7 +749,8 @@ static bool mp3_seek_us(void *opaque, uint64_t target_us,
         && source->vbr.bytes < span)
         span = source->vbr.bytes;
     /* Position in thousandths of a percent of the duration. */
-    uint64_t milli = target * 100000u / source->duration_samples;
+    uint64_t milli = mp3_mul_div_u64(
+        target, 100000u, source->duration_samples);
     uint64_t scaled;  /* offset in 1/256000ths of the span */
     if (source->vbr.has_toc) {
         size_t index = (size_t) (milli / 1000u);
@@ -737,7 +762,9 @@ static bool mp3_seek_us(void *opaque, uint64_t target_us,
     } else {
         scaled = milli * 256u / 100u;
     }
-    uint64_t offset = source->audio_start + span * scaled / 256000u;
+    uint64_t byte_delta = mp3_mul_div_u64(span, scaled, 256000u);
+    uint64_t offset = byte_delta > UINT64_MAX - source->audio_start
+        ? UINT64_MAX : source->audio_start + byte_delta;
     if (target == 0) offset = source->audio_start;
     mp3_restart_at(source, offset);
     source->pts_samples = target;

@@ -448,7 +448,10 @@ static size_t voice_capture(
 
     size_t captured = 0;
     unsigned shown_seconds = STT_ENGINE_DEFAULT_MAX_SECONDS + 1u;
-    unsigned previous_buttons = 0;
+    SceCtrlData initial_pad = {0};
+    unsigned previous_buttons =
+        sceCtrlPeekBufferPositive(&initial_pad, 1) > 0
+            ? initial_pad.Buttons : 0;
     while (captured + VOICE_INPUT_BLOCK_SAMPLES <= capacity) {
         if (voice_external_cancel_requested(voice)) {
             if (cancelled != NULL) *cancelled = true;
@@ -942,6 +945,8 @@ bool psp_voice_input_transcribe(
             job->engine = NULL;
         }
     }
+    if (timed_out && !lifecycle_platform_state.worker_killed)
+        psp_voice_input_evict(voice);
 
     bool success = voice_job_lifecycle_accepts_result(&job->lifecycle)
         && job->status == STT_STATUS_OK

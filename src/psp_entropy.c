@@ -63,6 +63,7 @@ typedef struct {
     PspEntropyPolicy policy;
     PspEntropyReport report;
     SceUID lock;
+    bool pool_initialized;
     bool boot_mixed;
     bool released;
     bool released_credited;
@@ -127,6 +128,14 @@ void psp_entropy_configure(const char *seed_path, PspEntropyPolicy policy,
             "tilefinch-entropy", 0, 1, 1, NULL);
 }
 
+static void psp_entropy_ensure_pool_locked(void)
+{
+    if (!psp_entropy.pool_initialized) {
+        psp_entropy_pool_init(&psp_entropy.pool);
+        psp_entropy.pool_initialized = true;
+    }
+}
+
 static bool psp_entropy_lock(void)
 {
     /* An unconfigured process (the launcher before configure, a probe) is
@@ -186,6 +195,7 @@ static void psp_entropy_note(PspEntropySourceStats *stats, uint32_t count,
    count on: it keeps two unseeded pools apart, nothing more. */
 static void psp_entropy_mix_boot_context(void)
 {
+    psp_entropy_ensure_pool_locked();
     struct {
         uint64_t system_us;
         int64_t wall_seconds;
@@ -336,6 +346,7 @@ static void psp_entropy_write_seed(const uint8_t seed[PSP_ENTROPY_SEED_BYTES])
 
 static void psp_entropy_mix_poll_context(void)
 {
+    psp_entropy_ensure_pool_locked();
     uint64_t now = (uint64_t) sceKernelGetSystemTimeWide();
     psp_entropy_pool_mix(&psp_entropy.pool, PSP_ENTROPY_DOMAIN_POLL_CONTEXT,
                          &now, sizeof(now));

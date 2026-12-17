@@ -58,6 +58,16 @@ bool tilefinch_glyph_component_installed_identity(
     Budget *budget, const TilefinchInstallPaths *paths,
     TilefinchGlyphPack pack, const TilefinchUpdateRoot *root,
     uint64_t *sequence, uint8_t package_sha256[32]);
+/* Verifies the signed installed generation and returns its sequence, digest,
+   optional terminal rotated root, and the exact verified pack.tfgf path from
+   that same directory so verification and loading cannot split across active
+   and previous directories. */
+bool tilefinch_glyph_component_resolve_verified(
+    Budget *budget, const TilefinchInstallPaths *paths,
+    TilefinchGlyphPack pack, const TilefinchUpdateRoot *root,
+    uint64_t *sequence, uint8_t package_sha256[32],
+    TilefinchUpdateRoot *terminal_root,
+    char *output, size_t output_size);
 
 typedef struct TilefinchGlyphComponentInstall
     TilefinchGlyphComponentInstall;

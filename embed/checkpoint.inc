@@ -12,6 +12,7 @@ static TilefinchStateResult checkpoint_replace(int dir, const uint8_t *p, size_t
     size_t written = 0;
     while (written < bytes) {
         ssize_t n = write(fd, p + written, bytes - written);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         written += (size_t)n;
     }

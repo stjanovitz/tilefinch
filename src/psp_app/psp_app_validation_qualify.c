@@ -58,8 +58,7 @@ static TILEFINCH_COLD_PATH void psp_run_js_bench(const char *argv0,
     char trace_path[512];
     const char *dir = config->js_bench_dir[0] != '\0' ? config->js_bench_dir
         : strcmp(config->trace, "none") != 0 ? config->trace : NULL;
-    if (dir != NULL) {
-        psp_sibling_path(trace_path, sizeof(trace_path), argv0, dir);
+    if (dir != NULL && psp_sibling_path(trace_path, sizeof(trace_path), argv0, dir)) {
         options.trace_dir = trace_path;
     }
     psp_log_checkpoint("js-bench-begin");

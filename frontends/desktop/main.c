@@ -620,7 +620,7 @@ static bool upload(Desktop *app, const TilefinchFrame *frame)
         app->format == SDL_PIXELFORMAT_RGB565 ? TILEFINCH_RGB565 : TILEFINCH_RGBA8888,
         dst, (size_t)pitch, (size_t)pitch * HEIGHT, false, &damage);
     SDL_UnlockTexture(app->texture);
-    if (ok) app->displayed_status = src[36 * WIDTH + 16];
+    if (ok) app->displayed_status = src[36 * frame->stride_pixels + 16];
     return ok;
 }
 

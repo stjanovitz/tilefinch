@@ -81,6 +81,13 @@ bool psp_glyph_component_session_attach_selected(
     PspGlyphComponentSession *session, Budget *budget,
     const TilefinchInstallPaths *paths, BrowserGlyphLanguage language,
     BrowserGlyphLanguage interface_language, bool color_emoji);
+/* Attaches non-UI selected packs (page glyph language and color emoji) after
+   initial native-HOME startup. Returns true when at least one new pack was
+   attached to the runtime provider. */
+bool psp_glyph_component_session_attach_deferred(
+    PspGlyphComponentSession *session,
+    const TilefinchInstallPaths *paths, BrowserGlyphLanguage language,
+    bool color_emoji);
 void psp_glyph_component_session_destroy(PspGlyphComponentSession *session);
 /* Detaches every runtime pack, as an install does before it promotes a new
    generation (the provider must not read a directory being rotated). */
