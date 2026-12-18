@@ -110,7 +110,7 @@ static JSClassID audio_slot_class_ids[4];
 
 static void *audio_slot_allocate(AudioSlotRuntime *screen, size_t size)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned *remaining = &tilefinch_test_faults()->audio_slot_allocation_fail_at;
     if (*remaining && --*remaining == 0)
         return NULL;
@@ -2291,7 +2291,7 @@ static JSValue audio_slot_buffer_method(JSContext *ctx, JSValueConst self, int a
 static bool audio_slot_install_admitted(JSContext *ctx)
 {
     (void) ctx;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned *remaining = &tilefinch_test_faults()->audio_slot_install_fail_at;
     if (*remaining && --*remaining == 0) {
         JS_ThrowOutOfMemory(ctx);
@@ -2594,7 +2594,7 @@ static JSValue audio_slot_publish_slots(JSContext *ctx, JSValueConst self, int a
         okay = JS_IsFunction(ctx, values[i]) && !JS_HasException(ctx);
     }
     for (unsigned i = 0; okay && i < AUDIO_SLOT_PUBLISHED; i++) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         unsigned *remaining = &tilefinch_test_faults()->audio_slot_publish_fail_at;
         if (*remaining && --*remaining == 0) {
             JS_ThrowOutOfMemory(ctx);
@@ -2835,9 +2835,8 @@ static bool audio_slots_initialize(ScriptRuntime *host)
         if (host->shipping_bootstrap && js_rt_bootstrap_shipping_twin(NULL, NULL, &slots))
             host->shipping_bootstrap_modules++;
 #endif
-        JSValue code = JS_ReadObject(ctx, slots->data, slots->bytecode_length,
-                                     JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA |
-                                         JS_READ_OBJ_PLATFORM_METHODS);
+        JSValue code = js_rt_read_bootstrap_bytecode(
+            ctx, host->budget, slots, JS_READ_OBJ_PLATFORM_METHODS);
         factory = JS_IsException(code) ? code : JS_EvalFunction(ctx, code);
         okay = !JS_IsException(factory) && JS_IsFunction(ctx, factory);
     }

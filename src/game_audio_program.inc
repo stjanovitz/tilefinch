@@ -1161,7 +1161,7 @@ static double game_audio_program_rate(const TilefinchGameAudioProgram *p)
 static bool game_audio_scratch(TilefinchGameAudio *audio)
 {
     if (audio->scratch != NULL) return true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_audio_mixer_scratch) {
         tilefinch_test_faults()->refuse_next_audio_mixer_scratch = false;
         return false;

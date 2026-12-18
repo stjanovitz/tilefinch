@@ -39,12 +39,18 @@ set(WAMR_BUILD_LIBC_WASI 0)
 set(WAMR_BUILD_LIBC_EMCC 0)
 set(WAMR_BUILD_LIB_PTHREAD 0)
 set(WAMR_BUILD_THREAD_MGR 0)
-# WAMR's single-module optimization collapses a memory whose bytecode lacks a
-# memory.grow instruction into one large immutable page.  The WebAssembly JS
-# API may still grow that exported memory through Memory.prototype.grow(), so
-# retain the declared 64 KiB page geometry even when the module itself never
-# executes memory.grow.
-set(WAMR_BUILD_MULTI_MODULE 1)
+# Multi-module mode turns wasm_runtime_unload() into a no-op until
+# wasm_runtime_destroy(), which leaks validated/unloaded modules across
+# concurrent host contexts. Keep it off; patches/wamr-2.4.5-preserve-memory-pages.patch
+# retains the declared 64 KiB page geometry for Memory.prototype.grow().
+set(WAMR_BUILD_MULTI_MODULE 0)
+# Standard toolchain outputs commonly export __data_end, __heap_base, and
+# __stack_top. WAMR's shrunk-memory pass collapses those memories below the
+# declared 64 KiB page size and breaks Memory.prototype.grow() page counts.
+set(WAMR_BUILD_SHRUNK_MEMORY 0)
+# Route linear memory allocation, growth, and teardown through Tilefinch's
+# Budget-backed allocator instead of unbudgeted OS mmap.
+set(WAMR_BUILD_ALLOC_WITH_USAGE 1)
 set(WAMR_BUILD_SHARED_MEMORY 0)
 set(WAMR_BUILD_REF_TYPES 0)
 set(WAMR_BUILD_GC 0)
@@ -67,6 +73,8 @@ set_target_properties(tilefinch_wamr PROPERTIES
     C_STANDARD_REQUIRED ON)
 target_include_directories(tilefinch_wamr SYSTEM PUBLIC
     "${WAMR_ROOT_DIR}/core/iwasm/include")
+target_compile_definitions(tilefinch_wamr PUBLIC
+    TILEFINCH_WAMR_ALLOC_WITH_USAGE=1)
 target_include_directories(tilefinch_wamr PRIVATE
     "${WAMR_ROOT_DIR}/core/iwasm/interpreter")
 target_compile_options(tilefinch_wamr PRIVATE

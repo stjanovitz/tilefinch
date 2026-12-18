@@ -1725,7 +1725,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_advance_page_runtime(
     }
     psp_page_runtime_turned = true;
     /* The page's timers follow the wall clock, at most one tick per
-       advance (include/tilefinch/runtime_clock.h): an early turn must not
+       advance (internal/include/tilefinch/runtime_clock.h): an early turn must not
        run timers or animation frames ahead of real time. */
     unsigned clock_ms = tilefinch_runtime_clock_step(
         &psp_page_runtime_clock, (uint64_t) sceKernelGetSystemTimeWide(),
@@ -2963,6 +2963,92 @@ static TILEFINCH_OUT_OF_LINE void psp_track_reading(
         app->process->presentation.ui.scroll_y, reading_motion, now_us);
 }
 
+static TILEFINCH_OUT_OF_LINE bool psp_loop_update_power(
+    PspLoop *loop, unsigned ui_elapsed_ms, uint64_t ui_sample_us,
+    bool power_interaction, bool power_auto_started_visual,
+    bool power_auto_abort_requested)
+{
+    PspApp *const app = &loop->app;
+    PspProcessResources *const process = app->process;
+    PspBrowserResources *const browser = app->browser;
+    PspPowerPolicy *const power_policy = loop->power_policy;
+    bool visible_active_work =
+        process->presentation.ui.loading
+        || tilefinch_view_work(browser->view, TILEFINCH_WORK_PAINT)
+        || browser->media.ui.visible
+        || tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING)
+        || tilefinch_view_work(browser->view, TILEFINCH_WORK_BACKGROUND)
+        || process->presentation.ui.screen == PSP_UI_SCREEN_UPDATE;
+    bool power_active_work = visible_active_work;
+    bool adaptive_power_test_active = false;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    adaptive_power_test_active =
+        app->interactive->power_test.phase == PSP_POWER_TEST_ADAPTIVE;
+#else
+    (void) ui_sample_us;
+    (void) power_auto_abort_requested;
+#endif
+#ifdef TILEFINCH_PSP_LIVE_NETWORK
+    power_active_work =
+        power_active_work
+        || psp_network_lifecycle_warming(app->network_lifecycle);
+#endif
+    if (psp_power_policy_update(
+            power_policy, ui_elapsed_ms,
+            power_interaction,
+            power_active_work || !adaptive_power_test_active)) {
+        printf(
+            "tilefinch-power-request: cpu=%u bus=%u request=%lluus "
+            "count=%u failures=%u\n",
+            power_policy->idle_clock
+                ? PSP_POWER_POLICY_IDLE_CPU_MHZ
+                : PSP_POWER_POLICY_HIGH_CPU_MHZ,
+            power_policy->idle_clock
+                ? PSP_POWER_POLICY_IDLE_BUS_MHZ
+                : PSP_POWER_POLICY_HIGH_BUS_MHZ,
+            (unsigned long long)
+                power_policy->last_transition_us,
+            power_policy->transitions, power_policy->failures);
+    }
+    PspClockWorkerSnapshot power_snapshot = {0};
+    if (process->clock_live) {
+        psp_clock_worker_snapshot(
+            &process->clock_worker, &power_snapshot);
+        if (power_snapshot.completions
+                != loop->power_worker_completions
+            || power_snapshot.failures
+                != loop->power_worker_failures) {
+            loop->power_worker_completions =
+                power_snapshot.completions;
+            loop->power_worker_failures = power_snapshot.failures;
+            printf(
+                "tilefinch-power-complete: desired=%s applied=%s "
+                "transition=%luus maximum=%luus completions=%u "
+                "failures=%u\n",
+                power_snapshot.desired_idle ? "idle" : "high",
+                power_snapshot.applied_idle ? "idle" : "high",
+                power_snapshot.last_transition_us,
+                power_snapshot.maximum_transition_us,
+                power_snapshot.completions,
+                power_snapshot.failures);
+        }
+    }
+    if (process->clock_live && power_snapshot.transitioning)
+        loop->power_transition_ms += ui_elapsed_ms;
+    else if (process->clock_live && power_snapshot.applied_idle)
+        loop->power_idle_ms += ui_elapsed_ms;
+    else
+        loop->power_high_ms += ui_elapsed_ms;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    return psp_loop_power_test_tick(
+            loop, ui_sample_us, ui_elapsed_ms, &power_snapshot,
+            power_auto_abort_requested)
+        || power_auto_started_visual;
+#else
+    return power_auto_started_visual;
+#endif
+}
+
 static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
 {
     PspApp *const app = &loop->app;
@@ -2974,7 +3060,6 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     PspNetwork *const network = app->network;
     PspNetworkLifecycle *const network_lifecycle = app->network_lifecycle;
 #endif
-    PspPowerPolicy *const power_policy = loop->power_policy;
     /* Presentation identifies the active tab's engine frame by this. */
     psp_present_canvas_view_bind(browser->view);
     /* Boot can hand off before its initial candidate becomes the active
@@ -3194,8 +3279,8 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     reader_shortcut |= interactive->toolbar_input.reader_pending;
     interactive->toolbar_input.reader_pending = false;
     bool power_auto_started_visual = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
     bool power_auto_abort_requested = false;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
     if (interactive->power_auto_boot_pending
         || interactive->power_auto.active)
         power_auto_started_visual = psp_loop_power_test_input(
@@ -3209,77 +3294,9 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
         input.pressed != 0 || input.held != 0
         || input.analog_x < 104 || input.analog_x > 152
         || input.analog_y < 104 || input.analog_y > 152;
-    bool visible_active_work =
-        process->presentation.ui.loading || tilefinch_view_work(browser->view, TILEFINCH_WORK_PAINT) || browser->media.ui.visible
-        || tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING)
-        || tilefinch_view_work(browser->view, TILEFINCH_WORK_BACKGROUND)
-        || process->presentation.ui.screen == PSP_UI_SCREEN_UPDATE;
-    bool power_active_work = visible_active_work;
-    bool adaptive_power_test_active = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    adaptive_power_test_active =
-        interactive->power_test.phase == PSP_POWER_TEST_ADAPTIVE;
-#endif
-#ifdef TILEFINCH_PSP_LIVE_NETWORK
-    power_active_work =
-        power_active_work
-        || psp_network_lifecycle_warming(network_lifecycle);
-#endif
-    if (psp_power_policy_update(
-            power_policy, ui_elapsed_ms,
-            power_interaction,
-            power_active_work || !adaptive_power_test_active)) {
-        printf(
-            "tilefinch-power-request: cpu=%u bus=%u request=%lluus "
-            "count=%u failures=%u\n",
-            power_policy->idle_clock
-                ? PSP_POWER_POLICY_IDLE_CPU_MHZ
-                : PSP_POWER_POLICY_HIGH_CPU_MHZ,
-            power_policy->idle_clock
-                ? PSP_POWER_POLICY_IDLE_BUS_MHZ
-                : PSP_POWER_POLICY_HIGH_BUS_MHZ,
-            (unsigned long long)
-                power_policy->last_transition_us,
-            power_policy->transitions, power_policy->failures);
-    }
-    PspClockWorkerSnapshot power_snapshot = {0};
-    if (process->clock_live) {
-        psp_clock_worker_snapshot(
-            &process->clock_worker, &power_snapshot);
-        if (power_snapshot.completions
-                != loop->power_worker_completions
-            || power_snapshot.failures
-                != loop->power_worker_failures) {
-            loop->power_worker_completions =
-                power_snapshot.completions;
-            loop->power_worker_failures = power_snapshot.failures;
-            printf(
-                "tilefinch-power-complete: desired=%s applied=%s "
-                "transition=%luus maximum=%luus completions=%u "
-                "failures=%u\n",
-                power_snapshot.desired_idle ? "idle" : "high",
-                power_snapshot.applied_idle ? "idle" : "high",
-                power_snapshot.last_transition_us,
-                power_snapshot.maximum_transition_us,
-                power_snapshot.completions,
-                power_snapshot.failures);
-        }
-    }
-    if (process->clock_live && power_snapshot.transitioning)
-        loop->power_transition_ms += ui_elapsed_ms;
-    else if (process->clock_live && power_snapshot.applied_idle)
-        loop->power_idle_ms += ui_elapsed_ms;
-    else
-        loop->power_high_ms += ui_elapsed_ms;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    bool power_auto_visual_changed = psp_loop_power_test_tick(
-            loop, frame.ui_sample_us, ui_elapsed_ms, &power_snapshot,
-            power_auto_abort_requested)
-        || power_auto_started_visual;
-#else
-    bool power_auto_visual_changed =
-        power_auto_started_visual;
-#endif
+    bool power_auto_visual_changed = psp_loop_update_power(
+        loop, ui_elapsed_ms, frame.ui_sample_us, power_interaction,
+        power_auto_started_visual, power_auto_abort_requested);
     if (loop->trial_health_pending)
         psp_loop_confirm_trial_health(
             loop, frame.ui_sample_us, input.pressed);
@@ -5460,14 +5477,14 @@ static TILEFINCH_COLD_PATH PspShutdownReport psp_browser_close(
     if (!fetch_tls_session_store_flush())
         printf("tilefinch-tls-session: cleanup save failed\n");
 #endif
-    psp_log_operation_end(
-        cleanup_operation, "engine-cleanup",
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
-        view_closed && multiplayer_stopped ? "ok" : "retained-owner"
+    const char *cleanup_outcome =
+        view_closed && multiplayer_stopped ? "ok" : "retained-owner";
 #else
-        view_closed ? "ok" : "retained-owner"
+    const char *cleanup_outcome =
+        view_closed ? "ok" : "retained-owner";
 #endif
-    );
+    psp_log_operation_end(cleanup_operation, "engine-cleanup", cleanup_outcome);
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     /* The engine owns schedulers which can still hold transport request
        IDs. Terminate the shared worker only after those owners have been

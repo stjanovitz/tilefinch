@@ -43,7 +43,7 @@ static volatile int route_aux;
 static arena_state *by_sp(void)
 {
     uintptr_t sp, lo = aux_sp_lo, hi = aux_sp_hi;
-#if defined(PSP) || defined(__mips__)
+#if defined(__PSP__) || defined(__mips__)
     __asm__ volatile ("move %0, $sp" : "=r"(sp));
     /* the ME runs its stack through the kseg0 alias of the same RAM the CPU
        registered as a kuseg address: compare physical addresses */
@@ -62,7 +62,7 @@ static arena_state *by_sp(void)
 static arena_state *by_ptr(const void *p)
 {
     uintptr_t q = (uintptr_t) p, b = (uintptr_t) ar[1].arena_base;
-#if defined(PSP) || defined(__mips__)
+#if defined(__PSP__) || defined(__mips__)
     q &= 0x1FFFFFFFu; b &= 0x1FFFFFFFu;
 #endif
     if (ar[1].arena_base != NULL && q >= b && q < b + ar[1].arena_bytes)

@@ -5,9 +5,6 @@ set(TILEFINCH_MBEDTLS_CLIENT_SAFETY_PATCH
 set(TILEFINCH_CURL_SCHEME_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/curl-8.22.0-session-scheme.patch")
 
-set(TILEFINCH_PSP_TRANSPORT_MODE "OWNED" CACHE STRING
-    "PSP live-network transport: OWNED or LEGACY")
-set_property(CACHE TILEFINCH_PSP_TRANSPORT_MODE PROPERTY STRINGS OWNED LEGACY)
 option(TILEFINCH_PSP_HTTP2
     "Enable nghttp2-backed HTTP/2 with HTTP/1.1 fallback on PSP" ON)
 option(TILEFINCH_PSP_SECTIONED_ZLIB
@@ -40,11 +37,6 @@ set(TILEFINCH_PSP_TRANSPORT_CACHE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cache" CACHE PATH
     "Offline cache populated by scripts/fetch-psp-transport-deps.sh")
 
-if(NOT TILEFINCH_PSP_TRANSPORT_MODE MATCHES "^(OWNED|LEGACY)$")
-    message(FATAL_ERROR
-        "TILEFINCH_PSP_TRANSPORT_MODE must be OWNED or LEGACY")
-endif()
-
 set(TILEFINCH_PSP_TRANSPORT_IS_OWNED OFF)
 set(TILEFINCH_PSP_ZLIB_LIBRARY z)
 set(TILEFINCH_PSP_TRANSPORT_LIBRARIES
@@ -66,7 +58,7 @@ if(PSP)
         src/psp_entropy_pool.c
         src/sha256.c)
     target_include_directories(tilefinch_psp_entropy PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include"
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(tilefinch_psp_entropy PRIVATE -Wall -Wextra)
     # Validation builds only: the raw-sample hooks for the capture recorder
@@ -78,12 +70,7 @@ if(PSP)
     endif()
 endif()
 
-if(NOT PSP OR PSP_BROWSER_CURL_STUB
-   OR NOT TILEFINCH_PSP_TRANSPORT_MODE STREQUAL "OWNED")
-    if(PSP AND NOT PSP_BROWSER_CURL_STUB)
-        message(WARNING
-            "PSP transport: using legacy SDK curl/TLS by explicit request")
-    endif()
+if(NOT PSP OR PSP_BROWSER_CURL_STUB)
     return()
 endif()
 
@@ -474,7 +461,7 @@ ExternalProject_Add_Step(tilefinch_psp_curl patch-file
 add_library(tilefinch_psp_entropy_mbedtls STATIC src/psp_entropy_mbedtls.c)
 add_dependencies(tilefinch_psp_entropy_mbedtls tilefinch_psp_mbedtls)
 target_include_directories(tilefinch_psp_entropy_mbedtls PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include"
     "${_transport_prefix}/include")
 target_compile_definitions(tilefinch_psp_entropy_mbedtls PRIVATE
     MBEDTLS_USER_CONFIG_FILE="${_transport_mbedtls_config}")

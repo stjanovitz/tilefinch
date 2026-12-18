@@ -441,13 +441,7 @@ static bool navigation_stream_continue_stylesheet_suffix_with_resources(
         budget_free(stream->session->budget, current);
         return false;
     }
-    bool settle_suffix_preloads = true;
-#ifndef TILEFINCH_NO_TRACE
-    settle_suffix_preloads =
-        getenv("TILEFINCH_DISABLE_STYLESHEET_SUFFIX_PRELOAD_SETTLE") == NULL;
-#endif
-    if (!inline_only && session->external_resources_enabled
-        && settle_suffix_preloads) {
+    if (!inline_only && session->external_resources_enabled) {
         navigation_stream_settle_style_preloads(stream);
     }
     FetchScheduler *scheduler = scheduler_override != NULL

@@ -44,8 +44,8 @@ bool tilefinch_view_queue_download(TilefinchView *view, uint64_t request_id, uin
    dispatching playback. Consumes only a successfully queued request. */
 bool tilefinch_view_queue_media_download(TilefinchView *view, uint64_t request_id, uint32_t *id);
 /* For split scheduling. An inactive view has id zero. Pump performs one
-   bounded step; do not also pump via step. The mixed device queue can start
-   the next item after success; the desktop queue requires explicit start. */
+   bounded step; do not also pump via step. A compact queue can start the
+   next item after success; a desktop queue requires explicit start. */
 uint32_t tilefinch_view_active_download(const TilefinchView *view);
 TilefinchTransfer tilefinch_view_pump_download(TilefinchView *view);
 bool tilefinch_view_start_download(TilefinchView *view, uint32_t id);

@@ -65,7 +65,7 @@ It is never part of the test suite and never runs implicitly:
 ```sh
 PSPDEV=/path/to/pspdev cmake --preset psp
 cmake --build build-preset-psp \
-  --target tilefinch_core psp-browser-fixture psp-browser-script
+  --target tilefinch_core psp-browser-script
 ```
 
 Build named PSP targets only. The host lab and input-latency executables are
@@ -73,8 +73,8 @@ not device targets, and the bare cross-build `all` target is not the PSP gate.
 
 Two things only this build enforces:
 
-- **A 5,735,712-byte ordinary `.text` ratchet** (6,200,000 bytes when
-  validation logging is compiled in). `cmake/CheckPspTextSize.cmake` reads the
+- **The measured `.text` ratchet** (ordinary and validation ceilings live in
+  `cmake/TilefinchTargets.cmake`). `cmake/CheckPspTextSize.cmake` reads the
   actual ELF `.text` sections with `psp-objdump` after every link, reports
   `.rodata` separately, and fails the build above the appropriate limit.
   The aggregate `psp-size` `text` column is not used because it includes
@@ -94,18 +94,11 @@ PSP code runs. Use `scripts/launch-ppsspp-safe.sh` for manual runs or
 through LaunchServices and repair only a disposable copy when Homebrew's app
 bundle seal is invalid.
 
-**Device-facing code is shared, not copied.** The browser EBOOT
-(`src/psp_script_main.c`) and the qualification fixture (`src/psp_main.c`) must go
-through the same modules for anything the hardware sees — scanout lives in
+**Device-facing code is shared, not copied.** Scanout lives in
 `src/psp_display.c` and the chrome in `src/psp_ui.c`, each behind a header in
-`include/tilefinch/`. A seam that lets the host substitute a fake (see
+`internal/include/tilefinch/`. A seam that lets the host substitute a fake (see
 `PspDisplayBackend`) makes device logic testable in CTest; prefer it to a
 second implementation.
-
-The two PSP executables also write their EBOOTs to different directories on
-purpose: the browser to `build-preset-psp/`, which is what every script and doc
-means, and the fixture to `build-preset-psp/fixture/`. Never merge these output
-paths: validation must not mistake the fixture for the browser.
 
 ## Regenerating the JavaScript bootstrap
 
@@ -150,7 +143,7 @@ The engine runs inside a 16 MiB (`strict`) or 32 MiB (`realistic`, the PSP
 app's own, shared with voice) ceiling on a 32-bit in-order MIPS core with no
 virtual memory. In engine code:
 
-- **Allocate through the `Budget` allocator** (`include/tilefinch/budget.h`).
+- **Allocate through the `Budget` allocator** (`internal/include/tilefinch/budget.h`).
   Every byte the page owns — DOM, JavaScript heap, styles, resources, layout,
   tiles, session state — is charged to one ceiling and must be returned at
   teardown. Tests assert zero owned bytes after teardown; a raw `malloc` in

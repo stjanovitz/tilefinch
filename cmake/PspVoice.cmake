@@ -98,19 +98,14 @@ function(tilefinch_configure_psp_voice)
         PRIVATE
         "${pocketsphinx_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_BINARY_DIR}/_deps/pocketsphinx-build")
-    if(PSP_BROWSER_PACKED_VOICE_LEXICON)
-        target_compile_definitions(
-            pocketsphinx PRIVATE TILEFINCH_PACKED_LEXICON=1)
-    endif()
-    if(PSP_BROWSER_COMPACT_FIXED_VOICE)
-        target_compile_definitions(pocketsphinx PRIVATE
-            TILEFINCH_COMPACT_LM_QUANT=1
-            TILEFINCH_FIXED_DICT=1
-            TILEFINCH_FIXED_RECOGNIZER=1
-            TILEFINCH_STREAM_SENDUMP=1
-            TILEFINCH_THREE_STATE_HMM=1
-            TILEFINCH_COMPACT_FIXED_SEARCH=1)
-    endif()
+    target_compile_definitions(pocketsphinx PRIVATE
+        TILEFINCH_PACKED_LEXICON=1
+        TILEFINCH_COMPACT_LM_QUANT=1
+        TILEFINCH_FIXED_DICT=1
+        TILEFINCH_FIXED_RECOGNIZER=1
+        TILEFINCH_STREAM_SENDUMP=1
+        TILEFINCH_THREE_STATE_HMM=1
+        TILEFINCH_COMPACT_FIXED_SEARCH=1)
     add_library(tilefinch_pocketsphinx INTERFACE)
     target_link_libraries(tilefinch_pocketsphinx INTERFACE pocketsphinx)
 

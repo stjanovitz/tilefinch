@@ -1,4 +1,4 @@
-/* The work ledger's exclusive accounting (include/tilefinch/work_ledger.h):
+/* The work ledger's exclusive accounting (internal/include/tilefinch/work_ledger.h):
    nested kinds, the enclosing kind restored on leave, the counted thread
    only, and nothing while disabled. A fake platform clock makes every
    interval exact. */

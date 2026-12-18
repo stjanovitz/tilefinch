@@ -101,17 +101,6 @@ static inline bool tilefinch_dump_js_pool(void)
 #endif
 }
 
-static inline bool tilefinch_dump_js_profile(void)
-{
-#ifdef TILEFINCH_NO_TRACE
-    return false;
-#else
-    static int enabled = -1;
-    if (enabled < 0) enabled = getenv("TILEFINCH_DUMP_JS_PROFILE") != NULL;
-    return enabled != 0;
-#endif
-}
-
 static inline bool tilefinch_trace_callback_source(void)
 {
 #ifdef TILEFINCH_NO_TRACE
@@ -119,17 +108,6 @@ static inline bool tilefinch_trace_callback_source(void)
 #else
     static int enabled = -1;
     if (enabled < 0) enabled = getenv("TILEFINCH_TRACE_CALLBACK_SOURCE") != NULL;
-    return enabled != 0;
-#endif
-}
-
-static inline bool tilefinch_trace_dpu(void)
-{
-#ifdef TILEFINCH_NO_TRACE
-    return false;
-#else
-    static int enabled = -1;
-    if (enabled < 0) enabled = getenv("TILEFINCH_TRACE_DPU") != NULL;
     return enabled != 0;
 #endif
 }
@@ -417,17 +395,6 @@ static inline const char *tilefinch_trace_raw_cookies_value(void)
 #endif
 }
 
-static inline bool tilefinch_trace_react_error(void)
-{
-#ifdef TILEFINCH_NO_TRACE
-    return false;
-#else
-    static int enabled = -1;
-    if (enabled < 0) enabled = getenv("TILEFINCH_TRACE_REACT_ERROR") != NULL;
-    return enabled != 0;
-#endif
-}
-
 static inline bool tilefinch_trace_replay_diagnostics(void)
 {
 #ifdef TILEFINCH_NO_TRACE
@@ -473,17 +440,6 @@ static inline const char *tilefinch_trace_script_residency_value(void)
         sampled = true;
     }
     return value;
-#endif
-}
-
-static inline bool tilefinch_trace_sentinel(void)
-{
-#ifdef TILEFINCH_NO_TRACE
-    return false;
-#else
-    static int enabled = -1;
-    if (enabled < 0) enabled = getenv("TILEFINCH_TRACE_SENTINEL") != NULL;
-    return enabled != 0;
 #endif
 }
 

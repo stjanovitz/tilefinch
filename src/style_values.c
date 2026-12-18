@@ -6187,7 +6187,7 @@ size_t style_decode_generated_text(const char *value, char *output,
         size_t digits = 0;
         while (digits < 6 && isxdigit((unsigned char) *value)) {
             unsigned char character = (unsigned char) *value++;
-            unsigned digit = isdigit(character) ? character - '0'
+            unsigned digit = isdigit(character) ? (unsigned) (character - '0')
                              : (unsigned) (tolower(character) - 'a' + 10);
             codepoint = (codepoint << 4) | digit;
             digits++;

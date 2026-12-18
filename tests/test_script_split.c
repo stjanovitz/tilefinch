@@ -1,4 +1,4 @@
-/* The script split's accounting (include/tilefinch/script_split.h): time
+/* The script split's accounting (internal/include/tilefinch/script_split.h): time
    counts only inside script, timed kinds nest exclusively and restore the
    enclosing kind, a timed kind entered outside script is not counted, polls
    attribute the JS kind by sample, and only the enabling thread counts. A

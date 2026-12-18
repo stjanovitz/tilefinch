@@ -18,7 +18,7 @@ provenance against the versions compiled into Tilefinch.
 PNG decoding, WOFF1, diagnostics, and HTTP share the selected zlib. The
 owned transport builds it at the SDK's Release optimization level without
 source changes. `TILEFINCH_PSP_SECTIONED_ZLIB=OFF` uses the SDK archive
-for comparison; legacy transport and hermetic replay keep the SDK dependency.
+for comparison; hermetic replay keeps the SDK dependency.
 
 The pinned Mbed TLS also carries upstream 3.6.8 client safety fixes
 (`patches/mbedtls-3.6.7-client-safety.patch`): TLS 1.2 ServerHello version
@@ -65,25 +65,20 @@ external projects track that header as a configure dependency. Changing
 build tree, because ExternalProject reruns a patch step only when its command
 line changes.
 
-The shipping `psp` preset selects the owned stack with HTTP/2 enabled:
+The shipping `psp` preset enables HTTP/2:
 
 ```text
-TILEFINCH_PSP_TRANSPORT_MODE=OWNED
 TILEFINCH_PSP_HTTP2=ON
 ```
 
-HTTP/2 negotiates through ALPN and falls back to HTTP/1.1. Two diagnostic
-presets isolate the protocol or dependency choice:
+HTTP/2 negotiates through ALPN and falls back to HTTP/1.1. A diagnostic
+preset isolates the protocol choice:
 
 ```sh
 cmake --preset psp-http1
 cmake --build --preset psp-http1
-
-cmake --preset psp-legacy-transport
-cmake --build --preset psp-legacy-transport
 ```
 
-The legacy SDK stack is an escape build, not a release-qualified transport.
 HTTP/3 is out of scope: it would require a QUIC implementation, a materially
 larger memory and code budget, and a separate device validation program.
 
@@ -135,7 +130,7 @@ or filesystem. The browser thread prepares and authorizes each request hop,
 then consumes immutable chunks through the ordinary fetch scheduler.
 
 Worker hops keep the scheduler's own timing (`FetchWorkerTiming` in
-`include/tilefinch/fetch.h`):
+`internal/include/tilefinch/fetch.h`):
 
 - a buffered request is bounded by its deadline, with a stall abort only when
   the caller asks for one;

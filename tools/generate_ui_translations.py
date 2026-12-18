@@ -7,7 +7,7 @@ from devanagari_sequences import encoded as hindi_sequences
 from indic_sequences import encoded as indic_sequences
 
 ROOT = Path(__file__).resolve().parents[1]
-# The runtime bounds of include/tilefinch/ui_language.h.
+# The runtime bounds of internal/include/tilefinch/ui_language.h.
 ROW_LIMIT = 2048
 # A file's byte bound. Until v17 the reader kept 16-bit value offsets, so
 # v12 to v16 were generated under 64 KiB - 1 (and stay so: they are

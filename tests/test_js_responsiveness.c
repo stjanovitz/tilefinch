@@ -11526,7 +11526,7 @@ int main(int argc, char **argv)
         && tight_heap_result.bootstrap_bytecode_restores != 0
         && tight_heap_result.bootstrap_bytecode_stored_bytes != 0
         && tight_heap_result.bootstrap_bytecode_stored_bytes
-             == tight_heap_result.bootstrap_bytecode_bytes
+             <= tight_heap_result.bootstrap_bytecode_bytes
         && budget.current == document_bytes;
     if (!tight_heap_ok) {
         fprintf(stderr,

@@ -119,17 +119,6 @@ static bool focus_token_inside_has(const char *text, size_t token_at)
     return false;
 }
 
-static bool focus_proof_baseline(void)
-{
-#ifndef TILEFINCH_NO_TRACE
-    static int enabled = -1;
-    if (enabled < 0) enabled = getenv("TILEFINCH_FOCUS_PROOF_BASELINE") != NULL;
-    return enabled != 0;
-#else
-    return false;
-#endif
-}
-
 /* The matcher caps descendant searches. Being under the same anchor is
    not enough if one end would fall beyond its traversal limit. Only prove
    the common shallow prefix, without a second full selector evaluation. */
@@ -190,8 +179,7 @@ static TILEFINCH_OUT_OF_LINE bool focus_has_anchor_unchanged(lxb_dom_node_t *nod
             && length - at >= sizeof(own_or_child) - 1u
             && (token_at == at + sizeof(":is(") - 1u
                 || token_at == at + sizeof(":is(:focus-visible,:has(") - 1u)
-            && memcmp(text + at, own_or_child, sizeof(own_or_child) - 1u) == 0
-            && !focus_proof_baseline()) {
+            && memcmp(text + at, own_or_child, sizeof(own_or_child) - 1u) == 0) {
             /* The common prefix must not itself depend on focus. */
             const char *first_focus = strstr(text, ":focus");
             if (first_focus != text + at + sizeof(":is(") - 1u) return false;
@@ -1117,7 +1105,6 @@ static StyleFocusChange focus_change_classify(
     FocusOverrideProbe probe;
     focus_override_probe_begin(&probe, node, sheet);
     probe.peer = peer;
-    bool resolve_unsafe = focus_proof_baseline();
     ComputedStyle pseudo_focused[2];
     bool pseudo_ok = true;
     if (translation != NULL) *translation = (StyleFocusPseudoTranslation) {0};
@@ -1130,14 +1117,10 @@ static StyleFocusChange focus_change_classify(
             break;
         }
         ComputedStyle *style = on ? focused : normal;
-        if (resolve_unsafe) *style = style_for_node(sheet, node, parent);
         ok = ok && focus_selector_side_effects_are_local(
             sheet, node, translation != NULL, pseudo_retry, peer);
-        if (!ok) {
-            if (!resolve_unsafe) break;
-            continue;
-        }
-        if (!resolve_unsafe) *style = style_for_node(sheet, node, parent);
+        if (!ok) break;
+        *style = style_for_node(sheet, node, parent);
         for (unsigned i = 0; translation != NULL && i < 2u; i++) {
             ComputedStyle pseudo = style_for_pseudo(sheet, node,
                 i == 0u ? PSEUDO_BEFORE : PSEUDO_AFTER, style);

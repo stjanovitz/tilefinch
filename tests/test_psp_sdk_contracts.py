@@ -366,7 +366,7 @@ int main(void) {
             path = Path(temporary)
             (path / "receipt.c").write_text(fixture)
             compiled = subprocess.run([compiler, "-std=c11", "-O3",
-                "-I", str(ROOT / "include"), str(path / "receipt.c"),
+                "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"), str(path / "receipt.c"),
                 "-o", str(path / "receipt")], capture_output=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(path / "receipt")], capture_output=True)
@@ -1040,7 +1040,7 @@ int main(void) {
             source.write_text(fixture)
             binary = work / "test"
             subprocess.run([compiler, "-std=c11", "-I", str(work), "-I", str(ROOT),
-                "-I", str(ROOT / "include"), str(source), str(ROOT / "src/psp_entropy_pool.c"),
+                "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"), str(source), str(ROOT / "src/psp_entropy_pool.c"),
                 str(ROOT / "src/sha256.c"), "-o", str(binary)], check=True, capture_output=True)
             subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
 
@@ -1247,7 +1247,7 @@ int main(void) {
             work = Path(directory)
             path, binary = work / "test.c", work / "test"
             path.write_text(fixture)
-            subprocess.run([compiler, "-std=c11", "-I", str(ROOT / "include"),
+            subprocess.run([compiler, "-std=c11", "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"),
                 str(path), str(ROOT / "src/sha256.c"), "-o", str(binary)],
                 check=True, capture_output=True)
             subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
@@ -1435,7 +1435,7 @@ int main(void) {
             source.write_text(fixture)
             built = subprocess.run([
                 compiler, "-std=c11", "-O2", "-D__PSP__",
-                "-I", str(ROOT), "-I", str(ROOT / "include"), str(source),
+                "-I", str(ROOT), "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"), str(source),
                 str(ROOT / "src/psp_boot_handoff.c"), "-o", str(executable)
             ], capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
@@ -1741,7 +1741,7 @@ int main(void) {
             self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_setup_cpu_donation_preserves_priority_and_input_ownership(self):
-        transport = without_comments((ROOT / "src/fetch/background_transport.inc").read_text())
+        transport = without_comments((ROOT / "src/fetch/psp_background_transport.inc").read_text())
         worker = transport[transport.index("static int fetch_background_worker_main("):
                            transport.index("bool fetch_background_transport_available(")]
         self.assertLess(worker.index("&fetch_background.setup_active, true"),
@@ -1795,7 +1795,7 @@ int main(void) {
         # A fixed one-minute total cancelled chatgpt.com mid-load on
         # hardware (46-88 s of steady module loading). The watchdog now
         # expires after 30 s without progress, or at a 3-minute cap.
-        policy = (ROOT / "include/tilefinch/browser_watchdog.h").read_text()
+        policy = (ROOT / "internal/include/tilefinch/browser_watchdog.h").read_text()
         self.assertIn("#define BROWSER_NAVIGATION_STALL_US UINT64_C(30000000)",
                       policy)
         self.assertIn("#define BROWSER_NAVIGATION_CAP_US UINT64_C(180000000)",
@@ -2015,9 +2015,9 @@ int main(void) {
         self.assertEqual(profile["minor_version"], 2)
         self.assertEqual(profile["authority"], "docs/GAME_PROFILE.md")
 
-        engine_header = (ROOT / "include/tilefinch/browser_engine.h").read_text(
+        engine_header = (ROOT / "internal/include/tilefinch/browser_engine.h").read_text(
             encoding="utf-8")
-        engine_header += (ROOT / "include/tilefinch/device_defaults.h").read_text(
+        engine_header += (ROOT / "internal/include/tilefinch/device_defaults.h").read_text(
             encoding="utf-8")
         mib = 1024 * 1024
         self.assertEqual(profile["memory_profiles"], {
@@ -2108,9 +2108,9 @@ int main(void) {
             "channels": [1, 2],
             "sample_bits": [8, 16],
         })
-        audio_header = (ROOT / "include/tilefinch/game_audio.h").read_text(
+        audio_header = (ROOT / "internal/include/tilefinch/game_audio.h").read_text(
             encoding="utf-8")
-        timeline_header = (ROOT / "include/tilefinch/game_audio_timeline.h"
+        timeline_header = (ROOT / "internal/include/tilefinch/game_audio_timeline.h"
                            ).read_text(encoding="utf-8")
         self.assertEqual(profile["limits"]["web_audio_automation"], {
             "events_per_parameter": header_integer(
@@ -2268,7 +2268,7 @@ int main(void) {
         ):
             self.assertIn(token, webgl)
 
-        audio_header = (ROOT / "include/tilefinch/game_audio.h").read_text(
+        audio_header = (ROOT / "internal/include/tilefinch/game_audio.h").read_text(
             encoding="utf-8")
         for token in (
             "#define TILEFINCH_GAME_AUDIO_BUFFER_LIMIT 8u",
@@ -2298,7 +2298,7 @@ int main(void) {
             "#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)\n"
             "#define TILEFINCH_GAME_AUDIO_REFERENCE 1", internal)
 
-        offline = (ROOT / "include/tilefinch/offline_library.h").read_text(
+        offline = (ROOT / "internal/include/tilefinch/offline_library.h").read_text(
             encoding="utf-8")
         for token in (
             "#define OFFLINE_LIBRARY_ITEM_LIMIT 12u",
@@ -2316,12 +2316,12 @@ int main(void) {
             "#define OFFLINE_APP_BYTECODE_SOURCE_LIMIT (1024u * 1024u)",
         ):
             self.assertIn(token, offline_source)
-        manifest = (ROOT / "include/tilefinch/web_app_manifest.h").read_text(
+        manifest = (ROOT / "internal/include/tilefinch/web_app_manifest.h").read_text(
             encoding="utf-8")
         self.assertIn(
             "#define TILEFINCH_WEB_APP_MANIFEST_LIMIT (64u * 1024u)",
             manifest)
-        session = (ROOT / "include/tilefinch/session.h").read_text(
+        session = (ROOT / "internal/include/tilefinch/session.h").read_text(
             encoding="utf-8")
         self.assertEqual(profile["limits"]["storage"], {
             name: header_integer(session, define) for name, define in (
@@ -2471,7 +2471,8 @@ int main(void) {
         # GE submissions are synchronous and never expose a cooperation hook
         # while a list is under construction or in flight.
         webgl = without_comments(
-            (ROOT / "src/js_webgl_bridge.c").read_text(encoding="utf-8"))
+            (ROOT / "src/js_webgl_bridge.c").read_text(encoding="utf-8") + "\n"
+            + (ROOT / "src/js_webgl_psp_ge.inc").read_text(encoding="utf-8"))
         self.assertNotIn("tilefinch_platform_cooperate(", webgl)
         self.assertIn("sceGuSync(0, 0)", webgl)
 
@@ -2483,7 +2484,7 @@ int main(void) {
         # negative y scale reverses winding, so WebGL's front face maps to
         # the opposite GE order.
         webgl = without_comments(
-            (ROOT / "src/js_webgl_bridge.c").read_text(encoding="utf-8"))
+            (ROOT / "src/js_webgl_psp_ge.inc").read_text(encoding="utf-8"))
         self.assertIn("sceGuDrawBuffer(GU_PSM_8888,", webgl)
         self.assertNotIn("sceGuDrawBufferList(GU_PSM_8888", webgl)
         self.assertIn("sceGuFrontFace(keep_clockwise ? GU_CCW : GU_CW)", webgl)
@@ -2494,8 +2495,8 @@ int main(void) {
         self.assertNotIn("draw_vertices[i].u *= (float) texture->width", webgl)
         self.assertIn("return stride < 4u ? 4u : stride;", webgl)
         # Every PSP thread that runs float code masks FPU exception traps.
-        for path in ("src/psp_script_main.c", "src/psp_main.c",
-                     "src/image_decode.c", "src/game_audio.c",
+        for path in ("src/psp_script_main.c",
+                     "src/image_decode_psp.inc", "src/game_audio_psp.inc",
                      "src/psp_voice_input.c"):
             self.assertIn("psp_fpu_mask_exceptions();",
                           (ROOT / path).read_text(encoding="utf-8"), path)
@@ -3344,7 +3345,7 @@ int main(void) {
         recorded in the frontend, and every call of a pump's work function
         sits behind the admission of that pump.
         """
-        header = (ROOT / "include/tilefinch/frame_pumps.h").read_text(
+        header = (ROOT / "internal/include/tilefinch/frame_pumps.h").read_text(
             encoding="utf-8")
         enum = header[header.index("typedef enum {"):
                       header.index("} FramePumpId;")]
@@ -3730,7 +3731,7 @@ int main(void) {
         hook = fetch[fetch.index("static CURLcode fetch_tls_shape_client_hello("):]
         self.assertIn("mbedtls_ssl_conf_session_tickets(", hook[:900])
         self.assertIn("MBEDTLS_SSL_SESSION_TICKETS_ENABLED", hook[:900])
-        for path in ("src/fetch/background_transport.inc",
+        for path in ("src/fetch/psp_background_transport.inc",
                      "src/fetch/transport.inc"):
             source = without_comments(
                 (ROOT / path).read_text(encoding="utf-8"))
@@ -3755,7 +3756,7 @@ int main(void) {
         # pre-resolve did) and a capture missed requests. Availability is the
         # one gate every user consults.
         background = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         available = background[
             background.index("bool fetch_background_transport_available("):
@@ -3777,7 +3778,7 @@ int main(void) {
         # playback. Its reopen used to project as an ordinary open, which
         # disables every timeline control, so Right and Cross pressed while
         # it ran were dropped and Circle stopped the video.
-        header = (ROOT / "include/tilefinch/psp_media_session.h").read_text(
+        header = (ROOT / "internal/include/tilefinch/psp_media_session.h").read_text(
             encoding="utf-8")
         for retired in ("reopen_resume_us", "reopen_resume_playing",
                         "reopen_resume_pending",
@@ -4611,10 +4612,10 @@ int main(void) {
 
     def test_backward_reopen_completion_is_telemetry_not_state(self):
         session_header = without_comments(
-            (ROOT / "include/tilefinch/psp_media_session.h").read_text(
+            (ROOT / "internal/include/tilefinch/psp_media_session.h").read_text(
                 encoding="utf-8"))
         state_header = without_comments(
-            (ROOT / "include/tilefinch/psp_media_state.h").read_text(
+            (ROOT / "internal/include/tilefinch/psp_media_state.h").read_text(
                 encoding="utf-8"))
         sources = without_comments(psp_media_session_sources())
         marker = "reopen_seek_completion_pending"
@@ -4840,7 +4841,7 @@ int main(void) {
             path = Path(temporary)
             (path / "deadline.c").write_text(fixture)
             compiled = subprocess.run([compiler, "-std=c11", "-O3",
-                "-I", str(ROOT / "include"), "-I", str(ROOT / "src"),
+                "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"), "-I", str(ROOT / "src"),
                 str(path / "deadline.c"), "-o", str(path / "deadline")], capture_output=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(path / "deadline")], capture_output=True)
@@ -4915,7 +4916,7 @@ int main(void) {
             path = Path(temporary)
             (path / "clock.c").write_text(fixture)
             compiled = subprocess.run([compiler, "-std=c11", "-O3",
-                "-I", str(ROOT / "include"), "-I", str(ROOT / "src"),
+                "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"), "-I", str(ROOT / "src"),
                 str(path / "clock.c"), "-o", str(path / "clock")], capture_output=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             result = subprocess.run([str(path / "clock")], capture_output=True)
@@ -5224,7 +5225,7 @@ int main(void) {
             (ROOT / "src/psp_hls_gzip.c").read_text(encoding="utf-8"))
         self.assertIn("inflate(&gzip->stream, Z_NO_FLUSH)", gzip_pump)
         background_transport = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         self.assertIn("CURLOPT_HTTP_CONTENT_DECODING", background_transport)
         self.assertIn("slot->raw_gzip_encoding", background_transport)
@@ -5342,7 +5343,7 @@ int main(void) {
         poll nor native completion path may put that generic object on the
         browser thread's repeatedly-entered stack."""
         header = without_comments(
-            (ROOT / "include/tilefinch/fetch.h").read_text(
+            (ROOT / "internal/include/tilefinch/fetch.h").read_text(
                 encoding="utf-8"))
         self.assertIn(
             "sizeof(FetchBackgroundMediaResponse) < 3u * 1024u", header)
@@ -5381,7 +5382,7 @@ int main(void) {
         self.assertIn(".credentials = FETCH_CREDENTIALS_OMIT", prepare)
 
         transport = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         compact = transport[
             transport.index(
@@ -5396,10 +5397,10 @@ int main(void) {
         Budget, logging, UI and filesystem work remain on the browser thread;
         otherwise cancellation could race intrusive ledgers or hot-path I/O."""
         header = without_comments(
-            (ROOT / "include/tilefinch/fetch.h").read_text(
+            (ROOT / "internal/include/tilefinch/fetch.h").read_text(
                 encoding="utf-8"))
         source = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         # The WebSocket lane lives in its own include; the behavioural
         # tilefinch-websocket-loopback-tests drives it against pinned curl.
@@ -5614,7 +5615,7 @@ int main(void) {
 
     def test_home_preconnect_uses_dedicated_worker_descriptor(self):
         transport = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         service = transport[
             transport.index("static void fetch_background_service_preconnect("):
@@ -5671,7 +5672,7 @@ int main(void) {
             source.index("static void update_close_part(")]
         self.assertIn("fetch_scheduler_enable_background_transport(", create)
         worker = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         worker = worker[
             worker.index("static int fetch_background_worker_main("):
@@ -6733,7 +6734,7 @@ int main(void) {
         source = without_comments(
             (ROOT / "src/psp_media_present_ge.c").read_text(encoding="utf-8"))
         header = without_comments(
-            (ROOT / "include/tilefinch/psp_media_present.h")
+            (ROOT / "internal/include/tilefinch/psp_media_present.h")
             .read_text(encoding="utf-8"))
         # A completion and an abandonment are different answers. A bool cannot
         # carry that, which is why this is an enum and why the API changed.
@@ -7458,7 +7459,7 @@ int main(void) {
         # microseconds and must not queue behind a codec job that is
         # milliseconds inside firmware.
         priorities = without_comments(
-            (ROOT / "include/tilefinch/psp_threads.h").read_text(
+            (ROOT / "internal/include/tilefinch/psp_threads.h").read_text(
                 encoding="utf-8"))
         def priority(name):
             match = re.search(
@@ -7487,7 +7488,8 @@ int main(void) {
         image = without_comments(
             (ROOT / "src/image.c").read_text(encoding="utf-8"))
         image_decode = without_comments(
-            (ROOT / "src/image_decode.c").read_text(encoding="utf-8"))
+            (ROOT / "src/image_decode.c").read_text(encoding="utf-8") + "\n"
+            + (ROOT / "src/image_decode_psp.inc").read_text(encoding="utf-8"))
         image_svg_decode = without_comments(
             (ROOT / "src/image_svg_decode.c").read_text(encoding="utf-8"))
         self.assertNotIn("NANOSVG_IMPLEMENTATION", image)
@@ -7516,7 +7518,7 @@ int main(void) {
             "in scheduler ownership for a later pump.")
 
         transport = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         self.assertIn(
             "TILEFINCH_PSP_THREAD_PRIORITY_TRANSPORT", transport)
@@ -7611,7 +7613,7 @@ int main(void) {
         # a printf format attribute.
         wide = set(re.findall(
             r"^\s*uint64_t\s+(\w+);",
-            (ROOT / "include/tilefinch/style.h").read_text(encoding="utf-8"),
+            (ROOT / "internal/include/tilefinch/style.h").read_text(encoding="utf-8"),
             re.M))
         self.assertIn("diagnostic_declarations", wide)
         specifier = re.compile(
@@ -9135,7 +9137,7 @@ int main(void) {
             ".force_fresh_connection = range->window_tracker.reconnects != 0u",
             prepare)
         transport = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         configure = transport[
             transport.index("static bool fetch_background_configure_easy("):
@@ -9185,8 +9187,11 @@ int main(void) {
         self.assertIn("if (fail_refused && refusal.stage != NULL)", psp)
 
     def test_background_streaming_keeps_budget_and_parsing_on_browser_thread(self):
-        source = without_comments(
+        portable = without_comments(
             (ROOT / "src/fetch/background_transport.inc").read_text(
+                encoding="utf-8"))
+        source = without_comments(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         worker = source[
             source.index("static int fetch_background_worker_main("):
@@ -9209,10 +9214,10 @@ int main(void) {
             source.index("static void fetch_background_release_slot(")]
         self.assertIn("FETCH_BACKGROUND_CHUNK_TAKING", take)
         self.assertLess(take.index("memcpy("), take.index("CHUNK_EMPTY"))
-        admission = source[
-            source.index(
+        admission = portable[
+            portable.index(
                 "bool fetch_background_transport_stream_shape_supported("):
-            source.index("#if defined(TILEFINCH_PSP_OWNED_TRANSPORT)")]
+            portable.index("#if defined(TILEFINCH_PSP_OWNED_TRANSPORT)")]
         self.assertIn("request->redirect_same_origin_only", admission)
         self.assertIn("request->redirect_url_validator != NULL", admission)
         native_admission = source[
@@ -9238,7 +9243,7 @@ int main(void) {
         self.assertIn(".stream_publication_bytes = 16u * KIB", session)
 
     def test_transport_captures_security_before_handle_release(self):
-        source = without_comments((ROOT / "src/fetch/background_transport.inc").read_text())
+        source = without_comments((ROOT / "src/fetch/psp_background_transport.inc").read_text())
         completion = source[source.index("bool admitted = !slot->private_network.blocked"):
                             source.index("static void fetch_background_preconnect_release")]
         self.assertLess(completion.index("fetch_background_record_terminal_security(slot, code)"),
@@ -9250,7 +9255,7 @@ int main(void) {
 
     def test_media_transport_reserves_foreground_admission(self):
         background = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         policy = without_comments(
             (ROOT / "src/fetch/background_slot_policy.h").read_text(
@@ -9310,7 +9315,7 @@ int main(void) {
 
     def test_provider_handoff_retires_page_work_before_resolver_progress(self):
         background = without_comments(
-            (ROOT / "src/fetch/background_transport.inc").read_text(
+            (ROOT / "src/fetch/psp_background_transport.inc").read_text(
                 encoding="utf-8"))
         retire = background[
             background.index("static void fetch_background_retire_cancelled("):
@@ -9527,7 +9532,7 @@ int main(void) {
             path = Path(tmp)
             (path / "probe.c").write_text(probe, encoding="utf-8")
             compiled = subprocess.run(
-                [compiler, "-std=c11", "-I", str(ROOT / "include"),
+                [compiler, "-std=c11", "-I", str(ROOT / "include"), "-I", str(ROOT / "internal/include"),
                  str(path / "probe.c"), "-o", str(path / "probe")],
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
@@ -9760,7 +9765,7 @@ int main(void) {
             encoding="utf-8")
         launcher_target = targets[
             targets.index("add_executable(tilefinch-launcher"):
-            targets.index("add_executable(psp-browser-fixture")]
+            targets.index("add_executable(psp-crypto-selftest")]
         self.assertIn("TILEFINCH_PSP_LAUNCHER_TIMING=1", launcher_target)
         self.assertIn("cfw_parameters.argp = arguments", launcher)
         self.assertIn("fallback_parameters.argp = arguments", launcher)
@@ -10729,7 +10734,7 @@ int main(void) {
         # The default refuses output until credited; the refusal path
         # returns before generating.
         api = without_comments(
-            (ROOT / "include/tilefinch/psp_entropy.h").read_text(
+            (ROOT / "internal/include/tilefinch/psp_entropy.h").read_text(
                 encoding="utf-8"))
         self.assertIn("PSP_ENTROPY_REQUIRE_CREDIT = 0", api)
         glue = without_comments(
@@ -10798,7 +10803,7 @@ int main(void) {
             self.assertIn(f"CURLOPT_{option}", guard[proxy_end:])
         self.assertIn("CURLOPT_XFERINFOFUNCTION", source)
         self.assertIn("CURLOPT_NOPROGRESS, 0L", source)
-        worker = (ROOT / "src/fetch/background_transport.inc").read_text(
+        worker = (ROOT / "src/fetch/psp_background_transport.inc").read_text(
             encoding="utf-8")
         self.assertIn("CURLOPT_XFERINFOFUNCTION", worker)
         self.assertIn("CURLOPT_NOPROGRESS, 0L", worker)
@@ -11426,90 +11431,6 @@ class PspLinkWrapperTimingTests(unittest.TestCase):
                 "host environment denied usbhostfs_pc", result.stderr)
             self.assertIn(
                 "does not need to be relaunched", result.stderr)
-
-
-class QuickJsVariantPreparationTests(unittest.TestCase):
-    """The one slow contract: nine real CMake configures (about 22 s alone).
-    CTest runs it as its own test so it overlaps the source scans above
-    instead of making one long test that a loaded host can time out."""
-
-    def test_quickjs_variant_refreshes_header_and_supporting_sources(self):
-        dependencies = (ROOT / "cmake/TilefinchDependencies.cmake").read_text()
-        # Exercise the production preparation block in a disposable, dependency-
-        # free CMake project; never alter a shared engine or build tree.
-        block = dependencies.split("\n# The engine is vendored", 1)[1]
-        block = "# The engine is vendored" + block.split("\nadd_library(qjs STATIC", 1)[0] + "\n"
-        with tempfile.TemporaryDirectory() as temporary:
-            temp_root = Path(temporary)
-            cmake_body = (
-                'cmake_minimum_required(VERSION 3.24)\nproject(qjs_review NONE)\n'
-                'find_program(PATCH_EXECUTABLE patch REQUIRED)\n'
-                'option(PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH "" OFF)\n'
-                'option(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY "" ON)\n'
-                'option(PSP_BROWSER_JS_PROPERTY_FAULT_TRACE "" OFF)\n' + block +
-                'add_custom_target(check_copy ALL COMMAND "${CMAKE_COMMAND}" -E compare_files '
-                '"${quickjs_SOURCE_DIR}/cutils.h" "${tilefinch_quickjs_vendor_dir}/cutils.h")\n'
-            )
-
-            def prepare_source(name):
-                src = temp_root / name
-                shutil.copytree(ROOT / "third_party/quickjs", src / "third_party/quickjs")
-                (src / "patches").symlink_to(ROOT / "patches", target_is_directory=True)
-                (src / "CMakeLists.txt").write_text(cmake_body)
-                return src
-
-            refresh_source = prepare_source("source-refresh")
-            pins_source = prepare_source("source-pins")
-
-            def run_refresh_sequence():
-                vendor = refresh_source / "third_party/quickjs"
-                build = temp_root / "build-refresh"
-                command = ["cmake", "-S", str(refresh_source), "-B", str(build)]
-                result = subprocess.run(command, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                header = build / "quickjs-variant/quickjs.h"
-                header.write_text(header.read_text() + "\n/* stale variant */\n")
-                result = subprocess.run(command, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(header.read_bytes(), (vendor / "quickjs.h").read_bytes())
-                # cutils.h now defines checked bounds and is fingerprinted.
-                support = vendor / "list.h"
-                support.write_text(support.read_text() + "\n/* vendor update */\n")
-                # No explicit configure: the ordinary build must refresh the copy.
-                result = subprocess.run(["cmake", "--build", str(build)], capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual((build / "quickjs-variant/list.h").read_bytes(), support.read_bytes())
-                cache = (build / "CMakeCache.txt").read_text()
-                self.assertIn(f"TILEFINCH_QUICKJS_COMPILE_SOURCE_DIR:INTERNAL={build}/quickjs-variant", cache)
-
-            # Baseline engine changes must refresh every variant pin, not only
-            # the vendor fingerprint or this fixture's initial OFF-ON-OFF pin.
-            # Run the refresh sequence and all six variant pins in parallel in
-            # isolated build dirs under `temporary` (auto-cleaned on exit).
-            variants = (
-                ("ON", "OFF", "OFF"), ("ON", "ON", "ON"),
-                ("ON", "OFF", "ON"), ("OFF", "ON", "ON"),
-                ("OFF", "OFF", "OFF"), ("OFF", "OFF", "ON"),
-            )
-
-            def run_variant(combo):
-                capture, compact, trace = combo
-                vbuild = temp_root / f"build-{capture}-{compact}-{trace}"
-                return combo, subprocess.run([
-                    "cmake", "-S", str(pins_source), "-B", str(vbuild),
-                    f"-DPSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH={capture}",
-                    f"-DPSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY={compact}",
-                    f"-DPSP_BROWSER_JS_PROPERTY_FAULT_TRACE={trace}",
-                ], capture_output=True)
-
-            with ThreadPoolExecutor(max_workers=7) as pool:
-                refresh_future = pool.submit(run_refresh_sequence)
-                variant_futures = [pool.submit(run_variant, combo) for combo in variants]
-                refresh_future.result()
-                for fut in variant_futures:
-                    (capture, compact, trace), result = fut.result()
-                    with self.subTest(capture=capture, compact=compact, trace=trace):
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

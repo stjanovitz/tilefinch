@@ -438,7 +438,7 @@ void script_census_log(const char *label)
         label ? label : "-", (unsigned long long)census.samples,
         (unsigned long long)census.failed, (unsigned long long)census.gaps_us,
         (unsigned long long)census.outside_us, (unsigned long long)census.native_overflow_us,
-        (unsigned long long)(uintptr_t)JS_RunGC, census.function_count,
+        (unsigned long long)(uintptr_t)JS_RunGC, (unsigned)census.function_count,
         (unsigned long long)census.function_overflow,
         (unsigned long long)census.function_unknown_us,
         (unsigned long long)census.function_zone_overflow_us,
@@ -469,8 +469,8 @@ void script_census_log(const char *label)
         snprintf(line, sizeof(line), "tilefinch-execution-function: label=%.64s id=%u cpu-us=%llu file=%s name=%s line=%u column=%u bytes=%u",
             label ? label : "-", f + 1, (unsigned long long)census.functions[f].cpu_us,
             file < census.file_count ? census.files[file].label : "<file-overflow>",
-            census.functions[f].name, census.functions[f].line,
-            census.functions[f].column, census.functions[f].bytes);
+            census.functions[f].name, (unsigned)census.functions[f].line,
+            (unsigned)census.functions[f].column, (unsigned)census.functions[f].bytes);
         tilefinch_platform_log_message(line);
         if (references[0] || references[1]) {
             snprintf(line, sizeof(line), "tilefinch-execution-function-refs: label=%.64s function=%u retain=%llu release=%llu final=%llu",
@@ -483,7 +483,7 @@ void script_census_log(const char *label)
     for (unsigned i = 0; i < CENSUS_FUNCTION_NATIVES; i++) {
         if (!census.function_natives[i].function) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-function-native: label=%.64s function=%u address=%llx cpu-us=%llu",
-            label ? label : "-", census.function_natives[i].function,
+            label ? label : "-", (unsigned)census.function_natives[i].function,
             (unsigned long long)census.natives[census.function_natives[i].native].address,
             (unsigned long long)census.function_natives[i].cpu_us);
         tilefinch_platform_log_message(line);
@@ -491,7 +491,7 @@ void script_census_log(const char *label)
     for (unsigned i = 0; i < CENSUS_FUNCTION_ZONES; i++) {
         if (!census.function_zones[i].function) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-function-zone: label=%.64s function=%u zone=%s cpu-us=%llu",
-            label ? label : "-", census.function_zones[i].function,
+            label ? label : "-", (unsigned)census.function_zones[i].function,
             family_names[census.function_zones[i].zone],
             (unsigned long long)census.function_zones[i].cpu_us);
         tilefinch_platform_log_message(line);
@@ -532,14 +532,14 @@ void script_census_job_end(uint32_t token, uint64_t end_us)
     }
     char line[320];
     snprintf(line, sizeof(line), "tilefinch-execution-job: id=%u begin-us=%llu end-us=%llu samples=%llu",
-        token, (unsigned long long)census.job_begin_us, (unsigned long long)end_us,
+        (unsigned)token, (unsigned long long)census.job_begin_us, (unsigned long long)end_us,
         (unsigned long long)census.job_samples);
     tilefinch_platform_log_message(line);
     uint64_t references[3];
     JS_ReadExecutionCensusReferences(UINT32_MAX, references);
     if (references[0] || references[1]) {
         snprintf(line, sizeof(line), "tilefinch-execution-job-refs: id=%u retain=%llu release=%llu final=%llu",
-            token, (unsigned long long)(references[0] - census.job_references[0]),
+            (unsigned)token, (unsigned long long)(references[0] - census.job_references[0]),
             (unsigned long long)(references[1] - census.job_references[1]),
             (unsigned long long)(references[2] - census.job_references[2]));
         tilefinch_platform_log_message(line);
@@ -548,32 +548,32 @@ void script_census_job_end(uint32_t token, uint64_t end_us)
     for (unsigned p = 0; p < SCRIPT_SPLIT_KIND_COUNT; p++) {
         if (!census.job_phases[p]) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-phase: id=%u phase=%s cpu-us=%llu",
-            token, phases[p], (unsigned long long)census.job_phases[p]);
+            (unsigned)token, phases[p], (unsigned long long)census.job_phases[p]);
         tilefinch_platform_log_message(line);
     }
     for (unsigned z = 0; z < JS_CENSUS_COUNT; z++) {
         if (!census.job_zones[z]) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-zone: id=%u zone=%s cpu-us=%llu",
-            token, JS_ExecutionCensusName(z), (unsigned long long)census.job_zones[z]);
+            (unsigned)token, JS_ExecutionCensusName(z), (unsigned long long)census.job_zones[z]);
         tilefinch_platform_log_message(line);
     }
     for (unsigned f = 0; f < census.function_count; f++) {
         if (census.functions[f].job != token) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-function: id=%u function=%u cpu-us=%llu",
-            token, f + 1, (unsigned long long)census.functions[f].job_us);
+            (unsigned)token, f + 1, (unsigned long long)census.functions[f].job_us);
         tilefinch_platform_log_message(line);
     }
     for (unsigned n = 0; n < CENSUS_NATIVES; n++) {
         if (census.natives[n].job != token) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-native: id=%u address=%llx cpu-us=%llu",
-            token, (unsigned long long)census.natives[n].address,
+            (unsigned)token, (unsigned long long)census.natives[n].address,
             (unsigned long long)census.natives[n].job_us);
         tilefinch_platform_log_message(line);
     }
     for (unsigned i = 0; i < CENSUS_FUNCTION_ZONES; i++) {
         if (census.function_zones[i].job != token) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-function-zone: id=%u function=%u zone=%s cpu-us=%llu",
-            token, census.function_zones[i].function,
+            (unsigned)token, (unsigned)census.function_zones[i].function,
             family_names[census.function_zones[i].zone],
             (unsigned long long)census.function_zones[i].job_us);
         tilefinch_platform_log_message(line);
@@ -581,7 +581,7 @@ void script_census_job_end(uint32_t token, uint64_t end_us)
     for (unsigned i = 0; i < CENSUS_FUNCTION_NATIVES; i++) {
         if (census.function_natives[i].job != token) continue;
         snprintf(line, sizeof(line), "tilefinch-execution-job-function-native: id=%u function=%u address=%llx cpu-us=%llu",
-            token, census.function_natives[i].function,
+            (unsigned)token, (unsigned)census.function_natives[i].function,
             (unsigned long long)census.natives[census.function_natives[i].native].address,
             (unsigned long long)census.function_natives[i].job_us);
         tilefinch_platform_log_message(line);

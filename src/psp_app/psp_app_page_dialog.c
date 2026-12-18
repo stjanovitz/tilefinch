@@ -1,5 +1,5 @@
 /* window.alert(), confirm() and prompt() on the PSP: the platform
- * page_dialog service (include/tilefinch/platform.h). The engine has
+ * page_dialog service (internal/include/tilefinch/platform.h). The engine has
  * already decided the page may ask (tilefinch/page_dialog.h); this shows
  * the question and returns the user's answer, or false when it cannot be
  * shown now, which the page gets as the default answer.

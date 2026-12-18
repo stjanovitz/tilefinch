@@ -17,8 +17,7 @@ extern "C" {
    tilefinch_wake and documented worker ticket operations, call on one owner
    thread without reentry. Use explicit contexts or one
    standalone view, not both. Replay is process-exclusive. */
-#define TILEFINCH_EMBED_API_VERSION 15
-#define TILEFINCH_HOST_CONTEXT_LIMIT 2u
+#define TILEFINCH_EMBED_API_VERSION 16
 unsigned tilefinch_api_version(void);
 bool tilefinch_check_api(unsigned version, unsigned required_features,
                          size_t config, size_t services, size_t step, size_t event);

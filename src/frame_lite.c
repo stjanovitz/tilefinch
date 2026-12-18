@@ -1,5 +1,5 @@
 /* The lazy-realm switch and frame memory counters
-   (include/tilefinch/frame_lite.h).
+   (internal/include/tilefinch/frame_lite.h).
    Host builds and PSP validation builds only; a shipping PSP image compiles
    this translation unit to nothing. */
 

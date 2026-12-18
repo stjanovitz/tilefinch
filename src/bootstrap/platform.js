@@ -7912,6 +7912,10 @@
       value: "UserActivation",
     });
     const userActivation = new UserActivation(userActivationToken);
+    const pp = __tilefinchRealmGlobal.__tilefinchPlatformProfile,
+      uaM = pp ? pp.mobile : true,
+      uaP = pp ? pp.uaPlatform : "PlayStation Portable",
+      uaFF = Object.freeze([pp ? pp.formFactor : "Mobile"]);
     class NavigatorUAData {
       constructor() {
         if (arguments[0] !== uaDataToken)
@@ -7925,12 +7929,12 @@
       get mobile() {
         if (!platformNavigatorUADataBrand(this))
           throw new TypeError("Illegal invocation");
-        return true;
+        return uaM;
       }
       get platform() {
         if (!platformNavigatorUADataBrand(this))
           throw new TypeError("Illegal invocation");
-        return "PlayStation Portable";
+        return uaP;
       }
       getHighEntropyValues(hints) {
         let requested;
@@ -7952,21 +7956,17 @@
         }
         return queuePlatformTask(() => {
           const all = Object.assign(Object.create(null), {
-            architecture: "MIPS",
-            bitness: "32",
-            formFactors: Object.freeze(["Mobile"]),
-            model: "PSP-3000",
-            platform: "PlayStation Portable",
-            platformVersion: "6.61",
+            architecture: pp ? pp.arch : "MIPS",
+            bitness: pp ? pp.bits : "32",
+            formFactors: uaFF,
+            model: pp ? pp.model : "PSP-3000",
+            platform: uaP,
+            platformVersion: pp ? pp.ver : "6.61",
             uaFullVersion: String(__tilefinchRealmGlobal.__tilefinchBrowserFullVersion),
             fullVersionList,
             wow64: false,
           }),
-            value = {
-              brands,
-              mobile: true,
-              platform: "PlayStation Portable",
-            };
+            value = { brands, mobile: uaM, platform: uaP };
           for (const hint of requested)
             if (Object.prototype.hasOwnProperty.call(all, hint))
               value[hint] = all[hint];
@@ -7976,7 +7976,7 @@
       toJSON() {
         if (!platformNavigatorUADataBrand(this))
           throw new TypeError("Illegal invocation");
-        return { brands, mobile: true, platform: "PlayStation Portable" };
+        return { brands, mobile: uaM, platform: uaP };
       }
     }
     Object.defineProperty(NavigatorUAData.prototype, Symbol.toStringTag, {
@@ -7997,10 +7997,10 @@
           }
         : {
             userAgent: String(__tilefinchRealmGlobal.__tilefinchBrowserUserAgent),
-            platform: "PSP",
+            platform: pp ? pp.platform : "PSP",
             maxTouchPoints: 0,
-            hardwareConcurrency: 1,
-            deviceMemory: 0.25,
+            hardwareConcurrency: pp ? pp.cores : 1,
+            deviceMemory: pp ? pp.mem : 0.25,
           };
     class Navigator {
       constructor() {
@@ -8358,7 +8358,8 @@
     const normalizeGamepadAxis = (value) =>
       Math.max(-1, Math.min(1, Number(value) / 32767));
     const gamepad = Object.freeze({
-        id: "PSP Built-in Controller",
+        id: __tilefinchRealmGlobal.__tilefinchPlatformProfile
+          ? "Standard Gamepad" : "PSP Built-in Controller",
         index: 0,
         mapping: "standard",
         get connected() {

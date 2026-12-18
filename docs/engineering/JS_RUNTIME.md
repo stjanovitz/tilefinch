@@ -878,7 +878,7 @@ collection holds those of connected nodes, so script reaches that state
 through the element. Nothing is held between collections.
 
 The sizes are defined, with their per-slot cost, beside
-`SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL` in `include/tilefinch/js_runtime.h`.
+`SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL` in `internal/include/tilefinch/js_runtime.h`.
 A top-level document's table starts at 1,024 slots and a child frame's at 64,
 and the table doubles when every slot is live. The strict profile stops at
 8,192 slots. The realistic profile grows whenever the Budget allows up to
@@ -920,7 +920,7 @@ arrays, strings, closures, var refs) from its own 4 KiB arenas
 (`JS_MALLOC_ARENA_SIZE` and `JS_MALLOC_MAX_SMALL_SIZE` in
 `third_party/quickjs/quickjs.c`), whose 8-byte block header is also the
 reference count and GC tag. The QuickJS pool (`budget_quickjs_pool_*`,
-`include/tilefinch/budget_quickjs.h`) charges only those arenas and the
+`internal/include/tilefinch/budget_quickjs.h`) charges only those arenas and the
 engine's larger blocks to the Budget as `BUDGET_CATEGORY_JAVASCRIPT`, so a
 per-object allocator change belongs in the engine's arena code, not in the
 pool.

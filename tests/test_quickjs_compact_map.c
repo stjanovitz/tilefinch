@@ -92,7 +92,7 @@ static bool refusal_cases(JSContext *ctx)
     return hash && slots && ok && run(ctx, "m.size===257&&m.get(256)===266");
 }
 
-static bool measure(bool compact, size_t *retained, size_t *peak)
+static bool measure(size_t *retained, size_t *peak)
 {
     Budget budget;
     budget_init(&budget, 16u * MIB);
@@ -101,8 +101,7 @@ static bool measure(bool compact, size_t *retained, size_t *peak)
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     bool ok = ctx != NULL;
     if (ok) {
-        JS_SetCompactMapSet(rt, compact);
-        ok = run(ctx, compatibility) && (!compact || refusal_cases(ctx));
+        ok = run(ctx, compatibility) && refusal_cases(ctx);
         if (ok) {
             ok = run(ctx, "delete globalThis.m;true");
             JS_RunGC(rt);
@@ -116,7 +115,7 @@ static bool measure(bool compact, size_t *retained, size_t *peak)
             JS_RunGC(rt);
             budget_quickjs_pool_trim(pool, 0);
             *retained = budget.current - before;
-            if (compact && ok) {
+            if (ok) {
                 /* Exhausted entries are not the only cost: surviving empty
                    collections must not hold a large bucket or slot array. */
                 ok = run(ctx, "(()=>{const next=largeMap.keys();next.next();"
@@ -139,8 +138,8 @@ static bool measure(bool compact, size_t *retained, size_t *peak)
         JS_FreeRuntime(rt);
     bool empty = budget_quickjs_pool_destroy(pool) && budget.current == 0;
     if (!empty)
-        fprintf(stderr, "Mode %d did not return all budget bytes: %zu\n",
-                compact, budget.current);
+        fprintf(stderr, "Compact Map/Set did not return all budget bytes: %zu\n",
+                budget.current);
     return empty && ok;
 }
 
@@ -185,15 +184,12 @@ static bool weak_refusal_cases(JSContext *ctx)
         "roots.every((key,index)=>wm.get(key)===index+10)");
 }
 
-/* Both indexes must advance a single value chain. Several maps share its
-   tail key, and all of them also contain an unrelated dead value cycle. */
-static bool mixed_weak_chain(JSContext *ctx, JSRuntime *rt)
+/* Two WeakMaps alternate along a single ephemeron value chain while many
+   side maps share the tail key and hold unrelated dead value cycles. */
+static bool weak_ephemeron_chain(JSContext *ctx, JSRuntime *rt)
 {
-    JS_SetCompactWeakMapSet(rt, 0);
-    if (!run(ctx, "globalThis.a=new WeakMap();globalThis.lateA=new WeakMap();true"))
-        return false;
-    JS_SetCompactWeakMapSet(rt, 1);
-    if (!run(ctx, "globalThis.b=new WeakMap();globalThis.extra=[];"
+    if (!run(ctx, "globalThis.a=new WeakMap();globalThis.lateA=new WeakMap();"
+             "globalThis.b=new WeakMap();globalThis.extra=[];"
              "globalThis.head=(()=>{let key={i:1024};"
              "globalThis.tailRef=new WeakRef(key);"
              "key.lateA=lateA;delete globalThis.lateA;key.lateB=new WeakMap();"
@@ -220,7 +216,7 @@ static bool mixed_weak_chain(JSContext *ctx, JSRuntime *rt)
     return run(ctx, "tailRef.deref()===undefined");
 }
 
-static bool measure_weak(bool compact, size_t *retained, size_t *peak, size_t *emptied)
+static bool measure_weak(size_t *retained, size_t *peak, size_t *emptied)
 {
     Budget budget;
     budget_init(&budget, 16u * MIB);
@@ -229,7 +225,6 @@ static bool measure_weak(bool compact, size_t *retained, size_t *peak, size_t *e
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
     bool ok = ctx != NULL;
     if (ok) {
-        JS_SetCompactWeakMapSet(rt, compact);
         ok = run(ctx,
             "(()=>{const check=b=>{if(!b)throw Error('WeakMap/Set semantics')};"
             "const sym=Symbol(),key={},map=new WeakMap([[sym,1]]),set=new WeakSet([sym]);"
@@ -239,9 +234,9 @@ static bool measure_weak(bool compact, size_t *retained, size_t *peak, size_t *e
             "const value=map.getOrInsertComputed(key,()=>{map.set(key,8);"
             "for(let i=0;i<256;i++)map.set({},i);return 7});"
             "check(value===7&&map.get(key)===7&&map.delete(key)&&!map.has(key));"
-            "return true})()") && (!compact || weak_refusal_cases(ctx));
-        if (ok && compact)
-            ok = mixed_weak_chain(ctx, rt);
+            "return true})()") && weak_refusal_cases(ctx);
+        if (ok)
+            ok = weak_ephemeron_chain(ctx, rt);
         if (ok) {
             ok = run(ctx, "delete globalThis.wm;delete globalThis.roots;"
                      "delete globalThis.a;delete globalThis.b;delete globalThis.extra;"
@@ -283,8 +278,8 @@ static bool measure_weak(bool compact, size_t *retained, size_t *peak, size_t *e
         JS_FreeRuntime(rt);
     bool empty = budget_quickjs_pool_destroy(pool) && budget.current == 0;
     if (!empty)
-        fprintf(stderr, "Weak mode %d did not return all budget bytes: %zu\n",
-                compact, budget.current);
+        fprintf(stderr, "Compact WeakMap/WeakSet did not return all budget bytes: %zu\n",
+                budget.current);
     return empty && ok;
 }
 
@@ -328,38 +323,27 @@ static bool measure_browser_storage(bool weak, size_t *retained)
 
 static bool browser_defaults(void)
 {
-    static const char *const knobs[] = {
-        "TILEFINCH_JS_COMPACT_MAP_SET", "TILEFINCH_JS_COMPACT_WEAK_MAP_SET"
-    };
-    for (unsigned i = 0; i < 2; i++) {
-        size_t linked = 0, indexed = 0;
-        if (unsetenv(knobs[i]) != 0 || !measure_browser_storage(i != 0, &indexed)
-            || setenv(knobs[i], "0", 1) != 0
-            || !measure_browser_storage(i != 0, &linked)
-            || unsetenv(knobs[i]) != 0) return false;
-        printf("Browser default %s: linked %zu -> default %zu bytes\n",
-               i == 0 ? "Map/Set" : "WeakMap/WeakSet", linked, indexed);
-        if (indexed >= linked) return false;
-    }
-    return true;
+    size_t strong_bytes = 0, weak_bytes = 0;
+    if (!measure_browser_storage(false, &strong_bytes)
+        || !measure_browser_storage(true, &weak_bytes)) return false;
+    printf("Browser collections: Map/Set %zu bytes, WeakMap/WeakSet %zu bytes\n",
+           strong_bytes, weak_bytes);
+    return strong_bytes < 1200u * 1024u && weak_bytes < 2400u * 1024u;
 }
 
 int main(void)
 {
-    size_t linked = 0, indexed = 0, linked_peak = 0, indexed_peak = 0;
-    if (!measure(false, &linked, &linked_peak) || !measure(true, &indexed, &indexed_peak))
+    size_t indexed = 0, indexed_peak = 0;
+    if (!measure(&indexed, &indexed_peak))
         return 1;
-    printf("10k Map + 10k Set: retained %zu -> %zu bytes; peak %zu -> %zu bytes\n",
-           linked, indexed, linked_peak, indexed_peak);
-    if (!(indexed < linked && indexed_peak < linked_peak))
+    printf("10k Map + 10k Set: retained %zu bytes; peak %zu bytes\n",
+           indexed, indexed_peak);
+    size_t weak_retained = 0, weak_peak = 0, weak_empty = 0;
+    if (!measure_weak(&weak_retained, &weak_peak, &weak_empty))
         return 1;
-    size_t linked_empty = 0, indexed_empty = 0;
-    if (!measure_weak(false, &linked, &linked_peak, &linked_empty) ||
-        !measure_weak(true, &indexed, &indexed_peak, &indexed_empty))
-        return 1;
-    printf("10k WeakMap + 10k WeakSet: retained %zu -> %zu bytes; peak %zu -> %zu bytes; "
-           "after keys die %zu -> %zu bytes\n",
-           linked, indexed, linked_peak, indexed_peak, linked_empty, indexed_empty);
-    return !(indexed < linked && indexed_peak < linked_peak
-             && indexed_empty <= linked_empty && browser_defaults());
+    printf("10k WeakMap + 10k WeakSet: retained %zu bytes; peak %zu bytes; "
+           "after keys die %zu bytes\n",
+           weak_retained, weak_peak, weak_empty);
+    return !(indexed < 1200u * 1024u && weak_empty < 16u * 1024u
+             && browser_defaults());
 }

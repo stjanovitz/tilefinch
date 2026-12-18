@@ -546,7 +546,7 @@ static bool stick_append(struct BrowserSiteStore *store, size_t index,
                          size_t *record_offset, uint32_t *value_checksum)
 {
     SiteRecord *site = &store->sites[index];
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->fail_site_storage_appends != 0) {
         tilefinch_test_faults()->fail_site_storage_appends--;
         return false;
@@ -589,7 +589,7 @@ static bool stick_append(struct BrowserSiteStore *store, size_t index,
         && (value_length == 0
             || fwrite(value, 1, value_length, file) == value_length)
         && fflush(file) == 0;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (flushed && tilefinch_test_faults()->fail_site_storage_flushes != 0) {
         tilefinch_test_faults()->fail_site_storage_flushes--;
         flushed = false;
@@ -648,7 +648,7 @@ static const unsigned char *item_value(BrowserSession *session,
 static bool stick_compact(BrowserSession *session,
                           struct BrowserSiteStore *store, size_t index)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->fail_site_compactions) {
         tilefinch_test_faults()->fail_site_compactions--;
         return false;
@@ -763,7 +763,7 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
 {
     *opened = NULL;
     FILE *file = store_open(name, "r+b");
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (file && tilefinch_test_faults()->fail_site_storage_open_at
         && !--tilefinch_test_faults()->fail_site_storage_open_at) {
         fclose(file);
@@ -963,7 +963,7 @@ static bool stick_load(BrowserSession *session,
     bool failed = false;
     bool session_records = false;
     char key[BROWSER_OPFS_PATH_LIMIT];
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned read_fault = tilefinch_test_faults()->fail_site_storage_load_read_at;
     tilefinch_test_faults()->fail_site_storage_load_read_at = 0;
     unsigned records_read = 0;
@@ -972,7 +972,7 @@ static bool stick_load(BrowserSession *session,
         unsigned char record[STICK_RECORD_HEADER];
         bool header_read =
             fread(record, 1, sizeof(record), file) == sizeof(record);
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         if (read_fault != 0 && ++records_read == read_fault) {
             header_read = false;
             failed = true;
@@ -1173,7 +1173,7 @@ static bool site_retier(struct BrowserSiteStore *store, size_t index,
 
 static int stick_remove(const char *path)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned *remaining = &tilefinch_test_faults()->fail_site_storage_remove_at;
     if (*remaining != 0 && --*remaining == 0) {
         errno = EIO;
@@ -1516,13 +1516,6 @@ bool browser_session_storage_key_bytes(
 {
     return browser_session_storage_key_scoped(
         session, url, local, 0, index, key, key_length);
-}
-
-bool browser_session_storage_key(
-    const BrowserSession *session, const char *url, bool local,
-    size_t index, const char **key)
-{
-    return browser_session_storage_key_bytes(session, url, local, index, key, NULL);
 }
 
 bool browser_session_storage_set_scoped(

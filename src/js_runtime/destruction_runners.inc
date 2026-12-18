@@ -108,13 +108,6 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         runtime->bridge.fetch_scheduler_domain);
     runtime->bridge.fetch_scheduler_domain = NULL;
     js_rt_runtime_module_metadata_clear(runtime);
-#if defined(CONFIG_EXECUTION_PROFILE)
-    if (runtime->runtime != NULL &&
-        tilefinch_dump_js_profile() &&
-        !runtime->result.interrupted) {
-        JS_DumpExecutionProfile(runtime->runtime);
-    }
-#endif
     if (runtime->runtime != NULL &&
         tilefinch_dump_js_memory()) {
         /* Validation-only per-realm census.  The ordinary interactive report

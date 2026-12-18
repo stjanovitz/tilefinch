@@ -128,7 +128,6 @@ explicit gates rather than part of every edit.
 | `psp` | `build-preset-psp` | MinSizeRel | the shipping PSP cross-build |
 | `psp-http1` | `build-preset-psp-http1` | as `psp` | current stack with HTTP/1.1 only, for comparison |
 | `psp-hardened` | `build-preset-psp-hardening` | as `psp` | compiler-hardening candidate |
-| `psp-legacy-transport` | `build-preset-psp-legacy-transport` | as `psp` | non-release SDK-transport escape hatch |
 | `psp-replay` | `build-preset-psp-replay` | as `psp` | hermetic replay: a curl stub replaces the network stack |
 
 | Other tree | Made by | Purpose |
@@ -349,7 +348,7 @@ only it enforces). Build named targets only:
 ```sh
 PSPDEV=/path/to/pspdev cmake --preset psp
 cmake --build build-preset-psp \
-  --target tilefinch_core psp-browser-fixture psp-browser-script
+  --target tilefinch_core psp-browser-script
 ```
 
 PSP builds use selective link-time optimization by default. QuickJS keeps
@@ -408,8 +407,8 @@ before configuring a fresh PSP tree:
 ./scripts/fetch-psp-transport-deps.sh
 ```
 
-[PSP transport](engineering/PSP_TRANSPORT.md) covers provenance, the
-`psp-http1` comparison build, and the `psp-legacy-transport` escape hatch.
+[PSP transport](engineering/PSP_TRANSPORT.md) covers provenance and the
+`psp-http1` comparison build.
 
 ### PSP validation tree
 
@@ -635,7 +634,7 @@ preset until their device cost is qualified:
 ```sh
 cmake --preset psp-hardened
 cmake --build build-preset-psp-hardening \
-  --target tilefinch_core psp-browser-fixture psp-browser-script
+  --target tilefinch_core psp-browser-script
 ```
 
 Its build enforces the same `.text` and hot-function ratchets as `psp`.
@@ -741,23 +740,16 @@ carried changes and the update procedure. It is the only engine the build
 supports. Use a separate raw CMake tree for an unpatched upstream
 comparison.
 
-The portable configuration enables one source-neutral interpreter shortcut:
-a two-instruction function that only returns one captured value returns it
-without constructing an unobservable frame. For an exact upstream dispatch
-control, configure a fresh tree with
-`-DPSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH=OFF`; that control is built
-from a binary-directory copy of the engine with the layer reversed and checked
-against a pinned fingerprint, and the vendored tree is never modified.
-
 The JavaScript bootstrap is generated from `src/bootstrap/*.js`; after
 editing it, regenerate as described in
 [the bootstrap README](../src/bootstrap/README.md#regenerating).
 
 ### Property-fault diagnostic
 
-An opt-in, lab-only property-read diagnostic is applied, like the other lab
-variants, to a binary-directory copy of the engine; ordinary builds compile
-it out. The tree below is not a preset, so it needs the explicit allowance:
+An opt-in, lab-only property-read diagnostic is compiled into `quickjs.c`
+only when `-DPSP_BROWSER_JS_PROPERTY_FAULT_TRACE=ON` defines
+`CONFIG_PROPERTY_FAULT_TRACE=1`; ordinary builds compile it out completely.
+The tree below is not a preset, so it needs the explicit allowance:
 
 ```sh
 cmake -S . -B build-property-trace -DCMAKE_BUILD_TYPE=Debug \
@@ -805,20 +797,19 @@ strings, atoms) are the same.
 
 New host frontends use `TilefinchView` through the installed
 `<tilefinch/embed.h>` and link `Tilefinch::Tilefinch`. The source tree's
-`include/tilefinch/` also contains internal headers, including
-`browser_engine.h`. Do not add the source tree to a consumer's include
-path. See [PSP frontend ownership](ARCHITECTURE.md#psp-frontend-ownership)
+`include/tilefinch/` holds only the public SDK headers; internal headers,
+including `browser_engine.h`, are in `internal/include/tilefinch/`. Do not
+add the source tree to a consumer's include path. See [PSP frontend ownership](ARCHITECTURE.md#psp-frontend-ownership)
 for the device-specific contract.
 
 `tilefinch_core` contains engine and subsystem implementations only. The
 entry points `main.c`, `interactive_main.c`, and `failure_recovery_main.c` are
-separate frontend or diagnostic targets; they and the host-portable
-`psp_ui.c` are in the generated portability-source manifest.
+separate frontend or diagnostic targets.
 `TILEFINCH_CORE_SOURCES` in `cmake/TilefinchCore.cmake` is the canonical core
-inventory, so linking and portability auditing cannot diverge. The root
+inventory. The root
 `CMakeLists.txt` sets project-wide policy and includes focused modules for
-dependencies, core sources, product targets, and tests. PSP SDK-only entry
-points are checked by the cross-build, not the host compile audit.
+dependencies, core sources, product targets, and tests. Only the cross-build
+compiles PSP SDK-only entry points.
 
 Large, tightly coupled owners may be split into private `.inc` seams under
 `src/<owner>/`. Each is included exactly once by its same-named `.c` owner, in

@@ -16,9 +16,12 @@ input, audio, storage, lifecycle, offline packaging, and qualification is
 
 Request the smallest backing resolution that preserves the game's look, then
 scale the canvas with CSS. A 320×180 or 240×136 drawing buffer is a useful
-starting point for a full-screen game. Tilefinch proportionally clamps larger
-requests to 480×272 and 131,072 pixels, but authoring at the intended size
-avoids hidden scaling assumptions and reduces fill work.
+starting point for a full-screen game. On the PSP, Tilefinch proportionally
+clamps larger requests to 480×272 and 131,072 pixels. In
+[libtilefinch](LIBTILEFINCH.md) the ceiling follows the view's Canvas 2D
+limits (`canvas_width`, `canvas_height` and `canvas_surface_bytes` in
+`TilefinchViewInfo`) and is never below the PSP's. Authoring at the intended
+size avoids hidden scaling assumptions and reduces fill work.
 
 ```html
 <canvas id="game" width="320" height="180"></canvas>

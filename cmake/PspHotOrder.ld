@@ -257,7 +257,6 @@
   *libtilefinch_core.a:style_has_invalidation.c.obj(.text.has_text_pseudo .text.has_text_pseudo.*)  /* has_text_pseudo 0.0778% */
   *libtilefinch_core.a:document.c.obj(.text.gather_stats .text.gather_stats.*)  /* gather_stats 0.1191% */
   *libtilefinch_core.a:layout_flex.c.obj(.text.flex_source_next .text.flex_source_next.*)  /* flex_source_next 0.0765% */
-  *libtilefinch_core.a:layout_validation_diff.c.obj(.text.diff_covered .text.diff_covered.*)  /* diff_covered 0.0763% */
   *libtilefinch_core.a:style_sheet.c.obj(.text.selector_list_to_rules .text.selector_list_to_rules.*)  /* selector_list_to_rules 0.3550% */
   *libtilefinch_core.a:style_properties.c.obj(.text.find_declaration_end .text.find_declaration_end.*)  /* find_declaration_end 0.2778% */
   *libtilefinch_core.a:style_properties.c.obj(.text.declaration_value_length .text.declaration_value_length.*)  /* declaration_value_length 0.0651% */
@@ -268,7 +267,6 @@
   *libtilefinch_core.a:navigation.c.obj(.text.navigation_retire_subtree .text.navigation_retire_subtree.*)  /* navigation_retire_subtree 0.0688% */
   *libtilefinch_core.a:content_blocker.c.obj(.text.content_blocker_would_block .text.content_blocker_would_block.*)  /* content_blocker_would_block 0.0688% */
   *libtilefinch_core.a:render.c.obj(.text.shadow_pixel_alpha .text.shadow_pixel_alpha.*)  /* shadow_pixel_alpha 0.0686% */
-  *libtilefinch_core.a:layout_validation_diff.c.obj(.text.diff_command_shape_mode .text.diff_command_shape_mode.*)  /* diff_command_shape_mode 0.0673% */
   *libtilefinch_core.a:image_retarget.c.obj(.text.retarget_restore_parsed .text.retarget_restore_parsed.*)  /* retarget_restore_parsed 0.0669% */
   *libtilefinch_core.a:browser_engine.c.obj(.text.browser_engine_prepare_native_home_font .text.browser_engine_prepare_native_home_font.*)  /* browser_engine_prepare_native_home_font 0.0650% */
   *libtilefinch_core.a:js_runtime.c.obj(.text.js_runtime_lazy_bootstrap_property .text.js_runtime_lazy_bootstrap_property.*)  /* js_runtime_lazy_bootstrap_property 0.0646% */

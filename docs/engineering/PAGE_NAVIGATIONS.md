@@ -8,7 +8,7 @@ mechanism. The request policy every such navigation passes is in the
 
 ## Frontend navigation
 
-The shared [view controller](../../include/tilefinch/browser_turn.h) records the
+The shared [view controller](../../internal/include/tilefinch/browser_turn.h) records the
 originating document and request kind on the engine, not in a second browser
 session. URL, form and history starts have matching cancellation and terminal
 outcomes whether the host runs a whole turn or the PSP runs its phases around
@@ -24,14 +24,14 @@ not follow a new navigation. An accepted player has a different lifetime:
 feedback must still refer to its document and node, even when an attempted
 navigation failed. UI and actual file and media operations remain with the host.
 
-The PSP app uses [browser services](../../include/tilefinch/browser_services.h)
+The PSP app uses [browser services](../../internal/include/tilefinch/browser_services.h)
 to change site permissions, manage persistence, and enter or leave the captive
 portal. It reads a small policy snapshot for chrome; the more expensive storage
 usage query runs only for panels that display it. The app does not keep a
 mutable session pointer. The media and offline services borrow the engine's
 session internally and must finish their work before engine teardown.
 
-The [omnibox](../../include/tilefinch/omnibox.h) resolves addresses and searches.
+The [omnibox](../../internal/include/tilefinch/omnibox.h) resolves addresses and searches.
 The PSP supplies the profile's provider and any explicit quick-search target.
 The desktop bar uses the web-only policy; command-line addresses never search.
 The embedding API accepts absolute web URLs, not user-entered search text.
@@ -54,7 +54,7 @@ switch.
 
 ### Tab transactions
 
-The [shared tab flow](../../include/tilefinch/browser_tab_flow.h) selects
+The [shared tab flow](../../internal/include/tilefinch/browser_tab_flow.h) selects
 the target provisionally. Until settlement the document still belongs to
 the departing tab. The SDK reports that tab as active, the device keeps
 its thumbnail, and neither writes a session checkpoint. A failed switch
@@ -73,7 +73,7 @@ not the hidden page. An active temporary sign-in tab is never checkpointed.
 
 For a local Back or Forward target, classify a copied URL from
 `browser_engine_history_peek`. Pass it to `browser_engine_open_history_html`
-for a supplied document or `browser_engine_open_local_history` for a synchronous
+for a supplied document or `browser_engine_open_local_by` for a synchronous
 native opener. The engine checks that the destination still matches, captures
 the departing view, protects drafts and reverses the cursor step if opening
 fails. The opener must not push another entry or publish on failure. Native

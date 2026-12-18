@@ -13,7 +13,8 @@ set(WAMR_BUILD_LIBC_WASI 0)
 set(WAMR_BUILD_LIBC_EMCC 0)
 set(WAMR_BUILD_LIB_PTHREAD 0)
 set(WAMR_BUILD_THREAD_MGR 0)
-set(WAMR_BUILD_MULTI_MODULE 1)
+set(WAMR_BUILD_MULTI_MODULE 0)
+set(WAMR_BUILD_SHRUNK_MEMORY 0)
 set(WAMR_BUILD_SHARED_MEMORY 0)
 set(WAMR_BUILD_REF_TYPES 0)
 set(WAMR_BUILD_GC 0)
@@ -32,7 +33,7 @@ add_prx_module(tilefinch-wasm-component
     "${CMAKE_CURRENT_SOURCE_DIR}/../../src/wasm/wasm_introspection.c"
     ${WAMR_RUNTIME_LIB_SOURCE})
 target_include_directories(tilefinch-wasm-component PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include" "${CMAKE_CURRENT_SOURCE_DIR}/../../internal/include"
     "${WAMR_ROOT_DIR}/core/iwasm/include"
     "${WAMR_ROOT_DIR}/core/iwasm/interpreter"
     "${WAMR_ROOT_DIR}/core/shared/platform/include"

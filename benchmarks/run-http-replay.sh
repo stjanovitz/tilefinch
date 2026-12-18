@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-current}
+build_dir=${1:-build-preset-release}
 output_dir=${2:-http-replay-results}
 interactive="$build_dir/psp-browser-interactive-lab"
 trace="$output_dir/trace"

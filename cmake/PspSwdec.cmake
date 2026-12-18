@@ -41,7 +41,7 @@ set(_swdec_source "${CMAKE_CURRENT_SOURCE_DIR}/src/swdec")
 find_program(TILEFINCH_SWDEC_MAKE_EXECUTABLE make REQUIRED)
 file(MAKE_DIRECTORY "${_swdec_build}" "${_swdec_meload_build}")
 file(STRINGS
-    "${CMAKE_CURRENT_SOURCE_DIR}/include/tilefinch/swdec_component.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include/tilefinch/swdec_component.h"
     _swdec_abi_line
     REGEX "^#define TILEFINCH_SWDEC_COMPONENT_ABI_VERSION [0-9]+u$")
 if(NOT _swdec_abi_line)
@@ -201,7 +201,7 @@ endif()
 add_executable(psp-swdec-loader-probe
     "${CMAKE_CURRENT_SOURCE_DIR}/src/psp_swdec_loader_probe.c")
 target_include_directories(psp-swdec-loader-probe PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 target_link_libraries(psp-swdec-loader-probe PRIVATE
     pspdebug pspdisplay pspge)
 set_target_properties(psp-swdec-loader-probe PROPERTIES

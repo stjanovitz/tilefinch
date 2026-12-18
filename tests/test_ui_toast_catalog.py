@@ -374,7 +374,7 @@ def shipped_toasts():
                     if path not in validation_only]
     sources += sorted(ROOT.glob("src/psp_app/*.h"))
     # PSP_TABS_*_UNREAD_NOTICE, which psp_tabs_unread_notice returns.
-    sources.append(ROOT / "include/tilefinch/psp_tabs.h")
+    sources.append(ROOT / "internal/include/tilefinch/psp_tabs.h")
     for path in sources:
         source = without_comments(path.read_text(encoding="utf-8"))
         for match in DEFINE.finditer(source):
@@ -460,7 +460,8 @@ def referenced_keys(catalog):
     """Catalog keys a C string or a {{key}} page template mentions."""
     corpus = []
     for pattern in ("src/**/*.c", "src/**/*.h", "src/**/*.inc",
-                    "src/bootstrap/*.js", "include/**/*.h", "embed/*.inc"):
+                    "src/bootstrap/*.js", "include/**/*.h",
+                    "internal/include/**/*.h", "embed/*.inc"):
         for path in ROOT.glob(pattern):
             if "generated" not in path.parts \
                     or path.name == "ui_languages.inc":

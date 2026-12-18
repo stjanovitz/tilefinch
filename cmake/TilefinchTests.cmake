@@ -504,17 +504,6 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;psp;tooling"
             PROCESSORS 4
             TIMEOUT 60)
-        # The QuickJS variant case runs nine real CMake configures that copy
-        # and patch the vendored engine (about 22 s alone, over 60 s at load
-        # 30), so it is its own test and overlaps the scans.
-        add_test(NAME tilefinch-psp-sdk-quickjs-variant-tests
-            COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psp_sdk_contracts.py
-                ${CMAKE_CURRENT_SOURCE_DIR} QuickJsVariantPreparationTests)
-        set_tests_properties(tilefinch-psp-sdk-quickjs-variant-tests PROPERTIES
-            LABELS "tilefinch;unit;psp;architecture"
-            PROCESSORS 4
-            TIMEOUT 180)
         add_test(NAME tilefinch-psp-game-stage-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_psp_game.py)
@@ -648,7 +637,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         tests/test_xmb_redirect_policy.c
         src/xmb_redirect_policy.c)
     target_include_directories(tilefinch-xmb-redirect-policy-tests PRIVATE
-        include)
+        include internal/include)
     add_test(NAME tilefinch-xmb-redirect-policy-tests
         COMMAND tilefinch-xmb-redirect-policy-tests)
     set_tests_properties(tilefinch-xmb-redirect-policy-tests PROPERTIES
@@ -1542,7 +1531,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-screenshot-png-tests
         tests/test_screenshot_png.c src/screenshot_png.c)
-    target_include_directories(tilefinch-screenshot-png-tests PRIVATE include)
+    target_include_directories(tilefinch-screenshot-png-tests PRIVATE include internal/include)
     add_test(NAME tilefinch-screenshot-png-tests
         COMMAND tilefinch-screenshot-png-tests)
     set_tests_properties(tilefinch-screenshot-png-tests PROPERTIES
@@ -1551,7 +1540,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-danzeff-input-tests
         tests/test_danzeff_input.c src/danzeff_input.c)
-    target_include_directories(tilefinch-danzeff-input-tests PRIVATE include)
+    target_include_directories(tilefinch-danzeff-input-tests PRIVATE include internal/include)
     add_test(NAME tilefinch-danzeff-input-tests
         COMMAND tilefinch-danzeff-input-tests)
     set_tests_properties(tilefinch-danzeff-input-tests PROPERTIES
@@ -1604,7 +1593,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-validation-phase-tests
         tests/test_validation_phase.c)
     target_include_directories(tilefinch-validation-phase-tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
     add_test(NAME tilefinch-validation-phase-tests COMMAND tilefinch-validation-phase-tests)
     set_tests_properties(tilefinch-validation-phase-tests PROPERTIES
         LABELS "tilefinch;unit;performance" TIMEOUT 30)
@@ -1736,7 +1725,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         target_include_directories(tilefinch-bootstrap-${copy}-copy-tests
             PRIVATE $<TARGET_PROPERTY:tilefinch_core,INCLUDE_DIRECTORIES>)
         target_link_libraries(tilefinch-bootstrap-${copy}-copy-tests
-            PRIVATE qjs lexbor_static)
+            PRIVATE qjs lexbor_static tilefinch_brotli_decode)
         foreach(feature IN LISTS tilefinch_bootstrap_features)
             if(${feature})
                 target_compile_definitions(tilefinch-bootstrap-${copy}-copy-tests
@@ -1835,7 +1824,6 @@ if(PSP_BROWSER_BUILD_TESTS)
         TIMEOUT 30)
 
     tilefinch_add_test_binary(tilefinch-psp-tabs-tests tests/test_psp_tabs.c)
-    target_link_libraries(tilefinch-psp-tabs-tests PRIVATE tilefinch_device_view)
     target_link_libraries(tilefinch-psp-tabs-tests PRIVATE tilefinch_psp_app_support)
     add_test(NAME tilefinch-psp-tabs-tests COMMAND tilefinch-psp-tabs-tests)
     set_tests_properties(tilefinch-psp-tabs-tests PROPERTIES
@@ -1850,7 +1838,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-psp-profile-store-tests
         tests/test_psp_profile_store.c)
     target_link_libraries(tilefinch-psp-profile-store-tests
-        PRIVATE tilefinch_psp_app_support tilefinch_device_view)
+        PRIVATE tilefinch_psp_app_support)
     add_test(NAME tilefinch-psp-profile-store-tests
         COMMAND tilefinch-psp-profile-store-tests)
     set_tests_properties(tilefinch-psp-profile-store-tests PROPERTIES
@@ -1890,7 +1878,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         src/psp_update_route.c
         src/install_paths.c)
     target_include_directories(tilefinch-psp-update-route-tests
-        PRIVATE include)
+        PRIVATE include internal/include)
     add_test(NAME tilefinch-psp-update-route-tests
         COMMAND tilefinch-psp-update-route-tests)
     set_tests_properties(tilefinch-psp-update-route-tests PROPERTIES
@@ -1913,7 +1901,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         src/psp_ui_theme.c
         src/psp_ui_menu.c
         src/psp_power_policy.c)
-    target_include_directories(tilefinch_psp_power_test_ui PUBLIC include)
+    target_include_directories(tilefinch_psp_power_test_ui PUBLIC include internal/include)
     target_link_libraries(
         tilefinch_psp_power_test_ui PUBLIC tilefinch_core)
     target_compile_definitions(tilefinch_psp_power_test_ui PRIVATE
@@ -1971,7 +1959,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     # Exercise the real panel's channel order with the same fake scanout.
     tilefinch_add_test_binary(tilefinch-psp-display-native-color-tests
         tests/test_psp_display.c src/psp_display.c)
-    target_include_directories(tilefinch-psp-display-native-color-tests PRIVATE include)
+    target_include_directories(tilefinch-psp-display-native-color-tests PRIVATE include internal/include)
     target_compile_definitions(tilefinch-psp-display-native-color-tests PRIVATE
         TILEFINCH_TEST_PSP_PIXEL_ORDER=1)
     add_test(NAME tilefinch-psp-display-native-color-tests
@@ -2568,7 +2556,8 @@ if(PSP_BROWSER_BUILD_TESTS)
         tests/test_fetch_background_ownership.c)
     target_include_directories(tilefinch-fetch-background-ownership-tests
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/include)
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/internal/include)
     target_link_libraries(tilefinch-fetch-background-ownership-tests
         PRIVATE tilefinch_core)
     add_test(NAME tilefinch-fetch-background-ownership-tests
@@ -2654,7 +2643,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         add_dependencies(tilefinch-web-crypto-mbedtls-tests
             tilefinch_host_ws_mbedtls)
         target_include_directories(tilefinch-web-crypto-mbedtls-tests PRIVATE
-            include "${_ws_curl_prefix}/include")
+            include internal/include "${_ws_curl_prefix}/include")
         target_compile_definitions(tilefinch-web-crypto-mbedtls-tests PRIVATE
             TILEFINCH_WEB_CRYPTO_MBEDTLS=1 TILEFINCH_WEB_CRYPTO_VECTORS_ONLY=1
             "MBEDTLS_USER_CONFIG_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/mbedtls_safety_config.h\"")
@@ -2740,7 +2729,8 @@ if(PSP_BROWSER_BUILD_TESTS)
             PRIVATE "${_ws_curl_prefix}/include")
         target_include_directories(tilefinch-websocket-loopback-tests PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
-            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/internal/include)
         target_compile_definitions(tilefinch-websocket-loopback-tests
             PRIVATE CURL_STATICLIB _GNU_SOURCE)
         target_link_libraries(tilefinch-websocket-loopback-tests PRIVATE
@@ -3004,7 +2994,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         src/psp_entropy_pool.c
         src/sha256.c)
     target_include_directories(tilefinch-psp-entropy-pool-tests
-        PRIVATE include)
+        PRIVATE include internal/include)
     add_test(NAME tilefinch-psp-entropy-pool-tests
         COMMAND tilefinch-psp-entropy-pool-tests)
     set_tests_properties(tilefinch-psp-entropy-pool-tests PROPERTIES
@@ -3049,13 +3039,13 @@ if(PSP_BROWSER_BUILD_TESTS)
             src/psp_entropy_pool.c
             src/sha256.c)
         target_include_directories(tilefinch-psp-entropy-capture-driver
-            BEFORE PRIVATE "${_tilefinch_entropy_stubs}" src include)
+            BEFORE PRIVATE "${_tilefinch_entropy_stubs}" src include internal/include)
         target_compile_definitions(tilefinch-psp-entropy-capture-driver
             PRIVATE TILEFINCH_PSP_ENTROPY_CAPTURE=1)
         add_library(tilefinch-psp-entropy-shipping-probe OBJECT
             src/psp_entropy.c)
         target_include_directories(tilefinch-psp-entropy-shipping-probe
-            BEFORE PRIVATE "${_tilefinch_entropy_stubs}" src include)
+            BEFORE PRIVATE "${_tilefinch_entropy_stubs}" src include internal/include)
         add_test(NAME tilefinch-entropy-capture-report-tests
             COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_entropy_capture_report.py"
@@ -3121,7 +3111,7 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-psp-clock-worker-lifecycle-tests
         tests/test_psp_clock_worker_lifecycle.c)
-    target_include_directories(tilefinch-psp-clock-worker-lifecycle-tests PRIVATE include)
+    target_include_directories(tilefinch-psp-clock-worker-lifecycle-tests PRIVATE include internal/include)
     add_test(NAME tilefinch-psp-clock-worker-lifecycle-tests
         COMMAND tilefinch-psp-clock-worker-lifecycle-tests)
     set_tests_properties(tilefinch-psp-clock-worker-lifecycle-tests PROPERTIES
@@ -3183,11 +3173,6 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quickjs_pgo_size_check.py)
         set_tests_properties(tilefinch-quickjs-pgo-size-check-tests PROPERTIES
             LABELS "tilefinch;unit;javascript;tooling;release" TIMEOUT 20)
-        add_test(NAME tilefinch-quickjs-variant-control-tests
-            COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quickjs_variant_control.py)
-        set_tests_properties(tilefinch-quickjs-variant-control-tests PROPERTIES
-            LABELS "tilefinch;unit;javascript;tooling" TIMEOUT 10)
         add_test(NAME tilefinch-execution-census-report-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_execution_census_report.py)
@@ -3861,7 +3846,6 @@ if(PSP_BROWSER_BUILD_TESTS)
         tilefinch-psp-game-stage-tests 21
         tilefinch-treadline-feature-budget-tests 168
         tilefinch-treadline-tiny-query-tests 19
-        tilefinch-psp-sdk-quickjs-variant-tests 229
         tilefinch-quickjs-oom-tests 66
         tilefinch-diagnostic-qr-tests 12
         tilefinch-treadline-partial-route-tests 33

@@ -129,7 +129,7 @@ suits CJK, whose glyphs fill the em, but not an alphabet. A metric pack instead
 renders every glyph at one scale on a shared baseline, and declares that baseline
 and each glyph's column box in fields that releases without metric packs
 ignore, so one pack file serves every release
-(`include/tilefinch/glyph_component.h`). Its text is measured from the column
+(`internal/include/tilefinch/glyph_component.h`). Its text is measured from the column
 boxes, so letters keep their own widths without reading the pack during layout.
 A combining mark in such a pack has no advance and its box ends at the pen, so it
 draws back over the letter before it, which is the letter it follows in a

@@ -13,6 +13,7 @@ TARGET := swdecbench
 OBJS := main.o swdec.o swdec_arena.o swdec_csc.o swdec_recon_diag.o swdec_chroma_replay.o
 VPATH := $(SWDEC_SOURCE_DIR) $(TILEFINCH_SOURCE_DIR)/tools/swdec-bench
 INCDIR := $(SWDEC_SOURCE_DIR) $(TILEFINCH_SOURCE_DIR)/include \
+          $(TILEFINCH_SOURCE_DIR)/internal/include \
           $(TILEFINCH_SOURCE_DIR)/src $(FFMPEG_SOURCE_DIR)
 LIBDIR := $(FFMPEG_LIBRARY_DIR)
 CFLAGS := -O2 -G0 -Wall -std=gnu11 -DPSP -DHAVE_AV_CONFIG_H \

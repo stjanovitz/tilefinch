@@ -81,7 +81,6 @@ void psp_boot_config_defaults(PspBootConfig *config)
 static long boot_config_js_heap_detail;
 static long boot_config_preconnect = 1;
 static long boot_config_keyboard_warmup = 1;
-static long boot_config_rule_tree_groups = 1;
 static long boot_config_slice_parser_progress = 1;
 
 bool psp_boot_config_validation_js_heap_detail(void)
@@ -97,11 +96,6 @@ bool psp_boot_config_validation_preconnect_disabled(void)
 bool psp_boot_config_validation_keyboard_warmup_disabled(void)
 {
     return boot_config_keyboard_warmup == 0;
-}
-
-bool psp_boot_config_validation_rule_tree_groups_disabled(void)
-{
-    return boot_config_rule_tree_groups == 0;
 }
 
 bool psp_boot_config_validation_slice_parser_progress_disabled(void)
@@ -129,7 +123,6 @@ bool psp_boot_config_automated(const PspBootConfig *config)
         || config->validation_script_split != 2
         || config->validation_execution_census != 0
         || config->validation_gc_pacing != 1
-        || config->validation_linked_collections != 0
         || config->trace_ignore_request_body != 0
         || config->trace_volatile_uuids != 0
         || config->trace_replay_pump_us != 0
@@ -185,7 +178,6 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     config->validation_script_split = 2;
     config->validation_execution_census = 0;
     config->validation_gc_pacing = 1;
-    config->validation_linked_collections = 0;
     config->trace_ignore_request_body = 0;
     config->trace_volatile_uuids = 0;
     config->trace_replay_pump_us = 0;
@@ -220,7 +212,6 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     boot_config_js_heap_detail = 0;
     boot_config_preconnect = 1;
     boot_config_keyboard_warmup = 1;
-    boot_config_rule_tree_groups = 1;
     boot_config_slice_parser_progress = 1;
     tilefinch_frame_lite_reset();
 #endif
@@ -278,7 +269,6 @@ static BootConfigLoad psp_boot_config_load_one(
     long loaded_js_heap_detail = boot_config_js_heap_detail;
     long loaded_preconnect = boot_config_preconnect;
     long loaded_keyboard_warmup = boot_config_keyboard_warmup;
-    long loaded_rule_tree_groups = boot_config_rule_tree_groups;
     long loaded_slice_parser_progress = boot_config_slice_parser_progress;
     /* Frame-realm prototype switches (frame_lite_* keys, frame_lite.h):
        applied as they parse and restored if the file is not accepted. */
@@ -420,14 +410,6 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded.validation_script_split = atol(value);
         } else if (strcmp(line, "validation_gc_pacing") == 0) {
             loaded.validation_gc_pacing = atol(value);
-        } else if (strcmp(line, "validation_linked_collections") == 0) {
-            if (value[0] < '0' || value[0] > '3' || value[1] != '\0') {
-                if (warning != NULL)
-                    warning(warning_context, path, line_number, line);
-                complete = false;
-                break;
-            }
-            loaded.validation_linked_collections = value[0] - '0';
         } else if (strcmp(line, "validation_execution_census") == 0) {
             loaded.validation_execution_census = atol(value);
         } else if (strcmp(line, "validation_cancel_after_ms") == 0) {
@@ -500,8 +482,6 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded_preconnect = atol(value);
         } else if (strcmp(line, "validation_keyboard_warmup") == 0) {
             loaded_keyboard_warmup = atol(value);
-        } else if (strcmp(line, "validation_rule_tree_groups") == 0) {
-            loaded_rule_tree_groups = atol(value);
         } else if (strcmp(line, "validation_slice_parser_progress") == 0) {
             loaded_slice_parser_progress = atol(value);
         } else if (strncmp(line, "frame_lite_", 11) == 0
@@ -527,7 +507,6 @@ static BootConfigLoad psp_boot_config_load_one(
     boot_config_js_heap_detail = loaded_js_heap_detail;
     boot_config_preconnect = loaded_preconnect;
     boot_config_keyboard_warmup = loaded_keyboard_warmup;
-    boot_config_rule_tree_groups = loaded_rule_tree_groups;
     boot_config_slice_parser_progress = loaded_slice_parser_progress;
 #endif
     if (may_need_file_kb_migration != NULL) {
@@ -999,9 +978,6 @@ bool psp_boot_config_validate(
     REQUIRE_CONFIG(
         config->validation_gc_pacing == 0 || config->validation_gc_pacing == 1,
         "validation_gc_pacing");
-    REQUIRE_CONFIG(config->validation_linked_collections >= 0
-               && config->validation_linked_collections <= 3,
-               "validation_linked_collections");
     REQUIRE_CONFIG(config->validation_execution_census >= 0
                && config->validation_execution_census <= 2,
                "validation_execution_census");

@@ -1764,7 +1764,7 @@ static ComputedStyle reader_image_ancestor_style(
     const ReaderExtractBuffer *output, lxb_dom_node_t *node,
     const ComputedStyle *parent)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->reader_image_style_resolutions++;
 #endif
     return style_for_node(output->source_stylesheet, node, parent);

@@ -168,6 +168,13 @@ static void *google_search_begin(
         ? "<p id=compat-refused role=status><b>Google didn't accept this"
           " search.</b> Tilefinch is using its compatibility page again.</p>"
         : "";
+#ifdef TILEFINCH_LIBRARY
+    static const char google_warning[] =
+        "Slower: Google runs a browser check first, and Google may still refuse.";
+#else
+    static const char google_warning[] =
+        "Slower: Google runs a browser check first (several seconds on the PSP), and Google may still refuse.";
+#endif
     int length = snprintf(
         html, capacity,
         "<!doctype html><html><head><meta charset=utf-8>"
@@ -195,12 +202,10 @@ static void *google_search_begin(
         "<input type=hidden name=tilefinch_raw value=1>"
         "<button id=compat-google type=submit"
         " aria-describedby=compat-google-warning>Try Google anyway</button>"
-        "<small id=compat-google-warning>Slower: Google runs a browser check"
-        " first (several seconds on the PSP), and Google may still refuse."
-        "</small></form>"
+        "<small id=compat-google-warning>%s</small></form>"
         "<small>Nothing is sent until you choose. A Google choice lasts until"
         " Tilefinch restarts.</small></main></body></html>",
-        refusal, display, display);
+        refusal, display, display, google_warning);
     if (length < 0 || (size_t) length >= capacity) {
         budget_free(budget, html);
         snprintf(load->error, sizeof(load->error), "%s",
@@ -592,7 +597,8 @@ bool site_adapter_reader_css(
         "[data-tilefinch-reader-root]>header{display:block!important;"
         "margin:0 0 12px!important;padding:0 0 7px!important;"
         "font-size:.78rem!important;color:#665f57!important;"
-        "background:transparent!important;border-bottom:1px solid #b8aa98!important}"
+        "background:transparent!important;border-bottom:1px solid #b8aa98!important}";
+    const char *content_headings_shape =
         "[data-tilefinch-reader-root] :is(h1,h2,h3,h4,h5,h6){"
         "display:block!important;clear:both!important;width:auto!important;"
         "height:auto!important;margin:.65em 0 .35em!important;padding:0!important;"
@@ -674,6 +680,7 @@ bool site_adapter_reader_css(
         "padding:4px 10px!important;color:#fff!important;"
         "background:#164f9e!important;border:1px solid #103b75!important}";
     if (!reader_append(css, capacity, &used, content_shape)
+        || !reader_append(css, capacity, &used, content_headings_shape)
         || !reader_append(css, capacity, &used, content_detail_shape)) {
         return false;
     }

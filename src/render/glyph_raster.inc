@@ -521,7 +521,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
     int64_t cull_right_x = (int64_t) target->right + 2 * pixel_height + 4;
     bool ink_rows = rotation == 0 && !synthetic_italic
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     ink_rows = ink_rows && !tilefinch_test_faults()->raster_span_reference;
 #endif
     GlyphInk ink;

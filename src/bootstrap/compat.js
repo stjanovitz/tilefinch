@@ -5352,26 +5352,28 @@
        run (Interface snapshot in docs/engineering/JS_RUNTIME.md). */
     const ensureMultiplayer =
       globalThis.__tilefinchEnsureMultiplayerBootstrap;
-    let createChannel = null;
-    const openChannel = (mode, code, options) => {
-      if (!createChannel)
-        ensureMultiplayer(() => {
-          createChannel = __tilefinchRealmGlobal.__tilefinchCreateMultiplayer;
-          delete __tilefinchRealmGlobal.__tilefinchCreateMultiplayer;
-        });
-      return createChannel(mode, code, options);
-    };
-    Object.defineProperty(navigator, "tilefinchMultiplayer", {
-      configurable: false,
-      enumerable: false,
-      value: Object.freeze({
-        host(options) { return openChannel("host", "", options); },
-        join(code, options) { return openChannel("join", code, options); },
-        discover(options) { return openChannel("discover", "", options); },
-        supported: true,
-        maxMessageSize: 512,
-      }),
-    });
+    if (typeof ensureMultiplayer === "function") {
+      let createChannel = null;
+      const openChannel = (mode, code, options) => {
+        if (!createChannel)
+          ensureMultiplayer(() => {
+            createChannel = __tilefinchRealmGlobal.__tilefinchCreateMultiplayer;
+            delete __tilefinchRealmGlobal.__tilefinchCreateMultiplayer;
+          });
+        return createChannel(mode, code, options);
+      };
+      Object.defineProperty(navigator, "tilefinchMultiplayer", {
+        configurable: false,
+        enumerable: false,
+        value: Object.freeze({
+          host(options) { return openChannel("host", "", options); },
+          join(code, options) { return openChannel("join", code, options); },
+          discover(options) { return openChannel("discover", "", options); },
+          supported: true,
+          maxMessageSize: 512,
+        }),
+      });
+    }
   }
   let xhrEventTargetState, xhrPublicState, xhrPrivateState;
   /* The optional native recorder retains numeric metadata only. */
@@ -6385,6 +6387,12 @@ storage-access window-management ";
       if (!state) throw new TypeError("Illegal invocation");
       return state;
     };
+  const connectionProfile = __tilefinchRealmGlobal.__tilefinchPlatformProfile || null;
+  const connectionType = connectionProfile ? String(connectionProfile.connectionType) : "wifi";
+  const connectionDownlinkMax = connectionProfile ? Number(connectionProfile.downlinkMax) : 11;
+  const connectionEffectiveType = connectionProfile ? String(connectionProfile.effectiveType) : "3g";
+  const connectionRtt = connectionProfile ? Number(connectionProfile.rtt) : 300;
+  const connectionDownlink = connectionProfile ? Number(connectionProfile.downlink) : 1.5;
   class NetworkInformation extends EventTarget {
     constructor() {
       if (arguments[0] !== platformStatusToken)
@@ -6397,14 +6405,13 @@ storage-access window-management ";
       networkInformationState(this).onchange =
         typeof value === "function" ? value : null;
     }
-    /* The PSP's only network interface is 802.11b Wi-Fi. Report the
-       standardized connection kind and the radio's first-hop ceiling rather
-       than leaving two members missing from an interface we already expose. */
-    get type() { networkInformationState(this); return "wifi"; }
-    get downlinkMax() { networkInformationState(this); return 11; }
-    get effectiveType() { networkInformationState(this); return "3g"; }
-    get rtt() { networkInformationState(this); return 300; }
-    get downlink() { networkInformationState(this); return 1.5; }
+    /* On PSP, the only network interface is 802.11b Wi-Fi; standalone library
+       builds override these values via __tilefinchPlatformProfile. */
+    get type() { networkInformationState(this); return connectionType; }
+    get downlinkMax() { networkInformationState(this); return connectionDownlinkMax; }
+    get effectiveType() { networkInformationState(this); return connectionEffectiveType; }
+    get rtt() { networkInformationState(this); return connectionRtt; }
+    get downlink() { networkInformationState(this); return connectionDownlink; }
     get saveData() { networkInformationState(this); return false; }
   }
   class BatteryManager extends EventTarget {

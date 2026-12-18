@@ -1981,16 +1981,6 @@ bool stylesheet_children_change_has_entries(const Stylesheet *sheet,
     uint32_t merge = *serial;
     bool reached = stylesheet_tree_change_has_entries(sheet, NULL, parent,
                                                       entries, serial);
-#ifndef TILEFINCH_NO_TRACE
-    static int disabled = -1;
-    if (disabled < 0)
-        disabled = getenv("TILEFINCH_DISABLE_INNER_HTML_HAS_PROBE") != NULL;
-    if (disabled) {
-        *entries = UINT64_MAX;
-        *serial = 0;
-        reached = true;
-    }
-#endif
     if (merge == 0) return reached;
     if (*serial != merge) {
         *entries = UINT64_MAX;

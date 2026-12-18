@@ -923,22 +923,6 @@ bool browser_tabs_remove(BrowserTabs *tabs, size_t index)
     return true;
 }
 
-bool browser_tabs_reset(
-    BrowserTabs *tabs, size_t index, const char *url, const char *title)
-{
-    if (tabs == NULL || index >= tabs->count) return false;
-    BrowserTabSlot *slot = &tabs->slots[index];
-    if (slot->snapshot == NULL || slot->hibernated) return false;
-    if (!tab_url_valid(url) || title == NULL) return false;
-    budget_free(tabs->budget, slot->snapshot->controls);
-    bool reset = tab_reset(slot->snapshot, url, title);
-    if (reset) {
-        slot->queued = false;
-        tab_slot_title_from_snapshot(slot);
-    }
-    return reset;
-}
-
 bool browser_tabs_update_active_document(
     BrowserTabs *tabs, const char *url, const char *title)
 {

@@ -38,8 +38,8 @@ bool tf_bridge_take(struct AppBridge *, JSValue *function, JSValue args[2]);
 #include <lexbor/dom/interface.h>
 
 #if defined(CONFIG_PROPERTY_FAULT_TRACE)
-/* Lab-only extension supplied by the optional pinned-Bellard diagnostic
-   patch. It is deliberately absent from upstream quickjs.h. */
+/* Lab-only extension defined in third_party/quickjs/quickjs.c under
+   CONFIG_PROPERTY_FAULT_TRACE. It is deliberately absent from quickjs.h. */
 void JS_SetPropertyFaultTraceLimit(JSRuntime *runtime, uint32_t limit);
 #endif
 
@@ -102,6 +102,7 @@ void JS_SetPropertyFaultTraceLimit(JSRuntime *runtime, uint32_t limit);
 
 typedef struct {
     const unsigned char *data;
+    size_t stored_length;
     size_t bytecode_length;
     size_t source_length;
     uint64_t source_hash;
@@ -254,9 +255,6 @@ _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
 typedef struct {
     uint64_t started_ms;
     uint64_t deadline_ms;
-#if defined(CONFIG_EXECUTION_PROFILE)
-    uint64_t next_profile_ms;
-#endif
     size_t polls;
     bool interrupted;
     ScriptResult *result;
@@ -2418,11 +2416,32 @@ bool js_rt_websocket_deliver_event(
 bool js_rt_websockets_deliver(ScriptRuntime *runtime,
                               size_t completion_budget,
                               size_t *author_tasks);
+#ifdef TILEFINCH_LIBRARY
+static inline void js_rt_multiplayer_destroy(DomBridge *bridge)
+{
+    (void) bridge;
+}
+static inline size_t js_rt_multiplayer_abort(DomBridge *bridge)
+{
+    (void) bridge;
+    return 0;
+}
+static inline bool js_rt_multiplayer_deliver(ScriptRuntime *runtime,
+                                             size_t completion_budget,
+                                             size_t *author_tasks)
+{
+    (void) runtime;
+    (void) completion_budget;
+    (void) author_tasks;
+    return true;
+}
+#else
 void js_rt_multiplayer_destroy(DomBridge *bridge);
 size_t js_rt_multiplayer_abort(DomBridge *bridge);
 bool js_rt_multiplayer_deliver(ScriptRuntime *runtime,
                                size_t completion_budget,
                                size_t *author_tasks);
+#endif
 /* Fills ScriptResult's last_network_* fields, which only the host lab,
    tests and the validation input-script harness read; builds without
    tracing or the validation log leave them untouched. */
@@ -2625,6 +2644,38 @@ bool js_rt_bridge_canvas_tainted(const DomBridge *bridge,
 void js_rt_bridge_canvas_taints_retire_subtree(DomBridge *bridge,
                                                const lxb_dom_node_t *root);
 void js_rt_bridge_canvas_taints_free(DomBridge *bridge);
+/* WebGL drawing-buffer ceiling. The PSP GE path and the compact profile
+   stay at 480x272 / 131072 pixels; standalone library views follow their
+   configured Canvas2D limits. One definition for the native bridge and the
+   bootstrap so the two never disagree. */
+#define TILEFINCH_WEBGL_PIXEL_LIMIT 131072u
+static inline void js_webgl_drawing_limits(
+    const DomBridge *bridge, int32_t *max_width, int32_t *max_height,
+    size_t *max_pixels, size_t *max_surface_bytes)
+{
+#ifdef TILEFINCH_LIBRARY
+    int32_t width = bridge != NULL && bridge->canvas_2d.maximum_width > 480
+        ? bridge->canvas_2d.maximum_width : 480;
+    int32_t height = bridge != NULL && bridge->canvas_2d.maximum_height > 272
+        ? bridge->canvas_2d.maximum_height : 272;
+    size_t surface_bytes = bridge != NULL
+        && bridge->canvas_2d.maximum_surface_bytes > CANVAS_2D_DEFAULT_SURFACE_BYTES
+        ? bridge->canvas_2d.maximum_surface_bytes : CANVAS_2D_DEFAULT_SURFACE_BYTES;
+    size_t pixels = (size_t) width * (size_t) height;
+    if (surface_bytes / 4u < pixels) pixels = surface_bytes / 4u;
+    if (pixels < TILEFINCH_WEBGL_PIXEL_LIMIT) pixels = TILEFINCH_WEBGL_PIXEL_LIMIT;
+    *max_width = width;
+    *max_height = height;
+    *max_pixels = pixels;
+    *max_surface_bytes = surface_bytes;
+#else
+    (void) bridge;
+    *max_width = 480;
+    *max_height = 272;
+    *max_pixels = TILEFINCH_WEBGL_PIXEL_LIMIT;
+    *max_surface_bytes = CANVAS_2D_DEFAULT_SURFACE_BYTES;
+#endif
+}
 JSValue js_webgl_render(JSContext *context,
                         JSValueConst this_value,
                         int argc, JSValueConst *argv);

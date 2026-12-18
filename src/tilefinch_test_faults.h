@@ -10,7 +10,8 @@
  * failure would surface; a test sets the field and runs the ordinary path.
  * The struct does not exist in device builds.
  */
-#ifndef __PSP__
+#if !defined(__PSP__) && !defined(TILEFINCH_LIBRARY)
+#define TILEFINCH_TEST_FAULTS 1
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

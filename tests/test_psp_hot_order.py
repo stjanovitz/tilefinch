@@ -114,7 +114,7 @@ class HotOrderFileTests(unittest.TestCase):
         # vendored code compiled into a Tilefinch object (stb, nanosvg).
         called = set()
         call = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-        for directory in ("src", "include", "psp-validation",
+        for directory in ("src", "include", "internal/include", "psp-validation",
                           "third_party/quickjs"):
             for path in (ROOT / directory).rglob("*"):
                 if path.suffix in (".c", ".h", ".inc") and path.is_file():

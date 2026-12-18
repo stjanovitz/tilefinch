@@ -851,7 +851,7 @@ static void svg_raster_shape(void *opaque, int width, int height, float scale)
         }
         if (other->pixels != NULL) target_slot ^= 1u;
     }
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->svg_clip_mask_builds++;
 #endif
     SvgClipMask *target = &context->masks[target_slot];

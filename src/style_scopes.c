@@ -724,7 +724,7 @@ static bool stylesheet_set_tracked_adopted_scopes(Stylesheet *sheet,
         || sheet->scopes.adopted_scope_roots == NULL) {
         table = root_count == 0 ? NULL
             : budget_malloc(sheet->budget, root_count * sizeof(*table));
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         if (root_count != 0 && tilefinch_test_faults()->refuse_next_adopted_scope_table) {
             tilefinch_test_faults()->refuse_next_adopted_scope_table = false;
             budget_free(sheet->budget, table);

@@ -2110,7 +2110,7 @@ static bool mp4_prepare_fragmented_tracks(
                 "%zu+%zu/%zuB (%u samples)",
                 at, track->retained_bytes, table_bytes,
                 demux->limits.maximum_track_table_bytes,
-                plan->samples);
+                (unsigned) plan->samples);
             goto done;
         }
         track->sizes = mp4_array(

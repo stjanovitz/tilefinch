@@ -2856,8 +2856,9 @@ static void swdec_hold_report(void)
                        (unsigned long long) (hold->pts_us / 1000u),
                        (unsigned) hold->take_gap_us, (unsigned) hold->ready,
                        (unsigned) hold->queued, hold->count,
-                       (unsigned) hold->shown_us, hold->gap_wait_us,
-                       hold->repeat_age_us);
+                       (unsigned) hold->shown_us,
+                       (unsigned) hold->gap_wait_us,
+                       (unsigned) hold->repeat_age_us);
         for (unsigned i = 0; i < hold->count; i++) {
             const SwdecHoldPic *p = &hold->pictures[i];
             char queued[16], dispatched[16], start[16], end[16], ready[16],
@@ -2913,7 +2914,8 @@ static void swdec_window_report(PspSwdecBackend *backend, bool complete)
                    complete ? 1 : 0,
                    (unsigned long long) (was->at_us - w->first_us),
                    (unsigned long long) (now.at_us - was->at_us),
-                   now.displayed - was->displayed, now.repeats - was->repeats,
+                   (unsigned) (now.displayed - was->displayed),
+                   (unsigned) (now.repeats - was->repeats),
                    (unsigned) w->intervals,
                    swdec_window_percentile_ms(w, 500u),
                    swdec_window_percentile_ms(w, 950u),
@@ -2926,9 +2928,9 @@ static void swdec_window_report(PspSwdecBackend *backend, bool complete)
                    (unsigned long long) w->worst_pts_us[2],
                    (unsigned long long) (now.audio_cursor_us
                                          - was->audio_cursor_us),
-                   now.buffering_events - was->buffering_events,
+                   (unsigned) (now.buffering_events - was->buffering_events),
                    (unsigned long long) (now.buffering_us - was->buffering_us),
-                   now.resets - was->resets);
+                   (unsigned) (now.resets - was->resets));
     /* Phase totals and the player's and presenter's parts (each part's
        own time; a phase total is its parts' sum). */
     const uint64_t *cpu = swdec_window_cpu_us;
@@ -2952,18 +2954,19 @@ static void swdec_window_report(PspSwdecBackend *backend, bool complete)
                    "s-entry=%llu s-probe=%llu s-presented=%llu s-subtitle=%llu p-route=%llu p-prep=%llu p-mid=%llu p-tail=%llu p-script=%llu worker-wall-us decode=%llu csc=%llu/%u job-gaps=%u/%lluus "
                    "audio blocks=%u underruns=%u/%u output-errors=%u "
                    "gaps=%u/%lluus\n",
-                   now.submitted - was->submitted,
-                   now.no_picture - was->no_picture,
-                   was->ready, now.ready,
-                   now.decoded - was->decoded,
-                   now.displayed - was->displayed, now.dropped - was->dropped,
-                   now.submit_drops - was->submit_drops,
-                   now.skip_drops - was->skip_drops,
-                   now.full_drops - was->full_drops,
-                   now.worker_late - was->worker_late,
-                   now.csc_failures - was->csc_failures,
-                   now.reduced - was->reduced,
-                   now.queue_full - was->queue_full,
+                   (unsigned) (now.submitted - was->submitted),
+                   (unsigned) (now.no_picture - was->no_picture),
+                   (unsigned) was->ready, (unsigned) now.ready,
+                   (unsigned) (now.decoded - was->decoded),
+                   (unsigned) (now.displayed - was->displayed),
+                   (unsigned) (now.dropped - was->dropped),
+                   (unsigned) (now.submit_drops - was->submit_drops),
+                   (unsigned) (now.skip_drops - was->skip_drops),
+                   (unsigned) (now.full_drops - was->full_drops),
+                   (unsigned) (now.worker_late - was->worker_late),
+                   (unsigned) (now.csc_failures - was->csc_failures),
+                   (unsigned) (now.reduced - was->reduced),
+                   (unsigned) (now.queue_full - was->queue_full),
                    (unsigned long long) (now.cpu_main_us - was->cpu_main_us),
                    (unsigned long long) (now.cpu_worker_us - was->cpu_worker_us),
                    (unsigned long long) (now.cpu_audio_us - was->cpu_audio_us),
@@ -2988,14 +2991,14 @@ static void swdec_window_report(PspSwdecBackend *backend, bool complete)
                    (unsigned long long) cpu[MEDIA_SWDEC_CPU_SCRIPT],
                    (unsigned long long) (now.decode_us - was->decode_us),
                    (unsigned long long) (now.csc_us - was->csc_us),
-                   now.publishes - was->publishes,
-                   now.job_gaps - was->job_gaps,
+                   (unsigned) (now.publishes - was->publishes),
+                   (unsigned) (now.job_gaps - was->job_gaps),
                    (unsigned long long) (now.job_gap_us - was->job_gap_us),
-                   now.audio_blocks - was->audio_blocks,
-                   now.underruns - was->underruns,
-                   now.underruns_queued - was->underruns_queued,
-                   now.sent_errors - was->sent_errors,
-                   now.audio_gaps - was->audio_gaps,
+                   (unsigned) (now.audio_blocks - was->audio_blocks),
+                   (unsigned) (now.underruns - was->underruns),
+                   (unsigned) (now.underruns_queued - was->underruns_queued),
+                   (unsigned) (now.sent_errors - was->sent_errors),
+                   (unsigned) (now.audio_gaps - was->audio_gaps),
                    (unsigned long long) (now.audio_gap_us - was->audio_gap_us));
     swdec_window_cpu_on = false;
     psp_swdec_component_window_step();

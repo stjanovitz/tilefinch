@@ -1,6 +1,6 @@
 #include "tilefinch/script_admission.h"
 
-/* See include/tilefinch/script_admission.h for the measurements. */
+/* See internal/include/tilefinch/script_admission.h for the measurements. */
 #define SCRIPT_ADMISSION_PEAK_FIXED_BYTES (256u * 1024u)
 #define SCRIPT_ADMISSION_FLOOR_FIXED_BYTES (16u * 1024u)
 /* Milliseconds per MiB on the PSP (device, 2026-10-06; see the header). */

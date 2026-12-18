@@ -153,7 +153,7 @@ command -v psp-build-exports >/dev/null 2>&1 \
     || fail "psp-build-exports not found under \$PSPDEV/bin"
 decoder_abi=$(sed -n \
     's/^#define TILEFINCH_SWDEC_COMPONENT_ABI_VERSION \([0-9][0-9]*\)u$/\1/p' \
-    "$root/include/tilefinch/swdec_component.h")
+    "$root/internal/include/tilefinch/swdec_component.h")
 printf '%s\n' "$decoder_abi" | grep -Eq '^[1-9][0-9]*$' \
     || fail "could not derive the optional decoder ABI"
 

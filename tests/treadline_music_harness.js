@@ -20,7 +20,7 @@ const RATE = 44100, VOICES = 4, POINTS = 64, HORIZON_FRAMES = 441000;
 /* Command opcodes, by the names game-audio.js and js_game_audio_command
    share (TilefinchGameAudioCommand). */
 const COMMAND = Object.fromEntries(
-  [...read("include/tilefinch/game_audio.h").matchAll(
+  [...read("internal/include/tilefinch/game_audio.h").matchAll(
     /TILEFINCH_GAME_AUDIO_COMMAND_(\w+) = (\d+)/g)]
     .map(([, name, value]) => [name, Number(value)]));
 

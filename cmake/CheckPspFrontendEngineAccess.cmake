@@ -64,7 +64,7 @@ file(GLOB frontend_engine_candidates
     "${TILEFINCH_SOURCE_DIR}/src/psp_link_actions.c"
     "${TILEFINCH_SOURCE_DIR}/src/psp_image_gallery.c"
     "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.inc"
-    "${TILEFINCH_SOURCE_DIR}/include/tilefinch/psp_tabs.h"
+    "${TILEFINCH_SOURCE_DIR}/internal/include/tilefinch/psp_tabs.h"
     "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.c"
     "${TILEFINCH_SOURCE_DIR}/src/psp_app/*.h")
 set(frontend_engine_sources)

@@ -656,7 +656,7 @@ static StyleAncestorFilter style_rule_ancestor_filter(
             if (!in_ancestor) break;
             if (op->text_offset > rule->selector_length
                 || style_instruction_length(op)
-                    > rule->selector_length - op->text_offset) {
+                    > (size_t) (rule->selector_length - op->text_offset)) {
                 return style_ancestor_filter_empty();
             }
             style_selector_compound_ancestor_tokens(
@@ -879,7 +879,7 @@ static void style_rule_program_ancestor_tokens(
             if (!in_ancestor) break;
             if (op->text_offset > rule->selector_length
                 || style_instruction_length(op)
-                    > rule->selector_length - op->text_offset) return;
+                    > (size_t) (rule->selector_length - op->text_offset)) return;
             if (opcode == STYLE_SELECTOR_COMPOUND) {
                 const char *compound = rule->selector + op->text_offset;
                 size_t compound_length = style_instruction_length(op);
@@ -1405,12 +1405,6 @@ static const StyleIdentityTests *stylesheet_identity_tests(
 {
     Stylesheet *sheet = (Stylesheet *) const_sheet;
     *refused = false;
-#ifndef TILEFINCH_NO_TRACE
-    static int disabled = -1;
-    if (disabled < 0)
-        disabled = getenv("TILEFINCH_DISABLE_PARTIAL_IDENTITY_TOKENS") != NULL;
-    if (disabled) return NULL;
-#endif
     if (sheet == NULL || sheet->budget == NULL) return NULL;
     StyleIdentityTests *tests = sheet->identity_tests;
     /* Incomplete stays incomplete for the sheet's lifetime. */
@@ -2379,15 +2373,10 @@ static void stylesheet_suffix_state_begin(Stylesheet *sheet)
     sheet->selector_append_offset_count = 0;
     sheet->selector_append_active = false;
     sheet->selector_append_restore_rule_index = sheet->rule_index_ready;
-    bool preserve_selector_program = true;
-#ifndef TILEFINCH_NO_TRACE
-    preserve_selector_program =
-        getenv("TILEFINCH_DISABLE_SELECTOR_APPEND_REUSE") == NULL;
-#endif
     size_t append_offset_count = (size_t) sheet->next_order * 2u;
     bool append_offset_count_valid = sheet->next_order == 0
         || append_offset_count / 2u == (size_t) sheet->next_order;
-    if (preserve_selector_program && sheet->selector_program_ready
+    if (sheet->selector_program_ready
         && sheet->selector_program != NULL
         && sheet->selector_program_offsets != NULL
         && sheet->next_order != 0
@@ -3217,25 +3206,6 @@ static bool style_rule_option_fill(void *context, SelectorType type,
     return file->failed;
 }
 
-/* Same-binary A/B switch for host and PSP validation builds:
-   TILEFINCH_RULE_INDEX_TREE_GROUPS=0 files every shadow-tree <style> rule
-   with the document's rules, as before the tree groups. A shipping build
-   always groups. */
-static bool stylesheet_rule_tree_groups_enabled(void)
-{
-#if TILEFINCH_LAB_ENVIRONMENT
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *value =
-            tilefinch_lab_getenv("TILEFINCH_RULE_INDEX_TREE_GROUPS");
-        enabled = value == NULL || strcmp(value, "0") != 0;
-    }
-    return enabled != 0;
-#else
-    return true;
-#endif
-}
-
 /* Builds Stylesheet.rule_index_groups for a sheet with a shadow tree's
    <style>. Without it (none, too many rules, or a refused allocation)
    every rule keeps group 0, as before the groups. */
@@ -3246,8 +3216,7 @@ static void stylesheet_prepare_rule_groups(Stylesheet *sheet)
                       < (UINT32_C(1) << (32u - STYLE_RULE_TREE_GROUP_INDEX_BITS)),
                    "every tree group fits its uint16_t and the packed sort key");
     if (sheet->scopes.shadow_scope_count == 0
-        || sheet->count >= STYLE_RULE_TREE_GROUP_RULE_LIMIT
-        || !stylesheet_rule_tree_groups_enabled()) return;
+        || sheet->count >= STYLE_RULE_TREE_GROUP_RULE_LIMIT) return;
     stylesheet_prepare_shadow_carriers(sheet);
     if (sheet->shadow_carrier_count == 0) return;
     uint16_t *groups = budget_calloc(sheet->budget, sheet->count,
@@ -3399,12 +3368,6 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
         sheet->budget, (sheet->count + 7u) / 8u, 1u);
     for (size_t i = 0; i < sheet->count; i++) {
         const StyleRule *rule = &sheet->rules[i];
-        if (rule->pseudo >= PSEUDO_COUNT) {
-            budget_free(sheet->budget, dead_bits);
-            stylesheet_drop_rule_index(sheet);
-            sheet->rule_index_attempted = true;
-            return;
-        }
         if (style_rule_is_dead_never_match(sheet, i)) {
             if (dead_bits != NULL) dead_bits[i >> 3] |= (uint8_t) (1u << (i & 7u));
             skipped_dead++;

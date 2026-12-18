@@ -442,8 +442,6 @@ static void trace_interaction_state(NavigationSession *navigation,
         "',submitType='+(b?String(b.type):'missing')+"
         "',submitEvents='+String(globalThis.__tilefinchInteractionSubmitEvents||0)+"
         "',clickDefault='+String(globalThis.__tilefinchLastClickDefault||'none')+"
-        "',sentinel='+String(globalThis.__tilefinchSentinelStage||'none')+"
-        "',dpu='+String(globalThis.__tilefinchDpuStage||'none')+"
         "',dpuApply='+String(d?.applyCalls ?? -1)+"
         "',dpuTemplates='+String(d?.templatesApplied ?? -1)+"
         "',dpuStale='+String(d?.presentationStaleTargetCount ?? -1)+"

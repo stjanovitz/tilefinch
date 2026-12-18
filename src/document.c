@@ -1736,7 +1736,7 @@ static bool document_parser_adopt_raw_text(
     if (arena == NULL || length > SIZE_MAX / 2u) return false;
     const size_t stored = lexbor_mem_align(length + 1u);
     const size_t needed = header + stored;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_raw_text_adoption) return false;
 #endif
     lxb_char_t *fresh = lexbor_malloc(DOCUMENT_TOKENIZER_TRIM_SLACK);
@@ -1791,7 +1791,7 @@ static bool document_parser_adopt_raw_text(
     }
     token->text_start = fresh;
     token->text_end = fresh;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->raw_text_adoptions++;
 #endif
     return true;
@@ -4351,7 +4351,7 @@ static DocumentVisibleContent document_body_content(
         if (inspect_text && node->type == LXB_DOM_NODE_TYPE_TEXT) {
             size_t length = 0;
             const char *text = document_text_data(node, &length);
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
             tilefinch_test_faults()->document_body_text_bytes_inspected += length;
 #endif
             for (size_t at = 0; text != NULL && at < length; at++) {

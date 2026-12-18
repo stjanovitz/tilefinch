@@ -258,7 +258,7 @@ uint64_t youtube_lite_session_login_identity(BrowserSession *session)
         && lite_login_identity_cache.session == session
         && lite_login_identity_cache.key == key)
         return lite_login_identity_cache.identity;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->provider_login_identity_builds++;
 #endif
     const char *origin = "https://m.youtube.com/";
@@ -1035,7 +1035,7 @@ static YoutubeLiteLoadStatus lite_feed_api_framing_pump(YoutubeLiteFeedJob *job)
     const char *url = job->subscriptions
         ? "https://www.youtube.com/?tilefinch_feed=subscriptions"
         : "https://www.youtube.com/?tilefinch_feed=recommended";
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     bool refuse_build = tilefinch_test_faults()->refuse_next_provider_feed_build;
     tilefinch_test_faults()->refuse_next_provider_feed_build = false;
     job->build = refuse_build ? NULL : lite_build_work_create(job->budget, url, NULL, 0,
@@ -1097,7 +1097,7 @@ static YoutubeLiteLoadStatus lite_feed_pump_step(YoutubeLiteFeedJob *job,
         return job->status;
     }
     uint64_t now = tilefinch_platform_monotonic_time_us();
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (job->history_request && tilefinch_test_faults()->expire_provider_history) {
         tilefinch_test_faults()->expire_provider_history = false;
         now = job->began_us + (uint64_t) job->timeout_ms * 1000u;

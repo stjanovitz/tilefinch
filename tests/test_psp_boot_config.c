@@ -40,35 +40,6 @@ static void capture_warning(
     snprintf(capture->key, sizeof(capture->key), "%s", key);
 }
 
-static int test_linked_collections_selector(void)
-{
-    char path[] = "/tmp/tilefinch-boot-collections-XXXXXX";
-    int descriptor = mkstemp(path);
-    CHECK(descriptor >= 0 && close(descriptor) == 0);
-    PspBootConfig config;
-    psp_boot_config_defaults(&config);
-    CHECK(config.validation_linked_collections == 0);
-    for (long mask = 0; mask <= 3; mask++) {
-        FILE *file = fopen(path, "wb");
-        CHECK(file != NULL);
-        CHECK(fprintf(file, "validation_linked_collections=%ld\n", mask) > 0);
-        CHECK(fclose(file) == 0);
-        CHECK(psp_boot_config_load(&config, path, NULL, NULL));
-        CHECK(config.validation_linked_collections == mask);
-        CHECK(psp_boot_config_validate(&config, NULL));
-        CHECK(psp_boot_config_automated(&config) == (mask != 0));
-        psp_boot_config_disable_automation(&config);
-        CHECK(config.validation_linked_collections == 0);
-    }
-    FILE *file = fopen(path, "wb");
-    CHECK(file != NULL);
-    CHECK(fputs("validation_linked_collections=1junk\n", file) >= 0);
-    CHECK(fclose(file) == 0);
-    CHECK(!psp_boot_config_load(&config, path, NULL, NULL));
-    CHECK(unlink(path) == 0);
-    return 0;
-}
-
 static int test_first_audio_window_selector(void)
 {
     PspBootConfig config;
@@ -482,22 +453,6 @@ static int test_final_line_without_newline(void)
           && psp_boot_config_validation_keyboard_warmup_disabled());
     psp_boot_config_disable_automation(&config);
     CHECK(!psp_boot_config_validation_keyboard_warmup_disabled());
-    /* And the style rule index's tree-group A/B switch. */
-    warning = (WarningCapture) {0};
-    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
-    CHECK(write_text(path, "validation_rule_tree_groups=0\n") == 0);
-    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
-    CHECK(psp_boot_config_validation_rule_tree_groups_disabled()
-          && warning.calls == 0);
-    CHECK(write_text(path, "network_profile=1\n") == 0);
-    CHECK(psp_boot_config_load(&config, path, capture_warning, &warning));
-    CHECK(psp_boot_config_validation_rule_tree_groups_disabled());
-    psp_boot_config_disable_automation(&config);
-    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
-    CHECK(write_text(path, "validation_rule_tree_groups=0\n"
-                           "validation_game_audio_reference=2\n") == 0);
-    CHECK(!psp_boot_config_load(&config, path, capture_warning, &warning));
-    CHECK(!psp_boot_config_validation_rule_tree_groups_disabled());
     /* And the navigation slice's parser-progress A/B switch. */
     warning = (WarningCapture) {0};
     CHECK(!psp_boot_config_validation_slice_parser_progress_disabled());
@@ -820,7 +775,6 @@ int main(int argc, char **argv)
     CHECK(test_defaults_match_shared_app_profile() == 0);
     CHECK(test_script_heap_profiles() == 0);
     CHECK(test_game_audio_reference_selector() == 0);
-    CHECK(test_linked_collections_selector() == 0);
     CHECK(test_first_audio_window_selector() == 0);
     CHECK(test_app_heap_key() == 0);
     CHECK(test_retired_decoder_spellings_boot() == 0);

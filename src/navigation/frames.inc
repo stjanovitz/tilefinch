@@ -1535,7 +1535,7 @@ static bool navigation_refresh_frame_presentation(
         || !navigation_frame_presentable(frame)
         || frame->document.html == NULL || frame->element == NULL
         || session->images != &session->page.images) return false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_frame_presentation) {
         tilefinch_test_faults()->refuse_next_frame_presentation = false;
         return false;
@@ -1716,7 +1716,7 @@ static bool navigation_refresh_frame_presentation_or_defer(
     return true;
 }
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 void navigation_test_refuse_next_frame_presentation(void)
 {
     tilefinch_test_faults()->refuse_next_frame_presentation = true;

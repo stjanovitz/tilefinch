@@ -63,7 +63,7 @@ static int shared(const BrowserEngine *engine)
     return nav->page.loaded;
 }
 """,
-    "include/tilefinch/psp_tabs.h": r"""
+    "internal/include/tilefinch/psp_tabs.h": r"""
 int shared_declaration(const NavigationSession *navigation);
 """,
     "src/psp_script_main.c": r"""
@@ -108,9 +108,9 @@ class FrontendEngineAccessTests(unittest.TestCase):
         (root / "src").mkdir()
         shutil.copy(ROOT / "src/psp_script_main.c", root / "src")
         shutil.copy(ROOT / "src/psp_tabs.c", root / "src")
-        (root / "include/tilefinch").mkdir(parents=True)
-        shutil.copy(ROOT / "include/tilefinch/psp_tabs.h",
-                    root / "include/tilefinch")
+        (root / "internal/include/tilefinch").mkdir(parents=True)
+        shutil.copy(ROOT / "internal/include/tilefinch/psp_tabs.h",
+                    root / "internal/include/tilefinch")
         shutil.copytree(ROOT / "src/psp_app", root / "src/psp_app")
         return root
 

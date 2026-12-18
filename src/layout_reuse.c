@@ -1366,9 +1366,6 @@ static bool layout_reuse_has_note(LayoutReuseCache *cache,
     if (!cache->selector_has_has) return true;
     StyleHasNoteStats stats = {0};
     if (cache->sheet == NULL
-#ifndef TILEFINCH_NO_TRACE
-        || getenv("TILEFINCH_DISABLE_HAS_SCOPED_INVALIDATION") != NULL
-#endif
         || !(structure
              /* The entries the journal's probe saw the change reach. */
              ? style_has_note_structure(cache->sheet, node,
@@ -2169,14 +2166,7 @@ static bool layout_attribute_reaches_other_elements(const lxb_dom_node_t *node,
 #undef L
 #undef C
     if (strncmp(name, "data-tilefinch", 14) == 0) return true;
-    unsigned kind = LAYOUT_KIND_ANY;
-#ifndef TILEFINCH_NO_TRACE
-    static int by_kind = -1;
-    if (by_kind < 0)
-        by_kind = getenv("TILEFINCH_DISABLE_ATTRIBUTE_REACH_BY_KIND") == NULL;
-    if (by_kind)
-#endif
-    kind = layout_element_kind(node);
+    unsigned kind = layout_element_kind(node);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i]) == 0)
             return kinds[i] == LAYOUT_KIND_ANY || (kinds[i] & kind) != 0;
@@ -3109,11 +3099,8 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
         cache->style_pressure_trimmed = false;
     layout_text_measure_prepare(cache);
     /* A few probe collisions are not a walk longer than the table. */
-    if (cache->style_shortfall > (cache->style_mask + 1u) / 16u
-#ifndef TILEFINCH_NO_TRACE
-        && getenv("TILEFINCH_DISABLE_STYLE_TABLE_GROWTH") == NULL
-#endif
-        ) layout_reuse_fit_styles(cache);
+    if (cache->style_shortfall > (cache->style_mask + 1u) / 16u)
+        layout_reuse_fit_styles(cache);
     cache->style_shortfall = 0;
     cache->style_build_clock = cache->clock;
     if (cache->intrinsic != NULL
@@ -3137,9 +3124,6 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
     if (matches_supported && cache->matches_enabled && cache->matches == NULL
         && !cache->matches_attempted && sheet->count >= 64u) {
         cache->matches_attempted = true;
-#ifndef TILEFINCH_NO_TRACE
-        if (getenv("TILEFINCH_DISABLE_RETAINED_MATCHES") == NULL)
-#endif
         cache->matches = style_retained_matches_create(cache->budget);
     }
     /* What a parse still running added since the last build. A :has()

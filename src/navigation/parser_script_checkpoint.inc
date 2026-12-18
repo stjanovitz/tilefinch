@@ -105,7 +105,7 @@ static void navigation_record_blocking_script_sample(
 #endif
 }
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 void navigation_test_refuse_next_parser_checkpoint(
     NavigationParserCheckpointTestFault fault)
 {

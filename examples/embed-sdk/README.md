@@ -26,8 +26,8 @@ uses only the installed SDK, and the test programs the SDK check runs.
 - [test-streams.c](test-streams.c) exercises [ordered streams](../../docs/libtilefinch/BRIDGE.md#ordered-streams)
   with a generated recording, a paused consumer and worker completions.
 - The `test-*` files check local fonts, host callbacks, link requests,
-  views sharing a budget, two independent contexts, host storage and C++
-  use. The [SDK check](../../docs/libtilefinch/MODULES.md#testing-the-sdk)
+  views sharing a budget, multiple independent contexts (including concurrent
+  WebAssembly), host storage and C++ use. The [SDK check](../../docs/libtilefinch/MODULES.md#testing-the-sdk)
   builds and runs them against a relocated install.
   [test-services.c](test-services.c), [test-storage.c](test-storage.c) and
   [test-context.c](test-context.c) are the worked examples the reference

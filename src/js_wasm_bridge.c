@@ -194,8 +194,9 @@ JSValue js_wasm_detach_buffer(
 }
 
 #define TILEFINCH_WASM_MODULE_BYTES (512u * 1024u)
-/* The most the interpreter may hold at once: its own structures and, on the
-   PSP, linear memory (os_mmap there allocates through the runtime). */
+/* The most the interpreter may hold at once: its own structures and linear
+   memory. The PSP's os_mmap allocates through the runtime; host builds route
+   linear memory through the same allocator and hold this per context. */
 #define TILEFINCH_WASM_RUNTIME_BYTES (4u * 1024u * 1024u)
 #define TILEFINCH_WASM_STACK_BYTES (64u * 1024u)
 #define TILEFINCH_WASM_MAX_MEMORY_PAGES 16u
@@ -318,10 +319,34 @@ typedef struct {
     bool descriptors_ready;
 } TilefinchWasmModule;
 
+#ifdef TILEFINCH_HOST_VIEWS
+typedef struct {
+    Budget *budget;
+    size_t bytes;
+} WasmBudgetLedger;
+
+typedef union {
+    struct {
+        Budget *budget;
+        size_t usable;
+    } meta;
+    max_align_t alignment;
+} WasmBudgetHeader;
+#endif
+
 typedef struct {
     Budget *budget;
     /* Bytes the interpreter's allocator holds (see wasm_runtime_malloc_budget). */
     size_t bytes;
+#ifdef TILEFINCH_HOST_VIEWS
+    /* The budget of the innermost wasm_runtime_push_budget scope (an export
+       call, a memory grow, an instance release), or NULL. When the last
+       operation leaves, budget returns to it (see wasm_runtime_leave). */
+    Budget *pushed_budget;
+    WasmBudgetLedger *ledgers;
+    size_t ledger_count;
+    size_t ledger_capacity;
+#endif
     size_t live_instances;
     size_t active_operations;
     TilefinchWasmInstance *native_instances;
@@ -424,7 +449,7 @@ static void wasm_import_fail(
 static bool wasm_task_checkpoint(JSContext *context)
 {
     DomBridge *bridge = JS_GetContextOpaque(context);
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     {
         TilefinchTestFaults *faults = tilefinch_test_faults();
         if (faults->wasm_task_checkpoints != 0
@@ -599,11 +624,162 @@ static bool wasm_trace_enabled(void)
 static void wasm_runtime_count(size_t released, size_t taken)
 {
     wasm_runtime_state.bytes += taken - released;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     TilefinchTestFaults *faults = tilefinch_test_faults();
     if (wasm_runtime_state.bytes > faults->wasm_runtime_bytes_peak)
         faults->wasm_runtime_bytes_peak = wasm_runtime_state.bytes;
 #endif
+}
+
+#ifdef TILEFINCH_HOST_VIEWS
+typedef struct {
+    Budget *budget;
+    Budget *pushed_budget;
+} WasmBudgetScope;
+
+static WasmBudgetScope wasm_runtime_push_budget(Budget *budget)
+{
+    WasmBudgetScope previous = {
+        wasm_runtime_state.budget, wasm_runtime_state.pushed_budget
+    };
+    wasm_runtime_state.budget = budget;
+    wasm_runtime_state.pushed_budget = budget;
+    return previous;
+}
+
+static void wasm_runtime_pop_budget(WasmBudgetScope previous)
+{
+    wasm_runtime_state.budget = previous.budget;
+    wasm_runtime_state.pushed_budget = previous.pushed_budget;
+}
+
+static WasmBudgetLedger *wasm_budget_ledger_find(Budget *budget, bool create)
+{
+    for (size_t i = 0; i < wasm_runtime_state.ledger_count; i++) {
+        if (wasm_runtime_state.ledgers[i].budget == budget)
+            return &wasm_runtime_state.ledgers[i];
+    }
+    if (!create) return NULL;
+    for (size_t i = 0; i < wasm_runtime_state.ledger_count; i++) {
+        if (wasm_runtime_state.ledgers[i].bytes == 0) {
+            wasm_runtime_state.ledgers[i].budget = budget;
+            return &wasm_runtime_state.ledgers[i];
+        }
+    }
+    if (wasm_runtime_state.ledger_count == wasm_runtime_state.ledger_capacity) {
+        size_t next = wasm_runtime_state.ledger_capacity == 0
+            ? 4u : wasm_runtime_state.ledger_capacity * 2u;
+        if (next > SIZE_MAX / sizeof(*wasm_runtime_state.ledgers)) return NULL;
+        WasmBudgetLedger *grown = realloc(
+            wasm_runtime_state.ledgers,
+            next * sizeof(*wasm_runtime_state.ledgers));
+        if (grown == NULL) return NULL;
+        wasm_runtime_state.ledgers = grown;
+        wasm_runtime_state.ledger_capacity = next;
+    }
+    WasmBudgetLedger *entry =
+        &wasm_runtime_state.ledgers[wasm_runtime_state.ledger_count++];
+    entry->budget = budget;
+    entry->bytes = 0;
+    return entry;
+}
+
+static void *wasm_runtime_malloc_budget(unsigned int size)
+{
+    if ((size_t) size > SIZE_MAX - sizeof(WasmBudgetHeader)) return NULL;
+    size_t total = sizeof(WasmBudgetHeader) + (size_t) size;
+    Budget *owner = wasm_runtime_state.budget;
+    if (owner == NULL) {
+        WasmBudgetHeader *header = malloc(total);
+        if (header == NULL) return NULL;
+        header->meta.budget = NULL;
+        header->meta.usable = total;
+        return header + 1;
+    }
+    WasmBudgetLedger *ledger = wasm_budget_ledger_find(owner, true);
+    if (ledger == NULL || ledger->bytes >= TILEFINCH_WASM_RUNTIME_BYTES
+        || total > TILEFINCH_WASM_RUNTIME_BYTES - ledger->bytes)
+        return NULL;
+    WasmBudgetHeader *header = budget_malloc_category(
+        owner, BUDGET_CATEGORY_JAVASCRIPT, total);
+    if (header == NULL) return NULL;
+    size_t usable = budget_usable_size(header);
+    if (usable > TILEFINCH_WASM_RUNTIME_BYTES - ledger->bytes) {
+        budget_free(owner, header);
+        return NULL;
+    }
+    header->meta.budget = owner;
+    header->meta.usable = usable;
+    ledger->bytes += usable;
+    wasm_runtime_count(0, usable);
+    return header + 1;
+}
+
+static void wasm_runtime_free_budget(void *memory)
+{
+    if (memory == NULL) return;
+    WasmBudgetHeader *header = ((WasmBudgetHeader *) memory) - 1;
+    Budget *owner = header->meta.budget;
+    size_t usable = header->meta.usable;
+    if (owner == NULL) {
+        free(header);
+        return;
+    }
+    WasmBudgetLedger *ledger = wasm_budget_ledger_find(owner, false);
+    if (ledger != NULL) {
+        ledger->bytes = ledger->bytes >= usable ? ledger->bytes - usable : 0;
+    }
+    wasm_runtime_count(usable, 0);
+    budget_free(owner, header);
+}
+
+static void *wasm_runtime_realloc_budget(void *memory, unsigned int size)
+{
+    if (size == 0) {
+        wasm_runtime_free_budget(memory);
+        return NULL;
+    }
+    if (memory == NULL) return wasm_runtime_malloc_budget(size);
+    if ((size_t) size > SIZE_MAX - sizeof(WasmBudgetHeader)) return NULL;
+    size_t total = sizeof(WasmBudgetHeader) + (size_t) size;
+    WasmBudgetHeader *header = ((WasmBudgetHeader *) memory) - 1;
+    Budget *owner = header->meta.budget;
+    if (owner == NULL) {
+        WasmBudgetHeader *moved = realloc(header, total);
+        if (moved == NULL) return NULL;
+        moved->meta.budget = NULL;
+        moved->meta.usable = total;
+        return moved + 1;
+    }
+    size_t held = header->meta.usable;
+    WasmBudgetLedger *ledger = wasm_budget_ledger_find(owner, true);
+    if (ledger == NULL) return NULL;
+    size_t base = ledger->bytes >= held ? ledger->bytes - held : 0;
+    if (base >= TILEFINCH_WASM_RUNTIME_BYTES
+        || total > TILEFINCH_WASM_RUNTIME_BYTES - base)
+        return NULL;
+    WasmBudgetHeader *moved = budget_realloc_category(
+        owner, BUDGET_CATEGORY_JAVASCRIPT, header, total);
+    if (moved == NULL) return NULL;
+    size_t usable = budget_usable_size(moved);
+    moved->meta.budget = owner;
+    moved->meta.usable = usable;
+    ledger->bytes = base + usable;
+    wasm_runtime_count(held, usable);
+    return moved + 1;
+}
+#else
+typedef Budget *WasmBudgetScope;
+
+static WasmBudgetScope wasm_runtime_push_budget(Budget *budget)
+{
+    (void) budget;
+    return NULL;
+}
+
+static void wasm_runtime_pop_budget(WasmBudgetScope previous)
+{
+    (void) previous;
 }
 
 static void *wasm_runtime_malloc_budget(unsigned int size)
@@ -647,13 +823,61 @@ static void *wasm_runtime_realloc_budget(void *memory, unsigned int size)
     if (moved != NULL) wasm_runtime_count(held, budget_usable_size(moved));
     return moved;
 }
+#endif
+
+#ifdef TILEFINCH_WAMR_ALLOC_WITH_USAGE
+static void *wasm_runtime_malloc_budget_usage(
+    mem_alloc_usage_t usage, unsigned int size)
+{
+    void *memory = wasm_runtime_malloc_budget(size);
+    if (memory != NULL && usage == Alloc_For_LinearMemory && size != 0)
+        memset(memory, 0, (size_t) size);
+    return memory;
+}
+
+static void *wasm_runtime_realloc_budget_usage(
+    mem_alloc_usage_t usage, bool full_size_mmaped,
+    void *memory, unsigned int size)
+{
+    (void) full_size_mmaped;
+    size_t previous = 0;
+    if (memory != NULL && usage == Alloc_For_LinearMemory) {
+#ifdef TILEFINCH_HOST_VIEWS
+        WasmBudgetHeader *header = ((WasmBudgetHeader *) memory) - 1;
+        previous = header->meta.usable > sizeof(WasmBudgetHeader)
+            ? header->meta.usable - sizeof(WasmBudgetHeader) : 0;
+#else
+        previous = budget_usable_size(memory);
+#endif
+    }
+    void *moved = wasm_runtime_realloc_budget(memory, size);
+    if (moved != NULL && usage == Alloc_For_LinearMemory
+        && (size_t) size > previous) {
+        memset((uint8_t *) moved + previous, 0, (size_t) size - previous);
+    }
+    return moved;
+}
+
+static void wasm_runtime_free_budget_usage(
+    mem_alloc_usage_t usage, void *memory)
+{
+    (void) usage;
+    wasm_runtime_free_budget(memory);
+}
+#endif
 
 static void wasm_runtime_release_if_idle(void)
 {
     if (!wasm_runtime_state.initialized
         || wasm_runtime_state.live_instances != 0
         || wasm_runtime_state.active_operations != 0) return;
+#ifdef TILEFINCH_HOST_VIEWS
+    wasm_runtime_state.budget = NULL;
+#endif
     wasm_runtime_destroy();
+#ifdef TILEFINCH_HOST_VIEWS
+    free(wasm_runtime_state.ledgers);
+#endif
     memset(&wasm_runtime_state, 0, sizeof(wasm_runtime_state));
 }
 
@@ -663,6 +887,7 @@ static bool wasm_runtime_enter(Budget *budget)
 #if defined(TILEFINCH_HAVE_WAMR_COMPONENT)
     if (!wasm_component_load()) return false;
 #endif
+#ifndef TILEFINCH_HOST_VIEWS
     if (wasm_runtime_state.initialized
         && wasm_runtime_state.budget != budget) {
         /* The runtime was kept warm for another realm's Budget. Hand it
@@ -670,25 +895,49 @@ static bool wasm_runtime_enter(Budget *budget)
         wasm_runtime_release_if_idle();
         if (wasm_runtime_state.initialized) return false;
     }
+#endif
     if (!wasm_runtime_state.initialized) {
         RuntimeInitArgs arguments;
         memset(&arguments, 0, sizeof(arguments));
         arguments.mem_alloc_type = Alloc_With_Allocator;
+#ifdef TILEFINCH_WAMR_ALLOC_WITH_USAGE
         arguments.mem_alloc_option.allocator.malloc_func =
-            (void *) wasm_runtime_malloc_budget;
+            (void *) (uintptr_t) wasm_runtime_malloc_budget_usage;
         arguments.mem_alloc_option.allocator.realloc_func =
-            (void *) wasm_runtime_realloc_budget;
+            (void *) (uintptr_t) wasm_runtime_realloc_budget_usage;
         arguments.mem_alloc_option.allocator.free_func =
-            (void *) wasm_runtime_free_budget;
+            (void *) (uintptr_t) wasm_runtime_free_budget_usage;
+#else
+        arguments.mem_alloc_option.allocator.malloc_func =
+            (void *) (uintptr_t) wasm_runtime_malloc_budget;
+        arguments.mem_alloc_option.allocator.realloc_func =
+            (void *) (uintptr_t) wasm_runtime_realloc_budget;
+        arguments.mem_alloc_option.allocator.free_func =
+            (void *) (uintptr_t) wasm_runtime_free_budget;
+#endif
         arguments.running_mode = Mode_Interp;
+#ifdef TILEFINCH_HOST_VIEWS
+        /* Process-global runtime tables live outside any single context's
+           Budget so sibling contexts can start and destroy in any order;
+           every module, instance, exec env and linear memory charges its
+           owning context's Budget. */
+        wasm_runtime_state.budget = NULL;
+#else
         wasm_runtime_state.budget = budget;
+#endif
         if (!wasm_runtime_full_init(&arguments)) {
+#ifdef TILEFINCH_HOST_VIEWS
+            free(wasm_runtime_state.ledgers);
+#endif
             memset(&wasm_runtime_state, 0, sizeof(wasm_runtime_state));
             return false;
         }
         wasm_runtime_set_log_level(WASM_LOG_LEVEL_ERROR);
         wasm_runtime_state.initialized = true;
     }
+#ifdef TILEFINCH_HOST_VIEWS
+    wasm_runtime_state.budget = budget;
+#endif
     if (wasm_runtime_state.active_operations == SIZE_MAX) {
         wasm_runtime_release_if_idle();
         return false;
@@ -705,6 +954,13 @@ static void wasm_runtime_leave(void)
 {
     if (wasm_runtime_state.active_operations != 0)
         wasm_runtime_state.active_operations--;
+#ifdef TILEFINCH_HOST_VIEWS
+    /* An operation nested in an export call (an import that validates,
+       compiles or instantiates) hands the budget back to that call, not to
+       NULL, so the rest of the call stays charged to its context. */
+    if (wasm_runtime_state.active_operations == 0)
+        wasm_runtime_state.budget = wasm_runtime_state.pushed_budget;
+#endif
 }
 
 void js_wasm_release_idle_runtime(void)
@@ -730,12 +986,14 @@ static void wasm_instance_release_native(TilefinchWasmInstance *instance)
             wasm_runtime_state.native_instance_count--;
         instance->listed = false;
     }
+    WasmBudgetScope previous_budget = wasm_runtime_push_budget(instance->budget);
     if (instance->execution != NULL)
         wasm_runtime_destroy_exec_env(instance->execution);
     if (instance->instance != NULL)
         wasm_runtime_deinstantiate(instance->instance);
     if (instance->module != NULL)
         wasm_runtime_unload(instance->module);
+    wasm_runtime_pop_budget(previous_budget);
     budget_free(instance->budget, instance->module_bytes);
     Budget *budget = instance->budget;
     bool counted_live = instance->counted_live;
@@ -743,10 +1001,8 @@ static void wasm_instance_release_native(TilefinchWasmInstance *instance)
     budget_free(budget, instance);
     if (counted_live && wasm_runtime_state.live_instances != 0)
         wasm_runtime_state.live_instances--;
-    if (owns_runtime_operation
-        && wasm_runtime_state.active_operations != 0) {
-        wasm_runtime_state.active_operations--;
-    }
+    if (owns_runtime_operation)
+        wasm_runtime_leave();
 }
 
 static void wasm_instance_destroy(
@@ -892,7 +1148,7 @@ bool js_wasm_guard_buffer_transfer(JSContext *realm)
     return ok;
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
 /* Host-only probe of the static free hook; it holds no state. Fault
    switches live in tilefinch_test_faults(). */
 bool js_wasm_test_alias_release_accounting(void)
@@ -1096,7 +1352,7 @@ static JSValue wasm_memory_alias_buffer(
     JSContext *context, TilefinchWasmInstance *instance,
     uint8_t *base, size_t bytes)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_wasm_alias) {
         tilefinch_test_faults()->refuse_next_wasm_alias = false;
         return JS_ThrowOutOfMemory(context);
@@ -1238,6 +1494,7 @@ static JSValue js_wasm_call_export(
         return wasm_throw_execution_runtime(
             context, "WebAssembly re-entrancy limit", NULL);
     JSContext *previous_context = instance->active_context;
+    WasmBudgetScope previous_budget = wasm_runtime_push_budget(instance->budget);
     instance->active_context = context;
     instance->call_depth++;
     bool called = wasm_runtime_call_wasm_a(
@@ -1245,6 +1502,7 @@ static JSValue js_wasm_call_export(
             parameter_count, arguments);
     instance->call_depth--;
     instance->active_context = previous_context;
+    wasm_runtime_pop_budget(previous_budget);
     if (trace) {
         fprintf(stderr,
                 "tilefinch-wasm: return export=%s called=%u elapsed-us=%llu\n",
@@ -1608,13 +1866,18 @@ JSValue js_wasm_memory_grow(
     }
     if (delta > TILEFINCH_WASM_MAX_MEMORY_PAGES - old_pages)
         return JS_ThrowRangeError(context, "WebAssembly memory limit exceeded");
-    if (delta != 0
-        && !wasm_memory_enlarge(instance->exported_memory, delta)) {
-        const char *detail = wasm_runtime_get_exception(instance->instance);
-        return JS_ThrowRangeError(
-            context, "WebAssembly memory grow failed%s%s",
-            detail != NULL && detail[0] != '\0' ? ": " : "",
-            detail == NULL ? "" : detail);
+    if (delta != 0) {
+        WasmBudgetScope previous_budget =
+            wasm_runtime_push_budget(instance->budget);
+        bool enlarged = wasm_memory_enlarge(instance->exported_memory, delta);
+        wasm_runtime_pop_budget(previous_budget);
+        if (!enlarged) {
+            const char *detail = wasm_runtime_get_exception(instance->instance);
+            return JS_ThrowRangeError(
+                context, "WebAssembly memory grow failed%s%s",
+                detail != NULL && detail[0] != '\0' ? ": " : "",
+                detail == NULL ? "" : detail);
+        }
     }
     if (!wasm_memory_refresh(context, instance, true))
         return JS_EXCEPTION;
@@ -2133,7 +2396,7 @@ static bool wasm_prepare_function_imports(
         target->symbol.symbol = name_at;
         name_at += name_length;
         target->owner = instance;
-        target->symbol.func_ptr = (void *) wasm_import_raw_callback;
+        target->symbol.func_ptr = (void *) (uintptr_t) wasm_import_raw_callback;
         target->symbol.attachment = target;
 
         uint32_t parameter_count = wasm_func_type_get_param_count(

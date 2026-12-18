@@ -546,7 +546,7 @@ static bool scheduled_replay_runs_hops(const FetchRequest *request)
     if (fetch_trace.mode != FETCH_TRACE_REPLAY
         || !fetch_trace.replay_response_keyed || request == NULL)
         return false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->replay_lane_runs_page_hops) return true;
 #endif
     return request->redirect_policy == FETCH_REDIRECT_GITHUB_RELEASE;
@@ -935,7 +935,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
        the PSP rule. */
 #if defined(TILEFINCH_PSP_OWNED_TRANSPORT)
     bool fail_refused = true;
-#elif !defined(__PSP__)
+#elif defined(TILEFINCH_TEST_FAULTS)
     bool fail_refused = tilefinch_test_faults()->fail_worker_refused_hops;
 #else
     bool fail_refused = false;
@@ -1713,7 +1713,7 @@ static bool scheduled_replay_body(FetchScheduler *scheduler,
     item->writer.pump_bytes_remaining = bytes_remaining;
     item->writer.pump_callbacks_remaining = callbacks_remaining;
     item->writer.pump_metrics = pump;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->replay_quiet_pumps != 0) {
         tilefinch_test_faults()->replay_quiet_pumps--;
         return true;

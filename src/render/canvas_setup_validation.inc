@@ -8,7 +8,7 @@ typedef struct {
 static CanvasSetupClock canvas_setup_clock(void)
 {
     CanvasSetupClock result = {0};
-#if defined(PSP)
+#if defined(__PSP__)
     SceKernelThreadRunStatus status;
     memset(&status, 0, sizeof(status));
     status.size = sizeof(status);
@@ -107,7 +107,7 @@ bool tile_cache_validation_canvas_setup_probe(FILE *output)
             if (memcmp(a, b, OUTPUT_WORDS * 2u) != 0) mismatches++;
             if (metrics->canvas_fast_conversion.setup_once != canvas_validation_setup_once)
                 okay = false;
-#if defined(PSP)
+#if defined(__PSP__)
             okay = before.valid && after.valid && after.cpu >= before.cpu
                 && after.begin >= before.end;
 #endif

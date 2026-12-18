@@ -406,7 +406,7 @@ static FT_UInt freetype_char_index(FreeTypeWebFace *state, unsigned codepoint)
 {
     if (codepoint < 128 && state->ascii_glyphs[codepoint] != UINT16_MAX)
         return state->ascii_glyphs[codepoint];
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->web_font_charmap_lookups++;
 #endif
     FT_UInt glyph = FT_Get_Char_Index(state->face, codepoint);
@@ -1257,8 +1257,10 @@ static FT_Int32 freetype_outline_load_flags(void)
 
 static int fixed_26_6_to_int(FT_Pos value)
 {
-    if ((int64_t) value > INT_MAX) return INT_MAX;
-    if ((int64_t) value < INT_MIN) return INT_MIN;
+#if LONG_MAX > INT_MAX
+    if (value > INT_MAX) return INT_MAX;
+    if (value < INT_MIN) return INT_MIN;
+#endif
     return (int) value;
 }
 #endif
@@ -2438,7 +2440,7 @@ int font_text_width_at_size_fixed_mode(
                 && (freetype->ascii_advance_valid[codepoint >> 5] & bit) != 0) {
                 advance = freetype->ascii_advances[codepoint];
             } else {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
                 tilefinch_test_faults()->web_font_advance_loads++;
 #endif
                 if (FT_Load_Glyph(freetype->face, glyph,

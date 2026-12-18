@@ -16,7 +16,7 @@
 #if defined(__PSP__)
 #include "tilefinch/psp_display.h"
 #endif
-#if defined(PSP) && defined(TILEFINCH_PSP_VALIDATION_LOG)
+#if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
 #include <pspkernel.h>
 #endif
 
@@ -410,8 +410,6 @@ bool tile_cache_init(TileCache *cache, Budget *budget,
     }
     memset(cache, 0, sizeof(*cache));
     cache->budget = budget;
-    cache->retain_layout_rasters =
-        tilefinch_lab_getenv("TILEFINCH_DISABLE_LAYOUT_RASTER_RETENTION") == NULL;
     if (!tile_cache_prepare_layout(cache, layout)) {
         memset(cache, 0, sizeof(*cache));
         return false;
@@ -438,8 +436,6 @@ bool tile_cache_init(TileCache *cache, Budget *budget,
             return false;
         }
     }
-    cache->idle_glyph_warming_disabled =
-        tilefinch_lab_getenv("TILEFINCH_ENABLE_IDLE_GLYPH_WARM") == NULL;
     cache->glyph_cache = budget_calloc(
         budget, TILEFINCH_GLYPH_CACHE_ENTRIES, sizeof(*cache->glyph_cache));
     if (cache->glyph_cache != NULL) {
@@ -3144,46 +3140,12 @@ enum {
     RENDER_IDLE_MAXIMUM_OVERFLOW_CANDIDATES = 512,
     RENDER_IDLE_MAXIMUM_OVERLAY_IMAGE_PREWARMS = 4,
     RENDER_IDLE_MAXIMUM_OVERFLOW_IMAGE_PREWARMS = 4,
-    RENDER_IDLE_MAXIMUM_GLYPH_CANDIDATES = 512,
-    RENDER_IDLE_MAXIMUM_GLYPH_PREWARMS = 64,
     RENDER_IDLE_MAXIMUM_IMAGE_PIXELS = 8192,
     RENDER_IDLE_MAXIMUM_ENCODED_IMAGE_BYTES = 32 * 1024,
     /* One 60 Hz frame period: how long paint-ahead tiles may hold an idle
        turn (tile_cache_run_idle_work). */
     RENDER_IDLE_TILE_TURN_US = 16667
 };
-
-static void tile_cache_idle_begin_glyphs(TileCache *cache)
-{
-    RenderIdleWork *work = &cache->idle_work;
-    /* Opt-in through the lab-only TILEFINCH_ENABLE_IDLE_GLYPH_WARM, so a
-       build without the lab environment never enters the glyph stages. */
-    if (!TILEFINCH_LAB_ENVIRONMENT || cache->idle_glyph_warming_disabled
-        || cache->glyph_cache_capacity == 0
-        || cache->layout->paint_order_count != cache->layout->count) {
-        work->stage = RENDER_IDLE_WORK_COMPLETE;
-        return;
-    }
-    int first = work->tile_y;
-    int rows = (cache->layout->viewport.device_height
-                + TILEFINCH_TILE_SIZE - 1) / TILEFINCH_TILE_SIZE;
-    if (rows < 1) rows = 1;
-    if (cache->layout->spatial_band_offsets != NULL && first >= 0
-        && (size_t) first < cache->layout->spatial_band_count) {
-        size_t last = (size_t) first + (size_t) rows - 1u;
-        if (last >= cache->layout->spatial_band_count) {
-            last = cache->layout->spatial_band_count - 1u;
-        }
-        work->glyph_band = (size_t) first;
-        work->glyph_last_band = last;
-        work->glyph_at = cache->layout->spatial_band_offsets[first];
-        work->glyph_end = cache->layout->spatial_band_offsets[first + 1];
-        work->stage = RENDER_IDLE_WORK_GLYPH_BAND;
-    } else {
-        work->glyph_fallback_order = 0;
-        work->stage = RENDER_IDLE_WORK_GLYPH_FALLBACK;
-    }
-}
 
 static bool idle_image_admitted(TileCache *cache,
                                 const ImageResource *image,
@@ -3280,7 +3242,7 @@ static void tile_cache_idle_begin_overflow(TileCache *cache)
     RenderIdleWork *work = &cache->idle_work;
     if (cache->layout->command_flags == NULL
         || cache->layout->paint_order_count != cache->layout->count) {
-        tile_cache_idle_begin_glyphs(cache);
+        work->stage = RENDER_IDLE_WORK_COMPLETE;
         return;
     }
     if (cache->layout->spatial_band_offsets != NULL
@@ -3454,14 +3416,14 @@ static void tile_cache_run_overflow_unit(TileCache *cache)
                 order = cache->layout->spatial_global_orders[
                     work->global_at++];
             } else {
-                tile_cache_idle_begin_glyphs(cache);
+                work->stage = RENDER_IDLE_WORK_COMPLETE;
                 break;
             }
         } else if (work->stage == RENDER_IDLE_WORK_OVERFLOW_FALLBACK) {
             if (work->fallback_order < cache->layout->count) {
                 order = work->fallback_order++;
             } else {
-                tile_cache_idle_begin_glyphs(cache);
+                work->stage = RENDER_IDLE_WORK_COMPLETE;
                 break;
             }
         } else {
@@ -3477,155 +3439,7 @@ static void tile_cache_run_overflow_unit(TileCache *cache)
             >= RENDER_IDLE_MAXIMUM_OVERFLOW_CANDIDATES
         || work->overflow_images_warmed
             >= RENDER_IDLE_MAXIMUM_OVERFLOW_IMAGE_PREWARMS) {
-        tile_cache_idle_begin_glyphs(cache);
-    }
-}
-
-static bool tile_cache_prewarm_text_glyph(TileCache *cache,
-                                          const DrawCommand *command,
-                                          size_t *text_offset)
-{
-    if (cache == NULL || command == NULL || text_offset == NULL
-        || command->type != DRAW_TEXT || command->text == NULL
-        || *text_offset >= command->text_length) return false;
-    GlyphTextFace state;
-    if (!glyph_text_face(cache->layout, command, &state)) return false;
-    unsigned codepoint = 0;
-    const LayoutBidiCommand *bidi = NULL;
-    uintptr_t command_address = (uintptr_t) command;
-    uintptr_t commands_address = (uintptr_t) cache->layout->commands;
-    size_t commands_bytes = cache->layout->count * sizeof(DrawCommand);
-    if (commands_address <= UINTPTR_MAX - commands_bytes
-        && command_address >= commands_address
-        && command_address < commands_address + commands_bytes
-        && (command_address - commands_address) % sizeof(DrawCommand) == 0) {
-        bidi = layout_bidi_command_for_index(
-            cache->layout,
-            (command_address - commands_address) / sizeof(DrawCommand));
-    }
-    if (bidi != NULL) {
-        size_t glyph_index = *text_offset;
-        if (glyph_index >= bidi->glyph_count) return false;
-        codepoint = cache->layout->bidi_glyphs[
-            bidi->glyph_start + glyph_index].codepoint;
-        glyph_index++;
-        *text_offset = glyph_index >= bidi->glyph_count
-            ? command->text_length : glyph_index;
-    } else {
-        size_t used = font_utf8_next(command->text + *text_offset,
-                                     command->text_length - *text_offset,
-                                     &codepoint);
-        if (used == 0) return false;
-        codepoint = draw_command_transform_codepoint(
-            command, codepoint, *text_offset == 0);
-        *text_offset += used;
-    }
-    int pixel_height_fixed = draw_command_text_font_size_fixed(command);
-    if (pixel_height_fixed > TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64) {
-        pixel_height_fixed = TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64;
-    }
-    if (pixel_height_fixed <= 0) return false;
-    size_t misses_before = cache->glyph_cache_misses;
-    FontGlyph temporary = {0};
-    bool smoothed = false;
-    const FontGlyph *glyph = glyph_cache_acquire(
-        cache, state.text.face, codepoint, pixel_height_fixed,
-        state.text.synthetic_bold, state.humanist_profile, 0,
-        &temporary, &smoothed);
-    (void) smoothed;
-    font_glyph_destroy(state.text.face, &temporary);
-    if (glyph == NULL) return false;
-    cache->idle_glyphs_prewarmed++;
-    cache->idle_glyph_cache_misses +=
-        cache->glyph_cache_misses - misses_before;
-    return true;
-}
-
-static bool tile_cache_idle_next_glyph_order(TileCache *cache,
-                                             size_t *order)
-{
-    RenderIdleWork *work = &cache->idle_work;
-    for (;;) {
-        if (work->stage == RENDER_IDLE_WORK_GLYPH_BAND) {
-            if (work->glyph_at < work->glyph_end) {
-                *order = cache->layout->spatial_band_orders[
-                    work->glyph_at++];
-                return true;
-            }
-            if (work->glyph_band < work->glyph_last_band) {
-                work->glyph_band++;
-                work->glyph_at = cache->layout->spatial_band_offsets[
-                    work->glyph_band];
-                work->glyph_end = cache->layout->spatial_band_offsets[
-                    work->glyph_band + 1u];
-                continue;
-            }
-            work->stage = RENDER_IDLE_WORK_GLYPH_GLOBAL;
-            continue;
-        }
-        if (work->stage == RENDER_IDLE_WORK_GLYPH_GLOBAL) {
-            if (work->glyph_global_at
-                < cache->layout->spatial_global_count) {
-                *order = cache->layout->spatial_global_orders[
-                    work->glyph_global_at++];
-                return true;
-            }
-            work->stage = RENDER_IDLE_WORK_COMPLETE;
-            return false;
-        }
-        if (work->stage == RENDER_IDLE_WORK_GLYPH_FALLBACK) {
-            if (work->glyph_fallback_order < cache->layout->count) {
-                *order = work->glyph_fallback_order++;
-                return true;
-            }
-            work->stage = RENDER_IDLE_WORK_COMPLETE;
-            return false;
-        }
-        return false;
-    }
-}
-
-static void tile_cache_run_glyph_unit(TileCache *cache)
-{
-    RenderIdleWork *work = &cache->idle_work;
-    int band_top = work->tile_y * TILEFINCH_TILE_SIZE;
-    int band_bottom = band_top + cache->layout->viewport.device_height;
-    size_t scanned = 0;
-    while (!work->glyph_have_command && scanned < RENDER_IDLE_SCAN_UNIT
-           && work->glyph_candidates
-                  < RENDER_IDLE_MAXIMUM_GLYPH_CANDIDATES) {
-        size_t order = SIZE_MAX;
-        if (!tile_cache_idle_next_glyph_order(cache, &order)) break;
-        work->glyph_candidates++;
-        scanned++;
-        if (order >= cache->layout->paint_order_count) continue;
-        size_t index = cache->layout->paint_order[order];
-        if (index >= cache->layout->count) continue;
-        const DrawCommand *command = &cache->layout->commands[index];
-        int64_t bottom = (int64_t) command->y + command->height;
-        if (command->type != DRAW_TEXT || command->text_length == 0
-            || command->y >= band_bottom || bottom <= band_top) continue;
-        work->glyph_command_order = order;
-        work->glyph_text_offset = 0;
-        work->glyph_have_command = true;
-    }
-    if (work->glyph_have_command) {
-        size_t index = cache->layout->paint_order[work->glyph_command_order];
-        const DrawCommand *command = &cache->layout->commands[index];
-        size_t offset_before = work->glyph_text_offset;
-        if (tile_cache_prewarm_text_glyph(
-                cache, command, &work->glyph_text_offset)) {
-            work->glyphs_warmed++;
-        }
-        if (work->glyph_text_offset >= command->text_length
-            || work->glyph_text_offset == offset_before) {
-            work->glyph_have_command = false;
-        }
-    }
-    if (work->glyph_candidates >= RENDER_IDLE_MAXIMUM_GLYPH_CANDIDATES
-        || work->glyphs_warmed >= RENDER_IDLE_MAXIMUM_GLYPH_PREWARMS) {
         work->stage = RENDER_IDLE_WORK_COMPLETE;
-        work->glyph_have_command = false;
     }
 }
 
@@ -3672,11 +3486,6 @@ static void tile_cache_run_idle_unit(TileCache *cache)
                || work->stage == RENDER_IDLE_WORK_OVERFLOW_GLOBAL
                || work->stage == RENDER_IDLE_WORK_OVERFLOW_FALLBACK) {
         tile_cache_run_overflow_unit(cache);
-    } else if (TILEFINCH_LAB_ENVIRONMENT
-               && (work->stage == RENDER_IDLE_WORK_GLYPH_BAND
-                   || work->stage == RENDER_IDLE_WORK_GLYPH_GLOBAL
-                   || work->stage == RENDER_IDLE_WORK_GLYPH_FALLBACK)) {
-        tile_cache_run_glyph_unit(cache);
     } else if (work->stage == RENDER_IDLE_WORK_TILES) {
         if (work->next_tile_x <= work->last_tile_x) {
             tile_cache_prefetch_tile(cache, work->next_tile_x++, work->tile_y);
@@ -4155,8 +3964,7 @@ static void tile_cache_commit_layout(TileCache *cache,
         cache->layout = layout;
         cache->owns_visual_layout = false;
     }
-    tile_cache_clear_layout_transients(cache, cache->retain_layout_rasters,
-                                       retain_fixed);
+    tile_cache_clear_layout_transients(cache, true, retain_fixed);
     if (retain_fixed && cache->fixed_ready) {
         /* Rebuild the new display list's optional clip accelerator now.
            Its fresh-cache path normally retires fixed pixels; this caller
@@ -4168,7 +3976,7 @@ static void tile_cache_commit_layout(TileCache *cache,
     }
     /* Face lifetime serials reject address reuse without discarding unchanged
        glyphs. Entries own their raster, not the retired font or image body. */
-    if (!cache->retain_layout_rasters || old_fonts != layout->fonts) {
+    if (old_fonts != layout->fonts) {
         glyph_cache_clear(cache, true);
     }
 }

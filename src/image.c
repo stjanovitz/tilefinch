@@ -2879,10 +2879,12 @@ uint64_t image_source_hash(const char *source, size_t length)
 }
 
 uint64_t image_current_source_hash(const Stylesheet *stylesheet,
-                                   lxb_dom_node_t *node)
+                                   const lxb_dom_node_t *node)
 {
     size_t length = 0;
-    const char *source = image_select_source(stylesheet, node, &length);
+    /* Read-only: lexbor's attribute getters are not const-qualified. */
+    const char *source = image_select_source(
+        stylesheet, (lxb_dom_node_t *) node, &length);
     return source == NULL ? 0 : image_hash_bytes(source, length);
 }
 
@@ -3596,7 +3598,7 @@ static ImagePriorityLoadStatus image_pending_raster_pump(
         return IMAGE_PRIORITY_LOAD_COMPLETE;
     }
     ImageDecodeWorkerResult decoded = {0};
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     {
         static uint32_t delayed_token;
         static unsigned delayed;
@@ -5152,15 +5154,6 @@ static bool image_traversal_push(
     return true;
 }
 
-static bool image_discovery_prefilter_disabled(void)
-{
-#ifndef TILEFINCH_NO_TRACE
-    return getenv("TILEFINCH_DISABLE_IMAGE_PREFILTER") != NULL;
-#else
-    return false;
-#endif
-}
-
 /* The painting area of `node`'s single-layer background in the borrowed
    layout boxes (its border box: never smaller than the area layout paints)
    and its background-size, for pending_add_target. The root and body
@@ -5381,16 +5374,12 @@ static bool image_process_node(
        When no such rule that can supply one matches this element, both
        pseudo resolutions are skipped; the exact test on the few flagged
        candidates is far cheaper than two resolutions. */
-    uint8_t pseudo_mask = (uint8_t) ((1u << PSEUDO_BEFORE)
-                                     | (1u << PSEUDO_AFTER));
-    if (!image_discovery_prefilter_disabled()) {
-        context->images->stats.discovery_prefilter_checks++;
-        pseudo_mask = style_node_pseudo_image_mask(
-            context->stylesheet, node);
-        if (pseudo_mask == 0) {
-            context->images->stats.discovery_prefilter_skips++;
-            return true;
-        }
+    context->images->stats.discovery_prefilter_checks++;
+    uint8_t pseudo_mask = style_node_pseudo_image_mask(
+        context->stylesheet, node);
+    if (pseudo_mask == 0) {
+        context->images->stats.discovery_prefilter_skips++;
+        return true;
     }
     for (PseudoElement pseudo = PSEUDO_BEFORE;
          pseudo <= PSEUDO_AFTER; pseudo++) {
@@ -5820,7 +5809,7 @@ static bool images_load_external_impl(
     if (!images->request_authority_bound) {
         (void) image_resources_bind_request_authority(images, false);
     }
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_image_load_setup) {
         tilefinch_test_faults()->refuse_next_image_load_setup = false;
         return false;
@@ -6352,9 +6341,6 @@ bool images_rebuild_external_reusing_rasters(
     const ImageResources *lenders = images->count == 0 ? NULL : images;
     if (lenders == NULL) images_destroy(images);
     else image_rebuild_release_unlendable(images, false);
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_SVG_REFRESH_REUSE") != NULL) lenders = NULL;
-#endif
     bool loaded = images_load_external_impl(
         document, stylesheet, &replacement, NULL, 0, NULL, 0, true, false,
         false, budget, base_url, document_url, referrer_policy, maximum_count,
@@ -7038,9 +7024,6 @@ bool images_refresh_external_nodes_reusing_layout_styles(
     image_return_retired_slots(images, &replacement.stats, nodes, node_count,
                                maximum_count, stylesheet);
     const ImageResources *lenders = images;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_SVG_REFRESH_REUSE") != NULL) lenders = NULL;
-#endif
     if (!images_load_external_impl(
             document, stylesheet, &replacement, nodes, node_count, NULL, 0,
             false, true, false, budget, base_url, document_url, referrer_policy,

@@ -748,7 +748,7 @@ JSValue js_css_statement_ends(JSContext *context, JSValueConst this_value,
         ? JS_ToCStringLen(context, &length, argv[0])
         : NULL;
     if (text == NULL) return JS_EXCEPTION;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (length > tilefinch_test_faults()->css_statement_max_source_bytes)
         tilefinch_test_faults()->css_statement_max_source_bytes = length;
 #endif
@@ -2927,26 +2927,12 @@ static JSValue js_dom_fast_getter(JSContext *context, JSValueConst receiver,
     return JS_Call(context, data[0], receiver, 0, NULL);
 }
 
-/* Host A/B switch: TILEFINCH_DISABLE_FAST_DOM keeps the script getters
-   and methods (lab comparisons); device builds always install. */
-static bool fast_dom_disabled(void)
-{
-#if defined(TILEFINCH_PSP_VALIDATION_LOG) || defined(TILEFINCH_NO_TRACE)
-    return false;
-#else
-    static int disabled = -1;
-    if (disabled < 0) disabled = getenv("TILEFINCH_DISABLE_FAST_DOM") != NULL;
-    return disabled != 0;
-#endif
-}
-
 /* __tilefinchMakeFastGetter(kind, scriptGetter, name): a native getter
    for one of the kinds above that falls back to scriptGetter. */
 JSValue js_dom_make_fast_getter(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv)
 {
     (void) this_value;
-    if (fast_dom_disabled()) return JS_UNDEFINED;
     int32_t kind = -1;
     if (argc < 3 || JS_ToInt32(context, &kind, argv[0]) < 0
         || kind < 0 || kind >= FAST_GETTER_COUNT
@@ -3026,7 +3012,6 @@ JSValue js_dom_make_fast_method(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv)
 {
     (void) this_value;
-    if (fast_dom_disabled()) return JS_UNDEFINED;
     int32_t kind = -1, arity = 0;
     if (argc < 4 || JS_ToInt32(context, &kind, argv[0]) < 0
         || kind < 0 || kind >= FAST_METHOD_COUNT
@@ -4041,10 +4026,6 @@ JSValue js_dom_inline_motion_hint(JSContext *context, JSValueConst this_value,
                                   int argc, JSValueConst *argv)
 {
     (void) this_value;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_INLINE_MOTION_HINT") != NULL)
-        return JS_UNDEFINED;
-#endif
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 2
         || !JS_IsNumber(argv[0]) || !JS_IsNumber(argv[1])) return JS_UNDEFINED;

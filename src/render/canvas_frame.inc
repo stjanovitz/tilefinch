@@ -305,7 +305,7 @@ static bool canvas_fast_frame_candidate_impl(
                    cache, scroll_y, viewport_width, viewport_height))
         || cache->frame == NULL || cache->layout == NULL
         || cache->frame_work.pending || cache->frame_work.ready
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         || (!frame_valid && tilefinch_test_faults()->canvas_frame_reference)
 #endif
         || viewport_width <= 0 || viewport_height <= 0
@@ -984,7 +984,7 @@ static void canvas_overlay_blend_plan(TileCache *cache,
         }
     }
     tables->planned = true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->canvas_overlay_blend_plans++;
 #endif
 }
@@ -1039,7 +1039,7 @@ static void canvas_overlay_blit(TileCache *cache, uint16_t *frame,
     unsigned victim = 0;
     CanvasOverlayBlendCache *tables = NULL;
     bool planned_tables = true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     planned_tables = !tilefinch_test_faults()->raster_span_reference;
 #endif
     /* Zeroed: `planned` is read before anything writes it, and reused heap
@@ -1308,7 +1308,7 @@ static void rasterize_opaque_canvas_fast(
             metrics->canvas_fast_conversion.kernel_rows++;
             metrics->canvas_fast_conversion.source_pixels += (uint32_t) span_pixels;
 #endif
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
             tilefinch_test_faults()->canvas_linear_rows++;
 #endif
             previous_source_y = source_y.value;

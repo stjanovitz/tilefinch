@@ -433,7 +433,7 @@ uint64_t psp_media_present_delay_us(const PspMediaSession *media)
 {
     if (media == NULL || media->playback == NULL || !media->have_frame
         || !media->ui.playing || media->audio_hold.applied
-        || media->frame.width <= PSP_MEDIA_MPEG_DECODE_WIDTH
+        || media->frame.width <= (int) PSP_MEDIA_MPEG_DECODE_WIDTH
         || media->frame.duration_us == 0) return 0;
     uint64_t audio_us = 0;
     if (!media_playback_audio_cursor_us(media->playback, &audio_us)

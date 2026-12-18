@@ -12,7 +12,7 @@ function(tilefinch_add_fuzzer name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE tilefinch_core)
     target_include_directories(${name} PRIVATE
-        "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/src")
+        "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/internal/include" "${PROJECT_SOURCE_DIR}/src")
     target_compile_options(${name} PRIVATE -fsanitize=fuzzer)
     target_link_options(${name} PRIVATE -fsanitize=fuzzer)
     set(TILEFINCH_FUZZ_TARGETS ${TILEFINCH_FUZZ_TARGETS} ${name} PARENT_SCOPE)

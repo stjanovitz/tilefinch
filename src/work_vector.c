@@ -188,16 +188,5 @@ void tilefinch_work_print(const char *label, const NavigationSession *session)
 }
 
 #else
-
-void tilefinch_work_begin_document(const NavigationSession *session)
-{
-    (void) session;
-}
-
-void tilefinch_work_print(const char *label, const NavigationSession *session)
-{
-    (void) label;
-    (void) session;
-}
-
+typedef int tilefinch_work_vector_translation_unit_is_not_empty;
 #endif

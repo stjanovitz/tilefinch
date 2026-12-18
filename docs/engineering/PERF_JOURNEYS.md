@@ -349,7 +349,7 @@ an unrelated code change moved a run between modes. The owner reader is
 where it is at every policy check because of the page's own work order, not
 the build's timing. It stands at the end of each preview, so the policy
 extends as soon as each extension's rest has passed
-(`PREVIEW_POLICY_EXTENSION_REST` in `include/tilefinch/preview_policy.h`);
+(`PREVIEW_POLICY_EXTENSION_REST` in `internal/include/tilefinch/preview_policy.h`);
 that cost is part of these journeys' load times. The rest is measured on
 the clock, so a change in what one layout costs can move where the
 extensions fall. Screens the capture's reader never reached can ask for images

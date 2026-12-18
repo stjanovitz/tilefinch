@@ -2,65 +2,10 @@
    pending bytecode stores, network cancellation, deferred images and
    background resources. */
 
-#ifdef TILEFINCH_LAYOUT_DIFF
-/* Layout reuse study (validation only): which image path asked for the
-   next relayout and the queue's state then, appended to its diff line. */
-static const char *navigation_visual_reason = "none";
-static const char *navigation_fixed_paint_refusal = "none";
-#define NAVIGATION_FIXED_REFUSED(reason) \
-    (navigation_fixed_paint_refusal = (reason), false)
-static void navigation_image_trigger_note(const NavigationSession *session,
-                                          const char *trigger)
-{
-    const NavigationPage *page = &session->page;
-    char note[200];
-    snprintf(note, sizeof(note),
-             "trigger=%s/%s fixed=%s loaded=%zu dup=%zu queue=%zu/%zu/%zu "
-             "batch=%u age=%u vage=%u view=%d job=%d",
-             trigger, navigation_visual_reason, navigation_fixed_paint_refusal,
-             page->images.stats.loaded,
-             page->images.stats.duplicate, page->deferred_image_cursor,
-             page->deferred_image_eligible_end, page->deferred_image_count,
-             (unsigned) page->deferred_image_batch_count,
-             (unsigned) page->deferred_image_publication_age,
-             (unsigned) page->visual_image_publication_age,
-             (int) page->deferred_images_from_viewport,
-             (int) (page->deferred_image_job != NULL));
-    layout_validation_note(note);
-    if (!layout_validation_enabled()) return;
-    char message[240];
-    snprintf(message, sizeof(message), "tilefinch-image-event: relayout %s",
-             note);
-    tilefinch_platform_log_message(message);
-}
-#define NAVIGATION_VISUAL_REASON(reason) (navigation_visual_reason = (reason))
-static void navigation_image_event(const NavigationSession *session,
-                                   const char *event, size_t a, size_t b)
-{
-    if (!layout_validation_enabled()) return;
-    const NavigationPage *page = &session->page;
-    char message[256];
-    snprintf(message, sizeof(message),
-             "tilefinch-image-event: %s a=%zu b=%zu loaded=%zu "
-             "queue=%zu/%zu/%zu batch=%u age=%u view=%d "
-             "count=%zu attempted=%zu exempt=%zu skipped=%zu",
-             event, a, b, page->images.stats.loaded,
-             page->deferred_image_cursor, page->deferred_image_eligible_end,
-             page->deferred_image_count,
-             (unsigned) page->deferred_image_batch_count,
-             (unsigned) page->deferred_image_publication_age,
-             (int) page->deferred_images_from_viewport,
-             page->images.count, page->images.stats.attempted,
-             page->images.stats.count_exempt,
-             page->images.stats.skipped_limit);
-    tilefinch_platform_log_message(message);
-}
-#else
 #define navigation_image_trigger_note(session, trigger) ((void) 0)
 #define NAVIGATION_VISUAL_REASON(reason) ((void) 0)
 #define NAVIGATION_FIXED_REFUSED(reason) false
 #define navigation_image_event(session, event, a, b) ((void) 0)
-#endif
 
 /* How far the reader, and the scroll containers inside the page, have
    moved since a look at top and the layout's scroll_travel. */
@@ -262,9 +207,6 @@ static TILEFINCH_OUT_OF_LINE bool navigation_fallback_web_fonts(NavigationSessio
     LayoutDocument next = {0};
     uint64_t started = navigation_now_us();
     layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_set_cause("font-publish");
-#endif
     bool built = navigation_build_layout(session, &next, session->fonts, session->images);
     layout_reuse_cache_end_font_publication(session->page.layout_reuse);
     if (!built) {
@@ -2114,7 +2056,7 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
     return outcome;
 }
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 
 void navigation_test_refuse_next_background_font_relayout(void)
 {
@@ -2199,7 +2141,7 @@ static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSessio
                    - session->page.web_font_publication_started_us >= 200000u);
     if (publish_due) {
         bool relaid_out = false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
         if (tilefinch_test_faults()->refuse_next_background_font_relayout) {
             tilefinch_test_faults()->refuse_next_background_font_relayout = false;
             session->page.web_font_publication_pending = false;

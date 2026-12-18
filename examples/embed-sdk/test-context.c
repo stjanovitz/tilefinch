@@ -104,6 +104,45 @@ static int wide_view(void)
     return 0;
 }
 
+/* The library reports a desktop host identity, never the PSP's, and lifts
+   the WebGL drawing limits to the view's canvas limits. */
+static int library_identity(void)
+{
+    TilefinchViewConfig cfg;
+    tilefinch_view_config_init(&cfg);
+    cfg.desktop = true;
+    cfg.width = 960;
+    cfg.height = 540;
+    TilefinchView *v = tilefinch_view_create(&cfg, NULL, 0);
+    const char page[] =
+        "<canvas id=c width=640 height=400></canvas><script>"
+        "const ua = navigator.userAgent, uad = navigator.userAgentData, c = navigator.connection;"
+        "const okId = !/PlayStation Portable|PSP/.test(ua)"
+        " && navigator.platform !== 'PSP'"
+        " && uad && !uad.mobile && uad.platform !== 'PlayStation Portable'"
+        " && navigator.hardwareConcurrency >= 2 && navigator.deviceMemory >= 1"
+        " && c && c.effectiveType === '4g' && c.downlinkMax === Infinity;"
+        "const gl = document.getElementById('c').getContext('webgl');"
+        "const dims = gl ? gl.getParameter(gl.MAX_VIEWPORT_DIMS) : null;"
+        "const renderer = gl ? String(gl.getParameter(gl.RENDERER)) : '';"
+        "const okGl = !gl || (dims && dims[0] === 800 && dims[1] === 480"
+        " && gl.drawingBufferWidth === 640 && gl.drawingBufferHeight === 400"
+        " && renderer === 'Tilefinch software (bounded)');"
+        "document.title = (okId ? 'ID_OK:' : 'ID_BAD:') + (okGl ? (gl ? 'GL_OK' : 'GL_OFF') : 'GL_BAD');"
+        "</script>";
+    char title[64];
+    REQUIRE(v && tilefinch_view_load_html(v, "https://local.test/identity", page, sizeof(page)-1)
+        && tilefinch_view_title(v, title, sizeof(title)));
+    const char *expected = tilefinch_features() & TILEFINCH_FEATURE_WEBGL
+        ? "ID_OK:GL_OK" : "ID_OK:GL_OFF";
+    if (strcmp(title, expected)) {
+        fprintf(stderr, "identity: %s, expected %s\n", title, expected);
+        return 1;
+    }
+    REQUIRE(tilefinch_view_destroy(v));
+    return 0;
+}
+
 static int profile_test(bool shared)
 {
     TilefinchContext *ctx = tilefinch_context_create(16u * 1024u * 1024u, NULL);
@@ -419,9 +458,9 @@ static int native_actions(void)
    possible anchor first. The survivor must still parse and repaint. */
 static int independent_contexts(bool reverse)
 {
-    unsigned count[2] = {0};
-    TilefinchContext *ctx[2];
-    TilefinchView *v[2];
+    unsigned count[3] = {0};
+    TilefinchContext *ctx[3];
+    TilefinchView *v[3];
     TilefinchViewConfig cfg;
     tilefinch_view_config_init(&cfg);
     cfg.width = 320;
@@ -429,9 +468,9 @@ static int independent_contexts(bool reverse)
     cfg.handle_downloads = true;
     const char html[] = "<body style='background:red'><script>"
         "if(confirm('Ready?'))document.body.style.backgroundColor='blue'</script>";
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         TilefinchHostServices h = {.struct_size = sizeof(h), .context = count+i, .page_dialog = dialog, .read_asset = assets};
-        cfg.context = ctx[i] = tilefinch_context_create((16u << i) * 1024u * 1024u, &h);
+        cfg.context = ctx[i] = tilefinch_context_create((16u + (unsigned)i * 8u) * 1024u * 1024u, &h);
         REQUIRE(ctx[i]);
         v[i] = tilefinch_view_create(&cfg, NULL, 0);
         REQUIRE(v[i] && tilefinch_view_load_html(v[i], "https://local.test/", html, sizeof(html)-1));
@@ -440,20 +479,125 @@ static int independent_contexts(bool reverse)
     REQUIRE(tilefinch_view_open_downloads(v[0], "queue-a"));
     REQUIRE(!tilefinch_view_open_downloads(v[1], "./queue-a/."));
     REQUIRE(tilefinch_view_open_downloads(v[1], "queue-b"));
-    REQUIRE(!tilefinch_context_create(16u*1024u*1024u, NULL));
+    REQUIRE(tilefinch_view_open_downloads(v[2], "queue-c"));
     cfg.context = ctx[0];
     cfg.replay_directory = "services-trace";
     REQUIRE(!tilefinch_view_create(&cfg, NULL, 0));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         TilefinchMemory before, after;
-        REQUIRE(tilefinch_context_memory(ctx[1-i], &before));
+        int peer = (i + 1) % 3;
+        REQUIRE(tilefinch_context_memory(ctx[peer], &before));
         REQUIRE(tilefinch_view_load_html_file(v[i], "https://local.test/", "page"));
         REQUIRE(painted(v[i], 0xf800) && count[i] == 3);
-        REQUIRE(tilefinch_context_memory(ctx[1-i], &after));
+        REQUIRE(tilefinch_context_memory(ctx[peer], &after));
         REQUIRE(before.current_bytes == after.current_bytes && before.peak_bytes == after.peak_bytes);
     }
-    for (int i = 0; i < 2; ++i) {
-        int n = reverse ? 1-i : i;
+    if (tilefinch_features() & TILEFINCH_FEATURE_WASM) {
+        /* Concurrent WebAssembly instances across three independent contexts:
+           - distinct JS import bindings per context (env.bump)
+           - Memory.prototype.grow() on a module with no memory.grow bytecode
+           - per-context TILEFINCH_WASM_RUNTIME_BYTES cap isolation
+           - destroying the first context releases its budget to zero while
+             surviving contexts keep growing memory and invoking imports. */
+        const char wasm_cap_html[] = "<body style='background:red'><script>"
+            "const b=new Uint8Array(262169);"
+            "b.set([0,97,115,109,1,0,0,0,5,3,1,0,4,11,136,128,16,1,0,65,0,11,128,128,16]);"
+            "const m=new WebAssembly.Module(b);"
+            "window.__wasmHold=[];let hitCap=false;"
+            "for(let k=0;k<32;k++){try{window.__wasmHold.push(new WebAssembly.Instance(m));}"
+            "catch(e){hitCap=true;break;}}"
+            "if(hitCap&&window.__wasmHold.length>0)"
+            "document.body.style.backgroundColor='blue';"
+            "</script>";
+        const char wasm_tmpl[] = "<body style='background:red'><script>"
+            "const b=new Uint8Array(["
+            "0,97,115,109,1,0,0,0,"
+            "1,6,1,96,1,127,1,127,"
+            "2,12,1,3,101,110,118,4,98,117,109,112,0,0,"
+            "3,2,1,0,"
+            "5,4,1,1,1,4,"
+            "7,13,2,3,109,101,109,2,0,3,114,117,110,0,1,"
+            "10,11,1,9,0,32,0,40,2,0,16,0,11]);"
+            "const delta=%d;"
+            "const inst=new WebAssembly.Instance(new WebAssembly.Module(b),"
+            "{env:{bump:function(x){return x+delta;}}});"
+            "window.__wasmInst=inst;"
+            "const mem=inst.exports.mem;"
+            "if(mem.grow(1)===1){"
+            "new Int32Array(mem.buffer)[16384]=7;"
+            "if(inst.exports.run(65536)===7+delta)"
+            "document.body.style.backgroundColor='blue';"
+            "}"
+            "setTimeout(function(){"
+            "if(mem.grow(1)===2){"
+            "new Int32Array(mem.buffer)[32768]=12;"
+            "if(inst.exports.run(131072)===12+delta)"
+            "document.body.style.backgroundColor='red';"
+            "}"
+            "},30);"
+            "</script>";
+        /* Verify linear memory itself is charged to the owning context budget
+           (64 KiB vs 1 MiB must increase reported current_bytes by ~960 KiB). */
+        {
+            const char wasm_mem_tmpl[] = "<body style='background:red'><script>"
+                "const b=new Uint8Array([0,97,115,109,1,0,0,0,5,3,1,0,%u,"
+                "7,7,1,3,109,101,109,2,0]);"
+                "window.__wasmMem=new WebAssembly.Instance(new WebAssembly.Module(b));"
+                "const u=new Uint8Array(window.__wasmMem.exports.mem.buffer);"
+                "u[u.length-1]=7;"
+                "if(u.length===%u)document.body.style.backgroundColor='blue';"
+                "</script>";
+            char page[512];
+            int len = snprintf(page, sizeof(page), wasm_mem_tmpl, 1u, 65536u);
+            REQUIRE(len > 0 && (size_t)len < sizeof(page));
+            REQUIRE(tilefinch_view_load_html(v[0], "https://local.test/wasm-64k", page, (size_t)len));
+            REQUIRE(painted(v[0], 0x001f));
+            TilefinchMemory mem_64k, mem_1m;
+            REQUIRE(tilefinch_context_memory(ctx[0], &mem_64k));
+            len = snprintf(page, sizeof(page), wasm_mem_tmpl, 16u, 16u * 65536u);
+            REQUIRE(len > 0 && (size_t)len < sizeof(page));
+            REQUIRE(tilefinch_view_load_html(v[0], "https://local.test/wasm-1m", page, (size_t)len));
+            REQUIRE(painted(v[0], 0x001f));
+            REQUIRE(tilefinch_context_memory(ctx[0], &mem_1m));
+            REQUIRE(mem_1m.current_bytes >= mem_64k.current_bytes + 15u * 65536u - 16384u);
+        }
+        /* First fill ctx[0]'s per-context Wasm cap, proving ctx[1] and ctx[2]
+           are isolated and still instantiate, grow memory, and call imports. */
+        REQUIRE(tilefinch_view_load_html(v[0], "https://local.test/wasm-cap",
+            wasm_cap_html, sizeof(wasm_cap_html)-1));
+        REQUIRE(painted(v[0], 0x001f));
+        for (int i = 1; i < 3; ++i) {
+            char page[1024];
+            int len = snprintf(page, sizeof(page), wasm_tmpl, (i + 1) * 10);
+            REQUIRE(len > 0 && (size_t)len < sizeof(page));
+            REQUIRE(tilefinch_view_load_html(v[i], "https://local.test/wasm", page, (size_t)len));
+            REQUIRE(painted(v[i], 0x001f));
+        }
+        /* Now replace v[0]'s capped page with its own import+grow instance so
+           all three contexts hold live instances with distinct imports. */
+        {
+            char page[1024];
+            int len = snprintf(page, sizeof(page), wasm_tmpl, 10);
+            REQUIRE(len > 0 && (size_t)len < sizeof(page));
+            REQUIRE(tilefinch_view_load_html(v[0], "https://local.test/wasm", page, (size_t)len));
+            REQUIRE(painted(v[0], 0x001f));
+        }
+        int first = reverse ? 2 : 0;
+        REQUIRE(tilefinch_view_destroy(v[first]));
+        v[first] = NULL;
+        TilefinchMemory mem;
+        REQUIRE(tilefinch_context_memory(ctx[first], &mem) && mem.current_bytes == 0);
+        REQUIRE(tilefinch_context_destroy(ctx[first]));
+        ctx[first] = NULL;
+        for (int i = 0; i < 3; ++i) {
+            if (!v[i]) continue;
+            REQUIRE(painted(v[i], 0xf800));
+            REQUIRE(tilefinch_view_destroy(v[i]) && tilefinch_context_destroy(ctx[i]));
+        }
+        return 0;
+    }
+    for (int i = 0; i < 3; ++i) {
+        int n = reverse ? 2-i : i;
         REQUIRE(tilefinch_view_load_html(v[n], "https://local.test/", html, sizeof(html)-1));
         REQUIRE(count[n] == 4 && painted(v[n], 0x001f));
         REQUIRE(tilefinch_view_destroy(v[n]) && tilefinch_context_destroy(ctx[n]));
@@ -471,7 +615,7 @@ int main(void)
     REQUIRE(!tilefinch_check_api(TILEFINCH_EMBED_API_VERSION, 0,
         sizeof(TilefinchViewConfig) - 1, sizeof(TilefinchHostServices), sizeof(TilefinchStep),
         sizeof(TilefinchEvent)));
-    REQUIRE(!output() && !retained_rows() && !wide_view());
+    REQUIRE(!output() && !retained_rows() && !wide_view() && !library_identity());
     REQUIRE(!profile_test(false) && !profile_test(true));
     REQUIRE(!persistent_profile());
     REQUIRE(!custom_assets());

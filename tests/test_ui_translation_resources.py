@@ -230,7 +230,7 @@ class ResourceTests(unittest.TestCase):
                 self.assertLessEqual(len(data), 64 * 1024 - 1, path)
         self.assertEqual(generator.byte_limit(16), 64 * 1024 - 1)
         self.assertEqual(generator.byte_limit(generator.WIDE_VERSION), 128 * 1024)
-        header = (ROOT / "include/tilefinch/ui_language.h").read_text()
+        header = (ROOT / "internal/include/tilefinch/ui_language.h").read_text()
         self.assertIn("#define TILEFINCH_UI_TRANSLATION_BYTES (128u * 1024u)", header)
 
     def test_v17_stays_frozen(self):
@@ -427,7 +427,7 @@ class ResourceTests(unittest.TestCase):
         self.assertLessEqual(required, labels.keys())
         for key in required - {"Downloads"}:
             self.assertTrue(all(value != key for value in labels[key]), key)
-        header = (ROOT / "include/tilefinch/ui_language.h").read_text()
+        header = (ROOT / "internal/include/tilefinch/ui_language.h").read_text()
         self.assertLessEqual(len(rows), int(re.search(r"TILEFINCH_UI_TRANSLATION_ROWS (\d+)u", header).group(1)))
 
     def test_chrome_labels_have_translations(self):
@@ -483,7 +483,7 @@ class ResourceTests(unittest.TestCase):
             "R Skip   Triangle Queue", "X PAUSE  TRI QUEUE  L/R VIDEO",
             "X PLAY  TRI QUEUE  L/R VIDEO", "Loading playlist...",
             "Playlist could not load"}, keys)
-        header = (ROOT / "include/tilefinch/ui_language.h").read_text()
+        header = (ROOT / "internal/include/tilefinch/ui_language.h").read_text()
         bound = int(re.search(r"TILEFINCH_UI_TRANSLATION_ROWS (\d+)u", header).group(1))
         self.assertLessEqual(len(rows), bound)
 

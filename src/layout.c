@@ -6,7 +6,6 @@
 #include "style_cache_internal.h"
 #include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
-#include "layout_validation_diff.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -441,13 +440,10 @@ static void layout_context_cancel(LayoutContext *context)
 
 bool layout_cooperate(LayoutContext *context, lxb_dom_node_t *node)
 {
-#if defined(TILEFINCH_LAYOUT_DIFF) && !defined(__PSP__)
-    layout_validation_time_node(context->layout, node);
-#endif
     context->layout->layout_work_units++;
     context->slice_units++;
     context->slice_last_node = node;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->cancel_next_layout_cooperate) {
         tilefinch_test_faults()->cancel_next_layout_cooperate = false;
         layout_context_cancel(context);
@@ -765,7 +761,7 @@ static size_t layout_node_box_index(const LayoutDocument *layout,
        refusal, or a visual clone still being populated) retain the scan. */
     if (layout->node_index != NULL
         && layout->node_index_count == layout->node_box_count) return SIZE_MAX;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     tilefinch_test_faults()->layout_node_box_scans++;
 #endif
     for (size_t i = 0; i < layout->node_box_count; i++) {
@@ -1751,55 +1747,12 @@ struct LayoutBuildJob {
     uint64_t container_input_generation;
     bool container_log_eligible;
     bool container_log;
-#ifndef TILEFINCH_NO_TRACE
-    LayoutDocument container_check;
-    bool container_check_pending;
-#endif
     bool probe_pass;
     bool retain_container_padding;
     bool preview_truncated;
     bool taken;
     LayoutPreviewThrough preview_through;
 };
-
-#ifndef TILEFINCH_NO_TRACE
-/* TILEFINCH_VERIFY_CONTAINER_QUERY_LOG: a verified one-pass layout must equal
-   the measured rebuild exactly. Reports any difference on stderr. */
-static void layout_job_check_container_log(LayoutBuildJob *job)
-{
-    if (!job->container_check_pending) return;
-    job->container_check_pending = false;
-    const LayoutDocument *a = &job->container_check, *b = &job->layout;
-    size_t mismatch = SIZE_MAX;
-    if (a->count != b->count || a->height != b->height
-        || a->width != b->width || a->node_box_count != b->node_box_count) {
-        mismatch = 0;
-    }
-    for (size_t i = 0; mismatch == SIZE_MAX && i < a->count; i++) {
-        const DrawCommand *x = &a->commands[i], *y = &b->commands[i];
-        if (x->type != y->type || x->x != y->x || x->y != y->y
-            || x->width != y->width || x->height != y->height
-            || x->color != y->color || x->image != y->image
-            || x->text_length != y->text_length
-            || (x->type == DRAW_TEXT && x->text_length != 0
-                && x->text != NULL && y->text != NULL
-                && memcmp(x->text, y->text, x->text_length) != 0))
-            mismatch = i;
-    }
-    for (size_t i = 0; mismatch == SIZE_MAX && i < a->node_box_count; i++) {
-        const LayoutNodeBox *x = &a->node_boxes[i], *y = &b->node_boxes[i];
-        if (x->node != y->node || x->x != y->x || x->y != y->y
-            || x->width != y->width || x->height != y->height)
-            mismatch = i;
-    }
-    fprintf(stderr, "container-query-log-check %s commands=%zu/%zu "
-            "height=%d/%d boxes=%zu/%zu at=%zu\n",
-            mismatch == SIZE_MAX ? "same" : "MISMATCH", a->count, b->count,
-            a->height, b->height, a->node_box_count, b->node_box_count,
-            mismatch == SIZE_MAX ? 0 : mismatch);
-    layout_destroy(&job->container_check);
-}
-#endif
 
 static void layout_job_end_container_log(LayoutBuildJob *job)
 {
@@ -1826,7 +1779,7 @@ static void layout_job_fail(LayoutBuildJob *job,
 static bool layout_job_init(LayoutBuildJob *job)
 {
     LayoutDocument *layout = &job->layout;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_layout_context) {
         tilefinch_test_faults()->refuse_next_layout_context = false;
         budget_inject_failure_after(job->budget, 0);
@@ -1835,9 +1788,6 @@ static bool layout_job_init(LayoutBuildJob *job)
     LayoutContext *context = budget_calloc(job->budget, 1, sizeof(*context));
     if (context == NULL) return false;
     job->context = context;
-#if defined(TILEFINCH_LAYOUT_DIFF) && !defined(__PSP__)
-    layout_validation_time_begin(&job->layout);
-#endif
     /* After a complete layout measured the geometry, a complete relayout
        (a script mutation, an image batch) usually measures the same and
        keeps its single probe; the log would only add its lookups. */
@@ -2449,9 +2399,6 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
             job->phase = LAYOUT_JOB_CONTAINER_STATE;
             return job->status;
         }
-#ifndef TILEFINCH_NO_TRACE
-        layout_job_check_container_log(job);
-#endif
         job->phase = LAYOUT_JOB_DONE;
         job->status = LAYOUT_BUILD_COMPLETE;
         return job->status;
@@ -2488,18 +2435,6 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
         layout_job_end_container_log(job);
         job->probe_pass = false;
         job->retain_container_padding = false;
-#ifndef TILEFINCH_NO_TRACE
-        /* Lab self-check: rebuild anyway and compare (see below). */
-        if (verified
-            && getenv("TILEFINCH_VERIFY_CONTAINER_QUERY_LOG") != NULL) {
-            layout_destroy(&job->container_check);
-            job->container_check = job->layout;
-            memset(&job->layout, 0, sizeof(job->layout));
-            job->container_check_pending = true;
-            verified = false;
-            measured_signature = job->container_previous_signature + 1u;
-        }
-#endif
         if (measured_signature == job->container_previous_signature
             || verified) {
             /* Only the geometry collector needs these sidecars. A kept
@@ -2565,9 +2500,6 @@ bool layout_build_job_take(LayoutBuildJob *job, LayoutDocument *layout)
         job->preview_y_limit <= 0 && !job->preview_truncated);
     if (job->layout.reuse_serial != 0)
         job->layout.image_fingerprint = images_layout_fingerprint(job->images);
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_report_build(&job->layout);
-#endif
     *layout = job->layout;
     memset(&job->layout, 0, sizeof(job->layout));
     job->taken = true;
@@ -2590,9 +2522,6 @@ void layout_build_job_destroy(LayoutBuildJob *job)
 {
     if (job == NULL) return;
     layout_job_end_container_log(job);
-#ifndef TILEFINCH_NO_TRACE
-    layout_destroy(&job->container_check);
-#endif
     if (job->context != NULL) {
         layout_release_context(job->context, job->budget);
         job->context = NULL;
@@ -3321,9 +3250,6 @@ size_t layout_grid_columns_for_node(const LayoutDocument *layout,
 void layout_destroy(LayoutDocument *layout)
 {
     if (layout == NULL) return;
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_forget(layout);
-#endif
     if (layout->budget != NULL) {
         budget_free(layout->budget, layout->commands);
         budget_free(layout->budget, layout->links);
@@ -3561,9 +3487,6 @@ static void layout_image_boxes_note_floating(ImageLayoutBoxes *boxes,
 void layout_keep_image_boxes(LayoutDocument *layout, ImageLayoutBoxes *boxes)
 {
     if (layout == NULL || boxes == NULL || boxes->layout != layout) return;
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_forget(layout);
-#endif
     boxes->floating_count = 0;
     for (size_t r = 0; r < layout->fixed_count; r++)
         layout_image_boxes_note_floating(boxes,
@@ -3605,7 +3528,7 @@ static const LayoutNodeBox *layout_image_box_find(
         uintptr_t key = (uintptr_t) node;
         size_t low = 0, high = boxes->taken_count;
         while (low < high) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
             tilefinch_test_faults()->layout_image_box_probes++;
 #endif
             size_t middle = low + (high - low) / 2u;
@@ -4109,7 +4032,7 @@ bool layout_apply_focus_color_paint(
                 || !layout_focus_text_painted(c, style, other)) return false;
             layout_bounds_add(bounds, c->x, c->y, c->width, c->height);
         }
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->focus_color_command_visits += runs->count;
 #endif
         for (size_t k = 0; k < runs->count; k++) {
@@ -4153,7 +4076,7 @@ bool layout_apply_focus_color_paint(
         size_t ellipsis_count = 0;
         bool ellipsis_overflow = false;
         size_t recoloured = 0;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->focus_color_command_visits += layout->count;
 #endif
         for (size_t i = 0; i < layout->count; i++) {
@@ -4201,7 +4124,7 @@ bool layout_apply_focus_color_paint(
                 if (layout_focus_ellipsis_near(
                         &layout->commands[ellipses[k]], bounds)) return false;
             if (ellipsis_overflow) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
                 tilefinch_test_faults()->focus_color_command_visits +=
                     layout->count;
 #endif
@@ -4226,7 +4149,7 @@ bool layout_apply_focus_color_paint(
                     c->opacity_scale = text_opacity;
                 }
             } else {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
                 tilefinch_test_faults()->focus_color_command_visits +=
                     layout->count;
 #endif

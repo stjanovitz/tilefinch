@@ -1,6 +1,6 @@
 #define NAVIGATION_SPECULATIVE_RESOURCE_TIMEOUT_MS 5000L
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 void navigation_test_refuse_next_stream_scheduler_creation(void)
 {
     tilefinch_test_faults()->refuse_next_stream_scheduler = true;

@@ -1,5 +1,9 @@
 # From a device contract to a headless test
 
+This page is for developers of [embedded applications](APPLICATION.md) who
+connect a page to their device's hardware. It covers device contracts,
+generated bindings, mocks and headless tests.
+
 With a bridge-enabled SDK, write a [JSON contract](../../examples/embed-sdk/device/services.json)
 and generate bindings into a **build** directory. Do not generate over your own files.
 

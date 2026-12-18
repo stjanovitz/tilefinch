@@ -1,4 +1,7 @@
 #include "tilefinch/platform.h"
+#ifdef TILEFINCH_HOST_VIEWS
+#include "host_scope.h"
+#endif
 #include "store_io.h"
 #include "tilefinch/work_ledger.h"
 #include "tilefinch_test_faults.h"
@@ -13,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "storage_space.inc"
+
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_RESOURCE, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_RESOURCE, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RESOURCE, (p), (s))
@@ -21,7 +26,11 @@
 #include <sys/random.h>
 #endif
 
+#ifndef TILEFINCH_HOST_VIEWS
 static TilefinchPlatformServices installed_services;
+#else
+#define installed_services (tilefinch_host_scope->services)
+#endif
 
 #ifndef __PSP__
 bool tilefinch_platform_distinct_directories(const char *left, const char *right)
@@ -106,16 +115,20 @@ static int rename_over(const char *from, const char *to)
 {
     struct stat status;
 #ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->replace_file_rename_io_error) {
         tilefinch_test_faults()->replace_file_rename_io_error = false;
         errno = EIO;
         return -1;
     }
     if (!tilefinch_test_faults()->replace_file_no_replace) {
+#endif
         int result = store_rename(from, to);
         if (result != 0 && (errno == EISDIR || errno == ENOTDIR)) errno = EEXIST;
         return result;
+#ifdef TILEFINCH_TEST_FAULTS
     }
+#endif
 #endif
     if (store_stat(to, &status) == 0) {
         errno = EEXIST;
@@ -124,7 +137,7 @@ static int rename_over(const char *from, const char *to)
     return errno == ENOENT ? store_rename(from, to) : -1;
 }
 
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
 static bool replace_fault(bool *fault)
 {
     bool fire = *fault;
@@ -209,27 +222,27 @@ bool tilefinch_platform_replace_file(const char *temporary, const char *path,
         return !keep && S_ISDIR(status.st_mode) && store_rmdir(path) == 0 &&
                store_rename(temporary, path) == 0;
     }
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (keep) replace_process_cut(TILEFINCH_REPLACE_BEFORE_ROTATION);
 #endif
     if (rename_over(path, backup) != 0) {
         /* Only a confirmed target collision permits retiring the older
            backup. In particular, an I/O error is not a collision. */
         if (errno != EEXIST || store_unlink(backup) != 0) return false;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         if (keep) replace_process_cut(TILEFINCH_REPLACE_AFTER_RETIRING_BACKUP);
 #endif
         if (store_rename(path, backup) != 0) return false;
     }
     bool refuse = false;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (keep) replace_process_cut(TILEFINCH_REPLACE_AFTER_ROTATION);
     if (keep && replace_fault(&tilefinch_test_faults()->replace_file_crash_after_backup))
         return false;
     refuse = replace_fault(&tilefinch_test_faults()->replace_file_fail_install);
 #endif
     if (!refuse && store_rename(temporary, path) == 0) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         if (keep) replace_process_cut(TILEFINCH_REPLACE_AFTER_INSTALL);
 #endif
         if (!keep) (void) store_unlink(backup);
@@ -247,7 +260,7 @@ bool tilefinch_platform_replace_file_no_copy(const char *temporary,
         || store_stat(temporary, &status) != 0 || !S_ISREG(status.st_mode)) return false;
     if (rename_over(temporary, path) == 0) return true;
     if (errno != EEXIST || store_unlink(path) != 0) return false;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (replace_fault(&tilefinch_test_faults()->replace_file_fail_install))
         return false;
 #endif
@@ -297,7 +310,8 @@ uint64_t tilefinch_platform_monotonic_time_ns(void)
     }
 #endif
     clock_t ticks = clock();
-    if (ticks < 0 || CLOCKS_PER_SEC <= 0) return tilefinch_platform_wall_time_ns();
+    if (ticks == (clock_t) -1 || CLOCKS_PER_SEC <= 0)
+        return tilefinch_platform_wall_time_ns();
     return (uint64_t) ticks * UINT64_C(1000000000)
            / (uint64_t) CLOCKS_PER_SEC;
 }
@@ -643,4 +657,25 @@ void tilefinch_platform_log_message(const char *message)
         fputs(message, stderr);
         fputc('\n', stderr);
     }
+}
+
+bool tilefinch_platform_query_free_space_with(
+    const char *directory, uint64_t *available,
+    TilefinchSpaceQuery query, void *opaque)
+{
+    return tilefinch_storage_query_free_space_impl(
+        directory, available, query, opaque);
+}
+
+bool tilefinch_platform_query_free_space(
+    const char *directory, uint64_t *available)
+{
+#ifdef TILEFINCH_LIBRARY
+    TilefinchHostScope *owner = tilefinch_host_scope;
+    if (owner->storage_budget)
+        return directory && available && owner->storage.free_space &&
+               owner->storage.free_space(owner->user, directory, available);
+#endif
+    return tilefinch_storage_query_free_space_impl(
+        directory, available, tilefinch_storage_system_space_query, NULL);
 }

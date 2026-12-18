@@ -10,6 +10,8 @@
  * on (see cmake/TilefinchTargets.cmake). Shipping EBOOTs omit this TU.
  */
 #include "psp_app_validation.h"
+
+#include <inttypes.h>
 #include "../../embed/view_internal.h"
 #include "tilefinch/browser_report.h"
 #include "tilefinch/pixel_math.h"
@@ -1173,9 +1175,10 @@ static void psp_present_probe_note(bool media_replaces_page,
         }
     }
     if (psp_present_probe.presents % 100u == 0) {
-        printf("tilefinch-media-present-probe: presents=%u video=%u "
-               "stage=%u black=%u repeats=%u back=%u refused=%u "
-               "buffering=%u\n",
+        printf("tilefinch-media-present-probe: presents=%" PRIu32
+               " video=%" PRIu32 " stage=%" PRIu32 " black=%" PRIu32
+               " repeats=%" PRIu32 " back=%" PRIu32 " refused=%" PRIu32
+               " buffering=%" PRIu32 "\n",
                psp_present_probe.presents, psp_present_probe.video,
                psp_present_probe.stage, psp_present_probe.black,
                psp_present_probe.repeats, psp_present_probe.back,

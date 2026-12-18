@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where script time went, from the script split (include/tilefinch/script_split.h).
+"""Where script time went, from the script split (internal/include/tilefinch/script_split.h).
 
   tools/script_split_report.py LOG [--from MARK] [--to MARK] [--top N]
 

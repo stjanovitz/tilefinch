@@ -326,7 +326,7 @@ Commands that mirror a PSP feature or print a report:
   prints the page's `heavy-page` line (class none, content, shell or over;
   script bytes; estimated PSP start time; waiting scripts; planned and
   reachable heap; visible text measured at commit; see
-  `include/tilefinch/script_admission.h`), which the site census records.
+  `internal/include/tilefinch/script_admission.h`), which the site census records.
   Its first line's `memory-rescue=yes` says the page's realm ran out of
   memory, its server-rendered body was put back and the realm retired (the
   census records it as `heavy.memory_rescue`).
@@ -612,7 +612,7 @@ five-minute wall-clock ceiling:
 ./benchmarks/run-platform-session.sh build-preset-release /tmp/platform-session
 ```
 
-This deliberately is not a CTest, development-test, or port-readiness member;
+This deliberately is not a CTest or development-test member;
 run it only when explicitly qualifying the simulator. The deterministic fault
 recovery and selected neutral Web-platform checks are separate and fast:
 

@@ -3767,7 +3767,7 @@ bool psp_media_advance(
        half-frame due rule after this work, including the software fallback. */
     uint64_t audio_prepare_us = 0;
     if (media->have_frame && media->ui.playing
-        && media->frame.width > PSP_MEDIA_MPEG_DECODE_WIDTH
+        && media->frame.width > (int) PSP_MEDIA_MPEG_DECODE_WIDTH
         && !media->audio_hold.applied
         && !psp_media_startup_active(&media->startup)
         && !media->seek_floor.armed

@@ -40,14 +40,16 @@ set(TILEFINCH_APPLICATION_SOURCES
     src/youtube_subtitles.c
 )
 
-set(TILEFINCH_CORE_SOURCES
-    src/media_access.c
+# Portable browser engine core shared by both libtilefinch (tilefinch_embed)
+# and the device/lab builds (tilefinch_core). Keep PSP/device-app backends
+# and lab/test instrumentation in the separate lists below so libtilefinch
+# stays opt-in by construction.
+set(TILEFINCH_ENGINE_SOURCES
     src/browser_config.c
     src/browser_engine.c
     src/browser_turn.c
     src/browser_heavy_notice.c
     src/browser_profile.c
-    src/browser_policy.c
     src/browser_tabs.c
     src/browser_tab_flow.c
     src/budget.c
@@ -55,9 +57,7 @@ set(TILEFINCH_CORE_SOURCES
     src/frame_pumps.c
     src/preview_policy.c
     src/declarative_refresh.c
-    src/tilefinch_test_faults.c
     src/bot_wall.c
-    src/captive_portal.c
     src/content_blocker.c
     src/content_security_policy.c
     src/controller.c
@@ -72,24 +72,18 @@ set(TILEFINCH_CORE_SOURCES
     src/document_adopted_sheets.c
     src/document_backing.c
     ${PSP_BROWSER_TRANSPORT_SOURCE}
-    src/fetch_fault.c
-    src/fetch_websocket_frames.c
     src/frame_sandbox.c
     src/page_dialog.c
     src/media_capture.c
-    src/media_capture_input.c
     src/font.c
     src/game_audio.c
     src/game_audio_timeline.c
     src/gamepad.c
-    src/glyph_component.c
-    src/ui_language.c
     src/image.c
     src/image_noscript.c
     src/image_decode.c
     src/image_retarget.c
     src/image_svg_decode.c
-    src/generated/js_bootstrap.c
     src/generated/js_bootstrap_bytecode.c
     src/js_dom_bindings.c
     src/js_game_audio.c
@@ -106,13 +100,7 @@ set(TILEFINCH_CORE_SOURCES
     src/js_runtime.c
     src/layout.c
     src/layout_bidi.c
-    src/media_backend.c
-    src/media_hls.c
     src/media_mp3.c
-    src/swdec/swdec_ts.c
-    src/media_source.c
-    src/media_http.c
-    src/media_worker_request.c
     src/layout_block.c
     src/layout_block_decoration.c
     src/layout_block_flexrow.c
@@ -130,18 +118,9 @@ set(TILEFINCH_CORE_SOURCES
     src/layout_replaced.c
     src/layout_reuse.c
     src/layout_text_cache.c
-    src/layout_validation_diff.c
     src/layout_scroll.c
     src/layout_table.c
     src/navigation.c
-    src/work_vector.c
-    src/work_ledger.c
-    src/script_split.c
-    src/script_census.c
-    src/media_file.c
-    src/media_mp4.c
-    src/multiplayer.c
-    src/multiplayer_protocol.c
     src/omnibox.c
     src/file_download.c
     src/page_find.c
@@ -182,12 +161,50 @@ set(TILEFINCH_CORE_SOURCES
     src/style_spans.c
     src/style_sheet.c
     src/style_values.c
-    src/tls_session_store.c
     src/text_bidi.c
     src/text_encoding.c
     src/url.c
-    src/web_app_manifest.c
     src/viewport.c
+)
+
+# Lab, census, and fault-injection instrumentation (never compiled into libtilefinch).
+set(TILEFINCH_LAB_SOURCES
+    src/tilefinch_test_faults.c
+    src/fetch_fault.c
+    src/work_vector.c
+    src/work_ledger.c
+    src/script_split.c
+    src/script_census.c
+)
+
+# PSP / device-app backends with no public libtilefinch surface.
+set(TILEFINCH_DEVICE_APP_SOURCES
+    src/media_access.c
+    src/browser_policy.c
+    src/captive_portal.c
+    src/fetch_websocket_frames.c
+    src/media_capture_input.c
+    src/glyph_component.c
+    src/ui_language.c
+    src/media_backend.c
+    src/media_hls.c
+    src/swdec/swdec_ts.c
+    src/media_source.c
+    src/media_http.c
+    src/media_worker_request.c
+    src/media_file.c
+    src/media_mp4.c
+    src/multiplayer.c
+    src/multiplayer_protocol.c
+    src/tls_session_store.c
+    src/web_app_manifest.c
+)
+
+set(TILEFINCH_CORE_SOURCES
+    ${TILEFINCH_ENGINE_SOURCES}
+    src/generated/js_bootstrap.c
+    ${TILEFINCH_LAB_SOURCES}
+    ${TILEFINCH_DEVICE_APP_SOURCES}
 )
 add_library(tilefinch_sheenbidi STATIC
     third_party/sheenbidi/Source/SheenBidi.c)
@@ -196,31 +213,6 @@ target_include_directories(tilefinch_sheenbidi PUBLIC
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sheenbidi/Source")
 target_compile_definitions(tilefinch_sheenbidi PRIVATE
     SB_CONFIG_UNITY=1 SB_CONFIG_DISABLE_SCRATCH_MEMORY=1)
-
-set(TILEFINCH_PSP_FRONTEND_SOURCES
-    src/main.c
-    src/interactive_main.c
-    src/failure_recovery_main.c
-    src/psp_text_input.c
-    src/psp_ui.c
-    src/psp_ui_menu.c
-    src/psp_voice_input.c
-    src/psp_network.c
-    src/psp_time.c
-    src/media_backend_psp.c
-    src/media_backend_psp_imports.S
-)
-set(TILEFINCH_PORTABILITY_SOURCES
-    ${TILEFINCH_CORE_SOURCES}
-    ${TILEFINCH_APPLICATION_SOURCES}
-    ${TILEFINCH_PSP_FRONTEND_SOURCES}
-)
-list(REMOVE_DUPLICATES TILEFINCH_PORTABILITY_SOURCES)
-string(REPLACE ";" "\n" TILEFINCH_PORTABILITY_SOURCE_MANIFEST
-       "${TILEFINCH_PORTABILITY_SOURCES}")
-file(GENERATE
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tilefinch-portability-sources.txt"
-    CONTENT "${TILEFINCH_PORTABILITY_SOURCE_MANIFEST}\n")
 
 set(TILEFINCH_CENSUS_BOOTSTRAP_BYTECODE "" CACHE FILEPATH
     "Private generated bootstrap with line keys for attribution only")
@@ -374,12 +366,15 @@ else()
         "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}/*.js")
     list(APPEND TILEFINCH_BOOTSTRAP_INPUTS
         "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}/sources.def")
+    if(NOT TARGET tilefinch_brotli_decode)
+        include(cmake/brotli_vendored.cmake)
+    endif()
     add_executable(tilefinch_bootstrap_bytecode_generator
         tools/bootstrap_bytecode_generator.c)
     target_include_directories(tilefinch_bootstrap_bytecode_generator PRIVATE
-        include src)
+        include internal/include src)
     target_link_libraries(tilefinch_bootstrap_bytecode_generator PRIVATE
-        qjs)
+        qjs tilefinch_brotli_test_encode)
     add_custom_target(regenerate_tilefinch_bootstrap
         COMMAND tilefinch_bootstrap_bytecode_generator
             "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}"
@@ -407,12 +402,18 @@ else()
     add_dependencies(tilefinch_core check_tilefinch_bootstrap_generated)
 endif()
 
-target_include_directories(tilefinch_core PUBLIC include PRIVATE
+target_include_directories(tilefinch_core PUBLIC include internal/include PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sheenbidi/Source"
     "${stb_SOURCE_DIR}" "${nanosvg_SOURCE_DIR}/src"
     "${libwebp_SOURCE_DIR}/src")
+if(NOT TARGET tilefinch_brotli_decode)
+    include(cmake/brotli_vendored.cmake)
+endif()
 target_link_libraries(tilefinch_core PUBLIC webpdecoder tilefinch_sheenbidi)
+if(NOT TARGET freetype)
+    target_link_libraries(tilefinch_core PUBLIC tilefinch_brotli_decode)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The C11 build uses POSIX interfaces such as strnlen and clock_gettime.
     # glibc otherwise hides them in strict ISO C mode.

@@ -79,7 +79,7 @@ PAINTER_FIXED_COLORS = {
 
 
 def source_files():
-    for folder in ("src", "include"):
+    for folder in ("src", "include", "internal/include"):
         for path in sorted((ROOT / folder).rglob("*")):
             # Generated tables carry no chrome colors and are large.
             if "generated" in path.relative_to(ROOT).parts:
@@ -182,7 +182,7 @@ class ThemeColorTests(unittest.TestCase):
 
 def rgb565_luminance(color):
     """WCAG luminance of #RRGGBB after the PSP's RGB565 reduction, with the
-    expansion identities of include/tilefinch/pixel_math.h."""
+    expansion identities of internal/include/tilefinch/pixel_math.h."""
     red, green, blue = (int(color[at:at + 2], 16) for at in (1, 3, 5))
     channels = ((red >> 3) * 1053 >> 7, ((green >> 2) * 259 + 3) >> 6,
                 (blue >> 3) * 1053 >> 7)

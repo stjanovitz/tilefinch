@@ -1,4 +1,5 @@
 #include <quickjs.h>
+#include <brotli/encode.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -1945,16 +1946,39 @@ static size_t bytecode_header_length(const uint8_t *bytecode, size_t length)
 }
 
 static void emit_bytecode_record(FILE *output, const BootstrapInput *input,
-                                 BootstrapCopy copy)
+                                 BootstrapCopy copy, size_t bytecode_length)
 {
     size_t length = 0;
     const char *source = copy_source(input, copy, &length);
     fprintf(output,
             "const BrowserBootstrapBytecode TILEFINCH_BOOTSTRAP_SYMBOL(%s) = {\n"
-            "    %s_data, sizeof(%s_data), %zu, "
+            "    %s_data, sizeof(%s_data), %zu, %zu, "
             "UINT64_C(0x%016" PRIx64 ")\n};\n",
             input->bytecode_symbol, input->bytecode_symbol,
-            input->bytecode_symbol, length, source_hash(source, length));
+            input->bytecode_symbol, bytecode_length, length,
+            source_hash(source, length));
+}
+
+static int compress_lazy_bytecode(const uint8_t *input, size_t input_length,
+                                  uint8_t **output, size_t *output_length)
+{
+    *output = NULL;
+    *output_length = 0;
+    size_t capacity = BrotliEncoderMaxCompressedSize(input_length);
+    if (capacity == 0) capacity = input_length + 64;
+    uint8_t *buffer = malloc(capacity);
+    if (buffer == NULL) return 0;
+    size_t encoded_size = capacity;
+    if (!BrotliEncoderCompress(
+            9, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC,
+            input_length, input, &encoded_size, buffer)
+        || encoded_size >= input_length) {
+        free(buffer);
+        return 0;
+    }
+    *output = buffer;
+    *output_length = encoded_size;
+    return 1;
 }
 
 /* `shared` counts the modules both copies share but for the header. */
@@ -1968,8 +1992,11 @@ static int emit_bytecode(FILE *output, JSContext *const contexts[COPY_COUNT],
        for it; page scripts are compiled and cached as before. */
     const int flags = JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_PINNED_ATOMS
         | JS_WRITE_OBJ_STRIP_UNUSED_LOCALS;
+    const int pinned = pinned_source(input);
     uint8_t *bytecode[COPY_COUNT] = {NULL, NULL};
+    uint8_t *compressed[COPY_COUNT] = {NULL, NULL};
     size_t lengths[COPY_COUNT] = {0, 0}, headers[COPY_COUNT] = {0, 0};
+    size_t compressed_lengths[COPY_COUNT] = {0, 0};
     int ok = 1;
     for (int c = 0; ok && c < COPY_COUNT; c++) {
         bytecode[c] = compile_bytecode(contexts[c], input, (BootstrapCopy) c,
@@ -1977,13 +2004,24 @@ static int emit_bytecode(FILE *output, JSContext *const contexts[COPY_COUNT],
         headers[c] = bytecode[c] == NULL
             ? 0 : bytecode_header_length(bytecode[c], lengths[c]);
         ok = headers[c] != 0;
+        /* Non-pinned lazy modules already relocate atoms and copy function
+           code out of ROM on restore; Brotli-compressing them reclaims
+           ~400 KiB of permanent .rodata RAM without affecting eager startup
+           or pinned ROM zero-copy execution. */
+        if (ok && !pinned) {
+            (void) compress_lazy_bytecode(
+                bytecode[c], lengths[c], &compressed[c],
+                &compressed_lengths[c]);
+        }
     }
-    if (ok && input->shipping_source == NULL
+    int same_raw = ok && input->shipping_source == NULL
         && lengths[COPY_FULL] - headers[COPY_FULL]
                == lengths[COPY_SHIPPING] - headers[COPY_SHIPPING]
         && memcmp(bytecode[COPY_FULL] + headers[COPY_FULL],
                   bytecode[COPY_SHIPPING] + headers[COPY_SHIPPING],
-                  lengths[COPY_FULL] - headers[COPY_FULL]) == 0) {
+                  lengths[COPY_FULL] - headers[COPY_FULL]) == 0;
+    if (ok && same_raw && compressed[COPY_FULL] == NULL
+        && compressed[COPY_SHIPPING] == NULL) {
         HexWriter writer = {output, 0, 0};
         fprintf(output, "static const unsigned char %s_data[] = {\n",
                 input->bytecode_symbol);
@@ -1993,25 +2031,32 @@ static int emit_bytecode(FILE *output, JSContext *const contexts[COPY_COUNT],
                   lengths[COPY_FULL] - headers[COPY_FULL]);
         hex_finish(&writer);
         fputs("};\n", output);
-        emit_bytecode_record(output, input, COPY_FULL);
+        emit_bytecode_record(output, input, COPY_FULL, lengths[COPY_FULL]);
         (*shared)++;
     } else if (ok) {
+        if (same_raw) (*shared)++;
         for (int c = 0; c < COPY_COUNT; c++) {
+            const uint8_t *stored = compressed[c] != NULL
+                ? compressed[c] : bytecode[c];
+            size_t stored_length = compressed[c] != NULL
+                ? compressed_lengths[c] : lengths[c];
             HexWriter writer = {output, 0, 0};
             fputs(c == COPY_FULL ? "#ifdef TILEFINCH_BOOTSTRAP_TEST_PROBES\n"
                                  : "#else\n", output);
             fprintf(output, "static const unsigned char %s_data[] = {\n",
                     input->bytecode_symbol);
-            hex_bytes(&writer, bytecode[c], lengths[c]);
+            hex_bytes(&writer, stored, stored_length);
             hex_finish(&writer);
             fputs("};\n", output);
-            emit_bytecode_record(output, input, (BootstrapCopy) c);
+            emit_bytecode_record(output, input, (BootstrapCopy) c, lengths[c]);
         }
         fputs("#endif\n", output);
     }
     fputc('\n', output);
-    for (int c = 0; c < COPY_COUNT; c++)
+    for (int c = 0; c < COPY_COUNT; c++) {
+        free(compressed[c]);
         if (bytecode[c] != NULL) js_free(contexts[c], bytecode[c]);
+    }
     return ok && !ferror(output);
 }
 

@@ -22,7 +22,7 @@ typedef struct {
 
 void swdec_csc_rows_c(const SwdecCscPlanes *p, int row0, int row1);
 
-#if defined(__psp__) || defined(PSP)
+#if defined(__PSP__)
 /* Main CPU only (the Media Engine has no VFPU). The caller's thread must
    have the VFPU attribute. Falls back to the portable converter for any
    geometry the vector loop cannot address word-aligned. */

@@ -80,7 +80,7 @@
  * this is roughly four times what the worst frame needs.
  */
 #define PSP_MEDIA_PRESENT_GE_LIST_BYTES 4096u
-/* Scanout rows are padded to 512 pixels; see include/tilefinch/psp_display.h. */
+/* Scanout rows are padded to 512 pixels; see internal/include/tilefinch/psp_display.h. */
 #define PSP_MEDIA_PRESENT_VRAM_STRIDE 512
 #define PSP_MEDIA_PRESENT_EDRAM_BYTES 0x00200000u
 #define PSP_MEDIA_PRESENT_UNCACHED 0x40000000u

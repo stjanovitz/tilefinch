@@ -385,7 +385,7 @@ static void browser_engine_embed_hop_navigation(
 static void browser_engine_embed_hop_departure(BrowserEngine *engine,
                                                bool leaving);
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 static uint64_t browser_engine_test_recovery_time_us;
 static uint64_t browser_engine_test_recovery_elapsed_us;
 
@@ -419,7 +419,7 @@ static bool browser_engine_test_consume_render_shell_refusal(void)
 
 static uint64_t browser_engine_recovery_now_us(void)
 {
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (browser_engine_test_recovery_time_us != 0u)
         return browser_engine_test_recovery_time_us;
 #endif
@@ -1739,10 +1739,6 @@ bool browser_engine_metrics(const BrowserEngine *engine,
         metrics->idle_slice_overruns = engine->render.idle_slice_overruns;
         metrics->idle_image_admission_skips =
             engine->render.idle_image_admission_skips;
-        metrics->idle_glyphs_prewarmed =
-            engine->render.idle_glyphs_prewarmed;
-        metrics->idle_glyph_cache_misses =
-            engine->render.idle_glyph_cache_misses;
         metrics->idle_work_us = engine->render.idle_us;
         metrics->maximum_idle_slice_us = engine->render.max_idle_slice_us;
         metrics->maximum_idle_unit_us = engine->render.max_idle_unit_us;
@@ -4232,14 +4228,6 @@ bool browser_engine_history_step_rollback(BrowserEngine *engine, bool forward)
     const NavigationEntry *ignored = NULL;
     return forward ? navigation_back(&engine->navigation, &ignored)
                    : navigation_forward(&engine->navigation, &ignored);
-}
-
-BrowserHistoryOutcome browser_engine_open_local_history(
-    BrowserEngine *engine, bool forward, const char *expected_url,
-    bool restore_scroll, BrowserHistoryOpen open, void *context)
-{
-    return browser_engine_open_local_by(engine, forward ? 1 : -1, expected_url,
-                                         restore_scroll, open, context);
 }
 
 BrowserHistoryOutcome browser_engine_open_local_by(
@@ -7099,12 +7087,6 @@ bool browser_engine_background_pending(const BrowserEngine *engine)
     return nav && navigation_background_resources_pending(nav);
 }
 
-bool browser_engine_same_document(const BrowserEngine *engine, const char *url)
-{
-    const NavigationSession *nav = browser_engine_navigation_view(engine);
-    return nav && url && navigation_url_is_same_document(nav, url);
-}
-
 bool browser_engine_bot_wall(const BrowserEngine *engine, NavigationBotWall *wall)
 {
     const NavigationSession *nav = browser_engine_navigation_view(engine);
@@ -7436,9 +7418,6 @@ static bool browser_engine_apply_presentation_transaction(
             || (restore->basic_focus_visible && restore->focus_identity != 0))
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         && !browser_validation_basic_history_full_layout
-#endif
-#ifndef TILEFINCH_NO_TRACE
-        && getenv("TILEFINCH_DISABLE_FAST_BASIC_HISTORY") == NULL
 #endif
         ;
     bool allow_preview = history_band || (!restoring_basic && (changing_basic

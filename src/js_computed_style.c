@@ -867,11 +867,7 @@ void js_rt_bridge_computed_style_note_mutation(
         }
         bool exact_tokens = changed_tokens != NULL
             && changed_token_count <= SCRIPT_MUTATION_TOKEN_LIMIT;
-        if (
-#ifndef TILEFINCH_NO_TRACE
-            getenv("TILEFINCH_DISABLE_HAS_SCOPED_INVALIDATION") != NULL ||
-#endif
-            !style_has_note_change(
+        if (!style_has_note_change(
                 bridge->stylesheet, node, tree, has_attribute,
                 exact_tokens ? changed_tokens : NULL,
                 exact_tokens ? changed_token_count : 0,
@@ -2633,11 +2629,6 @@ typedef struct {
     int containing_width;
 } ComputedStyleRead;
 
-#ifndef TILEFINCH_NO_TRACE
-static void computed_style_verify_container_read(const ComputedStyleRead *read,
-    const ComputedStyle *proof, bool flushed, uint64_t dom, uint64_t cascade);
-#endif
-
 /* Hands `value` back as the read's whole answer and ends resolution. */
 static bool computed_style_answer(JSValue *answer, JSValue value)
 {
@@ -2723,12 +2714,6 @@ static int computed_style_without_container_flush(
        is only a hint; the normal flush checks all of its generations. */
     if (bridge->host != NULL && bridge->host->geometry_content_generation
             == bridge->document->content_generation) return 0;
-#ifndef TILEFINCH_NO_TRACE
-    static int disabled = -1;
-    if (disabled < 0)
-        disabled = getenv("TILEFINCH_DISABLE_CONTAINER_READ_PROOF") != NULL;
-    if (disabled) return 0;
-#endif
     if (argc > 2) {
         if (!JS_IsString(argv[2])) return 0;
         size_t length;
@@ -2848,11 +2833,6 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     int containing_width = 0, content_width = 0;
     PseudoElement pseudo = PSEUDO_NONE;
     ComputedStyle *style = &read->style;
-#ifndef TILEFINCH_NO_TRACE
-    bool verify_proof = false, verify_flushed = false;
-    uint64_t verify_dom = 0, verify_cascade = 0;
-    ComputedStyle proof_style;
-#endif
     if (cascade_only ? cascade_refresh
         : ((bridge->relayout_dirty != NULL && *bridge->relayout_dirty
             && !style_only)
@@ -2869,15 +2849,6 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
 #ifndef TILEFINCH_NO_TRACE
                 if (tilefinch_trace_runtime_steps())
                     fprintf(stderr, "computed-style-container-proof property=%s\n", name);
-                static int verify = -1;
-                if (verify < 0)
-                    verify = getenv("TILEFINCH_VERIFY_CONTAINER_READ_PROOF") != NULL;
-                if (verify) {
-                    verify_proof = true;
-                    verify_dom = bridge->document->content_generation;
-                    verify_cascade = document_style_generation();
-                    proof_style = read->style;
-                } else
 #endif
                 goto resolved;
             }
@@ -2890,9 +2861,6 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
                     (int) style_container_layout_state_present(bridge->stylesheet));
 #endif
         if (js_rt_bridge_flush_synchronous_layout(bridge, node)) {
-#ifndef TILEFINCH_NO_TRACE
-            verify_flushed = true;
-#endif
             if (!js_rt_notify_style_flushed(context)) return computed_style_answer(answer, JS_EXCEPTION);
             node = js_rt_bridge_node_arg(context, bridge, argv[0]);
             if (node == NULL || bridge->stylesheet == NULL)
@@ -3059,11 +3027,6 @@ resolved:;
     read->name_length = name_length;
     read->property_flags = property_flags;
     read->containing_width = containing_width;
-#ifndef TILEFINCH_NO_TRACE
-    if (verify_proof)
-        computed_style_verify_container_read(read, &proof_style,
-                                             verify_flushed, verify_dom, verify_cascade);
-#endif
     return true;
 }
 
@@ -3191,18 +3154,20 @@ static void computed_style_serialize(const ComputedStyleRead *read,
             static const char *const values[] = {
                 "auto", "none", "pan-x", "pan-y"
             };
+            _Static_assert(sizeof(values) / sizeof(values[0]) == 4u,
+                           "touch_action is a 2-bit field");
             snprintf(value, value_size, "%s",
                      authored_touch_manipulation ? "manipulation"
                      : (authored_touch_combined ? "pan-x pan-y"
-                     : (style->touch_action < 4u
-                        ? values[style->touch_action] : "auto")));
+                     : values[style->touch_action & 3u]));
         } else if (id == CSP_RESIZE) {
             static const char *const values[] = {
                 "none", "both", "horizontal", "vertical"
             };
+            _Static_assert(sizeof(values) / sizeof(values[0]) == 4u,
+                           "resize_mode is a 2-bit field");
             snprintf(value, value_size, "%s",
-                     style->resize_mode < 4u
-                         ? values[style->resize_mode] : "none");
+                     values[style->resize_mode & 3u]);
         } else if (id == CSP_TEXT_WRAP
                    || id == CSP_TEXT_WRAP_STYLE) {
             StyleTextWrap mode = computed_style_text_wrap(style);
@@ -4462,27 +4427,6 @@ static bool computed_background_layers(const ComputedStyleRead *read,
     return computed_background_layer(&out, stylesheet_background_gradient(sheet, style),
                                      style->background_image);
 }
-
-#ifndef TILEFINCH_NO_TRACE
-static void computed_style_verify_container_read(const ComputedStyleRead *read,
-    const ComputedStyle *proof, bool flushed, uint64_t dom, uint64_t cascade)
-{
-    const char *result;
-    if (!flushed) result = "refused";
-    else if (dom != read->bridge->document->content_generation
-             || cascade != document_style_generation()) result = "changed";
-    else {
-        ComputedStyleRead fast = *read;
-        fast.style = *proof;
-        char a[64] = "", b[64] = "";
-        computed_style_serialize(&fast, a, sizeof(a));
-        computed_style_serialize(read, b, sizeof(b));
-        result = strcmp(a, b) == 0 ? "match" : "mismatch";
-    }
-    fprintf(stderr, "computed-style-container-verify property=%s result=%s\n",
-            read->name, result);
-}
-#endif
 
 static JSValue computed_read_result(JSContext *context, const ComputedStyleRead *read,
                                     bool *empty)

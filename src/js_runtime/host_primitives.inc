@@ -4356,7 +4356,7 @@ static JSValue js_compile_inline_event_handler(JSContext *context,
     program[used++] = ')';
     program[used] = '\0';
     JS_FreeCString(context, source);
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     TilefinchTestFaults *faults = tilefinch_test_faults();
     unsigned refuse = faults->inline_handler_refuse_allocation;
     faults->inline_handler_refuse_allocation = 0;
@@ -4365,7 +4365,7 @@ static JSValue js_compile_inline_event_handler(JSContext *context,
     JSValue function = JS_Eval(context, program, length,
                                "<inline-event-handler>",
                                JS_EVAL_TYPE_GLOBAL);
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (refuse != 0) JS_TestRefuseAllocation(0);
 #endif
     budget_free(bridge->host->budget, program);

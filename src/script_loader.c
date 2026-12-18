@@ -2351,8 +2351,6 @@ typedef struct {
     size_t prefetch_count;
 } ModuleLoadContext;
 
-#include "script_bundle_diagnostics.inc"
-
 static void pipeline_context_destroy(void *opaque)
 {
     ModuleLoadContext *context = opaque;
@@ -2960,11 +2958,7 @@ static bool pipeline_module_load(void *opaque,
         return false;
     }
     memcpy(response_url, effective_url, effective_length + 1);
-    unsigned diagnostics = 0;
-    size_t diagnostic_extra =
-        script_bundle_diagnostics_select(url, &diagnostics);
-    bool diagnostic_copy = diagnostics != 0;
-    if (!diagnostic_copy && selected_body != NULL) {
+    if (selected_body != NULL) {
         char *leased_source = NULL;
         if (pipeline_module_lease_body(
                 context, selected_body, &leased_source)) {
@@ -2982,15 +2976,13 @@ static bool pipeline_module_load(void *opaque,
             return true;
         }
     }
-    if (selected_length == SIZE_MAX
-        || diagnostic_extra > SIZE_MAX - selected_length - 1) {
+    if (selected_length == SIZE_MAX) {
         budget_free(context->budget, response_url);
         fetch_result_free(fetch);
         script_cache_source_release(&cached_source);
         return false;
     }
-    char *copy = budget_malloc(context->budget,
-                               selected_length + diagnostic_extra + 1);
+    char *copy = budget_malloc(context->budget, selected_length + 1);
     if (copy == NULL) {
         budget_free(context->budget, response_url);
         fetch_result_free(fetch);
@@ -2998,7 +2990,6 @@ static bool pipeline_module_load(void *opaque,
         return false;
     }
     memcpy(copy, selected, selected_length); copy[selected_length] = '\0';
-    script_bundle_diagnostics_apply(diagnostics, copy, &selected_length);
     fetch_result_free(fetch);
     script_cache_source_release(&cached_source);
     result->source = copy;

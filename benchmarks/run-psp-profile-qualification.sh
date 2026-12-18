@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-current}
+build_dir=${1:-build-preset-release}
 output_dir=${2:-psp-profile-results}
 cycles=${3:-100}
 lab="$build_dir/psp-browser-lab"

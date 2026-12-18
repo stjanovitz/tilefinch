@@ -160,8 +160,8 @@ class AnalyzeGameVideoTests(unittest.TestCase):
                          [('object', 30, 3, False)], summary['events'])
         # A box driving across the grid changes every frame and never comes
         # back: no blink.
-        moving = self.make('moving', scene + ",drawbox=x='40+180*t':y=120:w=24:h=16:"
-                           "c=0xe0a040:t=fill", 60)
+        moving = self.make('moving', scene + "[bg];color=c=0xe0a040:s=24x16:r=30[box];"
+                           "[bg][box]overlay=x='40+180*t':y=120:shortest=1", 60)
         summary, _ = self.analyze(moving, '--no-media')
         self.assertFalse([e for e in summary['events'] if e['type'] == 'blink'],
                          summary['events'])

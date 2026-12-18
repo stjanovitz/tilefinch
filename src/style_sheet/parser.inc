@@ -746,15 +746,6 @@ static bool parse_keyframes_block(StyleCssParseContext *context,
         header, header_length, body, body_length);
 }
 
-#ifndef TILEFINCH_NO_TRACE
-static bool style_scan_baseline(void)
-{
-    static int baseline = -1;
-    if (baseline < 0) baseline = getenv("TILEFINCH_STYLE_SCAN_BASELINE") != NULL;
-    return baseline != 0;
-}
-#endif
-
 /* Share the statement scan, preserving the prelude's separate outside-
    string escape rule for arbitrary-value selectors. */
 static TILEFINCH_OUT_OF_LINE size_t css_block_delimiter(
@@ -797,12 +788,9 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
     /* With no opening brace the nested-statement walk can only reach its
        final declaration span. Quotes and comments containing a brace keep
        the ordinary parser; the fast path does not interpret syntax. */
-    if (begin < end && memchr(css + begin, '{', end - begin) == NULL
-#ifndef TILEFINCH_NO_TRACE
-        && !style_scan_baseline()
-#endif
-    ) return selector_list_to_rules(context, selectors, selector_length,
-                                    css + begin, end - begin);
+    if (begin < end && memchr(css + begin, '{', end - begin) == NULL)
+        return selector_list_to_rules(context, selectors, selector_length,
+                                      css + begin, end - begin);
     size_t declaration_start = begin;
     size_t item_start = begin;
     while (item_start < end) {

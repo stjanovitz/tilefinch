@@ -1,5 +1,5 @@
 /* Frontend half of the declared frame-pump policy: sample the facts the
-   table names, then let include/tilefinch/frame_pumps.h decide. Kept out of
+   table names, then let internal/include/tilefinch/frame_pumps.h decide. Kept out of
    the resident loop so an admission costs that function one call. */
 
 #include "psp_app_internal.h"

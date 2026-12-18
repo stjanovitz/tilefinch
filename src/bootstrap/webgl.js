@@ -19,6 +19,12 @@
   const canvasUploads = publish.canvasUploads;
   const webglRender = publish.webglRender ?? globalThis.__tilefinchWebGLRender;
   const premultiplyUpload = publish.webglPremultiply;
+  const LIB_MODE = Boolean(publish.libraryMode),
+    GL_TARGET = LIB_MODE ? "Tilefinch" : "the PSP",
+    GL_GE = LIB_MODE ? "Tilefinch WebGL" : "the PSP GE",
+    GL_ENGINE = LIB_MODE ? "Tilefinch" : "the GE",
+    GL_BACKEND = LIB_MODE ? "fixed-function" : "GE",
+    GL_ADJ = LIB_MODE ? "Tilefinch" : "PSP";
   /* Public texture and queue objects carry only a token for large shared
      ImageBitmap pixels. Resolve it into a private list at the native call. */
   let borrowedPixels;
@@ -116,6 +122,10 @@
     MAX_DRAWING_WIDTH = 480,
     MAX_DRAWING_HEIGHT = 272,
     MAX_DRAWING_PIXELS = 131072,
+    DRAWING_LIMITS = publish.webglDrawingLimits,
+    DRAWING_WIDTH_LIMIT = DRAWING_LIMITS ? DRAWING_LIMITS[0] : MAX_DRAWING_WIDTH,
+    DRAWING_HEIGHT_LIMIT = DRAWING_LIMITS ? DRAWING_LIMITS[1] : MAX_DRAWING_HEIGHT,
+    DRAWING_PIXEL_LIMIT = DRAWING_LIMITS ? DRAWING_LIMITS[2] : MAX_DRAWING_PIXELS,
     COMMAND_WORDS = 96,
     TEXTURE_WORDS = 9,
     WIRE_HEADER_WORDS = 4,
@@ -266,14 +276,14 @@
       if (!Number.isInteger(width) || !Number.isInteger(height)
           || width < 0 || height < 0) return null;
       if (!width || !height) return {
-        width: Math.min(width, MAX_DRAWING_WIDTH),
-        height: Math.min(height, MAX_DRAWING_HEIGHT),
+        width: Math.min(width, DRAWING_WIDTH_LIMIT),
+        height: Math.min(height, DRAWING_HEIGHT_LIMIT),
       };
       const scale = Math.min(
         1,
-        MAX_DRAWING_WIDTH / width,
-        MAX_DRAWING_HEIGHT / height,
-        Math.sqrt(MAX_DRAWING_PIXELS / (width * height)),
+        DRAWING_WIDTH_LIMIT / width,
+        DRAWING_HEIGHT_LIMIT / height,
+        Math.sqrt(DRAWING_PIXEL_LIMIT / (width * height)),
       );
       return {
         width: Math.max(1, Math.floor(width * scale)),
@@ -470,13 +480,13 @@
         for (const entry of scan.flow) {
           if (entry.refused)
             report(errors, scan, entry.index,
-              `'${entry.keyword}' is not available on the PSP GE`);
+              `'${entry.keyword}' is not available on ${GL_GE}`);
           else if (entry.perData)
             report(errors, scan, entry.index, `'${entry.keyword}' depends on `
-              + `per-${unit} data; the PSP GE cannot branch per ${unit}`);
+              + `per-${unit} data; ${GL_GE} cannot branch per ${unit}`);
           else {
             report(warnings, scan, entry.index, `'${entry.keyword}' on `
-              + "uniforms is not evaluated on the PSP; its branches are "
+              + `uniforms is not evaluated on ${GL_TARGET}; its branches are `
               + "ignored");
             exact = false;
           }
@@ -509,7 +519,7 @@
         colors = new Set(), uniformColors = new Set(), varyingUses = [],
         unapplied = (scan, index, factor, target) => {
           report(warnings, scan, index,
-            `${quote(factor)} is not applied to ${target} on the PSP`);
+            `${quote(factor)} is not applied to ${target} on ${GL_TARGET}`);
           exact = false;
         },
         readFragment = (tokens, index, depth) => {
@@ -565,7 +575,7 @@
         }
       }
       if (colors.size > 1 || uniformColors.size + !!constant > 1) {
-        report(warnings, fragment, output[0].index, "the PSP applies one "
+        report(warnings, fragment, output[0].index, `${GL_TARGET} applies one `
           + "colour attribute and one colour uniform or constant; the rest "
           + "are not applied");
         exact = false;
@@ -602,7 +612,7 @@
               && tail.every((value, k) => value === (k < tail.length - 1
                 ? 0 : 1)))) continue;
         report(warnings, vertex, position[0].index, quote(factor)
-          + " is not applied to gl_Position on the PSP");
+          + ` is not applied to gl_Position on ${GL_TARGET}`);
       }
       return { errors, warnings };
     },
@@ -1710,7 +1720,7 @@
           ctx.i++; ctx.scopes.pop(); return;
         }
         if (t === ";") { ctx.i++; return; }
-        if (/^(for|while|do)$/.test(t)) fail(`'${t}' is not available on the PSP GE`);
+        if (/^(for|while|do)$/.test(t)) fail(`'${t}' is not available on ${GL_GE}`);
         if (t === "discard") {
           ctx.i++; if (tokens[ctx.i++] !== ";") fail("expected ;");
           discards.push({ guards: ctx.guards.slice() });
@@ -2092,13 +2102,13 @@
         return children.some((c) => addsLight(c, name, seen, depth + 1));
       };
       const MAP_ROLES = {
-        normal: "perturbs the normal; the GE lights with vertex normals",
-        environment: "is an environment map; the PSP draws no reflections",
-        reflection: "scales the reflection; the PSP draws no reflections",
-        light: "adds light; the PSP draws without it",
-        occlusion: "scales light; the PSP draws without it",
-        emissive: "scales the emissive colour; the PSP draws the colour without it",
-        input: "scales a material input; the PSP draws the input without it",
+        normal: `perturbs the normal; ${GL_ENGINE} lights with vertex normals`,
+        environment: `is an environment map; ${GL_TARGET} draws no reflections`,
+        reflection: `scales the reflection; ${GL_TARGET} draws no reflections`,
+        light: `adds light; ${GL_TARGET} draws without it`,
+        occlusion: `scales light; ${GL_TARGET} draws without it`,
+        emissive: `scales the emissive colour; ${GL_TARGET} draws the colour without it`,
+        input: `scales a material input; ${GL_TARGET} draws the input without it`,
       };
       const leftOut = new Map();
       const leaveOut = (name, role) => {
@@ -2114,7 +2124,7 @@
         if (!n.flags && n.k !== "sel" && size(n.t) && size(n.t) <= 4) {
           let value;
           try { value = evaluate(n, () => fail("constant"), 0); }
-          catch { fail(`'${show(n).slice(0, 40)}' has no GE equivalent`); }
+          catch { fail(`'${show(n).slice(0, 40)}' has no ${GL_BACKEND} equivalent`); }
           const values = typeof value === "number" ? [value] : Array.from(value);
           if (values.length === size(n.t) || values.length === 1) {
             if (values.every((x) => x === values[0]))
@@ -2294,7 +2304,7 @@
           color.program[channel].push({ node: shaded, sel, text: show(n) });
           return;
         }
-        fail(`colour term ${show(n).slice(0, 60)} has no GE equivalent`);
+        fail(`colour term ${show(n).slice(0, 60)} has no ${GL_BACKEND} equivalent`);
       };
 
       /* -- fog: mix(colour, fogColor, f(depth)) over the rgb channels -- */
@@ -2316,7 +2326,8 @@
         if (amount.k === "call" && amount.f === "smoothstep" && depthVary(amount.args[2])
             && uniformOnly(amount.args[0]) && uniformOnly(amount.args[1])) {
           fog = { kind: "linear", near: amount.args[0], far: amount.args[1] };
-          warnings.push("fragment: smoothstep fog is drawn as the GE's linear fog");
+          warnings.push(LIB_MODE ? "fragment: smoothstep fog is drawn as linear fog"
+            : "fragment: smoothstep fog is drawn as the GE's linear fog");
         } else if (amount.k === "op" && amount.o === "-" && isNum(amount.a, 1)
             && amount.b.k === "call" && amount.b.f === "exp") {
           const e = amount.b.args[0];
@@ -2325,10 +2336,11 @@
           const density = analysis.fs.globals.has("fogDensity") ? "fogDensity" : null;
           if (density && /fogDensity/.test(text) && hasKind(e, "vary")) {
             fog = { kind: "exp2", density: { k: "unif", t: "float", name: density, flags: F_UNIFORM } };
-            warnings.push("fragment: exponential fog is approximated by the GE's linear fog");
+            warnings.push(LIB_MODE ? "fragment: exponential fog is approximated by linear fog"
+              : "fragment: exponential fog is approximated by the GE's linear fog");
           }
         }
-        if (!fog) fail("fog factor has no GE equivalent");
+        if (!fog) fail(`fog factor has no ${GL_BACKEND} equivalent`);
         fog.color = fogColor;
         for (const k of ["near", "far", "density", "color"]) if (fog[k]) noteUniforms(fog[k]);
         plan.fog = fog; rgbNode = under;
@@ -2372,15 +2384,15 @@
         }
         for (const light of lighting.lights)
           if (!/^(Directional|Point|Spot|Hemisphere)Light$/.test(light.type))
-            fail(`${light.type} has no GE equivalent`);
+            fail(`${light.type} has no ${GL_BACKEND} equivalent`);
         if (lighting.lights.length > 4) {
-          warnings.push(`fragment: ${lighting.lights.length} lights; the GE applies the first 4`);
+          warnings.push(`fragment: ${lighting.lights.length} lights; ${GL_ENGINE} applies the first 4`);
           lighting.lights.length = 4;
         }
         if (lighting.lights.some((l) => l.type === "SpotLight"))
-          warnings.push("fragment: spot lights are drawn as point lights on the PSP");
+          warnings.push(`fragment: spot lights are drawn as point lights on ${GL_TARGET}`);
         if (lighting.lights.some((l) => l.type === "HemisphereLight"))
-          warnings.push("fragment: hemisphere lights are drawn as ambient light on the PSP");
+          warnings.push(`fragment: hemisphere lights are drawn as ambient light on ${GL_TARGET}`);
         rgbNode = withoutEnvironmentBlend(rgbNode);
         const field = (re) => materialStruct
           && [...materialStruct.fields].find(([f]) => re.test(f))?.[1];
@@ -2448,9 +2460,9 @@
             lighting.roughness = analysis.fs.globals.has("roughness") ? "roughness" : null;
             lighting.metalness = analysis.fs.globals.has("metalness") ? "metalness" : null;
             for (const u of [lighting.roughness, lighting.metalness]) if (u) used.uniforms.set(u, "float");
-            warnings.push("fragment: physically based shading is approximated by GE Blinn-Phong lighting");
+            warnings.push(`fragment: physically based shading is approximated by ${GL_BACKEND} Blinn-Phong lighting`);
           }
-          warnings.push(`fragment: per-pixel lighting is evaluated per vertex on the PSP`);
+          warnings.push(`fragment: per-pixel lighting is evaluated per vertex on ${GL_TARGET}`);
         }
         let normal = null;
         for (const value of vout.values()) normal ??= findNormal(value);
@@ -2487,12 +2499,12 @@
           if (inner.k === "input" && inner.name === "gl_PointCoord") texcoord = { point: true, flipY: false, transform };
           else if (inner.k === "pair" && pc(inner.x, "x") && inner.y.k === "op" && inner.y.o === "-"
               && isNum(inner.y.a, 1) && pc(inner.y.b, "y")) texcoord = { point: true, flipY: true, transform };
-          else fail("texture coordinates have no GE equivalent");
+          else fail(`texture coordinates have no ${GL_BACKEND} equivalent`);
         }
         if (texcoord.transform) noteUniforms(texcoord.transform);
         plan.texcoord = texcoord; plan.sampler = color.texture.sampler;
         if (color.texture.sel.size !== 2)
-          warnings.push("fragment: the GE modulates colour and alpha by the texture together");
+          warnings.push(`fragment: ${GL_ENGINE} modulates colour and alpha by the texture together`);
       }
       if (color.vertexColor) {
         plan.vertexColor = color.vertexColor.name;
@@ -2504,7 +2516,7 @@
       if (color.light.length && !plan.lighting) fail("lit varying without lighting");
       /* alpha test */
       for (const d of analysis.fragment.discards) {
-        if (!d.cond || d.guards.length) fail("discard has no GE alpha-test equivalent");
+        if (!d.cond || d.guards.length) fail(`discard has no ${GL_BACKEND} alpha-test equivalent`);
         const c = d.cond;
         if (c.k === "op" && c.o === "<" && uniformOnly(c.b) && show(c.a) === show(
             alphaSel === "w" ? { k: "swz", a: alphaNode, s: "w", t: "float" } : alphaNode)) {
@@ -2526,7 +2538,7 @@
           return copy;
         };
         const size = rewrite(pointSize);
-        if (!uniformOnly(size)) fail("point size has no GE equivalent");
+        if (!uniformOnly(size)) fail(`point size has no ${GL_BACKEND} equivalent`);
         plan.pointSize = size; noteUniforms(size);
       }
       if (color.program.rgb.length || color.program.a.length) {
@@ -2550,7 +2562,7 @@
         plan.program = compileVertexProgram(color.program, slot, noteUniforms);
         for (const text of new Set([...color.program.rgb, ...color.program.a]
           .map((term) => term.text.slice(0, 48))))
-          warnings.push(`fragment: '${text}' is shaded per vertex on the PSP`);
+          warnings.push(`fragment: '${text}' is shaded per vertex on ${GL_TARGET}`);
       }
       for (const [name, roles] of leftOut) {
         /* a map that also feeds a kept term is named for that term */
@@ -2903,7 +2915,7 @@
           || uniformVectors(declarations(fs, "varying").entries,
             MAX_VARYING_VECTORS) > MAX_VARYING_VECTORS
           || conflictingUniform)
-        return { error: "Shader interface exceeds the PSP WebGL limits" };
+        return { error: `Shader interface exceeds the ${GL_ADJ} WebGL limits` };
       const positionExpression = /\bgl_Position\s*=\s*([^;]+)/.exec(vs)?.[1] || "",
         position = attributeRole(attributes, vs, "position"),
         color = attributeRole(attributes, vs, "color"),
@@ -2935,7 +2947,7 @@
           || !/\bgl_FragColor\s*=/.test(fs))
         return { error: "Shader does not expose a fixed-function position/color output" };
       if (matrices.length > 4)
-        return { error: "Position transform exceeds the four-matrix PSP limit" };
+        return { error: `Position transform exceeds the four-matrix ${GL_ADJ} limit` };
       const translation = { attributes, uniforms, position, color, texcoord,
           instanceMatrix, instanceColor, instanceTransform, matrices,
           sampler, uniformColor, usesTexture },
@@ -2963,7 +2975,7 @@
         ({ type: global(name)?.type, name, size: 1 }));
       if (attributes.length > 8
           || attributes.some((entry) => !/^(float|vec[234])$/.test(entry.type)))
-        return { error: "Shader interface exceeds the PSP WebGL limits" };
+        return { error: `Shader interface exceeds the ${GL_ADJ} WebGL limits` };
       const uniforms = [], byName = new Map();
       for (const [name, type] of plan.used.uniforms) {
         const element = /^(\w+)\[(\d+)\]$/.exec(name),
@@ -2979,7 +2991,7 @@
         && analysis.vs.globals.get(entry.name)?.storage === "varying")
         .map((entry) => ({ type: entry.type, size: entry.count || 1 }));
       if (uniformVectors(varyings, MAX_VARYING_VECTORS) > MAX_VARYING_VECTORS)
-        return { error: "Shader interface exceeds the PSP WebGL limits",
+        return { error: `Shader interface exceeds the ${GL_ADJ} WebGL limits`,
           interface: true };
       /* Active uniforms only, per stage, as WebGL counts them. */
       const stage = (globals) => uniforms.filter((entry) =>
@@ -2988,7 +3000,7 @@
             > MAX_VERTEX_UNIFORM_VECTORS
           || uniformVectors(stage(analysis.fs.globals),
             MAX_FRAGMENT_UNIFORM_VECTORS) > MAX_FRAGMENT_UNIFORM_VECTORS)
-        return { error: "Shader interface exceeds the PSP WebGL limits",
+        return { error: `Shader interface exceeds the ${GL_ADJ} WebGL limits`,
           interface: true };
       const attribute = (name) => name
         ? attributes.find((entry) => entry.name === name) || null : null;
@@ -4322,8 +4334,8 @@
         this._surfaceReady = false;
         return FLUSH_OK;
       }
-      if (width * height > MAX_DRAWING_PIXELS) {
-        this._lose("drawing buffer exceeds the bounded PSP surface");
+      if (width * height > DRAWING_PIXEL_LIMIT) {
+        this._lose("drawing buffer exceeds the bounded surface");
         return FLUSH_FAILED;
       }
       const sources = this._flushSources,
@@ -4766,7 +4778,7 @@
       });
       if (program._attributes.some((entry) => entry.location < 0)) {
         program._linked = false;
-        program._log = "Attribute locations exceed the PSP WebGL limits";
+        program._log = `Attribute locations exceed the ${GL_ADJ} WebGL limits`;
         diagnostics.shaderRefusals++; reportProgram(program);
         return;
       }
@@ -5820,8 +5832,8 @@
           || request[2] !== width || request[3] !== height) {
         request[0] = x; request[1] = y; request[2] = width; request[3] = height;
         this._viewport[0] = x; this._viewport[1] = y;
-        this._viewport[2] = Math.min(MAX_DRAWING_WIDTH, width);
-        this._viewport[3] = Math.min(MAX_DRAWING_HEIGHT, height);
+        this._viewport[2] = Math.min(DRAWING_WIDTH_LIMIT, width);
+        this._viewport[3] = Math.min(DRAWING_HEIGHT_LIMIT, height);
         this._deviceRect(request, this._deviceViewport, true);
         this._viewportRevision++;
         this._touchRepeatedCommandState();
@@ -6484,7 +6496,7 @@
           || instanceCount > MAX_INSTANCES) {
         if (Number.isInteger(instanceCount) && count)
           this._reportDrawLimit(this._program, mode, "instances", "a draw of "
-            + instanceCount + " instances is over the PSP limit of "
+            + instanceCount + ` instances is over the ${GL_ADJ} limit of `
             + MAX_INSTANCES + " instances per draw", "draw at most "
             + MAX_INSTANCES + " instances at a time");
         this._setError(instanceCount > MAX_INSTANCES
@@ -6513,7 +6525,7 @@
         const loop = mode === constants.LINE_LOOP;
         this._reportDrawLimit(program, mode, "split", "a "
           + DRAW_MODE_NAMES[mode] + " draw of " + count + " vertices is over"
-          + " the PSP limit of " + partLimit + " vertices per submission"
+          + ` the ${GL_ADJ} limit of ` + partLimit + " vertices per submission"
           + (partLimit < MAX_VERTICES ? " for this program's " + shadingSteps
             + "-step per-vertex shading" : "")
           + ", and a " + (loop ? "loop" : "fan")
@@ -6773,9 +6785,9 @@
           || x < -2147483648 || x > 2147483647
           || y < -2147483648 || y > 2147483647
           || width < 0 || height < 0 || width > 2147483647
-          || height > 2147483647 || width > MAX_DRAWING_PIXELS
-          || height > MAX_DRAWING_PIXELS
-          || width * height > MAX_DRAWING_PIXELS) {
+          || height > 2147483647 || width > DRAWING_PIXEL_LIMIT
+          || height > DRAWING_PIXEL_LIMIT
+          || width * height > DRAWING_PIXEL_LIMIT) {
         this._setError(constants.INVALID_VALUE); return;
       }
       const rowBytes = width * 4,
@@ -6824,7 +6836,7 @@
       const values = {
         [constants.VENDOR]: "Tilefinch",
         [constants.RENDERER]: this._stencilWire ? "Tilefinch software stencil"
-          : "Tilefinch PSP GE (bounded)",
+          : (LIB_MODE ? "Tilefinch software (bounded)" : "Tilefinch PSP GE (bounded)"),
         [constants.VERSION]: "WebGL 1.0 Tilefinch",
         [constants.SHADING_LANGUAGE_VERSION]: "WebGL GLSL ES 1.0 (fixed-function subset)",
         [constants.MAX_TEXTURE_SIZE]: this._attributes.stencil ? MAX_SOFTWARE_TEXTURE_DIMENSION : 512,
@@ -6859,7 +6871,8 @@
         [constants.UNPACK_ALIGNMENT]: this._unpackAlignment,
         [constants.PACK_ALIGNMENT]: this._packAlignment,
       };
-      if (parameter === constants.MAX_VIEWPORT_DIMS) return new Int32Array([480, 272]);
+      if (parameter === constants.MAX_VIEWPORT_DIMS)
+        return new Int32Array([DRAWING_WIDTH_LIMIT, DRAWING_HEIGHT_LIMIT]);
       if (parameter in values) return values[parameter];
       const capability = capabilityBit(parameter);
       if (capability) return (this._enabledMask & capability) !== 0;

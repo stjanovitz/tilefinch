@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-current}
+build_dir=${1:-build-preset-release}
 corpus_root=${2:-}
 output_dir=${3:-memory-envelope-results}
 lab="$build_dir/psp-browser-lab"

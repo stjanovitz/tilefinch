@@ -383,8 +383,6 @@ struct JSRuntime {
     /* JS_SetEmbedderPageView(): embedder code outside any script reads
        and changes the interfaces as author code does */
     uint8_t snap_embedder_page_view;
-    uint8_t compact_map_set; /* linked control for lab comparisons */
-    uint8_t compact_weak_map_set;
     /* a realm of this runtime plans or has a snapshot: promise jobs and
        async functions record whose work they do; nothing does otherwise */
     uint8_t snap_enabled;
@@ -446,6 +444,10 @@ struct JSRuntime {
     /* Cap geometric over-allocation for already-large dense arrays.  Zero
        keeps upstream 1.5x growth for controlled comparisons. */
     size_t fast_array_growth_byte_limit;
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+    uint32_t property_fault_trace_count;
+    uint32_t property_fault_trace_limit;
+#endif
 #ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
     uint64_t last_eval_rope_physical_work;
     uint64_t gc_run_count;
@@ -467,7 +469,6 @@ struct JSRuntime {
     struct list_head weakref_list; /* list of JSWeakRefHeader.link */
     /* during gc_scan: the live weak maps with deferred records */
     struct JSMapState *gc_deferred_maps;
-    struct JSMapRecord *gc_weak_index;
     struct JSCompactWeakRecord *gc_compact_weak_index;
     BOOL gc_weak_indexed;
 #ifdef DUMP_LEAKS
@@ -1530,38 +1531,6 @@ typedef struct JSMapItem {
     JSValue key, value;
 } JSMapItem;
 
-typedef struct JSMapRecord {
-    int ref_count; /* used during enumeration to avoid freeing the record */
-    BOOL empty : 8; /* TRUE if the record is deleted */
-    BOOL gc_deferred : 8; /* weak record whose value gc_scan has not reached */
-    struct list_head link;
-    struct JSMapRecord *hash_next;
-    union {
-        JSMapItem item;
-        struct { JSValue key, value; };
-    };
-} JSMapRecord;
-
-typedef struct JSMapState {
-    BOOL is_weak : 8; /* TRUE if WeakSet/WeakMap */
-    BOOL is_compact : 8;
-    /* during gc_scan: the number of deferred records, and the next map in
-       rt->gc_deferred_maps while it is nonzero */
-    uint32_t gc_deferred;
-    struct JSMapState *gc_deferred_next;
-    struct list_head records; /* list of JSMapRecord.link */
-    uint32_t record_count;
-    union {
-        JSMapRecord **hash_table;
-        uint32_t *indexed_hash;
-    };
-    int hash_bits;
-    uint32_t hash_size; /* = 2 ^ hash_bits */
-    uint32_t record_count_threshold; /* count at which a hash table
-                                        resize is needed */
-    JSWeakRefHeader weakref_header; /* only used if is_weak = TRUE */
-} JSMapState;
-
 typedef struct JSCompactMapRecord {
     JSMapItem item;
     uint32_t hash_next; /* record index + 1; zero terminates the chain */
@@ -1570,7 +1539,7 @@ typedef struct JSCompactMapRecord {
 typedef struct JSCompactWeakRecord {
     JSMapItem item;
     /* The GC temporarily borrows the bucket link and spare edge. The
-       indexed records cannot move until both indexes have been retired. */
+       indexed records cannot move until the index has been retired. */
     union {
         uint32_t hash_next;
         struct JSCompactWeakRecord *left;
@@ -1578,28 +1547,38 @@ typedef struct JSCompactWeakRecord {
     struct JSCompactWeakRecord *right;
     BOOL deferred : 8;
 } JSCompactWeakRecord;
-_Static_assert(sizeof(JSCompactWeakRecord) < sizeof(JSMapRecord),
-               "compact weak record should be smaller than a linked record");
 
-typedef struct JSCompactMap {
-    JSMapState base; /* base.records is the list of active cursors */
+typedef struct JSMapState {
+    BOOL is_weak : 8; /* TRUE if WeakSet/WeakMap */
+    /* during gc_scan: the number of deferred records, and the next map in
+       rt->gc_deferred_maps while it is nonzero */
+    uint32_t gc_deferred;
+    struct JSMapState *gc_deferred_next;
+    struct list_head records; /* list of active JSCompactMapCursor.link */
+    uint32_t record_count;
+    uint32_t *indexed_hash;
+    int hash_bits;
+    uint32_t hash_size; /* = 2 ^ hash_bits */
+    uint32_t record_count_threshold; /* count at which a hash table
+                                        resize is needed */
+    JSWeakRefHeader weakref_header; /* only used if is_weak = TRUE */
     union {
         JSCompactMapRecord *slots;
         JSCompactWeakRecord *weak_slots;
     };
     uint32_t used, capacity;
     uint32_t small_hash[2];
-} JSCompactMap;
+} JSMapState;
 
-static inline JSMapItem *compact_map_item(JSCompactMap *map, uint32_t i)
+static inline JSMapItem *compact_map_item(JSMapState *s, uint32_t i)
 {
-    return map->base.is_weak ? &map->weak_slots[i].item : &map->slots[i].item;
+    return s->is_weak ? &s->weak_slots[i].item : &s->slots[i].item;
 }
 
-static inline uint32_t *compact_map_hash_link(JSCompactMap *map, uint32_t i)
+static inline uint32_t *compact_map_hash_link(JSMapState *s, uint32_t i)
 {
-    return map->base.is_weak ? &map->weak_slots[i].link.hash_next
-                            : &map->slots[i].hash_next;
+    return s->is_weak ? &s->weak_slots[i].link.hash_next
+                      : &s->slots[i].hash_next;
 }
 
 static inline size_t compact_map_record_size(JSMapState *s)
@@ -1613,24 +1592,13 @@ typedef struct JSCompactMapCursor {
 } JSCompactMapCursor;
 
 /* Walks for operations that cannot call author code. */
-static JSMapItem *map_walk_next(JSMapState *s, uint32_t *slot,
-                                struct list_head **link)
+static JSMapItem *map_walk_next(JSMapState *s, uint32_t *slot)
 {
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        assert(!s->is_weak); /* Only Set operations iterate this way. */
-        while (*slot < map->used) {
-            JSMapItem *item = &map->slots[(*slot)++].item;
-            if (!JS_IsUninitialized(item->key))
-                return item;
-        }
-    } else {
-        while (*link != &s->records) {
-            JSMapRecord *mr = list_entry(*link, JSMapRecord, link);
-            *link = (*link)->next;
-            if (!mr->empty)
-                return &mr->item;
-        }
+    assert(!s->is_weak);
+    while (*slot < s->used) {
+        JSMapItem *item = &s->slots[(*slot)++].item;
+        if (!JS_IsUninitialized(item->key))
+            return item;
     }
     return NULL;
 }
@@ -3004,8 +2972,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->malloc_ctx.malloc_state = ms;
     rt->malloc_gc_threshold = 256 * 1024;
     rt->lazy_preparse = TRUE;
-    rt->compact_map_set = TRUE;
-    rt->compact_weak_map_set = TRUE;
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
@@ -3144,6 +3110,16 @@ JSRuntime *JS_NewRuntime(void)
     return JS_NewRuntime2(&def_malloc_funcs, NULL);
 }
 
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+/* Diagnostic-only API kept out of quickjs.h so production embedders do not
+   acquire a non-upstream ABI surface. */
+void JS_SetPropertyFaultTraceLimit(JSRuntime *rt, uint32_t limit)
+{
+    rt->property_fault_trace_count = 0;
+    rt->property_fault_trace_limit = limit;
+}
+#endif
+
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
     js_drop_var_ref_spare(&rt->malloc_ctx);
@@ -3174,11 +3150,9 @@ uint32_t JS_GetFastArrayCapacityForTest(JSValueConst value)
     if (object->class_id != JS_CLASS_ARRAY || !object->fast_array) {
         return 0;
     }
-#ifdef CONFIG_TILEFINCH_COMPACT_CHAR_ARRAY
     if (object->compact_char_array || object->compact_byte_array ||
         object->compact_signed_byte_array || object->compact_short_array)
         return 0;
-#endif
     return object->u.array.u1.size;
 }
 #endif
@@ -9360,6 +9334,206 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
     *pcol_num = 0;
     return 0;
 }
+
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+static const char *property_fault_tag_name(int tag)
+{
+    switch (tag) {
+    case JS_TAG_INT: return "int";
+    case JS_TAG_BOOL: return "bool";
+    case JS_TAG_NULL: return "null";
+    case JS_TAG_UNDEFINED: return "undefined";
+    case JS_TAG_FLOAT64: return "float64";
+    case JS_TAG_STRING: return "string";
+    case JS_TAG_STRING_ROPE: return "string-rope";
+    case JS_TAG_SYMBOL: return "symbol";
+    case JS_TAG_OBJECT: return "object";
+    case JS_TAG_BIG_INT: return "bigint";
+    case JS_TAG_EXCEPTION: return "exception";
+    case JS_TAG_UNINITIALIZED: return "uninitialized";
+    default: return "internal";
+    }
+}
+
+static void trace_property_fault(JSContext *ctx, int kind,
+                                 JSFunctionBytecode *b,
+                                 const uint8_t *pc, int opcode,
+                                 JSValueConst base, JSValueConst key,
+                                 JSAtom atom, const JSValue *stack_base,
+                                 const JSValue *sp, const JSValue *arg_base,
+                                 int arg_count, const JSValue *var_base,
+                                 int var_count)
+{
+    JSRuntime *rt = ctx->rt;
+    char filename_buf[192], function_buf[96], atom_buf[96];
+    const char *filename = "<stripped>";
+    const char *function = "<anonymous>";
+    const char *property = "<computed>";
+    uint32_t pc_offset = (uint32_t)(pc - b->byte_code_buf);
+    int col = 0, line = find_line_num(ctx, b, pc_offset, &col);
+    int i, depth = (int)(sp - stack_base);
+    const char *trace_mode = getenv("TILEFINCH_TRACE_JS_PROPERTY_FAULTS");
+
+    if (trace_mode != NULL) {
+        if (strcmp(trace_mode, "absent") == 0 && kind != 2)
+            return;
+        if (strcmp(trace_mode, "fault") == 0 && kind != 0)
+            return;
+    }
+
+    if (rt->property_fault_trace_limit == 0
+        || rt->property_fault_trace_count >= rt->property_fault_trace_limit
+        || !b->has_debug || b->debug.filename == JS_ATOM_NULL)
+        return;
+    filename = JS_AtomGetStr(ctx, filename_buf, sizeof(filename_buf),
+                             b->debug.filename);
+    if (strcmp(filename, "<stripped>") == 0
+        || strcmp(filename, "<worker-platform>") == 0)
+        return;
+    rt->property_fault_trace_count++;
+    if (b->func_name != JS_ATOM_NULL)
+        function = JS_AtomGetStr(ctx, function_buf, sizeof(function_buf),
+                                 b->func_name);
+    if (atom != JS_ATOM_NULL) {
+        property = JS_AtomGetStr(ctx, atom_buf, sizeof(atom_buf), atom);
+    } else if (JS_VALUE_GET_TAG(key) == JS_TAG_INT) {
+        snprintf(atom_buf, sizeof(atom_buf), "%d", JS_VALUE_GET_INT(key));
+        property = atom_buf;
+    } else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING) {
+        JSString *string = JS_VALUE_GET_STRING(key);
+        size_t written = (size_t)snprintf(atom_buf, sizeof(atom_buf),
+                                          "<string:%u:", string->len);
+        uint32_t at;
+        for (at = 0; at < string->len && at < 40
+             && written + 2 < sizeof(atom_buf); at++) {
+            int ch = string_get(string, at);
+            atom_buf[written++] = ch >= 0x20 && ch < 0x7f ? (char)ch : '?';
+        }
+        atom_buf[written++] = '>';
+        atom_buf[written] = '\0';
+        property = atom_buf;
+    }
+    fprintf(stderr,
+            "quickjs-property-%s seq=%u source=\"%.*s\" line=%d col=%d "
+            "function=\"%.*s\" pc=%u opcode=%d base=%s key=%s property=\"%.*s\" depth=%d\n",
+            kind == 2 ? "absent" : kind == 1 ? "miss" : "fault", rt->property_fault_trace_count,
+            180, filename, line, col,
+            84, function, pc_offset, opcode,
+            property_fault_tag_name(JS_VALUE_GET_TAG(base)),
+            property_fault_tag_name(JS_VALUE_GET_TAG(key)), 84, property,
+            depth);
+    fprintf(stderr, "quickjs-property-stack top-tags=");
+    for (i = 0; i < 8 && i < depth; i++)
+        fprintf(stderr, "%s%s", i == 0 ? "" : ",",
+                property_fault_tag_name(JS_VALUE_GET_TAG(sp[-1 - i])));
+    fprintf(stderr, " arg-tags=");
+    for (i = 0; i < 8 && i < arg_count; i++)
+        fprintf(stderr, "%s%s", i == 0 ? "" : ",",
+                property_fault_tag_name(JS_VALUE_GET_TAG(arg_base[i])));
+    fprintf(stderr, " arg-values=");
+    for (i = 0; i < 16 && i < arg_count; i++) {
+        int tag = JS_VALUE_GET_TAG(arg_base[i]);
+        fprintf(stderr, "%s%s", i == 0 ? "" : ",",
+                property_fault_tag_name(tag));
+        if (tag == JS_TAG_INT || tag == JS_TAG_BOOL)
+            fprintf(stderr, ":%d", JS_VALUE_GET_INT(arg_base[i]));
+        else if (tag == JS_TAG_FLOAT64)
+            fprintf(stderr, ":%.17g", JS_VALUE_GET_FLOAT64(arg_base[i]));
+        else if (tag == JS_TAG_STRING)
+            fprintf(stderr, ":%u",
+                    JS_VALUE_GET_STRING(arg_base[i])->len);
+    }
+    fprintf(stderr, " var-tags=");
+    for (i = 0; i < 8 && i < var_count; i++)
+        fprintf(stderr, "%s%s", i == 0 ? "" : ",",
+                property_fault_tag_name(JS_VALUE_GET_TAG(var_base[i])));
+    fprintf(stderr, " code=");
+    for (i = -8; i < 8; i++) {
+        int offset = (int)pc_offset + i;
+        if (offset >= 0 && offset < b->byte_code_len)
+            fprintf(stderr, "%s%02x", i == -8 ? "" : ":",
+                    b->byte_code_buf[offset]);
+    }
+    fprintf(stderr, "\n");
+}
+
+static void trace_call_fault(JSContext *ctx, JSFunctionBytecode *b,
+                             const uint8_t *pc, int opcode,
+                             JSValueConst callee, JSValueConst receiver,
+                             int call_argc, const JSValue *stack_base,
+                             const JSValue *sp)
+{
+    JSRuntime *rt = ctx->rt;
+    char filename_buf[192], function_buf[96];
+    const char *filename = "<stripped>";
+    const char *function = "<anonymous>";
+    uint32_t pc_offset = (uint32_t)(pc - b->byte_code_buf);
+    int col = 0, line = find_line_num(ctx, b, pc_offset, &col);
+    int i, depth = (int)(sp - stack_base);
+
+    if (rt->property_fault_trace_limit == 0
+        || rt->property_fault_trace_count >= rt->property_fault_trace_limit
+        || !b->has_debug || b->debug.filename == JS_ATOM_NULL)
+        return;
+    filename = JS_AtomGetStr(ctx, filename_buf, sizeof(filename_buf),
+                             b->debug.filename);
+    if (strcmp(filename, "<stripped>") == 0
+        || strcmp(filename, "<worker-platform>") == 0)
+        return;
+    rt->property_fault_trace_count++;
+    if (b->func_name != JS_ATOM_NULL)
+        function = JS_AtomGetStr(ctx, function_buf, sizeof(function_buf),
+                                 b->func_name);
+    fprintf(stderr,
+            "quickjs-call-fault seq=%u source=\"%.*s\" line=%d col=%d "
+            "function=\"%.*s\" pc=%u opcode=%d callee=%s receiver=%s "
+            "argc=%d depth=%d top-tags=",
+            rt->property_fault_trace_count, 180, filename, line, col,
+            84, function, pc_offset, opcode,
+            property_fault_tag_name(JS_VALUE_GET_TAG(callee)),
+            property_fault_tag_name(JS_VALUE_GET_TAG(receiver)),
+            call_argc, depth);
+    for (i = 0; i < 8 && i < depth; i++)
+        fprintf(stderr, "%s%s", i == 0 ? "" : ",",
+                property_fault_tag_name(JS_VALUE_GET_TAG(sp[-1 - i])));
+    if (JS_VALUE_GET_TAG(callee) == JS_TAG_STRING) {
+        JSString *string = JS_VALUE_GET_STRING(callee);
+        uint32_t at, limit = string->len < 64 ? string->len : 64;
+        fprintf(stderr, " callee-string=\"");
+        for (at = 0; at < limit; at++) {
+            int ch = string_get(string, at);
+            fputc(ch >= 0x20 && ch < 0x7f && ch != '"' && ch != '\\'
+                      ? ch : '?', stderr);
+        }
+        fprintf(stderr, "\" callee-length=%u", string->len);
+    }
+    fprintf(stderr, " code=");
+    for (i = -8; i < 8; i++) {
+        int offset = (int)pc_offset + i;
+        if (offset >= 0 && offset < b->byte_code_len)
+            fprintf(stderr, "%s%02x", i == -8 ? "" : ":",
+                    b->byte_code_buf[offset]);
+    }
+    fprintf(stderr, "\n");
+}
+#define TF_TRACE_FIELD_NULL_OR_UNDEF(ctx, b, pc, opcode, obj, atom, stack_buf, sp, arg_buf, arg_count, var_buf, var_count) \
+    do {                                                                \
+        if (unlikely(JS_IsNull(obj) || JS_IsUndefined(obj)))            \
+            trace_property_fault(ctx, 0, b, pc, opcode, obj,            \
+                                 JS_UNDEFINED, atom, stack_buf, sp,     \
+                                 arg_buf, arg_count, var_buf, var_count); \
+    } while (0)
+#define TF_TRACE_FIELD_MISS(ctx, b, pc, opcode, obj, atom, val, stack_buf, sp, arg_buf, arg_count, var_buf, var_count) \
+    do {                                                                \
+        if (unlikely(JS_IsUndefined(val) && JS_IsObject(obj)))          \
+            trace_property_fault(ctx, 1, b, pc, opcode, obj,            \
+                                 JS_UNDEFINED, atom, stack_buf, sp,     \
+                                 arg_buf, arg_count, var_buf, var_count); \
+    } while (0)
+#else
+#define TF_TRACE_FIELD_NULL_OR_UNDEF(ctx, b, pc, opcode, obj, atom, stack_buf, sp, arg_buf, arg_count, var_buf, var_count) ((void)0)
+#define TF_TRACE_FIELD_MISS(ctx, b, pc, opcode, obj, atom, val, stack_buf, sp, arg_buf, arg_count, var_buf, var_count) ((void)0)
+#endif
 
 /* return a string property without executing arbitrary JS code (used
    when dumping the stack trace or in debug print). */
@@ -19161,7 +19335,6 @@ static void js_print_object(JSPrintValueState *s, JSObject *p)
         comma_state = 2;
     } else if (p->class_id == JS_CLASS_MAP || p->class_id == JS_CLASS_SET) {
         JSMapState *ms = p->u.opaque;
-        struct list_head *el;
         uint32_t slot = 0;
         JSMapItem *item;
         
@@ -19170,8 +19343,7 @@ static void js_print_object(JSPrintValueState *s, JSObject *p)
         js_print_atom(s, rt->class_array[p->class_id].class_name);
         js_printf(s, "(%u) { ", ms->record_count);
         i = 0;
-        el = ms->records.next;
-        while ((item = map_walk_next(ms, &slot, &el)) != NULL) {
+        while ((item = map_walk_next(ms, &slot)) != NULL) {
             js_print_comma(s, &comma_state);
             js_print_value(s, item->key);
             if (p->class_id == JS_CLASS_MAP) {
@@ -23673,6 +23845,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                if (unlikely(!JS_IsFunction(ctx, call_argv[-1])))
+                    trace_call_fault(ctx, b, pc, opcode, call_argv[-1],
+                                     JS_UNDEFINED, call_argc, stack_buf, sp);
+#endif
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -23709,6 +23886,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                if (unlikely(!JS_IsFunction(ctx, call_argv[-1])))
+                    trace_call_fault(ctx, b, pc, opcode, call_argv[-1],
+                                     call_argv[-2], call_argc, stack_buf, sp);
+#endif
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -24658,10 +24840,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 } else {                                                \
                 name ## _slow_path:                                     \
                     sf->cur_pc = pc;                                    \
+                    TF_TRACE_FIELD_NULL_OR_UNDEF(ctx, b, pc, opcode,    \
+                        obj, atom, stack_buf, sp, arg_buf,              \
+                        sf->arg_count, var_buf, b->var_count);          \
                     val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], 0); \
                     if (unlikely(JS_IsException(val)))                  \
                         goto exception;                                 \
                 }                                                       \
+                TF_TRACE_FIELD_MISS(ctx, b, pc, opcode, sp[-1], atom,   \
+                    val, stack_buf, sp, arg_buf, sf->arg_count,         \
+                    var_buf, b->var_count);                             \
                 if (keep) {                                             \
                     *sp++ = val;                                        \
                 } else {                                                \
@@ -24717,6 +24905,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 } else {
                 put_field_slow_path:
                     sf->cur_pc = pc;
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                    if (unlikely(JS_IsNull(obj) || JS_IsUndefined(obj)))
+                        trace_property_fault(ctx, 0, b, pc, opcode, obj,
+                                             JS_UNDEFINED, atom, stack_buf, sp,
+                                             arg_buf, sf->arg_count, var_buf,
+                                             b->var_count);
+#endif
                     ret = JS_SetPropertyInternal(ctx, obj, atom, sp[-1], obj,
                                                  JS_PROP_THROW_STRICT);
                     JS_FreeValue(ctx, obj);
@@ -24928,6 +25123,70 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
 
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+#define GET_ARRAY_EL_INLINE(name, keep)                                 \
+            {                                                           \
+                JSValue val, obj, prop, trace_prop;                     \
+                JSObject *p;                                            \
+                uint32_t idx;                                           \
+                                                                        \
+                obj = sp[-2];                                           \
+                prop = sp[-1];                                          \
+                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&    \
+                           JS_VALUE_GET_TAG(prop) == JS_TAG_INT)) {     \
+                    p = JS_VALUE_GET_OBJ(obj);                          \
+                    idx = JS_VALUE_GET_INT(prop);                       \
+                    if (unlikely(p->class_id != JS_CLASS_ARRAY))        \
+                        goto name ## _slow_path;                        \
+                    if (unlikely(idx >= p->u.array.count))              \
+                        goto name ## _slow_path;                        \
+                    if (is_compact_array(p))                            \
+                        val = compact_array_value(ctx, p, idx);         \
+                    else                                                \
+                        val = JS_DupValue(ctx, p->u.array.u.values[idx]); \
+                    if (unlikely(JS_IsException(val))) {                \
+                        if (keep)                                       \
+                            sp[-1] = JS_UNDEFINED;                      \
+                        else                                            \
+                            sp--;                                       \
+                        goto exception;                                 \
+                    }                                                   \
+                } else {                                                \
+                    name ## _slow_path:                                 \
+                    trace_prop = JS_DupValue(ctx, prop);                \
+                    sf->cur_pc = pc;                                    \
+                    if (unlikely(JS_IsNull(obj) || JS_IsUndefined(obj))) { \
+                        trace_property_fault(ctx, 0, b, pc, opcode, obj, prop, \
+                                             JS_ATOM_NULL, stack_buf, sp, \
+                                             arg_buf, sf->arg_count,    \
+                                             var_buf, b->var_count);    \
+                    }                                                   \
+                    val = JS_GetPropertyValue(ctx, obj, prop);          \
+                    if (unlikely(JS_IsException(val))) {                \
+                        JS_FreeValue(ctx, trace_prop);                  \
+                        if (keep)                                       \
+                            sp[-1] = JS_UNDEFINED;                      \
+                        else                                            \
+                            sp--;                                       \
+                        goto exception;                                 \
+                    }                                                   \
+                    if (unlikely(JS_IsUndefined(val) && JS_IsObject(obj))) \
+                        trace_property_fault(ctx, 1, b, pc, opcode, obj, \
+                                             trace_prop, JS_ATOM_NULL,  \
+                                             stack_buf, sp, arg_buf,    \
+                                             sf->arg_count, var_buf,    \
+                                             b->var_count);             \
+                    JS_FreeValue(ctx, trace_prop);                      \
+                }                                                       \
+                if (keep) {                                             \
+                    sp[-1] = val;                                       \
+                } else {                                                \
+                    JS_FreeValue(ctx, obj);                             \
+                    sp[-2] = val;                                       \
+                    sp--;                                               \
+                }                                                       \
+            }
+#else
 #define GET_ARRAY_EL_INLINE(name, keep)                                 \
             {                                                           \
                 JSValue val, obj, prop;                                 \
@@ -24975,6 +25234,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp--;                                               \
                 }                                                       \
             }
+#endif
             
         CASE(OP_get_array_el):
             GET_ARRAY_EL_INLINE(get_array_el, 0);
@@ -25015,6 +25275,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     default:
                         /* must be tested before JS_ToPropertyKey */
                         if (unlikely(JS_IsUndefined(sp[-2]) || JS_IsNull(sp[-2]))) {
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                            trace_property_fault(ctx, 0, b, pc, opcode, sp[-2],
+                                                 sp[-1], JS_ATOM_NULL,
+                                                 stack_buf, sp, arg_buf,
+                                                 sf->arg_count, var_buf,
+                                                 b->var_count);
+#endif
                             JS_ThrowTypeError(ctx, "value has no property");
                             goto exception;
                         }
@@ -25026,11 +25293,28 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         sp[-1] = ret_val;
                         break;
                     }
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                    if (unlikely(JS_IsNull(sp[-2]) || JS_IsUndefined(sp[-2]))) {
+                        trace_property_fault(ctx, 0, b, pc, opcode, sp[-2],
+                                             sp[-1], JS_ATOM_NULL,
+                                             stack_buf, sp, arg_buf,
+                                             sf->arg_count, var_buf,
+                                             b->var_count);
+                    }
+#endif
                     sf->cur_pc = pc;
                     val = JS_GetPropertyValue(ctx, sp[-2], JS_DupValue(ctx, sp[-1]));
                     if (unlikely(JS_IsException(val)))
                         goto exception;
                 }
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                if (unlikely(JS_IsUndefined(val) && JS_IsObject(sp[-2])))
+                    trace_property_fault(ctx, 1, b, pc, opcode, sp[-2],
+                                         sp[-1], JS_ATOM_NULL,
+                                         stack_buf, sp, arg_buf,
+                                         sf->arg_count, var_buf,
+                                         b->var_count);
+#endif
                 *sp++ = val;
             }
             BREAK;
@@ -25172,6 +25456,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 } else {
                 put_array_el_slow_path:
                     sf->cur_pc = pc;
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+                    if (unlikely(JS_IsNull(sp[-3]) || JS_IsUndefined(sp[-3])))
+                        trace_property_fault(ctx, 0, b, pc, opcode, sp[-3],
+                                             sp[-2], JS_ATOM_NULL, stack_buf, sp,
+                                             arg_buf, sf->arg_count, var_buf,
+                                             b->var_count);
+#endif
                     ret = JS_SetPropertyValue(ctx, sp[-3], sp[-2], sp[-1], JS_PROP_THROW_STRICT);
                     JS_FreeValue(ctx, sp[-3]);
                     sp -= 3;
@@ -26003,10 +26294,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             OP_CMP_STRICT_EQ(OP_strict_neq, 1);
 
         CASE(OP_in):
+#ifdef CONFIG_PROPERTY_FAULT_TRACE
+            {
+                JSValue trace_key = JS_DupValue(ctx, sp[-2]);
+                JSValue trace_base = JS_DupValue(ctx, sp[-1]);
+                int in_result;
+                sf->cur_pc = pc;
+                in_result = js_operator_in(ctx, sp);
+                if (in_result) {
+                    JS_FreeValue(ctx, trace_key);
+                    JS_FreeValue(ctx, trace_base);
+                    goto exception;
+                }
+                if (!JS_ToBool(ctx, sp[-2]))
+                    trace_property_fault(ctx, 2, b, pc, opcode, trace_base,
+                                         trace_key, JS_ATOM_NULL, stack_buf,
+                                         sp, arg_buf, sf->arg_count, var_buf,
+                                         b->var_count);
+                JS_FreeValue(ctx, trace_key);
+                JS_FreeValue(ctx, trace_base);
+                sp--;
+            }
+#else
             sf->cur_pc = pc;
             if (js_operator_in(ctx, sp))
                 goto exception;
             sp--;
+#endif
             BREAK;
         CASE(OP_private_in):
             sf->cur_pc = pc;
@@ -64732,36 +65046,24 @@ static JSValue js_weakref_new(JSContext *ctx, JSValueConst val)
 #define MAGIC_SET (1 << 0)
 #define MAGIC_WEAK (1 << 1)
 
-void JS_SetCompactMapSet(JSRuntime *rt, int enabled)
-{
-    rt->compact_map_set = !!enabled;
-}
-
-void JS_SetCompactWeakMapSet(JSRuntime *rt, int enabled)
-{
-    rt->compact_weak_map_set = !!enabled;
-}
-
 static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                                   int argc, JSValueConst *argv, int magic)
 {
     JSMapState *s;
     JSValue obj, adder = JS_UNDEFINED, iter = JS_UNDEFINED, next_method = JS_UNDEFINED;
     JSValueConst arr;
-    BOOL is_set, is_weak, is_compact;
+    BOOL is_set, is_weak;
 
     is_set = magic & MAGIC_SET;
     is_weak = ((magic & MAGIC_WEAK) != 0);
-    is_compact = is_weak ? ctx->rt->compact_weak_map_set : ctx->rt->compact_map_set;
     obj = js_create_from_ctor(ctx, new_target, JS_CLASS_MAP + magic);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    s = js_mallocz(ctx, is_compact ? sizeof(JSCompactMap) : sizeof(*s));
+    s = js_mallocz(ctx, sizeof(*s));
     if (!s)
         goto fail;
     init_list_head(&s->records);
     s->is_weak = is_weak;
-    s->is_compact = is_compact;
     if (is_weak) {
         s->weakref_header.weakref_type = JS_WEAKREF_TYPE_MAP;
         list_add_tail(&s->weakref_header.link, &ctx->rt->weakref_list);
@@ -64769,14 +65071,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
     JS_SetOpaque(obj, s);
     s->hash_bits = 1;
     s->hash_size = 1U << s->hash_bits;
-    if (is_compact) {
-        /* An empty or tiny collection does not need a bucket allocation. */
-        s->indexed_hash = ((JSCompactMap *)s)->small_hash;
-    } else {
-        s->hash_table = js_mallocz_array(ctx, s->hash_size, sizeof(s->hash_table[0]));
-        if (!s->hash_table)
-            goto fail;
-    }
+    /* An empty or tiny collection does not need a bucket allocation. */
+    s->indexed_hash = s->small_hash;
     s->record_count_threshold = 4;
 
     arr = JS_UNDEFINED;
@@ -64959,95 +65255,14 @@ static uint32_t map_hash_key(JSValueConst key, int hash_bits)
     return h;
 }
 
-static JSMapRecord *map_find_linked_record(JSContext *ctx, JSMapState *s,
-                                    JSValueConst key)
-{
-    JSMapRecord *mr;
-    uint32_t h;
-    h = map_hash_key(key, s->hash_bits);
-    for(mr = s->hash_table[h]; mr != NULL; mr = mr->hash_next) {
-        if (mr->empty || (s->is_weak && !js_weakref_is_live(mr->key))) {
-            /* cannot match */
-        } else {
-            if (js_same_value_zero(ctx, mr->key, key))
-                return mr;
-        }
-    }
-    return NULL;
-}
-
-static void map_hash_resize(JSContext *ctx, JSMapState *s)
-{
-    uint32_t new_hash_size, h;
-    int new_hash_bits;
-    struct list_head *el;
-    JSMapRecord *mr, **new_hash_table;
-
-    /* XXX: no reporting of memory allocation failure */
-    new_hash_bits = min_int(s->hash_bits + 1, 31);
-    new_hash_size = 1U << new_hash_bits;
-    new_hash_table = js_realloc_array(ctx, s->hash_table,
-                                      new_hash_size, sizeof(new_hash_table[0]), NULL);
-    if (!new_hash_table)
-        return;
-
-    memset(new_hash_table, 0, sizeof(new_hash_table[0]) * new_hash_size);
-
-    list_for_each(el, &s->records) {
-        mr = list_entry(el, JSMapRecord, link);
-        if (mr->empty || (s->is_weak && !js_weakref_is_live(mr->key))) {
-        } else {
-            h = map_hash_key(mr->key, new_hash_bits);
-            mr->hash_next = new_hash_table[h];
-            new_hash_table[h] = mr;
-        }
-    }
-    s->hash_table = new_hash_table;
-    s->hash_bits = new_hash_bits;
-    s->hash_size = new_hash_size;
-    s->record_count_threshold = new_hash_size * 2;
-}
-
-static JSMapRecord *map_add_linked_record(JSContext *ctx, JSMapState *s,
-                                   JSValueConst key)
-{
-    uint32_t h;
-    JSMapRecord *mr;
-
-    mr = js_malloc(ctx, sizeof(*mr));
-    if (!mr)
-        return NULL;
-    mr->ref_count = 1;
-    mr->empty = FALSE;
-    mr->gc_deferred = FALSE;
-    if (s->is_weak) {
-        mr->key = js_weakref_new(ctx, key);
-        if (JS_IsException(mr->key)) {
-            js_free(ctx, mr);
-            return NULL;
-        }
-    } else {
-        mr->key = JS_DupValue(ctx, key);
-    }
-    h = map_hash_key(key, s->hash_bits);
-    mr->hash_next = s->hash_table[h];
-    s->hash_table[h] = mr;
-    list_add_tail(&mr->link, &s->records);
-    s->record_count++;
-    if (s->record_count >= s->record_count_threshold) {
-        map_hash_resize(ctx, s);
-    }
-    return mr;
-}
-
 /* Index zero means absent. While an entry is live, only indexed buckets and
    hash_next link to it; cursor indexes are insertion-order positions. */
-static uint32_t *compact_map_find(JSContext *ctx, JSCompactMap *map,
+static uint32_t *compact_map_find(JSContext *ctx, JSMapState *s,
                                   JSValueConst key)
 {
-    uint32_t *link = &map->base.indexed_hash[map_hash_key(key, map->base.hash_bits)];
-    if (map->base.is_weak) {
-        JSCompactWeakRecord *slots = map->weak_slots;
+    uint32_t *link = &s->indexed_hash[map_hash_key(key, s->hash_bits)];
+    if (s->is_weak) {
+        JSCompactWeakRecord *slots = s->weak_slots;
         while (*link) {
             JSCompactWeakRecord *record = &slots[*link - 1];
             JSValue candidate = record->item.key;
@@ -65057,7 +65272,7 @@ static uint32_t *compact_map_find(JSContext *ctx, JSCompactMap *map,
             link = &record->link.hash_next;
         }
     } else {
-        JSCompactMapRecord *slots = map->slots;
+        JSCompactMapRecord *slots = s->slots;
         while (*link) {
             JSCompactMapRecord *record = &slots[*link - 1];
             if (js_same_value_zero(ctx, record->item.key, key))
@@ -65068,21 +65283,20 @@ static uint32_t *compact_map_find(JSContext *ctx, JSCompactMap *map,
     return link;
 }
 
-static void compact_map_rehash(JSCompactMap *map)
+static void compact_map_rehash(JSMapState *s)
 {
-    JSMapState *s = &map->base;
     memset(s->indexed_hash, 0, (size_t)s->hash_size * sizeof(uint32_t));
-    for (uint32_t i = 0; i < map->used; i++) {
-        JSValue key = compact_map_item(map, i)->key;
+    for (uint32_t i = 0; i < s->used; i++) {
+        JSValue key = compact_map_item(s, i)->key;
         if (!JS_IsUninitialized(key)) {
             uint32_t h = map_hash_key(key, s->hash_bits);
-            *compact_map_hash_link(map, i) = s->indexed_hash[h];
+            *compact_map_hash_link(s, i) = s->indexed_hash[h];
             s->indexed_hash[h] = i + 1;
         }
     }
 }
 
-static void compact_map_compact(JSCompactMap *map)
+static void compact_map_compact(JSMapState *s)
 {
     uint32_t live = 0;
     struct list_head *el;
@@ -65090,49 +65304,48 @@ static void compact_map_compact(JSCompactMap *map)
     /* No allocation, author call or GC inside this pass. Turn the chain
        links into prefix counts, so rebasing all cursors is O(slots+cursors),
        even when several are parked on deleted entries or at the old tail. */
-    if (!map->base.is_weak) {
-        for (uint32_t i = 0; i < map->used; i++) {
-            live += !JS_IsUninitialized(map->slots[i].item.key);
-            map->slots[i].hash_next = live;
+    if (!s->is_weak) {
+        for (uint32_t i = 0; i < s->used; i++) {
+            live += !JS_IsUninitialized(s->slots[i].item.key);
+            s->slots[i].hash_next = live;
         }
-        list_for_each(el, &map->base.records) {
+        list_for_each(el, &s->records) {
             JSCompactMapCursor *cursor = list_entry(el, JSCompactMapCursor, link);
             if (cursor->next)
-                cursor->next = map->slots[cursor->next - 1].hash_next;
+                cursor->next = s->slots[cursor->next - 1].hash_next;
         }
         live = 0;
     }
-    for (uint32_t i = 0; i < map->used; i++) {
-        JSMapItem item = *compact_map_item(map, i);
+    for (uint32_t i = 0; i < s->used; i++) {
+        JSMapItem item = *compact_map_item(s, i);
         if (!JS_IsUninitialized(item.key)) {
-            *compact_map_item(map, live) = item;
-            if (map->base.is_weak)
-                map->weak_slots[live].deferred = FALSE;
+            *compact_map_item(s, live) = item;
+            if (s->is_weak)
+                s->weak_slots[live].deferred = FALSE;
             live++;
         }
     }
-    assert(live == map->base.record_count);
-    map->used = live;
+    assert(live == s->record_count);
+    s->used = live;
 }
 
-static BOOL compact_map_should_compact(JSCompactMap *map)
+static BOOL compact_map_should_compact(JSMapState *s)
 {
-    uint32_t count = map->base.record_count;
-    return (map->base.is_weak && !count && map->used) ||
-           (map->used - count >= 8 && count <= map->used / 2);
+    uint32_t count = s->record_count;
+    return (s->is_weak && !count && s->used) ||
+           (s->used - count >= 8 && count <= s->used / 2);
 }
 
-static JSMapItem *compact_map_add(JSContext *ctx, JSCompactMap *map,
-                                  JSValueConst key)
+static JSMapItem *map_add_record(JSContext *ctx, JSMapState *s,
+                                 JSValueConst key)
 {
-    JSMapState *s = &map->base;
-    if (compact_map_should_compact(map)) {
-        compact_map_compact(map);
-        compact_map_rehash(map);
+    if (compact_map_should_compact(s)) {
+        compact_map_compact(s);
+        compact_map_rehash(s);
     }
     if (s->record_count >= s->record_count_threshold) {
         uint32_t size = s->hash_size * 2;
-        uint32_t *hash = js_realloc_array(ctx, s->indexed_hash == map->small_hash
+        uint32_t *hash = js_realloc_array(ctx, s->indexed_hash == s->small_hash
                                           ? NULL : s->indexed_hash, size,
                                           sizeof(*hash), NULL);
         if (!hash)
@@ -65141,62 +65354,49 @@ static JSMapItem *compact_map_add(JSContext *ctx, JSCompactMap *map,
         s->hash_size = size;
         s->hash_bits++;
         s->record_count_threshold = size * 2;
-        compact_map_rehash(map);
+        compact_map_rehash(s);
     }
-    if (map->used == map->capacity) {
+    if (s->used == s->capacity) {
         size_t record_size = compact_map_record_size(s);
         /* Bound products before the allocator sees them on a 32-bit build. */
         uint32_t max_slots = INT32_MAX / record_size;
-        if (map->used >= max_slots) {
+        if (s->used >= max_slots) {
             JS_ThrowOutOfMemory(ctx);
             return NULL;
         }
         uint32_t capacity = min_uint32(max_slots,
-                                        map->used + max_uint32(1, map->used / 4));
-        void *slots = js_realloc_array(ctx, s->is_weak ? (void *)map->weak_slots
-                                                     : (void *)map->slots,
+                                        s->used + max_uint32(1, s->used / 4));
+        void *slots = js_realloc_array(ctx, s->is_weak ? (void *)s->weak_slots
+                                                     : (void *)s->slots,
                                         capacity, record_size, NULL);
         if (!slots)
             return NULL;
         if (s->is_weak)
-            map->weak_slots = slots;
+            s->weak_slots = slots;
         else
-            map->slots = slots;
-        map->capacity = capacity;
+            s->slots = slots;
+        s->capacity = capacity;
     }
     JSValue stored_key = s->is_weak ? js_weakref_new(ctx, key) : JS_DupValue(ctx, key);
     if (JS_IsException(stored_key))
         return NULL;
-    uint32_t i = map->used++;
-    JSMapItem *item = compact_map_item(map, i);
+    uint32_t i = s->used++;
+    JSMapItem *item = compact_map_item(s, i);
     uint32_t h = map_hash_key(key, s->hash_bits);
     item->key = stored_key;
     item->value = JS_UNDEFINED;
-    *compact_map_hash_link(map, i) = s->indexed_hash[h];
+    *compact_map_hash_link(s, i) = s->indexed_hash[h];
     if (s->is_weak)
-        map->weak_slots[i].deferred = FALSE;
-    s->indexed_hash[h] = map->used;
+        s->weak_slots[i].deferred = FALSE;
+    s->indexed_hash[h] = s->used;
     s->record_count++;
     return item;
 }
 
 static JSMapItem *map_find_record(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        uint32_t index = *compact_map_find(ctx, map, key);
-        return index ? compact_map_item(map, index - 1) : NULL;
-    }
-    JSMapRecord *mr = map_find_linked_record(ctx, s, key);
-    return mr ? &mr->item : NULL;
-}
-
-static JSMapItem *map_add_record(JSContext *ctx, JSMapState *s, JSValueConst key)
-{
-    if (s->is_compact)
-        return compact_map_add(ctx, (JSCompactMap *)s, key);
-    JSMapRecord *mr = map_add_linked_record(ctx, s, key);
-    return mr ? &mr->item : NULL;
+    uint32_t index = *compact_map_find(ctx, s, key);
+    return index ? compact_map_item(s, index - 1) : NULL;
 }
 
 static JSMapItem *set_add_record(JSContext *ctx, JSMapState *s,
@@ -65209,64 +65409,29 @@ static JSMapItem *set_add_record(JSContext *ctx, JSMapState *s,
     return mr;
 }
 
-/* warning: the record must be removed from the hash table before */
-static void map_delete_record_internal(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
-{
-    if (mr->empty)
-        return;
-    
-    if (s->is_weak) {
-        js_weakref_free(rt, mr->key);
-    } else {
-        JS_FreeValueRT(rt, mr->key);
-    }
-    JS_FreeValueRT(rt, mr->value);
-    if (--mr->ref_count == 0) {
-        list_del(&mr->link);
-        js_free_rt(rt, mr);
-    } else {
-        /* keep a zombie record for iterators */
-        mr->empty = TRUE;
-        mr->key = JS_UNDEFINED;
-        mr->value = JS_UNDEFINED;
-    }
-    s->record_count--;
-}
-
-static void map_decref_record(JSRuntime *rt, JSMapRecord *mr)
-{
-    if (--mr->ref_count == 0) {
-        /* the record can be safely removed */
-        assert(mr->empty);
-        list_del(&mr->link);
-        js_free_rt(rt, mr);
-    }
-}
-
 /* Optional reclamation never throws. No index can refer to a moving
    record here, including when this is called by the weak-reference pass. */
-static void compact_map_reclaim(JSRuntime *rt, JSCompactMap *map, BOOL rehash)
+static void compact_map_reclaim(JSRuntime *rt, JSMapState *s, BOOL rehash)
 {
-    JSMapState *s = &map->base;
     assert(!s->gc_deferred);
     /* Large, empty strong collections should give back both allocations.
        Preserve the small slot reserve for ordinary insert/delete churn. */
     BOOL release_empty = !s->record_count && (s->is_weak || s->hash_size >= 16);
-    if (compact_map_should_compact(map) || (release_empty && map->used)) {
-        compact_map_compact(map);
+    if (compact_map_should_compact(s) || (release_empty && s->used)) {
+        compact_map_compact(s);
         rehash = TRUE;
         if (release_empty ||
-            (map->capacity >= 64 && map->used <= map->capacity / 4)) {
-            uint32_t capacity = map->used * 2;
-            void *slots = js_realloc_rt(rt, s->is_weak ? (void *)map->weak_slots
-                                                      : (void *)map->slots,
+            (s->capacity >= 64 && s->used <= s->capacity / 4)) {
+            uint32_t capacity = s->used * 2;
+            void *slots = js_realloc_rt(rt, s->is_weak ? (void *)s->weak_slots
+                                                      : (void *)s->slots,
                                        capacity * compact_map_record_size(s));
             if (slots || !capacity) {
                 if (s->is_weak)
-                    map->weak_slots = slots;
+                    s->weak_slots = slots;
                 else
-                    map->slots = slots;
-                map->capacity = capacity;
+                    s->slots = slots;
+                s->capacity = capacity;
             }
         }
     }
@@ -65277,9 +65442,9 @@ static void compact_map_reclaim(JSRuntime *rt, JSCompactMap *map, BOOL rehash)
             bits--;
         uint32_t size = 1U << bits;
         uint32_t *hash;
-        if (size == countof(map->small_hash)) {
+        if (size == countof(s->small_hash)) {
             js_free_rt(rt, s->indexed_hash);
-            hash = map->small_hash;
+            hash = s->small_hash;
         } else {
             hash = js_realloc_rt(rt, s->indexed_hash, size * sizeof(*hash));
         }
@@ -65292,7 +65457,7 @@ static void compact_map_reclaim(JSRuntime *rt, JSCompactMap *map, BOOL rehash)
         }
     }
     if (rehash)
-        compact_map_rehash(map);
+        compact_map_rehash(s);
 }
 
 static void compact_map_release_item(JSRuntime *rt, JSMapState *s, JSMapItem *item)
@@ -65311,49 +65476,19 @@ static void compact_map_release_item(JSRuntime *rt, JSMapState *s, JSMapItem *it
 static void map_delete_weakrefs(JSRuntime *rt, JSWeakRefHeader *wh)
 {
     JSMapState *s = container_of(wh, JSMapState, weakref_header);
-    struct list_head *el, *el1;
-    JSMapRecord *mr1, **pmr;
-    uint32_t h;
+    BOOL removed = FALSE;
 
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        BOOL removed = FALSE;
-        for (uint32_t i = 0; i < map->used; i++) {
-            JSMapItem *item = &map->weak_slots[i].item;
-            if (!JS_IsUninitialized(item->key) && !js_weakref_is_live(item->key)) {
-                /* Finalizers are deferred during this pass. Rebuild all
-                   chains once rather than unlinking each dead collision. */
-                compact_map_release_item(rt, s, item);
-                removed = TRUE;
-            }
-        }
-        if (removed)
-            compact_map_reclaim(rt, map, TRUE);
-        return;
-    }
-    list_for_each_safe(el, el1, &s->records) {
-        JSMapRecord *mr = list_entry(el, JSMapRecord, link);
-        if (!js_weakref_is_live(mr->key)) {
-
-            /* even if key is not live it can be hashed as a pointer */
-            h = map_hash_key(mr->key, s->hash_bits);
-            pmr = &s->hash_table[h];
-            for(;;) {
-                mr1 = *pmr;
-                /* the entry may already be removed from the hash
-                   table if the map was resized */
-                if (mr1 == NULL)
-                    goto done; 
-                if (mr1 == mr)
-                    break;
-                pmr = &mr1->hash_next;
-            }
-            /* remove from the hash table */
-            *pmr = mr1->hash_next;
-        done:
-            map_delete_record_internal(rt, s, mr);
+    for (uint32_t i = 0; i < s->used; i++) {
+        JSMapItem *item = &s->weak_slots[i].item;
+        if (!JS_IsUninitialized(item->key) && !js_weakref_is_live(item->key)) {
+            /* Finalizers are deferred during this pass. Rebuild all
+               chains once rather than unlinking each dead collision. */
+            compact_map_release_item(rt, s, item);
+            removed = TRUE;
         }
     }
+    if (removed)
+        compact_map_reclaim(rt, s, TRUE);
 }
 
 static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
@@ -65404,47 +65539,22 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
 /* return JS_TRUE or JS_FALSE */
 static JSValue map_delete_record(JSContext *ctx, JSMapState *s, JSValueConst key)
 {
-    JSMapRecord *mr, **pmr;
-    uint32_t h;
+    uint32_t *link;
 
     key = map_normalize_key_const(ctx, key);
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        uint32_t *link = compact_map_find(ctx, map, key);
-        if (!*link)
-            return JS_FALSE;
-        uint32_t i = *link - 1;
-        *link = *compact_map_hash_link(map, i);
-        compact_map_release_item(ctx->rt, s, compact_map_item(map, i));
-        /* The last unlink cleared the table. Reuse tiny slots without
-           compacting tombstones unless a live iterator needs its cursor. */
-        if (!s->is_weak && !s->record_count && s->hash_size == 2 &&
-            list_empty(&s->records))
-            map->used = 0;
-        else
-            compact_map_reclaim(ctx->rt, map, FALSE);
-        return JS_TRUE;
-    }
-    
-    h = map_hash_key(key, s->hash_bits);
-    pmr = &s->hash_table[h];
-    for(;;) {
-        mr = *pmr;
-        if (mr == NULL)
-            return JS_FALSE;
-        if (mr->empty || (s->is_weak && !js_weakref_is_live(mr->key))) {
-            /* not valid */
-        } else {
-            if (js_same_value_zero(ctx, mr->key, key))
-                break;
-        }
-        pmr = &mr->hash_next;
-    }
-
-    /* remove from the hash table */
-    *pmr = mr->hash_next;
-    
-    map_delete_record_internal(ctx->rt, s, mr);
+    link = compact_map_find(ctx, s, key);
+    if (!*link)
+        return JS_FALSE;
+    uint32_t i = *link - 1;
+    *link = *compact_map_hash_link(s, i);
+    compact_map_release_item(ctx->rt, s, compact_map_item(s, i));
+    /* The last unlink cleared the table. Reuse tiny slots without
+       compacting tombstones unless a live iterator needs its cursor. */
+    if (!s->is_weak && !s->record_count && s->hash_size == 2 &&
+        list_empty(&s->records))
+        s->used = 0;
+    else
+        compact_map_reclaim(ctx->rt, s, FALSE);
     return JS_TRUE;
 }
 
@@ -65520,40 +65630,27 @@ static JSValue js_map_clear(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv, int magic)
 {
     JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
-    struct list_head *el, *el1;
-    JSMapRecord *mr;
+    struct list_head *el;
 
     if (!s)
         return JS_EXCEPTION;
 
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        memset(s->indexed_hash, 0, (size_t)s->hash_size * sizeof(uint32_t));
-        list_for_each(el, &s->records) {
-            JSCompactMapCursor *cursor = list_entry(el, JSCompactMapCursor, link);
-            cursor->next = 0;
-        }
-        for (uint32_t i = 0; i < map->used; i++) {
-            JSMapItem item = map->slots[i].item;
-            if (!JS_IsUninitialized(item.key)) {
-                JS_FreeValue(ctx, item.key);
-                JS_FreeValue(ctx, item.value);
-            }
-        }
-        js_free(ctx, map->slots);
-        map->slots = NULL;
-        map->capacity = map->used = s->record_count = 0;
-        compact_map_reclaim(ctx->rt, map, FALSE);
-        return JS_UNDEFINED;
+    memset(s->indexed_hash, 0, (size_t)s->hash_size * sizeof(uint32_t));
+    list_for_each(el, &s->records) {
+        JSCompactMapCursor *cursor = list_entry(el, JSCompactMapCursor, link);
+        cursor->next = 0;
     }
-
-    /* remove from the hash table */
-    memset(s->hash_table, 0, sizeof(s->hash_table[0]) * s->hash_size);
-    
-    list_for_each_safe(el, el1, &s->records) {
-        mr = list_entry(el, JSMapRecord, link);
-        map_delete_record_internal(ctx->rt, s, mr);
+    for (uint32_t i = 0; i < s->used; i++) {
+        JSMapItem item = s->slots[i].item;
+        if (!JS_IsUninitialized(item.key)) {
+            JS_FreeValue(ctx, item.key);
+            JS_FreeValue(ctx, item.value);
+        }
     }
+    js_free(ctx, s->slots);
+    s->slots = NULL;
+    s->capacity = s->used = s->record_count = 0;
+    compact_map_reclaim(ctx->rt, s, FALSE);
     return JS_UNDEFINED;
 }
 
@@ -65571,8 +65668,7 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
     JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
     JSValueConst func, this_arg;
     JSValue ret, args[3];
-    struct list_head *el;
-    JSMapRecord *mr;
+    JSCompactMapCursor cursor = { .next = 0 };
 
     if (!s)
         return JS_EXCEPTION;
@@ -65583,57 +65679,25 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
         this_arg = JS_UNDEFINED;
     if (check_function(ctx, func))
         return JS_EXCEPTION;
-    if (s->is_compact) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        JSCompactMapCursor cursor = { .next = 0 };
-        list_add_tail(&cursor.link, &s->records);
-        while (cursor.next < map->used) {
-            JSMapItem item = map->slots[cursor.next++].item;
-            if (JS_IsUninitialized(item.key))
-                continue;
-            args[1] = JS_DupValue(ctx, item.key);
-            args[0] = magic ? args[1] : JS_DupValue(ctx, item.value);
-            args[2] = (JSValue)this_val;
-            ret = JS_Call(ctx, func, this_arg, 3, (JSValueConst *)args);
-            JS_FreeValue(ctx, args[0]);
-            if (!magic)
-                JS_FreeValue(ctx, args[1]);
-            if (JS_IsException(ret)) {
-                list_del(&cursor.link);
-                return ret;
-            }
-            JS_FreeValue(ctx, ret);
+    list_add_tail(&cursor.link, &s->records);
+    while (cursor.next < s->used) {
+        JSMapItem item = s->slots[cursor.next++].item;
+        if (JS_IsUninitialized(item.key))
+            continue;
+        args[1] = JS_DupValue(ctx, item.key);
+        args[0] = magic ? args[1] : JS_DupValue(ctx, item.value);
+        args[2] = (JSValue)this_val;
+        ret = JS_Call(ctx, func, this_arg, 3, (JSValueConst *)args);
+        JS_FreeValue(ctx, args[0]);
+        if (!magic)
+            JS_FreeValue(ctx, args[1]);
+        if (JS_IsException(ret)) {
+            list_del(&cursor.link);
+            return ret;
         }
-        list_del(&cursor.link);
-        return JS_UNDEFINED;
+        JS_FreeValue(ctx, ret);
     }
-    /* Note: the list can be modified while traversing it, but the
-       current element is locked */
-    el = s->records.next;
-    while (el != &s->records) {
-        mr = list_entry(el, JSMapRecord, link);
-        if (!mr->empty) {
-            mr->ref_count++;
-            /* must duplicate in case the record is deleted */
-            args[1] = JS_DupValue(ctx, mr->key);
-            if (magic)
-                args[0] = args[1];
-            else
-                args[0] = JS_DupValue(ctx, mr->value);
-            args[2] = (JSValue)this_val;
-            ret = JS_Call(ctx, func, this_arg, 3, (JSValueConst *)args);
-            JS_FreeValue(ctx, args[0]);
-            if (!magic)
-                JS_FreeValue(ctx, args[1]);
-            el = el->next;
-            map_decref_record(ctx->rt, mr);
-            if (JS_IsException(ret))
-                return ret;
-            JS_FreeValue(ctx, ret);
-        } else {
-            el = el->next;
-        }
-    }
+    list_del(&cursor.link);
     return JS_UNDEFINED;
 }
 
@@ -65759,66 +65823,43 @@ static void js_map_finalizer(JSRuntime *rt, JSValue val)
     JSObject *p;
     JSMapState *s;
     struct list_head *el, *el1;
-    JSMapRecord *mr;
 
     p = JS_VALUE_GET_OBJ(val);
     s = p->u.map_state;
     if (s) {
-        if (s->is_compact) {
-            JSCompactMap *map = (JSCompactMap *)s;
-            /* A GC cycle can retire the collection before its iterators. */
-            list_for_each_safe(el, el1, &s->records) {
-                list_del(el);
-                el->next = NULL;
-            }
-            for (uint32_t i = 0; i < map->used; i++) {
-                JSMapItem item = *compact_map_item(map, i);
-                if (!JS_IsUninitialized(item.key)) {
-                    if (s->is_weak)
-                        js_weakref_free(rt, item.key);
-                    else
-                        JS_FreeValueRT(rt, item.key);
-                    JS_FreeValueRT(rt, item.value);
-                }
-            }
-            if (s->is_weak) {
-                list_del(&s->weakref_header.link);
-                js_free_rt(rt, map->weak_slots);
-            } else {
-                js_free_rt(rt, map->slots);
-            }
-            if (s->indexed_hash != map->small_hash)
-                js_free_rt(rt, s->indexed_hash);
-            js_free_rt(rt, s);
-            return;
-        }
-        /* if the object is deleted we are sure that no iterator is
-           using it */
+        /* A GC cycle can retire the collection before its iterators. */
         list_for_each_safe(el, el1, &s->records) {
-            mr = list_entry(el, JSMapRecord, link);
-            if (!mr->empty) {
-                if (s->is_weak)
-                    js_weakref_free(rt, mr->key);
-                else
-                    JS_FreeValueRT(rt, mr->key);
-                JS_FreeValueRT(rt, mr->value);
-            }
-            js_free_rt(rt, mr);
+            list_del(el);
+            el->next = NULL;
         }
-        js_free_rt(rt, s->hash_table);
+        for (uint32_t i = 0; i < s->used; i++) {
+            JSMapItem item = *compact_map_item(s, i);
+            if (!JS_IsUninitialized(item.key)) {
+                if (s->is_weak)
+                    js_weakref_free(rt, item.key);
+                else
+                    JS_FreeValueRT(rt, item.key);
+                JS_FreeValueRT(rt, item.value);
+            }
+        }
         if (s->is_weak) {
             list_del(&s->weakref_header.link);
+            js_free_rt(rt, s->weak_slots);
+        } else {
+            js_free_rt(rt, s->slots);
         }
+        if (s->indexed_hash != s->small_hash)
+            js_free_rt(rt, s->indexed_hash);
         js_free_rt(rt, s);
     }
 }
 
-/* An allocation-free digital search tree. During the scan, deferred
-   records lend their hash link and their backward iteration link to the
-   index. Forward links stay intact; no map operations run in this phase.
-   Rebuild both links before the first finalizer. Pointer digits bound a
-   walk independently of the number of maps. Entries with identical keys
-   can share the terminal bucket, which is only walked for that key. */
+/* An allocation-free digital search tree. During the scan, deferred weak
+   records lend their hash link and spare edge to the index; no map
+   operations run in this phase, and hash chains are rebuilt before the
+   first finalizer. Pointer digits bound a walk independently of the number
+   of maps. Entries with identical keys share the terminal bucket, which is
+   only walked for that key. */
 #define GC_WEAK_KEY_BITS (sizeof(uintptr_t) * CHAR_BIT)
 #ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
 #define GC_WEAK_VISIT(rt) ((rt)->gc_weak_record_visits++)
@@ -65826,43 +65867,6 @@ static void js_map_finalizer(JSRuntime *rt, JSValue val)
 #define GC_WEAK_VISIT(rt) ((void)0)
 #endif
 TILEFINCH_SIZE_REGION_BEGIN
-static JSMapRecord *gc_weak_left(JSMapRecord *record)
-{
-    return record->link.prev == NULL ? NULL
-        : list_entry(record->link.prev, JSMapRecord, link);
-}
-
-static void gc_index_weak_record(JSRuntime *rt, JSMapRecord *record)
-{
-    uintptr_t key = (uintptr_t)JS_VALUE_GET_PTR(record->key);
-    JSMapRecord *at = rt->gc_weak_index;
-    unsigned depth = 0;
-    record->link.prev = NULL;
-    record->hash_next = NULL;
-    if (at == NULL) {
-        rt->gc_weak_index = record;
-        return;
-    }
-    for (;;) {
-        GC_WEAK_VISIT(rt);
-        if (depth == GC_WEAK_KEY_BITS) {
-            record->hash_next = at->hash_next;
-            at->hash_next = record;
-            return;
-        }
-        BOOL right = (key >> depth++) & 1;
-        JSMapRecord *next = right ? at->hash_next : gc_weak_left(at);
-        if (next == NULL) {
-            if (right)
-                at->hash_next = record;
-            else
-                at->link.prev = &record->link;
-            return;
-        }
-        at = next;
-    }
-}
-
 static void gc_index_compact_weak_record(JSRuntime *rt, JSCompactWeakRecord *record)
 {
     uintptr_t key = (uintptr_t)JS_VALUE_GET_PTR(record->item.key);
@@ -65901,49 +65905,30 @@ static void js_map_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
     JSMapState *s;
-    struct list_head *el;
-    JSMapRecord *mr;
 
     s = p->u.map_state;
     if (s) {
-        if (s->is_compact) {
-            JSCompactMap *map = (JSCompactMap *)s;
-            if (s->is_weak) {
-                for (uint32_t i = 0; i < map->used; i++) {
-                    JSCompactWeakRecord *mr = &map->weak_slots[i];
-                    if (JS_IsUninitialized(mr->item.key))
-                        continue;
-                    if (gc_map_defer_value(rt, s, &mr->item, mark_func)) {
-                        mr->deferred = TRUE;
-                        if (rt->gc_weak_indexed)
-                            gc_index_compact_weak_record(rt, mr);
-                    } else {
-                        JS_MarkValue(rt, mr->item.value, mark_func);
-                    }
-                }
-                return;
-            }
-            for (uint32_t i = 0; i < map->used; i++) {
-                JSMapItem item = map->slots[i].item;
-                if (!JS_IsUninitialized(item.key)) {
-                    JS_MarkValue(rt, item.key, mark_func);
-                    JS_MarkValue(rt, item.value, mark_func);
+        if (s->is_weak) {
+            for (uint32_t i = 0; i < s->used; i++) {
+                JSCompactWeakRecord *mr = &s->weak_slots[i];
+                if (JS_IsUninitialized(mr->item.key))
+                    continue;
+                if (gc_map_defer_value(rt, s, &mr->item, mark_func)) {
+                    mr->deferred = TRUE;
+                    if (rt->gc_weak_indexed)
+                        gc_index_compact_weak_record(rt, mr);
+                } else {
+                    JS_MarkValue(rt, mr->item.value, mark_func);
                 }
             }
             return;
         }
-        list_for_each(el, &s->records) {
-            mr = list_entry(el, JSMapRecord, link);
-            if (!s->is_weak) {
-                JS_MarkValue(rt, mr->key, mark_func);
-            } else if (gc_map_defer_value(rt, s, &mr->item, mark_func)) {
-                /* ephemeron: wait until the key is known to be live */
-                mr->gc_deferred = TRUE;
-                if (rt->gc_weak_indexed)
-                    gc_index_weak_record(rt, mr);
-                continue;
+        for (uint32_t i = 0; i < s->used; i++) {
+            JSMapItem item = s->slots[i].item;
+            if (!JS_IsUninitialized(item.key)) {
+                JS_MarkValue(rt, item.key, mark_func);
+                JS_MarkValue(rt, item.value, mark_func);
             }
-            JS_MarkValue(rt, mr->value, mark_func);
         }
     }
 }
@@ -65959,47 +65944,23 @@ TILEFINCH_SIZE_REGION_BEGIN
 static BOOL gc_scan_weak_values(JSRuntime *rt, BOOL drop)
 {
     JSMapState **ps, *s;
-    struct list_head *el;
-    JSMapRecord *mr;
     BOOL changed = FALSE;
 
     for(ps = &rt->gc_deferred_maps; (s = *ps) != NULL;) {
-        if (s->is_compact) {
-            JSCompactMap *map = (JSCompactMap *)s;
-            for (uint32_t i = 0; s->gc_deferred && i < map->used; i++) {
-                JSCompactWeakRecord *mr = &map->weak_slots[i];
-                GC_WEAK_VISIT(rt);
-                if (!mr->deferred)
-                    continue;
-                if (drop) {
-                    mr->item.value = JS_UNDEFINED;
-                } else if (js_weakref_is_live(mr->item.key)) {
-                    gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->item.value));
-                    changed = TRUE;
-                } else {
-                    continue;
-                }
-                mr->deferred = FALSE;
-                s->gc_deferred--;
-            }
-        } else list_for_each(el, &s->records) {
-            if (s->gc_deferred == 0)
-                break;
-            mr = list_entry(el, JSMapRecord, link);
-#ifdef CONFIG_TILEFINCH_EVAL_ROPE_TEST
-            rt->gc_weak_record_visits++;
-#endif
-            if (!mr->gc_deferred)
+        for (uint32_t i = 0; s->gc_deferred && i < s->used; i++) {
+            JSCompactWeakRecord *mr = &s->weak_slots[i];
+            GC_WEAK_VISIT(rt);
+            if (!mr->deferred)
                 continue;
             if (drop) {
-                mr->value = JS_UNDEFINED;
-            } else if (js_weakref_is_live(mr->key)) {
-                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
+                mr->item.value = JS_UNDEFINED;
+            } else if (js_weakref_is_live(mr->item.key)) {
+                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->item.value));
                 changed = TRUE;
             } else {
                 continue;
             }
-            mr->gc_deferred = FALSE;
+            mr->deferred = FALSE;
             s->gc_deferred--;
         }
         if (s->gc_deferred == 0)
@@ -66013,38 +65974,19 @@ static BOOL gc_scan_weak_values(JSRuntime *rt, BOOL drop)
 static void gc_build_weak_index(JSRuntime *rt)
 {
     JSMapState *s;
-    struct list_head *el;
 
     rt->gc_weak_indexed = TRUE;
     for (s = rt->gc_deferred_maps; s != NULL; s = s->gc_deferred_next) {
-        if (s->is_compact) {
-            JSCompactMap *map = (JSCompactMap *)s;
-            for (uint32_t i = 0; i < map->used; i++) {
-                JSCompactWeakRecord *mr = &map->weak_slots[i];
-                GC_WEAK_VISIT(rt);
-                if (!mr->deferred)
-                    continue;
-                if (js_weakref_is_live(mr->item.key)) {
-                    gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->item.value));
-                    mr->deferred = FALSE;
-                } else {
-                    gc_index_compact_weak_record(rt, mr);
-                }
-            }
-            continue;
-        }
-        list_for_each(el, &s->records) {
+        for (uint32_t i = 0; i < s->used; i++) {
+            JSCompactWeakRecord *mr = &s->weak_slots[i];
             GC_WEAK_VISIT(rt);
-            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
-            if (!mr->gc_deferred)
+            if (!mr->deferred)
                 continue;
-            /* A preceding map in the last scan may just have made the
-               key live. It will not necessarily get another mark callback. */
-            if (js_weakref_is_live(mr->key)) {
-                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
-                mr->gc_deferred = FALSE;
+            if (js_weakref_is_live(mr->item.key)) {
+                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->item.value));
+                mr->deferred = FALSE;
             } else {
-                gc_index_weak_record(rt, mr);
+                gc_index_compact_weak_record(rt, mr);
             }
         }
     }
@@ -66052,28 +65994,10 @@ static void gc_build_weak_index(JSRuntime *rt)
 
 static void gc_scan_weak_key(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    JSMapRecord *mr = rt->gc_weak_index;
     unsigned depth = 0;
     if (js_rc(p)->gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT ||
         ((JSObject *)p)->weakref_count == 0)
         return;
-    for (; mr != NULL;) {
-        GC_WEAK_VISIT(rt);
-        if (JS_VALUE_GET_PTR(mr->key) == p) {
-            if (mr->gc_deferred) {
-                gc_scan_incref_child(rt, JS_VALUE_GET_PTR(mr->value));
-                mr->gc_deferred = FALSE;
-            }
-        } else if (depth == GC_WEAK_KEY_BITS) {
-            /* All remaining entries match the terminal record's key. */
-            break;
-        }
-        if (depth == GC_WEAK_KEY_BITS || (((uintptr_t)p >> depth++) & 1))
-            mr = mr->hash_next;
-        else
-            mr = gc_weak_left(mr);
-    }
-    depth = 0;
     for (JSCompactWeakRecord *rec = rt->gc_compact_weak_index; rec != NULL;) {
         GC_WEAK_VISIT(rt);
         if (JS_VALUE_GET_PTR(rec->item.key) == p) {
@@ -66095,48 +66019,18 @@ static void gc_finish_weak_index(JSRuntime *rt)
 {
     JSMapState *s;
     while ((s = rt->gc_deferred_maps) != NULL) {
-        if (s->is_compact) {
-            JSCompactMap *map = (JSCompactMap *)s;
-            for (uint32_t i = 0; i < map->used; i++) {
-                JSCompactWeakRecord *mr = &map->weak_slots[i];
-                GC_WEAK_VISIT(rt);
-                if (mr->deferred) {
-                    mr->item.value = JS_UNDEFINED;
-                    mr->deferred = FALSE;
-                }
-            }
-            compact_map_rehash(map);
-            rt->gc_deferred_maps = s->gc_deferred_next;
-            s->gc_deferred = 0;
-            continue;
-        }
-        struct list_head *el, *prev = &s->records;
-        list_for_each(el, &s->records) {
+        for (uint32_t i = 0; i < s->used; i++) {
+            JSCompactWeakRecord *mr = &s->weak_slots[i];
             GC_WEAK_VISIT(rt);
-            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
-            if (!mr->empty)
-                s->hash_table[map_hash_key(mr->key, s->hash_bits)] = NULL;
-        }
-        list_for_each(el, &s->records) {
-            GC_WEAK_VISIT(rt);
-            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
-            el->prev = prev;
-            prev = el;
-            if (mr->gc_deferred) {
-                mr->value = JS_UNDEFINED;
-                mr->gc_deferred = FALSE;
-            }
-            if (!mr->empty) {
-                uint32_t hash = map_hash_key(mr->key, s->hash_bits);
-                mr->hash_next = s->hash_table[hash];
-                s->hash_table[hash] = mr;
+            if (mr->deferred) {
+                mr->item.value = JS_UNDEFINED;
+                mr->deferred = FALSE;
             }
         }
-        s->records.prev = prev;
+        compact_map_rehash(s);
         rt->gc_deferred_maps = s->gc_deferred_next;
         s->gc_deferred = 0;
     }
-    rt->gc_weak_index = NULL;
     rt->gc_compact_weak_index = NULL;
     rt->gc_weak_indexed = FALSE;
 }
@@ -66149,21 +66043,8 @@ TILEFINCH_SIZE_REGION_END
 typedef struct JSMapIteratorData {
     JSValue obj;
     JSIteratorKindEnum kind;
-    JSMapRecord *cur_record;
-} JSMapIteratorData;
-
-typedef struct JSCompactMapIteratorData {
-    JSMapIteratorData base;
     JSCompactMapCursor cursor;
-} JSCompactMapIteratorData;
-
-/* Tag the format without growing the legacy iterator. */
-#define MAP_ITERATOR_COMPACT 4
-
-static JSCompactMapCursor *compact_iterator_cursor(JSMapIteratorData *it)
-{
-    return &((JSCompactMapIteratorData *)it)->cursor;
-}
+} JSMapIteratorData;
 
 static void js_map_iterator_finalizer(JSRuntime *rt, JSValue val)
 {
@@ -66175,13 +66056,8 @@ static void js_map_iterator_finalizer(JSRuntime *rt, JSValue val)
     if (it) {
         /* During the GC sweep phase the Map finalizer may be
            called before the Map iterator finalizer */
-        if (it->kind & MAP_ITERATOR_COMPACT) {
-            JSCompactMapCursor *cursor = compact_iterator_cursor(it);
-            if (cursor->link.next)
-                list_del(&cursor->link);
-        } else if (JS_IsLiveObject(rt, it->obj) && it->cur_record) {
-            map_decref_record(rt, it->cur_record);
-        }
+        if (it->cursor.link.next)
+            list_del(&it->cursor.link);
         JS_FreeValueRT(rt, it->obj);
         js_free_rt(rt, it);
     }
@@ -66215,20 +66091,15 @@ static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val,
     enum_obj = JS_NewObjectClass(ctx, JS_CLASS_MAP_ITERATOR + magic);
     if (JS_IsException(enum_obj))
         goto fail;
-    it = js_malloc(ctx, s->is_compact ? sizeof(JSCompactMapIteratorData) : sizeof(*it));
+    it = js_malloc(ctx, sizeof(*it));
     if (!it) {
         JS_FreeValue(ctx, enum_obj);
         goto fail;
     }
     it->obj = JS_DupValue(ctx, this_val);
-    it->kind = kind | (s->is_compact ? MAP_ITERATOR_COMPACT : 0);
-    if (s->is_compact) {
-        JSCompactMapCursor *cursor = compact_iterator_cursor(it);
-        cursor->next = 0;
-        list_add_tail(&cursor->link, &s->records);
-    } else {
-        it->cur_record = NULL;
-    }
+    it->kind = kind;
+    it->cursor.next = 0;
+    list_add_tail(&it->cursor.link, &s->records);
     JS_SetOpaque(enum_obj, it);
     return enum_obj;
  fail:
@@ -66241,8 +66112,6 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
 {
     JSMapIteratorData *it;
     JSMapState *s;
-    JSMapRecord *mr;
-    struct list_head *el;
     JSMapItem item;
 
     it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
@@ -66254,52 +66123,23 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
         goto done;
     s = JS_GetOpaque(it->obj, JS_CLASS_MAP + magic);
     assert(s != NULL);
-    if (it->kind & MAP_ITERATOR_COMPACT) {
-        JSCompactMap *map = (JSCompactMap *)s;
-        JSCompactMapCursor *cursor = compact_iterator_cursor(it);
-        while (cursor->next < map->used) {
-            item = map->slots[cursor->next++].item;
-            if (!JS_IsUninitialized(item.key))
-                goto yield_item;
-        }
-        list_del(&cursor->link);
-        JS_FreeValue(ctx, it->obj);
-        it->obj = JS_UNDEFINED;
-        goto done;
+    while (it->cursor.next < s->used) {
+        item = s->slots[it->cursor.next++].item;
+        if (!JS_IsUninitialized(item.key))
+            goto yield_item;
     }
-    if (!it->cur_record) {
-        el = s->records.next;
-    } else {
-        mr = it->cur_record;
-        el = mr->link.next;
-        map_decref_record(ctx->rt, mr); /* the record can be freed here */
-    }
-    for(;;) {
-        if (el == &s->records) {
-            /* no more record  */
-            it->cur_record = NULL;
-            JS_FreeValue(ctx, it->obj);
-            it->obj = JS_UNDEFINED;
-        done:
-            /* end of enumeration */
-            *pdone = TRUE;
-            return JS_UNDEFINED;
-        }
-        mr = list_entry(el, JSMapRecord, link);
-        if (!mr->empty)
-            break;
-        /* get the next record */
-        el = mr->link.next;
-    }
-
-    /* lock the record so that it won't be freed */
-    mr->ref_count++;
-    it->cur_record = mr;
-    item = mr->item;
+    list_del(&it->cursor.link);
+    it->cursor.link.next = NULL;
+    JS_FreeValue(ctx, it->obj);
+    it->obj = JS_UNDEFINED;
+ done:
+    /* end of enumeration */
+    *pdone = TRUE;
+    return JS_UNDEFINED;
  yield_item:
     *pdone = FALSE;
 
-    if ((it->kind & ~MAP_ITERATOR_COMPACT) == JS_ITERATOR_KIND_KEY) {
+    if (it->kind == JS_ITERATOR_KIND_KEY) {
         return JS_DupValue(ctx, item.key);
     } else {
         JSValueConst args[2];
@@ -66308,7 +66148,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
             args[1] = item.key;
         else
             args[1] = item.value;
-        if ((it->kind & ~MAP_ITERATOR_COMPACT) == JS_ITERATOR_KIND_VALUE) {
+        if (it->kind == JS_ITERATOR_KIND_VALUE) {
             return JS_DupValue(ctx, args[1]);
         } else {
             return js_create_array(ctx, 2, args);
@@ -66393,7 +66233,6 @@ static JSValue js_copy_set(JSContext *ctx, JSValueConst this_val)
 {
     JSValue newset;
     JSMapState *s, *t;
-    struct list_head *el;
     JSMapItem *item;
     uint32_t slot = 0;
    
@@ -66408,8 +66247,7 @@ static JSValue js_copy_set(JSContext *ctx, JSValueConst this_val)
 
     // can't clone this_val using js_map_constructor(),
     // test262 mandates we don't call the .add method
-    el = s->records.next;
-    while ((item = map_walk_next(s, &slot, &el)) != NULL) {
+    while ((item = map_walk_next(s, &slot)) != NULL) {
         if (!set_add_record(ctx, t, item->key))
             goto exception;
     }
@@ -75623,10 +75461,8 @@ void JS_ComputeMemoryDetail(JSRuntime *rt, JSMemoryDetailRow *row, void *opaque)
         case JS_CLASS_ARGUMENTS:
             if (p->fast_array && p->u.array.u.values) {
                 payload += jsmd_size(rt, p->u.array.u.values);
-#ifdef CONFIG_TILEFINCH_COMPACT_CHAR_ARRAY
                 if (!p->compact_char_array && !p->compact_byte_array &&
                     !p->compact_signed_byte_array && !p->compact_short_array)
-#endif
                     for (i = 0; i < (int)p->u.array.count; i++)
                         jsmd_value(rt, p->u.array.u.values[i]);
             }
@@ -75686,30 +75522,16 @@ void JS_ComputeMemoryDetail(JSRuntime *rt, JSMemoryDetailRow *row, void *opaque)
         case JS_CLASS_WEAKMAP: case JS_CLASS_WEAKSET: {
             JSMapState *s = p->u.map_state;
             if (s) {
-                if (s->is_compact) {
-                    JSCompactMap *map = (JSCompactMap *)s;
-                    payload += jsmd_size(rt, map)
-                        + jsmd_size(rt, s->is_weak ? (void *)map->weak_slots
-                                                  : (void *)map->slots);
-                    if (s->indexed_hash != map->small_hash)
-                        payload += jsmd_size(rt, s->indexed_hash);
-                    for (uint32_t i = 0; i < map->used; i++) {
-                        JSMapItem item = *compact_map_item(map, i);
-                        if (!JS_IsUninitialized(item.key)) {
-                            jsmd_value(rt, item.key);
-                            jsmd_value(rt, item.value);
-                        }
-                    }
-                    break;
-                }
-                struct list_head *rl;
-                payload += jsmd_size(rt, s) + jsmd_size(rt, s->hash_table);
-                list_for_each(rl, &s->records) {
-                    JSMapRecord *mr = list_entry(rl, JSMapRecord, link);
-                    payload += jsmd_size(rt, mr);
-                    if (!mr->empty) {
-                        jsmd_value(rt, mr->key);
-                        jsmd_value(rt, mr->value);
+                payload += jsmd_size(rt, s)
+                    + jsmd_size(rt, s->is_weak ? (void *)s->weak_slots
+                                               : (void *)s->slots);
+                if (s->indexed_hash != s->small_hash)
+                    payload += jsmd_size(rt, s->indexed_hash);
+                for (uint32_t i = 0; i < s->used; i++) {
+                    JSMapItem item = *compact_map_item(s, i);
+                    if (!JS_IsUninitialized(item.key)) {
+                        jsmd_value(rt, item.key);
+                        jsmd_value(rt, item.value);
                     }
                 }
             }

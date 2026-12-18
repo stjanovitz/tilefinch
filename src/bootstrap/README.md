@@ -10,27 +10,34 @@ conditional deterministic-mode behavior remain explicit in
 `../js_runtime/runtime_creation.inc`.
 
 The generated C files are checked in because a PSP cross-build cannot execute
-the host QuickJS generator. They keep the runtime filesystem-free. Host and
-development builds preserve source fallback when embedded bytecode cannot be
-restored; PSP builds default to `PSP_BROWSER_EMBED_BOOTSTRAP_SOURCE_FALLBACK=OFF`
-and fail a realm cleanly if embedded bytecode cannot be restored. The
+the host QuickJS generator. They keep the runtime filesystem-free. Host lab
+and test builds preserve source fallback when embedded bytecode cannot be
+restored. PSP builds default to `PSP_BROWSER_EMBED_BOOTSTRAP_SOURCE_FALLBACK=OFF`,
+libtilefinch is always bytecode-only (`TILEFINCH_BOOTSTRAP_BYTECODE_ONLY`),
+and both fail a realm cleanly if embedded bytecode cannot be restored. The
 generated-manifest gate verifies that bytecode against the authored sources at
 build time; there is no redundant runtime integrity check on device.
 This avoids retaining a second representation of every bootstrap program in
 the device's executable and memory image.
 
-Generated QuickJS bytecode is stored uncompressed in read-only C arrays and
-deserialized directly with QuickJS's ROM-data mode. The arrays outlive each
-runtime, so this avoids a per-realm inflate buffer and permits QuickJS to
-reference the serialized data in place. QuickJS can only execute bytecode in
-place when it has no atoms to relocate, so the generator collects every atom
-the modules name into one table (`browser_bootstrap_atom_table` in
+Generated QuickJS bytecode for pinned-atom modules (`BOOTSTRAP_PINNED_ATOMS`
+in `sources.def`) is stored uncompressed in read-only C arrays and deserialized
+directly with QuickJS's ROM-data mode (`JS_READ_OBJ_ROM_DATA`). Those arrays
+outlive each runtime, so eager startup avoids a per-realm inflate buffer and
+permits QuickJS to reference the serialized data in place. The generator
+Brotli-compresses each non-pinned lazy module (which already copies function
+code on restore) at quality 9 and keeps the compressed form only when it is
+smaller (`stored_length < bytecode_length`). Each time a realm first loads a
+compressed module, `js_rt_read_bootstrap_bytecode` decompresses it into a
+temporary buffer charged to the Budget's JavaScript category, reads the
+bytecode from it and frees it. QuickJS can only
+execute bytecode in place when it has no atoms to relocate, so the generator
+collects every atom the modules name into one table (`browser_bootstrap_atom_table` in
 `../generated/js_bootstrap_bytecode.c`), pins it at the start of its own
 runtime and of every page runtime (`JS_PinAtomTable`, before anything else
 interns an atom), and writes the modules naming those atoms by index
-(`JS_WRITE_OBJ_PINNED_ATOMS`). Without it QuickJS copied each function's code
-into the realm heap to patch its atoms: about 260 KiB of the resident
-bootstrap on the device realm (measured 2026-11-14). A runtime without the
+(`JS_WRITE_OBJ_PINNED_ATOMS`). Without it QuickJS would copy each function's
+code into the realm heap to patch its atoms. A runtime without the
 same table refuses this bytecode rather than misreading it. The bytecode omits its source text,
 line tables, and local-variable names, because QuickJS would copy them out of
 ROM into every realm's heap on restore. A function whose arguments and locals
@@ -38,13 +45,13 @@ no closure captures carries no variable table at all
 (`JS_WRITE_OBJ_STRIP_UNUSED_LOCALS`, which only the generator passes; the
 engine's reasons are in `third_party/quickjs/README.md`): most bootstrap
 functions, 12 bytes per argument and local each. Bootstrap exceptions still name the
-module and function; for line numbers, run the host with
-`TILEFINCH_DISABLE_BOOTSTRAP_BYTECODE=1`, which compiles the embedded source
-with full debug information. Setting `TILEFINCH_BOOTSTRAP_KEEP_LINES=1` while
+module and function; for line numbers, run a host build that keeps the
+source fallback with `TILEFINCH_DISABLE_BOOTSTRAP_BYTECODE=1`, which compiles
+the embedded source with full debug information. Setting `TILEFINCH_BOOTSTRAP_KEEP_LINES=1` while
 regenerating keeps the line tables for a profiling build; never commit that
 output. In host builds, the filesystem-free fallback is embedded separately in
-`../generated/js_bootstrap.c`; PSP section garbage collection drops those
-unreferenced arrays.
+`../generated/js_bootstrap.c`. libtilefinch does not compile that file, and
+PSP section garbage collection drops its unreferenced arrays.
 
 ## Regenerating
 

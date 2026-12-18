@@ -19,7 +19,9 @@ foreach(_tilefinch_compact_library IN ITEMS
         tilefinch_psp_media_scale tilefinch_psp_media_present
         tilefinch_psp_app_support tilefinch_diagnostic_qr
         tilefinch_boot_handoff tilefinch_voice_frontend
-        lexbor_static freetype tilefinch_brotli_decode)
+        lexbor_static freetype tilefinch_brotli_decode
+        tilefinch_sheenbidi nanosvg nanosvgrast
+        webpdecode webputilsdecode webpdecoder)
     if(TARGET ${_tilefinch_compact_library})
         # Also selects GCC-aware ar/ranlib for archives containing LTO objects.
         set_property(TARGET ${_tilefinch_compact_library} PROPERTY
@@ -30,7 +32,9 @@ foreach(_tilefinch_compact_library IN ITEMS
 endforeach()
 
 foreach(_tilefinch_compact_library IN ITEMS
-        lexbor_static freetype tilefinch_brotli_decode)
+        lexbor_static freetype tilefinch_brotli_decode
+        tilefinch_sheenbidi nanosvg nanosvgrast
+        webpdecode webputilsdecode webpdecoder)
     if(TARGET ${_tilefinch_compact_library})
         target_compile_options(${_tilefinch_compact_library} PRIVATE
             "$<$<COMPILE_LANGUAGE:C>:-Oz;-fno-tree-sra;-fno-ipa-sra>")
@@ -42,6 +46,10 @@ if(TARGET psp-browser-script)
     # GCC driver links both executables and loads the archive's LTO plugin.
     target_compile_options(psp-browser-script PRIVATE
         "$<$<COMPILE_LANGUAGE:C>:-flto;-fno-fat-lto-objects>")
+    target_link_options(psp-browser-script PRIVATE -flto=1 -flto-partition=one -fipa-icf)
+endif()
+if(TARGET psp-browser-script-dev-prx)
+    target_link_options(psp-browser-script-dev-prx PRIVATE -flto=1 -flto-partition=one -fipa-icf)
 endif()
 
 # Keep the render loop, recursive layouts and existing image decoder at

@@ -94,7 +94,7 @@ target_link_libraries(tilefinch-input-latency-bench PRIVATE tilefinch_core)
 # (boot.cfg validation_js_bench=N). Same kernels, same allocator path.
 add_executable(tilefinch-js-bench tools/js_bench_main.c src/js_bench.c)
 target_link_libraries(tilefinch-js-bench PRIVATE tilefinch_core)
-target_include_directories(tilefinch-js-bench PRIVATE include)
+target_include_directories(tilefinch-js-bench PRIVATE include internal/include)
 
 if(PSP)
     # These are host diagnostic frontends. Keep them individually available
@@ -115,7 +115,7 @@ add_library(tilefinch_diagnostic_qr STATIC
     src/diagnostic_qr.c
     third_party/qrcodegen/qrcodegen.c)
 target_include_directories(tilefinch_diagnostic_qr
-    PUBLIC include
+    PUBLIC include internal/include
     PRIVATE third_party/qrcodegen)
 if(PSP)
     target_link_libraries(tilefinch_diagnostic_qr PUBLIC ${TILEFINCH_PSP_ZLIB_LIBRARY})
@@ -143,12 +143,16 @@ add_library(tilefinch_psp_ui STATIC
     src/psp_ui_media_8888.c
     src/psp_ui_settings.c
     src/psp_power_policy.c)
-target_include_directories(tilefinch_psp_ui PUBLIC include)
+target_include_directories(tilefinch_psp_ui PUBLIC include internal/include)
 target_link_libraries(tilefinch_psp_ui PUBLIC tilefinch_core)
 
 add_library(tilefinch_boot_handoff STATIC src/psp_boot_handoff.c src/psp_boot_cache.c)
-target_include_directories(tilefinch_boot_handoff PUBLIC include)
-target_link_libraries(tilefinch_core PRIVATE tilefinch_boot_handoff)
+target_include_directories(tilefinch_boot_handoff PUBLIC include internal/include)
+if(PSP)
+    target_link_libraries(tilefinch_application PRIVATE tilefinch_boot_handoff)
+elseif(NOT TILEFINCH_LIBRARY_ONLY)
+    target_link_libraries(tilefinch_core PRIVATE tilefinch_boot_handoff)
+endif()
 
 add_library(tilefinch_psp_app_support STATIC
     src/psp_image_gallery.c
@@ -162,7 +166,7 @@ add_library(tilefinch_psp_app_support STATIC
     src/psp_ui_language_repair.c
     src/psp_voice_component_session.c
     src/psp_update_session.c)
-target_include_directories(tilefinch_psp_app_support PUBLIC include PRIVATE third_party/qrcodegen)
+target_include_directories(tilefinch_psp_app_support PUBLIC include internal/include PRIVATE third_party/qrcodegen)
 target_link_libraries(tilefinch_psp_app_support PRIVATE tilefinch_diagnostic_qr)
 target_link_libraries(tilefinch_psp_app_support PUBLIC tilefinch_boot_handoff)
 if(TARGET tilefinch_device_view)
@@ -193,11 +197,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
 endif()
 
-# Scanout front end shared by every PSP executable. Both EBOOTs and the host
-# tests link the same object so the fixture and the browser cannot drift apart
-# on display mode, buffer rotation, sync flag, or result checking again.
+# Scanout front end shared by every PSP executable. They and the host tests
+# link the same object so they cannot drift apart on display mode, buffer
+# rotation, sync flag, or result checking again.
 add_library(tilefinch_psp_display STATIC src/psp_display.c)
-target_include_directories(tilefinch_psp_display PUBLIC include)
+target_include_directories(tilefinch_psp_display PUBLIC include internal/include)
 if(PSP AND TILEFINCH_PSP_VALIDATION_LOG)
     # The display library is shared with the launcher, so it cannot depend on
     # the browser logger directly. Compile the bounded hash probe here; the
@@ -217,7 +221,7 @@ endif()
 # media session (10.1 ms per presented frame before this file existed), and
 # -Os leaves the loop unrotated for the sake of a few hundred bytes.
 add_library(tilefinch_psp_media_scale STATIC src/psp_media_scale.c)
-target_include_directories(tilefinch_psp_media_scale PUBLIC include)
+target_include_directories(tilefinch_psp_media_scale PUBLIC include internal/include)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_psp_media_scale PRIVATE
         -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -O2)
@@ -230,7 +234,7 @@ endif()
 add_library(tilefinch_psp_media_present STATIC
     src/psp_media_present.c
     src/psp_media_present_ge.c)
-target_include_directories(tilefinch_psp_media_present PUBLIC include)
+target_include_directories(tilefinch_psp_media_present PUBLIC include internal/include)
 if(PSP AND TILEFINCH_PSP_VALIDATION_LOG)
     target_compile_definitions(tilefinch_psp_media_present PRIVATE
         TILEFINCH_PSP_VALIDATION_LOG=1)
@@ -251,7 +255,7 @@ add_library(tilefinch_voice_frontend STATIC
     src/voice_job_lifecycle.c
     src/stt/audio_gate.c
     src/stt/resampler.c)
-target_include_directories(tilefinch_voice_frontend PUBLIC include src/stt)
+target_include_directories(tilefinch_voice_frontend PUBLIC include internal/include src/stt)
 target_compile_definitions(tilefinch_voice_frontend PRIVATE
     TILEFINCH_VOICE_SENDUMP_ROWS=${TILEFINCH_VOICE_SENDUMP_ROWS}
     TILEFINCH_VOICE_SENDUMP_ROW_BYTES=${TILEFINCH_VOICE_SENDUMP_ROW_BYTES})
@@ -266,7 +270,7 @@ if(NOT PSP)
     target_compile_definitions(psp-browser-ui-preview PRIVATE
         TILEFINCH_UI_RESOURCE_ROOT="${TILEFINCH_UI_RESOURCE_ROOT}")
     target_link_libraries(psp-browser-ui-preview PRIVATE
-        tilefinch_psp_ui tilefinch_psp_app_support tilefinch_diagnostic_qr)
+        tilefinch_psp_app_support tilefinch_diagnostic_qr)
 endif()
 
 if(PSP)
@@ -277,7 +281,7 @@ if(PSP)
     add_prx_module(tilefinch-xmb-redirect
         src/psp_xmb_redirect.c
         src/xmb_redirect_policy.c)
-    target_include_directories(tilefinch-xmb-redirect PRIVATE include)
+    target_include_directories(tilefinch-xmb-redirect PRIVATE include internal/include)
     target_compile_options(tilefinch-xmb-redirect PRIVATE
         -Os -G0 -fno-pic
         -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration
@@ -315,7 +319,7 @@ if(PSP)
         src/psp_time.c
         src/psp_time_policy.c)
     target_include_directories(tilefinch-launcher PRIVATE
-        include "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        include internal/include "${CMAKE_CURRENT_BINARY_DIR}/generated")
     if(TILEFINCH_PSP_VALIDATION_LOG)
         # Launcher phase stamps go only to stdout/PSPLink. They deliberately
         # do not start the browser's Memory Stick validation logger.
@@ -361,58 +365,15 @@ if(PSP)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckPspTextSize.cmake"
         COMMENT "Checking the stable launcher 256 KiB .text ratchet")
 
-    # Qualification EBOOT (docs/engineering/DEVICE_QUALIFICATION.md): renders the embedded fixture
-    # through the standard pipeline and prints the deterministic counters
-    # for the host cross-check.
-    set(PSP_FIXTURE_HEADER
-        "${CMAKE_CURRENT_BINARY_DIR}/generated/psp_fixture_html.h")
-    add_custom_command(
-        OUTPUT "${PSP_FIXTURE_HEADER}"
-        COMMAND ${CMAKE_COMMAND}
-            -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/float-article.html
-            -DOUTPUT=${PSP_FIXTURE_HEADER}
-            -DNAME=psp_fixture_html
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2c.cmake
-        DEPENDS fixtures/float-article.html cmake/bin2c.cmake
-        COMMENT "Embedding float-article fixture")
-    add_executable(psp-browser-fixture src/psp_main.c src/psp_atomic_shims.c
-        "${PSP_FIXTURE_HEADER}")
-    target_include_directories(psp-browser-fixture PRIVATE
-        "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    target_link_libraries(psp-browser-fixture PRIVATE tilefinch_core tilefinch_psp_ui
-        tilefinch_psp_display m
-        pspdisplay pspge pspctrl)
-    # create_pbp_file writes EBOOT.PBP beside the target, and every script and
-    # doc means the browser when it says build-preset-psp/EBOOT.PBP.  Give the
-    # fixture its own directory so building it cannot silently replace the
-    # browser EBOOT that validation then runs.
-    set_target_properties(psp-browser-fixture PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixture")
-    create_pbp_file(TARGET psp-browser-fixture TITLE "Tilefinch Fixture")
-    add_custom_command(TARGET psp-browser-fixture POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory
-            $<TARGET_FILE_DIR:psp-browser-fixture>/fonts
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${PSP_BROWSER_SANS_FONT}"
-            "${PSP_BROWSER_SERIF_FONT}"
-            "${PSP_BROWSER_SANS_ITALIC_FONT}"
-            "${PSP_BROWSER_SANS_BOLD_FONT}"
-            "${PSP_BROWSER_SERIF_BOLD_FONT}"
-            "${PSP_BROWSER_METRIC_SANS_FONT}"
-            "${PSP_BROWSER_METRIC_SANS_BOLD_FONT}"
-            $<TARGET_FILE_DIR:psp-browser-fixture>/fonts
-        COMMENT "Staging fonts beside the EBOOT")
-
     # Crypto selftest EBOOT: the device-side gate for the Allegrex bignum
-    # core (docs/engineering/PSP_TRANSPORT.md). A sibling
-    # of the qualification fixture -- same "print counters to stdout, let
-    # PPSSPP's log capture them" harness shape, its own output directory
-    # so it can never replace the browser or fixture EBOOT, and no engine
-    # dependency at all. Driven by scripts/run-ppsspp-crypto-selftest.sh.
+    # core (docs/engineering/PSP_TRANSPORT.md). It prints counters to
+    # stdout for PPSSPP's log to capture, has its own output directory so
+    # it can never replace the browser EBOOT, and has no engine dependency
+    # at all. Driven by scripts/run-ppsspp-crypto-selftest.sh.
     if(TILEFINCH_PSP_TRANSPORT_IS_OWNED)
         add_executable(psp-crypto-selftest
             src/psp_crypto_selftest_main.c)
-        target_include_directories(psp-crypto-selftest PRIVATE include)
+        target_include_directories(psp-crypto-selftest PRIVATE include internal/include)
         target_link_libraries(psp-crypto-selftest PRIVATE
             ${TILEFINCH_PSP_CRYPTO_LIBRARIES}
             pspdebug tilefinch_psp_display pspdisplay pspge)
@@ -917,28 +878,27 @@ if(PSP)
                 COMMENT "Staging the PSP TLS trust bundle")
         endif()
         if(PSP_BROWSER_ENABLE_PSP_VOICE)
-            if(PSP_BROWSER_COMPACT_FIXED_VOICE)
-                find_program(TILEFINCH_HOST_PYTHON NAMES python3 REQUIRED)
-                set(_tilefinch_voice_map_dir
-                    "${CMAKE_CURRENT_BINARY_DIR}/voice-model-maps")
-                set(_tilefinch_voice_extra_map
-                    "${_tilefinch_voice_map_dir}/extra-wide/search.dict.tilefinch")
-                set(_tilefinch_voice_small_map
-                    "${_tilefinch_voice_map_dir}/search/search.dict.tilefinch")
-                set(_tilefinch_voice_map_verifier
-                    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyVoiceModelMap.cmake")
-                add_custom_command(
-                    OUTPUT
-                        "${_tilefinch_voice_extra_map}"
-                        "${_tilefinch_voice_small_map}"
-                    COMMAND ${CMAKE_COMMAND} -E make_directory
-                        "${_tilefinch_voice_map_dir}/extra-wide"
-                        "${_tilefinch_voice_map_dir}/search"
-                    COMMAND "${TILEFINCH_HOST_PYTHON}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_voice_model.py"
-                        --mdef
-                        "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/voice-model/en-us/mdef"
-                        --dict
+            find_program(TILEFINCH_HOST_PYTHON NAMES python3 REQUIRED)
+            set(_tilefinch_voice_map_dir
+                "${CMAKE_CURRENT_BINARY_DIR}/voice-model-maps")
+            set(_tilefinch_voice_extra_map
+                "${_tilefinch_voice_map_dir}/extra-wide/search.dict.tilefinch")
+            set(_tilefinch_voice_small_map
+                "${_tilefinch_voice_map_dir}/search/search.dict.tilefinch")
+            set(_tilefinch_voice_map_verifier
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifyVoiceModelMap.cmake")
+            add_custom_command(
+                OUTPUT
+                    "${_tilefinch_voice_extra_map}"
+                    "${_tilefinch_voice_small_map}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "${_tilefinch_voice_map_dir}/extra-wide"
+                    "${_tilefinch_voice_map_dir}/search"
+                COMMAND "${TILEFINCH_HOST_PYTHON}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_voice_model.py"
+                    --mdef
+                    "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/voice-model/en-us/mdef"
+                    --dict
                         "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/voice-model/extra-wide/search.dict"
                         --filler
                         "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/voice-model/en-us/noisedict"
@@ -1012,7 +972,6 @@ if(PSP)
                     VERBATIM)
                 add_dependencies(
                     psp-browser-script tilefinch_voice_model_maps)
-            endif()
             # The model is ~8 MiB; recopying it on every relink cost more
             # than the link. copy_directory_if_different needs CMake 3.26.
             if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.26)
@@ -1025,16 +984,14 @@ if(PSP)
                     "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/voice-model"
                     $<TARGET_FILE_DIR:psp-browser-script>/voice-model
                 COMMENT "Staging offline voice model beside the browser EBOOT")
-            if(PSP_BROWSER_COMPACT_FIXED_VOICE)
-                add_custom_command(TARGET psp-browser-script POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_tilefinch_voice_extra_map}"
-                        $<TARGET_FILE_DIR:psp-browser-script>/voice-model/extra-wide/search.dict.tilefinch
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_tilefinch_voice_small_map}"
-                        $<TARGET_FILE_DIR:psp-browser-script>/voice-model/search/search.dict.tilefinch
-                    COMMENT "Staging compact fixed voice-model maps")
-            endif()
+            add_custom_command(TARGET psp-browser-script POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_tilefinch_voice_extra_map}"
+                    $<TARGET_FILE_DIR:psp-browser-script>/voice-model/extra-wide/search.dict.tilefinch
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_tilefinch_voice_small_map}"
+                    $<TARGET_FILE_DIR:psp-browser-script>/voice-model/search/search.dict.tilefinch
+                COMMENT "Staging compact fixed voice-model maps")
         endif()
 
         # Relocatable browser, sharing the static diagnostic EBOOT's objects.
@@ -1045,7 +1002,7 @@ if(PSP)
         add_executable(psp-browser-script-dev-prx
                 $<TARGET_OBJECTS:psp-browser-script>
                 src/psp_boot_module.c src/psp_boot_module_client.c)
-        target_include_directories(psp-browser-script-dev-prx PRIVATE src include)
+        target_include_directories(psp-browser-script-dev-prx PRIVATE src include internal/include)
         target_compile_definitions(psp-browser-script-dev-prx PRIVATE
             $<TARGET_PROPERTY:psp-browser-script,COMPILE_DEFINITIONS>)
         target_link_options(psp-browser-script-dev-prx PRIVATE
@@ -1284,7 +1241,6 @@ if(PSP)
             psp-browser-lab
             psp-browser-interactive-lab
             psp-browser-failure-recovery
-            psp-browser-fixture
             psp-crypto-selftest
             psp-browser-script
             psp-browser-script-dev-prx
@@ -1315,16 +1271,6 @@ if(PSP_BROWSER_LIBCURL_TRANSPORT AND NOT PSP)
     target_link_libraries(psp-browser-trace-inventory PRIVATE tilefinch_core)
 endif()
 
-if(APPLE AND PSP_BROWSER_BUILD_JSC_SPIKE)
-    enable_language(OBJC)
-    add_executable(psp-browser-jsc-spike src/jsc_spike.m)
-    target_link_libraries(psp-browser-jsc-spike PRIVATE
-        "-framework Foundation" "-framework JavaScriptCore")
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-        target_compile_options(psp-browser-jsc-spike PRIVATE -Wall -Wextra)
-    endif()
-endif()
-
 # MIPS GCC guards every integer divide with a divisor test and a `break 7`
 # trap (8 bytes per site). Tilefinch's own code never relies on that trap:
 # a zero divisor from page or file input is rejected before the divide, and
@@ -1341,7 +1287,7 @@ if(PSP)
             tilefinch_voice_frontend tilefinch_diagnostic_qr
             tilefinch_sheenbidi tilefinch_psp_entropy
             tilefinch_psp_entropy_mbedtls
-            psp-browser-fixture psp-browser-script psp-browser-script-dev-prx)
+            psp-browser-script psp-browser-script-dev-prx)
         if(TARGET ${_tilefinch_divide_target})
             target_compile_options(${_tilefinch_divide_target} PRIVATE
                 -mno-check-zero-division)

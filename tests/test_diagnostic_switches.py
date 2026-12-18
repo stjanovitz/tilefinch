@@ -133,7 +133,7 @@ def eboot_files():
         text = path.read_text(encoding="utf-8", errors="replace")
         for include in INCLUDE.findall(text):
             for base in (path.parent, ROOT / "src", ROOT / "include",
-                         ROOT / "third_party/quickjs"):
+                         ROOT / "internal/include", ROOT / "third_party/quickjs"):
                 candidate = base / include
                 if candidate.is_file():
                     pending.append(candidate)

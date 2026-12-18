@@ -10,8 +10,15 @@
 #include "tilefinch/media_http.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/sha256.h"
-#include "tilefinch/update.h"
 #include "tilefinch/url.h"
+
+#ifdef TILEFINCH_LIBRARY
+#define OFFLINE_DL_STORAGE_NAME "Storage"
+#define OFFLINE_DL_STORAGE_LOWER "storage"
+#else
+#define OFFLINE_DL_STORAGE_NAME "Memory Stick"
+#define OFFLINE_DL_STORAGE_LOWER "Memory Stick"
+#endif
 
 #include "tilefinch/user_agent.h"
 #define OFFLINE_DOWNLOAD_USER_AGENT TILEFINCH_BROWSER_USER_AGENT
@@ -232,7 +239,7 @@ static bool download_body(
         || fwrite(data, 1, length, manager->output) != length) {
         if (manager != NULL)
             snprintf(manager->error, sizeof(manager->error),
-                     "Memory Stick write failed");
+                     OFFLINE_DL_STORAGE_NAME " write failed");
         return false;
     }
     manager->request_written += length;
@@ -705,10 +712,10 @@ bool offline_download_manager_adopt_resolved(
     }
     uint64_t retained = item->downloaded_bytes;
     uint64_t available = 0;
-    if (!tilefinch_update_query_free_space(
+    if (!tilefinch_platform_query_free_space(
             manager->library->directory, &available)) {
         download_set_state(manager, OFFLINE_ITEM_PAUSED,
-                           "free Memory Stick space is unavailable");
+                           "free " OFFLINE_DL_STORAGE_LOWER " space is unavailable");
         download_reset_active(manager);
         return false;
     }
@@ -717,7 +724,7 @@ bool offline_download_manager_adopt_resolved(
     uint64_t remaining = required >= retained ? required - retained : required;
     if (!offline_download_space_admits(available, remaining)) {
         download_set_state(manager, OFFLINE_ITEM_PAUSED,
-                           "not enough free Memory Stick space");
+                           "not enough free " OFFLINE_DL_STORAGE_LOWER " space");
         download_reset_active(manager);
         return false;
     }
@@ -934,7 +941,7 @@ bool offline_download_manager_pump_one(OfflineDownloadManager *manager)
         && metrics.bytes_received == manager->request_length;
     if (exact && fflush(manager->output) != 0) {
         snprintf(manager->error, sizeof(manager->error),
-                 "Memory Stick write failed");
+                 OFFLINE_DL_STORAGE_NAME " write failed");
         exact = false;
     }
     if (!exact) {

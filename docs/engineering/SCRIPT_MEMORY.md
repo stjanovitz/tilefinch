@@ -16,7 +16,7 @@ here in [Diagnostic switches](../DIAGNOSTIC_SWITCHES.md).
 Page scripts are admitted by source size, count, heap, time, and callback
 work, and interrupt checks cover QuickJS execution and native callback
 boundaries. The PSP app admits a script by the memory its compile needs
-rather than by its size (`include/tilefinch/script_admission.h`).
+rather than by its size (`internal/include/tilefinch/script_admission.h`).
 
 - **Blocking scripts stay synchronous.** Parser-blocking classic scripts run
   synchronously and in source order, including `document.write()` insertion
@@ -282,8 +282,6 @@ bundle that does not parse is broken in every browser. The planner, whose
 wrong cut could turn valid code into a runtime `SyntaxError`, is checked token
 for token against the census corpora and by `tests/test_script_lazy.c`, and a
 plan that does not cover the whole registration takes the eager path.
-`TILEFINCH_LAZY_WEBPACK_PREFLIGHT=1` restores the up-front check for A/B
-measurement.
 
 ## Function source outside the heap
 

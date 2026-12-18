@@ -222,7 +222,8 @@ static BrowserCookieStore browser_session_cookie_store(
             ? 0 : session->maximum_cookie_long_path_bytes,
         .cookie_clock = session == NULL ? NULL : &session->cookie_clock
         , .third_party_cookie_allowed_sites = session == NULL ? NULL
-            : session->third_party_cookie_allowed_sites
+            : (const char (*)[BROWSER_ORIGIN_LIMIT])
+                session->third_party_cookie_allowed_sites
         , .third_party_cookie_allowed_site_count = session == NULL ? 0
             : session->third_party_cookie_allowed_site_count
         , .credential_cookie_site = session == NULL
@@ -252,7 +253,8 @@ static BrowserCookieStore browser_overlay_cookie_store(
             ? 0 : overlay->maximum_cookie_long_path_bytes,
         .cookie_clock = overlay == NULL ? NULL : &overlay->cookie_clock
         , .third_party_cookie_allowed_sites = overlay == NULL ? NULL
-            : overlay->third_party_cookie_allowed_sites
+            : (const char (*)[BROWSER_ORIGIN_LIMIT])
+                overlay->third_party_cookie_allowed_sites
         , .third_party_cookie_allowed_site_count = overlay == NULL ? 0
             : overlay->third_party_cookie_allowed_site_count
         , .credential_cookie_site = overlay == NULL

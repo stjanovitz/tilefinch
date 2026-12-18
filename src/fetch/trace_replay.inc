@@ -2857,7 +2857,7 @@ static bool trace_replay_response(Budget *budget, const char *method,
                sizeof(normalized_logical_url))
         || !tilefinch_url_request_key(normalized_logical_url, canonical_url,
                                    sizeof(canonical_url))) return false;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     {
         TilefinchTestFaults *faults = tilefinch_test_faults();
         size_t slot = faults->replayed_request_count++

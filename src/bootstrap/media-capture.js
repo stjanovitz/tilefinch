@@ -6,6 +6,7 @@
   const { defineProperty, freeze, Error, TypeError,
     Promise, Set, Array, claimHooks } = globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.();
+  const micLabel = publish?.libraryMode ? "Default microphone" : "PSP microphone";
   const command = globalThis.__tilefinchMediaCaptureCommand,
     createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap,
     createEvent = globalThis.__tilefinchCreateEvent,
@@ -208,7 +209,7 @@
     }
     get kind() { trackState(this); return "audio"; }
     get id() { return trackState(this).id; }
-    get label() { trackState(this); return "PSP microphone"; }
+    get label() { trackState(this); return micLabel; }
     get enabled() { return trackState(this).enabled; }
     set enabled(value) {
       const state = trackState(this);
@@ -385,7 +386,7 @@
              a grant or a live capture. */
           const exposed = liveTracks.size !== 0 || command(PERMISSION) === 1;
           list.push(new InputDeviceInfo(token, exposed ? "default" : "",
-            exposed ? "PSP microphone" : ""));
+            exposed ? micLabel : ""));
         }
         resolve(list);
       });

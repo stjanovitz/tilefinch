@@ -484,7 +484,7 @@ static bool decode_css_identifier(const char *text, size_t length,
                && isxdigit((unsigned char) text[at])) {
             unsigned char digit_character = (unsigned char) text[at++];
             unsigned digit = isdigit(digit_character)
-                ? digit_character - '0'
+                ? (unsigned) (digit_character - '0')
                 : (unsigned) (tolower(digit_character) - 'a' + 10);
             codepoint = (codepoint << 4) | digit;
             digits++;

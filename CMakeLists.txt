@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.65 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.66 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -25,14 +25,11 @@ if(NOT TILEFINCH_ALLOW_BUILD_DIR
             build-preset-psp-validation
             build-psp-update-proof
             build-preset-psp-update-e2e
-            # scripts/dev.sh and the lab scripts' default trees.
+            # scripts/dev.sh's default trees. The benchmarks/ lab scripts
+            # default to build-preset-release, a preset binaryDir.
             build-dev
             build-release
-            build-dev-sanitize
-            build-bellard-current
-            build-bellard-clean-impersonate
-            # Hosts the fetched WAMR source the other trees reference.
-            build-challenge-compression)
+            build-dev-sanitize)
         foreach(entry IN LISTS tilefinch_preset_dirs)
             string(REGEX REPLACE ".*/([^/\"]+)\"$" "\\1" entry "${entry}")
             list(APPEND tilefinch_allowed_build_dirs "${entry}")
@@ -85,7 +82,7 @@ foreach(update_repository_part IN ITEMS
     endif()
 endforeach()
 configure_file(
-    include/tilefinch/build_version.h.in
+    internal/include/tilefinch/build_version.h.in
     generated/tilefinch/build_version.h @ONLY)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(TILEFINCH_UPDATE_ROOT_HEADER
@@ -145,12 +142,8 @@ if(TILEFINCH_LIBRARY_ONLY)
     return()
 endif()
 include(cmake/TilefinchUiResources.cmake)
-option(TILEFINCH_BUILD_LIBRARY "Build the standalone libtilefinch SDK" OFF)
 option(TILEFINCH_BUILD_SDL_FRONTEND "Build the experimental SDL3 desktop frontend" OFF)
 option(TILEFINCH_BUILD_EMBED_API "Install the experimental host embedding API" OFF)
-if(TILEFINCH_BUILD_LIBRARY)
-    set(TILEFINCH_BUILD_EMBED_API ON)
-endif()
 if(NOT PSP AND (TILEFINCH_BUILD_EMBED_API OR TILEFINCH_BUILD_SDL_FRONTEND))
     include(cmake/TilefinchLibrary.cmake)
 endif()

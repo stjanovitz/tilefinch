@@ -959,41 +959,6 @@ void script_runtime_set_layout_region(ScriptRuntime *runtime, int region_end)
         runtime->bridge.layout_region_end = region_end > 0 ? region_end : 0;
 }
 
-#ifdef TILEFINCH_LAYOUT_DIFF
-/* Study instrumentation: why script's forced geometry could or could not
-   be adopted by the relayout that follows it. */
-const char *script_runtime_geometry_adoption_state(
-    const ScriptRuntime *runtime, const ViewportContext *viewport)
-{
-    if (runtime == NULL) return "no-runtime";
-    if (runtime->geometry_layout == NULL) return "no-geometry";
-    if (runtime->geometry_paint_stale) return "paint-stale";
-    const LayoutDocument *layout = runtime->geometry_layout;
-    if (!geometry_environment_current(runtime, viewport, layout)) {
-        const DomBridge *bridge = &runtime->bridge;
-        if (bridge->layout != layout) return "environment-changed:incumbent";
-        if (bridge->document == NULL || bridge->stylesheet == NULL || layout->budget == NULL)
-            return "environment-changed:missing";
-        if (runtime->geometry_style_generation != document_style_generation())
-            return "environment-changed:style";
-        if (runtime->geometry_sheet_generation != bridge->stylesheet->build_generation)
-            return "environment-changed:sheet";
-        if (runtime->geometry_container_generation
-            != bridge->stylesheet->container_state_generation)
-            return "environment-changed:container";
-        if (runtime->geometry_font_generation != font_generation()
-            || layout->fonts != bridge->fonts
-            || layout->web_fonts != stylesheet_web_font_set(bridge->stylesheet))
-            return "environment-changed:font";
-        return "environment-changed:viewport";
-    }
-    if (runtime->geometry_content_generation
-        != runtime->bridge.document->content_generation)
-        return "dom-changed-after-read";
-    return "current";
-}
-#endif
-
 bool script_runtime_take_geometry_layout(ScriptRuntime *runtime,
                                          const ViewportContext *viewport,
                                          LayoutDocument *layout)
@@ -1003,9 +968,6 @@ bool script_runtime_take_geometry_layout(ScriptRuntime *runtime,
         || runtime->geometry_paint_stale
         || !geometry_layout_current(runtime, viewport))
         return false;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_GEOMETRY_LAYOUT_ADOPTION") != NULL) return false;
-#endif
     *layout = *runtime->geometry_layout;
     budget_free(runtime->budget, runtime->geometry_layout);
     runtime->geometry_layout = NULL;
@@ -1169,66 +1131,6 @@ static void geometry_snapshot_release(ScriptRuntime *runtime)
     }
 }
 
-#ifdef TILEFINCH_LAYOUT_DIFF
-/* TILEFINCH_VERIFY_GEOMETRY_PROOF (host and validation builds): a read that
-   a proof answers without a build builds anyway, into a temporary laid out
-   from the same cache, and compares every box and command with the layout
-   the read answers from (layout_validation_compare). Command differences
-   on paint the read never adopts (`paint_stale`) are reported apart. */
-static void geometry_proof_verify(ScriptRuntime *runtime,
-                                  const ViewportContext *viewport,
-                                  LayoutReuseCache *reuse,
-                                  LayoutDocument *reading, const char *kind,
-                                  bool paint_stale)
-{
-    static int enabled = -1;
-    if (enabled < 0)
-        enabled = getenv("TILEFINCH_VERIFY_GEOMETRY_PROOF") != NULL;
-    if (!enabled || reading == NULL) return;
-    DomBridge *bridge = &runtime->bridge;
-    /* The build below moves the cache's coverage to itself: hand it back
-       to the layout read when the two are equal, never otherwise. */
-    bool covered = layout_reuse_proof_covers(reuse, reading);
-    LayoutDocument *fresh = budget_calloc_category(
-        runtime->budget, BUDGET_CATEGORY_LAYOUT, 1, sizeof(*fresh));
-    bool built = false;
-    if (fresh != NULL) {
-        layout_validation_set_cause("verify");
-        built = layout_build_context_reuse(
-            fresh, runtime->budget, bridge->document, bridge->stylesheet,
-            bridge->fonts, bridge->images, viewport, reuse);
-    }
-    char detail[160] = "";
-    const char *verdict = "refused";
-    if (built) {
-        layout_transfer_scroll_state(reading, fresh);
-        for (size_t i = 0; i < bridge->scroll_intent_count; i++) {
-            ElementScrollIntent *intent = &bridge->scroll_intents[i];
-            (void) layout_scroll_node(fresh, intent->node,
-                                      intent->scroll_x, intent->scroll_y);
-        }
-        LayoutValidationCompare same = layout_validation_compare(
-            reading, fresh, detail, sizeof(detail));
-        verdict = same == LAYOUT_VALIDATION_SAME ? "match"
-            : same == LAYOUT_VALIDATION_BOXES_DIFFER ? "mismatch"
-            : paint_stale ? "match-stale-paint" : "mismatch-commands";
-        /* The cache now vouches for the fresh build; it equals the one read. */
-        if (covered && same != LAYOUT_VALIDATION_BOXES_DIFFER
-            && fresh->reuse_serial != 0)
-            reading->reuse_serial = fresh->reuse_serial;
-    }
-    char message[320];
-    snprintf(message, sizeof(message),
-             "tilefinch-geometry-proof-verify: kind=%s result=%s boxes=%zu %s",
-             kind, verdict, reading->node_box_count, detail);
-    tilefinch_platform_log_message(message);
-    if (fresh != NULL) {
-        layout_destroy(fresh);
-        budget_free(runtime->budget, fresh);
-    }
-}
-#endif
-
 const LayoutDocument *script_runtime_geometry_reading(
     const ScriptRuntime *runtime)
 {
@@ -1281,11 +1183,6 @@ bool script_runtime_flush_geometry_layout_reuse(
        js_rt_bridge_layout): it is completed into the scratch below. */
     if (unchanged && bridge->layout != NULL && bridge->layout->budget != NULL
         && bridge->layout->content_limit_y == 0) {
-#ifdef TILEFINCH_LAYOUT_DIFF
-        geometry_proof_verify(runtime, viewport, reuse, bridge->layout,
-                              reuse == NULL ? "focus" : "proof",
-                              runtime->geometry_paint_stale);
-#endif
         /* Borrow only: never install this old paint as a fresh publication.
            The existing input generations cache the proof across subsequent
            reads in this turn; any new DOM/style/font/viewport input breaks it. */
@@ -1326,18 +1223,6 @@ bool script_runtime_flush_geometry_layout_reuse(
 #endif
     size_t failures = runtime->budget->failure_count;
     size_t injections = runtime->budget->injected_failure_count;
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_set_cause("geometry");
-    {
-        char note[48];
-        snprintf(note, sizeof(note), "mutations=%zu%s",
-                 bridge->mutations == NULL ? (size_t) 0
-                     : bridge->mutations->count,
-                 bridge->mutations != NULL && bridge->mutations->overflowed
-                     ? "+overflow" : "");
-        layout_validation_note(note);
-    }
-#endif
     bool built = layout_build_context_reuse(
         runtime->geometry_layout, runtime->budget, bridge->document,
         bridge->stylesheet, bridge->fonts, bridge->images, viewport, reuse);

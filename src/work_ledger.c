@@ -65,11 +65,6 @@ void work_ledger_set_enabled(bool enabled)
     ledger.last_us = tilefinch_platform_monotonic_time_us();
 }
 
-bool work_ledger_enabled(void)
-{
-    return ledger.enabled;
-}
-
 unsigned work_ledger_enter(WorkLedgerKind kind)
 {
     if (!work_ledger_counting() || (unsigned) kind >= WORK_LEDGER_KIND_COUNT)

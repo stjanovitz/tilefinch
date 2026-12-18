@@ -772,7 +772,7 @@ static bool browser_engine_has_script_degradation(
 static bool browser_engine_recovery_elapsed(
     const BrowserEngine *engine, uint64_t interval_us)
 {
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (browser_engine_test_recovery_elapsed_us != 0u)
         return engine != NULL
             && browser_engine_test_recovery_elapsed_us >= interval_us;

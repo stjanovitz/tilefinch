@@ -7,7 +7,7 @@ setting, and the code that converts between CSS and device pixels.
 ## One viewport value
 
 Viewport resolution and CSS/device conversion are owned by one immutable
-`ViewportContext` value (`include/tilefinch/viewport.h`). Style, layout,
+`ViewportContext` value (`internal/include/tilefinch/viewport.h`). Style, layout,
 JavaScript, navigation, controller input and rendering all receive the same
 value. CSS media queries and viewport units, JavaScript viewport globals, root
 CSSOM geometry, scrolling, hit testing, fixed and sticky overlays and tile

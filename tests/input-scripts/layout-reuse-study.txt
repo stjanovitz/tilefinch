@@ -1,7 +1,8 @@
 # Measurement scenario for layout reuse, not golden-gated: the three input
 # triggers that can relay a page out, measured separately on a loaded
-# page. Each mark closes one trigger's window, so the tilefinch-layout-diff and
-# tilefinch-geometry-adoption lines between two marks belong to it.
+# page. Each mark closes one trigger's window, so the trace lines between
+# two marks belong to it. It is also one of the browsing journeys profiled
+# for cmake/PspHotOrder.ld (docs/engineering/CODE_LAYOUT.md).
 # R: three ready-gated page presses.
 # hover: the nub cursor sweeps left and right across the content (about
 #   7 px a frame at full deflection), sending a pointer move every frame.

@@ -17,8 +17,13 @@
 
 #include "tilefinch/platform.h"
 #include "tilefinch/js_runtime.h"
-#include "tilefinch/update.h"
 #include "tilefinch/utf8_encode.h"
+
+#ifdef TILEFINCH_LIBRARY
+#define OFFLINE_LIB_STORAGE_LOWER "storage"
+#else
+#define OFFLINE_LIB_STORAGE_LOWER "Memory Stick"
+#endif
 
 /* 6: the index holds a downloaded file. 7: a downloaded file's title is not
    printable ASCII, so its Memory Stick name differs from it; a release that
@@ -1322,18 +1327,18 @@ bool offline_library_save_article(
         return false;
     }
     uint64_t free_bytes = 0;
-    if (!tilefinch_update_query_free_space(
+    if (!tilefinch_platform_query_free_space(
             library->directory, &free_bytes)) {
         library->next_id = previous_next_id;
         offline_error(error, error_size,
-                      "free Memory Stick space is unavailable");
+                      "free " OFFLINE_LIB_STORAGE_LOWER " space is unavailable");
         return false;
     }
     if (free_bytes < OFFLINE_LIBRARY_ARTICLE_LIMIT
                          + OFFLINE_ARTICLE_FREE_SPACE_RESERVE) {
         library->next_id = previous_next_id;
         offline_error(error, error_size,
-                      "not enough free Memory Stick space");
+                      "not enough free " OFFLINE_LIB_STORAGE_LOWER " space");
         return false;
     }
     char path[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
@@ -2026,10 +2031,10 @@ static bool offline_app_publish(OfflineLibrary *library, size_t slot,
                                 char *error, size_t error_size)
 {
     uint64_t free_bytes = 0;
-    if (!tilefinch_update_query_free_space(library->directory, &free_bytes)
+    if (!tilefinch_platform_query_free_space(library->directory, &free_bytes)
         || free_bytes < OFFLINE_ARTICLE_FREE_SPACE_RESERVE) {
         offline_error(error, error_size,
-                      "not enough free Memory Stick space");
+                      "not enough free " OFFLINE_LIB_STORAGE_LOWER " space");
         return false;
     }
     char temporary[OFFLINE_LIBRARY_DIRECTORY_LIMIT + 40u];
@@ -2100,11 +2105,11 @@ bool offline_library_save_web_app(
        bodies, icon); compiler artifacts are only known once streamed, so
        the reserve is re-checked after every payload is on the stick. */
     uint64_t free_bytes = 0;
-    if (!tilefinch_update_query_free_space(library->directory, &free_bytes)
+    if (!tilefinch_platform_query_free_space(library->directory, &free_bytes)
         || free_bytes < (uint64_t) html->length + snapshot.resource_bytes
                + icon_length + OFFLINE_ARTICLE_FREE_SPACE_RESERVE) {
         offline_error(error, error_size,
-                      "not enough free Memory Stick space");
+                      "not enough free " OFFLINE_LIB_STORAGE_LOWER " space");
         goto release;
     }
     bool replacing = slot < library->count;
@@ -2604,11 +2609,11 @@ bool offline_library_recompile_web_app(
     (void) offline_library_app_needs_recompile(library, id, NULL);
     const OfflineLibraryItem previous = library->items[slot];
     uint64_t free_bytes = 0;
-    if (!tilefinch_update_query_free_space(library->directory, &free_bytes)
+    if (!tilefinch_platform_query_free_space(library->directory, &free_bytes)
         || free_bytes < previous.content_bytes + previous.audio_bytes
                + previous.icon_bytes + OFFLINE_ARTICLE_FREE_SPACE_RESERVE) {
         offline_error(error, error_size,
-                      "not enough free Memory Stick space");
+                      "not enough free " OFFLINE_LIB_STORAGE_LOWER " space");
         return false;
     }
     uint32_t previous_next_id = library->next_id;
@@ -3051,7 +3056,7 @@ bool offline_library_build_page(
         || output == NULL || length == NULL) return false;
     OfflineHtml html = {.budget = budget};
     uint64_t free_bytes = 0;
-    bool have_free_space = tilefinch_update_query_free_space(
+    bool have_free_space = tilefinch_platform_query_free_space(
         library->directory, &free_bytes);
     bool okay = html_append(
         &html, "<!doctype html><meta name=viewport content=\"width=device-width\">"
@@ -3060,7 +3065,11 @@ bool offline_library_build_page(
         "border-radius:8px;padding:10px;margin:9px 0}.meta{color:#666;font-size:13px}"
         "a{color:#0645ad;margin-right:14px}</style><body dir=auto><h1>")
         && html_label(&html, "Saved offline") && html_append(&html, "</h1><p>")
+#ifdef TILEFINCH_LIBRARY
+        && html_label(&html, "Articles, offline web apps, videos, and downloaded files are stored in local storage.")
+#else
         && html_label(&html, "Articles, offline web apps, videos, and downloaded files are stored on the Memory Stick.")
+#endif
         && html_append(&html, "</p><a href=\"https://tilefinch.local/offline/homebrew\">")
         && html_label(&html, "Installed homebrew") && html_append(&html, "</a>");
     if (okay && have_free_space)

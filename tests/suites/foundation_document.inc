@@ -2800,6 +2800,63 @@
         CHECK(budget.current == baseline);
     }
 
+    puts("test: WebAssembly linear memory charges Budget and keeps 64 KiB pages with linker globals");
+    {
+        const size_t baseline = budget.current;
+        PocDocument mem_document;
+        const char mem_page[] = "<!doctype html><html><body></body></html>";
+        CHECK(document_parse(&mem_document, &budget, mem_page,
+                             strlen(mem_page), 19));
+        ScriptResult mem_result;
+        ScriptRuntime *mem_runtime = script_runtime_create_deferred(
+            &mem_document, &budget, 8 * MIB, 4000,
+            "https://wasm-mem.test/", NULL, &mem_result);
+        CHECK(mem_runtime != NULL);
+        const size_t before_wasm = budget.current;
+        /* 2..4 pages with __stack_top=16384, __data_end=24576, __heap_base=32768
+           and no memory.grow instruction; WAMR must preserve 64 KiB pages and
+           charge the full linear memory (and growth) to Budget. */
+        bool init_ok = script_runtime_evaluate_diagnostic(mem_runtime,
+            "const linkerBytes=Uint8Array.from(["
+            "0,97,115,109,1,0,0,0,"
+            "5,4,1,1,2,4,"
+            "6,22,3,"
+            "127,0,65,128,128,1,11,"
+            "127,0,65,128,192,1,11,"
+            "127,0,65,128,128,2,11,"
+            "7,51,4,"
+            "6,109,101,109,111,114,121,2,0,"
+            "11,95,95,115,116,97,99,107,95,116,111,112,3,0,"
+            "10,95,95,100,97,116,97,95,101,110,100,3,1,"
+            "11,95,95,104,101,97,112,95,98,97,115,101,3,2]);"
+            "globalThis.__memInst=new WebAssembly.Instance("
+            "new WebAssembly.Module(linkerBytes));"
+            "const b0=new Uint8Array(globalThis.__memInst.exports.memory.buffer);"
+            "b0[0]=42;b0[131071]=99;"
+            "globalThis.pocSummary=b0.length===131072&&b0[65536]===0"
+            "?'WASM-PAGES-INIT-OK':'WASM-PAGES-INIT-BAD:'+b0.length;",
+            "<wasm-linker-init>", &mem_result)
+            && strcmp(mem_result.summary, "WASM-PAGES-INIT-OK") == 0;
+        const size_t after_init = budget.current;
+        bool grow_ok = init_ok && script_runtime_evaluate_diagnostic(mem_runtime,
+            "const mem=globalThis.__memInst.exports.memory;"
+            "const prev=mem.grow(1);"
+            "const b1=new Uint8Array(mem.buffer);"
+            "globalThis.pocSummary=prev===2&&b1.length===196608"
+            "&&b1[0]===42&&b1[131071]===99&&b1[131072]===0&&b1[196607]===0"
+            "?'WASM-PAGES-GROW-OK':'WASM-PAGES-GROW-BAD:'+[prev,b1.length,b1[131072]];",
+            "<wasm-linker-grow>", &mem_result)
+            && strcmp(mem_result.summary, "WASM-PAGES-GROW-OK") == 0;
+        const size_t after_grow = budget.current;
+        script_runtime_destroy(mem_runtime);
+        document_destroy(&mem_document);
+        CHECK(init_ok);
+        CHECK(after_init >= before_wasm + 128u * 1024u);
+        CHECK(grow_ok);
+        CHECK(after_grow >= after_init + 60u * 1024u);
+        CHECK(budget.current == baseline);
+    }
+
     puts("test: fixed-width WebAssembly SIMD follows the standard binary format");
     size_t wasm_simd_baseline = budget.current;
     static const char wasm_simd_page[] =
@@ -6101,7 +6158,6 @@
           && cache.command_candidates
              < cache.rasterized * layout.count);
     puts("test: cancellable bounded render work");
-    cache.idle_glyph_warming_disabled = false;
     tile_cache_schedule_prefetch_row(&cache, 400, 480);
     CHECK(tile_cache_idle_work_pending(&cache)
           && tile_cache_run_idle_work(&cache, 1, 1)

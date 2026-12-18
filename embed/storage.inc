@@ -172,6 +172,7 @@ bool tilefinch_view_script_cache_usage(TilefinchView *v, uint64_t *bytes)
     return active(v) && browser_engine_script_disk_usage(v->engine, bytes, NULL);
 }
 
+#ifndef TILEFINCH_LIBRARY
 _Static_assert(TILEFINCH_SNAPSHOT_MAX_BYTES == BROWSER_SESSION_PERSIST_MAX_FILE_BYTES &&
                TILEFINCH_SNAPSHOT_CACHE == BROWSER_SESSION_PERSIST_CACHE &&
                TILEFINCH_SNAPSHOT_LOCAL == BROWSER_SESSION_PERSIST_LOCAL_STORAGE,
@@ -283,3 +284,4 @@ bool tilefinch_view_remove_snapshot(TilefinchView *v, const char *path)
     return active(v) && path && *path && !v->storage.restore && !tilefinch_view_in_portal(v)
         && browser_session_persistence_remove(path) == BROWSER_SESSION_PERSISTENCE_OK;
 }
+#endif

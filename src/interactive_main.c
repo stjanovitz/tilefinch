@@ -1603,18 +1603,6 @@ int main(int argc, char **argv)
             goto cleanup;
         }
     }
-    /* Hibernation feasibility spike (host lab only): fork at a chosen
-       tick; the child sleeps through a wall-clock gap, then resumes the
-       identical remaining tick sequence writing frames to its own
-       directory.  Bit-identical child frames against an unforked control
-       run prove the quiesced state is temporally self-contained. */
-    long hibernate_spike_tick = -1;
-#if !defined(__PSP__)
-    {
-        const char *spike = getenv("TILEFINCH_HIBERNATE_SPIKE_TICK");
-        if (spike != NULL) hibernate_spike_tick = atol(spike);
-    }
-#endif
     /* The device frontend observes a blank degraded page after each runtime
        turn. Seed the same bounded settle window in the host lab without
        installing Reader or changing pixels: once DEFERRED is observed, the
@@ -1639,24 +1627,6 @@ int main(int argc, char **argv)
             interactive_seed_extracted_recovery(engine);
     }
     for (size_t i = 0; i < ticks; i++) {
-#if !defined(__PSP__)
-        if (hibernate_spike_tick >= 0 && i == (size_t) hibernate_spike_tick) {
-            const char *resume_dir = getenv("TILEFINCH_HIBERNATE_RESUME_DIR");
-            pid_t spike_pid = resume_dir == NULL ? -1 : fork();
-            if (spike_pid == 0) {
-                char log_path[1024];
-                snprintf(log_path, sizeof(log_path), "%s.log", resume_dir);
-                freopen(log_path, "w", stdout);
-                freopen(log_path, "a", stderr);
-                sleep(3);
-                loop_output_dir = resume_dir;
-                fprintf(stderr, "hibernate-spike resumed tick=%zu\n", i);
-            } else if (spike_pid > 0) {
-                fprintf(stderr, "hibernate-spike forked child=%d tick=%zu\n",
-                        (int) spike_pid, i);
-            }
-        }
-#endif
         if (pace_real_time && tick_ms != 0) {
             struct timespec delay = {
                 .tv_sec = (time_t) (tick_ms / 1000u),
@@ -2712,7 +2682,7 @@ int main(int argc, char **argv)
            (unsigned long long) cache.canvas_fast_max_us);
     printf("idle-render-work scheduled=%zu completed=%zu cancelled=%zu "
            "pending=%s slices=%zu units=%zu budget-exhaustions=%zu "
-           "overruns=%zu image-admission-skips=%zu glyphs=%zu/%zu "
+           "overruns=%zu image-admission-skips=%zu "
            "total-us=%llu "
            "max-slice-us=%llu max-unit-us=%llu\n",
            cache.idle_jobs_scheduled, cache.idle_jobs_completed,
@@ -2721,8 +2691,6 @@ int main(int argc, char **argv)
            cache.idle_slices, cache.idle_units,
            cache.idle_budget_exhaustions, cache.idle_slice_overruns,
            cache.idle_image_admission_skips,
-           cache.idle_glyphs_prewarmed,
-           cache.idle_glyph_cache_misses,
            (unsigned long long) cache.idle_us,
            (unsigned long long) cache.max_idle_slice_us,
            (unsigned long long) cache.max_idle_unit_us);

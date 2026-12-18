@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-clean-impersonate}
+build_dir=${1:-build-preset-release}
 output_dir=${2:-session-stress-results}
 cycles=${3:-100}
 limit_mb=${4:-24}

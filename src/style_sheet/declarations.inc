@@ -125,14 +125,6 @@ static size_t variable_cache_capacity(size_t capacity)
     return capacity;
 }
 
-static bool variable_cache_disabled(void)
-{
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_VARIABLE_CACHE") != NULL) return true;
-#endif
-    return false;
-}
-
 /* Whether any rule declares a custom property: without one a var() lookup
    can only find inline values or fall back, and a cache would not pay. */
 static bool stylesheet_declares_custom_properties(const Stylesheet *sheet)
@@ -181,8 +173,7 @@ bool style_variable_cache_begin(Stylesheet *sheet, Budget *budget)
         || sheet->resolve_scratch->variable_cache_lease != NULL) {
         return false;
     }
-    if (!stylesheet_declares_custom_properties(sheet)
-        || variable_cache_disabled()) return false;
+    if (!stylesheet_declares_custom_properties(sheet)) return false;
     StyleVariableCache *cache = variable_cache_create(
         budget, STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES);
     if (cache == NULL) return false;
@@ -266,8 +257,7 @@ static StyleVariableCache *variable_cache_from_lease(Stylesheet *sheet)
         if (lease->refused
             || lease->closed_generation == sheet->build_generation)
             return NULL;
-        if (!stylesheet_declares_custom_properties(sheet)
-            || variable_cache_disabled()) {
+        if (!stylesheet_declares_custom_properties(sheet)) {
             lease->closed_generation = sheet->build_generation;
             return NULL;
         }
@@ -343,9 +333,6 @@ bool style_selector_cooperation_begin(
     sheet->selector_cooperate_cancelled = false;
     if (sheet->resolve_scratch != NULL) {
         if (ancestor_cache != NULL) memset(ancestor_cache, 0, sizeof(*ancestor_cache));
-#ifndef TILEFINCH_NO_TRACE
-        if (getenv("TILEFINCH_DISABLE_ANCESTOR_CACHE") != NULL) ancestor_cache = NULL;
-#endif
         sheet->resolve_scratch->ancestor_bloom_cache = ancestor_cache;
         if (ancestor_cache != NULL && sheet->count >= 64u) {
             ancestor_cache->results = budget_calloc_category(
@@ -1726,8 +1713,8 @@ static bool variable_resolve_at_declaration(
                     uint32_t magnitude = fixed < 0
                         ? (uint32_t) (-(int64_t) fixed) : (uint32_t) fixed;
                     int written = snprintf(output, output_size, "%s%u.%08upx",
-                        fixed < 0 ? "-" : "", magnitude / 256u,
-                        (magnitude % 256u) * 390625u);
+                        fixed < 0 ? "-" : "", (unsigned) (magnitude / 256u),
+                        (unsigned) ((magnitude % 256u) * 390625u));
                     resolved = written >= 0 && (size_t) written < output_size;
                     if (resolved) {
                         size_t end = (size_t) written - 2u;

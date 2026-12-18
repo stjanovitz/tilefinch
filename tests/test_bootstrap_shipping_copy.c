@@ -14,8 +14,10 @@
 #include "../src/js_runtime_internal.h"
 
 #include <quickjs.h>
+#include <brotli/decode.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(condition) do {                                                \
@@ -39,13 +41,15 @@ typedef struct {
     const char *source;
     size_t source_length;
     const BrowserBootstrapBytecode *bytecode;
+    const uint8_t *decoded_bytecode;
+    uint8_t *owned_bytecode;
 } Module;
 
 #define BOOTSTRAP_SOURCE(source_symbol, file_name, source_name,              \
                          bytecode_symbol)                                   \
-    {#source_symbol, source_symbol, 0, &bytecode_symbol},
+    {#source_symbol, source_symbol, 0, &bytecode_symbol, NULL, NULL},
 #define BOOTSTRAP_DIAGNOSTIC(source_symbol, file_name, source_name)           \
-    {#source_symbol, source_symbol, 0, NULL},
+    {#source_symbol, source_symbol, 0, NULL, NULL, NULL},
 static Module modules[] = {
 #include "../src/bootstrap/sources.def"
 };
@@ -145,11 +149,20 @@ static int copy_names(const char *name)
         named = names_identifier(modules[i].source, modules[i].source_length,
                                  name)
             || (modules[i].bytecode != NULL
-                && names_identifier(modules[i].bytecode->data,
+                && names_identifier(modules[i].decoded_bytecode,
                                     modules[i].bytecode->bytecode_length,
                                     name));
     }
     return named;
+}
+
+static void release_decoded_modules(void)
+{
+    for (size_t i = 0; i < MODULE_COUNT; i++) {
+        free(modules[i].owned_bytecode);
+        modules[i].owned_bytecode = NULL;
+        modules[i].decoded_bytecode = NULL;
+    }
 }
 
 int main(void)
@@ -168,6 +181,26 @@ int main(void)
         CHECK(i == MODULE_COUNT);
     }
 
+    for (size_t i = 0; i < MODULE_COUNT; i++) {
+        const BrowserBootstrapBytecode *bc = modules[i].bytecode;
+        if (bc == NULL) continue;
+        CHECK(bc->stored_length > 0 && bc->stored_length <= bc->bytecode_length);
+        if (bc->stored_length == bc->bytecode_length) {
+            modules[i].decoded_bytecode = bc->data;
+        } else {
+            CHECK(!is_pinned(modules[i].symbol));
+            uint8_t *decoded = malloc(bc->bytecode_length);
+            CHECK(decoded != NULL);
+            size_t decoded_length = bc->bytecode_length;
+            BrotliDecoderResult status = BrotliDecoderDecompress(
+                bc->stored_length, bc->data, &decoded_length, decoded);
+            CHECK(status == BROTLI_DECODER_RESULT_SUCCESS
+                  && decoded_length == bc->bytecode_length);
+            modules[i].owned_bytecode = decoded;
+            modules[i].decoded_bytecode = decoded;
+        }
+    }
+
     int probes_named = names_probes(browser_bootstrap_atom_table,
                                     browser_bootstrap_atom_table_length);
     /* Each test-only name: the shipping copy names none, the full copy
@@ -177,6 +210,7 @@ int main(void)
         if (named != EXPECT_PROBES) {
             fprintf(stderr, "the %s copy %s %s\n", COPY_NAME,
                     named ? "names" : "does not name", forbidden[n]);
+            release_decoded_modules();
             return 1;
         }
     }
@@ -184,6 +218,7 @@ int main(void)
         if (!copy_names(kept[n])) {
             fprintf(stderr, "the %s copy does not name %s\n", COPY_NAME,
                     kept[n]);
+            release_decoded_modules();
             return 1;
         }
     }
@@ -191,7 +226,7 @@ int main(void)
         const Module *module = &modules[i];
         int source_names = names_probes(module->source, module->source_length);
         int bytecode_names = module->bytecode != NULL
-            && names_probes(module->bytecode->data,
+            && names_probes(module->decoded_bytecode,
                             module->bytecode->bytecode_length);
         if (!EXPECT_PROBES && (source_names || bytecode_names)) {
             fprintf(stderr, "%s: the shipping copy names the test probes\n",
@@ -220,9 +255,30 @@ int main(void)
         if (module->bytecode == NULL) continue;
         JSMemoryUsage before, after;
         JS_ComputeMemoryUsage(runtime, &before);
-        JSValue function = JS_ReadObject(
-            context, module->bytecode->data, module->bytecode->bytecode_length,
-            JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA);
+        JSValue function = JS_UNDEFINED;
+        CHECK(module->bytecode->stored_length > 0
+              && module->bytecode->stored_length
+                     <= module->bytecode->bytecode_length);
+        if (module->bytecode->stored_length
+            == module->bytecode->bytecode_length) {
+            function = JS_ReadObject(
+                context, module->bytecode->data,
+                module->bytecode->bytecode_length,
+                JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA);
+        } else {
+            CHECK(!is_pinned(module->symbol));
+            uint8_t *decoded = malloc(module->bytecode->bytecode_length);
+            CHECK(decoded != NULL);
+            size_t decoded_length = module->bytecode->bytecode_length;
+            BrotliDecoderResult status = BrotliDecoderDecompress(
+                module->bytecode->stored_length, module->bytecode->data,
+                &decoded_length, decoded);
+            CHECK(status == BROTLI_DECODER_RESULT_SUCCESS
+                  && decoded_length == module->bytecode->bytecode_length);
+            function = JS_ReadObject(
+                context, decoded, decoded_length, JS_READ_OBJ_BYTECODE);
+            free(decoded);
+        }
         if (JS_IsException(function)) {
             JSValue error = JS_GetException(context);
             const char *message = JS_ToCString(context, error);
@@ -249,6 +305,7 @@ int main(void)
     CHECK(in_place == sizeof(pinned) / sizeof(pinned[0]));
     JS_FreeContext(context);
     JS_FreeRuntime(runtime);
+    release_decoded_modules();
     printf("bootstrap %s copy: %zu modules restored, %zu pinned in place, "
            "test probes %s, %zu test-only names %s, %zu kept names named\n",
            COPY_NAME, restored, in_place, probes_named ? "named" : "absent",

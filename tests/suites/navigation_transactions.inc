@@ -1603,7 +1603,7 @@ static bool test_frame_completion_author_error_keeps_realm(void)
 }
 
 #if defined(TILEFINCH_FRAME_LITE)
-/* frame_lite lazy_realm (prototype switch, include/tilefinch/frame_lite.h):
+/* frame_lite lazy_realm (prototype switch, internal/include/tilefinch/frame_lite.h):
    a child document with nothing that can run script or take a press
    commits without a realm and is still drawn; one with a script, or with a
    link, gets a realm as before; the parent's contentWindow.eval still

@@ -914,10 +914,6 @@ void layout_positioned_clip_index_prepare(
         .node_box_count = layout == NULL ? 0 : layout->node_box_count,
         .complete = true
     };
-#ifndef TILEFINCH_NO_TRACE
-    index->single_command_only =
-        getenv("TILEFINCH_DISABLE_POSITIONED_OWNER_INTERVAL") != NULL;
-#endif
     if (layout == NULL) return;
     for (size_t i = 0; i < layout->node_box_count; i++) {
         if (layout->node_boxes[i].positioned_ancestor_distance == 0) continue;
@@ -1012,9 +1008,6 @@ bool layout_positioned_command_escapes_clip_indexed(
         index->owner_command = command_index;
         /* Start and end boundaries are the only places the innermost
            owner can change. Still check DOM ancestry for each clip. */
-#ifndef TILEFINCH_NO_TRACE
-        if (index->single_command_only) owner_until = command_index;
-#endif
         index->owner_until = owner_until;
         index->owner_ready = true;
     }

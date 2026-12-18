@@ -123,7 +123,7 @@ flowchart TD
 ### 1. One ledger owns page memory
 
 Every page-pipeline allocation goes through `Budget`
-(`include/tilefinch/budget.h`): DOM, styles, scripts, resources, layout,
+(`internal/include/tilefinch/budget.h`): DOM, styles, scripts, resources, layout,
 display lists, tiles, session state, and allocator metadata. The PSP profiles
 set 16 MiB (`strict`) and 32 MiB (`realistic`, the app's own, shared with
 voice) content ceilings. These are admission limits, not estimates of
@@ -179,7 +179,7 @@ adds a realm, never a second mutator.
 Workers never walk the DOM, call page allocators, update chrome, or write
 profile state. Cross-thread messages use bounded slots, generation tokens, and
 release/acquire publication. Thread priorities are declared together in
-`include/tilefinch/psp_threads.h`, so their ordering can be reviewed as one
+`internal/include/tilefinch/psp_threads.h`, so their ordering can be reviewed as one
 system. JPEG entropy decoding, for example, runs below browser priority;
 cancelling it invalidates its token without waiting, and only the browser
 thread may adopt the finished pixels or trigger the resulting relayout.
@@ -265,7 +265,7 @@ between them (preconnect, update installation, screenshots, offline downloads,
 site-data restoration, provider pre-resolution, page idle work, deferred
 images, and baseline fonts) has no private predicate at each call site, apart
 from two declared site-data restoration sites (the navigation gate and exit
-cleanup) named in `include/tilefinch/frame_pumps.h`. It is admitted by one
+cleanup) named in `internal/include/tilefinch/frame_pumps.h`. It is admitted by one
 constant policy table in `src/frame_pumps.c`, whose entries are in loop order
 and state which frame facts refuse a pump, which pumps it yields to, and which
 contended resources (the Memory Stick, a long idle slice) one of its slices
@@ -282,7 +282,7 @@ Stick operation. `tests/test_frame_pumps.c` enumerates every workload against
 every distinct refusal set and pins, each with a written reason, the pump
 pairs that can still claim one resource in a frame, so a new pump, a dropped
 yield, or a new resource claim fails until the author decides the overlap.
-`include/tilefinch/frame_pumps.h` records each decision.
+`internal/include/tilefinch/frame_pumps.h` records each decision.
 
 #### Resumable jobs
 
@@ -407,9 +407,11 @@ in [JavaScript runtime](engineering/JS_RUNTIME.md) and
 
 ### Bootstrap without spending the realm at startup
 
-The platform bootstrap is generated as uncompressed QuickJS bytecode and
-restored directly from read-only program data, with no per-navigation inflate
-buffer or duplicate copy. Features are split into modules that activate
+The platform bootstrap is generated as QuickJS bytecode: pinned-atom startup
+modules are stored uncompressed and restored directly from read-only program
+data (`JS_READ_OBJ_ROM_DATA`) with no per-navigation inflate buffer, while
+non-pinned lazy modules are Brotli-compressed and decompressed per realm into
+a temporary Budget buffer on first load. Features are split into modules that activate
 lazily within fixed bounds: core DOM and event semantics are available
 immediately, and larger facilities install when a page first reaches their
 surface (the `Intl` polyfill, for example, on first access to `Intl`). The
@@ -593,7 +595,7 @@ optimization for releases
 Page scripts are admitted by source size, count, heap, time, and callback
 work, and interrupt checks cover QuickJS execution and native callback
 boundaries. The PSP app admits a script by the memory its compile needs
-rather than by its size (`include/tilefinch/script_admission.h`).
+rather than by its size (`internal/include/tilefinch/script_admission.h`).
 
 - **Blocking scripts stay synchronous.** Parser-blocking classic scripts run
   synchronously and in source order within the realm's finite source
@@ -709,7 +711,7 @@ other decode or memory-dependent paint decision, so those are made as in a
 pass that never held it, and the Budget's reclaim hook frees it first when an
 allocation needs the room. Only the engine's tile caches that hook reaches
 hold one (`HeldImageDecode` and `tile_cache_hold_decodes` in
-`include/tilefinch/render.h`).
+`internal/include/tilefinch/render.h`).
 
 Unsupported motion resolves to one coherent static presentation: final
 visibility and opacity are kept, scroll-linked transforms flatten, and
@@ -952,7 +954,7 @@ seams are in the [Media pipeline](engineering/MEDIA_PIPELINE.md).
 
 ## PSP frontend ownership
 
-Opening consumes [device setup](../include/tilefinch/device.h); discard
+Opening consumes [device setup](../internal/include/tilefinch/device.h); discard
 unused setups. The view owns page jobs, sessions and [tabs](../include/tilefinch/view_tabs.h).
 The frontend gets bounded snapshots. A preview never commits navigation.
 Always settle staged tabs, even on synchronous local moves.

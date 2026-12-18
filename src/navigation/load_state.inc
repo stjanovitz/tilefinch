@@ -1915,9 +1915,6 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
                 if (load->layout_job != NULL) return true;
             }
         }
-#ifdef TILEFINCH_LAYOUT_DIFF
-        layout_validation_set_cause("load-commit");
-#endif
         if (layout_status != LAYOUT_BUILD_COMPLETE
             || !layout_build_job_take(
                    load->layout_job, &candidate->page.layout)) {

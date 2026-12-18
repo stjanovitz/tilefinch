@@ -15,10 +15,17 @@
 #include "tilefinch/font.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/sha256.h"
-#include "tilefinch/update.h"
 #include "tilefinch/url.h"
 #include "tilefinch/user_agent.h"
 #include "tilefinch/utf8_encode.h"
+
+#ifdef TILEFINCH_LIBRARY
+#define FILE_DOWNLOAD_STORAGE_NAME "Storage"
+#define FILE_DOWNLOAD_STORAGE_LOWER "storage"
+#else
+#define FILE_DOWNLOAD_STORAGE_NAME "Memory Stick"
+#define FILE_DOWNLOAD_STORAGE_LOWER "Memory Stick"
+#endif
 
 #define FILE_VALIDATOR_LIMIT 160u
 
@@ -419,7 +426,10 @@ bool file_download_response_candidate(const FetchResult *response)
         "application/x-zip-compressed", "application/x-7z-compressed",
         "application/x-rar-compressed", "application/vnd.rar", "application/gzip",
         "application/x-gzip", "application/x-tar", "application/pdf",
-        "application/x-psp-pbp", "application/x-executable"};
+#ifndef TILEFINCH_LIBRARY
+        "application/x-psp-pbp",
+#endif
+        "application/x-executable"};
     size_t length = strcspn(response->content_type, "; \t");
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
         if (strlen(types[i]) == length && !strncasecmp(types[i], response->content_type, length)) return true;
@@ -567,7 +577,8 @@ static void close_output(FileDownloadManager *manager)
 {
     if (manager->output != NULL) {
         if (fclose(manager->output) != 0 && manager->error[0] == '\0')
-            snprintf(manager->error, sizeof(manager->error), "Memory Stick write failed");
+            snprintf(manager->error, sizeof(manager->error),
+                     FILE_DOWNLOAD_STORAGE_NAME " write failed");
         manager->output = NULL;
     }
 }
@@ -686,9 +697,10 @@ static bool headers(void *opaque, const FetchResult *response)
         }
     }
     if ((known && total > FILE_DOWNLOAD_LIMIT)
-        || !tilefinch_update_query_free_space(manager->library->directory, &manager->available)
+        || !tilefinch_platform_query_free_space(manager->library->directory, &manager->available)
         || !offline_download_space_admits(manager->available, known ? total - manager->offset : 0)) {
-        snprintf(manager->error, sizeof(manager->error), "File is too large or Memory Stick space is insufficient");
+        snprintf(manager->error, sizeof(manager->error),
+                 "File is too large or " FILE_DOWNLOAD_STORAGE_LOWER " space is insufficient");
         return false;
     }
     manager->length_known = known;
@@ -708,7 +720,12 @@ static bool headers(void *opaque, const FetchResult *response)
        validator must never describe bytes of a different entity. */
     manager->output = store_open(path, manager->offset != 0 ? "ab" : "wb");
     if (manager->output == NULL) {
-        snprintf(manager->error, sizeof(manager->error), "Download file could not be opened on the Memory Stick");
+#ifdef TILEFINCH_LIBRARY
+        const char *open_error = "Download file could not be opened in storage";
+#else
+        const char *open_error = "Download file could not be opened on the Memory Stick";
+#endif
+        snprintf(manager->error, sizeof(manager->error), "%s", open_error);
         return false;
     }
     if (!save_validator(manager)) {
@@ -728,7 +745,8 @@ static bool body(void *opaque, const unsigned char *data, size_t length)
         || (manager->length_known && (manager->received > manager->total || length > manager->total - manager->received))
         || !offline_download_space_admits(manager->available, length)
         || fwrite(data, 1, length, manager->output) != length) {
-        snprintf(manager->error, sizeof(manager->error), "Memory Stick write failed or file exceeded its limit");
+        snprintf(manager->error, sizeof(manager->error),
+                 FILE_DOWNLOAD_STORAGE_NAME " write failed or file exceeded its limit");
         return false;
     }
     manager->received += length;

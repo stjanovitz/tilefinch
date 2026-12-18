@@ -54,9 +54,9 @@ access required. Use `-DBUILD_TESTING=OFF` for a Widgets-only build.
 - Drag items within a page using the mouse when the SDK includes drag and
   drop. This does not transfer files or access the desktop clipboard.
 - With SDK window actions, a user-initiated `window.open()` for a web
-  address can open a separate window. The current SDK allows two independent
-  contexts. The new window has its own memory budget and transient context,
-  without the original profile or download folder.
+  address can open a separate window. Each window opens in its own independent
+  transient context with its own memory budget, without the original profile or
+  download folder.
   There is no script connection between windows or reuse by target name.
 - When leaving or closing a page, use **Cancel** to stay or **Discard** to
   continue if the browser warns that changes may be lost.

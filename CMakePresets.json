@@ -12,7 +12,6 @@
       "generator": "Unix Makefiles",
       "cacheVariables": {
         "PSP_BROWSER_BUILD_TESTS": "ON",
-        "PSP_BROWSER_BUILD_JSC_SPIKE": "OFF",
         "PSP_BROWSER_USE_COMPILER_CACHE": "ON",
         "PSP_BROWSER_ENABLE_GIF": "ON"
       }
@@ -109,7 +108,6 @@
         "PSP_BROWSER_ENABLE_GIF": "ON",
         "PSP_BROWSER_TRANSPORT_SOURCE": "${sourceDir}/src/fetch.c",
         "PSP_BROWSER_CURL_STUB": "OFF",
-        "TILEFINCH_PSP_TRANSPORT_MODE": "OWNED",
         "TILEFINCH_PSP_HTTP2": "ON",
         "TILEFINCH_UPDATE_ROOT_V1": "${sourceDir}/trust/root-v1.tfur"
       }
@@ -130,16 +128,6 @@
       "binaryDir": "${sourceDir}/build-preset-psp-hardening",
       "cacheVariables": {
         "TILEFINCH_PSP_COMPILER_HARDENING": "ON"
-      }
-    },
-    {
-      "name": "psp-legacy-transport",
-      "displayName": "PSP cross-compile with legacy SDK transport",
-      "inherits": "psp",
-      "binaryDir": "${sourceDir}/build-preset-psp-legacy-transport",
-      "cacheVariables": {
-        "TILEFINCH_PSP_TRANSPORT_MODE": "LEGACY",
-        "TILEFINCH_PSP_HTTP2": "OFF"
       }
     },
     {
@@ -256,12 +244,6 @@
     {
       "name": "psp-http1",
       "configurePreset": "psp-http1",
-      "targets": ["psp-browser-script"],
-      "jobs": 0
-    },
-    {
-      "name": "psp-legacy-transport",
-      "configurePreset": "psp-legacy-transport",
       "targets": ["psp-browser-script"],
       "jobs": 0
     }

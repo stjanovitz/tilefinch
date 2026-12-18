@@ -9,8 +9,8 @@
 #define TILEFINCH_GAMEPAD_AXIS_COUNT 4u
 #define TILEFINCH_GAMEPAD_CAPTURE_HOLD_MS 700u
 
-/* W3C standard-gamepad button positions. Missing PSP controls remain
-   present and unpressed so game code can use the ordinary mapping table. */
+/* W3C standard-gamepad button positions. Controls absent on a host device
+   remain present and unpressed so game code can use the standard table. */
 typedef enum {
     TILEFINCH_GAMEPAD_BUTTON_PRIMARY = 0,
     TILEFINCH_GAMEPAD_BUTTON_SECONDARY = 1,
@@ -31,9 +31,9 @@ typedef enum {
     TILEFINCH_GAMEPAD_BUTTON_HOME = 16
 } TilefinchGamepadButton;
 
-/* Face-button preferences are serialized in TilefinchSettings. Append values;
-   never reorder them. The PSP's physical button names stay out of the web
-   Gamepad object: this only chooses which face button occupies each standard
+/* Face-button preferences are serialized in settings. Append values;
+   never reorder them. Physical button labels stay out of the web Gamepad
+   object: this only chooses which face button occupies each standard
    mapping slot while page controls are active. */
 typedef enum {
     TILEFINCH_GAMEPAD_FACE_X_PRIMARY = 0,
@@ -81,9 +81,9 @@ TilefinchGamepadCaptureEvent tilefinch_gamepad_capture_request(
 bool tilefinch_gamepad_capture_consumes_browser_input(
     const TilefinchGamepadCapture *capture);
 
-/* Normalizes the PSP's unsigned analog sample to the Gamepad API's -1..1
-   domain represented as signed Q15. A small center dead zone prevents an
-   untouched aging nub from making games drift. */
+/* Normalizes an unsigned 0..255 analog sample to the Gamepad API's -1..1
+   domain represented as signed Q15. A small center dead zone prevents
+   stick drift when untouched. */
 int16_t tilefinch_gamepad_axis_from_u8(uint8_t value);
 uint32_t tilefinch_gamepad_apply_face_mapping(
     uint32_t standard_buttons, TilefinchGamepadFaceMapping mapping);

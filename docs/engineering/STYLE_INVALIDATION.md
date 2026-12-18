@@ -12,7 +12,7 @@ page holds the mechanism. Streaming parse and provisional layout are in
 
 Script DOM writes are recorded in a bounded, allocation-free journal per realm
 (`SCRIPT_MUTATION_JOURNAL_LIMIT` records a turn, with a shared pool for the
-class tokens a write changes; `include/tilefinch/js_runtime.h` gives the sizes
+class tokens a write changes; `internal/include/tilefinch/js_runtime.h` gives the sizes
 and their cost). When it fills, the engine keeps up to 16 subtree roots
 (`SCRIPT_MUTATION_OVERFLOW_ROOT_LIMIT`) that hold the unrecorded changes and
 restyles those, falling back to a full reset only when a root cannot be named.
@@ -261,8 +261,7 @@ every proof re-checks it.
 
 A proof that holds keeps the snapshot and marks its paint stale, as the focus
 proof does. One that is refused, or whose rows differ, builds a snapshot.
-`TILEFINCH_VERIFY_GEOMETRY_PROOF` builds anyway and compares every box and
-the command list; `TILEFINCH_DISABLE_GEOMETRY_PROOF` turns proofs off.
+`TILEFINCH_DISABLE_GEOMETRY_PROOF` turns proofs off.
 
 ## Container queries
 
@@ -302,7 +301,7 @@ Stylesheet suffixes preserve the selector compiler's and index's state, and
 `@font-face` rules are discovered during the main CSS parse rather than in a
 second walk. A sheet larger than its per-file cap is not discarded: the
 buffered bytes are cut back to the last complete top-level rule
-(`stylesheet_complete_rules_prefix` in `include/tilefinch/resources.h`, an
+(`stylesheet_complete_rules_prefix` in `internal/include/tilefinch/resources.h`, an
 allocation-free scan that skips strings, comments, escapes, and `url()`
 bodies), so no half rule is applied, and the truncation stays visible in the
 resource counters.

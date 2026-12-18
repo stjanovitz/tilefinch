@@ -214,7 +214,7 @@ renditions, and a demuxed master keeps at most one video and one audio
 source; each source streams one MPEG-TS segment at a time through the shared
 worker.
 
-Media playlist bounds are a memory choice (`include/tilefinch/media_hls.h`):
+Media playlist bounds are a memory choice (`internal/include/tilefinch/media_hls.h`):
 
 - A live playlist whose text passes 64 KiB or that lists more than 256
   segments is parsed incrementally and compacted to its newest twelve

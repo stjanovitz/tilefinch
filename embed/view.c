@@ -182,7 +182,6 @@ struct TilefinchApp {
 struct TilefinchContext {
     Budget budget;
     TilefinchHostScope scope;
-    TilefinchPlatformServices services;
     void (*wake)(void *);
     TilefinchWaker waker;
     TilefinchView *members[2];
@@ -207,22 +206,22 @@ struct TilefinchContext {
     ProfilePaths paths;
 };
 
-/* The registry enforces the host limit, replay exclusivity and one
+/* The registry tracks live contexts, replay exclusivity and one
    writer per directory. No page or shared profile lives in it. */
-static TilefinchContext *contexts[TILEFINCH_HOST_CONTEXT_LIMIT];
+static TilefinchContext **contexts;
+static size_t context_count;
+static size_t context_capacity;
 /* Only publication, retirement and worker signals race. A signal never
    selects an engine or dereferences the caller's copy of a context. */
 static pthread_mutex_t wake_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t last_waker;
 static TilefinchContext *selected;
 static bool standalone;
-_Static_assert((int)TILEFINCH_HOST_CONTEXT_LIMIT == (int)TILEFINCH_HOST_CONTEXTS,
-               "host context limit mismatch");
 
 static bool registered(const TilefinchContext *context)
 {
     if (!context) return false;
-    for (unsigned i = 0; i < TILEFINCH_HOST_CONTEXT_LIMIT; ++i)
+    for (size_t i = 0; i < context_count; ++i)
         if (contexts[i] == context) return true;
     return false;
 }
@@ -232,7 +231,6 @@ static void select_context(TilefinchContext *context)
     if (context == selected) return;
     selected = context;
     tilefinch_host_select(context ? &context->scope : NULL);
-    tilefinch_platform_set_services(context ? &context->services : NULL);
 }
 
 TilefinchWaker tilefinch_context_waker(const TilefinchContext *context)
@@ -245,10 +243,10 @@ bool tilefinch_wake(TilefinchWaker waker)
     if (!waker.id) return false;
     bool delivered = false;
     pthread_mutex_lock(&wake_lock);
-    for (unsigned i = 0; i < TILEFINCH_HOST_CONTEXT_LIMIT; ++i) {
+    for (size_t i = 0; i < context_count; ++i) {
         TilefinchContext *c = contexts[i];
         if (c && c->waker.id == waker.id) {
-            c->wake(c->services.context);
+            c->wake(c->scope.services.context);
             delivered = true;
             break;
         }
@@ -295,16 +293,12 @@ TilefinchContext *tilefinch_context_create(size_t bytes, const TilefinchHostServ
         && !(host->http.open && host->http.read && host->http.close)) return NULL;
     if (standalone || bytes < TILEFINCH_MIN_MIB * 1024u * 1024u ||
         bytes > TILEFINCH_MAX_MIB * 1024u * 1024u) return NULL;
-    unsigned slot = 0;
-    while (slot < TILEFINCH_HOST_CONTEXT_LIMIT && contexts[slot]) ++slot;
-    if (slot == TILEFINCH_HOST_CONTEXT_LIMIT ||
-        (host && host->wake && last_waker == UINT64_MAX)) return NULL;
+    if (host && host->wake && last_waker == UINT64_MAX) return NULL;
     TilefinchContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     budget_init(&ctx->budget, bytes);
-    ctx->scope.slot = slot;
     if (host) {
-        tilefinch_platform_apply_host(&ctx->services, host);
+        tilefinch_platform_apply_host(&ctx->scope.services, host);
         ctx->scope.http = host->http;
         ctx->scope.user = host->context;
         if (fs) {
@@ -314,10 +308,22 @@ TilefinchContext *tilefinch_context_create(size_t bytes, const TilefinchHostServ
         ctx->wake = host->wake;
         if (ctx->wake) ctx->waker.id = ++last_waker;
         ctx->read_asset = host->read_asset;
-        if (host->read_asset) ctx->services.read_asset = read_host_asset;
+        if (host->read_asset) ctx->scope.services.read_asset = read_host_asset;
     }
     pthread_mutex_lock(&wake_lock);
-    contexts[slot] = ctx;
+    if (context_count == context_capacity) {
+        size_t next = context_capacity ? context_capacity * 2u : 4u;
+        TilefinchContext **grown = next <= SIZE_MAX / sizeof(*contexts)
+            ? realloc(contexts, next * sizeof(*contexts)) : NULL;
+        if (!grown) {
+            pthread_mutex_unlock(&wake_lock);
+            free(ctx);
+            return NULL;
+        }
+        contexts = grown;
+        context_capacity = next;
+    }
+    contexts[context_count++] = ctx;
     pthread_mutex_unlock(&wake_lock);
     return ctx;
 }
@@ -347,8 +353,19 @@ bool tilefinch_context_destroy(TilefinchContext *context)
     }
 #endif
     if (selected == context) select_context(NULL);
+    image_decode_host_scope_release(&context->scope);
     pthread_mutex_lock(&wake_lock);
-    contexts[context->scope.slot] = NULL;
+    for (size_t i = 0; i < context_count; ++i) {
+        if (contexts[i] == context) {
+            contexts[i] = contexts[--context_count];
+            break;
+        }
+    }
+    if (context_count == 0) {
+        free(contexts);
+        contexts = NULL;
+        context_capacity = 0;
+    }
     pthread_mutex_unlock(&wake_lock);
     free(context->profile);
     free(context);
@@ -668,7 +685,7 @@ TilefinchView *tilefinch_device_create(const BrowserConfig *config, char *error,
 static bool directory_available(const TilefinchContext *shared, const char *path)
 {
     if (!*path) return true;
-    for (unsigned slot = 0; slot < TILEFINCH_HOST_CONTEXT_LIMIT; ++slot) {
+    for (size_t slot = 0; slot < context_count; ++slot) {
         const TilefinchContext *context = contexts[slot];
         if (!context) continue;
         if (context != selected && (context->scope.storage_budget ||
@@ -719,7 +736,7 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
     if (!conflict && owner && owner->builtin.count && options != &owner->runner.config)
         conflict = true;
 #endif
-    for (unsigned i = 0; !conflict && i < TILEFINCH_HOST_CONTEXT_LIMIT; ++i) {
+    for (size_t i = 0; !conflict && i < context_count; ++i) {
         const TilefinchContext *ctx = contexts[i];
         if (ctx) conflict = !owner || ctx->replaying || (options->replay_directory && ctx->views);
     }
@@ -950,7 +967,9 @@ bool tilefinch_view_destroy(TilefinchView *view)
 #else
     select_context(view->context);
 #endif
+#ifndef TILEFINCH_LIBRARY
     tilefinch_view_cancel_restore(view);
+#endif
     tilefinch_view_selection_end(view);
     forget_request(view);
     forget_player(view);

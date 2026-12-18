@@ -303,10 +303,11 @@ static bool runtime_bootstrap_source_admitted(
         policy->maximum_host_compile_projected_us;
     size_t modeled_rate = policy->modeled_compile_bytes_per_ms;
     if (projected_limit_us != 0 && modeled_rate != 0) {
+        uint64_t length_bytes = (uint64_t) length;
         uint64_t projected_us =
-            (uint64_t) length > UINT64_MAX / UINT64_C(1000)
+            length_bytes > UINT64_MAX / UINT64_C(1000)
                 ? UINT64_MAX
-                : (uint64_t) length * UINT64_C(1000)
+                : length_bytes * UINT64_C(1000)
                     / (uint64_t) modeled_rate;
         if (projected_us > projected_limit_us) {
             result->last_compile_admission =
@@ -333,6 +334,70 @@ static bool runtime_bootstrap_source_admitted(
     return true;
 }
 
+static void *js_rt_brotli_alloc(void *opaque, size_t size)
+{
+    Budget *budget = opaque;
+    return budget == NULL ? malloc(size)
+        : budget_malloc_category(budget, BUDGET_CATEGORY_JAVASCRIPT, size);
+}
+
+static void js_rt_brotli_free(void *opaque, void *address)
+{
+    Budget *budget = opaque;
+    if (budget == NULL) free(address);
+    else budget_free(budget, address);
+}
+
+static JSValue js_rt_read_bootstrap_bytecode(
+    JSContext *context, Budget *budget,
+    const BrowserBootstrapBytecode *bytecode, int extra_flags)
+{
+    if (bytecode == NULL || bytecode->data == NULL
+        || bytecode->stored_length == 0 || bytecode->bytecode_length == 0
+        || bytecode->stored_length > bytecode->bytecode_length) {
+        return JS_ThrowInternalError(context, "invalid bootstrap bytecode");
+    }
+    if (bytecode->stored_length == bytecode->bytecode_length) {
+        return JS_ReadObject(
+            context, bytecode->data, bytecode->bytecode_length,
+            JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA | extra_flags);
+    }
+    uint8_t *decoded = budget == NULL
+        ? malloc(bytecode->bytecode_length)
+        : budget_malloc_category(budget, BUDGET_CATEGORY_JAVASCRIPT,
+                                 bytecode->bytecode_length);
+    if (decoded == NULL) return JS_ThrowOutOfMemory(context);
+    BrotliDecoderState *decoder = BrotliDecoderCreateInstance(
+        js_rt_brotli_alloc, js_rt_brotli_free, budget);
+    if (decoder == NULL) {
+        if (budget == NULL) free(decoded);
+        else budget_free(budget, decoded);
+        return JS_ThrowOutOfMemory(context);
+    }
+    const uint8_t *next_in = bytecode->data;
+    size_t avail_in = bytecode->stored_length;
+    uint8_t *next_out = decoded;
+    size_t avail_out = bytecode->bytecode_length;
+    BrotliDecoderResult status = BrotliDecoderDecompressStream(
+        decoder, &avail_in, &next_in, &avail_out, &next_out, NULL);
+    BrotliDecoderDestroyInstance(decoder);
+    if (status != BROTLI_DECODER_RESULT_SUCCESS || avail_in != 0
+        || avail_out != 0) {
+        if (budget == NULL) free(decoded);
+        else budget_free(budget, decoded);
+        return JS_ThrowInternalError(
+            context, "compressed bootstrap bytecode decode failed");
+    }
+    /* Decoded into a temporary heap buffer: omit JS_READ_OBJ_ROM_DATA so
+       QuickJS copies out before `decoded` is released. */
+    JSValue function = JS_ReadObject(
+        context, decoded, bytecode->bytecode_length,
+        JS_READ_OBJ_BYTECODE | extra_flags);
+    if (budget == NULL) free(decoded);
+    else budget_free(budget, decoded);
+    return function;
+}
+
 static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
     ScriptRuntime *runtime, const char *source, size_t length,
     const char *source_url, const BrowserBootstrapBytecode *bytecode,
@@ -346,7 +411,9 @@ static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
     (void) prefer_source_on_tight_heap;
 #endif
     if (bytecode == NULL) return BOOTSTRAP_BYTECODE_UNAVAILABLE;
-    if (bytecode->data == NULL || bytecode->bytecode_length == 0
+    if (bytecode->data == NULL || bytecode->stored_length == 0
+        || bytecode->bytecode_length == 0
+        || bytecode->stored_length > bytecode->bytecode_length
         || bytecode->source_length != length
         || (source != NULL
             && bytecode->source_hash
@@ -377,10 +444,9 @@ static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
        WebIDL operations and, like native ones, have no `prototype` and are
        not constructors. (The host-only source fallback compiles them as
        ordinary functions.) */
-    JSValue function = JS_ReadObject(
-        runtime->context, bytecode->data, bytecode->bytecode_length,
-        JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA |
-            JS_READ_OBJ_PLATFORM_METHODS);
+    JSValue function = js_rt_read_bootstrap_bytecode(
+        runtime->context, runtime->budget, bytecode,
+        JS_READ_OBJ_PLATFORM_METHODS);
     uint64_t deserialized = js_rt_monotonic_time_ns();
     uint64_t restore_us =
         deserialized >= started
@@ -429,7 +495,7 @@ static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
         &runtime->result.bootstrap_bytecode_restores, 1);
     js_rt_saturating_add_size(
         &runtime->result.bootstrap_bytecode_stored_bytes,
-        bytecode->bytecode_length);
+        bytecode->stored_length);
     js_rt_saturating_add_size(
         &runtime->result.bootstrap_bytecode_bytes,
         bytecode->bytecode_length);
@@ -831,6 +897,7 @@ static JSValue js_runtime_destroy_worker_realm(
     JSValueConst *argv);
 
 #ifndef TILEFINCH_NO_TRACE
+#if !defined(TILEFINCH_BOOTSTRAP_BYTECODE_ONLY)
 static JSValue js_runtime_trace_eval_source(
     JSContext *context, JSValueConst this_value, int argc,
     JSValueConst *argv)
@@ -866,6 +933,7 @@ static JSValue js_runtime_trace_eval_source(
     JS_FreeCString(context, source);
     return JS_UNDEFINED;
 }
+#endif
 
 /* TILEFINCH_LAB_INIT_SCRIPT: read a bounded lab file and evaluate it as a
    diagnostic in the page realm. Failures are printed, never fatal. */
@@ -1814,6 +1882,7 @@ static bool runtime_load_lazy_bootstrap_module(
         }
         if (!runtime_lazy_privileges(runtime, true, false))
             evaluated = false;
+#ifndef TILEFINCH_LIBRARY
     } else if (feature == LAZY_BOOTSTRAP_MULTIPLAYER) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1822,6 +1891,7 @@ static bool runtime_load_lazy_bootstrap_module(
             "<browser-multiplayer-lazy>",
             &browser_bootstrap_multiplayer_bytecode, false, trace,
             &total_us, &compile_us);
+#endif
     } else if (feature == LAZY_BOOTSTRAP_GPU) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -2351,8 +2421,10 @@ RUNTIME_ENSURE_NATIVE(dom_attributes, LAZY_BOOTSTRAP_DOM_ATTRIBUTES,
                       "DOM attribute namespaces could not be initialized")
 RUNTIME_ENSURE_NATIVE(subtle_crypto, LAZY_BOOTSTRAP_SUBTLE_CRYPTO,
                       "SubtleCrypto could not be initialized")
+#ifndef TILEFINCH_LIBRARY
 RUNTIME_ENSURE_NATIVE(multiplayer, LAZY_BOOTSTRAP_MULTIPLAYER,
                       "Multiplayer could not be initialized")
+#endif
 RUNTIME_ENSURE_NATIVE(gpu, LAZY_BOOTSTRAP_GPU,
                       "WebGPU could not be initialized")
 RUNTIME_ENSURE_NATIVE(event_source, LAZY_BOOTSTRAP_EVENT_SOURCE,
@@ -2491,7 +2563,7 @@ static JSValue js_runtime_create_worker_realm(
         }
     }
     ScriptRuntime *host = bridge->host;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_worker_realm) {
         tilefinch_test_faults()->refuse_next_worker_realm = false;
         if (initializer != NULL) JS_FreeCString(context, initializer);
@@ -2896,9 +2968,11 @@ static const JsRtNative runtime_entry_natives[] = {
     { "__tilefinchEnsureSubtleCryptoBootstrap",
       js_runtime_ensure_subtle_crypto_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
+#ifndef TILEFINCH_LIBRARY
     { "__tilefinchEnsureMultiplayerBootstrap",
       js_runtime_ensure_multiplayer_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
+#endif
     { "__tilefinchEnsureGPUBootstrap",
       js_runtime_ensure_gpu_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
@@ -3490,14 +3564,6 @@ static bool runtime_create_engine(ScriptRuntime *host, Budget *budget,
                  "could not create QuickJS runtime");
         return false;
     }
-    /* Both indexed formats are the engine defaults. The lab can restore
-       either linked format independently before any intrinsics are created. */
-    const char *compact_maps = tilefinch_lab_getenv("TILEFINCH_JS_COMPACT_MAP_SET");
-    if (compact_maps != NULL && strcmp(compact_maps, "0") == 0)
-        JS_SetCompactMapSet(host->runtime, 0);
-    const char *compact_weak_maps = tilefinch_lab_getenv("TILEFINCH_JS_COMPACT_WEAK_MAP_SET");
-    if (compact_weak_maps != NULL && strcmp(compact_weak_maps, "0") == 0)
-        JS_SetCompactWeakMapSet(host->runtime, 0);
     /* First, before anything else interns an atom: the embedded bytecode
        names these atoms by index. Without them it cannot be restored
        (bootstrap source fallback, or a failed realm on the PSP). */
@@ -3709,7 +3775,7 @@ static bool runtime_create_bind_bridge(
                 ? performance_time_origin_ms - elapsed_ms : 0;
         }
     }
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned performance_origin_backdate_ms =
         tilefinch_test_faults()
             ->runtime_performance_origin_backdate_ms;
@@ -3837,6 +3903,70 @@ static bool runtime_install_globals(ScriptRuntime *host, JSValue global,
                 JS_NewString(host->context,
                              TILEFINCH_BROWSER_FULL_VERSION)) >= 0;
     }
+#if TILEFINCH_PLATFORM_IS_LIBRARY
+    if (setup_ok) {
+        JSValue profile = JS_NewObjectProto(host->context, JS_NULL);
+        setup_ok = !JS_IsException(profile)
+            && JS_SetPropertyStr(host->context, profile, "platform",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_JS_NAME)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "uaPlatform",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_NAME)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "arch",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_ARCH)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "bits",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_BITNESS)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "formFactor",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_FORM_FACTOR)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "model",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_MODEL)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "ver",
+                JS_NewString(host->context, TILEFINCH_PLATFORM_VERSION)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "mobile",
+                JS_NewBool(host->context, TILEFINCH_PLATFORM_MOBILE_JS)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "cores",
+                JS_NewInt32(host->context, 4)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "mem",
+                JS_NewFloat64(host->context, 4.0)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "connectionType",
+                JS_NewString(host->context, "unknown")) >= 0
+            && JS_SetPropertyStr(host->context, profile, "downlinkMax",
+                JS_NewFloat64(host->context, INFINITY)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "effectiveType",
+                JS_NewString(host->context, "4g")) >= 0
+            && JS_SetPropertyStr(host->context, profile, "rtt",
+                JS_NewInt32(host->context, 50)) >= 0
+            && JS_SetPropertyStr(host->context, profile, "downlink",
+                JS_NewFloat64(host->context, 10.0)) >= 0;
+        if (setup_ok) {
+            setup_ok = JS_SetPropertyStr(
+                host->context, global, "__tilefinchPlatformProfile", profile) >= 0;
+        } else {
+            JS_FreeValue(host->context, profile);
+        }
+    }
+    int32_t webgl_width = 0, webgl_height = 0;
+    size_t webgl_pixels = 0, webgl_surface_bytes = 0;
+    js_webgl_drawing_limits(&host->bridge, &webgl_width, &webgl_height,
+                            &webgl_pixels, &webgl_surface_bytes);
+    if (setup_ok && webgl_pixels > TILEFINCH_WEBGL_PIXEL_LIMIT) {
+        int32_t max_w = webgl_width, max_h = webgl_height;
+        size_t max_pixels = webgl_pixels;
+        JSValue limits = JS_NewArray(host->context);
+        setup_ok = !JS_IsException(limits)
+            && JS_SetPropertyUint32(host->context, limits, 0,
+                JS_NewInt32(host->context, max_w)) >= 0
+            && JS_SetPropertyUint32(host->context, limits, 1,
+                JS_NewInt32(host->context, max_h)) >= 0
+            && JS_SetPropertyUint32(host->context, limits, 2,
+                JS_NewFloat64(host->context, (double) max_pixels)) >= 0;
+        if (setup_ok) {
+            setup_ok = JS_SetPropertyStr(
+                host->context, global, "__tilefinchWebGLDrawingLimits", limits) >= 0;
+        } else {
+            JS_FreeValue(host->context, limits);
+        }
+    }
+#endif
 #if TILEFINCH_LAB_ENVIRONMENT
     /* Lab knob; the bootstrap reads an absent flag as false. */
     if (setup_ok
@@ -3952,15 +4082,14 @@ typedef enum {
     RUNTIME_BOOTSTRAP_HOST_CHANNEL
 } RuntimeBootstrapStepKind;
 
-/* When a step runs: always, only in deterministic-replay realms, only for
-   a potentially trustworthy non-opaque origin (OPFS), or only under
-   TILEFINCH_TRACE_DPU. */
+/* When a step runs: always, only when multitouch is active, only in
+   deterministic-replay realms, or only for a potentially trustworthy
+   non-opaque origin (OPFS). */
 typedef enum {
     RUNTIME_BOOTSTRAP_ALWAYS,
     RUNTIME_BOOTSTRAP_IF_TOUCH,
     RUNTIME_BOOTSTRAP_IF_DETERMINISTIC_CLOCK,
-    RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN,
-    RUNTIME_BOOTSTRAP_IF_TRACE_DPU
+    RUNTIME_BOOTSTRAP_IF_SECURE_ORIGIN
 } RuntimeBootstrapStepCondition;
 
 typedef struct {
@@ -4061,12 +4190,6 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
                                   LAZY_BOOTSTRAP_WEBSOCKET),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_RANGE),
-#if !defined(TILEFINCH_BOOTSTRAP_BYTECODE_ONLY)
-    /* Diagnostic source only: no bytecode is generated for it. */
-    { RUNTIME_BOOTSTRAP_EVALUATE, RUNTIME_BOOTSTRAP_IF_TRACE_DPU, false, 0,
-      browser_dpu_diagnostic, &browser_dpu_diagnostic_length,
-      "<dpu-diagnostic>", NULL },
-#endif
     RUNTIME_BOOTSTRAP_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
         browser_bootstrap_scheduler, "<browser-scheduler>", false),
 #ifdef TILEFINCH_MULTITOUCH
@@ -4110,8 +4233,6 @@ static bool runtime_bootstrap_step_applies(
             && host->bridge.document_url != NULL
             && tilefinch_url_potentially_trustworthy(
                    host->bridge.document_url);
-    case RUNTIME_BOOTSTRAP_IF_TRACE_DPU:
-        return tilefinch_trace_dpu();
     case RUNTIME_BOOTSTRAP_ALWAYS:
     default:
         return true;

@@ -2491,17 +2491,17 @@ static size_t wrapper_length(const ScriptLazyFactory *factory,
     int result;
     if (factory->kind == SCRIPT_LAZY_FACTORY_ARROW) {
         result = snprintf(NULL, 0, "__tilefinchLazyWebpackWrap(%u,%zu)",
-                          bundle_id, factory_index);
+                          (unsigned) bundle_id, factory_index);
     } else if (factory->kind == SCRIPT_LAZY_FACTORY_METHOD) {
         result = snprintf(NULL, 0, ":__tilefinchLazyWebpackWrap(%u,%zu)",
-                          bundle_id, factory_index);
+                          (unsigned) bundle_id, factory_index);
     } else {
         result = snprintf(
             NULL, 0,
             "__tilefinchLazyWebpackWrap(%u,%zu,function(%s){return "
             "__tilefinchLazyWebpackInvoke(%u,%zu,this,arguments)})",
-            bundle_id, factory_index, parameters[factory->arity],
-            bundle_id, factory_index);
+            (unsigned) bundle_id, factory_index, parameters[factory->arity],
+            (unsigned) bundle_id, factory_index);
     }
     return result < 0 ? SIZE_MAX : (size_t) result;
 }
@@ -2516,18 +2516,18 @@ static bool render_wrapper(char *output, size_t capacity,
     if (factory->kind == SCRIPT_LAZY_FACTORY_ARROW) {
         result = snprintf(output, capacity,
                           "__tilefinchLazyWebpackWrap(%u,%zu)",
-                          bundle_id, factory_index);
+                          (unsigned) bundle_id, factory_index);
     } else if (factory->kind == SCRIPT_LAZY_FACTORY_METHOD) {
         result = snprintf(output, capacity,
                           ":__tilefinchLazyWebpackWrap(%u,%zu)",
-                          bundle_id, factory_index);
+                          (unsigned) bundle_id, factory_index);
     } else {
         result = snprintf(
             output, capacity,
             "__tilefinchLazyWebpackWrap(%u,%zu,function(%s){return "
             "__tilefinchLazyWebpackInvoke(%u,%zu,this,arguments)})",
-            bundle_id, factory_index, parameters[factory->arity],
-            bundle_id, factory_index);
+            (unsigned) bundle_id, factory_index, parameters[factory->arity],
+            (unsigned) bundle_id, factory_index);
     }
     if (result < 0 || (size_t) result >= capacity) return false;
     *written = (size_t) result;

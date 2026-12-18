@@ -134,6 +134,7 @@ uint64_t fetch_trace_media_captured_bytes(void)
     return fetch_replay_lane.captured_bytes;
 }
 
+#ifdef TILEFINCH_TEST_FAULTS
 /* The capture form of one lane request: the ordinary captured fetch, one
    hop at a time for a single-hop request, as the worker would perform it. */
 static bool fetch_replay_lane_capture(Budget *budget, const char *url,
@@ -162,6 +163,7 @@ static bool fetch_replay_lane_capture(Budget *budget, const char *url,
     fetch_replay_lane.captured_bytes += result->length;
     return fetched;
 }
+#endif
 #endif
 
 static bool fetch_replay_lane_owns(uint64_t request_id)
@@ -233,13 +235,13 @@ static uint64_t fetch_replay_lane_enqueue(
     if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED;
     if (url == NULL || maximum_bytes == 0
         || !fetch_request_validate(request, NULL)) return 0;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     const char *refused = tilefinch_test_faults()->replay_lane_unsupported_url;
     if (refused != NULL && fetch_replay_lane_same_url(url, refused)) return 0;
 #endif
     FetchReplayLaneOperation *operation = NULL;
     size_t limit = FETCH_REPLAY_LANE_LIMIT;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     /* A host test can give the lane the PSP worker's descriptors: the same
        count and the same per-lane ranges, claimed lowest index first. */
     if (tilefinch_test_faults()->replay_lane_worker_descriptors)
@@ -284,7 +286,7 @@ static uint64_t fetch_replay_lane_enqueue(
     size_t length = 0;
     const char *detour_location = NULL;
     const char *detour_url = NULL;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     {
         const TilefinchTestFaults *faults = tilefinch_test_faults();
         const char *from = faults->replay_lane_detour_from;
@@ -391,7 +393,7 @@ static uint64_t fetch_replay_lane_enqueue(
         snprintf(result->error, sizeof(result->error),
                  "HTTP replay has no record for this media request");
     }
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     {
         const TilefinchTestFaults *faults = tilefinch_test_faults();
         long answered = result->status_code;

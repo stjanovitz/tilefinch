@@ -2,12 +2,11 @@
    core (docs/engineering/PSP_TRANSPORT.md) and for the
    Project Everest x25519 swap (same doc, Everest note).
 
-   A sibling of the qualification fixture EBOOT (src/psp_main.c): same harness
-   shape (a PSP frontend that prints tab-separated lines to stdout, which
-   PPSSPP folds into its --log= file and a script greps), its own output
-   directory so it can never replace the browser or fixture EBOOT, and no
-   engine dependency at all. Unlike the fixture it exits on its own, so a
-   headless runner does not have to kill it.
+   A standalone harness: a PSP frontend that prints tab-separated lines to
+   stdout, which PPSSPP folds into its --log= file and a script greps. It
+   has its own output directory so it can never replace the browser EBOOT,
+   and no engine dependency at all. It exits on its own, so a headless
+   runner does not have to kill it.
 
    Three things run here, in this order:
 
@@ -66,7 +65,7 @@
    MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED. This is exactly the primitive
    mbed TLS's ecdh routes Curve25519 through with Everest on; declaring the
    prototype here (rather than pulling in everest/Hacl_Curve25519.h and its
-   kremlib dependencies) keeps the fixture's include surface small. Every
+   kremlib dependencies) keeps the selftest's include surface small. Every
    argument is a 32-byte little-endian buffer; clamping and u-coordinate
    masking happen inside HACL* per the RFC. */
 extern void Hacl_Curve25519_crypto_scalarmult(uint8_t *mypublic,
@@ -876,8 +875,8 @@ finish:
     }
     sceKernelDelayThread(2000000u);
 
-    /* Exit on our own so a headless runner does not have to kill us; the
-       qualification fixture's unbounded input loop is deliberately omitted. */
+    /* Exit on our own so a headless runner does not have to kill us; there
+       is deliberately no input loop. */
     sceKernelExitGame();
     if (crypto_screen_prepare()) {
         pspDebugScreenPrintf("TILEFINCH CRYPTO SELF-TEST\n\n");

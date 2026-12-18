@@ -1,5 +1,5 @@
 /* Page microphone capture on the PSP: the platform media_capture services
- * (include/tilefinch/platform.h). The engine has already decided who may
+ * (internal/include/tilefinch/platform.h). The engine has already decided who may
  * capture (tilefinch/media_capture.h); this owns the hardware, the
  * browser-owned prompt and the remembered per-site answers.
  *

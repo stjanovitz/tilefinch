@@ -251,15 +251,6 @@ bool tilefinch_voice_component_installed_identity_ex(
                terminal_root);
 }
 
-bool tilefinch_voice_component_installed_identity(
-    Budget *budget, const TilefinchInstallPaths *paths,
-    const TilefinchUpdateRoot *root, uint64_t *sequence,
-    uint8_t package_sha256[32])
-{
-    return tilefinch_voice_component_installed_identity_ex(
-        budget, paths, root, sequence, package_sha256, NULL);
-}
-
 static void install_fail(
     TilefinchVoiceComponentInstall *job, TilefinchUpdateStatus status,
     const char *message)

@@ -500,7 +500,7 @@ void psp_log_message(void *context, const char *message)
 }
 
 /* Rebuilt only when the stream or the display rectangle changes; see
-   include/tilefinch/psp_media_scale.h for what it costs and why. Only the
+   internal/include/tilefinch/psp_media_scale.h for what it costs and why. Only the
    software presenter -- the Sharp option and the fallback -- uses it. */
 static PspMediaScaleMap psp_media_scale_map;
 
@@ -582,9 +582,10 @@ static PspMediaPresentMode psp_media_present_requested_mode(void)
         : PSP_MEDIA_PRESENT_MODE_GE_SMOOTH;
 }
 
-/* Scanout is owned by the shared front end (include/tilefinch/psp_display.h)
-   so this browser and the fixture EBOOT cannot drift apart on display mode,
-   buffer rotation, sync flag, or result checking. */
+/* Scanout is owned by the shared front end
+   (internal/include/tilefinch/psp_display.h), which also serves the other
+   PSP executables, so they cannot drift apart on display mode, buffer
+   rotation, sync flag, or result checking. */
 PspDisplay psp_display;
 
 

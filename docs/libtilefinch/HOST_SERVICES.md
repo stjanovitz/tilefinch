@@ -22,9 +22,9 @@ For one view with default services, leave `config.context` unset. Otherwise:
 3. Check creation even for the second view: if it fails, keep using the first.
    Destroy the views in either order, then destroy the context.
 
-Use up to two explicit contexts (`TILEFINCH_HOST_CONTEXT_LIMIT`) or one
+Use explicit contexts (allocated dynamically) or one
 standalone view, never both. Each context has its own services, budget,
-profiles and connection cache. All calls across **both** contexts must be
+profiles and connection cache. All calls across contexts must be
 serialized on one owner thread, without calling back into the library from
 a host callback. On a wake, service the views of the signaled context.
 Network users share one bounded curl allocation pool;
@@ -44,10 +44,10 @@ An absent callback or a retired handle returns false, even if another
 context has reused the same slot. Destruction waits for an in-flight signal.
 Join workers before unloading the library. Poll-only hosts still work.
 
-The optional WebAssembly interpreter can hold live instances for only one
-budget at a time. Use two views of the same context if both need live
-WebAssembly instances. In a second context, instantiation may fail until
-the first context releases its instances.
+The optional WebAssembly interpreter charges each module, instance, execution
+environment, and linear memory to its owning context's budget, so multiple
+contexts can hold and run live WebAssembly instances simultaneously and destroy
+in any order.
 
 See [test-context.c](../../examples/embed-sdk/test-context.c) for an
 executable example using just the installed interface.
@@ -78,6 +78,11 @@ new document. Keep these configuration options off unless you implement them:
 | `handle_media` | Handle video/audio commands, including seek in seconds. After accepting, use the latest request ID with `tilefinch_view_player_state` for a page player. No built-in player or cookie export. |
 | `handle_file_inputs` | For a live script-backed file control, return one user-selected basename, MIME type and up to 256 KiB with `tilefinch_view_answer_file`. Decline with the ordinary false answer. No automatic filesystem access. |
 | `ask_large_scripts` | Present separate decisions for the main page and child frames. The answer lasts for that page load only. |
+
+A page's scripts are weighed by an estimate of how long they take to start
+on the PSP. A view whose script policy sets no per-turn time limit, as a
+`desktop` view above `TILEFINCH_DEFAULT_MIB` does, uses a tenth of that
+estimate. Other views keep the PSP estimate.
 
 With `defer_draft_loss`, a successful navigation, local load, history or tab
 call can mean “accepted for confirmation.” A link approval can produce a

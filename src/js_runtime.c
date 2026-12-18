@@ -1,5 +1,4 @@
 #include "tilefinch/js_runtime.h"
-#include "layout_validation_diff.h"
 #include "tilefinch/budget_quickjs.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/fetch.h"
@@ -48,6 +47,7 @@
 #include <time.h>
 #include <errno.h>
 #include <zlib.h>
+#include <brotli/decode.h>
 #if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
 #include <pspkernel.h>
 #endif
@@ -77,6 +77,9 @@ static void runtime_configure_property_fault_trace(JSRuntime *runtime);
 static size_t image_preloads_pending(const ScriptRuntime *runtime);
 static void image_preload_cancel_job(ScriptRuntime *runtime);
 static void image_preloads_destroy(ScriptRuntime *runtime);
+static JSValue js_rt_read_bootstrap_bytecode(
+    JSContext *context, Budget *budget,
+    const BrowserBootstrapBytecode *bytecode, int extra_flags);
 #include "js_runtime/bridge_state.inc"
 #include "js_runtime/host_primitives.inc"
 #include "js_runtime/game_audio_slots.inc"

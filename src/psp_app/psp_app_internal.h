@@ -1433,7 +1433,7 @@ void psp_app_embed_hop_tick(PspApp *app, PspAppFrameState *frame);
 void psp_app_dispatch_action(
     PspApp *app, PspAppFrameState *frame, PspUiIntent *intent);
 /* Sample the frame facts and ask the declared pump policy
-   (include/tilefinch/frame_pumps.h). local_facts carries the FRAME_FACT_*
+   (internal/include/tilefinch/frame_pumps.h). local_facts carries the FRAME_FACT_*
    bits only the caller can observe: input, page dirt and the render job. */
 bool psp_app_frame_pump_admit(PspApp *app, FramePumpId id,
                               uint32_t local_facts);

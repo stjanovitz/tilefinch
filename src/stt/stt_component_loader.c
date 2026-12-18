@@ -72,11 +72,12 @@ bool psp_voice_component_load(Budget *budget)
     info.size = sizeof(info);
     if (sceKernelQueryModuleInfo(component_module, &info) < 0) goto failed;
     size_t resident = 0;
-    if (info.nsegment > 4) goto failed;
-    for (unsigned i = 0; i < info.nsegment; ++i) {
-        if (info.segmentsize[i] > TILEFINCH_STT_RESIDENT_LIMIT - resident)
+    if (info.nsegment < 0 || info.nsegment > 4) goto failed;
+    for (int i = 0; i < info.nsegment; ++i) {
+        if (info.segmentsize[i] < 0
+            || (size_t) info.segmentsize[i] > TILEFINCH_STT_RESIDENT_LIMIT - resident)
             goto failed;
-        resident += info.segmentsize[i];
+        resident += (size_t) info.segmentsize[i];
     }
     TilefinchSttStart start = {
         .magic = TILEFINCH_STT_MAGIC, .abi = TILEFINCH_STT_ABI,

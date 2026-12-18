@@ -1269,7 +1269,7 @@ static BrowserYoutubeRecovery browser_engine_youtube_idle_recovery(
     provider_state(engine)->signin_retries++;
     provider_state(engine)->login_events |= BROWSER_YOUTUBE_LOGIN_RECOVERING;
     provider_state(engine)->signin_state = YOUTUBE_SIGNIN_RECOVERING;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     bool refused = tilefinch_test_faults()->refuse_provider_signin_recovery;
     tilefinch_test_faults()->refuse_provider_signin_recovery = false;
     if (refused) {

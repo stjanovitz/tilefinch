@@ -149,7 +149,7 @@ static int bridge_event_state_call(DomBridge *bridge, JSValueConst hook,
 #ifdef JS_RT_TEST_INSTRUMENTS
     bridge->events.hook_calls++;
 #endif
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     TilefinchTestFaults *faults = tilefinch_test_faults();
     unsigned *refuse = release ? &faults->event_release_refuse_allocation
                                : &faults->event_hold_refuse_allocation;
@@ -162,7 +162,7 @@ static int bridge_event_state_call(DomBridge *bridge, JSValueConst hook,
     JSValue result = ready
         ? JS_Call(context, hook, JS_UNDEFINED, count, arguments)
         : JS_EXCEPTION;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (armed) {
         faults->event_hook_refused = !JS_TestRefusalPending();
         JS_TestRefuseAllocation(0);
@@ -581,7 +581,7 @@ JSValue js_dom_grow_event_targets(JSContext *context,
         return JS_NewInt64(context, current);
     size_t next = (size_t) current * 2u;
     if (next > BRIDGE_EVENT_TARGET_LIMIT) next = BRIDGE_EVENT_TARGET_LIMIT;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_event_target_growth)
         return JS_NewInt64(context, current);
 #endif

@@ -254,7 +254,7 @@ prints them at `pre-interaction` and `controlled-exit`, and the host lab
 prints them with the `memory-report [PHASE]` command
 ([Lab usage](LAB_USAGE.md)). The code is in
 `src/browser_engine/memory_report.inc` and `src/psp_heap_reserve.c`, under
-`TILEFINCH_MEMORY_DIAGNOSTICS` (`include/tilefinch/budget.h`), which a
+`TILEFINCH_MEMORY_DIAGNOSTICS` (`internal/include/tilefinch/budget.h`), which a
 shipping PSP build does not define.
 
 | Record | What it splits |
@@ -267,7 +267,7 @@ shipping PSP build does not define.
 | `tilefinch-session-split` | The session category: fixed tables, bytecode caches by kind and their tables, cookies, site storage, cache-entry metadata, shared-body headers and the disk queue. |
 | `tilefinch-render-split` | The render category: the framebuffer, the provisional frame, tiles (`bytes/count`, of which `reserved-tiles` are the base slots and `paint-ahead` the rest), tile tables, glyph pixels, scaled images, the overflow cache and the fixed layer. |
 | `tilefinch-frame-realm` | One line for the top document and one per live child frame: `origin-hash` (FNV-1a of `scheme://host`; the log names no page), `realm=own`, `page` (runs in the page's realm) or `none`, `heap-after-bootstrap` (pool bytes once the bootstrap ran), `heap-now`, `heap-limit`, `budget-javascript-bytes` (what the realm holds in the JavaScript category: pool, source store, buffers, handle tables and the runtime structure), `budget-after-bootstrap` (pool plus source store once the bootstrap ran), `document-dom-bytes`. `tilefinch-frame-realms` totals the child realms and repeats the navigation's frame counts. |
-| `tilefinch-frame-lite` | Frame memory counters since boot: `lazy_realm` (whether the lazy-realm switch is on, see `include/tilefinch/frame_lite.h`; with it on, a child document that has nothing able to run script or take a press commits without a realm, and presses into it are not delivered), `realms-skipped`, `realms-created` and `realm-create-us` (child realms and the time creating them took), `pool-trims=count/bytes` (child-realm allocator trims), `handle-growths=count/total-us/max-us` (DOM handle table doublings in every realm), `hidden-snapshots-skipped` (frame snapshots laid out without pixels because the element had no box) and `mutation-journals` (journals allocated, one per realm that mutated its document). |
+| `tilefinch-frame-lite` | Frame memory counters since boot: `lazy_realm` (whether the lazy-realm switch is on, see `internal/include/tilefinch/frame_lite.h`; with it on, a child document that has nothing able to run script or take a press commits without a realm, and presses into it are not delivered), `realms-skipped`, `realms-created` and `realm-create-us` (child realms and the time creating them took), `pool-trims=count/bytes` (child-realm allocator trims), `handle-growths=count/total-us/max-us` (DOM handle table doublings in every realm), `hidden-snapshots-skipped` (frame snapshots laid out without pixels because the element had no box) and `mutation-journals` (journals allocated, one per realm that mutated its document). |
 
 Every split line ends with `remainder`: the category less every named part,
 clamped at 0, so a large remainder is unexplained memory and a part that
@@ -317,7 +317,7 @@ the page and how much the browser:
   without one; a due frame at the head cannot hide it). These are in the
   scheduler's time, which on the PSP is a virtual clock: each runtime
   advance moves it by the wall time since the previous advance, at most one
-  16 ms tick (include/tilefinch/runtime_clock.h), so a busy frame still
+  16 ms tick (internal/include/tilefinch/runtime_clock.h), so a busy frame still
   moves page timers by one tick only,
   `jobs` (a microtask checkpoint left pending), `ready` (complete responses
   not yet delivered), `flight` (requests in transport), `cont` (a segmented
@@ -727,7 +727,7 @@ native menus, navigation and media do not take this canvas shortcut.
 
 "Script" above includes the synchronous host work page script asks for.
 Validation builds (and host builds) split it without the JS profiler and
-without its native trampoline (`include/tilefinch/script_split.h`): a few
+without its native trampoline (`internal/include/tilefinch/script_split.h`): a few
 bridge natives time themselves through a plain C wrapper installed in
 place of the native, so calls keep the engine's direct native path.
 Exclusive kinds: `style` (getComputedStyle and the transition snapshot),

@@ -1,0 +1,44 @@
+--- a/core/iwasm/interpreter/wasm_loader.c
++++ b/core/iwasm/interpreter/wasm_loader.c
+@@ -6551,37 +6551,10 @@
+         }
+ #endif /* WASM_ENABLE_SHRUNK_MEMORY != 0 */
+ 
+-#if WASM_ENABLE_MULTI_MODULE == 0
+-        if (module->import_memory_count) {
+-            WASMMemoryImport *memory_import =
+-                &module->import_memories[0].u.memory;
+-            /* Only resize the memory to one big page if num_bytes_per_page is
+-             * in valid range of uint32 */
+-            if (memory_import->mem_type.init_page_count < DEFAULT_MAX_PAGES) {
+-                memory_import->mem_type.num_bytes_per_page *=
+-                    memory_import->mem_type.init_page_count;
+-
+-                if (memory_import->mem_type.init_page_count > 0)
+-                    memory_import->mem_type.init_page_count =
+-                        memory_import->mem_type.max_page_count = 1;
+-                else
+-                    memory_import->mem_type.init_page_count =
+-                        memory_import->mem_type.max_page_count = 0;
+-            }
+-        }
+-        if (module->memory_count) {
+-            WASMMemory *memory = &module->memories[0];
+-            /* Only resize(shrunk) the memory size if num_bytes_per_page is in
+-             * valid range of uint32 */
+-            if (memory->init_page_count < DEFAULT_MAX_PAGES) {
+-                memory->num_bytes_per_page *= memory->init_page_count;
+-                if (memory->init_page_count > 0)
+-                    memory->init_page_count = memory->max_page_count = 1;
+-                else
+-                    memory->init_page_count = memory->max_page_count = 0;
+-            }
+-        }
+-#endif
++        /* Browser JavaScript may still grow an exported memory through
++           WebAssembly.Memory.prototype.grow() even when the module's bytecode
++           contains no memory.grow instruction, so preserve the declared
++           64 KiB page geometry instead of collapsing into one immutable page. */
+     }
+ 
+ #if WASM_ENABLE_MEMORY64 != 0

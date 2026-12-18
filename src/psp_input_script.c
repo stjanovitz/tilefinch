@@ -1,6 +1,6 @@
 /*
  * Scripted controller source: parser, stepper, and the name tables the log
- * and the host trace share. See include/tilefinch/psp_input_script.h for the
+ * and the host trace share. See internal/include/tilefinch/psp_input_script.h for the
  * design contract and docs/engineering/INPUT_SCRIPT_REFERENCE.md for the format.
  *
  * Deliberately free of PSP SDK dependencies: the host replay test and the
@@ -80,6 +80,8 @@ const char *psp_input_script_screen_name(PspUiScreen screen)
         case PSP_UI_SCREEN_COLLECTIONS: return "collections";
         case PSP_UI_SCREEN_GLYPH_OFFER: return "glyph-offer";
         case PSP_UI_SCREEN_DIAGNOSTIC_QR: return "diagnostic-qr";
+        case PSP_UI_SCREEN_MICROPHONE_PROMPT: return "microphone-prompt";
+        case PSP_UI_SCREEN_IMAGE: return "image";
     }
     return "unknown";
 }

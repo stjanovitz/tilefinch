@@ -11352,7 +11352,7 @@ static TILEFINCH_OUT_OF_LINE void draw_context_menu(
 
 /* This is the resident browser-composition core. Mode-specific painters are
    deliberately out of line; their order here remains the visible z-order. */
-static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
+static TILEFINCH_OUT_OF_LINE void psp_ui_composite_overlay_screen(
     const PspUiCompositeContext *context)
 {
     const PspUiState *ui = context->ui;
@@ -11364,67 +11364,7 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
     uint16_t accent = context->palette.accent;
     uint16_t text = context->palette.text;
     uint16_t muted = context->palette.muted;
-#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
-    uint64_t timing_started_us = (uint64_t) sceKernelGetSystemTimeWide();
-    uint64_t timing_focus_us = timing_started_us;
-    uint64_t timing_chrome_us = timing_started_us;
-    uint64_t timing_cursor_us = timing_started_us;
-    uint64_t timing_screen_us = timing_started_us;
-    uint64_t timing_toast_us = timing_started_us;
-#endif
 
-    if (ui->screen == PSP_UI_SCREEN_SHARE_QR) {
-        draw_share_qr(ui->share_qr, pixels, width, height, stride, accent, false);
-        return;
-    }
-    if (ui->screen == PSP_UI_SCREEN_CONTEXT) {
-        draw_context_menu(context);
-        return;
-    }
-    if (ui->screen == PSP_UI_SCREEN_SELECT_TEXT) {
-        draw_text_picker(ui->selection, pixels, width, height, stride, accent);
-        return;
-    }
-    if (ui->screen == PSP_UI_SCREEN_IMAGE) {
-        /* Mirror only native list geometry, not the picture, overview
-           rectangle or machine-scannable QR. */
-        if (ui->image_panel && ui->image_panel->menu
-            && !ui->image_panel->qr && ui_chrome_right_to_left())
-            ui_mirror_axis = width;
-        draw_image_panel(ui, pixels, width, height, stride, accent, text, muted);
-        ui_mirror_axis = 0;
-        return;
-    }
-    if (ui->screen == PSP_UI_SCREEN_DIAGNOSTIC_QR) {
-        draw_diagnostic_qr(ui, pixels, width, height, stride, accent);
-        return;
-    }
-
-    if (ui->screen != PSP_UI_SCREEN_FIND)
-        draw_focus(ui, pixels, width, height, stride, accent);
-    draw_scrollbar(ui, pixels, width, height, stride, accent);
-#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
-    timing_focus_us = (uint64_t) sceKernelGetSystemTimeWide();
-#endif
-    if (ui->chrome_visible) {
-        draw_cached_top_bar(ui, pixels, width, height, stride, panel, accent,
-                            text, muted);
-        if (ui->screen == PSP_UI_SCREEN_PAGE)
-            draw_cached_bottom_bar(
-                ui, pixels, width, height, stride, panel, accent, text);
-    } else if (ui_focus_hint_shown(ui)) {
-        /* The same retained rows the full bars use: no new raster work. */
-        draw_cached_bottom_bar(
-            ui, pixels, width, height, stride, panel, accent, text);
-    }
-#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
-    timing_chrome_us = (uint64_t) sceKernelGetSystemTimeWide();
-#endif
-    if (ui->screen != PSP_UI_SCREEN_FIND)
-        draw_cursor(ui, pixels, width, height, stride, accent);
-#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
-    timing_cursor_us = (uint64_t) sceKernelGetSystemTimeWide();
-#endif
     /* The panels are centred, so the surface's own middle is their axis. */
     if (ui_screen_mirrors(ui->screen) && ui_chrome_right_to_left())
         ui_mirror_axis = width;
@@ -11515,6 +11455,83 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
                   panel, accent, text, muted);
     }
     ui_mirror_axis = 0;
+}
+
+static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
+    const PspUiCompositeContext *context)
+{
+    const PspUiState *ui = context->ui;
+    uint16_t *pixels = context->pixels;
+    int width = context->width;
+    int height = context->height;
+    int stride = context->stride;
+    uint16_t panel = context->palette.panel;
+    uint16_t accent = context->palette.accent;
+    uint16_t text = context->palette.text;
+    uint16_t muted = context->palette.muted;
+#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
+    uint64_t timing_started_us = (uint64_t) sceKernelGetSystemTimeWide();
+    uint64_t timing_focus_us = timing_started_us;
+    uint64_t timing_chrome_us = timing_started_us;
+    uint64_t timing_cursor_us = timing_started_us;
+    uint64_t timing_screen_us = timing_started_us;
+    uint64_t timing_toast_us = timing_started_us;
+#endif
+
+    if (ui->screen == PSP_UI_SCREEN_SHARE_QR) {
+        draw_share_qr(ui->share_qr, pixels, width, height, stride, accent, false);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_CONTEXT) {
+        draw_context_menu(context);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_SELECT_TEXT) {
+        draw_text_picker(ui->selection, pixels, width, height, stride, accent);
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_IMAGE) {
+        /* Mirror only native list geometry, not the picture, overview
+           rectangle or machine-scannable QR. */
+        if (ui->image_panel && ui->image_panel->menu
+            && !ui->image_panel->qr && ui_chrome_right_to_left())
+            ui_mirror_axis = width;
+        draw_image_panel(ui, pixels, width, height, stride, accent, text, muted);
+        ui_mirror_axis = 0;
+        return;
+    }
+    if (ui->screen == PSP_UI_SCREEN_DIAGNOSTIC_QR) {
+        draw_diagnostic_qr(ui, pixels, width, height, stride, accent);
+        return;
+    }
+
+    if (ui->screen != PSP_UI_SCREEN_FIND)
+        draw_focus(ui, pixels, width, height, stride, accent);
+    draw_scrollbar(ui, pixels, width, height, stride, accent);
+#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
+    timing_focus_us = (uint64_t) sceKernelGetSystemTimeWide();
+#endif
+    if (ui->chrome_visible) {
+        draw_cached_top_bar(ui, pixels, width, height, stride, panel, accent,
+                            text, muted);
+        if (ui->screen == PSP_UI_SCREEN_PAGE)
+            draw_cached_bottom_bar(
+                ui, pixels, width, height, stride, panel, accent, text);
+    } else if (ui_focus_hint_shown(ui)) {
+        /* The same retained rows the full bars use: no new raster work. */
+        draw_cached_bottom_bar(
+            ui, pixels, width, height, stride, panel, accent, text);
+    }
+#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
+    timing_chrome_us = (uint64_t) sceKernelGetSystemTimeWide();
+#endif
+    if (ui->screen != PSP_UI_SCREEN_FIND)
+        draw_cursor(ui, pixels, width, height, stride, accent);
+#if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
+    timing_cursor_us = (uint64_t) sceKernelGetSystemTimeWide();
+#endif
+    if (ui->screen != PSP_UI_SCREEN_PAGE)
+        psp_ui_composite_overlay_screen(context);
 #if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
     timing_screen_us = (uint64_t) sceKernelGetSystemTimeWide();
 #endif

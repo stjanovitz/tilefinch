@@ -20,7 +20,6 @@ cmake -S "$root" -B "$build" -G "Unix Makefiles" \
     -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
     -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
     -DPSP_BROWSER_BUILD_TESTS=OFF \
-    -DPSP_BROWSER_BUILD_JSC_SPIKE=OFF \
     -DPSP_BROWSER_USE_COMPILER_CACHE=OFF \
     -DPSP_BROWSER_ENABLE_PSP_VOICE=OFF \
     -DTILEFINCH_BUILD_FUZZERS=ON

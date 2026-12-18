@@ -10,7 +10,7 @@
 /*
  * Heavy pages on the PSP frontend (docs/USER_GUIDE.md, "Heavy pages"). The
  * engine weighs each page's author script and classes it
- * (include/tilefinch/script_admission.h); this file turns the class into
+ * (internal/include/tilefinch/script_admission.h); this file turns the class into
  * what the user sees:
  *
  * - (b) an empty app shell whose big scripts would take 15 s or more: the

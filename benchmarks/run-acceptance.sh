@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-clean-impersonate}
+build_dir=${1:-build-preset-release}
 output_dir=${2:-acceptance-results}
 manifest=${3:-benchmarks/acceptance-sites.tsv}
 lab="$build_dir/psp-browser-lab"

@@ -681,7 +681,7 @@ static void image_preloads_pump(ScriptRuntime *runtime)
     DomBridge *bridge = &runtime->bridge;
     if (loads == NULL || bridge->document == NULL || bridge->stylesheet == NULL) return;
     bool sweep = true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     sweep = !tilefinch_test_faults()->defer_image_preload_sweep;
 #endif
     for (size_t i = 0; sweep && i < loads->slot_capacity; i++) {

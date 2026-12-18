@@ -2,7 +2,15 @@
    in the official stjanovitz/tilefinch releases, v0.1.0 through v0.1.57.
    This is a frozen migration list, not a source of signatures or expiry.
    Future releases must carry their target in the signed manifest. */
-static const uint8_t update_legacy_stable[][32] = {
+#if defined(__has_attribute)
+#if __has_attribute(nonstring)
+#define TILEFINCH_NONSTRING __attribute__((nonstring))
+#endif
+#endif
+#ifndef TILEFINCH_NONSTRING
+#define TILEFINCH_NONSTRING
+#endif
+static const uint8_t update_legacy_stable[][32] TILEFINCH_NONSTRING = {
     /* v0.1.57 */
     "\x8d\xb9\x1a\x36\x99\x44\xd7\x20\xe1\xb5\x36\xaf\x56\x93\xf5\xa9"
     "\x0d\x5d\xc1\x6d\x31\x0b\x82\x6f\x12\x32\x2d\x97\x0e\xc9\x56\x9f",

@@ -145,7 +145,7 @@ static bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
            synchronous module-loader fetch also needs a slot; capacity must
            cover the async bridge's native limit plus that headroom. */
         bool refuse_scheduler = false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
         refuse_scheduler =
             navigation_test_consume_stream_scheduler_refusal();
 #endif

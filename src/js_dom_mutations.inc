@@ -949,9 +949,6 @@ static void bridge_mutated_summarized(
         && bridge_mutation_has_inline_svg_rasters(bridge);
     bool identity_bounded = kind == SCRIPT_MUTATION_ATTRIBUTE
         && changed_tokens != NULL && bridge->stylesheet != NULL
-#ifndef TILEFINCH_NO_TRACE
-        && getenv("TILEFINCH_DISABLE_DISCOVERY_GATE") == NULL
-#endif
         && (bridge_mutation_name_equal(attribute, attribute_length, "class")
             || bridge_mutation_name_equal(attribute, attribute_length, "id"))
         && !stylesheet_tokens_may_affect_discovery(

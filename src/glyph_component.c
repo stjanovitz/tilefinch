@@ -708,7 +708,7 @@ bool tilefinch_glyph_provider_pump(
     uint64_t offset = (uint64_t) pack->payload_offset
         + (uint64_t) first * pack->glyph_stride;
     bool read = read_exact(pack->file, offset, cache->data + way * GLYPH_WAY_BYTES, bytes);
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (read && tilefinch_test_faults()->fail_glyph_block_reads != 0) {
         tilefinch_test_faults()->fail_glyph_block_reads--;
         read = false;

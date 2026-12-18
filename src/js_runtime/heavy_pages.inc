@@ -1,7 +1,7 @@
 /* Heavy pages: how much author script a page is loading, what it would cost
    on the PSP, and, with the ASK policy, holding its big dynamic scripts
    until the user answers. See script_runtime_heavy_state() in
-   include/tilefinch/js_runtime.h and the model in script_admission.h. */
+   internal/include/tilefinch/js_runtime.h and the model in script_admission.h. */
 
 #define SCRIPT_HEAVY_TEXT_VISIT_LIMIT 8192u
 
@@ -51,9 +51,20 @@ static void heavy_measure(ScriptRuntime *runtime, ScriptHeavyState *state)
         + script_admission_restore_ms(restored)
         + script_admission_disk_read_ms(from_disk)
         + script_admission_run_ms(restored);
+    uint32_t waiting_ms = script_admission_start_ms(state->waiting_bytes);
+#ifdef TILEFINCH_LIBRARY
+    /* Desktop library views run on host CPUs well above the compact-device
+       baseline; scale the startup estimate so ask_large_scripts does not
+       hold ~1.5 MiB pages as 15-second device loads. Compact 32 MiB views
+       keep the compact-device estimate. */
+    if (bridge->execution_policy.maximum_advance_time_us == 0) {
+        estimate /= 10u;
+        waiting_ms /= 10u;
+    }
+#endif
     state->estimate_ms = estimate > UINT32_MAX
         ? UINT32_MAX : (uint32_t) estimate;
-    state->waiting_ms = script_admission_start_ms(state->waiting_bytes);
+    state->waiting_ms = waiting_ms;
     state->memory_needed =
         script_admission_run_memory(state->waiting_bytes);
     state->memory_free = script_runtime_heap_admission_available(runtime);

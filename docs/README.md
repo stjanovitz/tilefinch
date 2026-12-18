@@ -35,6 +35,9 @@ using libtilefinch, contributors and maintainers. Tilefinch's documentation has 
   [Linux panel example](../frontends/panel/README.md).
 - [Predictable responsiveness](libtilefinch/RESPONSIVENESS.md): opt-in SDK
   turn budgets, task fairness, presentation timing and design limits.
+- [Display transfer](libtilefinch/DISPLAY.md): changed regions, partial
+  reads and frame holds for displays that are slow to fill or update in
+  parts.
 - Reference: [event loop and frames](libtilefinch/EVENT_LOOP.md),
   [navigation, history and page tools](libtilefinch/NAVIGATION.md),
   [input](libtilefinch/INPUT.md),

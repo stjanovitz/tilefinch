@@ -12,7 +12,7 @@ changes. Tilefinch's license preserves these rights regardless of revenue.
 
 The optional XMB plugin is a separate PRX, not linked into the browser.
 Its Tilefinch source files (`src/psp_xmb_redirect.c`,
-`src/xmb_redirect_policy.c`, `include/tilefinch/xmb_redirect_policy.h`)
+`src/xmb_redirect_policy.c`, `internal/include/tilefinch/xmb_redirect_policy.h`)
 are MIT. For the linked plugin observe GPLv3; see `psp-cfw-sdk/COPYING`.
 Only the relevant upstream CFW kernel import source, headers and build
 files are included here, not unrelated precompiled libraries. The plugin

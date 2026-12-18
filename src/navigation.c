@@ -7,7 +7,6 @@
 #include "tilefinch/preview_policy.h"
 #include "diagnostic_trace.h"
 #include "tilefinch_test_faults.h"
-#include "layout_validation_diff.h"
 #include "tilefinch_compiler.h"
 #include "navigation_staging_policy.h"
 #include "navigation_resource_work.h"

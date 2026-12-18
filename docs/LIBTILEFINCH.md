@@ -111,8 +111,8 @@ Use something else when:
   run slowly, lose features or fail to load. WebGL is a subset of WebGL 1;
   see [WebGL](WEBGL.md). WebAssembly limits are in
   [WebAssembly](WEBASSEMBLY.md).
-- It runs on one thread that the host owns. A process holds at most two
-  contexts, each with at most two views.
+- It runs on one thread that the host owns. Contexts are allocated dynamically
+  per independent owner, each holding at most two views.
 - It promises no stable binary interface yet.
 
 ## How it fits together
@@ -227,13 +227,18 @@ store. A host that needs its own trust rules supplies an
 [HTTP driver](libtilefinch/HOST_SERVICES.md#supplying-http-and-storage)
 and does the TLS itself.
 
-Requests and `navigator.userAgent` carry Tilefinch's browser user agent:
+Requests and `navigator.userAgent` carry the library's user agent, which
+names the host operating system and Tilefinch:
 
 ```text
-Mozilla/5.0 (iPhone; PlayStation Portable; Tilefinch/0.1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1
+Mozilla/5.0 (<OS>; Tilefinch/0.1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15
 ```
 
-The engine changes it only for the sites named in
+`<OS>` is `Macintosh; Intel Mac OS X 10_15_7` on macOS,
+`Windows NT 10.0; Win64; x64` on Windows, `X11; Linux` on Linux and
+`X11; Tilefinch` elsewhere. `navigator.platform` and the Client Hints report
+the same host platform and a desktop form factor. The engine changes the
+user agent only for the sites named in
 [Per-site User-Agent](SECURITY_MODEL.md#per-site-user-agent). The API has
 no setting for it. An HTTP driver receives it as a request header.
 

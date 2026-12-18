@@ -1351,7 +1351,7 @@ static NavigationLayoutCompletion navigation_complete_layout_step(
     int prefetch_start = 0;
     layout_reuse_cache_set_extending(session->page.layout_reuse,
         runway);
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (!built && tilefinch_test_faults()->refuse_next_layout_completion) {
         tilefinch_test_faults()->refuse_next_layout_completion = false;
         session->layout_build_cancelled = false;
@@ -1805,10 +1805,6 @@ static bool navigation_mutations_are_hidden_only(
     bool *reuse_prepared, const bool *local_focus)
 {
     if (session->page.layout_reuse == NULL) return false;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_HIDDEN_RELAYOUT_SKIP") != NULL)
-        return false;
-#endif
     for (size_t i = 0; i < mutations->count; i++) {
         ScriptMutationKind kind = mutations->records[i].kind;
         if (kind != SCRIPT_MUTATION_HEAD_SCRIPT
@@ -1853,10 +1849,6 @@ static bool navigation_mutations_left_tree_unchanged(
     NavigationSession *session, const ScriptMutationJournal *mutations)
 {
     if (script_runtime_has_shadow_roots(session->page.runtime)) return false;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_TRANSIENT_RELAYOUT_SKIP") != NULL)
-        return false;
-#endif
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
         ScriptMutationKind kind = record->kind;
@@ -2250,7 +2242,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
     size_t injected_failures_before = session->budget->injected_failure_count;
     int incumbent_height = session->page.layout.height;
     bool incumbent_released = false, realm_retired = false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     bool injected_refusal =
         navigation_test_consume_same_document_relayout_refusal();
     if (injected_refusal)
@@ -2282,10 +2274,6 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
     /* Forced geometry already performed the complete flow for this exact
        generation. Resource work must be settled without replacing any
        borrowed image storage before ownership can move to presentation. */
-#ifdef TILEFINCH_LAYOUT_DIFF
-    const char *geometry_state = script_runtime_geometry_adoption_state(
-        session->page.runtime, &session->viewport);
-#endif
     bool geometry_adopted = plan->mutation_driven && !provisional
         && !session->page.web_font_publication_pending
         && !plan->style_append_tried && !plan->image_rebuild
@@ -2295,38 +2283,6 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         && !mutations->resource_rebuild_required
         && script_runtime_take_geometry_layout(session->page.runtime,
             &session->viewport, &next);
-#ifdef TILEFINCH_LAYOUT_DIFF
-    if (layout_validation_enabled()) {
-        char message[320];
-        snprintf(message, sizeof(message),
-            "tilefinch-geometry-adoption: adopted=%d geometry=%s "
-            "mutation-driven=%d provisional=%d bounded=%d style-append=%d "
-            "image-rebuild=%d image-scan=%d image-refresh=%d "
-            "image-table-unchanged=%d overflow=%d retirement=%d "
-            "resource-rebuild=%d records=%zu",
-            (int) geometry_adopted, geometry_state,
-            (int) plan->mutation_driven, (int) provisional, (int) bounded,
-            (int) plan->style_append_tried, (int) plan->image_rebuild,
-            (int) plan->image_resource_scan,
-            (int) plan->image_resource_refresh,
-            (int) plan->image_table_unchanged,
-            (int) (mutations != NULL && mutations->overflowed),
-            (int) (mutations != NULL && mutations->retirement_unobserved),
-            (int) (mutations != NULL && mutations->resource_rebuild_required),
-            mutations == NULL ? (size_t) 0 : mutations->count);
-        tilefinch_platform_log_message(message);
-        layout_validation_set_cause(provisional ? "relayout-provisional"
-            : bounded ? "relayout-bounded"
-            : plan->mutation_driven ? "relayout-mutation"
-            : "relayout-resource");
-        char note[96];
-        snprintf(note, sizeof(note), "records=%zu,images=%d%d%d",
-            mutations == NULL ? (size_t) 0 : mutations->count,
-            (int) plan->image_rebuild, (int) plan->image_resource_scan,
-            (int) plan->image_resource_refresh);
-        layout_validation_note(note);
-    }
-#endif
     /* Newly discovered image sizes and their containing boxes can change
        the measured container geometry without changing any query result.
        Keep those sizes as probe inputs but require the query log proof,
@@ -2364,7 +2320,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
             next.count);
     }
 #endif
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (injected_refusal)
         budget_clear_failure_injection(session->budget);
 #endif
@@ -2776,7 +2732,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
         return navigation_relayout_failed(session, true);
     }
     FULL_RELAYOUT_STEP();
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     bool injected_refusal =
         navigation_test_consume_same_document_relayout_refusal();
     if (injected_refusal)
@@ -2788,12 +2744,9 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
     if (layout_free < rebuild_reserve)
         (void) images_reclaim_rebuildable_rasters(&session->page.images,
             session->browser_session, rebuild_reserve - layout_free, SIZE_MAX);
-#ifdef TILEFINCH_LAYOUT_DIFF
-    layout_validation_set_cause("relayout-full");
-#endif
     bool built = navigation_build_layout(
         session, &session->page.layout, session->fonts, session->images);
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (injected_refusal)
         budget_clear_failure_injection(session->budget);
 #endif
@@ -3000,9 +2953,6 @@ static bool navigation_relayout_body(NavigationSession *session,
         bool read_settled = sheet_settled
             && session->page.read_sheet_settle.pending;
         if ((!sheet_settled || read_settled)
-#ifndef TILEFINCH_NO_TRACE
-            && getenv("TILEFINCH_DISABLE_STYLE_APPEND") == NULL
-#endif
             && navigation_try_append_style_sources(
                    session, &mutations, mutations.image_rebuild_required,
                    &appended_images, &appended_scope, false)) {
@@ -3096,9 +3046,6 @@ static bool navigation_relayout_body(NavigationSession *session,
                 plan.image_rebuild = true;
             } else {
                 plan.full_rebuild = true;
-#ifdef TILEFINCH_LAYOUT_DIFF
-                layout_validation_note("full:fingerprint");
-#endif
             }
         }
         /* Overflow describes unknown mutations, not necessarily changed
@@ -3148,9 +3095,6 @@ static bool navigation_relayout_body(NavigationSession *session,
         && !navigation_rebuild_images(session)) {
         /* The table is gone; the full rebuild reloads it with everything. */
         plan.full_rebuild = true;
-#ifdef TILEFINCH_LAYOUT_DIFF
-        layout_validation_note("full:image-rebuild");
-#endif
     }
     int image_damage[4] = {0};
     /* A canvas painted in a turn that also changed the DOM: its pixels
@@ -3394,16 +3338,8 @@ static bool navigation_relayout_body(NavigationSession *session,
             session->page.layout_reuse, session->images);
         session->performance.mutation_image_resource_scans++;
         if (!images_loaded && !plan.image_rebuild) plan.full_rebuild = true;
-#ifdef TILEFINCH_LAYOUT_DIFF
-        if (!images_loaded && !plan.image_rebuild)
-            layout_validation_note(session->page.images.stats.load_cancelled
-                ? "full:image-scan-cancelled" : "full:image-scan-failed");
-#endif
         if (plan.image_rebuild && !navigation_rebuild_images(session)) {
             plan.full_rebuild = true;
-#ifdef TILEFINCH_LAYOUT_DIFF
-            layout_validation_note("full:image-rebuild");
-#endif
         }
     }
 #if NAVIGATION_RELAYOUT_PHASE_LOG
@@ -3463,7 +3399,7 @@ static bool navigation_relayout_retaining_incumbent(
     navigation_evict_layout_reuse_under_pressure(session);
     LayoutDocument next = {0};
     uint64_t started = navigation_now_us();
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     bool injected = accept != NULL
         ? navigation_test_consume_same_document_relayout_refusal()
         : navigation_test_consume_static_fallback_layout_refusal();
@@ -3471,7 +3407,7 @@ static bool navigation_relayout_retaining_incumbent(
 #endif
     bool built = navigation_build_layout(
         session, &next, session->fonts, session->images);
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (injected) budget_clear_failure_injection(session->budget);
 #endif
     if (built) layout_transfer_scroll_state(&session->page.layout, &next);

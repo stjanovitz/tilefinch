@@ -1,7 +1,9 @@
 #include "view_internal.h"
 #include "tilefinch/fetch.h"
+#include "tilefinch/site_identity.h"
 #include "tilefinch/browser_services.h"
 #include "tilefinch/browser_turn.h"
+#include "tilefinch/user_agent.h"
 #include "../tests/script_replay_fixture.h"
 #include <pthread.h>
 
@@ -9,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define JS_BOOL_0 "false"
+#define JS_BOOL_1 "true"
+#define JS_BOOL_EXPANDED(value) JS_BOOL_##value
+#define JS_BOOL(value) JS_BOOL_EXPANDED(value)
 static const char old_url[] = "https://embedder.test/";
 static const char next_url[] = "https://async-engine.test/page";
 static const char redirect_url[] = "https://async-engine.test/redirect";
@@ -108,6 +114,23 @@ static bool independent_transports(unsigned first)
         scheduler[i] = fetch_scheduler_create(b, 1, 65536);
         if (!scheduler[i] || b->external_reserved <= reserved[i]) return false;
     }
+    /* Context 0's site identity fallback must stay isolated from context 1. */
+    (void) tilefinch_view_step(v[0], 0);
+    if (!site_identity_google_opted_in()) return false;
+    site_identity_google_refused("https://www.google.com/search?q=tilefinch");
+    if (site_identity_google_opted_in()) return false;
+    (void) tilefinch_view_step(v[1], 0);
+    char fallback[128] = {0};
+    if (!site_identity_google_opted_in()
+        || site_identity_take_google_refusal_note()
+        || site_identity_take_google_fallback(fallback, sizeof(fallback)))
+        return false;
+    (void) tilefinch_view_step(v[0], 0);
+    if (site_identity_google_opted_in()
+        || !site_identity_take_google_refusal_note()
+        || !site_identity_take_google_fallback(fallback, sizeof(fallback))
+        || strcmp(fallback, "https://www.google.com/search?q=tilefinch") != 0)
+        return false;
     /* Context 0's worker finishes after context 1 took the last turn. */
     pthread_t worker;
     if (pthread_create(&worker, NULL, late_signal, &signal[0]) || pthread_join(worker, NULL) ||
@@ -738,6 +761,31 @@ int main(int argc, char **argv)
         defaults = browser_engine_config(tilefinch_view_engine(view));
         CHECK(defaults->device.framebuffer_width == 960 && defaults->device.framebuffer_height == 540
               && defaults->canvas_2d.maximum_width == 800);
+        /* This white-box binary links tilefinch_core, which carries the
+           device identity and WebGL limits; a desktop view changes neither.
+           The SDK suite (examples/embed-sdk/test-context.c) checks the
+           library identity of tilefinch_embed. */
+        const char identity_page[] =
+            "<canvas id=c width=640 height=400></canvas><script>"
+            "const ua = navigator.userAgent, uad = navigator.userAgentData;"
+            "const okId = ua === '" TILEFINCH_BROWSER_USER_AGENT "'"
+            " && navigator.platform === '" TILEFINCH_PLATFORM_JS_NAME "'"
+            " && uad && uad.mobile === " JS_BOOL(TILEFINCH_PLATFORM_MOBILE_JS)
+            " && uad.platform === '" TILEFINCH_PLATFORM_NAME "';"
+            "const gl = document.getElementById('c').getContext('webgl');"
+            "const dims = gl ? gl.getParameter(gl.MAX_VIEWPORT_DIMS) : null;"
+            "const renderer = gl ? String(gl.getParameter(gl.RENDERER)) : '';"
+            "const okGl = !gl || (dims && dims[0] === 480 && dims[1] === 272"
+            " && gl.drawingBufferWidth <= 480 && gl.drawingBufferHeight <= 272"
+            " && gl.drawingBufferWidth * gl.drawingBufferHeight <= 131072"
+            " && renderer === 'Tilefinch PSP GE (bounded)');"
+            "document.title = (okId ? 'ID_OK:' : 'ID_BAD:') + (okGl ? (gl ? 'GL_OK' : 'GL_OFF') : 'GL_BAD');"
+            "</script>";
+        char id_title[64];
+        CHECK(tilefinch_view_load_html(view, old_url, identity_page, sizeof(identity_page) - 1)
+              && tilefinch_view_title(view, id_title, sizeof(id_title))
+              && !strcmp(id_title, (tilefinch_features() & TILEFINCH_FEATURE_WEBGL)
+                  ? "ID_OK:GL_OK" : "ID_OK:GL_OFF"));
         CHECK(tilefinch_view_destroy(view));
         view = NULL;
         config.width = 1921;

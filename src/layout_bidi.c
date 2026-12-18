@@ -380,9 +380,6 @@ void layout_bidi_prepare(LayoutContext *context, Budget *budget)
         && !reuse->style_pressure_trimmed && !doc->script_realm_bound
         && sheet != NULL && sheet->scopes.shadow_scope_count == 0
         && sheet->scopes.adopted_source_count == 0;
-#ifndef TILEFINCH_NO_TRACE
-    if (prove && getenv("TILEFINCH_DISABLE_BIDI_PREFLIGHT_REUSE")) prove = false;
-#endif
     uint64_t content = doc->content_generation;
     uint64_t host = prove ? document_style_generation() : 0;
     uint64_t build = sheet == NULL ? 0 : sheet->build_generation;
@@ -1297,12 +1294,14 @@ static const LayoutBidiFlowCommand *bidi_nearest_command_for_unit(
     bool best_is_after = true;
     for (size_t i = 0; i < flow->command_count; i++) {
         const LayoutBidiFlowCommand *candidate = &flow->commands[i];
+        size_t unit_start = candidate->unit_start;
+        size_t unit_count = candidate->unit_count;
         if (candidate->command_index < line_command_start
             || candidate->command_index >= line_command_end
-            || candidate->unit_count == 0u
-            || candidate->unit_count > SIZE_MAX - candidate->unit_start)
+            || unit_count == 0u
+            || unit_count > SIZE_MAX - unit_start)
             continue;
-        size_t end = candidate->unit_start + candidate->unit_count;
+        size_t end = unit_start + unit_count;
         size_t distance = 0;
         bool is_after = false;
         if (unit < candidate->unit_start) {

@@ -49,7 +49,12 @@ static ImageDecodeArena *decode_arena;
    and its output, and their peak: the decode's real working set, which the
    census reports instead of the source-size product. */
 static size_t decode_live_bytes;
+#ifndef TILEFINCH_HOST_VIEWS
 static size_t decode_peak_bytes;
+#else
+#include "host_scope.h"
+#define decode_peak_bytes (tilefinch_host_scope->image_decode_peak_bytes)
+#endif
 
 static void image_decode_charged(const void *pointer)
 {
@@ -104,9 +109,7 @@ static atomic_bool decode_gate = ATOMIC_VAR_INIT(false);
 #ifndef TILEFINCH_HOST_VIEWS
 static atomic_bool image_worker_decode_pending = ATOMIC_VAR_INIT(false);
 #else
-#include "host_scope.h"
-static atomic_bool host_pending[TILEFINCH_HOST_CONTEXTS];
-#define image_worker_decode_pending (host_pending[tilefinch_host_scope->slot])
+#define image_worker_decode_pending (tilefinch_host_scope->image_decode_pending)
 #endif
 
 /* Like the scratch allocator, this callback belongs to the holder of
@@ -164,7 +167,7 @@ static void image_decode_end(void)
 
 bool image_decode_busy(void)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->image_decode_busy) return true;
 #endif
     return atomic_load_explicit(
@@ -746,11 +749,34 @@ typedef struct {
 
 #ifndef TILEFINCH_HOST_VIEWS
 static ImageDecodeWorker image_decode_worker;
+static ImageDecodeWorker *image_decode_worker_current(bool create)
+{
+    (void) create;
+    return &image_decode_worker;
+}
 #else
 /* On the host the decode runs synchronously, but a READY token can live
-   across turns. A sibling context must not collect or retire that token. */
-static ImageDecodeWorker host_workers[TILEFINCH_HOST_CONTEXTS];
-#define image_decode_worker (host_workers[tilefinch_host_scope->slot])
+   across turns. Each host scope owns its worker lazily so sibling contexts
+   never collect or retire one another's tokens or share a fixed slot table. */
+static ImageDecodeWorker *image_decode_worker_current(bool create)
+{
+    ImageDecodeWorker *worker = tilefinch_host_scope->image_decode_worker;
+    if (worker == NULL && create) {
+        worker = calloc(1, sizeof(*worker));
+        tilefinch_host_scope->image_decode_worker = worker;
+    }
+    return worker;
+}
+
+void image_decode_host_scope_release(TilefinchHostScope *scope)
+{
+    if (scope == NULL) return;
+    free(scope->image_decode_worker);
+    scope->image_decode_worker = NULL;
+    atomic_store_explicit(
+        &scope->image_decode_pending, false, memory_order_release);
+    scope->image_decode_peak_bytes = 0;
+}
 #endif
 
 static void image_decode_worker_execute(ImageDecodeWorker *worker)
@@ -786,47 +812,13 @@ static void image_decode_worker_execute(ImageDecodeWorker *worker)
 }
 
 #if defined(__PSP__)
-static int image_decode_worker_main(SceSize argument_size, void *arguments)
-{
-    psp_fpu_mask_exceptions();
-    ImageDecodeWorker *worker = NULL;
-    if (arguments != NULL && argument_size == sizeof(worker))
-        memcpy(&worker, arguments, sizeof(worker));
-    if (worker == NULL) return -1;
-    while (!atomic_load_explicit(
-               &worker->stop_requested, memory_order_acquire)) {
-        uint32_t bits = 0;
-        int waited = sceKernelWaitEventFlag(
-            worker->event, IMAGE_DECODE_WORKER_WAKE,
-            PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, NULL);
-        if (waited < 0) {
-            atomic_store_explicit(
-                &worker->failed, true, memory_order_release);
-            if (atomic_load_explicit(
-                    &worker->state, memory_order_acquire)
-                == IMAGE_DECODE_WORKER_QUEUED) {
-                worker->result_status = IMAGE_DECODE_TRANSIENT_FAILURE;
-                atomic_store_explicit(
-                    &worker->state, IMAGE_DECODE_WORKER_READY,
-                    memory_order_release);
-            }
-            break;
-        }
-        if (atomic_load_explicit(
-                &worker->stop_requested, memory_order_acquire)) break;
-        if (atomic_load_explicit(
-                &worker->state, memory_order_acquire)
-            == IMAGE_DECODE_WORKER_QUEUED) {
-            image_decode_worker_execute(worker);
-        }
-    }
-    return 0;
-}
+#include "image_decode_psp.inc"
 #endif
 
 static bool image_decode_worker_start(Budget *budget)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
+    ImageDecodeWorker *worker = image_decode_worker_current(true);
+    if (worker == NULL) return false;
     /* The PSP frontend owns one BrowserEngine and one Budget at a time. Keep
        that physical ownership explicit: a second host engine must use the
        synchronous fallback rather than sharing a worker whose stack and job
@@ -838,30 +830,7 @@ static bool image_decode_worker_start(Budget *budget)
     atomic_init(&worker->failed, false);
     worker->budget = budget;
 #if defined(__PSP__)
-    worker->event = -1;
-    worker->thread = -1;
-    if (!budget_reservation_acquire(
-            &worker->stack_reservation, budget,
-            BUDGET_CATEGORY_RESOURCE,
-            IMAGE_DECODE_WORKER_STACK_BYTES)) return false;
-    worker->event = sceKernelCreateEventFlag(
-        "tilefinch_jpeg", PSP_EVENT_WAITSINGLE, 0, NULL);
-    worker->thread = worker->event < 0 ? -1 : sceKernelCreateThread(
-        "tilefinch_jpeg", image_decode_worker_main,
-        TILEFINCH_PSP_THREAD_PRIORITY_IMAGE_DECODE,
-        IMAGE_DECODE_WORKER_STACK_BYTES, PSP_THREAD_ATTR_USER, NULL);
-    ImageDecodeWorker *pointer = worker;
-    if (worker->event < 0 || worker->thread < 0
-        || sceKernelStartThread(
-               worker->thread, sizeof(pointer), &pointer) < 0) {
-        if (worker->thread >= 0)
-            (void) sceKernelDeleteThread(worker->thread);
-        if (worker->event >= 0)
-            (void) sceKernelDeleteEventFlag(worker->event);
-        budget_reservation_release(&worker->stack_reservation);
-        memset(worker, 0, sizeof(*worker));
-        return false;
-    }
+    if (!image_decode_psp_worker_start(worker, budget)) return false;
 #endif
     worker->initialized = true;
     return true;
@@ -1052,9 +1021,9 @@ ImageDecodeSubmitResult image_decode_worker_submit(
         || resource->width <= 0 || resource->height <= 0
         || resource->source_width <= 0 || resource->source_height <= 0)
         return IMAGE_DECODE_SUBMIT_REJECTED;
-    ImageDecodeWorker *worker = &image_decode_worker;
     if (!image_decode_worker_start(budget))
         return IMAGE_DECODE_SUBMIT_REJECTED;
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
     if (atomic_load_explicit(&worker->failed, memory_order_acquire))
         return IMAGE_DECODE_SUBMIT_REJECTED;
     unsigned state = atomic_load_explicit(
@@ -1113,7 +1082,7 @@ ImageDecodeSubmitResult image_decode_worker_submit(
         return IMAGE_DECODE_SUBMIT_REJECTED;
     }
     unsigned char *storage =
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->refuse_image_decode_arena ? NULL :
 #endif
         budget_malloc(budget, arena_bytes);
@@ -1151,8 +1120,7 @@ ImageDecodeSubmitResult image_decode_worker_submit(
         &worker->state, IMAGE_DECODE_WORKER_QUEUED,
         memory_order_release);
 #if defined(__PSP__)
-    if (sceKernelSetEventFlag(
-            worker->event, IMAGE_DECODE_WORKER_WAKE) < 0) {
+    if (!image_decode_psp_worker_wake(worker)) {
         atomic_store_explicit(
             &worker->failed, true, memory_order_release);
         image_decode_worker_release_job(worker);
@@ -1167,8 +1135,8 @@ ImageDecodeSubmitResult image_decode_worker_submit(
 bool image_decode_worker_collect(
     uint32_t token, ImageDecodeWorkerResult *result)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
-    if (!worker->initialized || result == NULL
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
+    if (worker == NULL || !worker->initialized || result == NULL
         || atomic_load_explicit(&worker->state, memory_order_acquire)
                != IMAGE_DECODE_WORKER_READY
         || worker->generation != token) return false;
@@ -1193,8 +1161,8 @@ bool image_decode_worker_collect(
 
 void image_decode_worker_abandon(uint32_t token)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
-    if (!worker->initialized || token == 0
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
+    if (worker == NULL || !worker->initialized || token == 0
         || worker->generation != token) return;
     worker->abandoned_generation = token;
     if (atomic_load_explicit(&worker->state, memory_order_acquire)
@@ -1206,8 +1174,8 @@ void image_decode_worker_abandon(uint32_t token)
 
 bool images_decode_worker_reap_cancelled(Budget *budget)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
-    if (!worker->initialized) return true;
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
+    if (worker == NULL || !worker->initialized) return true;
     if (worker->budget != budget) return false;
     if (worker->abandoned_generation == 0) return true;
     if (atomic_load_explicit(&worker->state, memory_order_acquire)
@@ -1220,9 +1188,9 @@ bool images_decode_worker_reap_cancelled(Budget *budget)
 
 bool images_decode_worker_wait_cancelled(Budget *budget)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
     if (!image_decode_busy()) return true;
-    if (!worker->initialized || worker->budget != budget
+    if (worker == NULL || !worker->initialized || worker->budget != budget
         || worker->abandoned_generation == 0) return false;
     uint64_t started = tilefinch_platform_monotonic_time_us();
     for (size_t i = 0; i < 2000u; i++) {
@@ -1233,9 +1201,7 @@ bool images_decode_worker_wait_cancelled(Budget *budget)
             || !tilefinch_platform_cooperate("image-decoder-release", i))
             return false;
 #if defined(__PSP__)
-        /* The browser outranks the worker. Polling without yielding would
-           prevent the cancelled decoder from finishing on hardware. */
-        (void) sceKernelDelayThread(1000u);
+        image_decode_psp_worker_yield();
 #endif
     }
     return false;
@@ -1243,17 +1209,12 @@ bool images_decode_worker_wait_cancelled(Budget *budget)
 
 bool images_decode_worker_shutdown(Budget *budget)
 {
-    ImageDecodeWorker *worker = &image_decode_worker;
-    if (!worker->initialized) return true;
+    ImageDecodeWorker *worker = image_decode_worker_current(false);
+    if (worker == NULL || !worker->initialized) return true;
     if (worker->budget != budget) return false;
 #if defined(__PSP__)
-    atomic_store_explicit(
-        &worker->stop_requested, true, memory_order_release);
-    (void) sceKernelSetEventFlag(worker->event, IMAGE_DECODE_WORKER_WAKE);
-    if (psp_thread_wait_end_bounded(worker->thread, 2000000u) < 0)
+    if (!image_decode_psp_worker_stop(worker))
         return false;
-    (void) sceKernelDeleteThread(worker->thread);
-    (void) sceKernelDeleteEventFlag(worker->event);
 #endif
     unsigned state = atomic_load_explicit(
         &worker->state, memory_order_acquire);
@@ -1263,6 +1224,10 @@ bool images_decode_worker_shutdown(Budget *budget)
     budget_reservation_release(&worker->stack_reservation);
 #endif
     memset(worker, 0, sizeof(*worker));
+#ifdef TILEFINCH_HOST_VIEWS
+    free(worker);
+    tilefinch_host_scope->image_decode_worker = NULL;
+#endif
     atomic_store_explicit(&decode_gate, false, memory_order_release);
     return true;
 }

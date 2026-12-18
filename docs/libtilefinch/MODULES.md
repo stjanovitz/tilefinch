@@ -169,11 +169,11 @@ To test the relocated SDK alongside the device view and frontend parity
 journeys, build the full host suite instead:
 
 ```sh
-cmake --preset release -DTILEFINCH_BUILD_LIBRARY=ON
+cmake --preset release -DTILEFINCH_BUILD_EMBED_API=ON
 cmake --build build-preset-release --parallel 8
 ctest --test-dir build-preset-release -L embedder --output-on-failure
 ```
 
 The installed-package tests check the [example](../../examples/embed-sdk/README.md),
-local fonts, host callbacks, link requests, views sharing a budget and two
-independent contexts.
+local fonts, host callbacks, link requests, views sharing a budget and
+multiple independent contexts (including concurrent WebAssembly).

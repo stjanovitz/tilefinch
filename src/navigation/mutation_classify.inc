@@ -125,14 +125,6 @@ static void navigation_retire_subtree(void *opaque,
     layout_reuse_proof_retiring(session->page.layout_reuse, false);
 }
 
-static bool navigation_node_retirement_disabled(void)
-{
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_NODE_RETIREMENT") != NULL) return true;
-#endif
-    return false;
-}
-
 /* A runtime reports every subtree it frees from before its first script can
    run, cache or no cache: whatever is retained later or adopted from the
    preview must not hold a node freed earlier, and a free is seen by nothing
@@ -140,8 +132,7 @@ static bool navigation_node_retirement_disabled(void)
    also marks a cache created since (navigation_prepare_layout_reuse). */
 static void navigation_bind_node_retirement(NavigationSession *session)
 {
-    if (session == NULL || session->page.runtime == NULL
-        || navigation_node_retirement_disabled()) return;
+    if (session == NULL || session->page.runtime == NULL) return;
     script_runtime_set_node_retirement_callback(
         session->page.runtime, navigation_retire_subtree, session);
     layout_reuse_cache_enable_node_retirement(session->page.layout_reuse);
@@ -161,7 +152,6 @@ static void navigation_stream_retire_subtree(void *opaque,
 static void navigation_stream_bind_node_retirement(
     NavigationDocumentStream *stream)
 {
-    if (navigation_node_retirement_disabled()) return;
     script_runtime_set_node_retirement_callback(
         stream->runtime, navigation_stream_retire_subtree, stream);
 }
@@ -441,9 +431,6 @@ static bool navigation_mutations_are_paint_only_focus(
                                "data-tilefinch-focus", NULL) != NULL)
             != (document_attribute(mutations->records[1].node,
                                    "data-tilefinch-focus", NULL) != NULL);
-#ifndef TILEFINCH_NO_TRACE
-    paired = paired && getenv("TILEFINCH_DISABLE_PAIRED_FOCUS") == NULL;
-#endif
     NavigationFocusPrefix prefix;
     prefix.ready = false;
     prefix.node = paired && mutations->records[0].node->parent

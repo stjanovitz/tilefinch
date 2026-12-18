@@ -1,5 +1,5 @@
 /* Destination geometry shared by both video presenters. See
-   include/tilefinch/psp_media_present.h for what it is for. */
+   internal/include/tilefinch/psp_media_present.h for what it is for. */
 
 #include "tilefinch/psp_media_present.h"
 

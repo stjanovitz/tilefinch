@@ -1,6 +1,8 @@
 #include "tilefinch/feed_view.h"
 #include "tilefinch/session.h"
+#ifndef TILEFINCH_LIBRARY
 #include "tilefinch/ui_language.h"
+#endif
 #include "tilefinch/utf8_encode.h"
 
 #include <ctype.h>
@@ -512,7 +514,12 @@ static bool convert(Writer *w, const char *url, const char *p, const char *end)
                 w->limit = HTML_LIMIT;
                 w->next += w->count;
                 return put(w, "<article style='text-align:center'><a href='#more' data-feed-more>")
-                    && escape(w, tilefinch_ui_text("Load more")) && put(w, "</a></article>");
+#ifdef TILEFINCH_LIBRARY
+                    && escape(w, "Load more")
+#else
+                    && escape(w, tilefinch_ui_text("Load more"))
+#endif
+                    && put(w, "</a></article>");
             }
             item = 0;
         }

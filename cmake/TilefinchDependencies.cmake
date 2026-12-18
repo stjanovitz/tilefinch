@@ -75,8 +75,6 @@ endif()
 option(PSP_BROWSER_BUILD_TESTS "Build the Tilefinch test suite" ON)
 option(PSP_BROWSER_BUILD_HOSTILE_PARSER_HARNESS
        "Build the deterministic sanitizer-oriented parser harness" OFF)
-option(PSP_BROWSER_BUILD_JSC_SPIKE
-       "Build the macOS-only JavaScriptCore diagnostic runner" OFF)
 option(PSP_BROWSER_BUILD_HOST_MEDIA_LAB
        "Build the FFmpeg-backed host-only video playback lab" OFF)
 option(PSP_BROWSER_ENABLE_HOST_MEDIA_AUDIO
@@ -188,22 +186,12 @@ include(cmake/PspOwnedTransport.cmake)
 set(PSP_BROWSER_PSP_CA_BUNDLE
     "${CMAKE_CURRENT_SOURCE_DIR}/certs/roots.pem" CACHE FILEPATH
     "PEM trust bundle staged beside a real-network PSP browser EBOOT")
-option(PSP_BROWSER_JS_EXECUTION_PROFILE
-       "Collect bounded QuickJS opcode, function, and PC hot spots" OFF)
 option(PSP_BROWSER_JS_PROPERTY_FAULT_TRACE
        "Trace bounded null/undefined QuickJS property reads (lab diagnostics only)" OFF)
 option(PSP_BROWSER_JS_CALL_COUNTS
        "Count calls per QuickJS function for the JS profiler's calls table (dev builds)" OFF)
 option(PSP_BROWSER_JS_OP_COUNTS
        "Count QuickJS calls, dispatched opcodes, and float64 values for the tilefinch-work record (count builds: never time them)" OFF)
-option(PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
-       "Inline trivial Bellard QuickJS getters that return one captured value" ON)
-option(PSP_BROWSER_QUICKJS_FUNCTION_RECYCLE
-       "Recycle bounded Bellard QuickJS function-object storage" ON)
-option(PSP_BROWSER_QUICKJS_PORTABLE_REGION
-       "Enable the bounded architecture-neutral QuickJS region tier" ON)
-option(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY
-       "Pack dense arrays of one-character Latin-1 strings" ON)
 set(PSP_BROWSER_VENDOR_DIR "" CACHE PATH "Optional offline directory of dependency sources (lexbor/, stb/, ...)")
 set(PSP_BROWSER_WAMR_SOURCE_DIR "" CACHE PATH
     "Optional prepared WAMR 2.4.5 source tree for bounded WebAssembly")
@@ -264,10 +252,6 @@ set(PSP_BROWSER_NANOSVG_COLOR_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-css-paint-color.patch")
 set(PSP_BROWSER_POCKETSPHINX_SOURCE_DIR "" CACHE PATH
     "Optional prepared PocketSphinx 5.1.1 source tree for PSP voice input")
-option(PSP_BROWSER_PACKED_VOICE_LEXICON
-    "Pack immutable PSP voice dictionary storage into bounded arenas" ON)
-option(PSP_BROWSER_COMPACT_FIXED_VOICE
-    "Use exact streamed/precompiled structures for fixed PSP voice models" ON)
 set(TILEFINCH_VOICE_SENDUMP_ROWS 384)
 set(TILEFINCH_VOICE_SENDUMP_ROW_BYTES 5126)
 set(PSP_BROWSER_APPLY_PATCH_SCRIPT
@@ -427,9 +411,9 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "6733dbd1c866ec938bb2d53e0864941ae02da0b9ae66623cbdfb2d64007828c7")
+        "a7f480087d8d1a2cb95caf9594b9ccbf5022627c036e3f269abc8392090fed1f")
 set(tilefinch_quickjs_vendor_h_sha256
-        "62f993546406c13923c5327e6d6f8e56c9886dd39121254013641344af8eb254")
+        "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.h" tilefinch_quickjs_h_sha256)
 if(NOT tilefinch_quickjs_c_sha256 STREQUAL tilefinch_quickjs_vendor_c_sha256
@@ -478,218 +462,8 @@ if(NOT tilefinch_quickjs_bytecode_sources_sha256 STREQUAL
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${tilefinch_quickjs_vendor_dir}/quickjs.c"
-    "${tilefinch_quickjs_vendor_dir}/quickjs.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-host-get-code-for-eval.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-near-limit-array-growth.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-array-length-shrink.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-byte-array.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-array-repack.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-native-string-gc.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-property-fault-trace.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-external-source.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-line-tables.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-interface-snapshot.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-class-field-position.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-backtrace-pending-exception.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-weak-reference-cap.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-map-computed-insert.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-author-code-running.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-size-regions.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-atomics-no-block.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-bootstrap-unused-locals.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-engine-bounds-compact.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-weak-map-ephemerons.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-map-set.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-weak-map-set.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-collection-reclaim.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-closure-creation.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-eager-iife.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-deferred-module-write.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-preparse-fast-skip.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-preparse-coverage.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-skip-parens-fast.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-preparse-lex-fast.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-function-def.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/bellard-quickjs-04be246-compact-function-bytecode.patch")
+    "${tilefinch_quickjs_vendor_dir}/quickjs.h")
 set(quickjs_SOURCE_DIR "${tilefinch_quickjs_vendor_dir}")
-# Lab variants (a capture-getter control, compact character/byte-array
-# control, the property-fault trace) are the only remaining patch users.
-# They never touch the vendored tree: the two engine files are copied
-# into the binary directory, the default stack above the shared bounded
-# baseline is reversed and re-applied with the variant's choices, and the
-# result must match a pinned fingerprint computed for that combination.
-if(NOT PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH
-   OR NOT PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY
-   OR PSP_BROWSER_JS_PROPERTY_FAULT_TRACE)
-    set(tilefinch_quickjs_variant_dir "${CMAKE_CURRENT_BINARY_DIR}/quickjs-variant")
-    set(tilefinch_quickjs_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches")
-    set(tilefinch_quickjs_variant_key
-        "${PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH}-${PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY}-${PSP_BROWSER_JS_PROPERTY_FAULT_TRACE}")
-    # capture-getter, compact-char-array, property-fault-trace -> quickjs.c
-    set(tilefinch_quickjs_variant_ON-OFF-OFF
-        "bd5b0def80fb81b67688e89854cc14d8d161aca895ef429390642c4a3da51ad3")
-    set(tilefinch_quickjs_variant_ON-ON-ON
-        "b6209a2d4ff4eede555eab39398512f9ce4370e920896947292e13fd8c8dbc26")
-    set(tilefinch_quickjs_variant_ON-OFF-ON
-        "f001ea27d5e27915f445446d7cca70a87082f3e6f8609bf394999db09ff7b26e")
-    set(tilefinch_quickjs_variant_OFF-ON-OFF
-        "a5504f4de464977aff206b982d7a6584a22784044dc6cbb224839cdeddec511f")
-    set(tilefinch_quickjs_variant_OFF-ON-ON
-        "4eb458ddc6db2b6c7f959c50bf1491e4a0df82f074e4fd340bcf25daf4e48e97")
-    set(tilefinch_quickjs_variant_OFF-OFF-OFF
-        "bb6373f56595120f58d637868a6e526f6cc3e695247932791a3ddbd328b6bee9")
-    set(tilefinch_quickjs_variant_OFF-OFF-ON
-        "7dfec4d3a2332e6150f6d3c7e4473c846b23d4a1695992d82dc4cfc11fc047db")
-    if(NOT DEFINED tilefinch_quickjs_variant_${tilefinch_quickjs_variant_key})
-        message(FATAL_ERROR
-            "No pinned QuickJS variant for capture-getter/compact/property-fault "
-            "= ${tilefinch_quickjs_variant_key}")
-    endif()
-    set(tilefinch_quickjs_variant_expected
-        "${tilefinch_quickjs_variant_${tilefinch_quickjs_variant_key}}")
-    set(tilefinch_quickjs_variant_ready OFF)
-    if(EXISTS "${tilefinch_quickjs_variant_dir}/quickjs.c"
-       AND EXISTS "${tilefinch_quickjs_variant_dir}/quickjs.h")
-        file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.c"
-             tilefinch_quickjs_variant_present)
-        file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.h"
-             tilefinch_quickjs_variant_header)
-        if(tilefinch_quickjs_variant_present STREQUAL tilefinch_quickjs_variant_expected
-           AND tilefinch_quickjs_variant_header STREQUAL tilefinch_quickjs_vendor_h_sha256)
-            set(tilefinch_quickjs_variant_ready ON)
-        endif()
-    endif()
-    if(NOT tilefinch_quickjs_variant_ready)
-        file(REMOVE_RECURSE "${tilefinch_quickjs_variant_dir}")
-        file(MAKE_DIRECTORY "${tilefinch_quickjs_variant_dir}")
-        foreach(source quickjs.c quickjs.h)
-            file(COPY_FILE "${tilefinch_quickjs_vendor_dir}/${source}"
-                 "${tilefinch_quickjs_variant_dir}/${source}")
-        endforeach()
-        # Reverse the default stack above the shared bounded baseline.
-        foreach(layer
-                compact-function-bytecode
-                compact-function-def
-                preparse-lex-fast
-                skip-parens-fast
-                preparse-coverage
-                preparse-fast-skip
-                deferred-module-write
-                eager-iife
-                closure-creation
-                compact-collection-reclaim
-                compact-weak-map-set
-                compact-map-set
-                weak-map-ephemerons
-                engine-bounds-compact engine-bounds bootstrap-unused-locals
-                atomics-no-block
-                size-regions
-                author-code-running
-                map-computed-insert
-                weak-reference-cap
-                backtrace-pending-exception
-                class-field-position
-                interface-snapshot
-                compact-line-tables
-                allocation-safety
-                external-source
-                json-direct
-                heap-detail
-                float-array-indexed-store
-                native-string-gc
-                compact-array-repack
-                compact-byte-array
-                array-length-shrink
-                near-limit-array-growth
-                host-get-code-for-eval
-                repeat-rope-eval-scan
-                compact-char-array-cow compact-char-array
-                single-char-string-buffer repeat-rope-eval latin1-string
-                scope-oom retired-async-state realm-retirement
-                dynamic-code-policy capture-getter-fastpath)
-            execute_process(COMMAND "${PATCH_EXECUTABLE}" --force --silent -R -p1
-                -i "${tilefinch_quickjs_patches}/bellard-quickjs-04be246-${layer}.patch"
-                WORKING_DIRECTORY "${tilefinch_quickjs_variant_dir}"
-                COMMAND_ERROR_IS_FATAL ANY)
-        endforeach()
-        file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.c"
-             tilefinch_quickjs_variant_baseline)
-        if(NOT tilefinch_quickjs_variant_baseline STREQUAL
-               "4a6afa679efb18eac8f848e4ce28c0697b373a3b94f357b22e1db1110da24890")
-            message(FATAL_ERROR
-                "Reversing the QuickJS default stack reached "
-                "${tilefinch_quickjs_variant_baseline}, not the pinned "
-                "bounded baseline")
-        endif()
-        set(tilefinch_quickjs_forward)
-        if(PSP_BROWSER_JS_PROPERTY_FAULT_TRACE)
-            list(APPEND tilefinch_quickjs_forward property-fault-trace)
-        endif()
-        if(PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH)
-            list(APPEND tilefinch_quickjs_forward capture-getter-fastpath)
-        endif()
-        list(APPEND tilefinch_quickjs_forward
-            dynamic-code-policy realm-retirement retired-async-state scope-oom
-            latin1-string repeat-rope-eval single-char-string-buffer)
-        if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
-            list(APPEND tilefinch_quickjs_forward
-                compact-char-array compact-char-array-cow)
-        endif()
-        list(APPEND tilefinch_quickjs_forward repeat-rope-eval-scan
-            host-get-code-for-eval near-limit-array-growth
-            array-length-shrink)
-        if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
-            list(APPEND tilefinch_quickjs_forward
-                compact-byte-array compact-array-repack)
-        endif()
-        list(APPEND tilefinch_quickjs_forward native-string-gc
-            float-array-indexed-store heap-detail json-direct external-source)
-        if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
-            list(APPEND tilefinch_quickjs_forward allocation-safety)
-        else()
-            list(APPEND tilefinch_quickjs_forward allocation-safety-ordinary)
-        endif()
-        list(APPEND tilefinch_quickjs_forward compact-line-tables
-            interface-snapshot class-field-position
-            backtrace-pending-exception weak-reference-cap map-computed-insert
-            author-code-running size-regions atomics-no-block
-            bootstrap-unused-locals engine-bounds)
-        if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
-            list(APPEND tilefinch_quickjs_forward engine-bounds-compact)
-        endif()
-        list(APPEND tilefinch_quickjs_forward weak-map-ephemerons compact-map-set
-            compact-weak-map-set compact-collection-reclaim closure-creation
-            eager-iife deferred-module-write preparse-fast-skip
-            preparse-coverage skip-parens-fast preparse-lex-fast
-            compact-function-def compact-function-bytecode)
-        foreach(layer IN LISTS tilefinch_quickjs_forward)
-            execute_process(COMMAND "${PATCH_EXECUTABLE}" --force --forward --silent -p1
-                -i "${tilefinch_quickjs_patches}/bellard-quickjs-04be246-${layer}.patch"
-                WORKING_DIRECTORY "${tilefinch_quickjs_variant_dir}"
-                COMMAND_ERROR_IS_FATAL ANY)
-        endforeach()
-        file(SHA256 "${tilefinch_quickjs_variant_dir}/quickjs.c"
-             tilefinch_quickjs_variant_result)
-        if(NOT tilefinch_quickjs_variant_result STREQUAL tilefinch_quickjs_variant_expected)
-            message(FATAL_ERROR
-                "QuickJS variant ${tilefinch_quickjs_variant_key} produced "
-                "${tilefinch_quickjs_variant_result}, not the pinned "
-                "${tilefinch_quickjs_variant_expected}")
-        endif()
-    endif()
-    foreach(source quickjs-atom.h quickjs-opcode.h cutils.c cutils.h dtoa.c dtoa.h
-            libregexp.c libregexp.h libregexp-opcode.h libunicode.c libunicode.h
-            libunicode-table.h list.h)
-        # Compilers see the binary-directory copy, so a vendor edit must
-        # first trigger configure to refresh it before dependency checks.
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${tilefinch_quickjs_vendor_dir}/${source}")
-        file(COPY_FILE "${tilefinch_quickjs_vendor_dir}/${source}"
-             "${tilefinch_quickjs_variant_dir}/${source}" ONLY_IF_DIFFERENT)
-    endforeach()
-    set(quickjs_SOURCE_DIR "${tilefinch_quickjs_variant_dir}")
-endif()
 set(TILEFINCH_QUICKJS_COMPILE_SOURCE_DIR "${quickjs_SOURCE_DIR}"
     CACHE INTERNAL "Actual Bellard engine source selected for this build" FORCE)
 # Persistent bytecode is valid only for the engine that wrote it: key it
@@ -715,7 +489,8 @@ target_compile_definitions(qjs PUBLIC
     TILEFINCH_QUICKJS_DYNAMIC_CODE_POLICY=1)
 option(PSP_BROWSER_EXECUTION_CENSUS
     "Compile validation-only interpreter census hooks (disable for a clean timing control)" ON)
-if(NOT PSP OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
+if((NOT PSP AND NOT TILEFINCH_LIBRARY_ONLY)
+   OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
     # Heap composition walk (JS_ComputeMemoryDetail): the host lab's
     # TILEFINCH_TRACE_JS_HEAP_DETAIL census, and a PSP validation build's
     # report-time census (boot.cfg validation_js_heap_detail=1). The
@@ -724,14 +499,15 @@ if(NOT PSP OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
     # part of the profile fingerprint, which must match shipping.
     target_compile_definitions(qjs PUBLIC CONFIG_TILEFINCH_HEAP_DETAIL=1)
 endif()
-if(NOT PSP OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
+if((NOT PSP AND NOT TILEFINCH_LIBRARY_ONLY)
+   OR (TILEFINCH_PSP_VALIDATION_LOG AND PSP_BROWSER_EXECUTION_CENSUS))
     target_compile_definitions(qjs PUBLIC CONFIG_TILEFINCH_EXECUTION_CENSUS=1)
     option(PSP_BROWSER_JS_REFCOUNT_CENSUS "Count-only value retain/release diagnostic; timings are not comparable" OFF)
     if(PSP_BROWSER_JS_REFCOUNT_CENSUS)
         target_compile_definitions(qjs PUBLIC CONFIG_TILEFINCH_REFCOUNT_CENSUS=1)
     endif()
 endif()
-if(NOT PSP)
+if(NOT PSP AND NOT TILEFINCH_LIBRARY_ONLY)
     # Deterministic host proof that repeated-string eval skips shared rope
     # nodes while preserving its logical interrupt accounting; the
     # collector's weak-record visit count, which bounds ephemeron work;
@@ -784,9 +560,6 @@ if(PSP)
         "-Dtm_gmtoff=tm_isdst * 0"
         -Wno-error=incompatible-pointer-types)
 endif()
-if(PSP_BROWSER_JS_EXECUTION_PROFILE)
-    target_compile_definitions(qjs PUBLIC CONFIG_EXECUTION_PROFILE=1)
-endif()
 if(PSP_BROWSER_JS_PROPERTY_FAULT_TRACE)
     target_compile_definitions(qjs PUBLIC CONFIG_PROPERTY_FAULT_TRACE=1)
 endif()
@@ -795,18 +568,6 @@ if(PSP_BROWSER_JS_CALL_COUNTS)
 endif()
 if(PSP_BROWSER_JS_OP_COUNTS)
     target_compile_definitions(qjs PRIVATE CONFIG_TILEFINCH_OP_COUNTS=1)
-endif()
-if(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY)
-    target_compile_definitions(qjs PRIVATE
-        CONFIG_TILEFINCH_COMPACT_CHAR_ARRAY=1)
-endif()
-if(NOT PSP_BROWSER_QUICKJS_FUNCTION_RECYCLE)
-    target_compile_definitions(qjs PRIVATE
-        CONFIG_DISABLE_FUNCTION_STORAGE_RECYCLE=1)
-endif()
-if(NOT PSP_BROWSER_QUICKJS_PORTABLE_REGION)
-    target_compile_definitions(qjs PRIVATE
-        CONFIG_DISABLE_PORTABLE_REGION=1)
 endif()
 # Profile-guided optimisation of the engine objects on the PSP
 # (.private-investigations/PERFORMANCE_LEDGER.md, "Profile-guided engine
@@ -1056,6 +817,17 @@ if((NOT PSP AND PSP_BROWSER_ENABLE_HOST_WEBASSEMBLY) OR PSP)
     if(NOT wamr_browser_patch_result EQUAL 0)
         message(FATAL_ERROR
             "Could not apply the WAMR browser-instantiation contract")
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            -DPATCH_SOURCE_DIR=${TILEFINCH_WAMR_SOURCE_DIR}
+            -DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/patches/wamr-2.4.5-preserve-memory-pages.patch
+            -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
+            -P ${PSP_BROWSER_APPLY_PATCH_SCRIPT}
+        RESULT_VARIABLE wamr_pages_patch_result)
+    if(NOT wamr_pages_patch_result EQUAL 0)
+        message(FATAL_ERROR
+            "Could not apply the WAMR memory-page geometry contract")
     endif()
     if(PSP)
         execute_process(

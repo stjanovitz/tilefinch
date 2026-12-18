@@ -1,4 +1,4 @@
-/* JavaScript engine micro-benchmark. See include/tilefinch/js_bench.h.
+/* JavaScript engine micro-benchmark. See internal/include/tilefinch/js_bench.h.
 
    Every kernel is a JavaScript function of one argument (the iteration
    count) compiled once and called `repeat` times; the best wall time on the

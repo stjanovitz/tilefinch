@@ -9,7 +9,9 @@
 #include "tilefinch/script_split.h"
 #include "tilefinch/content_blocker.h"
 #include "tilefinch/media_discovery.h"
+#ifndef TILEFINCH_LIBRARY
 #include "tilefinch/multiplayer.h"
+#endif
 #include "tilefinch/platform.h"
 #include "fnv1a.h"
 #include "tilefinch/url.h"
@@ -2769,6 +2771,7 @@ bool js_rt_websockets_deliver(ScriptRuntime *runtime,
     return true;
 }
 
+#ifndef TILEFINCH_LIBRARY
 static bool multiplayer_document_allowed(const DomBridge *bridge)
 {
     static const char prefix[] = "https://tilefinch.local/offline/app?";
@@ -3024,6 +3027,7 @@ bool js_rt_multiplayer_deliver(ScriptRuntime *runtime,
     if (author_tasks != NULL) (*author_tasks)++;
     return true;
 }
+#endif
 
 /* The realm's preflight decision count, after deciding completed
    preflights: the JavaScript FIFO resubmits parked requests when it moves.
@@ -4575,7 +4579,7 @@ bool js_rt_dynamic_take_completion(ScriptRuntime *runtime,
     if (!fetch_scheduler_request_complete(bridge->fetch_scheduler,
                                           task->request_id)) return true;
     FetchResult *fetched = NULL;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_dynamic_script_takes != 0)
         tilefinch_test_faults()->refuse_dynamic_script_takes--;
     else
@@ -5370,6 +5374,7 @@ static const JsRtNative fetch_cors_natives[] = {
       js_websocket_send, 3, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchWebSocketClose",
       js_websocket_close, 3, JS_RT_NATIVE_TEST_OVERRIDABLE },
+#ifndef TILEFINCH_LIBRARY
     { "__tilefinchMultiplayerStart",
       js_multiplayer_start, 4, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchMultiplayerSend",
@@ -5380,6 +5385,7 @@ static const JsRtNative fetch_cors_natives[] = {
       js_multiplayer_add_remote_code, 2, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchMultiplayerClose",
       js_multiplayer_close, 3, JS_RT_NATIVE_TEST_OVERRIDABLE },
+#endif
 };
 
 bool js_fetch_cors_install(JSContext *context, JSValue global)

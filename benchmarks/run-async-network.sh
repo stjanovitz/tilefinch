@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-build_dir=${1:-build-bellard-current}
+build_dir=${1:-build-preset-release}
 output_dir=${2:-async-network-results}
 limit_mb=${3:-24}
 interactive="$build_dir/psp-browser-interactive-lab"

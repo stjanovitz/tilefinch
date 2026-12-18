@@ -172,11 +172,12 @@ static bool text_measure_key(
     bool synthetic_bold, bool metric_bold, int scale, int letter_spacing,
     TextTransformMode transform, bool kerning, bool shaped)
 {
+    _Static_assert(sizeof(FontFamily) == sizeof(uint8_t),
+                   "FontFamily must fit in uint8_t");
     if (face == NULL || face->serial == 0 || text == NULL
         || length == 0 || length > LAYOUT_TEXT_MEASURE_BYTES
         || letter_spacing < INT16_MIN || letter_spacing > INT16_MAX
-        || scale < INT16_MIN || scale > INT16_MAX
-        || (unsigned) metric_family > UINT8_MAX) return false;
+        || scale < INT16_MIN || scale > INT16_MAX) return false;
     /* A yielded table cannot return this page. Count the miss as
        before, but skip two hashes and the exactness/admission checks. */
     if (cache->text_measure_yielded) {

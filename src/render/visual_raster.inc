@@ -1235,7 +1235,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
         && command->opacity_scale == 256u && mask_gradient == NULL
         && target->filter_code == STYLE_FILTER_NONE && !target->forced_dark
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     row_spans = row_spans && !tilefinch_test_faults()->raster_span_reference;
 #endif
     for (int y = y0; y < y1; y++) {
@@ -1688,7 +1688,7 @@ static void rasterize_gradient_fill(TileCache *cache,
     bool radial = (ramp->angle & STYLE_GRADIENT_RADIAL) != 0;
     bool spans = !radial && setup->long_color_runs && alpha == 255u
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     spans = spans && !tilefinch_test_faults()->raster_span_reference;
 #endif
     for (int y = y0; y < y1; y++) {
@@ -1969,7 +1969,7 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
        distance per pixel. Each pixel gets the same blend a per-pixel
        distance evaluation would give it. */
     bool core = blur > 0;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     core = core && !tilefinch_test_faults()->shadow_reference_raster;
 #endif
     int core_x0 = 0, core_x1 = 0, core_y0 = 0, core_y1 = 0;
@@ -2021,7 +2021,7 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
             - (int16_t) (command->text_length >> 16));
     }
     bool skip_interior = outside_box;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     skip_interior = skip_interior
         && !tilefinch_test_faults()->shadow_reference_raster;
 #endif
@@ -2086,7 +2086,7 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
         int run_x0 = span_x1, run_x1 = span_x1;
         unsigned run_value = core_row ? alpha : row_value;
         bool runs = true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         runs = !tilefinch_test_faults()->raster_span_reference;
 #endif
         if (core && direct && !rounded && run_value != 0 && runs) {
@@ -2276,7 +2276,7 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
        whole width fully, so the coverage test can only answer 4 outside
        the inner box and 0 inside it. Corner bands keep the test. */
     bool straight_rows = has_radius && !dashed;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     straight_rows = straight_rows
         && !tilefinch_test_faults()->raster_span_reference;
 #endif
@@ -2679,7 +2679,7 @@ static void rasterize_command(TileCache *cache, RasterTarget *target,
         if (alpha == 0) return;
         BlendMemo memo;
         bool spans = true;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         spans = !tilefinch_test_faults()->raster_span_reference;
 #endif
         blend_memo_reset(&memo);

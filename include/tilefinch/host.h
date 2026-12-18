@@ -13,10 +13,10 @@ typedef enum {
 } TilefinchPageDialogKind;
 
 typedef enum {
-    /* Circle, or a frontend dismissal: alert returns, confirm is false,
+    /* Frontend dismissal or cancel: alert returns, confirm is false,
        prompt is null. */
     TILEFINCH_PAGE_DIALOG_OUTCOME_DISMISSED = 0,
-    /* X (alert, confirm) or the accepted text (prompt). */
+    /* Accepted (alert, confirm) or submitted text (prompt). */
     TILEFINCH_PAGE_DIALOG_OUTCOME_ACCEPTED,
     /* "Don't let this page show dialogs": dismissed, and every later call
        in this page load is refused. */

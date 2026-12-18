@@ -5,7 +5,7 @@
 
 static inline int csc_clamp(int v, int cap)
 {
-#if defined(__psp__) || defined(PSP)
+#if defined(__PSP__)
     int r;
     __asm__ ("max %0, %1, $0\n\tmin %0, %0, %2" : "=r" (r) : "r" (v), "r" (cap));
     return r;
@@ -49,7 +49,7 @@ void swdec_csc_rows_c(const SwdecCscPlanes *p, int row0, int row1)
         csc_pair_c(p, j, 0);
 }
 
-#if defined(__psp__) || defined(PSP)
+#if defined(__PSP__)
 /*
  * VFPU form of csc_565, sixteen pixels (two rows of eight, sharing four
  * chroma pairs) per step. Exactness follows the swdec kernel convention

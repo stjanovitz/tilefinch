@@ -6,15 +6,21 @@
 #include <string.h>
 #include <strings.h>
 
-/* One browsing session per process: live Google is tried first by default.
-   If Google refuses a search (HTTP 429, /sorry/, XHTML-MP, or load failure),
-   google_fallback_active switches searches to the DuckDuckGo compatibility
-   chooser until the user chooses "Try Google anyway" or restarts. */
+/* One browsing session per context (or per process on PSP): live Google is
+   tried first by default. If Google refuses a search (HTTP 429, /sorry/,
+   XHTML-MP, or load failure), google_fallback_active switches searches to the
+   DuckDuckGo compatibility chooser until the user chooses "Try Google anyway"
+   or restarts. */
+#ifndef TILEFINCH_HOST_VIEWS
 static struct {
     bool google_fallback_active;
     bool google_refusal_note;
     char google_fallback[TILEFINCH_URL_SERIALIZED_LIMIT];
 } site_identity_state;
+#else
+#include "host_scope.h"
+#define site_identity_state (tilefinch_host_scope->site_identity)
+#endif
 
 typedef enum {
     SITE_IDENTITY_OTHER,

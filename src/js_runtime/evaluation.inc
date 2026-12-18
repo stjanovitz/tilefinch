@@ -963,7 +963,8 @@ static void script_profile_print_table(JSContext *context, const char *label,
         snprintf(message, sizeof(message),
                "tilefinch-js-profile: label=%s %s rank=%d ms=%llu "
                "samples=%u at=%s:%s:%d:%d fn=%d:%d us=%llu", label, kind, rank,
-               (unsigned long long) (best->us / 1000u), best->samples,
+               (unsigned long long) (best->us / 1000u),
+               (unsigned) best->samples,
                base == NULL ? (file == NULL ? "<bootstrap>" : file) : base + 1,
                function == NULL || function[0] == '\0' ? "<anon>" : function,
                best->line, best->column, best->defline, best->defcol,
@@ -1050,7 +1051,7 @@ static void script_profile_print_calls(ScriptRuntime *runtime,
         snprintf(message, sizeof(message),
                  "tilefinch-js-profile: label=%s calls rank=%zu calls=%u "
                  "at=%s:%s fn=%d:%d", label == NULL ? "" : label, i,
-                 row->calls,
+                 (unsigned) row->calls,
                  base == NULL ? (file == NULL ? "<bootstrap>" : file) : base + 1,
                  function == NULL || function[0] == '\0' ? "<anon>" : function,
                  row->line, row->column);
@@ -1072,12 +1073,12 @@ void script_runtime_profile_report(ScriptRuntime *runtime, const char *label)
              "tilefinch-js-profile: label=%s samples=%u total-ms=%llu "
              "evicted-ms=%llu host-ms=%llu gc=%u gc-ms=%llu gc-max-ms=%llu "
              "total-us=%llu unframed-us=%llu long-gap-us=%llu long-gap-count=%u",
-             label == NULL ? "" : label, profile->samples,
+             label == NULL ? "" : label, (unsigned) profile->samples,
              (unsigned long long) (profile->total_us / 1000u),
              (unsigned long long)
                  ((profile->dropped_us + profile->evicted_us) / 1000u),
              (unsigned long long) (profile->host_us / 1000u),
-             profile->gc_count,
+             (unsigned) profile->gc_count,
              (unsigned long long) (profile->gc_us / 1000u),
              (unsigned long long) (profile->gc_max_us / 1000u),
              (unsigned long long) profile->total_us,
@@ -1162,7 +1163,7 @@ void script_runtime_profile_report(ScriptRuntime *runtime, const char *label)
                  "tilefinch-js-profile: label=%s native rank=%d ms=%llu "
                  "calls=%u at=%s", label == NULL ? "" : label, rank,
                  (unsigned long long) (profile->native_us[best] / 1000u),
-                 profile->native_calls[best],
+                 (unsigned) profile->native_calls[best],
                  script_profile_natives[best].name);
         script_profile_emit(message);
         profile->native_calls[best] = 0;
@@ -1179,9 +1180,9 @@ void script_runtime_profile_report(ScriptRuntime *runtime, const char *label)
              "site-ms other=%llu entry=%llu network=%llu timer=%llu",
              label == NULL ? "" : label,
              (unsigned long long) (profile->micro_us[1] / 1000u),
-             profile->micro_samples[1],
+             (unsigned) profile->micro_samples[1],
              (unsigned long long) (profile->micro_us[2] / 1000u),
-             profile->micro_samples[2],
+             (unsigned) profile->micro_samples[2],
              (unsigned long long) (profile->micro_site_us[0] / 1000u),
              (unsigned long long) (profile->micro_site_us[1] / 1000u),
              (unsigned long long) (profile->micro_site_us[2] / 1000u),
@@ -1205,8 +1206,8 @@ uint32_t script_runtime_work_counters(const ScriptRuntime *runtime,
         | (1u << SCRIPT_WORK_NATIVE_CALLS);
     memset(work, 0, SCRIPT_WORK_COUNT * sizeof(work[0]));
     if (runtime == NULL) return missing;
-    _Static_assert(SCRIPT_WORK_LAZY_BYTES == JS_WORK_LAZY_BYTES
-                   && SCRIPT_WORK_CALLS == JS_WORK_CALLS,
+    _Static_assert((int) SCRIPT_WORK_LAZY_BYTES == (int) JS_WORK_LAZY_BYTES
+                   && (int) SCRIPT_WORK_CALLS == (int) JS_WORK_CALLS,
                    "script work leads with the engine's counters");
     if (runtime->runtime != NULL)
         missing = (uint32_t) JS_GetWorkCounters(runtime->runtime, work)
@@ -1333,7 +1334,7 @@ static void interrupt_split_sample(ScriptRuntime *owner)
    (TilefinchTestFaults.watchdog_poll_ms). Call after counting the poll. */
 static uint64_t watchdog_now_ms(const Watchdog *watchdog, uint64_t now)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     uint64_t step = tilefinch_test_faults()->watchdog_poll_ms;
     if (step != 0) return watchdog->started_ms + watchdog->polls * step;
 #else
@@ -1392,9 +1393,7 @@ static int interrupt_handler_service(JSRuntime *runtime, Watchdog *watchdog,
         return 1;
     }
 #endif
-#if !defined(CONFIG_EXECUTION_PROFILE)
     (void) runtime;
-#endif
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Sample at most once a second while JavaScript keeps running: one long
        entry, or a stream of short microtasks that together hold an advance
@@ -1435,15 +1434,6 @@ static int interrupt_handler_service(JSRuntime *runtime, Watchdog *watchdog,
     /* Watchdog cadence is intentionally not page-visible. Deterministic
        replay time advances only at explicit Date/performance observations
        and event-loop elapsed_ms boundaries, which other engines can mirror. */
-#if defined(CONFIG_EXECUTION_PROFILE)
-    JS_RecordExecutionProfilePoll(runtime);
-    if (now >= watchdog->next_profile_ms && now < watchdog->deadline_ms) {
-        JS_DumpExecutionProfileSnapshot(runtime, now - watchdog->started_ms);
-        do {
-            watchdog->next_profile_ms += 1000u;
-        } while (watchdog->next_profile_ms <= now);
-    }
-#endif
     if (watchdog->pool != NULL
         && budget_quickjs_pool_rejection_count(watchdog->pool)
                - watchdog->pool_rejections_started
@@ -2264,10 +2254,11 @@ static bool js_rt_compile_source_admitted(
     size_t modeled_rate = bridge == NULL ? 0
         : bridge->execution_policy.modeled_compile_bytes_per_ms;
     if (projected_limit_us != 0 && modeled_rate != 0) {
+        uint64_t length_bytes = (uint64_t) length;
         uint64_t projected_us =
-            (uint64_t) length > UINT64_MAX / UINT64_C(1000)
+            length_bytes > UINT64_MAX / UINT64_C(1000)
                 ? UINT64_MAX
-                : (uint64_t) length * UINT64_C(1000) / (uint64_t) modeled_rate;
+                : length_bytes * UINT64_C(1000) / (uint64_t) modeled_rate;
         if (projected_us > projected_limit_us) {
             if (result != NULL) {
                 result->last_compile_admission =

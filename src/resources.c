@@ -239,10 +239,8 @@ typedef struct {
     size_t slice_work_units;
     bool deadline_reached;
 #ifndef TILEFINCH_NO_TRACE
-    /* Trace-build switches, read once per load rather than per sheet. */
+    /* Trace-build switch, read once per load rather than per sheet. */
     bool trace_stylesheets;
-    bool fragment_cache_disabled;
-    bool parsed_ir_disabled;
 #endif
 } ResourceContext;
 
@@ -263,10 +261,6 @@ static void resource_context_read_switches(ResourceContext *context)
 {
     context->trace_stylesheets =
         getenv("TILEFINCH_TRACE_STYLESHEETS") != NULL;
-    context->fragment_cache_disabled =
-        getenv("TILEFINCH_DISABLE_STYLESHEET_FRAGMENT_CACHE") != NULL;
-    context->parsed_ir_disabled =
-        getenv("TILEFINCH_DISABLE_STYLESHEET_PARSED_IR") != NULL;
 }
 #endif
 
@@ -1524,18 +1518,11 @@ static bool stylesheet_artifacts_acquire(
     bool *fragment_eligible, bool *ir_eligible,
     BrowserSharedBody **compiled_fragment, BrowserSharedBody **parsed_ir)
 {
-#ifndef TILEFINCH_NO_TRACE
-    *fragment_eligible = *fragment_eligible
-        && !context->fragment_cache_disabled;
-#endif
     /* Large sources deliberately retain bounded source-order bookends plus
        a DOM-relevant selector allowance. Their structural IR would otherwise
        replay every captured rule and silently bypass that degradation policy. */
     *ir_eligible = *fragment_eligible
         && css_length < STYLESHEET_LARGE_SOURCE_BYTES;
-#ifndef TILEFINCH_NO_TRACE
-    *ir_eligible = *ir_eligible && !context->parsed_ir_disabled;
-#endif
     if (!*fragment_eligible) return false;
     return browser_session_stylesheet_artifacts_acquire(
         context->session, resolved, request_context,
@@ -3872,11 +3859,7 @@ static bool stylesheets_load_external_impl(
         if (owns_scheduler) fetch_scheduler_destroy(scheduler);
         return false;
     }
-    bool batch_rules = true;
-#ifndef TILEFINCH_NO_TRACE
-    batch_rules = getenv("TILEFINCH_DISABLE_STYLESHEET_RULE_BATCH") == NULL;
-#endif
-    if (deferral != NULL && sheet->rule_batch_active) batch_rules = false;
+    bool batch_rules = !(deferral != NULL && sheet->rule_batch_active);
     if (batch_rules && !stylesheet_begin_rule_batch(sheet)) {
         if (owns_scheduler) fetch_scheduler_destroy(scheduler);
         return false;

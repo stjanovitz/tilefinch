@@ -12,11 +12,7 @@ static void navigation_reuse_invalidate_scope(
     bool retire)
 {
     if (record->removed_last
-        && record->kind == SCRIPT_MUTATION_CHILD_LIST && retire
-#ifndef TILEFINCH_NO_TRACE
-        && getenv("TILEFINCH_DISABLE_APPENDED_SCOPED_REUSE") == NULL
-#endif
-        ) {
+        && record->kind == SCRIPT_MUTATION_CHILD_LIST && retire) {
         layout_reuse_cache_invalidate_removed_last(
             session->page.layout_reuse, &session->page.stylesheet,
             record->scope, record->node, record->relational);
@@ -74,10 +70,6 @@ static bool navigation_reuse_detached_only(
         || navigation_node_connected(record->node)
         || (record->scope != NULL && navigation_node_connected(record->scope)))
         return false;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_DETACHED_RECORD_SCOPE") != NULL)
-        return false;
-#endif
     return navigation_mutation_is_transient(mutations, insert - 1u);
 }
 
@@ -177,11 +169,7 @@ static void navigation_prepare_layout_reuse(
        sit under the overflow roots, which are applied every time. */
     bool resume = mutations != NULL && !mutations->overflowed
         && mutations->reuse_cache == cache
-        && mutations->reuse_epoch == layout_reuse_cache_epoch(cache)
-#ifndef TILEFINCH_NO_TRACE
-        && getenv("TILEFINCH_DISABLE_JOURNAL_RESUME") == NULL
-#endif
-        ;
+        && mutations->reuse_epoch == layout_reuse_cache_epoch(cache);
     for (size_t i = 0; !resume && mutations != NULL && i < mutations->count;
          i++) mutations->records[i].reuse_applied = false;
 #ifndef TILEFINCH_NO_TRACE
@@ -211,11 +199,7 @@ static void navigation_prepare_layout_reuse(
                name, so they stay destructive. */
             if (kind == SCRIPT_MUTATION_CHILD_LIST
                 && record->inserted_from_detached && record->node != NULL
-                && navigation_node_connected(record->node)
-#ifndef TILEFINCH_NO_TRACE
-                && getenv("TILEFINCH_DISABLE_INSERT_SCOPED_REUSE") == NULL
-#endif
-                ) continue;
+                && navigation_node_connected(record->node)) continue;
             if (kind == SCRIPT_MUTATION_INNER_HTML
                 || kind == SCRIPT_MUTATION_CHILD_LIST
                 || kind == SCRIPT_MUTATION_UNKNOWN) {
@@ -316,10 +300,6 @@ static void navigation_prepare_layout_reuse(
                         record->relational);
                 } else if (retire && record->inserted_from_detached
                            && navigation_node_connected(record->node)
-#ifndef TILEFINCH_NO_TRACE
-                           && getenv("TILEFINCH_DISABLE_APPENDED_SCOPED_REUSE")
-                                  == NULL
-#endif
                            && !layout_insertion_reaches_siblings(
                                   session->page.layout_reuse,
                                   &session->page.stylesheet, record->node,

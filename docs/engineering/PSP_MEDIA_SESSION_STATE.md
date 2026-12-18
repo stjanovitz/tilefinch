@@ -385,7 +385,7 @@ from disagreeing about it.
   the pad or the latch while it is up (`psp_input_loop_edges`), only the stick
   and held buttons.
 
-The declarations and their contracts are in `include/tilefinch/psp_ui.h`
+The declarations and their contracts are in `internal/include/tilefinch/psp_ui.h`
 beside `psp_ui_media_update_detached`.
 
 ## Network impairment contract

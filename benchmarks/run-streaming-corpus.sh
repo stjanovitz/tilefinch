@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-build=${1:-build-bellard-current}
+build=${1:-build-preset-release}
 corpus=${2:-"$root/../tilefinch-corpora/streaming-20260715"}
 output=${3:-"$root/streaming-corpus-results"}
 case "$build" in /*) ;; *) build="$root/$build" ;; esac

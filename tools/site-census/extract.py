@@ -653,7 +653,7 @@ def extract(run_dir, name=None, url=None, tags=None):
             f = fields(line)
             refused.append({"url": f.get("url", ""), "reason": "module: " + f.get("reason", "")[:60]})
     rec["scripts_refused"] = refused
-    # Heavy-page estimate (script-report; include/tilefinch/script_admission.h).
+    # Heavy-page estimate (script-report; internal/include/tilefinch/script_admission.h).
     heavy = fields(last_line(lines, "heavy-page ") or "")
     rec["heavy"] = {
         "class": heavy.get("class", "none"),

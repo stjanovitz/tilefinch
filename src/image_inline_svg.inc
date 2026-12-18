@@ -242,7 +242,7 @@ static void external_svg_symbol_index_build(Budget *budget,
     if (length > UINT32_MAX) return; /* Unindexed: resume scanning at 0. */
     size_t capacity = 0;
     for (size_t at = 0; at + EXTERNAL_SVG_SYMBOL_OPEN_LENGTH < length; at++) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->external_svg_symbol_scan_bytes++;
 #endif
         size_t after_name = 0, end = 0;
@@ -295,7 +295,7 @@ static bool external_svg_symbol_bounds(const char *source, size_t length,
         start = index->resume;
     }
     for (size_t at = start; at + EXTERNAL_SVG_SYMBOL_OPEN_LENGTH < length; at++) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->external_svg_symbol_scan_bytes++;
 #endif
         size_t after_name = 0, end = 0;

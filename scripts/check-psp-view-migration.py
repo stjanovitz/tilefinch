@@ -6,7 +6,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-EXCLUDE = {"psp_main.c", "psp_app_input_script.c", "psp_ui_preview.c",
+EXCLUDE = {"psp_app_input_script.c", "psp_ui_preview.c",
            "psp_media_range_probe.c", "psp_transport_probe.c", "psp_crypto_selftest_main.c"}
 # Strip comments and literals before counting identifiers, including uses as
 # function pointers. Count validation blocks inside shared sources conservatively.
@@ -24,7 +24,7 @@ def inventory(root):
     if not (root / "src/psp_script_main.c").is_file():
         raise ValueError("expected PSP browser sources")
     totals = Counter()
-    for pattern in ("src/psp_*", "src/psp_app/**/*", "include/tilefinch/psp_*"):
+    for pattern in ("src/psp_*", "src/psp_app/**/*", "internal/include/tilefinch/psp_*"):
         for path in root.glob(pattern):
             if (path.suffix in (".h", ".c", ".inc") and path.name not in EXCLUDE
                     and not path.name.startswith("psp_app_validation_")):

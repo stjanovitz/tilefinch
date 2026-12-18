@@ -1,6 +1,6 @@
 #include "tilefinch_test_faults.h"
 
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
 static TilefinchTestFaults installed_faults;
 
 TilefinchTestFaults *tilefinch_test_faults(void)

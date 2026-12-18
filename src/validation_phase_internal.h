@@ -47,13 +47,13 @@ typedef struct ValidationPhaseCapture {
     ValidationPhaseFrame frames[VALIDATION_PHASE_FRAME_LIMIT];
 } ValidationPhaseCapture;
 
-static bool validation_phase_fail(ValidationPhaseCapture *capture)
+static inline bool validation_phase_fail(ValidationPhaseCapture *capture)
 {
     if (capture->errors != UINT32_MAX) capture->errors++;
     return false;
 }
 
-static bool validation_phase_add(ValidationPhaseCapture *capture,
+static inline bool validation_phase_add(ValidationPhaseCapture *capture,
     uint32_t *target, uint64_t amount)
 {
     if (amount > UINT32_MAX - *target) return validation_phase_fail(capture);
@@ -61,7 +61,7 @@ static bool validation_phase_add(ValidationPhaseCapture *capture,
     return true;
 }
 
-static bool validation_phase_clock(ValidationPhaseCapture *capture,
+static inline bool validation_phase_clock(ValidationPhaseCapture *capture,
     ValidationPhaseClock clock)
 {
     if (!clock.valid || clock.wall_end_us < clock.wall_begin_us)
@@ -75,7 +75,7 @@ static bool validation_phase_clock(ValidationPhaseCapture *capture,
     return validation_phase_add(capture, &frame->observer_us, span);
 }
 
-static bool validation_phase_delta(ValidationPhaseCapture *capture,
+static inline bool validation_phase_delta(ValidationPhaseCapture *capture,
     ValidationPhaseClock begin, ValidationPhaseClock end,
     uint64_t *cpu, uint64_t *wall)
 {
@@ -94,7 +94,7 @@ static bool validation_phase_delta(ValidationPhaseCapture *capture,
     return true;
 }
 
-static bool validation_phase_begin(ValidationPhaseCapture *capture,
+static inline bool validation_phase_begin(ValidationPhaseCapture *capture,
     uint32_t sequence, ValidationPhaseClock clock)
 {
     if (capture->active || capture->errors != 0u || capture->mode < 1u
@@ -113,7 +113,7 @@ static bool validation_phase_begin(ValidationPhaseCapture *capture,
     return true;
 }
 
-static bool validation_phase_enter(ValidationPhaseCapture *capture,
+static inline bool validation_phase_enter(ValidationPhaseCapture *capture,
     uint32_t phase, ValidationPhaseClock clock)
 {
     if (!capture->active || capture->errors || phase >= VALIDATION_PHASE_LIMIT
@@ -127,7 +127,7 @@ static bool validation_phase_enter(ValidationPhaseCapture *capture,
     return capture->mode != 3u || validation_phase_clock(capture, clock);
 }
 
-static bool validation_phase_leave(ValidationPhaseCapture *capture,
+static inline bool validation_phase_leave(ValidationPhaseCapture *capture,
     uint32_t phase, ValidationPhaseClock clock)
 {
     if (!capture->active || capture->errors || capture->depth == 0u
@@ -152,7 +152,7 @@ static bool validation_phase_leave(ValidationPhaseCapture *capture,
     return true;
 }
 
-static bool validation_phase_end(ValidationPhaseCapture *capture,
+static inline bool validation_phase_end(ValidationPhaseCapture *capture,
     ValidationPhaseClock clock, uint32_t checksum_a, uint32_t checksum_b,
     const uint32_t *counters, size_t count)
 {

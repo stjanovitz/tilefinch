@@ -96,7 +96,8 @@ if(TILEFINCH_EMBED_TEST_FONT)
     endforeach()
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/profile"
         "${CMAKE_CURRENT_BINARY_DIR}/profile-b" "${CMAKE_CURRENT_BINARY_DIR}/cache"
-        "${CMAKE_CURRENT_BINARY_DIR}/queue-a" "${CMAKE_CURRENT_BINARY_DIR}/queue-b")
+        "${CMAKE_CURRENT_BINARY_DIR}/queue-a" "${CMAKE_CURRENT_BINARY_DIR}/queue-b"
+        "${CMAKE_CURRENT_BINARY_DIR}/queue-c")
     add_executable(tilefinch-pointer-test test-pointer.c)
     target_link_libraries(tilefinch-pointer-test PRIVATE Tilefinch::Tilefinch)
     foreach(case IN ITEMS spots split menu modal)

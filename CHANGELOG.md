@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.66 — 2026-12-18
+
+- Reduced the browser’s memory footprint.
+- Improved compatibility and reliability on websites that use WebAssembly.
+
 ## 0.1.65 — 2026-12-17
 
 - Up to 2x faster initial page load and smoother scrolling.

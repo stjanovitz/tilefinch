@@ -113,7 +113,7 @@ that data while a scope may be active holds the fence for the write alone (a
 view rebuild, a Library replace, rename or removal, a bookmark or history
 edit), and any Memory Stick I/O it needs (an icon read, a fingerprint probe,
 the index save) runs outside it. The library takes the fence through its
-`fence_acquire`/`fence_release` hooks (`include/tilefinch/offline_library.h`).
+`fence_acquire`/`fence_release` hooks (`internal/include/tilefinch/offline_library.h`).
 
 Appending a Library item needs no fence, since no row points past the count
 its list was built with. The Tabs view needs none either: no scope begins
@@ -140,7 +140,7 @@ exactly once, is in
 ### One receiver per press
 
 The supervisor samples the same pad as the browser loop, so each press has one
-receiver. `psp_input_loop_edges` (`include/tilefinch/psp_input_route.h`)
+receiver. `psp_input_loop_edges` (`internal/include/tilefinch/psp_input_route.h`)
 decides where the loop's button edges come from on each frame: its own sample
 when no supervisor runs, only what the supervisor forwarded during a
 supervised load, and only the stick and held buttons during a media open whose

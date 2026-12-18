@@ -554,9 +554,6 @@ static bool navigation_try_append_style_sources(
         || mutations->retirement_unobserved || mutations->count == 0
         || (mutations->image_rebuild_required && !images_rebuilt))
         return navigation_style_append_refused("journal");
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_STYLE_APPEND") != NULL) return false;
-#endif
     Stylesheet *sheet = &session->page.stylesheet;
     /* Past the table's bound the sheet still parsed every document source
        in order, but recorded only the first ones (and none it inserted
@@ -901,12 +898,7 @@ static bool navigation_try_append_style_sources(
            context and the transition rules as they were, and whose
            subjects each carry a key, restyles only the elements carrying
            those keys; images may still appear anywhere. */
-        bool local_context = step.local_context;
-#ifndef TILEFINCH_NO_TRACE
-        if (step.context_changed && getenv("TILEFINCH_DISABLE_TEXT_APPEND_REUSE") != NULL)
-            local_context = false;
-#endif
-        bool keyed = !adopted && style && step_valid && local_context
+        bool keyed = !adopted && style && step_valid && step.local_context
             && !layout_scope.whole_document
             && sheet->transition_rule_count == transitions_before
             && navigation_style_text_selector_only(node)

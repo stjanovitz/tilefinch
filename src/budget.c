@@ -451,7 +451,7 @@ void *budget_malloc_category(Budget *budget, BudgetCategory category,
     budget_capture_global_peak(budget);
     budget->allocation_count++;
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned char fill = tilefinch_test_faults()->budget_fresh_fill;
     if (fill != 0) memset(header + 1, fill, size);
 #endif
@@ -1162,7 +1162,9 @@ struct BudgetConcurrentPoolState {
     uint32_t magic;
     BudgetReservation reservation;
 #ifndef __PSP__
-    BudgetReservation peer;
+    BudgetReservation *peers;
+    size_t peer_count;
+    size_t peer_capacity;
 #endif
     size_t limit;
     size_t current;
@@ -1459,24 +1461,53 @@ bool budget_concurrent_pool_metrics(const BudgetConcurrentPool *pool,
 bool budget_concurrent_pool_join(BudgetConcurrentPool *pool, Budget *budget)
 {
     BudgetConcurrentPoolState *s = concurrent_pool_state(pool);
-    if (!s || !budget || s->reservation.budget == budget || s->peer.budget)
+    if (!s || !budget || s->reservation.budget == budget)
         return false;
+    for (size_t i = 0; i < s->peer_count; i++) {
+        if (s->peers[i].budget == budget) return false;
+    }
+    if (s->peer_count == s->peer_capacity) {
+        size_t next = s->peer_capacity == 0 ? 4u : s->peer_capacity * 2u;
+        if (next > SIZE_MAX / sizeof(*s->peers)) return false;
+        BudgetReservation *grown = realloc(s->peers, next * sizeof(*s->peers));
+        if (grown == NULL) return false;
+        s->peers = grown;
+        s->peer_capacity = next;
+    }
     const AllocationHeader *header = header_from_payload(s->reservation.token);
     BudgetCategory category = header != NULL && header->data.magic == BUDGET_MAGIC
         ? header_category(header) : BUDGET_CATEGORY_RESOURCE;
-    return budget_reservation_acquire(&s->peer, budget, category, s->limit);
+    BudgetReservation joined = {0};
+    if (!budget_reservation_acquire(&joined, budget, category, s->limit))
+        return false;
+    s->peers[s->peer_count++] = joined;
+    return true;
 }
 
 bool budget_concurrent_pool_leave(BudgetConcurrentPool *pool, Budget *budget)
 {
     BudgetConcurrentPoolState *s = concurrent_pool_state(pool);
-    if (!s || !s->peer.budget) return false;
-    if (s->peer.budget == budget) budget_reservation_release(&s->peer);
-    else if (s->reservation.budget == budget) {
+    if (!s || s->peer_count == 0) return false;
+    if (s->reservation.budget == budget) {
         budget_reservation_release(&s->reservation);
-        s->reservation = s->peer;
-        s->peer = (BudgetReservation){0};
-    } else return false;
+        s->reservation = s->peers[--s->peer_count];
+    } else {
+        size_t found = SIZE_MAX;
+        for (size_t i = 0; i < s->peer_count; i++) {
+            if (s->peers[i].budget == budget) {
+                found = i;
+                break;
+            }
+        }
+        if (found == SIZE_MAX) return false;
+        budget_reservation_release(&s->peers[found]);
+        s->peers[found] = s->peers[--s->peer_count];
+    }
+    if (s->peer_count == 0) {
+        free(s->peers);
+        s->peers = NULL;
+        s->peer_capacity = 0;
+    }
     return true;
 }
 #endif
@@ -1486,7 +1517,7 @@ bool budget_concurrent_pool_destroy(BudgetConcurrentPool *pool)
     BudgetConcurrentPoolState *state = concurrent_pool_state(pool);
     if (state == NULL) return false;
 #ifndef __PSP__
-    if (state->peer.budget) return false;
+    if (state->peer_count != 0) return false;
 #endif
     if (!concurrent_pool_lock(state)) return false;
     bool clean = state->active && state->current == 0
@@ -1496,6 +1527,9 @@ bool budget_concurrent_pool_destroy(BudgetConcurrentPool *pool)
     concurrent_pool_unlock(state);
     if (!clean) return false;
     budget_reservation_release(&state->reservation);
+#ifndef __PSP__
+    free(state->peers);
+#endif
 #if defined(__PSP__)
     (void) sceKernelDeleteSema(state->lock_semaphore);
 #endif
@@ -1704,7 +1738,6 @@ struct BudgetQuickJSPool {
        frees returned meanwhile (which hides it from net heap growth). */
     uintptr_t collection_epoch;
     size_t new_live;
-    size_t new_allocations;
     size_t old_freed;
     BudgetQuickJSLimitGrowth limit_growth;
     void *limit_growth_opaque;
@@ -1774,7 +1807,6 @@ static void quickjs_pool_note_new(BudgetQuickJSPool *pool,
     header->data.epoch = pool->collection_epoch;
     pool->new_live = size > SIZE_MAX - pool->new_live
         ? SIZE_MAX : pool->new_live + size;
-    if (pool->new_allocations != SIZE_MAX) pool->new_allocations++;
 }
 
 static void quickjs_pool_note_old_freed(BudgetQuickJSPool *pool, size_t size)
@@ -1800,7 +1832,6 @@ static void quickjs_pool_note_resize(BudgetQuickJSPool *pool,
         /* The surviving bytes are still old, even if realloc moved the
            block. Only the old bytes actually released mask new growth. */
         quickjs_pool_note_old_freed(pool, old_size - size);
-        if (pool->new_allocations != SIZE_MAX) pool->new_allocations++;
         return;
     }
     quickjs_pool_note_gone(pool, header, old_size);
@@ -2574,11 +2605,6 @@ size_t budget_quickjs_pool_new_live(const BudgetQuickJSPool *pool)
     return pool == NULL ? 0 : pool->new_live;
 }
 
-size_t budget_quickjs_pool_new_allocations(const BudgetQuickJSPool *pool)
-{
-    return pool == NULL ? 0 : pool->new_allocations;
-}
-
 size_t budget_quickjs_pool_old_freed(const BudgetQuickJSPool *pool)
 {
     return pool == NULL ? 0 : pool->old_freed;
@@ -2589,7 +2615,6 @@ void budget_quickjs_pool_note_collection(BudgetQuickJSPool *pool)
     if (pool == NULL) return;
     pool->collection_epoch++;
     pool->new_live = 0;
-    pool->new_allocations = 0;
     pool->old_freed = 0;
 }
 

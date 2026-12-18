@@ -98,7 +98,7 @@ class UpdateToolTests(unittest.TestCase):
             r'python3 "\$root/tools/tilefinch_update_tool.py" manifest \\\n'
             r'(?:.*\\\n)*.*--output "\$work/manifest.bin"', script)
         self.assertIsNotNone(command)
-        header = (root / "include/tilefinch/swdec_component.h").read_text()
+        header = (root / "internal/include/tilefinch/swdec_component.h").read_text()
         abi = re.search(r"TILEFINCH_SWDEC_COMPONENT_ABI_VERSION (\d+)u", header)
         self.assertIsNotNone(abi)
         with tempfile.TemporaryDirectory() as temporary:

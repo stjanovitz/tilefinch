@@ -1517,78 +1517,6 @@ static size_t lazy_resident_source_limit(const ScriptRuntime *runtime)
         ? proportional : SCRIPT_LAZY_MAX_RETAINED_SOURCE_BYTES;
 }
 
-/* Lab A/B only (lazy_preflight_requested): QuickJS does not expose a
-   grammar-only parser, so this compiles one isolated factory at a time and
-   immediately releases its compiler object. It used to run for every
-   factory of every load, to keep a syntax error's timing exact; most of
-   those factories never ran. */
-static bool lazy_preflight_factory_syntax(
-    ScriptRuntime *runtime, ScriptLazyRuntimeBundle *bundle,
-    size_t factory_index, ScriptLazyRuntimeFactory *factory)
-{
-    if (!lazy_factory_prepare_compile_working_set(
-            runtime, bundle, factory_index, factory)) {
-        js_rt_saturating_add_size(
-            &runtime->result.lazy_webpack_syntax_preflight_failures, 1);
-        return false;
-    }
-    char *program = NULL;
-    size_t program_length = 0;
-    if (!lazy_factory_program(runtime->budget, bundle, factory,
-                              &program, &program_length)) {
-        js_rt_saturating_add_size(
-            &runtime->result.lazy_webpack_syntax_preflight_failures, 1);
-        return false;
-    }
-    char name[256];
-    snprintf(name, sizeof(name), "%s#preflight-factory-%zu",
-             bundle->source_url == NULL ? "<external-script>"
-                                        : bundle->source_url,
-             factory_index);
-    js_rt_saturating_add_size(
-        &runtime->result.lazy_webpack_syntax_preflight_attempts, 1);
-    js_rt_saturating_add_size(
-        &runtime->result.lazy_webpack_syntax_preflight_source_bytes,
-        factory->source_length);
-    uint64_t started_ns = js_rt_monotonic_time_ns();
-    bool admitted = false;
-    JSValue compiled = js_rt_compile_source_type(
-        runtime->context, program, program_length, name,
-        JS_EVAL_TYPE_GLOBAL, SCRIPT_COMPILE_SOURCE_LAZY_FACTORY,
-        &runtime->result, &admitted);
-    uint64_t finished_ns = js_rt_monotonic_time_ns();
-    budget_free(runtime->budget, program);
-    uint64_t elapsed_us = finished_ns >= started_ns
-        ? (finished_ns - started_ns) / UINT64_C(1000) : 0;
-    js_rt_saturating_add_u64(
-        &runtime->result.lazy_webpack_syntax_preflight_total_us,
-        elapsed_us);
-    if (!admitted || JS_IsException(compiled)) {
-        if (JS_IsException(compiled)) {
-            lazy_discard_pending_exception(runtime->context);
-        } else {
-            JS_FreeValue(runtime->context, compiled);
-        }
-        js_rt_saturating_add_size(
-            &runtime->result.lazy_webpack_syntax_preflight_failures, 1);
-        if (tilefinch_trace_lazy_scripts()) {
-            fprintf(stderr,
-                    "lazy-webpack-preflight-failed bundle=%u factory=%zu "
-                    "bytes=%zu admitted=%s\n",
-                    (unsigned) bundle->identifier, factory_index,
-                    factory->source_length, admitted ? "yes" : "no");
-        }
-        return false;
-    }
-    JS_FreeValue(runtime->context, compiled);
-    if (factory->source_length >= 64u * 1024u) {
-        (void) script_runtime_collect_and_trim(runtime);
-    } else if ((factory_index & 15u) == 15u) {
-        (void) budget_quickjs_pool_trim(runtime->quickjs_pool, 0);
-    }
-    return true;
-}
-
 /* Advances a 1-based line/column position (QuickJS's counting: lines end
    at '\n', columns count UTF-8 lead bytes) over source[from, to). */
 static void lazy_advance_position(const char *source, size_t from,
@@ -1604,14 +1532,6 @@ static void lazy_advance_position(const char *source, size_t from,
             (*column)++;
         }
     }
-}
-
-/* Lab A/B only (TILEFINCH_LAZY_WEBPACK_PREFLIGHT): compile every factory
-   once as a syntax check before registration, as before the first-visit
-   preflight was retired. A shipping build never reads it. */
-static bool lazy_preflight_requested(void)
-{
-    return tilefinch_lab_getenv("TILEFINCH_LAZY_WEBPACK_PREFLIGHT") != NULL;
 }
 
 static bool lazy_store_factory_sources(
@@ -1651,7 +1571,6 @@ static bool lazy_store_factory_sources(
        when it first runs (lazy_factory_compile). A factory that never runs
        is never checked; see docs/engineering/SCRIPT_MEMORY.md, "Syntax errors:
        a deliberate deviation". */
-    bool preflight = lazy_preflight_requested();
     uint32_t line = 1, column = 1;
     size_t position = 0;
     for (size_t i = 0; i < bundle->factory_count; i++) {
@@ -1664,10 +1583,7 @@ static bool lazy_store_factory_sources(
         }
         factory->source_line = line;
         factory->source_column = column;
-        bool cached = (!preflight
-                       || lazy_preflight_factory_syntax(
-                              runtime, bundle, i, factory))
-            && factory->source_offset <= bundle->source_length
+        bool cached = factory->source_offset <= bundle->source_length
             && factory->source_length
                    <= bundle->source_length - factory->source_offset
             && lazy_factory_store_source(
@@ -1806,9 +1722,7 @@ static bool lazy_record_key_init(
         || script_runtime_origin_is_opaque(runtime)
         || runtime->bridge.top_level_url == NULL
         || !tilefinch_url_site_key(runtime->bridge.top_level_url, partition,
-                                   TILEFINCH_ORIGIN_SERIALIZED_LIMIT)
-        || tilefinch_lab_getenv("TILEFINCH_DISABLE_LAZY_BUNDLE_RECORDS")
-               != NULL) {
+                                   TILEFINCH_ORIGIN_SERIALIZED_LIMIT)) {
         return false;
     }
     if (runtime->module_bytecode_generation == 0) {

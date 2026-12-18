@@ -3,7 +3,7 @@
    refusal hooks at the top belong to relayout.inc; they stay here so the
    translation unit keeps its order. */
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 void navigation_test_refuse_next_static_fallback_layout(void)
 {
     tilefinch_test_faults()->refuse_next_static_fallback_layout = true;

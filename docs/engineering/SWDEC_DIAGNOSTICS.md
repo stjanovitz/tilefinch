@@ -66,7 +66,7 @@ the ranges shown.
 Bits 1–128 go to a validation add-on in its longer start block (same
 component ABI; the browser logs `tilefinch-swdec: validation flags`). Bits
 256–1024 act in the browser. Definitions:
-`include/tilefinch/swdec_component.h` and `include/tilefinch/media_backend.h`.
+`internal/include/tilefinch/swdec_component.h` and `internal/include/tilefinch/media_backend.h`.
 
 | Bit | Selects | Bench `decode` key |
 |---:|---|---|

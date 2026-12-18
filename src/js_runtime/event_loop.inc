@@ -42,9 +42,6 @@ void js_rt_runtime_arm_watchdog(ScriptRuntime *runtime)
         runtime->watchdog.deadline_ms =
             runtime->execution_deadline_cap_ms;
     }
-#if defined(CONFIG_EXECUTION_PROFILE)
-    runtime->watchdog.next_profile_ms = runtime->watchdog.started_ms + 1000u;
-#endif
     runtime->watchdog.polls = 0;
     runtime->watchdog.interrupted = false;
     runtime->watchdog.memory_exhausted = false;
@@ -1711,7 +1708,7 @@ void script_runtime_script_quota_abort(
     }
 }
 
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
 void script_runtime_test_refuse_next_document_refresh(void)
 {
     tilefinch_test_faults()->refuse_next_document_refresh = true;
@@ -1735,7 +1732,7 @@ bool js_rt_runtime_refresh(ScriptRuntime *runtime)
 {
     if (runtime->bridge.stats_mutations != runtime->refreshed_mutations) {
         bool refreshed = true;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
         if (tilefinch_test_faults()->refuse_next_document_refresh) {
             tilefinch_test_faults()->refuse_next_document_refresh = false;
             refreshed = false;

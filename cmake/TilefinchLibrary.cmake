@@ -1,8 +1,9 @@
-# Compile only the reusable sources, with the same toolchain and feature
-# dependencies. Do not inherit the app's test-only bootstrap or its updater.
-add_library(tilefinch_embed SHARED embed/view.c ${TILEFINCH_CORE_SOURCES}
-    src/offline_library.c src/offline_download.c src/update_storage.c src/host_storage.c
-    src/browser_services.c src/session_persistence.c src/page_captions.c src/webvtt.c)
+# Compile only the reusable engine sources (opt-in via TILEFINCH_ENGINE_SOURCES),
+# with the same toolchain and feature dependencies. Do not inherit raw JS
+# bootstrap sources, lab/validation instrumentation, PSP-only backends, or updater.
+add_library(tilefinch_embed SHARED embed/view.c ${TILEFINCH_ENGINE_SOURCES}
+    src/offline_library.c src/offline_download.c src/host_storage.c
+    src/page_captions.c src/webvtt.c)
 add_library(Tilefinch::Tilefinch ALIAS tilefinch_embed)
 add_custom_target(libtilefinch DEPENDS tilefinch_embed)
 file(STRINGS "${PROJECT_SOURCE_DIR}/include/tilefinch/view.h" api_version
@@ -17,7 +18,9 @@ foreach(prop IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS LI
     get_target_property(values tilefinch_core ${prop})
     if(values)
         list(REMOVE_ITEM values JS_RT_BOOTSTRAP_SHIPPING_TWIN=1 TILEFINCH_APP_PROVIDER=1
-             TILEFINCH_CANVAS_METRICS=1)
+             TILEFINCH_CANVAS_METRICS=1 CONFIG_TILEFINCH_EXECUTION_CENSUS=1
+             CONFIG_TILEFINCH_HEAP_DETAIL=1 CONFIG_TILEFINCH_EVAL_ROPE_TEST=1
+             CONFIG_TILEFINCH_LAZY_TOOLS=1 tilefinch_boot_handoff)
         if(NOT TILEFINCH_LIBRARY_CURL)
             list(REMOVE_ITEM values CURL::libcurl)
         endif()
@@ -30,7 +33,9 @@ foreach(prop IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS LI
         set_property(TARGET tilefinch_embed PROPERTY ${prop} "${values}")
     endif()
 endforeach()
-target_compile_definitions(tilefinch_embed PRIVATE TILEFINCH_LIBRARY=1)
+target_compile_definitions(tilefinch_embed PRIVATE
+    TILEFINCH_LIBRARY=1
+    TILEFINCH_BOOTSTRAP_BYTECODE_ONLY=1)
 if(NOT TILEFINCH_LIBRARY_CURL)
     target_sources(tilefinch_embed PRIVATE src/fetch_curl_stub.c)
     target_compile_definitions(tilefinch_embed PRIVATE TILEFINCH_NO_BUILTIN_HTTP=1)

@@ -1418,8 +1418,9 @@ size_t script_runtime_inline_execution_reserve(
        retaining a 512 KiB floor for DOM work and a 2 MiB ceiling for large
        bootstraps. This remains conservative on PSP without making execution
        depend on incidental pre-script heap occupancy. */
-    uint64_t expansion = source_length > UINT64_MAX / 4u
-        ? UINT64_MAX : (uint64_t) source_length * 4u;
+    uint64_t source_bytes = (uint64_t) source_length;
+    uint64_t expansion = source_bytes > UINT64_MAX / 4u
+        ? UINT64_MAX : source_bytes * 4u;
     uint64_t reserve = minimum;
     if (expansion > reserve) reserve = expansion;
     if (reserve > maximum) reserve = maximum;

@@ -4,10 +4,6 @@ static void js_rt_runtime_finish_slice_state(ScriptRuntime *runtime)
     /* an entry stopped for refused allocations ran out of memory, not time */
     runtime->result.interrupted = runtime->watchdog.interrupted
         && !runtime->watchdog.memory_exhausted;
-#if defined(CONFIG_EXECUTION_PROFILE)
-    if (runtime->result.interrupted)
-        JS_DumpExecutionProfile(runtime->runtime);
-#endif
     runtime->result.watchdog_polls = runtime->watchdog.polls;
     uint64_t watchdog_now = monotonic_time_ms();
     runtime->result.watchdog_elapsed_ms =

@@ -356,11 +356,6 @@ static bool navigation_compiled_stylesheet_cache_take_entry(
     if (session == NULL || sheet == NULL || external_stats == NULL) {
         return false;
     }
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_COMPILED_STYLESHEET_CACHE") != NULL) {
-        return false;
-    }
-#endif
     uint64_t signature = browser_session_stylesheet_cache_signature(
         session->browser_session, tilefinch_platform_monotonic_time_ns());
     session->performance.compiled_stylesheet_cache_last_observed_signature =
@@ -454,11 +449,6 @@ static void navigation_compiled_stylesheet_cache_store_sheet(
     NavigationSession *session, NavigationPage *page, Stylesheet *sheet)
 {
     if (session == NULL || page == NULL || sheet == NULL) return;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_COMPILED_STYLESHEET_CACHE") != NULL) {
-        return;
-    }
-#endif
     if (!page->compiled_stylesheet_cacheable
         || sheet->budget == NULL
         || sheet->api_registrations != NULL
@@ -578,7 +568,7 @@ static bool navigation_install_minimal_stylesheet_fallback(
     NavigationSession *session)
 {
     if (session == NULL) return false;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_minimal_stylesheet) {
         tilefinch_test_faults()->refuse_next_minimal_stylesheet = false;
         return false;
@@ -1058,7 +1048,7 @@ static bool navigation_flush_committed_geometry(void *opaque)
             session->page.bounded_focus_refused = true;
     }
     bool flushed;
-#if !defined(__PSP__)
+#ifdef TILEFINCH_TEST_FAULTS
     if (bounded && tilefinch_test_faults()->refuse_bounded_geometry_builds) {
         tilefinch_test_faults()->bounded_geometry_build_attempts++;
         flushed = false;
@@ -1104,10 +1094,6 @@ static void navigation_update_font_usage(NavigationSession *session)
 static void navigation_attach_layout(NavigationSession *session)
 {
     navigation_update_font_usage(session);
-#ifdef TILEFINCH_LAYOUT_DIFF
-    if (session != NULL)
-        layout_validation_set_reference(&session->page.layout);
-#endif
     if (session != NULL) {
         session->page.visual_image_publication_pending = false;
         session->page.web_font_publication_pending = false;

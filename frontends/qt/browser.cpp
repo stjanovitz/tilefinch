@@ -444,10 +444,11 @@ void Browser::reportSound()
 void Browser::openWindow(const QString &url)
 {
     // Each window has a new transient context, never the opener's profile.
+    constexpr int kMaxWindows = 8;
     int count = 0;
     for (auto *widget : QApplication::topLevelWidgets())
         if (dynamic_cast<Browser *>(widget)) ++count;
-    if (count >= int(TILEFINCH_HOST_CONTEXT_LIMIT)) {
+    if (count >= kMaxWindows) {
         statusBar()->showMessage("Close another window first", 4000);
         return;
     }

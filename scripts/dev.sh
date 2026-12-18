@@ -16,30 +16,12 @@ release_build_dir=${PSP_BROWSER_RELEASE_BUILD_DIR:-"$root/build-release"}
 dependency_source_build=${PSP_BROWSER_DEP_SOURCE_BUILD:-"$fast_build_dir"}
 build_dir=$fast_build_dir
 
-quickjs_source_is_portable_baseline() {
-    source_dir=$1
-    [ -f "$source_dir/quickjs.c" ] || return 1
-    [ -f "$source_dir/quickjs.h" ] || return 1
-    c_line=$(cmake -E sha256sum "$source_dir/quickjs.c" 2>/dev/null) \
-        || return 1
-    h_line=$(cmake -E sha256sum "$source_dir/quickjs.h" 2>/dev/null) \
-        || return 1
-    c_hash=${c_line%% *}
-    h_hash=${h_line%% *}
-    [ "$h_hash" = 2165f47772af9faee1798999a599fa9de850d1bf0259502dade1c25d4a588316 ] \
-        && { [ "$c_hash" = a68622cecb806f39bf24738c376a0a73032ea8913478cad702e0265c46f7999f ] \
-             || [ "$c_hash" = 3a1c22544909d0f1f59124945de4980141b4bb27ee10f4b1d7fb1c09068ddb9b ] \
-             || [ "$c_hash" = 3d09497d302cacbcc514715ac75355d32e2203fe17652663131fb854a4d76d13 ] \
-             || [ "$c_hash" = 2a16ea21fb125a86c3c5449175f799056e50737a8a43ec8931a73bc5ac0c2712 ] \
-             || [ "$c_hash" = e634cb7eb9b58bbbcf865ed9dfb77eb5b8f0730c8d6963acc13dd70d070d0d89 ]; }
-}
-
 find_dependency_source() {
     dependency=$1
     for candidate in \
         "$dependency_source_build" \
         "$root/build-dev" \
-        "$root/build-bellard-clean-current" \
+        "$root/build-preset-release" \
         "$root/build"
     do
         source_path=$candidate/_deps/$dependency-src
@@ -56,12 +38,6 @@ find_dependency_source() {
             if [ -d "$cached_source" ]; then source_path=$cached_source; fi
         fi
         if [ -d "$source_path" ]; then
-            if [ "$dependency" = quickjs ] \
-                && ! quickjs_source_is_portable_baseline "$source_path"; then
-                printf 'Ignoring unqualified cached Bellard QuickJS source: %s\n' \
-                    "$source_path" >&2
-                continue
-            fi
             printf '%s\n' "$source_path"
             return 0
         fi
@@ -71,21 +47,14 @@ find_dependency_source() {
 
 configure_common() {
     set -- "$@" \
-        -DPSP_BROWSER_QUICKJS_FUNCTION_RECYCLE=ON \
-        -DPSP_BROWSER_QUICKJS_PORTABLE_REGION=ON \
-        -DPSP_BROWSER_BUILD_JSC_SPIKE=OFF \
         -DPSP_BROWSER_BUILD_TESTS=ON
 
     lexbor_source=$(find_dependency_source lexbor)
-    quickjs_source=$(find_dependency_source quickjs)
     stb_source=$(find_dependency_source stb)
     nanosvg_source=$(find_dependency_source nanosvg)
     dejavu_source=$(find_dependency_source dejavu_fonts)
     if [ -n "$lexbor_source" ]; then
         set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_LEXBOR=$lexbor_source"
-    fi
-    if [ -n "$quickjs_source" ]; then
-        set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_QUICKJS=$quickjs_source"
     fi
     if [ -n "$stb_source" ]; then
         set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_STB=$stb_source"
@@ -201,9 +170,9 @@ case "$action" in
         fi
         cmake --preset psp
         cmake --build "$root/build-preset-psp" --target \
-            tilefinch_core psp-browser-fixture psp-browser-script -j 8
+            tilefinch_core psp-browser-script -j 8
         printf '%s\n' \
-            "psp: fixture and full interactive EBOOTs built for Allegrex"
+            "psp: interactive EBOOT built for Allegrex"
         ;;
     release)
         ensure_release

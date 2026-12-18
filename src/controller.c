@@ -5799,14 +5799,6 @@ bool controller_scroll_to_bottom(BrowserController *controller,
                                  viewport_height);
 }
 
-bool controller_execute_action(BrowserController *controller,
-                               const ControllerAction *action,
-                               size_t maximum_bytes, long timeout_ms)
-{
-    return controller_execute_action_handoff(
-        controller, action, maximum_bytes, timeout_ms, NULL, 0);
-}
-
 bool controller_execute_action_handoff(
     BrowserController *controller, const ControllerAction *action,
     size_t maximum_bytes, long timeout_ms, char *adapter_redirect,

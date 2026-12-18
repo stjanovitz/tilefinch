@@ -27,7 +27,11 @@ const char *media_failure_headline(MediaFailureKind kind)
     case MEDIA_FAILURE_DECODER_NOT_STARTED:
         return "VIDEO DECODER COULDN'T START";
     case MEDIA_FAILURE_FORMAT_UNSUPPORTED:
+#ifdef TILEFINCH_LIBRARY
+        return "CAN'T PLAY THIS VIDEO FORMAT";
+#else
         return "PSP CAN'T PLAY THIS VIDEO FORMAT";
+#endif
     case MEDIA_FAILURE_SOURCE_REFUSED:
         return "VIDEO SOURCE COULD NOT OPEN";
     case MEDIA_FAILURE_STREAM_UNAVAILABLE:
@@ -49,7 +53,11 @@ const char *media_failure_headline(MediaFailureKind kind)
     case MEDIA_FAILURE_INSECURE_AUDIO_BLOCKED:
         return "UNENCRYPTED AUDIO BLOCKED";
     case MEDIA_FAILURE_AUDIO_DECODE:
+#ifdef TILEFINCH_LIBRARY
+        return "CAN'T PLAY THIS AUDIO";
+#else
         return "PSP CAN'T PLAY THIS AUDIO";
+#endif
     case MEDIA_FAILURE_OTHER:
     default:
         return NULL;
@@ -86,7 +94,11 @@ const char *media_failure_detail_text(MediaFailureDetail detail)
     case MEDIA_FAILURE_DETAIL_REFERENCES:
         return "Uses over 3 reference frames";
     case MEDIA_FAILURE_DETAIL_PICTURES_REFUSED:
+#ifdef TILEFINCH_LIBRARY
+        return "Video decoder refused its pictures";
+#else
         return "PSP decoder refused its pictures";
+#endif
     case MEDIA_FAILURE_DETAIL_HIGH_TOO_LARGE:
         return "High profile, over 432x240";
     case MEDIA_FAILURE_DETAIL_PROFILE:
@@ -118,15 +130,27 @@ const char *media_failure_detail_text(MediaFailureDetail detail)
     case MEDIA_FAILURE_DETAIL_LIVE:
         return "Unsupported live stream";
     case MEDIA_FAILURE_DETAIL_CHECK_NETWORK:
+#ifdef TILEFINCH_LIBRARY
+        return "Check your network, then retry";
+#else
         return "Check Wi-Fi, then press X to retry";
+#endif
     case MEDIA_FAILURE_DETAIL_CLOSE_TABS:
         return "Close other tabs, then retry";
     case MEDIA_FAILURE_DETAIL_RESTART:
         return "Retry, or restart Tilefinch";
     case MEDIA_FAILURE_DETAIL_DRM:
+#ifdef TILEFINCH_LIBRARY
+        return "Can't play DRM videos";
+#else
         return "PSP can't play DRM videos";
+#endif
     case MEDIA_FAILURE_DETAIL_PAID:
+#ifdef TILEFINCH_LIBRARY
+        return "Can't play paid videos";
+#else
         return "PSP can't play paid videos";
+#endif
     case MEDIA_FAILURE_DETAIL_NO_ENCRYPTED_STREAM:
         return "This station is not encrypted";
     case MEDIA_FAILURE_DETAIL_SITE_INFORMATION:

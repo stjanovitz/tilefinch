@@ -433,7 +433,8 @@ static bool directory_read(ZipInstall *install, uint32_t size, const char *sugge
             || (entry->method != 0 && entry->method != 8)
             || (entry->method == 0 && ((entry->flags & 6u) || entry->compressed != entry->unpacked))
             || entry->unpacked > ZIP_INSTALL_FILE_LIMIT || entry->compressed > size
-            || name + extra + comment > central + bytes - at - sizeof(h)) return false;
+            || (size_t) name + (size_t) extra + (size_t) comment
+                > central + bytes - at - sizeof(h)) return false;
         if (!read_at(install->archive, at+46, entry->name, name)
             || memchr(entry->name, 0, name) || !path_valid(entry->name)
             || !extras(install->archive, at+46+name, extra)) return false;
@@ -447,7 +448,8 @@ static bool directory_read(ZipInstall *install, uint32_t size, const char *sugge
         for (size_t j = 0; j < i; j++) {
             ZipEntry *prior = &install->entries[j];
             size_t a = strlen(entry->name), b = strlen(prior->name);
-            if (entry->directory) a--; if (prior->directory) b--;
+            if (entry->directory) a--;
+            if (prior->directory) b--;
             if ((a == b && !strncasecmp(entry->name, prior->name, a))
                 || (!entry->directory && b > a && prior->name[a] == '/' && !strncasecmp(entry->name, prior->name, a))
                 || (!prior->directory && a > b && entry->name[b] == '/' && !strncasecmp(entry->name, prior->name, b))

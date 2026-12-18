@@ -490,7 +490,7 @@ static int test_page_arrow_default_action(void)
     PspUiState ui;
     psp_ui_init(&ui);
     CHECK(!ui.page_arrow_keys);
-    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, TILEFINCH_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "b"));
     ScriptResult result = {0};
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
@@ -499,13 +499,13 @@ static int test_page_arrow_default_action(void)
     CHECK(browser_engine_focus_move(engine, false));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     ui.page_arrow_keys = true;
-    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, TILEFINCH_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     /* keyup cancellation is not a cancellation of the focus default. */
-    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_RIGHT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, TILEFINCH_RIGHT));
     CHECK(bounded_focus_engine_focused(engine, "b"));
     ui.page_arrow_keys = false;
-    CHECK(psp_ui_dispatch_directional_input(view, &ui, CONTROLLER_FOCUS_LEFT));
+    CHECK(psp_ui_dispatch_directional_input(view, &ui, TILEFINCH_LEFT));
     CHECK(bounded_focus_engine_focused(engine, "a"));
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
         "pocSummary=events.join('/')", "<arrow-events>", &result));

@@ -369,7 +369,7 @@ static SmallFileRead read_small_file(Budget *budget, const char *path,
     *length = 0;
     FILE *file = store_open(path, "rb");
     if (file == NULL) return SMALL_FILE_IO_ERROR;
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     if (paced) {
         tilefinch_test_faults()->script_cache_read_attempts++;
         if (tilefinch_test_faults()->fail_next_script_cache_read) {
@@ -457,7 +457,7 @@ static void index_load(BrowserSession *session)
 static bool script_disk_publish(const char *temporary, const char *path,
                                 bool index, bool *destination_gone)
 {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
     unsigned *count = index
         ? &tilefinch_test_faults()->fail_script_cache_index_renames
         : &tilefinch_test_faults()->fail_script_cache_pack_renames;

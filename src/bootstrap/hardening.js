@@ -203,7 +203,11 @@
   const createElement = document.createElement;
   const nativeWebglRender = globalThis.__tilefinchWebGLRender;
   const nativeWebglPremultiply = globalThis.__tilefinchWebGLPremultiplyUpload;
+  const nativeWebglDrawingLimits = globalThis.__tilefinchWebGLDrawingLimits;
+  const isLibraryProfile = Boolean(globalThis.__tilefinchPlatformProfile);
   deleteProperty(globalThis, "__tilefinchWebGLPremultiplyUpload");
+  deleteProperty(globalThis, "__tilefinchWebGLDrawingLimits");
+  deleteProperty(globalThis, "__tilefinchPlatformProfile");
   const bitmapFinalization = typeof FinalizationRegistry === "function" ? {
     __proto__: null,
     FinalizationRegistry,
@@ -305,7 +309,13 @@
         defineProperty(publish, "canvasUploads", { __proto__: null, value: canvasUploads });
         defineProperty(publish, "webglRender", { __proto__: null, value: nativeWebglRender });
         defineProperty(publish, "webglPremultiply", { __proto__: null, value: nativeWebglPremultiply });
+        if (nativeWebglDrawingLimits)
+          defineProperty(publish, "webglDrawingLimits", { __proto__: null, value: nativeWebglDrawingLimits });
+        if (isLibraryProfile)
+          defineProperty(publish, "libraryMode", { __proto__: null, value: true });
       }
+      if (feature === 16 && isLibraryProfile)
+        defineProperty(publish, "libraryMode", { __proto__: null, value: true });
       if (feature === 0)
         defineProperty(publish, "createElement", { __proto__: null, value: createElement });
       if (feature === 0 && bitmapFinalization)

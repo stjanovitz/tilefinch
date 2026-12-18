@@ -2159,10 +2159,6 @@ static bool run_command_loop(FILE *commands, bool interactive,
         }
         if (private_console_fd >= 0
             && !private_console_command_allowed(line)) goto failed;
-        if (getenv("TILEFINCH_LAYOUT_DIFF") != NULL)
-            fprintf(stderr, "lab-command: %s%s%s\n", line,
-                    argument == NULL ? "" : " ",
-                    argument == NULL ? "" : argument);
         if (loop_command_is_user_input(line))
             browser_engine_note_user_input(engine);
         bool changed = true, reset_cache = false, ok = true;
@@ -2502,10 +2498,6 @@ static bool run_command_loop(FILE *commands, bool interactive,
                 && browser_engine_pointer_event(
                        engine, CONTROLLER_POINTER_MOVE, (int) x, (int) y,
                        &activate, &page_changed);
-            if (getenv("TILEFINCH_LAYOUT_DIFF") != NULL)
-                fprintf(stderr, "lab-pointer-move: x=%ld y=%ld ok=%d "
-                        "page-changed=%d\n", x, y, (int) ok,
-                        (int) page_changed);
         } else if (strcmp(line, "nub-drag") == 0 && argument != NULL) {
             /* Replay raw analog samples and held Cross, through the same UI
                state and browser dispatch as the PSP frontend. */

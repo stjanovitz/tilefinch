@@ -310,7 +310,7 @@ static bool gpos_kerning(FontGpos *gpos, unsigned left, unsigned right,
     const FontGposPlan *plan = &gpos->plans[script];
     if (plan->count == 0) return false;
     if (plan->count > 1 && gpos->cached_scale != scale) {
-#ifndef __PSP__
+#ifdef TILEFINCH_TEST_FAULTS
         tilefinch_test_faults()->web_font_kerning_cache_resets++;
 #endif
         memset(gpos->cache, 0, sizeof(gpos->cache));

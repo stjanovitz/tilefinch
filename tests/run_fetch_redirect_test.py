@@ -11,7 +11,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-# FETCH_RESPONSE_COOKIE_CAPACITY (include/tilefinch/fetch.h): Set-Cookie
+# FETCH_RESPONSE_COOKIE_CAPACITY (internal/include/tilefinch/fetch.h): Set-Cookie
 # fields a request keeps over its whole redirect chain.
 COOKIE_CAPACITY = 128
 

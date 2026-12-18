@@ -61,7 +61,7 @@ in a `Location`:
 - A chain that would end on such an address fails. No document, history
   entry, session record, referrer, or script-visible value holds an address
   over 2,047 bytes, and the URL parser and writers used outside the hop
-  machine refuse one (`include/tilefinch/url.h`).
+  machine refuse one (`internal/include/tilefinch/url.h`).
 
 Inputs must already be ASCII. Raw Unicode hostnames, whitespace, control
 bytes, non-HTTP schemes, and malformed ports/authorities are rejected. A
@@ -134,8 +134,16 @@ stream consumer or influence an explicit redirect hop.
 
 ### Per-site User-Agent
 
-Every request carries `TILEFINCH_BROWSER_USER_AGENT` except where
-`src/site_identity.c` names a site. The identity belongs to the top-level
+Every request carries `TILEFINCH_BROWSER_USER_AGENT`
+(`internal/include/tilefinch/user_agent.h`) except where
+`src/site_identity.c` names a site. In the PSP browser it is:
+
+```text
+Mozilla/5.0 (iPhone; PlayStation Portable; Tilefinch/0.1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1
+```
+
+libtilefinch names the host operating system instead
+([TLS and the user agent](LIBTILEFINCH.md#tls-and-the-user-agent)). The identity belongs to the top-level
 document: a top-level navigation takes it from its target, and each redirect
 hop of that navigation takes it from the hop's own target, so every document
 gets the identity of the host that served it. Subresources (including
@@ -145,8 +153,10 @@ realms report it as `navigator.userAgent` and `navigator.appVersion`. Client
 Hints are the same everywhere. A caller that sets an explicit User-Agent (a
 native service such as the YouTube provider) keeps it on every hop.
 
-Two Google sites get the plain `Mozilla/5.0 (PlayStation Portable)
-Tilefinch/0.1` instead:
+Two Google sites get a plain user agent instead:
+`Mozilla/5.0 (PlayStation Portable) Tilefinch/0.1` in the PSP browser, and
+`Mozilla/5.0 (<OS>) Tilefinch/0.1` in libtilefinch, with the same `<OS>` as
+its usual user agent:
 
 | Top-level host | When | Why | Refusal |
 |---|---|---|---|

@@ -801,8 +801,8 @@ static const char *fetch_low_client_hint_headers[] = {
     "Sec-CH-UA: \"" TILEFINCH_BROWSER_BRAND "\";v=\""
         TILEFINCH_BROWSER_BRAND_VERSION
         "\", \"Not.A/Brand\";v=\"99\"",
-    "Sec-CH-UA-Mobile: ?1",
-    "Sec-CH-UA-Platform: \"PlayStation Portable\""
+    "Sec-CH-UA-Mobile: " TILEFINCH_PLATFORM_MOBILE_CH,
+    "Sec-CH-UA-Platform: \"" TILEFINCH_PLATFORM_NAME "\""
 };
 
 typedef struct {
@@ -816,11 +816,13 @@ static const FetchHighClientHint fetch_high_client_hints[] = {
     {"Sec-CH-UA-Full-Version-List", "Sec-CH-UA-Full-Version-List: \""
         TILEFINCH_BROWSER_BRAND "\";v=\"" TILEFINCH_BROWSER_FULL_VERSION
         "\", \"Not.A/Brand\";v=\"99.0.0.0\""},
-    {"Sec-CH-UA-Arch", "Sec-CH-UA-Arch: \"MIPS\""},
-    {"Sec-CH-UA-Bitness", "Sec-CH-UA-Bitness: \"32\""},
-    {"Sec-CH-UA-Form-Factors", "Sec-CH-UA-Form-Factors: \"Mobile\""},
-    {"Sec-CH-UA-Model", "Sec-CH-UA-Model: \"PSP-3000\""},
-    {"Sec-CH-UA-Platform-Version", "Sec-CH-UA-Platform-Version: \"6.61\""},
+    {"Sec-CH-UA-Arch", "Sec-CH-UA-Arch: \"" TILEFINCH_PLATFORM_ARCH "\""},
+    {"Sec-CH-UA-Bitness", "Sec-CH-UA-Bitness: \"" TILEFINCH_PLATFORM_BITNESS "\""},
+    {"Sec-CH-UA-Form-Factors",
+        "Sec-CH-UA-Form-Factors: \"" TILEFINCH_PLATFORM_FORM_FACTOR "\""},
+    {"Sec-CH-UA-Model", "Sec-CH-UA-Model: \"" TILEFINCH_PLATFORM_MODEL "\""},
+    {"Sec-CH-UA-Platform-Version",
+        "Sec-CH-UA-Platform-Version: \"" TILEFINCH_PLATFORM_VERSION "\""},
     {"Sec-CH-UA-WoW64", "Sec-CH-UA-WoW64: ?0"}
 };
 

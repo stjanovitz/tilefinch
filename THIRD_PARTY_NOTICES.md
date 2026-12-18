@@ -71,9 +71,9 @@ runtime assets or immutable engine data.
   texts are under `third_party/public_suffix/`; MPL-2.0 §3.2 requires telling
   binary recipients how to obtain the data's source form (the README there
   records the upstream commit and hash).
-- **libcurl 8.22.0**: curl license (MIT-style). The default PSP release
-  cross-builds this hash-pinned official source archive inside the project;
-  `TILEFINCH_PSP_TRANSPORT_MODE=LEGACY` is a non-release escape hatch.
+- **libcurl 8.22.0**: curl license (MIT-style). The PSP build with live
+  networking cross-builds this hash-pinned official source archive inside the
+  project.
 - **mbed TLS 3.6.7 LTS**: dual Apache-2.0 / GPL-2.0-or-later; Tilefinch
   elects Apache-2.0. The default PSP release cross-builds the hash-pinned
   official source archive with a narrow PSP time portability patch
@@ -208,7 +208,7 @@ notice in this file.
   version 3; see `NOTICES/pspdev/psp-cfw-sdk/gpl-3.0.txt`. The plugin
   contains no code under the Tilefinch Community License. Its own source
   (`src/psp_xmb_redirect.c`, `src/xmb_redirect_policy.c` and
-  `include/tilefinch/xmb_redirect_policy.h`) is in the Source code
+  `internal/include/tilefinch/xmb_redirect_policy.h`) is in the Source code
   download of the [matching release](https://github.com/stjanovitz/tilefinch/releases);
   the kernel import library's source is in that release's relink ZIP,
   beside the pthread-embedded source and the rebuild instructions.
