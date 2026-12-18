@@ -938,7 +938,11 @@ static bool test_cached_stylesheet_preserves_user_context_guard(void)
                 "document.getElementById('probe')).color", "<cache-probe>",
                 &result)
             && strcmp(result.summary, "rgb(0, 0, 255)") == 0
-            && navigation.performance.compiled_stylesheet_cache_hits == 1
+            && (pass == 0
+                    ? navigation.performance
+                              .compiled_stylesheet_cache_head_refusals == 1
+                    : navigation.performance
+                              .compiled_stylesheet_cache_head_hits == 1)
             && navigation.performance.blocking_stylesheet_commit_continuations
                    == (pass == 0 ? 0u : 1u);
         if (!checked) fprintf(stderr,

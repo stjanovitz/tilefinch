@@ -62,7 +62,8 @@ bool layout_block_emit_decoration(
        sticky page chrome is the high-value mobile use, and bounding it here
        prevents long articles from turning a cosmetic declaration into
        repeated full-page pixel work on the PSP. */
-    if (!style->fixed_position && !style->sticky_position) {
+    if ((!style->fixed_position && !style->sticky_position)
+        || style->opacity == 0 || style->visibility_hidden) {
         backdrop_blur = 0u;
     }
     int border_radius_code = stylesheet_border_radius_code(

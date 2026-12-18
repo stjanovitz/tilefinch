@@ -13,7 +13,7 @@ static bool navigation_proof_attribute_styled_only(const char *name)
         || (strncmp(name, "data-", 5u) == 0
             && strncmp(name, "data-tilefinch", 14u) != 0
             && strcmp(name, "data-placeholder") != 0)
-        || strncmp(name, "aria-", 5u) == 0;
+        || navigation_attribute_is_non_presentational(name);
 }
 
 /* Whether record `record` (an attribute or inline-style write to a

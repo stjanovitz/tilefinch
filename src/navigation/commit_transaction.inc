@@ -550,10 +550,12 @@ static bool navigation_markup_image_rendered(
    markup image stays eligible, as before. */
 static size_t navigation_collect_markup_image_priority(
     Budget *budget, const Stylesheet *sheet, const PocDocument *document,
-    ImagePriorityTarget *targets, size_t capacity, size_t existing_count)
+    ImagePriorityTarget *targets, size_t array_capacity, size_t capacity,
+    size_t existing_count)
 {
     if (document == NULL || document->html == NULL || targets == NULL
-        || existing_count >= capacity) return 0;
+        || existing_count >= array_capacity) return 0;
+    if (capacity > array_capacity) capacity = array_capacity;
     NavigationMarkupImageStyles memo = {
         .sheet = sheet,
         .first_hidden = SIZE_MAX
@@ -564,10 +566,12 @@ static size_t navigation_collect_markup_image_priority(
             NAVIGATION_MARKUP_IMAGE_ANCESTOR_LIMIT * sizeof(*memo.styles));
     }
     size_t count = existing_count;
+    size_t budgeted_count = existing_count;
     lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
-    for (unsigned pass = 0; pass < 2 && count < capacity; pass++) {
+    for (unsigned pass = 0; pass < 2 && count < array_capacity; pass++) {
         size_t visited = 0;
         for (lxb_dom_node_t *node = root; node != NULL
+             && count < array_capacity
              && visited++ < NAVIGATION_DOM_TRAVERSAL_NODE_LIMIT;) {
             if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
                 && node_name_is(node, "img")) {
@@ -575,7 +579,13 @@ static size_t navigation_collect_markup_image_priority(
                     node, "fetchpriority", "high");
                 bool lazy = navigation_attribute_equals(
                     node, "loading", "lazy");
+                size_t src_len = 0;
+                const char *src = document_attribute(node, "src", &src_len);
+                bool exempt_data = src != NULL && src_len >= 5u
+                    && src_len <= 4096u
+                    && strncasecmp(src, "data:", 5u) == 0;
                 if (((pass == 0 && high) || (pass == 1 && !high && !lazy))
+                    && (exempt_data || budgeted_count < capacity)
                     && navigation_markup_image_rendered(&memo, node)) {
                     ImagePriorityTarget candidate = {
                         .node = node,
@@ -585,6 +595,7 @@ static size_t navigation_collect_markup_image_priority(
                     if (!navigation_image_priority_contains(
                             targets, count, &candidate)) {
                         targets[count++] = candidate;
+                        if (!exempt_data) budgeted_count++;
                     }
                 }
             }
@@ -1399,6 +1410,7 @@ typedef struct {
     bool stylesheet_external_current;
     bool user_stylesheet_current;
     bool script_document_may_have_changed;
+    bool stylesheet_fingerprint_valid;
     uint64_t adopted_stylesheet_fingerprint;
     /* A static document's cache key (navigation_static_stylesheet_fingerprint)
        of the inputs commit_style compiled or took its sheet from. */
@@ -1642,10 +1654,11 @@ static TILEFINCH_OUT_OF_LINE bool commit_style(NavigationSession *session,
         && txn->streaming->blocking_stylesheet_fingerprint_valid
         && txn->streaming->viewport.css_width == session->viewport.css_width
         && txn->streaming->viewport.css_height == session->viewport.css_height
-        && txn->streaming->blocking_stylesheet.viewport_width
-            == session->viewport.css_width
-        && txn->streaming->blocking_stylesheet.viewport_height
-            == session->viewport.css_height
+        && ((txn->streaming->blocking_stylesheet.viewport_width
+                 == session->viewport.css_width
+             && txn->streaming->blocking_stylesheet.viewport_height
+                 == session->viewport.css_height)
+            || !txn->streaming->blocking_stylesheet.has_viewport_media_query)
         && strcmp(txn->streaming->resource_base_url,
                   session->page.resource_base_url) == 0
         && strcmp(txn->streaming->referrer_policy,
@@ -1668,9 +1681,11 @@ static TILEFINCH_OUT_OF_LINE bool commit_style(NavigationSession *session,
         if (fingerprinted
             && final_fingerprint
                != txn->streaming->blocking_stylesheet_fingerprint
-            && navigation_stream_continue_stylesheet_suffix(
+            && navigation_stream_continue_stylesheet_suffix_with_resources(
                    txn->streaming, &session->page.document, final_fingerprint,
-                   true)) {
+                   !session->external_resources_enabled,
+                   session->page.resource_scheduler,
+                   &session->page.stylesheet_resources)) {
             session->performance.blocking_stylesheet_commit_continuations++;
         }
         if (fingerprinted
@@ -1689,6 +1704,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_style(NavigationSession *session,
             txn->adopted_streaming_stylesheet = true;
             txn->stylesheet_external_current = true;
             txn->user_stylesheet_current = true;
+            txn->stylesheet_fingerprint_valid = true;
             txn->adopted_stylesheet_fingerprint = final_fingerprint;
             navigation_record_compiled_stylesheet(session, final_fingerprint);
             session->performance.blocking_stylesheet_adoptions++;
@@ -1712,8 +1728,97 @@ static TILEFINCH_OUT_OF_LINE bool commit_style(NavigationSession *session,
             txn->adopted_compiled_stylesheet = true;
             txn->stylesheet_external_current = true;
             txn->user_stylesheet_current = true;
+            txn->stylesheet_fingerprint_valid = true;
             txn->adopted_stylesheet_fingerprint = final_fingerprint;
             navigation_record_compiled_stylesheet(session, final_fingerprint);
+        } else if (fingerprinted
+                   && session->external_resources_enabled
+                   && session->compiled_stylesheet_cache_ready
+                   && session->compiled_stylesheet_cache_head_valid) {
+            uint64_t head_key = 0;
+            size_t head_inputs = 0, body_inputs = 0;
+            bool body_inline = false;
+            if (navigation_stream_stylesheet_head_key(
+                    txn->streaming, &session->page.document, &head_key,
+                    &head_inputs, &body_inputs, &body_inline)
+                && head_key == session->compiled_stylesheet_cache_head_key) {
+                NavigationStylesheetInput *inputs = NULL;
+                size_t input_count = 0;
+                bool overflow = false;
+                if (navigation_stream_collect_stylesheet_inputs(
+                        txn->streaming, &session->page.document, &inputs,
+                        &input_count, &overflow)
+                    && !overflow
+                    && input_count == head_inputs + body_inputs) {
+                    NavigationStylesheetInput *prefix = head_inputs == 0 ? NULL
+                        : budget_malloc(session->budget,
+                                        head_inputs * sizeof(*prefix));
+                    if (head_inputs == 0 || prefix != NULL) {
+                        if (navigation_compiled_stylesheet_cache_take_head(
+                                session, head_key,
+                                &txn->streaming->blocking_stylesheet,
+                                &txn->streaming->blocking_stylesheets)) {
+                            Stylesheet *sheet =
+                                &txn->streaming->blocking_stylesheet;
+                            sheet->noscript_rendered =
+                                session->page.document.noscript_rendered;
+                            sheet->noscript_images =
+                                session->page.document.noscript_images;
+                            sheet->font_text_pages =
+                                session->page.document.font_text_pages;
+                            if (head_inputs != 0)
+                                memcpy(prefix, inputs,
+                                       head_inputs * sizeof(*prefix));
+                            navigation_stream_replace_stylesheet_inputs(
+                                txn->streaming, prefix, head_inputs, false);
+                            prefix = NULL;
+                            txn->streaming->blocking_stylesheet_user_css =
+                                navigation_stylesheet_user_css_hash(session);
+                            txn->streaming->blocking_stylesheet_ready = true;
+                            txn->streaming->blocking_stylesheet_fingerprint_valid =
+                                false;
+                            bool continued =
+                                navigation_stream_continue_stylesheet_suffix_with_resources(
+                                    txn->streaming, &session->page.document,
+                                    final_fingerprint,
+                                    !session->external_resources_enabled,
+                                    session->page.resource_scheduler,
+                                    &session->page.stylesheet_resources);
+                            if (continued) {
+                                session->performance
+                                    .blocking_stylesheet_commit_continuations++;
+                                session->page.stylesheet =
+                                    txn->streaming->blocking_stylesheet;
+                                memset(&txn->streaming->blocking_stylesheet, 0,
+                                       sizeof(txn->streaming
+                                                  ->blocking_stylesheet));
+                                txn->streaming->blocking_stylesheet_ready =
+                                    false;
+                                session->page.external_stylesheets =
+                                    txn->streaming->blocking_stylesheets;
+                                txn->adopted_compiled_stylesheet = true;
+                                txn->stylesheet_external_current = true;
+                                txn->user_stylesheet_current = true;
+                                txn->stylesheet_fingerprint_valid = true;
+                                txn->adopted_stylesheet_fingerprint =
+                                    final_fingerprint;
+                                navigation_record_compiled_stylesheet(
+                                    session, final_fingerprint);
+                                if (session->page.runtime != NULL) {
+                                    script_runtime_set_stylesheet(
+                                        session->page.runtime,
+                                        &session->page.stylesheet);
+                                }
+                            } else {
+                                navigation_stream_release_blocking_stylesheet(
+                                    txn->streaming);
+                            }
+                        }
+                        budget_free(session->budget, prefix);
+                    }
+                }
+                budget_free(session->budget, inputs);
+            }
         }
     }
     /* A static document (a provider page, including Back to one) whose
@@ -1757,10 +1862,11 @@ static TILEFINCH_OUT_OF_LINE bool commit_external_sheets(NavigationSession *sess
 {
     uint64_t phase_started = 0;
     if (session->external_resources_enabled) {
-        if (stylesheet_document_resources_prepare_complete_census(
-                &session->page.stylesheet_resources)) {
+        if (stylesheet_document_resources_prepare_complete_census_for_document(
+                &session->page.stylesheet_resources, &session->page.document)) {
             txn->stylesheet_external_current = false;
             txn->user_stylesheet_current = false;
+            txn->stylesheet_fingerprint_valid = false;
             session->page.compiled_stylesheet_cacheable = false;
         }
         phase_started = navigation_now_us();
@@ -1800,9 +1906,30 @@ static TILEFINCH_OUT_OF_LINE bool commit_external_sheets(NavigationSession *sess
             }
         }
         /* Preserve the final bounded retry when an individual stylesheet
-           failed even though the aggregate discovery pass completed. */
+           failed transiently even though the aggregate discovery pass completed. */
         txn->stylesheet_external_current = txn->stylesheet_external_current
-            || session->page.external_stylesheets.failed == 0;
+            || session->page.external_stylesheets.failed == 0
+            || session->page.stylesheet_resources.transient_failures == 0;
+        /* Compress retained uncompressed CSS source text post-commit so the
+           page ledger frees megabytes of raw CSS and releases its shared-body
+           pin on the HTTP cache before post-commit scripts run. */
+        (void) stylesheet_document_resources_compress_bodies(
+            &session->page.stylesheet_resources);
+        if (txn->stylesheet_external_current && !txn->stylesheet_fingerprint_valid
+            && txn->streaming != NULL) {
+            uint64_t fingerprint_started = navigation_now_us();
+            uint64_t built_fingerprint = 0;
+            bool fingerprinted = navigation_stream_stylesheet_fingerprint(
+                txn->streaming, &session->page.document, &built_fingerprint);
+            uint64_t fingerprint_finished = navigation_now_us();
+            session->performance.blocking_stylesheet_fingerprint_us +=
+                fingerprint_finished >= fingerprint_started
+                    ? fingerprint_finished - fingerprint_started : 0;
+            if (fingerprinted) {
+                txn->adopted_stylesheet_fingerprint = built_fingerprint;
+                txn->stylesheet_fingerprint_valid = true;
+            }
+        }
         if (txn->streaming == NULL
             || !txn->streaming->stylesheet_event_baseline_adopted) {
             navigation_adopt_stylesheet_events(
@@ -2082,14 +2209,22 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
 
 /* Post-script style: rebuild the sheet if scripts changed what it was
    compiled from, and drop reused styles the script mutations reached. */
+static bool navigation_commit_try_append_style_sources(
+    NavigationSession *session, const ScriptMutationJournal *mutations);
+
 static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *session,
                                                            NavigationCommitTxn *txn)
 {
     uint64_t phase_started = 0;
     if (txn->script_document_may_have_changed) {
         phase_started = navigation_now_us();
+        ScriptMutationJournal committed = {0};
+        bool has_committed = session->page.runtime != NULL
+            && script_runtime_consume_mutations(
+                session->page.runtime, &committed);
         bool rebuild_stylesheet = true;
-        if (txn->adopted_streaming_stylesheet || txn->adopted_compiled_stylesheet) {
+        if (txn->stylesheet_fingerprint_valid && txn->stylesheet_external_current
+            && txn->streaming != NULL) {
             uint64_t fingerprint_started = navigation_now_us();
             uint64_t post_script_fingerprint = 0;
             bool fingerprinted = navigation_stream_stylesheet_fingerprint(
@@ -2105,6 +2240,14 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
             if (!rebuild_stylesheet) {
                 session->performance.blocking_stylesheet_final_reuses++;
             }
+        }
+        if (rebuild_stylesheet && txn->stylesheet_external_current
+            && has_committed && committed.count != 0
+            && !committed.overflowed && !committed.retirement_unobserved
+            && navigation_commit_try_append_style_sources(
+                   session, &committed)) {
+            rebuild_stylesheet = false;
+            session->performance.blocking_stylesheet_final_reuses++;
         }
         if (rebuild_stylesheet) {
             session->page.compiled_stylesheet_cacheable = false;
@@ -2130,12 +2273,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
            reached (all of it when the journal cannot say) so the commit
            layout does not keep, say, a button's style from before its
            class changed. */
-        if (session->page.runtime != NULL) {
-            ScriptMutationJournal committed = {0};
-            if (script_runtime_consume_mutations(
-                    session->page.runtime, &committed)
-                && session->page.layout_reuse != NULL)
-                navigation_prepare_layout_reuse(session, &committed, false, NULL);
+        if (has_committed && session->page.layout_reuse != NULL) {
+            navigation_prepare_layout_reuse(session, &committed, false, NULL);
         }
         session->performance.style_us += navigation_record_slice(
             session, NAVIGATION_SLICE_STYLE, phase_started,
@@ -2186,6 +2325,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_final_style(NavigationSession *session,
                     session->page.runtime, &session->page.stylesheet);
             }
         }
+        (void) stylesheet_document_resources_compress_bodies(
+            &session->page.stylesheet_resources);
         if (!navigation_dispatch_stylesheet_events(
                 session, session->page.resource_base_url)
             && navigation_assess_script_memory(session, "stylesheet-events")
@@ -2531,6 +2672,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
             session->prepare_reader_candidates
                 ? NULL : &session->page.stylesheet,
             &session->page.document, image_priority_targets,
+            NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT,
             markup_priority_capacity, image_priority_count);
         image_priority_count += raster_added;
         markup_priority_added += raster_added;
@@ -2561,6 +2703,10 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
         bool image_pipeline_refused = false;
         ImageLayoutBoxes image_scale;
         navigation_lend_image_scale(session, &image_scale);
+        if (txn->streaming != NULL && layout_priority_count == 0
+            && !static_image_plan && !session->prepare_reader_candidates) {
+            image_scale.decode_after_layout = true;
+        }
         navigation_lend_preview_svgs(session, txn);
         bool priority_loaded = !static_svg_refused
             && (image_priority_count == 0

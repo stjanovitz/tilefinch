@@ -213,6 +213,23 @@ struct StyleResolveScratch {
 #define STYLE_DECLARATION_ALL_MASK \
     (STYLE_DECLARATION_ALL_INHERIT | STYLE_DECLARATION_ALL_UNSET \
      | STYLE_DECLARATION_ALL_INITIAL)
+/* Two-stage lazy declaration parsing flags (zero StyleDeclaration growth):
+   - LAZY_UNPARSED: raw trimmed CSS declaration block sits in `deferred_declarations`
+     and has not yet run `style_parse_declarations`.
+   - ARENA_BACKED: `deferred_declarations` points into `sheet->selector_chunks`
+     (never individually `budget_free`d; stays valid for head_mark rollback and
+     stable hashing in `declaration_index_slots`).
+   - LAZY_IMPORTANT: which cascade lane (0 = normal, 1 = !important) this lazy
+     declaration parses when materialized.
+   - HAS_DYNAMIC: after materialization, runtime-deferred evaluation is still
+     required (var(), em/rem/ch, cq*, logical, calc font-size, unresolved web font).
+   - AFTER_HEAD_MARK: a head-mark declaration materialized after head_mark was
+     captured; `stylesheet_truncate_to_head` resets it back to LAZY_UNPARSED. */
+#define STYLE_DEFERRED_LAZY_UNPARSED UINT16_C(512)
+#define STYLE_DEFERRED_ARENA_BACKED UINT16_C(1024)
+#define STYLE_DEFERRED_LAZY_IMPORTANT UINT16_C(2048)
+#define STYLE_DEFERRED_HAS_DYNAMIC UINT16_C(4096)
+#define STYLE_DEFERRED_AFTER_HEAD_MARK UINT16_C(8192)
 _Static_assert((STYLE_DEFERRED_NO_FONT_SIZE
                 & (STYLE_DEFERRED_FONT_RELATIVE
                    | STYLE_DEFERRED_NON_FONT_RELATIVE
@@ -224,7 +241,95 @@ _Static_assert((STYLE_DEFERRED_NO_FONT_SIZE
                       | STYLE_DEFERRED_NON_FONT_RELATIVE
                       | STYLE_DEFERRED_LOGICAL | STYLE_DEFERRED_DYNAMIC
                       | STYLE_DEFERRED_CH | STYLE_DECLARATION_ALL_INHERIT))
-                   == 0, "deferred declaration flags must not overlap");
+                   == 0
+               && ((STYLE_DEFERRED_LAZY_UNPARSED | STYLE_DEFERRED_ARENA_BACKED
+                    | STYLE_DEFERRED_LAZY_IMPORTANT
+                    | STYLE_DEFERRED_HAS_DYNAMIC
+                    | STYLE_DEFERRED_AFTER_HEAD_MARK)
+                   & (STYLE_DEFERRED_FONT_RELATIVE
+                      | STYLE_DEFERRED_NON_FONT_RELATIVE
+                      | STYLE_DEFERRED_LOGICAL | STYLE_DEFERRED_DYNAMIC
+                      | STYLE_DEFERRED_CH | STYLE_DEFERRED_NO_FONT_SIZE
+                      | STYLE_DECLARATION_ALL_MASK)) == 0,
+               "deferred declaration flags must not overlap");
+
+static inline bool style_declaration_is_lazy(const StyleDeclaration *d)
+{
+    return d != NULL
+        && (d->deferred_program_reserved & STYLE_DEFERRED_LAZY_UNPARSED) != 0;
+}
+
+static inline bool style_declaration_has_deferred(const StyleDeclaration *d)
+{
+    return d != NULL && d->deferred_declarations != NULL
+        && ((d->deferred_program_reserved & STYLE_DEFERRED_ARENA_BACKED) == 0
+            || (d->deferred_program_reserved & STYLE_DEFERRED_HAS_DYNAMIC) != 0);
+}
+
+/* A declaration a ::before/::after rule applies can create its box. */
+static inline bool style_declaration_may_generate(
+    const StyleDeclaration *declaration)
+{
+    if (declaration == NULL) return false;
+    if (style_declaration_is_lazy(declaration)) {
+        return (declaration->values_flags
+                & STYLE_DECLARATION_VALUES_MAY_CONTENT) != 0;
+    }
+    return (declaration->inherit_mask & S_CONTENT) != 0
+        || ((declaration->mask & S_CONTENT) != 0
+            && (declaration->values_flags
+                & STYLE_DECLARATION_VALUES_GENERATED_CONTENT) != 0)
+        || (declaration->values_flags
+            & STYLE_DECLARATION_VALUES_DEFERRED_CONTENT) != 0;
+}
+
+/* Whether a ::before/::after declaration can supply a CSS background or mask
+   image URL (directly, via a paint stack, via inherit/all, or via var()). */
+static inline bool style_declaration_may_supply_pseudo_image(
+    const Stylesheet *sheet, const StyleDeclaration *declaration)
+{
+    if (declaration == NULL) return true;
+    if (style_declaration_is_lazy(declaration)) {
+        return (declaration->values_flags
+                & STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE) != 0;
+    }
+    if ((declaration->inherit_mask & (S_BACKGROUND_IMAGE | S_MASK_IMAGE)) != 0
+        || (declaration->values_flags
+            & (STYLE_DECLARATION_VALUES_HAS_IMAGE_URL
+               | STYLE_DECLARATION_VALUES_DEFERRED_IMAGE)) != 0) {
+        return true;
+    }
+    if ((declaration->values_flags & STYLE_DECLARATION_VALUES_PAINT_STACK) != 0) {
+        ComputedStyle values;
+        stylesheet_declaration_values(sheet, declaration, &values);
+        uint8_t stack_id = computed_style_paint_stack_id(&values);
+        if (stack_id != 0) {
+            const StylePaintStack *stack =
+                stylesheet_paint_stack(sheet, stack_id);
+            if (stack == NULL
+                || (stack->components
+                    & (STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE
+                       | STYLE_PAINT_COMPONENT_MASK_IMAGE)) != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+#define STYLE_PRESCAN_PROP_KNOWN UINT16_C(1)
+#define STYLE_PRESCAN_PROP_DISCOVER UINT16_C(2)
+#define STYLE_PRESCAN_PROP_SVG_INHERIT UINT16_C(4)
+#define STYLE_PRESCAN_PROP_SVG_SIZE UINT16_C(8)
+#define STYLE_PRESCAN_PROP_CONTENT UINT16_C(16)
+#define STYLE_PRESCAN_PROP_BIDI UINT16_C(32)
+#define STYLE_PRESCAN_PROP_ALL UINT16_C(64)
+#define STYLE_PRESCAN_PROP_IMAGE UINT16_C(128)
+
+uint16_t style_property_prescan_flags(const char *name, size_t name_length);
+bool stylesheet_materialize_declaration(Stylesheet *sheet,
+                                        uint32_t declaration_index,
+                                        uint8_t image_source_slot);
 
 /* A declaration's values encode as (first word, word count) byte pairs,
    each followed by that many nonzero 32-bit words; absent words are zero.

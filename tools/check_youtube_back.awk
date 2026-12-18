@@ -11,7 +11,10 @@ $1 == "tilefinch-input-page:" {
 }
 $1 == "tilefinch-input-focus-target:" {
     m = field_value("mark"); id[m] = field_value("id"); role[m] = field_value("class")
-    target[m] = field_value("url")
+    target[m] = field_value("url"); indicator[m] = field_value("indicator")
+}
+function focus_shown(m) {
+    return visible[m] == 1 || indicator[m] == "authored"
 }
 $1 == "tilefinch-focus-probe:" {
     m = field_value("mark"); rect[m] = field_value("rect"); visible[m] = field_value("visible")
@@ -39,12 +42,12 @@ END {
               loaded["selected"] == 1 && loaded["returned"] == 1 && url["selected"] == url["returned"] &&
               id["selected"] ~ /^yt-result-details-.+/ && id["selected"] == id["returned"] &&
               target["selected"] == target["returned"] && scroll["selected"] == scroll["returned"] &&
-              visible["returned"] == 1 && rect["selected"] == rect["returned"])
+              focus_shown("returned") && rect["selected"] == rect["returned"])
         if (!ok) print "FAIL: early Play, advancing native playback, or selected result continuity." > "/dev/stderr"
         exit !ok
     }
     if (switch_run) {
-        ok = (loaded["selected"] == 1 && scroll["selected"]+0 > 0 && visible["selected"] == 1 &&
+        ok = (loaded["selected"] == 1 && scroll["selected"]+0 > 0 && focus_shown("selected") &&
               role["selected"] == "details" && id["selected"] ~ /^yt-result-details-.+/ &&
               play_ready == 1 && pressed_at > 0 && ready_at > pressed_at &&
               player && loaded["from-player"] == 1 &&
@@ -69,7 +72,7 @@ END {
           generation[from]+0 < generation[watch]+0 && generation[watch]+0 < generation[back]+0 &&
           url[from] != "" && url[from] == url[back] && url[from] != url[watch] &&
           scroll[from] ~ /^[0-9]+$/ && scroll[from] == scroll[back] &&
-          visible[from] == 1 && visible[back] == 1 && rect[from] != "" && rect[from] == rect[back] &&
+          focus_shown(from) && focus_shown(back) && rect[from] != "" && rect[from] == rect[back] &&
           role[from] == "details" && role[back] == role[from] &&
           id[from] ~ /^yt-result-details-.+/ && id[from] == id[back] &&
           target[from] == url[watch] && target[from] == target[back] && role[watch] == "watch-target")
@@ -78,7 +81,7 @@ END {
                     role["deep-reopen"] == "watch-target" && url["deep-reopen"] == url[watch])
     if (cancel) ok = (ok && previews == 2 && cancels == 1 && loaded["restored"] == 1 &&
                       url["restored"] == url[from] && scroll["restored"] == scroll[from] &&
-                      visible["restored"] == 1 && rect["restored"] == rect[from] &&
+                      focus_shown("restored") && rect["restored"] == rect[from] &&
                       role["restored"] == "details" && id["restored"] == id[from] &&
                       target["restored"] == target[from] && generation["restored"]+0 < generation[watch]+0)
     if (!ok) { print "FAIL: Details, restored search position/focus, or reopening did not match." > "/dev/stderr"; exit 1 }

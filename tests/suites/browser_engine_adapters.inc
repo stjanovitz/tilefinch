@@ -2114,7 +2114,17 @@ static int test_google_search_compatibility_adapter(void)
 {
     static const char url[] =
         "https://www.google.com/search?q=PSP%20%26%20games%22%3E";
+    site_identity_reset();
+    /* Live Google is tried first by default across Google domains. */
+    CHECK(!site_adapter_handles_navigation("GET", url)
+          && !site_adapter_handles_navigation(
+                 "GET", "https://www.google.co.uk/search?q=PSP"));
+    /* Once Google refuses a search, the compatibility adapter steps in. */
+    site_identity_google_refused(NULL);
+    (void) site_identity_take_google_refusal_note();
     CHECK(site_adapter_handles_navigation("GET", url)
+          && site_adapter_handles_navigation(
+                 "GET", "https://www.google.co.uk/search?q=PSP")
           && !site_adapter_navigation_requires_network("GET", url)
           && !site_adapter_handles_navigation(
                  "GET", "https://www.google.com/search?q=PSP&tilefinch_raw=1")
@@ -2181,6 +2191,7 @@ static int test_google_search_compatibility_adapter(void)
 
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
+    site_identity_reset();
     return 0;
 }
 
@@ -2348,20 +2359,25 @@ static int test_google_search_identity(void)
     CHECK(site_identity_google_host("https://www.google.com/search?q=a")
           && site_identity_google_host("https://google.com/")
           && site_identity_google_host("http://WWW.Google.com/x")
+          && site_identity_google_host("https://www.google.co.uk/")
+          && site_identity_google_host("https://google.de/search?q=a")
+          && site_identity_google_host("https://www.google.com.au/")
           && !site_identity_google_host("https://www.google.com.evil.test/")
           && !site_identity_google_host("https://maps.google.com/")
           && !site_identity_google_host("https://www.google.com:8443/")
-          && !site_identity_google_host("https://www.google.co.uk/")
           && !site_identity_google_host("https://notgoogle.com/"));
+    /* Live Google is tried first by default across Google domains. */
     CHECK(!site_identity_take_google_opt_in_marker(
               "https://www.google.com/search?q=PSP", stripped,
               sizeof(stripped))
           && !site_identity_take_google_opt_in_marker(
               "https://example.test/search?q=PSP&tilefinch_raw=1",
               stripped, sizeof(stripped))
-          && !site_identity_google_opted_in()
-          && site_identity_user_agent_override(
-                 "https://www.google.com/search?q=PSP") == NULL);
+          && site_identity_google_opted_in()
+          && google_identity_same(site_identity_user_agent_override(
+                 "https://www.google.com/search?q=PSP"), google_ua)
+          && google_identity_same(site_identity_user_agent_override(
+                 "https://www.google.co.uk/search?q=PSP"), google_ua));
     CHECK(site_identity_take_google_opt_in_marker(
               "https://www.google.com/search?tilefinch_raw=1&q=PSP&hl=en#top",
               stripped, sizeof(stripped))
@@ -2372,6 +2388,10 @@ static int test_google_search_identity(void)
               "https://google.com/search?q=a&tilefinch_raw=1", stripped,
               sizeof(stripped))
           && strcmp(stripped, "https://google.com/search?q=a") == 0);
+    CHECK(site_identity_take_google_opt_in_marker(
+              "https://www.google.co.uk/search?q=a&tilefinch_raw=1", stripped,
+              sizeof(stripped))
+          && strcmp(stripped, "https://www.google.co.uk/search?q=a") == 0);
     CHECK(google_identity_same(site_identity_user_agent_override(
               "https://www.google.com/search?q=PSP"), google_ua)
           && site_identity_user_agent_override(
@@ -2495,7 +2515,11 @@ static int test_google_search_identity(void)
     browser_engine_set_defer_script_navigation(engine, true);
     NavigationSession *navigation = browser_engine_navigation(engine);
 
-    /* The compatibility page: DuckDuckGo first, Google with its warning. */
+    /* Live Google is tried first by default; refusal switches to the
+       compatibility page (DuckDuckGo first, Google with its warning), and
+       "Try Google anyway" re-enables live Google with the marker stripped. */
+    site_identity_google_refused(NULL);
+    (void) site_identity_take_google_refusal_note();
     CHECK(browser_engine_begin_navigation_url(engine, search, 1u * MIB, 1000,
                                               true)
           && google_identity_pump(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
@@ -2829,13 +2853,13 @@ static int test_google_accounts_identity(void)
           && !site_identity_accounts_host(set_sid)
           && !site_identity_accounts_host("https://myaccount.google.com/")
           && !site_identity_accounts_host("https://www.google.com/"));
-    CHECK(!site_identity_google_opted_in()
+    CHECK(site_identity_google_opted_in()
           && google_identity_same(site_identity_user_agent_override(accounts),
                                   google_ua)
           && site_identity_user_agent_override(set_sid) == NULL
           && site_identity_user_agent_override(youtube) == NULL
-          && site_identity_user_agent_override(
-                 "https://www.google.com/search?q=PSP") == NULL
+          && google_identity_same(site_identity_user_agent_override(
+                 "https://www.google.com/search?q=PSP"), google_ua)
           && site_identity_user_agent_override(
                  "https://www.gstatic.com/_/probe.js") == NULL
           && site_identity_user_agent_derived(NULL)
@@ -2924,7 +2948,7 @@ static int test_google_accounts_identity(void)
                                google_ua)
           && !site_identity_take_google_fallback(fallback, sizeof(fallback))
           && !site_identity_take_google_refusal_note()
-          && !site_identity_google_opted_in());
+          && site_identity_google_opted_in());
     site_identity_google_opt_in();
     CHECK(google_identity_same(site_identity_user_agent_override(
               "https://www.google.com/search?q=PSP"), google_ua)

@@ -398,7 +398,9 @@ _Static_assert((LAYOUT_REUSE_STYLE_SHARE_BUCKETS
     "style share buckets are masked");
 #define LAYOUT_REUSE_PENDING_NODE_LIMIT 32u
 #define LAYOUT_REUSE_PENDING_TOKEN_LIMIT 32u
-#define LAYOUT_REUSE_INTRINSIC_CAPACITY 128u
+#define LAYOUT_REUSE_INTRINSIC_CAPACITY 256u
+#define LAYOUT_REUSE_INTRINSIC_CAPACITY_LIMIT 4096u
+#define LAYOUT_REUSE_INTRINSIC_PROBE_LIMIT 4u
 #define LAYOUT_REUSE_TABLE_ROW_CAPACITY 32u
 #define LAYOUT_REUSE_TABLE_ROW_PROBE_LIMIT 8u
 #if (LAYOUT_REUSE_TABLE_ROW_CAPACITY \
@@ -561,7 +563,15 @@ struct LayoutReuseCache {
     size_t style_mask;
     size_t style_shortfall;
     bool font_publication_active;
-    LayoutIntrinsicCacheEntry intrinsic[LAYOUT_REUSE_INTRINSIC_CAPACITY];
+    LayoutIntrinsicCacheEntry *intrinsic;
+    size_t intrinsic_mask;
+    size_t intrinsic_count;
+    size_t intrinsic_shortfall;
+    uint64_t intrinsic_clock;
+    uint64_t intrinsic_build_clock;
+    lxb_dom_node_t *pending_intrinsic_nodes[16];
+    uint8_t pending_intrinsic_count;
+    bool pending_intrinsic_clear;
     LayoutReuseTableRowEntry *table_rows;
     LayoutReuseStats stats;
     /* Font/image arrivals do not change CSS counter operations. Transfer the
@@ -1934,6 +1944,17 @@ bool intrinsic_grid_subgrid_column_requirements(
 int intrinsic_text_width(LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, int limit);
 int intrinsic_positioned_width(LayoutContext *context, lxb_dom_node_t *node,
                                const ComputedStyle *parent, int limit);
+bool layout_reuse_intrinsic_ensure(LayoutReuseCache *cache);
+
+static inline size_t layout_intrinsic_cache_hash(
+    lxb_dom_node_t *node, int limit, unsigned kind, bool ignore_own_width)
+{
+    size_t mixed = layout_pointer_hash(node);
+    mixed ^= (size_t) (unsigned) limit * (size_t) UINT32_C(2654435761);
+    mixed ^= (size_t) kind << 3;
+    mixed ^= ignore_own_width ? (size_t) UINT32_C(0x9e3779b9) : 0;
+    return mixed;
+}
 int layout_fixed_scale_floor(int value, int numerator, int denominator);
 int scale_fixed_around_center(int value_fixed, int origin_twice,
                               uint16_t scale_q14);

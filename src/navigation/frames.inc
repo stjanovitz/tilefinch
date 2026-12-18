@@ -2010,7 +2010,8 @@ static bool navigation_complete_frame_response(NavigationSession *session,
     bool exposed_same_origin = final_same_origin && !frame->opaque_origin;
     bool scripts_allowed = tilefinch_frame_sandbox_allows(
         frame->sandbox_flags, TILEFINCH_SANDBOX_ALLOW_SCRIPTS);
-    TilefinchContentSecurityPolicy response_csp;
+    TilefinchContentSecurityPolicy *response_csp = budget_malloc(
+        session->budget, sizeof(*response_csp));
     bool security_snapshot_truncated =
         fetch->security.version == FETCH_RESPONSE_SECURITY_METADATA_VERSION
         ? fetch->security.csp_snapshot_state
@@ -2018,13 +2019,14 @@ static bool navigation_complete_frame_response(NavigationSession *session,
           || fetch->security.frame_policy_snapshot_state
               == FETCH_SECURITY_FIELD_TRUNCATED
         : fetch->response_security_headers_truncated;
-    bool response_policy_valid = tilefinch_csp_parse_response_headers(
-        &response_csp, final_url, fetch->response_headers,
-        fetch->response_headers_length,
-        security_snapshot_truncated);
+    bool response_policy_valid = response_csp != NULL
+        && tilefinch_csp_parse_response_headers(
+               response_csp, final_url, fetch->response_headers,
+               fetch->response_headers_length,
+               security_snapshot_truncated);
     bool embedding_allowed = response_policy_valid
         && tilefinch_frame_embedding_allowed(
-               &response_csp, final_url, frame->parent_url,
+               response_csp, final_url, frame->parent_url,
                fetch->response_headers, fetch->response_headers_length);
     bool ok = fetched_ok && fetch->status_code >= 200
               && fetch->status_code < 400
@@ -2035,8 +2037,8 @@ static bool navigation_complete_frame_response(NavigationSession *session,
                      tilefinch_encoding_from_content_type(
                          fetch->content_type));
     if (ok) {
-        frame->document.content_security_policy = response_csp;
-        if (response_csp.header_present)
+        frame->document.content_security_policy = *response_csp;
+        if (response_csp->header_present)
             (void) document_nonce_hiding_enable(&frame->document);
         /* The child was parsed whole before any of its scripts run, so its
            head's <meta> policies all apply before the first one. */
@@ -2044,6 +2046,7 @@ static bool navigation_complete_frame_response(NavigationSession *session,
             &frame->document.content_security_policy, final_url);
         (void) document_apply_meta_csp(&frame->document, true);
     }
+    budget_free(session->budget, response_csp);
     /* While the page's frame question is open, a small frame document with
        an external classic script keeps its response in case that script
        is big and has to wait for the answer (navigation_frame_hold_heavy):

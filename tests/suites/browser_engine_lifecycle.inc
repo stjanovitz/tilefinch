@@ -222,7 +222,7 @@ static int test_device_defaults(void)
     CHECK(browser_config_init_psp(&c, BROWSER_PSP_MEMORY_REALISTIC)
           && browser_config_validate(&c, error, sizeof(error))
           && c.memory_limit == 32u * MIB && c.non_page_memory_reserve == 8u * MIB
-          && c.javascript.heap_limit == 5u * MIB && c.javascript.maximum_scripts == 256
+          && c.javascript.heap_limit == 5u * MIB && c.javascript.maximum_scripts == 512
           && c.canvas_2d.maximum_width == 480 && !c.maximum_detached_image_bytes
           && c.fonts.maximum_total_bytes == 1536u * KIB
           && c.module_bytecode_cache_limit == BROWSER_MODULE_BYTECODE_CACHE_BYTES);
@@ -309,7 +309,7 @@ static int test_engine_lifecycle(void)
                  == (size_t) BROWSER_PSP_APP_SCRIPT_TOTAL_MB * MIB
           && config.javascript.maximum_file_bytes
                  == (size_t) BROWSER_PSP_APP_SCRIPT_FILE_KB * 1024u
-          && config.resources.maximum_stylesheets == 32u
+          && config.resources.maximum_stylesheets == BROWSER_PSP_APP_STYLESHEETS
           && config.resources.maximum_stylesheet_bytes == 3u * MIB
           && config.javascript.execution_policy.maximum_host_compile_source_bytes
                  == 4u * MIB);

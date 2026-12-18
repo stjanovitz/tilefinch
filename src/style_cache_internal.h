@@ -58,7 +58,7 @@ bool style_variable_cache_begin(Stylesheet *sheet, Budget *budget);
    inline. Longer resolved values go to one spill buffer of this size per
    cache, allocated by the first such value and emptied with the table;
    once it is full, further long values are simply not cached. */
-#define STYLE_VARIABLE_CACHE_SPILL_BYTES 4096u
+#define STYLE_VARIABLE_CACHE_SPILL_BYTES 16384u
 void style_variable_cache_end(Stylesheet *sheet);
 /* A cache kept by an owner outside layout builds (the DOM bridge's
    getComputedStyle), attached only while it resolves and cleared by that
@@ -92,7 +92,7 @@ size_t style_variable_cache_bytes(const Stylesheet *sheet);
 /* Selector programs can contain bounded but still expensive ancestor and
    sibling walks. Layout installs this transient callback for one immutable
    build so those walks share its input/cancellation boundary. */
-#define STYLE_ANCESTOR_BLOOM_CACHE_CAPACITY 128u
+#define STYLE_ANCESTOR_BLOOM_CACHE_CAPACITY 64u
 #define STYLE_SELECTOR_RESULT_CACHE_CAPACITY 4096u
 #define STYLE_MATCHED_RANGE_CACHE_CAPACITY 64u
 #define STYLE_MATCHED_RANGE_RULE_LIMIT 8u
@@ -129,10 +129,16 @@ typedef struct {
     uint8_t depth;
     bool matched;
 } StyleSiblingRunCacheEntry;
+#define STYLE_ANCESTOR_BLOOM_BITS 512u
+#define STYLE_ANCESTOR_BLOOM_WORDS 8u
+typedef struct StyleWideBloom {
+    uint64_t words[STYLE_ANCESTOR_BLOOM_WORDS];
+} StyleWideBloom;
+
 typedef struct StyleAncestorBloomCache {
     struct {
         const lxb_dom_node_t *node;
-        uint32_t words[2];
+        StyleWideBloom bloom;
     } entries[STYLE_ANCESTOR_BLOOM_CACHE_CAPACITY];
     StyleSiblingRunCacheEntry sibling_runs[STYLE_SIBLING_RUN_CACHE_CAPACITY];
     StyleSelectorResultCacheEntry *results;

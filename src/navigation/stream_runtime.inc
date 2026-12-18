@@ -205,6 +205,9 @@ static bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
         }
         script_runtime_set_synchronous_layout_callback(
             stream->runtime, navigation_stream_flush_cssom_layout, stream);
+        script_runtime_set_sheet_settle_callback(
+            stream->runtime, navigation_stream_ensure_blocking_stylesheet,
+            stream);
         navigation_stream_bind_node_retirement(stream);
     }
     navigation_stream_offer_held_preloads(stream, stream->runtime);

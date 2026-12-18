@@ -1065,31 +1065,47 @@ static bool style_property_overflow(const StylePropertyParse *parse)
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
     uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            bool clip_only = strcmp(resolved, "clip") == 0;
-            bool hidden = strcmp(resolved, "hidden") == 0;
-            bool scroll = clip_only
-                          || strstr(resolved, "auto") != NULL
-                          || strstr(resolved, "scroll") != NULL
-                          || strstr(resolved, "hidden") != NULL;
-            if (!span_equal(name, name_length, "overflow-y")) {
-                style->overflow_x_scroll = scroll;
-                style->overflow_x_clip_only = clip_only;
-                style->filter_code = (uint8_t) (
-                    (style->filter_code & ~STYLE_OVERFLOW_X_HIDDEN)
-                    | (hidden ? STYLE_OVERFLOW_X_HIDDEN : 0));
-                *mask |= S_OVERFLOW_X;
-            }
-            if (!span_equal(name, name_length, "overflow-x")) {
-                style->overflow_y_scroll = scroll;
-                style->overflow_y_clip_only = clip_only;
-                style->overflow_y_hidden = hidden;
-                *mask |= S_OVERFLOW_Y;
-            }
+    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
+    if (style_resolve_value(sheet, value, value_length, resolved,
+                            sizeof(resolved), 0)) {
+        const char *p = resolved;
+        while (*p != '\0' && isspace((unsigned char) *p)) p++;
+        const char *tok1 = p;
+        while (*p != '\0' && !isspace((unsigned char) *p)) p++;
+        size_t len1 = (size_t) (p - tok1);
+        while (*p != '\0' && isspace((unsigned char) *p)) p++;
+        const char *tok2 = p;
+        while (*p != '\0' && !isspace((unsigned char) *p)) p++;
+        size_t len2 = (size_t) (p - tok2);
+        if (len2 == 0) {
+            tok2 = tok1;
+            len2 = len1;
         }
-    
+        bool x_clip_only = len1 == 4 && memcmp(tok1, "clip", 4) == 0;
+        bool x_hidden = len1 == 6 && memcmp(tok1, "hidden", 6) == 0;
+        bool x_scroll = x_clip_only || x_hidden
+                        || (len1 == 4 && memcmp(tok1, "auto", 4) == 0)
+                        || (len1 == 6 && memcmp(tok1, "scroll", 6) == 0);
+        bool y_clip_only = len2 == 4 && memcmp(tok2, "clip", 4) == 0;
+        bool y_hidden = len2 == 6 && memcmp(tok2, "hidden", 6) == 0;
+        bool y_scroll = y_clip_only || y_hidden
+                        || (len2 == 4 && memcmp(tok2, "auto", 4) == 0)
+                        || (len2 == 6 && memcmp(tok2, "scroll", 6) == 0);
+        if (!span_equal(name, name_length, "overflow-y")) {
+            style->overflow_x_scroll = x_scroll;
+            style->overflow_x_clip_only = x_clip_only;
+            style->filter_code = (uint8_t) (
+                (style->filter_code & ~STYLE_OVERFLOW_X_HIDDEN)
+                | (x_hidden ? STYLE_OVERFLOW_X_HIDDEN : 0));
+            *mask |= S_OVERFLOW_X;
+        }
+        if (!span_equal(name, name_length, "overflow-x")) {
+            style->overflow_y_scroll = y_scroll;
+            style->overflow_y_clip_only = y_clip_only;
+            style->overflow_y_hidden = y_hidden;
+            *mask |= S_OVERFLOW_Y;
+        }
+    }
     return true;
 }
 

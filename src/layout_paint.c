@@ -2596,6 +2596,9 @@ static bool apply_visual_span(LayoutContext *context, lxb_dom_node_t *node,
             unsigned combined = (unsigned) layout->commands[i].opacity_scale
                                 * style->opacity / 255u;
             layout->commands[i].opacity_scale = (uint16_t) combined;
+            if (style->opacity == 0) {
+                draw_command_set_backdrop_blur(&layout->commands[i], 0u);
+            }
         }
     }
     if (computed_style_filter_code(style) != STYLE_FILTER_NONE) {
@@ -2769,6 +2772,7 @@ static bool resolve_visibility_kind(
         if (!hidden[i]) continue;
         if (kind == 0) {
             context->layout->commands[i].opacity_scale = 0;
+            draw_command_set_backdrop_blur(&context->layout->commands[i], 0u);
         } else if (kind == 1) {
             context->layout->links[i].width = 0;
             context->layout->links[i].height = 0;

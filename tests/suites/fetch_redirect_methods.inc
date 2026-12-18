@@ -494,3 +494,56 @@ static bool test_navigation_redirect_fragment(Budget *budget, unsigned port)
     navigation_destroy(&navigation);
     return ok && budget->current == baseline;
 }
+
+static bool test_brotli_fallback_safety(Budget *budget, unsigned port)
+{
+    size_t baseline = budget->current;
+    /* 1. POST hitting Content-Encoding: br decoding failure must NEVER retry
+       (server must see exactly 1 request on both direct and scheduled paths). */
+    static const char *const post_modes[] = {"direct", "scheduled"};
+    for (size_t i = 0; i < 2; i++) {
+        char url[256];
+        snprintf(url, sizeof(url),
+                 "http://127.0.0.1:%u/brotli-post-once?%s",
+                 port, post_modes[i]);
+        FetchRequest post_req = {
+            .method = "POST", .body = "submit=1", .body_length = 8,
+            .content_type = "application/x-www-form-urlencoded",
+            .allow_http_errors = true
+        };
+        FetchResult post_res = {.budget = budget};
+        bool fetched = i == 0
+            ? fetch_redirect(budget, url, &post_req, &post_res)
+            : fetch_scheduled(budget, url, &post_req, &post_res);
+        fetch_result_destroy(&post_res);
+        CHECK(!fetched);
+
+        snprintf(url, sizeof(url),
+                 "http://127.0.0.1:%u/brotli-post-hits?%s",
+                 port, post_modes[i]);
+        FetchRequest get_req = {.method = "GET", .allow_http_errors = true};
+        FetchResult hits_res = {.budget = budget};
+        CHECK(fetch_redirect(budget, url, &get_req, &hits_res)
+              && hits_res.data != NULL
+              && strcmp(hits_res.data, "hits=1") == 0);
+        fetch_result_destroy(&hits_res);
+    }
+
+    /* 2. If a GET retries with Brotli fallback and the server answers the retry
+       with Content-Encoding: gzip instead of br/identity, the transfer must
+       fail cleanly rather than delivering raw gzip bytes. */
+    for (size_t i = 0; i < 2; i++) {
+        char url[256];
+        snprintf(url, sizeof(url),
+                 "http://127.0.0.1:%u/brotli-retry-gzip?%s",
+                 port, post_modes[i]);
+        FetchRequest get_req = {.method = "GET", .allow_http_errors = true};
+        FetchResult res = {.budget = budget};
+        bool fetched = i == 0
+            ? fetch_redirect(budget, url, &get_req, &res)
+            : fetch_scheduled(budget, url, &get_req, &res);
+        CHECK(!fetched);
+        fetch_result_destroy(&res);
+    }
+    return budget->current == baseline;
+}

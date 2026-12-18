@@ -5290,7 +5290,7 @@ bool js_rt_dynamic_execute_ready(ScriptRuntime *runtime,
                         continue;
                     }
                     handled = true;
-                } else if (has_lazy_plan) {
+                } else if (has_lazy_plan && !selected->module) {
                     BrowserSharedBody *lease = browser_shared_body_retain(
                         selected->source_body);
                     if (lease != NULL) {
@@ -5308,6 +5308,8 @@ bool js_rt_dynamic_execute_ready(ScriptRuntime *runtime,
                         handled = lazy != SCRIPT_LAZY_EVALUATION_FALLBACK;
                         if (!handled) browser_shared_body_release(lease);
                     }
+                    script_lazy_webpack_plan_destroy(&lazy_plan);
+                } else if (has_lazy_plan) {
                     script_lazy_webpack_plan_destroy(&lazy_plan);
                 }
                 if (!handled) {

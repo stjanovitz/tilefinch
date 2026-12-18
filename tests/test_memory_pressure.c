@@ -110,7 +110,7 @@ static int run_case(unsigned which, size_t failure, size_t headroom,
     browser_config_init(&config, NULL);
     config.memory_limit = 16u * MIB;
     config.javascript.enabled = config.javascript.document_scripts_enabled =
-        which != 8;
+        which != 7 && which != 8;
     config.resources.enabled = which == 8;
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
     CHECK(engine != NULL);
@@ -283,15 +283,81 @@ static int run_fragment_refusals(void)
     return 0;
 }
 
+static int run_case_sweep(unsigned which, size_t offset, size_t step,
+                          size_t *total)
+{
+    size_t attempts = 0;
+    CHECK(run_case(which, SIZE_MAX, SIZE_MAX, &attempts) == 0);
+    CHECK(attempts < 4096);
+    for (size_t i = offset; i <= attempts; i += step) {
+        fprintf(stderr, "pressure boundary case=%s allocation=%zu/%zu\n",
+                cases[which], i, attempts);
+        CHECK(run_case(which, i, SIZE_MAX, NULL) == 0);
+        (*total)++;
+    }
+    if (offset == 0) {
+        static const size_t rooms[] = {0, 4096, 65536, 256*1024, MIB};
+        for (size_t i = 0; i < sizeof(rooms)/sizeof(rooms[0]); i++) {
+            fprintf(stderr, "pressure capacity case=%s headroom=%zu\n",
+                    cases[which], rooms[i]);
+            CHECK(run_case(which, SIZE_MAX, rooms[i], NULL) == 0);
+            (*total)++;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    const unsigned case_count = (unsigned)(sizeof(cases)/sizeof(cases[0]));
+    size_t total = 0;
+
+    if (argc == 5 && strcmp(argv[1], "--stride") == 0) {
+        char *t1 = NULL, *t2 = NULL, *t3 = NULL;
+        unsigned long which = strtoul(argv[2], &t1, 10);
+        unsigned long offset = strtoul(argv[3], &t2, 10);
+        unsigned long step = strtoul(argv[4], &t3, 10);
+        CHECK(t1 != argv[2] && *t1 == '\0' && which < case_count);
+        CHECK(t2 != argv[3] && *t2 == '\0');
+        CHECK(t3 != argv[4] && *t3 == '\0' && step > 0 && offset < step);
+        CHECK(run_case_sweep((unsigned) which, offset, step, &total) == 0);
+        printf("memory-pressure cases=%zu teardown=zero recovery=usable\n", total);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--init") == 0) {
+        CHECK(run_initial_limits() == 0);
+        CHECK(run_fragment_refusals() == 0);
+        printf("memory-pressure init=ok teardown=zero\n");
+        return 0;
+    }
+    if ((argc == 3 && strcmp(argv[1], "--cases") == 0)
+        || (argc == 4 && strcmp(argv[1], "--init") == 0
+            && strcmp(argv[2], "--cases") == 0)) {
+        const char *spec = argv[argc - 1];
+        if (argc == 4) {
+            CHECK(run_initial_limits() == 0);
+            CHECK(run_fragment_refusals() == 0);
+        }
+        const char *p = spec;
+        CHECK(*p != '\0');
+        while (*p != '\0') {
+            char *tail = NULL;
+            unsigned long selected = strtoul(p, &tail, 10);
+            CHECK(tail != p && selected < case_count);
+            CHECK(run_case_sweep((unsigned) selected, 0, 1, &total) == 0);
+            if (*tail == ',') p = tail + 1;
+            else { CHECK(*tail == '\0'); break; }
+        }
+        printf("memory-pressure cases=%zu teardown=zero recovery=usable\n", total);
+        return 0;
+    }
     if (argc == 3) {
         unsigned which = (unsigned) strtoul(argv[1], NULL, 10);
         size_t failure = (size_t) strtoull(argv[2], NULL, 10);
-        if (which >= sizeof(cases)/sizeof(cases[0])) return 2;
+        if (which >= case_count) return 2;
         return run_case(which, failure, SIZE_MAX, NULL);
     }
-    unsigned begin = 0, end = (unsigned)(sizeof(cases)/sizeof(cases[0]));
+    unsigned begin = 0, end = case_count;
     if (argc == 2) {
         char *tail = NULL;
         unsigned long selected = strtoul(argv[1], &tail, 10);
@@ -303,24 +369,8 @@ int main(int argc, char **argv)
         CHECK(run_initial_limits() == 0);
         CHECK(run_fragment_refusals() == 0);
     }
-    size_t total = 0;
     for (unsigned which = begin; which < end; which++) {
-        size_t attempts = 0;
-        CHECK(run_case(which, SIZE_MAX, SIZE_MAX, &attempts) == 0);
-        CHECK(attempts < 4096);
-        for (size_t i = 0; i <= attempts; i++) {
-            fprintf(stderr, "pressure boundary case=%s allocation=%zu/%zu\n",
-                    cases[which], i, attempts);
-            CHECK(run_case(which, i, SIZE_MAX, NULL) == 0);
-            total++;
-        }
-        static const size_t rooms[] = {0, 4096, 65536, 256*1024, MIB};
-        for (size_t i = 0; i < sizeof(rooms)/sizeof(rooms[0]); i++) {
-            fprintf(stderr, "pressure capacity case=%s headroom=%zu\n",
-                    cases[which], rooms[i]);
-            CHECK(run_case(which, SIZE_MAX, rooms[i], NULL) == 0);
-            total++;
-        }
+        CHECK(run_case_sweep(which, 0, 1, &total) == 0);
     }
     printf("memory-pressure cases=%zu teardown=zero recovery=usable\n", total);
     return 0;

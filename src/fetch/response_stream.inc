@@ -843,6 +843,97 @@ static bool fetch_http2_abort_unsafe(CURL *easy)
 #endif
 }
 
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+static void *fetch_brotli_alloc(void *opaque, size_t size)
+{
+    Budget *budget = opaque;
+    return size == 0 ? NULL : budget_malloc(budget, size);
+}
+
+static void fetch_brotli_free(void *opaque, void *ptr)
+{
+    Budget *budget = opaque;
+    if (ptr != NULL) budget_free(budget, ptr);
+}
+
+static bool fetch_method_is_safe_for_brotli_retry(const char *method)
+{
+    return method == NULL || method[0] == '\0'
+        || strcasecmp(method, "GET") == 0
+        || strcasecmp(method, "HEAD") == 0;
+}
+
+static void write_context_reset_brotli(WriteContext *context)
+{
+    if (context == NULL) return;
+    if (context->brotli_decoder != NULL) {
+        BrotliDecoderDestroyInstance(context->brotli_decoder);
+        context->brotli_decoder = NULL;
+    }
+    context->brotli_decode_failed = false;
+}
+#else
+static void write_context_reset_brotli(WriteContext *context)
+{
+    (void) context;
+}
+#endif
+
+static bool deliver_decoded_body(WriteContext *context,
+                                 const unsigned char *bytes,
+                                 size_t length)
+{
+    size_t accounted = context->pump_quota_enabled
+        ? context->accepted : context->delivered;
+#ifdef TILEFINCH_PSP_VALIDATION_LOG
+    if (accounted == 0 && length != 0) {
+        char message[160];
+        snprintf(message, sizeof(message),
+                 "tilefinch-fetch-timeline: stage=first-body-callback writer=%p at-us=%llu",
+                 (void *) context,
+                 (unsigned long long) tilefinch_platform_monotonic_time_us());
+        tilefinch_platform_log_message(message);
+    }
+#endif
+    if (accounted > context->maximum_bytes
+        || length > context->maximum_bytes - accounted) {
+        context->limit_exceeded = true;
+        return false;
+    }
+
+    if (!context->pump_quota_enabled) {
+        return write_deliver_chunk(context, bytes, length);
+    }
+    context->accepted += length;
+    size_t deliver = length;
+    if (context->pump_bytes_remaining != NULL
+        && deliver > *context->pump_bytes_remaining) {
+        deliver = *context->pump_bytes_remaining;
+    }
+    if (context->pump_callbacks_remaining != NULL
+        && *context->pump_callbacks_remaining == 0) deliver = 0;
+    /* Staged bytes go first; a full consumer takes what fits. */
+    if (context->pending_offset < context->pending_length) {
+        deliver = 0;
+    } else if (deliver != 0) {
+        size_t room = stream_consumer_capacity(context);
+        if (deliver > room) deliver = room;
+    }
+    bool injected_fault = false;
+    deliver = stream_injected_boundary(context, deliver, &injected_fault);
+    bool quota_split = deliver < length && !injected_fault;
+    if (quota_split
+        && !stream_stage_pending(
+            context, bytes + deliver, length - deliver)) return false;
+    if (deliver != 0 && !write_deliver_chunk(context, bytes, deliver))
+        return false;
+    if (injected_fault) {
+        stream_mark_injected_fault(context);
+        return false;
+    }
+    return true;
+}
+
 static size_t receive_data(char *data, size_t size, size_t count, void *opaque)
 {
     WriteContext *context = opaque;
@@ -884,60 +975,62 @@ static size_t receive_data(char *data, size_t size, size_t count, void *opaque)
                      "%s", content_type);
         }
     }
-    size_t accounted = context->pump_quota_enabled
-        ? context->accepted : context->delivered;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (accounted == 0 && received != 0) {
-        char message[160];
-        snprintf(message, sizeof(message),
-                 "tilefinch-fetch-timeline: stage=first-body-callback writer=%p at-us=%llu",
-                 (void *) context,
-                 (unsigned long long) tilefinch_platform_monotonic_time_us());
-        tilefinch_platform_log_message(message);
-    }
-#endif
-    if (accounted > context->maximum_bytes
-        || received > context->maximum_bytes - accounted) {
-        context->limit_exceeded = true;
-        return 0;
-    }
-
-    if (!context->pump_quota_enabled) {
-        return write_deliver_chunk(
-            context, (const unsigned char *) data, received) ? received : 0;
-    }
-    {
-        context->accepted += received;
-        size_t deliver = received;
-        if (context->pump_bytes_remaining != NULL
-            && deliver > *context->pump_bytes_remaining) {
-            deliver = *context->pump_bytes_remaining;
-        }
-        if (context->pump_callbacks_remaining != NULL
-            && *context->pump_callbacks_remaining == 0) deliver = 0;
-        /* Staged bytes go first; a full consumer takes what fits. */
-        if (context->pending_offset < context->pending_length) {
-            deliver = 0;
-        } else if (deliver != 0) {
-            size_t room = stream_consumer_capacity(context);
-            if (deliver > room) deliver = room;
-        }
-        bool injected_fault = false;
-        deliver = stream_injected_boundary(
-            context, deliver, &injected_fault);
-        bool quota_split = deliver < received && !injected_fault;
-        if (quota_split
-            && !stream_stage_pending(
-                context, (const unsigned char *) data + deliver,
-                received - deliver)) return 0;
-        if (deliver != 0 && !write_deliver_chunk(
-                context, (const unsigned char *) data, deliver)) return 0;
-        if (injected_fault) {
-            stream_mark_injected_fault(context);
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    if (context->decode_brotli) {
+        if (context->response_encoding_other) {
+            context->brotli_decode_failed = true;
             return 0;
         }
-        return received;
+        if (context->response_encoding_brotli) {
+            if (context->brotli_decoder == NULL) {
+                context->brotli_decoder = BrotliDecoderCreateInstance(
+                    fetch_brotli_alloc, fetch_brotli_free, result->budget);
+                if (context->brotli_decoder == NULL) {
+                    context->allocation_failed = true;
+                    return 0;
+                }
+            }
+            const uint8_t *next_in = (const uint8_t *) data;
+            size_t avail_in = received;
+            size_t decoded_since_yield = 0;
+            uint8_t out_buf[4096];
+            for (;;) {
+                uint8_t *next_out = out_buf;
+                size_t avail_out = sizeof(out_buf);
+                BrotliDecoderResult dec = BrotliDecoderDecompressStream(
+                    context->brotli_decoder, &avail_in, &next_in,
+                    &avail_out, &next_out, NULL);
+                size_t produced = sizeof(out_buf) - avail_out;
+                if (produced != 0) {
+                    if (!deliver_decoded_body(context, out_buf, produced)) {
+                        return 0;
+                    }
+                    decoded_since_yield += produced;
+                    if (decoded_since_yield >= 32768u) {
+                        decoded_since_yield = 0;
+                        if (!tilefinch_platform_cooperate(
+                                "fetch-brotli-decode", result->received_body_bytes)) {
+                            context->cancelled = true;
+                            return 0;
+                        }
+                    }
+                }
+                if (dec == BROTLI_DECODER_RESULT_ERROR) {
+                    context->brotli_decode_failed = true;
+                    return 0;
+                }
+                if (dec == BROTLI_DECODER_RESULT_SUCCESS) break;
+                if (dec == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT
+                    && avail_in == 0) break;
+                if (dec == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) continue;
+                if (avail_in == 0 && produced == 0) break;
+            }
+            return received;
+        }
     }
+#endif
+    return deliver_decoded_body(
+        context, (const unsigned char *) data, received) ? received : 0;
 }
 
 static void copy_header_value(char *output, size_t capacity,
@@ -1662,6 +1755,11 @@ static size_t receive_header(char *data, size_t size, size_t count,
             context->redirect_drain = false;
             context->redirect_drained_bytes = 0;
             context->interim_response = false;
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+            context->response_encoding_brotli = false;
+            context->response_encoding_other = false;
+            write_context_reset_brotli(context);
+#endif
             const char *space = memchr(data, ' ', length);
             if (space != NULL) {
                 context->result->status_code = strtol(space + 1, NULL, 10);
@@ -1918,6 +2016,23 @@ static size_t receive_header(char *data, size_t size, size_t count,
                && strncasecmp(data, "cf-ray", 6) == 0) {
         copy_header_value(result->cf_ray, sizeof(result->cf_ray), value,
                           value_length);
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    } else if (name_length == 16
+               && strncasecmp(data, "content-encoding", 16) == 0) {
+        if (trimmed_length == 0
+            || (trimmed_length == 8
+                && strncasecmp(trimmed, "identity", 8) == 0)) {
+            /* Plain/identity leaves encoding unchanged. */
+        } else if (trimmed_length == 2
+                   && strncasecmp(trimmed, "br", 2) == 0
+                   && !context->response_encoding_brotli
+                   && !context->response_encoding_other) {
+            context->response_encoding_brotli = true;
+        } else {
+            context->response_encoding_brotli = false;
+            context->response_encoding_other = true;
+        }
+#endif
     }
     return length;
 }

@@ -1314,7 +1314,8 @@ typedef struct {
     const uint32_t *list;
     size_t list_count;
     StyleTokenBloom compound_bloom;
-    StyleTokenBloom ancestor_bloom;
+    const StyleWideBloom *ancestor_bloom;
+    StyleWideBloom ancestor_bloom_storage;
     bool attribute_bloom_ready;
     bool ancestor_bloom_ready;
     bool ready;
@@ -1398,22 +1399,63 @@ static size_t style_ancestor_cache_slot(const lxb_dom_node_t *node)
     return key & (STYLE_ANCESTOR_BLOOM_CACHE_CAPACITY - 1u);
 }
 
-static StyleTokenBloom style_match_ancestor_bloom(
-    const Stylesheet *sheet, const StyleMatchSubject *subject)
+static void style_match_subject_add_wide_bloom(
+    StyleWideBloom *bloom, const StyleMatchSubject *subject)
+{
+    if (subject == NULL) return;
+    if (subject->tag != NULL) {
+        style_wide_bloom_add_token(
+            bloom, STYLE_SELECTOR_TAG, subject->tag, subject->tag_length);
+    }
+    if (subject->id != NULL) {
+        style_wide_bloom_add_token(
+            bloom, STYLE_SELECTOR_ID, subject->id, subject->id_length);
+    }
+    size_t at = 0;
+    while (subject->classes != NULL && at < subject->classes_length) {
+        while (at < subject->classes_length
+               && isspace((unsigned char) subject->classes[at])) at++;
+        size_t begin = at;
+        while (at < subject->classes_length
+               && !isspace((unsigned char) subject->classes[at])) at++;
+        if (at != begin) {
+            style_wide_bloom_add_token(
+                bloom, STYLE_SELECTOR_CLASS, subject->classes + begin,
+                at - begin);
+        }
+    }
+}
+
+static const StyleWideBloom *style_match_ancestor_bloom(
+    const Stylesheet *sheet, const StyleMatchSubject *subject,
+    StyleWideBloom *storage)
 {
     lxb_dom_node_t *at = subject == NULL || subject->node == NULL
         ? NULL : subject->node->parent;
     lxb_dom_node_t *first = at;
     StyleAncestorBloomCache *cache = sheet->resolve_scratch == NULL
         ? NULL : sheet->resolve_scratch->ancestor_bloom_cache;
-    StyleTokenBloom bloom = style_token_bloom_empty();
+    size_t first_slot = 0;
+    if (cache != NULL && first != NULL) {
+        first_slot = style_ancestor_cache_slot(first);
+        if (cache->entries[first_slot].node == first) {
+            return &cache->entries[first_slot].bloom;
+        }
+    }
+    StyleWideBloom *out = storage;
+    if (cache != NULL && first != NULL) {
+        /* Invalidate before writing so an ancestor aliasing first_slot cannot
+           mistake the half-built entry for a cached hit. */
+        cache->entries[first_slot].node = NULL;
+        out = &cache->entries[first_slot].bloom;
+    }
+    *out = style_wide_bloom_empty();
     size_t visits = 0;
     for (; at != NULL && visits < 64u; at = at->parent, visits++) {
-        if (cache != NULL) {
+        if (cache != NULL && visits != 0) {
             size_t slot = style_ancestor_cache_slot(at);
             if (cache->entries[slot].node == at) {
-                bloom.words[0] |= cache->entries[slot].words[0];
-                bloom.words[1] |= cache->entries[slot].words[1];
+                style_wide_bloom_merge(out, &cache->entries[slot].bloom);
                 at = NULL;
                 break;
             }
@@ -1421,20 +1463,21 @@ static StyleTokenBloom style_match_ancestor_bloom(
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         StyleMatchSubject ancestor = {0};
         style_match_subject_prepare(at, &ancestor);
-        style_token_bloom_merge(
-            &bloom, style_match_subject_bloom(&ancestor));
+        style_match_subject_add_wide_bloom(out, &ancestor);
     }
     /* Truncation must fail open: a required token may exist above the bound. */
-    if (at != NULL) bloom = (StyleTokenBloom) {{UINT32_MAX, UINT32_MAX}};
+    if (at != NULL) {
+        for (size_t w = 0; w < STYLE_ANCESTOR_BLOOM_WORDS; w++) {
+            out->words[w] = UINT64_MAX;
+        }
+    }
     /* Only enabled inside an immutable layout/cooperation scope. No DOM or
        attribute pointers survive the build; collisions merely lose a hit. */
     if (cache != NULL && first != NULL) {
-        size_t slot = style_ancestor_cache_slot(first);
-        cache->entries[slot].node = first;
-        cache->entries[slot].words[0] = bloom.words[0];
-        cache->entries[slot].words[1] = bloom.words[1];
+        cache->entries[first_slot].node = first;
+        return out;
     }
-    return bloom;
+    return NULL;
 }
 
 /* The bits of the sheet's exact ancestor tokens that `subject` carries. */
@@ -1684,21 +1727,13 @@ static bool style_matched_range_current(const StyleMatchedRangeCacheEntry *entry
         && entry->end == end && entry->pseudo == pseudo;
 }
 
-/* A declaration a ::before/::after rule applies can create its box. */
-static bool style_declaration_may_generate(const StyleDeclaration *declaration)
+static uint8_t style_pseudo_summary_bits(const Stylesheet *sheet)
 {
-    return declaration != NULL
-        && ((declaration->inherit_mask & S_CONTENT) != 0
-            || ((declaration->mask & S_CONTENT) != 0
-                && (declaration->values_flags
-                    & STYLE_DECLARATION_VALUES_GENERATED_CONTENT) != 0)
-            || declaration->deferred_declarations != NULL);
-}
-
-bool style_pseudo_may_generate(const Stylesheet *sheet, PseudoElement pseudo)
-{
-    if (sheet == NULL || (pseudo != PSEUDO_BEFORE && pseudo != PSEUDO_AFTER))
-        return true;
+    if (sheet == NULL) {
+        return (uint8_t) ((1u << PSEUDO_BEFORE) | (1u << PSEUDO_AFTER)
+                          | (1u << (4u + PSEUDO_BEFORE))
+                          | (1u << (4u + PSEUDO_AFTER)));
+    }
     Stylesheet *mutable_sheet = (Stylesheet *) sheet;
     if (!sheet->pseudo_content_ready
         || sheet->pseudo_content_generation != sheet->build_generation
@@ -1706,17 +1741,28 @@ bool style_pseudo_may_generate(const Stylesheet *sheet, PseudoElement pseudo)
         uint8_t bits = 0;
         for (size_t i = 0; i < sheet->count; i++) {
             const StyleRule *rule = &sheet->rules[i];
-            if ((rule->pseudo == PSEUDO_BEFORE || rule->pseudo == PSEUDO_AFTER)
-                && style_declaration_may_generate(
-                       stylesheet_rule_declaration(sheet, rule)))
+            if (rule->pseudo != PSEUDO_BEFORE && rule->pseudo != PSEUDO_AFTER)
+                continue;
+            const StyleDeclaration *declaration =
+                stylesheet_rule_declaration(sheet, rule);
+            if (declaration == NULL || style_declaration_may_generate(declaration))
                 bits |= (uint8_t) (1u << rule->pseudo);
+            if (style_declaration_may_supply_pseudo_image(sheet, declaration))
+                bits |= (uint8_t) (1u << (4u + rule->pseudo));
         }
         mutable_sheet->pseudo_content_bits = bits;
         mutable_sheet->pseudo_content_generation = sheet->build_generation;
         mutable_sheet->pseudo_content_rules = sheet->count;
         mutable_sheet->pseudo_content_ready = true;
     }
-    return (sheet->pseudo_content_bits & (1u << pseudo)) != 0;
+    return sheet->pseudo_content_bits;
+}
+
+bool style_pseudo_may_generate(const Stylesheet *sheet, PseudoElement pseudo)
+{
+    if (sheet == NULL || (pseudo != PSEUDO_BEFORE && pseudo != PSEUDO_AFTER))
+        return true;
+    return (style_pseudo_summary_bits(sheet) & (1u << pseudo)) != 0;
 }
 
 bool style_pseudo_known_absent(const Stylesheet *sheet,
@@ -1742,8 +1788,37 @@ bool style_pseudo_known_absent(const Stylesheet *sheet,
     return true;
 }
 
-/* Every rule index of the subject's class buckets, ascending and unique,
-   into `list`; false when they do not fit. */
+/* Every rule index of the subject's class and attribute buckets, ascending
+   and unique, into `list`; false when they do not fit. */
+static bool style_rule_gather_bucket_into_list(
+    const Stylesheet *sheet, const StyleRuleIndexBucket *bucket,
+    bool outside_scopes, StyleShadowGroups *groups,
+    uint32_t *list, size_t capacity, size_t *used)
+{
+    if (bucket == NULL) return true;
+    StyleRuleIndexRange parts[5];
+    parts[0] = (StyleRuleIndexRange) {
+        .begin = bucket->first, .end = bucket->first + bucket->unscoped
+    };
+    size_t part_count = 1u + style_rule_tail_parts(
+        sheet, bucket->first + bucket->unscoped,
+        bucket->first + bucket->count, outside_scopes, groups, parts + 1);
+    for (size_t part = 0; part < part_count; part++)
+    for (uint32_t entry = parts[part].begin; entry < parts[part].end;
+         entry++) {
+        uint32_t index = sheet->rule_index_entries[entry];
+        size_t slot = *used;
+        while (slot != 0 && list[slot - 1] > index) slot--;
+        if (slot != 0 && list[slot - 1] == index) continue;
+        if (*used == capacity) return false;
+        memmove(list + slot + 1, list + slot,
+                (*used - slot) * sizeof(*list));
+        list[slot] = index;
+        (*used)++;
+    }
+    return true;
+}
+
 static bool style_rule_gather_class_candidates(
     const Stylesheet *sheet, const StyleMatchSubject *subject,
     PseudoElement pseudo, bool outside_scopes, StyleShadowGroups *groups,
@@ -1761,38 +1836,49 @@ static bool style_rule_gather_class_candidates(
         StyleRuleIndexBucket *bucket = style_rule_find_bucket(
             sheet, SELECTOR_CLASS, subject->classes + begin, at - begin,
             false, pseudo);
-        if (bucket == NULL) continue;
-        StyleRuleIndexRange parts[5];
-        parts[0] = (StyleRuleIndexRange) {
-            .begin = bucket->first, .end = bucket->first + bucket->unscoped
-        };
-        size_t part_count = 1u + style_rule_tail_parts(
-            sheet, bucket->first + bucket->unscoped,
-            bucket->first + bucket->count, outside_scopes, groups, parts + 1);
-        for (size_t part = 0; part < part_count; part++)
-        for (uint32_t entry = parts[part].begin; entry < parts[part].end;
-             entry++) {
-            uint32_t index = sheet->rule_index_entries[entry];
-            /* Insertion sort: a bucket is usually one rule here. */
-            size_t slot = used;
-            while (slot != 0 && list[slot - 1] > index) slot--;
-            if (slot != 0 && list[slot - 1] == index) continue;
-            if (used == capacity) return false;
-            memmove(list + slot + 1, list + slot,
-                    (used - slot) * sizeof(*list));
-            list[slot] = index;
-            used++;
+        if (!style_rule_gather_bucket_into_list(
+                sheet, bucket, outside_scopes, groups, list, capacity, &used))
+            return false;
+    }
+    if (sheet->rule_index_has_attributes && subject->node != NULL
+        && subject->node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+        for (const lxb_dom_attr_t *attr =
+                 lxb_dom_interface_element(subject->node)->first_attr;
+             attr != NULL; attr = attr->next) {
+            size_t attr_length = 0;
+            const char *attr_name = (const char *) lxb_dom_attr_local_name(
+                (lxb_dom_attr_t *) attr, &attr_length);
+            if (attr_name == NULL || attr_length == 0) continue;
+            StyleRuleIndexBucket *bucket = style_rule_find_bucket(
+                sheet, SELECTOR_ATTRIBUTE, attr_name, attr_length,
+                false, pseudo);
+            if (!style_rule_gather_bucket_into_list(
+                    sheet, bucket, outside_scopes, groups, list, capacity,
+                    &used))
+                return false;
         }
     }
     *count = used;
     return true;
 }
 
-static StyleRuleIndexPlan style_rule_index_plan(
-    const Stylesheet *sheet, const StyleMatchSubject *subject,
-    PseudoElement pseudo, uint32_t *list, size_t list_capacity)
+static void style_rule_index_plan_reset(StyleRuleIndexPlan *plan)
 {
-    StyleRuleIndexPlan plan = {0};
+    plan->count = 0;
+    plan->list = NULL;
+    plan->list_count = 0;
+    plan->ancestor_bloom = NULL;
+    plan->attribute_bloom_ready = false;
+    plan->ancestor_bloom_ready = false;
+    plan->ready = false;
+}
+
+static void style_rule_index_plan(
+    const Stylesheet *sheet, const StyleMatchSubject *subject,
+    PseudoElement pseudo, uint32_t *list, size_t list_capacity,
+    StyleRuleIndexPlan *plan)
+{
+    style_rule_index_plan_reset(plan);
     bool retained = pseudo != PSEUDO_NONE;
     for (size_t phase = 0; retained && phase < 4; phase++) {
         size_t start = sheet->cascade_starts[phase], end = sheet->cascade_ends[phase];
@@ -1806,10 +1892,10 @@ static StyleRuleIndexPlan style_rule_index_plan(
     /* A cache hit needs neither bucket merging nor bloom preparation. If a
        nested resolution evicts a range later, the unready plan safely falls
        back to the ordinary bounded rule scan. */
-    if (retained) return plan;
+    if (retained) return;
     if (!sheet->rule_index_ready || sheet->rule_index_entries == NULL
         || (unsigned) pseudo >= PSEUDO_COUNT) {
-        return plan;
+        return;
     }
     /* Shadow-scoped rules are left out for an element outside every
        adopting carrier: the matcher would refuse each of them anyway. */
@@ -1820,17 +1906,20 @@ static StyleRuleIndexPlan style_rule_index_plan(
     uint32_t universal_begin = pseudo == PSEUDO_NONE ? 0
         : sheet->rule_index_universal_ends[pseudo - 1];
     if (!style_rule_add_split_range(
-            sheet, &plan, universal_begin,
+            sheet, plan, universal_begin,
             sheet->rule_index_universal_unscoped_ends[pseudo],
             sheet->rule_index_universal_ends[pseudo], outside, &groups)
         || !style_rule_add_key_source(
-            sheet, &plan, SELECTOR_TAG, subject->tag, subject->tag_length,
+            sheet, plan, SELECTOR_TAG, subject->tag, subject->tag_length,
             pseudo, outside, &groups)
         || !style_rule_add_key_source(
-            sheet, &plan, SELECTOR_ID, subject->id,
-            subject->id_length, pseudo, outside, &groups))
-        return (StyleRuleIndexPlan) {0};
-    size_t keyed_count = plan.count;
+            sheet, plan, SELECTOR_ID, subject->id,
+            subject->id_length, pseudo, outside, &groups)) {
+        style_rule_index_plan_reset(plan);
+        return;
+    }
+    size_t keyed_count = plan->count;
+    bool overflowed = false;
     size_t at = 0;
     while (subject->classes != NULL && at < subject->classes_length) {
         while (at < subject->classes_length
@@ -1839,22 +1928,45 @@ static StyleRuleIndexPlan style_rule_index_plan(
         while (at < subject->classes_length
                && !isspace((unsigned char) subject->classes[at])) at++;
         if (at != begin && !style_rule_add_key_source(
-                sheet, &plan, SELECTOR_CLASS, subject->classes + begin,
+                sheet, plan, SELECTOR_CLASS, subject->classes + begin,
                 at - begin, pseudo, outside, &groups)) {
-            /* Too many class buckets for `ranges`: merge them all into the
-               caller's list, keeping the universal/tag/id ranges. */
-            size_t listed = 0;
-            if (list == NULL || !style_rule_gather_class_candidates(
-                    sheet, subject, pseudo, outside, &groups, list,
-                    list_capacity, &listed))
-                return (StyleRuleIndexPlan) {0};
-            plan.count = keyed_count;
-            plan.list = list;
-            plan.list_count = listed;
+            overflowed = true;
             break;
         }
     }
-    if (plan.count == 0 && plan.list_count == 0) {
+    if (!overflowed && sheet->rule_index_has_attributes
+        && subject->node != NULL
+        && subject->node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+        for (const lxb_dom_attr_t *attr =
+                 lxb_dom_interface_element(subject->node)->first_attr;
+             attr != NULL; attr = attr->next) {
+            size_t attr_length = 0;
+            const char *attr_name = (const char *) lxb_dom_attr_local_name(
+                (lxb_dom_attr_t *) attr, &attr_length);
+            if (attr_name != NULL && attr_length != 0
+                && !style_rule_add_key_source(
+                       sheet, plan, SELECTOR_ATTRIBUTE, attr_name,
+                       attr_length, pseudo, outside, &groups)) {
+                overflowed = true;
+                break;
+            }
+        }
+    }
+    if (overflowed) {
+        /* Too many class/attribute buckets for `ranges`: merge them all into
+           the caller's list, keeping the universal/tag/id ranges. */
+        size_t listed = 0;
+        if (list == NULL || !style_rule_gather_class_candidates(
+                sheet, subject, pseudo, outside, &groups, list,
+                list_capacity, &listed)) {
+            style_rule_index_plan_reset(plan);
+            return;
+        }
+        plan->count = keyed_count;
+        plan->list = list;
+        plan->list_count = listed;
+    }
+    if (plan->count == 0 && plan->list_count == 0) {
         /* Negative answers are common for pseudos. Preserve the empty rule
            set too, while still constructing inherited values on each call. */
         for (size_t phase = 0; phase < 4; phase++) {
@@ -1869,16 +1981,16 @@ static StyleRuleIndexPlan style_rule_index_plan(
                 };
             }
         }
-        plan.ready = true;
-        return plan;
+        plan->ready = true;
+        return;
     }
-    plan.compound_bloom = style_match_subject_bloom(subject);
+    plan->compound_bloom = style_match_subject_bloom(subject);
     if (sheet->rule_subject_attribute_filter_active)
-        plan.attribute_bloom_ready = style_subject_attribute_bloom(
-            subject->node, &plan.compound_bloom);
-    size_t candidate_upper_bound = plan.list_count;
-    for (size_t i = 0; i < plan.count; i++) {
-        size_t range_count = plan.ranges[i].end - plan.ranges[i].begin;
+        plan->attribute_bloom_ready = style_subject_attribute_bloom(
+            subject->node, &plan->compound_bloom);
+    size_t candidate_upper_bound = plan->list_count;
+    for (size_t i = 0; i < plan->count; i++) {
+        size_t range_count = plan->ranges[i].end - plan->ranges[i].begin;
         if (range_count > SIZE_MAX - candidate_upper_bound) {
             candidate_upper_bound = SIZE_MAX;
             break;
@@ -1895,21 +2007,28 @@ static StyleRuleIndexPlan style_rule_index_plan(
             || sheet->count <= STYLE_RULE_ANCESTOR_FILTER_SMALL_SHEET
             || candidate_upper_bound
                 >= STYLE_RULE_ANCESTOR_FILTER_MIN_CANDIDATES)) {
-        plan.ancestor_bloom = style_match_ancestor_bloom(sheet, subject);
-        plan.ancestor_bloom_ready = true;
+        plan->ancestor_bloom = style_match_ancestor_bloom(
+            sheet, subject, &plan->ancestor_bloom_storage);
+        plan->ancestor_bloom_ready = true;
     }
-    plan.ready = true;
-    return plan;
+    plan->ready = true;
 }
 
 static void style_trace_position_match(const Stylesheet *sheet,
                                        const StyleRule *rule,
                                        lxb_dom_node_t *node)
 {
+    if (!STYLE_TRACE(sheet, LAYOUT)) return;
     const StyleDeclaration *declaration = stylesheet_rule_declaration(
         sheet, rule);
-    if (!STYLE_TRACE(sheet, LAYOUT)
-        || declaration == NULL
+    if (declaration == NULL) return;
+    if (style_declaration_is_lazy(declaration)) {
+        (void) stylesheet_materialize_declaration(
+            (Stylesheet *) sheet, rule->declaration_index,
+            rule->image_source_slot);
+        declaration = stylesheet_rule_declaration(sheet, rule);
+    }
+    if (declaration == NULL
         || (declaration->mask & S_POSITION) == 0) return;
     ComputedStyle values;
     stylesheet_declaration_values(sheet, declaration, &values);
@@ -2215,6 +2334,14 @@ static void style_apply_matching_ordered_range(const Stylesheet *sheet,
     }
 
     uint32_t previous = STYLE_RULE_INDEX_EMPTY;
+    const StyleWideBloom *ancestor_bloom = !plan->ancestor_bloom_ready ? NULL
+        : (plan->ancestor_bloom != NULL
+            ? plan->ancestor_bloom : &plan->ancestor_bloom_storage);
+    bool is_root = subject->tag_id == LXB_TAG_HTML
+        || (subject->tag != NULL
+            && span_equal(subject->tag, subject->tag_length, "html"));
+    int has_focus = -1;
+    int is_host = -1;
     int attribute_bits = -1;
     uint64_t ancestor_tokens = 0;
     bool ancestor_tokens_ready = false;
@@ -2243,34 +2370,46 @@ static void style_apply_matching_ordered_range(const Stylesheet *sheet,
         previous = candidate;
         mutable_sheet->rule_index_candidates++;
         TILEFINCH_WORK_ADD(style_rule_candidates, 1);
-        uint8_t alternatives = sheet->rule_filters == NULL ? 0
-            : sheet->rule_filters[candidate].attribute_alternatives;
-        if (alternatives != 0) {
-            if (attribute_bits < 0)
-                attribute_bits = style_subject_attribute_bits(node);
-            if (!(alternatives & attribute_bits)) continue;
-        }
-        if (sheet->rule_filters != NULL
-            && (!sheet->rule_filters[candidate].subject_attributes
-                || plan->attribute_bloom_ready)
-            && style_token_bloom_missing(sheet->rule_filters[candidate].compound,
-                                        plan->compound_bloom)) {
+        const StyleRuleFilter *filter = sheet->rule_filters == NULL ? NULL
+            : &sheet->rule_filters[candidate];
+        if (filter != NULL) {
+            if (filter->requires_root && !is_root) continue;
+            if (filter->requires_focus) {
+                if (has_focus < 0)
+                    has_focus = style_node_has_focus_marker(node) ? 1 : 0;
+                if (!has_focus) continue;
+            }
+            if (filter->requires_host) {
+                if (is_host < 0)
+                    is_host = document_shadow_carrier_of_host(node) != NULL
+                        ? 1 : 0;
+                if (!is_host) continue;
+            }
+            uint8_t alternatives = filter->attribute_alternatives;
+            if (alternatives != 0) {
+                if (attribute_bits < 0)
+                    attribute_bits = style_subject_attribute_bits(node);
+                if (!(alternatives & attribute_bits)) continue;
+            }
+            if ((!filter->subject_attributes || plan->attribute_bloom_ready)
+                && style_token_bloom_missing(filter->compound,
+                                             plan->compound_bloom)) {
 #ifndef TILEFINCH_NO_TRACE
-            mutable_sheet->rule_compound_filter_rejections++;
+                mutable_sheet->rule_compound_filter_rejections++;
 #endif
-            continue;
-        }
-        if ((plan->ancestor_bloom_ready
-             && style_token_bloom_missing(
-                 sheet->rule_filters[candidate].ancestors,
-                 plan->ancestor_bloom))
-            || !style_candidate_ancestor_token_possible(
-                   sheet, candidate, node, &ancestor_tokens,
-                   &ancestor_tokens_ready)) {
+                continue;
+            }
+            if ((ancestor_bloom != NULL
+                 && style_ancestor_filter_missing(filter->ancestors,
+                                                  ancestor_bloom))
+                || !style_candidate_ancestor_token_possible(
+                       sheet, candidate, node, &ancestor_tokens,
+                       &ancestor_tokens_ready)) {
 #ifndef TILEFINCH_NO_TRACE
-            mutable_sheet->rule_ancestor_filter_rejections++;
+                mutable_sheet->rule_ancestor_filter_rejections++;
 #endif
-            continue;
+                continue;
+            }
         }
         const StyleRule *rule = &sheet->rules[candidate];
         /* Every indexed rule came either from the universal range or from a
@@ -3427,6 +3566,53 @@ static void style_record_logical_axes(const Stylesheet *sheet,
     sheet->resolve_scratch->logical_applied = true;
 }
 
+/* Cold fallback when a lazy declaration block could not be cached into the
+   sheet's values pool (OOM): parse the retained raw declaration text onto the
+   stack so a transient caching refusal never drops a matched rule. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void apply_lazy_rule_fallback(
+    const Stylesheet *sheet, const StyleRule *rule,
+    const StyleDeclaration *declaration, ComputedStyle *style,
+    const ComputedStyle *parent)
+{
+    if ((declaration->values_flags
+         & STYLE_DECLARATION_VALUES_MAY_CONTENT) != 0) {
+        style->generated_text = NULL;
+        style->generated_text_length = 0;
+        style->generated_attr = NULL;
+        style->generated_attr_length = 0;
+        return;
+    }
+    const char *raw = declaration->deferred_declarations;
+    size_t raw_length = declaration->deferred_length;
+    Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+    StyleResolveScratch saved_scratch = *sheet->resolve_scratch;
+    ComputedStyle resolved = *style;
+    uint64_t mask = 0;
+    uint64_t mask_high = 0;
+    uint64_t inherit_mask = 0;
+    bool parsed = raw != NULL && raw_length != 0
+        && stylesheet_select_image_source_slot(
+            mutable_sheet, rule->image_source_slot)
+        && style_parse_declarations(
+            mutable_sheet, raw, raw_length, &resolved, &mask, &mask_high,
+            &inherit_mask, false, rule->important ? 1 : 0, NULL, NULL);
+    *sheet->resolve_scratch = saved_scratch;
+    if (parsed) {
+        uint64_t revert_mask = 0;
+        uint64_t revert_mask_high = 0;
+        stylesheet_rule_revert_mask(
+            sheet, rule, &revert_mask, &revert_mask_high);
+        apply_values(mutable_sheet, style, &resolved,
+                     mask & ~revert_mask,
+                     mask_high & ~revert_mask_high, parent);
+        apply_inherit_mask(mutable_sheet, style, parent,
+                           inherit_mask & ~revert_mask);
+    }
+}
+
 static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
                              ComputedStyle *style,
                              const ComputedStyle *parent)
@@ -3434,6 +3620,16 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
     const StyleDeclaration *declaration = stylesheet_rule_declaration(
         sheet, rule);
     if (declaration == NULL) return;
+    if (style_declaration_is_lazy(declaration)) {
+        if (!stylesheet_materialize_declaration(
+                (Stylesheet *) sheet, rule->declaration_index,
+                rule->image_source_slot)) {
+            apply_lazy_rule_fallback(sheet, rule, declaration, style, parent);
+            return;
+        }
+        declaration = stylesheet_rule_declaration(sheet, rule);
+        if (declaration == NULL) return;
+    }
     uint64_t revert_rule_mask = 0;
     uint64_t revert_rule_mask_high = 0;
     stylesheet_rule_revert_mask(
@@ -3480,7 +3676,7 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
     apply_inherit_mask(
         (Stylesheet *) sheet, style, parent,
         declaration->inherit_mask & ~revert_rule_mask);
-    if (declaration->deferred_declarations == NULL) return;
+    if (!style_declaration_has_deferred(declaration)) return;
     if ((declaration->deferred_program_reserved & STYLE_DEFERRED_LOGICAL) != 0
         && (declaration->deferred_program_reserved
             & STYLE_DEFERRED_DYNAMIC) == 0) {
@@ -3924,13 +4120,14 @@ static ComputedStyle style_apply_node_cascade_inner(
     }
     bool record = retained == NULL && style_retained_begin(sheet);
     StyleMatchSubject subject = {0};
-    StyleRuleIndexPlan index_plan = {0};
+    StyleRuleIndexPlan index_plan;
+    style_rule_index_plan_reset(&index_plan);
     uint32_t candidate_list[STYLE_RULE_INDEX_LIST_CAPACITY];
     if (retained == NULL) {
         subject = style_match_subject(sheet, node);
-        index_plan = style_rule_index_plan(
+        style_rule_index_plan(
             sheet, &subject, PSEUDO_NONE, candidate_list,
-            STYLE_RULE_INDEX_LIST_CAPACITY);
+            STYLE_RULE_INDEX_LIST_CAPACITY, &index_plan);
     }
     bool shadow_contexts = style_node_meets_shadow_contexts(sheet, node);
     style_apply_matching_range(
@@ -4061,18 +4258,31 @@ static ComputedStyle style_apply_node_cascade_inner(
     return style;
 }
 
-/* True when a candidate rule that can affect discovery actually matches
-   `node` for `pseudo`. Flagged candidates are few, so the exact selector
-   test is cheaper than resolving the element. */
-static bool style_plan_has_discovery_rule(const Stylesheet *sheet,
-                                          lxb_dom_node_t *node,
-                                          const StyleMatchSubject *subject,
-                                          const StyleRuleIndexPlan *plan,
-                                          PseudoElement pseudo)
+/* True when a candidate rule that can generate `pseudo` (and, when
+   `require_image` is true, also a candidate rule that can supply a
+   background/mask image URL) matches `node`. Because selector matching here
+   does not gate on @container state, it stays sound even when container
+   queries are present in the stylesheet. */
+static bool style_plan_check_pseudo(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node,
+                                    const StyleMatchSubject *subject,
+                                    const StyleRuleIndexPlan *plan,
+                                    PseudoElement pseudo,
+                                    bool require_image)
 {
     if (!plan->ready) return true;
+    const StyleWideBloom *ancestor_bloom = !plan->ancestor_bloom_ready ? NULL
+        : (plan->ancestor_bloom != NULL
+            ? plan->ancestor_bloom : &plan->ancestor_bloom_storage);
+    bool is_root = subject->tag_id == LXB_TAG_HTML
+        || (subject->tag != NULL
+            && span_equal(subject->tag, subject->tag_length, "html"));
+    int has_focus = -1;
+    int is_host = -1;
     uint64_t ancestor_tokens = 0;
     bool ancestor_tokens_ready = false;
+    bool has_generate = false;
+    bool has_image = !require_image;
     for (size_t i = 0; i <= plan->count; i++) {
         bool listed = i == plan->count;
         uint32_t begin = listed ? 0 : plan->ranges[i].begin;
@@ -4082,24 +4292,41 @@ static bool style_plan_has_discovery_rule(const Stylesheet *sheet,
             uint32_t index = listed ? plan->list[at]
                 : sheet->rule_index_entries[at];
             if (index >= sheet->count) return true;
-            if (!sheet->rule_filters[index].discovery) continue;
+            const StyleRuleFilter *filter = &sheet->rule_filters[index];
+            bool want_generate = !has_generate && filter->pseudo_generate;
+            bool want_image = !has_image && filter->pseudo_image;
+            if (!want_generate && !want_image) continue;
             const StyleRule *rule = &sheet->rules[index];
             if (rule->pseudo != pseudo) continue;
-            if ((!sheet->rule_filters[index].subject_attributes
-                    || plan->attribute_bloom_ready)
+            if (filter->requires_root && !is_root) continue;
+            if (filter->requires_focus) {
+                if (has_focus < 0)
+                    has_focus = style_node_has_focus_marker(node) ? 1 : 0;
+                if (!has_focus) continue;
+            }
+            if (filter->requires_host) {
+                if (is_host < 0)
+                    is_host = document_shadow_carrier_of_host(node) != NULL
+                        ? 1 : 0;
+                if (!is_host) continue;
+            }
+            if ((!filter->subject_attributes || plan->attribute_bloom_ready)
                 && style_token_bloom_missing(
-                    sheet->rule_filters[index].compound, plan->compound_bloom))
+                    filter->compound, plan->compound_bloom))
                 continue;
-            if (plan->ancestor_bloom_ready
-                && style_token_bloom_missing(
-                    sheet->rule_filters[index].ancestors, plan->ancestor_bloom))
+            if (ancestor_bloom != NULL
+                && style_ancestor_filter_missing(
+                    filter->ancestors, ancestor_bloom))
                 continue;
             if (!style_candidate_ancestor_token_possible(
                     sheet, index, node, &ancestor_tokens,
                     &ancestor_tokens_ready))
                 continue;
-            if (style_rule_selector_matches_subject(sheet, index, node, subject))
-                return true;
+            if (style_rule_selector_matches_subject(sheet, index, node, subject)) {
+                if (filter->pseudo_generate) has_generate = true;
+                if (filter->pseudo_image) has_image = true;
+                if (has_generate && has_image) return true;
+            }
         }
     }
     return false;
@@ -4111,18 +4338,49 @@ bool style_node_pseudo_rules_may_affect_discovery(const Stylesheet *sheet,
     if (sheet == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return true;
     stylesheet_prepare_rule_index((Stylesheet *) sheet);
+    uint8_t summary = style_pseudo_summary_bits(sheet);
+    uint8_t possible = (uint8_t) (
+        summary & ((1u << PSEUDO_BEFORE) | (1u << PSEUDO_AFTER)));
+    if (possible == 0) return false;
     if (!sheet->rule_index_ready || sheet->rule_index_entries == NULL
-        || sheet->rule_filters == NULL
-        || stylesheet_has_container_queries(sheet)) return true;
+        || sheet->rule_filters == NULL) return true;
     StyleMatchSubject subject = style_match_subject(sheet, node);
     uint32_t list[STYLE_RULE_INDEX_LIST_CAPACITY];
     for (PseudoElement p = PSEUDO_BEFORE; p <= PSEUDO_AFTER; p++) {
-        StyleRuleIndexPlan plan = style_rule_index_plan(
-            sheet, &subject, p, list, STYLE_RULE_INDEX_LIST_CAPACITY);
-        if (style_plan_has_discovery_rule(sheet, node, &subject, &plan, p))
+        if ((possible & (1u << p)) == 0) continue;
+        StyleRuleIndexPlan plan;
+        style_rule_index_plan(
+            sheet, &subject, p, list, STYLE_RULE_INDEX_LIST_CAPACITY, &plan);
+        if (style_plan_check_pseudo(sheet, node, &subject, &plan, p, false))
             return true;
     }
     return false;
+}
+
+uint8_t style_node_pseudo_image_mask(const Stylesheet *sheet,
+                                     lxb_dom_node_t *node)
+{
+    uint8_t all = (uint8_t) ((1u << PSEUDO_BEFORE) | (1u << PSEUDO_AFTER));
+    if (sheet == NULL || node == NULL
+        || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return all;
+    stylesheet_prepare_rule_index((Stylesheet *) sheet);
+    uint8_t summary = style_pseudo_summary_bits(sheet);
+    uint8_t possible = (uint8_t) (summary & (summary >> 4) & all);
+    if (possible == 0) return 0;
+    if (!sheet->rule_index_ready || sheet->rule_index_entries == NULL
+        || sheet->rule_filters == NULL) return possible;
+    StyleMatchSubject subject = style_match_subject(sheet, node);
+    uint32_t list[STYLE_RULE_INDEX_LIST_CAPACITY];
+    uint8_t mask = 0;
+    for (PseudoElement p = PSEUDO_BEFORE; p <= PSEUDO_AFTER; p++) {
+        if ((possible & (1u << p)) == 0) continue;
+        StyleRuleIndexPlan plan;
+        style_rule_index_plan(
+            sheet, &subject, p, list, STYLE_RULE_INDEX_LIST_CAPACITY, &plan);
+        if (style_plan_check_pseudo(sheet, node, &subject, &plan, p, true))
+            mask |= (uint8_t) (1u << p);
+    }
+    return mask;
 }
 
 /* A multiplier, percentage or em line-height is parsed as negative
@@ -4456,7 +4714,8 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
                                         const ComputedStyle *parent, bool layout_only)
 {
     StyleMatchSubject subject = {0};
-    StyleRuleIndexPlan index_plan = {0};
+    StyleRuleIndexPlan index_plan;
+    style_rule_index_plan_reset(&index_plan);
     uint32_t candidate_list[STYLE_RULE_INDEX_LIST_CAPACITY];
     const StyleRetainedMatchEntry *retained = NULL;
     StyleRetainedMatchEntry retained_copy;
@@ -4476,9 +4735,9 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
             if (style_pseudo_known_absent(sheet, node, pseudo))
                 return (ComputedStyle) {0};
             subject = style_match_subject(sheet, node);
-            index_plan = style_rule_index_plan(
+            style_rule_index_plan(
                 sheet, &subject, pseudo, candidate_list,
-                STYLE_RULE_INDEX_LIST_CAPACITY);
+                STYLE_RULE_INDEX_LIST_CAPACITY, &index_plan);
             /* This early exit belongs only to layout. Computed-style callers
                still receive inherited/default values for an absent pseudo.
                No candidate rule exists, so the exact retained list is
@@ -4489,6 +4748,45 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
                     style_retained_commit(sheet, node, pseudo);
                 }
                 return (ComputedStyle) {0};
+            }
+            /* A universal reset such as `*, ::before, ::after { box-sizing }`
+               leaves non-empty candidates that never set `content`. Skip the
+               full cascade for layout when no candidate can generate a box. */
+            if (index_plan.ready
+                && (pseudo == PSEUDO_BEFORE || pseudo == PSEUDO_AFTER)) {
+                bool may_generate = false;
+                size_t checked = 0;
+                for (size_t r = 0; r < index_plan.count && !may_generate; r++) {
+                    for (uint32_t e = index_plan.ranges[r].begin;
+                         e < index_plan.ranges[r].end; e++) {
+                        if (++checked > 64u) {
+                            may_generate = true;
+                            break;
+                        }
+                        uint32_t idx = sheet->rule_index_entries[e];
+                        if (style_declaration_may_generate(
+                                stylesheet_rule_declaration(
+                                    sheet, &sheet->rules[idx]))) {
+                            may_generate = true;
+                            break;
+                        }
+                    }
+                }
+                for (size_t l = 0; l < index_plan.list_count && !may_generate;
+                     l++) {
+                    if (++checked > 64u) {
+                        may_generate = true;
+                        break;
+                    }
+                    uint32_t idx = index_plan.list[l];
+                    if (style_declaration_may_generate(
+                            stylesheet_rule_declaration(
+                                sheet, &sheet->rules[idx]))) {
+                        may_generate = true;
+                        break;
+                    }
+                }
+                if (!may_generate) return (ComputedStyle) {0};
             }
         }
     }
@@ -4575,9 +4873,9 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     sheet->resolve_scratch->current_image_source_slot = 0;
     if (!layout_only && retained == NULL) {
         subject = style_match_subject(sheet, node);
-        index_plan = style_rule_index_plan(
+        style_rule_index_plan(
             sheet, &subject, pseudo, candidate_list,
-            STYLE_RULE_INDEX_LIST_CAPACITY);
+            STYLE_RULE_INDEX_LIST_CAPACITY, &index_plan);
     }
     bool record = retained == NULL && style_retained_begin(sheet);
     bool shadow_contexts = style_node_meets_shadow_contexts(sheet, node);

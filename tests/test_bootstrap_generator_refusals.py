@@ -11,6 +11,7 @@ message; the unedited copy must generate.
 
 Usage: test_bootstrap_generator_refusals.py GENERATOR SOURCE_DIR
 """
+from concurrent.futures import ThreadPoolExecutor
 import pathlib
 import shutil
 import subprocess
@@ -91,17 +92,47 @@ class GeneratorRefusals(unittest.TestCase):
             "globalThis.x = 1; })();\n"),
             "the shipping copy still names testProbes")
 
+    def _run_isolated_refusal(self, module, change, message):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            source = root / "bootstrap"
+            shutil.copytree(SOURCE, source)
+            path = source / module
+            path.write_text(change(path.read_text()))
+            result = subprocess.run(
+                [GENERATOR, str(source), str(root / "js_bootstrap.c"),
+                 str(root / "js_bootstrap_bytecode.c")],
+                capture_output=True, text=True, timeout=60)
+            return (
+                result.returncode,
+                result.stdout,
+                result.stderr,
+                (root / "js_bootstrap.c").exists()
+                and (root / "js_bootstrap_bytecode.c").exists(),
+            )
+
     def test_residual_test_hook_names(self):
-        for module, name in (("compat.js", "profileDrawPhases"),
-                             ("compat.js", "xhrDiagnosticAdd"),
-                             ("dom.js", "wrapperTrace"),
-                             ("motion.js", "motionScanCount")):
-            with self.subTest(name=name):
-                self.setUp()
-                self.refuses(module, lambda t: t + (
-                    "\n(() => { globalThis.y = '%s'; })();\n" % name),
-                    "the shipping copy still names %s" % name)
-                self.tearDown()
+        cases = (
+            ("compat.js", "profileDrawPhases"),
+            ("compat.js", "xhrDiagnosticAdd"),
+            ("dom.js", "wrapperTrace"),
+            ("motion.js", "motionScanCount"),
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                (name, pool.submit(
+                    self._run_isolated_refusal, module,
+                    lambda t, n=name: t + (
+                        "\n(() => { globalThis.y = '%s'; })();\n" % n),
+                    "the shipping copy still names %s" % name))
+                for module, name in cases
+            ]
+            for name, fut in futures:
+                with self.subTest(name=name):
+                    rc, out, err, both_exist = fut.result()
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"the shipping copy still names {name}", err)
+                    self.assertFalse(both_exist)
 
     def test_spaced_directive(self):
         # `// #if TEST_PROBES` is refused, not read as a directive: a
@@ -152,16 +183,26 @@ class GeneratorRefusals(unittest.TestCase):
     def test_contextual_words_can_be_region_bindings(self):
         # These are ordinary variable names in a strict, synchronous IIFE.
         # The generator must not mistake their contextual use for a keyword.
-        names = "get", "set", "async", "of", "await", "undefined"
-        for name in names:
-            with self.subTest(name=name):
-                # Isolate the lexical binding from any ordinary use of the
-                # same global elsewhere in the original module.
-                self.refuses("opfs.js", lambda _: (
-                    "(() => {\n  'use strict';\n  //#if TEST_PROBES\n"
-                    f"  const {name} = () => 42;\n  //#endif\n"
-                    f"  globalThis.__d = {name}();\n}})();\n"),
-                    f"'{name}' is declared only inside a test-probe region")
+        names = ("get", "set", "async", "of", "await", "undefined")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                (name, pool.submit(
+                    self._run_isolated_refusal, "opfs.js",
+                    lambda _, n=name: (
+                        "(() => {\n  'use strict';\n  //#if TEST_PROBES\n"
+                        f"  const {n} = () => 42;\n  //#endif\n"
+                        f"  globalThis.__d = {n}();\n}})();\n"),
+                    f"'{name}' is declared only inside a test-probe region"))
+                for name in names
+            ]
+            for name, fut in futures:
+                with self.subTest(name=name):
+                    rc, out, err, both_exist = fut.result()
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(
+                        f"'{name}' is declared only inside a test-probe region",
+                        err)
+                    self.assertFalse(both_exist)
 
     def test_region_declarator_named_of_without_initializer(self):
         self.refuses("opfs.js", lambda _: (
@@ -181,5 +222,27 @@ class GeneratorRefusals(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+def _run_case_method(name):
+    result = unittest.TestResult()
+    case = GeneratorRefusals(name)
+    case.run(result)
+    return name, result
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    else:
+        loader = unittest.defaultTestLoader
+        names = loader.getTestCaseNames(GeneratorRefusals)
+        failures = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for name, res in pool.map(_run_case_method, names):
+                if not res.wasSuccessful():
+                    failures.append((name, res.failures, res.errors))
+        if failures:
+            for name, fails, errs in failures:
+                for _, tb in fails + errs:
+                    sys.stderr.write(f"FAIL {name}:\n{tb}\n")
+            sys.exit(1)
+        print(f"Ran {len(names)} generator refusal tests in parallel: OK")

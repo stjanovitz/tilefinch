@@ -179,7 +179,7 @@ if(TILEFINCH_BUILD_EMBED_API)
             add_test(NAME tilefinch-embed-sdk-tests
                 COMMAND "${CMAKE_COMMAND}" "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/sdk-test" ${sdk_check})
             set_tests_properties(tilefinch-embed-sdk-tests PROPERTIES
-                LABELS "tilefinch;embedder" TIMEOUT 45)
+                LABELS "tilefinch;embedder" COST 100 PROCESSORS 2 TIMEOUT 45)
             add_dependencies(tilefinch-test-binaries tilefinch_embed)
         endif()
     endif()

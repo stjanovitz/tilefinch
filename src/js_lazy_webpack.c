@@ -196,6 +196,7 @@ static void lazy_bundle_destroy(JSContext *context, Budget *budget,
         budget_free(budget, bundle->factories[i].plain);
     }
     budget_free(budget, bundle->factories);
+    budget_free(budget, bundle->key_names);
     budget_free(budget, bundle->source_url);
     budget_free(budget, bundle);
 }
@@ -245,9 +246,12 @@ static bool lazy_compress_exact_block(
     }
     size_t written = script_text_lz_compress(
         input, input_length, compressed, capacity, table);
-    bool verified = written != 0
+    bool verified = written != 0;
+#if !defined(NDEBUG)
+    verified = verified
         && script_text_lz_matches(
             compressed, written, input, input_length);
+#endif
     if (!verified) {
         budget_free(runtime->budget, compressed);
         return false;
@@ -276,15 +280,40 @@ static bool lazy_factory_store_source(
    text, and ")". */
 static const char lazy_strict_prefix[] = "\"use strict\";(\n";
 static const char lazy_loose_prefix[] = "(\n";
+static const char lazy_strict_method_prefix[] = "\"use strict\";({_\n";
+static const char lazy_loose_method_prefix[] = "({_\n";
+static const char lazy_default_suffix[] = ")";
+static const char lazy_method_suffix[] = "})._";
 
 static size_t lazy_program_prefix(const ScriptLazyRuntimeBundle *bundle,
+                                  const ScriptLazyRuntimeFactory *factory,
                                   const char **prefix)
 {
+    bool is_method = factory != NULL
+        && factory->kind == SCRIPT_LAZY_FACTORY_METHOD;
+    if (is_method) {
+        if (prefix != NULL)
+            *prefix = bundle->strict_mode ? lazy_strict_method_prefix
+                                          : lazy_loose_method_prefix;
+        return bundle->strict_mode ? sizeof(lazy_strict_method_prefix) - 1
+                                   : sizeof(lazy_loose_method_prefix) - 1;
+    }
     if (prefix != NULL)
         *prefix = bundle->strict_mode ? lazy_strict_prefix
                                       : lazy_loose_prefix;
     return bundle->strict_mode ? sizeof(lazy_strict_prefix) - 1
                                : sizeof(lazy_loose_prefix) - 1;
+}
+
+static size_t lazy_program_suffix(const ScriptLazyRuntimeFactory *factory,
+                                  const char **suffix)
+{
+    bool is_method = factory != NULL
+        && factory->kind == SCRIPT_LAZY_FACTORY_METHOD;
+    if (suffix != NULL)
+        *suffix = is_method ? lazy_method_suffix : lazy_default_suffix;
+    return is_method ? sizeof(lazy_method_suffix) - 1
+                     : sizeof(lazy_default_suffix) - 1;
 }
 
 static bool lazy_factory_program(Budget *budget,
@@ -293,7 +322,9 @@ static bool lazy_factory_program(Budget *budget,
                                  char **program, size_t *program_length)
 {
     const char *prefix = NULL;
-    size_t prefix_length = lazy_program_prefix(bundle, &prefix);
+    const char *suffix = NULL;
+    size_t prefix_length = lazy_program_prefix(bundle, factory, &prefix);
+    size_t suffix_length = lazy_program_suffix(factory, &suffix);
     bool raw_available = bundle->source != NULL
         && factory->source_offset <= bundle->source_length
         && factory->source_length
@@ -301,10 +332,10 @@ static bool lazy_factory_program(Budget *budget,
     bool compressed_available = factory->compressed_source != NULL
         && factory->compressed_source_length != 0;
     if ((!raw_available && !compressed_available)
-        || factory->source_length > SIZE_MAX - prefix_length - 2) {
+        || factory->source_length > SIZE_MAX - prefix_length - suffix_length - 1) {
         return false;
     }
-    size_t length = prefix_length + factory->source_length + 1;
+    size_t length = prefix_length + factory->source_length + suffix_length;
     char *copy = budget_malloc_category(budget, BUDGET_CATEGORY_JAVASCRIPT,
                                         length + 1);
     if (copy == NULL) return false;
@@ -325,7 +356,8 @@ static bool lazy_factory_program(Budget *budget,
         budget_free(budget, copy);
         return false;
     }
-    copy[length - 1] = ')';
+    memcpy(copy + prefix_length + factory->source_length,
+           suffix, suffix_length);
     copy[length] = '\0';
     *program = copy;
     *program_length = length;
@@ -387,7 +419,8 @@ static bool lazy_external_text_enabled(void)
 static size_t lazy_program_length(const ScriptLazyRuntimeBundle *bundle,
                                   const ScriptLazyRuntimeFactory *factory)
 {
-    return lazy_program_prefix(bundle, NULL) + factory->source_length + 1u;
+    return lazy_program_prefix(bundle, factory, NULL)
+        + factory->source_length + lazy_program_suffix(factory, NULL);
 }
 
 /* The external id of factory `index`'s program text, or 0 if the bundle's
@@ -477,8 +510,11 @@ static bool lazy_plain_ensure(ScriptRuntime *runtime,
                               ScriptLazyRuntimeFactory *factory, size_t end)
 {
     const char *prefix = NULL;
-    size_t prefix_length = lazy_program_prefix(bundle, &prefix);
-    size_t program_length = prefix_length + factory->source_length + 1u;
+    const char *suffix = NULL;
+    size_t prefix_length = lazy_program_prefix(bundle, factory, &prefix);
+    size_t suffix_length = lazy_program_suffix(factory, &suffix);
+    size_t program_length = prefix_length + factory->source_length
+        + suffix_length;
     if (factory->plain != NULL && factory->plain_length >= end) return true;
     if (factory->plain == NULL) {
         unsigned char *plain = budget_malloc_category(
@@ -540,9 +576,11 @@ static bool lazy_plain_ensure(ScriptRuntime *runtime,
         }
         factory->plain_length = prefix_length + text_at;
     }
-    if (end == program_length && text_at == factory->source_length
+    if (end > prefix_length + factory->source_length
+        && text_at == factory->source_length
         && factory->plain_length < program_length) {
-        factory->plain[program_length - 1u] = ')';
+        memcpy(factory->plain + prefix_length + factory->source_length,
+               suffix, suffix_length);
         factory->plain[program_length] = '\0';
         factory->plain_length = program_length;
     }
@@ -601,6 +639,56 @@ int js_lazy_webpack_text_query(ScriptRuntime *runtime, uint32_t id,
     }
     /* 0: possibly not ASCII; the engine then reads a window at a time */
     return factory->plain_ascii == LAZY_TEXT_ASCII_YES ? 1 : 0;
+}
+
+void js_lazy_webpack_text_require(ScriptRuntime *runtime, uint32_t id,
+                                  bool required)
+{
+    const ScriptLazyRuntimeBundle *bundle = NULL;
+    ScriptLazyRuntimeFactory *factory =
+        lazy_external_factory(runtime, id, &bundle);
+    if (factory == NULL) return;
+    factory->external_required = required;
+}
+
+/* Last-resort OOM relief: drop compressed source of already-executed
+   factories that have no uncompiled lazy inner functions and are not active
+   on the stack. Function.prototype.toString() falls back to [native code],
+   matching source-store eviction semantics. */
+size_t js_lazy_webpack_relieve_compressed(ScriptRuntime *runtime,
+                                          size_t needed)
+{
+    if (runtime == NULL || needed == 0) return 0;
+    size_t reclaimed = 0;
+    for (ScriptLazyRuntimeBundle *bundle = runtime->lazy_webpack_bundles;
+         bundle != NULL && reclaimed < needed; bundle = bundle->next) {
+        for (size_t i = 0; i < bundle->factory_count && reclaimed < needed;
+             i++) {
+            ScriptLazyRuntimeFactory *factory = &bundle->factories[i];
+            if (factory->compressed_source == NULL || !factory->invoked_ok
+                || factory->external_required || factory->active_calls != 0
+                || !JS_IsUndefined(factory->compiled)) {
+                continue;
+            }
+            if (factory->plain != NULL) {
+                size_t plain_held = lazy_program_length(bundle, factory) + 1u;
+                lazy_plain_drop(runtime, bundle, factory);
+                reclaimed = plain_held > SIZE_MAX - reclaimed
+                    ? SIZE_MAX : reclaimed + plain_held;
+            }
+            size_t cap = factory->compressed_source_capacity;
+            budget_free(runtime->budget, factory->compressed_source);
+            factory->compressed_source = NULL;
+            factory->compressed_source_length = 0;
+            factory->compressed_source_capacity = 0;
+            bundle->compressed_source_length -=
+                cap < bundle->compressed_source_length
+                    ? cap : bundle->compressed_source_length;
+            reclaimed = cap > SIZE_MAX - reclaimed
+                ? SIZE_MAX : reclaimed + cap;
+        }
+    }
+    return reclaimed;
 }
 
 void js_lazy_webpack_text_release(ScriptRuntime *runtime, uint32_t id)
@@ -666,7 +754,7 @@ static JSValue lazy_factory_source_string(
     const ScriptLazyRuntimeBundle *bundle,
     ScriptLazyRuntimeFactory *factory)
 {
-    size_t prefix_length = lazy_program_prefix(bundle, NULL);
+    size_t prefix_length = lazy_program_prefix(bundle, factory, NULL);
     if (factory->plain != NULL
         && factory->plain_length == lazy_program_length(bundle, factory)) {
         /* The output allocation can reclaim plain copies through the heap
@@ -1094,7 +1182,6 @@ static JSValue js_lazy_webpack_native_arrow(
     JSContext *context, JSValueConst this_value, int argc,
     JSValueConst *argv, int magic, JSValue *function_data)
 {
-    (void) this_value;
     (void) magic;
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
@@ -1106,14 +1193,17 @@ static JSValue js_lazy_webpack_native_arrow(
     }
     ScriptLazyRuntimeBundle *bundle = lazy_bundle_find(runtime, bundle_id);
     if (bundle == NULL || factory_index >= bundle->factory_count
-        || bundle->factories[factory_index].kind
-               != SCRIPT_LAZY_FACTORY_ARROW) {
+        || (bundle->factories[factory_index].kind != SCRIPT_LAZY_FACTORY_ARROW
+            && bundle->factories[factory_index].kind
+                   != SCRIPT_LAZY_FACTORY_METHOD)) {
         return JS_ThrowTypeError(context, "unknown lazy arrow factory");
     }
     ScriptLazyRuntimeFactory *factory = &bundle->factories[factory_index];
+    if (factory->active_calls < UINT16_MAX) factory->active_calls++;
     JSValue callable = lazy_factory_compile(
         context, runtime, bundle, factory_index);
     if (JS_IsException(callable)) {
+        if (factory->active_calls > 0) factory->active_calls--;
         runtime->lazy_factory_recovery_pending = true;
         return callable;
     }
@@ -1123,7 +1213,9 @@ static JSValue js_lazy_webpack_native_arrow(
     CensusFactoryCall census_call;
     census_factory_call_begin(runtime, &census_call);
 #endif
-    JSValue returned = JS_Call(context, callable, JS_UNDEFINED, argc, argv);
+    JSValueConst call_this = factory->kind == SCRIPT_LAZY_FACTORY_METHOD
+        ? this_value : JS_UNDEFINED;
+    JSValue returned = JS_Call(context, callable, call_this, argc, argv);
 #ifndef TILEFINCH_NO_TRACE
     census_factory_call_end(runtime, bundle, factory_index, factory,
                             &census_call, JS_IsException(returned));
@@ -1132,8 +1224,11 @@ static JSValue js_lazy_webpack_native_arrow(
                                  started_ns, polls_before);
     lazy_factory_evict_compiled(runtime, factory);
     JS_FreeValue(context, callable);
+    if (factory->active_calls > 0) factory->active_calls--;
     if (JS_IsException(returned)) {
         runtime->lazy_factory_recovery_pending = true;
+    } else {
+        factory->invoked_ok = true;
     }
     return returned;
 }
@@ -1156,9 +1251,11 @@ static JSValue js_lazy_webpack_invoke(JSContext *context,
         return JS_ThrowTypeError(context, "unknown lazy factory reference");
     }
     ScriptLazyRuntimeFactory *factory = &bundle->factories[factory_index];
+    if (factory->active_calls < UINT16_MAX) factory->active_calls++;
     JSValue callable = lazy_factory_compile(
         context, runtime, bundle, factory_index);
     if (JS_IsException(callable)) {
+        if (factory->active_calls > 0) factory->active_calls--;
         runtime->lazy_factory_recovery_pending = true;
         return callable;
     }
@@ -1228,8 +1325,11 @@ static JSValue js_lazy_webpack_invoke(JSContext *context,
         JS_FreeValue(context, arguments[--arguments_initialized]);
     lazy_factory_evict_compiled(runtime, factory);
     JS_FreeValue(context, callable);
+    if (factory->active_calls > 0) factory->active_calls--;
     if (JS_IsException(returned)) {
         runtime->lazy_factory_recovery_pending = true;
+    } else {
+        factory->invoked_ok = true;
     }
     return returned;
 
@@ -1238,6 +1338,7 @@ invocation_failed:
         JS_FreeValue(context, arguments[--arguments_initialized]);
     lazy_factory_evict_compiled(runtime, factory);
     JS_FreeValue(context, callable);
+    if (factory->active_calls > 0) factory->active_calls--;
     return JS_EXCEPTION;
 }
 
@@ -1260,12 +1361,19 @@ static JSValue js_lazy_webpack_wrap(JSContext *context,
         return JS_ThrowTypeError(context, "unknown lazy factory wrapper");
     }
     ScriptLazyRuntimeFactory *factory = &bundle->factories[factory_index];
-    if (!JS_IsUndefined(factory->wrapper) || bundle->source == NULL
-        || (argc == 2 && factory->kind != SCRIPT_LAZY_FACTORY_ARROW)
+    const char *key_base = bundle->source != NULL ? bundle->source
+        : bundle->key_names;
+    size_t key_limit = bundle->source != NULL ? bundle->source_length
+        : bundle->key_names_length;
+    if (!JS_IsUndefined(factory->wrapper)
+        || (argc == 2
+            && factory->kind != SCRIPT_LAZY_FACTORY_ARROW
+            && factory->kind != SCRIPT_LAZY_FACTORY_METHOD)
         || (argc == 3 && factory->kind != SCRIPT_LAZY_FACTORY_FUNCTION)
-        || factory->key_offset > bundle->source_length
-        || factory->key_length
-               > bundle->source_length - factory->key_offset) {
+        || (!bundle->anonymous_names
+            && (key_base == NULL
+                || factory->key_offset > key_limit
+                || factory->key_length > key_limit - factory->key_offset))) {
         return JS_ThrowTypeError(context, "duplicate lazy factory wrapper");
     }
     JSValue wrapper;
@@ -1278,9 +1386,10 @@ static JSValue js_lazy_webpack_wrap(JSContext *context,
         wrapper = JS_DupValue(context, argv[2]);
     }
     if (JS_IsException(wrapper)) return wrapper;
-    JSValue name = JS_NewStringLen(
-        context, bundle->source + factory->key_offset,
-        factory->key_length);
+    JSValue name = bundle->anonymous_names
+        ? JS_NewStringLen(context, "", 0)
+        : JS_NewStringLen(context, key_base + factory->key_offset,
+                          factory->key_length);
     if (JS_IsException(name)
         || JS_DefinePropertyValueStr(
                context, wrapper, "name", name,
@@ -1289,6 +1398,13 @@ static JSValue js_lazy_webpack_wrap(JSContext *context,
         return JS_EXCEPTION;
     }
     factory->wrapper = JS_DupValue(context, wrapper);
+    bundle->wrapped_count++;
+    if (bundle->key_names != NULL
+        && bundle->wrapped_count >= bundle->factory_count) {
+        budget_free(runtime->budget, bundle->key_names);
+        bundle->key_names = NULL;
+        bundle->key_names_length = 0;
+    }
     return wrapper;
 }
 
@@ -1318,6 +1434,12 @@ static JSValue js_lazy_function_to_string(JSContext *context,
                 if (!JS_IsUndefined(factory->compiled)) {
                     return JS_Call(context, runtime->function_to_string,
                                    factory->compiled, 0, NULL);
+                }
+                if (bundle->source == NULL
+                    && factory->compressed_source == NULL
+                    && factory->invoked_ok) {
+                    return JS_Call(context, runtime->function_to_string,
+                                   this_value, 0, NULL);
                 }
                 JSValue source_text = lazy_factory_source_string(
                     context, runtime, bundle, factory);
@@ -1618,13 +1740,15 @@ failed_without_table:
    the bundle is planned as on a first visit and the record is dropped. The release sequence ties records to the planner build too
    (script_lazy.c is not part of the engine fingerprint). */
 #define LAZY_RECORD_MAGIC UINT32_C(0x424c4654)
-#define LAZY_RECORD_FORMAT 2u
+#define LAZY_RECORD_FORMAT 3u
 #define LAZY_RECORD_HEADER 32u
 #define LAZY_RECORD_FACTORY 12u
 #define LAZY_RECORD_FLAG_STRICT 1u
+#define LAZY_RECORD_FLAG_ANONYMOUS_NAMES 2u
 /* The table's compile flags for a record: a format change misses before
    any payload is read. */
 #define LAZY_RECORD_COMPILE_FLAGS (UINT32_C(0x4c420000) | LAZY_RECORD_FORMAT)
+#define LAZY_RECORD_COMPILE_FLAG_MODULE UINT32_C(0x100)
 
 static const char lazy_record_name[] = "#lazy-webpack-bundle";
 
@@ -1666,7 +1790,8 @@ static void lazy_record_identity(uint32_t identity[5])
 
 static bool lazy_record_key_init(
     ScriptRuntime *runtime, const char *request_url, const char *source,
-    size_t source_length, char partition[TILEFINCH_ORIGIN_SERIALIZED_LIMIT],
+    size_t source_length, bool module,
+    char partition[TILEFINCH_ORIGIN_SERIALIZED_LIMIT],
     BrowserScriptBytecodeKey *key)
 {
     memset(key, 0, sizeof(*key));
@@ -1696,7 +1821,8 @@ static bool lazy_record_key_init(
         .partition_key = partition,
         .source = (const unsigned char *) source,
         .source_length = source_length,
-        .compile_flags = LAZY_RECORD_COMPILE_FLAGS,
+        .compile_flags = LAZY_RECORD_COMPILE_FLAGS
+            | (module ? LAZY_RECORD_COMPILE_FLAG_MODULE : 0u),
         .ordinal = 0
     };
     return true;
@@ -1746,7 +1872,8 @@ static bool lazy_record_restore(Budget *budget, const unsigned char *data,
     }
     uint32_t flags = lazy_record_get_u32(data + 20);
     uint32_t count = lazy_record_get_u32(data + 24);
-    if ((flags & ~LAZY_RECORD_FLAG_STRICT) != 0
+    if ((flags & ~(LAZY_RECORD_FLAG_STRICT | LAZY_RECORD_FLAG_ANONYMOUS_NAMES))
+            != 0
         || lazy_record_get_u32(data + 28) != source_length
         || count == 0 || count > SCRIPT_LAZY_RESIDENT_FACTORY_LIMIT
         || (length - LAZY_RECORD_HEADER) / LAZY_RECORD_FACTORY != count
@@ -1772,13 +1899,26 @@ static bool lazy_record_restore(Budget *budget, const unsigned char *data,
             && offset >= previous_end
             && gap + key_length <= offset - previous_end
             && (kind == SCRIPT_LAZY_FACTORY_ARROW
-                || kind == SCRIPT_LAZY_FACTORY_FUNCTION)
-            && bytes[offset + factory_length - 1u] == '}'
-            && lazy_record_key_byte(bytes[offset - gap - key_length])
-            && lazy_record_key_byte(bytes[offset - gap - 1u]);
+                || kind == SCRIPT_LAZY_FACTORY_FUNCTION
+                || kind == SCRIPT_LAZY_FACTORY_METHOD)
+            && bytes[offset + factory_length - 1u] == '}';
+        if (ok) {
+            size_t key_offset = offset - gap - key_length;
+            bool quoted_key = key_offset > 0
+                && key_offset + key_length < source_length
+                && (bytes[key_offset - 1u] == '"'
+                    || bytes[key_offset - 1u] == '\'')
+                && bytes[key_offset + key_length] == bytes[key_offset - 1u];
+            ok = quoted_key
+                || (lazy_record_key_byte(bytes[key_offset])
+                    && lazy_record_key_byte(
+                           bytes[key_offset + key_length - 1u]));
+        }
         if (ok && kind == SCRIPT_LAZY_FACTORY_FUNCTION) {
             ok = factory_length > 8u && memcmp(bytes + offset, "function", 8)
                 == 0;
+        } else if (ok && kind == SCRIPT_LAZY_FACTORY_METHOD) {
+            ok = bytes[offset] == '(';
         } else if (ok) {
             ok = bytes[offset] == '(' || lazy_record_key_byte(bytes[offset]);
         }
@@ -1806,6 +1946,7 @@ static bool lazy_record_restore(Budget *budget, const unsigned char *data,
         .factory_source_bytes = total,
         .largest_factory_bytes = largest,
         .strict_mode = (flags & LAZY_RECORD_FLAG_STRICT) != 0,
+        .anonymous_names = (flags & LAZY_RECORD_FLAG_ANONYMOUS_NAMES) != 0,
         .from_record = true
     };
     return true;
@@ -1833,8 +1974,10 @@ static bool lazy_record_encode(Budget *budget,
     lazy_record_identity(identity);
     for (size_t i = 0; i < 5; i++)
         lazy_record_put_u32(data + 4u * i, identity[i]);
-    lazy_record_put_u32(data + 20,
-                        plan->strict_mode ? LAZY_RECORD_FLAG_STRICT : 0u);
+    uint32_t record_flags =
+        (plan->strict_mode ? LAZY_RECORD_FLAG_STRICT : 0u)
+        | (plan->anonymous_names ? LAZY_RECORD_FLAG_ANONYMOUS_NAMES : 0u);
+    lazy_record_put_u32(data + 20, record_flags);
     lazy_record_put_u32(data + 24, (uint32_t) plan->factory_count);
     lazy_record_put_u32(data + 28, (uint32_t) source_length);
     for (size_t i = 0; i < plan->factory_count; i++) {
@@ -1864,9 +2007,10 @@ static bool lazy_record_encode(Budget *budget,
     return true;
 }
 
-bool script_runtime_lazy_webpack_plan(
+static bool script_runtime_lazy_webpack_plan_ex(
     ScriptRuntime *runtime, Budget *budget, const char *request_url,
-    const char *source, size_t source_length, ScriptLazyWebpackPlan *plan)
+    const char *source, size_t source_length, bool module,
+    ScriptLazyWebpackPlan *plan)
 {
     if (plan == NULL) return false;
     memset(plan, 0, sizeof(*plan));
@@ -1875,7 +2019,7 @@ bool script_runtime_lazy_webpack_plan(
     char partition[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
     BrowserScriptBytecodeKey key;
     bool keyed = lazy_record_key_init(runtime, request_url, source,
-                                      source_length, partition, &key);
+                                      source_length, module, partition, &key);
     bool hit = false;
     if (keyed) {
         js_rt_saturating_add_size(
@@ -1897,8 +2041,8 @@ bool script_runtime_lazy_webpack_plan(
             }
         }
     }
-    bool planned = hit || script_lazy_webpack_plan_create(
-        budget, source, source_length, plan);
+    bool planned = hit || script_lazy_webpack_plan_create_ex(
+        budget, source, source_length, module, plan);
     if (planned && keyed && key.digest_ready) {
         plan->digest_ready = true;
         memcpy(plan->source_digest, key.source_digest,
@@ -1928,6 +2072,14 @@ bool script_runtime_lazy_webpack_plan(
     return planned;
 }
 
+bool script_runtime_lazy_webpack_plan(
+    ScriptRuntime *runtime, Budget *budget, const char *request_url,
+    const char *source, size_t source_length, ScriptLazyWebpackPlan *plan)
+{
+    return script_runtime_lazy_webpack_plan_ex(
+        runtime, budget, request_url, source, source_length, false, plan);
+}
+
 bool script_runtime_lazy_webpack_plan_eligible(
     ScriptRuntime *runtime, Budget *budget, const char *request_url,
     const char *source, size_t source_length, bool module,
@@ -1935,12 +2087,13 @@ bool script_runtime_lazy_webpack_plan_eligible(
 {
     if (plan == NULL) return false;
     memset(plan, 0, sizeof(*plan));
-    if (module || source == NULL
+    if (source == NULL
         || source_length < SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES
         || tilefinch_lab_getenv("TILEFINCH_DISABLE_LAZY_WEBPACK") != NULL)
         return false;
-    if (!script_runtime_lazy_webpack_plan(runtime, budget, request_url,
-                                          source, source_length, plan))
+    if (!script_runtime_lazy_webpack_plan_ex(runtime, budget, request_url,
+                                             source, source_length, module,
+                                             plan))
         return false;
     /* A content-shape decision: no URL, host, chunk identifier, or module
        identifier participates. */
@@ -1967,7 +2120,7 @@ static void lazy_record_queue(ScriptRuntime *runtime,
     unsigned char *record = NULL;
     size_t record_length = 0;
     if (!lazy_record_key_init(runtime, target->request_url, source,
-                              source_length, partition, &key)
+                              source_length, false, partition, &key)
         || !lazy_record_encode(runtime->budget, plan, source_length,
                                &record, &record_length)) return;
     if (plan->digest_ready) {
@@ -2026,6 +2179,7 @@ static ScriptLazyRuntimeBundle *lazy_bundle_create(
     bundle->source = source;
     bundle->source_length = source_length;
     bundle->strict_mode = plan->strict_mode;
+    bundle->anonymous_names = plan->anonymous_names;
     bundle->factory_count = plan->factory_count;
     for (size_t i = 0; i < plan->factory_count; i++) {
         bundle->factories[i].source_offset =
@@ -2340,4 +2494,227 @@ ScriptLazyEvaluation script_runtime_evaluate_external_lazy_webpack_recorded(
     runtime->last_script_author_error = false;
     return dispatched ? SCRIPT_LAZY_EVALUATION_SUCCEEDED
                       : SCRIPT_LAZY_EVALUATION_FAILED;
+}
+
+static bool lazy_bundle_retain_key_names(ScriptRuntime *runtime,
+                                         ScriptLazyRuntimeBundle *bundle,
+                                         const char *source,
+                                         size_t source_length)
+{
+    if (bundle == NULL || bundle->anonymous_names) return true;
+    size_t total = 0;
+    for (size_t i = 0; i < bundle->factory_count; i++) {
+        size_t off = bundle->factories[i].key_offset;
+        size_t len = bundle->factories[i].key_length;
+        if (off > source_length || len > source_length - off
+            || len > SIZE_MAX - total) return false;
+        total += len;
+    }
+    if (total == 0) return true;
+    char *packed = budget_malloc_category(
+        runtime->budget, BUDGET_CATEGORY_JAVASCRIPT, total);
+    if (packed == NULL) return false;
+    size_t at = 0;
+    for (size_t i = 0; i < bundle->factory_count; i++) {
+        size_t len = bundle->factories[i].key_length;
+        if (len != 0) {
+            memcpy(packed + at, source + bundle->factories[i].key_offset, len);
+        }
+        bundle->factories[i].key_offset = at;
+        at += len;
+    }
+    bundle->key_names = packed;
+    bundle->key_names_length = total;
+    return true;
+}
+
+JSValue js_rt_lazy_webpack_compile_module(
+    ScriptRuntime *runtime, JSContext *context, const char *source,
+    size_t source_length, const char *module_name, const char *response_url,
+    bool response_no_store, ScriptResult *result, bool *admitted)
+{
+    (void) response_no_store;
+    if (admitted != NULL) *admitted = false;
+    if (runtime == NULL || context == NULL || source == NULL
+        || module_name == NULL || result == NULL || admitted == NULL) {
+        return JS_UNINITIALIZED;
+    }
+    ScriptLazyWebpackPlan plan;
+    if (!script_runtime_lazy_webpack_plan_eligible(
+            runtime, runtime->budget, response_url, source, source_length,
+            true, &plan)) {
+        return JS_UNINITIALIZED;
+    }
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_candidates, 1);
+    JSValue global = JS_GetGlobalObject(context);
+    JSValue page_trace = JS_GetPropertyStr(context, global,
+                                           "__tilefinchPageTrace");
+    bool page_diagnostic = JS_ToBool(context, page_trace) == 1;
+    JS_FreeValue(context, page_trace);
+    JS_FreeValue(context, global);
+    if (page_diagnostic) {
+        js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
+        script_lazy_webpack_plan_destroy(&plan);
+        return JS_UNINITIALIZED;
+    }
+    uint32_t identifier = lazy_next_bundle_identifier(runtime);
+    const char *bundle_url = response_url != NULL && response_url[0] != '\0'
+        ? response_url : module_name;
+    ScriptLazyRuntimeBundle *bundle = lazy_bundle_create(
+        runtime, identifier, source, source_length, bundle_url, &plan);
+    bool ready = bundle != NULL;
+    if (ready) {
+        bundle->strict_mode = true;
+        ready = lazy_store_factory_sources(runtime, bundle)
+            && lazy_bundle_retain_key_names(runtime, bundle, source,
+                                            source_length);
+    }
+    if (bundle != NULL) {
+        /* Factory text and key names are already independently retained;
+           module source is released once compilation returns. */
+        bundle->source = NULL;
+        bundle->source_length = 0;
+    }
+    char *rendered = NULL;
+    size_t rendered_length = 0;
+    if (ready) {
+        ready = script_lazy_webpack_render(
+            runtime->budget, source, source_length, &plan, identifier,
+            &rendered, &rendered_length);
+    }
+    JSValue compiled = JS_UNINITIALIZED;
+    if (ready) {
+        JSRuntime *js_runtime = JS_GetRuntime(context);
+        int previous_strip = JS_GetStripInfo(js_runtime);
+        JS_SetStripInfo(js_runtime, 0);
+        compiled = js_rt_compile_source_type(
+            context, rendered, rendered_length, module_name,
+            JS_EVAL_TYPE_MODULE, SCRIPT_COMPILE_SOURCE_MODULE,
+            result, admitted);
+        JS_SetStripInfo(js_runtime, previous_strip);
+        ready = *admitted && !JS_IsException(compiled);
+        if (!ready && JS_IsException(compiled)) {
+            lazy_discard_pending_exception(context);
+            compiled = JS_UNINITIALIZED;
+        }
+    }
+    budget_free(runtime->budget, rendered);
+    if (!ready) {
+        if (!JS_IsUninitialized(compiled)) JS_FreeValue(context, compiled);
+        lazy_bundle_destroy(context, runtime->budget, bundle);
+        script_lazy_webpack_plan_destroy(&plan);
+        js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
+        *admitted = false;
+        return JS_UNINITIALIZED;
+    }
+    bundle->next = runtime->lazy_webpack_bundles;
+    runtime->lazy_webpack_bundles = bundle;
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_applied, 1);
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_factories_deferred,
+                              plan.factory_count);
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_factory_source_bytes,
+                              plan.factory_source_bytes);
+    js_rt_saturating_add_size(
+        &runtime->result.lazy_webpack_compressed_source_bytes,
+        bundle->compressed_source_length);
+    if (tilefinch_trace_lazy_scripts()) {
+        fprintf(stderr,
+                "lazy-webpack-module-applied url=\"%s\" bundle=%u "
+                "source-bytes=%zu transformed-bytes=%zu factories=%zu "
+                "compressed-source=%zu\n",
+                bundle_url == NULL ? "" : bundle_url, (unsigned) identifier,
+                source_length, rendered_length, plan.factory_count,
+                bundle->compressed_source_length);
+    }
+    script_lazy_webpack_plan_destroy(&plan);
+    return compiled;
+}
+
+ScriptLazyEvaluation js_rt_evaluate_inline_lazy_webpack(
+    ScriptRuntime *runtime, const char *source, size_t source_length,
+    ScriptResult *result)
+{
+    if (runtime == NULL || source == NULL
+        || source_length < SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES) {
+        return SCRIPT_LAZY_EVALUATION_FALLBACK;
+    }
+    ScriptLazyWebpackPlan plan;
+    if (!script_runtime_lazy_webpack_plan_eligible(
+            runtime, runtime->budget, NULL, source, source_length, false,
+            &plan)) {
+        return SCRIPT_LAZY_EVALUATION_FALLBACK;
+    }
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_candidates, 1);
+    JSValue global = JS_GetGlobalObject(runtime->context);
+    JSValue page_trace = JS_GetPropertyStr(runtime->context, global,
+                                           "__tilefinchPageTrace");
+    bool page_diagnostic = JS_ToBool(runtime->context, page_trace) == 1;
+    JS_FreeValue(runtime->context, page_trace);
+    JS_FreeValue(runtime->context, global);
+    if (page_diagnostic) {
+        js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
+        script_lazy_webpack_plan_destroy(&plan);
+        return SCRIPT_LAZY_EVALUATION_FALLBACK;
+    }
+    uint32_t identifier = lazy_next_bundle_identifier(runtime);
+    ScriptLazyRuntimeBundle *bundle = lazy_bundle_create(
+        runtime, identifier, source, source_length, "<inline-script>", &plan);
+    bool ready = bundle != NULL && lazy_store_factory_sources(runtime, bundle);
+    char *rendered = NULL;
+    size_t rendered_length = 0;
+    if (ready) {
+        ready = script_lazy_webpack_render(
+            runtime->budget, source, source_length, &plan, identifier,
+            &rendered, &rendered_length);
+    }
+    JSValue compiled = JS_UNDEFINED;
+    bool admitted = false;
+    if (ready) {
+        compiled = js_rt_compile_source_type(
+            runtime->context, rendered, rendered_length, "<inline-script>",
+            JS_EVAL_TYPE_GLOBAL, SCRIPT_COMPILE_SOURCE_INLINE,
+            result, &admitted);
+        ready = admitted && !JS_IsException(compiled);
+        if (!ready && JS_IsException(compiled)) {
+            lazy_discard_pending_exception(runtime->context);
+            compiled = JS_UNDEFINED;
+        }
+    }
+    budget_free(runtime->budget, rendered);
+    if (!ready) {
+        JS_FreeValue(runtime->context, compiled);
+        lazy_bundle_destroy(runtime->context, runtime->budget, bundle);
+        script_lazy_webpack_plan_destroy(&plan);
+        js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
+        return SCRIPT_LAZY_EVALUATION_FALLBACK;
+    }
+    bundle->next = runtime->lazy_webpack_bundles;
+    runtime->lazy_webpack_bundles = bundle;
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_applied, 1);
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_factories_deferred,
+                              plan.factory_count);
+    js_rt_saturating_add_size(&runtime->result.lazy_webpack_factory_source_bytes,
+                              plan.factory_source_bytes);
+    js_rt_saturating_add_size(
+        &runtime->result.lazy_webpack_compressed_source_bytes,
+        bundle->compressed_source_length);
+    script_lazy_webpack_plan_destroy(&plan);
+
+    BudgetAllocationOwner previous_owner =
+        document_allocation_owner_enter(runtime->document);
+    JSValue evaluated_value = JS_EvalFunction(runtime->context, compiled);
+    document_allocation_owner_leave(runtime->document, previous_owner);
+    bool evaluated = !JS_IsException(evaluated_value);
+    JS_FreeValue(runtime->context, evaluated_value);
+    if (!evaluated) {
+        bool reported = js_rt_record_script_exception(
+            runtime->context, "<inline-script>", SCRIPT_COMPILE_SOURCE_INLINE,
+            result);
+        runtime->last_script_author_error = reported;
+    }
+    /* Inline source belongs to the DOM node and is not leased past this call. */
+    bundle->source = NULL;
+    bundle->source_length = 0;
+    return evaluated ? SCRIPT_LAZY_EVALUATION_SUCCEEDED
+                     : SCRIPT_LAZY_EVALUATION_FAILED;
 }

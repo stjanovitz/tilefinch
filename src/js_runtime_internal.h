@@ -185,8 +185,9 @@ JSValue js_dom_parse_color(JSContext *context,
    surfaces. The source is already resident in the lazy bootstrap; this cap
    bounds only its temporary handoff into the fresh realm. */
 #define SCRIPT_WORKER_REALM_INITIALIZER_MAX_BYTES (32u * 1024u)
-#define SCRIPT_LAZY_RESIDENT_BUNDLE_LIMIT 64u
-#define SCRIPT_DYNAMIC_TASK_LIMIT 64u
+#define SCRIPT_LAZY_RESIDENT_BUNDLE_LIMIT 256u
+#define SCRIPT_DEFAULT_MAXIMUM_SCRIPTS 64u
+#define SCRIPT_DYNAMIC_TASK_LIMIT 128u
 #define SCRIPT_DYNAMIC_TASK_BLOCK 8u
 _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
                "dynamic script blocks must cover the queue exactly");
@@ -225,10 +226,10 @@ _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
    admission still apply. Larger responses keep the presentation reserve:
    script_admission_affordable_bytes. */
 #define SCRIPT_DYNAMIC_MINIMUM_RESPONSE_BYTES (256u * 1024u)
-#define SCRIPT_REALM_MAXIMUM_SCRIPTS 256u
+#define SCRIPT_REALM_MAXIMUM_SCRIPTS 512u
 #define SCRIPT_REALM_MAXIMUM_FILE_BYTES (8u * 1024u * 1024u)
 #define SCRIPT_REALM_MAXIMUM_TOTAL_BYTES (128u * 1024u * 1024u)
-#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 30u
+#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 32u
 /* A fully hydrated long article exceeds 4096 nodes several times
    over; a truncated walk silently drops querySelectorAll matches (the
    mobile section transform only saw the first few sections).
@@ -758,6 +759,8 @@ typedef struct DomBridge {
        (bridge_note_plain_wrapper_keys). */
     JSAtom wrapper_plain_keys[DOM_BRIDGE_WRAPPER_PLAIN_KEYS];
     int wrapper_plain_key_count;
+    JSAtom atom_handle;
+    JSAtom atom_detached_parent;
     size_t node_capacity;
     size_t node_capacity_limit;
     /* Per handle slot, a weak target (JS_NewWeakTarget) of the live
@@ -1823,6 +1826,10 @@ struct ScriptRuntime {
     JSValue host_network_queue_stats;
     JSValue host_indexed_db_stats;
     JSValue motion_style_flushed;
+    bool motion_style_flushed_notified;
+    uint64_t motion_last_dom_gen;
+    uint64_t motion_last_style_gen;
+    uint64_t motion_last_sheet_gen;
     /* Browser-delivered callbacks run with no enclosing author script. Resume
        their bounded listener dispatch only after QuickJS has drained the
        complete microtask checkpoint, before admitting another task. */
@@ -1925,6 +1932,9 @@ typedef struct {
        decoded from compressed_source), valid up to plain_length, or NULL. */
     uint32_t external_owners;
     uint8_t plain_ascii;
+    bool external_required;
+    bool invoked_ok;
+    uint16_t active_calls;
     unsigned char *plain;
     size_t plain_length;
     size_t plain_input;
@@ -1944,7 +1954,11 @@ typedef struct ScriptLazyRuntimeBundle {
     size_t source_length;
     size_t compressed_source_length;
     bool strict_mode;
+    bool anonymous_names;
     char *source_url;
+    char *key_names;
+    size_t key_names_length;
+    size_t wrapped_count;
     ScriptLazyRuntimeFactory *factories;
     size_t factory_count;
     size_t compiled_count;
@@ -2275,6 +2289,20 @@ JSValue js_rt_module_compile_external(
     ScriptRuntime *runtime, JSContext *context, const char *source,
     size_t source_length, const char *module_name, const char *response_url,
     bool response_no_store, ScriptResult *result, bool *admitted);
+/* Compiles an eligible zero-import ES module chunk (Webpack/Loadable or
+   Rspack ESM __webpack_modules__) with lazy factory trampolines. Returns
+   JS_UNINITIALIZED when the source is not eligible or falls back to eager
+   compilation, or a compiled module / JS_EXCEPTION otherwise. */
+JSValue js_rt_lazy_webpack_compile_module(
+    ScriptRuntime *runtime, JSContext *context, const char *source,
+    size_t source_length, const char *module_name, const char *response_url,
+    bool response_no_store, ScriptResult *result, bool *admitted);
+/* Evaluates an eligible inline classic Webpack chunk bundle lazily (replacing
+   factories with trampolines and storing compressed factory text). Returns
+   SCRIPT_LAZY_EVALUATION_FALLBACK when not eligible or on setup failure. */
+ScriptLazyEvaluation js_rt_evaluate_inline_lazy_webpack(
+    ScriptRuntime *runtime, const char *source, size_t source_length,
+    ScriptResult *result);
 bool js_rt_module_set_import_meta(JSContext *context, JSValueConst module,
                                   const char *response_url, bool is_main);
 uint8_t js_rt_runtime_module_referrer_policy_code(const char *policy);
@@ -2548,8 +2576,10 @@ void bridge_pin_node_slot(DomBridge *bridge, size_t slot);
 void js_rt_bridge_note_parser_writes(DomBridge *bridge);
 void js_rt_bridge_note_parser_writes_for_layout(DomBridge *bridge);
 /* Before a read resolves style: install a pending stylesheet change
-   (script_runtime_set_sheet_settle_callback). */
+   (script_runtime_set_sheet_settle_callback), or materialize a deferred
+   streaming stylesheet on first style/CSSOM read. */
 void js_rt_bridge_settle_pending_sheets(DomBridge *bridge);
+bool js_rt_bridge_ensure_stylesheet(DomBridge *bridge);
 bool js_rt_bridge_flush_synchronous_layout(DomBridge *bridge,
                                            lxb_dom_node_t *node);
 /* Script never observes a truncated layout (see bridge_state.inc). */
@@ -3063,6 +3093,10 @@ int js_lazy_webpack_text_read(ScriptRuntime *runtime, uint32_t id,
 int js_lazy_webpack_text_query(ScriptRuntime *runtime, uint32_t id,
                                uint32_t offset, uint32_t length);
 void js_lazy_webpack_text_release(ScriptRuntime *runtime, uint32_t id);
+void js_lazy_webpack_text_require(ScriptRuntime *runtime, uint32_t id,
+                                  bool required);
+size_t js_lazy_webpack_relieve_compressed(ScriptRuntime *runtime,
+                                          size_t needed);
 /* Drops plain factory text, least recently read first, until at most
    `allowance` bytes stay plain; returns the Budget bytes released. The
    compressed copy stays, so nothing is lost. */

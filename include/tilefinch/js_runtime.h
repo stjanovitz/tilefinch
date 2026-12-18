@@ -1589,7 +1589,7 @@ size_t script_runtime_allocation_refusals(const ScriptRuntime *runtime);
    nothing was kept (no room, a duplicate key, or out of memory). */
 /* Entries the map has room for: one for each preload a navigation keeps
    (NAVIGATION_PRELOAD_LIMIT), so none of them is fetched a second time. */
-#define SCRIPT_PRELOADED_SCRIPT_LIMIT 8u
+#define SCRIPT_PRELOADED_SCRIPT_LIMIT 24u
 /* Bytes of READY bodies the map may hold at once, and of the responses a
    navigation holds for the map before the realm exists. HTML sets no
    bound; login.live.com's bundle is 1.02 MiB. */
@@ -2516,7 +2516,7 @@ bool script_runtime_lazy_webpack_plan(
    the plan only when its factories are at least half the source (below
    that the planning and registry overhead does not pay). The lab switch
    TILEFINCH_DISABLE_LAZY_WEBPACK turns the path off. */
-#define SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES (128u * 1024u)
+#define SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES (16u * 1024u)
 bool script_runtime_lazy_webpack_plan_eligible(
     ScriptRuntime *runtime, Budget *budget, const char *request_url,
     const char *source, size_t source_length, bool module,

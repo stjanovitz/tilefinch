@@ -221,8 +221,17 @@ static unsigned char *svg_rasterize(Budget *budget,
         float scale_y = (float) output_height / svg->height;
         float scale = scale_x < scale_y ? scale_x : scale_y;
         if (isfinite(scale) && scale > 0.0f) {
+            if (context != NULL && context->texts != NULL
+                && !svg_allocation_failed) {
+                svg_text_prepare_order(context, svg, pixels, output_width,
+                                       output_height, scale);
+            }
             nsvgRasterize(rasterizer, svg, 0.0f, 0.0f, scale, pixels,
                           output_width, output_height, output_width * 4);
+            if (context != NULL && context->texts != NULL
+                && !svg_allocation_failed) {
+                svg_text_paint_remaining(context);
+            }
             if (context != NULL && context->shadows != NULL
                 && !svg_allocation_failed) {
                 svg_shadow_paint(context, svg, pixels, output_width,

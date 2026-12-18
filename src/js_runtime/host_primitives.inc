@@ -82,22 +82,40 @@ static JSValue js_css_supports(JSContext *context,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->stylesheet == NULL
-        || argc < 1 || argc > 2) return JS_FALSE;
+    if (bridge == NULL || argc < 1 || argc > 2) return JS_FALSE;
+    Stylesheet *scratch = NULL;
+    Stylesheet *sheet = (Stylesheet *) bridge->stylesheet;
+    if (sheet == NULL) {
+        scratch = budget_calloc(bridge->budget, 1u, sizeof(*scratch));
+        if (scratch == NULL) return JS_FALSE;
+        scratch->budget = bridge->budget;
+        scratch->viewport_width = bridge->viewport_width;
+        scratch->viewport_height = bridge->viewport_height;
+        sheet = scratch;
+    }
     size_t first_length = 0;
     const char *first = JS_ToCStringLen(
         context, &first_length, argv[0]);
-    if (first == NULL) return JS_EXCEPTION;
+    if (first == NULL) {
+        if (scratch != NULL) {
+            stylesheet_destroy(scratch);
+            budget_free(bridge->budget, scratch);
+        }
+        return JS_EXCEPTION;
+    }
     bool supported = false;
     if (argc == 1) {
-        supported = stylesheet_supports_matches(
-            (Stylesheet *) bridge->stylesheet, first, first_length);
+        supported = stylesheet_supports_matches(sheet, first, first_length);
     } else {
         size_t second_length = 0;
         const char *second = JS_ToCStringLen(
             context, &second_length, argv[1]);
         if (second == NULL) {
             JS_FreeCString(context, first);
+            if (scratch != NULL) {
+                stylesheet_destroy(scratch);
+                budget_free(bridge->budget, scratch);
+            }
             return JS_EXCEPTION;
         }
         if (first_length <= 95 && second_length <= 223) {
@@ -106,12 +124,15 @@ static JSValue js_css_supports(JSContext *context,
             query[first_length] = ':';
             memcpy(query + first_length + 1, second, second_length);
             supported = stylesheet_supports_matches(
-                (Stylesheet *) bridge->stylesheet, query,
-                first_length + second_length + 1u);
+                sheet, query, first_length + second_length + 1u);
         }
         JS_FreeCString(context, second);
     }
     JS_FreeCString(context, first);
+    if (scratch != NULL) {
+        stylesheet_destroy(scratch);
+        budget_free(bridge->budget, scratch);
+    }
     return JS_NewBool(context, supported);
 }
 
@@ -2196,12 +2217,80 @@ static JSValue js_resolve_url(JSContext *context, JSValueConst this_value,
     const char *effective_base = opaque
         || (base != NULL && strstr(base, "://") != NULL)
         ? base : "https://fixture.invalid/";
-    char resolved[4096];
-    bool ok = tilefinch_url_resolve(effective_base, reference, resolved,
-                                 sizeof(resolved));
+    /* Fragments never affect special-URL resolution. When a long URL carries
+       a #fragment (e.g. apps passing config state in location.hash), resolve
+       the pre-fragment URL through the bounded resolver and reattach the
+       fragment without failing the 2 KiB / 8 KiB path+query limit. */
+    size_t ref_len = strlen(reference);
+    const char *detached_hash = NULL;
+    char *ref_without_hash = NULL;
+    const char *resolve_ref = reference;
+    if (ref_len >= 1800u) {
+        const char *hash = strchr(reference, '#');
+        if (hash != NULL) {
+            size_t prefix_len = (size_t) (hash - reference);
+            ref_without_hash = budget_malloc(bridge->budget, prefix_len + 1u);
+            if (ref_without_hash != NULL) {
+                memcpy(ref_without_hash, reference, prefix_len);
+                ref_without_hash[prefix_len] = '\0';
+                resolve_ref = ref_without_hash;
+                detached_hash = hash;
+                ref_len = prefix_len;
+            }
+        }
+    }
+    char resolved_small[4096];
+    char *resolved = resolved_small;
+    size_t resolved_size = sizeof(resolved_small);
+    bool heap_resolved = false;
+    bool ok = false;
+    if (ref_len >= 1800u
+        || (effective_base != NULL && strlen(effective_base) >= 1800u)) {
+        resolved = budget_malloc(bridge->budget, TILEFINCH_URL_LONG_LIMIT);
+        if (resolved != NULL) {
+            heap_resolved = true;
+            resolved_size = TILEFINCH_URL_LONG_LIMIT;
+            ok = tilefinch_url_resolve_long(effective_base, resolve_ref,
+                                            resolved, resolved_size);
+        }
+    } else {
+        ok = tilefinch_url_resolve(effective_base, resolve_ref, resolved,
+                                   resolved_size);
+    }
+    if (ref_without_hash != NULL) budget_free(bridge->budget, ref_without_hash);
     if (base_argument != NULL) JS_FreeCString(context, base_argument);
+    if (!ok) {
+        JS_FreeCString(context, reference);
+        if (heap_resolved) budget_free(bridge->budget, resolved);
+        return JS_NULL;
+    }
+    JSValue out;
+    if (detached_hash != NULL) {
+        char *existing_hash = strchr(resolved, '#');
+        size_t base_part_len = existing_hash != NULL
+            ? (size_t) (existing_hash - resolved) : strlen(resolved);
+        size_t hash_len = strlen(detached_hash);
+        if (hash_len > 65536u) {
+            out = JS_NULL;
+        } else {
+            char *combined = budget_malloc(bridge->budget,
+                                           base_part_len + hash_len + 1u);
+            if (combined == NULL) {
+                out = JS_NULL;
+            } else {
+                memcpy(combined, resolved, base_part_len);
+                memcpy(combined + base_part_len, detached_hash, hash_len + 1u);
+                out = JS_NewStringLen(context, combined,
+                                      base_part_len + hash_len);
+                budget_free(bridge->budget, combined);
+            }
+        }
+    } else {
+        out = JS_NewString(context, resolved);
+    }
     JS_FreeCString(context, reference);
-    return ok ? JS_NewString(context, resolved) : JS_NULL;
+    if (heap_resolved) budget_free(bridge->budget, resolved);
+    return out;
 }
 
 const char *js_rt_bridge_calculated_base_url(DomBridge *bridge)

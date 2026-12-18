@@ -8610,9 +8610,7 @@
     };
   let computedStyleLonghandList = null;
   const computedStyleToken = {},
-    computedStyleStates = new WeakMap(),
-    /* Used only when the host has no cascade to ask: a node the native
-       document does not hold, or a realm with no stylesheet attached. */
+    csSym = Symbol(),
     computedStyleFallbacks = {
       display: "block",
       visibility: "visible",
@@ -8625,10 +8623,10 @@
       contain: "none",
       overflow: "visible",
     },
-    computedStyleState = (value) => {
-      const state = computedStyleStates.get(value);
-      if (!state) throw new TypeError("Illegal invocation");
-      return state;
+    computedStyleState = (v) => {
+      const s = v && typeof v === "object" ? v[csSym] : undefined;
+      if (!s) throw new TypeError("Illegal invocation");
+      return s;
     },
     /* Which properties a computed style has is one native table (see
        computed_style_properties in js_dom_bindings.c). Membership is asked of
@@ -8724,6 +8722,7 @@
      traps instead of allocating six closures for every style wrapper. */
   const computedStyleHandler = {
     get(object, name, receiver) {
+      if (name === csSym) return object[csSym];
       /* Property names are read far more often than indices: test the
          first character before the pattern. */
       if (typeof name === "string") {
@@ -8739,6 +8738,7 @@
     set() { computedStyleReadonly(); },
     deleteProperty() { computedStyleReadonly(); },
     has(object, name) {
+      if (name === csSym) return false;
       const state = computedStyleState(object);
       if (typeof name === "string" && /^\d+$/.test(name))
         return Number(name) < computedStyleCount(state);
@@ -8771,17 +8771,14 @@
     },
   };
   const getComputedStyle = (node, pseudo = null) => {
-    if (!node || !node.style)
+    if (!node || typeof node !== "object" || (node.nodeType !== 1 && !node.style))
       throw new TypeError("getComputedStyle requires an Element");
-    const target = new CSSStyleDeclaration(computedStyleToken),
-      state = {
-        node,
-        pseudo: pseudo === null ? "" : String(pseudo),
-      };
-    computedStyleStates.set(target, state);
-    const proxy = new Proxy(target, computedStyleHandler);
-    computedStyleStates.set(proxy, state);
-    return proxy;
+    const t = new CSSStyleDeclaration(computedStyleToken);
+    Object.defineProperty(t, csSym, {
+      configurable: true,
+      value: { node, pseudo: pseudo === null ? "" : String(pseudo) },
+    });
+    return new Proxy(t, computedStyleHandler);
   };
   __tilefinchRealmGlobal.getComputedStyle = getComputedStyle;
   {

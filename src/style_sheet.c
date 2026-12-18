@@ -22,7 +22,7 @@
 #include "diagnostic_trace.h"
 #include "tilefinch_compiler.h"
 
-#define STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES 256u
+#define STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES 512u
 /* The getComputedStyle lease is retained for the page's lifetime, unlike
    a layout build's table. ChatGPT send (1251 reads, 25 clears): 64 entries
    hit 801 lookups vs 818 at 256 in the same 17 ms (host), for 10 KiB
@@ -30,7 +30,7 @@
    (2145 reads, no clears) is the case that wants more: 24.5 vs 21.8 ms. */
 #define STYLE_VARIABLE_CACHE_LEASE_ENTRIES 64u
 #define STYLE_VARIABLE_CACHE_MIN_ENTRIES 32u
-#define STYLE_VARIABLE_CACHE_MAX_ENTRIES 256u
+#define STYLE_VARIABLE_CACHE_MAX_ENTRIES 512u
 #define STYLE_VARIABLE_CACHE_PROBES 8u
 
 #define STYLE_PARSED_IR_MAGIC UINT32_C(0x54464952)
@@ -450,6 +450,7 @@ void stylesheet_drop_rule_index(Stylesheet *sheet)
     sheet->rule_ancestor_filter_active = false;
     sheet->rule_subject_attribute_filter_active = false;
     sheet->rule_index_scoped_split = false;
+    sheet->rule_index_has_attributes = false;
     stylesheet_release_shadow_carriers(sheet);
 }
 
@@ -497,16 +498,91 @@ static StyleTokenBloom style_selector_compound_bloom(
                 ? STYLE_SELECTOR_CLASS : STYLE_SELECTOR_ID;
             size_t begin = at + 1u;
             size_t end = skip_selector_identifier(text, length, begin);
-            if (end != begin
-                && memchr(text + begin, '\\', end - begin) == NULL) {
-                style_token_bloom_merge(
-                    &bloom, style_compound_token_bloom(
-                        opcode, text + begin, end - begin));
+            if (end != begin) {
+                if (memchr(text + begin, '\\', end - begin) == NULL) {
+                    style_token_bloom_merge(
+                        &bloom, style_compound_token_bloom(
+                            opcode, text + begin, end - begin));
+                } else {
+                    char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+                    size_t decoded_length = 0;
+                    const char *decoded = style_selector_identifier_span(
+                        text + begin, end - begin, scratch, sizeof(scratch),
+                        &decoded_length);
+                    if (decoded != NULL && decoded_length != 0) {
+                        style_token_bloom_merge(
+                            &bloom, style_compound_token_bloom(
+                                opcode, decoded, decoded_length));
+                    }
+                }
+                at = end - 1u;
             }
-            if (end != begin) at = end - 1u;
         }
     }
     return bloom;
+}
+
+static void style_selector_compound_ancestor_tokens(
+    const char *text, size_t length,
+    StyleAncestorFilter *primary, StyleAncestorFilter *tag_fallback)
+{
+    if (text == NULL || length == 0) return;
+    size_t at = 0;
+    if (text[at] != '.' && text[at] != '#' && text[at] != '['
+        && text[at] != ':' && text[at] != '*') {
+        size_t end = skip_selector_identifier(text, length, at);
+        if (end != at && memchr(text + at, '\\', end - at) == NULL) {
+            style_ancestor_filter_add_token(
+                tag_fallback, STYLE_SELECTOR_TAG, text + at, end - at);
+        }
+        at = end;
+    } else if (at < length && text[at] == '*') {
+        at++;
+    }
+    unsigned square = 0, round = 0;
+    char quote = 0;
+    for (; at < length; at++) {
+        char value = text[at];
+        if (quote != 0) {
+            if (value == '\\' && at + 1u < length) at++;
+            else if (value == quote) quote = 0;
+            continue;
+        }
+        if (square != 0 && (value == '\'' || value == '"')) {
+            quote = value;
+        } else if (value == '[') {
+            square++;
+        } else if (value == ']' && square != 0) {
+            square--;
+        } else if (square == 0 && value == '(') {
+            round++;
+        } else if (square == 0 && value == ')' && round != 0) {
+            round--;
+        } else if (square == 0 && round == 0
+                   && (value == '.' || value == '#')) {
+            StyleSelectorOpcode opcode = value == '.'
+                ? STYLE_SELECTOR_CLASS : STYLE_SELECTOR_ID;
+            size_t begin = at + 1u;
+            size_t end = skip_selector_identifier(text, length, begin);
+            if (end != begin) {
+                if (memchr(text + begin, '\\', end - begin) == NULL) {
+                    style_ancestor_filter_add_token(
+                        primary, opcode, text + begin, end - begin);
+                } else {
+                    char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+                    size_t decoded_length = 0;
+                    const char *decoded = style_selector_identifier_span(
+                        text + begin, end - begin, scratch, sizeof(scratch),
+                        &decoded_length);
+                    if (decoded != NULL && decoded_length != 0) {
+                        style_ancestor_filter_add_token(
+                            primary, opcode, decoded, decoded_length);
+                    }
+                }
+                at = end - 1u;
+            }
+        }
+    }
 }
 
 static StyleTokenBloom style_rule_compound_bloom(
@@ -525,19 +601,20 @@ static StyleTokenBloom style_rule_compound_bloom(
         rule->selector + offset, rule->selector_length - offset);
 }
 
-static StyleTokenBloom style_rule_ancestor_bloom(
+static StyleAncestorFilter style_rule_ancestor_filter(
     const Stylesheet *sheet, size_t rule_index)
 {
     if (sheet == NULL || !sheet->selector_program_ready
         || sheet->selector_program_offsets == NULL
-        || rule_index >= sheet->count) return style_token_bloom_empty();
+        || rule_index >= sheet->count) return style_ancestor_filter_empty();
     uint16_t instruction = sheet->selector_program_offsets[rule_index];
     if (instruction == UINT16_MAX
         || instruction >= sheet->selector_program_instruction_count) {
-        return style_token_bloom_empty();
+        return style_ancestor_filter_empty();
     }
     const StyleRule *rule = &sheet->rules[rule_index];
-    StyleTokenBloom bloom = style_token_bloom_empty();
+    StyleAncestorFilter primary = style_ancestor_filter_empty();
+    StyleAncestorFilter tag_fallback = style_ancestor_filter_empty();
     bool in_ancestor = false;
     while (instruction < sheet->selector_program_instruction_count) {
         const StyleSelectorInstruction *op =
@@ -549,9 +626,6 @@ static StyleTokenBloom style_rule_ancestor_bloom(
             break;
         case STYLE_SELECTOR_ADJACENT:
         case STYLE_SELECTOR_GENERAL_SIBLING:
-            /* A sibling itself is not an ancestor, but its parent chain is
-               shared with the node we moved from. Keep already-proven tokens
-               and resume collecting after the next parent/ancestor step. */
             in_ancestor = false;
             break;
         case STYLE_SELECTOR_TAG_ID:
@@ -559,9 +633,9 @@ static StyleTokenBloom style_rule_ancestor_bloom(
                 size_t length = 0;
                 const char *name = (const char *) lxb_tag_name_by_id(
                     op->text_offset, &length);
-                if (name == NULL) return style_token_bloom_empty();
-                style_token_bloom_merge(&bloom, style_compound_token_bloom(
-                    STYLE_SELECTOR_TAG, name, length));
+                if (name == NULL) return style_ancestor_filter_empty();
+                style_ancestor_filter_add_token(
+                    &tag_fallback, STYLE_SELECTOR_TAG, name, length);
             }
             break;
         case STYLE_SELECTOR_TAG:
@@ -571,23 +645,23 @@ static StyleTokenBloom style_rule_ancestor_bloom(
             if (op->text_offset > rule->selector_length
                 || op->text_length
                     > rule->selector_length - op->text_offset) {
-                return style_token_bloom_empty();
+                return style_ancestor_filter_empty();
             }
-            style_token_bloom_merge(
-                &bloom, style_compound_token_bloom(
-                    (StyleSelectorOpcode) op->opcode,
-                    rule->selector + op->text_offset, op->text_length));
+            style_ancestor_filter_add_token(
+                op->opcode == STYLE_SELECTOR_TAG ? &tag_fallback : &primary,
+                (StyleSelectorOpcode) op->opcode,
+                rule->selector + op->text_offset, op->text_length);
             break;
         case STYLE_SELECTOR_COMPOUND:
             if (!in_ancestor) break;
             if (op->text_offset > rule->selector_length
                 || style_instruction_length(op)
                     > rule->selector_length - op->text_offset) {
-                return style_token_bloom_empty();
+                return style_ancestor_filter_empty();
             }
-            style_token_bloom_merge(
-                &bloom, style_selector_compound_bloom(
-                    rule->selector + op->text_offset, style_instruction_length(op)));
+            style_selector_compound_ancestor_tokens(
+                rule->selector + op->text_offset, style_instruction_length(op),
+                &primary, &tag_fallback);
             break;
         case STYLE_SELECTOR_ATTRIBUTE_PRESENT:
         case STYLE_SELECTOR_ATTRIBUTE_NAME:
@@ -599,16 +673,15 @@ static StyleTokenBloom style_rule_ancestor_bloom(
         case STYLE_SELECTOR_ATTRIBUTE_DASH:
         case STYLE_SELECTOR_PSEUDO:
         case STYLE_SELECTOR_CLASS_TOKEN_PREFIX:
-            /* Attribute and pseudo-class tests carry no ancestor token,
-               exactly as their text form contributed none. */
             break;
         case STYLE_SELECTOR_END:
-            return bloom;
+            style_ancestor_filter_merge(&primary, tag_fallback);
+            return primary;
         default:
-            return style_token_bloom_empty();
+            return style_ancestor_filter_empty();
         }
     }
-    return style_token_bloom_empty();
+    return style_ancestor_filter_empty();
 }
 
 /* The rule's rightmost compound, trimmed, when its prepared offset is the
@@ -633,10 +706,10 @@ static bool style_rule_matcher_compound(const StyleRule *rule,
     return *length != 0;
 }
 
-/* Required ancestor tokens as they are found: the Bloom bits of all of
-   them, and the first one's exact hash. */
+/* Required ancestor tokens as they are found: the packed 512-bit Bloom bits
+   of all of them, and the first one's exact hash. */
 typedef struct {
-    StyleTokenBloom bloom;
+    StyleAncestorFilter bloom;
     uint32_t first_hash;
     bool found;
 } StyleRequiredTokens;
@@ -645,23 +718,28 @@ static void style_required_token_add(StyleRequiredTokens *tokens,
                                      StyleSelectorOpcode opcode,
                                      const char *text, size_t length)
 {
-    style_token_bloom_merge(&tokens->bloom,
-                            style_compound_token_bloom(opcode, text, length));
+    uint32_t hash = style_token_hash(opcode, text, length);
+    style_ancestor_filter_add_hash(&tokens->bloom, hash);
     if (!tokens->found) {
-        tokens->first_hash = style_token_hash(opcode, text, length);
+        tokens->first_hash = hash;
         tokens->found = true;
     }
 }
 
-/* Adds the decoded `.class` / `#id` tokens that open `compound`:
-   compound_matches_depth tests a compound's tokens in order and fails at
-   the first the element lacks, so every one of them is required of any
-   element the compound matches. */
+/* Adds the decoded `.class` / `#id` tokens that open `compound` (skipping an
+   optional leading tag name or `*`). */
 static void style_compound_leading_tokens(const char *compound,
                                           size_t length,
                                           StyleRequiredTokens *tokens)
 {
-    for (size_t at = 0; at < length
+    size_t at = 0;
+    if (at < length && compound[at] == '*') {
+        at++;
+    } else if (at < length && (name_character(compound[at])
+                               || compound[at] == '\\')) {
+        at = skip_selector_identifier(compound, length, at);
+    }
+    for (; at < length
          && (compound[at] == '.' || compound[at] == '#');) {
         bool id = compound[at++] == '#';
         size_t end = skip_selector_identifier(compound, length, at);
@@ -1872,10 +1950,15 @@ static bool stylesheet_rule_affects_discovery(const Stylesheet *sheet,
 {
     const StyleDeclaration *declaration = stylesheet_rule_declaration(
         sheet, &sheet->rules[index]);
+    if (declaration == NULL) return true;
+    if (style_declaration_is_lazy(declaration)) {
+        return (declaration->values_flags
+                & STYLE_DECLARATION_VALUES_MAY_DISCOVER) != 0;
+    }
     const uint64_t discovery_mask = S_DISPLAY | S_VISIBILITY
         | S_BACKGROUND_IMAGE | S_MASK_IMAGE | S_CONTENT;
     uint8_t stack_id = 0;
-    if (declaration != NULL && (declaration->values_flags
+    if ((declaration->values_flags
             & STYLE_DECLARATION_VALUES_PAINT_STACK) != 0) {
         ComputedStyle values;
         stylesheet_declaration_values(sheet, declaration, &values);
@@ -1888,10 +1971,9 @@ static bool stylesheet_rule_affects_discovery(const Stylesheet *sheet,
             || (stack->components
                 & (STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE
                    | STYLE_PAINT_COMPONENT_MASK_IMAGE)) != 0);
-    return declaration == NULL
-        || (declaration->mask & discovery_mask) != 0
+    return (declaration->mask & discovery_mask) != 0
         || (declaration->inherit_mask & discovery_mask) != 0
-        || declaration->deferred_declarations != NULL
+        || style_declaration_has_deferred(declaration)
         || declaration->deferred_program_count != 0
         || stack_images;
 }
@@ -1967,16 +2049,36 @@ static uint8_t style_attribute_alternatives(const StyleRule *rule)
    that must use the string matcher. Do not look within functional pseudos
    or at another compound. Qualified, escaped and synthetic names are left
    entirely to the matcher. */
-static const char *style_rule_leading_attribute(const StyleRule *rule,
-    size_t *name_length, const char **test, size_t *test_length)
+static const char *style_rule_leading_attribute(const char *compound,
+    size_t length, size_t *name_length, const char **test, size_t *test_length)
 {
-    const char *compound = NULL;
-    size_t length = 0;
-    if (!style_rule_matcher_compound(rule, &compound, &length)
-        || length < 3u || compound[0] != '[') return NULL;
-    size_t close = identity_test_close(compound, length, 0);
+    if (compound == NULL || length < 3u
+        || memchr(compound, '[', length) == NULL) return NULL;
+    size_t open = length;
+    unsigned round = 0;
+    char quote = 0;
+    for (size_t at = 0; at < length; at++) {
+        char value = compound[at];
+        if (quote != 0) {
+            if (value == '\\' && at + 1u < length) at++;
+            else if (value == quote) quote = 0;
+            continue;
+        }
+        if (round == 0 && value == '[') {
+            open = at;
+            break;
+        } else if (value == '(') {
+            round++;
+        } else if (value == ')' && round != 0) {
+            round--;
+        } else if (round != 0 && (value == '\'' || value == '"')) {
+            quote = value;
+        }
+    }
+    if (open >= length) return NULL;
+    size_t close = identity_test_close(compound, length, open);
     if (close == length) return NULL;
-    size_t at = 1;
+    size_t at = open + 1u;
     while (at < close && isspace((unsigned char) compound[at])) at++;
     size_t start = at;
     while (at < close && (unsigned char) compound[at] < 0x80u
@@ -1991,17 +2093,70 @@ static const char *style_rule_leading_attribute(const StyleRule *rule,
         || span_case_equal(compound + start, end - start, STYLE_FOCUS_MARKER))
         return NULL;
     *name_length = end - start;
-    if (test != NULL) *test = compound + 1;
-    if (test_length != NULL) *test_length = close - 1;
+    if (test != NULL) *test = compound + open + 1u;
+    if (test_length != NULL) *test_length = close - (open + 1u);
     return compound + start;
 }
 
+static void style_rule_subject_state_gates(const char *compound, size_t length,
+                                           StyleRuleFilter *filter)
+{
+    if (compound == NULL || memchr(compound, ':', length) == NULL) return;
+    unsigned square = 0, round = 0;
+    char quote = 0;
+    for (size_t at = 0; at < length; at++) {
+        char value = compound[at];
+        if (quote != 0) {
+            if (value == '\\' && at + 1u < length) at++;
+            else if (value == quote) quote = 0;
+            continue;
+        }
+        if (square != 0 && (value == '\'' || value == '"')) {
+            quote = value;
+        } else if (value == '[') {
+            square++;
+        } else if (value == ']' && square != 0) {
+            square--;
+        } else if (square == 0 && value == '(') {
+            round++;
+        } else if (square == 0 && value == ')' && round != 0) {
+            round--;
+        } else if (square == 0 && round == 0 && value == ':') {
+            if (at + 1u < length && compound[at + 1u] == ':') {
+                at++;
+                continue;
+            }
+            size_t name = at + 1u;
+            size_t end = skip_selector_identifier(compound, length, name);
+            size_t name_length = end - name;
+            if (name_length == 4u
+                && strncasecmp(compound + name, "root", 4u) == 0
+                && (end == length || compound[end] != '(')) {
+                filter->requires_root = 1;
+            } else if (name_length == 4u
+                       && strncasecmp(compound + name, "host", 4u) == 0) {
+                filter->requires_host = 1;
+            } else if ((name_length == 5u
+                        && strncasecmp(compound + name, "focus", 5u) == 0)
+                       || (name_length == 13u
+                           && strncasecmp(compound + name,
+                                          "focus-visible", 13u) == 0)) {
+                if (end == length || compound[end] != '(') {
+                    filter->requires_focus = 1;
+                }
+            }
+            if (end > at) at = end - 1u;
+        }
+    }
+}
+
 static bool style_rule_subject_attribute_bloom(
-    const StyleRule *rule, StyleTokenBloom *bloom)
+    const char *compound, size_t compound_length, StyleTokenBloom *bloom)
 {
     size_t length, test_length;
     const char *test;
-    const char *name = style_rule_leading_attribute(rule, &length, &test, &test_length);
+    const char *name = style_rule_leading_attribute(
+        compound, compound_length, &length, &test, &test_length);
     if (name == NULL) return false;
     char value[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
     size_t value_length = 0;
@@ -2021,7 +2176,15 @@ static bool style_rule_subject_attribute_bloom(
     return true;
 }
 
-static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
+static const char *style_rule_index_key(
+    const StyleRule *rule, char *scratch, SelectorType *type,
+    size_t *key_length);
+
+static bool style_rule_is_dead_never_match(const Stylesheet *sheet,
+                                           size_t rule_index);
+
+static void stylesheet_prepare_rule_filters(Stylesheet *sheet,
+                                            const uint8_t *dead_bits)
 {
     if (sheet == NULL || sheet->budget == NULL || sheet->count == 0
         || sheet->count > SIZE_MAX / sizeof(StyleRuleFilter)) return;
@@ -2037,28 +2200,53 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
     bool relational_refused = false;
     bool ancestors_useful = false;
     bool attributes_useful = false;
+    uint8_t pseudo_bits = 0;
     for (size_t i = 0; i < sheet->count; i++) {
+        bool dead = dead_bits != NULL
+            ? ((dead_bits[i >> 3] >> (i & 7u)) & 1u) != 0
+            : style_rule_is_dead_never_match(sheet, i);
+        if (dead) {
+            filters[i] = (StyleRuleFilter) {0};
+            continue;
+        }
         filters[i] = (StyleRuleFilter) {
             .attribute_alternatives = style_attribute_alternatives(&sheet->rules[i]),
             .compound = style_rule_compound_bloom(sheet, i),
-            .ancestors = style_rule_ancestor_bloom(sheet, i)
+            .ancestors = style_rule_ancestor_filter(sheet, i)
         };
-        if (sheet->count >= 128u && !sheet->rules[i].has_fast_key
-            && style_rule_subject_attribute_bloom(&sheet->rules[i], &filters[i].compound)) {
-            filters[i].subject_attributes = true;
-            attributes_useful = true;
+        const StyleRule *rule = &sheet->rules[i];
+        const char *compound = NULL;
+        size_t compound_length = 0;
+        if (rule->selector != NULL
+            && (memchr(rule->selector, ':', rule->selector_length) != NULL
+                || (sheet->count >= 128u
+                    && memchr(rule->selector, '[', rule->selector_length) != NULL))
+            && style_rule_matcher_compound(rule, &compound, &compound_length)) {
+            style_rule_subject_state_gates(compound, compound_length, &filters[i]);
+            if (sheet->count >= 128u
+                && style_rule_subject_attribute_bloom(
+                       compound, compound_length, &filters[i].compound)) {
+                filters[i].subject_attributes = true;
+                attributes_useful = true;
+            }
         }
         StyleRequiredTokens required = {0};
         style_rule_functional_ancestor_tokens(&sheet->rules[i], &required);
-        style_token_bloom_merge(&filters[i].ancestors, required.bloom);
+        style_ancestor_filter_merge(&filters[i].ancestors, required.bloom);
         char key_scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
         SelectorType key_type = SELECTOR_TAG;
         size_t key_length = 0;
-        if (!sheet->rules[i].has_fast_key
-            && style_rule_index_derived_key(
-                   &sheet->rules[i], key_scratch, sizeof(key_scratch),
-                   &key_type, &key_length) == NULL) {
-            /* A universal-range rule: every element is its candidate. */
+        const char *indexed_key = style_rule_index_key(
+            &sheet->rules[i], key_scratch, &key_type, &key_length);
+        bool hot_candidate = indexed_key == NULL;
+        if (!hot_candidate && key_type == SELECTOR_TAG) {
+            const StyleRuleIndexBucket *bucket = style_rule_find_bucket(
+                sheet, key_type, indexed_key, key_length, false,
+                (PseudoElement) sheet->rules[i].pseudo);
+            if (bucket != NULL && bucket->count >= 32u) hot_candidate = true;
+        }
+        if (hot_candidate) {
+            /* A universal-range or hot tag-bucket rule: many elements see it. */
             if (!required.found)
                 style_rule_program_ancestor_tokens(sheet, i, &required);
             if (required.found)
@@ -2104,25 +2292,52 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet)
         const StyleDeclaration *declaration = stylesheet_rule_declaration(
             sheet, &sheet->rules[i]);
         filters[i].discovery = stylesheet_rule_affects_discovery(sheet, i);
+        if (rule->pseudo == PSEUDO_BEFORE || rule->pseudo == PSEUDO_AFTER) {
+            bool may_generate = declaration == NULL
+                || style_declaration_may_generate(declaration);
+            bool may_image = style_declaration_may_supply_pseudo_image(
+                sheet, declaration);
+            filters[i].pseudo_generate = may_generate ? 1u : 0u;
+            filters[i].pseudo_image = may_image ? 1u : 0u;
+            if (may_generate) pseudo_bits |= (uint8_t) (1u << rule->pseudo);
+            if (may_image) pseudo_bits |= (uint8_t) (1u << (4u + rule->pseudo));
+        }
         /* What an inline SVG raster resolves: currentColor and em sizes
            inherit from any matched element, var() may feed either, and the
            default viewport reads only the SVG's own width/height. */
-        uint64_t set = declaration == NULL ? 0
-            : declaration->mask | declaration->inherit_mask;
-        filters[i].svg_raster = (uint8_t) (
-            (declaration == NULL || (set & (S_COLOR | S_FONT_SCALE)) != 0
-             || declaration->deferred_declarations != NULL
-             || declaration->deferred_program_count != 0
-                 ? STYLE_RULE_SVG_RASTER_INHERITED : 0)
-            | ((set & (S_WIDTH | S_HEIGHT)) != 0
-                 ? STYLE_RULE_SVG_RASTER_SIZE : 0));
+        if (style_declaration_is_lazy(declaration)) {
+            filters[i].svg_raster = (uint8_t) (
+                ((declaration->values_flags
+                  & STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT) != 0
+                     ? STYLE_RULE_SVG_RASTER_INHERITED : 0)
+                | ((declaration->values_flags
+                    & STYLE_DECLARATION_VALUES_MAY_SVG_SIZE) != 0
+                     ? STYLE_RULE_SVG_RASTER_SIZE : 0));
+        } else {
+            uint64_t set = declaration == NULL ? 0
+                : declaration->mask | declaration->inherit_mask;
+            filters[i].svg_raster = (uint8_t) (
+                (declaration == NULL || (set & (S_COLOR | S_FONT_SCALE)) != 0
+                 || style_declaration_has_deferred(declaration)
+                 || declaration->deferred_program_count != 0
+                     ? STYLE_RULE_SVG_RASTER_INHERITED : 0)
+                | ((set & (S_WIDTH | S_HEIGHT)) != 0
+                     ? STYLE_RULE_SVG_RASTER_SIZE : 0));
+        }
         useful = useful || !style_token_bloom_empty_value(filters[i].compound)
-            || !style_token_bloom_empty_value(filters[i].ancestors)
+            || !style_ancestor_filter_is_empty(filters[i].ancestors)
             || filters[i].ancestor_token != 0
-            || filters[i].attribute_alternatives != 0;
+            || filters[i].attribute_alternatives != 0
+            || filters[i].requires_focus != 0
+            || filters[i].requires_root != 0
+            || filters[i].requires_host != 0;
         ancestors_useful = ancestors_useful
-            || !style_token_bloom_empty_value(filters[i].ancestors);
+            || !style_ancestor_filter_is_empty(filters[i].ancestors);
     }
+    sheet->pseudo_content_bits = pseudo_bits;
+    sheet->pseudo_content_generation = sheet->build_generation;
+    sheet->pseudo_content_rules = sheet->count;
+    sheet->pseudo_content_ready = true;
     if (!useful) {
         budget_free(sheet->budget, filters);
         budget_free(sheet->budget, sheet->rule_relational_tokens);
@@ -2297,7 +2512,9 @@ static bool stylesheet_custom_rule_gate_key(const StyleCustomRule *rule,
     const char *key = style_rule_index_derived_key(
         &metadata, scratch, sizeof(scratch), &type, &key_length);
     if (key != NULL && key_length != 0) {
-        *hash = style_rule_key_hash(type, key, key_length);
+        *hash = type == SELECTOR_ATTRIBUTE
+            ? style_retained_gate_attribute_hash(key, key_length)
+            : style_rule_key_hash(type, key, key_length);
         return true;
     }
     const char *compound = NULL;
@@ -2502,18 +2719,19 @@ static uint32_t style_rule_key_hash(SelectorType type, const char *text,
        and confirms collisions with an exact type/length/text comparison.
        A 64-bit FNV multiply therefore bought no correctness while being
        particularly expensive on 32-bit Allegrex. */
+    bool fold_case = type == SELECTOR_TAG || type == SELECTOR_ATTRIBUTE;
     uint32_t hash = style_fnv1a(STYLE_FNV1A_SEED ^ (uint32_t) type, text,
-                                length, type == SELECTOR_TAG);
+                                length, fold_case);
     return hash == 0 ? UINT32_C(1) : hash;
 }
 
-/* Tag buckets fold ASCII case (style_rule_key_hash); every other key is
-   exact. */
+/* Tag and attribute-name buckets fold ASCII case (style_rule_key_hash);
+   class and id keys are exact. */
 static bool style_rule_key_text_equal(SelectorType type, const char *left,
                                       const char *right, size_t length)
 {
     if (memcmp(left, right, length) == 0) return true;
-    if (type != SELECTOR_TAG) return false;
+    if (type != SELECTOR_TAG && type != SELECTOR_ATTRIBUTE) return false;
     for (size_t i = 0; i < length; i++) {
         if (style_ascii_lower((unsigned char) left[i])
             != style_ascii_lower((unsigned char) right[i])) return false;
@@ -2547,53 +2765,137 @@ const char *style_rule_fast_key(const StyleRule *rule)
    at the rule's prepared rightmost-compound offset, the split both the
    string matcher and the compiled program use. Nothing else reads this key:
    every other fast-key consumer still treats the rule as keyless. */
-static const char *style_compound_index_key(
+static size_t style_index_skip_block(const char *text, size_t length,
+                                     size_t at);
+
+static const char *style_compound_index_key_ex(
     const char *text, size_t length, char *scratch, size_t capacity,
-    SelectorType *type, size_t *key_length)
+    SelectorType *type, size_t *key_length, bool allow_tag, bool allow_attr)
 {
     size_t at = 0;
-    if (length == 0 || (text[0] != '.' && text[0] != '#')) return NULL;
-    const char *class_key = NULL, *id_key = NULL;
-    size_t class_begin = 0, class_length = 0, id_begin = 0, id_length = 0;
-    while (at < length && (text[at] == '.' || text[at] == '#')) {
-        char marker = text[at++];
-        size_t end = skip_selector_identifier(text, length, at);
-        if (end == at) return NULL;
-        if (marker == '#') {
-            if (id_key == NULL) {
-                id_key = text;
-                id_begin = at;
-                id_length = end - at;
-            }
-        } else {
-            class_key = text;
-            class_begin = at;
-            class_length = end - at;
+    if (length == 0) return NULL;
+    const char *id_key = NULL, *class_key = NULL;
+    const char *attr_key = NULL, *tag_key = NULL;
+    size_t id_begin = 0, id_length = 0;
+    size_t class_begin = 0, class_length = 0;
+    size_t attr_begin = 0, attr_length = 0;
+    size_t tag_begin = 0, tag_length = 0;
+    if (text[0] == '*') {
+        if (length > 1 && text[1] == '|') return NULL;
+        at = 1;
+    } else if (text[0] != '.' && text[0] != '#' && text[0] != '['
+               && text[0] != ':') {
+        size_t end = skip_selector_identifier(text, length, 0);
+        if (end == 0 || (end < length && text[end] == '|')) return NULL;
+        if (allow_tag) {
+            tag_key = text;
+            tag_begin = 0;
+            tag_length = end;
         }
         at = end;
     }
-    const char *raw = id_key != NULL ? text + id_begin : text + class_begin;
-    size_t raw_length = id_key != NULL ? id_length : class_length;
-    if (id_key == NULL && class_key == NULL) return NULL;
-    const char *key = style_selector_identifier_span(
-        raw, raw_length, scratch, capacity, key_length);
-    if (key == NULL || *key_length == 0) return NULL;
-    *type = id_key != NULL ? SELECTOR_ID : SELECTOR_CLASS;
-    return key;
+    while (at < length) {
+        char ch = text[at];
+        if (ch == '#' || ch == '.') {
+            at++;
+            size_t end = skip_selector_identifier(text, length, at);
+            if (end == at) return NULL;
+            if (ch == '#') {
+                if (id_key == NULL) {
+                    id_key = text;
+                    id_begin = at;
+                    id_length = end - at;
+                }
+            } else {
+                class_key = text;
+                class_begin = at;
+                class_length = end - at;
+            }
+            at = end;
+        } else if (ch == '[') {
+            size_t close = style_index_skip_block(text, length, at);
+            if (close > length || close < at + 3u || text[close - 1] != ']')
+                return NULL;
+            if (allow_attr && attr_key == NULL) {
+                size_t p = at + 1u;
+                size_t inner_end = close - 1u;
+                while (p < inner_end && isspace((unsigned char) text[p])) p++;
+                size_t start = p;
+                while (p < inner_end && (unsigned char) text[p] < 0x80u
+                       && selector_attribute_name_byte(
+                              (unsigned char) text[p])) p++;
+                size_t name_end = p;
+                while (p < inner_end && isspace((unsigned char) text[p])) p++;
+                if (name_end > start && name_end - start <= 63u
+                    && (p == inner_end || text[p] == '='
+                        || (p + 1u < inner_end && text[p + 1u] == '='
+                            && strchr("~|^$*", text[p]) != NULL))
+                    && !span_case_equal(text + start, name_end - start,
+                                        STYLE_FOCUS_MARKER)) {
+                    attr_key = text;
+                    attr_begin = start;
+                    attr_length = name_end - start;
+                }
+            }
+            at = close;
+        } else if (ch == ':') {
+            at++;
+            if (at < length && text[at] == ':') at++;
+            size_t end = skip_selector_identifier(text, length, at);
+            if (end == at) return NULL;
+            at = end;
+            if (at < length && text[at] == '(') {
+                size_t close = style_index_skip_block(text, length, at);
+                if (close > length || text[close - 1] != ')') return NULL;
+                at = close;
+            }
+        } else {
+            return NULL;
+        }
+    }
+    if (id_key != NULL) {
+        const char *key = style_selector_identifier_span(
+            text + id_begin, id_length, scratch, capacity, key_length);
+        if (key == NULL || *key_length == 0) return NULL;
+        *type = SELECTOR_ID;
+        return key;
+    }
+    if (class_key != NULL) {
+        const char *key = style_selector_identifier_span(
+            text + class_begin, class_length, scratch, capacity, key_length);
+        if (key == NULL || *key_length == 0) return NULL;
+        *type = SELECTOR_CLASS;
+        return key;
+    }
+    if (attr_key != NULL) {
+        *type = SELECTOR_ATTRIBUTE;
+        *key_length = attr_length;
+        return text + attr_begin;
+    }
+    if (tag_key != NULL) {
+        const char *key = style_selector_identifier_span(
+            text + tag_begin, tag_length, scratch, capacity, key_length);
+        if (key == NULL || *key_length == 0) return NULL;
+        *type = SELECTOR_TAG;
+        return key;
+    }
+    return NULL;
 }
 
 static const char *style_rule_index_derived_key(
     const StyleRule *rule, char *scratch, size_t capacity,
     SelectorType *type, size_t *key_length)
 {
-    if (rule == NULL || rule->has_fast_key || rule->selector == NULL
+    if (rule == NULL || rule->selector == NULL
         || scratch == NULL || type == NULL || key_length == NULL)
         return NULL;
+    if (rule->has_fast_key && rule->type != SELECTOR_TAG) return NULL;
     const char *text = NULL;
     size_t length = 0;
     if (!style_rule_matcher_compound(rule, &text, &length)) return NULL;
-    return style_compound_index_key(text, length, scratch, capacity, type,
-                                    key_length);
+    return style_compound_index_key_ex(
+        text, length, scratch, capacity, type, key_length,
+        !rule->has_fast_key, true);
 }
 
 /* Past the string, bracket or parenthesis block opening at `at`. */
@@ -2652,9 +2954,9 @@ static size_t style_index_list_keys(const char *text, size_t at, size_t end,
         SelectorType type = SELECTOR_TAG;
         size_t key_length = 0;
         const char *key = start >= length ? NULL
-            : style_compound_index_key(option + start, length - start,
-                                       scratch, sizeof(scratch), &type,
-                                       &key_length);
+            : style_compound_index_key_ex(option + start, length - start,
+                                          scratch, sizeof(scratch), &type,
+                                          &key_length, true, true);
         if (key == NULL || ++options > STYLE_RULE_INDEX_OPTION_LIMIT)
             return 0;
         if (visit != NULL && visit(context, type, key, key_length))
@@ -2677,7 +2979,8 @@ static size_t style_rule_index_option_keys(const StyleRule *rule,
 {
     const char *text = NULL;
     size_t length = 0;
-    if (rule == NULL || rule->has_fast_key
+    if (rule == NULL || rule->has_fast_key || rule->selector == NULL
+        || memchr(rule->selector, '(', rule->selector_length) == NULL
         || !style_rule_matcher_compound(rule, &text, &length)) return 0;
     for (size_t at = 0; at < length;) {
         char value = text[at];
@@ -2715,19 +3018,28 @@ static size_t style_rule_index_option_keys(const StyleRule *rule,
     return 0;
 }
 
-/* The key a rule is indexed under: its stored fast key, else the derived
-   one above; NULL for a rule that stays in the universal range. */
+/* The key a rule is indexed under: its stored class/id fast key, else a
+   derived id/class/attribute key (also upgrading tag-keyed rules such as
+   `div.md\:flex` or `button[data-x]`), else its stored tag key; NULL for a
+   rule that stays in the universal range or uses :is()/:where() option keys. */
 static const char *style_rule_index_key(
     const StyleRule *rule, char *scratch, SelectorType *type,
     size_t *key_length)
 {
+    if (rule->has_fast_key && rule->type != SELECTOR_TAG) {
+        *type = (SelectorType) rule->type;
+        *key_length = rule->fast_key_length;
+        return style_rule_fast_key(rule);
+    }
+    const char *derived = style_rule_index_derived_key(
+        rule, scratch, STYLE_SELECTOR_IDENTIFIER_CAPACITY, type, key_length);
+    if (derived != NULL) return derived;
     if (rule->has_fast_key) {
         *type = (SelectorType) rule->type;
         *key_length = rule->fast_key_length;
         return style_rule_fast_key(rule);
     }
-    return style_rule_index_derived_key(
-        rule, scratch, STYLE_SELECTOR_IDENTIFIER_CAPACITY, type, key_length);
+    return NULL;
 }
 
 static bool style_rule_bucket_key_matches(
@@ -2736,28 +3048,28 @@ static bool style_rule_bucket_key_matches(
     PseudoElement pseudo)
 {
     if (bucket->representative == STYLE_RULE_INDEX_EMPTY
-        || bucket->hash != hash
-        || bucket->representative >= sheet->count) return false;
-    const StyleRule *rule = &sheet->rules[bucket->representative];
+        || bucket->hash != hash) return false;
+    uint32_t rep_word = bucket->representative;
+    uint32_t rep_index = rep_word & STYLE_BUCKET_REP_INDEX_MASK;
+    if (rep_index >= sheet->count) return false;
+    const StyleRule *rule = &sheet->rules[rep_index];
     if (rule->pseudo != pseudo) return false;
-    if (!rule->has_fast_key) {
-        char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
-        SelectorType derived_type = SELECTOR_TAG;
-        size_t derived_length = 0;
-        const char *derived = style_rule_index_derived_key(
-            rule, scratch, sizeof(scratch), &derived_type, &derived_length);
-        /* With none, a rule filed under its :is() options
-           (style_rule_index_option_keys): the hash decides, and the
-           build and every lookup decide alike, so a collision only
-           merges two keys' candidates, which the matcher still tests. */
-        return derived == NULL
-            || (derived_type == type && derived_length == length
-                && style_rule_key_text_equal(type, derived, text, length));
+    if ((rep_word & STYLE_BUCKET_REP_OPTION) != 0) return true;
+    SelectorType rep_type = (SelectorType) (
+        (rep_word >> STYLE_BUCKET_REP_TYPE_SHIFT) & 3u);
+    if (rep_type != type) return false;
+    if ((rep_word & STYLE_BUCKET_REP_FAST) != 0) {
+        return rule->fast_key_length == length
+            && style_rule_key_text_equal(type, style_rule_fast_key(rule),
+                                         text, length);
     }
-    const char *fast_key = style_rule_fast_key(rule);
-    return rule->type == type
-        && fast_key != NULL && rule->fast_key_length == length
-        && style_rule_key_text_equal(type, fast_key, text, length);
+    char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    size_t rep_length = 0;
+    const char *rep_key = style_rule_index_derived_key(
+        rule, scratch, sizeof(scratch), &rep_type, &rep_length);
+    return rep_key == NULL
+        || (rep_type == type && rep_length == length
+            && style_rule_key_text_equal(type, rep_key, text, length));
 }
 
 StyleRuleIndexBucket *style_rule_find_bucket(
@@ -2882,8 +3194,10 @@ static bool style_rule_option_count(void *context, SelectorType type,
     StyleRuleIndexBucket *bucket =
         style_rule_option_bucket(file, type, key, length, true);
     if (bucket != NULL) {
+        if (type == SELECTOR_ATTRIBUTE)
+            file->sheet->rule_index_has_attributes = true;
         if (bucket->representative == STYLE_RULE_INDEX_EMPTY)
-            bucket->representative = file->rule;
+            bucket->representative = file->rule | STYLE_BUCKET_REP_OPTION;
         bucket->count++;
         if (!file->tail) bucket->unscoped++;
     }
@@ -2999,6 +3313,25 @@ size_t stylesheet_rules_tested_per_element(Stylesheet *sheet)
         : sheet->count;
 }
 
+static bool style_rule_is_dead_never_match(const Stylesheet *sheet,
+                                           size_t rule_index)
+{
+    const StyleRule *rule = &sheet->rules[rule_index];
+    if (rule->selector == NULL
+        || memchr(rule->selector, ':', rule->selector_length) == NULL) {
+        return false;
+    }
+    /* style_selector_compile() skips any rule with a direct never-match
+       pseudo-class, so a compiled offset proves the rule is live in O(1). */
+    if (sheet->selector_program_ready
+        && sheet->selector_program_offsets != NULL
+        && sheet->selector_program_offsets[rule_index] != UINT16_MAX) {
+        return false;
+    }
+    return style_selector_has_direct_never_match_pseudo(
+        rule->selector, rule->selector_length);
+}
+
 void stylesheet_prepare_rule_index(Stylesheet *sheet)
 {
     stylesheet_prepare_custom_rule_index(sheet);
@@ -3010,7 +3343,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_STYLE_INDEX") != NULL) return;
 #endif
-    if (sheet->count == 0 || sheet->count > UINT32_MAX
+    if (sheet->count == 0 || sheet->count > STYLE_BUCKET_REP_INDEX_MASK
         || sheet->count > SIZE_MAX / 2u
         || sheet->count > SIZE_MAX / sizeof(uint32_t)) return;
 
@@ -3061,12 +3394,21 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     _Static_assert(PSEUDO_NONE == 0 && PSEUDO_BEFORE == 1 && PSEUDO_AFTER == 2
                    && PSEUDO_PLACEHOLDER == 3 && PSEUDO_COUNT == 4,
                    "rule-index partitions must cover every pseudo element");
+    size_t skipped_dead = 0;
+    uint8_t *dead_bits = budget_calloc(
+        sheet->budget, (sheet->count + 7u) / 8u, 1u);
     for (size_t i = 0; i < sheet->count; i++) {
         const StyleRule *rule = &sheet->rules[i];
         if (rule->pseudo >= PSEUDO_COUNT) {
+            budget_free(sheet->budget, dead_bits);
             stylesheet_drop_rule_index(sheet);
             sheet->rule_index_attempted = true;
             return;
+        }
+        if (style_rule_is_dead_never_match(sheet, i)) {
+            if (dead_bits != NULL) dead_bits[i >> 3] |= (uint8_t) (1u << (i & 7u));
+            skipped_dead++;
+            continue;
         }
         bool scoped = shadow_only != 0
             && (style_adopted_source_bit(sheet, rule->order)
@@ -3085,6 +3427,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
                 (void) style_rule_index_option_keys(
                     rule, style_rule_option_count, &file);
                 if (file.failed) {
+                    budget_free(sheet->budget, dead_bits);
                     stylesheet_drop_rule_index(sheet);
                     sheet->rule_index_attempted = true;
                     return;
@@ -3098,32 +3441,42 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
             continue;
         }
         if (fast_key == NULL) {
+            budget_free(sheet->budget, dead_bits);
             stylesheet_drop_rule_index(sheet);
             sheet->rule_index_attempted = true;
             return;
         }
-        if (!rule->has_fast_key) sheet->rule_index_derived_keys++;
+        if (!rule->has_fast_key || key_type != (SelectorType) rule->type)
+            sheet->rule_index_derived_keys++;
+        if (key_type == SELECTOR_ATTRIBUTE)
+            sheet->rule_index_has_attributes = true;
         StyleRuleIndexBucket *bucket = style_rule_find_bucket(
             sheet, key_type, fast_key, length, true,
             (PseudoElement) rule->pseudo);
         if (bucket == NULL) {
+            budget_free(sheet->budget, dead_bits);
             stylesheet_drop_rule_index(sheet);
             sheet->rule_index_attempted = true;
             return;
         }
         if (bucket->representative == STYLE_RULE_INDEX_EMPTY) {
-            bucket->representative = (uint32_t) i;
+            bool rep_fast = rule->has_fast_key
+                && key_type == (SelectorType) rule->type;
+            bucket->representative = (uint32_t) i
+                | (((uint32_t) key_type & 3u) << STYLE_BUCKET_REP_TYPE_SHIFT)
+                | (rep_fast ? STYLE_BUCKET_REP_FAST : 0u);
         }
         bucket->count++;
         if (!tail) bucket->unscoped++;
     }
-    size_t entry_count = sheet->count + option_entries;
+    size_t entry_count = sheet->count - skipped_dead + option_entries;
     if (option_entries != 0) {
         entries = entry_count > UINT32_MAX
                 || entry_count > SIZE_MAX / sizeof(*entries) ? NULL
             : budget_realloc(sheet->budget, sheet->rule_index_entries,
                              entry_count * sizeof(*entries));
         if (entries == NULL) {
+            budget_free(sheet->budget, dead_bits);
             stylesheet_drop_rule_index(sheet);
             sheet->rule_index_attempted = true;
             return;
@@ -3139,6 +3492,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
         next += bucket->count;
     }
     if (next != entry_count) {
+        budget_free(sheet->budget, dead_bits);
         stylesheet_drop_rule_index(sheet);
         sheet->rule_index_attempted = true;
         return;
@@ -3154,15 +3508,21 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
         universal_scoped_at[i] = sheet->rule_index_universal_unscoped_ends[i];
     }
     /* Unscoped rules first, then the tail (scoped and grouped ones), each
-       pass ascending. A bucket's `first` serves as its cursor and is moved
-       back after. */
-    for (int pass = 0; pass < 2; pass++) {
+       pass ascending. Skip pass 1 entirely when neither scoped split nor
+       grouping can put any rule in the tail. */
+    int pass_limit = (sheet->rule_index_scoped_split || groups != NULL) ? 2 : 1;
+    for (int pass = 0; pass < pass_limit; pass++) {
         for (size_t i = 0; i < sheet->count; i++) {
+            bool dead = dead_bits != NULL
+                ? ((dead_bits[i >> 3] >> (i & 7u)) & 1u) != 0
+                : style_rule_is_dead_never_match(sheet, i);
+            if (dead) continue;
             const StyleRule *rule = &sheet->rules[i];
             bool tail = (sheet->rule_index_scoped_split
                          && (style_adopted_source_bit(sheet, rule->order)
                              & shadow_only) != 0)
                 || (groups != NULL && groups[i] != 0);
+            if (pass == 1 && !tail) continue;
             SelectorType key_type = SELECTOR_TAG;
             size_t key_length = 0;
             const char *fast_key = style_rule_index_key(
@@ -3177,6 +3537,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
                 (void) style_rule_index_option_keys(
                     rule, style_rule_option_fill, &file);
                 if (file.failed) {
+                    budget_free(sheet->budget, dead_bits);
                     stylesheet_drop_rule_index(sheet);
                     sheet->rule_index_attempted = true;
                     return;
@@ -3196,6 +3557,7 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
                       sheet, key_type, fast_key, key_length, false,
                       (PseudoElement) rule->pseudo);
             if (bucket == NULL || bucket->first >= entry_count) {
+                budget_free(sheet->budget, dead_bits);
                 stylesheet_drop_rule_index(sheet);
                 sheet->rule_index_attempted = true;
                 return;
@@ -3224,7 +3586,8 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
                               + entry_count * sizeof(*entries)
                               + (groups == NULL ? 0
                                  : sheet->count * sizeof(*groups));
-    stylesheet_prepare_rule_filters(sheet);
+    stylesheet_prepare_rule_filters(sheet, dead_bits);
+    budget_free(sheet->budget, dead_bits);
     sheet->rule_index_ready = true;
 }
 
@@ -3441,6 +3804,22 @@ bool stylesheet_reset_document_rules(Stylesheet *sheet)
         }
     }
     return initialized;
+}
+
+bool stylesheet_retarget_viewport(Stylesheet *sheet, int viewport_width,
+                                  int viewport_height)
+{
+    if (sheet == NULL || viewport_width <= 0 || viewport_height <= 0
+        || sheet->has_viewport_media_query) {
+        return false;
+    }
+    if (sheet->viewport_width != viewport_width
+        || sheet->viewport_height != viewport_height) {
+        sheet->viewport_width = viewport_width;
+        sheet->viewport_height = viewport_height;
+        sheet->build_generation = stylesheet_next_generation();
+    }
+    return true;
 }
 
 bool stylesheet_begin_rule_batch(Stylesheet *sheet)
@@ -4634,9 +5013,13 @@ bool stylesheet_selectors_reference_attribute_prefix(
 
 static bool declaration_may_read_attr(const StyleDeclaration *declaration)
 {
+    if (style_declaration_is_lazy(declaration)) {
+        return (declaration->values_flags
+                & STYLE_DECLARATION_VALUES_MAY_ATTR) != 0;
+    }
     return (declaration->values_flags
             & STYLE_DECLARATION_VALUES_GENERATED_ATTR) != 0
-        || (declaration->deferred_declarations != NULL
+        || (style_declaration_has_deferred(declaration)
             && strstr(declaration->deferred_declarations, "attr(") != NULL);
 }
 
@@ -4678,7 +5061,9 @@ bool stylesheet_declarations_read_attribute(
     for (size_t i = 0; i < sheet->declaration_count; i++) {
         const StyleDeclaration *declaration = &sheet->declarations[i];
         if (!declaration_may_read_attr(declaration)) continue;
-        if (declaration->deferred_declarations != NULL
+        if ((style_declaration_is_lazy(declaration)
+             || style_declaration_has_deferred(declaration))
+            && declaration->deferred_declarations != NULL
             && strstr(declaration->deferred_declarations, "attr(") != NULL)
             return true;
         ComputedStyle values;
@@ -6134,10 +6519,31 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     sheet->custom_rule_count = mark.custom_rule_count;
     sheet->transition_rule_count = mark.transition_rule_count;
     sheet->revert_rule_mask_count = mark.revert_rule_mask_count;
+    for (size_t i = 0; i < mark.declaration_count; i++) {
+        StyleDeclaration *d = &sheet->declarations[i];
+        if ((d->deferred_program_reserved & STYLE_DEFERRED_AFTER_HEAD_MARK)
+            != 0) {
+            d->mask = 0;
+            d->mask_high = 0;
+            d->inherit_mask = 0;
+            d->values_offset = 0;
+            d->values_length = 0;
+            d->values_flags &= STYLE_DECLARATION_VALUES_PRESCAN_MASK;
+            d->deferred_program_offset = UINT32_MAX;
+            d->deferred_program_count = 0;
+            d->deferred_program_reserved = (uint16_t) (
+                STYLE_DEFERRED_LAZY_UNPARSED | STYLE_DEFERRED_ARENA_BACKED
+                | (d->deferred_program_reserved
+                   & STYLE_DEFERRED_LAZY_IMPORTANT));
+        }
+    }
     for (size_t i = mark.declaration_count; i < sheet->declaration_count;
          i++) {
-        budget_free(sheet->budget,
-                    sheet->declarations[i].deferred_declarations);
+        if ((sheet->declarations[i].deferred_program_reserved
+             & STYLE_DEFERRED_ARENA_BACKED) == 0) {
+            budget_free(sheet->budget,
+                        sheet->declarations[i].deferred_declarations);
+        }
     }
     sheet->declaration_count = mark.declaration_count;
     sheet->declaration_value_bytes = mark.declaration_value_bytes;
@@ -6371,11 +6777,15 @@ bool stylesheet_direction_change_rules(const Stylesheet *sheet,
         const StyleDeclaration *declaration =
             stylesheet_rule_declaration(sheet, &sheet->rules[i]);
         if (declaration == NULL) continue;
+        bool has_bidi_mask =
+            (declaration->mask_high & (S2_DIRECTION | S2_UNICODE_BIDI)) != 0;
         ComputedStyle values = {0};
-        if ((declaration->mask_high & (S2_DIRECTION | S2_UNICODE_BIDI))
-            != 0) {
+        if (has_bidi_mask) {
             stylesheet_declaration_values(sheet, declaration, &values);
         }
+        if (style_declaration_is_lazy(declaration)) continue;
+        bool has_deferred = style_declaration_has_deferred(declaration);
+        if (!has_bidi_mask && !has_deferred) continue;
         bool changes =
             ((declaration->mask_high & S2_DIRECTION) != 0
              && computed_style_direction_rtl(&values))
@@ -6383,10 +6793,12 @@ bool stylesheet_direction_change_rules(const Stylesheet *sheet,
                 && (values.unicode_bidi == STYLE_UNICODE_BIDI_OVERRIDE
                     || values.unicode_bidi
                         == STYLE_UNICODE_BIDI_ISOLATE_OVERRIDE))
-            || style_declarations_may_change_direction(
-                   declaration->deferred_declarations,
-                   declaration->deferred_length);
+            || (has_deferred
+                && style_declarations_may_change_direction(
+                       declaration->deferred_declarations,
+                       declaration->deferred_length));
         if (!changes) continue;
+        if (style_rule_is_dead_never_match(sheet, i)) continue;
         if (rtl_markup_absent
             && style_selector_requires_dir_rtl(sheet->rules[i].selector))
             continue;
@@ -6400,6 +6812,24 @@ bool stylesheet_rule_index_matches(const Stylesheet *sheet, size_t index,
                                    lxb_dom_node_t *node)
 {
     return style_rule_selector_matches(sheet, index, node);
+}
+
+bool stylesheet_rule_indices_match_node(const Stylesheet *sheet,
+                                        const size_t *indices, size_t count,
+                                        lxb_dom_node_t *node)
+{
+    if (sheet == NULL || indices == NULL || count == 0 || node == NULL)
+        return false;
+    StyleMatchSubject subject = style_match_subject(sheet, node);
+    for (size_t i = 0; i < count; i++) {
+        size_t index = indices[i];
+        if (index >= sheet->count) continue;
+        if (!rule_fast_matches(sheet, &sheet->rules[index], &subject))
+            continue;
+        if (style_rule_selector_matches(sheet, index, node))
+            return true;
+    }
+    return false;
 }
 
 size_t stylesheet_web_font_source_count(const Stylesheet *sheet)
@@ -6551,8 +6981,11 @@ void stylesheet_destroy(Stylesheet *sheet)
     style_container_log_release(sheet);
     if (sheet->budget != NULL) {
         for (size_t i = 0; i < sheet->declaration_count; i++) {
-            budget_free(sheet->budget,
-                        sheet->declarations[i].deferred_declarations);
+            if ((sheet->declarations[i].deferred_program_reserved
+                 & STYLE_DEFERRED_ARENA_BACKED) == 0) {
+                budget_free(sheet->budget,
+                            sheet->declarations[i].deferred_declarations);
+            }
         }
         style_scopes_release(sheet);
         budget_free(sheet->budget, sheet->rules);

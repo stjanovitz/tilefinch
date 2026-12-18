@@ -4559,26 +4559,89 @@ const __tilefinchObject = (() => {
       throw new TypeError("Illegal constructor");
     }
   };
+  const isAsciiWsCode = (code) =>
+        code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+  const rawContainsClassToken = (raw, token) => {
+        const len = raw.length, tlen = token.length;
+        if (!len || !tlen || tlen > len) return false;
+        let pos = 0;
+        while ((pos = raw.indexOf(token, pos)) !== -1) {
+          const beforeOk = pos === 0 || isAsciiWsCode(raw.charCodeAt(pos - 1));
+          const end = pos + tlen;
+          const afterOk = end === len || isAsciiWsCode(raw.charCodeAt(end));
+          if (beforeOk && afterOk) return true;
+          pos = end;
+        }
+        return false;
+      };
+  const isDigitsOnly = (key) => {
+        const len = key.length;
+        if (!len) return false;
+        for (let i = 0; i < len; i++) {
+          const c = key.charCodeAt(i);
+          if (c < 48 || c > 57) return false;
+        }
+        return true;
+      };
   Object.defineProperties(DOMTokenList.prototype, Object.getOwnPropertyDescriptors({
       contains(token) {
         token = String(token);
-        return token !== "" &&
-          String(classListNode(this).getAttribute(this[tokenListAttribute]) || "")
-            .split(/[\t\n\f\r ]+/)
-            .includes(token);
+        const tlen = token.length;
+        if (!tlen) return false;
+        for (let i = 0; i < tlen; i++) {
+          if (isAsciiWsCode(token.charCodeAt(i))) return false;
+        }
+        const raw = classListNode(this).getAttribute(this[tokenListAttribute]);
+        return raw !== null && rawContainsClassToken(raw, token);
       },
       add(...values) {
+        const count = values.length;
+        if (count === 1) {
+          const token = validateClassToken(values[0]);
+          const node = classListNode(this), attr = this[tokenListAttribute];
+          const raw = node.getAttribute(attr);
+          if (raw === null || raw === "") {
+            node.setAttribute(attr, token);
+            return;
+          }
+          if (rawContainsClassToken(raw, token)) {
+            writeClassTokens(this, classListTokens(this));
+            return;
+          }
+          const tokens = classListTokens(this);
+          tokens.push(token);
+          node.setAttribute(attr, tokens.join(" "));
+          return;
+        }
         values = values.map(validateClassToken);
         const set = new Set(classListTokens(this));
         for (const value of values) set.add(value);
         writeClassTokens(this, [...set]);
       },
       remove(...values) {
+        const count = values.length;
+        if (count === 1) {
+          const token = validateClassToken(values[0]);
+          const node = classListNode(this), attr = this[tokenListAttribute];
+          const raw = node.getAttribute(attr);
+          if (raw === null) return;
+          if (!rawContainsClassToken(raw, token)) {
+            writeClassTokens(this, classListTokens(this));
+            return;
+          }
+          const tokens = classListTokens(this);
+          const out = [];
+          for (let i = 0; i < tokens.length; i++)
+            if (tokens[i] !== token) out.push(tokens[i]);
+          node.setAttribute(attr, out.join(" "));
+          return;
+        }
         const removed = new Set(values.map(validateClassToken));
+        const node = classListNode(this), attr = this[tokenListAttribute];
+        if (node.getAttribute(attr) === null) return;
         const before = classListTokens(this),
           after = before.filter((value) => !removed.has(value));
-        if (classListNode(this).getAttribute(this[tokenListAttribute]) !== null)
-          writeClassTokens(this, after);
+        writeClassTokens(this, after);
       },
       toggle(token, force = undefined) {
         token = validateClassToken(token);
@@ -4690,12 +4753,12 @@ const __tilefinchObject = (() => {
   });
   const classListProxyHandler = {
       get(target, key, receiver) {
-        if (typeof key === "string" && /^\d+$/.test(key))
+        if (typeof key === "string" && isDigitsOnly(key))
           return classListTokens(target)[Number(key)];
         return Reflect.get(target, key, receiver);
       },
       has(target, key) {
-        if (typeof key === "string" && /^\d+$/.test(key))
+        if (typeof key === "string" && isDigitsOnly(key))
           return Number(key) < classListTokens(target).length;
         return key in target;
       },
@@ -5573,6 +5636,14 @@ const __tilefinchObject = (() => {
     },
     get clientTop() {
       if (this === document.documentElement) return 0;
+      const h = this.__handle;
+      const v = Number.isInteger(h) && h > 0 ? __tilefinchComputedStyleRead(h, "border-top-width", "") : undefined;
+      if (v !== undefined) {
+        const n = parseFloat(v);
+        if (n) return Math.round(n);
+        const bw = __tilefinchComputedStyleRead(h, "border-width", "");
+        if (bw !== undefined) return Math.round(parseFloat(bw) || 0);
+      }
       const style = getComputedStyle(this);
       return Math.round(
         parseFloat(style.getPropertyValue("border-top-width")) ||
@@ -5582,6 +5653,16 @@ const __tilefinchObject = (() => {
     },
     get clientLeft() {
       if (this === document.documentElement) return 0;
+      const h = this.__handle;
+      const v = Number.isInteger(h) && h > 0 ? __tilefinchComputedStyleRead(h, "border-left-width", "") : undefined;
+      if (v !== undefined) {
+        let total = parseFloat(v) || parseFloat(__tilefinchComputedStyleRead(h, "border-width", "") || "") || 0;
+        if (String(this.tagName).toLowerCase() === "input") {
+          const pl = __tilefinchComputedStyleRead(h, "padding-left", "");
+          total += parseFloat(pl || "") || parseFloat(__tilefinchComputedStyleRead(h, "padding", "") || "") || 0;
+        }
+        return Math.round(total);
+      }
       const style = getComputedStyle(this);
       return Math.round(
         (parseFloat(style.getPropertyValue("border-left-width")) ||
@@ -5755,7 +5836,7 @@ const __tilefinchObject = (() => {
       if (readLayoutGeometry(this)) {
         const top = layoutGeometryFields[1];
         if (!parent) return !layoutGeometryFields[3] &&
-          getComputedStyle(this).position === "fixed"
+          (this.__handle > 0 ? __tilefinchComputedStyleRead(this.__handle, "position", "") : getComputedStyle(this).position) === "fixed"
           ? mathFloor(this.getBoundingClientRect().top + 0.5) : top;
         if (readLayoutGeometry(parent))
           return top - layoutGeometryFields[1] - parent.clientTop;
@@ -5791,7 +5872,7 @@ const __tilefinchObject = (() => {
       if (readLayoutGeometry(this)) {
         const left = layoutGeometryFields[0];
         if (!parent) return !layoutGeometryFields[3] &&
-          getComputedStyle(this).position === "fixed"
+          (this.__handle > 0 ? __tilefinchComputedStyleRead(this.__handle, "position", "") : getComputedStyle(this).position) === "fixed"
           ? mathFloor(this.getBoundingClientRect().left + 0.5) : left;
         if (readLayoutGeometry(parent))
           return left - layoutGeometryFields[0] - parent.clientLeft;
@@ -6652,7 +6733,8 @@ const __tilefinchObject = (() => {
       if (html)
         name = asciiLower(name);
       value = String(value);
-      const mirror = domAttributes?.readNamespaceMirror(this), lowerName = name.toLowerCase();
+      const mirror = domAttributes?.readNamespaceMirror(this),
+        lowerName = html ? name : name.toLowerCase();
       if (mirror?.some((item) => item.name.toLowerCase() === lowerName)) {
         const match = this.attributes.getNamedItem(name);
         domAttributes.writeAttributeNS(this, match?.namespaceURI ?? null, name,
@@ -6701,9 +6783,9 @@ const __tilefinchObject = (() => {
       );
       __tilefinchRealmGlobal.__tilefinchCanvasAttributeChanged?.(this, lowerName);
       if (
-        this instanceof HTMLIFrameElement &&
         (lowerName === "srcdoc" ||
           (lowerName === "src" && !this.hasAttribute("srcdoc"))) &&
+        this instanceof HTMLIFrameElement &&
         this.isConnected
       )
         __tilefinchRealmGlobal.__tilefinchLoadLocalFrame?.(this, true);
@@ -6711,8 +6793,8 @@ const __tilefinchObject = (() => {
         this,
         "attributes",
         name,
-        [],
-        [],
+        emptyMutationNodes,
+        emptyMutationNodes,
         oldValue,
       );
       if ((lowerName === "open" && oldValue === null || lowerName === "name") &&
@@ -6720,8 +6802,9 @@ const __tilefinchObject = (() => {
         if (lowerName === "open") domShared.detailsOpenChanged?.(this, true);
         enforceDetailsGroup(this, lowerName === "open");
       }
-      if (html && result && this instanceof HTMLInputElement &&
-          (name === "type" || name === "name" || name === "form" || name === "checked"))
+      if (html && result &&
+          (name === "type" || name === "name" || name === "form" || name === "checked") &&
+          this instanceof HTMLInputElement)
         domShared.inputAttributeChanged?.(this, name, oldValue, value);
       return result;
     },
@@ -6756,7 +6839,8 @@ const __tilefinchObject = (() => {
         this.namespaceURI === "http://www.w3.org/1999/xhtml";
       if (html)
         name = asciiLower(name);
-      const mirror = domAttributes?.readNamespaceMirror(this), lowerName = name.toLowerCase();
+      const mirror = domAttributes?.readNamespaceMirror(this),
+        lowerName = html ? name : name.toLowerCase();
       if (mirror?.some((item) => item.name.toLowerCase() === lowerName)) {
         const match = this.attributes.getNamedItem(name);
         if (!match) return false;
@@ -6913,7 +6997,7 @@ const __tilefinchObject = (() => {
       const nativeReceiver = this;
       smoothElementScrolls.delete(this);
       const g = this.__tilefinchGeometryValue();
-      const overflow = getComputedStyle(this).overflow;
+      const overflow = (this.__handle > 0 && __tilefinchComputedStyleRead(this.__handle, "overflow", "")) || getComputedStyle(this).overflow;
       __tilefinchSetElementScroll(
         nativeReceiver.__handle,
         g.scrollLeft,
@@ -6937,7 +7021,7 @@ const __tilefinchObject = (() => {
       const nativeReceiver = this;
       smoothElementScrolls.delete(this);
       const g = this.__tilefinchGeometryValue();
-      const overflow = getComputedStyle(this).overflow;
+      const overflow = (this.__handle > 0 && __tilefinchComputedStyleRead(this.__handle, "overflow", "")) || getComputedStyle(this).overflow;
       __tilefinchSetElementScroll(
         nativeReceiver.__handle,
         overflow === "visible"
@@ -7434,7 +7518,7 @@ const __tilefinchObject = (() => {
       __tilefinchMakeFastGetter(kind, descriptor.get, "get " + name);
     if (typeof fast === "function") descriptor.get = fast;
   }
-  for (const [name, kind] of [["getAttribute", 0]]) {
+  for (const [name, kind] of [["getAttribute", 0], ["hasAttribute", 1]]) {
     const descriptor = nativeNodeReceiverDescriptors[name];
     const fast = typeof descriptor?.value === "function" &&
       __tilefinchMakeFastMethod(kind, descriptor.value, name,
@@ -9407,9 +9491,18 @@ const __tilefinchObject = (() => {
   /* This turn's attribute changes with their old values, so the transition
      watcher can recover the style before them for an element whose
      transitionend listener is added just after its class changed. */
-  const recentAttributeChanges = [];
+  const recentAttrTargets = [], recentAttrNames = [], recentAttrOldValues = [];
   let recentAttributeChangesQueued = false;
-  __tilefinchRealmGlobal.__tilefinchRecentAttributeChanges = () => recentAttributeChanges;
+  __tilefinchRealmGlobal.__tilefinchRecentAttributeChanges = () => {
+    const out = [];
+    for (let i = 0; i < recentAttrTargets.length; i++)
+      out.push({
+        target: recentAttrTargets[i],
+        name: recentAttrNames[i],
+        oldValue: recentAttrOldValues[i],
+      });
+    return out;
+  };
   const scheduleMutationDelivery = () => {
     if (!mutationDeliveryPending) {
       mutationDeliveryPending = true;
@@ -9462,7 +9555,9 @@ const __tilefinchObject = (() => {
     }
   };
   const clearRecentAttributeChanges = () => {
-      recentAttributeChanges.length = 0;
+      recentAttrTargets.length = 0;
+      recentAttrNames.length = 0;
+      recentAttrOldValues.length = 0;
       recentAttributeChangesQueued = false;
     },
     mutationPromiseResolve = Function.call.bind(Promise.resolve, Promise),
@@ -9796,8 +9891,14 @@ const __tilefinchObject = (() => {
       nativeTarget =
         handle > 0 && !target.__tilefinchDetachedParent ? handle : 0;
     if (type === "attributes" && attributeNamespace === null && handle > 0) {
-      if (recentAttributeChanges.length >= 64) recentAttributeChanges.shift();
-      recentAttributeChanges.push({ target, name: attributeName, oldValue });
+      if (recentAttrTargets.length >= 64) {
+        recentAttrTargets.shift();
+        recentAttrNames.shift();
+        recentAttrOldValues.shift();
+      }
+      recentAttrTargets.push(target);
+      recentAttrNames.push(attributeName);
+      recentAttrOldValues.push(oldValue);
       if (!recentAttributeChangesQueued) {
         recentAttributeChangesQueued = true;
         /* A plain promise job holds the same queue position as
@@ -9854,10 +9955,11 @@ const __tilefinchObject = (() => {
         "style";
     } else if (type === "attributes") {
       motionStyleMutation = attributeName === "style";
+      const an = typeof attributeName === "string" ? attributeName : "";
       if (
-        styleSheetAttributeNames.includes(
-          String(attributeName || "").toLowerCase(),
-        )
+        an === "disabled" || an === "href" || an === "media" ||
+        an === "rel" || an === "type" ||
+        (an.length <= 8 && styleSheetAttributeNames.includes(an.toLowerCase()))
       ) {
         const targetName = String(target?.localName || "").toLowerCase();
         styleSheetMutation = targetName === "style" || targetName === "link";

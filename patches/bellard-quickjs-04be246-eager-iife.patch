@@ -1,0 +1,88 @@
+diff --git a/quickjs.c b/quickjs.c
+index b5def64bf..63dba1542 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -27819,6 +27819,7 @@ typedef struct JSParseState {
+     BOOL preparse_off : 8;     /* parse every body */
+     BOOL preparse_skipped : 8; /* a body was skipped */
+     BOOL preparse_restart : 8; /* compile again without skipping */
++    const uint8_t *eager_func_ptr; /* exact start of parenthesized/unary IIFE */
+     /* Tokens until the next embedder interrupt poll during parsing; see
+        next_token().  Zero or negative forces a poll on the next token. */
+     uint32_t first_line_column;
+@@ -33236,8 +33237,27 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+         }
+         break;
+     case '(':
+-        if (js_parse_expr_paren(s))
+-            return -1;
++        {
++            const uint8_t *prev_eager;
++            int ret;
++            if (next_token(s))
++                return -1;
++            prev_eager = s->eager_func_ptr;
++            /* Parenthesized function/arrow expressions are overwhelmingly IIFEs
++               or UMD/webpack wrappers invoked immediately: match by exact start
++               pointer so nested callbacks inside grouping parens stay lazy. */
++            if (s->token.val == TOK_FUNCTION || s->token.val == '('
++                || (s->token.val == TOK_IDENT
++                    && s->token.u.ident.atom == JS_ATOM_async)) {
++                s->eager_func_ptr = s->token.ptr;
++            }
++            ret = js_parse_expr(s);
++            s->eager_func_ptr = prev_eager;
++            if (ret)
++                return -1;
++            if (js_parse_expect(s, ')'))
++                return -1;
++        }
+         break;
+     case TOK_FUNCTION:
+         if (js_parse_function_decl(s, JS_PARSE_FUNC_EXPR,
+@@ -33928,12 +33948,24 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
+     case '!':
+     case '~':
+     case TOK_VOID:
+-        op_token_ptr = s->token.ptr;
+-        op = s->token.val;
+-        if (next_token(s))
+-            return -1;
+-        if (js_parse_unary(s, PF_POW_FORBIDDEN))
+-            return -1;
++        {
++            const uint8_t *prev_eager;
++            int ret;
++            op_token_ptr = s->token.ptr;
++            op = s->token.val;
++            if (next_token(s))
++                return -1;
++            prev_eager = s->eager_func_ptr;
++            if (s->token.val == TOK_FUNCTION
++                || (s->token.val == TOK_IDENT
++                    && s->token.u.ident.atom == JS_ATOM_async)) {
++                s->eager_func_ptr = s->token.ptr;
++            }
++            ret = js_parse_unary(s, PF_POW_FORBIDDEN);
++            s->eager_func_ptr = prev_eager;
++            if (ret)
++                return -1;
++        }
+         switch(op) {
+         case '-':
+             emit_source_pos(s, op_token_ptr);
+@@ -46876,8 +46908,12 @@ static __exception int js_parse_function_decl2(JSParseState *s,
+     s->cur_func = fd;
+     fd->func_name = func_name;
+     /* class constructors, field initializers and static blocks are compiled
+-       with their class; everything else can be compiled on its own */
+-    fd->lazy_ok = (func_type <= JS_PARSE_FUNC_METHOD && param_ptr >= ptr);
++       with their class; everything else can be compiled on its own.
++       Exact start-pointer match compiles only the outer IIFE eagerly while
++       nested functions inside its body remain eligible for lazy parsing. */
++    fd->lazy_ok = (s->eager_func_ptr != ptr
++                   && func_type <= JS_PARSE_FUNC_METHOD
++                   && param_ptr >= ptr);
+     fd->lazy_param_offset = param_ptr - ptr;
+     fd->lazy_parent_js_mode = parent_js_mode;
+     fd->lazy_parent_func_kind = parent_func_kind;

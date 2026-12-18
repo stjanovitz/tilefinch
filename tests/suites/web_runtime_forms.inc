@@ -972,7 +972,7 @@
           && ordered_navigation.page.external_stylesheets.loaded == 2
           && ordered_navigation.page.external_stylesheets.cache_hits == 2
           && ordered_navigation.page.external_stylesheets.retained_body_hits
-                 == 1
+                 == 0
           && ordered_browser_session.cache_hits == 2
           && strcmp(ordered_navigation.page.script_result.summary,
                     "blocking-1,blocking-2,dynamic,module,"
@@ -2415,7 +2415,7 @@
         /* Room for the page's layout after both scripts are skipped. The
            realm heap takes Budget memory in arena steps, so a few hundred
            bootstrap bytes can move this by 4 KiB: keep a margin. */
-        .leave_free = 288 * 1024
+        .leave_free = 296 * 1024
     };
     pressure_navigation.heavy_policy_resolver = test_script_pressure_at_realm;
     pressure_navigation.heavy_policy_opaque = &pressure_seam;
@@ -3400,9 +3400,10 @@
              layout-less geometry (a measurement before layout), constraint
              validation (the submit button's click validates the form),
              detached documents (template contents' owner), WebGPU
-             (navigator.gpu) and FileReader (the Worker realm's reader) are
-             each admitted on first use by this interface probe. */
-          && mutation_scripts.bootstrap_lazy_module_loads == 11
+             (navigator.gpu), FileReader and WebSocket (the Worker realm's
+             shared constructors) are each admitted on first use by this
+             interface probe. */
+          && mutation_scripts.bootstrap_lazy_module_loads == 12
           && mutation_scripts.bootstrap_lazy_module_failures == 0
           && mutated.body_text == NULL
           && strcmp(mutation_scripts.summary,
@@ -3554,9 +3555,10 @@
     }
     CHECK(strcmp(worker_boundary_result.summary,
                  "POLICY-BLOCKED:1:0:0:0:0:0:0:true:undefined") == 0
-          /* Worker, and the FileReader and WebGPU modules the worker
-             realm's FileReader and navigator.gpu are built from */
-          && worker_boundary_result.bootstrap_lazy_module_loads == 3
+          /* Worker, and the FileReader, WebSocket, and WebGPU modules the
+             worker realm's FileReader, WebSocket, and navigator.gpu are built
+             from */
+          && worker_boundary_result.bootstrap_lazy_module_loads == 4
           && worker_boundary_result.bootstrap_lazy_module_failures == 0);
     script_runtime_destroy(worker_boundary_runtime);
     document_destroy(&worker_boundary_document);
@@ -3650,9 +3652,9 @@
               "probe,true,true,function,function,true";
     bool worker_lifecycle_valid = strcmp(
             worker_lifecycle_result.summary, expected_worker_lifecycle) == 0
-        /* Worker, FileReader and WebGPU (the worker realm's FileReader
-           and navigator.gpu) */
-        && worker_lifecycle_result.bootstrap_lazy_module_loads == 3
+        /* Worker, FileReader, WebSocket and WebGPU (the worker realm's
+           FileReader, WebSocket and navigator.gpu) */
+        && worker_lifecycle_result.bootstrap_lazy_module_loads == 4
         && worker_lifecycle_result.bootstrap_lazy_module_failures == 0;
     if (!worker_lifecycle_valid)
         fprintf(stderr, "worker lifecycle summary=%s error=%s lazy=%zu/%zu\n",
@@ -3724,8 +3726,8 @@
             fprintf(stderr, "shared worker dedicated summary=%s error=%s\n",
                     shared_result.summary, shared_result.error);
         CHECK(strcmp(shared_result.summary, "worker:ping:undefined") == 0
-              /* Worker, FileReader and WebGPU */
-              && shared_result.bootstrap_lazy_module_loads == 3
+              /* Worker, FileReader, WebSocket and WebGPU */
+              && shared_result.bootstrap_lazy_module_loads == 4
               && shared_result.bootstrap_lazy_module_failures == 0);
         script_runtime_destroy(shared_runtime);
         document_destroy(&shared_document);

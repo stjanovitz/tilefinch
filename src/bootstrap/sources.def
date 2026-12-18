@@ -131,6 +131,10 @@ BOOTSTRAP_SOURCE(browser_bootstrap_gpu, "gpu.js", "<browser-gpu>",
 BOOTSTRAP_SOURCE(browser_bootstrap_window_actions, "window-actions.js",
                  "<browser-window-actions>", browser_bootstrap_window_actions_bytecode)
 #endif
+BOOTSTRAP_SOURCE(browser_bootstrap_websocket, "websocket.js",
+                 "<browser-websocket>", browser_bootstrap_websocket_bytecode)
+BOOTSTRAP_SOURCE(browser_bootstrap_range, "range.js",
+                 "<browser-range>", browser_bootstrap_range_bytecode)
 BOOTSTRAP_DIAGNOSTIC(browser_dpu_diagnostic, "dpu-diagnostic.js",
                      "<dpu-diagnostic>")
 BOOTSTRAP_DIAGNOSTIC(browser_eval_source_diagnostic,

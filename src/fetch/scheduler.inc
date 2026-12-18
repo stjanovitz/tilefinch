@@ -154,6 +154,7 @@ static void scheduled_fetch_clear(FetchScheduler *scheduler,
 #ifndef TILEFINCH_NO_FETCH_TRACE
     trace_replay_rekey_release(scheduler->budget, &item->writer.replay_rekey);
 #endif
+    write_context_reset_brotli(&item->writer);
     budget_free(scheduler->budget, item->writer.pending);
     budget_free(scheduler->budget, item->replay_buffer);
     fetch_result_destroy(&item->result);
@@ -906,6 +907,13 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
     item->request.cookie_context = NULL;
     item->writer.hop = item->hop;
     item->writer.credentials_tainted = item->hop->credentials_tainted;
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    write_context_reset_brotli(&item->writer);
+    item->writer.response_encoding_brotli = false;
+    item->writer.response_encoding_other = false;
+    item->writer.decode_brotli = false;
+    item->writer.brotli_retry_attempted = false;
+#endif
     item->background_stall_seconds = scheduled_stall_seconds(item, timeout_ms);
     if (HOST_HTTP) return true;
     ScheduledHopRefusal refusal;
@@ -1873,6 +1881,49 @@ static bool scheduled_retry_tls12_compatibility(
     return curl_multi_add_handle(scheduler->multi, item->easy) == CURLM_OK;
 }
 
+static bool scheduled_retry_brotli_fallback(
+    FetchScheduler *scheduler, ScheduledFetch *item, CURLcode result)
+{
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    if (scheduler == NULL || item == NULL || item->easy == NULL
+        || item->streaming
+        || item->hop->private_network.blocked
+        || !fetch_method_is_safe_for_brotli_retry(item->hop->method)
+        || result != CURLE_BAD_CONTENT_ENCODING
+        || !item->writer.response_encoding_brotli
+        || item->writer.response_encoding_other
+        || item->writer.brotli_retry_attempted
+        || item->result.received_body_bytes != 0) {
+        return false;
+    }
+    if (curl_multi_remove_handle(scheduler->multi, item->easy) != CURLM_OK) {
+        return false;
+    }
+    if (curl_easy_setopt(item->easy, CURLOPT_HTTP_CONTENT_DECODING, 0L)
+            != CURLE_OK
+        || curl_easy_setopt(item->easy, CURLOPT_ACCEPT_ENCODING, "br")
+               != CURLE_OK) {
+        return false;
+    }
+    write_context_reset_brotli(&item->writer);
+    fetch_result_discard_cookies_from(&item->result,
+                                      item->writer.response_cookie_start);
+    reset_response_metadata(&item->result);
+    item->writer.headers_delivered = false;
+    item->writer.response_encoding_brotli = false;
+    item->writer.response_encoding_other = false;
+    item->writer.brotli_retry_attempted = true;
+    item->writer.decode_brotli = true;
+    item->error[0] = '\0';
+    return curl_multi_add_handle(scheduler->multi, item->easy) == CURLM_OK;
+#else
+    (void) scheduler;
+    (void) item;
+    (void) result;
+    return false;
+#endif
+}
+
 /* A bounded pump may accept transport bytes faster than it is allowed to
    expose them to the response consumer.  libcurl can consequently report the
    transfer complete while a suffix is still staged.  Finalizing at that point
@@ -1892,6 +1943,21 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
             redirect_callback_failed(&item->writer));
     item->success = transport_result == CURLE_OK
         || redirect_callback_abort;
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    if (item->success && item->writer.decode_brotli
+        && (item->writer.brotli_decode_failed
+            || item->writer.response_encoding_other
+            || (item->writer.response_encoding_brotli
+                && item->writer.brotli_decoder != NULL
+                && !BrotliDecoderIsFinished(item->writer.brotli_decoder)))) {
+        item->success = false;
+        snprintf(item->error, sizeof(item->error), "%s",
+                 item->writer.response_encoding_other
+                     ? "unsupported content encoding on brotli retry"
+                     : "brotli content decoding failed");
+    }
+    write_context_reset_brotli(&item->writer);
+#endif
     item->result.timed_out = transport_result == CURLE_OPERATION_TIMEDOUT;
     if (item->success) {
         char *effective = NULL, *type = NULL;
@@ -2661,6 +2727,8 @@ size_t fetch_scheduler_pump_bounded(
                 &item->writer, message->data.result, item->error,
                 sizeof(item->error));
             if (scheduled_retry_tls12_compatibility(
+                    scheduler, item, result)
+                || scheduled_retry_brotli_fallback(
                     scheduler, item, result)) {
                 continue;
             }

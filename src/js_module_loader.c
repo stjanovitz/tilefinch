@@ -574,73 +574,26 @@ static BrowserSharedBody *script_bytecode_lookup(
 }
 
 /* Serialize a freshly compiled module into the cache when there is room.
-   Serialization is an optional accelerator beside a compiled module: it is
-   skipped rather than allowed to consume the realm's remaining headroom, and
-   a refusal never affects the module. A record the RAM table cannot keep
-   (full of this load's own records, which are never evicted for one
-   another) goes to the persistent tier's write queue when the tier writes,
-   so the next visit restores it from the card instead of compiling. */
+   Like classic scripts, serialization is deferred to idle ticks so module
+   graph loading never stalls on synchronous JS_WriteObject; a flush before
+   navigation teardown still persists queued modules. */
+static bool pending_bytecode_enqueue_module(ScriptRuntime *runtime,
+                                            JSContext *context,
+                                            BrowserScriptBytecodeKey *key,
+                                            JSValueConst compiled,
+                                            ScriptResult *result);
+
 static void module_bytecode_store(ScriptRuntime *runtime, JSContext *context,
                                   BrowserScriptBytecodeKey *key,
                                   JSValueConst compiled,
                                   ScriptResult *result)
 {
-    size_t source_length = key->source_length;
-    size_t heap_reserve = script_admission_work_reserve(
-        source_length, SCRIPT_ADMISSION_STORE_HEAP_MULTIPLIER, SIZE_MAX);
-    /* The copy lands in the page Budget, which keeps the presentation
-       reserve script admission keeps. */
-    const size_t budget_reserve = SCRIPT_ADMISSION_PRESENTATION_RESERVE_BYTES;
-    size_t budget_left = budget_remaining(runtime->session->budget);
-    size_t minimum_bytecode = source_length / 4u + 1u;
-    /* The persistent tier, when on, writes from the RAM table and its own
-       write queue at idle. */
-    bool ram = browser_session_module_bytecode_may_fit(
-        runtime->session, key, minimum_bytecode,
-        runtime->module_bytecode_generation);
-    bool disk = !ram && browser_session_script_disk_may_queue(
-        runtime->session, key, minimum_bytecode);
-    if (script_runtime_heap_available(runtime) < heap_reserve
-        || budget_left < budget_reserve
-        || minimum_bytecode > budget_left - budget_reserve
-        || (!ram && !disk)) {
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_admission_skips, 1);
+    if (pending_bytecode_enqueue_module(runtime, context, key, compiled,
+                                        result)) {
         return;
     }
-    size_t length = 0;
-    uint8_t *bytecode = JS_WriteObject(context, &length, compiled,
-                                       JS_WRITE_OBJ_BYTECODE);
-    if (bytecode == NULL) {
-        module_bytecode_clear_exception(context);
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_admission_skips, 1);
-        return;
-    }
-    budget_left = budget_remaining(runtime->session->budget);
-    bool room = length != 0 && budget_left >= budget_reserve
-        && length <= budget_left - budget_reserve;
-    bool stored = room && ram
-        && browser_session_module_bytecode_put(
-               runtime->session, key, runtime->module_bytecode_generation,
-               bytecode, length);
-    bool queued = room && !stored
-        && browser_session_script_disk_queue(runtime->session, key,
-                                             bytecode, length);
-    js_free(context, bytecode);
-    if (stored) {
-        js_rt_saturating_add_size(&result->module_bytecode_cache_stores, 1);
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_stored_bytes, length);
-    } else if (queued) {
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_disk_queued, 1);
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_disk_queued_bytes, length);
-    } else {
-        js_rt_saturating_add_size(
-            &result->module_bytecode_cache_admission_skips, 1);
-    }
+    js_rt_saturating_add_size(
+        &result->module_bytecode_cache_admission_skips, 1);
 }
 
 /* Restore a cached record. Returns true when it was restored (its import
@@ -733,6 +686,16 @@ JSValue js_rt_module_compile_external(
         || module_name == NULL || result == NULL || admitted == NULL) {
         return JS_EXCEPTION;
     }
+    uint64_t lazy_started_ns = js_rt_monotonic_time_ns();
+    JSValue lazy_compiled = js_rt_lazy_webpack_compile_module(
+        runtime, context, source, source_length, module_name, response_url,
+        response_no_store, result, admitted);
+    if (!JS_IsUninitialized(lazy_compiled)) {
+        result->module_parse_us +=
+            (js_rt_monotonic_time_ns() - lazy_started_ns) / 1000u;
+        result->module_source_bytes += source_length;
+        return lazy_compiled;
+    }
     int strip_flags = script_module_strip_flags(source_length);
     char partition[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
     BrowserScriptBytecodeKey key;
@@ -817,6 +780,41 @@ static bool module_url_like(const char *name)
         || strncmp(name, "../", 3) == 0 || strchr(name, ':') != NULL;
 }
 
+static bool module_blob_url_valid(const char *url, size_t length)
+{
+    if (url == NULL || length <= 5u || length >= 2048u
+        || strncasecmp(url, "blob:", 5) != 0)
+        return false;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) url[i];
+        if (c <= 0x20u || c == 0x7fu) return false;
+    }
+    return true;
+}
+
+static bool module_blob_mime_allowed(const char *type)
+{
+    if (type == NULL || type[0] == '\0') return false;
+    while (*type == ' ' || *type == '\t') type++;
+    const char *end = type;
+    while (*end != '\0' && *end != ';' && *end != ' ' && *end != '\t') end++;
+    size_t len = (size_t) (end - type);
+    static const char *const allowed[] = {
+        "text/javascript", "application/javascript",
+        "text/ecmascript", "application/ecmascript",
+        "application/x-javascript", "text/x-javascript",
+        "text/jscript", "text/livescript",
+        "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+        "text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+        "text/x-ecmascript", "application/x-ecmascript"
+    };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strlen(allowed[i]) == len && strncasecmp(type, allowed[i], len) == 0)
+            return true;
+    }
+    return false;
+}
+
 static JSValue import_map_own(JSContext *context, JSValueConst object,
                               const char *name)
 {
@@ -876,9 +874,16 @@ static bool import_map_add_set(ScriptRuntime *runtime, JSValueConst object,
                     specifier = NULL;
                 else specifier = normalized;
             }
-            bool mapped = address != NULL
-                && memchr(address, 0, address_length) == NULL
-                && fetch_resolve_url(base, address, target, sizeof(target));
+            bool mapped = false;
+            if (address != NULL && memchr(address, 0, address_length) == NULL) {
+                if (module_blob_url_valid(address, address_length)) {
+                    memcpy(target, address, address_length + 1u);
+                    mapped = true;
+                } else {
+                    mapped = fetch_resolve_url(base, address, target,
+                                               sizeof(target));
+                }
+            }
             size_t key_length = specifier == NULL ? 0 : strlen(specifier);
             if (mapped && key_length != 0 && specifier[key_length - 1] == '/')
                 mapped = target[0] != 0 && target[strlen(target) - 1] == '/';
@@ -989,20 +994,19 @@ static bool runtime_import_map_parse(ScriptRuntime *runtime,
     return okay;
 }
 
-/* Whether a connected import map script came from the document's own
-   parser. Fragment-parsed scripts (innerHTML, insertAdjacentHTML) are
-   "already started" and never register a map, as in browsers; maps are
-   read once, at the first module resolution, and only from parser
-   scripts, so script-inserted and cloned ones (programmatic) never count.
-   A parser script has no element state, or the non-programmatic state
-   evaluate_scripts or a retype gave it. */
-static bool runtime_import_map_parser_inserted(ScriptRuntime *runtime,
-                                               const lxb_dom_node_t *node)
+/* Whether a connected import map script is eligible to register a map.
+   Fragment-parsed scripts (innerHTML, insertAdjacentHTML) are "already
+   started" in browsers and never register, so markup injection that cannot
+   run script cannot redirect a later import() either. Both parser-inserted
+   and script-created (document.createElement('script')) maps register when
+   connected before module resolution, subject to CSP. */
+static bool runtime_import_map_eligible(ScriptRuntime *runtime,
+                                        const lxb_dom_node_t *node)
 {
     const ScriptElementState *state =
         js_rt_script_element_state_find(&runtime->bridge, node);
     if (state == NULL) return !runtime->bridge.fragment_script_state_overflow;
-    return !state->programmatic && !state->fragment_parsed;
+    return !state->fragment_parsed;
 }
 
 static void runtime_import_map_prepare(ScriptRuntime *runtime)
@@ -1030,7 +1034,7 @@ static void runtime_import_map_prepare(ScriptRuntime *runtime)
             && type_length == 9 && type != NULL && strncasecmp(type, "importmap", 9) == 0
             && !lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
                 (const lxb_char_t *) "src", 3)
-            && runtime_import_map_parser_inserted(runtime, node)
+            && runtime_import_map_eligible(runtime, node)
             && tilefinch_csp_allows_inline_script(
                 &runtime->document->content_security_policy, node)) {
             if (++maps > 32) {
@@ -1131,9 +1135,15 @@ static char *runtime_module_normalize(JSContext *context,
     bool document_map = context == runtime->context;
     if (document_map) runtime_import_map_prepare(runtime);
     bool url_like = module_url_like(module_name);
-    if (url_like && !fetch_resolve_url(base, module_name, resolved, sizeof(resolved))) {
-        JS_ThrowTypeError(context, "invalid module specifier URL");
-        return NULL;
+    if (url_like) {
+        size_t name_length = strlen(module_name);
+        if (module_blob_url_valid(module_name, name_length)) {
+            memcpy(resolved, module_name, name_length + 1u);
+        } else if (!fetch_resolve_url(base, module_name, resolved,
+                                      sizeof(resolved))) {
+            JS_ThrowTypeError(context, "invalid module specifier URL");
+            return NULL;
+        }
     }
     const char *specifier = url_like ? resolved : module_name;
     const ScriptImportMapEntry *mapping = document_map
@@ -1232,6 +1242,115 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
     if (tilefinch_trace_module_order()) {
         fprintf(stderr, "tilefinch: module-load %s <- %s\n", request_url,
                 referrer_url);
+    }
+    if (strncasecmp(request_url, "blob:", 5) == 0) {
+        if (runtime->document != NULL
+            && !tilefinch_csp_allows_request_granted(
+                   &runtime->document->content_security_policy,
+                   TILEFINCH_DESTINATION_SCRIPT, request_url,
+                   entry->csp_grant)) {
+            runtime->module_host_failures++;
+            JS_ThrowReferenceError(context, "could not load module '%s'",
+                                   module_name);
+            return NULL;
+        }
+        JSValue global = JS_GetGlobalObject(context);
+        JSValue lookup = JS_GetPropertyStr(context, global,
+                                           "__tilefinchBlobForURL");
+        JSValue to_text = JS_GetPropertyStr(context, global,
+                                            "__tilefinchBlobText");
+        JS_FreeValue(context, global);
+        JSValue url_arg = JS_NewString(context, request_url);
+        JSValue blob = JS_IsFunction(context, lookup)
+            ? JS_Call(context, lookup, JS_UNDEFINED, 1, &url_arg)
+            : JS_NULL;
+        JS_FreeValue(context, url_arg);
+        JS_FreeValue(context, lookup);
+        if (JS_IsException(blob) || JS_IsNull(blob) || JS_IsUndefined(blob)
+            || !JS_IsFunction(context, to_text)) {
+            if (JS_IsException(blob))
+                JS_FreeValue(context, JS_GetException(context));
+            JS_FreeValue(context, blob);
+            JS_FreeValue(context, to_text);
+            runtime->module_host_failures++;
+            JS_ThrowReferenceError(context, "could not load module '%s'",
+                                   module_name);
+            return NULL;
+        }
+        JSValue type_val = JS_GetPropertyStr(context, blob, "type");
+        JSValue size_val = JS_GetPropertyStr(context, blob, "size");
+        const char *mime = JS_IsString(type_val)
+            ? JS_ToCString(context, type_val) : NULL;
+        int64_t blob_size = -1;
+        size_t max_blob_bytes = runtime->bridge.maximum_script_file_bytes != 0
+            ? runtime->bridge.maximum_script_file_bytes : (4u * 1024u * 1024u);
+        bool size_ok = !JS_IsException(size_val)
+            && JS_ToInt64(context, &blob_size, size_val) == 0
+            && blob_size >= 0
+            && (size_t) blob_size <= max_blob_bytes;
+        bool mime_ok = module_blob_mime_allowed(mime);
+        JS_FreeCString(context, mime);
+        JS_FreeValue(context, type_val);
+        JS_FreeValue(context, size_val);
+        if (!size_ok || !mime_ok) {
+            JS_FreeValue(context, blob);
+            JS_FreeValue(context, to_text);
+            runtime->module_host_failures++;
+            JS_ThrowTypeError(context, "could not load module '%s'",
+                              module_name);
+            return NULL;
+        }
+        JSValue enc = JS_NewString(context, "utf-8");
+        JSValue args[2] = { blob, enc };
+        JSValue text_val = JS_Call(context, to_text, JS_UNDEFINED, 2, args);
+        JS_FreeValue(context, enc);
+        JS_FreeValue(context, blob);
+        JS_FreeValue(context, to_text);
+        if (JS_IsException(text_val) || !JS_IsString(text_val)) {
+            if (JS_IsException(text_val))
+                JS_FreeValue(context, JS_GetException(context));
+            JS_FreeValue(context, text_val);
+            runtime->module_host_failures++;
+            JS_ThrowReferenceError(context, "could not load module '%s'",
+                                   module_name);
+            return NULL;
+        }
+        size_t source_length = 0;
+        const char *source = JS_ToCStringLen(context, &source_length, text_val);
+        if (source == NULL
+            || !runtime_module_response_register(runtime, module_index,
+                                                 request_url, "")) {
+            JS_FreeCString(context, source);
+            JS_FreeValue(context, text_val);
+            runtime->module_host_failures++;
+            JS_ThrowRangeError(context, "module metadata limit exceeded");
+            return NULL;
+        }
+        bool admitted = false;
+        script_runtime_note_script_source(runtime, source_length, source_length);
+        JSValue compiled = js_rt_module_compile_external(
+            runtime, context, source, source_length, module_name, request_url,
+            true, &runtime->result, &admitted);
+        JS_FreeCString(context, source);
+        JS_FreeValue(context, text_val);
+        if (!admitted) {
+            runtime->module_host_failures++;
+            JS_ThrowRangeError(context, "%s", runtime->result.error);
+            return NULL;
+        }
+        if (JS_IsException(compiled)) {
+            JS_FreeValue(context, compiled);
+            return NULL;
+        }
+        bool meta_set = js_rt_module_set_import_meta(
+            context, compiled, request_url, false);
+        if (!meta_set) {
+            JS_FreeValue(context, compiled);
+            return NULL;
+        }
+        JSModuleDef *module = JS_VALUE_GET_PTR(compiled);
+        JS_FreeValue(context, compiled);
+        return module;
     }
     ScriptModuleLoadResult loaded = {0};
     uint64_t fetch_started_ns = js_rt_monotonic_time_ns();
@@ -1513,6 +1632,7 @@ typedef struct ScriptBytecodePending {
     uint32_t ordinal;
     uint32_t compile_flags;
     uint32_t epoch;
+    BrowserScriptBytecodeKind kind;
     uint8_t source_digest[32];
 } ScriptBytecodePending;
 
@@ -1523,9 +1643,13 @@ static void pending_bytecode_release(ScriptRuntime *runtime,
                                      const char *reason)
 {
     if (reason != NULL) {
-        runtime->result.external_script_bytecode_deferred_dropped++;
-        CENSUS_TRACE_CLASSIC_BYTECODE("store", reason, entry->source_length,
-                                      0, entry->ordinal, entry->url);
+        if (entry->kind == BROWSER_SCRIPT_BYTECODE_MODULE) {
+            runtime->result.module_bytecode_cache_admission_skips++;
+        } else {
+            runtime->result.external_script_bytecode_deferred_dropped++;
+            CENSUS_TRACE_CLASSIC_BYTECODE("store", reason, entry->source_length,
+                                          0, entry->ordinal, entry->url);
+        }
     }
     (void) reason;
     JS_FreeValue(runtime->context, entry->compiled);
@@ -1606,9 +1730,11 @@ size_t script_runtime_release_pending_bytecode_for_heap(
 }
 
 static bool pending_bytecode_same_record(const ScriptBytecodePending *entry,
+                                         BrowserScriptBytecodeKind kind,
                                          const BrowserScriptBytecodeKey *key)
 {
-    return entry->ordinal == key->ordinal
+    return entry->kind == kind
+        && entry->ordinal == key->ordinal
         && strcmp(entry->strings, key->module_name) == 0
         && strcmp(entry->url, key->response_url) == 0
         && strcmp(entry->partition, key->partition_key) == 0;
@@ -1628,7 +1754,9 @@ static JSValue pending_bytecode_lookup(ScriptRuntime *runtime,
 {
     for (size_t i = 0; i < runtime->bytecode_pending_count; i++) {
         ScriptBytecodePending *entry = &runtime->bytecode_pending[i];
-        if (!pending_bytecode_same_record(entry, key)) continue;
+        if (!pending_bytecode_same_record(entry,
+                                          BROWSER_SCRIPT_BYTECODE_CLASSIC, key))
+            continue;
         if (entry->source_length != key->source_length
             || entry->compile_flags != key->compile_flags
             || entry->epoch != runtime->session->script_bytecode_epoch
@@ -1734,7 +1862,8 @@ static void classic_bytecode_store(ScriptRuntime *runtime,
             /* One queued store per record: the newer compile replaces it. */
             for (size_t i = 0; i < runtime->bytecode_pending_count; i++) {
                 if (pending_bytecode_same_record(
-                        &runtime->bytecode_pending[i], key)) {
+                        &runtime->bytecode_pending[i],
+                        BROWSER_SCRIPT_BYTECODE_CLASSIC, key)) {
                     pending_bytecode_remove(runtime, i, NULL);
                     break;
                 }
@@ -1749,7 +1878,8 @@ static void classic_bytecode_store(ScriptRuntime *runtime,
                 .source_length = source_length,
                 .ordinal = key->ordinal,
                 .compile_flags = key->compile_flags,
-                .epoch = runtime->session->script_bytecode_epoch
+                .epoch = runtime->session->script_bytecode_epoch,
+                .kind = BROWSER_SCRIPT_BYTECODE_CLASSIC
             };
             memcpy(slot->source_digest, key->source_digest,
                    sizeof(slot->source_digest));
@@ -1769,6 +1899,91 @@ static void classic_bytecode_store(ScriptRuntime *runtime,
                                   key->ordinal, key->response_url);
 }
 
+static bool pending_bytecode_store_oldest(ScriptRuntime *runtime,
+                                          ScriptResult *result_snapshot,
+                                          const char *stored_label);
+
+static bool pending_bytecode_enqueue_module(ScriptRuntime *runtime,
+                                            JSContext *context,
+                                            BrowserScriptBytecodeKey *key,
+                                            JSValueConst compiled,
+                                            ScriptResult *result)
+{
+    if (runtime == NULL || context == NULL || runtime->session == NULL
+        || runtime->session->budget == NULL || key == NULL) return false;
+    size_t source_length = key->source_length;
+    size_t heap_reserve = pending_bytecode_heap_reserve(source_length);
+    const size_t budget_reserve = SCRIPT_ADMISSION_PRESENTATION_RESERVE_BYTES;
+    size_t budget_left = budget_remaining(runtime->session->budget);
+    size_t minimum_bytecode = source_length / 4u + 1u;
+    while (runtime->bytecode_pending_count != 0
+           && script_runtime_heap_available(runtime) < heap_reserve) {
+        pending_bytecode_remove(runtime, 0, "drop-heap-pressure");
+        pending_bytecode_trim(runtime);
+    }
+    bool ram = browser_session_module_bytecode_may_fit(
+        runtime->session, key, minimum_bytecode,
+        runtime->module_bytecode_generation);
+    bool disk = !ram && browser_session_script_disk_may_queue(
+        runtime->session, key, minimum_bytecode);
+    if (script_runtime_heap_available(runtime) < heap_reserve
+        || budget_left < budget_reserve
+        || minimum_bytecode > budget_left - budget_reserve
+        || (!ram && !disk)) {
+        return false;
+    }
+    if (!pending_bytecode_key_digest(key)) return false;
+    if (runtime->bytecode_pending_count >= SCRIPT_BYTECODE_PENDING_LIMIT) {
+        (void) pending_bytecode_store_oldest(runtime, result, "stored");
+        if (runtime->bytecode_pending_count >= SCRIPT_BYTECODE_PENDING_LIMIT)
+            return false;
+    }
+    size_t name = strlen(key->module_name) + 1u;
+    size_t url = strlen(key->response_url) + 1u;
+    size_t partition = strlen(key->partition_key) + 1u;
+    if (runtime->bytecode_pending == NULL) {
+        runtime->bytecode_pending = budget_malloc_category(
+            runtime->budget, BUDGET_CATEGORY_JAVASCRIPT,
+            SCRIPT_BYTECODE_PENDING_LIMIT
+                * sizeof(*runtime->bytecode_pending));
+    }
+    char *strings = runtime->bytecode_pending == NULL ? NULL
+        : budget_malloc_category(runtime->budget,
+                                 BUDGET_CATEGORY_JAVASCRIPT,
+                                 name + url + partition);
+    if (strings == NULL) {
+        pending_bytecode_trim(runtime);
+        return false;
+    }
+    memcpy(strings, key->module_name, name);
+    memcpy(strings + name, key->response_url, url);
+    memcpy(strings + name + url, key->partition_key, partition);
+    for (size_t i = 0; i < runtime->bytecode_pending_count; i++) {
+        if (pending_bytecode_same_record(&runtime->bytecode_pending[i],
+                                         BROWSER_SCRIPT_BYTECODE_MODULE, key)) {
+            pending_bytecode_remove(runtime, i, NULL);
+            break;
+        }
+    }
+    ScriptBytecodePending *slot =
+        &runtime->bytecode_pending[runtime->bytecode_pending_count++];
+    *slot = (ScriptBytecodePending) {
+        .compiled = JS_DupValue(context, compiled),
+        .strings = strings,
+        .url = strings + name,
+        .partition = strings + name + url,
+        .source_length = source_length,
+        .ordinal = key->ordinal,
+        .compile_flags = key->compile_flags,
+        .epoch = runtime->session->script_bytecode_epoch,
+        .kind = BROWSER_SCRIPT_BYTECODE_MODULE
+    };
+    memcpy(slot->source_digest, key->source_digest,
+           sizeof(slot->source_digest));
+    runtime->bytecode_pending_bytes += source_length;
+    return true;
+}
+
 static void pending_bytecode_publish(const ScriptRuntime *runtime,
                                      ScriptResult *result)
 {
@@ -1784,13 +1999,17 @@ static void pending_bytecode_publish(const ScriptRuntime *runtime,
         live->external_script_bytecode_deferred_dropped;
     result->external_script_bytecode_idle_store_us =
         live->external_script_bytecode_idle_store_us;
+    result->module_bytecode_cache_stores =
+        live->module_bytecode_cache_stores;
+    result->module_bytecode_cache_stored_bytes =
+        live->module_bytecode_cache_stored_bytes;
+    result->module_bytecode_cache_disk_queued =
+        live->module_bytecode_cache_disk_queued;
+    result->module_bytecode_cache_disk_queued_bytes =
+        live->module_bytecode_cache_disk_queued_bytes;
+    result->module_bytecode_cache_admission_skips =
+        live->module_bytecode_cache_admission_skips;
 }
-
-/* Stores the oldest queued compile; `stored_label` names a successful store
-   in the census ledger. */
-static bool pending_bytecode_store_oldest(ScriptRuntime *runtime,
-                                          ScriptResult *result_snapshot,
-                                          const char *stored_label);
 
 bool script_runtime_store_pending_bytecode(ScriptRuntime *runtime,
                                            ScriptResult *result_snapshot)
@@ -1845,16 +2064,30 @@ static bool pending_bytecode_store_oldest(ScriptRuntime *runtime,
     size_t budget_left = budget_remaining(runtime->session->budget);
     const char *result = NULL;
     size_t length = 0;
+    bool is_module = entry->kind == BROWSER_SCRIPT_BYTECODE_MODULE;
+    size_t minimum_bytecode = is_module
+        ? entry->source_length / 4u + 1u : entry->source_length;
+    bool ram = false;
+    bool disk = false;
+    bool queued_disk = false;
+    if (is_module) {
+        ram = browser_session_module_bytecode_may_fit(
+            runtime->session, &key, minimum_bytecode,
+            runtime->module_bytecode_generation);
+        disk = !ram && browser_session_script_disk_may_queue(
+            runtime->session, &key, minimum_bytecode);
+    } else {
+        ram = browser_session_script_bytecode_may_fit(
+            runtime->session, BROWSER_SCRIPT_BYTECODE_CLASSIC, &key,
+            minimum_bytecode, runtime->module_bytecode_generation);
+    }
     if (script_runtime_heap_available(runtime)
             < pending_bytecode_heap_reserve(entry->source_length)) {
         result = "skip-heap-reserve";
     } else if (budget_left < budget_reserve
-               || entry->source_length > budget_left - budget_reserve) {
+               || minimum_bytecode > budget_left - budget_reserve) {
         result = "skip-budget-reserve";
-    } else if (!browser_session_script_bytecode_may_fit(
-                   runtime->session, BROWSER_SCRIPT_BYTECODE_CLASSIC, &key,
-                   entry->source_length,
-                   runtime->module_bytecode_generation)) {
+    } else if (!ram && !disk) {
         result = "skip-table-full";
     } else {
         /* Serializing allocates in the realm heap, and a collection there
@@ -1870,28 +2103,60 @@ static bool pending_bytecode_store_oldest(ScriptRuntime *runtime,
             result = "serialize-failed";
         } else {
             budget_left = budget_remaining(runtime->session->budget);
-            bool stored = length != 0 && budget_left >= budget_reserve
-                && length <= budget_left - budget_reserve
-                && browser_session_script_bytecode_put(
-                       runtime->session, BROWSER_SCRIPT_BYTECODE_CLASSIC,
-                       &key, runtime->module_bytecode_generation, bytecode,
-                       length);
+            bool room = length != 0 && budget_left >= budget_reserve
+                && length <= budget_left - budget_reserve;
+            bool stored = false;
+            if (is_module) {
+                stored = room && ram
+                    && browser_session_module_bytecode_put(
+                           runtime->session, &key,
+                           runtime->module_bytecode_generation,
+                           bytecode, length);
+                queued_disk = room && !stored
+                    && browser_session_script_disk_queue(
+                           runtime->session, &key, bytecode, length);
+            } else {
+                stored = room
+                    && browser_session_script_bytecode_put(
+                           runtime->session, BROWSER_SCRIPT_BYTECODE_CLASSIC,
+                           &key, runtime->module_bytecode_generation, bytecode,
+                           length);
+            }
             js_free(runtime->context, bytecode);
-            result = stored ? stored_label : "put-refused";
+            result = stored ? stored_label
+                : queued_disk ? "queued-disk" : "put-refused";
         }
         runtime->bytecode_pending_busy = false;
     }
     bool stored = result == stored_label;
-    if (stored) {
-        runtime->result.external_script_bytecode_cache_stores++;
-        js_rt_saturating_add_size(
-            &runtime->result.external_script_bytecode_cache_stored_bytes,
-            length);
+    if (is_module) {
+        if (stored) {
+            js_rt_saturating_add_size(
+                &runtime->result.module_bytecode_cache_stores, 1);
+            js_rt_saturating_add_size(
+                &runtime->result.module_bytecode_cache_stored_bytes, length);
+        } else if (queued_disk) {
+            js_rt_saturating_add_size(
+                &runtime->result.module_bytecode_cache_disk_queued, 1);
+            js_rt_saturating_add_size(
+                &runtime->result.module_bytecode_cache_disk_queued_bytes,
+                length);
+        } else {
+            js_rt_saturating_add_size(
+                &runtime->result.module_bytecode_cache_admission_skips, 1);
+        }
     } else {
-        runtime->result.external_script_bytecode_cache_admission_skips++;
+        if (stored) {
+            runtime->result.external_script_bytecode_cache_stores++;
+            js_rt_saturating_add_size(
+                &runtime->result.external_script_bytecode_cache_stored_bytes,
+                length);
+        } else {
+            runtime->result.external_script_bytecode_cache_admission_skips++;
+        }
+        CENSUS_TRACE_CLASSIC_BYTECODE("store", result, entry->source_length,
+                                      length, entry->ordinal, entry->url);
     }
-    CENSUS_TRACE_CLASSIC_BYTECODE("store", result, entry->source_length,
-                                  length, entry->ordinal, entry->url);
     pending_bytecode_remove(runtime, 0, NULL);
     pending_bytecode_trim(runtime);
     runtime->result.external_script_bytecode_idle_store_us +=

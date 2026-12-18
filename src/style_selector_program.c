@@ -105,6 +105,86 @@ static uint16_t style_selector_builtin_tag_id(
     const char *text, size_t length)
 {
     if (text == NULL || length == 0) return UINT16_MAX;
+    switch (length) {
+    case 1:
+        switch (text[0]) {
+        case 'a': return LXB_TAG_A;
+        case 'p': return LXB_TAG_P;
+        case 'b': return LXB_TAG_B;
+        case 'i': return LXB_TAG_I;
+        case 's': return LXB_TAG_S;
+        case 'u': return LXB_TAG_U;
+        case 'q': return LXB_TAG_Q;
+        default: break;
+        }
+        break;
+    case 2:
+        if (text[0] == 'h') {
+            if (text[1] >= '1' && text[1] <= '6')
+                return (uint16_t) (LXB_TAG_H1 + (text[1] - '1'));
+            if (text[1] == 'r') return LXB_TAG_HR;
+        } else if (memcmp(text, "li", 2) == 0) return LXB_TAG_LI;
+        else if (memcmp(text, "ul", 2) == 0) return LXB_TAG_UL;
+        else if (memcmp(text, "ol", 2) == 0) return LXB_TAG_OL;
+        else if (memcmp(text, "td", 2) == 0) return LXB_TAG_TD;
+        else if (memcmp(text, "tr", 2) == 0) return LXB_TAG_TR;
+        else if (memcmp(text, "th", 2) == 0) return LXB_TAG_TH;
+        else if (memcmp(text, "em", 2) == 0) return LXB_TAG_EM;
+        else if (memcmp(text, "br", 2) == 0) return LXB_TAG_BR;
+        else if (memcmp(text, "dl", 2) == 0) return LXB_TAG_DL;
+        else if (memcmp(text, "dt", 2) == 0) return LXB_TAG_DT;
+        else if (memcmp(text, "dd", 2) == 0) return LXB_TAG_DD;
+        break;
+    case 3:
+        if (memcmp(text, "div", 3) == 0) return LXB_TAG_DIV;
+        if (memcmp(text, "img", 3) == 0) return LXB_TAG_IMG;
+        if (memcmp(text, "svg", 3) == 0) return LXB_TAG_SVG;
+        if (memcmp(text, "nav", 3) == 0) return LXB_TAG_NAV;
+        if (memcmp(text, "pre", 3) == 0) return LXB_TAG_PRE;
+        if (memcmp(text, "sub", 3) == 0) return LXB_TAG_SUB;
+        if (memcmp(text, "sup", 3) == 0) return LXB_TAG_SUP;
+        break;
+    case 4:
+        if (memcmp(text, "span", 4) == 0) return LXB_TAG_SPAN;
+        if (memcmp(text, "body", 4) == 0) return LXB_TAG_BODY;
+        if (memcmp(text, "html", 4) == 0) return LXB_TAG_HTML;
+        if (memcmp(text, "form", 4) == 0) return LXB_TAG_FORM;
+        if (memcmp(text, "code", 4) == 0) return LXB_TAG_CODE;
+        if (memcmp(text, "path", 4) == 0) return LXB_TAG_PATH;
+        if (memcmp(text, "main", 4) == 0) return LXB_TAG_MAIN;
+        break;
+    case 5:
+        if (memcmp(text, "input", 5) == 0) return LXB_TAG_INPUT;
+        if (memcmp(text, "table", 5) == 0) return LXB_TAG_TABLE;
+        if (memcmp(text, "label", 5) == 0) return LXB_TAG_LABEL;
+        if (memcmp(text, "tbody", 5) == 0) return LXB_TAG_TBODY;
+        if (memcmp(text, "thead", 5) == 0) return LXB_TAG_THEAD;
+        if (memcmp(text, "small", 5) == 0) return LXB_TAG_SMALL;
+        if (memcmp(text, "aside", 5) == 0) return LXB_TAG_ASIDE;
+        break;
+    case 6:
+        if (memcmp(text, "button", 6) == 0) return LXB_TAG_BUTTON;
+        if (memcmp(text, "select", 6) == 0) return LXB_TAG_SELECT;
+        if (memcmp(text, "option", 6) == 0) return LXB_TAG_OPTION;
+        if (memcmp(text, "header", 6) == 0) return LXB_TAG_HEADER;
+        if (memcmp(text, "footer", 6) == 0) return LXB_TAG_FOOTER;
+        if (memcmp(text, "strong", 6) == 0) return LXB_TAG_STRONG;
+        if (memcmp(text, "figure", 6) == 0) return LXB_TAG_FIGURE;
+        if (memcmp(text, "iframe", 6) == 0) return LXB_TAG_IFRAME;
+        break;
+    case 7:
+        if (memcmp(text, "section", 7) == 0) return LXB_TAG_SECTION;
+        if (memcmp(text, "article", 7) == 0) return LXB_TAG_ARTICLE;
+        if (memcmp(text, "details", 7) == 0) return LXB_TAG_DETAILS;
+        if (memcmp(text, "summary", 7) == 0) return LXB_TAG_SUMMARY;
+        break;
+    case 8:
+        if (memcmp(text, "textarea", 8) == 0) return LXB_TAG_TEXTAREA;
+        if (memcmp(text, "fieldset", 8) == 0) return LXB_TAG_FIELDSET;
+        break;
+    default:
+        break;
+    }
     for (lxb_tag_id_t id = LXB_TAG__BEGIN;
          id < LXB_TAG__LAST_ENTRY && id <= UINT16_MAX; id++) {
         size_t name_length = 0;
@@ -465,7 +545,9 @@ static size_t style_selector_compile(const StyleRule *rule,
                                      bool complex_compounds)
 {
     if (rule == NULL || rule->selector == NULL
-        || rule->selector_length == 0) return 0;
+        || rule->selector_length == 0
+        || style_selector_has_direct_never_match_pseudo(
+               rule->selector, rule->selector_length)) return 0;
     StyleSelectorBuilder builder = {
         .selector = rule->selector,
         .instructions = instructions,
@@ -797,16 +879,16 @@ size_t stylesheet_compiled_fragment_apply(
    selectors can share instructions without sharing cascade or scope state.
    This optional construction table is bounded and released before return. */
 static size_t style_selector_intern_slot(const Stylesheet *sheet,
-    uint16_t *table, size_t index, size_t *previous)
+    uint16_t *table, size_t capacity_mask, size_t index, size_t *previous)
 {
     const StyleRule *rule = &sheet->rules[index];
     *previous = SIZE_MAX;
     if (rule->selector == NULL || rule->selector_length == 0) return 0;
     uint32_t hash = style_fnv1a(STYLE_FNV1A_SEED, rule->selector,
                                 rule->selector_length, false);
-    size_t home = hash & (STYLE_SELECTOR_INTERN_CAPACITY - 1u);
+    size_t home = hash & capacity_mask;
     for (size_t probe = 0; probe < STYLE_SELECTOR_INTERN_PROBES; probe++) {
-        size_t at = (home + probe) & (STYLE_SELECTOR_INTERN_CAPACITY - 1u);
+        size_t at = (home + probe) & capacity_mask;
         if (table[at] == 0) return at;
         size_t known = (size_t) table[at] - 1u;
         const StyleRule *candidate = &sheet->rules[known];
@@ -853,46 +935,30 @@ void stylesheet_prepare_selector_program(Stylesheet *sheet)
         stylesheet_release_fragment_seeds(sheet);
         return;
     }
+    size_t intern_capacity = STYLE_SELECTOR_INTERN_CAPACITY;
+    if (sheet->count > 10000u) intern_capacity = 32768u;
+    else if (sheet->count > 5000u) intern_capacity = 16384u;
+    if (intern_capacity > STYLE_SELECTOR_INTERN_CAPACITY
+        && budget_pressure_required(sheet->budget,
+            intern_capacity * sizeof(uint16_t), 512u * 1024u)) {
+        intern_capacity = STYLE_SELECTOR_INTERN_CAPACITY;
+    }
     uint16_t *intern = sheet->count >= 256u
         && !budget_pressure_required(sheet->budget,
-            STYLE_SELECTOR_INTERN_CAPACITY * sizeof(uint16_t), 512u * 1024u)
-        ? budget_calloc(sheet->budget, STYLE_SELECTOR_INTERN_CAPACITY,
+            intern_capacity * sizeof(uint16_t), 512u * 1024u)
+        ? budget_calloc(sheet->budget, intern_capacity,
                          sizeof(uint16_t)) : NULL;
-    size_t wanted = 0;
-    for (size_t i = 0; i < sheet->count; i++) {
-        size_t previous = SIZE_MAX;
-        size_t slot = intern == NULL ? 0
-            : style_selector_intern_slot(sheet, intern, i, &previous);
-        if (previous != SIZE_MAX) {
-            offsets[i] = 0; /* A prior identical selector owns its program. */
-            continue;
-        }
-        const StyleRule *rule = &sheet->rules[i];
-        size_t key = (size_t) rule->order * 2u
-            + (rule->important ? 1u : 0u);
-        size_t count = key < sheet->selector_fragment_offset_count
-            && sheet->selector_fragment_offsets != NULL
-            && sheet->selector_fragment_counts != NULL
-            && sheet->selector_fragment_offsets[key] != UINT16_MAX
-                ? sheet->selector_fragment_counts[key]
-                : style_selector_compile(
-                      rule, NULL, 0, complex_compounds);
-        if (count != 0 && count <= instruction_limit - wanted) {
-            offsets[i] = (uint16_t) count;
-            wanted += count;
-            if (intern != NULL) intern[slot] = (uint16_t) (i + 1u);
-        } else {
-            offsets[i] = UINT16_MAX;
-        }
+    size_t intern_mask = intern_capacity - 1u;
+    size_t capacity = sheet->count <= instruction_limit / 2u
+        ? sheet->count * 2u : instruction_limit;
+    if (capacity < 256u) capacity = 256u;
+    if (capacity > instruction_limit) capacity = instruction_limit;
+    StyleSelectorInstruction *program = NULL;
+    while (capacity >= 64u) {
+        program = budget_malloc(sheet->budget, capacity * sizeof(*program));
+        if (program != NULL) break;
+        capacity /= 2u;
     }
-    if (wanted == 0) {
-        budget_free(sheet->budget, intern);
-        budget_free(sheet->budget, offsets);
-        stylesheet_release_fragment_seeds(sheet);
-        return;
-    }
-    StyleSelectorInstruction *program = budget_malloc(
-        sheet->budget, wanted * sizeof(*program));
     if (program == NULL) {
         budget_free(sheet->budget, intern);
         budget_free(sheet->budget, offsets);
@@ -901,57 +967,105 @@ void stylesheet_prepare_selector_program(Stylesheet *sheet)
     }
     size_t at = 0;
     size_t compiled = 0;
-    if (intern != NULL)
-        memset(intern, 0, STYLE_SELECTOR_INTERN_CAPACITY * sizeof(*intern));
+    StyleSelectorInstruction scratch[128];
     for (size_t i = 0; i < sheet->count; i++) {
-        size_t count = offsets[i];
-        if (count == UINT16_MAX) continue;
         size_t previous = SIZE_MAX;
         size_t slot = intern == NULL ? 0
-            : style_selector_intern_slot(sheet, intern, i, &previous);
-        if (count == 0) {
-            offsets[i] = previous == SIZE_MAX ? UINT16_MAX : offsets[previous];
+            : style_selector_intern_slot(sheet, intern, intern_mask, i, &previous);
+        if (previous != SIZE_MAX) {
+            offsets[i] = offsets[previous];
             if (offsets[i] != UINT16_MAX) compiled++;
             continue;
         }
-        if (intern != NULL) intern[slot] = (uint16_t) (i + 1u);
-        if (count == UINT16_MAX || count > wanted - at) continue;
         const StyleRule *rule = &sheet->rules[i];
         size_t key = (size_t) rule->order * 2u
             + (rule->important ? 1u : 0u);
         size_t emitted = 0;
-        if (key < sheet->selector_fragment_offset_count
+        const StyleSelectorInstruction *src = NULL;
+        bool seeded = key < sheet->selector_fragment_offset_count
             && sheet->selector_fragment_offsets != NULL
             && sheet->selector_fragment_counts != NULL
             && sheet->selector_fragment_offsets[key] != UINT16_MAX
-            && sheet->selector_fragment_counts[key] == count
+            && sheet->selector_fragment_counts[key] != 0
             && sheet->selector_fragment_offsets[key]
                    <= sheet->selector_fragment_instruction_count
-            && count <= sheet->selector_fragment_instruction_count
-                       - sheet->selector_fragment_offsets[key]) {
-            memcpy(program + at,
-                   sheet->selector_fragment_program
-                       + sheet->selector_fragment_offsets[key],
-                   count * sizeof(*program));
-            emitted = count;
+            && sheet->selector_fragment_counts[key]
+                   <= sheet->selector_fragment_instruction_count
+                      - sheet->selector_fragment_offsets[key];
+        if (seeded) {
+            emitted = sheet->selector_fragment_counts[key];
+            src = sheet->selector_fragment_program
+                + sheet->selector_fragment_offsets[key];
         } else {
             emitted = style_selector_compile(
-                rule, program + at, wanted - at, complex_compounds);
+                rule, scratch, sizeof(scratch) / sizeof(scratch[0]),
+                complex_compounds);
+            if (emitted != 0) {
+                src = scratch;
+            } else {
+                size_t needed = style_selector_compile(
+                    rule, NULL, 0, complex_compounds);
+                if (needed > sizeof(scratch) / sizeof(scratch[0]))
+                    emitted = needed;
+            }
         }
-        if (emitted != count || at >= UINT16_MAX) {
+        if (emitted == 0 || emitted > instruction_limit - at
+            || at >= UINT16_MAX) {
             offsets[i] = UINT16_MAX;
             continue;
         }
+        if (at + emitted > capacity) {
+            size_t grown = capacity;
+            while (grown < at + emitted && grown < instruction_limit) {
+                grown = grown <= instruction_limit / 2u
+                    ? grown * 2u : instruction_limit;
+            }
+            if (grown < at + emitted) grown = at + emitted;
+            StyleSelectorInstruction *resized = budget_realloc(
+                sheet->budget, program, grown * sizeof(*program));
+            if (resized == NULL) {
+                offsets[i] = UINT16_MAX;
+                continue;
+            }
+            program = resized;
+            capacity = grown;
+        }
+        if (src != NULL) {
+            memcpy(program + at, src, emitted * sizeof(*program));
+        } else {
+            size_t written = style_selector_compile(
+                rule, program + at, capacity - at, complex_compounds);
+            if (written != emitted) {
+                offsets[i] = UINT16_MAX;
+                continue;
+            }
+        }
         offsets[i] = (uint16_t) at;
+        if (intern != NULL) intern[slot] = (uint16_t) (i + 1u);
         at += emitted;
         compiled++;
+    }
+    if (at == 0) {
+        budget_free(sheet->budget, program);
+        budget_free(sheet->budget, intern);
+        budget_free(sheet->budget, offsets);
+        stylesheet_release_fragment_seeds(sheet);
+        return;
+    }
+    if (at < capacity) {
+        StyleSelectorInstruction *shrunk = budget_realloc(
+            sheet->budget, program, at * sizeof(*program));
+        if (shrunk != NULL) {
+            program = shrunk;
+            capacity = at;
+        }
     }
     sheet->selector_program = program;
     sheet->selector_program_offsets = offsets;
     sheet->selector_program_instruction_count = at;
     sheet->selector_program_rule_count = compiled;
     sheet->selector_program_bytes = offset_bytes
-        + wanted * sizeof(*program);
+        + capacity * sizeof(*program);
     sheet->selector_program_ready = compiled != 0;
     budget_free(sheet->budget, intern);
     stylesheet_release_fragment_seeds(sheet);

@@ -1059,6 +1059,7 @@ static bool module_visit(PageFixture *fixture, ModuleMap *map,
     bool ok = true;
     for (size_t turn = 0; ok && turn < 8; turn++)
         ok = script_runtime_advance(runtime, 0, 32, result);
+    while (ok && script_runtime_store_pending_bytecode(runtime, result)) {}
     script_runtime_destroy(runtime);
     return ok;
 }

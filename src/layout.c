@@ -1896,10 +1896,7 @@ static bool layout_job_init(LayoutBuildJob *job)
     context->document_bidi_markup_present =
         job->document->bidi_markup_present;
     context->slice_started_ns = tilefinch_platform_monotonic_time_ns();
-    tilefinch_platform_trace_step("layout-bidi");
-    layout_bidi_prepare(context, job->budget);
     tilefinch_platform_trace_step("layout-root-style");
-    if (context->cancelled) return false;
     if (job->stylesheet != NULL) {
         context->style_variable_cache_owned = style_variable_cache_begin(
             (Stylesheet *) job->stylesheet, job->budget);
@@ -1974,6 +1971,8 @@ static bool layout_job_init(LayoutBuildJob *job)
             job->body_style.background, job->body_style.background_alpha,
             layout->page_background);
     }
+    tilefinch_platform_trace_step("layout-bidi");
+    layout_bidi_prepare(context, job->budget);
     return !context->cancelled;
 }
 
@@ -2620,6 +2619,15 @@ static bool layout_build_context_resumable_sync(
         return false;
     }
     job->preview_y_limit = preview_y_limit;
+    if (preview_y_limit > 0 && through_count == 0) {
+        /* Provisional streaming load preview: avoid a two-pass @container
+           probe rebuild so first paint finishes in a single flow pass. The
+           authoritative commit layout (preview_y_limit == 0) still runs full
+           @container resolution. */
+        job->probe_pass = false;
+        job->retain_container_padding = false;
+        job->container_log_eligible = false;
+    }
     /* Each target with its nearest ancestors, an equal share of slots. */
     size_t share = through_count == 0 ? 0
         : LAYOUT_PREVIEW_THROUGH_NODES / through_count;

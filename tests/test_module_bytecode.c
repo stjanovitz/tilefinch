@@ -181,6 +181,7 @@ static bool run_root(ModuleFixture *fixture, ModuleMap *map,
     for (size_t turn = 0; turn < 8; turn++) {
         if (!script_runtime_advance(runtime, 0, 32, result)) return false;
     }
+    while (script_runtime_store_pending_bytecode(runtime, result)) {}
     return true;
 }
 
@@ -304,11 +305,11 @@ static int test_import_map_resolution(void)
     return 0;
 }
 
-/* Import maps come only from the document's own parser (JR-29): one added
-   by innerHTML or insertAdjacentHTML is "already started" in browsers and
-   never registers, so markup injection that cannot run script cannot
-   redirect a later import() either; nor can a script-inserted one, or a
-   fragment script that found the element-state table full. */
+/* Fragment-parsed import maps (innerHTML or insertAdjacentHTML) are "already
+   started" in browsers and never register, so markup injection that cannot
+   run script cannot redirect a later import() either (JR-29). Programmatic
+   script-created import maps (document.createElement('script')) do register
+   when connected before module resolution, including blob: URL targets. */
 static int test_import_map_parser_inserted_only(void)
 {
     static const char map_markup[] =
@@ -317,9 +318,6 @@ static int test_import_map_parser_inserted_only(void)
         "document.body.insertAdjacentHTML('beforeend',MAP);",
         "const d=document.createElement('div');document.body.appendChild(d);"
         "d.innerHTML=MAP;",
-        "const s=document.createElement('script');s.type='importmap';"
-        "s.textContent='{\"imports\":{\"alias\":\"./a.js\"}}';"
-        "document.head.appendChild(s);",
         "for(let i=0;i<300;i++)document.createElement('script');"
         "const d=document.createElement('div');document.body.appendChild(d);"
         "d.innerHTML=MAP;",
@@ -346,6 +344,37 @@ static int test_import_map_parser_inserted_only(void)
                     result.error);
         CHECK(strcmp(result.summary, "ERR:TypeError") == 0
               && map.loads[0] == 0);
+        script_runtime_destroy(runtime);
+        module_map_free(&map);
+        CHECK(fixture_close(&fixture));
+    }
+    /* A script-created import map connected before module resolution registers
+       and resolves both HTTP and blob: module targets, including array
+       destructuring exports (`export const [a, b] = ...`). */
+    {
+        ModuleFixture fixture;
+        CHECK(script_page_fixture_open(&fixture, "<script></script>", 0));
+        ModuleMap map = {0};
+        CHECK(module_map_add(&map, "https://mod.test/a.js",
+              "https://mod.test/a.js",
+              copy_text("export const [first, second] = [7, 11];", 39)));
+        ScriptResult result;
+        ScriptRuntime *runtime = NULL;
+        CHECK(run_root(&fixture, &map,
+            "const blobUrl = URL.createObjectURL("
+            "  new Blob(['export default 24;'], {type:'text/javascript'}));"
+            "const s = document.createElement('script');"
+            "s.type = 'importmap';"
+            "s.textContent = JSON.stringify({imports:{alias:'./a.js', shim:blobUrl}});"
+            "document.head.appendChild(s);"
+            "Promise.all([import('alias'), import('shim')]).then("
+            "  ([a, b]) => { globalThis.pocSummary = 'OK:' + (a.first + a.second + b.default); },"
+            "  (e) => { globalThis.pocSummary = 'ERR:' + e.name + ':' + e.message; });",
+            &runtime, &result));
+        if (strcmp(result.summary, "OK:42") != 0 || map.loads[0] != 1)
+            fprintf(stderr, "programmatic import map: summary=%s loads=%u error=%s\n",
+                    result.summary, (unsigned) map.loads[0], result.error);
+        CHECK(strcmp(result.summary, "OK:42") == 0 && map.loads[0] == 1);
         script_runtime_destroy(runtime);
         module_map_free(&map);
         CHECK(fixture_close(&fixture));
@@ -816,6 +845,7 @@ static int test_no_store_modules_are_not_kept(void)
             TILEFINCH_CREDENTIALS_SAME_ORIGIN, true, &result);
         for (size_t turn = 0; turn < 8; turn++)
             CHECK(script_runtime_advance(runtime, 0, 32, &result));
+        while (script_runtime_store_pending_bytecode(runtime, &result)) {}
         if (strcmp(result.summary, "ROOT:2:function") != 0
             || result.module_bytecode_cache_no_store_skips != 1)
             fprintf(stderr, "no-store root visit %d: %s error=%s hits=%zu "

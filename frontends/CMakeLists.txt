@@ -177,7 +177,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}" "-DDATADIR=${CMAKE_INSTALL_DATADIR}"
             -P "${PROJECT_SOURCE_DIR}/embed/test-install.cmake")
         set_tests_properties(tilefinch-sdl-desktop-sdk-tests PROPERTIES
-            LABELS "tilefinch;embedder;desktop" TIMEOUT 45)
+            LABELS "tilefinch;embedder;desktop" COST 60 PROCESSORS 2 TIMEOUT 45)
     endif()
     add_dependencies(tilefinch-test-binaries tilefinch-desktop)
 endif()

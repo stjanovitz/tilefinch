@@ -670,7 +670,7 @@ size_t script_runtime_reclaim_for_admission(ScriptRuntime *runtime,
     if (runtime == NULL || runtime->budget == NULL || needed == 0) return 0;
     size_t before = budget_remaining(runtime->budget);
     size_t wanted = before > SIZE_MAX - needed ? SIZE_MAX : before + needed;
-    (void) budget_make_room(runtime->budget, wanted);
+    (void) budget_make_room_between_builds(runtime->budget, wanted);
     size_t free_bytes = budget_remaining(runtime->budget);
     /* Image responses nobody has adopted yet: a later look fetches again. */
     if (free_bytes < wanted) {
@@ -688,7 +688,8 @@ size_t script_runtime_reclaim_for_admission(ScriptRuntime *runtime,
         free_bytes = budget_remaining(runtime->budget);
     }
     if (include_store && free_bytes < wanted
-        && runtime->source_store != NULL) {
+        && (runtime->source_store != NULL
+            || runtime->lazy_webpack_bundles != NULL)) {
         (void) js_rt_source_store_relieve(runtime, wanted - free_bytes);
         free_bytes = budget_remaining(runtime->budget);
     }
@@ -728,21 +729,22 @@ size_t js_rt_heap_growth_hook(void *opaque, size_t live, size_t growth,
     if (step > runtime->heap_growth_ceiling - limit)
         step = runtime->heap_growth_ceiling - limit;
     reason = 1;
-    /* Optional caches (module bytecode, responses) give way to the live
-       page before growth is refused. */
-    if (runtime->heap_growth_reserve <= SIZE_MAX - step)
-        (void) budget_make_room(runtime->budget,
-                                runtime->heap_growth_reserve + step);
-    size_t free_bytes = budget_remaining(runtime->budget);
     /* Headroom already granted under the current limit can still be drawn
        from the Budget after the raise, so it is not spare: counting it let
        the realm end up to one unused step below the page reserve. */
     size_t granted = live < limit ? limit - live : 0;
-    /* Then the cached bodies of classic scripts, as much as this step
-       needs: the page compiled them, and a revisit can fetch them again. */
     size_t wanted = runtime->heap_growth_reserve > SIZE_MAX - granted
             || runtime->heap_growth_reserve + granted > SIZE_MAX - step
         ? SIZE_MAX : runtime->heap_growth_reserve + granted + step;
+    /* Optional caches (module bytecode, decoded images, responses, layout
+       reuse, optional render tiles, rebuildable rasters) give way to the live
+       page before growth is refused. Heap growth only runs from QuickJS
+       malloc/realloc, never inside a layout build or foreground frame paint. */
+    if (wanted < SIZE_MAX)
+        (void) budget_make_room_between_builds(runtime->budget, wanted);
+    size_t free_bytes = budget_remaining(runtime->budget);
+    /* Then the cached bodies of classic/module scripts, as much as this step
+       needs: the page compiled them, and a revisit can fetch them again. */
     if (free_bytes < wanted) {
         script_runtime_release_script_bodies(runtime, wanted - free_bytes);
         free_bytes = budget_remaining(runtime->budget);
@@ -778,7 +780,8 @@ size_t js_rt_heap_growth_hook(void *opaque, size_t live, size_t growth,
        outside the heap"): unlike a body, dropped text is not fetched
        again. Compression allocates only Budget memory (smaller than what
        it frees), as the memory rescue below does. */
-    if (runtime->source_store != NULL
+    if ((runtime->source_store != NULL
+         || runtime->lazy_webpack_bundles != NULL)
         && runtime->heap_growth_reserve <= SIZE_MAX - granted
         && runtime->heap_growth_reserve + granted <= SIZE_MAX - needed
         && free_bytes < runtime->heap_growth_reserve + granted + needed) {
@@ -800,6 +803,23 @@ size_t js_rt_heap_growth_hook(void *opaque, size_t live, size_t growth,
     size_t raised = script_runtime_current_limit(runtime);
     if (raised > runtime->heap_growth_peak_limit)
         runtime->heap_growth_peak_limit = raised;
+    /* When less than one more growth step of page Budget remains, arm the
+       automatic GC threshold slightly below the new limit so a safe object
+       allocation collects uncollected garbage before a raw js_malloc slams
+       into the Budget ceiling. Never lower below live + 64 KiB so we do not
+       collect on every single allocation. */
+    if (spare - step < SCRIPT_HEAP_GROWTH_STEP && runtime->runtime != NULL
+        && !runtime->bridge.deterministic_clock) {
+        size_t margin = 256u * 1024u;
+        size_t target = raised > margin ? raised - margin : raised;
+        size_t floor_t = live > SIZE_MAX - (64u * 1024u)
+            ? SIZE_MAX : live + (64u * 1024u);
+        if (target < floor_t) target = floor_t < raised ? floor_t : raised;
+        size_t current_gc = JS_GetGCThreshold(runtime->runtime);
+        if (current_gc > target) {
+            JS_SetGCThreshold(runtime->runtime, target);
+        }
+    }
     return raised;
 refuse:
     runtime->heap_growth_refusals++;
@@ -992,15 +1012,25 @@ static size_t js_rt_gc_pacing(void *opaque, size_t live, size_t limit,
     if (runtime == NULL || js_rt_gc_growth_pct() == 0
         || js_rt_gc_pacing_disabled())
         return proposed;
+    size_t available = script_runtime_heap_available(runtime);
+    size_t real_ceiling = live > SIZE_MAX - available
+        ? SIZE_MAX : live + available;
+    /* Keep a 256 KiB safety margin below the real Budget-backed ceiling when
+       possible, so raw js_malloc (which does not trigger GC) does not hit the
+       wall while megabytes of cyclic garbage sit uncollected. */
+    size_t safe_ceiling = real_ceiling > SCRIPT_GC_AMORTIZED_MINIMUM
+        ? real_ceiling - SCRIPT_GC_AMORTIZED_MINIMUM : real_ceiling;
     /* Script text moved to the function-source store (evaluation.inc,
        "Function source outside the heap") was part of `live` when it sat
        in the heap. Without it QuickJS re-arms (at half of live) sooner and
        collects the same object graph more often for the same allocation;
-       space collections as if the text were still live, up to the limit. */
+       space collections as if the text were still live, up to the safe
+       ceiling. */
+    size_t text_cap = limit < safe_ceiling ? limit : safe_ceiling;
     size_t text = (script_source_store_text_bytes(runtime->source_store)
                    + runtime->lazy_webpack_external_text_bytes) / 2u;
-    if (text != 0 && proposed > live && proposed < limit) {
-        proposed = text > limit - proposed ? limit : proposed + text;
+    if (text != 0 && proposed > live && proposed < text_cap) {
+        proposed = text > text_cap - proposed ? text_cap : proposed + text;
     }
     /* QuickJS's own re-arm (half the live heap, or half the remaining
        headroom near the limit) stands while it leaves an amortized step,
@@ -1008,12 +1038,13 @@ static size_t js_rt_gc_pacing(void *opaque, size_t live, size_t limit,
     if ((proposed > live && proposed - live >= js_rt_gc_amortized_step(live))
         || (live < limit && live <= limit - live)) {
         runtime->gc_task_starved = 0;
+        if (safe_ceiling > live && proposed > safe_ceiling)
+            return safe_ceiling;
         return proposed;
     }
     runtime->gc_pacing_starved++;
     /* Growable: the limit can still take a whole growth step, and has not
        refused one this advance. */
-    size_t available = script_runtime_heap_available(runtime);
     size_t remaining = script_runtime_heap_remaining(runtime);
     bool growable = runtime->heap_growth_enabled
         && available > remaining
@@ -1027,6 +1058,8 @@ static size_t js_rt_gc_pacing(void *opaque, size_t live, size_t limit,
        limit. Keep QuickJS's spacing. */
     if (freed >= ineffective) {
         runtime->gc_task_starved = 0;
+        if (safe_ceiling > live && proposed > safe_ceiling)
+            return safe_ceiling;
         return proposed;
     }
     runtime->gc_task_starved++;
@@ -1038,17 +1071,27 @@ static size_t js_rt_gc_pacing(void *opaque, size_t live, size_t limit,
        The small-heap and near-refusal paths are unchanged. */
     if (growable) {
         size_t step = js_rt_gc_amortized_step(live);
-        if (step > 4u * SCRIPT_HEAP_GROWTH_STEP && step <= available / 2u) {
+        size_t target;
+        if ((step > 4u * SCRIPT_HEAP_GROWTH_STEP && step <= available / 2u)
+            || (runtime->gc_task_starved >= 2u
+                && step >= SCRIPT_HEAP_GROWTH_STEP
+                && step <= available / 2u)) {
             /* A sustained burst of live allocations can otherwise scan the
                growing graph many times inside one author callback. Back off
-               only after repeated misses, and keep a second interval free. */
-            if (runtime->gc_task_starved >= 2 && step <= available / 4u)
+               after repeated misses, keeping a second interval free. */
+            if (runtime->gc_task_starved >= 2u && step <= available / 4u)
                 step *= 2u;
-            if (step > SIZE_MAX - live) return SIZE_MAX;
-            return live + step;
+            target = step > SIZE_MAX - live ? SIZE_MAX : live + step;
+            size_t min_target = limit > SIZE_MAX - SCRIPT_HEAP_GROWTH_STEP
+                ? SIZE_MAX : limit + SCRIPT_HEAP_GROWTH_STEP;
+            if (target < min_target) target = min_target;
+        } else {
+            target = limit > SIZE_MAX - SCRIPT_HEAP_GROWTH_STEP
+                ? SIZE_MAX : limit + SCRIPT_HEAP_GROWTH_STEP;
         }
-        return limit > SIZE_MAX - SCRIPT_HEAP_GROWTH_STEP
-            ? SIZE_MAX : limit + SCRIPT_HEAP_GROWTH_STEP;
+        if (safe_ceiling > live && target > safe_ceiling)
+            target = safe_ceiling;
+        return target;
     }
     /* JS_SetGCThreshold semantics: a threshold at the limit collects only
        when an object allocation would otherwise not fit. */

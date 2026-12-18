@@ -447,39 +447,54 @@ void layout_bidi_prepare(LayoutContext *context, Budget *budget)
             return;
         }
         if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
-            size_t length = 0;
-            const char *text = layout_text_data(node, &length);
-            if (text != NULL && bidi_text_has_rtl(text, length)) {
-                for (lxb_dom_node_t *up = node->parent; up != NULL;
-                     up = up->parent) {
-                    if (bidi_ancestor_listed(ancestors, count, up)) break;
-                    if (count == LAYOUT_BIDI_RTL_ANCESTOR_LIMIT) {
-                        budget_free(budget, ancestors);
-                        return;
+            if (context->document_bidi_text_present) {
+                size_t length = 0;
+                const char *text = layout_text_data(node, &length);
+                if (text != NULL && bidi_text_has_rtl(text, length)) {
+                    for (lxb_dom_node_t *up = node->parent; up != NULL;
+                         up = up->parent) {
+                        if (bidi_ancestor_listed(ancestors, count, up)) break;
+                        if (count == LAYOUT_BIDI_RTL_ANCESTOR_LIMIT) {
+                            budget_free(budget, ancestors);
+                            return;
+                        }
+                        ancestors[count++] = up;
                     }
-                    ancestors[count++] = up;
                 }
             }
         } else if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
                    && !change_possible) {
             if (prove && style_element_carries_any_key_unsorted(
                     node, required, candidate_count)) prove = false;
-            size_t length = 0;
-            const char *inline_style = document_attribute(
-                node, "style", &length);
-            if (style_declarations_may_change_direction(
-                    inline_style, length)) {
-                change_possible = true;
+            lxb_dom_element_t *element = lxb_dom_interface_element(node);
+            if (element->first_attr != NULL) {
+                for (lxb_dom_attr_t *attr = element->first_attr;
+                     attr != NULL && !change_possible; attr = attr->next) {
+                    if (attr->node.local_name == LXB_DOM_ATTR_STYLE) {
+                        size_t val_len = 0;
+                        const lxb_char_t *val =
+                            lxb_dom_attr_value(attr, &val_len);
+                        if (val != NULL && val_len != 0
+                            && style_declarations_may_change_direction(
+                                   (const char *) val, val_len)) {
+                            change_possible = true;
+                        }
+                    } else if (attr->node.local_name == LXB_DOM_ATTR_DIR) {
+                        size_t val_len = 0;
+                        const lxb_char_t *val =
+                            lxb_dom_attr_value(attr, &val_len);
+                        if (val != NULL && val_len == 3u
+                            && strncasecmp((const char *) val, "rtl", 3u)
+                                   == 0) {
+                            change_possible = true;
+                        }
+                    }
+                }
             }
-            size_t dir_length = 0;
-            const char *dir = document_attribute(node, "dir", &dir_length);
-            if (dir != NULL && dir_length == 3u
-                && strncasecmp(dir, "rtl", 3u) == 0)
+            if (!change_possible && candidate_count != 0
+                && stylesheet_rule_indices_match_node(
+                       sheet, candidates, candidate_count, node)) {
                 change_possible = true;
-            for (size_t i = 0; !change_possible && i < candidate_count; i++) {
-                if (stylesheet_rule_index_matches(
-                        sheet, candidates[i], node))
-                    change_possible = true;
             }
         }
         /* Script, style and template text never renders: front pages

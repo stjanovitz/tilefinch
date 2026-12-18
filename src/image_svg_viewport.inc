@@ -46,6 +46,7 @@ typedef struct {
 } SvgViewportState;
 
 typedef struct SvgShadowScan SvgShadowScan;
+typedef struct SvgTextList SvgTextList;
 
 typedef struct {
     NSVGparser *parser;
@@ -64,6 +65,7 @@ typedef struct {
     NSVGparser *clip_parser;
     SvgClipDefinition *definitions;
     SvgShadowScan *shadows;
+    SvgTextList *texts;
     SvgClipBinding *bindings;
     size_t binding_count, binding_capacity, binding_cursor;
     float root_transform[6];
@@ -312,6 +314,7 @@ static bool svg_clip_local_id(const char *value, char id[64])
 }
 
 #include "image_svg_shadows.inc"
+#include "image_svg_text.inc"
 
 static void svg_viewport_start(void *opaque, const char *name,
                                 const char **attributes)
@@ -382,6 +385,7 @@ static void svg_viewport_start(void *opaque, const char *name,
         return;
     }
     svg_shadow_scan(context, name, attributes);
+    if (svg_text_start(context, name, attributes)) return;
     NSVGparser *p = context->parser;
     NSVGshape *tail = p->shapesTail;
     float parent_transform[6];
@@ -483,14 +487,18 @@ static void svg_viewport_end(void *opaque, const char *name)
             nsvg__deleteParser(parser);
             context->clip_parser = NULL;
         } else nsvg__endElement(context->clip_parser, name);
-    } else svg_viewport_end_native(context, name);
+    } else if (!svg_text_end(context, name)) {
+        svg_viewport_end_native(context, name);
+    }
     context->element_depth--;
 }
 
 static void svg_viewport_content(void *opaque, const char *text)
 {
     SvgViewportParser *context = opaque;
-    if (!context->failed && context->discard_depth == 0) nsvg__content(context->clip_parser != NULL
+    if (context->failed || context->discard_depth != 0) return;
+    if (context->clip_parser == NULL) svg_text_content(context, text);
+    nsvg__content(context->clip_parser != NULL
         ? context->clip_parser : context->parser, text);
 }
 
@@ -802,6 +810,9 @@ static void svg_raster_shape(void *opaque, int width, int height, float scale)
 {
     SvgViewportParser *context = svg_clips;
     if (context == NULL) return;
+    if (!context->mask_capture) {
+        svg_text_paint_before_shape(context, (const NSVGshape *) opaque);
+    }
     context->mask_active = false;
     if (context->binding_cursor == context->binding_count
         || context->bindings[context->binding_cursor].shape != opaque) return;

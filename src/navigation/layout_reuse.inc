@@ -561,9 +561,12 @@ static void navigation_evict_layout_reuse_under_pressure(
        repeat the expensive selector walk. Ordinary invalidation still owns
        all DOM/stylesheet changes. */
     (void) layout_reuse_cache_reclaim_styles(session->page.layout_reuse);
+    /* Destroy the cache shell only below the reserve floor (512 KiB), strictly
+       below navigation_ensure_layout_reuse()'s 608 KiB recreation threshold so
+       a busy page does not oscillate between destroying and recreating a cold
+       cache on every relayout. */
     if (!budget_pressure_required(
-            session->budget, LAYOUT_REUSE_STYLE_WORKING_BYTES,
-            LAYOUT_REUSE_STYLE_RESERVE_BYTES)) return;
+            session->budget, 0u, LAYOUT_REUSE_STYLE_RESERVE_BYTES)) return;
     layout_reuse_cache_destroy(session->page.layout_reuse);
     session->page.layout_reuse = NULL;
     session->performance.layout_reuse_pressure_evictions++;

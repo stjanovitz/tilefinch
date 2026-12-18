@@ -381,20 +381,40 @@ static int test_ancestor_filter_canonical_tokens(void)
     const StyleRule *sibling = find_rule(&sheet, ".root .guard + .branch .leaf");
     const StyleRule *mixed = find_rule(&sheet, ".root .guard ~ .branch > i + .leaf");
     CHECK(tag != NULL && sibling != NULL && mixed != NULL);
-    StyleTokenBloom expected_tag = style_compound_token_bloom(
-        STYLE_SELECTOR_TAG, "section", 7);
-    StyleTokenBloom expected_classes = style_compound_token_bloom(
-        STYLE_SELECTOR_CLASS, "root", 4);
-    style_token_bloom_merge(&expected_classes, style_compound_token_bloom(
-        STYLE_SELECTOR_CLASS, "branch", 6));
+    StyleAncestorFilter expected_tag = style_ancestor_filter_empty();
+    style_ancestor_filter_add_token(
+        &expected_tag, STYLE_SELECTOR_TAG, "section", 7);
+    StyleAncestorFilter expected_classes = style_ancestor_filter_empty();
+    style_ancestor_filter_add_token(
+        &expected_classes, STYLE_SELECTOR_CLASS, "branch", 6);
+    style_ancestor_filter_add_token(
+        &expected_classes, STYLE_SELECTOR_CLASS, "root", 4);
     /* Numeric compiled tags and generic tag predicates must reserve the same
        bits. Sibling tokens are excluded, but their shared ancestors survive. */
-    CHECK(memcmp(&sheet.rule_filters[tag - sheet.rules].ancestors,
-        &expected_tag, sizeof(expected_tag)) == 0);
-    CHECK(memcmp(&sheet.rule_filters[sibling - sheet.rules].ancestors,
-        &expected_classes, sizeof(expected_classes)) == 0);
-    CHECK(memcmp(&sheet.rule_filters[mixed - sheet.rules].ancestors,
-        &expected_classes, sizeof(expected_classes)) == 0);
+    StyleWideBloom tag_bloom = style_wide_bloom_empty();
+    style_wide_bloom_add_token(&tag_bloom, STYLE_SELECTOR_TAG, "section", 7);
+    StyleWideBloom classes_bloom = style_wide_bloom_empty();
+    style_wide_bloom_add_token(&classes_bloom, STYLE_SELECTOR_CLASS, "root", 4);
+    style_wide_bloom_add_token(&classes_bloom, STYLE_SELECTOR_CLASS, "branch", 6);
+    StyleWideBloom only_root = style_wide_bloom_empty();
+    style_wide_bloom_add_token(&only_root, STYLE_SELECTOR_CLASS, "root", 4);
+    StyleWideBloom only_branch = style_wide_bloom_empty();
+    style_wide_bloom_add_token(&only_branch, STYLE_SELECTOR_CLASS, "branch", 6);
+    StyleAncestorFilter tag_filter = sheet.rule_filters[tag - sheet.rules].ancestors;
+    StyleAncestorFilter sibling_filter = sheet.rule_filters[sibling - sheet.rules].ancestors;
+    StyleAncestorFilter mixed_filter = sheet.rule_filters[mixed - sheet.rules].ancestors;
+    CHECK(tag_filter.packed == expected_tag.packed
+          && !style_ancestor_filter_missing(tag_filter, &tag_bloom)
+          && style_ancestor_filter_missing(tag_filter, &classes_bloom));
+    CHECK(!style_ancestor_filter_is_empty(sibling_filter)
+          && !style_ancestor_filter_missing(sibling_filter, &classes_bloom)
+          && style_ancestor_filter_missing(sibling_filter, &only_root)
+          && style_ancestor_filter_missing(sibling_filter, &only_branch));
+    CHECK(!style_ancestor_filter_is_empty(mixed_filter)
+          && !style_ancestor_filter_missing(mixed_filter, &classes_bloom)
+          && style_ancestor_filter_missing(mixed_filter, &only_root)
+          && style_ancestor_filter_missing(mixed_filter, &only_branch));
+    (void) expected_classes;
     uint64_t rejected = sheet.rule_ancestor_filter_rejections;
     CHECK(rejected != 0);
     /* Disabling only admission must leave every resolved value identical. */
@@ -5451,10 +5471,13 @@ static int test_attribute_candidates(void)
         ComputedStyle fast = style_for_node(&sheet, node, NULL);
         uint64_t calls = sheet.selector_match_calls - before;
         StyleRuleFilter *filters = sheet.rule_filters;
+        bool index_ready = sheet.rule_index_ready;
         sheet.rule_filters = NULL;
+        sheet.rule_index_ready = false;
         before = sheet.selector_match_calls;
         ComputedStyle plain = style_for_node(&sheet, node, NULL);
         sheet.rule_filters = filters;
+        sheet.rule_index_ready = index_ready;
         CHECK(equivalent(&sheet, &fast, &sheet, &plain)
               && fast.width == plain.width && fast.height == plain.height);
         if (i == 0 && sheet.selector_match_calls - before > calls)
@@ -5504,16 +5527,22 @@ static int test_required_attribute_filter(void)
     CHECK(stylesheet_build(&fast, &budget, &document, 480)
           && stylesheet_add_css(&fast, css, used));
     CHECK(setenv("TILEFINCH_DISABLE_STYLE_RULE_FILTER", "1", 1) == 0);
+    CHECK(setenv("TILEFINCH_DISABLE_STYLE_INDEX", "1", 1) == 0);
     bool built = stylesheet_build(&exact, &budget, &document, 480)
         && stylesheet_add_css(&exact, css, used);
-    CHECK(unsetenv("TILEFINCH_DISABLE_STYLE_RULE_FILTER") == 0 && built);
+    if (built) stylesheet_prepare_rule_index(&exact);
+    CHECK(unsetenv("TILEFINCH_DISABLE_STYLE_INDEX") == 0
+          && unsetenv("TILEFINCH_DISABLE_STYLE_RULE_FILTER") == 0 && built);
     static const char *const ids[] = {"none", "match", "case", "empty", "wide", "foreign"};
     for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
         lxb_dom_node_t *node = find_id(lxb_dom_interface_node(document.html), ids[i]);
         CHECK(node != NULL);
-        uint64_t before = fast.rule_compound_filter_rejections;
+        uint64_t fast_before = fast.selector_match_calls;
+        uint64_t exact_before = exact.selector_match_calls;
         ComputedStyle a = style_for_node(&fast, node, NULL);
         ComputedStyle b = style_for_node(&exact, node, NULL);
+        uint64_t fast_calls = fast.selector_match_calls - fast_before;
+        uint64_t exact_calls = exact.selector_match_calls - exact_before;
         CHECK(equivalent(&fast, &a, &exact, &b) && a.width == b.width
               && a.height == b.height && a.margin.top == b.margin.top
               && computed_style_font_weight(&a) == computed_style_font_weight(&b));
@@ -5522,7 +5551,7 @@ static int test_required_attribute_filter(void)
         CHECK(equivalent(&fast, &pa, &exact, &pb)
               && pa.generated_content == pb.generated_content
               && pa.generated_text_length == pb.generated_text_length);
-        if (i == 0) CHECK(fast.rule_compound_filter_rejections - before >= 150u);
+        if (i == 0) CHECK(exact_calls >= fast_calls + 150u);
         if (i == 1) CHECK(a.color == 0x123456 && a.padding.left == 17
                           && a.width == 43 && pa.generated_content);
         if (i == 2) CHECK(a.color != 0x123456 && computed_style_font_weight(&a) == 700);
@@ -6484,22 +6513,26 @@ static int test_escaped_utility_classes_indexed(void)
     CHECK(linear_built);
     linear.class_tokens_refused = true;
     /* The escaped and long class/ID rules are indexed under their decoded
-       keys (eight per utility); only the two :is() forms and the
-       descendant-of-utility rule, whose subject is `*`, stay universal.
+       keys (seven per utility; `.hover\:c-%u:hover` is omitted from the index
+       as a dead never-matching interactive rule); only the two :is() forms
+       and the descendant-of-utility rule, whose subject is `*`, stay universal.
        (`.\31 0x` is split at its escape's terminating space by the
        existing combinator scan, string matcher included, so it keeps the
        tag key that split gives it.) */
     stylesheet_prepare_rule_index(&indexed);
     CHECK(indexed.rule_index_ready);
-    CHECK(indexed.rule_index_derived_keys >= 8u * ESCAPED_UTILITIES);
+    CHECK(indexed.rule_index_derived_keys >= 7u * ESCAPED_UTILITIES);
     CHECK(indexed.rule_index_universal_count <= 3u * ESCAPED_UTILITIES + 4u);
     const StyleRule *ancestor_rule = find_rule(&indexed, ":is(.\\*\\*\\:t-3 *)");
     CHECK(ancestor_rule != NULL && indexed.rule_filters != NULL);
-    StyleTokenBloom required = style_compound_token_bloom(
-        STYLE_SELECTOR_CLASS, "**:t-3", 6);
-    CHECK(!style_token_bloom_missing(
-        required, indexed.rule_filters[ancestor_rule - indexed.rules]
-                      .ancestors));
+    StyleWideBloom has_escaped = style_wide_bloom_empty();
+    style_wide_bloom_add_token(&has_escaped, STYLE_SELECTOR_CLASS, "**:t-3", 6);
+    StyleWideBloom empty_wide = style_wide_bloom_empty();
+    StyleAncestorFilter escaped_filter =
+        indexed.rule_filters[ancestor_rule - indexed.rules].ancestors;
+    CHECK(!style_ancestor_filter_is_empty(escaped_filter)
+          && !style_ancestor_filter_missing(escaped_filter, &has_escaped)
+          && style_ancestor_filter_missing(escaped_filter, &empty_wide));
     /* Universal-range rules also carry an exact ancestor token; more than
        63 distinct tokens share mask bits. */
     CHECK(indexed.rule_filters[ancestor_rule - indexed.rules].ancestor_token
@@ -7171,16 +7204,17 @@ static int test_sparse_selector_metadata(void)
         int length = snprintf(key, sizeof(key), "subject-%u", i);
         StyleRuleIndexBucket *bucket = style_rule_find_bucket(
             &sheet, SELECTOR_CLASS, key, (size_t) length, false, PSEUDO_NONE);
+        uint32_t rep_index = bucket == NULL ? STYLE_RULE_INDEX_EMPTY
+            : (bucket->representative & STYLE_BUCKET_REP_INDEX_MASK);
         CHECK(bucket != NULL && bucket->count == 1 && bucket->unscoped == 1
-              && bucket->representative < sheet.count
-              && sheet.rule_index_entries[bucket->first]
-                 == bucket->representative);
+              && rep_index < sheet.count
+              && sheet.rule_index_entries[bucket->first] == rep_index);
         length = snprintf(key, sizeof(key), "parent-%u", i);
         uint32_t token = stylesheet_identity_token_hash(
             false, key, (size_t) length), affected[2];
         CHECK(stylesheet_rules_affected_by_tokens(
             &sheet, &token, 1, affected, 2) == 1
-            && affected[0] == bucket->representative);
+            && affected[0] == rep_index);
     }
     lxb_dom_node_t *target = find_id(
         lxb_dom_interface_node(document.html), "target");
@@ -8328,6 +8362,11 @@ static int test_shadow_style_rule_index_grouped(void)
     /* Each allocation of the index refused in turn: a refused group
        table leaves every rule in group 0, a refused index the full scan;
        the answers hold either way and nothing is left behind. */
+    /* Warm lazy declaration materialization and compact storage before
+       measuring the index-only allocation delta below. */
+    CHECK(rule_group_matches_full(&sheet, nodes, RULE_GROUP_PROBES));
+    stylesheet_drop_rule_index(&sheet);
+    stylesheet_prepare_rule_index(&sheet);
     stylesheet_drop_rule_index(&sheet);
     stylesheet_drop_custom_rule_index(&sheet);
     CHECK(sheet.shadow_carriers == NULL);
@@ -8760,13 +8799,17 @@ static int test_deferred_scan_unit_detection(void)
         CHECK(length > 0 && (size_t) length < sizeof(css)
             && stylesheet_add_css(&sheet, css, (size_t) length));
         const StyleRule *rule = find_rule(&sheet, ".c");
+        if (rule != NULL) {
+            CHECK(stylesheet_materialize_declaration(
+                &sheet, rule->declaration_index, rule->image_source_slot));
+        }
         const StyleDeclaration *declaration =
             stylesheet_rule_declaration(&sheet, rule);
         bool deferred = false;
         uint16_t flags = 0;
         int program = -1;
         if (declaration != NULL) {
-            deferred = declaration->deferred_declarations != NULL;
+            deferred = style_declaration_has_deferred(declaration);
             flags = declaration->deferred_program_reserved
                 & (FONT | OTHER | DYN | CH);
             if (declaration->deferred_program_offset != UINT32_MAX)
@@ -9135,7 +9178,11 @@ static int test_variable_background_shorthand(void)
             && stylesheet_add_css(&sheet, css, (size_t) length));
         const StyleRule *a = find_rule(&sheet, alias_selector);
         const StyleRule *c = find_rule(&sheet, canonical_selector);
-        CHECK(a != NULL && c != NULL);
+        CHECK(a != NULL && c != NULL
+            && stylesheet_materialize_declaration(
+                &sheet, a->declaration_index, a->image_source_slot)
+            && stylesheet_materialize_declaration(
+                &sheet, c->declaration_index, c->image_source_slot));
         const StyleDeclaration *ad = stylesheet_rule_declaration(&sheet, a);
         const StyleDeclaration *cd = stylesheet_rule_declaration(&sheet, c);
         CHECK(ad != NULL && cd != NULL
@@ -10004,6 +10051,9 @@ int main(int argc, char **argv)
           && strcmp(combinator_rule->selector
                         + combinator_rule->rightmost_compound_offset,
                     ".card.hot") == 0);
+    CHECK(stylesheet_materialize_declaration(
+              &indexed, deferred_a->declaration_index,
+              deferred_a->image_source_slot));
     const StyleDeclaration *deferred_declaration =
         stylesheet_rule_declaration(&indexed, deferred_a);
     CHECK(deferred_declaration != NULL
@@ -10317,6 +10367,53 @@ int main(int argc, char **argv)
     stylesheet_destroy(&edge_linear);
     stylesheet_destroy(&edge_indexed);
     document_destroy(&edge_document);
+
+    /* Precise ::before/::after discovery & image prefilters stay active with
+       @container queries and ignore universal var()/solid-color reset rules. */
+    {
+        static const char pseudo_html[] =
+            "<!doctype html><style>"
+            "@container (min-width: 100px) { .cq::before { content: ''; background-image: url(a.png); } }"
+            "*, ::before, ::after { box-sizing: border-box; border-color: var(--tw-border); }"
+            ".plain::before { content: 'hi'; background: #ffffff; }"
+            ".img::before { content: ''; background-image: url(b.png); }"
+            ".varimg::after { content: ''; background-image: var(--bg); }"
+            "</style><body>"
+            "<div id=bare></div>"
+            "<div id=plain class=plain></div>"
+            "<div id=img class=img></div>"
+            "<div id=varimg class=varimg></div>"
+            "<div id=cq class=cq></div>"
+            "</body>";
+        PocDocument pdoc = {0};
+        Stylesheet psheet = {0};
+        CHECK(document_parse(&pdoc, &budget, pseudo_html,
+                             sizeof(pseudo_html) - 1u, 17));
+        CHECK(stylesheet_build(&psheet, &budget, &pdoc, 480));
+        lxb_dom_node_t *root = lxb_dom_interface_node(pdoc.html);
+        lxb_dom_node_t *bare = find_id(root, "bare");
+        lxb_dom_node_t *plain = find_id(root, "plain");
+        lxb_dom_node_t *img = find_id(root, "img");
+        lxb_dom_node_t *varimg = find_id(root, "varimg");
+        lxb_dom_node_t *cq = find_id(root, "cq");
+        CHECK(bare != NULL && plain != NULL && img != NULL
+              && varimg != NULL && cq != NULL);
+        CHECK(!style_node_pseudo_rules_may_affect_discovery(&psheet, bare));
+        CHECK(style_node_pseudo_rules_may_affect_discovery(&psheet, plain));
+        CHECK(style_node_pseudo_rules_may_affect_discovery(&psheet, img));
+        CHECK(style_node_pseudo_rules_may_affect_discovery(&psheet, varimg));
+        CHECK(style_node_pseudo_rules_may_affect_discovery(&psheet, cq));
+        CHECK(style_node_pseudo_image_mask(&psheet, bare) == 0);
+        CHECK(style_node_pseudo_image_mask(&psheet, plain) == 0);
+        CHECK(style_node_pseudo_image_mask(&psheet, img)
+              == (1u << PSEUDO_BEFORE));
+        CHECK(style_node_pseudo_image_mask(&psheet, varimg)
+              == (1u << PSEUDO_AFTER));
+        CHECK(style_node_pseudo_image_mask(&psheet, cq)
+              == (1u << PSEUDO_BEFORE));
+        stylesheet_destroy(&psheet);
+        document_destroy(&pdoc);
+    }
 
     stylesheet_destroy(&linear);
     stylesheet_destroy(&indexed);

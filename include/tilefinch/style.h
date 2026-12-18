@@ -1806,7 +1806,8 @@ static inline int computed_style_root_font_size_fixed(
 typedef enum {
     SELECTOR_TAG,
     SELECTOR_CLASS,
-    SELECTOR_ID
+    SELECTOR_ID,
+    SELECTOR_ATTRIBUTE
 } SelectorType;
 
 /* One interned declaration block. Its parsed ComputedStyle is not stored
@@ -1843,6 +1844,26 @@ typedef struct {
 #define STYLE_DECLARATION_VALUES_GENERATED_CONTENT UINT16_C(1)
 #define STYLE_DECLARATION_VALUES_PAINT_STACK UINT16_C(2)
 #define STYLE_DECLARATION_VALUES_GENERATED_ATTR UINT16_C(4)
+/* Summary bits set by the single-pass lazy prescan so whole-sheet and
+   per-pseudo filters never need to eagerly materialize unmatched rules. */
+#define STYLE_DECLARATION_VALUES_PRESCANNED UINT16_C(8)
+#define STYLE_DECLARATION_VALUES_MAY_DISCOVER UINT16_C(16)
+#define STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT UINT16_C(32)
+#define STYLE_DECLARATION_VALUES_MAY_SVG_SIZE UINT16_C(64)
+#define STYLE_DECLARATION_VALUES_MAY_CONTENT UINT16_C(128)
+#define STYLE_DECLARATION_VALUES_MAY_ATTR UINT16_C(256)
+#define STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE UINT16_C(512)
+#define STYLE_DECLARATION_VALUES_DEFERRED_CONTENT UINT16_C(1024)
+#define STYLE_DECLARATION_VALUES_DEFERRED_IMAGE UINT16_C(2048)
+#define STYLE_DECLARATION_VALUES_HAS_IMAGE_URL UINT16_C(4096)
+#define STYLE_DECLARATION_VALUES_PRESCAN_MASK \
+    (STYLE_DECLARATION_VALUES_PRESCANNED \
+     | STYLE_DECLARATION_VALUES_MAY_DISCOVER \
+     | STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT \
+     | STYLE_DECLARATION_VALUES_MAY_SVG_SIZE \
+     | STYLE_DECLARATION_VALUES_MAY_CONTENT \
+     | STYLE_DECLARATION_VALUES_MAY_ATTR \
+     | STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE)
 
 typedef struct {
     const char *selector;
@@ -2128,6 +2149,9 @@ typedef struct {
     size_t rule_priority_token_bloom_words;
     const uint32_t *rule_token_bloom;
     size_t rule_token_bloom_words;
+    uint32_t *rule_dropped_token_bloom;
+    size_t rule_dropped_token_bloom_words;
+    bool *rule_dropped_by_ceiling;
     const char *rule_tail_begin;
     /* The source may style the page but must not reach the JS-visible
        motion source (a no-CORS external response). */
@@ -2511,6 +2535,7 @@ typedef struct {
        StyleRuleIndexBucket.unscoped), and whether any rule is scoped. */
     uint32_t rule_index_universal_unscoped_ends[PSEUDO_COUNT];
     bool rule_index_scoped_split;
+    bool rule_index_has_attributes;
     /* Each rule's tree group (see StyleRuleIndexBucket.unscoped): 0 for a
        rule any element may match, or one plus the rank of its shadow
        tree's carrier in `shadow_carriers` for a rule of a shadow tree's
@@ -2657,6 +2682,8 @@ typedef struct {
     bool selector_program_attempted;
     bool custom_rule_index_ready;
     bool custom_rule_index_attempted;
+    bool large_source_rules_dropped;
+    bool has_viewport_media_query;
     /* Sorted class/id token hashes of the custom rules (custom properties,
        SVG presentation values) that can reach an inline SVG raster, built on
        the first stylesheet_tokens_may_affect_svg_raster() query for this
@@ -3177,13 +3204,16 @@ bool stylesheet_serialize_used_grid_columns(
 uint32_t stylesheet_border_color(
     const Stylesheet *sheet, const ComputedStyle *style,
     StyleBorderSide side, uint8_t *alpha);
-/* Image discovery support: whether a ::before/::after rule that can change
-   display/visibility or supply an image (background, mask, generated
-   content, deferred declarations) matches `node`. Returns true (resolve the
-   pseudo-elements normally) whenever the rule index cannot bound the
-   candidates. */
+/* Generated-content prefilter: whether any ::before/::after rule that can
+   generate content matches `node`. Returns true whenever the rule index
+   cannot bound the candidates. */
 bool style_node_pseudo_rules_may_affect_discovery(const Stylesheet *sheet,
                                                   lxb_dom_node_t *node);
+/* Image discovery support: bitmask of `(1u << PSEUDO_BEFORE)` and
+   `(1u << PSEUDO_AFTER)` for which `node` can both generate a pseudo-element
+   and receive a CSS background/mask image URL. */
+uint8_t style_node_pseudo_image_mask(const Stylesheet *sheet,
+                                     lxb_dom_node_t *node);
 ComputedStyle style_for_node(const Stylesheet *sheet, lxb_dom_node_t *node,
                              const ComputedStyle *parent);
 /*
@@ -3592,6 +3622,15 @@ void stylesheet_set_prefers_dark_color_scheme(bool dark);
 bool stylesheet_prefers_dark_color_scheme(void);
 bool stylesheet_media_matches(const Stylesheet *sheet, const char *query,
                               size_t query_length);
+/* Like stylesheet_media_matches(), and records on `sheet` whether the query
+   consulted the layout viewport (width/height/aspect-ratio/orientation/vw/vh)
+   so a later <meta name=viewport> can retarget an unaffected sheet in place. */
+bool stylesheet_media_matches_for_parse(Stylesheet *sheet, const char *query,
+                                        size_t query_length);
+/* Retargets a built sheet's layout viewport in place when no parsed rule or
+   media attribute depended on the previous viewport dimensions. */
+bool stylesheet_retarget_viewport(Stylesheet *sheet, int viewport_width,
+                                  int viewport_height);
 /* Same bounded evaluator without a cascade or authored font context. */
 /* `device_width` and `device_height`: the screen's size in CSS pixels. */
 bool stylesheet_media_matches_viewport(int width, int height, double resolution,
@@ -3606,6 +3645,9 @@ bool style_color_parse(const char *text, size_t length,
                        uint32_t *color, uint8_t *alpha);
 const StyleDeclaration *stylesheet_rule_declaration(
     const Stylesheet *sheet, const StyleRule *rule);
+bool stylesheet_materialize_declaration(Stylesheet *sheet,
+                                        uint32_t declaration_index,
+                                        uint8_t image_source_slot);
 /* Decodes a declaration's parsed values into `values`. A declaration that
    does not belong to `sheet` decodes as all-zero values (nothing set). */
 void stylesheet_declaration_values(const Stylesheet *sheet,
@@ -3628,6 +3670,9 @@ bool stylesheet_direction_change_rules(const Stylesheet *sheet,
 bool style_declarations_may_change_direction(const char *text, size_t length);
 bool stylesheet_rule_index_matches(const Stylesheet *sheet, size_t index,
                                    lxb_dom_node_t *node);
+bool stylesheet_rule_indices_match_node(const Stylesheet *sheet,
+                                        const size_t *indices, size_t count,
+                                        lxb_dom_node_t *node);
 size_t stylesheet_retained_bytes(const Stylesheet *sheet);
 /* Resolve a packed fixed/percentage/math length against its CSS percentage
    basis.  This is allocation-free and leaves keyword handling to the

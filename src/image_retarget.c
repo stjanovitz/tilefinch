@@ -569,7 +569,8 @@ static void retarget_restore_size(const ImageResource *owner,
     *width = full_width;
     *height = full_height;
     bool smaller = !need->fixed && need->width > 0 && need->height > 0
-        && need->width < full_width && need->height < full_height;
+        && need->width <= full_width && need->height <= full_height
+        && (need->width < full_width || need->height < full_height);
     if ((flags & IMAGE_RETARGET_GROWN) != 0) {
         /* Pressure release is not permission to reduce a surface
            which already grew. Restore its last published size. */
@@ -602,7 +603,7 @@ static ImageRetargetOutcome retarget_restore_distant(
         ? owner->full_height : owner->height;
     int width = owner->width, height = owner->height;
     uint8_t set = 0;
-    if ((flags & IMAGE_RETARGET_VECTOR) != 0)
+    if ((flags & (IMAGE_RETARGET_VECTOR | IMAGE_RETARGET_AWAITING_LAYOUT)) != 0)
         retarget_restore_size(owner, need, flags, full_width, full_height,
                               &width, &height, &set);
     ImageRetargetOutcome outcome = retarget_restore(
@@ -611,7 +612,8 @@ static ImageRetargetOutcome retarget_restore_distant(
     if (owner->pixels != NULL) {
         /* The group is now known by its new pixels. */
         retarget_mark_group(images, retarget_identity(owner), 0,
-                            IMAGE_RETARGET_DISTANT);
+                            IMAGE_RETARGET_DISTANT
+                            | IMAGE_RETARGET_AWAITING_LAYOUT);
         (*counter)++;
     }
     return outcome;
@@ -624,7 +626,9 @@ bool images_retarget_distance_candidates(const ImageResources *images)
         const ImageResource *item = &images->items[i];
         if (item->owns_encoded && item->encoded != NULL
             && (item->pixels == NULL || item->owns_pixels)
-            && retarget_distant_eligible(item)) return true;
+            && (retarget_distant_eligible(item)
+                || (item->retarget_flags & IMAGE_RETARGET_DISTANT) != 0))
+            return true;
     }
     return false;
 }
@@ -643,7 +647,8 @@ size_t images_retarget_restore_near(ImageResources *images,
         const ImageResource *item = &images->items[i];
         released = item->pixels == NULL && item->owns_encoded
             && (item->retarget_flags & IMAGE_RETARGET_DROPPED) != 0
-            && retarget_distant_eligible(item);
+            && (retarget_distant_eligible(item)
+                || (item->retarget_flags & IMAGE_RETARGET_DISTANT) != 0);
     }
     if (!released) return 0;
     uint64_t started = tilefinch_platform_monotonic_time_us();
@@ -658,7 +663,9 @@ size_t images_retarget_restore_near(ImageResources *images,
         ImageResource *item = &images->items[i];
         if (item->pixels != NULL || !item->owns_encoded
             || (item->retarget_flags & IMAGE_RETARGET_DROPPED) == 0
-            || !retarget_distant_eligible(item)) continue;
+            || (!retarget_distant_eligible(item)
+                && (item->retarget_flags & IMAGE_RETARGET_DISTANT) == 0))
+            continue;
         const void *identity = retarget_identity(item);
         if (identity == NULL) continue;
         RetargetNeed need = {0};
@@ -717,11 +724,6 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
         /* Unpainted (a preview's prefix, a provisional commit), it stays
            released for a later layout or display retarget step. */
         if (identity == NULL || !need.painted) continue;
-        for (size_t j = i; j < images->count; j++) {
-            if (retarget_identity(&images->items[j]) == identity)
-                images->items[j].retarget_flags &=
-                    (uint8_t) ~IMAGE_RETARGET_AWAITING_LAYOUT;
-        }
         bool eligible = false;
         ImageResource *owner = retarget_owner(images, 0, identity, &eligible);
         if (!eligible || owner->pixels != NULL) continue;
@@ -731,30 +733,83 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
             ? owner->full_height : owner->height;
         int width = full_width, height = full_height;
         bool vector = (owner->retarget_flags & IMAGE_RETARGET_VECTOR) != 0;
-        if (retarget_distant_eligible(owner) && !need.near) {
-            /* Painted only far from the reader: the display step
-               rasterizes it when the reader comes near. */
-            retarget_mark_group(images, identity, IMAGE_RETARGET_DISTANT, 0);
+        bool inline_vector = vector && owner->node != NULL
+            && !owner->is_background && !owner->is_mask;
+        if (!need.near
+            && (retarget_distant_eligible(owner)
+                || ((!vector || inline_vector)
+                    && owner->owns_encoded && owner->encoded != NULL))) {
+            /* Painted only far from the reader: keep encoded until the reader
+               comes near. Non-vectors and deferred inline SVGs retain
+               IMAGE_RETARGET_AWAITING_LAYOUT so display_step distinguishes
+               them from pressure-yielded rasters. */
+            if (vector && !inline_vector) {
+                retarget_mark_group(images, identity, IMAGE_RETARGET_DISTANT,
+                                    IMAGE_RETARGET_AWAITING_LAYOUT);
+            } else {
+                retarget_mark_group(images, identity, IMAGE_RETARGET_DISTANT, 0);
+            }
             continue;
         }
-        /* SVG markup is rasterized at the size the load would have given
-           it, so what is first painted is what an eager load paints. */
-        if (!vector && !need.fixed && need.width > 0 && need.height > 0
-            && need.width < full_width && need.height < full_height) {
-            width = need.width;
-            height = need.height;
+        retarget_mark_group(images, identity, 0,
+                            IMAGE_RETARGET_AWAITING_LAYOUT
+                            | IMAGE_RETARGET_DISTANT);
+        /* Inline SVG markup is rasterized once at its painted size when that
+           saves at least half the raster bytes (avoiding a 2nd parse in
+           display retargeting). Background SVGs keep full size so first paint
+           matches eager load. */
+        if (!need.fixed && need.width > 0 && need.height > 0
+            && need.width <= full_width && need.height <= full_height
+            && (need.width < full_width || need.height < full_height)) {
+            if (!vector) {
+                width = need.width;
+                height = need.height;
+            } else if (inline_vector
+                && (uint64_t) need.width * (uint64_t) need.height * 2u
+                       <= (uint64_t) full_width * (uint64_t) full_height) {
+                width = need.width;
+                height = need.height;
+            }
         }
         /* At its full size it is as an eager decode would have left it. An
            SVG raster here is the load's own, made later: it counts as
            neither a restore nor a retarget rasterization. */
         size_t rasters = images->retarget.rasters, load_rasters = 0;
+        bool shrunk = width < full_width || height < full_height;
         (void) retarget_restore_parsed(
             images, owner, identity, width, height,
-            width < full_width ? IMAGE_RETARGET_SHRUNK : 0, session,
+            shrunk ? IMAGE_RETARGET_SHRUNK : 0, session,
             vector ? &load_rasters : &images->retarget.grows,
             vector ? retarget_take_svg_parse(images, owner) : NULL);
         if (vector) images->retarget.rasters = rasters;
-        if (owner->pixels != NULL) decoded++;
+        if (owner->pixels != NULL) {
+            if (inline_vector) {
+                images->stats.inline_svg_rasterized++;
+                size_t decoded_bytes =
+                    (size_t) owner->width * (size_t) owner->height * 4u;
+                if (!shrunk && owner->owns_encoded && owner->encoded != NULL
+                    && owner->encoded_body == NULL
+                    && owner->encoded_length > decoded_bytes / 2u) {
+                    const void *new_identity = retarget_identity(owner);
+                    unsigned char *old_encoded = owner->encoded;
+                    size_t old_len = owner->encoded_length;
+                    for (size_t k = 0; k < images->count; k++) {
+                        ImageResource *peer = &images->items[k];
+                        if (retarget_identity(peer) != new_identity) continue;
+                        peer->encoded = NULL;
+                        peer->encoded_length = 0;
+                        peer->owns_encoded = false;
+                        peer->retarget_flags &=
+                            (uint8_t) ~IMAGE_RETARGET_VECTOR;
+                    }
+                    budget_free(images->budget, old_encoded);
+                    if (images->stats.encoded_bytes >= old_len) {
+                        images->stats.encoded_bytes -= old_len;
+                    }
+                }
+            }
+            decoded++;
+        }
     }
     budget_free(images->budget, needs);
     retarget_sweep_svg_parses(images);
@@ -917,15 +972,18 @@ ImageRetargetOutcome images_retarget_display_step(
         int full_height = owner->full_height > 0
             ? owner->full_height : owner->height;
         bool distant = reader != NULL && retarget_distant_eligible(owner);
+        bool marked_distant = reader != NULL
+            && (flags & IMAGE_RETARGET_DISTANT) != 0;
         if (owner->pixels == NULL) {
             /* Released while unpainted: decode once it is painted again, at
-               the painted size (never above the original). A large SVG
+               the painted size (never above the original). A distant SVG
                raster waits until a paint of it is near the reader. */
             if ((flags & IMAGE_RETARGET_DROPPED) == 0 || !need.painted
-                || (distant && !need.near
-                    && (flags & IMAGE_RETARGET_VECTOR) != 0))
+                || ((distant || marked_distant) && !need.near
+                    && (flags & (IMAGE_RETARGET_VECTOR
+                                 | IMAGE_RETARGET_AWAITING_LAYOUT)) != 0))
                 continue;
-            if (distant) {
+            if (distant || marked_distant) {
                 outcome = retarget_restore_distant(
                     images, owner, identity, &need, flags, session,
                     &images->retarget.distant_restores);

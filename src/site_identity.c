@@ -6,11 +6,12 @@
 #include <string.h>
 #include <strings.h>
 
-/* One browsing session per process: the opt-in lasts until the browser
-   restarts. The PSP frontend is single-threaded for navigation, and every
-   reader runs on the browser thread. */
+/* One browsing session per process: live Google is tried first by default.
+   If Google refuses a search (HTTP 429, /sorry/, XHTML-MP, or load failure),
+   google_fallback_active switches searches to the DuckDuckGo compatibility
+   chooser until the user chooses "Try Google anyway" or restarts. */
 static struct {
-    bool google_opted_in;
+    bool google_fallback_active;
     bool google_refusal_note;
     char google_fallback[TILEFINCH_URL_SERIALIZED_LIMIT];
 } site_identity_state;
@@ -21,6 +22,11 @@ typedef enum {
     SITE_IDENTITY_ACCOUNTS
 } SiteIdentityHost;
 
+static bool site_identity_is_ascii_alpha(char ch)
+{
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
 static bool site_identity_host_is(const TilefinchUrl *parsed,
                                   const char *name)
 {
@@ -28,6 +34,35 @@ static bool site_identity_host_is(const TilefinchUrl *parsed,
     return parsed->host_length == length
         && strncasecmp(parsed->value + parsed->host_offset, name,
                        length) == 0;
+}
+
+static bool site_identity_google_domain_match(const char *host, size_t length)
+{
+    if (host == NULL || length == 0u) return false;
+    if (length > 4u && strncasecmp(host, "www.", 4u) == 0) {
+        host += 4u;
+        length -= 4u;
+    }
+    if (length <= 7u || strncasecmp(host, "google.", 7u) != 0) return false;
+    const char *tld = host + 7u;
+    size_t tld_len = length - 7u;
+    /* Single-label TLD: google.com, google.de, google.fr, google.cat, ... */
+    if (tld_len >= 2u && tld_len <= 3u) {
+        for (size_t i = 0; i < tld_len; i++) {
+            if (!site_identity_is_ascii_alpha(tld[i])) return false;
+        }
+        return true;
+    }
+    /* Two-label ccTLD: google.co.uk, google.co.jp, google.com.au, ... */
+    if (tld_len == 5u && strncasecmp(tld, "co.", 3u) == 0) {
+        return site_identity_is_ascii_alpha(tld[3])
+            && site_identity_is_ascii_alpha(tld[4]);
+    }
+    if (tld_len == 6u && strncasecmp(tld, "com.", 4u) == 0) {
+        return site_identity_is_ascii_alpha(tld[4])
+            && site_identity_is_ascii_alpha(tld[5]);
+    }
+    return false;
 }
 
 static SiteIdentityHost site_identity_parse(const char *url,
@@ -38,8 +73,8 @@ static SiteIdentityHost site_identity_parse(const char *url,
     if (url == NULL || !tilefinch_url_parse_long(url, parsed)
         || parsed->explicit_port || parsed->ipv6_literal)
         return SITE_IDENTITY_OTHER;
-    if (site_identity_host_is(parsed, "google.com")
-        || site_identity_host_is(parsed, "www.google.com"))
+    if (site_identity_google_domain_match(
+            parsed->value + parsed->host_offset, parsed->host_length))
         return SITE_IDENTITY_GOOGLE;
     return site_identity_host_is(parsed, "accounts.google.com")
         ? SITE_IDENTITY_ACCOUNTS : SITE_IDENTITY_OTHER;
@@ -73,12 +108,12 @@ bool site_identity_google_search_url(const char *url)
 
 bool site_identity_google_opted_in(void)
 {
-    return site_identity_state.google_opted_in;
+    return !site_identity_state.google_fallback_active;
 }
 
 void site_identity_google_opt_in(void)
 {
-    site_identity_state.google_opted_in = true;
+    site_identity_state.google_fallback_active = false;
     site_identity_state.google_refusal_note = false;
 }
 
@@ -164,6 +199,9 @@ bool site_identity_aria_reflection_site(const char *document_url)
     TilefinchUrl parsed;
     if (document_url == NULL || !tilefinch_url_parse(document_url, &parsed)
         || parsed.ipv6_literal) return false;
+    if (site_identity_google_domain_match(
+            parsed.value + parsed.host_offset, parsed.host_length))
+        return true;
     for (size_t i = 0; i < sizeof(site_identity_aria_domains)
                                / sizeof(site_identity_aria_domains[0]); i++) {
         const char *domain = site_identity_aria_domains[i];
@@ -181,7 +219,7 @@ const char *site_identity_user_agent_override(const char *document_url)
     SiteIdentityHost host = site_identity_parse(document_url, &parsed);
     bool honest = host == SITE_IDENTITY_ACCOUNTS
         || (host == SITE_IDENTITY_GOOGLE
-            && site_identity_state.google_opted_in);
+            && !site_identity_state.google_fallback_active);
     return honest ? TILEFINCH_GOOGLE_USER_AGENT : NULL;
 }
 
@@ -267,7 +305,7 @@ bool site_identity_google_refusal(
     const char *request_url, const char *effective_url, long status,
     const char *content_type, bool failed)
 {
-    if (!site_identity_state.google_opted_in) return false;
+    if (site_identity_state.google_fallback_active) return false;
     /* Google's scripts may also navigate to the interstitial directly. */
     if (site_identity_google_sorry(request_url)) return true;
     if (!site_identity_google_search_url(request_url)) return false;
@@ -283,7 +321,7 @@ bool site_identity_google_refusal(
 
 void site_identity_google_refused(const char *search_url)
 {
-    site_identity_state.google_opted_in = false;
+    site_identity_state.google_fallback_active = true;
     site_identity_state.google_refusal_note = true;
     /* Each navigation starts with no fallback. */
     if (site_identity_google_search_url(search_url)

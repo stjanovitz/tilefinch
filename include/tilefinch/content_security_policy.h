@@ -13,8 +13,9 @@
 #define TILEFINCH_CSP_HEADER_POLICY_LIMIT 4u
 #define TILEFINCH_CSP_POLICY_LIMIT 7u
 /* Bounded independently from the response snapshot. Large production CSPs
-   commonly exceed 4 KiB even after unrelated response fields are discarded. */
-#define TILEFINCH_CSP_STORAGE_BYTES 8192u
+   commonly exceed 8 KiB (including <meta> policies) even after unrelated
+   response fields are discarded. */
+#define TILEFINCH_CSP_STORAGE_BYTES 16384u
 
 typedef enum {
     TILEFINCH_CSP_DEFAULT_SRC = 0,

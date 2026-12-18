@@ -444,6 +444,18 @@ static int test_basic_sdk_hosts(void)
         "https://abc.kameleoon.io/engine.js",
         "https://cdn-4.convertexperiments.com/js/1.js",
         "https://site.tt.omtrdc.net/rest/v1/delivery",
+        "https://www.datadoghq-browser-agent.com/us1/v5/datadog-rum.js",
+        "https://browser.sentry-cdn.com/7.120.4/bundle.es5.min.js",
+        "https://sb.scorecardresearch.com/c2/plugins/streamingtag_plugin_jwplayer.js",
+        "https://pub.doubleverify.com/dvtag/23154/dvtp_src.js",
+        "https://www.googletagservices.com/tag/js/gpt.js",
+        "https://static.cloudflareinsights.com/beacon.min.js",
+        "https://rumcdn.geoedge.be/grumi-ip.js",
+        "https://connect.facebook.net/en_US/fbevents.js",
+        "https://public.servenobid.com/partner/1/wrap.js",
+        "https://privacy.condenastdigital.com/fides.js",
+        "https://martech.condenastdigital.com/lib/martech.js",
+        "https://ads-static.conde.digital/production/cns/builds/wired/v6.js",
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
         if (!content_blocker_would_block(blocker, refused[i], page, "script",
@@ -482,7 +494,7 @@ static int test_basic_sdk_hosts(void)
     ContentBlockerMetrics metrics;
     CHECK(content_blocker_metrics(blocker, &metrics)
           && metrics.mode == CONTENT_BLOCKER_BASIC
-          && metrics.rule_count == 37u + 15u);
+          && metrics.rule_count == 67u + 38u);
 
     /* What a page waits for from a refused script. */
     CHECK(content_blocker_refused_script_shims(
@@ -553,7 +565,7 @@ static int test_paywall_opt_in(void)
     }
     ContentBlockerMetrics metrics;
     CHECK(content_blocker_metrics(blocker, &metrics)
-          && metrics.rule_count == 37u + 15u);
+          && metrics.rule_count == 67u + 38u);
     content_blocker_set_paywall_scripts(blocker, true);
     for (size_t i = 0; i < count; i++) {
         if (!content_blocker_would_block(blocker, paywall[i], page,
@@ -573,7 +585,7 @@ static int test_paywall_opt_in(void)
                  blocker, "https://cdn.piano.io/api/tinypass.min.js",
                  "https://piano.io/", "script", "no-cors")
           && content_blocker_metrics(blocker, &metrics)
-          && metrics.rule_count == 37u + 20u);
+          && metrics.rule_count == 67u + 43u);
     /* An allowed site and Off load them; the choice outlives a mode
        change. */
     const char *const allowed[] = {"example-news.com"};

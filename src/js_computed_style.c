@@ -1637,195 +1637,195 @@ enum {
    table and the identifiers the getter dispatches on are all generated from
    this list, so a serializer can only be written for a registered property. */
 #define COMPUTED_STYLE_PROPERTIES(X) \
-    X(WEBKIT_APPEARANCE, "-webkit-appearance", false, 0) \
-    X(WEBKIT_BACKDROP_FILTER, "-webkit-backdrop-filter", false, CSP_SPARSE_MODERN) \
-    X(WEBKIT_LINE_CLAMP, "-webkit-line-clamp", true, 0) \
-    X(WEBKIT_TEXT_SIZE_ADJUST, "-webkit-text-size-adjust", false, CSP_SPARSE_MODERN) \
-    X(WEBKIT_USER_SELECT, "-webkit-user-select", false, CSP_SPARSE_MODERN) \
+    X(WEBKIT_APPEARANCE, "-webkit-appearance", false, CSP_STYLE_ONLY) \
+    X(WEBKIT_BACKDROP_FILTER, "-webkit-backdrop-filter", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(WEBKIT_LINE_CLAMP, "-webkit-line-clamp", true, CSP_STYLE_ONLY) \
+    X(WEBKIT_TEXT_SIZE_ADJUST, "-webkit-text-size-adjust", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(WEBKIT_USER_SELECT, "-webkit-user-select", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(ALIGN_CONTENT, "align-content", true, CSP_STYLE_ONLY) \
     X(ALIGN_ITEMS, "align-items", true, CSP_STYLE_ONLY) \
     X(ALIGN_SELF, "align-self", true, CSP_STYLE_ONLY) \
-    X(APPEARANCE, "appearance", true, 0) \
-    X(ASPECT_RATIO, "aspect-ratio", true, 0) \
-    X(BACKDROP_FILTER, "backdrop-filter", true, CSP_SPARSE_MODERN) \
-    X(BACKFACE_VISIBILITY, "backface-visibility", true, CSP_SPARSE_MODERN) \
-    X(BACKGROUND_CLIP, "background-clip", true, 0) \
+    X(APPEARANCE, "appearance", true, CSP_STYLE_ONLY) \
+    X(ASPECT_RATIO, "aspect-ratio", true, CSP_STYLE_ONLY) \
+    X(BACKDROP_FILTER, "backdrop-filter", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BACKFACE_VISIBILITY, "backface-visibility", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BACKGROUND_CLIP, "background-clip", true, CSP_STYLE_ONLY) \
     X(BACKGROUND_COLOR, "background-color", true, CSP_STYLE_ONLY) \
-    X(BACKGROUND_IMAGE, "background-image", true, 0) \
-    X(BACKGROUND_ORIGIN, "background-origin", true, 0) \
-    X(BACKGROUND_POSITION, "background-position", true, 0) \
-    X(BACKGROUND_SIZE, "background-size", true, 0) \
-    X(BORDER_BOTTOM_COLOR, "border-bottom-color", true, 0) \
-    X(BORDER_BOTTOM_LEFT_RADIUS, "border-bottom-left-radius", true, 0) \
-    X(BORDER_BOTTOM_RIGHT_RADIUS, "border-bottom-right-radius", true, 0) \
-    X(BORDER_BOTTOM_STYLE, "border-bottom-style", true, 0) \
-    X(BORDER_BOTTOM_WIDTH, "border-bottom-width", true, 0) \
-    X(BORDER_COLLAPSE, "border-collapse", true, 0) \
-    X(BORDER_END_END_RADIUS, "border-end-end-radius", true, CSP_SPARSE_MODERN) \
-    X(BORDER_END_START_RADIUS, "border-end-start-radius", true, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE, "border-image", false, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE_OUTSET, "border-image-outset", true, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE_REPEAT, "border-image-repeat", true, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE_SLICE, "border-image-slice", true, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE_SOURCE, "border-image-source", true, CSP_SPARSE_MODERN) \
-    X(BORDER_IMAGE_WIDTH, "border-image-width", true, CSP_SPARSE_MODERN) \
-    X(BORDER_LEFT_COLOR, "border-left-color", true, 0) \
-    X(BORDER_LEFT_STYLE, "border-left-style", true, 0) \
-    X(BORDER_LEFT_WIDTH, "border-left-width", true, 0) \
-    X(BORDER_RADIUS, "border-radius", false, 0) \
-    X(BORDER_RIGHT_COLOR, "border-right-color", true, 0) \
-    X(BORDER_RIGHT_STYLE, "border-right-style", true, 0) \
-    X(BORDER_RIGHT_WIDTH, "border-right-width", true, 0) \
-    X(BORDER_SPACING, "border-spacing", true, 0) \
-    X(BORDER_START_END_RADIUS, "border-start-end-radius", true, CSP_SPARSE_MODERN) \
-    X(BORDER_START_START_RADIUS, "border-start-start-radius", true, CSP_SPARSE_MODERN) \
-    X(BORDER_TOP_COLOR, "border-top-color", true, 0) \
-    X(BORDER_TOP_LEFT_RADIUS, "border-top-left-radius", true, 0) \
-    X(BORDER_TOP_RIGHT_RADIUS, "border-top-right-radius", true, 0) \
-    X(BORDER_TOP_STYLE, "border-top-style", true, 0) \
-    X(BORDER_TOP_WIDTH, "border-top-width", true, 0) \
-    X(BORDER_WIDTH, "border-width", false, 0) \
-    X(BOTTOM, "bottom", true, 0) \
-    X(BOX_SHADOW, "box-shadow", true, 0) \
+    X(BACKGROUND_IMAGE, "background-image", true, CSP_STYLE_ONLY) \
+    X(BACKGROUND_ORIGIN, "background-origin", true, CSP_STYLE_ONLY) \
+    X(BACKGROUND_POSITION, "background-position", true, CSP_STYLE_ONLY) \
+    X(BACKGROUND_SIZE, "background-size", true, CSP_STYLE_ONLY) \
+    X(BORDER_BOTTOM_COLOR, "border-bottom-color", true, CSP_STYLE_ONLY) \
+    X(BORDER_BOTTOM_LEFT_RADIUS, "border-bottom-left-radius", true, CSP_STYLE_ONLY) \
+    X(BORDER_BOTTOM_RIGHT_RADIUS, "border-bottom-right-radius", true, CSP_STYLE_ONLY) \
+    X(BORDER_BOTTOM_STYLE, "border-bottom-style", true, CSP_STYLE_ONLY) \
+    X(BORDER_BOTTOM_WIDTH, "border-bottom-width", true, CSP_STYLE_ONLY) \
+    X(BORDER_COLLAPSE, "border-collapse", true, CSP_STYLE_ONLY) \
+    X(BORDER_END_END_RADIUS, "border-end-end-radius", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_END_START_RADIUS, "border-end-start-radius", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE, "border-image", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE_OUTSET, "border-image-outset", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE_REPEAT, "border-image-repeat", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE_SLICE, "border-image-slice", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE_SOURCE, "border-image-source", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_IMAGE_WIDTH, "border-image-width", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_LEFT_COLOR, "border-left-color", true, CSP_STYLE_ONLY) \
+    X(BORDER_LEFT_STYLE, "border-left-style", true, CSP_STYLE_ONLY) \
+    X(BORDER_LEFT_WIDTH, "border-left-width", true, CSP_STYLE_ONLY) \
+    X(BORDER_RADIUS, "border-radius", false, CSP_STYLE_ONLY) \
+    X(BORDER_RIGHT_COLOR, "border-right-color", true, CSP_STYLE_ONLY) \
+    X(BORDER_RIGHT_STYLE, "border-right-style", true, CSP_STYLE_ONLY) \
+    X(BORDER_RIGHT_WIDTH, "border-right-width", true, CSP_STYLE_ONLY) \
+    X(BORDER_SPACING, "border-spacing", true, CSP_STYLE_ONLY) \
+    X(BORDER_START_END_RADIUS, "border-start-end-radius", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_START_START_RADIUS, "border-start-start-radius", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(BORDER_TOP_COLOR, "border-top-color", true, CSP_STYLE_ONLY) \
+    X(BORDER_TOP_LEFT_RADIUS, "border-top-left-radius", true, CSP_STYLE_ONLY) \
+    X(BORDER_TOP_RIGHT_RADIUS, "border-top-right-radius", true, CSP_STYLE_ONLY) \
+    X(BORDER_TOP_STYLE, "border-top-style", true, CSP_STYLE_ONLY) \
+    X(BORDER_TOP_WIDTH, "border-top-width", true, CSP_STYLE_ONLY) \
+    X(BORDER_WIDTH, "border-width", false, CSP_STYLE_ONLY) \
+    X(BOTTOM, "bottom", true, CSP_STYLE_ONLY) \
+    X(BOX_SHADOW, "box-shadow", true, CSP_STYLE_ONLY) \
     X(BOX_SIZING, "box-sizing", true, CSP_STYLE_ONLY) \
-    X(CAPTION_SIDE, "caption-side", true, 0) \
-    X(CLIP_PATH, "clip-path", true, 0) \
+    X(CAPTION_SIDE, "caption-side", true, CSP_STYLE_ONLY) \
+    X(CLIP_PATH, "clip-path", true, CSP_STYLE_ONLY) \
     X(COLOR, "color", true, CSP_STYLE_ONLY) \
-    X(COLOR_SCHEME, "color-scheme", true, CSP_SPARSE_MODERN) \
-    X(COLUMN_GAP, "column-gap", true, 0) \
-    X(CONTAIN, "contain", true, 0) \
-    X(CONTENT, "content", true, 0) \
-    X(CONTENT_VISIBILITY, "content-visibility", true, 0) \
-    X(CURSOR, "cursor", true, CSP_SPARSE_SCROLL) \
+    X(COLOR_SCHEME, "color-scheme", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(COLUMN_GAP, "column-gap", true, CSP_STYLE_ONLY) \
+    X(CONTAIN, "contain", true, CSP_STYLE_ONLY) \
+    X(CONTENT, "content", true, CSP_STYLE_ONLY) \
+    X(CONTENT_VISIBILITY, "content-visibility", true, CSP_STYLE_ONLY) \
+    X(CURSOR, "cursor", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
     X(DIRECTION, "direction", true, CSP_STYLE_ONLY) \
     X(DISPLAY, "display", true, CSP_STYLE_ONLY) \
-    X(FILTER, "filter", true, 0) \
-    X(FLEX, "flex", false, 0) \
-    X(FLEX_BASIS, "flex-basis", true, 0) \
+    X(FILTER, "filter", true, CSP_STYLE_ONLY) \
+    X(FLEX, "flex", false, CSP_STYLE_ONLY) \
+    X(FLEX_BASIS, "flex-basis", true, CSP_STYLE_ONLY) \
     X(FLEX_DIRECTION, "flex-direction", true, CSP_STYLE_ONLY) \
-    X(FLEX_GROW, "flex-grow", true, 0) \
-    X(FLEX_SHRINK, "flex-shrink", true, 0) \
+    X(FLEX_GROW, "flex-grow", true, CSP_STYLE_ONLY) \
+    X(FLEX_SHRINK, "flex-shrink", true, CSP_STYLE_ONLY) \
     X(FLEX_WRAP, "flex-wrap", true, CSP_STYLE_ONLY) \
-    X(FLOAT, "float", true, 0) \
-    X(FONT_FAMILY, "font-family", true, 0) \
-    X(FONT_KERNING, "font-kerning", true, CSP_SPARSE_MODERN) \
+    X(FLOAT, "float", true, CSP_STYLE_ONLY) \
+    X(FONT_FAMILY, "font-family", true, CSP_STYLE_ONLY) \
+    X(FONT_KERNING, "font-kerning", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(FONT_SIZE, "font-size", true, CSP_STYLE_ONLY) \
     X(FONT_STYLE, "font-style", true, CSP_STYLE_ONLY) \
     X(FONT_WEIGHT, "font-weight", true, CSP_STYLE_ONLY) \
-    X(GAP, "gap", false, 0) \
-    X(GRID_TEMPLATE_AREAS, "grid-template-areas", true, 0) \
+    X(GAP, "gap", false, CSP_STYLE_ONLY) \
+    X(GRID_TEMPLATE_AREAS, "grid-template-areas", true, CSP_STYLE_ONLY) \
     X(GRID_TEMPLATE_COLUMNS, "grid-template-columns", true, CSP_USED_GEOMETRY) \
-    X(GRID_TEMPLATE_ROWS, "grid-template-rows", true, 0) \
+    X(GRID_TEMPLATE_ROWS, "grid-template-rows", true, CSP_STYLE_ONLY) \
     X(HEIGHT, "height", true, CSP_USED_GEOMETRY) \
-    X(HYPHENS, "hyphens", true, CSP_SPARSE_MODERN) \
-    X(ISOLATION, "isolation", true, CSP_SPARSE_MODERN) \
+    X(HYPHENS, "hyphens", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(ISOLATION, "isolation", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(JUSTIFY_CONTENT, "justify-content", true, CSP_STYLE_ONLY) \
-    X(JUSTIFY_ITEMS, "justify-items", true, 0) \
-    X(JUSTIFY_SELF, "justify-self", true, 0) \
-    X(LEFT, "left", true, 0) \
+    X(JUSTIFY_ITEMS, "justify-items", true, CSP_STYLE_ONLY) \
+    X(JUSTIFY_SELF, "justify-self", true, CSP_STYLE_ONLY) \
+    X(LEFT, "left", true, CSP_STYLE_ONLY) \
     X(LETTER_SPACING, "letter-spacing", true, CSP_STYLE_ONLY) \
     X(LINE_HEIGHT, "line-height", true, CSP_STYLE_ONLY) \
-    X(LIST_STYLE_POSITION, "list-style-position", true, 0) \
-    X(LIST_STYLE_TYPE, "list-style-type", true, 0) \
-    X(MARGIN, "margin", false, 0) \
-    X(MARGIN_BOTTOM, "margin-bottom", true, 0) \
-    X(MARGIN_LEFT, "margin-left", true, 0) \
-    X(MARGIN_RIGHT, "margin-right", true, 0) \
-    X(MARGIN_TOP, "margin-top", true, 0) \
-    X(MAX_HEIGHT, "max-height", true, 0) \
-    X(MAX_WIDTH, "max-width", true, 0) \
-    X(MIN_HEIGHT, "min-height", true, 0) \
-    X(MIN_WIDTH, "min-width", true, 0) \
-    X(MIX_BLEND_MODE, "mix-blend-mode", true, CSP_SPARSE_MODERN) \
-    X(OBJECT_FIT, "object-fit", true, 0) \
-    X(OBJECT_POSITION, "object-position", true, 0) \
+    X(LIST_STYLE_POSITION, "list-style-position", true, CSP_STYLE_ONLY) \
+    X(LIST_STYLE_TYPE, "list-style-type", true, CSP_STYLE_ONLY) \
+    X(MARGIN, "margin", false, CSP_STYLE_ONLY) \
+    X(MARGIN_BOTTOM, "margin-bottom", true, CSP_STYLE_ONLY) \
+    X(MARGIN_LEFT, "margin-left", true, CSP_STYLE_ONLY) \
+    X(MARGIN_RIGHT, "margin-right", true, CSP_STYLE_ONLY) \
+    X(MARGIN_TOP, "margin-top", true, CSP_STYLE_ONLY) \
+    X(MAX_HEIGHT, "max-height", true, CSP_STYLE_ONLY) \
+    X(MAX_WIDTH, "max-width", true, CSP_STYLE_ONLY) \
+    X(MIN_HEIGHT, "min-height", true, CSP_STYLE_ONLY) \
+    X(MIN_WIDTH, "min-width", true, CSP_STYLE_ONLY) \
+    X(MIX_BLEND_MODE, "mix-blend-mode", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(OBJECT_FIT, "object-fit", true, CSP_STYLE_ONLY) \
+    X(OBJECT_POSITION, "object-position", true, CSP_STYLE_ONLY) \
     X(OPACITY, "opacity", true, CSP_STYLE_ONLY) \
     X(ORDER, "order", true, CSP_STYLE_ONLY) \
-    X(OUTLINE_COLOR, "outline-color", true, 0) \
-    X(OUTLINE_OFFSET, "outline-offset", true, 0) \
-    X(OUTLINE_STYLE, "outline-style", true, 0) \
-    X(OUTLINE_WIDTH, "outline-width", true, 0) \
+    X(OUTLINE_COLOR, "outline-color", true, CSP_STYLE_ONLY) \
+    X(OUTLINE_OFFSET, "outline-offset", true, CSP_STYLE_ONLY) \
+    X(OUTLINE_STYLE, "outline-style", true, CSP_STYLE_ONLY) \
+    X(OUTLINE_WIDTH, "outline-width", true, CSP_STYLE_ONLY) \
     X(OVERFLOW, "overflow", false, CSP_STYLE_ONLY) \
     X(OVERFLOW_X, "overflow-x", true, CSP_STYLE_ONLY) \
     X(OVERFLOW_Y, "overflow-y", true, CSP_STYLE_ONLY) \
-    X(OVERSCROLL_BEHAVIOR, "overscroll-behavior", false, CSP_SPARSE_SCROLL) \
-    X(OVERSCROLL_BEHAVIOR_BLOCK, "overscroll-behavior-block", true, CSP_SPARSE_SCROLL) \
-    X(OVERSCROLL_BEHAVIOR_INLINE, "overscroll-behavior-inline", true, CSP_SPARSE_SCROLL) \
-    X(OVERSCROLL_BEHAVIOR_X, "overscroll-behavior-x", true, CSP_SPARSE_SCROLL) \
-    X(OVERSCROLL_BEHAVIOR_Y, "overscroll-behavior-y", true, CSP_SPARSE_SCROLL) \
+    X(OVERSCROLL_BEHAVIOR, "overscroll-behavior", false, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(OVERSCROLL_BEHAVIOR_BLOCK, "overscroll-behavior-block", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(OVERSCROLL_BEHAVIOR_INLINE, "overscroll-behavior-inline", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(OVERSCROLL_BEHAVIOR_X, "overscroll-behavior-x", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(OVERSCROLL_BEHAVIOR_Y, "overscroll-behavior-y", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
     X(PADDING, "padding", false, 0) \
     X(PADDING_BOTTOM, "padding-bottom", true, 0) \
     X(PADDING_LEFT, "padding-left", true, 0) \
     X(PADDING_RIGHT, "padding-right", true, 0) \
     X(PADDING_TOP, "padding-top", true, 0) \
-    X(PERSPECTIVE, "perspective", true, 0) \
-    X(PLACE_CONTENT, "place-content", false, 0) \
-    X(PLACE_ITEMS, "place-items", false, 0) \
-    X(PLACE_SELF, "place-self", false, 0) \
+    X(PERSPECTIVE, "perspective", true, CSP_STYLE_ONLY) \
+    X(PLACE_CONTENT, "place-content", false, CSP_STYLE_ONLY) \
+    X(PLACE_ITEMS, "place-items", false, CSP_STYLE_ONLY) \
+    X(PLACE_SELF, "place-self", false, CSP_STYLE_ONLY) \
     X(POINTER_EVENTS, "pointer-events", true, CSP_STYLE_ONLY) \
     X(POSITION, "position", true, CSP_STYLE_ONLY) \
-    X(RESIZE, "resize", true, CSP_SPARSE_MODERN) \
-    X(RIGHT, "right", true, 0) \
-    X(ROTATE, "rotate", true, CSP_SPARSE_MODERN) \
-    X(ROW_GAP, "row-gap", true, 0) \
-    X(SCALE, "scale", true, CSP_SPARSE_MODERN) \
-    X(SCROLL_BEHAVIOR, "scroll-behavior", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN, "scroll-margin", false, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_BLOCK_END, "scroll-margin-block-end", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_BLOCK_START, "scroll-margin-block-start", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_BOTTOM, "scroll-margin-bottom", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_INLINE_END, "scroll-margin-inline-end", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_INLINE_START, "scroll-margin-inline-start", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_LEFT, "scroll-margin-left", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_RIGHT, "scroll-margin-right", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_MARGIN_TOP, "scroll-margin-top", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING, "scroll-padding", false, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_BLOCK_END, "scroll-padding-block-end", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_BLOCK_START, "scroll-padding-block-start", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_BOTTOM, "scroll-padding-bottom", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_INLINE_END, "scroll-padding-inline-end", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_INLINE_START, "scroll-padding-inline-start", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_LEFT, "scroll-padding-left", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_RIGHT, "scroll-padding-right", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_PADDING_TOP, "scroll-padding-top", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_SNAP_ALIGN, "scroll-snap-align", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_SNAP_STOP, "scroll-snap-stop", true, CSP_SPARSE_SCROLL) \
-    X(SCROLL_SNAP_TYPE, "scroll-snap-type", true, CSP_SPARSE_SCROLL) \
-    X(SCROLLBAR_COLOR, "scrollbar-color", true, CSP_SPARSE_SCROLL) \
-    X(SCROLLBAR_GUTTER, "scrollbar-gutter", true, 0) \
-    X(SCROLLBAR_WIDTH, "scrollbar-width", true, CSP_SPARSE_SCROLL) \
-    X(TAB_SIZE, "tab-size", true, CSP_SPARSE_MODERN) \
-    X(TABLE_LAYOUT, "table-layout", true, 0) \
+    X(RESIZE, "resize", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(RIGHT, "right", true, CSP_STYLE_ONLY) \
+    X(ROTATE, "rotate", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(ROW_GAP, "row-gap", true, CSP_STYLE_ONLY) \
+    X(SCALE, "scale", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(SCROLL_BEHAVIOR, "scroll-behavior", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN, "scroll-margin", false, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_BLOCK_END, "scroll-margin-block-end", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_BLOCK_START, "scroll-margin-block-start", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_BOTTOM, "scroll-margin-bottom", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_INLINE_END, "scroll-margin-inline-end", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_INLINE_START, "scroll-margin-inline-start", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_LEFT, "scroll-margin-left", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_RIGHT, "scroll-margin-right", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_MARGIN_TOP, "scroll-margin-top", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING, "scroll-padding", false, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_BLOCK_END, "scroll-padding-block-end", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_BLOCK_START, "scroll-padding-block-start", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_BOTTOM, "scroll-padding-bottom", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_INLINE_END, "scroll-padding-inline-end", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_INLINE_START, "scroll-padding-inline-start", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_LEFT, "scroll-padding-left", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_RIGHT, "scroll-padding-right", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_PADDING_TOP, "scroll-padding-top", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_SNAP_ALIGN, "scroll-snap-align", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_SNAP_STOP, "scroll-snap-stop", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLL_SNAP_TYPE, "scroll-snap-type", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLLBAR_COLOR, "scrollbar-color", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(SCROLLBAR_GUTTER, "scrollbar-gutter", true, CSP_STYLE_ONLY) \
+    X(SCROLLBAR_WIDTH, "scrollbar-width", true, CSP_SPARSE_SCROLL | CSP_STYLE_ONLY) \
+    X(TAB_SIZE, "tab-size", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(TABLE_LAYOUT, "table-layout", true, CSP_STYLE_ONLY) \
     X(TEXT_ALIGN, "text-align", true, CSP_STYLE_ONLY) \
     X(TEXT_DECORATION_LINE, "text-decoration-line", true, CSP_STYLE_ONLY) \
     X(TEXT_INDENT, "text-indent", true, CSP_USED_GEOMETRY) \
-    X(TEXT_OVERFLOW, "text-overflow", true, 0) \
-    X(TEXT_RENDERING, "text-rendering", true, CSP_SPARSE_MODERN) \
-    X(TEXT_SHADOW, "text-shadow", true, 0) \
-    X(TEXT_SIZE_ADJUST, "text-size-adjust", true, CSP_SPARSE_MODERN) \
+    X(TEXT_OVERFLOW, "text-overflow", true, CSP_STYLE_ONLY) \
+    X(TEXT_RENDERING, "text-rendering", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(TEXT_SHADOW, "text-shadow", true, CSP_STYLE_ONLY) \
+    X(TEXT_SIZE_ADJUST, "text-size-adjust", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(TEXT_TRANSFORM, "text-transform", true, CSP_STYLE_ONLY) \
-    X(TEXT_WRAP, "text-wrap", false, CSP_SPARSE_MODERN) \
-    X(TEXT_WRAP_STYLE, "text-wrap-style", true, CSP_SPARSE_MODERN) \
-    X(TOP, "top", true, 0) \
-    X(TOUCH_ACTION, "touch-action", true, CSP_SPARSE_MODERN) \
+    X(TEXT_WRAP, "text-wrap", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(TEXT_WRAP_STYLE, "text-wrap-style", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(TOP, "top", true, CSP_STYLE_ONLY) \
+    X(TOUCH_ACTION, "touch-action", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(TRANSFORM, "transform", true, CSP_STYLE_ONLY) \
     X(TRANSFORM_ORIGIN, "transform-origin", true, CSP_USED_GEOMETRY) \
-    X(TRANSFORM_STYLE, "transform-style", true, CSP_SPARSE_MODERN) \
-    X(TRANSITION, "transition", false, 0) \
-    X(TRANSITION_DELAY, "transition-delay", true, 0) \
-    X(TRANSITION_DURATION, "transition-duration", true, 0) \
-    X(TRANSITION_PROPERTY, "transition-property", true, 0) \
-    X(TRANSITION_TIMING_FUNCTION, "transition-timing-function", true, 0) \
-    X(TRANSLATE, "translate", true, CSP_SPARSE_MODERN) \
-    X(UNICODE_BIDI, "unicode-bidi", true, 0) \
-    X(USER_SELECT, "user-select", true, CSP_SPARSE_MODERN) \
+    X(TRANSFORM_STYLE, "transform-style", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(TRANSITION, "transition", false, CSP_STYLE_ONLY) \
+    X(TRANSITION_DELAY, "transition-delay", true, CSP_STYLE_ONLY) \
+    X(TRANSITION_DURATION, "transition-duration", true, CSP_STYLE_ONLY) \
+    X(TRANSITION_PROPERTY, "transition-property", true, CSP_STYLE_ONLY) \
+    X(TRANSITION_TIMING_FUNCTION, "transition-timing-function", true, CSP_STYLE_ONLY) \
+    X(TRANSLATE, "translate", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(UNICODE_BIDI, "unicode-bidi", true, CSP_STYLE_ONLY) \
+    X(USER_SELECT, "user-select", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(VERTICAL_ALIGN, "vertical-align", true, CSP_STYLE_ONLY) \
     X(VISIBILITY, "visibility", true, CSP_STYLE_ONLY) \
     X(WHITE_SPACE, "white-space", true, CSP_STYLE_ONLY) \
     X(WIDTH, "width", true, CSP_USED_GEOMETRY) \
-    X(WILL_CHANGE, "will-change", true, 0) \
+    X(WILL_CHANGE, "will-change", true, CSP_STYLE_ONLY) \
     X(WORD_SPACING, "word-spacing", true, CSP_STYLE_ONLY) \
-    X(WRITING_MODE, "writing-mode", true, 0) \
+    X(WRITING_MODE, "writing-mode", true, CSP_STYLE_ONLY) \
     X(Z_INDEX, "z-index", true, CSP_STYLE_ONLY)
 
 typedef enum {
@@ -2798,7 +2798,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
        as do container-dependent rules.
        Container-relative units may exist only in style attributes; the
        last layout's collected container state reveals those too. */
-    bool independent_style_property = (property_flags & CSP_STYLE_ONLY) != 0;
+    bool independent_style_property =
+        custom_property || (property_flags & CSP_STYLE_ONLY) != 0;
     const ScriptMutationJournal *journal = bridge->mutations;
     bool geometry_independent = !stylesheet_has_container_queries(bridge->stylesheet)
         && !style_container_layout_state_present(bridge->stylesheet);
@@ -4740,7 +4741,8 @@ JSValue js_dom_rendered_text(JSContext *context, JSValueConst this_value,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->stylesheet == NULL || argc < 1) {
+    if (bridge == NULL || argc < 1
+        || !js_rt_bridge_ensure_stylesheet(bridge)) {
         return JS_UNDEFINED;
     }
     lxb_dom_node_t *root = js_rt_bridge_node_arg(context, bridge, argv[0]);
@@ -4848,10 +4850,12 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_get)(JSContext *context,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    lxb_dom_node_t *node = argc > 0 && bridge != NULL
-        ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
-    if (bridge == NULL || bridge->stylesheet == NULL || node == NULL
-        || node->type != LXB_DOM_NODE_TYPE_ELEMENT || argc < 2) {
+    if (bridge == NULL || argc < 2) {
+        return JS_NewString(context, "");
+    }
+    lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || !js_rt_bridge_ensure_stylesheet(bridge)) {
         return JS_NewString(context, "");
     }
     size_t name_length = 0;
@@ -4886,11 +4890,12 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_read)(JSContext *context, JSValueConst 
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->stylesheet == NULL || argc < 2
-        || !JS_IsString(argv[1])) return JS_UNDEFINED;
+    if (bridge == NULL || argc < 2 || !JS_IsString(argv[1]))
+        return JS_UNDEFINED;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || !bridge_node_is_connected(node)) return JS_UNDEFINED;
+        || !bridge_node_is_connected(node)
+        || !js_rt_bridge_ensure_stylesheet(bridge)) return JS_UNDEFINED;
     return computed_style_read_name(context, bridge, node, argc, argv);
 }
 
@@ -4934,14 +4939,15 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->stylesheet == NULL || argc < 2)
+    if (bridge == NULL || argc < 2)
         return JS_UNDEFINED;
     int is_array = JS_IsArray(context, argv[1]);
     if (is_array < 0) return JS_EXCEPTION;
     if (is_array == 0) return JS_UNDEFINED;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || !bridge_node_is_connected(node)) return JS_UNDEFINED;
+        || !bridge_node_is_connected(node)
+        || !js_rt_bridge_ensure_stylesheet(bridge)) return JS_UNDEFINED;
     uint32_t count = 0;
     JSValue length_value = JS_GetPropertyStr(context, argv[1], "length");
     if (JS_IsException(length_value)
@@ -5004,6 +5010,10 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
             value = JS_EXCEPTION;
         } else if (plain && have_base && at == base.node
                    && generation == base_generation
+                   && !(bridge->relayout_dirty != NULL
+                        && *bridge->relayout_dirty
+                        && (computed_style_properties[id].flags
+                            & CSP_STYLE_ONLY) == 0)
                    && !(bridge->layout == NULL
                         && (computed_style_properties[id].flags
                             & CSP_USED_GEOMETRY) != 0)

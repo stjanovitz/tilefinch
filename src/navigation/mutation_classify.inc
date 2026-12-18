@@ -200,6 +200,19 @@ static bool navigation_mutation_is_transient(
     return false;
 }
 
+static bool navigation_attribute_is_non_presentational(const char *name)
+{
+    if (name == NULL || name[0] == '\0') return false;
+    if (strncmp(name, "aria-", 5u) == 0) return true;
+    return strcmp(name, "nonce") == 0
+        || strcmp(name, "loading") == 0
+        || strcmp(name, "decoding") == 0
+        || strcmp(name, "fetchpriority") == 0
+        || strcmp(name, "referrerpolicy") == 0
+        || strcmp(name, "crossorigin") == 0
+        || strcmp(name, "integrity") == 0;
+}
+
 static bool navigation_mutations_are_semantic_only(
     const NavigationSession *session, const ScriptMutationJournal *mutations)
 {
@@ -229,9 +242,12 @@ static bool navigation_mutations_are_semantic_only(
             continue;
         }
         if (record->kind != SCRIPT_MUTATION_ATTRIBUTE
-            || strncmp(record->attribute, "aria-", 5) != 0
+            || !navigation_attribute_is_non_presentational(record->attribute)
             || navigation_selector_mentions_attribute(
-                   &session->page.stylesheet, record->attribute)) {
+                   &session->page.stylesheet, record->attribute)
+            || stylesheet_declarations_read_attribute(
+                   &session->page.stylesheet, record->attribute,
+                   strlen(record->attribute))) {
             return false;
         }
     }

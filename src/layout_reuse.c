@@ -205,7 +205,18 @@ static void layout_reuse_clear_entries(LayoutReuseCache *cache)
     cache->pending_token_count = 0;
     memset(&cache->has_pending, 0, sizeof(cache->has_pending));
     cache->font_publication_active = false;
-    memset(cache->intrinsic, 0, sizeof(cache->intrinsic));
+    if (cache->intrinsic != NULL) {
+        if (cache->intrinsic_count != 0) {
+            memset(cache->intrinsic, 0,
+                   (cache->intrinsic_mask + 1u) * sizeof(*cache->intrinsic));
+        }
+    }
+    cache->intrinsic_count = 0;
+    cache->intrinsic_shortfall = 0;
+    cache->intrinsic_clock = 0;
+    cache->intrinsic_build_clock = 0;
+    cache->pending_intrinsic_count = 0;
+    cache->pending_intrinsic_clear = false;
     if (cache->table_rows != NULL) {
         memset(cache->table_rows, 0,
                sizeof(*cache->table_rows)
@@ -215,15 +226,108 @@ static void layout_reuse_clear_entries(LayoutReuseCache *cache)
     cache->style_build_clock = 0;
 }
 
+static void layout_reuse_clear_intrinsic_entries(LayoutReuseCache *cache)
+{
+    if (cache == NULL) return;
+    if (cache->intrinsic != NULL && cache->intrinsic_count != 0) {
+        memset(cache->intrinsic, 0,
+               (cache->intrinsic_mask + 1u) * sizeof(*cache->intrinsic));
+    }
+    cache->intrinsic_count = 0;
+    cache->intrinsic_shortfall = 0;
+    cache->pending_intrinsic_count = 0;
+    cache->pending_intrinsic_clear = false;
+}
+
+static void layout_reuse_flush_intrinsic_invalidations(LayoutReuseCache *cache);
+
 static void layout_reuse_clear_sizing_entries(LayoutReuseCache *cache)
 {
     if (cache == NULL) return;
-    memset(cache->intrinsic, 0, sizeof(cache->intrinsic));
+    layout_reuse_clear_intrinsic_entries(cache);
     if (cache->table_rows != NULL) {
         memset(cache->table_rows, 0,
                sizeof(*cache->table_rows)
                    * LAYOUT_REUSE_TABLE_ROW_CAPACITY);
     }
+}
+
+bool layout_reuse_intrinsic_ensure(LayoutReuseCache *cache)
+{
+    if (cache == NULL) return false;
+    if (cache->intrinsic != NULL) return true;
+    size_t bytes = LAYOUT_REUSE_INTRINSIC_CAPACITY * sizeof(*cache->intrinsic);
+    if (budget_pressure_required(cache->budget, bytes,
+                                 LAYOUT_REUSE_STYLE_RESERVE_BYTES)) {
+        return false;
+    }
+    LayoutIntrinsicCacheEntry *table = budget_calloc(
+        cache->budget, LAYOUT_REUSE_INTRINSIC_CAPACITY, sizeof(*table));
+    if (table == NULL) return false;
+    cache->intrinsic = table;
+    cache->intrinsic_mask = LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u;
+    cache->stats.retained_bytes += bytes;
+    return true;
+}
+
+static size_t layout_reuse_intrinsic_release(LayoutReuseCache *cache)
+{
+    if (cache == NULL || cache->intrinsic == NULL) return 0;
+    size_t bytes = (cache->intrinsic_mask + 1u) * sizeof(*cache->intrinsic);
+    budget_free(cache->budget, cache->intrinsic);
+    cache->intrinsic = NULL;
+    cache->intrinsic_mask = 0;
+    cache->intrinsic_count = 0;
+    cache->intrinsic_shortfall = 0;
+    cache->intrinsic_clock = 0;
+    cache->intrinsic_build_clock = 0;
+    cache->pending_intrinsic_count = 0;
+    cache->pending_intrinsic_clear = false;
+    cache->stats.retained_bytes -= bytes;
+    return bytes;
+}
+
+static void layout_reuse_fit_intrinsic(LayoutReuseCache *cache)
+{
+    if (cache == NULL || cache->intrinsic == NULL) return;
+    size_t capacity = cache->intrinsic_mask + 1u;
+    size_t wanted = capacity + cache->intrinsic_shortfall;
+    size_t grown = capacity;
+    while (grown < LAYOUT_REUSE_INTRINSIC_CAPACITY_LIMIT
+           && grown < wanted + wanted / 4u) grown *= 2u;
+    while (grown > capacity
+           && budget_pressure_required(
+               cache->budget, grown * sizeof(*cache->intrinsic),
+               LAYOUT_REUSE_STYLE_WORKING_BYTES
+                   + LAYOUT_REUSE_STYLE_RESERVE_BYTES))
+        grown /= 2u;
+    if (grown == capacity) return;
+    LayoutIntrinsicCacheEntry *table =
+        budget_calloc(cache->budget, grown, sizeof(*table));
+    if (table == NULL) return;
+    LayoutIntrinsicCacheEntry *old = cache->intrinsic;
+    cache->intrinsic = table;
+    cache->intrinsic_mask = grown - 1u;
+    size_t moved = 0;
+    for (size_t i = 0; i < capacity; i++) {
+        if (old[i].node == NULL) continue;
+        size_t home = layout_intrinsic_cache_hash(
+            old[i].node, old[i].limit, old[i].kind,
+            old[i].ignore_own_width) & cache->intrinsic_mask;
+        for (size_t probe = 0; probe < LAYOUT_REUSE_INTRINSIC_PROBE_LIMIT;
+             probe++) {
+            LayoutIntrinsicCacheEntry *slot =
+                &table[(home + probe) & cache->intrinsic_mask];
+            if (slot->node == NULL) {
+                *slot = old[i];
+                moved++;
+                break;
+            }
+        }
+    }
+    cache->intrinsic_count = moved;
+    budget_free(cache->budget, old);
+    cache->stats.retained_bytes += (grown - capacity) * sizeof(*table);
 }
 
 void layout_reuse_container_state_changed(LayoutReuseCache *cache)
@@ -336,6 +440,7 @@ size_t layout_reuse_cache_reclaim_styles(LayoutReuseCache *cache)
     cache->stats.retained_bytes -= released;
     /* Run measurements are as optional as resolved values, and resume
        with them. */
+    released += layout_reuse_intrinsic_release(cache);
     released += layout_text_measure_release(cache);
     released += layout_bidi_forget_absence(cache);
     return released;
@@ -350,6 +455,9 @@ void layout_reuse_cache_destroy(LayoutReuseCache *cache)
     Budget *budget = cache->budget;
     (void) layout_bidi_forget_absence(cache);
     layout_reuse_clear_counters(cache);
+    if (cache->intrinsic != NULL) {
+        budget_free(budget, cache->intrinsic);
+    }
     if (cache->table_rows != NULL) {
         budget_free(budget, cache->table_rows);
     }
@@ -419,6 +527,8 @@ void layout_reuse_cache_record_unresolved_visuals(LayoutReuseCache *cache,
 
 static void layout_reuse_drop_styles_within(LayoutReuseCache *cache,
                                             lxb_dom_node_t *scope);
+static void layout_reuse_drop_measurements(LayoutReuseCache *cache,
+                                           lxb_dom_node_t *node);
 
 void layout_reuse_cache_set_extending(LayoutReuseCache *cache, bool extending)
 {
@@ -436,13 +546,16 @@ static void layout_reuse_note_stylesheet_appended(
         return;
     }
     layout_reuse_cache_flush_invalidations(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
     /* Values may change everywhere (a new rule can restyle any element the
        lists still cover), so only the exact selector answers are kept,
        unless the caller names where the rules can reach (it then drops the
        styles there, layout_reuse_cache_drop_styles_within). */
     layout_reuse_clear_counters(cache);
-    if (!keep_styles) layout_reuse_clear_styles(cache);
-    layout_reuse_clear_sizing_entries(cache);
+    if (!keep_styles) {
+        layout_reuse_clear_styles(cache);
+        layout_reuse_clear_sizing_entries(cache);
+    }
     cache->clock = 0;
     if (cache->matches != NULL) {
         if (!lists_valid || remap == NULL) {
@@ -510,10 +623,15 @@ void layout_reuse_cache_drop_styles_within(LayoutReuseCache *cache,
     if (cache == NULL) return;
     if (roots == NULL) {
         layout_reuse_clear_styles(cache);
+        layout_reuse_clear_sizing_entries(cache);
         return;
     }
-    for (size_t i = 0; i < count; i++)
-        if (roots[i] != NULL) layout_reuse_drop_styles_within(cache, roots[i]);
+    for (size_t i = 0; i < count; i++) {
+        if (roots[i] != NULL) {
+            layout_reuse_drop_styles_within(cache, roots[i]);
+            layout_reuse_drop_measurements(cache, roots[i]);
+        }
+    }
 }
 
 void layout_reuse_cache_drop_styles_carrying(LayoutReuseCache *cache,
@@ -525,8 +643,11 @@ void layout_reuse_cache_drop_styles_carrying(LayoutReuseCache *cache,
         LayoutReuseStyleEntry *entry = &cache->styles[i];
         if (entry->node != NULL
             && entry->node->type == LXB_DOM_NODE_TYPE_ELEMENT
-            && style_element_carries_any_key(entry->node, keys, count))
+            && style_element_carries_any_key(entry->node, keys, count)) {
+            lxb_dom_node_t *node = entry->node;
             layout_reuse_drop_style(cache, entry);
+            layout_reuse_drop_measurements(cache, node);
+        }
     }
 }
 
@@ -613,11 +734,14 @@ static bool layout_reuse_invalidate_image_node(LayoutReuseCache *cache,
                                                lxb_dom_node_t *node)
 {
     bool invalidated = false;
-    for (size_t i = 0; i < LAYOUT_REUSE_INTRINSIC_CAPACITY; i++) {
+    for (size_t i = 0; cache->intrinsic != NULL && cache->intrinsic_count != 0
+                       && i <= cache->intrinsic_mask;
+         i++) {
         LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
         if (entry->node != NULL
             && layout_reuse_measurement_touches_node(entry->node, node)) {
             memset(entry, 0, sizeof(*entry));
+            cache->intrinsic_count--;
             invalidated = true;
         }
     }
@@ -1119,15 +1243,52 @@ static void layout_reuse_invalidate_scoped_internal(
 
 /* The intrinsic and table-row measurements of `node`'s subtree and of its
    ancestors: every measurement a change inside the subtree can move. */
+static void layout_reuse_flush_intrinsic_invalidations(LayoutReuseCache *cache)
+{
+    if (cache == NULL) return;
+    if (cache->pending_intrinsic_clear) {
+        layout_reuse_clear_intrinsic_entries(cache);
+        return;
+    }
+    if (cache->pending_intrinsic_count == 0) return;
+    if (cache->intrinsic != NULL && cache->intrinsic_count != 0) {
+        for (size_t i = 0; i <= cache->intrinsic_mask; i++) {
+            LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
+            if (entry->node == NULL) continue;
+            for (size_t n = 0; n < cache->pending_intrinsic_count; n++) {
+                lxb_dom_node_t *node = cache->pending_intrinsic_nodes[n];
+                if (layout_node_is_within(entry->node, node)
+                    || layout_node_is_within(node, entry->node)) {
+                    memset(entry, 0, sizeof(*entry));
+                    cache->intrinsic_count--;
+                    break;
+                }
+            }
+        }
+    }
+    cache->pending_intrinsic_count = 0;
+}
+
 static void layout_reuse_drop_measurements(LayoutReuseCache *cache,
                                            lxb_dom_node_t *node)
 {
-    for (size_t i = 0; i < LAYOUT_REUSE_INTRINSIC_CAPACITY; i++) {
-        LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
-        if (entry->node != NULL
-            && (layout_node_is_within(entry->node, node)
-                || layout_node_is_within(node, entry->node))) {
-            memset(entry, 0, sizeof(*entry));
+    if (cache->intrinsic != NULL && cache->intrinsic_count != 0
+        && !cache->pending_intrinsic_clear) {
+        bool already = false;
+        for (size_t i = 0; i < cache->pending_intrinsic_count; i++) {
+            if (cache->pending_intrinsic_nodes[i] == node) {
+                already = true;
+                break;
+            }
+        }
+        if (!already) {
+            if (cache->pending_intrinsic_count
+                >= sizeof(cache->pending_intrinsic_nodes)
+                       / sizeof(cache->pending_intrinsic_nodes[0])) {
+                layout_reuse_flush_intrinsic_invalidations(cache);
+            }
+            cache->pending_intrinsic_nodes[cache->pending_intrinsic_count++]
+                = node;
         }
     }
     for (size_t i = 0; cache->table_rows != NULL
@@ -1317,7 +1478,48 @@ static void layout_reuse_has_flush(LayoutReuseCache *cache)
     }
     if (dropped != 0) {
         layout_reuse_clear_counters(cache);
-        layout_reuse_clear_sizing_entries(cache);
+        bool anywhere_set = false;
+        for (size_t w = 0; w < sizeof(pending->anywhere) / sizeof(pending->anywhere[0]);
+             w++) {
+            if (pending->anywhere[w] != 0) {
+                anywhere_set = true;
+                break;
+            }
+        }
+        bool scoped_roots = !pending->styles_all
+            && pending->unplaced_rule_count == 0
+            && !pending->roots_everywhere
+            && pending->root_count != 0
+            && !anywhere_set
+            && pending->custom_names == 0
+            && cache->sheet != NULL
+            && cache->sheet->has_plan_ready
+            && cache->sheet->has_plan == pending->plan;
+        if (!scoped_roots) {
+            layout_reuse_clear_sizing_entries(cache);
+        } else {
+            for (size_t i = 0;
+                 cache->intrinsic != NULL && cache->intrinsic_count != 0
+                 && i <= cache->intrinsic_mask; i++) {
+                LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
+                if (entry->node == NULL) continue;
+                for (size_t r = 0; r < pending->root_count; r++) {
+                    lxb_dom_node_t *root =
+                        (lxb_dom_node_t *) pending->roots[r];
+                    if (layout_node_is_within(entry->node, root)
+                        || layout_node_is_within(root, entry->node)) {
+                        memset(entry, 0, sizeof(*entry));
+                        cache->intrinsic_count--;
+                        break;
+                    }
+                }
+            }
+            if (cache->table_rows != NULL) {
+                memset(cache->table_rows, 0,
+                       sizeof(*cache->table_rows)
+                           * LAYOUT_REUSE_TABLE_ROW_CAPACITY);
+            }
+        }
     }
     cache->stats.has_dropped += dropped;
     cache->stats.has_scans++;
@@ -1632,6 +1834,7 @@ void layout_reuse_cache_flush_invalidations(LayoutReuseCache *cache)
 {
     if (cache == NULL) return;
     layout_reuse_has_flush(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
     if (!cache->pending_active) return;
     if (cache->matches != NULL) {
         if (cache->pending_overflow || cache->sheet == NULL) {
@@ -1748,11 +1951,29 @@ void layout_reuse_cache_retire_subtree(LayoutReuseCache *cache,
     } else {
         layout_reuse_drop_styles_within(cache, scope);
     }
-    for (size_t i = 0; i < LAYOUT_REUSE_INTRINSIC_CAPACITY; i++) {
+    if (cache->pending_intrinsic_clear) {
+        layout_reuse_clear_intrinsic_entries(cache);
+    } else if (cache->pending_intrinsic_count != 0) {
+        size_t kept_nodes = 0;
+        for (size_t i = 0; i < cache->pending_intrinsic_count; i++) {
+            lxb_dom_node_t *pending_node = cache->pending_intrinsic_nodes[i];
+            if (layout_node_is_within(pending_node, scope)) {
+                layout_reuse_clear_intrinsic_entries(cache);
+                kept_nodes = 0;
+                break;
+            }
+            cache->pending_intrinsic_nodes[kept_nodes++] = pending_node;
+        }
+        cache->pending_intrinsic_count = (uint8_t) kept_nodes;
+    }
+    for (size_t i = 0; cache->intrinsic != NULL && cache->intrinsic_count != 0
+                       && i <= cache->intrinsic_mask;
+         i++) {
         LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
         if (entry->node != NULL
             && layout_node_is_within(entry->node, scope)) {
             memset(entry, 0, sizeof(*entry));
+            cache->intrinsic_count--;
         }
     }
     for (size_t i = 0; cache->table_rows != NULL
@@ -2186,6 +2407,7 @@ void layout_reuse_cache_invalidate_focus(
                 return;
             }
             layout_reuse_cache_flush_invalidations(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
             layout_reuse_clear_counters(cache);
             layout_reuse_clear_styles(cache);
             layout_reuse_clear_sizing_entries(cache);
@@ -2213,6 +2435,7 @@ void layout_reuse_cache_invalidate_focus(
             forward = style_focus_selector_reaches_forward(
                 cache->sheet->custom_rules[custom[i]].selector);
         layout_reuse_cache_flush_invalidations(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
         /* Self-only focus rules cannot change another subject's answer.
            Descendant inheritance still follows the changed parent style. */
         layout_reuse_drop_subtree(cache, node, true);
@@ -2270,6 +2493,7 @@ void layout_reuse_cache_invalidate_checked(
         return;
     }
     layout_reuse_cache_flush_invalidations(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
     /* Only rules that can observe checkedness change their answer, and the
        elements they can select are found by those rules' fast keys, however
        far a sibling or descendant combinator carries the state. Every other
@@ -2877,6 +3101,7 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
     layout_verify_summary();
 #endif
     layout_reuse_cache_flush_invalidations(cache);
+    layout_reuse_flush_intrinsic_invalidations(cache);
     if (cache->style_pressure_trimmed
         && !budget_pressure_required(cache->budget,
                                      LAYOUT_REUSE_STYLE_WORKING_BYTES,
@@ -2891,6 +3116,12 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
         ) layout_reuse_fit_styles(cache);
     cache->style_shortfall = 0;
     cache->style_build_clock = cache->clock;
+    if (cache->intrinsic != NULL
+        && cache->intrinsic_shortfall > (cache->intrinsic_mask + 1u) / 16u) {
+        layout_reuse_fit_intrinsic(cache);
+    }
+    cache->intrinsic_shortfall = 0;
+    cache->intrinsic_build_clock = cache->intrinsic_clock;
     uint64_t sheet_generation =
         sheet == NULL ? 0 : sheet->build_generation;
     bool matches_supported = style_retained_matches_supported(sheet);

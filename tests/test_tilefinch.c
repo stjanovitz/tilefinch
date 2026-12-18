@@ -2937,8 +2937,11 @@ static bool test_streaming_navigation_lifecycle(Budget *budget)
         && navigation.last_stream.peak_buffered_bytes <= 16384
         && navigation.script_parser_blocking == 2
         && navigation.script_loaded == 1
+        /* Script 1 queries getComputedStyle (materializing the sheet lazily);
+           script 2 does not touch CSSOM/layout (no redundant reuse check);
+           commit adopts the sheet cleanly. */
         && navigation.performance.blocking_stylesheet_builds == 1
-        && navigation.performance.blocking_stylesheet_reuses == 1
+        && navigation.performance.blocking_stylesheet_reuses == 0
         && navigation.performance.blocking_stylesheet_adoptions == 1
         && navigation.performance.blocking_stylesheet_final_reuses == 1
         && navigation.page.external_stylesheets.loaded == 1
@@ -3189,8 +3192,8 @@ static bool test_streaming_stylesheet_checkpoint_reuse(Budget *budget)
         NULL, NULL, true);
     bool ok = loaded && navigation.page.loaded
         && navigation.script_parser_blocking == 3
-        && navigation.performance.blocking_stylesheet_builds == 2
-        && navigation.performance.blocking_stylesheet_reuses == 1
+        && navigation.performance.blocking_stylesheet_builds == 1
+        && navigation.performance.blocking_stylesheet_reuses == 0
         /* The trailing <style> is a pure suffix of the checkpoint's inputs:
            commit appends it to the checkpoint sheet (the probe below proves
            the later rule wins) instead of parsing every sheet again. */

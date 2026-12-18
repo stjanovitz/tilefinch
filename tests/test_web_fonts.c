@@ -128,7 +128,9 @@ static bool test_inline_discovery_and_canonicalization(void)
     tilefinch_platform_set_services(NULL);
     CHECK(phases.stylesheet_parse_calls != 0);
     CHECK(phases.font_scan_calls == 0);
-    CHECK(phases.font_fixup_calls != 0);
+    /* Lazy declaration parsing defers .target until style resolution, after
+       all @font-face rules are discovered, so no eager font-fixup pass runs. */
+    CHECK(phases.font_fixup_calls == 0);
 
     StylesheetWebFontStats stats = {0};
     CHECK(stylesheet_web_font_stats(&sheet, &stats));

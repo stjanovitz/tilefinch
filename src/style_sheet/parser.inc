@@ -833,7 +833,7 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
                     css + delimiter + 1, close - delimiter - 1)) return false;
         } else if (css_header_rule(header, header_length, "@media",
                             &condition, &condition_length)) {
-            if (media_matches(sheet, condition, condition_length)
+            if (media_matches_for_parse(sheet, condition, condition_length)
                 && !parse_nested_style_block(
                        context, css, delimiter + 1, close, selectors,
                        selector_length, depth + 1)) return false;
@@ -1045,7 +1045,7 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
                     css + brace + 1, close - brace - 1)) return false;
         } else if (css_header_rule(header, header_length, "@media",
                             &condition, &condition_length)) {
-            if (media_matches(sheet, condition, condition_length)
+            if (media_matches_for_parse(sheet, condition, condition_length)
                 && !parse_css_range_nested(
                        context, css, brace + 1, close,
                        depth + 1, font_faces_allowed)) return false;
@@ -1272,7 +1272,9 @@ static void style_css_reintern_declarations(Stylesheet *sheet)
         }
         if (duplicate != UINT32_MAX) {
             mapping[old] = duplicate;
-            if (candidate.deferred_declarations != NULL) {
+            if (candidate.deferred_declarations != NULL
+                && (candidate.deferred_program_reserved
+                    & STYLE_DEFERRED_ARENA_BACKED) == 0) {
                 size_t bytes = candidate.deferred_length + 1u;
                 if (bytes <= sheet->deferred_bytes) {
                     sheet->deferred_bytes -= bytes;

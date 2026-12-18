@@ -57,7 +57,7 @@
    position follows a 320 px video, so a 408 px cut drops it). A covered
    empty attempt at that depth waits for the body to double: what follows
    flows below the screen. */
-#define PREVIEW_POLICY_EMPTY_ELEMENTS 32u
+#define PREVIEW_POLICY_EMPTY_ELEMENTS 128u
 #define PREVIEW_POLICY_EMPTY_ELEMENTS_LIMIT (64u * 1024u)
 /* After any attempt ends, no extension starts until the stream has had
    this many times that attempt's cost (layout, retained copy, raster and

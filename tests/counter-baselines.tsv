@@ -58,7 +58,7 @@ float-article	stylesheet-diagnostics.selector-drops	0
 float-article	stylesheet-diagnostics.supported	61
 float-article	stylesheet-diagnostics.supports-false	0
 float-article	stylesheet-diagnostics.unknown-media	0
-float-article	stylesheet.deferred-bytes	706
+float-article	stylesheet.deferred-bytes	0
 float-article	stylesheet.important-rules	0
 float-article	stylesheet.layers	0
 float-article	stylesheet.rules	13
@@ -94,7 +94,7 @@ grid-tracks	stylesheet-diagnostics.selector-drops	0
 grid-tracks	stylesheet-diagnostics.supported	44
 grid-tracks	stylesheet-diagnostics.supports-false	0
 grid-tracks	stylesheet-diagnostics.unknown-media	0
-grid-tracks	stylesheet.deferred-bytes	102
+grid-tracks	stylesheet.deferred-bytes	0
 grid-tracks	stylesheet.important-rules	0
 grid-tracks	stylesheet.layers	0
 grid-tracks	stylesheet.rules	13

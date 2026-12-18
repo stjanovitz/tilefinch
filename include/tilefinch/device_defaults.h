@@ -20,7 +20,7 @@
    at SCRIPT_REALM_MAXIMUM_FILE_BYTES (8 MiB). */
 #define BROWSER_PSP_APP_SCRIPT_TOTAL_MB 16u
 #define BROWSER_PSP_APP_SCRIPT_FILE_KB 4096u
-#define BROWSER_PSP_APP_SCRIPT_COUNT 256u
+#define BROWSER_PSP_APP_SCRIPT_COUNT 512u
 #define BROWSER_PSP_APP_SCRIPT_TIMEOUT_MS 60000u
 #define BROWSER_PSP_APP_GC_GROWTH_PERCENT 150u
 #define BROWSER_PSP_APP_JS_ARRAY_CAP_KB 4096u
@@ -38,7 +38,7 @@
 /* Match the existing bounded document ledger, including late component
    chunks. These are request/input ceilings; parse admission still reserves
    layout headroom inside the unchanged shared page Budget. */
-#define BROWSER_PSP_APP_STYLESHEETS 32u
+#define BROWSER_PSP_APP_STYLESHEETS 64u
 #define BROWSER_PSP_APP_STYLESHEET_BYTES (3u * 1024u * 1024u)
 #define BROWSER_PSP_APP_STYLESHEET_FILE_BYTES (768u * 1024u)
 #define BROWSER_PSP_APP_IMAGES 24u

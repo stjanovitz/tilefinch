@@ -45,6 +45,8 @@ class ShippingSmokeTests(unittest.TestCase):
             "ffmpeg": "exit 1",
             "pgrep": "exit 1",  # Never signal a real emulator.
             "open": FAKE_OPEN,
+            # Keep the early-exit poll loop responsive against instant-exit FAKE_OPEN.
+            "sleep": "exec /bin/sleep 0.05",
             # macOS getconf can return the existing TMPDIR verbatim.
             "getconf": "printf '%s\\n' \"${TMPDIR:-$FAKE_ROOT/safe-temp}\"",
         }.items():

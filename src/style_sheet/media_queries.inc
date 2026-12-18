@@ -23,6 +23,7 @@ typedef struct {
     /* Size container features (width, height, inline-size, block-size,
        aspect-ratio, orientation) instead of media features. */
     bool container;
+    bool viewport_dependent;
     unsigned conditions;
 } MediaEvaluation;
 
@@ -86,6 +87,7 @@ static bool media_length(MediaEvaluation *evaluation, const char *text,
     if (!function && !isdigit((unsigned char) text[0]) && text[0] != '.'
         && text[0] != '+' && text[0] != '-') return false;
     if (nesting) return false;
+    if (!evaluation->container) evaluation->viewport_dependent = true;
     int32_t pixels_q8;
     if (!style_math_resolve_media_length(text, length,
             evaluation->viewport_width, evaluation->viewport_height,
@@ -102,12 +104,14 @@ static bool media_dimension(MediaEvaluation *evaluation, const char *text,
        features exist only for media. */
     bool container = evaluation->container;
     if (span_case_equal(text, length, "width")
-        || (container && span_case_equal(text, length, "inline-size")))
+        || (container && span_case_equal(text, length, "inline-size"))) {
+        if (!container) evaluation->viewport_dependent = true;
         *value = evaluation->width;
-    else if (span_case_equal(text, length, "height")
-             || (container && span_case_equal(text, length, "block-size")))
+    } else if (span_case_equal(text, length, "height")
+             || (container && span_case_equal(text, length, "block-size"))) {
+        if (!container) evaluation->viewport_dependent = true;
         *value = evaluation->height;
-    else if (!container && span_case_equal(text, length, "device-width"))
+    } else if (!container && span_case_equal(text, length, "device-width"))
         *value = evaluation->device_width;
     else if (!container && span_case_equal(text, length, "device-height"))
         *value = evaluation->device_height;
@@ -125,7 +129,7 @@ static bool media_compare(double left, const char *operator, size_t length,
 
 /* The ratio feature: aspect-ratio (the queried box's width / height), plus
    device-aspect-ratio (the screen's) for media; `size` receives the two. */
-static bool media_ratio_feature(const MediaEvaluation *evaluation,
+static bool media_ratio_feature(MediaEvaluation *evaluation,
                                 const char *text, size_t length,
                                 double size[2])
 {
@@ -134,7 +138,11 @@ static bool media_ratio_feature(const MediaEvaluation *evaluation,
         && span_case_equal(text, length, "device-aspect-ratio");
     size[0] = device ? evaluation->device_width : evaluation->width;
     size[1] = device ? evaluation->device_height : evaluation->height;
-    return device || span_case_equal(text, length, "aspect-ratio");
+    if (!device && span_case_equal(text, length, "aspect-ratio")) {
+        if (!evaluation->container) evaluation->viewport_dependent = true;
+        return true;
+    }
+    return device;
 }
 
 /* <ratio> = <number [0,inf]> [ / <number (0,inf]> ]? */
@@ -332,9 +340,10 @@ static MediaTruth media_feature(MediaEvaluation *evaluation, const char *text,
             return MEDIA_UNKNOWN;
         }
         const char *expected = features[feature].expected;
-        if (features[feature].value_kind == MEDIA_VALUE_ORIENTATION)
+        if (features[feature].value_kind == MEDIA_VALUE_ORIENTATION) {
+            if (!evaluation->container) evaluation->viewport_dependent = true;
             expected = evaluation->width > evaluation->height ? "landscape" : "portrait";
-        else if (features[feature].value_kind == MEDIA_VALUE_SCHEME)
+        } else if (features[feature].value_kind == MEDIA_VALUE_SCHEME)
             expected = stylesheet_prefers_dark_color_scheme() ? "dark" : "light";
         else if (features[feature].value_kind == MEDIA_VALUE_SCRIPTING)
             /* A page drawn with scripts off renders its <noscript>. */
@@ -483,10 +492,12 @@ static bool media_evaluate_list(MediaEvaluation *evaluation, const char *text,
     return result;
 }
 
-static bool media_evaluate(const Stylesheet *sheet, const char *text, size_t length,
-                           double resolution, int width, int height,
-                           int device_width, int device_height)
+static bool media_evaluate_tracked(
+    const Stylesheet *sheet, const char *text, size_t length,
+    double resolution, int width, int height,
+    int device_width, int device_height, bool *viewport_dependent)
 {
+    if (viewport_dependent != NULL) *viewport_dependent = false;
     if (!text || length > MEDIA_LIST_TEXT_LIMIT) return false;
     const char *content = text; size_t content_length = length; trim(&content, &content_length);
     if (!content_length) return true;
@@ -496,7 +507,18 @@ static bool media_evaluate(const Stylesheet *sheet, const char *text, size_t len
                                   .viewport_height = height,
                                   .device_width = device_width,
                                   .device_height = device_height};
-    return media_evaluate_list(&evaluation, text, length);
+    bool matched = media_evaluate_list(&evaluation, text, length);
+    if (viewport_dependent != NULL)
+        *viewport_dependent = evaluation.viewport_dependent;
+    return matched;
+}
+
+static bool media_evaluate(const Stylesheet *sheet, const char *text, size_t length,
+                           double resolution, int width, int height,
+                           int device_width, int device_height)
+{
+    return media_evaluate_tracked(sheet, text, length, resolution, width, height,
+                                  device_width, device_height, NULL);
 }
 
 bool style_container_condition_matches(const char *text, size_t length,

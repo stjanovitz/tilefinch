@@ -1180,6 +1180,7 @@ static lxb_dom_node_t *selector_query(
          at != NULL; at = dom_document_order_next(&traversal)) {
         if (bridge_query_node_hidden_by_shadow(
                 bridge, at, boundary, &traversal, &shadow_depth)) continue;
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (bridge_query_selector_matches(&query, at, boundary)) return at;
     }
     return NULL;
@@ -1401,6 +1402,7 @@ static bool query_all_nodes(DomBridge *bridge, lxb_dom_node_t *node,
          at = dom_document_order_next(&traversal)) {
         if (bridge_query_node_hidden_by_shadow(
                 bridge, at, boundary, &traversal, &shadow_depth)) continue;
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (by_name ? bridge_element_has_qualified_name(at, selector, length)
             : bridge_query_selector_matches(&query, at, boundary)) {
             int64_t handle = js_rt_bridge_register_node(bridge, at);
@@ -1815,6 +1817,27 @@ JSValue js_dom_query_selector_method(JSContext *context,
     int64_t scope = dom_method_scope_handle(context, this_value);
     if (scope < 0) return JS_EXCEPTION;
     JSValue selector = argc > 0 ? argv[0] : JS_UNDEFINED;
+    if (scope == 0 && JS_IsString(selector)) {
+        size_t len = 0;
+        const char *text = JS_ToCStringLen(context, &len, selector);
+        if (text == NULL) return JS_EXCEPTION;
+        bool valid_ident = len > 1 && len <= 129 && text[0] == '#'
+            && (isalpha((unsigned char) text[1]) || text[1] == '_');
+        for (size_t i = 2; valid_ident && i < len; i++) {
+            unsigned char byte = (unsigned char) text[i];
+            valid_ident = isalnum(byte) || byte == '-' || byte == '_';
+        }
+        if (valid_ident) {
+            JSValue identifier = JS_NewStringLen(context, text + 1, len - 1);
+            JS_FreeCString(context, text);
+            if (JS_IsException(identifier)) return identifier;
+            JSValue by_id = js_dom_get_element_by_id_method(
+                context, this_value, 1, &identifier);
+            JS_FreeValue(context, identifier);
+            return by_id;
+        }
+        JS_FreeCString(context, text);
+    }
     JSValue handle = JS_NewInt64(context, scope);
     JSValue arguments[2] = { selector, handle };
     JSValue found = js_dom_query(context, JS_UNDEFINED, 2, arguments);
@@ -2732,7 +2755,12 @@ static int fast_getter_receiver(JSContext *context, DomBridge *bridge,
                                 int64_t *resolved_handle)
 {
     if (bridge == NULL || !JS_IsObject(receiver)) return 0;
-    JSValue handle_value = JS_GetPropertyStr(context, receiver, "__handle");
+    if (bridge->atom_handle == JS_ATOM_NULL) {
+        bridge->atom_handle = JS_NewAtom(context, "__handle");
+        if (bridge->atom_handle == JS_ATOM_NULL) return -1;
+    }
+    JSValue handle_value = JS_GetProperty(context, receiver,
+                                          bridge->atom_handle);
     if (JS_IsException(handle_value)) return -1;
     int64_t handle = 0;
     bool numeric = JS_IsNumber(handle_value)
@@ -2750,10 +2778,22 @@ static int fast_getter_receiver(JSContext *context, DomBridge *bridge,
 /* A script-side detached parent (JavaScript-only trees) takes the script
    path. 1: none; 0: present; -1: exception. */
 static int fast_getter_no_detached_parent(JSContext *context,
+                                          DomBridge *bridge,
                                           JSValueConst receiver)
 {
-    JSValue parent = JS_GetPropertyStr(context, receiver,
-                                       "__tilefinchDetachedParent");
+    JSValue parent;
+    if (bridge != NULL) {
+        if (bridge->atom_detached_parent == JS_ATOM_NULL) {
+            bridge->atom_detached_parent = JS_NewAtom(
+                context, "__tilefinchDetachedParent");
+            if (bridge->atom_detached_parent == JS_ATOM_NULL) return -1;
+        }
+        parent = JS_GetProperty(context, receiver,
+                                bridge->atom_detached_parent);
+    } else {
+        parent = JS_GetPropertyStr(context, receiver,
+                                   "__tilefinchDetachedParent");
+    }
     if (JS_IsException(parent)) return -1;
     int present = JS_ToBool(context, parent);
     JS_FreeValue(context, parent);
@@ -2808,7 +2848,7 @@ static JSValue js_dom_fast_getter(JSContext *context, JSValueConst receiver,
     if (ready < 0) return JS_EXCEPTION;
     if (ready > 0 && (kind == FAST_GETTER_PARENT_NODE
                       || kind == FAST_GETTER_PARENT_ELEMENT)) {
-        ready = fast_getter_no_detached_parent(context, receiver);
+        ready = fast_getter_no_detached_parent(context, bridge, receiver);
         if (ready < 0) return JS_EXCEPTION;
         /* The property lookup can run author code and retire the node. Use
            the captured generation-bearing handle, never a second observable
@@ -2927,6 +2967,7 @@ JSValue js_dom_make_fast_getter(JSContext *context, JSValueConst this_value,
 /* Native receiver methods, same contract as the getters above. */
 enum {
     FAST_METHOD_GET_ATTRIBUTE = 0,
+    FAST_METHOD_HAS_ATTRIBUTE = 1,
     FAST_METHOD_COUNT
 };
 
@@ -2936,8 +2977,9 @@ static JSValue js_dom_fast_method(JSContext *context, JSValueConst receiver,
 {
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = NULL;
-    if (kind == FAST_METHOD_GET_ATTRIBUTE && argc > 0
-        && JS_IsString(argv[0])) {
+    if ((kind == FAST_METHOD_GET_ATTRIBUTE
+         || kind == FAST_METHOD_HAS_ATTRIBUTE)
+        && argc > 0 && JS_IsString(argv[0])) {
         int ready = fast_getter_receiver(context, bridge, receiver, &node, NULL);
         if (ready < 0) return JS_EXCEPTION;
         if (ready > 0 && node->type == LXB_DOM_NODE_TYPE_ELEMENT
@@ -2956,6 +2998,11 @@ static JSValue js_dom_fast_method(JSContext *context, JSValueConst receiver,
             }
             JS_FreeCString(context, name);
             if (ascii) {
+                if (kind == FAST_METHOD_HAS_ATTRIBUTE) {
+                    return JS_NewBool(context, lxb_dom_element_has_attribute(
+                        lxb_dom_interface_element(node),
+                        (const lxb_char_t *) lowered, length));
+                }
                 size_t value_length = 0;
                 const lxb_char_t *value = lxb_dom_element_get_attribute(
                     lxb_dom_interface_element(node),
@@ -3869,6 +3916,20 @@ static lxb_dom_node_t *bridge_text_content_next(
 
 static JSValue bridge_text_string(JSContext *context, const char *text, size_t length)
 {
+    /* A large textContent read (such as a multi-megabyte inline JSON payload)
+       allocates rope chunks that do not trigger automatic GC on every chunk.
+       Collect due garbage before allocating when the string would otherwise
+       push past the heap's remaining headroom. */
+    if (length >= 64u * 1024u) {
+        DomBridge *bridge = JS_GetContextOpaque(context);
+        ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
+        if (runtime != NULL
+            && length > script_runtime_heap_remaining(runtime)
+            && (length > script_runtime_heap_available(runtime)
+                || js_rt_gc_due(runtime))) {
+            (void) script_runtime_collect_and_trim(runtime);
+        }
+    }
     return JS_NewStringLenUTF8RopePortable(context, text, length);
 }
 

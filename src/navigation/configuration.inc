@@ -632,7 +632,8 @@ typedef struct {
     bool awaiting_realm;
 } NavigationPreload;
 
-#define NAVIGATION_PRELOAD_LIMIT 8
+#define NAVIGATION_PRELOAD_LIMIT 24
+#define NAVIGATION_IGNORED_PRELOAD_LIMIT 64
 _Static_assert(NAVIGATION_PRELOAD_LIMIT <= SCRIPT_PRELOADED_SCRIPT_LIMIT,
                "the map of preloaded scripts has room for every preload");
 #define NAVIGATION_PRELOAD_CONCURRENCY 2
@@ -796,6 +797,8 @@ typedef struct {
     int viewport_width;
     NavigationPreload preloads[NAVIGATION_PRELOAD_LIMIT];
     size_t preload_count;
+    lxb_dom_node_t *ignored_preloads[NAVIGATION_IGNORED_PRELOAD_LIMIT];
+    size_t ignored_preload_count;
     /* Bytes of the preloads' held_body responses, within
        SCRIPT_PRELOADED_SCRIPT_BYTE_LIMIT. */
     size_t held_preload_bytes;

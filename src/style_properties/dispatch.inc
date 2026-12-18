@@ -388,6 +388,96 @@ static const StylePropertyEntry *style_property_lookup(const char *name,
     return NULL;
 }
 
+uint16_t style_property_prescan_flags(const char *name, size_t name_length)
+{
+    if (name == NULL || name_length == 0) return 0;
+    if (name_length == 3 && (name[0] | 0x20) == 'a'
+        && (name[1] | 0x20) == 'l' && (name[2] | 0x20) == 'l') {
+        return STYLE_PRESCAN_PROP_ALL;
+    }
+    const StylePropertyEntry *entry = style_property_lookup(name, name_length);
+    if (entry == NULL) return 0;
+    uint16_t flags = STYLE_PRESCAN_PROP_KNOWN;
+    const char *canonical = entry->name;
+    size_t len = entry->name_length;
+    switch (canonical[0]) {
+    case 'b':
+        if (len >= 10 && memcmp(canonical, "background", 10) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER;
+            if (len == 10 || (len == 16 && memcmp(canonical + 10, "-image", 6) == 0))
+                flags |= STYLE_PRESCAN_PROP_IMAGE;
+        } else if (len == 10 && memcmp(canonical, "block-size", 10) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_SIZE;
+        } else if (len >= 12 && memcmp(canonical, "border-image", 12) == 0) {
+            flags |= STYLE_PRESCAN_PROP_IMAGE;
+        }
+        break;
+    case 'c':
+        if (len == 5 && memcmp(canonical, "color", 5) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_INHERIT;
+        } else if (len == 7 && memcmp(canonical, "content", 7) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER | STYLE_PRESCAN_PROP_CONTENT
+                | STYLE_PRESCAN_PROP_IMAGE;
+        }
+        break;
+    case 'd':
+        if (len == 7 && memcmp(canonical, "display", 7) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER;
+        } else if (len == 9 && memcmp(canonical, "direction", 9) == 0) {
+            flags |= STYLE_PRESCAN_PROP_BIDI;
+        }
+        break;
+    case 'f':
+        if (len >= 4 && memcmp(canonical, "font", 4) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_INHERIT;
+        }
+        break;
+    case 'h':
+        if (len == 6 && memcmp(canonical, "height", 6) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_SIZE;
+        }
+        break;
+    case 'i':
+        if (len == 11 && memcmp(canonical, "inline-size", 11) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_SIZE;
+        }
+        break;
+    case 'l':
+        if (len >= 10 && memcmp(canonical, "list-style", 10) == 0) {
+            flags |= STYLE_PRESCAN_PROP_IMAGE;
+        }
+        break;
+    case 'm':
+        if (len >= 4 && memcmp(canonical, "mask", 4) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER | STYLE_PRESCAN_PROP_IMAGE;
+        }
+        break;
+    case 'u':
+        if (len == 12 && memcmp(canonical, "unicode-bidi", 12) == 0) {
+            flags |= STYLE_PRESCAN_PROP_BIDI;
+        }
+        break;
+    case 'v':
+        if (len == 10 && memcmp(canonical, "visibility", 10) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER;
+        }
+        break;
+    case 'w':
+        if (len == 5 && memcmp(canonical, "width", 5) == 0) {
+            flags |= STYLE_PRESCAN_PROP_SVG_SIZE;
+        }
+        break;
+    case '-':
+        if (len >= 12 && memcmp(canonical, "-webkit-mask", 12) == 0) {
+            flags |= STYLE_PRESCAN_PROP_DISCOVER | STYLE_PRESCAN_PROP_IMAGE;
+        }
+        break;
+    default:
+        break;
+    }
+    return flags;
+}
+
 bool style_property_name_is_logical(const char *name, size_t length)
 {
     #define LOGICAL_EDGE(prefix) \

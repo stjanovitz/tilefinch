@@ -579,6 +579,8 @@ typedef enum {
     LAZY_BOOTSTRAP_MULTIPLAYER,
     LAZY_BOOTSTRAP_GPU,
     LAZY_BOOTSTRAP_NAVIGATION,
+    LAZY_BOOTSTRAP_WEBSOCKET,
+    LAZY_BOOTSTRAP_RANGE,
     LAZY_BOOTSTRAP_COUNT
 } LazyBootstrapFeature;
 
@@ -593,7 +595,8 @@ _Static_assert(LAZY_BOOTSTRAP_INDEXED_DB == 1 && LAZY_BOOTSTRAP_MOTION == 2
                && LAZY_BOOTSTRAP_FILE_READER == 26
                && LAZY_BOOTSTRAP_MULTIPLAYER == 27
                && LAZY_BOOTSTRAP_GPU == 28
-               && LAZY_BOOTSTRAP_NAVIGATION == 29,
+               && LAZY_BOOTSTRAP_NAVIGATION == 29
+               && LAZY_BOOTSTRAP_WEBSOCKET == 30,
                "hardening.js names hook features by these values");
 _Static_assert(LAZY_BOOTSTRAP_COUNT == SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT,
                "lazy bootstrap state must cover every feature");
@@ -763,6 +766,8 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
      LAZY_BOOTSTRAP_HTML_ELEMENT_PROTOTYPE},
     {"EventSource", LAZY_BOOTSTRAP_EVENT_SOURCE, LAZY_BOOTSTRAP_GLOBAL},
     {"FileReader", LAZY_BOOTSTRAP_FILE_READER, LAZY_BOOTSTRAP_GLOBAL},
+    {"WebSocket", LAZY_BOOTSTRAP_WEBSOCKET, LAZY_BOOTSTRAP_GLOBAL},
+    {"Range", LAZY_BOOTSTRAP_RANGE, LAZY_BOOTSTRAP_GLOBAL},
     /* navigator.gpu's getter (platform.js) loads it through a private
        native, in secure contexts only. */
     {"GPU", LAZY_BOOTSTRAP_GPU, LAZY_BOOTSTRAP_GLOBAL},
@@ -806,6 +811,8 @@ static const char *runtime_lazy_bootstrap_name(LazyBootstrapFeature feature)
     case LAZY_BOOTSTRAP_FILE_READER: return "FileReader";
     case LAZY_BOOTSTRAP_MULTIPLAYER: return "Multiplayer";
     case LAZY_BOOTSTRAP_GPU: return "WebGPU";
+    case LAZY_BOOTSTRAP_WEBSOCKET: return "WebSocket";
+    case LAZY_BOOTSTRAP_RANGE: return "Range";
     default: return "Platform feature";
     }
 }
@@ -1822,6 +1829,26 @@ static bool runtime_load_lazy_bootstrap_module(
                          browser_bootstrap_gpu_bytecode),
             "<browser-gpu-lazy>", &browser_bootstrap_gpu_bytecode,
             false, trace, &total_us, &compile_us);
+    } else if (feature == LAZY_BOOTSTRAP_WEBSOCKET) {
+        evaluated = runtime_evaluate_bootstrap_profiled(
+            runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                         browser_bootstrap_websocket,
+                         browser_bootstrap_websocket_bytecode),
+            "<browser-websocket-lazy>",
+            &browser_bootstrap_websocket_bytecode, false, trace,
+            &total_us, &compile_us);
+    } else if (feature == LAZY_BOOTSTRAP_RANGE) {
+        if (runtime_lazy_privileges(runtime, false, true)) {
+            evaluated = runtime_evaluate_bootstrap_profiled(
+                runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                             browser_bootstrap_range,
+                             browser_bootstrap_range_bytecode),
+                "<browser-range-lazy>",
+                &browser_bootstrap_range_bytecode, false, trace,
+                &total_us, &compile_us);
+        }
+        if (!runtime_lazy_privileges(runtime, false, false))
+            evaluated = false;
     } else if (feature == LAZY_BOOTSTRAP_CSSOM_RULES) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -2332,6 +2359,10 @@ RUNTIME_ENSURE_NATIVE(event_source, LAZY_BOOTSTRAP_EVENT_SOURCE,
                       "EventSource could not be initialized")
 RUNTIME_ENSURE_NATIVE(file_reader, LAZY_BOOTSTRAP_FILE_READER,
                       "FileReader could not be initialized")
+RUNTIME_ENSURE_NATIVE(websocket, LAZY_BOOTSTRAP_WEBSOCKET,
+                      "WebSocket could not be initialized")
+RUNTIME_ENSURE_NATIVE(range, LAZY_BOOTSTRAP_RANGE,
+                      "Range could not be initialized")
 RUNTIME_ENSURE_NATIVE(canvas, LAZY_BOOTSTRAP_CANVAS,
                       "Canvas support could not be initialized")
 RUNTIME_ENSURE_NATIVE(motion, LAZY_BOOTSTRAP_MOTION,
@@ -2877,6 +2908,12 @@ static const JsRtNative runtime_entry_natives[] = {
     { "__tilefinchEnsureFileReaderBootstrap",
       js_runtime_ensure_file_reader_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchEnsureWebSocketBootstrap",
+      js_runtime_ensure_websocket_bootstrap, 0,
+      JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchEnsureRangeBootstrap",
+      js_runtime_ensure_range_bootstrap, 0,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchLazyLoading", js_runtime_lazy_loading, 0,
       JS_RT_NATIVE_TRANSIENT | JS_RT_NATIVE_UNPROFILED },
 };
@@ -3379,7 +3416,7 @@ static ScriptRuntime *runtime_create_host(
 #endif
     host->bridge.stylesheet = options->stylesheet;
     host->bridge.maximum_scripts = options->maximum_scripts == 0
-        ? SCRIPT_DYNAMIC_TASK_LIMIT : options->maximum_scripts;
+        ? SCRIPT_DEFAULT_MAXIMUM_SCRIPTS : options->maximum_scripts;
     if (host->bridge.maximum_scripts > SCRIPT_REALM_MAXIMUM_SCRIPTS) {
         host->bridge.maximum_scripts = SCRIPT_REALM_MAXIMUM_SCRIPTS;
     }
@@ -4020,6 +4057,10 @@ static const RuntimeBootstrapStep runtime_bootstrap_sequence[] = {
                                   LAZY_BOOTSTRAP_FILE_READER),
     RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
                                   LAZY_BOOTSTRAP_EVENT_SOURCE),
+    RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
+                                  LAZY_BOOTSTRAP_WEBSOCKET),
+    RUNTIME_BOOTSTRAP_LAZY_MODULE(RUNTIME_BOOTSTRAP_ALWAYS,
+                                  LAZY_BOOTSTRAP_RANGE),
 #if !defined(TILEFINCH_BOOTSTRAP_BYTECODE_ONLY)
     /* Diagnostic source only: no bytecode is generated for it. */
     { RUNTIME_BOOTSTRAP_EVALUATE, RUNTIME_BOOTSTRAP_IF_TRACE_DPU, false, 0,
@@ -4335,7 +4376,7 @@ static const char *const runtime_required_arguments[] = {
         "KeyboardEvent MessageEvent "
         "MouseEvent MutationObserver PerformanceObserver PointerEvent "
         "PopStateEvent ProgressEvent Request ResizeObserver StorageEvent "
-        "TransitionEvent UIEvent URL WebSocket",
+        "TransitionEvent UIEvent URL",
     "Document:adoptNode createComment createElement createElementNS "
         "createEvent createTextNode elementFromPoint getElementById "
         "getElementsByClassName getElementsByName getElementsByTagName "
@@ -4364,7 +4405,9 @@ static const char *const runtime_required_arguments[] = {
     "Permissions:query",
     "FormData Headers URLSearchParams:append delete get has set",
     "FormData URLSearchParams:getAll",
-    "*window:AnimationEvent EventSource Worker createImageBitmap",
+    "*window:AnimationEvent EventSource WebSocket Worker createImageBitmap",
+    "*Range:selectNode selectNodeContents setEnd setEndAfter setEndBefore "
+        "setStart setStartAfter setStartBefore",
     "*FontFaceSet:load",
     "*ReadableStream:pipeTo",
     "*SubtleCrypto:decrypt deriveBits deriveKey digest encrypt exportKey "

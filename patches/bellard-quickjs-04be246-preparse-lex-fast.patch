@@ -1,0 +1,661 @@
+diff --git a/quickjs.c b/quickjs.c
+index be134c0fe..cca5dd797 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -4643,6 +4643,43 @@ static size_t count_ascii(const uint8_t *buf, size_t len)
+     return p - buf;
+ }
+ 
++static inline JSAtom js_dup_atom_fast(JSContext *ctx, JSAtom v)
++{
++    if (!__JS_AtomIsConst(v))
++        return JS_DupAtom(ctx, v);
++    return v;
++}
++
++static inline void js_free_atom_fast(JSContext *ctx, JSAtom v)
++{
++    if (!__JS_AtomIsConst(v))
++        JS_FreeAtom(ctx, v);
++}
++
++/* Plain ASCII non-digit-starting identifier atom lookup/creation: avoids the
++   redundant count_ascii() + second __JS_FindAtom() + UTF-8 decode in
++   JS_NewAtomLen(). */
++static JSAtom js_new_atom_ascii_len(JSContext *ctx, const uint8_t *str,
++                                    size_t len)
++{
++    JSAtom atom = __JS_FindAtom(ctx->rt, (const char *)str, len,
++                                JS_ATOM_TYPE_STRING);
++    if (atom != JS_ATOM_NULL)
++        return atom;
++    if (unlikely(len > JS_STRING_LEN_MAX))
++        return JS_NewAtomLen(ctx, (const char *)str, len);
++    {
++        JSValue val = js_new_string8_len(ctx, (const char *)str, (int)len);
++        if (JS_IsException(val))
++            return JS_ATOM_NULL;
++        atom = __JS_NewAtom(ctx->rt, JS_VALUE_GET_STRING(val),
++                            JS_ATOM_TYPE_STRING);
++        if (atom == JS_ATOM_NULL)
++            JS_ThrowOutOfMemory(ctx);
++        return atom;
++    }
++}
++
+ /* str is UTF-8 encoded */
+ JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
+ {
+@@ -27824,6 +27861,9 @@ typedef struct JSParseState {
+        contain no ')=>' or '}=/'/']='; prevents quadratic rescanning. */
+     const uint8_t *skip_no_arrow_start, *skip_no_arrow_end;
+     const uint8_t *skip_no_destr_start, *skip_no_destr_end;
++    /* Stack-owned 1-char ASCII identifier atom cache (54 slots: a-z, A-Z, _, $)
++       shared between the parser and preparser for the duration of a compile. */
++    JSAtom *one_char_atoms;
+     /* Tokens until the next embedder interrupt poll during parsing; see
+        next_token().  Zero or negative forces a poll on the next token. */
+     uint32_t first_line_column;
+@@ -28648,6 +28688,55 @@ static no_inline JSAtom parse_ident_slow(JSParseState *s, const uint8_t **pp,
+ }
+ 
+ 
++#define JS_PARSE_ONE_CHAR_ATOM_COUNT 54
++
++static inline int js_parse_one_char_slot(uint8_t c)
++{
++    if (c >= 'a' && c <= 'z')
++        return c - 'a';
++    if (c >= 'A' && c <= 'Z')
++        return 26 + (c - 'A');
++    if (c == '_')
++        return 52;
++    if (c == '$')
++        return 53;
++    return -1;
++}
++
++static void js_parse_free_one_char_atoms(JSParseState *s)
++{
++    JSAtom *cache = s->one_char_atoms;
++    if (cache != NULL) {
++        int i;
++        for (i = 0; i < JS_PARSE_ONE_CHAR_ATOM_COUNT; i++) {
++            if (cache[i] != JS_ATOM_NULL)
++                js_free_atom_fast(s->ctx, cache[i]);
++        }
++        s->one_char_atoms = NULL;
++    }
++}
++
++static JSAtom js_parse_one_char_atom(JSParseState *s, uint8_t c)
++{
++    JSAtom *cache = s->one_char_atoms;
++    if (cache != NULL) {
++        int slot = js_parse_one_char_slot(c);
++        if (slot >= 0) {
++            JSAtom atom = cache[slot];
++            if (atom == JS_ATOM_NULL) {
++                atom = js_new_atom_ascii_len(s->ctx, &c, 1);
++                if (atom == JS_ATOM_NULL)
++                    return JS_ATOM_NULL;
++                cache[slot] = atom;
++            }
++            return js_dup_atom_fast(s->ctx, atom);
++        }
++    }
++    return js_new_atom_ascii_len(s->ctx, &c, 1);
++}
++
++static JSAtom pv_keyword(const uint8_t *p, size_t len);
++
+ static JSAtom parse_ident(JSParseState *s, const uint8_t **pp,
+                           BOOL *pident_has_escape, int c, BOOL is_private)
+ {
+@@ -28656,14 +28745,20 @@ static JSAtom parse_ident(JSParseState *s, const uint8_t **pp,
+        hit. Unicode/escapes fall back without consuming any source. */
+     if (c < 128 && !is_private && !*pident_has_escape) {
+         const uint8_t *start = *pp - 1, *end = *pp;
+-        while (*end < 128 && lre_js_is_ident_next(*end))
++        while (lre_is_id_continue_byte(*end))
+             end++;
+         if (*end < 128 && *end != '\\') {
+             size_t length = (size_t)(end - start);
+-            JSAtom atom = __JS_FindAtom(s->ctx->rt, (const char *)start, length,
+-                                       JS_ATOM_TYPE_STRING);
+-            if (atom == JS_ATOM_NULL)
+-                atom = JS_NewAtomLen(s->ctx, (const char *)start, length);
++            JSAtom atom;
++            if (length == 1) {
++                atom = js_parse_one_char_atom(s, start[0]);
++            } else {
++                atom = pv_keyword(start, length);
++                if (atom != JS_ATOM_NULL)
++                    atom = js_dup_atom_fast(s->ctx, atom);
++                else
++                    atom = js_new_atom_ascii_len(s->ctx, start, length);
++            }
+             *pp = end;
+             return atom;
+         }
+@@ -43713,10 +43808,9 @@ static int pv_fail1(JSPreparse *v, int ret, int line)
+ }
+ #define pv_fail(v, ret) pv_fail1(v, ret, __LINE__)
+ 
+-static BOOL pp_is_ident_part(int c)
++static inline BOOL pp_is_ident_part(int c)
+ {
+-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+-        (c >= '0' && c <= '9') || c == '_' || c == '$';
++    return (unsigned)c < 256 && lre_is_id_continue_byte((uint8_t)c) != 0;
+ }
+ 
+ /* U+2028/U+2029 (E2 80 A8/A9) */
+@@ -43924,6 +44018,8 @@ static int pv_lex_template(JSPreparse *v, const uint8_t *p, PVToken *t)
+     t->special = 0;
+     t->atom = JS_ATOM_NULL;
+     for (;;) {
++        while (p < end && *p < 0x80 && *p != '`' && *p != '$' && *p != '\\')
++            p++;
+         if (p >= end)
+             PV_BAIL(v);
+         if (*p == '`') {
+@@ -44074,45 +44170,51 @@ static int pv_lex(JSPreparse *v, const uint8_t *p, PVToken *t, int mode)
+         }
+         break;
+     case '\'': case '"':
+-        p++;
+-        for (;;) {
+-            if (p >= end)
+-                PV_BAIL(v);
+-            c = *p;
+-            if (c == t->ptr[0]) {
+-                p++;
+-                break;
+-            }
+-            if (c == '\\') {
+-                t->special = 1;
+-                if (p + 1 >= end)
++        {
++            uint8_t quote = (uint8_t)c;
++            p++;
++            for (;;) {
++                while (p < end && *p >= 0x20 && *p < 0x80 &&
++                       *p != quote && *p != '\\')
++                    p++;
++                if (p >= end)
+                     PV_BAIL(v);
+-                c = p[1];
+-                /* octal-like escapes are early errors in strict mode */
+-                if (v->fn->strict) {
+-                    if (c >= '1' && c <= '9')
+-                        PV_BAIL(v);
+-                    if (c == '0' && p + 2 < end && p[2] >= '0' && p[2] <= '9')
+-                        PV_BAIL(v);
+-                }
+-                if (c == '\r' && p + 2 < end && p[2] == '\n')
++                c = *p;
++                if (c == quote) {
+                     p++;
+-                if (c >= 0x80) {
+-                    p = pv_utf8(p + 1);
++                    break;
++                }
++                if (c == '\\') {
++                    t->special = 1;
++                    if (p + 1 >= end)
++                        PV_BAIL(v);
++                    c = p[1];
++                    /* octal-like escapes are early errors in strict mode */
++                    if (v->fn->strict) {
++                        if (c >= '1' && c <= '9')
++                            PV_BAIL(v);
++                        if (c == '0' && p + 2 < end && p[2] >= '0' && p[2] <= '9')
++                            PV_BAIL(v);
++                    }
++                    if (c == '\r' && p + 2 < end && p[2] == '\n')
++                        p++;
++                    if (c >= 0x80) {
++                        p = pv_utf8(p + 1);
++                        if (!p)
++                            PV_BAIL(v);
++                    } else {
++                        p += 2;
++                    }
++                } else if (c == '\n' || c == '\r') {
++                    PV_BAIL(v);
++                } else if (c >= 0x80) {
++                    t->special = 1;
++                    p = pv_utf8(p);
+                     if (!p)
+                         PV_BAIL(v);
+                 } else {
+-                    p += 2;
++                    p++;
+                 }
+-            } else if (c == '\n' || c == '\r') {
+-                PV_BAIL(v);
+-            } else if (c >= 0x80) {
+-                t->special = 1;
+-                p = pv_utf8(p);
+-                if (!p)
+-                    PV_BAIL(v);
+-            } else {
+-                p++;
+             }
+         }
+         t->tok = TOK_STRING;
+@@ -44208,14 +44310,10 @@ static int pv_lex(JSPreparse *v, const uint8_t *p, PVToken *t, int mode)
+             t->tok = TOK_PRIVATE_NAME;
+             t->end = p;
+             if (mode != PVL_LOOK) {
+-                JSAtom atom = __JS_FindAtom(v->ctx->rt, (const char *)start,
+-                                            p - start, JS_ATOM_TYPE_STRING);
+-                if (atom == JS_ATOM_NULL) {
+-                    atom = JS_NewAtomLen(v->ctx, (const char *)start,
+-                                         p - start);
+-                    if (atom == JS_ATOM_NULL)
+-                        return pv_fail(v, PP_ERROR);
+-                }
++                JSAtom atom = js_new_atom_ascii_len(v->ctx, start,
++                                                    (size_t)(p - start));
++                if (atom == JS_ATOM_NULL)
++                    return pv_fail(v, PP_ERROR);
+                 t->atom = atom;
+             }
+             return 0;
+@@ -44450,22 +44548,28 @@ static int pv_classify(JSPreparse *v, PVToken *t, int mode)
+     JSAtom atom = t->atom;
+ 
+     if (atom == JS_ATOM_NULL) {
++        if (len == 1) {
++            t->tok = TOK_IDENT;
++            if (mode == PVL_LOOK)
++                return 0;
++            atom = js_parse_one_char_atom(v->s, t->ptr[0]);
++            if (atom == JS_ATOM_NULL)
++                return pv_fail(v, PP_ERROR);
++            t->atom = atom;
++            return 0;
++        }
+         atom = pv_keyword(t->ptr, len);
+         if (atom == JS_ATOM_NULL) {
+             t->tok = TOK_IDENT;
+             if (mode == PVL_LOOK)
+                 return 0;
+-            atom = __JS_FindAtom(v->ctx->rt, (const char *)t->ptr, len,
+-                                 JS_ATOM_TYPE_STRING);
+-            if (atom == JS_ATOM_NULL) {
+-                atom = JS_NewAtomLen(v->ctx, (const char *)t->ptr, len);
+-                if (atom == JS_ATOM_NULL)
+-                    return pv_fail(v, PP_ERROR);
+-            }
++            atom = js_new_atom_ascii_len(v->ctx, t->ptr, len);
++            if (atom == JS_ATOM_NULL)
++                return pv_fail(v, PP_ERROR);
+             t->atom = atom;
+             return 0;
+         }
+-        t->atom = atom; /* predefined: not counted */
++        t->atom = js_dup_atom_fast(v->ctx, atom);
+     }
+     t->tok = TOK_IDENT;
+     if (atom <= JS_ATOM_LAST_KEYWORD ||
+@@ -44508,8 +44612,10 @@ static int pv_poll(JSPreparse *v)
+ static int pv_next(JSPreparse *v)
+ {
+     PV_TRY(pv_poll(v));
+-    JS_FreeAtom(v->ctx, v->t.atom);
+-    v->t.atom = JS_ATOM_NULL;
++    if (v->t.atom != JS_ATOM_NULL) {
++        js_free_atom_fast(v->ctx, v->t.atom);
++        v->t.atom = JS_ATOM_NULL;
++    }
+     v->stmt_start = FALSE;
+     return pv_lex(v, v->t.end, &v->t, PVL_CLASSIFY);
+ }
+@@ -44518,17 +44624,33 @@ static int pv_next(JSPreparse *v)
+ static int pv_next_name(JSPreparse *v)
+ {
+     PV_TRY(pv_poll(v));
+-    JS_FreeAtom(v->ctx, v->t.atom);
+-    v->t.atom = JS_ATOM_NULL;
++    if (v->t.atom != JS_ATOM_NULL) {
++        js_free_atom_fast(v->ctx, v->t.atom);
++        v->t.atom = JS_ATOM_NULL;
++    }
+     v->stmt_start = FALSE;
+     return pv_lex(v, v->t.end, &v->t, PVL_NAME);
+ }
+ 
++/* classify keywords, defer non-keyword identifier atom interning */
++static int pv_next_look(JSPreparse *v)
++{
++    PV_TRY(pv_poll(v));
++    if (v->t.atom != JS_ATOM_NULL) {
++        js_free_atom_fast(v->ctx, v->t.atom);
++        v->t.atom = JS_ATOM_NULL;
++    }
++    v->stmt_start = FALSE;
++    return pv_lex(v, v->t.end, &v->t, PVL_LOOK);
++}
++
+ /* js_parse_seek_token(): read the token at 'ptr' again */
+ static int pv_seek(JSPreparse *v, const uint8_t *ptr, BOOL nl)
+ {
+-    JS_FreeAtom(v->ctx, v->t.atom);
+-    v->t.atom = JS_ATOM_NULL;
++    if (v->t.atom != JS_ATOM_NULL) {
++        js_free_atom_fast(v->ctx, v->t.atom);
++        v->t.atom = JS_ATOM_NULL;
++    }
+     PV_TRY(pv_lex(v, ptr, &v->t, PVL_CLASSIFY));
+     v->t.nl = nl;
+     return 0;
+@@ -45236,6 +45358,13 @@ static BOOL pv_token_is_ident(int tok)
+         (tok >= TOK_FIRST_KEYWORD && tok <= TOK_LAST_KEYWORD);
+ }
+ 
++static inline BOOL pv_ident_is_lit(const PVToken *t, const char *lit,
++                                   size_t len)
++{
++    return t->tok == TOK_IDENT && (size_t)(t->end - t->ptr) == len &&
++        memcmp(t->ptr, lit, len) == 0;
++}
++
+ /* js_parse_property_name(); *pname is what the name spells, *patom the
+    identifier of a shorthand property (owned) */
+ static int pv_property_name(JSPreparse *v, BOOL allow_method, BOOL allow_var,
+@@ -45243,45 +45372,41 @@ static int pv_property_name(JSPreparse *v, BOOL allow_method, BOOL allow_var,
+ {
+     int prop_type = PVP_IDENT, name = PVN_OTHER;
+     BOOL non_reserved = FALSE;
++    const uint8_t *ident_ptr = NULL;
++    size_t ident_len = 0;
++    JSAtom ident_atom = JS_ATOM_NULL;
+     int t;
+ 
+     *patom = JS_ATOM_NULL;
+     if (allow_method) {
+-        if ((pv_is(v, JS_ATOM_get) || pv_is(v, JS_ATOM_set)) &&
++        if ((pv_ident_is_lit(&v->t, "get", 3) ||
++             pv_ident_is_lit(&v->t, "set", 3)) &&
+             (!in_class || pv_peek(v, TRUE) != '\n')) {
+-            BOOL is_set = pv_is(v, JS_ATOM_set);
+-            JSAtom atom = JS_DupAtom(v->ctx, v->t.atom);
+-            if (pv_next(v) < 0) {
+-                JS_FreeAtom(v->ctx, atom);
+-                return -1;
+-            }
++            BOOL is_set = (v->t.ptr[0] == 's');
++            PV_TRY(pv_next_look(v));
+             t = v->t.tok;
+             if (t == ':' || t == ',' || t == '}' || t == '(' || t == '=' ||
+                 (t == ';' && in_class)) {
+                 non_reserved = TRUE;
+-                *patom = atom;
++                ident_atom = js_dup_atom_fast(
++                    v->ctx, is_set ? JS_ATOM_set : JS_ATOM_get);
+                 goto ident_found;
+             }
+-            JS_FreeAtom(v->ctx, atom);
+             prop_type = is_set ? PVP_SET : PVP_GET;
+         } else if (v->t.tok == '*') {
+-            PV_TRY(pv_next(v));
++            PV_TRY(pv_next_look(v));
+             prop_type = PVP_STAR;
+-        } else if (pv_is(v, JS_ATOM_async) && pv_peek(v, TRUE) != '\n') {
+-            JSAtom atom = JS_DupAtom(v->ctx, v->t.atom);
+-            if (pv_next(v) < 0) {
+-                JS_FreeAtom(v->ctx, atom);
+-                return -1;
+-            }
++        } else if (pv_ident_is_lit(&v->t, "async", 5) &&
++                   pv_peek(v, TRUE) != '\n') {
++            PV_TRY(pv_next_look(v));
+             t = v->t.tok;
+             if (t == ':' || t == ',' || t == '}' || t == '(' || t == '=') {
+                 non_reserved = TRUE;
+-                *patom = atom;
++                ident_atom = js_dup_atom_fast(v->ctx, JS_ATOM_async);
+                 goto ident_found;
+             }
+-            JS_FreeAtom(v->ctx, atom);
+             if (v->t.tok == '*') {
+-                PV_TRY(pv_next(v));
++                PV_TRY(pv_next_look(v));
+                 prop_type = PVP_ASYNC_STAR;
+             } else {
+                 prop_type = PVP_ASYNC;
+@@ -45291,12 +45416,29 @@ static int pv_property_name(JSPreparse *v, BOOL allow_method, BOOL allow_var,
+     if (pv_token_is_ident(v->t.tok)) {
+         non_reserved = (v->t.tok == TOK_IDENT);
+         name = pv_name_of(&v->t);
+-        *patom = JS_DupAtom(v->ctx, v->t.atom);
+-        PV_TRY(pv_next(v));
++        ident_ptr = v->t.ptr;
++        ident_len = (size_t)(v->t.end - v->t.ptr);
++        if (v->t.atom != JS_ATOM_NULL)
++            ident_atom = js_dup_atom_fast(v->ctx, v->t.atom);
++        if (pv_next(v) < 0) {
++            if (ident_atom != JS_ATOM_NULL)
++                js_free_atom_fast(v->ctx, ident_atom);
++            return -1;
++        }
+     ident_found:
+-        if (non_reserved && prop_type == PVP_IDENT && allow_var) {
+-            if (!(v->t.tok == ':' || (v->t.tok == '(' && allow_method)))
+-                prop_type = PVP_VAR;
++        if (non_reserved && prop_type == PVP_IDENT && allow_var &&
++            !(v->t.tok == ':' || (v->t.tok == '(' && allow_method))) {
++            prop_type = PVP_VAR;
++            if (ident_atom == JS_ATOM_NULL) {
++                ident_atom = ident_len == 1
++                    ? js_parse_one_char_atom(v->s, ident_ptr[0])
++                    : js_new_atom_ascii_len(v->ctx, ident_ptr, ident_len);
++                if (ident_atom == JS_ATOM_NULL)
++                    return pv_fail(v, PP_ERROR);
++            }
++            *patom = ident_atom;
++        } else if (ident_atom != JS_ATOM_NULL) {
++            js_free_atom_fast(v->ctx, ident_atom);
+         }
+     } else if (v->t.tok == TOK_STRING) {
+         if (v->t.special)
+@@ -45314,7 +45456,14 @@ static int pv_property_name(JSPreparse *v, BOOL allow_method, BOOL allow_var,
+     } else if (v->t.tok == TOK_PRIVATE_NAME && in_class) {
+         if (v->t.end - v->t.ptr == 12 && !memcmp(v->t.ptr, "#constructor", 12))
+             PV_BAIL(v);
+-        *patom = JS_DupAtom(v->ctx, v->t.atom);
++        if (v->t.atom != JS_ATOM_NULL) {
++            *patom = js_dup_atom_fast(v->ctx, v->t.atom);
++        } else {
++            *patom = js_new_atom_ascii_len(v->ctx, v->t.ptr,
++                                           (size_t)(v->t.end - v->t.ptr));
++            if (*patom == JS_ATOM_NULL)
++                return pv_fail(v, PP_ERROR);
++        }
+         name = PVN_PRIVATE;
+         PV_TRY(pv_next(v));
+     } else {
+@@ -45333,7 +45482,7 @@ static int pv_object_literal(JSPreparse *v)
+     int prop_type, name;
+     JSAtom atom;
+ 
+-    PV_TRY(pv_next(v));
++    PV_TRY(pv_next_look(v));
+     PP_CODE(v, 1);
+     while (v->t.tok != '}') {
+         if (v->t.tok == TOK_ELLIPSIS) {
+@@ -45343,24 +45492,26 @@ static int pv_object_literal(JSPreparse *v)
+         }
+         prop_type = pv_property_name(v, TRUE, TRUE, FALSE, &name, &atom);
+         if (prop_type < 0) {
+-            JS_FreeAtom(v->ctx, atom);
++            if (atom != JS_ATOM_NULL)
++                js_free_atom_fast(v->ctx, atom);
+             return -1;
+         }
+         if (prop_type == PVP_VAR) {
+             /* shorthand: a use of the name */
+             if (pv_special_name(atom) && atom != JS_ATOM_arguments) {
+-                JS_FreeAtom(v->ctx, atom);
++                js_free_atom_fast(v->ctx, atom);
+                 PV_BAIL(v);
+             }
+             if (atom == JS_ATOM_arguments && !v->fn->arguments_allowed) {
+-                JS_FreeAtom(v->ctx, atom);
++                js_free_atom_fast(v->ctx, atom);
+                 PV_BAIL(v);
+             }
+             PP_CODE(v, PP_NAME_BYTES);
+             PV_TRY(pp_add_ref(v, atom));
+         } else if (v->t.tok == '(') {
+             int func_type = PVF_METHOD, func_kind = JS_FUNC_NORMAL;
+-            JS_FreeAtom(v->ctx, atom);
++            if (atom != JS_ATOM_NULL)
++                js_free_atom_fast(v->ctx, atom);
+             if (prop_type == PVP_GET)
+                 func_type = PVF_GETTER;
+             else if (prop_type == PVP_SET)
+@@ -45373,7 +45524,8 @@ static int pv_object_literal(JSPreparse *v)
+                 func_kind = JS_FUNC_ASYNC_GENERATOR;
+             PV_TRY(pv_function(v, func_type, func_kind, FALSE));
+         } else {
+-            JS_FreeAtom(v->ctx, atom);
++            if (atom != JS_ATOM_NULL)
++                js_free_atom_fast(v->ctx, atom);
+             PV_TRY(pv_expect(v, ':'));
+             PV_TRY(pv_assign(v, PV_IN, NULL));
+             if (name == PVN_UNKNOWN)
+@@ -45387,7 +45539,7 @@ static int pv_object_literal(JSPreparse *v)
+     next:
+         if (v->t.tok != ',')
+             break;
+-        PV_TRY(pv_next(v));
++        PV_TRY(pv_next_look(v));
+     }
+     return pv_expect(v, '}');
+ }
+@@ -45936,7 +46088,7 @@ static int pv_pattern(JSPreparse *v, int kind, BOOL is_arg, BOOL hasval,
+         has_ellipsis = bits & PV_SKIP_ELLIPSIS;
+     }
+     if (v->t.tok == '{') {
+-        PV_TRY(pv_next(v));
++        PV_TRY(pv_next_look(v));
+         while (v->t.tok != '}') {
+             int prop_type, name;
+             JSAtom atom;
+@@ -45960,11 +46112,13 @@ static int pv_pattern(JSPreparse *v, int kind, BOOL is_arg, BOOL hasval,
+             }
+             prop_type = pv_property_name(v, FALSE, TRUE, FALSE, &name, &atom);
+             if (prop_type < 0) {
+-                JS_FreeAtom(v->ctx, atom);
++                if (atom != JS_ATOM_NULL)
++                    js_free_atom_fast(v->ctx, atom);
+                 return -1;
+             }
+             if (prop_type == PVP_IDENT) {
+-                JS_FreeAtom(v->ctx, atom);
++                if (atom != JS_ATOM_NULL)
++                    js_free_atom_fast(v->ctx, atom);
+                 if (v->t.tok != ':')
+                     PV_BAIL(v); /* js_parse_property_name() gave IDENT */
+                 PV_TRY(pv_next(v));
+@@ -45976,7 +46130,9 @@ static int pv_pattern(JSPreparse *v, int kind, BOOL is_arg, BOOL hasval,
+                         PV_TRY(pv_pattern(v, kind, is_arg, TRUE, -1, TRUE));
+                         if (v->t.tok == '}')
+                             break;
+-                        PV_TRY(pv_expect(v, ','));
++                        if (v->t.tok != ',')
++                            PV_BAIL(v);
++                        PV_TRY(pv_next_look(v));
+                         continue;
+                     }
+                 }
+@@ -46000,9 +46156,9 @@ static int pv_pattern(JSPreparse *v, int kind, BOOL is_arg, BOOL hasval,
+                     ret = pv_fail(v, PP_BAIL);
+                 } else {
+                     PP_CODE(v, PP_NAME_BYTES);
+-                    ret = pp_add_ref(v, JS_DupAtom(v->ctx, atom));
++                    ret = pp_add_ref(v, js_dup_atom_fast(v->ctx, atom));
+                 }
+-                JS_FreeAtom(v->ctx, atom);
++                js_free_atom_fast(v->ctx, atom);
+                 if (ret < 0)
+                     return -1;
+             }
+@@ -46012,7 +46168,9 @@ static int pv_pattern(JSPreparse *v, int kind, BOOL is_arg, BOOL hasval,
+             }
+             if (v->t.tok == '}')
+                 break;
+-            PV_TRY(pv_expect(v, ','));
++            if (v->t.tok != ',')
++                PV_BAIL(v);
++            PV_TRY(pv_next_look(v));
+         }
+         PV_TRY(pv_next(v));
+     } else if (v->t.tok == '[') {
+@@ -48137,6 +48295,7 @@ static int js_lazy_function_compile1(JSContext *caller_ctx, JSFunctionBytecode *
+     JSRuntime *rt = ctx->rt;
+     JSLazyFunction *lz = js_lazy_function_of(b);
+     JSParseState s1, *s = &s1;
++    JSAtom one_char_atoms[JS_PARSE_ONE_CHAR_ATOM_COUNT];
+     JSFunctionDef *env = NULL, *fd = NULL;
+     JSFunctionSource *owner = NULL;
+     JSValue func_obj;
+@@ -48210,6 +48369,8 @@ static int js_lazy_function_compile1(JSContext *caller_ctx, JSFunctionBytecode *
+     rt->lazy_function_threshold = lz->nested_threshold;
+ 
+     js_parse_init(ctx, s, buf, text_len, filename, col_num);
++    memset(one_char_atoms, 0, sizeof(one_char_atoms));
++    s->one_char_atoms = one_char_atoms;
+     s->preparse_off = preparse_off;
+     parsed = TRUE;
+     if (lz->external_source && b->source_external &&
+@@ -48317,6 +48478,7 @@ static int js_lazy_function_compile1(JSContext *caller_ctx, JSFunctionBytecode *
+  done:
+     if (parsed) {
+         free_token(s, &s->token);
++        js_parse_free_one_char_atoms(s);
+         *pskipped = s->preparse_skipped;
+         if (s->external_source)
+             js_free_function_source(rt, NULL, s->external_source);
+@@ -48406,6 +48568,7 @@ static JSValue __JS_EvalInternalWithColumn(
+     uint32_t first_line_column)
+ {
+     JSParseState s1, *s = &s1;
++    JSAtom one_char_atoms[JS_PARSE_ONE_CHAR_ATOM_COUNT];
+     int err, js_mode, eval_type;
+     JSValue fun_obj, ret_val;
+     JSStackFrame *sf;
+@@ -48490,10 +48653,13 @@ static JSValue __JS_EvalInternalWithColumn(
+         goto fail;
+     fd->body_scope = fd->scope_level;
+ 
++    memset(one_char_atoms, 0, sizeof(one_char_atoms));
++    s->one_char_atoms = one_char_atoms;
+     err = js_parse_program(s);
+     if (err) {
+     fail:
+         free_token(s, &s->token);
++        js_parse_free_one_char_atoms(s);
+         js_free_function_def(ctx, fd);
+         if (js_parse_preparse_retry(s)) {
+             /* compile it again, parsing every body */
+@@ -48528,6 +48694,7 @@ static JSValue __JS_EvalInternalWithColumn(
+             goto fail1;
+         fun_obj = JS_NewModuleValue(ctx, m);
+     }
++    js_parse_free_one_char_atoms(s);
+     if (s->external_source) {
+         js_free_function_source(ctx->rt, NULL, s->external_source);
+         s->external_source = NULL;
+@@ -48539,6 +48706,7 @@ static JSValue __JS_EvalInternalWithColumn(
+     }
+     return ret_val;
+  fail1:
++    js_parse_free_one_char_atoms(s);
+     if (s->external_source) {
+         js_free_function_source(ctx->rt, NULL, s->external_source);
+         s->external_source = NULL;

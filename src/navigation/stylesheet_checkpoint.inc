@@ -15,6 +15,8 @@ static void navigation_stream_style_prepare_cancel(
         && prepare->inputs == NULL && prepare->deferral.parse == NULL)
         return;
     stylesheet_parse_deferral_release(&prepare->deferral);
+    prepare->deferral.cached_bloom_valid = false;
+    prepare->deferral.cached_bloom_root = NULL;
     if (stream->session != NULL)
         budget_free(stream->session->budget, prepare->inputs);
     prepare->inputs = NULL;
@@ -326,9 +328,11 @@ static uint64_t navigation_stylesheet_user_css_hash(
    the suffix to <style> elements, whose append needs no stream fetch state.
    A suffix of more than NAVIGATION_STYLESHEET_SUFFIX_LIMIT inputs is left to
    a rebuild. */
-static bool navigation_stream_continue_stylesheet_suffix(
+static bool navigation_stream_continue_stylesheet_suffix_with_resources(
     NavigationDocumentStream *stream, PocDocument *document,
-    uint64_t fingerprint, bool require_inline)
+    uint64_t fingerprint, bool require_inline,
+    FetchScheduler *scheduler_override,
+    StylesheetDocumentResources *resources_override)
 {
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_STYLESHEET_CONTINUATION") != NULL) {
@@ -348,10 +352,13 @@ static bool navigation_stream_continue_stylesheet_suffix(
        stylesheet, or after a parser-blocking script) can move the layout
        viewport; the compiled prefix then answers the wrong width and no
        suffix append can repair it.  Rebuild instead of continuing. */
-    if (stream->blocking_stylesheet.viewport_width
+    bool viewport_changed =
+        stream->blocking_stylesheet.viewport_width
             != stream->viewport.css_width
         || stream->blocking_stylesheet.viewport_height
-            != stream->viewport.css_height) {
+            != stream->viewport.css_height;
+    if (viewport_changed
+        && stream->blocking_stylesheet.has_viewport_media_query) {
         stream->session->performance
             .blocking_stylesheet_viewport_rebuilds++;
         return false;
@@ -374,7 +381,9 @@ static bool navigation_stream_continue_stylesheet_suffix(
             stream, document, &current, &current_count,
             &current_overflow)
         || current_overflow
-        || current_count <= stream->stylesheet_input_count) {
+        || current_count < stream->stylesheet_input_count
+        || (current_count == stream->stylesheet_input_count
+            && !viewport_changed)) {
         budget_free(stream->session->budget, current);
         return false;
     }
@@ -392,6 +401,17 @@ static bool navigation_stream_continue_stylesheet_suffix(
     if (!prefix) {
         budget_free(stream->session->budget, current);
         return false;
+    }
+    if (viewport_changed) {
+        (void) stylesheet_retarget_viewport(
+            &stream->blocking_stylesheet, stream->viewport.css_width,
+            stream->viewport.css_height);
+        if (current_count == stream->stylesheet_input_count) {
+            budget_free(stream->session->budget, current);
+            stream->blocking_stylesheet_fingerprint = fingerprint;
+            stream->blocking_stylesheet_fingerprint_valid = true;
+            return true;
+        }
     }
     size_t suffix_count = current_count - stream->stylesheet_input_count;
     if (suffix_count > NAVIGATION_STYLESHEET_SUFFIX_LIMIT) {
@@ -430,6 +450,10 @@ static bool navigation_stream_continue_stylesheet_suffix(
         && settle_suffix_preloads) {
         navigation_stream_settle_style_preloads(stream);
     }
+    FetchScheduler *scheduler = scheduler_override != NULL
+        ? scheduler_override : stream->scheduler;
+    StylesheetDocumentResources *resources = resources_override != NULL
+        ? resources_override : &stream->stylesheet_resources;
     bool appended = inline_only
         ? stylesheet_append_style_elements(
             &stream->blocking_stylesheet, suffix, suffix_count,
@@ -442,8 +466,8 @@ static bool navigation_stream_continue_stylesheet_suffix(
             session->maximum_stylesheets,
             session->maximum_stylesheet_bytes,
             session->maximum_stylesheet_file_bytes,
-            session->resource_timeout_ms, stream->scheduler,
-            session->browser_session, &stream->stylesheet_resources,
+            session->resource_timeout_ms, scheduler,
+            session->browser_session, resources,
             &stream->blocking_stylesheets);
     if (!appended) {
         session->performance.blocking_stylesheet_continuation_fallbacks++;
@@ -490,6 +514,14 @@ static bool navigation_stream_continue_stylesheet_suffix(
     session->performance.blocking_stylesheet_continuation_us +=
         returned >= finished ? returned - finished : 0;
     return true;
+}
+
+static bool navigation_stream_continue_stylesheet_suffix(
+    NavigationDocumentStream *stream, PocDocument *document,
+    uint64_t fingerprint, bool require_inline)
+{
+    return navigation_stream_continue_stylesheet_suffix_with_resources(
+        stream, document, fingerprint, require_inline, NULL, NULL);
 }
 
 /* The parse context every compiled sheet depends on beyond its sources:
@@ -808,6 +840,59 @@ static bool navigation_stream_build_blocking_stylesheet(
     return navigation_stream_build_blocking_stylesheet_with_timeout(
         stream, document, fingerprint,
         stream->session->resource_timeout_ms);
+}
+
+/* On-demand materialization of the streaming blocking stylesheet for a
+   parser-blocking script that actually queries computed style or rendered
+   text (registered via script_runtime_set_sheet_settle_callback). Scripts
+   that never read CSSOM/layout pay zero CSS parsing or continuation cost. */
+static bool navigation_stream_ensure_blocking_stylesheet(void *opaque)
+{
+    NavigationDocumentStream *stream = opaque;
+    if (stream == NULL || stream->session == NULL || stream->runtime == NULL
+        || stream->parser == NULL) return false;
+    NavigationSession *session = stream->session;
+    PocDocument *document = &stream->parser->document;
+    uint64_t started = navigation_now_us();
+    uint64_t fingerprint_started = started;
+    uint64_t fingerprint = 0;
+    if (!navigation_stream_stylesheet_fingerprint(
+            stream, document, &fingerprint)) {
+        navigation_stream_mark_parser_refusal(
+            stream, NAVIGATION_PARSER_REFUSAL_CSSOM);
+        return false;
+    }
+    uint64_t fingerprint_finished = navigation_now_us();
+    session->performance.blocking_stylesheet_fingerprint_us +=
+        fingerprint_finished >= fingerprint_started
+            ? fingerprint_finished - fingerprint_started : 0;
+    bool reuse = stream->blocking_stylesheet_ready
+        && stream->blocking_stylesheet_fingerprint_valid
+        && stream->blocking_stylesheet_fingerprint == fingerprint;
+    if (reuse) {
+        if (!stream->style_prepare.fresh)
+            session->performance.blocking_stylesheet_reuses++;
+    } else {
+        script_runtime_end_parser_layouts(stream->runtime);
+        bool refreshed = navigation_stream_try_continue_stylesheet(
+            stream, document, fingerprint);
+        if (!refreshed) {
+            refreshed = navigation_stream_build_blocking_stylesheet(
+                stream, document, fingerprint);
+        }
+        if (!refreshed) {
+            navigation_stream_mark_parser_refusal(
+                stream, NAVIGATION_PARSER_REFUSAL_CSSOM);
+            return false;
+        }
+    }
+    stream->style_prepare.fresh = false;
+    script_runtime_set_stylesheet(
+        stream->runtime, &stream->blocking_stylesheet);
+    uint64_t finished = navigation_now_us();
+    session->performance.parser_stylesheet_us +=
+        finished >= started ? finished - started : 0;
+    return true;
 }
 
 /* Author scripts may synchronously read geometry or computed style before

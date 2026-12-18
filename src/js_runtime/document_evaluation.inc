@@ -419,16 +419,25 @@ static bool script_runtime_evaluate_inline_run(ScriptRuntime *runtime,
         name = module_name;
     }
     if (evaluated && source_length != 0) {
-        evaluated = js_rt_evaluate_source_type_at(
-            runtime->context, source, source_length, name,
-            module ? module_base : name,
-            module ? module_referrer_policy : NULL,
-            module ? runtime->active_module_credentials
-                   : TILEFINCH_CREDENTIALS_SAME_ORIGIN,
-            module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL,
-            module ? SCRIPT_COMPILE_SOURCE_MODULE
-                   : SCRIPT_COMPILE_SOURCE_INLINE,
-            &runtime->result);
+        ScriptLazyEvaluation inline_lazy = SCRIPT_LAZY_EVALUATION_FALLBACK;
+        if (!module && source_length >= SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES) {
+            inline_lazy = js_rt_evaluate_inline_lazy_webpack(
+                runtime, source, source_length, &runtime->result);
+        }
+        if (inline_lazy != SCRIPT_LAZY_EVALUATION_FALLBACK) {
+            evaluated = inline_lazy == SCRIPT_LAZY_EVALUATION_SUCCEEDED;
+        } else {
+            evaluated = js_rt_evaluate_source_type_at(
+                runtime->context, source, source_length, name,
+                module ? module_base : name,
+                module ? module_referrer_policy : NULL,
+                module ? runtime->active_module_credentials
+                       : TILEFINCH_CREDENTIALS_SAME_ORIGIN,
+                module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL,
+                module ? SCRIPT_COMPILE_SOURCE_MODULE
+                       : SCRIPT_COMPILE_SOURCE_INLINE,
+                &runtime->result);
+        }
     }
     if (evaluated) evaluated = js_rt_runtime_run_jobs(runtime);
     if (current_script_active

@@ -713,6 +713,291 @@ static void test_factory_text_outside_heap(ScriptRuntime *runtime,
           && result->lazy_webpack_external_text_read_failures == 0);
 }
 
+static bool test_modern_bundler_and_reclaim_paths(void)
+{
+    Budget budget;
+    budget_init(&budget, 16u * 1024u * 1024u);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><html><body><script id=m></script></body></html>";
+    PocDocument document;
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1, 19));
+    lxb_dom_node_t *script_node = find_script(
+        lxb_dom_interface_node(document.html));
+    CHECK(script_node != NULL);
+    BrowserSession session;
+    CHECK(browser_session_init(&session, &budget, 512u * 1024u));
+    ViewportContext viewport;
+    CHECK(viewport_context_init(&viewport, 480, 272, 480, 272));
+    ScriptRuntimeOptions options = {
+        .session = &session,
+        .viewport = viewport,
+        .defer_document_scripts = true
+    };
+    ScriptResult result;
+    ScriptRuntime *runtime = script_runtime_create_configured(
+        &document, &budget, 8u * 1024u * 1024u, 3000,
+        "https://modern.test/", &options, &result);
+    CHECK(runtime != NULL && result.success);
+
+    /* 1. ES module planning: reject top-level `this` root, accept `self`,
+       and keep factories using `import.meta` verbatim while deferring
+       sibling factories. */
+    {
+        static const char esm_this[] =
+            "(this.webpackChunk_m=this.webpackChunk_m||[]).push([[1],"
+            "{1:e=>{e.exports=1}}]);";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(!script_lazy_webpack_plan_create_ex(
+            &budget, esm_this, sizeof(esm_this) - 1, true, &p));
+
+        static const char esm_import_meta[] =
+            "(self.webpackChunk_m=self.webpackChunk_m||[]).push([[2],{"
+            "10:e=>{e.url=import.meta.url},"
+            "20:(e,t)=>{t.sum=3+4}"
+            "}]);";
+        CHECK(script_lazy_webpack_plan_create_ex(
+                  &budget, esm_import_meta, sizeof(esm_import_meta) - 1,
+                  true, &p)
+              && p.factory_count == 1
+              && p.factories[0].key_length == 2
+              && memcmp(esm_import_meta + p.factories[0].key_offset,
+                        "20", 2) == 0);
+        script_lazy_webpack_plan_destroy(&p);
+
+        /* Compile & evaluate a >= 16 KiB ES module chunk with both verbatim
+           import.meta and deferred lazy factory. */
+        size_t pad_len = SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES + 256u;
+        char *esm_padded = malloc(pad_len + 256u);
+        CHECK(esm_padded != NULL);
+        if (esm_padded != NULL) {
+            static const char esm_head[] =
+                "(self.webpackChunk_m=self.webpackChunk_m||[]).push([[2],{"
+                "10:e=>{e.url=import.meta.url},"
+                "20:(e,t)=>{/*";
+            static const char esm_tail[] = "*/t.sum=3+4}}]);";
+            size_t pos = 0;
+            memcpy(esm_padded + pos, esm_head, sizeof(esm_head) - 1);
+            pos += sizeof(esm_head) - 1;
+            memset(esm_padded + pos, 'x', pad_len);
+            pos += pad_len;
+            memcpy(esm_padded + pos, esm_tail, sizeof(esm_tail));
+            pos += sizeof(esm_tail) - 1;
+            bool mod_admitted = false;
+            JSValue mod = js_rt_lazy_webpack_compile_module(
+                runtime, runtime->context, esm_padded, pos,
+                "https://modern.test/esm-chunk.js",
+                "https://modern.test/esm-chunk.js", false, &result,
+                &mod_admitted);
+            free(esm_padded);
+            CHECK(mod_admitted && !JS_IsUninitialized(mod)
+                  && !JS_IsException(mod));
+            if (!JS_IsUninitialized(mod) && !JS_IsException(mod)) {
+                JSValue meta = JS_GetImportMeta(runtime->context,
+                                                JS_VALUE_GET_PTR(mod));
+                if (!JS_IsException(meta)) {
+                    (void) JS_DefinePropertyValueStr(
+                        runtime->context, meta, "url",
+                        JS_NewString(runtime->context,
+                                     "https://modern.test/esm-chunk.js"),
+                        JS_PROP_C_W_E);
+                    JS_FreeValue(runtime->context, meta);
+                }
+                CHECK(JS_ResolveModule(runtime->context, mod) == 0);
+                JSValue eval_res = JS_EvalFunction(runtime->context, mod);
+                CHECK(!JS_IsException(eval_res));
+                JS_FreeValue(runtime->context, eval_res);
+            }
+        }
+        static const char verify_esm[] =
+            "(()=>{const m=globalThis.webpackChunk_m[0][1];"
+            "const a={},b={};m[10](a);m[20](null,b);"
+            "globalThis.pocSummary=(a.url==='https://modern.test/esm-chunk.js'"
+            "&&b.sum===7)?'ESM-OK':'ESM-FAIL'})()";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, verify_esm, "<verify-esm>", &result)
+              && strcmp(result.summary, "ESM-OK") == 0);
+    }
+
+    /* 2. Next.js Turbopack chunks: dot & bracket globals, multi-ID shared
+       factory, async skip, anonymous function names. */
+    {
+        static const char tp_dot[] =
+            "(globalThis.TURBOPACK||(globalThis.TURBOPACK=[])).push(["
+            "typeof document==='object'?document.currentScript:undefined,"
+            "101,102,e=>{e.x=42},"
+            "103,async e=>{return 1},"
+            "104,function(e,t){return e+t}"
+            "]);";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(script_lazy_webpack_plan_create_ex(
+                  &budget, tp_dot, sizeof(tp_dot) - 1, false, &p)
+              && p.anonymous_names && p.factory_count == 2);
+        BrowserSharedBody *body = shared_source(&budget, tp_dot);
+        CHECK(body != NULL);
+        if (body != NULL) {
+            ScriptLazyEvaluation ev =
+                script_runtime_evaluate_external_lazy_webpack(
+                    runtime, script_node, (const char *) body->data,
+                    body->length, "https://modern.test/tp.js", &p, body,
+                    release_shared_source, &result);
+            if (ev == SCRIPT_LAZY_EVALUATION_FALLBACK)
+                release_shared_source(body);
+            CHECK(ev == SCRIPT_LAZY_EVALUATION_SUCCEEDED);
+        }
+        script_lazy_webpack_plan_destroy(&p);
+        static const char verify_tp[] =
+            "(()=>{const arr=globalThis.TURBOPACK[0];"
+            "const o={};arr[3](o);"
+            "globalThis.pocSummary=(o.x===42&&arr[3].name===''"
+            "&&arr[7](5,6)===11&&arr[7].name==='')?'TP-OK':'TP-FAIL'})()";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, verify_tp, "<verify-tp>", &result)
+              && strcmp(result.summary, "TP-OK") == 0);
+
+        static const char tp_bracket[] =
+            "(self[\"TURBOPACK_app\"]||(self[\"TURBOPACK_app\"]=[])).push(["
+            "\"chunk.js\",\"modA\",(e)=>{return e*2}]);";
+        CHECK(script_lazy_webpack_plan_create_ex(
+                  &budget, tp_bracket, sizeof(tp_bracket) - 1, false, &p)
+              && p.anonymous_names && p.factory_count == 1);
+        script_lazy_webpack_plan_destroy(&p);
+    }
+
+    /* 3. Rspack ESM module-map chunks: performance.mark + __rspack_esm_ids +
+       __webpack_modules__ (skip async, reject import). */
+    {
+        static const char rspack_esm[] =
+            "performance.mark(\"c1\");"
+            "export const __rspack_esm_ids=[77];"
+            "export const __webpack_modules__={"
+            "77(e,t){t.ok=true},"
+            "async 78(e){return 1},"
+            "\"k\":(a)=>{return a+1}};";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(script_lazy_webpack_plan_create_ex(
+                  &budget, rspack_esm, sizeof(rspack_esm) - 1, true, &p)
+              && p.factory_count == 2);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char rspack_with_import[] =
+            "import x from './dep.js';"
+            "export const __webpack_modules__={1:()=>x};";
+        CHECK(!script_lazy_webpack_plan_create_ex(
+            &budget, rspack_with_import, sizeof(rspack_with_import) - 1,
+            true, &p));
+    }
+
+    /* 4. Multi-push classic bundle with custom global + inline evaluation +
+       bounded tail validation (reject depth-0 let/const/class). */
+    {
+        static const char multi_ok[] =
+            "var modules;"
+            "(self.modules=self.modules||[]).push([[1],{1:()=>{return 10}}]);"
+            "var modules;"
+            "(self.modules=self.modules||[]).push([[2],{2:()=>{return 20}}]);"
+            "function finishMulti(){return self.modules[0][1][1]()+self.modules[1][1][2]();}"
+            "globalThis.__multiSum=finishMulti();";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(script_lazy_webpack_plan_create_ex(
+                  &budget, multi_ok, sizeof(multi_ok) - 1, false, &p)
+              && p.factory_count == 2);
+        script_lazy_webpack_plan_destroy(&p);
+
+        size_t pad_len = SCRIPT_LAZY_WEBPACK_MINIMUM_BYTES + 256u;
+        char *multi_padded = malloc(pad_len + 512u);
+        CHECK(multi_padded != NULL);
+        if (multi_padded != NULL) {
+            static const char m_head[] =
+                "var modules;"
+                "(self.modules=self.modules||[]).push([[1],{1:()=>{/*";
+            static const char m_tail[] =
+                "*/return 10}}]);"
+                "var modules;"
+                "(self.modules=self.modules||[]).push([[2],{2:()=>{return 20}}]);"
+                "function finishMulti(){return self.modules[0][1][1]()+self.modules[1][1][2]();}"
+                "globalThis.__multiSum=finishMulti();";
+            size_t pos = 0;
+            memcpy(multi_padded + pos, m_head, sizeof(m_head) - 1);
+            pos += sizeof(m_head) - 1;
+            memset(multi_padded + pos, 'y', pad_len);
+            pos += pad_len;
+            memcpy(multi_padded + pos, m_tail, sizeof(m_tail));
+            pos += sizeof(m_tail) - 1;
+            CHECK(js_rt_evaluate_inline_lazy_webpack(
+                      runtime, multi_padded, pos, &result)
+                  == SCRIPT_LAZY_EVALUATION_SUCCEEDED);
+            free(multi_padded);
+        }
+        static const char verify_multi[] =
+            "globalThis.pocSummary=globalThis.__multiSum===30"
+            "?'MULTI-OK':'MULTI-FAIL'";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, verify_multi, "<verify-multi>", &result)
+              && strcmp(result.summary, "MULTI-OK") == 0);
+
+        static const char multi_bad_tail[] =
+            "(self.modules=self.modules||[]).push([[1],{1:()=>{return 10}}]);"
+            "(self.modules=self.modules||[]).push([[2],{2:()=>{return 20}}]);"
+            "const lexical=99;";
+        CHECK(!script_lazy_webpack_plan_create_ex(
+            &budget, multi_bad_tail, sizeof(multi_bad_tail) - 1, false, &p));
+    }
+
+    /* 5. Last-resort compressed source relief: evicts already-run factories
+       without external_required, preserves unrun factories, and falls back
+       to [native code] for toString(). */
+    {
+        static const char relieve_src[] =
+            "(self.webpackChunk_rel=self.webpackChunk_rel||[]).push([[99],{"
+            "1:()=>{return 111},"
+            "2:()=>{return 222}"
+            "}]);";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(plans(&budget, relieve_src, &p) && p.factory_count == 2);
+        BrowserSharedBody *body = shared_source(&budget, relieve_src);
+        CHECK(body != NULL);
+        if (body != NULL) {
+            ScriptLazyEvaluation ev =
+                script_runtime_evaluate_external_lazy_webpack(
+                    runtime, script_node, (const char *) body->data,
+                    body->length, "https://modern.test/relieve.js", &p, body,
+                    release_shared_source, &result);
+            if (ev == SCRIPT_LAZY_EVALUATION_FALLBACK)
+                release_shared_source(body);
+            CHECK(ev == SCRIPT_LAZY_EVALUATION_SUCCEEDED);
+        }
+        script_lazy_webpack_plan_destroy(&p);
+        /* Run factory 1 only; leave factory 2 unrun. */
+        static const char run_one[] =
+            "globalThis.pocSummary=globalThis.webpackChunk_rel[0][1][1]()===111"
+            "?'RUN1-OK':'RUN1-FAIL'";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, run_one, "<run-one>", &result)
+              && strcmp(result.summary, "RUN1-OK") == 0);
+        size_t freed = js_lazy_webpack_relieve_compressed(runtime, SIZE_MAX);
+        CHECK(freed > 0);
+        /* Factory 1's toString now reports native code; factory 2 still runs. */
+        static const char verify_relieve[] =
+            "(()=>{const m=globalThis.webpackChunk_rel[0][1];"
+            "const s1=Function.prototype.toString.call(m[1]);"
+            "const r2=m[2]();"
+            "globalThis.pocSummary=(s1.includes('[native code]')&&r2===222)"
+            "?'RELIEVE-OK':'RELIEVE-FAIL'})()";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, verify_relieve, "<verify-relieve>", &result)
+              && strcmp(result.summary, "RELIEVE-OK") == 0);
+    }
+
+    script_runtime_destroy(runtime);
+    document_destroy(&document);
+    browser_session_destroy(&session);
+    CHECK(budget.current == 0
+          && budget_active_allocations(&budget, NULL) == 0
+          && budget_categories_reconcile(&budget));
+    CHECK(budget_uninstall_lexbor(&budget));
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return inspect_files(argc, argv);
@@ -772,11 +1057,131 @@ int main(int argc, char **argv)
         "(self.webpackChunk_a=self.webpackChunk_a||[]).push([[1],{1:async a=>{}}]);",
         "(self.webpackChunk_a=self.webpackChunk_a||[]).push([[1],{1:a=>{}}]);x()",
         "(foo.webpackChunk_a=foo.webpackChunk_a||[]).push([[1],{1:a=>{}}]);",
-        "(self.webpackChunk_a=self.webpackChunk_a||[]).push([[1],{1:a=>{]);"
+        "(self.webpackChunk_a=self.webpackChunk_a||[]).push([[1],{1:a=>{]);",
+        "(window.__LOADABLE_LOADED_CHUNKS__=window.__LOADABLE_LOADED_CHUNKS__||[]).push([[1],{\"a\\nb\":function(a){return a}}]);"
     };
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
         ScriptLazyWebpackPlan rejected_plan;
         CHECK(!plans(&budget, rejected[i], &rejected_plan));
+    }
+
+    /* Leading closed IIFE debug-id preludes, concise methods, rspack/loadable
+       chunk names, and unescaped string keys plan cleanly while preserving
+       ECMAScript strict-mode directive prologue semantics. */
+    {
+        static const char prelude_comma[] =
+            "!function(){try{var e=1}catch(t){}}(),"
+            "(self.webpackChunk_p=self.webpackChunk_p||[]).push([[1],{"
+            "10:a=>{return a+1}}]);";
+        ScriptLazyWebpackPlan p = {0};
+        CHECK(plans(&budget, prelude_comma, &p)
+              && p.factory_count == 1 && !p.strict_mode);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char prelude_post_strict[] =
+            "!function(){var e=1}();\"use strict\";"
+            "(globalThis.webpackChunk_p2=globalThis.webpackChunk_p2||[])"
+            ".push([[1],{10:function(a){return a}}]);";
+        CHECK(plans(&budget, prelude_post_strict, &p)
+              && p.factory_count == 1 && !p.strict_mode);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char rspack_method[] =
+            "\"use strict\";(this.rspackChunk=this.rspackChunk||[]).push([[7],"
+            "{169467(a,b){return this.tag+a+b},"
+            "\"+pFu\"(x){return x*2}}]);";
+        CHECK(plans(&budget, rspack_method, &p)
+              && p.factory_count == 2 && p.strict_mode
+              && p.factories[0].kind == SCRIPT_LAZY_FACTORY_METHOD
+              && p.factories[0].arity == 2
+              && p.factories[1].kind == SCRIPT_LAZY_FACTORY_METHOD
+              && p.factories[1].arity == 1
+              && p.factories[1].key_length == 4
+              && memcmp(rspack_method + p.factories[1].key_offset,
+                        "+pFu", 4) == 0);
+        char *method_rendered = NULL;
+        size_t method_rendered_len = 0;
+        CHECK(script_lazy_webpack_render(
+            &budget, rspack_method, strlen(rspack_method), &p, 9,
+            &method_rendered, &method_rendered_len));
+        CHECK(method_rendered != NULL
+              && strstr(method_rendered,
+                        "169467:__tilefinchLazyWebpackWrap(9,0)") != NULL
+              && strstr(method_rendered,
+                        "\"+pFu\":__tilefinchLazyWebpackWrap(9,1)") != NULL);
+        budget_free(&budget, method_rendered);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char loadable_str[] =
+            "(window.__LOADABLE_LOADED_CHUNKS__="
+            "window.__LOADABLE_LOADED_CHUNKS__||[]).push([[32],"
+            "{\"+pFu\":function(e,t,a){return a}}]);";
+        CHECK(plans(&budget, loadable_str, &p)
+              && p.factory_count == 1
+              && p.factories[0].kind == SCRIPT_LAZY_FACTORY_FUNCTION
+              && p.factories[0].key_length == 4
+              && memcmp(loadable_str + p.factories[0].key_offset,
+                        "+pFu", 4) == 0);
+        script_lazy_webpack_plan_destroy(&p);
+
+        /* Webpack 4 standalone IIFE (array with sparse holes + non-factory)
+           and UMD-wrapped Webpack 4 IIFE. */
+        static const char wp4_iife_arr[] =
+            "!function(t){var e={};function r(n){return e[n]}"
+            "r.r=function(e){Object.defineProperty(e,\"__esModule\",{value:!0})};"
+            "return r.m=t,r.s=0,r(0)}(["
+            "function(t,e,r){e.a=r(2)},"
+            ","
+            "function(t,e){e.b=42},"
+            "async function(t){return t}"
+            "]);";
+        CHECK(plans(&budget, wp4_iife_arr, &p)
+              && p.factory_count == 2
+              && p.anonymous_names
+              && p.factories[0].arity == 3
+              && p.factories[1].arity == 2);
+        char *wp4_rendered = NULL;
+        size_t wp4_rendered_len = 0;
+        CHECK(script_lazy_webpack_render(
+            &budget, wp4_iife_arr, strlen(wp4_iife_arr), &p, 11,
+            &wp4_rendered, &wp4_rendered_len));
+        CHECK(wp4_rendered != NULL
+              && strstr(wp4_rendered,
+                        "__tilefinchLazyWebpackWrap(11,0,function($a,$b,$c)") != NULL
+              && strstr(wp4_rendered,
+                        "__tilefinchLazyWebpackInvoke(11,1,this,arguments)") != NULL
+              && strstr(wp4_rendered, "async function(t){return t}") != NULL
+              && strstr(wp4_rendered, "e.b=42") == NULL);
+        budget_free(&budget, wp4_rendered);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char wp4_iife_obj[] =
+            "!function(t){var e={};"
+            "e.r=function(o){Object.defineProperty(o,\"__esModule\",{value:!0})};"
+            "return t[1](e)}({"
+            "1:function(e){e.v=1},"
+            "2:function(e,r){return r}"
+            "});";
+        CHECK(plans(&budget, wp4_iife_obj, &p)
+              && p.factory_count == 2
+              && !p.anonymous_names
+              && p.factories[0].arity == 1
+              && p.factories[1].arity == 2);
+        script_lazy_webpack_plan_destroy(&p);
+
+        static const char wp4_umd[] =
+            "!function(t,e){\"object\"==typeof exports?module.exports=e():"
+            "t.Lib=e()}(window,(function(){return function(t){"
+            "var e={};function r(n){return t[n](e,r)}return r(0)}(["
+            "function(t,e){t.ok=e(1)},"
+            "function(t){return t}"
+            "])}));";
+        CHECK(plans(&budget, wp4_umd, &p)
+              && p.factory_count == 2
+              && p.anonymous_names
+              && p.factories[0].arity == 2
+              && p.factories[1].arity == 1);
+        script_lazy_webpack_plan_destroy(&p);
     }
     /* A large ordinary script must take the bounded prefix rejection path,
        without allocating a factory table or walking into the body. */
@@ -1396,6 +1801,45 @@ int main(int argc, char **argv)
     test_factory_text_allocation_reclaim(runtime, script, &runtime_budget,
                                          &result);
 
+    /* Runtime semantics for concise method factories, string keys, and
+       leading IIFE preludes: dynamic `this`, non-constructible `new`, exact
+       `.name` and `.length`, and prelude side-effect execution. */
+    {
+        static const char ext_chunk[] =
+            "!function(){globalThis.__preludeRan=true}(),"
+            "(this.rspackChunk_rt=this.rspackChunk_rt||[]).push([[99],{"
+            "501(a,b){class B{v(){return a}}class C extends B{w(){return super.v()+b}}return this.v+new C().w()},"
+            "\"+pFu\":function(x){return x*3}"
+            "}]);";
+        ScriptLazyWebpackPlan ext_plan = {0};
+        CHECK(plans(&runtime_budget, ext_chunk, &ext_plan)
+              && ext_plan.factory_count == 2);
+        BrowserSharedBody *ext_body = shared_source(&runtime_budget, ext_chunk);
+        CHECK(ext_body != NULL);
+        if (ext_body != NULL) {
+            ScriptLazyEvaluation eval =
+                script_runtime_evaluate_external_lazy_webpack(
+                    runtime, script, (const char *) ext_body->data,
+                    ext_body->length, "https://example.test/rspack-chunk.js",
+                    &ext_plan, ext_body, release_shared_source, &result);
+            if (eval == SCRIPT_LAZY_EVALUATION_FALLBACK)
+                release_shared_source(ext_body);
+            CHECK(eval == SCRIPT_LAZY_EVALUATION_SUCCEEDED);
+        }
+        script_lazy_webpack_plan_destroy(&ext_plan);
+        static const char verify_ext[] =
+            "(()=>{const m=globalThis.rspackChunk_rt[0][1];"
+            "const f=m[501],g=m['+pFu'];"
+            "let threw=false;try{new f(1,2)}catch(e){threw=e instanceof TypeError}"
+            "const ok=globalThis.__preludeRan===true"
+            "&&f.call({v:10},2,3)===15&&f.name==='501'&&f.length===2&&threw"
+            "&&g(4)===12&&g.name==='+pFu'&&g.length===1;"
+            "globalThis.pocSummary=ok?'EXT-SHAPES-OK':'EXT-SHAPES-FAILED'})()";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, verify_ext, "<verify-ext-shapes>", &result)
+              && strcmp(result.summary, "EXT-SHAPES-OK") == 0);
+    }
+
     /* A registration that throws (here in the page's chunk push) still
        ran: the window error event reports its exception, then the element
        gets `load`, not `error` (HTML "execute the script element"). */
@@ -1443,6 +1887,123 @@ int main(int argc, char **argv)
     }
     if (throwing_planned) script_lazy_webpack_plan_destroy(&throwing_plan);
 
+    /* Webpack 5 IIFE lexical independence: factories capturing outer IIFE
+       bindings must stay verbatim (not compiled in global scope), while
+       independent factories in the same large bundle still lazy-split. */
+    {
+        static const char wp5_closure_only[] =
+            "!function(){"
+            "var modules={"
+            "1:function(module){module.exports={__esModule:!0,v:configuration};}"
+            "};"
+            "var configuration=42;"
+            "function require(id){var m={exports:{}};modules[id](m);return m.exports;}"
+            "require.m=modules;"
+            "globalThis.__wp5Only=require(1).v;"
+            "}();";
+        ScriptLazyWebpackPlan wp5_plan = {0};
+        CHECK(!script_lazy_webpack_plan_create_ex(
+                  &runtime_budget, wp5_closure_only,
+                  sizeof(wp5_closure_only) - 1u, false, &wp5_plan));
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, wp5_closure_only, "<wp5-closure-only>", &result));
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, "globalThis.pocSummary=String(globalThis.__wp5Only)",
+                  "<verify-wp5-only>", &result)
+              && strcmp(result.summary, "42") == 0);
+
+        /* Large (>70 KiB) Webpack 5 bundle with 1 closure-capturing factory
+           plus an independent factory: closure stays verbatim, independent
+           factory lazy-splits, and both execute accurately. */
+        static const char wp5_head[] =
+            "!function(){"
+            "\"use strict\";"
+            "var e,t,modules={"
+            "1:function(m){m.exports={__esModule:!0,v:configuration};},"
+            "2:function(e,t){var pad=\"";
+        static const char wp5_tail[] =
+            "\";t.v=pad.length+7;}"
+            "};"
+            "var configuration=42;"
+            "function require(id){var m={exports:{}};modules[id](m,m.exports);return m.exports;}"
+            "require.m=modules;"
+            "globalThis.__wp5Mixed=require(1).v+':'+require(2).v;"
+            "}();";
+        const size_t pad_len = 70u * 1024u;
+        size_t total = (sizeof(wp5_head) - 1u) + pad_len
+            + (sizeof(wp5_tail) - 1u);
+        char *wp5_large = malloc(total + 1u);
+        CHECK(wp5_large != NULL);
+        if (wp5_large != NULL) {
+            size_t pos = 0;
+            memcpy(wp5_large + pos, wp5_head, sizeof(wp5_head) - 1u);
+            pos += sizeof(wp5_head) - 1u;
+            memset(wp5_large + pos, 'a', pad_len);
+            pos += pad_len;
+            memcpy(wp5_large + pos, wp5_tail, sizeof(wp5_tail));
+            pos += sizeof(wp5_tail) - 1u;
+            ScriptLazyWebpackPlan mixed_plan = {0};
+            CHECK(script_lazy_webpack_plan_create_ex(
+                      &runtime_budget, wp5_large, pos, false, &mixed_plan)
+                  && mixed_plan.factory_count == 1u);
+            BrowserSharedBody *mixed_body = shared_source(
+                &runtime_budget, wp5_large);
+            CHECK(mixed_body != NULL);
+            if (mixed_body != NULL) {
+                ScriptLazyEvaluation ev =
+                    script_runtime_evaluate_external_lazy_webpack(
+                        runtime, script, (const char *) mixed_body->data,
+                        mixed_body->length, "https://example.test/wp5-mixed.js",
+                        &mixed_plan, mixed_body, release_shared_source, &result);
+                if (ev == SCRIPT_LAZY_EVALUATION_FALLBACK)
+                    release_shared_source(mixed_body);
+                CHECK(ev == SCRIPT_LAZY_EVALUATION_SUCCEEDED);
+            }
+            script_lazy_webpack_plan_destroy(&mixed_plan);
+            free(wp5_large);
+            CHECK(script_runtime_evaluate_diagnostic(
+                      runtime, "globalThis.pocSummary=String(globalThis.__wp5Mixed)",
+                      "<verify-wp5-mixed>", &result)
+                  && strcmp(result.summary, "42:71687") == 0);
+        }
+    }
+
+    /* CookieStore must reject when cookie storage refuses writes and fire
+       onchange when writes succeed. */
+    {
+        browser_session_set_site_data_allowed(&runtime_session, false);
+        static const char cs_denied[] =
+            "globalThis.__csState='pending';"
+            "Promise.allSettled(["
+            "  cookieStore.set('k','v'),"
+            "  cookieStore.delete('k')"
+            "]).then(r=>{"
+            "  globalThis.__csState=r.map(x=>x.status).join(',');"
+            "});";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, cs_denied, "<cs-denied>", &result));
+        (void) script_runtime_advance(runtime, 0, 32, &result);
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, "globalThis.pocSummary=globalThis.__csState",
+                  "<verify-cs-denied>", &result)
+              && strcmp(result.summary, "rejected,rejected") == 0);
+
+        browser_session_set_site_data_allowed(&runtime_session, true);
+        static const char cs_allowed[] =
+            "globalThis.__csOk='pending';globalThis.__csChanges=0;"
+            "cookieStore.onchange=e=>{globalThis.__csChanges+=e.changed.length+e.deleted.length;};"
+            "cookieStore.set('k','v').then(()=>cookieStore.delete('k'))"
+            ".then(()=>{globalThis.__csOk='ok:'+globalThis.__csChanges;})"
+            ".catch(()=>{globalThis.__csOk='fail';});";
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, cs_allowed, "<cs-allowed>", &result));
+        (void) script_runtime_advance(runtime, 0, 32, &result);
+        CHECK(script_runtime_evaluate_diagnostic(
+                  runtime, "globalThis.pocSummary=globalThis.__csOk",
+                  "<verify-cs-allowed>", &result)
+              && strcmp(result.summary, "ok:2") == 0);
+    }
+
     script_runtime_destroy(runtime);
     document_destroy(&document);
     browser_session_destroy(&runtime_session);
@@ -1451,6 +2012,7 @@ int main(int argc, char **argv)
           && budget_categories_reconcile(&runtime_budget));
     CHECK(budget_uninstall_lexbor(&runtime_budget));
     CHECK(test_foreign_session_cache_is_not_reclaimed());
+    CHECK(test_modern_bundler_and_reclaim_paths());
     if (failures != 0) return 1;
     puts("script lazy tests passed");
     return 0;

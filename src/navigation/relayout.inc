@@ -219,12 +219,36 @@ static unsigned navigation_image_hold_bound_ms(
     int64_t near_top = (int64_t) entry->scroll_y - viewport;
     int64_t near_bottom = (int64_t) entry->scroll_y + 2 * (int64_t) viewport;
     bool far = true;
+    bool has_source_write = false;
+    bool has_visual_attr = false;
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
-        if (record->kind != SCRIPT_MUTATION_ATTRIBUTE
-            || !document_node_is_tag(record->node, LXB_TAG_IMG)
-            || (strcasecmp(record->attribute, "src") != 0
-                && strcasecmp(record->attribute, "srcset") != 0)) return 0;
+        if (!document_node_is_tag(record->node, LXB_TAG_IMG)) return 0;
+        if (record->kind == SCRIPT_MUTATION_INLINE_STYLE) {
+            has_visual_attr = true;
+        } else if (record->kind == SCRIPT_MUTATION_ATTRIBUTE) {
+            if (strcasecmp(record->attribute, "src") == 0
+                || strcasecmp(record->attribute, "srcset") == 0) {
+                has_source_write = true;
+            } else if (strcasecmp(record->attribute, "sizes") == 0
+                       || strcasecmp(record->attribute, "loading") == 0
+                       || strcasecmp(record->attribute, "decoding") == 0
+                       || strcasecmp(record->attribute, "alt") == 0
+                       || strcasecmp(record->attribute, "crossorigin") == 0
+                       || strcasecmp(record->attribute, "referrerpolicy") == 0
+                       || strcasecmp(record->attribute, "fetchpriority") == 0
+                       || strncasecmp(record->attribute, "data-", 5u) == 0) {
+                /* Lazy-image scripts routinely pair metadata/data-* writes
+                   with img.src / img.srcset rewrites on the same turn. */
+            } else if (strcasecmp(record->attribute, "class") == 0
+                       || strcasecmp(record->attribute, "style") == 0) {
+                has_visual_attr = true;
+            } else {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
         const LayoutNodeBox *box = layout_box_for_node(layout, record->node);
         if (box == NULL) return 0;
         /* A fixed or sticky box's page position says nothing about where it
@@ -240,7 +264,8 @@ static unsigned navigation_image_hold_bound_ms(
                 far = false;
         }
     }
-    if (!far) return NAVIGATION_IMAGE_HOLD_NEAR_MS;
+    if (!has_source_write) return 0;
+    if (!far) return has_visual_attr ? 100u : NAVIGATION_IMAGE_HOLD_NEAR_MS;
     /* Relayouts stay a third of the time at most, on a page where each is
        slower than the wait a fast one would get. */
     uint64_t scaled = session->image_hold_relayout_us / 500u;
@@ -1743,7 +1768,13 @@ static NavigationHiddenRefusal navigation_hidden_record_refusal(
     {
         if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
             || !navigation_node_connected(node)) return NAVIGATION_HIDDEN_REFUSED("attribute-gone");
-        if (record->relational) return NAVIGATION_HIDDEN_REFUSED("attribute-has");
+        if (record->relational
+            && !(record->kind == SCRIPT_MUTATION_ATTRIBUTE
+                 && navigation_attribute_inert_when_hidden(sheet,
+                                                           record->attribute))
+            && !(record->kind == SCRIPT_MUTATION_INLINE_STYLE
+                 && !navigation_selector_mentions_attribute(sheet, "style")))
+            return NAVIGATION_HIDDEN_REFUSED("attribute-has");
         lxb_dom_node_t *hidden = navigation_display_none_root(session, node);
         if (hidden == NULL) return NAVIGATION_HIDDEN_REFUSED("attribute-renders");
         if (hidden != node) return 0;
@@ -2256,9 +2287,10 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         session->page.runtime, &session->viewport);
 #endif
     bool geometry_adopted = plan->mutation_driven && !provisional
+        && !session->page.web_font_publication_pending
         && !plan->style_append_tried && !plan->image_rebuild
-        && !plan->image_resource_scan
-        && (!plan->image_resource_refresh || plan->image_table_unchanged)
+        && ((!plan->image_resource_scan && !plan->image_resource_refresh)
+            || plan->image_table_unchanged)
         && !mutations->overflowed && !mutations->retirement_unobserved
         && !mutations->resource_rebuild_required
         && script_runtime_take_geometry_layout(session->page.runtime,
@@ -2300,8 +2332,9 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
        Keep those sizes as probe inputs but require the query log proof,
        rather than automatically rebuilding if the geometry hash changes. */
     if (!geometry_adopted && session->external_resources_enabled
-        && (plan->image_resource_scan || plan->image_rebuild
-            || (plan->image_resource_refresh && !plan->image_table_unchanged)))
+        && (plan->image_rebuild
+            || ((plan->image_resource_scan || plan->image_resource_refresh)
+                && !plan->image_table_unchanged)))
         session->page.stylesheet.container_state_complete = false;
     /* Forced geometry, when script already built it, is the complete
        layout at no cost: a bounded focus build gives way to it. */
@@ -2633,6 +2666,8 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
             session->page.loaded = false;
             return navigation_relayout_failed(session, true);
         }
+        (void) stylesheet_document_resources_compress_bodies(
+            &session->page.stylesheet_resources);
         FULL_RELAYOUT_STEP();
         if (!navigation_dispatch_stylesheet_events(
                 session, session->page.resource_base_url)
@@ -3025,12 +3060,26 @@ static bool navigation_relayout_body(NavigationSession *session,
     if (plan.mutation_driven && plan.conservative_scan) {
         session->performance.mutation_conservative_scans++;
     }
-    /* A style append committed a fingerprint of this very DOM. */
-    bool fingerprint_kept = plan.mutation_driven && !plan.full_rebuild
+    /* A style append committed a fingerprint of this very DOM, and an
+       internal image/font relayout with matching document/style generations
+       did not touch DOM resource nodes. */
+    bool fingerprint_kept = (plan.mutation_driven && !plan.full_rebuild
         && (style_append_done
             || (!plan.conservative_scan
                 && navigation_mutations_keep_resource_fingerprint(
-                       &mutations)));
+                       &mutations))))
+        || (!plan.mutation_driven && !plan.full_rebuild
+            && session->page.relayout_dom_unchanged
+            && session->page.layout.count != 0
+            && session->page.layout.image_content_generation
+                   == session->page.document.content_generation
+            && session->page.layout.image_style_generation
+                   == document_style_generation()
+            && session->page.layout.image_sheet_generation
+                   == session->page.stylesheet.build_generation
+            && (session->page.runtime == NULL
+                || !script_runtime_has_pending_mutations(
+                       session->page.runtime)));
     if ((plan.full_rebuild || plan.conservative_scan || plan.image_resource_scan
          || plan.image_resource_refresh || plan.image_rebuild) && !fingerprint_kept) {
         if (!navigation_resource_fingerprint(
@@ -3135,6 +3184,11 @@ static bool navigation_relayout_body(NavigationSession *session,
            reach only those hosts' subtrees, scanned with the journal's. */
         bool journal_scan_only = !plan.image_rebuild
             && (!appended_images || !appended_scope.whole_document);
+        const ImageResource *images_items_before = session->page.images.items;
+        size_t images_count_before = session->page.images.count;
+        uint64_t images_fp_before =
+            images_layout_fingerprint(&session->page.images);
+        bool refresh_touched = false;
         if (images_loaded && plan.image_resource_refresh) {
             union {
                 lxb_dom_node_t *nodes[SCRIPT_MUTATION_JOURNAL_LIMIT];
@@ -3260,8 +3314,7 @@ static bool navigation_relayout_body(NavigationSession *session,
                             &image_damage[2], &image_damage[3],
                             box->x, box->y, box->width, box->height);
                 }
-                plan.image_table_unchanged = images_loaded && refresh_count == 0
-                    && !scan_for_additions;
+                refresh_touched = refresh_count != 0;
             }
         }
         lxb_dom_node_t *scan_roots[NAVIGATION_IMAGE_SCAN_ROOT_LIMIT];
@@ -3327,6 +3380,11 @@ static bool navigation_relayout_body(NavigationSession *session,
             && free < reserve)
             (void) images_reclaim_rebuildable_rasters(&session->page.images,
                 session->browser_session, reserve - free, image_scan_start);
+        plan.image_table_unchanged = images_loaded && !refresh_touched
+            && session->page.images.items == images_items_before
+            && session->page.images.count == images_count_before
+            && images_layout_fingerprint(&session->page.images)
+                   == images_fp_before;
         /* What the refresh and the scan put in the table is the page's: a
            deferred job still waiting must not roll it back if it fails or
            is given up later. */
@@ -3374,10 +3432,18 @@ static bool navigation_relayout_body(NavigationSession *session,
         .build_instance = navigation_relayout_cache_instance(session),
 #endif
     };
-    if (!plan.full_rebuild)
-        return navigation_relayout_incremental(session, &plan, &pass);
-    return navigation_relayout_full(session, &plan, &pass,
-                                    restart_after_retirement);
+    bool font_publication = session->page.web_font_publication_pending;
+    if (font_publication)
+        layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
+    bool ok = !plan.full_rebuild
+        ? navigation_relayout_incremental(session, &plan, &pass)
+        : navigation_relayout_full(session, &plan, &pass,
+                                   restart_after_retirement);
+    if (font_publication) {
+        layout_reuse_cache_end_font_publication(session->page.layout_reuse);
+        if (ok) session->performance.background_font_relayouts++;
+    }
+    return ok;
 }
 
 /* Static degradation and reversible native edits can both use the admitted

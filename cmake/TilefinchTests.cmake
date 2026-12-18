@@ -438,6 +438,7 @@ if(PSP_BROWSER_BUILD_TESTS)
                     "${TILEFINCH_BOOTSTRAP_SOURCE_DIR}")
             set_tests_properties(tilefinch-bootstrap-generator-refusal-tests
                 PROPERTIES LABELS "tilefinch;unit;javascript;bootstrap"
+                PROCESSORS 2
                 TIMEOUT 120)
         endif()
         add_test(NAME tilefinch-bootstrap-verification-cache-tests
@@ -512,6 +513,7 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR} QuickJsVariantPreparationTests)
         set_tests_properties(tilefinch-psp-sdk-quickjs-variant-tests PROPERTIES
             LABELS "tilefinch;unit;psp;architecture"
+            PROCESSORS 4
             TIMEOUT 180)
         add_test(NAME tilefinch-psp-game-stage-tests
             COMMAND ${Python3_EXECUTABLE}
@@ -1264,9 +1266,27 @@ if(PSP_BROWSER_BUILD_TESTS)
         tests/test_cooperate_boundaries.c)
     tilefinch_add_test_binary(tilefinch-memory-pressure-tests tests/test_memory_pressure.c)
     target_link_libraries(tilefinch-memory-pressure-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-memory-pressure-tests COMMAND tilefinch-memory-pressure-tests)
-    set_tests_properties(tilefinch-memory-pressure-tests PROPERTIES
-        LABELS "tilefinch;unit;allocator;lifecycle;sanitizer" TIMEOUT 600)
+    add_test(NAME tilefinch-memory-pressure-tests
+        COMMAND tilefinch-memory-pressure-tests --init --cases 1,2,3,4,5,6,7,8)
+    add_test(NAME tilefinch-memory-pressure-tests-dom
+        COMMAND tilefinch-memory-pressure-tests --cases 9)
+    add_test(NAME tilefinch-memory-pressure-tests-nav-0
+        COMMAND tilefinch-memory-pressure-tests --stride 0 0 4)
+    add_test(NAME tilefinch-memory-pressure-tests-nav-1
+        COMMAND tilefinch-memory-pressure-tests --stride 0 1 4)
+    add_test(NAME tilefinch-memory-pressure-tests-nav-2
+        COMMAND tilefinch-memory-pressure-tests --stride 0 2 4)
+    add_test(NAME tilefinch-memory-pressure-tests-nav-3
+        COMMAND tilefinch-memory-pressure-tests --stride 0 3 4)
+    set_tests_properties(
+        tilefinch-memory-pressure-tests
+        tilefinch-memory-pressure-tests-dom
+        tilefinch-memory-pressure-tests-nav-0
+        tilefinch-memory-pressure-tests-nav-1
+        tilefinch-memory-pressure-tests-nav-2
+        tilefinch-memory-pressure-tests-nav-3
+        PROPERTIES
+        LABELS "tilefinch;unit;allocator;lifecycle;sanitizer" TIMEOUT 240)
     target_link_libraries(tilefinch-browser-engine-tests PRIVATE tilefinch_core tilefinch_psp_ui tilefinch_device_view)
     target_compile_definitions(tilefinch-browser-engine-tests PRIVATE
         TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -3378,15 +3398,6 @@ if(PSP_BROWSER_BUILD_TESTS)
                     $<TARGET_FILE:psp-browser-trace-inventory>)
             set_tests_properties(tilefinch-trace-acquisition-tests PROPERTIES
                 LABELS "tilefinch;unit;acceptance;tooling;security"
-                # This adversarial test creates executable wrappers and is
-                # kept serial so their first execution on macOS does not queue
-                # behind other process-heavy acceptance tests. That was once
-                # blamed for this test's intermittent 120 s failures; the cause
-                # was different (the tool passed its own standard input to a
-                # helper which reads to end-of-file, so the test hung whenever
-                # it was launched with a standard input that stays open) and is
-                # fixed in the tool and pinned by the test.
-                RUN_SERIAL TRUE
                 TIMEOUT 150)
         endif()
     endif()
@@ -3617,7 +3628,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             --psp-profile realistic
             --no-loop-capture
             --output ${CMAKE_CURRENT_BINARY_DIR}/lab-psp-realistic-profile.ppm
-        EXPECT "runtime-profile=realistic limit-mb=32 adaptive=yes history=4 session-cache=655360 tiles=24 navigation=transactional\nruntime-policy scripts=256 source-bytes=16777216 file-bytes=4194304 heap-bytes=5242880 stylesheets=32 css-bytes=3145728 css-file-bytes=786432"
+        EXPECT "runtime-profile=realistic limit-mb=32 adaptive=yes history=4 session-cache=655360 tiles=24 navigation=transactional\nruntime-policy scripts=512 source-bytes=16777216 file-bytes=4194304 heap-bytes=5242880 stylesheets=64 css-bytes=3145728 css-file-bytes=786432"
         TIMEOUT 30)
     # The lab derives script limits through the app's own helper, so a
     # per-file limit above the total is clamped to the total here too.
@@ -3862,7 +3873,22 @@ if(PSP_BROWSER_BUILD_TESTS)
         tilefinch-navigation-load-tests 30
         tilefinch-stylesheet-resource-tests 21
         tilefinch-reference-frame-tools-tests 9
-        tilefinch-psp-sdk-contract-tests 38)
+        tilefinch-psp-sdk-contract-tests 38
+        tilefinch-memory-pressure-tests 220
+        tilefinch-memory-pressure-tests-nav-0 150
+        tilefinch-memory-pressure-tests-nav-1 150
+        tilefinch-memory-pressure-tests-nav-2 150
+        tilefinch-memory-pressure-tests-nav-3 150
+        tilefinch-memory-pressure-tests-dom 95
+        tilefinch-private-interactive-tests 180
+        tilefinch-fidelity-floor-tests 170
+        tilefinch-psp-sdk-psplink-wrapper-tests 160
+        tilefinch-swdec-bench-script-tests 130
+        tilefinch-canvas-webgl-conformance-tests 120
+        tilefinch-invalidation-verify-tests 100
+        tilefinch-embed-sdk-tests 100
+        tilefinch-sdl-desktop-sdk-tests 60
+        tilefinch-bootstrap-generator-refusal-tests 60)
     while(_tilefinch_test_cpu_tenths)
         list(POP_FRONT _tilefinch_test_cpu_tenths _test _tenths)
         if(NOT TEST ${_test})
@@ -3874,6 +3900,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         if(NOT _timeout OR _timeout LESS _floor)
             set_tests_properties(${_test} PROPERTIES TIMEOUT ${_floor})
         endif()
+        set_tests_properties(${_test} PROPERTIES COST ${_tenths})
     endwhile()
 
     include(${CMAKE_CURRENT_LIST_DIR}/TilefinchPrivateTests.cmake)

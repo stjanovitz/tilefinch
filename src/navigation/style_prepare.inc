@@ -30,12 +30,15 @@ static void navigation_stream_style_prepare_abandon(
     if (sheet_partial) navigation_stream_release_blocking_stylesheet(stream);
 }
 
-/* Whether `script`, whose end tag is next, would make the checkpoint
-   create the script realm or build or extend the blocking stylesheet. */
+/* Whether `script`, whose end tag is next, needs the pre-script pump gate
+   to create the script realm or finish polling render-blocking stylesheet
+   responses. CSS parsing itself is deferred until a script actually reads
+   computed style/layout or streaming preview/commit needs the sheet. */
 static bool navigation_stream_style_prepare_wanted(
     NavigationDocumentStream *stream, lxb_dom_node_t *script,
     uint64_t *fingerprint)
 {
+    (void) fingerprint;
     NavigationSession *session = stream->session;
     PocDocument *document = &stream->parser->document;
     if (!session->scripts_enabled || !session->document_scripts_enabled
@@ -48,13 +51,11 @@ static bool navigation_stream_style_prepare_wanted(
             && !script_runtime_script_slot_available(stream->runtime))
         || document_adopted_sheets_signature(document) != 0
         || navigation_test_parser_checkpoint_fault_armed()) return false;
-    /* The first such script also creates the realm: a step of its own. */
+    /* The first such script creates the realm across a pump; later scripts
+       only wait for in-flight render-blocking stylesheet responses. */
     if (stream->runtime == NULL) return true;
-    if (!navigation_stream_stylesheet_fingerprint(
-            stream, document, fingerprint)) return false;
-    return !(stream->blocking_stylesheet_ready
-             && stream->blocking_stylesheet_fingerprint_valid
-             && stream->blocking_stylesheet_fingerprint == *fingerprint);
+    return session->external_resources_enabled
+        && navigation_stream_active_style_preloads(stream) != 0;
 }
 
 /* The inputs to append when the ready sheet's inputs are an unchanged
@@ -69,10 +70,13 @@ static bool navigation_stream_style_prepare_continuation(
         || stream->stylesheet_input_overflow
         || stream->blocking_stylesheet.scopes.adopted_source_count != 0)
         return false;
-    if (stream->blocking_stylesheet.viewport_width
+    bool viewport_changed =
+        stream->blocking_stylesheet.viewport_width
             != stream->viewport.css_width
         || stream->blocking_stylesheet.viewport_height
-            != stream->viewport.css_height) {
+            != stream->viewport.css_height;
+    if (viewport_changed
+        && stream->blocking_stylesheet.has_viewport_media_query) {
         stream->session->performance
             .blocking_stylesheet_viewport_rebuilds++;
         return false;
@@ -82,7 +86,9 @@ static bool navigation_stream_style_prepare_continuation(
         || stream->blocking_stylesheet_user_css
             != navigation_stylesheet_user_css_hash(stream->session))
         return false;
-    if (current_count <= stream->stylesheet_input_count) return false;
+    if (current_count < stream->stylesheet_input_count
+        || (current_count == stream->stylesheet_input_count
+            && !viewport_changed)) return false;
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_DISABLE_STYLESHEET_CONTINUATION") != NULL)
         return false;
@@ -200,9 +206,39 @@ static bool navigation_stream_style_prepare_build(
     if (session->external_resources_enabled
         && navigation_stream_style_prepare_continuation(
                stream, inputs, count)) {
+        if (stream->blocking_stylesheet.viewport_width
+                != stream->viewport.css_width
+            || stream->blocking_stylesheet.viewport_height
+                != stream->viewport.css_height) {
+            (void) stylesheet_retarget_viewport(
+                &stream->blocking_stylesheet, stream->viewport.css_width,
+                stream->viewport.css_height);
+            if (count == stream->stylesheet_input_count) {
+                budget_free(session->budget, inputs);
+                stream->blocking_stylesheet_fingerprint = fingerprint;
+                stream->blocking_stylesheet_fingerprint_valid = true;
+                prepare->phase = NAVIGATION_STYLE_PREPARE_IDLE;
+                return true;
+            }
+        }
         bool inline_only = true;
-        for (size_t i = stream->stylesheet_input_count; i < count; i++)
-            inline_only = inline_only && inputs[i].style;
+        for (size_t i = stream->stylesheet_input_count; i < count; i++) {
+            if (!inputs[i].style) {
+                inline_only = false;
+                break;
+            }
+            size_t text_bytes = 0;
+            for (lxb_dom_node_t *child = inputs[i].node != NULL
+                     ? inputs[i].node->first_child : NULL;
+                 child != NULL; child = child->next) {
+                size_t len = 0;
+                if (document_text_data(child, &len) != NULL) text_bytes += len;
+            }
+            if (text_bytes >= NAVIGATION_STYLE_PREPARE_SLICED_BYTES) {
+                inline_only = false;
+                break;
+            }
+        }
         if (inline_only && count - stream->stylesheet_input_count
                                <= NAVIGATION_STYLESHEET_SUFFIX_LIMIT) {
             /* <style> blocks append in one parse, as the checkpoint
@@ -339,6 +375,8 @@ static bool navigation_stream_style_prepare_finish(
         script_runtime_invalidate_document_base(stream->runtime);
     }
     navigation_stream_style_prepare_cancel(stream);
+    (void) stylesheet_document_resources_compress_bodies(
+        &stream->stylesheet_resources);
     prepare->fresh = true;
     session->performance.blocking_stylesheet_prepared++;
     preview_policy_reopen_checks(&stream->preview_policy);
@@ -389,6 +427,14 @@ static void navigation_stream_style_prepare_run(
             if (session->external_resources_enabled
                 && !navigation_stream_poll_style_preloads(stream))
                 return;   /* Waiting on the network: yield the pump. */
+            if (prepare->script != NULL) {
+                /* Render-blocking stylesheet responses have arrived (HTML
+                   spec boundary). Defer CSS parsing/indexing until a script
+                   actually reads computed style/layout or preview/commit
+                   needs the sheet. */
+                navigation_stream_style_prepare_cancel(stream);
+                break;
+            }
             prepare->phase = NAVIGATION_STYLE_PREPARE_BUILD;
             bool sheet_intact = false;
             if (!navigation_stream_style_prepare_build(

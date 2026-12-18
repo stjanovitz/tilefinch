@@ -891,10 +891,35 @@ static bool inline_svg_inherited_presentation(const char *name)
     return strcmp(name, "opacity") != 0;
 }
 
+typedef struct {
+    const Stylesheet *sheet;
+    const ComputedStyle *root_style;
+    lxb_dom_node_t *nodes[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
+    uint32_t colors[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
+    size_t resolved_depth;
+} InlineSvgStyleChain;
+
+static uint32_t inline_svg_chain_color(InlineSvgStyleChain *chain, size_t depth)
+{
+    if (chain == NULL || chain->root_style == NULL) return 0;
+    if (depth == 0) return chain->root_style->color;
+    if (depth <= chain->resolved_depth) return chain->colors[depth];
+    ComputedStyle current = *chain->root_style;
+    for (size_t at = 1u; at <= depth; at++) {
+        if (chain->nodes[at] != NULL
+            && chain->nodes[at]->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            current = style_for_node(chain->sheet, chain->nodes[at], &current);
+        }
+        chain->colors[at] = current.color;
+    }
+    chain->resolved_depth = depth;
+    return current.color;
+}
+
 static bool inline_svg_apply_presentation_value(
     const Stylesheet *sheet, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, const ComputedStyle *style, const char *name,
-    const char *css_value)
+    lxb_dom_node_t *clone, InlineSvgStyleChain *chain, size_t depth,
+    const char *name, const char *css_value)
 {
     /* Room for an attribute's var() references once substituted. */
     char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
@@ -975,8 +1000,9 @@ static bool inline_svg_apply_presentation_value(
         }
     }
     if (inline_svg_value_is(value, "currentcolor")) {
+        uint32_t color = inline_svg_chain_color(chain, depth);
         snprintf(value, sizeof(value), "#%06x",
-                 (unsigned) (style->color & UINT32_C(0xffffff)));
+                 (unsigned) (color & UINT32_C(0xffffff)));
     }
     return lxb_dom_element_set_attribute(
         lxb_dom_interface_element(clone),
@@ -986,7 +1012,7 @@ static bool inline_svg_apply_presentation_value(
 
 static bool inline_svg_apply_node_presentation(
     ImageLoadContext *context, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, const ComputedStyle *style)
+    lxb_dom_node_t *clone, InlineSvgStyleChain *chain, size_t depth)
 {
     StyleRetainedPresentationValues retained;
     if (!style_retained_presentation_values(
@@ -998,7 +1024,7 @@ static bool inline_svg_apply_node_presentation(
             ? retained.values[i] : NULL;
         if (name == NULL
             || !inline_svg_apply_presentation_value(
-                context->stylesheet, original, clone, style, name,
+                context->stylesheet, original, clone, chain, depth, name,
                 css_value)) return false;
     }
     return true;
@@ -1006,26 +1032,25 @@ static bool inline_svg_apply_node_presentation(
 
 static bool inline_svg_apply_presentation(
     ImageLoadContext *context, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, const ComputedStyle *parent_style,
+    lxb_dom_node_t *clone, InlineSvgStyleChain *chain,
     size_t depth, size_t *node_count)
 {
-    if (original == NULL || clone == NULL || node_count == NULL
-        || depth > INLINE_SVG_STYLE_DEPTH_LIMIT
+    if (original == NULL || clone == NULL || chain == NULL
+        || node_count == NULL || depth > INLINE_SVG_STYLE_DEPTH_LIMIT
         || ++*node_count > INLINE_SVG_STYLE_NODE_LIMIT) return false;
-    ComputedStyle style = *parent_style;
+    chain->nodes[depth] = original;
+    if (depth > 0 && chain->resolved_depth >= depth) {
+        chain->resolved_depth = depth - 1u;
+    }
     if (original->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-        if (depth != 0) {
-            style = style_for_node(
-                context->stylesheet, original, parent_style);
-        }
         if (!inline_svg_apply_node_presentation(
-                context, original, clone, &style)) return false;
+                context, original, clone, chain, depth)) return false;
     }
     lxb_dom_node_t *original_child = original->first_child;
     lxb_dom_node_t *clone_child = clone->first_child;
     while (original_child != NULL && clone_child != NULL) {
         if (!inline_svg_apply_presentation(
-                context, original_child, clone_child, &style,
+                context, original_child, clone_child, chain,
                 depth + 1, node_count)) return false;
         original_child = original_child->next;
         clone_child = clone_child->next;
@@ -1033,11 +1058,91 @@ static bool inline_svg_apply_presentation(
     return original_child == NULL && clone_child == NULL;
 }
 
+static bool inline_svg_non_rendering_element(lxb_dom_node_t *node)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    size_t len = 0;
+    const lxb_char_t *name = lxb_dom_element_local_name(
+        lxb_dom_interface_element(node), &len);
+    if (name == NULL) return false;
+    return (len == 5u && strncasecmp((const char *) name, "title", 5u) == 0)
+        || (len == 4u && strncasecmp((const char *) name, "desc", 4u) == 0)
+        || (len == 8u && strncasecmp((const char *) name, "metadata", 8u) == 0);
+}
+
+static bool inline_svg_non_rendering_attr(const lxb_char_t *name, size_t len,
+                                          bool is_root)
+{
+    if (is_root && len == 2u && memcmp(name, "id", 2u) == 0) return true;
+    if (len == 5u && memcmp(name, "class", 5u) == 0) return true;
+    if (len == 4u && memcmp(name, "role", 4u) == 0) return true;
+    if (len == 8u && memcmp(name, "tabindex", 8u) == 0) return true;
+    if (len == 9u && memcmp(name, "focusable", 9u) == 0) return true;
+    if (len >= 5u && (memcmp(name, "data-", 5u) == 0
+                      || memcmp(name, "aria-", 5u) == 0)) return true;
+    return false;
+}
+
+/* Strip non-rendering DOM metadata after <use> expansion and style inlining
+   so visually identical inline icons share one canonical hash and parse. */
+static void inline_svg_strip_non_rendering_attrs(lxb_dom_node_t *node,
+                                                 bool is_root)
+{
+    if (node == NULL) return;
+    if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        lxb_dom_attr_t *attr = lxb_dom_element_first_attribute(element);
+        while (attr != NULL) {
+            lxb_dom_attr_t *next = lxb_dom_element_next_attribute(attr);
+            size_t len = 0;
+            const lxb_char_t *name = lxb_dom_attr_local_name(attr, &len);
+            if (name != NULL
+                && inline_svg_non_rendering_attr(name, len, is_root)) {
+                (void) lxb_dom_element_remove_attribute(element, name, len);
+            }
+            attr = next;
+        }
+    }
+    lxb_dom_node_t *child = node->first_child;
+    while (child != NULL) {
+        lxb_dom_node_t *next = child->next;
+        if (inline_svg_non_rendering_element(child)) {
+            lxb_dom_node_remove(child);
+            lxb_dom_node_destroy_deep(child);
+        } else {
+            inline_svg_strip_non_rendering_attrs(child, false);
+        }
+        child = next;
+    }
+}
+
+static int inline_svg_parse_px_attr(lxb_dom_node_t *root, const char *name)
+{
+    size_t length = 0;
+    const char *attribute = document_attribute(root, name, &length);
+    if (attribute == NULL || length == 0u || length >= 32u) return 0;
+    char value[32];
+    memcpy(value, attribute, length);
+    value[length] = '\0';
+    char *end = NULL;
+    float parsed = strtof(value, &end);
+    while (end != NULL && isspace((unsigned char) *end)) end++;
+    if (end == value || (*end != '\0' && strcasecmp(end, "px") != 0)
+        || !isfinite(parsed) || parsed <= 0.0f || parsed > 32767.0f) {
+        return 0;
+    }
+    int px = (int) ceilf(parsed);
+    return px > 0 && px <= 32767 ? px : 0;
+}
+
 static bool inline_svg_serialize_expanded(ImageLoadContext *context,
                                           lxb_dom_node_t *node,
                                           const ComputedStyle *root_style,
-                                          InlineSvgBuffer *source)
+                                          InlineSvgBuffer *source,
+                                          int *out_width, int *out_height)
 {
+    if (out_width != NULL) *out_width = 0;
+    if (out_height != NULL) *out_height = 0;
     InlineSvgUseValidation validation = {
         .document = context->document,
         .svg = node,
@@ -1046,9 +1151,14 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
     if (!inline_svg_validate_tree(&validation, node, 0)) return false;
     lxb_dom_node_t *clone = lxb_dom_node_clone(node, true);
     size_t styled_nodes = 0;
+    InlineSvgStyleChain chain = {
+        .sheet = context->stylesheet,
+        .root_style = root_style,
+        .resolved_depth = 0
+    };
     if (clone == NULL || root_style == NULL
         || !inline_svg_apply_presentation(
-            context, node, clone, root_style, 0, &styled_nodes)) {
+            context, node, clone, &chain, 0, &styled_nodes)) {
         if (clone != NULL) lxb_dom_node_destroy_deep(clone);
         return false;
     }
@@ -1069,6 +1179,15 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
         }
     }
     inline_svg_remove_symbols(clone);
+    inline_svg_strip_non_rendering_attrs(clone, true);
+    if (out_width != NULL && out_height != NULL) {
+        int resolved_w = inline_svg_parse_px_attr(clone, "width");
+        int resolved_h = inline_svg_parse_px_attr(clone, "height");
+        if (resolved_w > 0 && resolved_h > 0) {
+            *out_width = resolved_w;
+            *out_height = resolved_h;
+        }
+    }
     bool serialized = lxb_html_serialize_tree_cb(
         clone, inline_svg_receive, source) == LXB_STATUS_OK
         && source->data != NULL && source->length != 0;

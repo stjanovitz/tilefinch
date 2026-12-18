@@ -158,6 +158,9 @@ int main(int argc, char **argv)
     RUN_REDIRECT_TEST(
         "methods", test_redirect_methods(&budget, (unsigned) parsed));
     RUN_REDIRECT_TEST(
+        "brotli-fallback-safety",
+        test_brotli_fallback_safety(&budget, (unsigned) parsed));
+    RUN_REDIRECT_TEST(
         "redirected-navigation-metadata",
         test_redirected_navigation_metadata(&budget, (unsigned) parsed));
     RUN_REDIRECT_TEST(

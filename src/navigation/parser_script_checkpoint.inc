@@ -1202,44 +1202,32 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
        baseline and receives its eventual load/error event after commit. */
     navigation_stream_adopt_stylesheet_event_baseline(stream);
     uint64_t fingerprint_started = navigation_now_us();
-    uint64_t fingerprint = 0;
-    bool fingerprint_refused =
-        navigation_test_consume_parser_checkpoint_fault(
-            NAVIGATION_TEST_PARSER_CHECKPOINT_FINGERPRINT)
-        || !navigation_stream_stylesheet_fingerprint(
-               stream, document, &fingerprint);
-    if (fingerprint_refused) {
+    if (navigation_test_consume_parser_checkpoint_fault(
+            NAVIGATION_TEST_PARSER_CHECKPOINT_FINGERPRINT)) {
         return navigation_stream_suppress_optional_parser_work(
             stream, NAVIGATION_PARSER_REFUSAL_FINGERPRINT);
     }
-    uint64_t fingerprint_finished = navigation_now_us();
-    session->performance.blocking_stylesheet_fingerprint_us +=
-        fingerprint_finished >= fingerprint_started
-            ? fingerprint_finished - fingerprint_started : 0;
-    bool reuse = stream->blocking_stylesheet_ready
-        && stream->blocking_stylesheet_fingerprint_valid
-        && stream->blocking_stylesheet_fingerprint == fingerprint;
-    if (reuse) {
-        /* A sheet prepared across parser pumps for this checkpoint was
-           counted as its build (or continuation) there. */
-        if (!stream->style_prepare.fresh)
-            session->performance.blocking_stylesheet_reuses++;
-    } else {
-        bool continued = navigation_stream_try_continue_stylesheet(
-            stream, document, fingerprint);
-        bool stylesheet_refused = !continued
-            && (navigation_test_consume_parser_checkpoint_fault(
-                    NAVIGATION_TEST_PARSER_CHECKPOINT_STYLESHEET)
-                || !navigation_stream_build_blocking_stylesheet(
-                       stream, document, fingerprint));
-        if (stylesheet_refused) {
-            return navigation_stream_suppress_optional_parser_work(
-                stream, NAVIGATION_PARSER_REFUSAL_STYLESHEET);
-        }
+    if (navigation_test_consume_parser_checkpoint_fault(
+            NAVIGATION_TEST_PARSER_CHECKPOINT_STYLESHEET)) {
+        return navigation_stream_suppress_optional_parser_work(
+            stream, NAVIGATION_PARSER_REFUSAL_STYLESHEET);
     }
+    /* HTML requires parser-blocking scripts to wait for render-blocking
+       stylesheet responses, not for eager CSS rule parsing/indexing. Settle
+       in-flight style preloads (network responses only) and materialize the
+       compiled sheet lazily if this script actually queries computed style,
+       rendered text, or layout geometry (navigation_stream_ensure_blocking_stylesheet). */
+    if (session->external_resources_enabled) {
+        navigation_stream_settle_style_preloads(stream);
+    }
+    uint64_t fingerprint_finished = navigation_now_us();
+    /* Detach any previously built runtime stylesheet pointer while keeping
+       `stream->blocking_stylesheet` intact in `stream`. A script that never
+       reads computed style, rendered text, or geometry pays zero CSS work;
+       one that does triggers `navigation_stream_ensure_blocking_stylesheet`,
+       which reuses or continues the sheet in O(suffix). */
+    script_runtime_set_stylesheet(stream->runtime, NULL);
     stream->style_prepare.fresh = false;
-    script_runtime_set_stylesheet(stream->runtime,
-                                  &stream->blocking_stylesheet);
     script_runtime_invalidate_document_base(stream->runtime);
     long element_handle = script_runtime_node_weak_handle(
         stream->runtime, element);
@@ -1304,14 +1292,17 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
        stages. Inline scripts have no network wait and usually execute more
        cheaply than a speculative layout, so painting before them would add
        work and author-visible flashing rather than improve first paint. */
-    if (external
+    if (external && session->progressive_paint != NULL
         && preview_policy_awaiting_first(&stream->preview_policy)) {
         lxb_dom_node_t *body = document_body_node(document);
         if (body != NULL && body->first_child != NULL) {
             /* Entering the body insertion mode implicitly closes an omitted
                </head>. Record that parser fact so the ordinary preview gate
-               need not special-case malformed-but-common document syntax. */
+               need not special-case malformed-but-common document syntax.
+               Materialize the stylesheet synchronously here so the preview
+               can paint immediately before blocking on the external script. */
             stream->head_closed = true;
+            (void) navigation_stream_ensure_blocking_stylesheet(stream);
             session->performance.streaming_preview_pre_script_checks++;
             preview_policy_reopen_checks(&stream->preview_policy);
             navigation_stream_try_pre_eof_preview(stream);

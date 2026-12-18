@@ -554,6 +554,9 @@ static bool navigation_try_append_style_sources(
         || mutations->retirement_unobserved || mutations->count == 0
         || (mutations->image_rebuild_required && !images_rebuilt))
         return navigation_style_append_refused("journal");
+#ifndef TILEFINCH_NO_TRACE
+    if (getenv("TILEFINCH_DISABLE_STYLE_APPEND") != NULL) return false;
+#endif
     Stylesheet *sheet = &session->page.stylesheet;
     /* Past the table's bound the sheet still parsed every document source
        in order, but recorded only the first ones (and none it inserted
@@ -1006,11 +1009,25 @@ static bool navigation_try_append_style_sources(
     /* New rules can give existing elements an image or reveal one, as the
        rebuild's image pass would find; new @font-face rules need loading. */
     *images_affected = discovery;
-    if (context_changed && session->web_fonts_enabled && document_url != NULL
+    if (session->page.loaded && context_changed && session->web_fonts_enabled
+        && document_url != NULL
         && !navigation_load_web_fonts(session, document_url))
         session->performance.mutation_style_append_fallbacks++;
     session->performance.mutation_style_appends++;
+    (void) stylesheet_document_resources_compress_bodies(
+        &session->page.stylesheet_resources);
     return true;
+}
+
+static bool navigation_commit_try_append_style_sources(
+    NavigationSession *session, const ScriptMutationJournal *mutations)
+{
+    if (session == NULL || mutations == NULL
+        || session->page.stylesheet.user_css_changes_context) return false;
+    bool images_affected = false;
+    NavigationStyleImageScope scope = {.whole_document = true};
+    return navigation_try_append_style_sources(
+        session, mutations, true, &images_affected, &scope, false);
 }
 
 _Static_assert(NAVIGATION_READ_SHEET_HOST_LIMIT
@@ -1060,9 +1077,6 @@ static bool navigation_settle_read_sheets(void *opaque)
     if (journal == NULL || !journal->stylesheet_rebuild_required
         || !journal->resource_rebuild_required || journal->overflowed
         || journal->retirement_unobserved) return false;
-#ifndef TILEFINCH_NO_TRACE
-    if (getenv("TILEFINCH_DISABLE_STYLE_APPEND") != NULL) return false;
-#endif
     size_t fallbacks = session->performance.mutation_style_append_fallbacks;
     bool images = false;
     NavigationStyleImageScope scope = {.whole_document = true};

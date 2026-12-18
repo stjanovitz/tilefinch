@@ -45,6 +45,8 @@ typedef struct {
     ComputedStyle style;
 } StyleFontChainEntry;
 
+#define STYLE_VARIABLE_LAST_NODE_ENTRIES 16u
+
 typedef struct StyleVariableCache {
     Budget *budget;
     StyleVariableCacheEntry *entries;
@@ -53,8 +55,15 @@ typedef struct StyleVariableCache {
     struct {
         uint32_t offset;
         uint16_t length;
-    } long_names[4];
+    } long_names[16];
     uint8_t long_name_next;
+    /* Current-element micro-cache: absorbs repeated var() lookups on leaf
+       elements and their pseudo-elements without evicting shared ancestors
+       from the main hash table. */
+    lxb_dom_node_t *last_node;
+    uint8_t last_node_count;
+    uint8_t last_node_next;
+    StyleVariableCacheEntry last_entries[STYLE_VARIABLE_LAST_NODE_ENTRIES];
     /* STYLE_FONT_CHAIN_ENTRIES, allocated by the first conversion. */
     StyleFontChainEntry *font_chain;
     uint8_t font_chain_next;
@@ -87,6 +96,9 @@ static void variable_cache_empty(StyleVariableCache *cache)
     cache->spill_refused = false;
     memset(cache->long_names, 0, sizeof(cache->long_names));
     cache->long_name_next = 0;
+    cache->last_node = NULL;
+    cache->last_node_count = 0;
+    cache->last_node_next = 0;
     if (cache->font_chain != NULL) {
         for (size_t i = 0; i < STYLE_FONT_CHAIN_ENTRIES; i++)
             cache->font_chain[i].node = NULL;
@@ -471,6 +483,17 @@ static bool inline_variable_value(const Stylesheet *sheet,
             && !document_style_attribute_cssom_authorized(node)
         ? NULL : document_attribute(node, "style", &length);
     if (text == NULL) return false;
+    if (name_length > 2 && name[0] == '-' && name[1] == '-') {
+        bool may_have_custom = false;
+        for (size_t i = 0; i < length; i++) {
+            if (text[i] == '\\'
+                || (text[i] == '-' && i + 1u < length && text[i + 1u] == '-')) {
+                may_have_custom = true;
+                break;
+            }
+        }
+        if (!may_have_custom) return false;
+    }
     bool found = false;
     bool found_important = false;
     for (size_t at = 0; at < length;) {
@@ -979,6 +1002,28 @@ typedef struct {
     unsigned count;
 } StyleCustomRuleSpans;
 
+static bool custom_rule_index_has_hash(const Stylesheet *sheet, uint32_t hash)
+{
+    if (!sheet->custom_rule_index_ready) return sheet->custom_rule_count != 0;
+    size_t count = sheet->custom_rule_index_count;
+    if (count == 0) return false;
+    uint32_t base = hash & ~STYLE_CUSTOM_KEY_GROUP_MASK;
+    size_t at = custom_rule_index_lower_bound(
+        sheet->custom_rule_index, count, base);
+    return at < count
+        && (sheet->custom_rule_index[at].key & ~STYLE_CUSTOM_KEY_GROUP_MASK)
+               == base;
+}
+
+static bool style_node_has_element_child(const lxb_dom_node_t *node)
+{
+    for (const lxb_dom_node_t *child = node == NULL ? NULL : node->first_child;
+         child != NULL; child = child->next) {
+        if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) return true;
+    }
+    return false;
+}
+
 static void custom_rule_spans(const Stylesheet *sheet, uint32_t hash,
                               const StyleMatchSubject *subject,
                               StyleShadowGroups *groups,
@@ -1099,6 +1144,119 @@ static uint32_t variable_cache_spill_name(Stylesheet *sheet,
 }
 
 /* -1 means uncached, 0 is a cached miss, and 1 is a cached value. */
+static int variable_cache_return_entry(Stylesheet *sheet,
+                                       const StyleVariableCache *cache,
+                                       const StyleVariableCacheEntry *entry,
+                                       char *output, size_t output_size)
+{
+    sheet->variable_read_names |= entry->reads;
+    sheet->variable_cache_hits++;
+    TILEFINCH_WORK_ADD(style_variable_cache_hits, 1);
+    if (sheet->resolve_scratch->variable_cache_lease != NULL)
+        sheet->resolve_scratch->variable_cache_lease->hits++;
+    if (entry->found == VARIABLE_CACHE_MISS) {
+        sheet->variable_cache_negative_hits++;
+        return 0;
+    }
+    if (entry->found == VARIABLE_CACHE_INLINE) {
+        style_copy_text(output, output_size, entry->value.text);
+        return 1;
+    }
+    /* A long value the caller cannot hold is resolved afresh, which
+       reports the same overflow; never truncate it. */
+    if (entry->value.spill.length >= output_size) return -1;
+    memcpy(output, cache->spill + entry->value.spill.offset,
+           entry->value.spill.length + 1u);
+    return 1;
+}
+
+static int variable_cache_last_lookup(Stylesheet *sheet, lxb_dom_node_t *node,
+                                      const char *name, size_t name_length,
+                                      uint32_t hash, char *output,
+                                      size_t output_size)
+{
+    StyleVariableCache *cache = sheet->resolve_scratch->variable_cache;
+    if (cache == NULL) cache = variable_cache_from_lease(sheet);
+    if (cache == NULL || node == NULL || cache->last_node != node
+        || name_length > UINT16_MAX) return -1;
+    for (size_t i = 0; i < cache->last_node_count; i++) {
+        const StyleVariableCacheEntry *entry = &cache->last_entries[i];
+        if (entry->hash != hash || entry->name_length != name_length
+            || memcmp(variable_cache_entry_name(cache, entry), name,
+                      name_length) != 0) continue;
+        return variable_cache_return_entry(sheet, cache, entry,
+                                           output, output_size);
+    }
+    return -1;
+}
+
+static void variable_cache_last_store(Stylesheet *sheet, lxb_dom_node_t *node,
+                                      const char *name, size_t name_length,
+                                      uint32_t hash, const char *value)
+{
+    StyleVariableCache *cache = sheet->resolve_scratch->variable_cache;
+    if (cache == NULL || node == NULL || name_length > UINT16_MAX) return;
+    if (cache->last_node != node) {
+        cache->last_node = node;
+        cache->last_node_count = 0;
+        cache->last_node_next = 0;
+    }
+    uint32_t name_spill = UINT32_MAX;
+    if (name_length >= sizeof(cache->last_entries[0].name)) {
+        name_spill = variable_cache_spill_name(sheet, cache, name,
+                                               name_length);
+        if (name_spill == UINT32_MAX) return;
+    }
+    size_t value_length = value == NULL ? 0 : strlen(value);
+    uint32_t spill = UINT32_MAX;
+    if (value_length >= sizeof(cache->last_entries[0].value.text)) {
+        spill = variable_cache_spill(sheet, cache, value, value_length);
+        if (spill == UINT32_MAX) return;
+    }
+    StyleVariableCacheEntry *target = NULL;
+    for (size_t i = 0; i < cache->last_node_count; i++) {
+        StyleVariableCacheEntry *entry = &cache->last_entries[i];
+        if (entry->hash == hash && entry->name_length == name_length
+            && memcmp(variable_cache_entry_name(cache, entry), name,
+                      name_length) == 0) {
+            target = entry;
+            break;
+        }
+    }
+    if (target == NULL) {
+        if (cache->last_node_count < STYLE_VARIABLE_LAST_NODE_ENTRIES) {
+            target = &cache->last_entries[cache->last_node_count++];
+        } else {
+            target = &cache->last_entries[cache->last_node_next];
+            cache->last_node_next = (uint8_t) ((cache->last_node_next + 1u)
+                                               % STYLE_VARIABLE_LAST_NODE_ENTRIES);
+        }
+    }
+    cache->stored = true;
+    *target = (StyleVariableCacheEntry) {
+        .node = node,
+        .hash = hash,
+        .name_length = (uint16_t) name_length,
+        .occupied = 1,
+        .found = value == NULL ? VARIABLE_CACHE_MISS
+            : spill != UINT32_MAX ? VARIABLE_CACHE_SPILLED
+            : VARIABLE_CACHE_INLINE,
+        .reads = sheet->variable_read_names
+    };
+    if (name_spill != UINT32_MAX) {
+        memcpy(target->name, &name_spill, sizeof(name_spill));
+    } else {
+        memcpy(target->name, name, name_length);
+        target->name[name_length] = '\0';
+    }
+    if (spill != UINT32_MAX) {
+        target->value.spill.offset = spill;
+        target->value.spill.length = (uint32_t) value_length;
+    } else if (value != NULL) {
+        memcpy(target->value.text, value, value_length + 1u);
+    }
+}
+
 static int variable_cache_lookup(Stylesheet *sheet, lxb_dom_node_t *node,
                                  const char *name, size_t name_length,
                                  uint32_t hash, char *output,
@@ -1117,25 +1275,8 @@ static int variable_cache_lookup(Stylesheet *sheet, lxb_dom_node_t *node,
             || memcmp(variable_cache_entry_name(cache, entry), name,
                       name_length) != 0) continue;
         entry->stamp = ++cache->clock;
-        sheet->variable_read_names |= entry->reads;
-        sheet->variable_cache_hits++;
-        TILEFINCH_WORK_ADD(style_variable_cache_hits, 1);
-        if (sheet->resolve_scratch->variable_cache_lease != NULL)
-            sheet->resolve_scratch->variable_cache_lease->hits++;
-        if (entry->found == VARIABLE_CACHE_MISS) {
-            sheet->variable_cache_negative_hits++;
-            return 0;
-        }
-        if (entry->found == VARIABLE_CACHE_INLINE) {
-            style_copy_text(output, output_size, entry->value.text);
-            return 1;
-        }
-        /* A long value the caller cannot hold is resolved afresh, which
-           reports the same overflow; never truncate it. */
-        if (entry->value.spill.length >= output_size) return -1;
-        memcpy(output, cache->spill + entry->value.spill.offset,
-               entry->value.spill.length + 1u);
-        return 1;
+        return variable_cache_return_entry(sheet, cache, entry,
+                                           output, output_size);
     }
     sheet->variable_cache_misses++;
     TILEFINCH_WORK_ADD(style_variable_cache_misses, 1);
@@ -1238,14 +1379,6 @@ static void variable_cache_store_nodes(
     }
 }
 
-static void variable_cache_store(Stylesheet *sheet, lxb_dom_node_t *node,
-                                 const char *name, size_t name_length,
-                                 uint32_t hash, const char *value)
-{
-    variable_cache_store_nodes(sheet, &node, 1, name, name_length, hash,
-                               value);
-}
-
 static bool retained_rule_fast_matches(const Stylesheet *sheet,
                                         const StyleCustomRule *rule,
                                         const StyleMatchSubject *subject);
@@ -1324,16 +1457,62 @@ static const StyleCustomRule *custom_rule_winner_filtered(
         const StyleCustomRule *rule = &sheet->custom_rules[rule_index];
         if (rule->pseudo != (uint8_t) pseudo
             || rule->name_length != name_length
-            || memcmp(rule->name, name, name_length) != 0
-            || !retained_rule_fast_matches(sheet, rule, subject)
+            || memcmp(rule->name, name, name_length) != 0) continue;
+        if (winner != NULL && !custom_rule_later(sheet, node, rule, winner))
+            continue;
+        if (rule->selector_length == 5u
+            && memcmp(rule->selector, ":root", 5u) == 0
+            && (node->parent == NULL
+                || node->parent->type != LXB_DOM_NODE_TYPE_DOCUMENT))
+            continue;
+        if (!retained_rule_fast_matches(sheet, rule, subject)
             || !style_adopted_rule_in_scope(
                    sheet, rule->order >> 8, rule->selector,
                    rule->selector_length, node, subject)
             || !style_container_query_matches(
-                sheet, rule->container_query, node)
-            || !style_selector_matches_profiled(
-                sheet, node, rule->selector, rule->selector_length)) continue;
-        if (custom_rule_later(sheet, node, rule, winner)) winner = rule;
+                sheet, rule->container_query, node)) continue;
+        StyleAncestorBloomCache *bloom_cache =
+            sheet->resolve_scratch == NULL
+                ? NULL : sheet->resolve_scratch->ancestor_bloom_cache;
+        StyleSelectorResultCacheEntry *memo = NULL;
+        bool matched = false;
+        bool memo_hit = false;
+        if (bloom_cache != NULL && bloom_cache->results != NULL
+            && rule_index <= UINT32_MAX) {
+            uint32_t sel_hash = style_fnv1a(
+                STYLE_FNV1A_SEED, rule->selector, rule->selector_length, false);
+            size_t slot = (((uintptr_t) node >> 4) ^ (uintptr_t) sel_hash
+                           ^ (uintptr_t) 0x5bd1e995u)
+                & (STYLE_SELECTOR_RESULT_CACHE_CAPACITY - 1u);
+            memo = &bloom_cache->results[slot];
+            if (memo->node == node
+                && memo->instruction == UINT16_MAX
+                && memo->depth == UINT8_MAX
+                && memo->rule_index < sheet->custom_rule_count) {
+                const StyleCustomRule *cached =
+                    &sheet->custom_rules[memo->rule_index];
+                if (cached->selector == rule->selector
+                    || (cached->selector_length == rule->selector_length
+                        && memcmp(cached->selector, rule->selector,
+                                  rule->selector_length) == 0)) {
+                    matched = memo->matched;
+                    memo_hit = true;
+                }
+            }
+        }
+        if (!memo_hit) {
+            matched = style_selector_matches_profiled(
+                sheet, node, rule->selector, rule->selector_length);
+            if (memo != NULL && !sheet->selector_cooperate_cancelled) {
+                memo->node = node;
+                memo->rule_index = (uint32_t) rule_index;
+                memo->instruction = UINT16_MAX;
+                memo->depth = UINT8_MAX;
+                memo->matched = matched;
+            }
+        }
+        if (!matched) continue;
+        winner = rule;
     }
     return winner;
 }
@@ -1353,15 +1532,18 @@ static const StyleCustomRule *custom_rule_winner(
 static bool local_variable_value(
     Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement wanted_pseudo,
     const char *name, size_t name_length, uint32_t hash,
-    const char **value, size_t *value_length)
+    bool has_custom_rules, const char **value, size_t *value_length)
 {
-    StyleMatchSubject subject = {0};
-    style_match_subject_prepare(node, &subject);
-    size_t candidates = 0;
-    const StyleCustomRule *winner = custom_rule_winner(
-        sheet, node, wanted_pseudo, name, name_length, hash, &subject,
-        &candidates);
-    sheet->variable_rule_candidates += candidates;
+    const StyleCustomRule *winner = NULL;
+    if (has_custom_rules) {
+        StyleMatchSubject subject = {0};
+        style_match_subject_prepare(node, &subject);
+        size_t candidates = 0;
+        winner = custom_rule_winner(
+            sheet, node, wanted_pseudo, name, name_length, hash, &subject,
+            &candidates);
+        sheet->variable_rule_candidates += candidates;
+    }
 
     bool inline_important = false;
     StyleCustomRule inline_rule = {0};
@@ -1662,10 +1844,18 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
        cannot reuse one another's winning custom property. */
     uint32_t cache_hash = hash
         ^ ((uint32_t) resolution_pseudo * UINT32_C(0x9e3779b9));
-    int cached = variable_cache_lookup(
+    bool leaf_node = resolution_node != NULL
+        && !style_node_has_element_child(resolution_node);
+    int cached = variable_cache_last_lookup(
         mutable_sheet, resolution_node, name, name_length, cache_hash, output,
         output_size);
     if (cached >= 0) return cached != 0;
+    if (resolution_pseudo == PSEUDO_NONE && !leaf_node) {
+        cached = variable_cache_lookup(
+            mutable_sheet, resolution_node, name, name_length, cache_hash,
+            output, output_size);
+        if (cached >= 0) return cached != 0;
+    }
 
     /* Generated boxes cascade their own declarations before inheriting the
        originating element's ordinary environment. Keep that distinct cache
@@ -1674,6 +1864,7 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
        not cached (another caller's buffer may hold it). */
     const char *declared = NULL;
     size_t declared_length = 0;
+    bool has_custom_rules = custom_rule_index_has_hash(sheet, hash);
     /* An @property registration decides inheritance and what an element
        no declaration reaches sees. */
     const StyleRegisteredProperty *registered =
@@ -1683,13 +1874,14 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
     if (resolution_pseudo != PSEUDO_NONE
         && local_variable_value(
             mutable_sheet, resolution_node, resolution_pseudo,
-            name, name_length, hash, &declared, &declared_length)) {
+            name, name_length, hash, has_custom_rules,
+            &declared, &declared_length)) {
         if (!variable_resolve_at_declaration(
                 mutable_sheet, resolution_node, resolution_pseudo,
                 name, name_length, declared, declared_length,
                 output, output_size)) return false;
         registered_initial_keyword(registered, output, output_size);
-        variable_cache_store(
+        variable_cache_last_store(
             mutable_sheet, resolution_node, name, name_length,
             cache_hash, output);
         return true;
@@ -1706,30 +1898,40 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         /* The ordinary-element lookup at the function entrance already
            established this first miss. Do not probe and count it twice. */
-        int inherited = node == resolution_node
-                && resolution_pseudo == PSEUDO_NONE
-            ? -1
-            : variable_cache_lookup(
-                  mutable_sheet, node, name, name_length, hash,
-                  output, output_size);
+        int inherited = -1;
+        if (node == resolution_node && resolution_pseudo != PSEUDO_NONE) {
+            inherited = variable_cache_last_lookup(
+                mutable_sheet, node, name, name_length, hash,
+                output, output_size);
+            if (inherited < 0 && !leaf_node) {
+                inherited = variable_cache_lookup(
+                    mutable_sheet, node, name, name_length, hash,
+                    output, output_size);
+            }
+        } else if (node != resolution_node) {
+            inherited = variable_cache_lookup(
+                mutable_sheet, node, name, name_length, hash,
+                output, output_size);
+        }
         if (inherited >= 0) {
             const char *value = inherited != 0 ? output : NULL;
             variable_cache_store_nodes(
                 mutable_sheet, uncached_nodes, uncached_count,
                 name, name_length, hash, value);
-            if (resolution_pseudo != PSEUDO_NONE) {
-                variable_cache_store(
+            if (leaf_node || resolution_pseudo != PSEUDO_NONE) {
+                variable_cache_last_store(
                     mutable_sheet, resolution_node, name, name_length,
                     cache_hash, value);
             }
             return inherited != 0;
         }
-        if (uncached_count < CACHED_DESCENDANT_LIMIT) {
+        if ((node != resolution_node || !leaf_node)
+            && uncached_count < CACHED_DESCENDANT_LIMIT) {
             uncached_nodes[uncached_count++] = node;
         }
         if (local_variable_value(
                 mutable_sheet, node, PSEUDO_NONE, name, name_length,
-                hash, &declared, &declared_length)) {
+                hash, has_custom_rules, &declared, &declared_length)) {
             if (!variable_resolve_at_declaration(
                     mutable_sheet, node, PSEUDO_NONE, name, name_length,
                     declared, declared_length, output, output_size))
@@ -1738,8 +1940,8 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
             variable_cache_store_nodes(
                 mutable_sheet, uncached_nodes, uncached_count,
                 name, name_length, hash, output);
-            if (resolution_pseudo != PSEUDO_NONE) {
-                variable_cache_store(
+            if (leaf_node || resolution_pseudo != PSEUDO_NONE) {
+                variable_cache_last_store(
                     mutable_sheet, resolution_node, name, name_length,
                     cache_hash, output);
             }
@@ -1769,8 +1971,8 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
     variable_cache_store_nodes(
         mutable_sheet, uncached_nodes, uncached_count,
         name, name_length, hash, global_value);
-    if (resolution_pseudo != PSEUDO_NONE) {
-        variable_cache_store(
+    if (leaf_node || resolution_pseudo != PSEUDO_NONE) {
+        variable_cache_last_store(
             mutable_sheet, resolution_node, name, name_length,
             cache_hash, global_value);
     }
@@ -2690,9 +2892,13 @@ static bool style_declaration_equal(const Stylesheet *sheet,
                                     size_t deferred_length,
                                     uint16_t all_flag)
 {
-    /* An `all` keyword resets the cascade baseline: a block with one is
-       never the same declaration as one without. */
-    if (sheet == NULL || stored == NULL || stored->mask != mask
+    /* Arena-backed lazy declarations live in their own interning namespace
+       keyed by (raw_text, raw_length, important_slot) so their hash and
+       equality stay invariant across in-place materialization and head_mark
+       truncation. */
+    if (sheet == NULL || stored == NULL
+        || (stored->deferred_program_reserved & STYLE_DEFERRED_ARENA_BACKED) != 0
+        || stored->mask != mask
         || (stored->deferred_program_reserved & STYLE_DECLARATION_ALL_MASK)
                != all_flag
         || stored->mask_high != mask_high
@@ -2714,12 +2920,35 @@ static bool style_declaration_equal(const Stylesheet *sheet,
                       deferred_length) == 0);
 }
 
+static bool style_lazy_declaration_equal(const StyleDeclaration *stored,
+                                         const char *raw, size_t raw_length,
+                                         bool important)
+{
+    if (stored == NULL
+        || (stored->deferred_program_reserved & STYLE_DEFERRED_ARENA_BACKED) == 0
+        || ((stored->deferred_program_reserved & STYLE_DEFERRED_LAZY_IMPORTANT)
+                != 0) != important
+        || stored->deferred_length != raw_length) {
+        return false;
+    }
+    return raw_length == 0
+        || (stored->deferred_declarations != NULL && raw != NULL
+            && memcmp(stored->deferred_declarations, raw, raw_length) == 0);
+}
+
 static bool style_declarations_equal(const Stylesheet *sheet,
                                      const StyleDeclaration *stored,
                                      const StyleDeclaration *candidate)
 {
-    return candidate != NULL
-        && candidate->values_offset <= sheet->declaration_value_bytes
+    if (candidate == NULL || stored == NULL) return false;
+    if ((candidate->deferred_program_reserved & STYLE_DEFERRED_ARENA_BACKED) != 0) {
+        return style_lazy_declaration_equal(
+            stored, candidate->deferred_declarations,
+            candidate->deferred_length,
+            (candidate->deferred_program_reserved
+             & STYLE_DEFERRED_LAZY_IMPORTANT) != 0);
+    }
+    return candidate->values_offset <= sheet->declaration_value_bytes
         && candidate->values_length
                <= sheet->declaration_value_bytes - candidate->values_offset
         && style_declaration_equal(
@@ -2781,9 +3010,27 @@ static uint32_t style_declaration_hash(const uint8_t *encoded,
     return hash;
 }
 
+static uint32_t style_lazy_declaration_hash(const char *raw, size_t raw_length,
+                                            bool important)
+{
+    uint32_t hash = important ? UINT32_C(0x9e3779b9) : UINT32_C(0x85ebca6b);
+    hash = style_hash_bytes(hash, &raw_length, sizeof(raw_length));
+    if (raw_length != 0 && raw != NULL) {
+        hash = style_hash_bytes(hash, raw, raw_length);
+    }
+    return hash;
+}
+
 static uint32_t style_stored_declaration_hash(
     const Stylesheet *sheet, const StyleDeclaration *declaration)
 {
+    if ((declaration->deferred_program_reserved & STYLE_DEFERRED_ARENA_BACKED)
+        != 0) {
+        return style_lazy_declaration_hash(
+            declaration->deferred_declarations, declaration->deferred_length,
+            (declaration->deferred_program_reserved
+             & STYLE_DEFERRED_LAZY_IMPORTANT) != 0);
+    }
     const uint8_t *encoded = sheet->declaration_values == NULL
         || declaration->values_offset > sheet->declaration_value_bytes
         ? NULL : sheet->declaration_values + declaration->values_offset;
@@ -2878,6 +3125,12 @@ static uint16_t style_declaration_values_summary(const ComputedStyle *values)
             && strstr(values->generated_text, "attr(") != NULL)) {
         flags |= STYLE_DECLARATION_VALUES_GENERATED_ATTR;
     }
+    if ((values->background_image_kind == STYLE_BACKGROUND_IMAGE_URL
+         && values->background_image != NULL
+         && values->background_image[0] != '\0')
+        || (values->mask_image != NULL && values->mask_image[0] != '\0')) {
+        flags |= STYLE_DECLARATION_VALUES_HAS_IMAGE_URL;
+    }
     return flags;
 }
 
@@ -2896,7 +3149,12 @@ static bool style_declaration_values_replace(Stylesheet *sheet,
     }
     declaration->values_offset = offset;
     declaration->values_length = (uint16_t) length;
-    declaration->values_flags = style_declaration_values_summary(values);
+    declaration->values_flags = (uint16_t) (
+        style_declaration_values_summary(values)
+        | (declaration->values_flags
+           & (STYLE_DECLARATION_VALUES_PRESCAN_MASK
+              | STYLE_DECLARATION_VALUES_DEFERRED_CONTENT
+              | STYLE_DECLARATION_VALUES_DEFERRED_IMAGE)));
     return true;
 }
 
@@ -3073,6 +3331,97 @@ static bool add_declaration(Stylesheet *sheet, const ComputedStyle *values,
     };
     sheet->deferred_bytes += deferred_length != 0
                              ? deferred_length + 1u : 0;
+    *index = (uint32_t) declaration_index;
+    if (indexed) {
+        (void) style_declaration_index_insert_hashed(
+            sheet, (uint32_t) declaration_index, declaration_hash);
+    }
+    return true;
+}
+
+/* Registers a lazily parsed StyleDeclaration backed by the stylesheet's
+   append-only text arena. Identical (raw, important) blocks intern to a
+   single StyleDeclaration without running style_parse_declarations. */
+static bool add_lazy_declaration(Stylesheet *sheet, const char *raw,
+                                 size_t raw_length, bool important,
+                                 uint16_t prescan_values_flags,
+                                 char **shared_arena_text,
+                                 uint32_t *index)
+{
+    if (sheet == NULL || raw == NULL || raw_length == 0 || index == NULL)
+        return false;
+    bool indexed = sheet->declaration_count != SIZE_MAX
+        && style_declaration_index_prepare(
+            sheet, sheet->declaration_count + 1u);
+    uint32_t declaration_hash = 0;
+    if (indexed) {
+        declaration_hash = style_lazy_declaration_hash(
+            raw, raw_length, important);
+        size_t table_mask = sheet->declaration_index_slot_count - 1u;
+        size_t slot = (size_t) declaration_hash & table_mask;
+        for (size_t probes = 0;
+             probes < sheet->declaration_index_slot_count;
+             probes++, slot = (slot + 1u) & table_mask) {
+            uint32_t candidate = sheet->declaration_index_slots[slot];
+            if (candidate == UINT32_MAX) break;
+            if (candidate < sheet->declaration_count
+                && style_lazy_declaration_equal(
+                    &sheet->declarations[candidate], raw, raw_length,
+                    important)) {
+                *index = candidate;
+                return true;
+            }
+        }
+    } else {
+        size_t first = sheet->declaration_count > 4
+                       ? sheet->declaration_count - 4 : 0;
+        for (size_t i = sheet->declaration_count; i != first; i--) {
+            if (style_lazy_declaration_equal(
+                    &sheet->declarations[i - 1], raw, raw_length, important)) {
+                *index = (uint32_t) (i - 1);
+                return true;
+            }
+        }
+    }
+    if (sheet->declaration_count >= UINT32_MAX) return false;
+    if (sheet->declaration_count == sheet->declaration_capacity) {
+        size_t capacity = sheet->declaration_capacity == 0
+                          ? 32 : sheet->declaration_capacity * 2;
+        if (capacity < sheet->declaration_capacity
+            || capacity > SIZE_MAX / sizeof(*sheet->declarations)) {
+            return false;
+        }
+        StyleDeclaration *declarations = budget_realloc(
+            sheet->budget, sheet->declarations,
+            capacity * sizeof(*declarations));
+        if (declarations == NULL) return false;
+        sheet->declarations = declarations;
+        sheet->declaration_capacity = capacity;
+    }
+    char *stored_raw = shared_arena_text != NULL ? *shared_arena_text : NULL;
+    if (stored_raw == NULL) {
+        stored_raw = (char *) stylesheet_store_text(sheet, raw, raw_length);
+        if (stored_raw == NULL) return false;
+        if (shared_arena_text != NULL) *shared_arena_text = stored_raw;
+    }
+    size_t declaration_index = sheet->declaration_count++;
+    uint16_t flags = (uint16_t) (STYLE_DEFERRED_LAZY_UNPARSED
+        | STYLE_DEFERRED_ARENA_BACKED
+        | (important ? STYLE_DEFERRED_LAZY_IMPORTANT : 0));
+    sheet->declarations[declaration_index] = (StyleDeclaration) {
+        .values_offset = 0,
+        .values_length = 0,
+        .values_flags = (uint16_t) (prescan_values_flags
+                                    | STYLE_DECLARATION_VALUES_PRESCANNED),
+        .mask = 0,
+        .mask_high = 0,
+        .inherit_mask = 0,
+        .deferred_declarations = stored_raw,
+        .deferred_length = raw_length,
+        .deferred_program_offset = UINT32_MAX,
+        .deferred_program_count = 0,
+        .deferred_program_reserved = flags
+    };
     *index = (uint32_t) declaration_index;
     if (indexed) {
         (void) style_declaration_index_insert_hashed(
@@ -3306,22 +3655,55 @@ static bool add_custom_rule(Stylesheet *sheet, const char *selector,
         sheet->custom_rules = rules;
         sheet->custom_rule_capacity = capacity;
     }
-    /* One arena string holds "selector\0name\0value\0". */
-    char *stored = stylesheet_reserve_text(
-        sheet, selector_length + 1u + name_length + 1u + value_length);
-    if (stored == NULL) return false;
-    memcpy(stored, selector, selector_length);
-    stored[selector_length] = '\0';
-    memcpy(stored + selector_length + 1u, name, name_length);
-    stored[selector_length + 1u + name_length] = '\0';
-    memcpy(stored + selector_length + 1u + name_length + 1u, value,
-           value_length);
-    stored[selector_length + 1u + name_length + 1u + value_length] = '\0';
+    /* Deduplicate identical selector text across consecutive declarations in
+       the same rule block so theme blocks share arena storage and pointer
+       identity. */
+    const char *shared_selector = NULL;
+    if (sheet->custom_rule_count != 0) {
+        const StyleCustomRule *previous =
+            &sheet->custom_rules[sheet->custom_rule_count - 1u];
+        if (previous->selector != NULL
+            && previous->selector_length == selector_length
+            && memcmp(previous->selector, selector, selector_length) == 0) {
+            shared_selector = previous->selector;
+        }
+    }
+    char *stored = NULL;
+    const char *stored_selector = NULL;
+    const char *stored_name = NULL;
+    const char *stored_value = NULL;
+    if (shared_selector != NULL) {
+        stored = stylesheet_reserve_text(
+            sheet, name_length + 1u + value_length);
+        if (stored == NULL) return false;
+        memcpy(stored, name, name_length);
+        stored[name_length] = '\0';
+        memcpy(stored + name_length + 1u, value, value_length);
+        stored[name_length + 1u + value_length] = '\0';
+        stored_selector = shared_selector;
+        stored_name = stored;
+        stored_value = stored + name_length + 1u;
+    } else {
+        /* One arena string holds "selector\0name\0value\0". */
+        stored = stylesheet_reserve_text(
+            sheet, selector_length + 1u + name_length + 1u + value_length);
+        if (stored == NULL) return false;
+        memcpy(stored, selector, selector_length);
+        stored[selector_length] = '\0';
+        memcpy(stored + selector_length + 1u, name, name_length);
+        stored[selector_length + 1u + name_length] = '\0';
+        memcpy(stored + selector_length + 1u + name_length + 1u, value,
+               value_length);
+        stored[selector_length + 1u + name_length + 1u + value_length] = '\0';
+        stored_selector = stored;
+        stored_name = stored + selector_length + 1u;
+        stored_value = stored_name + name_length + 1u;
+    }
     StyleCustomRule *rule = &sheet->custom_rules[sheet->custom_rule_count++];
     memset(rule, 0, sizeof(*rule));
-    rule->selector = stored;
-    rule->name = stored + selector_length + 1u;
-    rule->value = rule->name + name_length + 1u;
+    rule->selector = stored_selector;
+    rule->name = stored_name;
+    rule->value = stored_value;
     rule->name_length = (uint8_t) name_length;
     rule->selector_length = (uint16_t) selector_length;
     rule->important = important;
@@ -3557,11 +3939,22 @@ enum {
         sizeof(style_sparse_properties) / sizeof(style_sparse_properties[0])
 };
 
+/* First-letter mask derived directly from STYLE_SPARSE_PROPERTIES so
+   common non-sparse properties reject in one branch without scanning 54 rows. */
+#define STYLE_SPARSE_FIRST_CHAR_BIT(name, alias, modern, typography, \
+                                    presence, validator) \
+    | (UINT32_C(1) << (unsigned) (((unsigned char) (name)[0]) - (unsigned char) 'a'))
+static const uint32_t style_sparse_first_char_mask =
+    0u STYLE_SPARSE_PROPERTIES(STYLE_SPARSE_FIRST_CHAR_BIT);
+#undef STYLE_SPARSE_FIRST_CHAR_BIT
+
 /* The STYLE_SPARSE_PROPERTIES row of a standard name or vendor alias, or
    -1. A name that starts with '-' is only ever an alias. */
 static int style_sparse_property_index(const char *name, size_t name_length)
 {
-    if (name_length > 8 && name[0] == '-') {
+    if (name_length < 5u || name_length > 26u) return -1;
+    if (name[0] == '-') {
+        if (name_length <= 8u) return -1;
         for (size_t i = 0; i < STYLE_SPARSE_PROPERTY_COUNT; i++) {
             const char *alias = style_sparse_properties[i].alias;
             if (alias != NULL && span_case_equal(name, name_length, alias))
@@ -3569,9 +3962,17 @@ static int style_sparse_property_index(const char *name, size_t name_length)
         }
         return -1;
     }
+    unsigned first = (unsigned) ((unsigned char) name[0] | 0x20u)
+        - (unsigned) 'a';
+    if (first >= 26u
+        || (style_sparse_first_char_mask & (UINT32_C(1) << first)) == 0) {
+        return -1;
+    }
+    unsigned char first_lower = (unsigned char) (first + (unsigned) 'a');
     for (size_t i = 0; i < STYLE_SPARSE_PROPERTY_COUNT; i++) {
         const StyleSparseProperty *property = &style_sparse_properties[i];
         if (property->name_length == name_length
+            && (unsigned char) property->name[0] == first_lower
             && span_case_equal(name, name_length, property->name))
             return (int) i;
     }
@@ -3817,10 +4218,35 @@ typedef struct {
     bool dynamic[2];
     bool ch_relative[2];
     bool container_relative[2];
+    bool deferred_content[2];
+    bool deferred_image[2];
     /* The block's `all` value: 0 for none (or one Tilefinch ignores), else
        its STYLE_DECLARATION_ALL_* flag. */
     uint16_t all_value[2];
 } StyleDeferredDeclarationAnalysis;
+
+static bool style_property_may_set_pseudo_image(const char *name,
+                                                size_t name_length)
+{
+    if (name == NULL || name_length == 0) return false;
+    unsigned char first = (unsigned char) name[0] | 0x20u;
+    if (first == 'b') {
+        return span_case_equal(name, name_length, "background")
+            || span_case_equal(name, name_length, "background-image");
+    }
+    if (first == 'm') {
+        return span_case_equal(name, name_length, "mask")
+            || span_case_equal(name, name_length, "mask-image");
+    }
+    if (name[0] == '-') {
+        return span_case_equal(name, name_length, "-webkit-mask")
+            || span_case_equal(name, name_length, "-webkit-mask-image");
+    }
+    if (first == 'a') {
+        return span_case_equal(name, name_length, "all");
+    }
+    return false;
+}
 
 static void declarations_analyze_deferred_resolution(
     const char *text, size_t length,
@@ -3868,15 +4294,18 @@ static void declarations_analyze_deferred_resolution(
                              || span_case_equal(value, value_length, "monospace")
                              || span_case_equal(value, value_length, "system-ui"));
                 }
+                bool prop_deferred = false;
                 bool logical_property =
                     style_property_name_is_logical(name, name_length);
                 if (logical_property) {
+                    prop_deferred = true;
                     analysis->deferred[slot] = true;
                     analysis->logical[slot] = true;
                 }
                 if ((span_case_equal(name, name_length, "font-size")
                      || span_case_equal(name, name_length, "font"))
                     && value_has_font_math_function(value, value_length)) {
+                    prop_deferred = true;
                     analysis->deferred[slot] = true;
                     analysis->font_relative[slot] = true;
                     analysis->dynamic[slot] = true;
@@ -3884,6 +4313,7 @@ static void declarations_analyze_deferred_resolution(
                 for (size_t i = colon + 1; i + 4 <= end; i++) {
                     if (text[i] == 'v'
                         && memcmp(text + i, "var(", 4) == 0) {
+                        prop_deferred = true;
                         analysis->deferred[slot] = true;
                         analysis->dynamic[slot] = true;
                         break;
@@ -3923,6 +4353,7 @@ static void declarations_analyze_deferred_resolution(
                                             || after == '_'
                                             || after >= 0x80u;
                     if (value_before && !identifier_after) {
+                        prop_deferred = true;
                         analysis->deferred[slot] = true;
                         analysis->font_relative[slot] = true;
                         analysis->dynamic[slot] = true;
@@ -3963,6 +4394,7 @@ static void declarations_analyze_deferred_resolution(
                              || before == ')')
                             && !(isalnum(after) || after == '-'
                                  || after == '_' || after >= 0x80u)) {
+                            prop_deferred = true;
                             analysis->deferred[slot] = true;
                             analysis->non_font_relative[slot] = true;
                             analysis->dynamic[slot] = true;
@@ -3972,8 +4404,190 @@ static void declarations_analyze_deferred_resolution(
                         }
                     }
                 }
+                if (prop_deferred) {
+                    if (span_case_equal(name, name_length, "content")
+                        || span_case_equal(name, name_length, "all")) {
+                        analysis->deferred_content[slot] = true;
+                    }
+                    if (style_property_may_set_pseudo_image(
+                            name, name_length)) {
+                        analysis->deferred_image[slot] = true;
+                    }
+                }
             }
         }
         at = end + (end < length);
     }
+    for (size_t s = 0; s < 2u; s++) {
+        if (analysis->all_value[s] == STYLE_DECLARATION_ALL_INHERIT) {
+            analysis->deferred_content[s] = true;
+            analysis->deferred_image[s] = true;
+        }
+    }
+}
+
+/* Extracts only custom properties (`--*`) for `:root` without running the
+   full property parser on standard declarations. */
+static bool style_collect_root_variables_fast(Stylesheet *sheet,
+                                              const char *text, size_t length)
+{
+    if (sheet == NULL || text == NULL || length == 0) return true;
+    for (size_t at = 0; at < length;) {
+        size_t end;
+        if (!declaration_span(text, length, &at, &end)) break;
+        size_t colon = at;
+        while (colon < end && text[colon] != ':') colon++;
+        if (colon < end) {
+            const char *name = text + at;
+            size_t name_length = colon - at;
+            trim(&name, &name_length);
+            if (name_length > 2u && name[0] == '-' && name[1] == '-') {
+                const char *value = text + colon + 1;
+                size_t value_length = end - colon - 1;
+                trim(&value, &value_length);
+                if (declaration_is_important(value, value_length)) {
+                    value_length = declaration_value_length(value, value_length);
+                    trim(&value, &value_length);
+                }
+                if (!style_set_variable(
+                        sheet, name, name_length, value, value_length))
+                    return false;
+            }
+        }
+        at = end + (end < length);
+    }
+    return true;
+}
+
+/* Materializes a lazily stored declaration block in-place on its first
+   selector match (or focus probe). Keeps the arena-backed raw text intact so
+   declaration_index_slots hashing and head_mark rollback remain invariant. */
+bool stylesheet_materialize_declaration(Stylesheet *sheet,
+                                        uint32_t declaration_index,
+                                        uint8_t image_source_slot)
+{
+    if (sheet == NULL || declaration_index >= sheet->declaration_count)
+        return false;
+    StyleDeclaration *decl = &sheet->declarations[declaration_index];
+    if ((decl->deferred_program_reserved & STYLE_DEFERRED_LAZY_UNPARSED) == 0)
+        return true;
+    const char *raw = decl->deferred_declarations;
+    size_t raw_length = decl->deferred_length;
+    if (raw == NULL || raw_length == 0) {
+        decl->deferred_program_reserved &=
+            (uint16_t) ~STYLE_DEFERRED_LAZY_UNPARSED;
+        return true;
+    }
+    bool important =
+        (decl->deferred_program_reserved & STYLE_DEFERRED_LAZY_IMPORTANT) != 0;
+    size_t slot = important ? 1u : 0u;
+    StyleResolveScratch saved_scratch = {0};
+    bool has_scratch = sheet->resolve_scratch != NULL;
+    if (has_scratch) {
+        saved_scratch = *sheet->resolve_scratch;
+        /* Parse-time invariant: clear per-element resolution context (node,
+           pseudo, font/container basis) so shared declaration values never
+           bake one element's scoped custom properties or font basis. */
+        memset(sheet->resolve_scratch, 0, sizeof(*sheet->resolve_scratch));
+        sheet->resolve_scratch->adopted_scope_node =
+            saved_scratch.adopted_scope_node;
+        sheet->resolve_scratch->adopted_scope_tokens_scope =
+            saved_scratch.adopted_scope_tokens_scope;
+        sheet->resolve_scratch->adopted_scope_mask =
+            saved_scratch.adopted_scope_mask;
+        sheet->resolve_scratch->shadow_parent_node =
+            saved_scratch.shadow_parent_node;
+        sheet->resolve_scratch->shadow_parent_tokens_scope =
+            saved_scratch.shadow_parent_tokens_scope;
+        sheet->resolve_scratch->shadow_parent_is_host =
+            saved_scratch.shadow_parent_is_host;
+        if (!stylesheet_select_image_source_slot(sheet, image_source_slot)) {
+            *sheet->resolve_scratch = saved_scratch;
+            return false;
+        }
+    }
+    uint64_t saved_var_lookups = sheet->variable_lookup_calls;
+    ComputedStyle values = {0};
+    uint64_t mask = 0;
+    uint64_t mask_high = 0;
+    uint64_t inherit_mask = 0;
+    bool parsed = style_parse_declarations(
+        sheet, raw, raw_length, &values, &mask, &mask_high, &inherit_mask,
+        false, important ? 1 : 0, NULL, NULL);
+    sheet->variable_lookup_calls = saved_var_lookups;
+    if (has_scratch) *sheet->resolve_scratch = saved_scratch;
+    if (!parsed) return false;
+    StyleDeferredDeclarationAnalysis deferred = {0};
+    declarations_analyze_deferred_resolution(raw, raw_length, &deferred);
+    if (deferred.container_relative[slot]) {
+        sheet->has_container_relative_units = true;
+    }
+    if (deferred.font_family[slot]
+        && (mask & S_FONT_FAMILY) != 0
+        && !font_family_is_web(values.font_family)) {
+        deferred.deferred[slot] = true;
+        deferred.dynamic[slot] = true;
+    }
+    uint32_t values_offset = 0;
+    uint16_t values_length = 0;
+    if (mask != 0 || mask_high != 0 || inherit_mask != 0) {
+        uint8_t encoded[STYLE_DECLARATION_VALUES_ENCODED_MAX];
+        size_t encoded_length = style_declaration_values_encode(
+            &values, encoded, sizeof(encoded));
+        if (!style_declaration_values_append(
+                sheet, encoded, encoded_length, &values_offset)) {
+            return false;
+        }
+        values_length = (uint16_t) encoded_length;
+    }
+    uint32_t deferred_program_offset = UINT32_MAX;
+    uint16_t deferred_program_count = 0;
+    if (deferred.deferred[slot]) {
+        if (!sheet->image_declarations_use_variables) {
+            sheet->image_declarations_use_variables =
+                style_block_image_uses_variable(raw, raw_length);
+        }
+        (void) style_compile_deferred_program(
+            sheet, raw, raw_length,
+            &deferred_program_offset, &deferred_program_count);
+    }
+    /* Reload pointer in case pools grew; sheet->declarations itself never
+       reallocates during materialization. */
+    decl = &sheet->declarations[declaration_index];
+    decl->mask = mask;
+    decl->mask_high = mask_high;
+    decl->inherit_mask = inherit_mask;
+    decl->values_offset = values_offset;
+    decl->values_length = values_length;
+    decl->values_flags = (uint16_t) (
+        style_declaration_values_summary(&values)
+        | (decl->values_flags & STYLE_DECLARATION_VALUES_PRESCAN_MASK)
+        | (deferred.deferred_content[slot]
+               ? STYLE_DECLARATION_VALUES_DEFERRED_CONTENT : 0)
+        | (deferred.deferred_image[slot]
+               ? STYLE_DECLARATION_VALUES_DEFERRED_IMAGE : 0));
+    decl->deferred_program_offset = deferred_program_offset;
+    decl->deferred_program_count = deferred_program_count;
+    uint16_t reserved = (uint16_t) (
+        (decl->deferred_program_reserved
+         & (STYLE_DEFERRED_ARENA_BACKED | STYLE_DEFERRED_LAZY_IMPORTANT))
+        | deferred.all_value[slot]);
+    if (deferred.deferred[slot]) {
+        reserved |= STYLE_DEFERRED_HAS_DYNAMIC;
+        if (!span_contains_text(raw, raw_length, "font-size")) {
+            reserved |= STYLE_DEFERRED_NO_FONT_SIZE;
+        }
+    }
+    if (deferred.font_relative[slot]) reserved |= STYLE_DEFERRED_FONT_RELATIVE;
+    if (deferred.non_font_relative[slot])
+        reserved |= STYLE_DEFERRED_NON_FONT_RELATIVE;
+    if (deferred.logical[slot]) reserved |= STYLE_DEFERRED_LOGICAL;
+    if (deferred.dynamic[slot]) reserved |= STYLE_DEFERRED_DYNAMIC;
+    if (deferred.ch_relative[slot]) reserved |= STYLE_DEFERRED_CH;
+    if (sheet->head_mark.state == STYLE_HEAD_MARK_SET
+        && declaration_index < sheet->head_mark.declaration_count) {
+        reserved |= STYLE_DEFERRED_AFTER_HEAD_MARK;
+    }
+    decl->deferred_program_reserved = reserved;
+    return true;
 }

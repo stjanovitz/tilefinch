@@ -17,7 +17,8 @@ enum {
     SCROLL_SMOOTH = 1u << 3,
     SCROLL_OVERSCROLL_X_SHIFT = 4,
     SCROLL_OVERSCROLL_Y_SHIFT = 6,
-    SCROLL_SCROLLBAR_SHIFT = 8
+    SCROLL_SCROLLBAR_SHIFT = 8,
+    SCROLL_HIDDEN_X = 1u << 10
 };
 
 static int16_t scroll_clamp_i16(int value)
@@ -355,6 +356,27 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
         LayoutScrollContainer *container =
             &layout->scroll_containers[layout->scroll_container_count++];
         container->node_box_index = (uint32_t) i;
+        if (scrollable_x && box->node != NULL) {
+            ComputedStyle parent_style = layout_initial_root_style();
+            lxb_dom_node_t *ancestors[64];
+            size_t depth = 0;
+            for (lxb_dom_node_t *at = box->node->parent;
+                 at != NULL && depth < sizeof(ancestors) / sizeof(ancestors[0]);
+                 at = at->parent) {
+                if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                    ancestors[depth++] = at;
+                }
+            }
+            while (depth != 0) {
+                parent_style = style_for_node(
+                    stylesheet, ancestors[--depth], &parent_style);
+            }
+            ComputedStyle own = style_for_node(
+                stylesheet, box->node, &parent_style);
+            if (computed_style_overflow_x_hidden(&own)) {
+                container->flags |= SCROLL_HIDDEN_X;
+            }
+        }
         if (stylesheet->has_scroll_interaction_rules) {
             scroll_container_style(stylesheet, box, container);
         }
@@ -469,17 +491,25 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
         LayoutScrollContainer *container =
             &layout->scroll_containers[container_index];
         LayoutNodeBox *box = &layout->node_boxes[box_index];
+        bool user_scroll_x = box->clips_x && !box->clip_only_x
+            && (container->flags & SCROLL_HIDDEN_X) == 0;
+        bool user_scroll_y =
+            box->clips_y && !box->clip_only_y && !box->scroll_hidden_y;
         int next_rest_x = rest_x, next_rest_y = rest_y;
         int maximum_x = box->content_width - box->client_width;
         int maximum_y = box->content_height - box->client_height;
         if (maximum_x < 0) maximum_x = 0;
-        int next_x = scroll_apply_axis(
-            box->scroll_x, box->scroll_rtl ? -maximum_x : 0,
-            box->scroll_rtl ? 0 : maximum_x,
-            rest_x, &next_rest_x);
-        int next_y = scroll_apply_axis(
-            box->scroll_y, 0, maximum_y < 0 ? 0 : maximum_y,
-            rest_y, &next_rest_y);
+        int next_x = user_scroll_x
+            ? scroll_apply_axis(
+                  box->scroll_x, box->scroll_rtl ? -maximum_x : 0,
+                  box->scroll_rtl ? 0 : maximum_x,
+                  rest_x, &next_rest_x)
+            : box->scroll_x;
+        int next_y = user_scroll_y
+            ? scroll_apply_axis(
+                  box->scroll_y, 0, maximum_y < 0 ? 0 : maximum_y,
+                  rest_y, &next_rest_y)
+            : box->scroll_y;
         if (next_x != box->scroll_x || next_y != box->scroll_y) {
             layout->scroll_generation++;
             layout_note_scroll_travel(layout, next_x - box->scroll_x,
@@ -492,8 +522,8 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
             (container->flags >> SCROLL_OVERSCROLL_X_SHIFT) & 3u;
         unsigned policy_y =
             (container->flags >> SCROLL_OVERSCROLL_Y_SHIFT) & 3u;
-        rest_x = policy_x == 0 ? next_rest_x : 0;
-        rest_y = policy_y == 0 ? next_rest_y : 0;
+        rest_x = (!user_scroll_x || policy_x == 0) ? next_rest_x : 0;
+        rest_y = (!user_scroll_y || policy_y == 0) ? next_rest_y : 0;
     }
     if (remaining_x != NULL) *remaining_x = rest_x;
     if (remaining_y != NULL) *remaining_y = rest_y;

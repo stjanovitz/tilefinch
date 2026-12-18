@@ -413,7 +413,7 @@
           "A custom element definition is already running",
           "NotSupportedError",
         );
-      if (activeDefinitions.size >= 128)
+      if (activeDefinitions.size >= 512)
         throw new DOMException(
           "Custom element registry limit reached",
           "QuotaExceededError",
@@ -515,7 +515,7 @@
       if (found) return Promise.resolve(found);
       let waiter = activeWaiting.get(name);
       if (!waiter) {
-        if (activeWaiting.size >= 128)
+        if (activeWaiting.size >= 512)
           return Promise.reject(
             new DOMException(
               "Custom element waiter limit reached",

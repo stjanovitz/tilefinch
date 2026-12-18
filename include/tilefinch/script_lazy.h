@@ -12,7 +12,8 @@
    until the plan is destroyed or handed to the runtime. */
 typedef enum {
     SCRIPT_LAZY_FACTORY_ARROW = 0,
-    SCRIPT_LAZY_FACTORY_FUNCTION
+    SCRIPT_LAZY_FACTORY_FUNCTION,
+    SCRIPT_LAZY_FACTORY_METHOD
 } ScriptLazyFactoryKind;
 
 typedef struct {
@@ -32,6 +33,9 @@ typedef struct ScriptLazyWebpackPlan {
     size_t factory_source_bytes;
     size_t largest_factory_bytes;
     bool strict_mode;
+    /* True when factories appear as anonymous array elements (e.g. Turbopack)
+       rather than object properties: wrapper `.name` stays `""`. */
+    bool anonymous_names;
     /* Set for a plan restored from a bundle record (js_runtime.h,
        script_runtime_lazy_webpack_plan) rather than made by the planner.
        It says nothing about the factories' syntax: each factory is checked
@@ -66,6 +70,9 @@ typedef struct ScriptResourceLoaderPlan {
 bool script_lazy_webpack_plan_create(Budget *budget, const char *source,
                                      size_t source_length,
                                      ScriptLazyWebpackPlan *plan);
+bool script_lazy_webpack_plan_create_ex(Budget *budget, const char *source,
+                                        size_t source_length, bool module,
+                                        ScriptLazyWebpackPlan *plan);
 
 /* Replaces each planned factory with a small native-trampoline wrapper.  The
    untouched registration envelope and optional Webpack runtime callback are

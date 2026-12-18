@@ -507,7 +507,7 @@ static bool test_script_realm_quota_caps_and_defaults(Budget *budget)
 
     /* Executable-count storage is a realm contract, not the 64-entry active
        dynamic-task queue.  These reservations carry metadata only. */
-    for (size_t i = 0; i < 256u; i++) {
+    for (size_t i = 0; i < 512u; i++) {
         ScriptQuotaReservation count = {0};
         REQUIRE(script_runtime_script_quota_reserve(
                     runtime, SCRIPT_QUOTA_NEW_EXECUTABLE, 0, &count)

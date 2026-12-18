@@ -23,6 +23,6 @@ TrustedTypePolicyFactory	compat.js
 trustedTypes	compat.js
 URLSearchParams	platform.js
 VisibilityStateEntry	platform.js
-WebSocket	compat.js
+WebSocket	websocket.js
 XMLHttpRequest	compat.js
 XMLSerializer	serialize.js

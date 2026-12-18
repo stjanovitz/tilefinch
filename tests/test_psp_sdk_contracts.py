@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Source-level guards for PSP syscall contracts PPSSPP does not enforce."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import configparser
 import hashlib
@@ -11439,49 +11440,76 @@ class QuickJsVariantPreparationTests(unittest.TestCase):
         block = dependencies.split("\n# The engine is vendored", 1)[1]
         block = "# The engine is vendored" + block.split("\nadd_library(qjs STATIC", 1)[0] + "\n"
         with tempfile.TemporaryDirectory() as temporary:
-            source, build = Path(temporary) / "source", Path(temporary) / "build"
-            vendor = source / "third_party/quickjs"
-            shutil.copytree(ROOT / "third_party/quickjs", vendor)
-            (source / "patches").symlink_to(ROOT / "patches", target_is_directory=True)
-            (source / "CMakeLists.txt").write_text(
+            temp_root = Path(temporary)
+            cmake_body = (
                 'cmake_minimum_required(VERSION 3.24)\nproject(qjs_review NONE)\n'
                 'find_program(PATCH_EXECUTABLE patch REQUIRED)\n'
                 'option(PSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH "" OFF)\n'
                 'option(PSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY "" ON)\n'
                 'option(PSP_BROWSER_JS_PROPERTY_FAULT_TRACE "" OFF)\n' + block +
                 'add_custom_target(check_copy ALL COMMAND "${CMAKE_COMMAND}" -E compare_files '
-                '"${quickjs_SOURCE_DIR}/cutils.h" "${tilefinch_quickjs_vendor_dir}/cutils.h")\n')
-            command = ["cmake", "-S", str(source), "-B", str(build)]
-            result = subprocess.run(command, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            header = build / "quickjs-variant/quickjs.h"
-            header.write_text(header.read_text() + "\n/* stale variant */\n")
-            result = subprocess.run(command, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(header.read_bytes(), (vendor / "quickjs.h").read_bytes())
-            # cutils.h now defines checked bounds and is fingerprinted.
-            support = vendor / "list.h"
-            support.write_text(support.read_text() + "\n/* vendor update */\n")
-            # No explicit configure: the ordinary build must refresh the copy.
-            result = subprocess.run(["cmake", "--build", str(build)], capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual((build / "quickjs-variant/list.h").read_bytes(), support.read_bytes())
-            cache = (build / "CMakeCache.txt").read_text()
-            self.assertIn(f"TILEFINCH_QUICKJS_COMPILE_SOURCE_DIR:INTERNAL={build}/quickjs-variant", cache)
+                '"${quickjs_SOURCE_DIR}/cutils.h" "${tilefinch_quickjs_vendor_dir}/cutils.h")\n'
+            )
+
+            def prepare_source(name):
+                src = temp_root / name
+                shutil.copytree(ROOT / "third_party/quickjs", src / "third_party/quickjs")
+                (src / "patches").symlink_to(ROOT / "patches", target_is_directory=True)
+                (src / "CMakeLists.txt").write_text(cmake_body)
+                return src
+
+            refresh_source = prepare_source("source-refresh")
+            pins_source = prepare_source("source-pins")
+
+            def run_refresh_sequence():
+                vendor = refresh_source / "third_party/quickjs"
+                build = temp_root / "build-refresh"
+                command = ["cmake", "-S", str(refresh_source), "-B", str(build)]
+                result = subprocess.run(command, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                header = build / "quickjs-variant/quickjs.h"
+                header.write_text(header.read_text() + "\n/* stale variant */\n")
+                result = subprocess.run(command, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(header.read_bytes(), (vendor / "quickjs.h").read_bytes())
+                # cutils.h now defines checked bounds and is fingerprinted.
+                support = vendor / "list.h"
+                support.write_text(support.read_text() + "\n/* vendor update */\n")
+                # No explicit configure: the ordinary build must refresh the copy.
+                result = subprocess.run(["cmake", "--build", str(build)], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((build / "quickjs-variant/list.h").read_bytes(), support.read_bytes())
+                cache = (build / "CMakeCache.txt").read_text()
+                self.assertIn(f"TILEFINCH_QUICKJS_COMPILE_SOURCE_DIR:INTERNAL={build}/quickjs-variant", cache)
+
             # Baseline engine changes must refresh every variant pin, not only
             # the vendor fingerprint or this fixture's initial OFF-ON-OFF pin.
-            for capture, compact, trace in (
+            # Run the refresh sequence and all six variant pins in parallel in
+            # isolated build dirs under `temporary` (auto-cleaned on exit).
+            variants = (
                 ("ON", "OFF", "OFF"), ("ON", "ON", "ON"),
                 ("ON", "OFF", "ON"), ("OFF", "ON", "ON"),
                 ("OFF", "OFF", "OFF"), ("OFF", "OFF", "ON"),
-            ):
-                with self.subTest(capture=capture, compact=compact, trace=trace):
-                    result = subprocess.run(command + [
-                        f"-DPSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH={capture}",
-                        f"-DPSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY={compact}",
-                        f"-DPSP_BROWSER_JS_PROPERTY_FAULT_TRACE={trace}",
-                    ], capture_output=True)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            )
+
+            def run_variant(combo):
+                capture, compact, trace = combo
+                vbuild = temp_root / f"build-{capture}-{compact}-{trace}"
+                return combo, subprocess.run([
+                    "cmake", "-S", str(pins_source), "-B", str(vbuild),
+                    f"-DPSP_BROWSER_QUICKJS_CAPTURE_GETTER_FASTPATH={capture}",
+                    f"-DPSP_BROWSER_QUICKJS_COMPACT_CHAR_ARRAY={compact}",
+                    f"-DPSP_BROWSER_JS_PROPERTY_FAULT_TRACE={trace}",
+                ], capture_output=True)
+
+            with ThreadPoolExecutor(max_workers=7) as pool:
+                refresh_future = pool.submit(run_refresh_sequence)
+                variant_futures = [pool.submit(run_variant, combo) for combo in variants]
+                refresh_future.result()
+                for fut in variant_futures:
+                    (capture, compact, trace), result = fut.result()
+                    with self.subTest(capture=capture, compact=compact, trace=trace):
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

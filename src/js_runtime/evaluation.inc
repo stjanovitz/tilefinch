@@ -2192,17 +2192,37 @@ static bool js_rt_compile_source_admitted(
         size_t large_heap = count_compile_attempt
             ? script_admission_large_unit_heap(length) : 0;
         size_t floor_bytes = script_admission_compile_floor(length);
-        size_t available = script_runtime_heap_admission_available(owner);
+        bool lazy_factory = source_kind == SCRIPT_COMPILE_SOURCE_LAZY_FACTORY;
+        size_t available = lazy_factory
+            ? script_runtime_heap_obtainable(owner)
+            : script_runtime_heap_admission_available(owner);
         size_t obtainable = large_heap == 0 ? 0
             : script_runtime_heap_obtainable(owner);
-        /* Collect before refusing only when enough has been allocated
-           since the last collection for it to free something
-           (js_rt_gc_due): a page refusing one large unit after another
-           would otherwise mark its whole heap for each. */
-        if ((floor_bytes > available || large_heap > obtainable)
-            && js_rt_gc_due(owner)) {
-            JS_RunGC(owner->runtime);
-            available = script_runtime_heap_admission_available(owner);
+        /* Last resort before refusing a compile: collect when anything has
+           been allocated since the last collection (matching
+           dynamic_admit_compile) and trim cached pool blocks back to Budget. */
+        if (floor_bytes > available || large_heap > obtainable) {
+            if (owner->heap_collections == 0
+                || script_runtime_heap_used(owner) > owner->heap_live_after_gc)
+                (void) script_runtime_collect_and_trim(owner);
+            else
+                (void) script_runtime_trim_pool(owner);
+            available = lazy_factory
+                ? script_runtime_heap_obtainable(owner)
+                : script_runtime_heap_admission_available(owner);
+            if (large_heap != 0)
+                obtainable = script_runtime_heap_obtainable(owner);
+        }
+        /* Reclaim optional caches (bytecode, tiles, rebuildable rasters,
+           parked fetches, unleased script bodies, source store plain text,
+           and cached responses) before refusing a large compile on memory
+           pressure. */
+        if (floor_bytes > available || large_heap > obtainable) {
+            size_t target = large_heap > floor_bytes ? large_heap : floor_bytes;
+            script_runtime_reclaim_heap_headroom(owner, target);
+            available = lazy_factory
+                ? script_runtime_heap_obtainable(owner)
+                : script_runtime_heap_admission_available(owner);
             if (large_heap != 0)
                 obtainable = script_runtime_heap_obtainable(owner);
         }
@@ -2497,7 +2517,10 @@ static void js_rt_source_store_pin(void *opaque, uint32_t source_id,
                                    int required)
 {
     ScriptRuntime *runtime = opaque;
-    if (source_id >= SCRIPT_SOURCE_STORE_ID_LIMIT) return;
+    if (source_id >= SCRIPT_SOURCE_STORE_ID_LIMIT) {
+        js_lazy_webpack_text_require(runtime, source_id, required != 0);
+        return;
+    }
     script_source_store_require(runtime->source_store, source_id,
                                 required != 0);
 }
@@ -2559,8 +2582,11 @@ size_t js_rt_source_store_relieve(ScriptRuntime *runtime, size_t needed)
     size_t released = js_lazy_webpack_text_trim(
         runtime, plain > needed ? plain - needed : 0);
     if (released >= needed) return released;
-    return released + script_source_store_relieve(runtime->source_store,
-                                                  needed - released);
+    released += script_source_store_relieve(runtime->source_store,
+                                            needed - released);
+    if (released >= needed) return released;
+    return released + js_lazy_webpack_relieve_compressed(runtime,
+                                                         needed - released);
 }
 
 void js_rt_source_store_safe_point(ScriptRuntime *runtime, bool refused)

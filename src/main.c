@@ -439,7 +439,7 @@ int main(int argc, char **argv)
         || tile_capacity > 32 || navigation_stress > 1000
         || max_download_kb == 0
         || resource_stage_ms < 100 || resource_stage_ms > 60000
-        || max_stylesheets == 0 || max_stylesheets > 32
+        || max_stylesheets == 0 || max_stylesheets > STYLESHEET_DOCUMENT_RESOURCE_LIMIT
         || max_css_kb == 0 || max_css_file_kb == 0
         || max_font_kb == 0 || max_font_kb > 4096
         || max_images == 0 || max_images > 64

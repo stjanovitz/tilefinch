@@ -36,14 +36,11 @@ static bool google_search_query(
     if (query != NULL) *query = NULL;
     if (query_length != NULL) *query_length = 0u;
     if (url == NULL || query == NULL || query_length == NULL) return false;
-    static const char www_prefix[] = "https://www.google.com/search?";
-    static const char bare_prefix[] = "https://google.com/search?";
-    const char *at = NULL;
-    if (strncasecmp(url, www_prefix, sizeof(www_prefix) - 1u) == 0)
-        at = url + sizeof(www_prefix) - 1u;
-    else if (strncasecmp(url, bare_prefix, sizeof(bare_prefix) - 1u) == 0)
-        at = url + sizeof(bare_prefix) - 1u;
-    else return false;
+    if (strncasecmp(url, "https://", 8u) != 0
+        || !site_identity_google_search_url(url)) return false;
+    const char *question = strchr(url, '?');
+    if (question == NULL) return false;
+    const char *at = question + 1;
     size_t left = strcspn(at, "#");
     bool raw = false;
     while (left != 0u) {

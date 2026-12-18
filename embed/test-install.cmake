@@ -126,8 +126,9 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}" -B "${build}" ${cross_
     "-DSDL3_DIR=${SDL3_DIR}" "-DFONT_NAMES=${FONT_NAMES}"
     "-DTILEFINCH_EMBED_TEST_FONT=${source}/local.ttf"
     COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${build}" --config "${CONFIG}"
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${build}" --config "${CONFIG}" --parallel 4
     COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${build}"
-    -C "${CONFIG}" --output-on-failure
+    -C "${CONFIG}" -j 4 --output-on-failure
     WORKING_DIRECTORY "${TEST_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+file(REMOVE_RECURSE "${prefix}" "${moved}" "${source}" "${build}")

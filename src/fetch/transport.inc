@@ -1505,6 +1505,31 @@ perform_hops:
             result->tls12_compatibility_retry = true;
             continue;
         }
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+        if (!hop->private_network.blocked
+            && stream == NULL
+            && fetch_method_is_safe_for_brotli_retry(hop->method)
+            && code == CURLE_BAD_CONTENT_ENCODING
+            && context.response_encoding_brotli
+            && !context.response_encoding_other
+            && !context.brotli_retry_attempted
+            && result->received_body_bytes == 0
+            && curl_easy_setopt(easy, CURLOPT_HTTP_CONTENT_DECODING, 0L)
+                   == CURLE_OK
+            && curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "br")
+                   == CURLE_OK) {
+            write_context_reset_brotli(&context);
+            fetch_result_discard_cookies_from(result,
+                                              context.response_cookie_start);
+            reset_response_metadata(result);
+            context.headers_delivered = false;
+            context.response_encoding_brotli = false;
+            context.response_encoding_other = false;
+            context.brotli_retry_attempted = true;
+            context.decode_brotli = true;
+            continue;
+        }
+#endif
         bool redirect_callback_abort =
             tilefinch_fetch_redirect_callback_abort_expected(
                 code, context.redirect_response,
@@ -1533,12 +1558,27 @@ perform_hops:
                                     ? "stream consumer rejected response"
                                  : (context.allocation_failed
                                     ? "response exceeded shared memory budget"
-                                    : (curl_error[0] != '\0'
-                                       ? curl_error
-                                       : curl_easy_strerror(code))))))))));
+                                 : (curl_error[0] != '\0'
+                                    ? curl_error
+                                    : curl_easy_strerror(code))))))))));
             (void) snprintf(failure, sizeof(failure), "%s", detail);
             goto failed;
         }
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+        if (context.decode_brotli
+            && (context.brotli_decode_failed
+                || context.response_encoding_other
+                || (context.response_encoding_brotli
+                    && context.brotli_decoder != NULL
+                    && !BrotliDecoderIsFinished(context.brotli_decoder)))) {
+            snprintf(failure, sizeof(failure), "%s",
+                     context.response_encoding_other
+                         ? "unsupported content encoding on brotli retry"
+                         : "brotli content decoding failed");
+            goto failed;
+        }
+        write_context_reset_brotli(&context);
+#endif
         /* Every hop of an explicit redirect chain is its own libcurl transfer
            with its own connect/handshake timers, so attribute each one before
            the next hop overwrites them.  FetchResult keeps the final hop's
@@ -1606,6 +1646,7 @@ perform_hops:
     headers = NULL;
     fetch_hop_destroy(hop);
     hop = NULL;
+    write_context_reset_brotli(&context);
     if (easy) curl_easy_cleanup(easy);
     easy = NULL;
     if (global_acquired) curl_global_release();
@@ -1654,6 +1695,7 @@ perform_hops:
     return true;
 
 failed:
+    write_context_reset_brotli(&context);
     failed_response_limit_exceeded = context.limit_exceeded;
     failed_transport_code = (long) code;
     failed_tls_verify_result = 0;

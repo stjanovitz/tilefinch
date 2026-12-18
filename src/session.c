@@ -3248,9 +3248,9 @@ static bool cache_entry_is_script_body(const BrowserSession *session,
                == 1u + browser_session_lazy_bundle_pending_holds(
                            session, entry->body)
         && entry->classic_script_bytecode == NULL
-        && entry->module_request_fragment == NULL
-        && entry->resource_grant_valid
-        && entry->resource_grant.destination == TILEFINCH_DESTINATION_SCRIPT;
+        && ((entry->resource_grant_valid
+             && entry->resource_grant.destination == TILEFINCH_DESTINATION_SCRIPT)
+            || entry->module_request_fragment != NULL);
 }
 
 size_t browser_session_admission_reclaimable_bytes(

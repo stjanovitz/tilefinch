@@ -990,6 +990,20 @@ static const LazyCase cases[] = {
       "const value = await twice(21);\n"
       "globalThis.result = String(value) + (() => value)();",
       "4242", true, NULL },
+
+    { "scan: fast skip-parens preserves arrows, destructuring, methods, and nesting",
+      "function outer() {\n"
+      "  const m = { 78012(x) { return x + 1; }, a: 'hi', b: 2, c: e => e * 3, *g() { yield 4; } };\n"
+      "  const arr = [[[[m[78012](1)]]], (0, m.c)(2), (function(k) { return k + 5; })(3)];\n"
+      "  let p = 0, q = 0;\n"
+      "  ({ p, q } = { p: 10, q: 20 });\n"
+      "  const hold = { box: [0] };\n"
+      "  ({ a: hold.box[0] } = { a: 7 });\n"
+      "  const s = (({ v } = { v: 9 }) => v + ((u) => u * 2)(4))();\n"
+      "  return [arr[0][0][0][0], arr[1], arr[2], p + q, hold.box[0], s, m.g().next().value].join(',');\n"
+      "}\n"
+      "outer()",
+      "2,6,8,30,7,17,4", false, NULL, false, false, true },
 };
 
 /* Compile the case's script without running it, then compile every
@@ -1188,6 +1202,9 @@ static const char *const early_errors[] = {
     "function f() { return `\\xZZ`; }",
     "function f() { return { __proto__: 1, __proto__: 2 }; }",
     "function f() { return { a = 1 }; }",
+    "function f() { return ({ a: 1 } = {}); }",
+    "function f() { return (0, x => { let a; let a; }); }",
+    "function f() { return { 1(x) { let a; let a; } }; }",
     "function f() { const c; }",
     "function f() { for (let x = 1 of y) ; }",
     "function f() { let x; { var x; } }",
@@ -1943,6 +1960,325 @@ static int run_native_capture_getter(void)
     return failed;
 }
 
+/* Verify nested "use strict" in sloppy scripts, sloppy octal string escapes,
+   and small-function fast-skip boundary cases (strings/regexps/templates). */
+static int run_preparse_fast_skip_and_strict(void)
+{
+    int failed = 0;
+
+    /* 1. Nested "use strict" inside sloppy outer function preparses with 0 fallbacks */
+    {
+        static const char source[] =
+            "function outer(x) {\n"
+            "  var pad = '0123456789012345678901234567890123456789';\n"
+            "  function inner(a, b) {\n"
+            "    'use strict';\n"
+            "    let sum = a + b + pad.length;\n"
+            "    return sum;\n"
+            "  }\n"
+            "  function sloppyOctal() { return '\\07' + '\\1'; }\n"
+            "  return inner(x, 2) + sloppyOctal().length;\n"
+            "}\n"
+            "outer(5);\n";
+        Realm realm;
+        if (!realm_open_preparse(&realm, 64u, true)) return 1;
+        JSValue r = JS_Eval(realm.ctx, source, sizeof(source) - 1,
+                            "nested-strict.js", JS_EVAL_TYPE_GLOBAL);
+        int32_t v = 0;
+        JSLazyFunctionStats stats = realm_stats(&realm);
+        if (JS_IsException(r) || JS_ToInt32(realm.ctx, &v, r) != 0 || v != 49
+            || stats.preparsed < 1u || stats.preparse_fallbacks != 0u) {
+            fprintf(stderr, "nested strict/octal preparse failed: v=%d preparsed=%llu fallbacks=%llu\n",
+                    v, (unsigned long long) stats.preparsed,
+                    (unsigned long long) stats.preparse_fallbacks);
+            failed = 1;
+        }
+        JS_FreeValue(realm.ctx, r);
+        if (!realm_close(&realm)) failed = 1;
+    }
+
+    /* 2. Short functions (< threshold) skip JSPreparse without fallback, while
+          regexp/template/string '}' near threshold still parse identically. */
+    {
+        static const char source[] =
+            "function s1(x){return x+1;}\n"
+            "function s2(x){return '}'+x;}\n"
+            "function s3(x){return /}/.test(x) ? 1 : 0;}\n"
+            "function s4(x){return `${x}}`;}\n"
+            "function big(x) { var a = /}/.test(x); var b = `${x}}`; "
+            "  var c = '01234567890123456789012345678901234567890123456789'; "
+            "  return (a ? 1 : 0) + b.length + c.length; }\n"
+            "s1(1) + s2('a').length + s3('}') + s4('z').length + big('}');\n";
+        int32_t results[3] = {0, 0, 0};
+        for (int mode = 0; mode < 3; mode++) {
+            Realm realm;
+            if (!realm_open_preparse(&realm, mode == 0 ? 0u : 128u, mode == 2)) return 1;
+            JSValue r = JS_Eval(realm.ctx, source, sizeof(source) - 1,
+                                "short-skip.js", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(r) || JS_ToInt32(realm.ctx, &results[mode], r) != 0)
+                failed = 1;
+            JS_FreeValue(realm.ctx, r);
+            JSLazyFunctionStats stats = realm_stats(&realm);
+            if (mode == 2 && (stats.preparsed < 1u || stats.preparse_fallbacks > 2u)) {
+                fprintf(stderr, "short-skip unexpected stats: preparsed=%llu fallbacks=%llu\n",
+                        (unsigned long long) stats.preparsed,
+                        (unsigned long long) stats.preparse_fallbacks);
+                failed = 1;
+            }
+            if (!realm_close(&realm)) failed = 1;
+        }
+        if (results[0] != 60 || results[1] != 60 || results[2] != 60) {
+            fprintf(stderr, "short-skip results mismatch: %d %d %d\n",
+                    results[0], results[1], results[2]);
+            failed = 1;
+        }
+    }
+
+    /* 3. Strict-mode early errors inside nested "use strict" functions still fail at compile */
+    {
+        static const char *const bad_sources[] = {
+            "function outer() { function bad(a, a) { 'use strict'; return a; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad(1,2)+pad.length; }",
+            "function outer() { function bad(a = 1) { 'use strict'; return a; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad()+pad.length; }",
+            "function outer() { function bad() { '\\1'; 'use strict'; return 1; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad()+pad.length; }",
+            "function outer() { function bad() { 'use strict'; return '\\1'; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad()+pad.length; }",
+            "function outer() { function bad(x) { 'use strict'; delete x; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad(1)+pad.length; }",
+            "function outer() { function bad() { 'use strict'; return 012; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad()+pad.length; }",
+            "function outer() { function bad(eval) { 'use strict'; return eval; } "
+            "var pad = '0123456789012345678901234567890123456789'; return bad(1)+pad.length; }",
+        };
+        for (size_t i = 0; i < sizeof(bad_sources) / sizeof(bad_sources[0]); i++) {
+            char *texts[3] = {NULL, NULL, NULL};
+            for (int mode = 0; mode < 3; mode++) {
+                if (early_error_case(bad_sources[i], mode, &texts[mode]) != 0)
+                    failed = 1;
+            }
+            if (texts[0] == NULL || texts[1] == NULL || texts[2] == NULL
+                || strcmp(texts[0], texts[1]) != 0 || strcmp(texts[0], texts[2]) != 0) {
+                fprintf(stderr, "nested strict early error %zu mismatch: %s | %s | %s\n",
+                        i, texts[0] ? texts[0] : "null",
+                        texts[1] ? texts[1] : "null",
+                        texts[2] ? texts[2] : "null");
+                failed = 1;
+            }
+            for (int mode = 0; mode < 3; mode++) free(texts[mode]);
+        }
+    }
+
+    /* 4. Non-directive "use strict" followed by newline + operator stays sloppy */
+    {
+        static const char source[] =
+            "function outer() {\n"
+            "  var pad = '01234567890123456789012345678901234567890123456789';\n"
+            "  function notStrict() {\n"
+            "    'use strict'\n"
+            "    + '!';\n"
+            "    return 010 + pad.length;\n"
+            "  }\n"
+            "  return notStrict();\n"
+            "}\n"
+            "outer();\n";
+        int32_t results[3] = {0, 0, 0};
+        for (int mode = 0; mode < 3; mode++) {
+            Realm realm;
+            if (!realm_open_preparse(&realm, mode == 0 ? 0u : 64u, mode == 2)) return 1;
+            JSValue r = JS_Eval(realm.ctx, source, sizeof(source) - 1,
+                                "not-strict.js", JS_EVAL_TYPE_GLOBAL);
+            if (JS_IsException(r) || JS_ToInt32(realm.ctx, &results[mode], r) != 0)
+                failed = 1;
+            JS_FreeValue(realm.ctx, r);
+            if (!realm_close(&realm)) failed = 1;
+        }
+        if (results[0] != 58 || results[1] != 58 || results[2] != 58) {
+            fprintf(stderr, "non-directive strict mismatch: %d %d %d\n",
+                    results[0], results[1], results[2]);
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
+static int run_preparse_coverage_tests(void)
+{
+    int failed = 0;
+
+    /* 1. Escaped string property keys, sloppy block functions, and private
+       class members all preparse with zero fallbacks and match eager results. */
+    {
+        static const char source[] =
+            "function escapedProps() {\n"
+            "  var o = { '\\u202B': 10, '\\x61': 20, '__pro\\x74o__': { z: 30 } };\n"
+            "  var pad = '01234567890123456789012345678901234567890123456789';\n"
+            "  return o['\\u202B'] + o.a + o.z + pad.length;\n"
+            "}\n"
+            "function sloppyBlockFn(flag) {\n"
+            "  var pad = '01234567890123456789012345678901234567890123456789';\n"
+            "  if (flag) { function helper(v) { return v * 2; } return helper(7) + pad.length; }\n"
+            "  return 0;\n"
+            "}\n"
+            "function privateClass() {\n"
+            "  var pad = '01234567890123456789012345678901234567890123456789';\n"
+            "  class Box {\n"
+            "    read() { return this.#late + this.#v + (#late in this ? 1 : 0); }\n"
+            "    #late = 5;\n"
+            "    #val = 10;\n"
+            "    get #v() { return this.#val; }\n"
+            "    set #v(x) { this.#val = x; }\n"
+            "    static #s = 3;\n"
+            "    static get #sg() { return Box.#s; }\n"
+            "    static set #sg(x) { Box.#s = x; }\n"
+            "    bump() { this.#v = 12; Box.#sg = 4; return this?.#late + Box.#sg; }\n"
+            "    inner() { const self = this; return new (class { get() { return self.#late; } })().get(); }\n"
+            "  }\n"
+            "  const b = new Box();\n"
+            "  return b.bump() + b.read() + b.inner() + pad.length;\n"
+            "}\n"
+            "escapedProps() + sloppyBlockFn(true) + privateClass();\n";
+        int32_t results[3] = {0, 0, 0};
+        for (int mode = 0; mode < 3; mode++) {
+            Realm realm;
+            if (!realm_open_preparse(&realm, mode == 0 ? 0u : 64u, mode == 2)) return 1;
+            JSValue compiled = JS_Eval(realm.ctx, source, sizeof(source) - 1,
+                                       "preparse-coverage.js",
+                                       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (JS_IsException(compiled)) {
+                free(exception_text(realm.ctx));
+                failed = 1;
+            } else {
+                JSLazyFunctionStats compile_stats = realm_stats(&realm);
+                if (mode == 2 && (compile_stats.preparsed != 3u
+                                  || compile_stats.preparse_fallbacks != 0)) {
+                    fprintf(stderr, "preparse-coverage compile stats: preparsed=%llu fallbacks=%llu\n",
+                            (unsigned long long) compile_stats.preparsed,
+                            (unsigned long long) compile_stats.preparse_fallbacks);
+                    failed = 1;
+                }
+                JSValue r = JS_EvalFunction(realm.ctx, compiled);
+                if (JS_IsException(r) || JS_ToInt32(realm.ctx, &results[mode], r) != 0)
+                    failed = 1;
+                JS_FreeValue(realm.ctx, r);
+            }
+            if (!realm_close(&realm)) failed = 1;
+        }
+        if (results[0] != 256 || results[1] != 256 || results[2] != 256) {
+            fprintf(stderr, "preparse-coverage results mismatch: %d %d %d\n",
+                    results[0], results[1], results[2]);
+            failed = 1;
+        }
+    }
+
+    /* 2. Early SyntaxErrors across escaped __proto__/class keys, sloppy block
+       function redeclarations, and private name rules still fail identically. */
+    {
+        static const char *const bad_sources[] = {
+            "function f() { var o = {'__proto__': null, '\\u005f_proto__': null}; "
+            "var pad = '0123456789012345678901234567890123456789'; return o && pad; }",
+            "function f() { class A { static '\\x70rototype'() {} } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { '\\x63onstructor' = 1; } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { { let x = 1; function x() {} } "
+            "var pad = '0123456789012345678901234567890123456789'; return pad; }",
+            "function f() { { var x = 1; function x() {} } "
+            "var pad = '0123456789012345678901234567890123456789'; return pad; }",
+            "function f() { { function x() {} var x = 1; } "
+            "var pad = '0123456789012345678901234567890123456789'; return pad; }",
+            "function f() { try {} catch (e) { function e() {} } "
+            "var pad = '0123456789012345678901234567890123456789'; return pad; }",
+            "function f() { class A { #a; m() { return this.#missing; } } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { #a; m() { return #missing in this; } } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { #a; m() { delete this.#a; } } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { #a; m() { delete (this.#a); } } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A extends Object { #a; m() { return super.#a; } } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { #constructor = 1; } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { #a = 1; #a = 2; } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { static get #a() {} set #a(v) {} } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+            "function f() { class A { get #a() {} #a = 1; } "
+            "var pad = '0123456789012345678901234567890123456789'; return A && pad; }",
+        };
+        for (size_t i = 0; i < sizeof(bad_sources) / sizeof(bad_sources[0]); i++) {
+            char *texts[3] = {NULL, NULL, NULL};
+            for (int mode = 0; mode < 3; mode++) {
+                if (early_error_case(bad_sources[i], mode, &texts[mode]) != 0)
+                    failed = 1;
+            }
+            if (texts[0] == NULL || texts[1] == NULL || texts[2] == NULL
+                || strcmp(texts[0], texts[1]) != 0 || strcmp(texts[0], texts[2]) != 0) {
+                fprintf(stderr, "preparse-coverage early error %zu mismatch: %s | %s | %s\n",
+                        i, texts[0] ? texts[0] : "null",
+                        texts[1] ? texts[1] : "null",
+                        texts[2] ? texts[2] : "null");
+                failed = 1;
+            }
+            for (int mode = 0; mode < 3; mode++) free(texts[mode]);
+        }
+    }
+
+    /* 3. Deferred property-key interning & 1-char atom cache parity: object
+       literals (non-shorthand, shorthand, get/set/async, methods, spread),
+       destructuring (aliased + shorthand), and repeated 1-char identifiers. */
+    {
+        static const char lex_fast_src[] =
+            "function objTest(a, b, get, set, async) {\n"
+            "  var pad = '0123456789012345678901234567890123456789';\n"
+            "  var o1 = { alpha: a, beta: b, get: 1, set: 2, async: 3, get, set, async };\n"
+            "  var o2 = { a, b, get x() { return a + b; }, set x(v) { a = v; }, async m(t) { return t + b; }, *g() { yield a; } };\n"
+            "  var { alpha: p, beta: q, get: g1, set: s1, async: as1, a: a2 } = { ...o1, a: a + 1 };\n"
+            "  var { a: x1, b: y1 } = o2;\n"
+            "  var { x } = o2;\n"
+            "  return p + q + g1 + s1 + as1 + a2 + x1 + y1 + x + pad.length;\n"
+            "}\n"
+            "objTest(10, 20, 3, 4, 5);\n";
+        int32_t results[3] = {0, 0, 0};
+        for (int mode = 0; mode < 3; mode++) {
+            Realm realm;
+            if (!realm_open_preparse(&realm, mode == 0 ? 0u : 64u, mode == 2)) return 1;
+            JSValue compiled = JS_Eval(realm.ctx, lex_fast_src, sizeof(lex_fast_src) - 1u,
+                                       "lex-fast.js",
+                                       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (JS_IsException(compiled)) {
+                free(exception_text(realm.ctx));
+                failed = 1;
+            } else {
+                JSLazyFunctionStats compile_stats = realm_stats(&realm);
+                if (mode == 2 && (compile_stats.preparsed != 1u
+                                  || compile_stats.preparse_fallbacks != 0)) {
+                    fprintf(stderr, "preparse-lex-fast compile stats: preparsed=%llu fallbacks=%llu\n",
+                            (unsigned long long) compile_stats.preparsed,
+                            (unsigned long long) compile_stats.preparse_fallbacks);
+                    failed = 1;
+                }
+                JSValue r = JS_EvalFunction(realm.ctx, compiled);
+                if (JS_IsException(r) || JS_ToInt32(realm.ctx, &results[mode], r) != 0)
+                    failed = 1;
+                JS_FreeValue(realm.ctx, r);
+            }
+            if (!realm_close(&realm)) failed = 1;
+        }
+        if (results[0] != 153 || results[1] != 153 || results[2] != 153) {
+            fprintf(stderr, "preparse-lex-fast results mismatch: %d %d %d\n",
+                    results[0], results[1], results[2]);
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -1950,6 +2286,8 @@ int main(void)
         if (run_case(&cases[i]) != 0) failed = 1;
     }
     if (run_early_errors() != 0) failed = 1;
+    if (run_preparse_fast_skip_and_strict() != 0) failed = 1;
+    if (run_preparse_coverage_tests() != 0) failed = 1;
     if (run_long_identifier() != 0) failed = 1;
     if (run_deferral_census() != 0) failed = 1;
     if (run_threshold() != 0) failed = 1;

@@ -336,6 +336,7 @@ typedef struct {
     const char *request_sec_fetch_dest;
     const char *request_sec_fetch_mode;
     const char *request_referer;
+    const char *request_origin;
     const char *request_sec_fetch_site;
     const char *request_credential_origin;
     const char *request_initiator_url;
@@ -348,6 +349,7 @@ typedef struct {
     size_t request_cookie_bytes;
     long status;
     bool request_send_low_client_hints;
+    bool request_enforce_cors;
     /* Non-NULL records a failed transfer (success=0) with this error, the
        way a capture records a response that stopped at its byte cap. */
     const char *error;
@@ -400,11 +402,11 @@ static bool write_stylesheet_replay_record(
         "request-content-type=\n"
         "request-cookie-bytes=%zu\nrequest-has-cf-clearance=0\n"
         "request-extra-header-bytes=0\nrequest-extra-header-shape=\n"
-        "request-allow-http-errors=0\nrequest-enforce-cors=0\n"
+        "request-allow-http-errors=0\nrequest-enforce-cors=%d\n"
         "request-redirect-same-origin-only=0\n"
         "request-cors-cached-response-validated=0\n"
         "request-if-none-match=%s\nrequest-if-modified-since=%s\n"
-        "request-referer=%s\nrequest-origin=\n"
+        "request-referer=%s\nrequest-origin=%s\n"
         "request-accept=%s\n"
         "request-sec-fetch-dest=%s\n"
         "request-sec-fetch-mode=%s\n"
@@ -432,11 +434,13 @@ static bool write_stylesheet_replay_record(
         record->async_delay_pumps, record->external_cancel ? 1 : 0,
         record->error == NULL ? "" : record->error,
         record->request_cookie_bytes,
+        record->request_enforce_cors ? 1 : 0,
         record->request_if_none_match == NULL
             ? "" : record->request_if_none_match,
         record->request_if_modified_since == NULL
             ? "" : record->request_if_modified_since,
         record->request_referer == NULL ? "" : record->request_referer,
+        record->request_origin == NULL ? "" : record->request_origin,
         request_accept, request_destination, request_mode,
         record->request_sec_fetch_site,
         record->request_send_low_client_hints ? 1 : 0,
@@ -5869,6 +5873,173 @@ static bool test_sliced_pass_stops_at_deferred_sheet(void)
     return ordered && clean;
 }
 
+static bool test_compressed_stylesheet_replaced_by_same_length_cache_entry(void)
+{
+    static const char html_first[] =
+        "<!doctype html><link rel=stylesheet "
+        "href='https://fixture.test/same-len.css'>"
+        "<body id=target class=target>hi</body>";
+    static const char html_cors[] =
+        "<!doctype html><link rel=stylesheet crossorigin=use-credentials "
+        "href='https://fixture.test/same-len.css'>"
+        "<body id=target class=target>hi</body>";
+    static const char doc_url[] = "https://fixture.test/page";
+    static const char css_url[] = "https://fixture.test/same-len.css";
+    /* Build two distinct CSS payloads of identical length (>= 4096 B so LZ
+       compression replaces entry->body with entry->compressed_body). */
+    char css_a[4608];
+    char css_b[4608];
+    memset(css_a, ' ', sizeof(css_a));
+    memset(css_b, ' ', sizeof(css_b));
+    static const char rule_a[] = ".target{color:#ff0000}/*";
+    static const char rule_b[] = ".target{color:#00ff00}/*";
+    memcpy(css_a, rule_a, sizeof(rule_a) - 1u);
+    memcpy(css_b, rule_b, sizeof(rule_b) - 1u);
+    css_a[sizeof(css_a) - 3u] = '*';
+    css_a[sizeof(css_a) - 2u] = '/';
+    css_a[sizeof(css_a) - 1u] = '\0';
+    css_b[sizeof(css_b) - 3u] = '*';
+    css_b[sizeof(css_b) - 2u] = '/';
+    css_b[sizeof(css_b) - 1u] = '\0';
+
+    const StylesheetReplayRecord replay_a[] = {
+        {
+            .url = css_url,
+            .body = css_a,
+            .effective_url = css_url,
+            .request_referer = doc_url,
+            .request_sec_fetch_site = "same-origin",
+            .request_credential_origin = doc_url,
+            .request_initiator_url = doc_url,
+            .request_referrer_source = doc_url,
+            .request_referrer_policy = "strict-origin-when-cross-origin",
+            .response_referrer_policy = "strict-origin-when-cross-origin",
+            .response_cache_control = "no-store",
+            .status = 200
+        }
+    };
+    const StylesheetReplayRecord replay_b[] = {
+        {
+            .url = css_url,
+            .body = css_b,
+            .effective_url = css_url,
+            .request_sec_fetch_mode = "cors",
+            .request_referer = doc_url,
+            .request_origin = "https://fixture.test",
+            .request_sec_fetch_site = "same-origin",
+            .request_credential_origin = doc_url,
+            .request_initiator_url = doc_url,
+            .request_referrer_source = doc_url,
+            .request_referrer_policy = "strict-origin-when-cross-origin",
+            .response_referrer_policy = "strict-origin-when-cross-origin",
+            .response_cache_control = "max-age=3600",
+            .status = 200,
+            .request_enforce_cors = true
+        }
+    };
+    char replay_dir_a[128] = {0};
+    char replay_dir_b[128] = {0};
+    bool written_a = write_stylesheet_replay(
+        replay_dir_a, replay_a, sizeof(replay_a) / sizeof(replay_a[0]));
+    bool written_b = write_stylesheet_replay(
+        replay_dir_b, replay_b, sizeof(replay_b) / sizeof(replay_b[0]));
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    BrowserSession session = {0};
+    PocDocument doc1 = {0}, doc2 = {0};
+    Stylesheet sheet1 = {0}, seed_sheet = {0}, sheet2 = {0}, sheet3 = {0};
+    StylesheetDocumentResources resources = {0}, seed_resources = {0};
+    ExternalStylesheetStats stats = {0};
+    bool replaying = false;
+    bool ok = written_a && written_b && installed
+        && browser_session_init(&session, &budget, 512u * 1024u)
+        && document_parse(&doc1, &budget, html_first, sizeof(html_first) - 1u, 11)
+        && document_parse(&doc2, &budget, html_cors, sizeof(html_cors) - 1u, 12)
+        && stylesheet_build(&sheet1, &budget, &doc1, 480);
+    if (ok) {
+        char error[256] = {0};
+        replaying = fetch_trace_replay_begin(replay_dir_a, error, sizeof(error));
+        ok = replaying && stylesheets_load_external_tracked_with_context(
+            &doc1, &sheet1, &budget, doc_url, doc_url,
+            "strict-origin-when-cross-origin", 4, 8192, 8192, 1000, NULL,
+            &session, &resources, &stats);
+    }
+    if (replaying) {
+        fetch_trace_end();
+        replaying = false;
+    }
+    size_t saved = stylesheet_document_resources_compress_bodies(&resources);
+    ok = ok && saved > 0 && resources.count == 1
+        && resources.items[0].body == NULL
+        && resources.items[0].compressed_body != NULL;
+
+    /* Seed the HTTP session cache for the same URL (CORS use-credentials) with
+       css_b, which has the EXACT SAME byte length as css_a. */
+    memset(&stats, 0, sizeof(stats));
+    if (ok) {
+        char error[256] = {0};
+        replaying = fetch_trace_replay_begin(replay_dir_b, error, sizeof(error));
+        ok = replaying
+            && stylesheet_build(&seed_sheet, &budget, &doc2, 480)
+            && stylesheets_load_external_tracked_with_context(
+                   &doc2, &seed_sheet, &budget, doc_url, doc_url,
+                   "strict-origin-when-cross-origin", 4, 8192, 8192, 1000, NULL,
+                   &session, &seed_resources, &stats);
+    }
+    if (replaying) {
+        fetch_trace_end();
+        replaying = false;
+    }
+    stylesheet_document_resources_destroy(&seed_resources);
+    stylesheet_destroy(&seed_sheet);
+
+    /* Loading the CORS link into `resources` bypasses the non-CORS compressed
+       document resource and hits the HTTP cache with retained_data=true and
+       identical length. The ledger must replace the old compressed body with
+       css_b, NOT keep compressed css_a. */
+    memset(&stats, 0, sizeof(stats));
+    ok = ok
+        && stylesheet_build(&sheet2, &budget, &doc2, 480)
+        && stylesheets_load_external_tracked_with_context(
+               &doc2, &sheet2, &budget, doc_url, doc_url,
+               "strict-origin-when-cross-origin", 4, 8192, 8192, 1000, NULL,
+               &session, &resources, &stats);
+    ok = ok && stats.cache_hits == 1 && resources.count == 1
+        && resources.items[0].compressed_body == NULL
+        && resources.items[0].body != NULL;
+
+    /* Rebuild a third sheet from the updated document resource and verify
+       the new color (#00ff00) applies rather than stale compressed #ff0000. */
+    memset(&stats, 0, sizeof(stats));
+    ok = ok && stylesheet_build(&sheet3, &budget, &doc2, 480)
+        && stylesheets_load_external_tracked_with_context(
+               &doc2, &sheet3, &budget, doc_url, doc_url,
+               "strict-origin-when-cross-origin", 4, 8192, 8192, 1000, NULL,
+               &session, &resources, &stats);
+    if (ok) {
+        lxb_dom_node_t *target = find_element_id(
+            doc2.html == NULL ? NULL : lxb_dom_interface_node(doc2.html),
+            "target");
+        ComputedStyle body_style = style_for_node(&sheet3, target, NULL);
+        ok = target != NULL && body_style.color == 0x00ff00;
+    }
+    stylesheet_document_resources_destroy(&resources);
+    stylesheet_destroy(&sheet3);
+    stylesheet_destroy(&sheet2);
+    stylesheet_destroy(&sheet1);
+    document_destroy(&doc2);
+    document_destroy(&doc1);
+    browser_session_destroy(&session);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    if (written_a) remove_stylesheet_replay(
+        replay_dir_a, sizeof(replay_a) / sizeof(replay_a[0]));
+    if (written_b) remove_stylesheet_replay(
+        replay_dir_b, sizeof(replay_b) / sizeof(replay_b[0]));
+    return ok && clean;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--lease-owners-only") == 0)
@@ -5965,6 +6136,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_eviction_counts_leases_and_retained_markup);
     RUN_TEST(test_replacing_one_of_two_lease_owners);
     RUN_TEST(test_refreshing_one_of_two_lease_owners);
+    RUN_TEST(test_compressed_stylesheet_replaced_by_same_length_cache_entry);
 #undef RUN_TEST
     puts("stylesheet resource tests passed");
     return 0;

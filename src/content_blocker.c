@@ -73,18 +73,27 @@ typedef struct {
    (ima3.js, about 0.5 MB of script; cnn.com loads it once its page is up);
    the rest of googleapis.com is untouched. */
 static const char *const basic_hosts[] = {
-    "33across.com", "adform.net", "adnxs.com", "adsrvr.org",
-    "amazon-adsystem.com", "bidswitch.net", "btloader.com",
+    "33across.com", "3lift.com", "adform.net", "adlightning.com",
+    "adnxs.com", "ads-static.conde.digital", "ads-twitter.com",
+    "adsafeprotected.com", "adsrvr.org",
+    "adsymptotic.com", "amazon-adsystem.com", "aniview.com", "ay.delivery",
+    "bidpapers.com", "bidswitch.net", "bmtrcs.com", "brandmetrics.com",
+    "btloader.com",
     "casalemedia.com", "confiant-integrations.net", "contextweb.com",
     "criteo.com", "criteo.net", "demdex.net",
-    "doubleclick.net", "googleadservices.com", "googlesyndication.com",
-    "imasdk.googleapis.com", "indexww.com", "lijit.com", "mathtag.com",
-    "media.net",
-    "moatads.com", "openx.net", "outbrain.com", "pubmatic.com",
+    "doubleclick.net", "doubleverify.com", "flashtalking.com", "fwmrm.net",
+    "geoedge.be", "googleadservices.com", "googlesyndication.com",
+    "googletagservices.com", "gumgum.com",
+    "imasdk.googleapis.com", "indexww.com", "kargo.com", "lijit.com",
+    "mathtag.com", "media.net", "ml314.com",
+    "moatads.com", "nativo.com", "openx.net", "outbrain.com",
+    "permutive.app", "permutive.com", "primis.tech", "pubmatic.com",
     "quantserve.com", "rlcdn.com", "rubiconproject.com",
-    "serving-sys.com", "sharethrough.com", "smartadserver.com",
-    "smaato.net", "taboola.com", "teads.tv", "triplelift.com",
-    "yieldmo.com", "zedo.com"
+    "servenobid.com", "serving-sys.com", "sharethrough.com",
+    "smartadserver.com", "smaato.net", "sonobi.com", "sovrn.com",
+    "spotxchange.com", "springserve.com", "taboola.com", "teads.tv",
+    "triplelift.com", "webcontentassessor.com", "yieldmo.com",
+    "zdbb.net", "zedo.com"
 };
 
 /* BASIC also refuses the dedicated hosts of two kinds of third-party
@@ -107,7 +116,20 @@ static const char *const basic_sdk_hosts[] = {
        Convert, Adobe Target's delivery host. */
     "optimizely.com", "visualwebsiteoptimizer.com", "abtasty.com",
     "googleoptimize.com", "kameleoon.eu", "kameleoon.io",
-    "convertexperiments.com", "tt.omtrdc.net"
+    "convertexperiments.com", "tt.omtrdc.net",
+    /* Dedicated third-party RUM, crash-reporting, session-replay, social
+       conversion-pixel, martech, and readership-beacon SDK hosts: large
+       scripts that consume VM heap without contributing page content or
+       interaction. */
+    "analytics.tiktok.com", "bat.bing.com",
+    "browser-intake-datadoghq.com", "bugsnag.com", "chartbeat.com",
+    "chartbeat.net", "clarity.ms", "cloudflareinsights.com",
+    "connect.facebook.net", "ct.pinterest.com",
+    "datadoghq-browser-agent.com", "fullstory.com", "hotjar.com",
+    "martech.condenastdigital.com", "newrelic.com", "nr-data.net",
+    "parse.ly", "parsely.com", "privacy.condenastdigital.com",
+    "sc-static.net", "scorecardresearch.com", "sentry-cdn.com",
+    "snap.licdn.com"
 };
 
 /* Paywall and subscription SDKs: Piano (and its Tinypass hosts), Poool,
@@ -134,7 +156,8 @@ static const struct {
     {"googleoptimize.com", CONTENT_BLOCKER_SHIM_GOOGLE_TAG},
     {"adobedtm.com", CONTENT_BLOCKER_SHIM_ADOBE_TARGET},
     {"tt.omtrdc.net", CONTENT_BLOCKER_SHIM_ADOBE_TARGET},
-    {"visualwebsiteoptimizer.com", CONTENT_BLOCKER_SHIM_VWO}
+    {"visualwebsiteoptimizer.com", CONTENT_BLOCKER_SHIM_VWO},
+    {"google-analytics.com", CONTENT_BLOCKER_SHIM_GOOGLE_ANALYTICS}
 };
 
 /* A player page (the page a site declares as its video's player, opened

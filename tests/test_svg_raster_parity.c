@@ -261,6 +261,73 @@ static int time_decodes(Budget *budget, char **files, int count)
     return 0;
 }
 
+static int check_svg_text_tspan_and_order(Budget *budget)
+{
+    /* 1. Nested <tspan> preserves its own fill color and advances horizontally
+       after the parent run instead of flattening into parent styling. */
+    static const char tspan_svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='32'>"
+        "<text x='4' y='24' font-size='18' fill='#ff0000'>A"
+        "<tspan fill='#0000ff'>B</tspan></text></svg>";
+    int w = 80, h = 32;
+    unsigned char *px = image_svg_decode(
+        tspan_svg, sizeof(tspan_svg) - 1u, budget, 4u * MIB, &w, &h);
+    CHECK(px != NULL && w == 80 && h == 32);
+    int red_count = 0, blue_count = 0;
+    int red_max_x = -1, blue_min_x = 999;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            const unsigned char *p = px + ((size_t) y * (size_t) w + (size_t) x) * 4u;
+            if (p[3] > 200 && p[0] > 200 && p[2] < 50) {
+                red_count++;
+                if (x > red_max_x) red_max_x = x;
+            }
+            if (p[3] > 200 && p[2] > 200 && p[0] < 50) {
+                blue_count++;
+                if (x < blue_min_x) blue_min_x = x;
+            }
+        }
+    }
+    budget_free(budget, px);
+    CHECK(red_count > 10 && blue_count > 10 && red_max_x < blue_min_x);
+    CHECK(budget->current == 0u);
+
+    /* 2. Document painting order: an opaque rect AFTER <text> covers the text,
+       while an opaque rect BEFORE <text> stays underneath it. */
+    static const char text_under_rect[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='32'>"
+        "<text x='4' y='24' font-size='18' fill='#ff0000'>X</text>"
+        "<rect x='0' y='0' width='48' height='32' fill='#00ff00'/></svg>";
+    w = 48; h = 32;
+    px = image_svg_decode(
+        text_under_rect, sizeof(text_under_rect) - 1u, budget, 4u * MIB, &w, &h);
+    CHECK(px != NULL && w == 48 && h == 32);
+    int leaked_red = 0;
+    for (int i = 0; i < w * h; i++) {
+        if (px[i * 4 + 0] > 50) leaked_red++;
+    }
+    budget_free(budget, px);
+    CHECK(leaked_red == 0);
+    CHECK(budget->current == 0u);
+
+    static const char text_over_rect[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='32'>"
+        "<rect x='0' y='0' width='48' height='32' fill='#00ff00'/>"
+        "<text x='4' y='24' font-size='18' fill='#ff0000'>X</text></svg>";
+    w = 48; h = 32;
+    px = image_svg_decode(
+        text_over_rect, sizeof(text_over_rect) - 1u, budget, 4u * MIB, &w, &h);
+    CHECK(px != NULL && w == 48 && h == 32);
+    int visible_red = 0;
+    for (int i = 0; i < w * h; i++) {
+        if (px[i * 4 + 0] > 200 && px[i * 4 + 1] < 50) visible_red++;
+    }
+    budget_free(budget, px);
+    CHECK(visible_red > 10);
+    CHECK(budget->current == 0u);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Budget budget;
@@ -282,6 +349,7 @@ int main(int argc, char **argv)
         return time_decodes(&budget, argv + 2, argc - 2);
     CHECK(argc == 1);
     CHECK(check_repository_fixtures(&budget, false) == 0);
+    CHECK(check_svg_text_tspan_and_order(&budget) == 0);
     puts("SVG raster parity passed");
     return 0;
 }

@@ -996,7 +996,7 @@ int main(int argc, char **argv)
         || script_heap_mb < 1 || script_heap_mb > 256
         || script_total_mb < 1 || script_total_mb > 128
         || script_file_kb < 1 || script_file_kb > 8192
-        || script_count < 1 || script_count > 256
+        || script_count < 1 || script_count > BROWSER_PSP_APP_SCRIPT_COUNT
         || reloads > 20 || (reloads != 0 && url == NULL)
         || replay_http_options > 1
         || ((capture_http != NULL) + (replay_http != NULL)

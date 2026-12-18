@@ -145,10 +145,32 @@ static bool navigation_image_retarget_candidates(
     return false;
 }
 
+static uint64_t navigation_deferred_image_distance(
+    const NavigationSession *session, const ImagePriorityTarget *target,
+    int scroll_y, uint16_t *display_width, uint16_t *display_height);
+
+static bool navigation_deferred_images_only_far(
+    const NavigationSession *session)
+{
+    if (session == NULL) return false;
+    const NavigationPage *page = &session->page;
+    if (page->deferred_image_job != NULL || page->deferred_image_targets == NULL
+        || page->deferred_image_cursor >= page->deferred_image_count)
+        return false;
+    const NavigationEntry *entry = navigation_current(session);
+    int scroll_y = entry == NULL ? 0 : entry->scroll_y;
+    uint64_t near_distance = (uint64_t) session->viewport.css_height * 2u;
+    const ImagePriorityTarget *target =
+        &page->deferred_image_targets[page->deferred_image_cursor];
+    return navigation_deferred_image_distance(
+        session, target, scroll_y, NULL, NULL) > near_distance;
+}
+
 bool navigation_image_retarget_pending(const NavigationSession *session)
 {
     return session != NULL && session->page.loaded
-        && !session->page.image_continuation_pending
+        && (!session->page.image_continuation_pending
+            || navigation_deferred_images_only_far(session))
         && !session->page.visual_image_publication_pending
         && session->page.visual_batch_targets == NULL
         && session->page.images.count != 0
@@ -425,12 +447,34 @@ static NavigationResourceWork navigation_next_image(
     return navigation_viewport_images_due(session) ? RESOURCE_VIEWPORT : RESOURCE_NONE;
 }
 
+bool navigation_image_retarget_resources_settling(
+    const NavigationSession *session)
+{
+    if (!session || !session->page.loaded) return false;
+    const NavigationPage *page = &session->page;
+    if (page->static_layout_retry_pending
+        || navigation_web_font_fallback_pending(session)
+        || page->web_font_publication_pending
+        || page->visual_image_publication_pending
+        || page->visual_batch_targets != NULL
+        || page->deferred_image_job != NULL)
+        return true;
+    if (fetch_scheduler_held(page->resource_scheduler)) return false;
+    if (fonts_external_loader_pending(&page->external_font_loader))
+        return true;
+    NavigationResourceWork next = navigation_next_image(session, false);
+    if (next == RESOURCE_NONE) return false;
+    return !(next == RESOURCE_DEFERRED_IMAGE
+             && navigation_deferred_images_only_far(session));
+}
+
 bool navigation_background_resources_pending(
     const NavigationSession *session)
 {
     if (!session || !session->page.loaded) return false;
     const NavigationPage *page = &session->page;
     return page->static_layout_retry_pending || navigation_web_font_fallback_pending(session)
+        || page->web_font_publication_pending
         || page->visual_image_publication_pending
         || (!fetch_scheduler_held(page->resource_scheduler)
             && (fonts_external_loader_pending(&page->external_font_loader)
@@ -473,10 +517,12 @@ bool navigation_prepare_near_vector_images(NavigationSession *session)
     page->vector_input_look.scroll_travel = page->layout.scroll_travel;
     page->vector_input_look.generation = generation;
     page->vector_input_look.images = page->images.count;
-    /* One viewport on either side: what this frame's tiles can cover. */
+    /* One viewport on either side: what this frame's tiles can cover. Keep
+       synchronous scroll-input restore bounded to one surface; idle retargeting
+       handles any remaining surfaces without stalling scroll frames. */
     ImageRetargetReader reader = navigation_image_reader(session, 1, 1);
     if (images_retarget_restore_near(&page->images, &page->layout,
-            session->browser_session, &reader, 4) == 0) return false;
+            session->browser_session, &reader, 1) == 0) return false;
     navigation_publish_retargeted_images(session);
     page->vector_input_look.generation = navigation_layout_generation(session);
     return true;
@@ -610,8 +656,7 @@ static void navigation_deferred_images_finish(NavigationSession *session)
     if (session == NULL) return;
     /* A batch held for its queue's shared flow (see
        navigation_publish_deferred_images) still gets it. */
-    if (session->page.deferred_images_from_viewport
-        && session->page.deferred_image_publication_age != 0) {
+    if (session->page.deferred_image_publication_age != 0) {
         session->page.visual_image_publication_pending = true;
         NAVIGATION_VISUAL_REASON("finish");
     }
@@ -1028,10 +1073,25 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
        size. Every one about to bind is checked here, before the binding
        below mutates anything: its image may have been in the table,
        unloaded, when the layout was built, so it is not only the suffix. */
+    struct { int64_t l, t, r, b; } blur_rects[64];
+    size_t blur_count = 0;
+    bool blur_overflow = false;
     for (size_t i = 0; i < layout->count; i++) {
         const DrawCommand *command = &layout->commands[i];
-        if (draw_command_backdrop_blur(command) != 0)
-            return NAVIGATION_FIXED_REFUSED("backdrop");
+        unsigned blur = draw_command_backdrop_blur(command);
+        if (blur != 0) {
+            if (blur_count < sizeof(blur_rects) / sizeof(blur_rects[0])) {
+                blur_rects[blur_count].l = (int64_t) command->x - (int64_t) blur;
+                blur_rects[blur_count].t = (int64_t) command->y - (int64_t) blur;
+                blur_rects[blur_count].r = (int64_t) command->x + command->width
+                                           + (int64_t) blur;
+                blur_rects[blur_count].b = (int64_t) command->y + command->height
+                                           + (int64_t) blur;
+                blur_count++;
+            } else {
+                blur_overflow = true;
+            }
+        }
         if (command->type == DRAW_IMAGE && command->image == NULL
             && (command->font_family & LAYOUT_IMAGE_SLOT_RATIO) != 0) {
             lxb_dom_node_t *node = (lxb_dom_node_t *) command->text;
@@ -1073,6 +1133,33 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
             }
         }
         if (!found) return NAVIGATION_FIXED_REFUSED("no-box");
+    }
+    if (blur_count != 0 || blur_overflow) {
+        for (size_t i = 0; i < layout->count; i++) {
+            const DrawCommand *command = &layout->commands[i];
+            if (command->type != DRAW_IMAGE || command->text == NULL
+                || command->image != NULL) continue;
+            bool mask_slot =
+                (command->font_family & LAYOUT_IMAGE_SLOT_MASK) != 0;
+            if (!mask_slot && command->text_length != 0) continue;
+            const ImageResource *next = mask_slot
+                ? images_find_mask_node(&page->images,
+                                        (lxb_dom_node_t *) command->text)
+                : navigation_paint_document_image(
+                    slots, images, (lxb_dom_node_t *) command->text);
+            if (!image_resource_available(next)) continue;
+            if (blur_overflow) return NAVIGATION_FIXED_REFUSED("backdrop");
+            int64_t il = command->x;
+            int64_t it = command->y;
+            int64_t ir = il + command->width;
+            int64_t ib = it + command->height;
+            for (size_t k = 0; k < blur_count; k++) {
+                if (il < blur_rects[k].r && ir > blur_rects[k].l
+                    && it < blur_rects[k].b && ib > blur_rects[k].t) {
+                    return NAVIGATION_FIXED_REFUSED("backdrop");
+                }
+            }
+        }
     }
     bool unresolved = false;
     int alt_margin = 0;
@@ -1171,10 +1258,22 @@ static bool navigation_publish_deferred_images(NavigationSession *session)
     if (page->visual_image_publication_pending) return true;
     if (navigation_publish_fixed_image_paint(session)) return true;
     /* The images around one position share a flow: on a page whose relayout
-       takes seconds, one per pair would hold them all back further. */
-    if (page->deferred_images_from_viewport
+       takes seconds, one per pair would hold them all back further. Off-screen
+       initial-queue batches also coalesce until a visible batch or the queue
+       drains. */
+    size_t queue_end = page->deferred_image_rank_valid
+        ? page->deferred_image_eligible_end : page->deferred_image_count;
+    bool batch_offscreen = false;
+    if (page->deferred_image_cursor < page->deferred_image_count) {
+        const NavigationEntry *entry = navigation_current(session);
+        int scroll_y = entry == NULL ? 0 : entry->scroll_y;
+        batch_offscreen = navigation_deferred_image_distance(
+            session, &page->deferred_image_targets[page->deferred_image_cursor],
+            scroll_y, NULL, NULL) > 0;
+    }
+    if ((page->deferred_images_from_viewport || batch_offscreen)
         && page->deferred_image_cursor + page->deferred_image_batch_count
-               < page->deferred_image_count) {
+               < queue_end) {
         page->deferred_image_publication_age = 1;
         navigation_image_event(session, "deferred-hold", 0, 0);
         return true;
@@ -1198,7 +1297,10 @@ static bool navigation_publish_deferred_images(NavigationSession *session)
         return false;
     }
     navigation_image_trigger_note(session, "deferred");
-    if (!navigation_relayout(session)) {
+    session->page.relayout_dom_unchanged = true;
+    bool relaid = navigation_relayout(session);
+    session->page.relayout_dom_unchanged = false;
+    if (!relaid) {
         session->performance.background_image_failures++;
         navigation_deferred_images_finish(session);
         return false;
@@ -1237,6 +1339,9 @@ static NavigationBackgroundWorkOutcome navigation_publish_visual_images(
        and decoded resources for the next idle turn. Intrinsic masks and
        backgrounds still require full flow. */
     bool optional = page->runtime == NULL && !session->style_rebuild_required;
+    bool coalesce_visual = !session->style_rebuild_required
+        && (page->runtime == NULL
+            || !script_runtime_has_pending_mutations(page->runtime));
     bool allowed = !optional
         || tilefinch_platform_cooperate_at(
             "optional-image-publication", 1, NAVIGATION_IMAGE_PUBLICATION);
@@ -1245,20 +1350,27 @@ static NavigationBackgroundWorkOutcome navigation_publish_visual_images(
        bounded document-image job at most two owner pumps to join that flow,
        rather than laying the whole page out separately for adjacent arrivals.
        A slow response never extends this window to its network deadline. */
-    if (allowed && !painted && optional && page->image_continuation_pending
+    if (allowed && !painted && coalesce_visual && page->image_continuation_pending
         && page->deferred_image_targets != NULL
         && !fetch_scheduler_held(page->resource_scheduler)
         && page->visual_image_publication_age++ < 2u) {
         (void) navigation_run_deferred_image_work(session);
         if (page->image_continuation_pending) {
-            (void) tilefinch_platform_cooperate_at(
-                "optional-image-publication", 0, NAVIGATION_IMAGE_PUBLICATION);
+            if (optional) {
+                (void) tilefinch_platform_cooperate_at(
+                    "optional-image-publication", 0, NAVIGATION_IMAGE_PUBLICATION);
+            }
             return page->loaded ? NAVIGATION_BACKGROUND_WORK_SUCCESS
                 : NAVIGATION_BACKGROUND_WORK_HARD_FAILURE;
         }
     }
     if (allowed && !painted) navigation_image_trigger_note(session, "visual");
-    bool adopted = painted || (allowed && navigation_relayout(session));
+    bool adopted = painted;
+    if (!adopted && allowed) {
+        session->page.relayout_dom_unchanged = true;
+        adopted = navigation_relayout(session);
+        session->page.relayout_dom_unchanged = false;
+    }
     if (optional)
         (void) tilefinch_platform_cooperate_at(
                 "optional-image-publication", 0, NAVIGATION_IMAGE_PUBLICATION);
@@ -1392,8 +1504,7 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         }
         if (page->deferred_image_rank_valid
             && page->deferred_image_cursor >= page->deferred_image_eligible_end) {
-            if (page->deferred_images_from_viewport
-                && page->deferred_image_publication_age != 0) {
+            if (page->deferred_image_publication_age != 0) {
                 page->deferred_image_publication_age = 0;
                 page->visual_image_publication_pending = true;
                 NAVIGATION_VISUAL_REASON("eligible-end");
@@ -1442,6 +1553,9 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         if ((page->deferred_images_from_viewport || spent_plan)
             && spent + 2u > maximum_attempts) maximum_attempts = spent + 2u;
         size_t batch_count = 1u;
+        uint64_t near_distance = (uint64_t) session->viewport.css_height * 2u;
+        uint64_t current_distance = navigation_deferred_image_distance(
+            session, target, scroll_y, NULL, NULL);
         if (target->retry_count == 0
             && page->deferred_image_cursor + 1u
                    < page->deferred_image_eligible_end) {
@@ -1449,15 +1563,16 @@ static bool navigation_run_deferred_image(NavigationSession *session)
                 page->deferred_image_cursor + 1u];
             uint16_t next_width = next->display_width;
             uint16_t next_height = next->display_height;
-            uint64_t current_distance = navigation_deferred_image_distance(
-                session, target, scroll_y, NULL, NULL);
             uint64_t next_distance = navigation_deferred_image_distance(
                 session, next, scroll_y, &next_width, &next_height);
-            /* Pair within the visible/offscreen priority class. Offscreen
+            /* Pair within the visible/near/far priority class. Offscreen
                eager images otherwise force a separate page flow each, even
                though the existing two-response transaction can publish them
-               together. Never hold a visible image for an offscreen peer. */
+               together. Never hold a visible image for an offscreen peer, or
+               mix near eager decodes with far encoded-only fetches. */
             if ((current_distance == 0) == (next_distance == 0)
+                && (current_distance <= near_distance)
+                       == (next_distance <= near_distance)
                 && navigation_deferred_target_live(page, next)
                 && next->retry_count == 0) {
                 next->display_width = next_width;
@@ -1478,6 +1593,12 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         if (page->deferred_image_job == NULL) {
             navigation_deferred_image_failed(session, target);
             return true;
+        }
+        /* Far off-screen rasters keep their encoded bytes and intrinsic size
+           without decoding persistent RGBA buffers until scrolled near. */
+        if (current_distance > near_distance) {
+            images_priority_load_set_eager_decode(
+                page->deferred_image_job, false);
         }
         page->deferred_image_batch_count = (uint8_t) batch_count;
     }
@@ -2004,29 +2125,46 @@ void navigation_test_refuse_next_background_font_relayout(void)
 static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSession *session)
 {
     NavigationBackgroundWorkOutcome outcome = NAVIGATION_BACKGROUND_WORK_SUCCESS;
-    bool face_loaded = false;
+    size_t faces_loaded = 0;
     size_t failures_before = session->page.external_fonts.failed;
     uint64_t started = navigation_now_us();
-    session->performance.background_font_slices++;
-    if (!fonts_external_loader_step(
-            &session->page.external_font_loader,
-            &session->page.stylesheet, session->budget,
-            session->page.resource_base_url,
-            session->page.document_url,
-            session->page.referrer_policy,
-            session->maximum_font_attempts,
-            session->maximum_font_bytes,
-            session->maximum_font_file_bytes,
-            session->maximum_font_face_backend_bytes,
-            session->page.resource_scheduler,
-            session->browser_session,
-            &session->page.document.content_security_policy,
-            &session->page.external_fonts, 0, &face_loaded)) {
-        fonts_external_loader_cancel(
-            &session->page.external_font_loader,
-            session->page.resource_scheduler,
-            &session->page.external_fonts);
-        session->performance.background_font_failures++;
+    bool held = fetch_scheduler_held(session->page.resource_scheduler);
+    /* Coalesce back-to-back ready/cached font faces within a short slice so
+       multiple faces arriving together share a single replacement relayout
+       instead of paying one full layout per face. */
+    for (unsigned step = 0;
+         !held && fonts_external_loader_pending(&session->page.external_font_loader)
+         && step < 4u;
+         step++) {
+        bool step_loaded = false;
+        session->performance.background_font_slices++;
+        if (!fonts_external_loader_step(
+                &session->page.external_font_loader,
+                &session->page.stylesheet, session->budget,
+                session->page.resource_base_url,
+                session->page.document_url,
+                session->page.referrer_policy,
+                session->maximum_font_attempts,
+                session->maximum_font_bytes,
+                session->maximum_font_file_bytes,
+                session->maximum_font_face_backend_bytes,
+                session->page.resource_scheduler,
+                session->browser_session,
+                &session->page.document.content_security_policy,
+                &session->page.external_fonts, 0, &step_loaded)) {
+            fonts_external_loader_cancel(
+                &session->page.external_font_loader,
+                session->page.resource_scheduler,
+                &session->page.external_fonts);
+            session->performance.background_font_failures++;
+            break;
+        }
+        if (!step_loaded) break;
+        faces_loaded++;
+        if (!fonts_external_loader_pending(&session->page.external_font_loader))
+            break;
+        if (navigation_now_us() - started >= 8000u) break;
+        if (!tilefinch_platform_cooperate("web-fonts", 1)) break;
     }
     if (session->page.external_fonts.failed > failures_before) {
         size_t added_failures =
@@ -2043,23 +2181,39 @@ static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSessio
         session, NAVIGATION_SLICE_RESOURCE, started, 1);
     session->performance.resource_us += elapsed;
     session->performance.font_resource_us += elapsed;
-    if (face_loaded) {
-        session->performance.background_fonts_loaded++;
-        /* Face changes invalidate sizing and ch-dependent styles, not
-           the font-independent cascade. Use the same transaction as
-           application-font publication. */
-        layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
+    if (faces_loaded != 0) {
+        session->performance.background_fonts_loaded += faces_loaded;
+        if (!session->page.web_font_publication_pending) {
+            session->page.web_font_publication_pending = true;
+            session->page.web_font_publication_started_us = navigation_now_us();
+        }
+    }
+    /* Coalesce background web-font relayouts across consecutive faces until
+       all pending faces finish or the bounded coalesce window expires so a
+       page loading several @font-face files pays one replacement layout. */
+    bool loader_pending =
+        fonts_external_loader_pending(&session->page.external_font_loader);
+    bool publish_due = session->page.web_font_publication_pending
+        && (!loader_pending || held
+            || navigation_now_us()
+                   - session->page.web_font_publication_started_us >= 200000u);
+    if (publish_due) {
         bool relaid_out = false;
 #if !defined(__PSP__)
         if (tilefinch_test_faults()->refuse_next_background_font_relayout) {
             tilefinch_test_faults()->refuse_next_background_font_relayout = false;
+            session->page.web_font_publication_pending = false;
+            session->page.web_font_publication_started_us = 0;
         } else
 #endif
         {
+            session->page.relayout_dom_unchanged = true;
             relaid_out = navigation_relayout(session);
+            session->page.relayout_dom_unchanged = false;
         }
-        layout_reuse_cache_end_font_publication(session->page.layout_reuse);
         if (!relaid_out) {
+            session->page.web_font_publication_pending = false;
+            session->page.web_font_publication_started_us = 0;
             fonts_external_loader_cancel(
                 &session->page.external_font_loader,
                 session->page.resource_scheduler,
@@ -2071,8 +2225,6 @@ static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSessio
                and continue image/tile idle work without manufacturing a
                page-network error. */
             outcome = NAVIGATION_BACKGROUND_WORK_SOFT_REFUSAL;
-        } else {
-            session->performance.background_font_relayouts++;
         }
     }
     return outcome;
@@ -2124,7 +2276,10 @@ static NavigationBackgroundWorkOutcome navigation_image_scan_turn(NavigationSess
     }
     if (added != 0) {
         navigation_image_trigger_note(session, "scan");
-        if (!navigation_relayout(session)) {
+        session->page.relayout_dom_unchanged = true;
+        bool relaid = navigation_relayout(session);
+        session->page.relayout_dom_unchanged = false;
+        if (!relaid) {
             session->page.image_continuation_pending = false;
             session->performance.background_image_failures++;
             /* A fast replacement refusal leaves the incumbent layout valid:
@@ -2158,7 +2313,9 @@ NavigationResourceWork navigation_choose_resource(NavigationSession *session,
     bool held = fetch_scheduler_held(page->resource_scheduler);
     NavigationResourceWork image = held ? RESOURCE_NONE : navigation_next_image(session, images_only);
     NavigationResourceWork classes[] = {
-        !images_only && !held && fonts_external_loader_pending(&page->external_font_loader)
+        !images_only
+            && (page->web_font_publication_pending
+                || (!held && fonts_external_loader_pending(&page->external_font_loader)))
             ? RESOURCE_WEB_FONT : RESOURCE_NONE,
         image,
         !images_only && local_font ? RESOURCE_LOCAL_FONT : RESOURCE_NONE

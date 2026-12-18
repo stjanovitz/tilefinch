@@ -345,8 +345,11 @@ static void memory_report_resource_and_session(const BrowserEngine *engine,
     /* Stylesheet bodies the page pins beyond the cache. */
     size_t pins[BUDGET_CATEGORY_COUNT] = {0};
     for (size_t i = 0; i < page->stylesheet_resources.count
-         && i < STYLESHEET_DOCUMENT_RESOURCE_LIMIT; i++)
+         && i < STYLESHEET_DOCUMENT_RESOURCE_LIMIT; i++) {
         memory_report_add_body(pins, page->stylesheet_resources.items[i].body);
+        memory_report_add_body(pins,
+                               page->stylesheet_resources.items[i].compressed_body);
+    }
 
     MemoryReportImages images = {0};
     size_t image_bodies[BUDGET_CATEGORY_COUNT] = {0};

@@ -73,10 +73,23 @@ static bool navigation_stylesheet_mime_matches(const char *content_type)
 static bool navigation_stream_preload_seen(
     const NavigationDocumentStream *stream, const lxb_dom_node_t *node)
 {
+    if (node == NULL) return false;
     for (size_t i = 0; i < stream->preload_count; i++) {
-        if (node != NULL && stream->preloads[i].node == node) return true;
+        if (stream->preloads[i].node == node) return true;
+    }
+    for (size_t i = 0; i < stream->ignored_preload_count; i++) {
+        if (stream->ignored_preloads[i] == node) return true;
     }
     return false;
+}
+
+static void navigation_stream_note_ignored_preload(
+    NavigationDocumentStream *stream, lxb_dom_node_t *node)
+{
+    if (stream != NULL && node != NULL
+        && stream->ignored_preload_count < NAVIGATION_IGNORED_PRELOAD_LIMIT) {
+        stream->ignored_preloads[stream->ignored_preload_count++] = node;
+    }
 }
 
 static bool navigation_stream_preload_url_seen(
@@ -180,26 +193,14 @@ static void navigation_stream_discover_preload(
     bool script = module
         || navigation_span_equal(as, as_length, "script");
     if (!style && !script) {
-        if (stream->preload_count < NAVIGATION_PRELOAD_LIMIT) {
-            NavigationPreload *preload =
-                &stream->preloads[stream->preload_count++];
-            memset(preload, 0, sizeof(*preload));
-            preload->node = node;
-            preload->complete = true;
-        }
+        navigation_stream_note_ignored_preload(stream, node);
         stream->session->preloads_deferred++;
         return;
     }
     size_t href_length = 0;
     const char *href = document_attribute(node, "href", &href_length);
     if (href == NULL || href_length == 0 || href_length >= 2048) {
-        if (stream->preload_count < NAVIGATION_PRELOAD_LIMIT) {
-            NavigationPreload *preload =
-                &stream->preloads[stream->preload_count++];
-            memset(preload, 0, sizeof(*preload));
-            preload->node = node;
-            preload->complete = true;
-        }
+        navigation_stream_note_ignored_preload(stream, node);
         stream->session->preloads_failed++;
         return;
     }
@@ -1320,6 +1321,10 @@ static void navigation_stream_progress_preloads(
         for (size_t i = 0; i < stream->preload_count; i++) {
             NavigationPreload *preload = &stream->preloads[i];
             if (preload->request_id == 0 || preload->complete) continue;
+            if (!fetch_scheduler_request_complete(stream->scheduler,
+                                                  preload->request_id)) {
+                continue;
+            }
             FetchResult *result = fetch_result_create(session->budget);
             if (result == NULL) break;
             bool success = false;

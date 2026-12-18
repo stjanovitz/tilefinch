@@ -23,11 +23,30 @@ static bool media_matches(const Stylesheet *sheet, const char *text, size_t leng
                            sheet->device_width, sheet->device_height);
 }
 
+static bool media_matches_for_parse(Stylesheet *sheet, const char *text,
+                                    size_t length)
+{
+    bool viewport_dependent = false;
+    bool matched = media_evaluate_tracked(
+        sheet, text, length, 1.0,
+        sheet->viewport_width, sheet->viewport_height,
+        sheet->device_width, sheet->device_height, &viewport_dependent);
+    if (viewport_dependent) sheet->has_viewport_media_query = true;
+    return matched;
+}
+
 bool stylesheet_media_matches(const Stylesheet *sheet, const char *query,
                               size_t query_length)
 {
     return sheet != NULL && query != NULL
            && media_matches(sheet, query, query_length);
+}
+
+bool stylesheet_media_matches_for_parse(Stylesheet *sheet, const char *query,
+                                        size_t query_length)
+{
+    return sheet != NULL && query != NULL
+           && media_matches_for_parse(sheet, query, query_length);
 }
 
 bool stylesheet_media_matches_viewport(int width, int height, double resolution,
@@ -610,11 +629,36 @@ static void selector_assign_fast_key(StyleRule *rule, const char *text,
     }
 }
 
+#define STYLE_PRESCAN_CUSTOM_CACHE_LIMIT 16u
+#define STYLE_LAZY_DECLARATION_MAX_BYTES 4096u
+
+typedef struct {
+    const char *name;
+    size_t name_length;
+    const char *value;
+    size_t value_length;
+    uint16_t declaration_order;
+    int16_t sparse_index;
+    int8_t transition_kind;
+    bool important;
+    bool is_custom;
+    bool decoded_custom;
+} StylePrescannedRetainedDecl;
+
 typedef struct {
     uint32_t declaration_indices[2];
     uint8_t image_source_slots[2];
     bool has_rules[2];
     bool prepared;
+    bool prescanned;
+    bool force_eager;
+    bool has_known[2];
+    bool has_container_units;
+    bool has_image_var;
+    bool custom_overflow;
+    uint16_t prescan_values_flags[2];
+    uint8_t cached_custom_count;
+    StylePrescannedRetainedDecl cached_customs[STYLE_PRESCAN_CUSTOM_CACHE_LIMIT];
     uint64_t revert_rule_mask;
     uint64_t revert_rule_mask_high;
 } StyleParsedRuleDeclarations;
@@ -657,6 +701,276 @@ static bool style_css_record_font_fixup(
     return true;
 }
 
+static bool style_prescan_value_has_container_unit(const char *value,
+                                                   size_t length)
+{
+    static const char *const units[] = {
+        "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"
+    };
+    for (size_t i = 1; i + 2u < length; i++) {
+        if (((unsigned char) value[i] | 0x20u) != 'c'
+            || ((unsigned char) value[i + 1] | 0x20u) != 'q') continue;
+        unsigned char before = (unsigned char) value[i - 1];
+        if (!(isdigit(before) || before == '.' || before == ')')) continue;
+        for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
+            size_t ulen = strlen(units[u]);
+            if (i + ulen > length
+                || strncasecmp(value + i, units[u], ulen) != 0) continue;
+            unsigned char after = i + ulen < length
+                ? (unsigned char) value[i + ulen] : 0;
+            if (!(isalnum(after) || after == '-'
+                  || after == '_' || after >= 0x80u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Single linear pass over a `{ ... }` declaration block, shared across every
+   selector in a comma-separated list. Extracts retained custom/sparse/SVG/
+   transition entries, sheet-level presence flags, and lazy-admission summary
+   bits without running the full CSS property value parser. */
+static void style_prescan_declaration_block(
+    Stylesheet *sheet, const char *declarations, size_t declaration_length,
+    StyleParsedRuleDeclarations *parsed)
+{
+    if (parsed->prescanned) return;
+    parsed->prescanned = true;
+    if (declarations == NULL || declaration_length == 0) return;
+    if (declaration_length > STYLE_LAZY_DECLARATION_MAX_BYTES
+        || STYLE_TRACE(sheet, PAINT)) {
+        parsed->force_eager = true;
+    }
+    bool may_have_important =
+        memchr(declarations, '!', declaration_length) != NULL;
+    unsigned declaration_order = 0;
+    for (size_t at = 0; at < declaration_length; declaration_order++) {
+        size_t end;
+        if (!declaration_span(declarations, declaration_length, &at, &end))
+            break;
+        size_t colon = at;
+        while (colon < end && declarations[colon] != ':') colon++;
+        if (colon < end) {
+            const char *name = declarations + at;
+            size_t name_length = colon - at;
+            const char *value = declarations + colon + 1;
+            size_t value_length = end - colon - 1;
+            trim(&name, &name_length);
+            trim(&value, &value_length);
+            bool important = may_have_important
+                && declaration_is_important(value, value_length);
+            if (important) {
+                value_length = declaration_value_length(value, value_length);
+                trim(&value, &value_length);
+            }
+            size_t slot = important ? 1u : 0u;
+            int transition_kind =
+                (name_length >= 10u && ((unsigned char) name[0] | 0x20u) == 't')
+                    ? transition_declaration_kind(name, name_length) : -1;
+            bool is_custom = false;
+            bool decoded_custom = false;
+            const char *stored_name = name;
+            size_t stored_name_length = name_length;
+            int sparse = -1;
+            if (name_length > 2u && name[0] == '-' && name[1] == '-') {
+                is_custom = true;
+                if (memchr(name, '\\', name_length) != NULL) {
+                    decoded_custom = true;
+                }
+            } else {
+                if (memchr(name, '\\', name_length) != NULL) {
+                    char decoded[STYLE_CUSTOM_NAME_CAPACITY];
+                    if (style_decode_custom_name(name, name_length, decoded)) {
+                        is_custom = true;
+                        decoded_custom = true;
+                    }
+                }
+                if (!is_custom) {
+                    const char *canonical = retained_presentation_property(
+                        name, name_length);
+                    if (canonical != NULL) {
+                        is_custom = true;
+                        stored_name = canonical;
+                        stored_name_length = strlen(canonical);
+                    }
+                }
+                if (!is_custom) {
+                    sparse = style_sparse_property_index(name, name_length);
+                    if (sparse >= 0) {
+                        is_custom = true;
+                        stored_name = style_sparse_properties[sparse].name;
+                        stored_name_length = strlen(stored_name);
+                    }
+                }
+            }
+            if ((transition_kind >= 0 || is_custom) && !parsed->custom_overflow) {
+                if (parsed->cached_custom_count
+                    < STYLE_PRESCAN_CUSTOM_CACHE_LIMIT) {
+                    parsed->cached_customs[parsed->cached_custom_count++] =
+                        (StylePrescannedRetainedDecl) {
+                            .name = stored_name,
+                            .name_length = stored_name_length,
+                            .value = value,
+                            .value_length = value_length,
+                            .declaration_order = (uint16_t) (
+                                declaration_order > UINT8_MAX
+                                    ? UINT8_MAX : declaration_order),
+                            .sparse_index = (int16_t) sparse,
+                            .transition_kind = (int8_t) transition_kind,
+                            .important = important,
+                            .is_custom = is_custom,
+                            .decoded_custom = decoded_custom
+                        };
+                } else {
+                    parsed->custom_overflow = true;
+                }
+            }
+            if (!(name_length > 2u && name[0] == '-' && name[1] == '-')) {
+                uint16_t pflags = style_property_prescan_flags(name, name_length);
+                if (pflags != 0) {
+                    if ((pflags & (STYLE_PRESCAN_PROP_ALL
+                                   | STYLE_PRESCAN_PROP_BIDI)) != 0) {
+                        parsed->force_eager = true;
+                    }
+                    if (value_length == 11u
+                        && ((unsigned char) value[0] | 0x20u) == 'r'
+                        && span_case_equal(value, value_length, "revert-rule")) {
+                        parsed->force_eager = true;
+                    }
+                    parsed->has_known[slot] = true;
+                    if ((pflags & STYLE_PRESCAN_PROP_DISCOVER) != 0) {
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_MAY_DISCOVER;
+                    }
+                    if ((pflags & STYLE_PRESCAN_PROP_SVG_INHERIT) != 0) {
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT;
+                    }
+                    if ((pflags & STYLE_PRESCAN_PROP_SVG_SIZE) != 0) {
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_MAY_SVG_SIZE;
+                    }
+                    if ((pflags & STYLE_PRESCAN_PROP_CONTENT) != 0
+                        && !span_case_equal(value, value_length, "none")
+                        && !span_case_equal(value, value_length, "normal")) {
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_MAY_CONTENT;
+                    }
+                    bool has_pseudo_image_prop =
+                        (pflags & (STYLE_PRESCAN_PROP_DISCOVER
+                                   | STYLE_PRESCAN_PROP_IMAGE))
+                            == (STYLE_PRESCAN_PROP_DISCOVER
+                                | STYLE_PRESCAN_PROP_IMAGE)
+                        && (pflags & STYLE_PRESCAN_PROP_CONTENT) == 0;
+                    if (has_pseudo_image_prop
+                        && (span_case_equal(value, value_length, "inherit")
+                            || span_case_equal(value, value_length, "unset")
+                            || span_case_equal(value, value_length, "revert"))) {
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE;
+                    }
+                    if (value_length >= 4u
+                        && memchr(value, '(', value_length) != NULL) {
+                        if (value_length >= 5u
+                            && span_contains_text(value, value_length, "attr(")) {
+                            parsed->prescan_values_flags[slot] |=
+                                STYLE_DECLARATION_VALUES_MAY_ATTR;
+                        }
+                        if (span_contains_text(value, value_length, "var(")) {
+                            parsed->prescan_values_flags[slot] |=
+                                STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT;
+                            if ((pflags & STYLE_PRESCAN_PROP_IMAGE) != 0) {
+                                parsed->has_image_var = true;
+                            }
+                            if (has_pseudo_image_prop) {
+                                parsed->prescan_values_flags[slot] |=
+                                    STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE;
+                            }
+                        }
+                        if ((pflags & STYLE_PRESCAN_PROP_IMAGE) != 0
+                            && span_contains_text(value, value_length, "url(")) {
+                            /* Eagerly resolve external url() against its owning
+                               stylesheet base URL to prevent cross-sheet aliasing. */
+                            parsed->force_eager = true;
+                            if (has_pseudo_image_prop) {
+                                parsed->prescan_values_flags[slot] |=
+                                    STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE;
+                            }
+                        }
+                        if (has_pseudo_image_prop
+                            && span_contains_text(
+                                   value, value_length, "image-set(")) {
+                            parsed->prescan_values_flags[slot] |=
+                                STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE;
+                        }
+                    }
+                    if (!parsed->has_container_units && value_length >= 4u
+                        && (memchr(value, 'q', value_length) != NULL
+                            || memchr(value, 'Q', value_length) != NULL)
+                        && style_prescan_value_has_container_unit(
+                               value, value_length)) {
+                        parsed->has_container_units = true;
+                    }
+                }
+            }
+        }
+        at = end + (end < declaration_length);
+    }
+}
+
+static bool style_emit_prescanned_custom_rules(
+    Stylesheet *sheet, const char *selector, size_t selector_length,
+    const char *declarations, size_t declaration_length,
+    unsigned specificity, unsigned order, PseudoElement pseudo,
+    const StyleParsedRuleDeclarations *parsed)
+{
+    if (selector_has_direct_never_match_pseudo(selector, selector_length))
+        return true;
+    if (parsed->custom_overflow) {
+        return collect_custom_rules(
+            sheet, selector, selector_length, declarations, declaration_length,
+            specificity, order, pseudo);
+    }
+    if (parsed->cached_custom_count == 0) return true;
+    unsigned order_high = order <= (UINT_MAX >> 8)
+        ? order << 8 : UINT_MAX - UINT8_MAX;
+    for (uint8_t i = 0; i < parsed->cached_custom_count; i++) {
+        const StylePrescannedRetainedDecl *entry = &parsed->cached_customs[i];
+        unsigned packed_order = order_high | (unsigned) entry->declaration_order;
+        if (entry->transition_kind >= 0
+            && !add_transition_rule(
+                   sheet, selector, selector_length,
+                   (StyleTransitionKind) entry->transition_kind,
+                   entry->value, entry->value_length, specificity,
+                   packed_order, entry->important, pseudo)) {
+            return false;
+        }
+        if (entry->is_custom) {
+            const char *stored_name = entry->name;
+            size_t stored_name_length = entry->name_length;
+            char decoded[STYLE_CUSTOM_NAME_CAPACITY];
+            if (entry->decoded_custom
+                && style_decode_custom_name(entry->name, entry->name_length,
+                                            decoded)) {
+                stored_name = decoded;
+                stored_name_length = strlen(decoded);
+            }
+            if (entry->sparse_index >= 0) {
+                style_sparse_property_mark(sheet, entry->sparse_index);
+            }
+            if (!add_custom_rule(
+                    sheet, selector, selector_length,
+                    stored_name, stored_name_length,
+                    entry->value, entry->value_length,
+                    specificity, packed_order, entry->important, pseudo)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool prepare_rule_declarations(
     StyleCssParseContext *context, const char *declarations,
     size_t declaration_length, StyleParsedRuleDeclarations *parsed)
@@ -664,6 +978,45 @@ static bool prepare_rule_declarations(
     Stylesheet *sheet = context == NULL ? NULL : context->sheet;
     if (sheet == NULL || declarations == NULL || parsed == NULL) return false;
     if (parsed->prepared) return true;
+    style_prescan_declaration_block(
+        sheet, declarations, declaration_length, parsed);
+    if (!parsed->force_eager) {
+        if (parsed->has_container_units) {
+            sheet->has_container_relative_units = true;
+        }
+        if (parsed->has_image_var) {
+            sheet->image_declarations_use_variables = true;
+        }
+        if (!parsed->has_known[0] && !parsed->has_known[1]) {
+            parsed->prepared = true;
+            return true;
+        }
+        const char *trimmed = declarations;
+        size_t trimmed_length = declaration_length;
+        trim(&trimmed, &trimmed_length);
+        if (trimmed_length == 0) {
+            parsed->prepared = true;
+            return true;
+        }
+        uint8_t image_source_slot =
+            sheet->resolve_scratch->current_image_source_slot;
+        char *shared_arena_text = NULL;
+        for (int important = 0; important <= 1; important++) {
+            if (!parsed->has_known[important]) continue;
+            uint32_t declaration_index = 0;
+            if (!add_lazy_declaration(
+                    sheet, trimmed, trimmed_length, important != 0,
+                    parsed->prescan_values_flags[important],
+                    &shared_arena_text, &declaration_index)) {
+                return false;
+            }
+            parsed->declaration_indices[important] = declaration_index;
+            parsed->image_source_slots[important] = image_source_slot;
+            parsed->has_rules[important] = true;
+        }
+        parsed->prepared = true;
+        return true;
+    }
     ComputedStyle values[2] = {{0}};
     uint64_t masks[2] = {0};
     uint64_t masks_high[2] = {0};
@@ -744,6 +1097,12 @@ static bool prepare_rule_declarations(
         }
         if (deferred.ch_relative[slot]) {
             stored->deferred_program_reserved |= STYLE_DEFERRED_CH;
+        }
+        if (deferred.deferred_content[slot]) {
+            stored->values_flags |= STYLE_DECLARATION_VALUES_DEFERRED_CONTENT;
+        }
+        if (deferred.deferred_image[slot]) {
+            stored->values_flags |= STYLE_DECLARATION_VALUES_DEFERRED_IMAGE;
         }
         parsed->declaration_indices[important] = declaration_index;
         parsed->image_source_slots[important] = image_source_slot;
@@ -911,8 +1270,25 @@ static bool style_selector_admission_token_present(
                 & (UINT32_C(1) << (second & 31u))) != 0;
 }
 
+static void style_selector_admission_bloom_set(
+    uint32_t *bloom, size_t bloom_words, unsigned char kind,
+    const unsigned char *text, size_t length)
+{
+    if (bloom == NULL || bloom_words == 0
+        || text == NULL || length == 0) return;
+    size_t bits = bloom_words * 32u;
+    uint32_t hash = style_selector_admission_token_hash(kind, text, length);
+    uint32_t rotated = (hash << 13) | (hash >> 19);
+    size_t first = (size_t) hash & (bits - 1u);
+    size_t second = (size_t) (rotated ^ UINT32_C(0x9e3779b9))
+        & (bits - 1u);
+    bloom[first / 32u] |= UINT32_C(1) << (first & 31u);
+    bloom[second / 32u] |= UINT32_C(1) << (second & 31u);
+}
+
 static bool style_selector_admission_matches_document_tokens(
     const uint32_t *bloom, size_t bloom_words,
+    uint32_t *dropped_bloom, size_t dropped_bloom_words,
     const char *selector, size_t length)
 {
     if (selector == NULL || bloom == NULL || bloom_words == 0) return false;
@@ -1000,7 +1376,17 @@ static bool style_selector_admission_matches_document_tokens(
             bloom, bloom_words, kind, decoded, token_length);
         if (functional) {
             if (present) return true;
+            if (dropped_bloom != NULL && dropped_bloom_words != 0) {
+                style_selector_admission_bloom_set(
+                    dropped_bloom, dropped_bloom_words, kind,
+                    decoded, token_length);
+            }
         } else if (!present) {
+            if (dropped_bloom != NULL && dropped_bloom_words != 0) {
+                style_selector_admission_bloom_set(
+                    dropped_bloom, dropped_bloom_words, kind,
+                    decoded, token_length);
+            }
             return false;
         }
     }
@@ -1038,12 +1424,32 @@ static bool selector_to_rule(
             bool priority = sheet->count < sheet->source.rule_relevant_limit_end
                 && style_selector_admission_matches_document_tokens(
                     sheet->source.rule_priority_token_bloom,
-                    sheet->source.rule_priority_token_bloom_words, selector, length);
-            bool secondary = !priority && sheet->count < secondary_limit
+                    sheet->source.rule_priority_token_bloom_words,
+                    NULL, 0, selector, length);
+            bool secondary_checked = !priority && sheet->count < secondary_limit;
+            bool secondary = secondary_checked
                 && style_selector_admission_matches_document_tokens(
                     sheet->source.rule_token_bloom,
-                    sheet->source.rule_token_bloom_words, selector, length);
+                    sheet->source.rule_token_bloom_words,
+                    sheet->source.rule_dropped_token_bloom,
+                    sheet->source.rule_dropped_token_bloom_words,
+                    selector, length);
             if (!priority && !secondary) {
+                if (!secondary_checked) {
+                    if (sheet->source.rule_dropped_token_bloom != NULL
+                        && sheet->source.rule_dropped_token_bloom_words != 0) {
+                        (void) style_selector_admission_matches_document_tokens(
+                            sheet->source.rule_token_bloom,
+                            sheet->source.rule_token_bloom_words,
+                            sheet->source.rule_dropped_token_bloom,
+                            sheet->source.rule_dropped_token_bloom_words,
+                            selector, length);
+                    }
+                    if (sheet->source.rule_dropped_by_ceiling != NULL) {
+                        *sheet->source.rule_dropped_by_ceiling = true;
+                    }
+                }
+                sheet->large_source_rules_dropped = true;
                 STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
                 return true;
             }
@@ -1123,16 +1529,14 @@ static bool selector_to_rule(
     base.layer = (uint16_t) sheet->current_layer;
     base.specificity = specificity;
     base.order = sheet->next_order++;
-    if (!collect_custom_rules(sheet, selector, length, declarations,
-                              declaration_length, specificity,
-                              base.order, pseudo)) return false;
+    style_prescan_declaration_block(
+        sheet, declarations, declaration_length, parsed);
+    if (!style_emit_prescanned_custom_rules(
+            sheet, selector, length, declarations, declaration_length,
+            specificity, base.order, pseudo, parsed)) return false;
     if (span_equal(selector, length, ":root")) {
-        ComputedStyle ignored = {0};
-        uint64_t ignored_mask = 0;
-        uint64_t ignored_mask_high = 0;
-        if (!style_parse_declarations(sheet, declarations, declaration_length,
-                                &ignored, &ignored_mask, &ignored_mask_high,
-                                NULL, true, -1, NULL, NULL)) return false;
+        if (!style_collect_root_variables_fast(
+                sheet, declarations, declaration_length)) return false;
     }
     if (!prepare_rule_declarations(
             context, declarations, declaration_length, parsed)) return false;

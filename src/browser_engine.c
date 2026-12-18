@@ -1,4 +1,5 @@
 #include "tilefinch/browser_engine.h"
+#include "tilefinch/image_retarget.h"
 #include "tilefinch/browser_turn.h"
 #include "sdk_turn.h"
 #include "navigation_resource_work.h"
@@ -563,12 +564,29 @@ static size_t browser_engine_reclaim_accelerators(void *opaque,
     if (reclaimed < needed_bytes)
         reclaimed += navigation_yield_preloaded_scripts(
             engine->navigation_work.load, needed_bytes - reclaimed);
-    /* Between builds, last, the page's layout reuse cache: a stylesheet
-       refused for room it holds would leave the page unstyled, while the
-       cache refills as the page restyles. */
+    /* Between builds, last, retained raw CSS bodies, the page's layout reuse
+       cache, optional render tiles, and rebuildable decoded rasters: they
+       refill or decompress on demand without losing page state. */
+    if (reclaimed < needed_bytes && ENGINE_MEMORY(engine)->reclaim_between_builds
+        && engine->navigation_ready)
+        reclaimed += stylesheet_document_resources_compress_bodies(
+            &engine->navigation.page.stylesheet_resources);
     if (reclaimed < needed_bytes && ENGINE_MEMORY(engine)->reclaim_between_builds)
         reclaimed += navigation_yield_layout_reuse(
             &engine->navigation, needed_bytes - reclaimed);
+    if (reclaimed < needed_bytes && ENGINE_MEMORY(engine)->reclaim_between_builds
+        && engine->render_ready && !engine->render.frame_work.pending)
+        reclaimed += tile_cache_reclaim_optional(&engine->render);
+    if (reclaimed < needed_bytes && ENGINE_MEMORY(engine)->reclaim_between_builds
+        && engine->navigation_ready
+        && (!engine->render_ready || !engine->render.frame_work.pending)) {
+        size_t dropped_rasters = images_reclaim_rebuildable_rasters(
+            &engine->navigation.page.images, ENGINE_SESSION(engine),
+            needed_bytes - reclaimed, SIZE_MAX);
+        if (dropped_rasters != 0)
+            engine->navigation.page.image_retarget.settled = false;
+        reclaimed += dropped_rasters;
+    }
     return reclaimed;
 }
 
@@ -6405,10 +6423,15 @@ browser_idle_image_retarget(BrowserEngine *engine, BrowserIdleTurn *turn)
         || engine->font_load != NULL
         || navigation_background_resources_pending(&engine->navigation);
     turn->layout_still_settling = layout_still_settling;
-    /* Once images and fonts have settled, keep only the painted size of
-       each decoded raster, one surface per turn. A change publishes an
-       empty-damage layout generation that the next frame applies. */
-    if (!layout_still_settling) {
+    /* Once visible/near images and fonts have settled (even while far
+       off-screen encoded-only targets trickle), keep only the painted size of
+       each decoded raster, one surface per turn. */
+    bool retarget_settling = turn->video_preview_work
+        || engine->font_load != NULL
+        || (turn->resource != RESOURCE_NONE
+            && turn->resource != RESOURCE_DEFERRED_IMAGE)
+        || navigation_image_retarget_resources_settling(&engine->navigation);
+    if (!retarget_settling) {
         turn->retarget_changed = navigation_run_image_retarget_work(
             &engine->navigation);
         turn->retarget_work = navigation_image_retarget_pending(

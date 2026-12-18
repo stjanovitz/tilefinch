@@ -3792,7 +3792,14 @@ static int test_script_split_attributes_bridge_work(void)
               "x.closest('section')===document.getElementById('root'),"
               "x.matches('p'));"
               "x.setAttribute('data-k','1');"
-              /* A body long enough to be compiled lazily on first call. */
+              /* A nested function body long enough to be compiled lazily on
+                 first call (outer IIFEs and new Function compile eagerly). */
+              "function lazyWork(a){let s=0;"
+              "for(let i=0;i<a.length;i++){s+=a.charCodeAt(i)*31;}"
+              "for(let i=0;i<a.length;i++){s+=a.charCodeAt(i)*17;}"
+              "for(let i=0;i<a.length;i++){s+=a.charCodeAt(i)*13;}"
+              "for(let i=0;i<a.length;i++){s+=a.charCodeAt(i)*7;}"
+              "return s;}r.push(lazyWork('ab')>0);"
               "const f=new Function('a','let s=0;'+"
               "'for(let i=0;i<a.length;i++){s+=a.charCodeAt(i)*31;}'.repeat(40)"
               "+'return s');r.push(f('ab')>0);"
@@ -15032,7 +15039,8 @@ int main(int argc, char **argv)
              module admitted. */
           /* Cumulative for this runtime: the compatibility probe above also
              loads the Worker module for its close() check (and the worker
-             realm's FileReader and navigator.gpu load those two modules),
+             realm's FileReader, WebSocket, and navigator.gpu load those three
+             modules),
              the Intl probes
              load the lazy Intl module, and an srcdoc frame's DOMParser
              document loads the secondary-documents module, and its
@@ -15044,7 +15052,7 @@ int main(int argc, char **argv)
              request loads the forms encoder; the response reuses it. The
              digest probes' first crypto.subtle read loads the other
              SubtleCrypto operations. */
-          && result.bootstrap_lazy_module_loads == 18
+          && result.bootstrap_lazy_module_loads == 19
           && result.bootstrap_lazy_module_loads == loads_before_indexeddb + 1
           && result.bootstrap_lazy_module_failures == 0);
 

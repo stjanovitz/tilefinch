@@ -313,12 +313,7 @@ bool style_retained_pseudo_absent(const Stylesheet *sheet,
         if (index >= sheet->count) return false;
         const StyleDeclaration *declaration = stylesheet_rule_declaration(
             sheet, &sheet->rules[index]);
-        if (declaration != NULL
-            && ((declaration->inherit_mask & S_CONTENT) != 0
-                || ((declaration->mask & S_CONTENT) != 0
-                    && (declaration->values_flags
-                        & STYLE_DECLARATION_VALUES_GENERATED_CONTENT) != 0)
-                || declaration->deferred_declarations != NULL)) return false;
+        if (style_declaration_may_generate(declaration)) return false;
     }
     return true;
 }

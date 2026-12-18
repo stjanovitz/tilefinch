@@ -13,12 +13,6 @@ static uint32_t text_lz_word(const unsigned char *source)
     return word;
 }
 
-static size_t text_lz_hash(uint32_t word)
-{
-    return (size_t) ((word * UINT32_C(2654435761))
-                     >> (32u - SCRIPT_TEXT_LZ_HASH_BITS));
-}
-
 static bool text_lz_emit_length(unsigned char *output, size_t capacity,
                                 size_t *at, size_t length)
 {
@@ -40,10 +34,17 @@ size_t script_text_lz_compress(
     const unsigned char *source, size_t length,
     unsigned char *output, size_t capacity, uint32_t *table)
 {
-    memset(table, 0, SCRIPT_TEXT_LZ_HASH_SIZE * sizeof(*table));
+    unsigned hash_bits = SCRIPT_TEXT_LZ_HASH_BITS;
+    if (length <= 256u) hash_bits = 8u;
+    else if (length <= 1024u) hash_bits = 9u;
+    else if (length <= 4096u) hash_bits = 11u;
+    size_t table_entries = (size_t) 1u << hash_bits;
+    unsigned hash_shift = 32u - hash_bits;
+    memset(table, 0, table_entries * sizeof(*table));
     size_t anchor = 0, input = 0, out = 0;
     while (input + 4 <= length) {
-        size_t hash = text_lz_hash(text_lz_word(source + input));
+        size_t hash = (size_t) ((text_lz_word(source + input)
+                                 * UINT32_C(2654435761)) >> hash_shift);
         uint32_t encoded = table[hash];
         table[hash] = input < UINT32_MAX ? (uint32_t) input + 1u : 0;
         if (encoded == 0) {

@@ -798,6 +798,26 @@ static int test_bounded_failure_and_framing(void)
         &csp, "https://child.test/", large, used, false));
     CHECK(csp.valid && csp.header_present && csp.policy_count == 1u);
 
+    /* Large <meta> CSPs (over 10 KiB on major retail sites) must fit without
+       tripping fail-closed, while policies over the bounded storage still fail
+       closed. */
+    TilefinchContentSecurityPolicy meta_large;
+    tilefinch_csp_init(&meta_large);
+    tilefinch_csp_bind_document_origin(&meta_large, "https://shop.test/");
+    char large_meta[11000];
+    size_t meta_used = (size_t) snprintf(
+        large_meta, sizeof(large_meta),
+        "default-src 'self'; style-src 'nonce-abc123' ");
+    while (meta_used + sizeof(source) + 2u < 10500u) {
+        memcpy(large_meta + meta_used, source, sizeof(source) - 1u);
+        meta_used += sizeof(source) - 1u;
+    }
+    large_meta[meta_used] = '\0';
+    CHECK(meta_used > 10000u
+          && tilefinch_csp_add_meta_policy(&meta_large, large_meta, meta_used)
+          && meta_large.valid
+          && meta_large.policy_count == 1u);
+
     static const char too_many[] =
         "content-security-policy: default-src 'self'\n"
         "content-security-policy: default-src 'self'\n"

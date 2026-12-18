@@ -919,6 +919,54 @@ StylePseudoKind style_pseudo_kind(const char *text, size_t length)
     return STYLE_PSEUDO_UNKNOWN;
 }
 
+bool style_selector_has_direct_never_match_pseudo(const char *selector,
+                                                  size_t length)
+{
+    if (selector == NULL || length == 0
+        || memchr(selector, ':', length) == NULL) {
+        return false;
+    }
+    unsigned round = 0;
+    unsigned square = 0;
+    char quote = '\0';
+    for (size_t at = 0; at < length; at++) {
+        char value = selector[at];
+        if (quote != '\0') {
+            if (value == '\\' && at + 1u < length) at++;
+            else if (value == quote) quote = '\0';
+            continue;
+        }
+        if (value == '\\' && at + 1u < length) {
+            at++;
+            continue;
+        }
+        if (square != 0 && (value == '\'' || value == '"')) {
+            quote = value;
+        } else if (value == '[') {
+            square++;
+        } else if (value == ']' && square != 0) {
+            square--;
+        } else if (square == 0 && value == '(') {
+            round++;
+        } else if (square == 0 && value == ')' && round != 0) {
+            round--;
+        } else if (square == 0 && round == 0 && value == ':'
+                   && at + 1u < length && selector[at + 1u] != ':') {
+            size_t name = at + 1u;
+            size_t end = skip_selector_identifier(selector, length, name);
+            size_t name_length = end - name;
+            StylePseudoKind kind =
+                style_pseudo_kind(selector + name, name_length);
+            if (kind == STYLE_PSEUDO_INTERACTIVE
+                || kind == STYLE_PSEUDO_UNKNOWN) {
+                return true;
+            }
+            if (end > at) at = end - 1u;
+        }
+    }
+    return false;
+}
+
 static bool compound_matches_depth(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *text, size_t length, unsigned functional_depth,
@@ -1307,6 +1355,7 @@ static bool relative_descendant_matches(
         || tree_depth >= STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT) return false;
     for (lxb_dom_node_t *child = anchor->first_child;
          child != NULL; child = child->next) {
+        if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (relative_candidate_matches(
                 sheet, child, compound, compound_length,
                 remainder, remainder_length, functional_depth,
@@ -1372,6 +1421,7 @@ static bool relative_selector_matches_from(
     if (relation == '>') {
         for (lxb_dom_node_t *child = anchor->first_child;
              child != NULL; child = child->next) {
+            if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
             if (relative_candidate_matches(
                     sheet, child, compound, compound_length,
                     remainder, remainder_length, functional_depth,
@@ -2431,6 +2481,64 @@ bool style_query_selector_list_matches(const StyleQuerySelectorList *list,
 {
     if (list == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    /* Fast path single-selector queries without fetching unused id/class
+       attributes via style_match_subject_prepare on every visited element. */
+    if (list->count == 1u && list->items[0].key != NULL) {
+        const StyleQuerySelector *item = &list->items[0];
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        bool keyed;
+        if (item->key_type == SELECTOR_TAG) {
+            StyleMatchSubject tag_subject = {
+                .node = node,
+                .tag_id = lxb_dom_element_tag_id(element),
+            };
+            tag_subject.tag = (const char *) lxb_dom_element_local_name(
+                element, &tag_subject.tag_length);
+            keyed = style_subject_tag_matches(
+                &tag_subject, item->key, item->key_length);
+        } else if (item->key_type == SELECTOR_CLASS) {
+            lxb_dom_attr_t *cls_attr = lxb_dom_element_class_attribute(element);
+            size_t cls_length = 0;
+            const char *cls = cls_attr == NULL ? NULL
+                : (const char *) lxb_dom_attr_value(cls_attr, &cls_length);
+            keyed = cls != NULL
+                && class_contains_length(cls, cls_length,
+                                         item->key, item->key_length);
+        } else {
+            lxb_dom_attr_t *id_attr = lxb_dom_element_id_attribute(element);
+            size_t id_length = 0;
+            const char *id = id_attr == NULL ? NULL
+                : (const char *) lxb_dom_attr_value(id_attr, &id_length);
+            keyed = id != NULL && id_length == item->key_length
+                && memcmp(id, item->key, item->key_length) == 0;
+        }
+        if (!keyed) return false;
+        if (item->complete_key) return true;
+        if (item->attribute_length != 0) {
+            if (!style_element_has_attribute(
+                    node, (const lxb_char_t *) item->attribute,
+                    item->attribute_length)) return false;
+            if (item->complete_attribute) return true;
+        }
+        if (item->any_attribute_count != 0) {
+            bool carries = false;
+            for (uint8_t a = 0; a < item->any_attribute_count && !carries;
+                 a++) {
+                carries = style_element_has_attribute(
+                    node, (const lxb_char_t *) item->text
+                        + item->any_attribute_offset[a],
+                    item->any_attribute_length[a]);
+            }
+            if (!carries) return false;
+        }
+        return item->rightmost != SIZE_MAX
+            ? style_selector_matches_internal(
+                  NULL, node, item->text, item->length, item->rightmost,
+                  true, 0, 0, scope)
+            : style_selector_matches_internal(
+                  NULL, node, item->text, item->length, 0, false, 0, 0,
+                  scope);
+    }
     StyleMatchSubject subject;
     bool subject_ready = false;
     for (size_t i = 0; i < list->count; i++) {

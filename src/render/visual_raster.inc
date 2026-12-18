@@ -297,10 +297,48 @@ static size_t scaled_image_oldest_valid(const TileCache *cache)
 static ScaledImageCacheEntry *scaled_image_insert(
     TileCache *cache, const void *identity, uint64_t serial, int source_width,
     int source_height, int width, int height, unsigned char *pixels,
-    bool failed)
+    bool failed, bool allow_rgb565)
 {
+    bool rgb565 = false;
+    unsigned char *stored = pixels;
     size_t bytes = pixels != NULL ? budget_usable_size(pixels) : 0;
-    if (bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES) return NULL;
+    if (allow_rgb565 && pixels != NULL && !failed && width > 0 && height > 0
+        && (size_t) width <= SIZE_MAX / (size_t) height) {
+        size_t pixel_count = (size_t) width * (size_t) height;
+        if (pixel_count > 16384u
+            && pixel_count <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES / 4u) {
+            bool opaque = true;
+            for (size_t p = 0; p < pixel_count; p++) {
+                if (pixels[p * 4u + 3u] != 255u) {
+                    opaque = false;
+                    break;
+                }
+            }
+            if (opaque) {
+                uint16_t *packed = budget_malloc(
+                    cache->budget, pixel_count * sizeof(uint16_t));
+                if (packed != NULL) {
+                    size_t packed_bytes = budget_usable_size(packed);
+                    if (packed_bytes <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES) {
+                        for (size_t p = 0; p < pixel_count; p++) {
+                            const unsigned char *src = pixels + p * 4u;
+                            packed[p] = tilefinch_rgb565_pack_u8(
+                                src[0], src[1], src[2]);
+                        }
+                        stored = (unsigned char *) packed;
+                        bytes = packed_bytes;
+                        rgb565 = true;
+                    } else {
+                        budget_free(cache->budget, packed);
+                    }
+                }
+            }
+        }
+    }
+    if (bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
     while (cache->scaled_image_cache_bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
            || bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
                       - cache->scaled_image_cache_bytes) {
@@ -310,15 +348,22 @@ static ScaledImageCacheEntry *scaled_image_insert(
     }
     if (cache->scaled_image_cache_bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
         || bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
-                   - cache->scaled_image_cache_bytes) return NULL;
+                   - cache->scaled_image_cache_bytes) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
     size_t slot = scaled_image_lru(cache);
-    if (slot == TILEFINCH_IMAGE_CACHE_ENTRIES) return NULL;
+    if (slot == TILEFINCH_IMAGE_CACHE_ENTRIES) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
     if (cache->scaled_images[slot].valid) scaled_image_evict(cache, slot);
+    if (rgb565) budget_free(cache->budget, pixels);
     ScaledImageCacheEntry *entry = &cache->scaled_images[slot];
     *entry = (ScaledImageCacheEntry) {
         .identity = identity,
         .serial = serial,
-        .pixels = pixels,
+        .pixels = stored,
         .source_width = source_width,
         .source_height = source_height,
         .width = width,
@@ -328,7 +373,8 @@ static ScaledImageCacheEntry *scaled_image_insert(
         .bytes = bytes,
         .last_used = ++cache->clock,
         .valid = true,
-        .failed = failed
+        .failed = failed,
+        .rgb565 = rgb565
     };
     cache->scaled_image_cache_bytes += bytes;
     return entry;
@@ -416,7 +462,7 @@ static const unsigned char *scaled_image_reduced(
     scaled_image_evict(cache, (size_t) (record - cache->scaled_images));
     record = scaled_image_insert(cache, kept.identity, kept.serial,
         kept.source_width, kept.source_height, kept.width, kept.height,
-        pixels, false);
+        pixels, false, false);
     if (record != NULL) {
         record->pixel_width = reduced.width;
         record->pixel_height = reduced.height;
@@ -425,7 +471,7 @@ static const unsigned char *scaled_image_reduced(
         *temporary_decoded = pixels;
         record = scaled_image_insert(cache, kept.identity, kept.serial,
             kept.source_width, kept.source_height, kept.width, kept.height,
-            NULL, false);
+            NULL, false, false);
         if (record == NULL) return pixels;
     }
     record->retry_free_bytes = kept.retry_free_bytes;
@@ -450,9 +496,10 @@ static uint32_t image_pixel_color(const ImageResource *image,
 static const unsigned char *image_pixels_for_command(
     TileCache *cache, const ImageResource *image, const DrawCommand *command,
     int *pixel_width, int *pixel_height,
-    unsigned char **temporary_decoded, bool *grayscale)
+    unsigned char **temporary_decoded, bool *grayscale, bool *rgb565)
 {
     *grayscale = false;
+    *rgb565 = false;
     const void *identity = image_resource_backing_identity(image);
     if (identity == NULL) identity = image;
     /* Masks/sprites keep their original sampling semantics and cannot borrow
@@ -523,6 +570,10 @@ static const unsigned char *image_pixels_for_command(
         .width = scaled_width, .height = scaled_height,
         .pixel_width = scaled_width, .pixel_height = scaled_height
     };
+    bool allow_rgb565 = !image->is_mask && !image->canvas_premultiplied
+        && draw_command_rotation_quadrants(command) == 0
+        && (command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
+            || command->image_fit == LAYOUT_IMAGE_FIT_COVER);
     if (wants_scaled) {
         const unsigned char *held = held_image_find(cache, &key,
                                                     compact_command);
@@ -535,6 +586,7 @@ static const unsigned char *image_pixels_for_command(
         for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
             ScaledImageCacheEntry *entry = &cache->scaled_images[i];
             if (!entry->valid || (entry->grayscale && !compact_command)
+                || (entry->rgb565 && !allow_rgb565)
                 || entry->identity != identity
                 || entry->serial != serial
                 || entry->source_width != image->width
@@ -554,6 +606,7 @@ static const unsigned char *image_pixels_for_command(
             *pixel_width = entry->pixel_width;
             *pixel_height = entry->pixel_height;
             *grayscale = entry->grayscale;
+            *rgb565 = entry->rgb565;
             return entry->pixels;
         }
     }
@@ -598,11 +651,12 @@ static const unsigned char *image_pixels_for_command(
                                    (size_t) (refusal - cache->scaled_images));
             ScaledImageCacheEntry *entry = scaled_image_insert(
                 cache, identity, serial, image->width, image->height,
-                scaled_width, scaled_height, pixels, false);
+                scaled_width, scaled_height, pixels, false, allow_rgb565);
             if (entry != NULL) {
                 cache->scaled_image_builds++;
                 *pixel_width = entry->width;
                 *pixel_height = entry->height;
+                *rgb565 = entry->rgb565;
                 return entry->pixels;
             }
             if (!held_image_take(cache, key, pixels))
@@ -634,7 +688,7 @@ static const unsigned char *image_pixels_for_command(
         if (compact_status == IMAGE_DECODE_SUCCEEDED) {
             ScaledImageCacheEntry *entry = scaled_image_insert(cache, identity,
                 serial,image->width,image->height,scaled_width,scaled_height,
-                pixels,false);
+                pixels,false,false);
             key.grayscale = true;
             if (entry != NULL) entry->grayscale = true;
             else if (!held_image_take(cache, key, pixels))
@@ -653,7 +707,7 @@ static const unsigned char *image_pixels_for_command(
             if (refusal == NULL)
                 refusal = scaled_image_insert(
                     cache, identity, serial, image->width, image->height,
-                    scaled_width, scaled_height, NULL, false);
+                    scaled_width, scaled_height, NULL, false, false);
             if (refusal != NULL)
                 refusal->retry_free_bytes = render_image_retry_free(
                     cache, &decode_target);
@@ -664,7 +718,7 @@ static const unsigned char *image_pixels_for_command(
             refusal = NULL;
             (void) scaled_image_insert(
                 cache, identity, serial, image->width, image->height,
-                scaled_width, scaled_height, NULL, true);
+                scaled_width, scaled_height, NULL, true, false);
         }
         /* A reduced decode when one applies; otherwise, as for any other
            failure, the full-size decode below (often already cached). */
@@ -717,7 +771,7 @@ static const unsigned char *image_pixels_for_command(
                 }
                 ScaledImageCacheEntry *entry = scaled_image_insert(
                     cache, identity, serial, image->width, image->height,
-                    scaled_width, scaled_height, scaled, false);
+                    scaled_width, scaled_height, scaled, false, allow_rgb565);
                 if (entry != NULL) {
                     cache->scaled_image_builds++;
                     /* The source is not needed again this pass. */
@@ -728,6 +782,7 @@ static const unsigned char *image_pixels_for_command(
                     if (held) (void) held_image_release(cache);
                     *pixel_width = entry->width;
                     *pixel_height = entry->height;
+                    *rgb565 = entry->rgb565;
                     return entry->pixels;
                 }
                 budget_free(cache->budget, scaled);
@@ -842,9 +897,10 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
     int pixel_width = 0, pixel_height = 0;
     unsigned char *temporary_decoded = NULL;
     bool grayscale = false;
+    bool rgb565 = false;
     const unsigned char *pixels = image_pixels_for_command(
         cache, image, command, &pixel_width, &pixel_height,
-        &temporary_decoded, &grayscale);
+        &temporary_decoded, &grayscale, &rgb565);
     if (pixels == NULL) {
         image_command_done(cache, pixels, temporary_decoded);
         return;
@@ -1168,7 +1224,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
                                                 draw_height);
     /* Smooth enlarged ordinary photos, not sprite coordinates, masks or
        author canvas pixels. No extra retained surface or paint allocation. */
-    bool linear = !image->is_background && !image->is_mask && !image->is_canvas
+    bool linear = !rgb565 && !image->is_background && !image->is_mask && !image->is_canvas
         && (source_width < draw_width || source_height < draw_height)
         && source_width <= INT_MAX / 256 && source_height <= INT_MAX / 256
         && draw_width <= INT_MAX / 2 && draw_height <= INT_MAX / 2;
@@ -1224,9 +1280,20 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
         for (int x = span_x0; x < span_x1; x++, index++) {
             if (x == interior_start && interior_end > x) {
                 int count = interior_end - x;
-                rasterize_image_row(target, index, pixels
-                    + ((size_t) source_y * (size_t) pixel_width
-                       + (size_t) source_start) * 4u, count);
+                if (rgb565) {
+                    const uint16_t *src16 = (const uint16_t *) pixels
+                        + (size_t) source_y * (size_t) pixel_width
+                        + (size_t) source_start;
+                    memcpy(target->pixels + index, src16,
+                           (size_t) count * sizeof(uint16_t));
+                    if (target->alpha != NULL) {
+                        memset(target->alpha + index, 255, (size_t) count);
+                    }
+                } else {
+                    rasterize_image_row(target, index, pixels
+                        + ((size_t) source_y * (size_t) pixel_width
+                           + (size_t) source_start) * 4u, count);
+                }
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
                 cache->image_span_pixels += (unsigned) count;
 #endif
@@ -1239,24 +1306,39 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
                 source_x_offset, source_x_step.value);
             if (source_x < 0) source_x = 0;
             if (source_x >= pixel_width) source_x = pixel_width - 1;
-            const unsigned char *pixel = pixels
-                + ((size_t) source_y * (size_t) pixel_width
-                   + (size_t) source_x) * 4u;
-            unsigned char interpolated[4];
-            if (linear) {
-                image_linear_pixel(pixels, pixel_width, pixel_height,
-                    raster_extent_to_int((int64_t) linear_x.value
-                        + (int64_t) source_x_offset * 256),
-                    raster_extent_to_int((int64_t) linear_y.value
-                        + (int64_t) source_y_offset * 256), interpolated);
-                pixel = interpolated;
-                scale_stepper_advance(&linear_x);
+            uint32_t color = 0;
+            unsigned alpha = 0;
+            if (rgb565) {
+                uint16_t px = ((const uint16_t *) pixels)
+                    [(size_t) source_y * (size_t) pixel_width
+                     + (size_t) source_x];
+                color = ((uint32_t) tilefinch_rgb5_to_u8(
+                             tilefinch_rgb565_red_code(px)) << 16)
+                      | ((uint32_t) tilefinch_rgb6_to_u8(
+                             tilefinch_rgb565_green_code(px)) << 8)
+                      | (uint32_t) tilefinch_rgb5_to_u8(
+                             tilefinch_rgb565_blue_code(px));
+                alpha = 255u * command->opacity_scale / 256u;
+            } else {
+                const unsigned char *pixel = pixels
+                    + ((size_t) source_y * (size_t) pixel_width
+                       + (size_t) source_x) * 4u;
+                unsigned char interpolated[4];
+                if (linear) {
+                    image_linear_pixel(pixels, pixel_width, pixel_height,
+                        raster_extent_to_int((int64_t) linear_x.value
+                            + (int64_t) source_x_offset * 256),
+                        raster_extent_to_int((int64_t) linear_y.value
+                            + (int64_t) source_y_offset * 256), interpolated);
+                    pixel = interpolated;
+                    scale_stepper_advance(&linear_x);
+                }
+                color = image->is_mask
+                        ? command->color
+                        : image_pixel_color(image, pixel);
+                alpha = (unsigned) pixel[3] * command->opacity_scale
+                        / 256u;
             }
-            uint32_t color = image->is_mask
-                             ? command->color
-                             : image_pixel_color(image, pixel);
-            unsigned alpha = (unsigned) pixel[3] * command->opacity_scale
-                             / 256u;
             if (mask_gradient != NULL && mask_gradient->setup != NULL) {
                 uint32_t argb = image_mask_gradient_argb(
                     command, mask_gradient, x, y);

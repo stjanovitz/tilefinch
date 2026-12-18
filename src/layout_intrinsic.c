@@ -343,14 +343,33 @@ enum {
     INTRINSIC_CACHE_POSITIONED_MAXIMUM = 3
 };
 
-static size_t intrinsic_cache_home(lxb_dom_node_t *node, int limit,
-                                   unsigned kind, bool ignore_own_width)
+static void intrinsic_l1_put(LayoutContext *context, size_t hash,
+                             const LayoutIntrinsicCacheEntry *src)
 {
-    size_t mixed = layout_pointer_hash(node);
-    mixed ^= (size_t) (unsigned) limit * (size_t) UINT32_C(2654435761);
-    mixed ^= (size_t) kind << 3;
-    mixed ^= ignore_own_width ? (size_t) UINT32_C(0x9e3779b9) : 0;
-    return mixed & (LAYOUT_INTRINSIC_CACHE_CAPACITY - 1u);
+    size_t home = hash & (LAYOUT_INTRINSIC_CACHE_CAPACITY - 1u);
+    size_t replacement = home;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t probe = 0; probe < LAYOUT_INTRINSIC_CACHE_PROBE_LIMIT;
+         probe++) {
+        size_t slot = (home + probe)
+                      & (LAYOUT_INTRINSIC_CACHE_CAPACITY - 1u);
+        LayoutIntrinsicCacheEntry *entry =
+            &context->intrinsic_cache[slot];
+        if (entry->node == NULL
+            || (entry->node == src->node && entry->limit == src->limit
+                && entry->kind == src->kind
+                && entry->ignore_own_width == src->ignore_own_width)) {
+            replacement = slot;
+            break;
+        }
+        if (entry->stamp < oldest) {
+            oldest = entry->stamp;
+            replacement = slot;
+        }
+    }
+    context->intrinsic_cache[replacement] = *src;
+    context->intrinsic_cache[replacement].stamp =
+        ++context->intrinsic_cache_clock;
 }
 
 static bool intrinsic_cache_get(LayoutContext *context,
@@ -359,8 +378,9 @@ static bool intrinsic_cache_get(LayoutContext *context,
                                 int *width)
 {
     if (node == context->intrinsic_constraint_node) return false;
-    size_t home = intrinsic_cache_home(
+    size_t hash = layout_intrinsic_cache_hash(
         node, limit, kind, ignore_own_width);
+    size_t home = hash & (LAYOUT_INTRINSIC_CACHE_CAPACITY - 1u);
     for (size_t probe = 0; probe < LAYOUT_INTRINSIC_CACHE_PROBE_LIMIT;
          probe++) {
         LayoutIntrinsicCacheEntry *entry = &context->intrinsic_cache[
@@ -378,19 +398,26 @@ static bool intrinsic_cache_get(LayoutContext *context,
     /* A container-query pass cannot vouch for sizes measured under an
        earlier pass's container geometry. */
     if (context->reuse != NULL && !context->container_live) {
-        /* Keep associativity within a pass. Across passes, whole-page
-           scans displace most keys before their next use, so try one
-           exact-key slot rather than probing a second full window. */
-        const LayoutIntrinsicCacheEntry *entry = &context->reuse->intrinsic[
-            home & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u)];
-        if (entry->node == node && entry->limit == limit
-            && entry->kind == kind
-            && entry->ignore_own_width == ignore_own_width) {
-            context->reuse->stats.intrinsic_hits++;
-            *width = entry->width;
-            return true;
+        LayoutReuseCache *reuse = context->reuse;
+        if (reuse->intrinsic != NULL) {
+            size_t l2_home = hash & reuse->intrinsic_mask;
+            for (size_t probe = 0; probe < LAYOUT_REUSE_INTRINSIC_PROBE_LIMIT;
+                 probe++) {
+                LayoutIntrinsicCacheEntry *entry = &reuse->intrinsic[
+                    (l2_home + probe) & reuse->intrinsic_mask];
+                if (entry->node == NULL) continue;
+                if (entry->node == node && entry->limit == limit
+                    && entry->kind == kind
+                    && entry->ignore_own_width == ignore_own_width) {
+                    entry->stamp = ++reuse->intrinsic_clock;
+                    reuse->stats.intrinsic_hits++;
+                    intrinsic_l1_put(context, hash, entry);
+                    *width = entry->width;
+                    return true;
+                }
+            }
         }
-        context->reuse->stats.intrinsic_misses++;
+        reuse->stats.intrinsic_misses++;
     }
     context->intrinsic_cache_misses++;
     return false;
@@ -402,39 +429,58 @@ static void intrinsic_cache_put(LayoutContext *context,
                                 int width)
 {
     if (node == context->intrinsic_constraint_node) return;
-    size_t home = intrinsic_cache_home(
+    size_t hash = layout_intrinsic_cache_hash(
         node, limit, kind, ignore_own_width);
-    size_t replacement = home;
-    uint64_t oldest = UINT64_MAX;
-    for (size_t probe = 0; probe < LAYOUT_INTRINSIC_CACHE_PROBE_LIMIT;
-         probe++) {
-        size_t slot = (home + probe)
-                      & (LAYOUT_INTRINSIC_CACHE_CAPACITY - 1u);
-        LayoutIntrinsicCacheEntry *entry =
-            &context->intrinsic_cache[slot];
-        if (entry->node == NULL
-            || (entry->node == node && entry->limit == limit
-                && entry->kind == kind
-                && entry->ignore_own_width == ignore_own_width)) {
-            replacement = slot;
-            break;
-        }
-        if (entry->stamp < oldest) {
-            oldest = entry->stamp;
-            replacement = slot;
-        }
-    }
-    context->intrinsic_cache[replacement] = (LayoutIntrinsicCacheEntry) {
+    LayoutIntrinsicCacheEntry fresh = {
         .node = node,
         .limit = limit,
         .width = width,
         .kind = (uint8_t) kind,
         .ignore_own_width = ignore_own_width,
-        .stamp = ++context->intrinsic_cache_clock
+        .stamp = 0
     };
+    intrinsic_l1_put(context, hash, &fresh);
     if (context->reuse != NULL && !context->container_live) {
-        context->reuse->intrinsic[home & (LAYOUT_REUSE_INTRINSIC_CAPACITY - 1u)]
-            = context->intrinsic_cache[replacement];
+        LayoutReuseCache *reuse = context->reuse;
+        if (!layout_reuse_intrinsic_ensure(reuse)) return;
+        size_t l2_home = hash & reuse->intrinsic_mask;
+        size_t replacement = l2_home;
+        size_t first_empty = SIZE_MAX;
+        uint64_t oldest = UINT64_MAX;
+        bool matched = false;
+        for (size_t probe = 0; probe < LAYOUT_REUSE_INTRINSIC_PROBE_LIMIT;
+             probe++) {
+            size_t slot = (l2_home + probe) & reuse->intrinsic_mask;
+            LayoutIntrinsicCacheEntry *entry = &reuse->intrinsic[slot];
+            if (entry->node == NULL) {
+                if (first_empty == SIZE_MAX) first_empty = slot;
+                continue;
+            }
+            if (entry->node == node && entry->limit == limit
+                && entry->kind == kind
+                && entry->ignore_own_width == ignore_own_width) {
+                replacement = slot;
+                matched = true;
+                break;
+            }
+            if (entry->stamp < oldest) {
+                oldest = entry->stamp;
+                replacement = slot;
+            }
+        }
+        if (!matched && first_empty != SIZE_MAX) replacement = first_empty;
+        LayoutIntrinsicCacheEntry *old = &reuse->intrinsic[replacement];
+        if (!matched && old->node != NULL
+            && old->stamp > reuse->intrinsic_build_clock) {
+            reuse->intrinsic_shortfall++;
+            if (reuse->intrinsic_mask + 1u
+                >= LAYOUT_REUSE_INTRINSIC_CAPACITY_LIMIT) {
+                return;
+            }
+        }
+        if (old->node == NULL) reuse->intrinsic_count++;
+        fresh.stamp = ++reuse->intrinsic_clock;
+        *old = fresh;
     }
 }
 
@@ -1068,13 +1114,20 @@ static int intrinsic_text_width_impl(LayoutContext *context,
             first_line_indent_pending = false;
             continue;
         }
-        int child_width = intrinsic_text_width(context, child, &style, limit);
         bool block = false;
         bool child_atomic = false;
         ComputedStyle child_style = style;
         if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            if (layout_node_is_hidden_input(child)) continue;
             child_style = layout_style_for_node(
                 context, child, &style);
+            if (child_style.display == DISPLAY_NONE
+                || child_style.display == DISPLAY_TABLE_COLUMN
+                || child_style.hidden
+                || child_style.out_of_flow
+                || child_style.fixed_position) {
+                continue;
+            }
             block = is_block_display(child_style.display);
             child_atomic =
                 child_style.display == DISPLAY_INLINE_BLOCK
@@ -1085,6 +1138,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                 || document_node_is_tag(child, LXB_TAG_VIDEO)
                 || document_node_is_tag(child, LXB_TAG_AUDIO);
         }
+        int child_width = intrinsic_text_width(context, child, &style, limit);
         bool leading_space = false, trailing_space = false;
         bool child_has_text = false;
         if (child->type == LXB_DOM_NODE_TYPE_TEXT) {
@@ -1461,13 +1515,6 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
             context, node, parent, &style, limit, width);
     }
     int widest = 0;
-    for (lxb_dom_node_t *child = document_flat_first_child(node);
-         child != NULL; child = document_flat_next_sibling(child)) {
-        int child_width = intrinsic_min_text_width_internal(
-            context, child, &style, limit, false);
-        if (child_width > widest) widest = child_width;
-        if (widest >= limit) return limit;
-    }
     /* Generated children have the same min-content and gap positions as
        real items, including in reversed and wrapping rows. */
     if ((style.display == DISPLAY_FLEX || style.display == DISPLAY_INLINE_FLEX)
@@ -1478,7 +1525,6 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
         flex_iterator_init(&scan, context, node, &style, NULL);
         int total = 0;
         size_t count = 0;
-        widest = 0;
         while (flex_iterator_next(&scan, &item)) {
             if (item.style.out_of_flow || item.style.fixed_position) continue;
             /* A definite generated box contributes its specified inline
@@ -1495,6 +1541,13 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
         }
         if (!style.flex_wrap) widest = total;
     } else {
+        for (lxb_dom_node_t *child = document_flat_first_child(node);
+             child != NULL; child = document_flat_next_sibling(child)) {
+            int child_width = intrinsic_min_text_width_internal(
+                context, child, &style, limit, false);
+            if (child_width > widest) widest = child_width;
+            if (widest >= limit) return limit;
+        }
         /* Definite generated decorations participate in min-content just
            like real children. Without them an auto grid track can squeeze
            an icon-only control down to its padding. */

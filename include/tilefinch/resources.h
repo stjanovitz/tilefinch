@@ -15,7 +15,7 @@ typedef struct FetchScheduler FetchScheduler;
 typedef struct ImagePriorityLoadJob ImagePriorityLoadJob;
 struct LayoutReuseCache;
 
-#define STYLESHEET_DOCUMENT_RESOURCE_LIMIT 32
+#define STYLESHEET_DOCUMENT_RESOURCE_LIMIT 64
 #define STYLESHEET_TRANSIENT_ATTEMPT_LIMIT 3
 /* Failed stylesheet URLs remembered once the ledger above is full: a page
    with many more stylesheets (amazon.com lists about 80) fails far more
@@ -41,6 +41,11 @@ typedef struct {
     char *response_url;
     char response_referrer_policy[STYLESHEET_REFERRER_POLICY_LIMIT];
     BrowserSharedBody *body;
+    /* LZ4-compressed copy of `body` created post-commit so the page ledger
+       no longer pins megabytes of uncompressed raw CSS text in RAM (nor pins
+       the shared HTTP cache entry against eviction). Decompressed transiently
+       only if a post-commit rebuild or @media change replays the sheet. */
+    BrowserSharedBody *compressed_body;
     size_t length;
     size_t attempts;
     StylesheetDocumentResourceState state;
@@ -133,8 +138,11 @@ typedef struct {
        relevant. Fixed metadata and eight optional transactional retries keep
        this recovery bounded without reloading CSS on ordinary mutations. */
     uint32_t sampled_selector_tokens[64];
+    uint32_t dropped_large_source_tokens[64];
     uint8_t dynamic_selector_resamples;
     bool sampled_large_source;
+    bool dropped_large_source_tracked;
+    bool dropped_large_source_by_ceiling;
 } StylesheetDocumentResources;
 
 typedef struct {
@@ -810,17 +818,32 @@ bool stylesheets_load_external_tracked_with_origin_context(
    pass that stopped. A pass that stops leaves its rule batch open; the
    deferred parse and later sliced suffix passes continue in it, and the
    caller ends it (stylesheet_end_rule_batch) once the sheet is complete. */
+#define STYLESHEET_SELECTOR_TOKEN_BLOOM_WORDS 64u
+#define STYLESHEET_PRIORITY_TOKEN_BLOOM_WORDS 128u
+
 typedef struct {
     size_t minimum_bytes;
     StyleCssSlicedParse *parse;
     BrowserSharedBody *body;
     unsigned char *copy;
+    uint32_t *priority_token_bloom;
+    uint32_t *selector_token_bloom;
+    StylesheetDocumentResources *document_resources;
     Budget *budget;
     Stylesheet *sheet;
-    /* The <link> whose sheet is being parsed. */
+    /* The <link> or <style> whose sheet is being parsed. */
     lxb_dom_node_t *element;
     size_t rules_before;
     size_t variables_before;
+    bool large_source;
+    bool large_dropped_before;
+    /* Cached DOM selector-token blooms reused across sliced suffix passes
+       while the parser-paused document is immutable. */
+    bool cached_bloom_valid;
+    bool cached_selector_census_complete;
+    const lxb_dom_node_t *cached_bloom_root;
+    uint32_t cached_priority_bloom[STYLESHEET_PRIORITY_TOKEN_BLOOM_WORDS];
+    uint32_t cached_selector_bloom[STYLESHEET_SELECTOR_TOKEN_BLOOM_WORDS];
 } StylesheetParseDeferral;
 bool stylesheets_load_external_sliced(
     const PocDocument *document, Stylesheet *sheet, Budget *budget,
@@ -879,6 +902,10 @@ bool stylesheets_settle_style_preloads_with_context(
     ExternalStylesheetStats *stats);
 void stylesheet_document_resources_destroy(
     StylesheetDocumentResources *resources);
+/* Compresses retained uncompressed CSS bodies (length >= 4 KiB) with LZ4 and
+   releases the ledger's reference to the raw body. Returns bytes freed. */
+size_t stylesheet_document_resources_compress_bodies(
+    StylesheetDocumentResources *resources);
 /* Copy a page's response ledger for a transactional presentation rebuild.
    Bodies are shared, URL/provenance storage is independently owned, and rule
    application is reset. Refusal leaves the source and empty destination intact. */
@@ -903,6 +930,8 @@ void stylesheet_document_resources_open_final_retry(
    sources are made eligible so that rebuild preserves cascade order. */
 bool stylesheet_document_resources_prepare_complete_census(
     StylesheetDocumentResources *resources);
+bool stylesheet_document_resources_prepare_complete_census_for_document(
+    StylesheetDocumentResources *resources, const PocDocument *document);
 bool stylesheet_document_resources_note_dynamic_tokens(
     StylesheetDocumentResources *resources, lxb_dom_node_t *root);
 /* Whether the sheet a link's href names has had its rules applied (the
@@ -1176,6 +1205,10 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
     long timeout_ms, FetchScheduler *scheduler, BrowserSession *session);
 ImagePriorityLoadStatus images_priority_load_pump(
     ImagePriorityLoadJob *job);
+/* Control whether completed raster responses in this batch decode eagerly
+   into RGBA pixels or remain encoded-only until scrolled near the viewport. */
+void images_priority_load_set_eager_decode(
+    ImagePriorityLoadJob *job, bool eager);
 /* Caller must first prove target node liveness. Checks src/srcset selection
    only after the document mutation generation changes. */
 bool images_priority_load_sources_current(ImagePriorityLoadJob *job);

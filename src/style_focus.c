@@ -22,6 +22,13 @@ static bool focus_shadow_rule_matches(const Stylesheet *sheet, lxb_dom_node_t *n
         if (rule->pseudo != PSEUDO_NONE || !rule_fast_matches(sheet, rule, &subject)) continue;
         const StyleDeclaration *declaration = stylesheet_rule_declaration(sheet, rule);
         if (declaration == NULL) continue;
+        if (style_declaration_is_lazy(declaration)) {
+            if (!stylesheet_materialize_declaration(
+                    (Stylesheet *) sheet, rule->declaration_index,
+                    rule->image_source_slot)) continue;
+            declaration = stylesheet_rule_declaration(sheet, rule);
+            if (declaration == NULL) continue;
+        }
         /* Admit only actual shadow instructions, not unrelated deferred
            outlines in a block which also contains a concrete shadow:none. */
         bool candidate = style_deferred_focus_shadow(sheet, declaration, outset);
@@ -474,11 +481,17 @@ static bool focus_within_may_affect_ancestor(
             }
             const StyleDeclaration *declaration = rule == NULL ? NULL
                 : stylesheet_rule_declaration(sheet, rule);
+            if (declaration != NULL && style_declaration_is_lazy(declaration)) {
+                (void) stylesheet_materialize_declaration(
+                    (Stylesheet *) sheet, rule->declaration_index,
+                    rule->image_source_slot);
+                declaration = stylesheet_rule_declaration(sheet, rule);
+            }
             if (declaration != NULL && rule->pseudo == PSEUDO_NONE
                 && declaration->mask == S_OPACITY
                 && declaration->mask_high == 0
                 && declaration->inherit_mask == 0
-                && declaration->deferred_length == 0
+                && !style_declaration_has_deferred(declaration)
                 && focus_descendant_opacity_unchanged(
                     sheet, node, at, text, length)) continue;
             return true;
@@ -866,12 +879,20 @@ bool style_node_focus_outset_shadow(const Stylesheet *sheet, lxb_dom_node_t *nod
         size_t index = sheet->focus_rule_indices[i];
         const StyleRule *rule = &sheet->rules[index];
         const StyleDeclaration *d = stylesheet_rule_declaration(sheet, &sheet->rules[index]);
-        if (rule->pseudo == PSEUDO_NONE && d != NULL && d->deferred_program_count != 0
-            && rule_fast_matches(sheet, rule, &subject)
-            && style_rule_selector_matches_subject(sheet, index, node, &subject)
-            && style_deferred_focus_shadow_exceeds(sheet, d, node, count + 1u)) {
-            layered = true;
-            break;
+        if (rule->pseudo == PSEUDO_NONE && d != NULL
+            && rule_fast_matches(sheet, rule, &subject)) {
+            if (style_declaration_is_lazy(d)) {
+                (void) stylesheet_materialize_declaration(
+                    (Stylesheet *) sheet, rule->declaration_index,
+                    rule->image_source_slot);
+                d = stylesheet_rule_declaration(sheet, &sheet->rules[index]);
+            }
+            if (d != NULL && d->deferred_program_count != 0
+                && style_rule_selector_matches_subject(sheet, index, node, &subject)
+                && style_deferred_focus_shadow_exceeds(sheet, d, node, count + 1u)) {
+                layered = true;
+                break;
+            }
         }
     }
     /* The retained fast path can add only one layer. Decline obviously

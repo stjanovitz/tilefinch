@@ -613,6 +613,7 @@ static bool image_cooperate(ImageLoadContext *context, const char *phase)
     if (context->externally_pumped) return true;
     bool continued = tilefinch_platform_cooperate(
         phase, context->images->stats.work_units);
+    context->slice_started_us = tilefinch_platform_monotonic_time_us();
     if (!continued) context->cooperate_cancelled = true;
     return continued;
 }
@@ -2146,8 +2147,11 @@ static bool load_inline_svg_source(
        An aborted streaming parser reclaims those pools by document owner. */
     BudgetAllocationOwner previous = document_allocation_owner_enter(
         context->document);
+    int resolved_width = 0, resolved_height = 0;
     bool serialized = sprite == NULL
-        ? inline_svg_serialize_expanded(context, node, style, &source)
+        ? inline_svg_serialize_expanded(
+              context, node, style, &source,
+              &resolved_width, &resolved_height)
         : external_svg_materialize_symbol(context, node, sprite, &source);
     document_allocation_owner_leave(context->document, previous);
     if (!serialized) {
@@ -2207,6 +2211,54 @@ static bool load_inline_svg_source(
         ? image_preview_svg_lender(images, hash, raster_limit) : NULL;
     BrowserSharedBody *lent_body = lender == NULL ? NULL
         : browser_shared_body_retain(lender->pixel_body);
+    bool defer_inline_svg = sprite == NULL && lent_body == NULL
+        && context->layout_boxes != NULL
+        && context->layout_boxes->decode_after_layout
+        && resolved_width > 0 && resolved_height > 0
+        && (size_t) resolved_width <= SIZE_MAX / (size_t) resolved_height
+        && (size_t) resolved_width * (size_t) resolved_height <= SIZE_MAX / 4u
+        && (size_t) resolved_width * (size_t) resolved_height * 4u
+               <= raster_limit
+        && source.length <= context->maximum_single_encoded_bytes
+        && images->stats.encoded_bytes <= context->maximum_total_encoded_bytes
+        && source.length
+               <= context->maximum_total_encoded_bytes
+                      - images->stats.encoded_bytes;
+    if (defer_inline_svg) {
+        size_t resolved_decoded =
+            (size_t) resolved_width * (size_t) resolved_height * 4u;
+        if (resolved_decoded <= IMAGE_COUNT_EXEMPT_DECODED_BYTES) {
+            images->stats.count_exempt++;
+        }
+        char *kept = budget_realloc(context->budget, source.data,
+                                    source.length + 1u);
+        ImageResource resource = {
+            .node = node,
+            .url_hash = hash,
+            .source_hash = source_hash,
+            .pixels = NULL,
+            .source_width = resolved_width,
+            .source_height = resolved_height,
+            .width = resolved_width,
+            .height = resolved_height,
+            .full_width = resolved_width,
+            .full_height = resolved_height,
+            .encoded = (unsigned char *) (kept != NULL ? kept : source.data),
+            .encoded_length = source.length,
+            .owns_encoded = true,
+            .owns_pixels = false,
+            .retarget_flags = IMAGE_RETARGET_VECTOR
+                | IMAGE_RETARGET_DROPPED
+                | IMAGE_RETARGET_AWAITING_LAYOUT
+        };
+        if (!image_add(images, resource)) {
+            budget_free(context->budget, resource.encoded);
+            return false;
+        }
+        images->stats.encoded_bytes += resource.encoded_length;
+        images->stats.loaded++;
+        return true;
+    }
     unsigned char *pixels = NULL;
     bool limited = false;
     uint64_t rasterize_started = 0;
@@ -2641,7 +2693,8 @@ static bool image_lazy_source_is_url(const char *source, size_t length)
 static const char *image_lazy_source(lxb_dom_node_t *node, size_t *length)
 {
     static const char *const names[] = {
-        "data-src", "data-original", "data-thumb", "data-lazy-src"
+        "data-src", "data-original", "data-thumb", "data-lazy-src",
+        "data-lazy_src"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         size_t candidate_length = 0;
@@ -2951,8 +3004,10 @@ static bool image_layout_decode_target(
         }
         int requested_width = target->display_width;
         int requested_height = target->display_height;
-        if (requested_width >= source_width
-            || requested_height >= source_height) return false;
+        if (requested_width > source_width
+            || requested_height > source_height
+            || (requested_width == source_width
+                && requested_height == source_height)) return false;
         int scaled_width = requested_width;
         int scaled_height = requested_height;
         /* Preserve the source aspect and cover the proven box. Products are
@@ -2977,7 +3032,8 @@ static bool image_layout_decode_target(
         if (scaled_height > height) height = scaled_height;
     }
     if (width <= 0 || height <= 0
-        || width >= source_width || height >= source_height) return false;
+        || width > source_width || height > source_height
+        || (width == source_width && height == source_height)) return false;
     *target_width = width;
     *target_height = height;
     return true;
@@ -3026,8 +3082,9 @@ static bool image_background_decode_target(
         if (tile_width > width) width = tile_width;
         if (tile_height > height) height = tile_height;
     }
-    if (width <= 0 || height <= 0 || width >= source_width
-        || height >= source_height) return false;
+    if (width <= 0 || height <= 0 || width > source_width
+        || height > source_height
+        || (width == source_width && height == source_height)) return false;
     *target_width = width;
     *target_height = height;
     return true;
@@ -3823,7 +3880,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
            lets large responsive hero JPEGs decode within the PSP budget: the
            full source exists only while producing a viewport-sized target. */
         int layout_width = 0, layout_height = 0;
-        bool layout_sized = context->eager_decode_rasters
+        bool layout_sized = (context->eager_decode_rasters || is_webp)
             && image_layout_decode_target(
                 pending, source_width, source_height,
                 &layout_width, &layout_height);
@@ -3840,14 +3897,13 @@ static bool finish_image_fetch(ImageLoadContext *context,
             layout_sized = true;
             background_sized = true;
         }
-        /* A WebP background whose box no layout knows yet, in a load the
-           page's next layout follows: keep it encoded and let that layout
-           decode it at the size it paints, before it is painted. */
-        await_layout = !layout_sized && is_webp
+        /* A WebP image or background whose box no layout knows yet, in a load
+           the page's next layout follows: keep it encoded and let that layout
+           decode only near/visible targets at painted size. */
+        await_layout = !detached && !layout_sized && is_webp
             && !context->eager_decode_rasters
             && context->layout_boxes != NULL
-            && context->layout_boxes->decode_after_layout
-            && image_pending_backgrounds_only(pending);
+            && context->layout_boxes->decode_after_layout;
         if (detached && (decoded > decoded_limit
             || image_stock_preload_needs_preview(context, decoded, decoded_limit))) {
             /* Complete a real decode; the source and intrinsic dimensions
@@ -3858,7 +3914,8 @@ static bool finish_image_fetch(ImageLoadContext *context,
             width = layout_width;
             height = layout_height;
             decoded = (size_t) width * (size_t) height * 4u;
-        } else if (!detached && context->eager_decode_rasters
+        } else if (!detached && !await_layout
+            && (context->eager_decode_rasters || is_webp)
             && context->viewport_width > 0
             && width > context->viewport_width) {
             height = tilefinch_mul_div_int(
@@ -5324,16 +5381,20 @@ static bool image_process_node(
        When no such rule that can supply one matches this element, both
        pseudo resolutions are skipped; the exact test on the few flagged
        candidates is far cheaper than two resolutions. */
+    uint8_t pseudo_mask = (uint8_t) ((1u << PSEUDO_BEFORE)
+                                     | (1u << PSEUDO_AFTER));
     if (!image_discovery_prefilter_disabled()) {
         context->images->stats.discovery_prefilter_checks++;
-        if (!style_node_pseudo_rules_may_affect_discovery(
-                context->stylesheet, node)) {
+        pseudo_mask = style_node_pseudo_image_mask(
+            context->stylesheet, node);
+        if (pseudo_mask == 0) {
             context->images->stats.discovery_prefilter_skips++;
             return true;
         }
     }
     for (PseudoElement pseudo = PSEUDO_BEFORE;
          pseudo <= PSEUDO_AFTER; pseudo++) {
+        if ((pseudo_mask & (1u << pseudo)) == 0) continue;
         style_started = image_profile_enabled()
             ? image_profile_now_us() : 0;
         void *previous_matches = layout_reuse_cache_attach_matches(
@@ -5862,6 +5923,8 @@ static bool images_load_external_impl(
         .slice_started_us = tilefinch_platform_monotonic_time_us(),
         .eager_decode_rasters = !full_traversal && !walk_subtrees
             && (priority_node_count != 0 || priority_target_count != 0)
+            && !(images->layout_boxes != NULL
+                 && images->layout_boxes->decode_after_layout)
     };
     uint64_t traversal_started = image_profile_enabled()
         ? image_profile_now_us() : 0;
@@ -5872,6 +5935,7 @@ static bool images_load_external_impl(
        Refusal preserves uncached matching; nested owners keep their cache,
        and cleanup covers cancellation and every early return. */
     bool cache_styles = (full_traversal || walk_subtrees
+        || priority_target_count > 1u
         || (refresh_complete_nodes && priority_node_count > 1u))
         && stylesheet->count >= 64u;
     ImageStyleCacheScope style_scope
@@ -7339,6 +7403,12 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
     return job;
 }
 
+void images_priority_load_set_eager_decode(ImagePriorityLoadJob *job,
+                                           bool eager)
+{
+    if (job != NULL) job->context.eager_decode_rasters = eager;
+}
+
 bool images_priority_load_sources_current(ImagePriorityLoadJob *job)
 {
     if (job == NULL || job->context.document == NULL) return false;
@@ -7365,6 +7435,8 @@ ImagePriorityLoadStatus images_priority_load_pump(
     if (job == NULL || job->failed) return IMAGE_PRIORITY_LOAD_FAILED;
     if (job->terminal) return IMAGE_PRIORITY_LOAD_COMPLETE;
     ImageLoadContext *context = &job->context;
+    context->slice_started_us = tilefinch_platform_monotonic_time_us();
+    context->slice_work_units = 0;
     job->progressed = false;
     if (!job->admitted) {
         /* A resumable boundary: queued input defers admission, not the

@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.65 — 2026-12-17
+
+- Up to 2x faster initial page load and smoother scrolling.
+- Improved website compatibility and reliability.
+
 ## 0.1.64 — 2026-12-16
 
 - Faster startup from the launcher to the Home screen.

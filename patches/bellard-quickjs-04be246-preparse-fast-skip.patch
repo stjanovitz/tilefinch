@@ -1,0 +1,209 @@
+diff --git a/quickjs.c b/quickjs.c
+index 1de7f1476..1f29b9b94 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -43939,11 +43939,13 @@ static int pv_lex(JSPreparse *v, const uint8_t *p, PVToken *t, int mode)
+                 if (p + 1 >= end)
+                     PV_BAIL(v);
+                 c = p[1];
+-                /* octal-like escapes: the parser decides by mode */
+-                if (c >= '1' && c <= '9')
+-                    PV_BAIL(v);
+-                if (c == '0' && p + 2 < end && p[2] >= '0' && p[2] <= '9')
+-                    PV_BAIL(v);
++                /* octal-like escapes are early errors in strict mode */
++                if (v->fn->strict) {
++                    if (c >= '1' && c <= '9')
++                        PV_BAIL(v);
++                    if (c == '0' && p + 2 < end && p[2] >= '0' && p[2] <= '9')
++                        PV_BAIL(v);
++                }
+                 if (c == '\r' && p + 2 < end && p[2] == '\n')
+                     p++;
+                 if (c >= 0x80) {
+@@ -45717,18 +45719,21 @@ static int pv_leave_scope(JSPreparse *v, PVScope *sc)
+ }
+ 
+ /* The directive prologue of a nested function (js_parse_directives()):
+-   "use strict" changes how the body parses; give up on it unless the
+-   function is strict already and has simple parameters. */
++   enable strict mode when a clean "use strict" directive appears in a
++   function with simple parameters; bail on non-simple parameters,
++   special/escaped earlier directives, or ambiguous ASI continuations. */
+ static int pv_directives(JSPreparse *v, BOOL simple_params)
+ {
+     PVToken t = v->t;
+-    BOOL has_semi;
++    BOOL has_semi, had_special = FALSE;
+     int ret = 0;
+ 
+     t.atom = JS_ATOM_NULL;
+     while (t.tok == TOK_STRING) {
+         BOOL use_strict = (t.end - t.ptr == 12 &&
+                            !memcmp(t.ptr + 1, "use strict", 10));
++        if (t.special)
++            had_special = TRUE;
+         if (pv_lex(v, t.end, &t, PVL_LOOK) < 0) {
+             ret = -1;
+             break;
+@@ -45748,18 +45753,56 @@ static int pv_directives(JSPreparse *v, BOOL simple_params)
+         case TOK_EOF:
+             has_semi = TRUE;
+             break;
+-        case '(': case '[': case '.': case ',': case '=': case '+':
+-        case '-': case '*': case '/': case '%': case '?': case ':':
+-            break;
+-        default:
++        case TOK_NUMBER:
++        case TOK_STRING:
++        case TOK_IDENT:
++        case TOK_DEC:
++        case TOK_INC:
++        case TOK_NULL:
++        case TOK_FALSE:
++        case TOK_TRUE:
++        case TOK_IF:
++        case TOK_RETURN:
++        case TOK_VAR:
++        case TOK_THIS:
++        case TOK_DELETE:
++        case TOK_TYPEOF:
++        case TOK_NEW:
++        case TOK_DO:
++        case TOK_WHILE:
++        case TOK_FOR:
++        case TOK_SWITCH:
++        case TOK_THROW:
++        case TOK_TRY:
++        case TOK_FUNCTION:
++        case TOK_DEBUGGER:
++        case TOK_WITH:
++        case TOK_CLASS:
++        case TOK_CONST:
++        case TOK_ENUM:
++        case TOK_EXPORT:
++        case TOK_IMPORT:
++        case TOK_SUPER:
++        case TOK_INTERFACE:
++        case TOK_LET:
++        case TOK_PACKAGE:
++        case TOK_PRIVATE:
++        case TOK_PROTECTED:
++        case TOK_PUBLIC:
++        case TOK_STATIC:
+             if (t.nl)
+                 has_semi = TRUE;
+             break;
++        default:
++            break;
+         }
+         if (use_strict && (has_semi || t.nl)) {
+-            if (!v->fn->strict || !simple_params) {
++            if (!has_semi || !simple_params ||
++                (!v->fn->strict && had_special)) {
+                 v->bail_line = __LINE__;
+                 ret = pv_fail(v, PP_BAIL);
++            } else {
++                v->fn->strict = TRUE;
+             }
+             goto done;
+         }
+@@ -46639,6 +46682,88 @@ static int pv_function_body(JSPreparse *v, JSFunctionDef *fd,
+     return 0;
+ }
+ 
++/* Return TRUE only when the body starting at 'p' (inside its opening '{')
++   provably closes before reaching 'func_start + threshold', so the full
++   preparser would unconditionally reject it as too short. Any ambiguous
++   token (regexp '/', template '`', HTML comment, non-ASCII line comment,
++   unterminated/newline string) returns FALSE so the full preparser runs. */
++static BOOL js_preparse_body_definitely_short(const uint8_t *p,
++                                              const uint8_t *func_start,
++                                              uint32_t threshold,
++                                              BOOL allow_html_comments)
++{
++    const uint8_t *limit;
++    uint32_t depth = 1;
++
++    if (p < func_start || (size_t)(p - func_start) + 1 >= threshold)
++        return FALSE;
++    limit = func_start + (threshold - 1);
++    while (p < limit) {
++        uint8_t c = *p;
++        if (c == '}') {
++            if (--depth == 0)
++                return TRUE;
++            p++;
++        } else if (c == '{') {
++            depth++;
++            p++;
++        } else if (c == '\'' || c == '"') {
++            p++;
++            for (;;) {
++                if (p >= limit)
++                    return FALSE;
++                if (*p == c) {
++                    p++;
++                    break;
++                }
++                if (*p == '\\') {
++                    if (p + 1 >= limit)
++                        return FALSE;
++                    p += 2;
++                } else if (*p == '\n' || *p == '\r') {
++                    return FALSE;
++                } else {
++                    p++;
++                }
++            }
++        } else if (c == '/') {
++            if (p + 1 < limit && p[1] == '/') {
++                p += 2;
++                while (p < limit && *p != '\n' && *p != '\r') {
++                    if (*p >= 0x80)
++                        return FALSE;
++                    p++;
++                }
++            } else if (p + 1 < limit && p[1] == '*') {
++                p += 2;
++                for (;;) {
++                    if (p + 1 >= limit)
++                        return FALSE;
++                    if (p[0] == '*' && p[1] == '/') {
++                        p += 2;
++                        break;
++                    }
++                    p++;
++                }
++            } else {
++                /* could be a regexp literal containing '}' */
++                return FALSE;
++            }
++        } else if (c == '`') {
++            return FALSE;
++        } else if (allow_html_comments &&
++                   ((c == '<' && p + 3 < limit &&
++                     p[1] == '!' && p[2] == '-' && p[3] == '-') ||
++                    (c == '-' && p + 2 < limit &&
++                     p[1] == '-' && p[2] == '>'))) {
++            return FALSE;
++        } else {
++            p++;
++        }
++    }
++    return FALSE;
++}
++
+ /* Try to skip the body of the lazy function candidate 'fd' (the current
+    token is its first token). Returns 1 if skipped (the current token is
+    then its closing '}'), 0 to parse it, -1 on error. */
+@@ -46663,6 +46788,9 @@ static no_inline int js_preparse_function_body(JSParseState *s,
+     threshold = fd->parent->lazy_threshold;
+     if (threshold == 0 || (size_t)(s->buf_end - func_start) < threshold)
+         return 0;
++    if (js_preparse_body_definitely_short(s->token.ptr, func_start,
++                                          threshold, s->allow_html_comments))
++        return 0;
+     /* Under JS_STRIP_SOURCE, whether an enclosing function is kept lazy
+        depends on the size of its bytecode, which includes the bytecode of
+        the functions nested in it: while inside a function that may be kept

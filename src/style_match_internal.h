@@ -25,6 +25,13 @@ bool stylesheet_extend_selector_program(
 #define STYLE_RULE_INDEX_EMPTY UINT32_MAX
 #define STYLE_RULE_INDEX_MAX_SOURCES 34
 
+/* Packed into the unused upper bits of StyleRuleIndexBucket.representative
+   (rule indices are bounded well below 1<<24; EMPTY is UINT32_MAX). */
+#define STYLE_BUCKET_REP_INDEX_MASK UINT32_C(0x00FFFFFF)
+#define STYLE_BUCKET_REP_TYPE_SHIFT 24u
+#define STYLE_BUCKET_REP_FAST       UINT32_C(0x04000000)
+#define STYLE_BUCKET_REP_OPTION     UINT32_C(0x08000000)
+
 struct StyleRuleIndexBucket {
     uint32_t hash;
     uint32_t representative;
@@ -53,15 +60,23 @@ struct StyleRuleIndexBucket {
     (UINT32_C(1) << STYLE_RULE_TREE_GROUP_INDEX_BITS)
 
 #define STYLE_TOKEN_BLOOM_WORDS 2u
+#define STYLE_ANCESTOR_FILTER_MAX_BITS 6u
 #define STYLE_RELATIONAL_TOKEN_LIMIT 8u
 /* Optional cold metadata. Exhaustion makes further rules opaque, never
    drops a dependency or changes selector matching. */
 #define STYLE_RELATIONAL_POOL_TOKEN_LIMIT (1024u * 1024u)
 
+typedef struct StyleAncestorFilter {
+    /* Bits 0..2: count (0..6) of 9-bit indices (0..511) packed at 3 + 9*k.
+       Stays 8 bytes — zero per-rule growth while indexing a 512-bit Bloom. */
+    uint64_t packed;
+} StyleAncestorFilter;
+
 struct StyleRuleFilter {
     struct StyleTokenBloom {
         uint32_t words[STYLE_TOKEN_BLOOM_WORDS];
-    } compound, ancestors;
+    } compound;
+    StyleAncestorFilter ancestors;
     /* Hashes of every class/id token outside the rightmost compound
        (including inside :not()/:is()), so a class or id change whose tokens
        miss this list cannot change which elements this rule matches other
@@ -78,6 +93,13 @@ struct StyleRuleFilter {
        candidate rules has this set. */
     uint8_t discovery : 1;
     uint8_t subject_attributes : 1;
+    uint8_t requires_focus : 1;
+    uint8_t requires_root : 1;
+    uint8_t requires_host : 1;
+    /* For ::before/::after rules: whether the rule can generate content, or
+       can supply a background/mask image URL (including inherit/var()). */
+    uint8_t pseudo_generate : 1;
+    uint8_t pseudo_image : 1;
     uint8_t attribute_alternatives;
     /* STYLE_RULE_SVG_RASTER_* bits: the rule can change what an inline SVG
        raster resolves. INHERITED (colour, font size, var()) reaches the SVG
@@ -90,6 +112,8 @@ struct StyleRuleFilter {
        range. */
     uint8_t ancestor_token : 6;
 };
+_Static_assert(sizeof(struct StyleRuleFilter) == 24u,
+               "StyleRuleFilter must remain 24 bytes");
 
 /* Exact ancestor requirements of universal-range rules. The 64-bit token
    Bloom saturates on utility-CSS documents (a dozen classes per element,
@@ -262,6 +286,8 @@ typedef enum {
 } StylePseudoKind;
 
 StylePseudoKind style_pseudo_kind(const char *text, size_t length);
+bool style_selector_has_direct_never_match_pseudo(const char *selector,
+                                                  size_t length);
 
 #define STYLE_SELECTOR_PROGRAM_DEPTH_LIMIT 32u
 #define STYLE_SELECTOR_IDENTIFIER_CAPACITY 192u
@@ -351,6 +377,120 @@ static inline StyleTokenBloom style_attribute_exact_bloom(
     uint32_t name_hash = style_token_hash(STYLE_SELECTOR_ATTRIBUTE_NAME, name, length);
     return style_token_bloom_from_hash(style_fnv1a(
         name_hash ^ UINT32_C(0x8d41645f), value, value_length, false));
+}
+
+static inline void style_wide_bloom_hash_bits(uint32_t hash,
+                                              unsigned *b0, unsigned *b1)
+{
+    uint32_t m0 = hash;
+    m0 ^= m0 >> 16;
+    m0 *= UINT32_C(0x7feb352d);
+    m0 ^= m0 >> 15;
+    uint32_t m1 = hash + UINT32_C(0x9e3779b9);
+    m1 ^= m1 >> 16;
+    m1 *= UINT32_C(0x7feb352d);
+    m1 ^= m1 >> 15;
+    *b0 = m0 & (STYLE_ANCESTOR_BLOOM_BITS - 1u);
+    *b1 = m1 & (STYLE_ANCESTOR_BLOOM_BITS - 1u);
+}
+
+static inline StyleWideBloom style_wide_bloom_empty(void)
+{
+    return (StyleWideBloom) {{0}};
+}
+
+static inline void style_wide_bloom_add_hash(StyleWideBloom *bloom,
+                                             uint32_t hash)
+{
+    unsigned b0, b1;
+    style_wide_bloom_hash_bits(hash, &b0, &b1);
+    bloom->words[b0 >> 6] |= UINT64_C(1) << (b0 & 63u);
+    bloom->words[b1 >> 6] |= UINT64_C(1) << (b1 & 63u);
+}
+
+static inline void style_wide_bloom_add_token(StyleWideBloom *bloom,
+                                              StyleSelectorOpcode opcode,
+                                              const char *text, size_t length)
+{
+    style_wide_bloom_add_hash(bloom, style_token_hash(opcode, text, length));
+}
+
+static inline void style_wide_bloom_merge(StyleWideBloom *dst,
+                                          const StyleWideBloom *src)
+{
+    for (size_t i = 0; i < STYLE_ANCESTOR_BLOOM_WORDS; i++) {
+        dst->words[i] |= src->words[i];
+    }
+}
+
+static inline StyleAncestorFilter style_ancestor_filter_empty(void)
+{
+    return (StyleAncestorFilter) {0};
+}
+
+static inline bool style_ancestor_filter_is_empty(StyleAncestorFilter f)
+{
+    return (f.packed & 7u) == 0;
+}
+
+static inline void style_ancestor_filter_add_bit(StyleAncestorFilter *f,
+                                                 unsigned bit)
+{
+    uint64_t p = f->packed;
+    unsigned count = (unsigned) (p & 7u);
+    if (count >= STYLE_ANCESTOR_FILTER_MAX_BITS) return;
+    bit &= (STYLE_ANCESTOR_BLOOM_BITS - 1u);
+    for (unsigned i = 0; i < count; i++) {
+        if (((p >> (3u + 9u * i)) & 511u) == bit) return;
+    }
+    p |= ((uint64_t) bit) << (3u + 9u * count);
+    f->packed = (p & ~UINT64_C(7)) | (uint64_t) (count + 1u);
+}
+
+static inline void style_ancestor_filter_add_hash(StyleAncestorFilter *f,
+                                                  uint32_t hash)
+{
+    unsigned b0, b1;
+    style_wide_bloom_hash_bits(hash, &b0, &b1);
+    style_ancestor_filter_add_bit(f, b0);
+    style_ancestor_filter_add_bit(f, b1);
+}
+
+static inline void style_ancestor_filter_add_token(StyleAncestorFilter *f,
+                                                   StyleSelectorOpcode opcode,
+                                                   const char *text,
+                                                   size_t length)
+{
+    style_ancestor_filter_add_hash(f, style_token_hash(opcode, text, length));
+}
+
+static inline void style_ancestor_filter_merge(StyleAncestorFilter *dst,
+                                               StyleAncestorFilter src)
+{
+    uint64_t p = src.packed;
+    unsigned count = (unsigned) (p & 7u);
+    p >>= 3;
+    for (unsigned i = 0; i < count; i++, p >>= 9) {
+        style_ancestor_filter_add_bit(dst, (unsigned) (p & 511u));
+    }
+}
+
+static inline bool style_ancestor_filter_missing(StyleAncestorFilter req,
+                                                 const StyleWideBloom *avail)
+{
+    uint64_t p = req.packed;
+    if (p == 0) return false;
+    unsigned count = (unsigned) (p & 7u);
+    p >>= 3;
+    unsigned bit = (unsigned) (p & 511u);
+    if (((avail->words[bit >> 6] >> (bit & 63u)) & 1u) == 0) return true;
+    for (unsigned i = 1u; i < count; i++) {
+        p >>= 9;
+        bit = (unsigned) (p & 511u);
+        if (((avail->words[bit >> 6] >> (bit & 63u)) & 1u) == 0)
+            return true;
+    }
+    return false;
 }
 
 /* End of the selector-list option starting at `start`: the next

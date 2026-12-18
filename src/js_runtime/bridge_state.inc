@@ -35,6 +35,38 @@ void js_rt_bridge_settle_pending_sheets(DomBridge *bridge)
     else bridge->computed_style_cache.dirty_all = true;
 }
 
+bool js_rt_bridge_ensure_stylesheet(DomBridge *bridge)
+{
+    if (bridge == NULL) return false;
+    js_rt_bridge_note_parser_writes(bridge);
+    if (bridge->stylesheet != NULL) {
+        js_rt_bridge_settle_pending_sheets(bridge);
+        return bridge->stylesheet != NULL;
+    }
+    if (bridge->sheet_settle == NULL) return false;
+    if (bridge->sheet_settle_refused
+        && bridge->sheet_settle_refused_version == bridge->dom_version)
+        return false;
+    bridge->computed_style_cache.scope_reports = 0;
+    bridge->computed_style_cache.scope_whole = false;
+    unsigned split = script_split_enter(SCRIPT_SPLIT_LAYOUT);
+    bool settled = bridge->sheet_settle(bridge->sheet_settle_opaque);
+    script_split_leave(split);
+    bridge->sheet_settle_refused = !settled;
+    bridge->sheet_settle_refused_version = bridge->dom_version;
+    if (!settled || bridge->stylesheet == NULL) return false;
+    ScriptMutationJournal *journal = bridge->mutations;
+    if (journal != NULL && !journal->overflowed
+        && !journal->retirement_unobserved) {
+        journal->stylesheet_rebuild_required = false;
+        for (size_t i = 0; i < journal->count; i++)
+            journal->records[i].sheet_settled = true;
+    }
+    document_style_changed();
+    bridge->computed_style_cache.dirty_all = true;
+    return true;
+}
+
 bool js_rt_bridge_flush_synchronous_layout(DomBridge *bridge,
                                            lxb_dom_node_t *node)
 {
@@ -122,6 +154,21 @@ bool js_rt_notify_style_flushed(JSContext *context)
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     if (runtime == NULL
         || !JS_IsFunction(context, runtime->motion_style_flushed)) return true;
+    uint64_t dom_gen = bridge->document == NULL
+        ? 0 : bridge->document->content_generation;
+    uint64_t style_gen = document_style_generation();
+    uint64_t sheet_gen = bridge->stylesheet == NULL
+        ? 0 : bridge->stylesheet->build_generation;
+    if (runtime->motion_style_flushed_notified
+        && runtime->motion_last_dom_gen == dom_gen
+        && runtime->motion_last_style_gen == style_gen
+        && runtime->motion_last_sheet_gen == sheet_gen) {
+        return true;
+    }
+    runtime->motion_style_flushed_notified = true;
+    runtime->motion_last_dom_gen = dom_gen;
+    runtime->motion_last_style_gen = style_gen;
+    runtime->motion_last_sheet_gen = sheet_gen;
     /* Captured during trusted lazy initialization, not looked up through
        mutable page globals. The watcher samples cascade only, never layout. */
     JSValue result = JS_Call(context, runtime->motion_style_flushed,

@@ -489,7 +489,10 @@ typedef struct {
        Its one active, at-most-two-target job is externally pumped. */
     bool image_continuation_pending;
     bool visual_image_publication_pending;
+    bool web_font_publication_pending;
+    bool relayout_dom_unchanged;
     uint8_t visual_image_publication_age;
+    uint64_t web_font_publication_started_us;
     /* Display retargeting (images_retarget_display_step) runs from owner
        idle ticks once image loading is done, until a step finds nothing to
        change for the committed layout identified here. */
@@ -2055,6 +2058,8 @@ bool navigation_test_complete_frame(NavigationSession *session,
    has finished. One step changes at most one surface and returns whether it
    did; a change publishes an empty-damage layout generation. */
 bool navigation_image_retarget_pending(const NavigationSession *session);
+bool navigation_image_retarget_resources_settling(
+    const NavigationSession *session);
 bool navigation_run_image_retarget_work(NavigationSession *session);
 /* After input moved the reader and before its frame: rasterize the large
    SVG rasters released for distance that the frame's tiles can paint (idle

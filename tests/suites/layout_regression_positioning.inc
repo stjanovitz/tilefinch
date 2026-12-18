@@ -3150,3 +3150,48 @@
     stylesheet_destroy(&scroll_interaction_sheet);
     document_destroy(&scroll_interaction_document);
     CHECK(budget.current == 0);
+
+    const char *hidden_scroll_page =
+        "<style>"
+        "#clipper{display:block;width:120px;height:80px;overflow:hidden;"
+        "overscroll-behavior:contain}"
+        "#clipper>div{display:block;width:240px;height:200px}"
+        "</style><body><div id=clipper><div id=inner>INNER</div></div></body>";
+    PocDocument hidden_scroll_document;
+    Stylesheet hidden_scroll_sheet;
+    LayoutDocument hidden_scroll_layout;
+    CHECK(document_parse(
+              &hidden_scroll_document, &budget,
+              hidden_scroll_page, strlen(hidden_scroll_page), 44)
+          && stylesheet_build(
+              &hidden_scroll_sheet, &budget,
+              &hidden_scroll_document, 160)
+          && layout_build(
+              &hidden_scroll_layout, &budget,
+              &hidden_scroll_document,
+              &hidden_scroll_sheet, NULL, NULL, 160));
+    lxb_dom_node_t *hidden_root =
+        lxb_dom_interface_node(hidden_scroll_document.html);
+    lxb_dom_node_t *hidden_clipper = find_id(hidden_root, "clipper");
+    lxb_dom_node_t *hidden_inner = find_id(hidden_root, "inner");
+    const LayoutNodeBox *hidden_clipper_box = layout_box_for_node(
+        &hidden_scroll_layout, hidden_clipper);
+    remaining_x = 0;
+    remaining_y = 0;
+    CHECK(hidden_clipper_box != NULL
+          && hidden_clipper_box->scroll_hidden_y
+          && !layout_scroll_node_chain(
+                 &hidden_scroll_layout, hidden_inner,
+                 60, 120, &remaining_x, &remaining_y)
+          && remaining_x == 60
+          && remaining_y == 120
+          && hidden_clipper_box->scroll_x == 0
+          && hidden_clipper_box->scroll_y == 0);
+    /* Programmatic scrolling of overflow:hidden remains permitted on both axes. */
+    CHECK(layout_scroll_node(&hidden_scroll_layout, hidden_clipper, 30, 40)
+          && hidden_clipper_box->scroll_x == 30
+          && hidden_clipper_box->scroll_y == 40);
+    layout_destroy(&hidden_scroll_layout);
+    stylesheet_destroy(&hidden_scroll_sheet);
+    document_destroy(&hidden_scroll_document);
+    CHECK(budget.current == 0);

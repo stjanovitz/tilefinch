@@ -24,13 +24,14 @@
   const lateEnsure = { __proto__: null,
       EventSource: globalThis.__tilefinchEnsureEventSourceBootstrap,
       FileReader: globalThis.__tilefinchEnsureFileReaderBootstrap,
+      WebSocket: globalThis.__tilefinchEnsureWebSocketBootstrap,
       GPU: globalThis.__tilefinchEnsureGPUBootstrap,
       WGSLLanguageFeatures: globalThis.__tilefinchEnsureGPUBootstrap },
     late = { __proto__: null };
   for (const name of ["Shadow", "Documents", "Forms", "Traversal", "Rule",
     "FrameClone", "Geometry", "Validation", "DetachedDocuments",
     "DOMAttributes", "SubtleCrypto", "Multiplayer", "GPU", "EventSource",
-    "FileReader", "Navigation"])
+    "FileReader", "Navigation", "WebSocket", "Range"])
     deleteProperty(globalThis, "__tilefinchEnsure" + name + "Bootstrap");
   /* Every bootstrap module captured the trusted-event share (dom.js); the
      lazy modules get its event creator, brand check and interfaces from
@@ -148,7 +149,7 @@
     "MessageChannel", "MessagePort", "NavigatorUAData",
     "NetworkInformation", "PerformanceMark", "PerformanceMeasure",
     "PerformanceObserverEntryList", "PerformanceResourceTiming",
-    "PermissionStatus", "Permissions", "SubtleCrypto", "WebSocket",
+    "PermissionStatus", "Permissions", "SubtleCrypto",
     "XMLHttpRequest",
     "XMLHttpRequestEventTarget", "XMLHttpRequestUpload", "console",
     "Error", "TypeError", "RangeError", "SyntaxError", "Promise", "Map",
@@ -238,6 +239,7 @@
       __tilefinchLocaleFormat: globalThis.__tilefinchSetLocaleFormat,
       __tilefinchEventSourceInterface: (value) => { late.EventSource = value; },
       __tilefinchFileReaderInterface: (value) => { late.FileReader = value; },
+      __tilefinchWebSocketInterface: (value) => { late.WebSocket = value; },
       __tilefinchGPUHooks: ((setGPUHooks) => (hooks) => {
         setGPUHooks(hooks);
         late.GPU = hooks.GPU;
@@ -273,6 +275,8 @@
         [27, "DeliverMultiplayer"],
         [28, "GPUHooks"],
         [29, "NavigationFactory"],
+        [30, "DeliverWebSocket", "CloseWebSocketForWorker",
+          "WebSocketInterface"],
       ];
     for (let group = 0; group < features.length; group++)
       for (let at = 1; at < features[group].length; at++) {

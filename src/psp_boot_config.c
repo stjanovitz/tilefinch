@@ -831,7 +831,9 @@ bool psp_boot_config_validate(
         config->file_kb >= 64 && config->file_kb <= 4096
             && config->file_kb <= config->total_mb * 1024,
         "file_kb");
-    REQUIRE_CONFIG(config->count >= 1 && config->count <= 256, "count");
+    REQUIRE_CONFIG(config->count >= 1
+                   && config->count <= (long) BROWSER_PSP_APP_SCRIPT_COUNT,
+                   "count");
     REQUIRE_CONFIG(
         config->window_kb >= 0 && config->window_kb <= 16384, "window_kb");
     REQUIRE_CONFIG(

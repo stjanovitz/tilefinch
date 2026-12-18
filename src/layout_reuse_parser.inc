@@ -420,11 +420,15 @@ static void layout_reuse_parser_advance(LayoutReuseCache *cache,
     }
     if (grown != NULL && kept) {
         layout_reuse_clear_counters(cache);
-        for (size_t i = 0; i < LAYOUT_REUSE_INTRINSIC_CAPACITY; i++) {
+        for (size_t i = 0;
+             cache->intrinsic != NULL && cache->intrinsic_count != 0
+             && i <= cache->intrinsic_mask; i++) {
             LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
             if (entry->node != NULL
-                && layout_node_is_within(grown, entry->node))
+                && layout_node_is_within(grown, entry->node)) {
                 memset(entry, 0, sizeof(*entry));
+                cache->intrinsic_count--;
+            }
         }
         for (size_t i = 0; cache->table_rows != NULL
                            && i < LAYOUT_REUSE_TABLE_ROW_CAPACITY; i++) {

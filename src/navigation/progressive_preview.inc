@@ -233,14 +233,24 @@ static bool navigation_preview_first_screen_filled(
     const LayoutDocument *preview, int viewport_height)
 {
     size_t visible = 0;
+    size_t text_bytes = 0;
+    int max_bottom = 0;
     for (size_t i = 0; preview != NULL && i < preview->count; i++) {
         const DrawCommand *command = &preview->commands[i];
         if ((command->type == DRAW_TEXT || command->type == DRAW_IMAGE)
             && command->y < viewport_height
-            && (int64_t) command->y + command->height > 0
-            && ++visible >= NAVIGATION_PREVIEW_FILLED_COMMANDS) return true;
+            && (int64_t) command->y + command->height > 0) {
+            visible++;
+            if (command->type == DRAW_TEXT)
+                text_bytes += command->text_length;
+            int64_t bottom = (int64_t) command->y + command->height;
+            if (bottom > viewport_height) bottom = viewport_height;
+            if ((int) bottom > max_bottom) max_bottom = (int) bottom;
+            if (visible >= NAVIGATION_PREVIEW_FILLED_COMMANDS) return true;
+        }
     }
-    return false;
+    return (max_bottom >= (viewport_height * 3) / 4 && visible >= 4u)
+        || (max_bottom >= viewport_height / 2 && text_bytes >= 64u);
 }
 
 static bool navigation_stream_preview_stylesheet_ready(
@@ -321,17 +331,24 @@ static bool navigation_stream_preview_may_have_visible_pixels(
     if (visited_output != NULL) *visited_output = 0;
     if (stream == NULL || body == NULL) return true;
     const Stylesheet *sheet = &stream->blocking_stylesheet;
-    if (sheet->generated_text_count != 0 || sheet->image_url_count != 0) {
-        return true;
-    }
-    /* Unused scalar declarations no longer allocate literal strings. They
-       still constitute authored visible content, including type-only pseudos
-       on otherwise empty nodes. */
-    for (size_t i = 0; i < sheet->declaration_count; i++) {
-        if ((sheet->declarations[i].values_flags
-             & STYLE_DECLARATION_VALUES_GENERATED_CONTENT) != 0) return true;
-        if ((i & 255u) == 255u && !tilefinch_platform_cooperate(
-                "streaming-preview-generated-content", i)) return true;
+    bool sheet_has_generated_or_bg =
+        sheet->generated_text_count != 0 || sheet->image_url_count != 0;
+    if (!sheet_has_generated_or_bg) {
+        /* Unused scalar/lazy declarations may still supply generated content
+           on non-inert elements. Only fail open once a real element exists. */
+        for (size_t i = 0; i < sheet->declaration_count; i++) {
+            if ((sheet->declarations[i].values_flags
+                 & (STYLE_DECLARATION_VALUES_GENERATED_CONTENT
+                    | STYLE_DECLARATION_VALUES_MAY_CONTENT)) != 0) {
+                sheet_has_generated_or_bg = true;
+                break;
+            }
+            if ((i & 255u) == 255u && !tilefinch_platform_cooperate(
+                    "streaming-preview-generated-content", i)) {
+                sheet_has_generated_or_bg = true;
+                break;
+            }
+        }
     }
     lxb_dom_node_t *node = body->first_child;
     size_t visited = 0;
@@ -360,6 +377,10 @@ static bool navigation_stream_preview_may_have_visible_pixels(
             if (hidden || inert) {
                 skip_children = true;
             } else {
+                if (sheet_has_generated_or_bg) {
+                    if (visited_output != NULL) *visited_output = visited;
+                    return true;
+                }
                 bool intrinsic = node_name_is(node, "img")
                     || node_name_is(node, "svg")
                     || node_name_is(node, "video")

@@ -89,6 +89,7 @@ bool content_blocker_would_block(
 #define CONTENT_BLOCKER_SHIM_GOOGLE_TAG 1u
 #define CONTENT_BLOCKER_SHIM_ADOBE_TARGET 2u
 #define CONTENT_BLOCKER_SHIM_VWO 4u
+#define CONTENT_BLOCKER_SHIM_GOOGLE_ANALYTICS 8u
 unsigned content_blocker_refused_script_shims(
     const ContentBlocker *blocker, const char *script_url,
     const char *document_url);

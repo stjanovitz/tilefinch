@@ -11,6 +11,9 @@
 #include "tilefinch/work_ledger.h"
 
 #include <curl/curl.h>
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+#include <brotli/decode.h>
+#endif
 
 #include "fetch_redirect_abort.h"
 #include "diagnostic_trace.h"
@@ -427,6 +430,16 @@ typedef struct {
     bool replay_body_sliced;
     /* Deferred replay body rewrite, owned by the scheduler item. */
     TraceReplayRekey *replay_rekey;
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    /* Bounded Brotli content-decoding fallback when libcurl lacks native br
+       support and an origin responds with Content-Encoding: br anyway. */
+    bool response_encoding_brotli;
+    bool response_encoding_other;
+    bool decode_brotli;
+    bool brotli_retry_attempted;
+    bool brotli_decode_failed;
+    BrotliDecoderState *brotli_decoder;
+#endif
 } WriteContext;
 
 static size_t receive_data(char *data, size_t size, size_t count,

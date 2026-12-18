@@ -1860,6 +1860,7 @@ static bool disk_visit(const char *cache, const char *policy,
         NULL, NULL, true);
     for (size_t step = 0; loaded && step < 32; step++)
         (void) navigation_advance_runtime(&navigation, 1, 8);
+    while (loaded && navigation_store_pending_script_bytecode(&navigation)) {}
     ScriptResult result = {0};
     bool probed = loaded && navigation.page.runtime != NULL
         && script_runtime_evaluate_diagnostic(

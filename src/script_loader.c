@@ -54,7 +54,7 @@ static void script_metrics_record_source_work(
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_JAVASCRIPT, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_JAVASCRIPT, (p), (s))
 
-#define EXTERNAL_SCRIPT_HARD_LIMIT 256
+#define EXTERNAL_SCRIPT_HARD_LIMIT 512
 #define SCRIPT_DISCOVERY_VISIT_LIMIT 65536u
 /* Early parser-blocking JavaScript is optional; visible CSS and the first
    authoritative layout are not. Every admission below keeps the

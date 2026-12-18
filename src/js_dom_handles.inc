@@ -863,6 +863,14 @@ void js_rt_bridge_wrapper_refs_free(DomBridge *bridge)
     for (int i = 0; i < bridge->wrapper_plain_key_count; i++)
         JS_FreeAtomRT(bridge->host->runtime, bridge->wrapper_plain_keys[i]);
     bridge->wrapper_plain_key_count = 0;
+    if (bridge->atom_handle != JS_ATOM_NULL) {
+        JS_FreeAtomRT(bridge->host->runtime, bridge->atom_handle);
+        bridge->atom_handle = JS_ATOM_NULL;
+    }
+    if (bridge->atom_detached_parent != JS_ATOM_NULL) {
+        JS_FreeAtomRT(bridge->host->runtime, bridge->atom_detached_parent);
+        bridge->atom_detached_parent = JS_ATOM_NULL;
+    }
     if (bridge->wrapper_refs == NULL) return;
     for (size_t slot = 0; slot < bridge->node_capacity; slot++)
         bridge_wrapper_ref_clear(bridge, slot);

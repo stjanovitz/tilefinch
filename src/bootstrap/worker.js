@@ -91,8 +91,10 @@ globalThis.__tilefinchInstallWorker = (
       return typeof abort === "function" ? abort(database) : false;
     },
     blobTextForWorker = globalThis.__tilefinchBlobText,
-    closeWebSocketForWorker =
-      globalThis.__tilefinchCloseWebSocketForWorker,
+    closeWebSocketForWorker = (socket) => {
+      const close = globalThis.__tilefinchCloseWebSocketForWorker;
+      return typeof close === "function" ? close(socket) : false;
+    },
     ownerNavigator = globalThis.navigator,
     workerOrigin = trustedString(creatorOrigin),
     workerSecureContext = creatorSecureContext === true,
@@ -2787,7 +2789,9 @@ globalThis.__tilefinchInstallWorker = (
               return;
             }
             let scriptLoaded = false;
-            const evaluatedScript = fetchWorkerScript(workerURL, {
+            const workerFetchURL = workerURL.includes("#")
+              ? workerURL.slice(0, workerURL.indexOf("#")) : workerURL;
+            const evaluatedScript = fetchWorkerScript(workerFetchURL, {
               mode: workerType === "module" ? "cors" : "same-origin",
               credentials: workerType === "module"
                 ? workerCredentials : "same-origin",

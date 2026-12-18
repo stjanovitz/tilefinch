@@ -16,7 +16,7 @@
 #define TILEFINCH_GLYPH_CACHE_ENTRIES 512
 #define TILEFINCH_GLYPH_CACHE_WAYS 4
 #define TILEFINCH_GLYPH_CACHE_BYTES (192u * 1024u)
-#define TILEFINCH_IMAGE_CACHE_ENTRIES 4
+#define TILEFINCH_IMAGE_CACHE_ENTRIES 12
 #define TILEFINCH_DECODED_IMAGE_CACHE_BYTES (512u * 1024u)
 #define TILEFINCH_SCALED_IMAGE_CACHE_BYTES (512u * 1024u)
 /* The overflow geometry accelerator may use the base bytes plus the
@@ -100,6 +100,7 @@ typedef struct {
     bool valid;
     bool failed;
     bool grayscale;
+    bool rgb565;
     bool upgrade_tried;
 } ScaledImageCacheEntry;
 
@@ -375,6 +376,24 @@ typedef struct {
     size_t fixed_cache_blits;
     size_t fixed_cache_pixels;
     size_t fixed_cache_bytes;
+    uint16_t *sticky_pixels;
+    uint8_t *sticky_alpha;
+    uint16_t *sticky_row_first;
+    uint16_t *sticky_row_last;
+    int sticky_left;
+    int sticky_top;
+    int sticky_width;
+    int sticky_height;
+    int sticky_viewport_width;
+    int sticky_viewport_height;
+    uint64_t sticky_font_generation;
+    uint64_t sticky_overflow_signature;
+    uint64_t sticky_cached_hash;
+    uint64_t sticky_last_hash;
+    bool sticky_ready;
+    size_t sticky_cache_builds;
+    size_t sticky_cache_blits;
+    size_t sticky_cache_bytes;
     size_t invalidations;
     uint64_t raster_us;
     uint64_t frame_us;

@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from subprocess import run
 from threading import Lock, Thread
 from tempfile import TemporaryDirectory
+import gzip
 import json
 import os
 import socket
@@ -18,6 +19,9 @@ COOKIE_CAPACITY = 128
 # OPTIONS requests seen per preflight path, reported in its PUT response.
 PREFLIGHT_OPTIONS = {}
 PREFLIGHT_OPTIONS_LOCK = Lock()
+BROTLI_FALLBACK_LOCK = Lock()
+BROTLI_POST_HITS = {}
+BROTLI_RETRY_GZIP_HITS = {}
 # A slow preflight: longer than any page-script call may block.
 SLOW_PREFLIGHT_SECONDS = 1.5
 # A response that stays in flight past a sync XHR's 2 s capacity wait.
@@ -841,6 +845,29 @@ class RedirectHandler(BaseHTTPRequestHandler):
             ))
         elif path == "/method":
             self.final("GET")
+        elif path == "/brotli-post-hits":
+            key = urlparse(self.path).query or "default"
+            with BROTLI_FALLBACK_LOCK:
+                hits = BROTLI_POST_HITS.get(key, 0)
+            self.reply(200, f"hits={hits}".encode(),
+                       (("Content-Type", "text/plain"),))
+        elif path == "/brotli-retry-gzip":
+            key = urlparse(self.path).query or "default"
+            with BROTLI_FALLBACK_LOCK:
+                n = BROTLI_RETRY_GZIP_HITS.get(key, 0) + 1
+                BROTLI_RETRY_GZIP_HITS[key] = n
+            if n == 1:
+                # Corrupt brotli triggers CURLE_BAD_CONTENT_ENCODING on both
+                # brotli-enabled and brotli-disabled libcurl builds.
+                self.reply(200, b"\xff\xff\xff\xff", (
+                    ("Content-Type", "text/plain"),
+                    ("Content-Encoding", "br"),
+                ))
+            else:
+                self.reply(200, gzip.compress(b"must-not-leak-gzip"), (
+                    ("Content-Type", "text/plain"),
+                    ("Content-Encoding", "gzip"),
+                ))
         else:
             self.reply(404)
 
@@ -943,6 +970,14 @@ class RedirectHandler(BaseHTTPRequestHandler):
             self.redirect(307, "/method", "post307=seen; Path=/")
         elif path == "/method":
             self.final("POST", body)
+        elif path == "/brotli-post-once":
+            key = urlparse(self.path).query or "default"
+            with BROTLI_FALLBACK_LOCK:
+                BROTLI_POST_HITS[key] = BROTLI_POST_HITS.get(key, 0) + 1
+            self.reply(200, b"\xff\xff\xff\xff", (
+                ("Content-Type", "text/plain"),
+                ("Content-Encoding", "br"),
+            ))
         else:
             self.reply(404)
 

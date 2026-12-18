@@ -138,6 +138,20 @@ static const char refused_script_answer[] =
     "Object.defineProperty(layer.push,'__tilefinchAnswer',{value:true})}}"
     "if(shims&2){var style=d.getElementById('at-body-style');if(style)style.remove()}"
     "if(shims&4){var vwo=w._vwo_code;if(vwo&&typeof vwo.finish==='function')vwo.finish()}"
+    "if(shims&8){var gao=w.GoogleAnalyticsObject;"
+    "if(typeof gao!=='string'||!gao)gao=w.GoogleAnalyticsObject='ga';"
+    "var cur=w[gao],isStub=typeof cur==='function'&&!cur.__tilefinchGa&&!cur.loaded"
+    "&&(Array.isArray(cur.q)||typeof cur.l==='number');"
+    "if(typeof cur!=='function'||isStub){var fire=function(a){try{if(a&&a.length){"
+    "var cb=typeof a[0]==='function'?a[0]"
+    ":(a[a.length-1]&&typeof a[a.length-1]==='object'?a[a.length-1].hitCallback:null);"
+    "if(typeof cb==='function')setTimeout(cb,0)}}catch(e){}};"
+    "var fn=function(){fire(arguments)};"
+    "fn.q=[];fn.l=(cur&&cur.l)||+new Date;fn.loaded=true;"
+    "Object.defineProperty(fn,'__tilefinchGa',{value:true});"
+    "var prevQ=isStub&&Array.isArray(cur.q)?cur.q.slice():null;w[gao]=fn;"
+    "if(prevQ){for(var k=0;k<prevQ.length;k++)fire(prevQ[k])}}"
+    "if(typeof w.ga!=='function')w.ga=w[gao]}"
     "}catch(e){}})";
 
 static void js_rt_answer_refused_script(ScriptRuntime *runtime,

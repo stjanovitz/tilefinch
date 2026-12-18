@@ -1110,6 +1110,8 @@ static void navigation_attach_layout(NavigationSession *session)
 #endif
     if (session != NULL) {
         session->page.visual_image_publication_pending = false;
+        session->page.web_font_publication_pending = false;
+        session->page.web_font_publication_started_us = 0;
         session->page.static_layout_retry_pending = false;
         session->page.layout_provisional =
             session->page.layout.content_limit_y != 0;

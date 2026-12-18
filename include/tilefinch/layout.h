@@ -1018,7 +1018,8 @@ typedef struct {
     uint16_t thumb_rgb565;
     uint16_t track_rgb565;
     /* bits 0..1 axis (x/y), bit 2 mandatory, bit 3 smooth, bits 4..5
-       overscroll-x, bits 6..7 overscroll-y, bits 8..9 scrollbar width. */
+       overscroll-x, bits 6..7 overscroll-y, bits 8..9 scrollbar width,
+       bit 10 overflow-x:hidden (not user-scrollable). */
     uint16_t flags;
 } LayoutScrollContainer;
 
