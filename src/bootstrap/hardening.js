@@ -111,7 +111,7 @@
      itself received at that global, so the table grants a page nothing it
      lacked. Navigator, Document and the element interfaces are those whose
      prototypes lazy modules add members to; the native lazy-module
-     triggers find those prototypes here too (runtime_creation.inc). The
+     triggers find those prototypes here too (js_runtime_bootstrap.c). The
      other names in the loop below are the eagerly defined globals a Worker
      shares with its owner (worker.js): the worker reads these instead of
      whatever the owner page left at the global. The loop reads
@@ -133,7 +133,7 @@
      freeze and push (Array.prototype.push, call-bound: `push(array, value)`)
      are the same: what a lazy module calls while it loads must not be a
      page's patch, which would run page code inside the module's marking
-     window (runtime_platform_window_open). */
+     window (js_runtime_platform_window_open). */
   const captured = {
       __proto__: null,
       ...eventInterfaces,

@@ -82,6 +82,7 @@ struct TilefinchSettings {
     unsigned live_cache_kib;
     bool persist_local_storage;
     bool tls_session_persistence;
+    bool custom_ca_bundle;
     bool save_diagnostic_reports;
     bool wifi_diagnostics;
     /* Preserve the application's MEDIA slots even without the provider. */
@@ -805,6 +806,7 @@ typedef enum {
     PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING,
     PROFILE_BOOL_PROVIDER_SYSTEM_LANGUAGE,
 #endif
+    PROFILE_BOOL_CUSTOM_CA_BUNDLE,
     PROFILE_BOOL_COUNT
 } ProfileBoolId;
 
@@ -850,8 +852,10 @@ static const ProfileBoolRecord profile_bool_records[PROFILE_BOOL_COUNT] = {
     [PROFILE_BOOL_PROVIDER_CHANNEL_SWITCHING] =
         PROFILE_BOOL_RECORD("YTCHSWITCH", provider.channel_switching, DIGIT),
     [PROFILE_BOOL_PROVIDER_SYSTEM_LANGUAGE] =
-        PROFILE_BOOL_RECORD("YTSYSLANG", provider.system_language, DIGIT)
+        PROFILE_BOOL_RECORD("YTSYSLANG", provider.system_language, DIGIT),
 #endif
+    [PROFILE_BOOL_CUSTOM_CA_BUNDLE] =
+        PROFILE_BOOL_RECORD("CUSTOMCA", custom_ca_bundle, DIGIT)
 };
 #undef PROFILE_BOOL_RECORD
 
@@ -2183,6 +2187,11 @@ bool tilefinch_settings_tls_session_persistence(
     return profile == NULL || profile->tls_session_persistence;
 }
 
+bool tilefinch_settings_custom_ca_bundle(const TilefinchSettings *profile)
+{
+    return profile != NULL && profile->custom_ca_bundle;
+}
+
 bool tilefinch_settings_save_diagnostic_reports(
     const TilefinchSettings *profile)
 {
@@ -2812,6 +2821,12 @@ void tilefinch_settings_set_tls_session_persistence(
     TilefinchSettings *profile, bool enabled)
 {
     if (profile != NULL) profile->tls_session_persistence = enabled;
+}
+
+void tilefinch_settings_set_custom_ca_bundle(
+    TilefinchSettings *profile, bool enabled)
+{
+    if (profile != NULL) profile->custom_ca_bundle = enabled;
 }
 
 void tilefinch_settings_set_save_diagnostic_reports(

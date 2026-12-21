@@ -42,7 +42,8 @@ A real host would use elapsed time and device events rather than a fixed loop.
 Include [`<tilefinch/bridge.h>`](../../include/tilefinch/bridge.h).
 Check `TILEFINCH_COMPATIBLE(TILEFINCH_FEATURE_BRIDGE)` first. The header,
 exports and `share/tilefinch/bridge.d.ts` are omitted with
-`-DTILEFINCH_LIBRARY_BRIDGE=OFF` (the compact default).
+`-DTILEFINCH_LIBRARY_BRIDGE=OFF`, the default with `TILEFINCH_COMPACT`
+unless a preset turns it on; see [Choose a preset](MODULES.md#choose-a-preset).
 
 1. Initialize a view config. Set its context to the result of
    `tilefinch_bridge_context_create(bytes, host)`. Check for null **before**
@@ -163,11 +164,20 @@ bool queued = tilefinch_bridge_surface(view, document_id, "scope",
     TILEFINCH_RGB565, width, height, pixels, pitch, capacity);
 ```
 
-The host may reuse its buffer on return. RGB565 (native byte order) and
-straight-alpha RGBA8888 accept padded rows. Only the latest snapshot is
+The host may reuse its buffer on return. Only the latest snapshot is
 retained; refusal leaves the old one intact. Delivery uses ImageData and
 putImageData, not shared GPU memory. The page ignores mismatched dimensions.
-Allow `4 + 4 * width * height` bytes in both [limits](#bounds-and-diagnostics)
+The call returns false unless the page is watching the topic.
+
+| Input | Requirement |
+| --- | --- |
+| Width and height | 1–65,535 pixels each |
+| Format | `TILEFINCH_RGB565` in native byte order (2 bytes per pixel) or straight-alpha `TILEFINCH_RGBA8888` (4 bytes per pixel) |
+| Pitch | Bytes between row starts, at least one row; padded rows are accepted |
+| Capacity | At least `(height - 1) * pitch` plus one row |
+| Queued payload | `4 + 4 * width * height` bytes for either format |
+
+Allow the queued payload in both [limits](#bounds-and-diagnostics)
 plus room for other messages in the queue. For example, 320×180 requires
 raising both defaults, not the application memory limit. For larger
 surfaces compose at the host display instead.
@@ -178,9 +188,9 @@ Choose a stream when **every byte matters** and the page controls how
 fast it consumes data. Use `watch` instead when a fresh sample replaces
 the previous one. Use `on` for discrete notifications.
 
-This optional SDK module requires the bridge. The standard `library`
-profile builds it; the compact profile and `-DTILEFINCH_LIBRARY_STREAMS=OFF`
-omit it. Check `TILEFINCH_FEATURE_STREAMS` and include
+This optional SDK module requires the bridge.
+[Choose a preset](MODULES.md#choose-a-preset) lists the presets that build
+it; `-DTILEFINCH_LIBRARY_STREAMS=OFF` omits it. Check `TILEFINCH_FEATURE_STREAMS` and include
 [`<tilefinch/streams.h>`](../../include/tilefinch/streams.h). A
 streams-enabled install includes `share/tilefinch/streams.d.ts`, which
 references `bridge.d.ts`.

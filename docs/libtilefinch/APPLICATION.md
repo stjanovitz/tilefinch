@@ -193,6 +193,8 @@ the DOM or JavaScript heap.
 3. Save only when the app is `TILEFINCH_APP_RUNNING` and the `source` output
    of `tilefinch_app_update_result` is **not** `TILEFINCH_BUNDLE_TRIAL`.
    A trial can already be interactive during [probation](#host-compatibility-and-probation).
+   Once the [watchdog](#recover-from-a-stuck-script) has expired, saving is
+   refused until a restart.
    Save a complete replacement with
    `tilefinch_app_state_save(app, version, data, bytes)`. Use 1 through
    `TILEFINCH_APP_STATE_MAX` bytes. The host defines the version and format.
@@ -233,7 +235,8 @@ and sync the directory. Leave the lock, trial and active files to the SDK.
 The next **runner creation** claims the pending file as a trial. To apply
 it to an existing runner, see [developer hot reload](#developer-hot-reload).
 `tilefinch_app_restart` retries the selected package instead. The SDK
-validates the format, digest, asset table and entry point before launch.
+validates the format, digest, [host contract](#host-compatibility-and-probation),
+asset table and entry point before launch.
 The selected package and its index count against the context budget.
 
 - By default the trial becomes `active.tfb` after both `tilefinch.ready()`
@@ -276,6 +279,8 @@ if (tilefinch_app_reload_pending(app)) {
 This reloads a complete document without relinking the host; it is not
 component-level hot module replacement. JS state is lost. Restore explicit
 checkpoints and reacquire the view, subscriptions and document ID.
+The call accepts a runner that is `RUNNING` or `FAILED`; it returns false
+while the runner is suspended or still running a trial bundle.
 No pending file leaves the running view alone. Watch the status and
 update result even on failure. While a trial runs, only the newest staged
 edit waits for the next reload. The [watch test](../../examples/embed-sdk/test-watch.py)
@@ -299,16 +304,27 @@ later fault is the host's responsibility. Cap restart attempts in the host.
 ### Custom storage and memory
 
 Instead of a directory, pass an exclusive `TilefinchAppStore` to
-`tilefinch_app_store_open`. The host supplies four logical records (pending,
+`tilefinch_app_store_open`. Set its `struct_size` to exactly
+`sizeof(TilefinchAppStore)` and supply every callback; otherwise the call
+returns NULL. The host supplies four logical records (pending,
 trial, active, state). Implement durable atomic moves and state replacement,
-for example with two flash banks and an atomic selector. A size query
-is followed by one exact read. Return MISSING only for an absent record;
+for example with two flash banks and an atomic selector. Calls are
+synchronous and must not reenter the SDK. Return MISSING only for an absent record;
 UNSYNCED means a mutation committed but durability is unknown. The host
 must stage updates atomically too. No page storage callbacks are used.
 
-Use `tilefinch_context_set_allocator` before the first allocation for an
-arena-backed ledger. The callback must support allocation, resizing with
-preservation on failure, and free on zero. Its storage outlives the context.
+| Callback | Contract |
+| --- | --- |
+| `acquire`, `release` | Take exclusive access when the store is opened (NULL if refused) and give it up when the context is destroyed. |
+| `read` | With a null buffer and zero capacity, report the record's size. A data read that follows must fill exactly that many bytes. |
+| `move`, `discard` | Atomically replace the destination record with the source, or remove a record. |
+| `replace_state` | Atomically replace the whole checkpoint record. |
+
+For an arena-backed ledger, call `tilefinch_context_set_allocator` before
+the first allocation and before creating any view; after either it returns
+false. The callback must support allocation, resizing with
+preservation on failure, and free on zero, and return blocks aligned for
+`max_align_t`. Its storage outlives the context.
 The configured budget still applies. Independent worker pools, externally
 reserved bytes and host control structures do not use this callback.
 This adapter does not make the entire SDK a bare-metal port.

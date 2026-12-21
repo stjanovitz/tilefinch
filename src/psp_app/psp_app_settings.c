@@ -2,6 +2,7 @@
  * content-blocker allowlist import.
  */
 #include "psp_app_internal.h"
+#include "tilefinch/ca_bundle_validate.h"
 
 static bool psp_app_update_trust_configured(
     const TilefinchSettings *profile, const PspBootConfig *config)
@@ -1705,6 +1706,51 @@ static void psp_setting_tls_session_persistence(
     }
 }
 
+/* The change applies at the next start (psp_custom_roots_* in
+   psp_ui_settings.h): the running transport keeps its trust set. */
+static void psp_setting_custom_ca_bundle(
+    PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
+{
+    TilefinchSettings *profile = app->browser->profile;
+    PspUiState *ui = &app->process->presentation.ui;
+    bool enabled = intent->setting.value.boolean;
+    bool previous = tilefinch_settings_custom_ca_bundle(profile);
+    bool same_bundle = false;
+    if (enabled) {
+        char path[TILEFINCH_INSTALL_PATH_LIMIT];
+        TilefinchCaBundleSummary summary = {0};
+        bool valid = tilefinch_install_data_path(
+                &app->process->install_paths, "custom-roots.pem",
+                path, sizeof(path))
+            && tilefinch_ca_bundle_validate_file(
+                   path, TILEFINCH_CA_BUNDLE_MAX_BYTES, &summary);
+        /* A refused allocation says nothing about the file: save the
+           choice, and the next start validates it again. */
+        if (!valid && summary.error != TILEFINCH_CA_BUNDLE_NO_MEMORY) {
+            ui->custom_ca_bundle = previous ? 1u : 0u;
+            psp_ui_show_status(ui, "CUSTOM ROOTS MISSING OR INVALID", 240);
+            return;
+        }
+        /* The pin, not the loaded bundle: the transport loads the roots
+           with the first HTTPS request, and until then the pin already
+           says which bytes this run will trust. */
+        uint8_t in_use[TILEFINCH_CA_BUNDLE_SHA256_BYTES];
+        same_bundle = valid && fetch_ca_bundle_pinned_digest(in_use)
+            && memcmp(in_use, summary.sha256, sizeof(in_use)) == 0;
+    }
+    tilefinch_settings_set_custom_ca_bundle(profile, enabled);
+    psp_profile_store_mark_dirty(
+        &app->browser->profile_store, frame->ui_sample_us);
+    if (!psp_profile_store_flush(&app->browser->profile_store)) {
+        tilefinch_settings_set_custom_ca_bundle(profile, previous);
+        ui->custom_ca_bundle = previous ? 1u : 0u;
+        psp_ui_show_status(ui, "CUSTOM ROOTS SETTING NOT SAVED", 240);
+        return;
+    }
+    (void) fetch_tls_session_store_clear();
+    psp_custom_roots_changed(ui, enabled, same_bundle);
+}
+
 static void psp_setting_save_diagnostic_reports(
     PspApp *app, PspAppFrameState *frame, const PspUiIntent *intent)
 {
@@ -1964,6 +2010,9 @@ void psp_app_apply_setting(
         break;
     case PSP_UI_SETTING_TLS_SESSION_PERSISTENCE:
         psp_setting_tls_session_persistence(app, frame, intent);
+        break;
+    case PSP_UI_SETTING_CUSTOM_CA_BUNDLE:
+        psp_setting_custom_ca_bundle(app, frame, intent);
         break;
     case PSP_UI_SETTING_SAVE_DIAGNOSTIC_REPORTS:
         psp_setting_save_diagnostic_reports(app, frame, intent);

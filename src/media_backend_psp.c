@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "media_backend_psp_policy.h"
+#include "tf_probe.h"
 #include "media_backend_psp_pool.h"
 #include "media_backend_psp_allocation.h"
 #include "media_h264_psp_compat.h"
@@ -6551,11 +6552,9 @@ static bool psp_media_reset(void *opaque, char *error, size_t error_size)
     if (refusal_rebuild
         || psp_media_reset_mode != PSP_MEDIA_RESET_MODE_NO_TOUCH)
         backend->decoder_primed = false;
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
     /* The sequence worth keeping starts here: a reset is what a seek does, and
        the wedge arrives about forty access units later. */
-    psp_media_au_dump_armed = true;
-#endif
+    TF_PROBE_SET(psp_media_au_dump_armed, true);
     /*
      * The probe asks one question -- whether this firmware's raw-NAL bridge
      * produces pictures at all -- and a session that has decoded one has

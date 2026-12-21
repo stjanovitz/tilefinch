@@ -189,6 +189,20 @@ void stylesheet_prepare_for_document_reuse(Stylesheet *sheet)
     sheet->relative_selector_cache_epoch = 0;
     memset(sheet->relative_selector_cache, 0,
            sizeof(sheet->relative_selector_cache));
+    sheet->focus_within_epoch = 0;
+    sheet->focus_within_root = NULL;
+    sheet->focus_within_count = 0;
+    sheet->focus_within_visits = 0;
+    sheet->focus_within_tree_nodes = 0;
+    /* The cached attribute id belonged to the retired document's attribute
+       table; the next document's table may be allocated at the same
+       address, so the pointer alone cannot tell them apart. */
+    sheet->focus_marker_attrs = NULL;
+    sheet->focus_marker_attrs_alloc = 0;
+    sheet->focus_marker_attr_id = 0;
+    sheet->state_attrs = NULL;
+    sheet->state_attrs_alloc = 0;
+    memset(sheet->state_attr_ids, 0, sizeof(sheet->state_attr_ids));
     /* The source elements belonged to the retired document. */
     memset(sheet->style_source_nodes, 0, sizeof(sheet->style_source_nodes));
     sheet->style_source_count = 0;

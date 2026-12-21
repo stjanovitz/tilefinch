@@ -475,6 +475,7 @@ static bool finish_positioned_heights(LayoutContext *context,
         int y = context->positioned_height_jobs[i].y;
         int width = context->positioned_height_jobs[i].width;
         size_t anchor = context->positioned_height_jobs[i].paint_anchor;
+        uint32_t sequence = context->positioned_height_jobs[i].sequence;
         context->positioned_height_job_count--;
         memmove(&context->positioned_height_jobs[i],
             &context->positioned_height_jobs[i + 1],
@@ -493,7 +494,17 @@ static bool finish_positioned_heights(LayoutContext *context,
                                used.height, false, &used, &ignored);
         context->link_container = saved_link;
         if (!ok || !layout_record_deferred_paint(
-                context, anchor, start, context->layout->count)) return false;
+                context, anchor, start, context->layout->count, sequence))
+            return false;
+        /* Those queued after it at the command it began at follow it
+           (anchor_run_jobs). */
+        for (size_t j = 0; j < context->positioned_height_job_count; j++) {
+            if (context->positioned_height_jobs[j].containing_node == node
+                && context->positioned_height_jobs[j].paint_anchor == start
+                && context->positioned_height_jobs[j].sequence > sequence)
+                context->positioned_height_jobs[j].paint_anchor =
+                    context->layout->count;
+        }
     }
     return true;
 }
@@ -942,13 +953,23 @@ static LayoutBlockPositionedResult layout_block_finalize_positioned(
     size_t node_control_start, size_t node_box_start)
 {
     if (style->out_of_flow || style->fixed_position) {
-        bool viewport_fixed = style->fixed_position && !fixed_captured;
+        const LayoutAnchorActive *anchor =
+            layout_anchor_active_for(context, node);
+        bool viewport_fixed = style->fixed_position && !fixed_captured
+            && !(anchor != NULL && anchor->suppress_fixed);
         int cb_x = fixed_captured ? positioned_box->fixed_x
             : viewport_fixed ? 0 : positioned_box->x;
         int cb_y = fixed_captured ? positioned_box->fixed_y
             : viewport_fixed ? 0 : positioned_box->y;
         int cb_width = fixed_captured ? positioned_box->fixed_width
             : viewport_fixed ? context->layout->width : positioned_box->width;
+        int anchor_imcb_h = positioning_height;
+        if (anchor != NULL) {
+            cb_x = anchor->imcb_x;
+            cb_y = anchor->imcb_y;
+            cb_width = anchor->imcb_w;
+            anchor_imcb_h = anchor->imcb_h;
+        }
         bool rtl = fixed_captured ? positioned_box->fixed_direction_rtl
             : positioned_box->direction_rtl;
         int target_x = cb_x + positioned_axis(
@@ -957,16 +978,42 @@ static LayoutBlockPositionedResult layout_block_finalize_positioned(
             style->margin.left, style->margin.right,
             style->margin_left_auto, style->margin_right_auto, true, rtl);
         int target_y = cb_y + positioned_axis(
-            viewport_fixed ? 0 : outer_y - cb_y, positioning_height, border_height,
+            viewport_fixed ? 0 : outer_y - cb_y, anchor_imcb_h, border_height,
             style->has_top, style->has_bottom, resolved_top, resolved_bottom,
             style->margin.top, style->margin.bottom,
             style->margin_top_auto, style->margin_bottom_auto, false, false);
+        if (anchor != NULL) {
+            layout_anchor_adjust_positioned_axes(
+                anchor, style, cb_x, cb_y, cb_width, anchor_imcb_h,
+                outer_width, border_height, resolved_left, resolved_right,
+                resolved_top, resolved_bottom, &target_x, &target_y);
+        }
+        /* A viewport-fixed box is pinned by its fixed range, which one that
+           paints nothing does not get: place it at its insets now and note
+           it, so script geometry keeps it there at every scroll. */
+        bool fixed_has_commands = node_command_start < context->layout->count;
         layout_translate_range(context->layout, node_command_start,
             node_link_start, node_control_start, node_box_start,
-            target_x - outer_x, viewport_fixed ? 0 : target_y - outer_y,
+            target_x - outer_x,
+            (viewport_fixed && fixed_has_commands) ? 0 : target_y - outer_y,
             viewport_fixed ? "fixed" : "out-of-flow", node);
+        if (viewport_fixed && !fixed_has_commands) {
+            LayoutDocument *layout = context->layout;
+            size_t at = 0;
+            while (at < layout->empty_fixed_count
+                   && layout->empty_fixed_nodes[at] != node) at++;
+            if (at == layout->empty_fixed_count
+                && at < LAYOUT_EMPTY_FIXED_LIMIT)
+                layout->empty_fixed_nodes[layout->empty_fixed_count++] = node;
+        }
         if (viewport_fixed) {
-            bool from_bottom = style->has_bottom && !style->has_top;
+            /* `bottom` alone pins the box to the viewport's bottom edge.
+               In a position-area cell or under an anchor alignment the
+               inset is from the cell's edge and the box is where the
+               anchor put it. */
+            bool from_bottom = style->has_bottom && !style->has_top
+                && !(anchor != NULL
+                     && (anchor->area_mode || anchor->align_y != 0));
             int inset = from_bottom ? resolved_bottom + style->margin.bottom : target_y;
             if (!add_fixed_range(context->layout, node_command_start,
                     context->layout->count, node_link_start, context->layout->link_count,
@@ -1334,7 +1381,8 @@ bool layout_record_positioned_item_paint(LayoutContext *context,
         scan->after = node;
     }
     return layout_record_deferred_paint(context,
-        least < start ? least : start, start, context->layout->count);
+        least < start ? least : start, start, context->layout->count,
+        layout_deferred_sequence(context));
 }
 
 __attribute__((noinline))
@@ -1390,6 +1438,15 @@ static bool layout_positioned_flex_children(LayoutContext *context, const Layout
     while (flat_iterator_next(iterator, item)) {
         if (item->anonymous_text
             || !(item->style.out_of_flow || item->style.fixed_position)) {
+            continue;
+        }
+        if (context->sheet->has_anchor_rules
+            && layout_anchor_should_defer(context, item->node, &item->style)) {
+            if (!layout_anchor_defer(context, item->node, &item->style,
+                                     &item->parent_style, &box,
+                                     box.x, box.y)) {
+                return false;
+            }
             continue;
         }
         int positioned_bottom = box.y;
@@ -1533,6 +1590,17 @@ static bool layout_block_flow_children(LayoutContext *context,
                 line_finish_vertical(line);
             }
             int positioned_bottom = line->y;
+            if (context->sheet->has_anchor_rules
+                && layout_anchor_should_defer(context, flow_item->node,
+                                              &flow_item->style)) {
+                if (!layout_anchor_defer(
+                        context, flow_item->node, &flow_item->style,
+                        &flow_item->parent_style, descendant_positioned_box,
+                        flow->content_x, line->y)) {
+                    goto out;
+                }
+                continue;
+            }
             if (flow_item->style.out_of_flow
                 && ((flow_item->style.has_height && flow_item->style.height_percent)
                     || (flow_item->style.has_top
@@ -1559,6 +1627,8 @@ static bool layout_block_flow_children(LayoutContext *context,
                 size_t at = context->positioned_height_job_count++;
                 context->positioned_height_jobs[at].paint_anchor =
                     context->layout->count;
+                context->positioned_height_jobs[at].sequence =
+                    layout_deferred_sequence(context);
                 context->positioned_height_jobs[at].node = flow_item->node;
                 context->positioned_height_jobs[at].containing_node =
                     descendant_positioned_box->node;
@@ -2370,6 +2440,100 @@ static void layout_block_resolve_insets(const Stylesheet *sheet,
         sheet, style->bottom, mask, STYLE_INSET_BOTTOM_PERCENT, height);
 }
 
+/* A box's overflow clip as add_node_box records it, and the clip-path
+   result layout_finish_clip_path applies. */
+typedef struct {
+    int inset_left, inset_top, radius;
+    StyleOverflowClipBox path_box;
+    bool clips_x, clips_y, clip_only_x, clip_only_y, path_empty;
+} BlockClip;
+
+/* Fold a clip-path (inset() or circle()) into the box's overflow clip. It
+   clips both axes without making a scroll container. Returns true when the
+   box's own paint shares the clip: the region is the path itself and no
+   scroll offset can move it, or the path is empty. Out of
+   layout_block_impl: only a box with a clip-path comes here. */
+__attribute__((noinline))
+static bool layout_block_clip_path(const ComputedStyle *style,
+    unsigned clip_path_type, StyleOverflowClipBox overflow_clip_box,
+    int outer_width, int border_height, BlockClip *clip)
+{
+    bool overflow_clips = clip->clips_x || clip->clips_y;
+    bool overflow_scrolls = (clip->clips_x && !clip->clip_only_x)
+        || (clip->clips_y && !clip->clip_only_y);
+    int overflow_clip_inset_right =
+        overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
+        : style->border.right
+          + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
+             ? style->padding.right : 0);
+    int overflow_clip_inset_bottom =
+        overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
+        : style->border.bottom
+          + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
+             ? style->padding.bottom : 0);
+    /* A clip-path never makes a scroll container: an axis clipped only
+       by the path stays at scroll offset zero. */
+    if (!clip->clips_x) clip->clip_only_x = true;
+    if (!clip->clips_y) clip->clip_only_y = true;
+    clip->clips_x = true;
+    clip->clips_y = true;
+    unsigned clip_path_inset = computed_style_clip_path_inset(style);
+    bool percent = (style->clip_path_state
+                    & STYLE_CLIP_PATH_INSET_PERCENT) != 0;
+    unsigned used_percent = clip_path_inset < 50u ? clip_path_inset : 50u;
+    int inset_x = percent
+        ? (int) ((int64_t) outer_width * used_percent / 100)
+        : (int) clip_path_inset;
+    int inset_y = percent
+        ? (int) ((int64_t) border_height * used_percent / 100)
+        : (int) clip_path_inset;
+    if (clip_path_type == STYLE_CLIP_PATH_CIRCLE) {
+        inset_x = inset_y = 0;
+    } else {
+        /* Test the authored percentage before pixel rounding: half of
+           an odd one-pixel box still leaves no visible area. */
+        clip->path_empty = percent ? clip_path_inset >= 50u
+            : inset_x >= outer_width - inset_x
+                || inset_y >= border_height - inset_y;
+    }
+    int path_width = outer_width - 2 * inset_x;
+    int path_height = border_height - 2 * inset_y;
+    int path_radius = clip_path_type == STYLE_CLIP_PATH_CIRCLE
+        ? (path_width < path_height ? path_width : path_height) / 2
+        : (int) computed_style_clip_path_radius(style);
+    /* The clip-path reference box is the border box. One clip region
+       serves the box, so it is exact when the box's own overflow edge,
+       if any, is that border box too. */
+    bool path_exact = !overflow_clips
+        || (clip->inset_left == 0 && overflow_clip_inset_right == 0
+            && clip->inset_top == 0 && overflow_clip_inset_bottom == 0);
+    if (path_exact) {
+        clip->inset_left = inset_x;
+        clip->inset_top = inset_y;
+        if (!overflow_clips) clip->radius = 0;
+    } else if (inset_x <= clip->inset_left
+               && inset_x <= overflow_clip_inset_right
+               && inset_y <= clip->inset_top
+               && inset_y <= overflow_clip_inset_bottom) {
+        /* The path encloses the overflow clip edge, which therefore
+           bounds the descendants alone, asymmetric borders included. */
+        clip->path_box = overflow_clip_box;
+    } else {
+        /* Approximate the intersection symmetrically. */
+        clip->path_box = STYLE_OVERFLOW_CLIP_CONTENT_BOX;
+        if (inset_x > clip->inset_left) clip->inset_left = inset_x;
+        if (inset_y > clip->inset_top) clip->inset_top = inset_y;
+    }
+    if (path_radius > style_border_radius_maximum(clip->radius)) {
+        clip->radius = path_radius;
+    }
+    /* Unlike overflow, a clip-path applies to the element's own
+       background, border, outline and native control ink as well. That
+       paint shares the clip only when the region is the path itself and
+       no scroll offset can move it; an empty path hides everything. */
+    return clip->path_empty || (path_exact && !overflow_scrolls);
+}
+
 static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                               const ComputedStyle *parent, int x, int y,
                               int width, int containing_height,
@@ -2392,7 +2556,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     size_t node_box_start = context->layout->node_box_count;
     bool cut_before = context->preview_truncated;
     ComputedStyle *style = &scratch->style;
-    layout_style_for_node_into(context, node, parent, style);
+    const LayoutAnchorActive *anchor_active =
+        layout_anchor_active_for(context, node);
+    if (anchor_active != NULL) *style = *anchor_active->style;
+    else layout_style_for_node_into(context, node, parent, style);
     bool flex_or_grid_item = parent != NULL
         && (parent->display == DISPLAY_FLEX
             || parent->display == DISPLAY_INLINE_FLEX
@@ -2466,6 +2633,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             ? positioned_box->fixed_width : context->layout->width;
     } else if (style->out_of_flow) {
         percentage_basis = positioned_box->width;
+    }
+    bool anchor_imcb_active = anchor_active != NULL;
+    if (anchor_imcb_active) {
+        percentage_basis = anchor_active->imcb_w;
     }
     resolve_padding(context->sheet, style, percentage_basis);
     resolve_margin(context->sheet, style, percentage_basis);
@@ -2552,6 +2723,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                ? positioned_box->fixed_height : viewport_height)
         : (positioned_box->height > 0 ? positioned_box->height
                                       : viewport_height);
+    if (anchor_imcb_active) {
+        positioning_width = anchor_active->imcb_w;
+        positioning_height = anchor_active->imcb_h;
+    }
     /* Percentage sizes of positioned boxes use their positioned containing
        block, not the normal-flow height passed through intermediate nodes.
        Flex-assigned parents can have a definite used height without an
@@ -2809,6 +2984,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     PositionedBox *descendant_positioned_box =
         &scratch->descendant_positioned_box;
     *descendant_positioned_box = *positioned_box;
+    scratch->anchor_job_mark = context->anchors == NULL
+        ? 0 : layout_anchor_job_count(context);
     if (style->relative_position || style->sticky_position
         || style->out_of_flow || style->fixed_position
         || layout_style_establishes_fixed_containing_block(style)) {
@@ -3273,6 +3450,17 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int content_bottom = layout_add_coordinate(
         layout_add_coordinate(line->y, style->padding.bottom),
         content_border_bottom);
+    /* Anchor-positioned boxes of this containing block, now that its
+       padding box is final: inside its paint, clip and scroll ranges and
+       counted in its overflow, like its other positioned descendants. */
+    if (context->anchor_host_jobs != 0
+        && !layout_anchor_finish_host(context, node, descendant_positioned_box,
+               layout_subtract_coordinate(
+                   layout_subtract_coordinate(content_bottom, outer_y),
+                   content_border_top + content_border_bottom),
+               scratch->anchor_job_mark)) {
+        return false;
+    }
     int painted_content_bottom = content_bottom;
     int text_right = outer_x;
     for (size_t i = node_command_start; i < context->layout->count; i++) {
@@ -3495,107 +3683,28 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     }
     StyleOverflowClipBox overflow_clip_box =
         computed_style_overflow_clip_box(style);
-    int overflow_clip_inset_left =
-        overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
-        : style->border.left
-          + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
-             ? style->padding.left : 0);
-    int overflow_clip_inset_top =
-        overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
-        : style->border.top
-          + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
-             ? style->padding.top : 0);
-    bool clips_x = style->overflow_x_scroll;
-    bool clips_y = style->overflow_y_scroll || coordinate_contained;
-    bool clip_only_x = style->overflow_x_clip_only;
-    bool clip_only_y = style->overflow_y_clip_only;
-    int clip_radius = paint_plan.border_radius_code;
+    BlockClip clip = {
+        .inset_left = overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
+            : style->border.left
+              + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
+                 ? style->padding.left : 0),
+        .inset_top = overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
+            : style->border.top
+              + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
+                 ? style->padding.top : 0),
+        .radius = paint_plan.border_radius_code,
+        .path_box = STYLE_OVERFLOW_CLIP_BORDER_BOX,
+        .clips_x = style->overflow_x_scroll,
+        .clips_y = style->overflow_y_scroll || coordinate_contained,
+        .clip_only_x = style->overflow_x_clip_only,
+        .clip_only_y = style->overflow_y_clip_only
+    };
     unsigned clip_path_type = computed_style_clip_path_type(style);
-    bool clip_path_empty = false;
-    StyleOverflowClipBox clip_path_box = STYLE_OVERFLOW_CLIP_BORDER_BOX;
-    if (clip_path_type != STYLE_CLIP_PATH_NONE) {
-        bool overflow_clips = clips_x || clips_y;
-        bool overflow_scrolls = (clips_x && !clip_only_x)
-            || (clips_y && !clip_only_y);
-        int overflow_clip_inset_right =
-            overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
-            : style->border.right
-              + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
-                 ? style->padding.right : 0);
-        int overflow_clip_inset_bottom =
-            overflow_clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX ? 0
-            : style->border.bottom
-              + (overflow_clip_box == STYLE_OVERFLOW_CLIP_CONTENT_BOX
-                 ? style->padding.bottom : 0);
-        /* A clip-path never makes a scroll container: an axis clipped only
-           by the path stays at scroll offset zero. */
-        if (!clips_x) clip_only_x = true;
-        if (!clips_y) clip_only_y = true;
-        clips_x = true;
-        clips_y = true;
-        unsigned clip_path_inset = computed_style_clip_path_inset(style);
-        bool percent = (style->clip_path_state
-                        & STYLE_CLIP_PATH_INSET_PERCENT) != 0;
-        unsigned used_percent = clip_path_inset < 50u ? clip_path_inset : 50u;
-        int inset_x = percent
-            ? (int) ((int64_t) outer_width * used_percent / 100)
-            : (int) clip_path_inset;
-        int inset_y = percent
-            ? (int) ((int64_t) border_height * used_percent / 100)
-            : (int) clip_path_inset;
-        if (clip_path_type == STYLE_CLIP_PATH_CIRCLE) {
-            inset_x = inset_y = 0;
-        } else {
-            /* Test the authored percentage before pixel rounding: half of
-               an odd one-pixel box still leaves no visible area. */
-            clip_path_empty = percent ? clip_path_inset >= 50u
-                : inset_x >= outer_width - inset_x
-                    || inset_y >= border_height - inset_y;
-        }
-        int path_width = outer_width - 2 * inset_x;
-        int path_height = border_height - 2 * inset_y;
-        int path_radius = clip_path_type == STYLE_CLIP_PATH_CIRCLE
-            ? (path_width < path_height ? path_width : path_height) / 2
-            : (int) computed_style_clip_path_radius(style);
-        /* The clip-path reference box is the border box. One clip region
-           serves the box, so it is exact when the box's own overflow edge,
-           if any, is that border box too. */
-        bool path_exact = !overflow_clips
-            || (overflow_clip_inset_left == 0 && overflow_clip_inset_right == 0
-                && overflow_clip_inset_top == 0
-                && overflow_clip_inset_bottom == 0);
-        if (path_exact) {
-            overflow_clip_inset_left = inset_x;
-            overflow_clip_inset_top = inset_y;
-            if (!overflow_clips) clip_radius = 0;
-        } else if (inset_x <= overflow_clip_inset_left
-                   && inset_x <= overflow_clip_inset_right
-                   && inset_y <= overflow_clip_inset_top
-                   && inset_y <= overflow_clip_inset_bottom) {
-            /* The path encloses the overflow clip edge, which therefore
-               bounds the descendants alone, asymmetric borders included. */
-            clip_path_box = overflow_clip_box;
-        } else {
-            /* Approximate the intersection symmetrically. */
-            clip_path_box = STYLE_OVERFLOW_CLIP_CONTENT_BOX;
-            if (inset_x > overflow_clip_inset_left) {
-                overflow_clip_inset_left = inset_x;
-            }
-            if (inset_y > overflow_clip_inset_top) {
-                overflow_clip_inset_top = inset_y;
-            }
-        }
-        if (path_radius > style_border_radius_maximum(clip_radius)) {
-            clip_radius = path_radius;
-        }
-        /* Unlike overflow, a clip-path applies to the element's own
-           background, border, outline and native control ink as well. That
-           paint shares the clip only when the region is the path itself and
-           no scroll offset can move it; an empty path hides everything. */
-        if (clip_path_empty || (path_exact && !overflow_scrolls)) {
-            scroll_command_start = node_command_start;
-            scroll_command_end = context->layout->count;
-        }
+    if (clip_path_type != STYLE_CLIP_PATH_NONE
+        && layout_block_clip_path(style, clip_path_type, overflow_clip_box,
+                                  outer_width, border_height, &clip)) {
+        scroll_command_start = node_command_start;
+        scroll_command_end = context->layout->count;
     }
     if (context->positioned_height_job_count != 0
         && !finish_positioned_heights(context, node, descendant_positioned_box,
@@ -3608,12 +3717,13 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                       scroll_width, content_height,
                       style->padding.left + style->padding.right,
                       style->padding.top + style->padding.bottom,
-                      clips_x, clips_y,
-                      clip_radius, style->overflow_clip_margin,
-                      overflow_clip_inset_left, overflow_clip_inset_top,
-                      clip_only_x, clip_only_y,
+                      clip.clips_x, clip.clips_y,
+                      clip.radius, style->overflow_clip_margin,
+                      clip.inset_left, clip.inset_top,
+                      clip.clip_only_x, clip.clip_only_y,
                       positioned_ancestor_distance,
                       positioned_ancestor_distance == 0
+                      || anchor_imcb_active
                       || (style->out_of_flow && style->has_top
                           && positioned_ancestor_distance != UINT8_MAX)
                       || (style->out_of_flow && !style->has_transform
@@ -3628,11 +3738,19 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                       node_control_start, context->layout->control_count)) {
         return false;
     }
-    if (scroll_rtl || (clips_y && style->overflow_y_hidden)) {
+    if (style->has_anchor_name) {
+        layout_anchor_register_node(context, node, style->fixed_position);
+    }
+    /* add_node_box starts every record from clear flags. */
+    bool scroll_hidden_x = clip.clips_x
+        && computed_style_overflow_x_hidden(style);
+    if (scroll_rtl || scroll_hidden_x
+        || (clip.clips_y && style->overflow_y_hidden)) {
         LayoutNodeBox *box = layout_box_for_node_mutable(context->layout, node);
         if (box != NULL) {
             box->scroll_rtl = scroll_rtl;
-            box->scroll_hidden_y = clips_y && style->overflow_y_hidden;
+            box->scroll_hidden_x = scroll_hidden_x;
+            box->scroll_hidden_y = clip.clips_y && style->overflow_y_hidden;
         }
     }
     layout_note_contained_height(context->layout, node, contained_height);
@@ -3641,7 +3759,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             layout_add_coordinate(outer_y, border_height), style->border.bottom));
     if (clip_path_type != STYLE_CLIP_PATH_NONE)
         layout_finish_clip_path(context, node, style->fixed_position,
-                                clip_path_empty, clip_path_box, node_command_start);
+                                clip.path_empty, clip.path_box, node_command_start);
     if (parent != NULL
         && style->visibility_hidden != parent->visibility_hidden
         && !layout_record_visibility_range(
@@ -3668,6 +3786,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                     style->padding.bottom, style->padding.left);
         }
     }
+    if (style->out_of_flow || style->fixed_position
+        || style->relative_position || style->sticky_position)
+        layout_anchor_hold_paint_anchors(context, scratch->anchor_job_mark,
+                                         context->layout->count);
     if (!apply_visual_range(context, node, node_command_start,
                             node_link_start, node_control_start, style,
                             flex_or_grid_item)) {

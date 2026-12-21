@@ -374,7 +374,7 @@ static bool lazy_factory_program(Budget *budget,
    login.live.com, 1.7 MiB for 403 factories). A factory whose program
    (lazy_factory_program()) is at least LAZY_EXTERNAL_TEXT_MINIMUM bytes
    therefore compiles with JS_STRIP_SOURCE and names its program by an
-   external id (JS_SetExternalSourceHooks(); evaluation.inc routes ids at or
+   external id (JS_SetExternalSourceHooks(); js_runtime_evaluation.c routes ids at or
    above SCRIPT_SOURCE_STORE_ID_LIMIT here), so its functions record only
    where their text is. A read is served from the factory's plain copy,
    or decodes compressed_source from its start up to the end of the read

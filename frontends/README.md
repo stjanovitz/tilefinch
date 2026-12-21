@@ -1,5 +1,9 @@
 # Desktop and embedded frontends
 
+This page is for developers who want to try
+[libtilefinch](../docs/LIBTILEFINCH.md) in a complete host before writing
+their own.
+
 For a dedicated touchscreen without a desktop, see the
 [Linux DRM/KMS panel example](panel/README.md). It runs a packaged
 application using the installed SDK, libdrm and libevdev.

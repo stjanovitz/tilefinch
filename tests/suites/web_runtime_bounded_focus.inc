@@ -267,6 +267,9 @@ static int test_bounded_focus_relayout(void)
         lxb_dom_interface_node(bounded.page.document.html), "a");
     snprintf(journal.records[0].attribute,
              sizeof(journal.records[0].attribute), "data-tilefinch-focus");
+    /* A record written by hand carries the facts the bridge would set. */
+    journal.effects = journal.records[0].effects =
+        script_mutation_record_effects(&journal.records[0]);
     CHECK(navigation_test_relayout_plan(&bounded, &journal, true)
               .bounded_focus);
     size_t limit = budget.limit;
@@ -277,6 +280,8 @@ static int test_bounded_focus_relayout(void)
     CHECK(!planned);
     /* Nor does a journal with anything but the focus markers. */
     journal.records[0].kind = SCRIPT_MUTATION_INLINE_STYLE;
+    journal.effects = journal.records[0].effects =
+        script_mutation_record_effects(&journal.records[0]);
     CHECK(!navigation_test_relayout_plan(&bounded, &journal, true)
                .bounded_focus);
 
@@ -473,6 +478,8 @@ static int test_bounded_focus_consecutive_region(void)
         snprintf(journal.records[0].attribute,
                  sizeof(journal.records[0].attribute),
                  "data-tilefinch-focus");
+        journal.effects = journal.records[0].effects =
+            script_mutation_record_effects(&journal.records[0]);
         CHECK(navigation_test_relayout_plan(&bounded, &journal, true)
                   .bounded_focus);
         size_t budget_limit = budget.limit;

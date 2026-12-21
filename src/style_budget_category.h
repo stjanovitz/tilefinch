@@ -4,8 +4,8 @@
 /* Charge a style translation unit's allocations to BUDGET_CATEGORY_STYLE.
    Include this first in each style subsystem .c file, never from a header:
    a shared header that redefines the allocators re-categorizes the memory
-   of every file that borrows one style helper (see fetch.c and render.c for
-   the same per-file pattern). */
+   of every file that borrows one style helper. The fetch and render owners
+   do the same from the header private to their own units. */
 
 #include "tilefinch/budget.h"
 

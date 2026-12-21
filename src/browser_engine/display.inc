@@ -2,7 +2,7 @@
 #error "library display builds only"
 #endif
 /* The engine's frame damage tracker (src/frame_damage.h). Included by
-   src/browser_engine.c. */
+   src/browser_engine/browser_engine_render.c. */
 
 /* For a cache that is about to compose into the engine framebuffer. */
 static bool browser_engine_display_bind(BrowserEngine *engine, TileCache *cache)

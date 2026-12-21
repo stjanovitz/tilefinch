@@ -32,6 +32,17 @@ if(text_bytes EQUAL 0)
         "could not find an ELF .text section in:\n${objdump_output}")
 endif()
 if(text_bytes GREATER PSP_TEXT_LIMIT)
+    if(PSP_TRANSPORT_LTO_OFF)
+        # cmake/PspOwnedTransport.cmake: the ratchet is measured with LTO.
+        message(FATAL_ERROR
+            "PSP .text is ${text_bytes} bytes; measured ceiling is "
+            "${PSP_TEXT_LIMIT}. This tree builds curl and nghttp2 without "
+            "LTO (TILEFINCH_PSP_TRANSPORT_LTO=OFF), which does not fit the "
+            "ceiling: it is a local development tree. Reconfigure with "
+            "-DTILEFINCH_PSP_TRANSPORT_LTO=ON for a shippable image, or set "
+            "PSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE to link this experiment "
+            "tree anyway.")
+    endif()
     message(FATAL_ERROR
         "PSP .text grew to ${text_bytes} bytes; measured ceiling is "
         "${PSP_TEXT_LIMIT}. Re-measure and justify the new device cost "

@@ -3,6 +3,8 @@
 #include "psp_app_internal.h"
 #include "psp_app_boot.h"
 #include "psp_app_validation.h"
+#include "psp_app_probes.h"
+#include "tilefinch/ca_bundle_validate.h"
 #include "tilefinch/psp_swdec_component.h"
 #include "tilefinch/psp_time.h"
 #include "tilefinch_compiler.h"
@@ -271,10 +273,7 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_load_config(
            process->config.validation_media_refusal_reset,
            process->config.validation_media_reset_mode,
            process->config.app_heap_mb);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-psp-script: exit-to=%s\n",
-           process->config.exit_to[0] == '\0' ? "none" : process->config.exit_to);
-#endif
+    TF_PROBE(psp_app_boot_exit_to(process->config.exit_to));
     psp_log_checkpoint("config-accepted");
     return psp_startup_failure(NULL, NULL);
 }
@@ -481,6 +480,44 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
         tilefinch_settings_tls_session_persistence(browser->profile);
     (void) fetch_set_tls_session_persistence_enabled(
         tls_session_persistence);
+    bool custom_ca_bundle =
+        tilefinch_settings_custom_ca_bundle(browser->profile);
+    bool custom_ca_bundle_checked = false;
+    bool custom_ca_bundle_active = false;
+#ifdef TILEFINCH_PSP_LIVE_NETWORK
+    custom_ca_bundle_checked = custom_ca_bundle
+        && strcmp(process->config.trace, "none") == 0;
+    if (custom_ca_bundle_checked) {
+        /* No transport user exists yet (the transport starts in the
+           interactive loop), so only a bad path refuses the pin. The pin
+           makes the transport trust these validated bytes or the bundled
+           roots configured above, never a later different file. */
+        char custom_ca_path[TILEFINCH_INSTALL_PATH_LIMIT];
+        TilefinchCaBundleSummary ca_summary = {0};
+        const char *reason = "path";
+        if (tilefinch_install_data_path(
+                &process->install_paths, "custom-roots.pem",
+                custom_ca_path, sizeof(custom_ca_path))) {
+            if (!tilefinch_ca_bundle_validate_file(
+                    custom_ca_path, TILEFINCH_CA_BUNDLE_MAX_BYTES,
+                    &ca_summary))
+                reason = tilefinch_ca_bundle_error_name(ca_summary.error);
+            else if (!fetch_set_pinned_ca_bundle_path(
+                         custom_ca_path, ca_summary.sha256))
+                reason = "transport-refused";
+            else
+                custom_ca_bundle_active = true;
+        }
+        if (custom_ca_bundle_active) {
+            printf("tilefinch-network: custom root bundle active certs=%zu "
+                   "bytes=%zu\n",
+                   ca_summary.cert_count, ca_summary.bytes);
+        } else {
+            printf("tilefinch-network: custom root bundle unavailable "
+                   "reason=%s; using bundled roots\n", reason);
+        }
+    }
+#endif
     BrowserGlyphLanguage ui_glyphs = psp_ui_language_glyphs(browser->profile);
     /* Native HOME needs only the UI language pack before its first frame.
        Page glyph packs and color emoji attach after interactive-ready (keeping
@@ -507,6 +544,9 @@ TILEFINCH_COLD_PATH PspStartupFailure psp_boot_open_profile_services(
     /* Do not enumerate optional packs during ordinary boot. Selected packs
        were verified above; the Options screen probes the rest on demand. */
     state->tls_session_persistence = tls_session_persistence;
+    state->custom_ca_bundle = custom_ca_bundle;
+    state->custom_ca_bundle_checked = custom_ca_bundle_checked;
+    state->custom_ca_bundle_active = custom_ca_bundle_active;
     return psp_startup_failure(NULL, NULL);
 }
 

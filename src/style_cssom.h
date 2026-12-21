@@ -24,8 +24,13 @@ enum {
     STYLE_MATH_DIVIDE,
     STYLE_MATH_MINIMUM,
     STYLE_MATH_MAXIMUM,
-    STYLE_MATH_CLAMP
+    STYLE_MATH_CLAMP,
+    STYLE_MATH_PUSH_ANCHOR,
+    STYLE_MATH_PUSH_ANCHOR_SIZE
 };
+
+#define STYLE_MATH_ALLOW_ANCHOR UINT8_C(1)
+#define STYLE_MATH_ALLOW_ANCHOR_SIZE UINT8_C(2)
 
 struct StyleMathInstruction {
     int32_t a;
@@ -54,7 +59,9 @@ typedef enum {
     STYLE_MATH_NODE_DIVIDE,
     STYLE_MATH_NODE_MINIMUM,
     STYLE_MATH_NODE_MAXIMUM,
-    STYLE_MATH_NODE_CLAMP
+    STYLE_MATH_NODE_CLAMP,
+    STYLE_MATH_NODE_ANCHOR,
+    STYLE_MATH_NODE_ANCHOR_SIZE
 } StyleMathNodeOp;
 
 typedef struct {
@@ -65,6 +72,9 @@ typedef struct {
     uint8_t left;
     uint8_t right;
     uint8_t third;
+    uint8_t anchor_side;
+    uint8_t anchor_name_id;
+    bool anchor_has_fallback;
     bool folded;
 } StyleMathNode;
 
@@ -81,6 +91,7 @@ typedef struct {
     int ch_basis;
     int viewport_width;
     int viewport_height;
+    uint8_t allow_anchor;
     bool failed;
 } StyleMathParser;
 
@@ -89,6 +100,7 @@ typedef struct {
     size_t count;
     uint8_t stack_depth;
     bool has_percent;
+    bool has_anchor;
 } StyleMathCandidate;
 
 bool style_math_candidate(const Stylesheet *sheet, const char *text,

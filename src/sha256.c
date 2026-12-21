@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+#if defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#endif
+
 static const uint32_t round_constants[64] = {
     UINT32_C(0x428a2f98), UINT32_C(0x71374491), UINT32_C(0xb5c0fbcf),
     UINT32_C(0xe9b5dba5), UINT32_C(0x3956c25b), UINT32_C(0x59f111f1),
@@ -27,6 +31,7 @@ static const uint32_t round_constants[64] = {
     UINT32_C(0xc67178f2)
 };
 
+#if !defined(__ARM_FEATURE_SHA2)
 static uint32_t rotate_right(uint32_t value, unsigned count)
 {
     return (value >> count) | (value << (32u - count));
@@ -39,6 +44,7 @@ static uint32_t load_big_endian_u32(const uint8_t *bytes)
         | ((uint32_t) bytes[2] << 8)
         | (uint32_t) bytes[3];
 }
+#endif
 
 static void store_big_endian_u32(uint8_t *bytes, uint32_t value)
 {
@@ -48,44 +54,140 @@ static void store_big_endian_u32(uint8_t *bytes, uint32_t value)
     bytes[3] = (uint8_t) value;
 }
 
+#if defined(__ARM_FEATURE_SHA2)
 static void sha256_compress(uint32_t state[8], const uint8_t block[64])
 {
-    uint32_t words[64];
+    uint32x4_t abcd = vld1q_u32(state);
+    uint32x4_t efgh = vld1q_u32(state + 4);
+    uint32x4_t abcd_orig = abcd;
+    uint32x4_t efgh_orig = efgh;
+
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
+
+    uint32x4_t tmp, k;
+#define SHA256_ARM_4ROUNDS(m, k_off) \
+    do { \
+        k = vaddq_u32((m), vld1q_u32(round_constants + (k_off))); \
+        tmp = abcd; \
+        abcd = vsha256hq_u32(abcd, efgh, k); \
+        efgh = vsha256h2q_u32(efgh, tmp, k); \
+    } while (0)
+#define SHA256_ARM_SCHEDULE(a0, a1, a2, a3) \
+    vsha256su1q_u32(vsha256su0q_u32((a0), (a1)), (a2), (a3))
+
+    SHA256_ARM_4ROUNDS(m0, 0);
+    m0 = SHA256_ARM_SCHEDULE(m0, m1, m2, m3);
+    SHA256_ARM_4ROUNDS(m1, 4);
+    m1 = SHA256_ARM_SCHEDULE(m1, m2, m3, m0);
+    SHA256_ARM_4ROUNDS(m2, 8);
+    m2 = SHA256_ARM_SCHEDULE(m2, m3, m0, m1);
+    SHA256_ARM_4ROUNDS(m3, 12);
+    m3 = SHA256_ARM_SCHEDULE(m3, m0, m1, m2);
+
+    SHA256_ARM_4ROUNDS(m0, 16);
+    m0 = SHA256_ARM_SCHEDULE(m0, m1, m2, m3);
+    SHA256_ARM_4ROUNDS(m1, 20);
+    m1 = SHA256_ARM_SCHEDULE(m1, m2, m3, m0);
+    SHA256_ARM_4ROUNDS(m2, 24);
+    m2 = SHA256_ARM_SCHEDULE(m2, m3, m0, m1);
+    SHA256_ARM_4ROUNDS(m3, 28);
+    m3 = SHA256_ARM_SCHEDULE(m3, m0, m1, m2);
+
+    SHA256_ARM_4ROUNDS(m0, 32);
+    m0 = SHA256_ARM_SCHEDULE(m0, m1, m2, m3);
+    SHA256_ARM_4ROUNDS(m1, 36);
+    m1 = SHA256_ARM_SCHEDULE(m1, m2, m3, m0);
+    SHA256_ARM_4ROUNDS(m2, 40);
+    m2 = SHA256_ARM_SCHEDULE(m2, m3, m0, m1);
+    SHA256_ARM_4ROUNDS(m3, 44);
+    m3 = SHA256_ARM_SCHEDULE(m3, m0, m1, m2);
+
+    SHA256_ARM_4ROUNDS(m0, 48);
+    SHA256_ARM_4ROUNDS(m1, 52);
+    SHA256_ARM_4ROUNDS(m2, 56);
+    SHA256_ARM_4ROUNDS(m3, 60);
+
+#undef SHA256_ARM_4ROUNDS
+#undef SHA256_ARM_SCHEDULE
+
+    vst1q_u32(state, vaddq_u32(abcd, abcd_orig));
+    vst1q_u32(state + 4, vaddq_u32(efgh, efgh_orig));
+}
+#else
+static void sha256_compress(uint32_t state[8], const uint8_t block[64])
+{
+    uint32_t w[16];
     for (size_t index = 0; index < 16; index++) {
-        words[index] = load_big_endian_u32(block + index * 4u);
-    }
-    for (size_t index = 16; index < 64; index++) {
-        uint32_t left = words[index - 15];
-        uint32_t right = words[index - 2];
-        uint32_t sigma_zero = rotate_right(left, 7)
-            ^ rotate_right(left, 18) ^ (left >> 3);
-        uint32_t sigma_one = rotate_right(right, 17)
-            ^ rotate_right(right, 19) ^ (right >> 10);
-        words[index] = words[index - 16] + sigma_zero
-            + words[index - 7] + sigma_one;
+        w[index] = load_big_endian_u32(block + index * 4u);
     }
 
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (size_t index = 0; index < 64; index++) {
-        uint32_t sum_one = rotate_right(e, 6) ^ rotate_right(e, 11)
+
+#define SHA256_ROUND(aa, bb, cc, dd, ee, ff, gg, hh, k_idx, wval) \
+    do { \
+        uint32_t s1 = rotate_right((ee), 6) ^ rotate_right((ee), 11) \
+            ^ rotate_right((ee), 25); \
+        uint32_t ch = ((ee) & (ff)) ^ ((~(ee)) & (gg)); \
+        uint32_t t1 = (hh) + s1 + ch + round_constants[(k_idx)] + (wval); \
+        uint32_t s0 = rotate_right((aa), 2) ^ rotate_right((aa), 13) \
+            ^ rotate_right((aa), 22); \
+        uint32_t maj = ((aa) & (bb)) ^ ((aa) & (cc)) ^ ((bb) & (cc)); \
+        (dd) += t1; \
+        (hh) = t1 + s0 + maj; \
+    } while (0)
+#define SHA256_EXPAND(i) \
+    (w[(i) & 15u] += \
+        (rotate_right(w[((i) + 1u) & 15u], 7) \
+         ^ rotate_right(w[((i) + 1u) & 15u], 18) \
+         ^ (w[((i) + 1u) & 15u] >> 3)) \
+        + w[((i) + 9u) & 15u] \
+        + (rotate_right(w[((i) + 14u) & 15u], 17) \
+           ^ rotate_right(w[((i) + 14u) & 15u], 19) \
+           ^ (w[((i) + 14u) & 15u] >> 10)))
+
+#if defined(__OPTIMIZE_SIZE__) || defined(PSP)
+    for (size_t i = 0; i < 64; i++) {
+        uint32_t wval = i < 16 ? w[i] : SHA256_EXPAND(i);
+        uint32_t s1 = rotate_right(e, 6) ^ rotate_right(e, 11)
             ^ rotate_right(e, 25);
-        uint32_t choice = (e & f) ^ ((~e) & g);
-        uint32_t temporary_one = h + sum_one + choice
-            + round_constants[index] + words[index];
-        uint32_t sum_zero = rotate_right(a, 2) ^ rotate_right(a, 13)
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + round_constants[i] + wval;
+        uint32_t s0 = rotate_right(a, 2) ^ rotate_right(a, 13)
             ^ rotate_right(a, 22);
-        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t temporary_two = sum_zero + majority;
-        h = g;
-        g = f;
-        f = e;
-        e = d + temporary_one;
-        d = c;
-        c = b;
-        b = a;
-        a = temporary_one + temporary_two;
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + s0 + maj;
     }
+#else
+    for (size_t i = 0; i < 16; i += 8) {
+        SHA256_ROUND(a, b, c, d, e, f, g, h, i + 0, w[i + 0]);
+        SHA256_ROUND(h, a, b, c, d, e, f, g, i + 1, w[i + 1]);
+        SHA256_ROUND(g, h, a, b, c, d, e, f, i + 2, w[i + 2]);
+        SHA256_ROUND(f, g, h, a, b, c, d, e, i + 3, w[i + 3]);
+        SHA256_ROUND(e, f, g, h, a, b, c, d, i + 4, w[i + 4]);
+        SHA256_ROUND(d, e, f, g, h, a, b, c, i + 5, w[i + 5]);
+        SHA256_ROUND(c, d, e, f, g, h, a, b, i + 6, w[i + 6]);
+        SHA256_ROUND(b, c, d, e, f, g, h, a, i + 7, w[i + 7]);
+    }
+    for (size_t i = 16; i < 64; i += 8) {
+        SHA256_ROUND(a, b, c, d, e, f, g, h, i + 0, SHA256_EXPAND(i + 0));
+        SHA256_ROUND(h, a, b, c, d, e, f, g, i + 1, SHA256_EXPAND(i + 1));
+        SHA256_ROUND(g, h, a, b, c, d, e, f, i + 2, SHA256_EXPAND(i + 2));
+        SHA256_ROUND(f, g, h, a, b, c, d, e, i + 3, SHA256_EXPAND(i + 3));
+        SHA256_ROUND(e, f, g, h, a, b, c, d, i + 4, SHA256_EXPAND(i + 4));
+        SHA256_ROUND(d, e, f, g, h, a, b, c, i + 5, SHA256_EXPAND(i + 5));
+        SHA256_ROUND(c, d, e, f, g, h, a, b, i + 6, SHA256_EXPAND(i + 6));
+        SHA256_ROUND(b, c, d, e, f, g, h, a, i + 7, SHA256_EXPAND(i + 7));
+    }
+#endif
+
+#undef SHA256_ROUND
+#undef SHA256_EXPAND
+
     state[0] += a;
     state[1] += b;
     state[2] += c;
@@ -95,6 +197,7 @@ static void sha256_compress(uint32_t state[8], const uint8_t block[64])
     state[6] += g;
     state[7] += h;
 }
+#endif
 
 bool tilefinch_sha256_digest(
     const uint8_t *data, size_t length,
@@ -128,7 +231,7 @@ bool tilefinch_sha256_update(
         return false;
     }
     context->total_bytes += (uint64_t) length;
-    while (length != 0) {
+    if (context->block_bytes != 0) {
         size_t room = sizeof(context->block) - context->block_bytes;
         size_t take = length < room ? length : room;
         memcpy(context->block + context->block_bytes, data, take);
@@ -139,6 +242,15 @@ bool tilefinch_sha256_update(
             sha256_compress(context->state, context->block);
             context->block_bytes = 0;
         }
+    }
+    while (length >= sizeof(context->block)) {
+        sha256_compress(context->state, data);
+        data += sizeof(context->block);
+        length -= sizeof(context->block);
+    }
+    if (length != 0) {
+        memcpy(context->block, data, length);
+        context->block_bytes = length;
     }
     return true;
 }

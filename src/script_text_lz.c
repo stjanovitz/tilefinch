@@ -43,8 +43,8 @@ size_t script_text_lz_compress(
     memset(table, 0, table_entries * sizeof(*table));
     size_t anchor = 0, input = 0, out = 0;
     while (input + 4 <= length) {
-        size_t hash = (size_t) ((text_lz_word(source + input)
-                                 * UINT32_C(2654435761)) >> hash_shift);
+        uint32_t cur = text_lz_word(source + input);
+        size_t hash = (size_t) ((cur * UINT32_C(2654435761)) >> hash_shift);
         uint32_t encoded = table[hash];
         table[hash] = input < UINT32_MAX ? (uint32_t) input + 1u : 0;
         if (encoded == 0) {
@@ -54,11 +54,18 @@ size_t script_text_lz_compress(
         size_t match = (size_t) encoded - 1u;
         if (match >= input || input - match > UINT16_MAX
             || match + 4 > length
-            || memcmp(source + match, source + input, 4) != 0) {
+            || text_lz_word(source + match) != cur) {
             input++;
             continue;
         }
         size_t matched = 4;
+        while (input + matched + 8 <= length) {
+            uint64_t a, b;
+            memcpy(&a, source + match + matched, 8);
+            memcpy(&b, source + input + matched, 8);
+            if (a != b) break;
+            matched += 8;
+        }
         while (input + matched < length
                && source[match + matched] == source[input + matched]) {
             matched++;

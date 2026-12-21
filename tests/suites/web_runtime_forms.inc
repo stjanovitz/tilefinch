@@ -7588,6 +7588,8 @@
     CHECK(test_relayout_empty_adopted_append_stays_in_order() == 0);
     CHECK(test_relayout_stale_children_reach_has() == 0);
     CHECK(test_relayout_identity_bound_survives_removal() == 0);
+    CHECK(test_relayout_pseudo_absent_adjusted_parents() == 0);
+    CHECK(test_relayout_pseudo_absent_steady() == 0);
     CHECK(test_full_rebuild_shares_discovery_styles() == 0);
     CHECK(test_tiny_budget_rejection() == 0);
     return 0;

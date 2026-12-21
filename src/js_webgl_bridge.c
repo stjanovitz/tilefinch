@@ -1,4 +1,5 @@
 #include "js_runtime_internal.h"
+#include "tf_probe.h"
 #include "tilefinch/pixel_math.h"
 
 #include <limits.h>

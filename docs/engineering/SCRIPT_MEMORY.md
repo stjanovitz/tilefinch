@@ -153,7 +153,7 @@ exceptions the breaker left uncounted (`author-exceptions=`).
 ## When a collection is due
 
 A collection taken only in case garbage is waiting runs when `js_rt_gc_due`
-(`src/js_runtime/document_state.inc`) says one is due. A realm with no
+(`src/js_runtime/js_runtime_heap.c`) says one is due. A realm with no
 collection yet is always due, and so is every realm while pacing is
 switched off (see [Diagnostic switches](../DIAGNOSTIC_SWITCHES.md)).
 Otherwise the amortized step is a sixteenth of the heap live after the last

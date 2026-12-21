@@ -381,6 +381,7 @@ static int test_column_order_plan_refusal_release(void)
 
 #include "suites/layout_humanist_ink.inc"
 #include "suites/layout_corrections.inc"
+#include "suites/layout_anchor.inc"
 
 static int test_layout(void)
 {
@@ -1386,6 +1387,204 @@ static int test_rtl_coalesced_fragment_commands(void)
     return 0;
 }
 
+/* Lays `html` out at 480 px and scrolls the reader 60 px right from inside
+   #c (from #i): an overflow-x:hidden #c keeps the reader from scrolling it
+   and passes the whole delta on; any other scroller takes it. */
+static int scroll_hidden_case(const char *label, const char *html,
+                              bool hidden)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, &budget, html, strlen(html), 61)
+          && stylesheet_build(&sheet, &budget, &document, 480)
+          && layout_build(&layout, &budget, &document, &sheet, NULL, NULL,
+                          480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *container = find_id(root, "c");
+    lxb_dom_node_t *inner = find_id(root, "i");
+    const LayoutNodeBox *box = layout_box_for_node(&layout, container);
+    bool scrollable = box != NULL && box->clips_x && !box->clip_only_x
+        && box->content_width > box->client_width;
+    int index = -1;
+    for (size_t i = 0; box != NULL && i < layout.scroll_container_count; i++)
+        if (layout.scroll_containers[i].node_box_index
+            == (uint32_t) (box - layout.node_boxes)) index = (int) i;
+    /* Bit 10 of the container flags: overflow-x:hidden. */
+    bool flagged = index >= 0
+        && (layout.scroll_containers[index].flags & (1u << 10)) != 0;
+    int remaining_x = 0, remaining_y = 0;
+    if (inner != NULL)
+        (void) layout_scroll_node_chain(&layout, inner, 60, 0,
+                                        &remaining_x, &remaining_y);
+    int scroll_x = box == NULL ? -1 : box->scroll_x;
+    bool ok = scrollable && index >= 0 && inner != NULL
+        && flagged == hidden
+        && (hidden ? scroll_x == 0 && remaining_x == 60
+                   : scroll_x == 60 && remaining_x == 0);
+    if (!ok)
+        fprintf(stderr, "scroll hidden %s: box=%d scrollable=%d container=%d "
+                "flagged=%d scroll_x=%d remaining_x=%d (want hidden=%d)\n",
+                label, box != NULL, scrollable, index, flagged, scroll_x,
+                remaining_x, hidden);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0u && budget_uninstall_lexbor(&budget));
+    return ok ? 0 : 1;
+}
+
+static int test_scroll_hidden_x_from_flow(void)
+{
+    puts("test: overflow-x:hidden scrollers keep the reader out, from flow");
+    static const char *const values[] = {"hidden", "auto"};
+    char html[8192];
+    int failures = 0;
+    for (size_t v = 0; v < 2; v++) {
+        const char *overflow = values[v];
+        bool hidden = v == 0;
+        /* A block, a flex item, an inline-block and a table cell. */
+        snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}#c{width:100px;height:40px;"
+            "overflow-x:%s}#i{width:300px;height:10px}</style>"
+            "<div id=c><div id=i>wide</div></div>", overflow);
+        failures += scroll_hidden_case("block", html, hidden);
+        snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}main{display:flex}"
+            "#c{flex:none;width:100px;height:40px;overflow-x:%s}"
+            "#i{width:300px;height:10px}</style>"
+            "<main><div id=c><div id=i>wide</div></div><p>next</p></main>",
+            overflow);
+        failures += scroll_hidden_case("flex item", html, hidden);
+        snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}#c{display:inline-block;"
+            "width:100px;height:40px;overflow-x:%s}#i{display:block;"
+            "width:300px;height:10px}</style>"
+            "<p>before <span id=c><span id=i>wide</span></span> after</p>",
+            overflow);
+        failures += scroll_hidden_case("inline-block", html, hidden);
+        snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}table{table-layout:fixed;"
+            "width:100px;border-spacing:0}#c{width:100px;height:40px;"
+            "padding:0;overflow-x:%s}#i{width:300px;height:10px}</style>"
+            "<table><tr><td id=c><div id=i>wide</div></td></tr></table>",
+            overflow);
+        failures += scroll_hidden_case("table cell", html, hidden);
+        /* An auto-basis flex item is measured, rolled back and laid out
+           again; its scrolling sibling of the other kind is recorded
+           between those attempts. */
+        snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}main{display:flex;"
+            "width:200px}main>div{flex:1 1 auto;min-width:0;height:40px}"
+            "#c{overflow-x:%s}#o{overflow-x:%s}"
+            "#i,#j{width:300px;height:10px}</style>"
+            "<main><div id=o><div id=j>other</div></div>"
+            "<div id=c><div id=i>wide</div></div></main>",
+            overflow, values[1u - v]);
+        failures += scroll_hidden_case("measured flex item", html, hidden);
+        /* Seventy display:contents wrappers between the scroller and the
+           root, in two runs that a block between them keeps under flow's
+           own display:contents depth bound: more element ancestors than
+           the old ancestor cascade walked. With every wrapper
+           `all:inherit`, the scroller's overflow comes from the top of the
+           chain. */
+        static const char *const chains[] = {"", "all:inherit"};
+        for (size_t c = 0; c < 2; c++) {
+            size_t used = (size_t) snprintf(html, sizeof(html),
+                "<!doctype html><style>body{margin:0}"
+                "#top{display:contents;width:100px;height:40px;"
+                "overflow-x:%s}.d{display:contents;%s}.b{%s;display:block}"
+                "#c{%s;display:block;width:100px;height:40px;%s%s}"
+                "#i{width:300px;height:10px}</style><div id=top>",
+                c == 0 ? "visible" : overflow, chains[c],
+                c == 0 ? "margin:0" : "all:inherit",
+                c == 0 ? "margin:0" : "all:inherit",
+                c == 0 ? "overflow-x:" : "",
+                c == 0 ? overflow : "");
+            for (int depth = 0; depth < 70; depth++)
+                used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                          depth == 35 ? "<div class=b>"
+                                                      : "<div class=d>");
+            used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                      "<div id=c><div id=i>wide</div></div>");
+            for (int depth = 0; depth < 70; depth++)
+                used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                          "</div>");
+            used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                      "</div>");
+            CHECK(used + 1 < sizeof(html));
+            failures += scroll_hidden_case(
+                c == 0 ? "70 deep" : "70 deep, inherited", html, hidden);
+        }
+    }
+    CHECK(failures == 0);
+    return 0;
+}
+
+/* The overflow clip box and the empty clip-path marker share the node
+   box's packed clip field; the scroll flags beside it leave them alone. */
+static int test_packed_clip_box_values(void)
+{
+    puts("test: content-box overflow clips and empty clip-paths keep "
+         "their packed clip values");
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}div{width:60px;height:30px;"
+        "padding:5px;border:2px solid}#content{overflow:clip;"
+        "overflow-clip-margin:content-box 3px}#hidden{overflow-x:hidden;"
+        "overflow-clip-margin:content-box}#empty{clip-path:inset(50%)}"
+        "b{display:block;width:200px;height:10px}</style>"
+        "<div id=content><b>a</b></div><div id=hidden><b>b</b></div>"
+        "<div id=empty><b>c</b></div>";
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1, 62)
+          && stylesheet_build(&sheet, &budget, &document, 480)
+          && layout_build(&layout, &budget, &document, &sheet, NULL, NULL,
+                          480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    const LayoutNodeBox *content = layout_box_for_node(
+        &layout, find_id(root, "content"));
+    const LayoutNodeBox *hidden = layout_box_for_node(
+        &layout, find_id(root, "hidden"));
+    const LayoutNodeBox *empty = layout_box_for_node(
+        &layout, find_id(root, "empty"));
+    CHECK(content != NULL && hidden != NULL && empty != NULL);
+    int left = 0, top = 0, right = 0, bottom = 0;
+    layout_node_box_clip_rect(content, 0, 0, &left, &top, &right, &bottom);
+    /* Border 2 + padding 5 in from each side, then 3 out again. */
+    bool content_ok = content->clips_x
+        && layout_node_box_clip_box(content) == STYLE_OVERFLOW_CLIP_CONTENT_BOX
+        && layout_node_box_clip_margin(content) == 3u
+        && left == 4 && top == 4 && right - left == 66 && bottom - top == 36;
+    bool hidden_ok = hidden->clips_x && !hidden->clip_only_x
+        && layout_node_box_clip_box(hidden) == STYLE_OVERFLOW_CLIP_CONTENT_BOX;
+    layout_node_box_clip_rect(empty, 10, 20, &left, &top, &right, &bottom);
+    bool empty_ok = empty->clip_path_clip
+        && empty->clip_flags_reserved == LAYOUT_NODE_CLIP_EMPTY
+        && left == 10 && right == 10 && top == 20 && bottom == 20;
+    if (!content_ok || !hidden_ok || !empty_ok)
+        fprintf(stderr, "packed clip: content=%d (box %u margin %u rect "
+                "%d,%d %dx%d) hidden=%d (box %u) empty=%d (field %u)\n",
+                content_ok, (unsigned) layout_node_box_clip_box(content),
+                layout_node_box_clip_margin(content), left, top,
+                right - left, bottom - top, hidden_ok,
+                (unsigned) layout_node_box_clip_box(hidden), empty_ok,
+                (unsigned) empty->clip_flags_reserved);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0u && budget_uninstall_lexbor(&budget));
+    CHECK(content_ok && hidden_ok && empty_ok);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     /* The reuse-invalidation cases, for the differential verifier gate
@@ -1429,6 +1628,16 @@ int main(int argc, char **argv)
         int arabic = test_text_measure_cache_arabic();
         return keys != 0 || yields != 0 || layout != 0 || arabic != 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--scroll-hidden-only") == 0) {
+        int flow = test_scroll_hidden_x_from_flow();
+        int packed = test_packed_clip_box_values();
+        return flow != 0 || packed != 0;
+    }
+    CHECK(test_scroll_hidden_x_from_flow() == 0);
+    CHECK(test_packed_clip_box_values() == 0);
+    if (argc == 2 && strcmp(argv[1], "--anchor-only") == 0)
+        return test_layout_anchor_positioning();
+    CHECK(test_layout_anchor_positioning() == 0);
     CHECK(test_text_measure_cache_keys() == 0);
     CHECK(test_text_measure_cache_yields() == 0);
     CHECK(test_text_measure_cache_layout() == 0);

@@ -1508,6 +1508,14 @@ static bool test_input_mapping_and_menu(void)
           && intent.setting.id
                  == PSP_UI_SETTING_TLS_SESSION_PERSISTENCE
           && !intent.setting.value.boolean);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.options_selection == 64);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    intent = psp_ui_update(&ui, &input);
+    CHECK(ui.custom_ca_bundle
+          && intent.setting.id == PSP_UI_SETTING_CUSTOM_CA_BUNDLE
+          && intent.setting.value.boolean);
     input.pressed = PSP_UI_BUTTON_CANCEL;
     (void) psp_ui_update(&ui, &input);
     CHECK(ui.screen == PSP_UI_SCREEN_OPTIONS
@@ -4945,15 +4953,15 @@ static bool test_chrome_retains_bounded_unicode_glyphs(void)
  * The chrome's own glyph vocabulary, checked against the faces the device
  * actually ships.
  *
- * chrome_font_glyph() is reached from exactly three places in src/psp_ui.c:
- * ui_ellipsis_advance() asks for '.', and draw_text_with_font() and
- * chrome_text_width_bytes() ask for every codepoint of whatever string the
- * chrome is drawing. Every string literal in src/psp_ui.c, the src/psp_app
+ * psp_ui_chrome_font_glyph() is reached from exactly three places in src/psp_ui_draw.c:
+ * psp_ui_ellipsis_advance() asks for '.', and psp_ui_draw_text_with_font() and
+ * psp_ui_chrome_text_width_bytes() ask for every codepoint of whatever string the
+ * chrome is drawing. Every string literal in src/psp_ui*.c, the src/psp_app
  * sources, src/psp_script_main.c and src/danzeff_input.c is ASCII, except
  * the Square-button symbol drawn directly as an outline, so the
  * fixed part
  * of that vocabulary is the retained cache range U+0020..U+007E; the variable
- * part is page-derived text, for which draw_text_with_font() names a table of
+ * part is page-derived text, for which psp_ui_draw_text_with_font() names a table of
  * Unicode punctuation it maps to ASCII and falls back to a drawn tile
  * otherwise.
  *
@@ -4994,7 +5002,7 @@ static bool test_chrome_vocabulary_resolves_in_the_shipped_subset(void)
         }
     }
 
-    /* The punctuation draw_text_with_font() names, minus U+2212 below. The
+    /* The punctuation psp_ui_draw_text_with_font() names, minus U+2212 below. The
        subset carries all of it, so the chrome draws the real character and
        never reaches the ASCII substitute. */
     static const unsigned punctuation[] = {
@@ -5964,7 +5972,8 @@ static bool test_media_title_uses_unicode_fallback_font(void)
 
 /*
  * The play control inherits the geometry of the overlay the watch page draws
- * over a thumbnail (src/youtube_lite.c: `.play-icon` is a 50x38 box at radius
+ * over a thumbnail (src/youtube_lite_document.c: `.play-icon` is a 50x38 box
+ * at radius
  * 12 centred on left 50% / top 64px; `.play-glyph` centres a light pointer on
  * the same point from its own 52x40 box). Fullscreen adds a one-pixel light
  * outline so the dark control survives a dark decoded frame. What is pinned
@@ -9492,6 +9501,75 @@ static bool test_site_javascript_and_basic_fallback_name_value_in_effect(void)
     return true;
 }
 
+/* Custom root CAs: the trust set is fixed for the process. A change waits
+   for a restart instead of switching under pages verified by the old set,
+   a bundle that is on but not in use says so (row "Error", one toast), and
+   a session that ran under the user's roots keeps its responses out of the
+   disk cache. */
+static bool test_custom_roots_trust_set(void)
+{
+    static const char missing[] = "CUSTOM ROOTS MISSING OR INVALID";
+    PspUiState ui;
+    psp_ui_init(&ui);
+    psp_custom_roots_boot(&ui, true, true, true);
+    CHECK(ui.custom_ca_bundle && ui.custom_ca_bundle_active
+          && !ui.custom_ca_bundle_restart
+          && psp_custom_roots_notice(&ui) == NULL
+          && !psp_custom_roots_disk_cache_saves(&ui));
+    /* Off while the user's roots are in use waits for a restart, and the
+       session still ran under them. */
+    psp_custom_roots_changed(&ui, false, false);
+    CHECK(!ui.custom_ca_bundle && ui.custom_ca_bundle_active
+          && ui.custom_ca_bundle_restart
+          && strcmp(ui.status, "BUNDLED ROOTS SAVED - RESTART TO APPLY") == 0
+          && !psp_custom_roots_disk_cache_saves(&ui));
+    /* Back on with the bundle in use: nothing left to apply. */
+    psp_custom_roots_changed(&ui, true, true);
+    CHECK(ui.custom_ca_bundle && !ui.custom_ca_bundle_restart
+          && strcmp(ui.status, "CUSTOM ROOTS ACTIVE") == 0);
+    /* On with a different file: it applies at the next start. */
+    psp_custom_roots_changed(&ui, true, false);
+    CHECK(ui.custom_ca_bundle_restart
+          && strcmp(ui.status, "CUSTOM ROOTS SAVED - RESTART TO APPLY") == 0);
+    /* The transport dropped the pinned bundle (changed or unreadable since
+       boot): bundled roots in use, said once. */
+    psp_custom_roots_changed(&ui, true, true);
+    psp_custom_roots_refused(&ui);
+    CHECK(ui.custom_ca_bundle && !ui.custom_ca_bundle_active
+          && !ui.custom_ca_bundle_restart
+          && strcmp(ui.status, missing) == 0
+          && psp_custom_roots_disk_cache_saves(&ui));
+    ui.status[0] = '\0';
+    psp_custom_roots_refused(&ui);
+    CHECK(ui.status[0] == '\0');
+
+    /* Boot found the bundle missing or invalid: the notice, then Off is
+       already in effect and On waits for a restart. */
+    psp_ui_init(&ui);
+    psp_custom_roots_boot(&ui, true, true, false);
+    CHECK(psp_custom_roots_notice(&ui) != NULL
+          && strcmp(psp_custom_roots_notice(&ui), missing) == 0
+          && !ui.custom_ca_bundle_restart);
+    psp_custom_roots_changed(&ui, false, false);
+    CHECK(!ui.custom_ca_bundle_restart && psp_custom_roots_notice(&ui) == NULL
+          && strcmp(ui.status, "BUNDLED ROOTS RESTORED") == 0);
+    psp_custom_roots_changed(&ui, true, false);
+    CHECK(ui.custom_ca_bundle_restart && psp_custom_roots_notice(&ui) == NULL
+          && strcmp(ui.status, "CUSTOM ROOTS SAVED - RESTART TO APPLY") == 0);
+
+    /* A start that does not check the bundle (a trace run) applies it at
+       the next ordinary start and raises no alarm. */
+    psp_ui_init(&ui);
+    psp_custom_roots_boot(&ui, true, false, false);
+    CHECK(ui.custom_ca_bundle_restart && psp_custom_roots_notice(&ui) == NULL);
+    psp_ui_init(&ui);
+    psp_custom_roots_boot(&ui, false, true, false);
+    CHECK(!ui.custom_ca_bundle && !ui.custom_ca_bundle_restart
+          && psp_custom_roots_notice(&ui) == NULL
+          && psp_custom_roots_disk_cache_saves(&ui));
+    return true;
+}
+
 /* Square turns captions on and off in one press while a video plays, and
    picks the track last shown; it stays the menu's and the failure panel's
    own button there. */
@@ -10563,6 +10641,7 @@ int main(void)
     if (!test_media_chrome_warmup_avoids_unused_weight()
         || !test_media_control_ground_exact_colors()) return 1;
     if (!test_queue_square_is_modal()) return 1;
+    if (!test_custom_roots_trust_set()) return 1;
     if (!test_square_toggles_captions()
         || !test_slow_open_and_quality_retry_notes()
         || !test_focus_change_shows_hint_bar()) return 1;

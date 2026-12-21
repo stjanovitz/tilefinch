@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "tilefinch/page_dialog.h"
 #include "tilefinch/budget.h"
@@ -866,7 +867,7 @@ typedef struct {
    and each of those overflows cost a full style and image rebuild on the
    page's largest documents. An overflowed journal resets layout reuse (every
    style re-resolves, 90% of them to the same values) and re-derives the image
-   table. 640 records are 53,760 bytes per active realm on the PSP (84 each),
+   table. 640 records are 46,080 bytes per active realm on the PSP (72 each),
    and as much of the owner's stack while one is consumed. */
 #define SCRIPT_MUTATION_JOURNAL_LIMIT 640u
 #define SCRIPT_MUTATION_ATTRIBUTE_LIMIT 32u
@@ -899,6 +900,57 @@ typedef enum {
        dereference a retired node to classify the layout effect. */
     SCRIPT_MUTATION_HEAD_SCRIPT
 } ScriptMutationKind;
+
+/* What a recorded write is: facts the bridge has in hand when it records
+   it (its kind, the class of its attribute name, whether it inserted
+   detached content), kept as bits so that a reader tests one instead of
+   deriving it again from the kind and the name. A fact describes the
+   change. It is never a reader's decision, and never a statement about the
+   stylesheet: the sheet can change between the write and the read (a style
+   source appended in the same turn), so what a selector names is asked of
+   the sheet the reader holds.
+
+   A record carries exactly one of the kind and attribute-class bits (the
+   writes coalesced into it share kind and name), plus INSERTED. The
+   journal's `effects` is the OR over every write since it was last consumed,
+   recorded or not, so one test of it skips a whole journal, also past an
+   overflow. script_mutation_effects() is the one definition of the table. */
+enum {
+    /* SCRIPT_MUTATION_TEXT: character data changed. */
+    SCRIPT_MUTATION_EFFECT_TEXT = 1u << 0,
+    /* SCRIPT_MUTATION_INNER_HTML: an element's children replaced by a parse. */
+    SCRIPT_MUTATION_EFFECT_MARKUP = 1u << 1,
+    /* SCRIPT_MUTATION_CHILD_LIST: a child inserted, removed or moved. */
+    SCRIPT_MUTATION_EFFECT_CHILD_LIST = 1u << 2,
+    /* SCRIPT_MUTATION_HEAD_SCRIPT. */
+    SCRIPT_MUTATION_EFFECT_HEAD_SCRIPT = 1u << 3,
+    /* The record's first write inserted content from a detached tree
+       (inserted_from_detached). Only such a record can make content
+       transient: a journal without the bit holds no transient record. */
+    SCRIPT_MUTATION_EFFECT_INSERTED = 1u << 4,
+    /* SCRIPT_MUTATION_UNKNOWN: a change the bridge could not classify. */
+    SCRIPT_MUTATION_EFFECT_UNCLASSIFIED = 1u << 5,
+    /* SCRIPT_MUTATION_CANVAS: pixels published or a surface (re)made. */
+    SCRIPT_MUTATION_EFFECT_CANVAS = 1u << 6,
+    /* SCRIPT_MUTATION_INLINE_STYLE: one inline declaration, by property. */
+    SCRIPT_MUTATION_EFFECT_INLINE_STYLE = 1u << 7,
+    /* SCRIPT_MUTATION_ATTRIBUTE, by the class of the attribute's name: */
+    SCRIPT_MUTATION_EFFECT_CLASS = 1u << 8,           /* class */
+    SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE = 1u << 9, /* style */
+    /* data-tilefinch-focus, the frontend's focus marker. */
+    SCRIPT_MUTATION_EFFECT_FOCUS_MARKER = 1u << 10,
+    /* Author bookkeeping: data-*, engine state (data-tilefinch*) apart. */
+    SCRIPT_MUTATION_EFFECT_AUTHOR_DATA = 1u << 11,
+    /* Any other name (id and engine state included), or none. */
+    SCRIPT_MUTATION_EFFECT_ATTRIBUTE = 1u << 12
+};
+/* Every attribute write, whatever the name's class. */
+#define SCRIPT_MUTATION_EFFECTS_ATTRIBUTES \
+    (SCRIPT_MUTATION_EFFECT_CLASS | SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE \
+     | SCRIPT_MUTATION_EFFECT_FOCUS_MARKER \
+     | SCRIPT_MUTATION_EFFECT_AUTHOR_DATA | SCRIPT_MUTATION_EFFECT_ATTRIBUTE)
+/* A journal the Budget refused: everything may have happened. */
+#define SCRIPT_MUTATION_EFFECTS_ALL 0xffffu
 
 typedef struct {
     ScriptMutationKind kind;
@@ -941,6 +993,9 @@ typedef struct {
     /* An inline style write of only box geometry: which images and SVG rasters
        below this element exist and what they draw is as it was. */
     bool keeps_images;
+    /* SCRIPT_MUTATION_EFFECT_* of the writes coalesced here. In padding the
+       record already had, on the PSP and on a 64-bit host. */
+    uint16_t effects;
     /* For tree and text changes the bridge probed while the change was
        visible (stylesheet_tree_change_has_entries): which :has() entries
        of the journal's plan build (`has_serial`) the writes coalesced here
@@ -976,6 +1031,9 @@ typedef struct {
        did, or when builds were mixed (every summary then means "all"). */
     uint32_t has_serial;
     bool has_serial_mixed;
+    /* SCRIPT_MUTATION_EFFECT_* of every write since the last consume, those
+       an overflow left without a record included. */
+    uint16_t effects;
     /* Once `overflowed`: connected elements whose subtrees hold every
        change the records could not (for a change at an element, its
        parent; for a tree or text change, its parent's parent), merged into
@@ -1011,6 +1069,246 @@ typedef struct {
     const LayoutReuseCache *reuse_cache;
     uint64_t reuse_epoch;
 } ScriptMutationJournal;
+
+/* Whether `length` bytes of `name` are `lower` (lower-case ASCII), letters
+   compared without case as attribute names are. Inline and locale-free:
+   this runs for every attribute write. */
+static inline bool script_mutation_name_has(const char *name,
+                                            const char *lower, size_t length)
+{
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) name[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char) (c + ('a' - 'A'));
+        if (c != (unsigned char) lower[i]) return false;
+    }
+    return true;
+}
+
+/* The kind and attribute-class fact of one write (the table above).
+   `name` is the attribute as written or as a record keeps it (case is
+   folded here; a record's truncated name keeps its class, which reads at
+   most the first 20 bytes). The bridge calls this once per write and reuses
+   the answer for its own focus-marker and style-attribute tests. Most
+   names (id, href, aria-*) leave at their first byte. */
+static inline uint16_t script_mutation_effects(ScriptMutationKind kind,
+                                               const char *name,
+                                               size_t length)
+{
+    switch (kind) {
+    case SCRIPT_MUTATION_TEXT: return SCRIPT_MUTATION_EFFECT_TEXT;
+    case SCRIPT_MUTATION_INNER_HTML: return SCRIPT_MUTATION_EFFECT_MARKUP;
+    case SCRIPT_MUTATION_CHILD_LIST: return SCRIPT_MUTATION_EFFECT_CHILD_LIST;
+    case SCRIPT_MUTATION_HEAD_SCRIPT:
+        return SCRIPT_MUTATION_EFFECT_HEAD_SCRIPT;
+    case SCRIPT_MUTATION_CANVAS: return SCRIPT_MUTATION_EFFECT_CANVAS;
+    case SCRIPT_MUTATION_INLINE_STYLE:
+        return SCRIPT_MUTATION_EFFECT_INLINE_STYLE;
+    case SCRIPT_MUTATION_ATTRIBUTE: break;
+    case SCRIPT_MUTATION_UNKNOWN:
+    default: return SCRIPT_MUTATION_EFFECT_UNCLASSIFIED;
+    }
+    if (name == NULL || length < 5u)
+        return SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+    switch (name[0]) {
+    case 'c': case 'C':
+        return length == 5u && script_mutation_name_has(name, "class", 5u)
+            ? SCRIPT_MUTATION_EFFECT_CLASS : SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+    case 's': case 'S':
+        return length == 5u && script_mutation_name_has(name, "style", 5u)
+            ? SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE
+            : SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+    case 'd': case 'D': break;
+    default: return SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+    }
+    if (!script_mutation_name_has(name, "data-", 5u))
+        return SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+    if (length < 14u || !script_mutation_name_has(name + 5, "tilefinch", 9u))
+        return SCRIPT_MUTATION_EFFECT_AUTHOR_DATA;
+    return length == 20u && script_mutation_name_has(name + 14, "-focus", 6u)
+        ? SCRIPT_MUTATION_EFFECT_FOCUS_MARKER
+        : SCRIPT_MUTATION_EFFECT_ATTRIBUTE;
+}
+
+/* The facts a record's own fields give, which is what the bridge set as it
+   recorded it. Code that writes a record by hand (tests) sets `effects`
+   and ORs it into the journal's with this. */
+static inline uint16_t script_mutation_record_effects(
+    const ScriptMutationRecord *record)
+{
+    return (uint16_t) (script_mutation_effects(
+                           record->kind, record->attribute,
+                           strlen(record->attribute))
+                       | (record->inserted_from_detached
+                              ? SCRIPT_MUTATION_EFFECT_INSERTED : 0));
+}
+
+/* Host-only validation of the facts (TILEFINCH_TRACE_MUTATION_FACTS,
+   src/js_runtime/mutation_facts_check.inc), compiled out of the PSP and
+   trace-free builds. CHECK holds every record of a journal a reader is
+   about to walk against the table; ACTED is a reader saying "the record's
+   own fields made me act on it as `effects`", which the record's and the
+   journal's bits must then show; WITHIN is below. */
+#if !defined(TILEFINCH_NO_TRACE) && !defined(__PSP__)
+bool script_mutation_facts_checking(void);
+void script_mutation_facts_check(const ScriptMutationJournal *journal,
+                                 const char *site);
+void script_mutation_facts_acted(const ScriptMutationJournal *journal,
+                                 const ScriptMutationRecord *record,
+                                 unsigned effects, const char *site);
+void script_mutation_facts_within(const ScriptMutationJournal *journal,
+                                  unsigned allowed, const char *site);
+void script_mutation_facts_skipped(const ScriptMutationJournal *journal,
+                                   unsigned effects);
+/* A reader skipped a journal for lacking `effects`: no record has them. */
+#define SCRIPT_MUTATION_FACTS_SKIPPED(journal, effects, any) \
+    do { \
+        if (!(any) && script_mutation_facts_checking()) \
+            script_mutation_facts_skipped((journal), (effects)); \
+    } while (0)
+#define SCRIPT_MUTATION_FACTS_CHECK(journal, site) \
+    do { \
+        if (script_mutation_facts_checking()) \
+            script_mutation_facts_check((journal), (site)); \
+    } while (0)
+#define SCRIPT_MUTATION_FACT_ACTED(journal, record, effects, site) \
+    do { \
+        if (script_mutation_facts_checking()) \
+            script_mutation_facts_acted((journal), (record), (effects), \
+                                        (site)); \
+    } while (0)
+/* A reader about to ask "is every record one of `allowed`": walking the
+   records and testing the journal's bits must agree. */
+#define SCRIPT_MUTATION_FACTS_WITHIN(journal, allowed, site) \
+    do { \
+        if (script_mutation_facts_checking()) \
+            script_mutation_facts_within((journal), (allowed), (site)); \
+    } while (0)
+#else
+#define SCRIPT_MUTATION_FACTS_SKIPPED(journal, effects, any) ((void) 0)
+#define SCRIPT_MUTATION_FACTS_CHECK(journal, site) ((void) 0)
+#define SCRIPT_MUTATION_FACT_ACTED(journal, record, effects, site) ((void) 0)
+#define SCRIPT_MUTATION_FACTS_WITHIN(journal, allowed, site) ((void) 0)
+#endif
+
+/* Whether any write since the last consume was one of `effects`. A journal
+   without the bit holds no such record, so a reader that looks for one
+   skips the journal whole; exact also past an overflow, since the journal's
+   bits count the writes that got no record. */
+static inline bool script_mutations_any(const ScriptMutationJournal *journal,
+                                        unsigned effects)
+{
+    const bool any = (journal->effects & effects) != 0;
+    SCRIPT_MUTATION_FACTS_SKIPPED(journal, effects, any);
+    return any;
+}
+
+/* Whether every write since the last consume was one of `effects`. Of a
+   COMPLETE journal (script_mutations_trust) this is "every record is one
+   of them", which is what its callers ask; past an overflow it also holds
+   the writes without a record to the answer. */
+static inline bool script_mutations_only(const ScriptMutationJournal *journal,
+                                         unsigned effects)
+{
+    return (journal->effects & ~effects) == 0;
+}
+
+/* How far a journal's records can be trusted to be everything that
+   changed: the one answer a reader starts from, instead of its own
+   selection of the flags above.
+
+     COMPLETE  every change has a record, and every node the turn freed was
+               reported, so no record names freed memory;
+     ROOTS     the journal overflowed: the changes without a record are
+               inside the subtrees of overflow_roots, each still connected;
+     UNKNOWN   anything may have changed anywhere: no journal, an overflow
+               whose roots could not all be kept, or a freed node nobody
+               reported.
+
+   The bridge raises `overflowed` whenever it raises
+   `retirement_unobserved`, so "not overflowed" and COMPLETE are the same
+   journals; a reader asks for COMPLETE either way. */
+typedef enum {
+    SCRIPT_MUTATIONS_UNKNOWN,
+    SCRIPT_MUTATIONS_ROOTS,
+    SCRIPT_MUTATIONS_COMPLETE
+} ScriptMutationsTrust;
+
+static inline ScriptMutationsTrust script_mutations_trust(
+    const ScriptMutationJournal *journal)
+{
+    if (journal == NULL || journal->retirement_unobserved)
+        return SCRIPT_MUTATIONS_UNKNOWN;
+    if (!journal->overflowed) return SCRIPT_MUTATIONS_COMPLETE;
+    return journal->overflow_root_count != 0 && !journal->overflow_roots_lost
+        ? SCRIPT_MUTATIONS_ROOTS : SCRIPT_MUTATIONS_UNKNOWN;
+}
+
+/* Work a journal says the turn still owes before what the page derived
+   from the DOM matches it again. Trust is about the records; this is about
+   what they, or an overflow, ask for. The relayout plan reads the flags
+   themselves, since it schedules each piece of work; every other reader
+   asks whether any of the work it cannot stand is owed. */
+enum {
+    /* resource_rebuild_required: a style source or resource element
+       changed. */
+    SCRIPT_MUTATIONS_OWE_SOURCES = 1u << 0,
+    /* stylesheet_rebuild_required: ... and the sheet has not taken it. The
+       bridge raises it only with SOURCES; a settled read clears it alone. */
+    SCRIPT_MUTATIONS_OWE_SHEET = 1u << 1,
+    /* image_rebuild_required: the image table must be derived again. */
+    SCRIPT_MUTATIONS_OWE_IMAGE_TABLE = 1u << 2,
+    /* image_resource_scan_required: images to discover. */
+    SCRIPT_MUTATIONS_OWE_IMAGE_SCAN = 1u << 3,
+    /* image_resource_refresh_required: known images to load or draw again. */
+    SCRIPT_MUTATIONS_OWE_IMAGE_REFRESH = 1u << 4,
+    /* conservative_resource_scan: the resource consequences could not be
+       itemized; the whole document's are compared. Every overflow owes it. */
+    SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT = 1u << 5
+};
+/* The named needs. A reader names the one it needs; these are the only
+   places the flags are combined.
+
+   FOR_STYLE: the installed sheet is the one the DOM's style sources give,
+   so a style resolved from it is the page's. A style read does not look at
+   the image table, so image work may be owed.
+   DISCOVERY: resources the page does not know yet. A refresh of an image it
+   already knows is not discovery: the image hold waits for exactly those.
+   FOR_LAYOUT: the published layout's boxes stand: nothing to discover and
+   no known image about to change its box. */
+#define SCRIPT_MUTATIONS_OWE_FOR_STYLE \
+    (SCRIPT_MUTATIONS_OWE_SOURCES | SCRIPT_MUTATIONS_OWE_SHEET \
+     | SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT)
+#define SCRIPT_MUTATIONS_OWE_DISCOVERY \
+    (SCRIPT_MUTATIONS_OWE_SOURCES | SCRIPT_MUTATIONS_OWE_IMAGE_SCAN \
+     | SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT)
+#define SCRIPT_MUTATIONS_OWE_FOR_LAYOUT \
+    (SCRIPT_MUTATIONS_OWE_DISCOVERY | SCRIPT_MUTATIONS_OWE_IMAGE_REFRESH)
+
+static inline bool script_mutations_owe(const ScriptMutationJournal *journal,
+                                        unsigned work)
+{
+    return ((work & SCRIPT_MUTATIONS_OWE_SOURCES) != 0
+            && journal->resource_rebuild_required)
+        || ((work & SCRIPT_MUTATIONS_OWE_SHEET) != 0
+            && journal->stylesheet_rebuild_required)
+        || ((work & SCRIPT_MUTATIONS_OWE_IMAGE_TABLE) != 0
+            && journal->image_rebuild_required)
+        || ((work & SCRIPT_MUTATIONS_OWE_IMAGE_SCAN) != 0
+            && journal->image_resource_scan_required)
+        || ((work & SCRIPT_MUTATIONS_OWE_IMAGE_REFRESH) != 0
+            && journal->image_resource_refresh_required)
+        || ((work & SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT) != 0
+            && journal->conservative_resource_scan);
+}
+
+/* A reader's whole question: the records are everything that changed, and
+   none of `work` is owed. False without a journal. */
+static inline bool script_mutations_exact(const ScriptMutationJournal *journal,
+                                          unsigned work)
+{
+    return script_mutations_trust(journal) == SCRIPT_MUTATIONS_COMPLETE
+        && !script_mutations_owe(journal, work);
+}
 
 /* A record's exact changed tokens, or NULL when it has none. */
 static inline const uint32_t *script_mutation_record_tokens(
@@ -1682,6 +1980,8 @@ size_t script_runtime_release_preloaded_scripts(ScriptRuntime *runtime,
    kept. Allocates no QuickJS heap; returns the Budget bytes freed. */
 size_t script_runtime_reclaim_for_admission(ScriptRuntime *runtime,
                                             size_t needed, bool include_store);
+size_t script_runtime_reclaim_source_store(ScriptRuntime *runtime,
+                                           size_t needed);
 /* At most what script_runtime_reclaim_for_admission() could free now. */
 size_t script_runtime_admission_reclaimable(const ScriptRuntime *runtime,
                                             bool include_store);
@@ -2646,8 +2946,10 @@ void script_runtime_set_images(ScriptRuntime *runtime,
    competing for the shared decoder. Pending sources retry in a later turn;
    this does not dispatch author callbacks or discard completed preloads. */
 void script_runtime_pause_image_preloads(ScriptRuntime *runtime);
-/* Whether this realm has attached any shadow root (so shadow composition
-   can change what renders; see document_shadow_light_child_rendered). */
+/* Whether a shadow root this realm attached is in the document (so shadow
+   composition can change what renders; see
+   document_shadow_light_child_rendered). A root whose host is detached does
+   not count until the host connects. */
 bool script_runtime_has_shadow_roots(const ScriptRuntime *runtime);
 void script_runtime_set_stylesheet(ScriptRuntime *runtime,
                                    const Stylesheet *stylesheet);

@@ -1,4 +1,5 @@
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -225,10 +226,7 @@ bool psp_app_heavy_poll(PspApp *app)
     if (!interactive->heavy_rescue_shown
         && tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_RESCUED)) {
         interactive->heavy_rescue_shown = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-heavy: memory-rescue=1 screen=%d\n",
-               (int) ui->screen);
-#endif
+        TF_PROBE(psp_app_heavy_memory_rescue((int) ui->screen));
         if (ui->screen == PSP_UI_SCREEN_PAGE) {
             psp_ui_show_status(ui, "PAGE SCRIPTS STOPPED: NOT ENOUGH MEMORY",
                                PSP_HEAVY_STATUS_FRAMES);
@@ -260,23 +258,8 @@ bool psp_app_heavy_poll(PspApp *app)
     ScriptHeavyState state;
     NavigationHeavyFrames frames;
     if (!tilefinch_view_script_cost(app->browser->view, &state, &frames)) return false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if ((unsigned) state.page_class != interactive->heavy_logged_class
-        || state.waiting_scripts != interactive->heavy_logged_waiting) {
-        interactive->heavy_logged_class = (unsigned) state.page_class;
-        interactive->heavy_logged_waiting = state.waiting_scripts;
-        printf("tilefinch-heavy: class=%u script=%zu estimate-ms=%u "
-               "waiting=%zu/%zu needed=%zu free=%zu text=%zu "
-               "oversized=%zu answered=%d frames-waiting=%zu screen=%d\n",
-               (unsigned) state.page_class, state.script_bytes,
-               (unsigned) state.estimate_ms, state.waiting_scripts,
-               state.waiting_bytes, state.memory_needed, state.memory_free,
-               state.visible_text_bytes, state.oversized_scripts,
-               state.answered ? (state.allowed ? 1 : 0) : -1,
-               frames.waiting_scripts,
-               (int) ui->screen);
-    }
-#endif
+    TF_PROBE(psp_app_heavy_state(
+        interactive, &state, &frames, (int) ui->screen));
     /* A shell's big scripts usually arrive after its first ones (the
        offer then asks first); give them PSP_HEAVY_SHELL_GRACE_US before
        saying the app is starting, so the status does not precede an

@@ -261,7 +261,7 @@ typedef struct {
     uint64_t slice_started_ns;
     size_t slice_work_units;
     /* The realm's pool and its refusal count when this entry began: an
-       entry the pool keeps refusing is out of memory (interrupt_handler). */
+       entry the pool keeps refusing is out of memory (js_rt_interrupt_handler). */
     const BudgetQuickJSPool *pool;
     size_t pool_rejections_started;
     bool memory_exhausted;
@@ -339,9 +339,9 @@ typedef struct {
    new wrapper found in one: an insertion under it may concern a holder.
    It may outlive the hold (the bridge clears it when it finds otherwise),
    but no node of a held tree that has a handle lacks it. A node without a
-   handle has no flags; bridge_event_state_joining never sees one as the
+   handle has no flags; js_dom_bridge_event_state_joining never sees one as the
    parent, since every insertion names its parent by handle (a wrapper,
-   which bridge_wrapper_event_holder marks as it is made). */
+   which js_dom_bridge_wrapper_event_holder marks as it is made). */
 #define BRIDGE_NODE_EVENT_IN_HELD_TREE 0x80u
 #define BRIDGE_NODE_EVENT_STATE \
     (BRIDGE_NODE_EVENT_ROOTED | BRIDGE_NODE_EVENT_HELD \
@@ -665,7 +665,11 @@ typedef struct {
     uint8_t *pixels;
 } DomBridgeCanvasStore;
 
-enum { BRIDGE_MUTATION_KEEPS_IMAGES = 1u, BRIDGE_MUTATION_FOCUS_EDGE = 2u };
+enum {
+    BRIDGE_MUTATION_KEEPS_IMAGES = 1u,
+    BRIDGE_MUTATION_FOCUS_EDGE = 2u,
+    BRIDGE_MUTATION_TEXT_STYLE_INVARIANT = 4u
+};
 
 typedef struct DomBridge {
     PocDocument *document;
@@ -757,6 +761,12 @@ typedef struct DomBridge {
        (bridge_note_plain_wrapper_keys). */
     JSAtom wrapper_plain_keys[DOM_BRIDGE_WRAPPER_PLAIN_KEYS];
     int wrapper_plain_key_count;
+#define DOM_FAST_PROTO_COUNT 30u
+    JSValue fast_protos[DOM_FAST_PROTO_COUNT];
+    uint32_t fast_proto_mask;
+#define DOM_LOCAL_NAME_CACHE_SLOTS 64u
+    uint16_t local_name_cache_tags[DOM_LOCAL_NAME_CACHE_SLOTS];
+    JSValue local_name_cache_values[DOM_LOCAL_NAME_CACHE_SLOTS];
     JSAtom atom_handle;
     JSAtom atom_detached_parent;
     size_t node_capacity;
@@ -796,7 +806,15 @@ typedef struct DomBridge {
         ComputedStyleInputs inputs;
         uint64_t content_generation;
         ComputedStyle style;
+        /* `style` depends on container geometry (the ring's CHAIN bit). */
+        bool consulted;
     } computed_style_memo;
+    /* A trial read (computed_style_resolve) is resolving without the layout
+       flush its page would need. It holds while the sheet's
+       container_consults stays at computed_style_trial_consults: the ring
+       walk writes nothing resolved after the count moved, and stops. */
+    bool computed_style_trial;
+    uint32_t computed_style_trial_consults;
     /* Whether any element from `parent` up is display:none, as the last
        transition snapshot resolved it, under the memo's validity above:
        watched siblings share that ancestor chain. Kept only while the
@@ -887,11 +905,16 @@ typedef struct DomBridge {
         uint32_t epoch;
         size_t scoped_clears;
         size_t full_clears;
-        /* var() lookups under the same validity, cleared with the
-           entries (any change can alter a custom property somewhere).
-           The table exists only once a read resolved a var() against a
-           sheet that declares custom properties. */
+        /* var() lookups under the same validity: emptied with the
+           entries, and on a scoped clear kept only for the elements whose
+           retained styles stay (computed_style_variables_keep). The table
+           exists only once a read resolved a var() against a sheet that
+           declares custom properties. */
         StyleVariableCacheLease variables;
+        /* An element left a tree since the variables were last checked:
+           its address may come back as another element's. */
+        bool variables_stale;
+        size_t variable_drops;
         /* Selector dependencies of the sheet generation below. */
         const void *flags_sheet;
         uint64_t flags_generation;
@@ -1015,6 +1038,11 @@ typedef struct DomBridge {
     uint32_t *shadow_root_handles;
     size_t shadow_root_count;
     size_t shadow_root_capacity;
+    /* js_rt_bridge_shadow_roots_render: tree_version + 1 when it last
+       found no registered root connected (0: none known), and the registry
+       entry that last answered yes, tried first. */
+    uint64_t shadow_detached_version;
+    size_t shadow_rendering_hint;
     ScriptRuntime *host;
     ScriptPostMessageCallback post_message;
     void *post_message_opaque;
@@ -1313,10 +1341,10 @@ typedef enum {
     SCRIPT_HOST_COMMIT_SAME_DOCUMENT,
     SCRIPT_HOST_RESTORE_SAME_DOCUMENT,
     SCRIPT_HOST_UPDATE_GAMEPAD,
-    /* Called by native code through runtime_call_captured(), or by the
-       bridge, rather than through runtime_call_host(). Captured with the
+    /* Called by native code through js_runtime_call_captured(), or by the
+       bridge, rather than through js_runtime_call_host(). Captured with the
        rest, before author code, and some are deleted from the global right
-       after (runtime_creation.inc). */
+       after (js_runtime.c). */
     SCRIPT_HOST_APPLY_PAGE_SCROLL,
     SCRIPT_HOST_FLUSH_PAGE_SCROLL,
     SCRIPT_HOST_DISPATCH_AT,
@@ -1405,8 +1433,8 @@ typedef enum {
 bool js_rt_geometry_opacity_write_begin(DomBridge *bridge, lxb_dom_node_t *node);
 void js_rt_geometry_opacity_write_end(DomBridge *bridge);
 /* An attribute write no style or box reads keeps script's current geometry
-   (see dispatch_state.inc). begin, before the DOM write: whether the write
-   may qualify (it fills `write`). end, after the write was journaled. */
+   (see js_runtime_dispatch.c). begin, before the DOM write: whether the
+   write may qualify (it fills `write`). end, after the write was journaled. */
 typedef struct {
     lxb_dom_node_t *node;
     /* The element's style before the write, and its parent's, when a
@@ -1423,8 +1451,8 @@ bool js_rt_geometry_attribute_write_begin(DomBridge *bridge,
 void js_rt_geometry_attribute_write_end(DomBridge *bridge,
                                         const JsRtGeometryAttributeWrite *write);
 /* A class or inline style write under a display:none ancestor keeps
-   script's current geometry (see dispatch_state.inc). `relational`: the
-   write may change a :has() answer. end, after the write was journaled. */
+   script's current geometry (see js_runtime_dispatch.c). `relational`:
+   the write may change a :has() answer. end, after the write was journaled. */
 bool js_rt_geometry_hidden_write_begin(DomBridge *bridge, lxb_dom_node_t *node,
                                        bool relational);
 void js_rt_geometry_hidden_write_end(DomBridge *bridge);
@@ -1630,7 +1658,7 @@ struct ScriptRuntime {
     bool platform_window_loaded;
     JSPlatformSnapshot *platform_window;
     /* The realm's interfaces are snapshotted when its bootstrap ends
-       (runtime_snapshot_interfaces). */
+       (js_runtime_snapshot_interfaces). */
     bool interface_snapshot;
 #ifdef JS_RT_TEST_INSTRUMENTS
     /* The bootstrap, eager and lazy, publishes its test-only probes. Off
@@ -1760,7 +1788,7 @@ struct ScriptRuntime {
     ScriptWindowName *window_name_slot;
     /* The page window's own string names when author code starts, less the
        private __tilefinch bridges: what a frame WindowProxy reports as its
-       own beyond its realm's (host_primitives.inc frame_scope_keys). */
+       own beyond its realm's (js_runtime_host.c frame_scope_keys). */
     /* Element getAttribute, setAttribute, removeAttribute, URL and
        DOMException as the bootstrap left them, for the native reflected
        attributes (js_runtime/reflected_attributes.inc). */
@@ -2204,9 +2232,9 @@ bool js_rt_admit_cached_compile_source(
 /* Whether module text goes to the function-source store (on unless the lab
    switch TILEFINCH_JS_MODULE_SOURCE_STORE=0 turns it off). */
 bool js_rt_module_source_store_enabled(void);
-/* Function source outside the heap (evaluation.inc, "Function source
-   outside the heap"): bytecode restored from the classic or module cache
-   refers to its script's text by offset. Call begin before JS_ReadObject()
+/* Function source outside the heap (js_runtime_evaluation.c, "Function
+   source outside the heap"): bytecode restored from the classic or module
+   cache refers to its script's text by offset. Call begin before JS_ReadObject()
    with the script text (NULL if not at hand: functions that need it then
    do not restore) and end after it with what begin returned and the same
    text. A false end means the restored functions cannot read their text
@@ -2581,8 +2609,8 @@ void js_rt_script_element_states_purge_marked(
     DomBridge *bridge,
     const unsigned char marked[SCRIPT_DYNAMIC_NODE_LIMIT]);
 
-/* js_dom_bindings.c symbols referenced by the orchestrator (install
-   chain and shared node/mutation machinery). */
+/* DOM bridge symbols referenced by the orchestrator (install chain and
+   shared node/mutation machinery). */
 void bridge_invalidate_node_slot(DomBridge *bridge, size_t slot);
 void bridge_release_native_node_pin(DomBridge *bridge, int64_t handle);
 void bridge_pin_node_slot(DomBridge *bridge, size_t slot);
@@ -2607,7 +2635,15 @@ bool js_rt_bridge_layout_truncated(const DomBridge *bridge);
 const LayoutNodeBox *js_rt_bridge_proven_box(const DomBridge *bridge,
                                              const lxb_dom_node_t *node);
 bool js_rt_notify_style_flushed(JSContext *context);
+/* Whether js_rt_notify_style_flushed would call the transition watcher now:
+   it is installed and was not notified at these generations. */
+bool js_rt_style_flushed_pending(JSContext *context);
 bool bridge_node_is_connected(const lxb_dom_node_t *node);
+/* Whether a registered shadow root's carrier is in a document, so shadow
+   composition and shadow-scoped rules can change what renders. A root on
+   a detached host (a feature probe) cannot; it counts again from the
+   change that connects its host. */
+bool js_rt_bridge_shadow_roots_render(DomBridge *bridge);
 void js_rt_bridge_note_canvas_mutation(DomBridge *bridge,
                                        lxb_dom_node_t *node,
                                        bool paint_only);
@@ -2753,7 +2789,7 @@ JSValue js_media_capture_command(JSContext *context, JSValueConst this_value,
 JSValue js_media_capture_permission(JSContext *context,
                                     JSValueConst this_value, int argc,
                                     JSValueConst *argv);
-/* Task-boundary work (runtime_loop.inc runs the author code): the
+/* Task-boundary work (js_runtime_loop.c runs the author code): the
    generation of a session the browser stopped while this realm held live
    tracks (0 when none; the realm's count is cleared), and whether a
    permissions.query() status must re-read its state. */
@@ -2944,6 +2980,17 @@ void js_rt_bridge_computed_style_note_mutation(
 bool js_rt_bridge_computed_style_drop_within(DomBridge *bridge,
                                              lxb_dom_node_t *const *roots,
                                              size_t count);
+/* script_mutations_exact() for the realm's live journal: a journal the
+   Budget refused recorded nothing, so nothing is exact, and one no write
+   has allocated yet has nothing to say against the published state. */
+static inline bool js_rt_bridge_mutations_exact(const DomBridge *bridge,
+                                                unsigned work)
+{
+    return !bridge->mutations_unrecorded
+        && (bridge->mutations == NULL
+            || script_mutations_exact(bridge->mutations, work));
+}
+
 /* After a host style write (document_style_changed) that the bridge made
    with the generation folded to `before` just ahead of it, and whose every
    effect on computed styles drops already queued cover: retained styles
@@ -2954,6 +3001,22 @@ void js_rt_bridge_computed_style_host_described(DomBridge *bridge,
 /* Bytes the getComputedStyle caches hold (ancestor styles plus the var()
    table), for the profile report and tests. */
 size_t js_rt_bridge_computed_style_cache_bytes(const DomBridge *bridge);
+/* The computed-style ring's consulted bits. OWN: resolving the element's
+   own cascade moved the sheet's container_consults (a container query or
+   unit, directly or through a cached var() value). CHAIN: OWN, or its
+   parent's style was CHAIN when the entry was last validated: the style
+   depends on container geometry somewhere up the chain. OWN holds while the
+   entry does (its own inputs are unchanged unless a drop removed it); CHAIN
+   is recomputed whenever the entry is revalidated against its parent. */
+#define COMPUTED_STYLE_CONSULTED_OWN 1u
+#define COMPUTED_STYLE_CONSULTED_CHAIN 2u
+/* Host test hook (not in TILEFINCH_NO_TRACE builds): the ring entry's
+   consulted bits for `node` (memo false), or whether the memo's style for
+   `node` depends on container geometry (memo true, 0 or 1); -1 when
+   nothing retained names `node`. */
+int js_rt_bridge_computed_style_consulted(const DomBridge *bridge,
+                                          const lxb_dom_node_t *node,
+                                          bool memo);
 /* Whether a retained computed style (ring or memo) names `node`. */
 bool js_rt_bridge_computed_style_cache_holds(const DomBridge *bridge,
                                              const lxb_dom_node_t *node);
@@ -3029,6 +3092,10 @@ JSValue js_dom_sheet_revision(JSContext *context, JSValueConst this_value,
                                int argc, JSValueConst *argv);
 JSValue js_css_statement_ends(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv);
+JSValue js_css_rule_open(JSContext *context, JSValueConst this_value,
+                         int argc, JSValueConst *argv);
+JSValue js_css_motion_extract(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv);
 JSValue js_font_shorthand_valid(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_css_register_property(JSContext *context, JSValueConst this_value,
@@ -3080,6 +3147,10 @@ JSValue js_dom_pre_insert_clear(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_dom_make_wrapper(JSContext *context, JSValueConst this_value,
                             int argc, JSValueConst *argv);
+JSValue js_dom_cache_fast_proto(JSContext *context, JSValueConst this_value,
+                                int argc, JSValueConst *argv);
+JSValue js_dom_wrap_fast(JSContext *context, JSValueConst this_value,
+                         int argc, JSValueConst *argv);
 JSValue js_dom_keep_node_handle(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_dom_hold_handle_release(JSContext *context, JSValueConst this_value,
@@ -3153,7 +3224,7 @@ size_t js_lazy_webpack_relieve_compressed(ScriptRuntime *runtime,
    compressed copy stays, so nothing is lost. */
 size_t js_lazy_webpack_text_trim(ScriptRuntime *runtime, size_t allowance);
 /* True once the realm's external-source hooks are installed
-   (evaluation.inc). */
+   (js_runtime_evaluation.c). */
 bool js_rt_external_source_hooks(ScriptRuntime *runtime);
 
 #endif

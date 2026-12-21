@@ -457,9 +457,16 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-result_dir="$build_dir/ppsspp-input-script-latest"
-rm -rf "$result_dir"
-mkdir -p "$result_dir"
+if [ -n "${TILEFINCH_JOURNEY_RESULT:-}" ]; then
+    # Only run-perf-journeys sets this. Standalone runners (including
+    # profile training) still read the standard build-local latest path.
+    result_dir=$TILEFINCH_JOURNEY_RESULT
+    mkdir "$result_dir"
+else
+    result_dir="$build_dir/ppsspp-input-script-latest"
+    rm -rf "$result_dir"
+    mkdir -p "$result_dir"
+fi
 
 # Every run gets its own HOME, so the profile the settings and the bookmark
 # toggle write is created fresh. That is what lets the trace be exact rather
@@ -738,11 +745,10 @@ run_once() {
     [ -z "${emulator_pid:-}" ] || wait "$emulator_pid" 2>/dev/null || true
 
     run_result="$result_dir/run-$run_index"
-    mkdir -p "$run_result"
-    for f in "$emulator_log" "$emulator_console" "$emulator_stdout" \
-             "$emulator_stderr" "$validation_log"; do
-        [ -f "$f" ] && cp "$f" "$run_result/" 2>/dev/null || true
-    done
+    mkdir "$run_result" || return 1
+    sh "$root/scripts/retain-emulator-logs.sh" "$run_result" \
+        "$emulator_log" "$emulator_console" "$emulator_stdout" "$emulator_stderr" || return 1
+    [ ! -f "$validation_log" ] || cp "$validation_log" "$run_result/" || return 1
     cp "$run_dir/script.ini" "$run_result/ppsspp-requested.ini"
     # Mark samples, and the full-resolution final frame dump_frame=1 asks for.
     # A component-stage run's slot module writes its final frame beside
@@ -793,7 +799,7 @@ run_once() {
         2>/dev/null >"$run_result/trace.txt" || true
     if [ "$network_offline" -eq 1 ]; then
         python3 "$root/tools/check_ppsspp_network.py" \
-            "$run_result/ppsspp.log" >"$run_result/network-check.txt" 2>&1 || {
+            "$emulator_log" >"$run_result/network-check.txt" 2>&1 || {
             cat "$run_result/network-check.txt" >&2
             printf '%s\n' \
                 "FAIL: offline run $run_index reached past loopback (or left no -d log)." \

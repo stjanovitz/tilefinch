@@ -80,7 +80,10 @@ Two things only this build enforces:
   The aggregate `psp-size` `text` column is not used because it includes
   read-only data and does not isolate executable code.
   Raising either ratchet requires a re-measurement and a device-cost
-  justification, not a bigger number.
+  justification, not a bigger number. The ratchet assumes the default
+  `TILEFINCH_PSP_TRANSPORT_LTO=ON`; a tree with it OFF relinks faster but
+  is over the limit by construction and is never a size measurement
+  ([PSP cross-build](docs/DEVELOPMENT.md#psp-cross-build)).
 - **The real Allegrex toolchain.** Host-only assumptions (64-bit pointers,
   `%u` with `uint32_t`, glibc-isms) surface here and nowhere else.
 
@@ -95,7 +98,7 @@ through LaunchServices and repair only a disposable copy when Homebrew's app
 bundle seal is invalid.
 
 **Device-facing code is shared, not copied.** Scanout lives in
-`src/psp_display.c` and the chrome in `src/psp_ui.c`, each behind a header in
+`src/psp_display.c` and the chrome in `src/psp_ui*.c`, each behind a header in
 `internal/include/tilefinch/`. A seam that lets the host substitute a fake (see
 `PspDisplayBackend`) makes device logic testable in CTest; prefer it to a
 second implementation.
@@ -208,7 +211,21 @@ These rules keep verification evidence trustworthy:
   run, read the emulator's HLE log before theorising about engine internals:
   `scripts/run-ppsspp-network.sh` honours a `PPSSPP=` variable, so a wrapper
   that adds `-d` gets a full syscall trace in
-  `build-preset-psp/ppsspp-network-latest/ppsspp.log`.
+  `build-preset-psp/ppsspp-network-latest/ppsspp.log.gz`.
+
+## Local storage
+
+- Start large investigations with the read-only `python3 scripts/storage.py
+  report` (add `--work-dir PATH` for a separate work folder). Aim for under
+  10 GiB at rest; flag growth at 15 GiB and review at 20 GiB. These are
+  reminders, not deletion thresholds.
+- Give each agent a [private experiment](docs/DEVELOPMENT.md#local-experiments)
+  and its own build directory. Keep only requested checkpoints in timing
+  runs; never reduce visual, fidelity or failure evidence to save space.
+- After integration, record the result, archive useful evidence and review
+  disposable outputs with their owner. Never retire active or unique work,
+  shared dependencies, fixtures, or another agent's builds. No broad cleans.
+  Follow the post-publication retention step in the release process.
 
 ## Commits
 

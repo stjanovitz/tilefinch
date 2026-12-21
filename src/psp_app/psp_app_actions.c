@@ -3,6 +3,7 @@
  * supplies values sampled for the current loop iteration.
  */
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 #include "tilefinch/embed.h"
 #include "tilefinch/psp_image_view.h"
 #include "tilefinch/ui_language.h"
@@ -144,11 +145,7 @@ static void psp_app_finish_focus_action(
             frame->page_dirty = false;
             frame->defer_runtime = true;
             intent->visual_changed = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-focus-preview: at-us=%llu action=%d\n",
-                   (unsigned long long) sceKernelGetSystemTimeWide(),
-                   (int) intent->action);
-#endif
+            TF_PROBE(psp_app_focus_preview((int) intent->action));
         }
     }
     if (rendered != TILEFINCH_PAINT_READY
@@ -1487,28 +1484,14 @@ static void psp_app_dispatch_heavy_action(
                 &app->process->presentation.ui, engine_frame, true, true,
                 false, "STOPPING APP PREVIEW...", "offline-app-preview",
                 NULL, NULL);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            uint64_t preview_started_us = sceKernelGetSystemTimeWide();
-#endif
+            TF_PROBE_SNAPSHOT(uint64_t, preview_started_us,
+                              sceKernelGetSystemTimeWide());
             bool prepared = psp_offline_store_prepare_current_app(
                 &app->browser->offline_store);
             bool cancelled = psp_navigation_cancel_requested();
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            const PspUiOfflineAppPreview *shown =
-                psp_offline_store_app_preview(&app->browser->offline_store);
-            printf("tilefinch-offline-app-op: op=preview ok=%u "
-                   "cancelled=%u elapsed=%lluus captured=%u unavailable=%u "
-                   "bytes=%llu status=\"%s\"\n",
-                   prepared ? 1u : 0u, cancelled ? 1u : 0u,
-                   (unsigned long long) (sceKernelGetSystemTimeWide()
-                                         - preview_started_us),
-                   shown == NULL ? 0u : (unsigned) shown->captured_resources,
-                   shown == NULL ? 0u
-                                 : (unsigned) shown->unavailable_resources,
-                   shown == NULL ? 0ull
-                       : (unsigned long long) shown->estimated_bytes,
-                   psp_offline_store_status(&app->browser->offline_store));
-#endif
+            TF_PROBE(psp_app_offline_preview(
+                &app->browser->offline_store, prepared, cancelled,
+                preview_started_us));
             psp_navigation_cooperate_end_adopting_buttons(
                 "offline-app-preview", &app->interactive->previous_buttons);
             if (prepared && !cancelled) {
@@ -1534,20 +1517,14 @@ static void psp_app_dispatch_heavy_action(
             psp_work_cooperate_begin(
                 &app->process->presentation.ui, engine_frame, true, true,
                 false, "STOPPING APP INSTALL...", "offline-app", NULL, NULL);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            uint64_t install_started_us = sceKernelGetSystemTimeWide();
-#endif
+            TF_PROBE_SNAPSHOT(uint64_t, install_started_us,
+                              sceKernelGetSystemTimeWide());
             bool saved = psp_offline_store_install_current_app(
                 &app->browser->offline_store);
             bool cancelled = psp_navigation_cancel_requested();
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-offline-app-op: op=install ok=%u "
-                   "cancelled=%u elapsed=%lluus status=\"%s\"\n",
-                   saved ? 1u : 0u, cancelled ? 1u : 0u,
-                   (unsigned long long) (sceKernelGetSystemTimeWide()
-                                         - install_started_us),
-                   psp_offline_store_status(&app->browser->offline_store));
-#endif
+            TF_PROBE(psp_app_offline_install(
+                &app->browser->offline_store, saved, cancelled,
+                install_started_us));
             psp_navigation_cooperate_end_adopting_buttons(
                 "offline-app", &app->interactive->previous_buttons);
             psp_ui_show_status(
@@ -1598,21 +1575,14 @@ static void psp_app_dispatch_heavy_action(
                     ui, engine_frame, true, true, false,
                     "STOPPING RECOMPILE...", "offline-app-recompile",
                     NULL, NULL);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                uint64_t recompile_started_us = sceKernelGetSystemTimeWide();
-#endif
+                TF_PROBE_SNAPSHOT(uint64_t, recompile_started_us,
+                                  sceKernelGetSystemTimeWide());
                 bool recompiled = psp_offline_store_recompile_app(
                     store, id, &id);
                 bool cancelled = psp_navigation_cancel_requested();
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                printf("tilefinch-offline-app-op: op=recompile ok=%u "
-                       "cancelled=%u id=%u elapsed=%lluus status=\"%s\"\n",
-                       recompiled ? 1u : 0u, cancelled ? 1u : 0u,
-                       (unsigned) id,
-                       (unsigned long long) (sceKernelGetSystemTimeWide()
-                                             - recompile_started_us),
-                       psp_offline_store_status(store));
-#endif
+                TF_PROBE(psp_app_offline_recompile(
+                    store, recompiled, cancelled, (unsigned) id,
+                    recompile_started_us));
                 psp_navigation_cooperate_end_adopting_buttons(
                     "offline-app-recompile",
                     &app->interactive->previous_buttons);

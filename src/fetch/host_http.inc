@@ -57,8 +57,8 @@ static CURLcode host_headers(WriteContext *w, unsigned status, char *data, size_
     if (status < 200 || status > 599 || memchr(data, 0, length)) return CURLE_WEIRD_SERVER_REPLY;
     char line[32];
     int n = snprintf(line, sizeof(line), "HTTP/1.1 %u\r\n", status);
-    if (receive_header(line, 1, n, w) != (size_t)n) return CURLE_WRITE_ERROR;
-    write_context_set_effective_url(w, w->hop->url);
+    if (fetch_receive_header(line, 1, n, w) != (size_t)n) return CURLE_WRITE_ERROR;
+    fetch_write_context_set_effective_url(w, w->hop->url);
     for (size_t at = 0; at < length;) {
         char *field = data + at;
         char *end = memchr(field, '\n', length - at);
@@ -68,14 +68,14 @@ static CURLcode host_headers(WriteContext *w, unsigned status, char *data, size_
         char *colon = memchr(field, ':', len);
         if (!colon || colon == field || memchr(field, '\r', len)) return CURLE_WEIRD_SERVER_REPLY;
         for (char *p = field; p < colon; ++p)
-            if (!header_name_character((unsigned char)*p)) return CURLE_WEIRD_SERVER_REPLY;
-        if (receive_header(field, 1, bytes, w) != bytes) return CURLE_WRITE_ERROR;
+            if (!fetch_header_name_character((unsigned char)*p)) return CURLE_WEIRD_SERVER_REPLY;
+        if (fetch_receive_header(field, 1, bytes, w) != bytes) return CURLE_WRITE_ERROR;
         at += bytes;
     }
     const FetchRequest *request = w->hop->base;
     if (status >= 400 && !(request && request->allow_http_errors))
         return CURLE_HTTP_RETURNED_ERROR;
-    return receive_header("\r\n", 1, 2, w) == 2 ? CURLE_OK : CURLE_WRITE_ERROR;
+    return fetch_receive_header("\r\n", 1, 2, w) == 2 ? CURLE_OK : CURLE_WRITE_ERROR;
 }
 
 /* One call per scheduler turn. Synchronous callers also have a finite
@@ -114,7 +114,7 @@ static CURLcode host_poll(HostTransfer *t, WriteContext *w, unsigned wait_ms)
             t->headers = true;
             if (code == CURLE_OK && !w->redirect_response) code = CURLE_AGAIN;
         } else if (state == TILEFINCH_HTTP_DATA && t->headers && n) {
-            code = receive_data(data, 1, n, w) == n ? CURLE_AGAIN : CURLE_WRITE_ERROR;
+            code = fetch_receive_data(data, 1, n, w) == n ? CURLE_AGAIN : CURLE_WRITE_ERROR;
         } else if (state == TILEFINCH_HTTP_DONE && t->headers && !n) code = CURLE_OK;
     }
     budget_free(budget, data);

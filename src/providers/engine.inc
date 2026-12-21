@@ -1318,7 +1318,7 @@ bool provider_pump(BrowserEngine *engine,
 }
 
 /* Facade hooks: the only provider touches in the generic navigation, commit,
-   finish and cancel paths of browser_engine.c. */
+   finish and cancel paths of browser_engine_navigation.c. */
 void provider_on_navigation_begin(
     BrowserEngine *engine, const char *url, bool signin_recovery)
 {

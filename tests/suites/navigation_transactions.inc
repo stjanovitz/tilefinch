@@ -3525,6 +3525,38 @@ static bool append_order_in_place(NavigationSession *navigation,
     return in_place && append_order_matches_rebuild(navigation, label);
 }
 
+/* An in-place insertion interns its calc() programs after the ones the
+   sheet already holds, where a rebuild interns them in source order, so
+   the same program index names different programs on the two sides. A
+   packed word whose value falls in the program-tag range by coincidence
+   (column-gap alone sets bit 30 of grid_columns: "program 0") must not be
+   read as a program by the style-append verifier: the gate runs this case
+   and requires styles=same. */
+static bool test_in_place_programs_beside_packed_words(void)
+{
+    static const char html[] =
+        "<!doctype html><div id=gap style='column-gap:4px'>Gap</div>"
+        "<p id=pb>Bravo</p><p id=pa>Alpha</p>"
+        "<style id=late>#pa{--w:1px;width:calc(50% + var(--w))}</style>";
+    Budget budget;
+    bool installed = false;
+    NavigationSession navigation = {0};
+    bool ok = append_order_open(&navigation, &budget, &installed,
+                                "https://packed-words.test/", html,
+                                sizeof(html) - 1);
+    ok = ok && append_order_in_place(&navigation,
+        "const s=document.createElement('style');"
+        "s.textContent='#pb{--w:2px;width:calc(25% + var(--w))}';"
+        "document.body.insertBefore(s,document.getElementById('late'))",
+        "<packed-words-insert>");
+    if (!ok) fprintf(stderr, "packed words: error=%s\n",
+                     navigation.last_error);
+    navigation_destroy(&navigation);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
 /* An adoption list that reorders or drops sheets the page sheet already
    holds is applied in place: the sheets it dropped, and the fewest of the
    reordered ones, leave the sheet with their rules, and the reordered

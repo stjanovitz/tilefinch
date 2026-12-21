@@ -15,7 +15,7 @@
 
 static uint64_t navigation_refresh_url_hash(const char *url)
 {
-    return fingerprint_bytes(UINT64_C(1469598103934665603), url,
+    return navigation_fingerprint_bytes(UINT64_C(1469598103934665603), url,
                              url == NULL ? 0 : strlen(url));
 }
 
@@ -104,7 +104,7 @@ static bool navigation_refresh_declare(NavigationSession *session,
 
 /* The Refresh header is processed when the document is created, before
    any meta, against the document's URL (there is no <base> yet). */
-static void navigation_refresh_adopt_header(NavigationSession *session,
+void navigation_refresh_adopt_header(NavigationSession *session,
                                             const char *document_url)
 {
     if (session->pending_refresh_header[0] != '\0') {
@@ -288,7 +288,7 @@ static void navigation_refresh_follow(NavigationSession *session,
 /* navigation_begin: any navigation of this browsing context ends a refresh
    that has not been followed, including one the document declares but no
    runtime turn has examined yet. */
-static void navigation_refresh_supersede(NavigationSession *session)
+void navigation_refresh_supersede(NavigationSession *session)
 {
     NavigationRefresh *refresh = &session->page.refresh;
     if (!refresh->examined) navigation_refresh_examine(session);
@@ -300,7 +300,7 @@ static void navigation_refresh_supersede(NavigationSession *session)
 }
 
 /* navigation_begin: the arming belongs to the navigation starting now. */
-static void navigation_hand_history_replace(NavigationSession *session)
+void navigation_hand_history_replace(NavigationSession *session)
 {
     session->history_replace_generation = session->history_replace_armed
         ? session->generation : 0;
@@ -310,7 +310,7 @@ static void navigation_hand_history_replace(NavigationSession *session)
 /* Load start or direct commit of `generation`: whether it is the armed
    navigation, which replaces the current history entry. A navigation that
    records its own entry never replaces. Consumes the arming either way. */
-static bool navigation_take_history_replace(NavigationSession *session,
+bool navigation_take_history_replace(NavigationSession *session,
                                             uint64_t generation,
                                             const char *url,
                                             bool record_history)

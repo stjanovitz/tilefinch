@@ -329,26 +329,14 @@ bool navigation_dispatch_node_pointer(
             && (phase < 10u || phase > 13u)
 #endif
             )) return false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t pointer_started = navigation_now_us();
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, pointer_started, navigation_now_us());
     bool dispatched = script_runtime_dispatch_pointer_node(
         session->page.runtime, node, phase, client_x, client_y,
         offset_x, offset_y, buttons, &session->page.script_result);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t pointer_dispatched = navigation_now_us();
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, pointer_dispatched, navigation_now_us());
     bool finished = navigation_complete_dispatch(session, dispatched);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (phase == 5u) {
-        char pointer_phases[160];
-        snprintf(pointer_phases, sizeof(pointer_phases),
-            "tilefinch-pointer-phases: script=%lluus settle=%lluus",
-            (unsigned long long) (pointer_dispatched - pointer_started),
-            (unsigned long long) (navigation_now_us() - pointer_dispatched));
-        tilefinch_platform_log_message(pointer_phases);
-    }
-#endif
+    TF_PROBE(navigation_pointer_phases(
+        phase, pointer_started, pointer_dispatched));
     return finished;
 }
 

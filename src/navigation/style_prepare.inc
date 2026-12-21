@@ -386,7 +386,7 @@ static bool navigation_stream_style_prepare_finish(
 /* A streaming preview whose sheet is stale prepares it across the coming
    parser pumps instead of building it now; true when that started (the
    preview then waits for a later feed). */
-static bool navigation_stream_style_prepare_for_preview(
+bool navigation_stream_style_prepare_for_preview(
     NavigationDocumentStream *stream)
 {
     NavigationStylePrepare *prepare = &stream->style_prepare;
@@ -567,7 +567,7 @@ static size_t navigation_partial_script_end_tag(const unsigned char *data,
    the end tag of a parser-blocking script that needs a new sheet; either
    way `*length` becomes 0 and this pump feeds nothing. Otherwise the window
    is cut before the next "</script" so that tag starts a later window. */
-static void navigation_stream_style_prepare_gate(
+void navigation_stream_style_prepare_gate(
     NavigationDocumentStream *stream, const unsigned char *data,
     size_t *length, size_t staged_length, uint64_t deadline_us)
 {

@@ -1,24 +1,4 @@
-static uint64_t navigation_now_us(void)
-{
-    return tilefinch_platform_monotonic_time_us();
-}
-
-struct NavigationFramePresentation {
-    Stylesheet stylesheet;
-    LayoutDocument layout;
-    int width;
-    int height;
-    /* The child freed a node since this snapshot, and its layout's regions may
-       name it. Input rebuilds the snapshot before reading them. */
-    bool nodes_retired;
-    /* The frame's element had no box in its parent's complete layout
-       (display:none, itself or an ancestor): the child's layout was built,
-       but no pixels were drawn or published. Once the element has a box the
-       frame is drawn (navigation_deliver_frame_messages). */
-    bool hidden;
-};
-
-static void navigation_frame_presentation_note_retired(
+void navigation_frame_presentation_note_retired(
     void *opaque, const lxb_dom_node_t *root)
 {
     (void) root;
@@ -26,12 +6,7 @@ static void navigation_frame_presentation_note_retired(
     presentation->nodes_retired = true;
 }
 
-static bool navigation_refresh_frame_presentation(
-    NavigationSession *session, NavigationFrame *frame);
-static bool navigation_refresh_frame_presentation_or_defer(
-    NavigationSession *session, NavigationFrame *frame);
-
-static NavigationFrame *navigation_frame_parent(
+NavigationFrame *navigation_frame_parent(
     NavigationSession *session, const NavigationFrame *frame)
 {
     if (session == NULL || frame == NULL
@@ -42,7 +17,7 @@ static NavigationFrame *navigation_frame_parent(
     return parent->retired ? NULL : parent;
 }
 
-static ScriptResult *navigation_frame_parent_result(
+ScriptResult *navigation_frame_parent_result(
     NavigationSession *session, const NavigationFrame *frame)
 {
     NavigationFrame *parent = navigation_frame_parent(session, frame);
@@ -51,7 +26,7 @@ static ScriptResult *navigation_frame_parent_result(
                           : &parent->script_result;
 }
 
-static const LayoutDocument *navigation_frame_parent_layout(
+const LayoutDocument *navigation_frame_parent_layout(
     NavigationSession *session, const NavigationFrame *frame)
 {
     NavigationFrame *parent = navigation_frame_parent(session, frame);
@@ -60,7 +35,7 @@ static const LayoutDocument *navigation_frame_parent_layout(
                                         : &parent->presentation->layout;
 }
 
-static ImageResources *navigation_frame_parent_images(
+ImageResources *navigation_frame_parent_images(
     NavigationSession *session, const NavigationFrame *frame)
 {
     NavigationFrame *parent = navigation_frame_parent(session, frame);
@@ -98,7 +73,7 @@ const char *navigation_slice_phase_name(NavigationSlicePhase phase)
         ? navigation_slice_names[phase] : "unknown";
 }
 
-static uint64_t navigation_record_slice(
+uint64_t navigation_record_slice(
     NavigationSession *session, NavigationSlicePhase phase,
     uint64_t started_us, size_t work_units)
 {
@@ -127,7 +102,7 @@ static uint64_t navigation_record_slice(
     return elapsed_us;
 }
 
-static uint64_t navigation_record_layout_slices_elapsed(
+uint64_t navigation_record_layout_slices_elapsed(
     NavigationSession *session, uint64_t elapsed_us,
     const LayoutDocument *layout)
 {
@@ -163,7 +138,7 @@ static uint64_t navigation_record_layout_slices_elapsed(
     return elapsed_us;
 }
 
-static uint64_t navigation_record_layout_slices(
+uint64_t navigation_record_layout_slices(
     NavigationSession *session, uint64_t started_us,
     const LayoutDocument *layout)
 {
@@ -174,7 +149,7 @@ static uint64_t navigation_record_layout_slices(
         session, elapsed_us, layout);
 }
 
-static uint64_t navigation_record_resource_slices(
+uint64_t navigation_record_resource_slices(
     NavigationSession *session, uint64_t started_us,
     const ExternalStylesheetStats *stylesheets,
     const ExternalImageStats *images)
@@ -232,7 +207,7 @@ static uint64_t navigation_record_resource_slices(
     return elapsed_us;
 }
 
-static uint64_t navigation_record_script_slices(
+uint64_t navigation_record_script_slices(
     NavigationSession *session, uint64_t started_us,
     const ScriptResult *result, size_t fallback_work_units)
 {
@@ -293,7 +268,7 @@ static void navigation_compiled_stylesheet_cache_discard(
     session->performance.compiled_stylesheet_cache_evictions++;
 }
 
-static void navigation_compiled_stylesheet_cache_reclaim_under_pressure(
+void navigation_compiled_stylesheet_cache_reclaim_under_pressure(
     NavigationSession *session)
 {
     if (session == NULL || !session->compiled_stylesheet_cache_ready) return;
@@ -306,7 +281,7 @@ static void navigation_compiled_stylesheet_cache_reclaim_under_pressure(
                            retained, retained);
 }
 
-static void navigation_compiled_stylesheet_cache_move(
+void navigation_compiled_stylesheet_cache_move(
     NavigationSession *destination, NavigationSession *source)
 {
     if (destination == NULL || source == NULL || destination == source) {
@@ -403,7 +378,7 @@ static bool navigation_compiled_stylesheet_cache_take_entry(
     return true;
 }
 
-static bool navigation_compiled_stylesheet_cache_take(
+bool navigation_compiled_stylesheet_cache_take(
     NavigationSession *session, uint64_t fingerprint, Stylesheet *sheet,
     ExternalStylesheetStats *external_stats)
 {
@@ -419,7 +394,7 @@ static bool navigation_compiled_stylesheet_cache_take(
    new document's body sources, where a streamed continuation has it. One
    that changes the parse context (variables, layers, fonts) would refuse
    that continuation, so the take is refused instead. */
-static bool navigation_compiled_stylesheet_cache_take_head(
+bool navigation_compiled_stylesheet_cache_take_head(
     NavigationSession *session, uint64_t head_key, Stylesheet *sheet,
     ExternalStylesheetStats *external_stats)
 {
@@ -445,7 +420,7 @@ static bool navigation_compiled_stylesheet_cache_take_head(
     return true;
 }
 
-static void navigation_compiled_stylesheet_cache_store_sheet(
+void navigation_compiled_stylesheet_cache_store_sheet(
     NavigationSession *session, NavigationPage *page, Stylesheet *sheet)
 {
     if (session == NULL || page == NULL || sheet == NULL) return;
@@ -504,7 +479,7 @@ static void navigation_compiled_stylesheet_cache_store_sheet(
     memset(sheet, 0, sizeof(*sheet));
 }
 
-static void navigation_compiled_stylesheet_cache_store(
+void navigation_compiled_stylesheet_cache_store(
     NavigationSession *session, NavigationPage *page)
 {
     if (page != NULL)
@@ -512,7 +487,7 @@ static void navigation_compiled_stylesheet_cache_store(
             session, page, &page->stylesheet);
 }
 
-static bool navigation_build_stylesheet(NavigationSession *session)
+bool navigation_build_stylesheet(NavigationSession *session)
 {
     return session != NULL
            && (session->external_resources_enabled
@@ -529,7 +504,7 @@ static bool navigation_build_stylesheet(NavigationSession *session)
    that can still be built atomically: inline author rules first, then an
    initialized empty sheet whose computed-style defaults keep the document
    readable.  Never leave a partially built cascade attached to the page. */
-static bool navigation_build_usable_stylesheet_fallback(
+bool navigation_build_usable_stylesheet_fallback(
     Stylesheet *stylesheet, Budget *budget, const PocDocument *document,
     const ViewportContext *viewport)
 {
@@ -545,7 +520,7 @@ static bool navigation_build_usable_stylesheet_fallback(
     return true;
 }
 
-static bool navigation_install_usable_stylesheet_fallback(
+bool navigation_install_usable_stylesheet_fallback(
     NavigationSession *session)
 {
     if (session == NULL
@@ -564,7 +539,7 @@ static bool navigation_install_usable_stylesheet_fallback(
    to fail. Inline style attributes remain available through ordinary style
    resolution; document rules are skipped so the DOM can still become a
    readable, navigable static page inside the PSP ceiling. */
-static bool navigation_install_minimal_stylesheet_fallback(
+bool navigation_install_minimal_stylesheet_fallback(
     NavigationSession *session)
 {
     if (session == NULL) return false;
@@ -587,7 +562,7 @@ static bool navigation_install_minimal_stylesheet_fallback(
 /* The reader's viewport for the large-SVG distance rule
    (tilefinch/image_retarget.h): rasterized within `near` viewports of it,
    released beyond `far`. */
-static ImageRetargetReader navigation_image_reader(
+ImageRetargetReader navigation_image_reader(
     const NavigationSession *session, int near, int far)
 {
     const NavigationEntry *entry = navigation_current(session);
@@ -603,15 +578,12 @@ static ImageRetargetReader navigation_image_reader(
     };
 }
 
-#define NAVIGATION_IMAGE_READER_NEAR 2
-#define NAVIGATION_IMAGE_READER_FAR 4
-
 /* Lend the page's committed layout boxes to its image table for one pass
    of image loading (images_set_layout_boxes), so CSS backgrounds decode at
    the size that layout paints them. No copy: the lend views the live
    layout, and a full rebuild keeps its box array when it releases the
    layout before loading images (navigation_keep_image_boxes). */
-static void navigation_lend_image_boxes(NavigationSession *session,
+void navigation_lend_image_boxes(NavigationSession *session,
                                         ImageLayoutBoxes *boxes)
 {
     layout_lend_image_boxes(
@@ -630,28 +602,28 @@ static void navigation_lend_image_boxes(NavigationSession *session,
 
 /* Lend only the page's CSS-to-device scale, for priority loads whose
    background targets carry the area their recording layout gave them. */
-static void navigation_lend_image_scale(NavigationSession *session,
+void navigation_lend_image_scale(NavigationSession *session,
                                         ImageLayoutBoxes *boxes)
 {
     layout_lend_image_scale(&session->viewport, boxes);
     images_set_layout_boxes(&session->page.images, boxes);
 }
 
-static void navigation_keep_image_boxes(NavigationSession *session)
+void navigation_keep_image_boxes(NavigationSession *session)
 {
     layout_keep_image_boxes(&session->page.layout,
                             session->page.images.layout_boxes);
 }
 
 /* Release boxes a full rebuild kept, once its images are loaded. */
-static void navigation_drop_image_boxes(NavigationSession *session)
+void navigation_drop_image_boxes(NavigationSession *session)
 {
     ImageLayoutBoxes *boxes = session->page.images.layout_boxes;
     images_set_layout_boxes(&session->page.images, NULL);
     layout_release_image_boxes(boxes);
 }
 
-static void navigation_return_image_boxes(NavigationSession *session,
+void navigation_return_image_boxes(NavigationSession *session,
                                           ImageLayoutBoxes *boxes)
 {
     if (session == NULL) return;
@@ -659,7 +631,7 @@ static void navigation_return_image_boxes(NavigationSession *session,
     layout_release_image_boxes(boxes);
 }
 
-static void navigation_ensure_layout_reuse(NavigationSession *session)
+void navigation_ensure_layout_reuse(NavigationSession *session)
 {
     if (session == NULL || session->page.layout_reuse != NULL
         || session->page.document.node_count < 256
@@ -679,7 +651,7 @@ static void navigation_ensure_layout_reuse(NavigationSession *session)
 #define NAVIGATION_LAYOUT_REUSE_TELEMETRY 0
 #endif
 
-static void navigation_layout_reuse_sample(const LayoutReuseCache *cache,
+void navigation_layout_reuse_sample(const LayoutReuseCache *cache,
                                            LayoutReuseStats *stats)
 {
 #if NAVIGATION_LAYOUT_REUSE_TELEMETRY
@@ -690,7 +662,7 @@ static void navigation_layout_reuse_sample(const LayoutReuseCache *cache,
 #endif
 }
 
-static void navigation_record_layout_reuse(
+void navigation_record_layout_reuse(
     NavigationSession *session, const LayoutReuseStats *before,
     const LayoutReuseStats *after)
 {
@@ -732,26 +704,11 @@ static void navigation_record_layout_reuse(
                 after->matched_hits - before->matched_hits,
                 after->matched_misses - before->matched_misses);
 #endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (after->matched_hits != before->matched_hits
-        || after->matched_stores != before->matched_stores) {
-        char message[160];
-        snprintf(message, sizeof(message),
-                 "tilefinch-layout-reuse: styles=%zu/%zu matched=%zu/%zu/%zu "
-                 "retained=%zu",
-                 after->style_hits - before->style_hits,
-                 after->style_misses - before->style_misses,
-                 after->matched_hits - before->matched_hits,
-                 after->matched_misses - before->matched_misses,
-                 after->matched_stores - before->matched_stores,
-                 after->retained_bytes);
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_layout_reuse(before, after));
 #endif /* NAVIGATION_LAYOUT_REUSE_TELEMETRY */
 }
 
-static bool navigation_build_layout(NavigationSession *session,
+bool navigation_build_layout(NavigationSession *session,
                                     LayoutDocument *layout,
                                     const FontSet *fonts,
                                     const ImageResources *images)
@@ -778,7 +735,7 @@ static bool navigation_build_layout(NavigationSession *session,
     return built;
 }
 
-static bool navigation_load_web_fonts(NavigationSession *session,
+bool navigation_load_web_fonts(NavigationSession *session,
                                       const char *document_url)
 {
     if (session == NULL || document_url == NULL) return false;
@@ -794,7 +751,7 @@ static bool navigation_load_web_fonts(NavigationSession *session,
         session->font_timeout_ms, &session->page.external_fonts);
 }
 
-static ScriptNavigationTiming navigation_timing_from_fetch(
+ScriptNavigationTiming navigation_timing_from_fetch(
     uint64_t navigation_started_us, uint64_t response_completed_us,
     uint64_t response_headers_elapsed_us, const FetchResult *fetch)
 {
@@ -867,9 +824,7 @@ size_t navigation_script_heap_limit(const NavigationSession *session,
         ? NAVIGATION_MANAGED_CHALLENGE_JS_HEAP_BYTES : limit;
 }
 
-static size_t navigation_web_font_reserve(const NavigationSession *session);
-
-static bool navigation_canvas_author_fonts_allowed(const void *opaque)
+bool navigation_canvas_author_fonts_allowed(const void *opaque)
 {
     const NavigationSession *session = opaque;
     return session->web_fonts_enabled && session->web_font_mode != WEB_FONTS_OFF
@@ -878,7 +833,7 @@ static bool navigation_canvas_author_fonts_allowed(const void *opaque)
                 && budget_remaining(session->budget) >= navigation_web_font_reserve(session)));
 }
 
-static ScriptRuntime *navigation_create_runtime(
+ScriptRuntime *navigation_create_runtime(
     NavigationSession *session, PocDocument *document, const char *url,
     const char *document_referrer, uint64_t navigation_started_us,
     const char *referrer_policy,
@@ -978,17 +933,6 @@ static ScriptRuntime *navigation_create_runtime(
     return runtime;
 }
 
-static void navigation_prepare_layout_reuse(
-    NavigationSession *session, ScriptMutationJournal *mutations,
-    bool full_rebuild, const bool *local_focus);
-static bool navigation_focus_geometry_unchanged(
-    NavigationSession *session, const ScriptMutationJournal *mutations);
-static void navigation_evict_layout_reuse_under_pressure(
-    NavigationSession *session);
-static void navigation_prepare_geometry_proof(
-    NavigationSession *session, ScriptMutationJournal *mutations,
-    bool *geometry_unchanged);
-
 static LayoutReuseCache *navigation_prepare_geometry_reuse(
     void *opaque, ScriptMutationJournal *mutations,
     bool *geometry_unchanged)
@@ -1003,8 +947,6 @@ static LayoutReuseCache *navigation_prepare_geometry_reuse(
     return session->page.layout_reuse;
 }
 
-static bool navigation_settle_read_sheets(void *opaque);
-
 static void navigation_release_geometry_reuse(void *opaque)
 {
     NavigationSession *session = opaque;
@@ -1015,7 +957,7 @@ static void navigation_release_geometry_reuse(void *opaque)
     session->performance.layout_reuse_retained_bytes = 0;
 }
 
-static bool navigation_flush_candidate_geometry(void *opaque)
+bool navigation_flush_candidate_geometry(void *opaque)
 {
     NavigationSession *session = opaque;
     return session != NULL && session->page.runtime != NULL
@@ -1024,7 +966,7 @@ static bool navigation_flush_candidate_geometry(void *opaque)
             navigation_release_geometry_reuse, session);
 }
 
-static bool navigation_flush_committed_geometry(void *opaque)
+bool navigation_flush_committed_geometry(void *opaque)
 {
     NavigationSession *session = opaque;
     if (session == NULL || !session->page.loaded) return false;
@@ -1064,7 +1006,7 @@ static bool navigation_flush_committed_geometry(void *opaque)
     return flushed;
 }
 
-static void navigation_update_font_usage(NavigationSession *session)
+void navigation_update_font_usage(NavigationSession *session)
 {
     if (session != NULL && session->web_fonts_enabled) {
         uint64_t required = session->page.stylesheet.metric_web_font_faces;
@@ -1091,7 +1033,7 @@ static void navigation_update_font_usage(NavigationSession *session)
     }
 }
 
-static void navigation_attach_layout(NavigationSession *session)
+void navigation_attach_layout(NavigationSession *session)
 {
     navigation_update_font_usage(session);
     if (session != NULL) {
@@ -1101,7 +1043,7 @@ static void navigation_attach_layout(NavigationSession *session)
         session->page.static_layout_retry_pending = false;
         session->page.layout_provisional =
             session->page.layout.content_limit_y != 0;
-        /* Each publication proves its own region (relayout.inc sets it
+        /* Each publication proves its own region (navigation_relayout.c sets it
            after this, for a bounded focus layout only). */
         session->page.bounded_focus_region_end = 0;
         session->page.layout_prefetch_start = 0;
@@ -1150,14 +1092,14 @@ static void navigation_attach_layout(NavigationSession *session)
     }
 }
 
-static int navigation_max_scroll(const NavigationSession *session)
+int navigation_max_scroll(const NavigationSession *session)
 {
     return session == NULL ? 0
            : viewport_max_scroll_css(&session->viewport,
                                      session->page.layout.height);
 }
 
-static uint64_t fingerprint_bytes(uint64_t hash, const char *data,
+uint64_t navigation_fingerprint_bytes(uint64_t hash, const char *data,
                                   size_t length)
 {
     if (data == NULL) return hash;
@@ -1176,13 +1118,6 @@ static uint64_t fingerprint_bytes(uint64_t hash, const char *data,
     }
     return hash;
 }
-
-/* Attributes of resource elements the fingerprint covers. */
-static const char *const resource_fingerprint_attributes[] = {
-    "rel", "href", "xlink:href", "src", "srcset",
-    "data-src", "data-srcset", "media", "type", "sizes",
-    "poster"
-};
 
 /* `parts`, when present, also hashes the stylesheet sources (style, link,
    base and style text) into parts[0] and the image-bearing elements (img,
@@ -1216,14 +1151,14 @@ static bool resource_fingerprint_node(lxb_dom_node_t *node,
         if (style || link || image || source || base || use) {
             uint64_t *part = parts == NULL ? NULL
                 : &parts[image || source || use ? 1 : 0];
-            *hash = fingerprint_bytes(*hash, name, name_length);
+            *hash = navigation_fingerprint_bytes(*hash, name, name_length);
             if (part != NULL)
-                *part = fingerprint_bytes(*part, name, name_length);
+                *part = navigation_fingerprint_bytes(*part, name, name_length);
             if (style || link || base) {
                 if (parts != NULL) {
-                    parts[2] = fingerprint_bytes(parts[2],
+                    parts[2] = navigation_fingerprint_bytes(parts[2],
                         (const char *) &node, sizeof(node));
-                    parts[2] = fingerprint_bytes(parts[2], name, name_length);
+                    parts[2] = navigation_fingerprint_bytes(parts[2], name, name_length);
                 }
                 static const char *const policy[] = {
                     "nonce", "integrity", "crossorigin", "referrerpolicy",
@@ -1234,18 +1169,18 @@ static bool resource_fingerprint_node(lxb_dom_node_t *node,
                     const char *value = document_attribute(node, policy[i], &length);
                     /* Distinguish an absent boolean attribute from empty. */
                     bool present = value != NULL;
-                    *hash = fingerprint_bytes(*hash, (const char *) &present, sizeof(present));
-                    *hash = fingerprint_bytes(*hash, (const char *) &length, sizeof(length));
-                    *hash = fingerprint_bytes(*hash, value, length);
+                    *hash = navigation_fingerprint_bytes(*hash, (const char *) &present, sizeof(present));
+                    *hash = navigation_fingerprint_bytes(*hash, (const char *) &length, sizeof(length));
+                    *hash = navigation_fingerprint_bytes(*hash, value, length);
                     if (parts != NULL) {
-                        parts[2] = fingerprint_bytes(parts[2],
+                        parts[2] = navigation_fingerprint_bytes(parts[2],
                             (const char *) &present, sizeof(present));
-                        parts[2] = fingerprint_bytes(parts[2],
+                        parts[2] = navigation_fingerprint_bytes(parts[2],
                             (const char *) &length, sizeof(length));
-                        parts[2] = fingerprint_bytes(parts[2], value, length);
-                        parts[0] = fingerprint_bytes(parts[0], (const char *) &present, sizeof(present));
-                        parts[0] = fingerprint_bytes(parts[0], (const char *) &length, sizeof(length));
-                        parts[0] = fingerprint_bytes(parts[0], value, length);
+                        parts[2] = navigation_fingerprint_bytes(parts[2], value, length);
+                        parts[0] = navigation_fingerprint_bytes(parts[0], (const char *) &present, sizeof(present));
+                        parts[0] = navigation_fingerprint_bytes(parts[0], (const char *) &length, sizeof(length));
+                        parts[0] = navigation_fingerprint_bytes(parts[0], value, length);
                     }
                 }
             }
@@ -1256,16 +1191,16 @@ static bool resource_fingerprint_node(lxb_dom_node_t *node,
                 size_t length = 0;
                 const char *value = document_attribute(
                     node, resource_fingerprint_attributes[i], &length);
-                *hash = fingerprint_bytes(*hash, value, length);
+                *hash = navigation_fingerprint_bytes(*hash, value, length);
                 if (part != NULL)
-                    *part = fingerprint_bytes(*part, value, length);
+                    *part = navigation_fingerprint_bytes(*part, value, length);
                 if (parts != NULL && (style || link || base)) {
                     bool present = value != NULL;
-                    parts[2] = fingerprint_bytes(parts[2],
+                    parts[2] = navigation_fingerprint_bytes(parts[2],
                         (const char *) &present, sizeof(present));
-                    parts[2] = fingerprint_bytes(parts[2],
+                    parts[2] = navigation_fingerprint_bytes(parts[2],
                         (const char *) &length, sizeof(length));
-                    parts[2] = fingerprint_bytes(parts[2], value, length);
+                    parts[2] = navigation_fingerprint_bytes(parts[2], value, length);
                 }
             }
         }
@@ -1275,24 +1210,24 @@ static bool resource_fingerprint_node(lxb_dom_node_t *node,
             const char *override = document_cssom_sheet_text(node, &length);
             if (override != NULL) {
                 static const char marker[] = "\xff" "cssom\0";
-                *hash = fingerprint_bytes(*hash, marker, sizeof(marker));
-                *hash = fingerprint_bytes(*hash, override, length);
+                *hash = navigation_fingerprint_bytes(*hash, marker, sizeof(marker));
+                *hash = navigation_fingerprint_bytes(*hash, override, length);
                 if (parts != NULL) {
-                    parts[0] = fingerprint_bytes(parts[0], marker, sizeof(marker));
-                    parts[0] = fingerprint_bytes(parts[0], override, length);
-                    parts[2] = fingerprint_bytes(parts[2], marker, sizeof(marker));
-                    parts[2] = fingerprint_bytes(parts[2], override, length);
+                    parts[0] = navigation_fingerprint_bytes(parts[0], marker, sizeof(marker));
+                    parts[0] = navigation_fingerprint_bytes(parts[0], override, length);
+                    parts[2] = navigation_fingerprint_bytes(parts[2], marker, sizeof(marker));
+                    parts[2] = navigation_fingerprint_bytes(parts[2], override, length);
                 }
             }
         }
         if (node->type == LXB_DOM_NODE_TYPE_TEXT && style_depth != 0) {
             size_t length = 0;
             const char *text = document_text_data(node, &length);
-            *hash = fingerprint_bytes(*hash, text, length);
+            *hash = navigation_fingerprint_bytes(*hash, text, length);
             if (parts != NULL)
-                parts[0] = fingerprint_bytes(parts[0], text, length);
+                parts[0] = navigation_fingerprint_bytes(parts[0], text, length);
             if (parts != NULL)
-                parts[2] = fingerprint_bytes(parts[2], text, length);
+                parts[2] = navigation_fingerprint_bytes(parts[2], text, length);
         }
         if (node->first_child != NULL) {
             node = node->first_child;
@@ -1342,7 +1277,7 @@ static bool page_resource_fingerprint_split(const PocDocument *document,
         lxb_dom_interface_node(document->html), hash, parts);
 }
 
-static bool page_resource_fingerprint(const PocDocument *document,
+bool navigation_page_resource_fingerprint(const PocDocument *document,
                                       uint64_t *hash)
 {
     return page_resource_fingerprint_split(document, hash, NULL);
@@ -1350,7 +1285,7 @@ static bool page_resource_fingerprint(const PocDocument *document,
 
 /* Pairs the committed fingerprint with its parts when the last traversal
    produced it; any other commit leaves the parts unknown. */
-static void navigation_note_committed_fingerprint(NavigationSession *session)
+void navigation_note_committed_fingerprint(NavigationSession *session)
 {
     if (session->resource_fingerprint_last == session->resource_fingerprint) {
         session->resource_fingerprint_parts[0] =
@@ -1372,7 +1307,7 @@ static void navigation_note_committed_fingerprint(NavigationSession *session)
    `part` (0 stylesheet sources/scopes, 1 image elements, 2 exact stylesheet
    source identity/content excluding adopting roots). Unknown counts as
    changed. */
-static bool navigation_fingerprint_part_changed(
+bool navigation_fingerprint_part_changed(
     const NavigationSession *session, unsigned part)
 {
     return !session->resource_fingerprint_parts_valid
@@ -1382,7 +1317,7 @@ static bool navigation_fingerprint_part_changed(
                != session->resource_fingerprint_parts_last[part];
 }
 
-static bool navigation_resource_fingerprint(
+bool navigation_resource_fingerprint(
     NavigationSession *session, const PocDocument *document, uint64_t *hash)
 {
     if (session != NULL) session->performance.resource_fingerprint_scans++;
@@ -1441,7 +1376,7 @@ static bool draw_command_equal(const DrawCommand *left,
         && left->z_index == right->z_index;
 }
 
-static void damage_add(int *left, int *top, int *right, int *bottom,
+void navigation_damage_add(int *left, int *top, int *right, int *bottom,
                        const DrawCommand *command)
 {
     if (command->width <= 0 || command->height <= 0) return;
@@ -1475,13 +1410,13 @@ static void damage_add(int *left, int *top, int *right, int *bottom,
     if (b > *bottom) *bottom = b;
 }
 
-static void damage_add_rect(int *left, int *top, int *right, int *bottom,
+void navigation_damage_add_rect(int *left, int *top, int *right, int *bottom,
                             int x, int y, int width, int height)
 {
     if (width <= 0 || height <= 0) return;
     DrawCommand command = {.x = x, .y = y, .width = width,
                            .height = height};
-    damage_add(left, top, right, bottom, &command);
+    navigation_damage_add(left, top, right, bottom, &command);
 }
 
 /* A solid box that differs only in height: a wrapper that now holds the
@@ -1515,7 +1450,7 @@ static void damage_add_bottom_edges(int *left, int *top, int *right,
     int margin = style_border_radius_maximum(old->radius)
         + 2 * (old->scale > 0 ? old->scale : 0) + 1;
     int from = shorter - margin > old->y ? shorter - margin : old->y;
-    damage_add_rect(left, top, right, bottom, old->x, from, old->width,
+    navigation_damage_add_rect(left, top, right, bottom, old->x, from, old->width,
                     taller - from);
 }
 
@@ -1632,7 +1567,7 @@ static bool navigation_damage_commands_equal(const LayoutDocument *old,
    coordinates). Non-focus changes also require the renderer's immutable
    image-lifetime witness; the retired image table is never dereferenced here.
    Ambiguous contexts fall back to replacement. This proof allocates nothing. */
-static bool navigation_fixed_focus_context_equal(
+bool navigation_fixed_focus_context_equal(
     const LayoutDocument *old, const LayoutDocument *next,
     bool resource_bodies_unchanged)
 {
@@ -1703,7 +1638,7 @@ static bool navigation_fixed_focus_context_equal(
     return true;
 }
 
-static void navigation_measure_damage(NavigationSession *session,
+void navigation_measure_damage(NavigationSession *session,
                                       const LayoutDocument *old_layout,
                                       const LayoutDocument *new_layout,
                                       const ScriptMutationJournal *journal)
@@ -1774,12 +1709,12 @@ static void navigation_measure_damage(NavigationSession *session,
                 }
                 while (old_skip > 0) {
                     old_skip--;
-                    damage_add(&left, &top, &right, &bottom,
+                    navigation_damage_add(&left, &top, &right, &bottom,
                                &old_layout->commands[old_layout->paint_order[i++]]);
                 }
                 while (new_skip > 0) {
                     new_skip--;
-                    damage_add(&left, &top, &right, &bottom,
+                    navigation_damage_add(&left, &top, &right, &bottom,
                                &new_layout->commands[new_layout->paint_order[j++]]);
                 }
             }
@@ -1795,7 +1730,7 @@ static void navigation_measure_damage(NavigationSession *session,
                     continue;
                 }
             }
-            damage_add(&left, &top, &right, &bottom,
+            navigation_damage_add(&left, &top, &right, &bottom,
                        &old_layout->commands[i]);
         }
         for (size_t i = prefix; i < new_end; i++) {
@@ -1805,7 +1740,7 @@ static void navigation_measure_damage(NavigationSession *session,
                     || draw_command_height_only_change(
                            &old_layout->commands[i],
                            &new_layout->commands[i]))) continue;
-            damage_add(&left, &top, &right, &bottom,
+            navigation_damage_add(&left, &top, &right, &bottom,
                        &new_layout->commands[i]);
         }
         }
@@ -1816,7 +1751,7 @@ static void navigation_measure_damage(NavigationSession *session,
                          ? old_layout->height : new_layout->height;
             int width = old_layout->width > new_layout->width
                         ? old_layout->width : new_layout->width;
-            damage_add_rect(&left, &top, &right, &bottom, 0, shorter,
+            navigation_damage_add_rect(&left, &top, &right, &bottom, 0, shorter,
                             width, taller - shorter);
         }
         /* Rows past a provisional limit showed a placeholder rather than
@@ -1831,7 +1766,7 @@ static void navigation_measure_damage(NavigationSession *session,
             int width = old_layout->width > new_layout->width
                         ? old_layout->width : new_layout->width;
             if (taller > from)
-                damage_add_rect(&left, &top, &right, &bottom, 0, from,
+                navigation_damage_add_rect(&left, &top, &right, &bottom, 0, from,
                                 width, taller - from);
         }
     }
@@ -1841,12 +1776,15 @@ static void navigation_measure_damage(NavigationSession *session,
        write. A journal without a complete set of identities can't narrow it. */
     if (journal) {
         uintptr_t lo = UINTPTR_MAX, hi = 0;
-        if (journal->overflowed || journal->retirement_unobserved) {
+        if (script_mutations_trust(journal) != SCRIPT_MUTATIONS_COMPLETE) {
             lo = 0;
             hi = UINTPTR_MAX;
-        } else for (size_t i = 0; i < journal->count; i++) {
+        } else if (script_mutations_any(journal, SCRIPT_MUTATION_EFFECT_TEXT))
+            for (size_t i = 0; i < journal->count; i++) {
             const ScriptMutationRecord *r = &journal->records[i];
             if (r->kind != SCRIPT_MUTATION_TEXT) continue;
+            SCRIPT_MUTATION_FACT_ACTED(journal, r, SCRIPT_MUTATION_EFFECT_TEXT,
+                                       "text-damage");
             if (!r->node) { lo = 0; hi = UINTPTR_MAX; break; }
             if (r->node->type != LXB_DOM_NODE_TYPE_TEXT) continue;
             size_t len = 0;
@@ -1859,7 +1797,7 @@ static void navigation_measure_damage(NavigationSession *session,
             const DrawCommand *cmd = &new_layout->commands[i];
             if (cmd->type == DRAW_TEXT && (uintptr_t)cmd->text >= lo
                 && (uintptr_t)cmd->text < hi)
-                damage_add(&left, &top, &right, &bottom, cmd);
+                navigation_damage_add(&left, &top, &right, &bottom, cmd);
         }
     }
     session->relayout_damage_valid = right > left && bottom > top;
@@ -1869,7 +1807,7 @@ static void navigation_measure_damage(NavigationSession *session,
     session->relayout_damage_bottom = bottom;
 }
 
-static char *bounded_copy(Budget *budget, const char *text, size_t limit)
+char *navigation_bounded_copy(Budget *budget, const char *text, size_t limit)
 {
     if (text == NULL) text = "";
     if (limit == 0) return NULL;
@@ -1882,7 +1820,7 @@ static char *bounded_copy(Budget *budget, const char *text, size_t limit)
     return copy;
 }
 
-static void capture_cached_script_error(NavigationSession *session,
+void navigation_capture_cached_script_error(NavigationSession *session,
                                         const char *stack)
 {
     if (session == NULL || session->browser_session == NULL || stack == NULL)
@@ -1943,7 +1881,7 @@ static void capture_cached_script_error(NavigationSession *session,
     session->last_script_error_context[written] = '\0';
 }
 
-static void navigation_record_soft_script_error(
+void navigation_record_soft_script_error(
     NavigationSession *session, const ExternalScriptMetrics *metrics)
 {
     if (session == NULL || metrics == NULL || metrics->failed == 0
@@ -1952,22 +1890,12 @@ static void navigation_record_soft_script_error(
              sizeof(session->last_script_error_context), "%s",
              session->page.script_result.error_source_context);
     if (session->last_script_error_context[0] == '\0') {
-        capture_cached_script_error(
+        navigation_capture_cached_script_error(
             session, session->page.script_result.error);
     }
 }
 
-/* A live document needs a URL and viewport per position, not another
-   array of form drafts: its controls remain in the same DOM. The two
-   stacks and the full window together hold at most 64 positions. */
-typedef struct NavigationPosition {
-    struct NavigationPosition *next;
-    char *url, *title, *effective_url;
-    uint32_t position;
-    PageViewState view;
-} NavigationPosition;
-
-static void positions_clear(Budget *budget, NavigationPosition **stack)
+void navigation_positions_clear(Budget *budget, NavigationPosition **stack)
 {
     while (*stack) {
         NavigationPosition *item = *stack;
@@ -1979,7 +1907,7 @@ static void positions_clear(Budget *budget, NavigationPosition **stack)
     }
 }
 
-static void entry_destroy(Budget *budget, NavigationEntry *entry)
+void navigation_entry_destroy(Budget *budget, NavigationEntry *entry)
 {
     budget_free(budget, entry->detached_view_url);
     budget_free(budget, entry->effective_url);
@@ -1988,7 +1916,7 @@ static void entry_destroy(Budget *budget, NavigationEntry *entry)
     memset(entry, 0, sizeof(*entry));
 }
 
-static bool page_has_owned_state(const NavigationPage *page)
+bool navigation_page_has_owned_state(const NavigationPage *page)
 {
     return page != NULL
         && (page->loaded || page->document.html != NULL
@@ -1998,7 +1926,7 @@ static bool page_has_owned_state(const NavigationPage *page)
             || page->fetch_domain != NULL);
 }
 
-static void navigation_free_frame_message(Budget *budget,
+void navigation_free_frame_message(Budget *budget,
                                           NavigationMessage *message)
 {
     if (message->key_length != 0) {
@@ -2028,7 +1956,7 @@ static void navigation_clear_frame_messages(
 
 /* Frees what a frame kept while its load waited for the page's
    heavy-script answer (NavigationFrame.heavy_response). */
-static void navigation_frame_drop_heavy_hold(NavigationFrame *frame)
+void navigation_frame_drop_heavy_hold(NavigationFrame *frame)
 {
     fetch_result_free(frame->heavy_response);
     frame->heavy_response = NULL;
@@ -2038,7 +1966,7 @@ static void navigation_frame_drop_heavy_hold(NavigationFrame *frame)
 
 /* A resource scheduler can outlive the realm. Even a completed response
    still owns a slot until it is taken or explicitly discarded. */
-static void navigation_frame_cancel_fetch(NavigationSession *session,
+void navigation_frame_cancel_fetch(NavigationSession *session,
                                           NavigationFrame *frame,
                                           const char *reason)
 {
@@ -2052,7 +1980,7 @@ static void navigation_frame_cancel_fetch(NavigationSession *session,
 }
 
 /* Stop scripts without invalidating the readable document or its snapshot. */
-static void navigation_frame_stop_runtime(NavigationFrame *frame)
+void navigation_frame_stop_runtime(NavigationFrame *frame)
 {
     if (frame->runtime == NULL) return;
     script_runtime_set_layout(frame->runtime, NULL, 0);
@@ -2062,7 +1990,7 @@ static void navigation_frame_stop_runtime(NavigationFrame *frame)
 
 /* Replayable heavy frames can discard the document but keep the response,
    slot and parent association until the user answers. */
-static void navigation_frame_release_document(NavigationSession *session,
+void navigation_frame_release_document(NavigationSession *session,
                                               NavigationFrame *frame)
 {
     navigation_frame_presentation_destroy(session, frame);
@@ -2076,7 +2004,7 @@ static void navigation_frame_release_document(NavigationSession *session,
 
 /* Callers drain messages and requests individually or with the whole page.
    Keep numeric ancestry for the bounded descendant walk across reused slots. */
-static void navigation_frame_dispose(NavigationSession *session,
+void navigation_frame_dispose(NavigationSession *session,
                                      NavigationFrame *frame)
 {
     navigation_frame_drop_heavy_hold(frame);
@@ -2088,14 +2016,7 @@ static void navigation_frame_dispose(NavigationSession *session,
     frame->retired = true;
 }
 
-/* Only a same-page relayout can park work for readmission. When an old
-   page is destroyed after a commit its former address holds the new page;
-   a decoder must never roll that table back to its saved checkpoint. */
-typedef enum {
-    IMAGE_JOB_FINISHED, IMAGE_JOB_REPLAN, IMAGE_JOB_RETIRE
-} NavigationImageRelease;
-
-static void navigation_release_image_job(NavigationPage *page, NavigationImageRelease mode)
+void navigation_release_image_job(NavigationPage *page, NavigationImageRelease mode)
 {
     ImagePriorityLoadJob *job = page->deferred_image_job;
     page->deferred_image_job = NULL;
@@ -2107,10 +2028,10 @@ static void navigation_release_image_job(NavigationPage *page, NavigationImageRe
     }
 }
 
-static void page_destroy_value(NavigationSession *session,
+void navigation_page_destroy_value(NavigationSession *session,
                                NavigationPage *page)
 {
-    if (session == NULL || !page_has_owned_state(page)) return;
+    if (session == NULL || !navigation_page_has_owned_state(page)) return;
     uint64_t started_us = navigation_now_us();
     size_t work_units = page->document.node_count;
     if (page->layout.count <= SIZE_MAX - work_units) {
@@ -2119,8 +2040,8 @@ static void page_destroy_value(NavigationSession *session,
         work_units = SIZE_MAX;
     }
     navigation_clear_frame_messages(session, page, false);
-    positions_clear(session->budget, &page->earlier);
-    positions_clear(session->budget, &page->later);
+    navigation_positions_clear(session->budget, &page->earlier);
+    navigation_positions_clear(session->budget, &page->later);
     for (size_t i = 0; i < page->frame_count; i++) {
         navigation_frame_dispose(session, &page->frames[i]);
     }
@@ -2159,15 +2080,15 @@ static void page_destroy_value(NavigationSession *session,
         session, NAVIGATION_SLICE_TEARDOWN, started_us, work_units);
 }
 
-static void page_destroy(NavigationSession *session)
+void navigation_page_destroy(NavigationSession *session)
 {
     if (session != NULL) {
         session->committed_scroll_reflection_pending = false;
-        page_destroy_value(session, &session->page);
+        navigation_page_destroy_value(session, &session->page);
     }
 }
 
-static bool navigation_retire_failed_document_refresh(
+bool navigation_retire_failed_document_refresh(
     NavigationSession *session, ScriptRuntime *runtime)
 {
     if (session == NULL || runtime == NULL
@@ -2178,7 +2099,7 @@ static bool navigation_retire_failed_document_refresh(
     /* The mutation is already committed. The incumbent layout may borrow
        storage from nodes it destroyed, so no static-content degradation is
        safe: retire the complete page before returning to input or paint. */
-    page_destroy(session);
+    navigation_page_destroy(session);
     snprintf(session->last_error, sizeof(session->last_error),
              "could not refresh mutated DOM");
     return true;
@@ -2191,7 +2112,7 @@ static bool navigation_retire_failed_document_refresh(
    pointer it read before, and that realm is already freed. Retiring every
    realm clears the page's pointers and the page creates none afterwards
    (its runtime pump stops), so a freed address cannot reappear here. */
-static bool navigation_frame_parent_realm_live(
+bool navigation_frame_parent_realm_live(
     const NavigationSession *session, const ScriptRuntime *parent_runtime,
     size_t parent_frame_slot_plus_one)
 {
@@ -2204,7 +2125,7 @@ static bool navigation_frame_parent_realm_live(
         && session->page.frames[slot].runtime == parent_runtime;
 }
 
-static bool navigation_dispatch_frame_parent_event(
+bool navigation_dispatch_frame_parent_event(
     NavigationSession *session, ScriptRuntime *parent_runtime,
     size_t parent_frame_slot_plus_one, lxb_dom_node_t *node,
     const char *event_type)
@@ -2353,16 +2274,7 @@ void navigation_retire_large_incumbent_realm(NavigationSession *session)
     SCRIPT_ADMISSION_MEMORY_STOP_HEADROOM_BYTES
 #define NAVIGATION_SCRIPT_MEMORY_KEPT_LOW_LIMIT 3u
 
-typedef enum {
-    /* No allocation was refused since the last assessment. */
-    NAVIGATION_SCRIPT_MEMORY_UNREFUSED,
-    /* Refused, with room left: the realm runs on. */
-    NAVIGATION_SCRIPT_MEMORY_KEPT,
-    /* Refused and out of room: the realm was stopped. */
-    NAVIGATION_SCRIPT_MEMORY_STOPPED
-} NavigationScriptMemoryVerdict;
-
-static NavigationScriptMemoryVerdict navigation_judge_realm_memory(
+NavigationScriptMemoryVerdict navigation_judge_realm_memory(
     ScriptRuntime *runtime, size_t *refusals_assessed, uint8_t *kept_low,
     const char *where)
 {
@@ -2405,19 +2317,8 @@ static NavigationScriptMemoryVerdict navigation_judge_realm_memory(
                 script_runtime_heap_used(runtime), (unsigned) *kept_low);
     }
 #endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    {
-        char message[200];
-        snprintf(message, sizeof(message),
-                 "tilefinch-script-memory-assess: where=%s verdict=%s "
-                 "refusals=%zu obtainable=%zu available=%zu used=%zu "
-                 "kept-low=%u",
-                 where, stop ? "stop" : "keep", new_refusals, obtainable,
-                 script_runtime_heap_available(runtime),
-                 script_runtime_heap_used(runtime), (unsigned) *kept_low);
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_script_memory_assess(
+        runtime, where, stop, new_refusals, obtainable, kept_low));
     return stop ? NAVIGATION_SCRIPT_MEMORY_STOPPED
                 : NAVIGATION_SCRIPT_MEMORY_KEPT;
 }
@@ -2427,7 +2328,7 @@ static NavigationScriptMemoryVerdict navigation_judge_realm_memory(
    `static_fallback`) the static-content cascade applies from the next
    layout. Callers either assessed the realm (navigation_assess_script_memory)
    or need its memory for the page itself (a layout the Budget refused). */
-static bool navigation_stop_script_realms_for_memory(
+bool navigation_stop_script_realms_for_memory(
     NavigationSession *session, bool static_fallback)
 {
     if (session == NULL || session->page.runtime == NULL) {
@@ -2441,23 +2342,7 @@ static bool navigation_stop_script_realms_for_memory(
      * Keeping the ScriptResult makes the degraded state visible in device
      * diagnostics without attempting another allocation in the failed VM.
      */
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    {
-        ScriptHeapGrowth growth;
-        script_runtime_heap_growth(session->page.runtime, &growth);
-        char message[320];
-        snprintf(message, sizeof(message),
-                 "tilefinch-script-memory-stop: limit=%zu floor=%zu "
-                 "raises=%zu refusals=%zu refused=%zu reason=%u "
-                 "budget-free=%zu obtainable=%zu error=\"%.80s\"",
-                 growth.limit, growth.floor, growth.raises, growth.refusals,
-                 growth.refused_bytes, (unsigned) growth.refused_reason,
-                 budget_remaining(session->budget),
-                 script_runtime_heap_obtainable(session->page.runtime),
-                 session->page.script_result.error);
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_script_memory_stop(session));
     navigation_record_script_stop(session, NAVIGATION_SCRIPT_STOP_MEMORY);
     navigation_retire_current_page_scripts(session);
     session->page.script_result.success = false;
@@ -2471,12 +2356,6 @@ static bool navigation_stop_script_realms_for_memory(
             &session->page.stylesheet);
     return true;
 }
-
-/* The task boundary check (see navigation_judge_realm_memory). Only the
-   page's realm is judged here; a child frame's realm is judged on its own
-   (navigation_stop_exhausted_frame_realm). */
-static bool navigation_restore_server_body_if_degraded(
-    NavigationSession *session, const DocumentBodySnapshot *snapshot);
 
 static NavigationScriptMemoryVerdict navigation_assess_script_memory_mode(
     NavigationSession *session, bool static_fallback, const char *where)
@@ -2502,18 +2381,13 @@ static NavigationScriptMemoryVerdict navigation_assess_script_memory_mode(
     return verdict;
 }
 
-static NavigationScriptMemoryVerdict navigation_assess_script_memory(
+NavigationScriptMemoryVerdict navigation_assess_script_memory(
     NavigationSession *session, const char *where)
 {
     return navigation_assess_script_memory_mode(session, true, where);
 }
 
-static bool url_origin(const char *url, char *output, size_t capacity)
-{
-    return tilefinch_url_origin(url, output, capacity);
-}
-
-static void navigation_accept_response_cookies(
+void navigation_accept_response_cookies(
     BrowserSession *browser_session,
     const TilefinchRequestContext *request_context,
     const FetchResult *fetch, const char *fallback_url)
@@ -2529,12 +2403,7 @@ static void navigation_accept_response_cookies(
     }
 }
 
-#define node_name_is document_element_name_is
-
-static bool navigation_token_contains(const char *value, size_t length,
-                                      const char *wanted);
-
-static bool navigation_is_stylesheet_link(lxb_dom_node_t *node)
+bool navigation_is_stylesheet_link(lxb_dom_node_t *node)
 {
     if (!node_name_is(node, "link")) return false;
     size_t rel_length = 0;
@@ -2543,7 +2412,7 @@ static bool navigation_is_stylesheet_link(lxb_dom_node_t *node)
         && navigation_token_contains(rel, rel_length, "stylesheet");
 }
 
-static bool navigation_is_style_preload(lxb_dom_node_t *node)
+bool navigation_is_style_preload(lxb_dom_node_t *node)
 {
     if (!node_name_is(node, "link")) return false;
     size_t rel_length = 0, as_length = 0;
@@ -2554,15 +2423,7 @@ static bool navigation_is_style_preload(lxb_dom_node_t *node)
         && navigation_token_contains(rel, rel_length, "preload");
 }
 
-static lxb_dom_node_t *navigation_next_document_node(lxb_dom_node_t *root,
-                                                     lxb_dom_node_t *node)
-{
-    if (node->first_child != NULL) return node->first_child;
-    while (node != root && node->next == NULL) node = node->parent;
-    return node == root ? NULL : node->next;
-}
-
-static bool navigation_document_resource_base(PocDocument *document,
+bool navigation_document_resource_base(PocDocument *document,
                                               const char *document_url,
                                               char output[
                                                   NAVIGATION_URL_LIMIT])
@@ -2644,7 +2505,7 @@ static bool navigation_remember_stylesheet_event(
     return true;
 }
 
-static void navigation_adopt_stylesheet_events(
+void navigation_adopt_stylesheet_events(
     const PocDocument *document, const char *base_url,
     NavigationStylesheetEventRecord *records, size_t *count)
 {
@@ -2726,7 +2587,7 @@ static bool navigation_dispatch_stylesheet_events_timed(
 /* Stylesheet load/error events are page JavaScript run inside the resource
    phase; time them (and the handlers alone) so the resource phase can be
    split into CSS work and author callbacks. */
-static bool navigation_dispatch_stylesheet_events(
+bool navigation_dispatch_stylesheet_events(
     NavigationSession *session, const char *base_url)
 {
     uint64_t started = navigation_now_us();
@@ -2859,7 +2720,7 @@ static bool copy_script_context(lxb_dom_node_t *node, size_t offset,
     return false;
 }
 
-static void collect_document_stack_source_context_into(
+void navigation_collect_document_stack_source_context_into(
     PocDocument *document, const char *stack, char *output,
     size_t output_size)
 {
@@ -2889,24 +2750,24 @@ static void collect_document_stack_source_context_into(
     }
 }
 
-static void collect_stack_source_context_into(
+void navigation_collect_stack_source_context_into(
     NavigationFrame *frame, const char *stack, char *output,
     size_t output_size)
 {
     if (frame == NULL) return;
-    collect_document_stack_source_context_into(
+    navigation_collect_document_stack_source_context_into(
         &frame->document, stack, output, output_size);
 }
 
-static void collect_stack_source_context(NavigationFrame *frame,
+void navigation_collect_stack_source_context(NavigationFrame *frame,
                                          const char *stack)
 {
-    collect_stack_source_context_into(
+    navigation_collect_stack_source_context_into(
         frame, stack, frame->reject_source_context,
         sizeof(frame->reject_source_context));
 }
 
-static bool stack_function_name(const char *stack,
+bool navigation_stack_function_name(const char *stack,
                                  char *output, size_t output_size)
 {
     const char *inline_marker = strstr(stack, " (<inline-script>");
@@ -2931,7 +2792,7 @@ static bool stack_function_name(const char *stack,
 }
 
 #if NAVIGATION_CAPABILITY_TRACES_COMPILED
-static bool stack_generated_function_name(const char *stack,
+bool navigation_stack_generated_function_name(const char *stack,
                                           char *output,
                                           size_t output_size)
 {
@@ -2955,7 +2816,7 @@ static bool stack_generated_function_name(const char *stack,
     return true;
 }
 
-static bool stack_generated_location(const char *stack,
+bool navigation_stack_generated_location(const char *stack,
                                      unsigned long *line,
                                      unsigned long *column)
 {

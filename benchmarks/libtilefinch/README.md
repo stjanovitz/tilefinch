@@ -1,5 +1,9 @@
 # Compare libtilefinch build presets
 
+This page is for developers choosing a
+[libtilefinch SDK preset](../../docs/libtilefinch/MODULES.md#choose-a-preset)
+who want to compare them on their own host.
+
 For identical application updates across vanilla JS, React, Preact, Vue
 and Svelte, run the separate [framework comparison](frameworks/README.md).
 
@@ -12,13 +16,14 @@ python3 benchmarks/libtilefinch/run.py --output build-dashboard-results
 ```
 
 Choose a new output directory for each run. The command builds the four
-[SDK presets](../../docs/libtilefinch/MODULES.md#optional-modules) in
+[SDK presets](../../docs/libtilefinch/MODULES.md#choose-a-preset) in
 separate temporary trees and installs each stripped library. Initial
 configuration needs network access for pinned dependencies. No display,
 network connection or application bundle is needed at measurement time.
 
 - Use `-j 4` to limit compile jobs, or `--rounds 4` for a smoke check.
-  The default is 24 rounds. One round runs each preset in a new process.
+  `--rounds` takes a multiple of four from 4 to 600; the default is 24.
+  One round runs each preset in a new process.
   Each block of four rounds balances every position, after one discarded
   warm-up per preset. The default covers all 24 orders.
 - Read `report.md` for the comparison. `samples.json` records build options,

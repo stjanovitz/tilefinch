@@ -1,5 +1,6 @@
 #include "psp_app_internal.h"
 #include "psp_app_validation.h"
+#include "psp_app_probes.h"
 #include "tilefinch/runtime_services.h"
 #include "tilefinch_compiler.h"
 
@@ -145,10 +146,8 @@ static bool glyph_offer_poll(PspApp *app, PspGlyphComponentSession *session,
     if (!tilefinch_glyph_offer_poll(&session->offer, &page, &pack))
         return false;
     psp_ui_show_glyph_offer(ui, (uint8_t) pack);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-offer: offered pack=%u scripts=0x%04x\n",
-           (unsigned) pack, (unsigned) census->offer_mask);
-#endif
+    TF_PROBE(psp_app_glyph_offered(
+        (unsigned) pack, (unsigned) census->offer_mask));
     return true;
 #else
     (void) app;
@@ -245,10 +244,8 @@ static void glyph_offer_answer(PspApp *app,
     TilefinchGlyphPack pack = (TilefinchGlyphPack) intent->glyph_component_pack;
     const TilefinchGlyphPackSpec *spec = tilefinch_glyph_pack_spec(pack);
     if (spec == NULL) return;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-offer: answer=%u pack=%u\n",
-           (unsigned) intent->glyph_offer_answer, (unsigned) pack);
-#endif
+    TF_PROBE(psp_app_glyph_offer_answer(
+        (unsigned) intent->glyph_offer_answer, (unsigned) pack));
     switch ((PspUiGlyphOfferAnswer) intent->glyph_offer_answer) {
         case PSP_UI_GLYPH_OFFER_CONFIRM: {
             /* Verify the signed metadata for its size; stop there. */
@@ -353,17 +350,11 @@ static void glyph_install_finish(PspApp *app,
     bool activated = session->installer == NULL;
     uint16_t scripts = tilefinch_view_glyph_scripts(app->browser->view, NULL);
     if (from_offer && activated && spec != NULL) scripts = spec->page_scripts;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t restore_started_us = tilefinch_platform_monotonic_time_us();
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, restore_started_us,
+                      tilefinch_platform_monotonic_time_us());
     bool relaid = glyph_restore_runtime(app, session, ui, scripts);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-stage: reattach-relayout ms=%u relaid=%u "
-           "attached=0x%04x\n",
-           (unsigned) ((tilefinch_platform_monotonic_time_us()
-                        - restore_started_us) / 1000u),
-           relaid ? 1u : 0u, (unsigned) session->attached_mask);
-#endif
+    TF_PROBE(psp_app_glyph_reattach_relayout(
+        restore_started_us, relaid, (unsigned) session->attached_mask));
     bool attached = spec != NULL
         && (session->attached_mask & (1u << (unsigned) pack)) != 0;
     /* A failed/cancelled installer remains for its own error/retry UI. Pack
@@ -377,11 +368,8 @@ static void glyph_install_finish(PspApp *app,
         snprintf(status, sizeof(status), "%s\n%s", spec->label,
                  psp_glyph_component_installed_status(pack, relaid));
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-component: installed pack=%u offer=%u "
-           "attached=0x%04x\n", (unsigned) pack, from_offer ? 1u : 0u,
-           (unsigned) session->attached_mask);
-#endif
+    TF_PROBE(psp_app_glyph_installed(
+        (unsigned) pack, from_offer, (unsigned) session->attached_mask));
     psp_ui_show_status(ui, status, 240);
 }
 
@@ -402,7 +390,7 @@ static bool glyph_offer_track(PspGlyphComponentSession *session,
         return false;
     }
     /* Pack name, then the menu row's own words: "Downloading 45%" is the
-       catalog's "Downloading" with its count kept (psp_ui.c draw_toast). */
+       catalog's "Downloading" with its count kept (psp_ui_panels.c draw_toast). */
     char status[PSP_UI_STATUS_CAPACITY];
     int family = snprintf(status, sizeof(status), "%s\n", spec->label);
     if (psp_glyph_component_session_active(session)) {
@@ -437,10 +425,7 @@ static bool glyph_offer_track(PspGlyphComponentSession *session,
         message = session->install_snapshot.message;
     if (message != NULL && message[0] != '\0')
         psp_ui_show_status(ui, message, 240);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-offer: install-ended pack=%u message=\"%s\"\n",
-           (unsigned) pack, message == NULL ? "" : message);
-#endif
+    TF_PROBE(psp_app_glyph_install_ended((unsigned) pack, message));
     return true;
 }
 
@@ -452,10 +437,8 @@ static bool glyph_failure_report(PspGlyphComponentSession *session,
     const char *failure = psp_glyph_component_session_take_failure(session);
     if (failure == NULL) return false;
     psp_ui_show_status(ui, failure, 240);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-glyph-component: failed pack=%u message=\"%s\"\n",
-           (unsigned) session->operation_pack, failure);
-#endif
+    TF_PROBE(psp_app_glyph_failed(
+        (unsigned) session->operation_pack, failure));
     return true;
 }
 
@@ -519,9 +502,7 @@ bool psp_glyph_component_handle_frame(
     PspGlyphComponentSession *session =
         app->browser->glyph_component_session;
     PspUiState *ui = &app->process->presentation.ui;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint16_t attached_before_hint = session->attached_mask;
-#endif
+    TF_PROBE_SNAPSHOT(uint16_t, attached_before_hint, session->attached_mask);
     bool visual_changed = false;
     if (glyph_dialog_attached) {
         glyph_dialog_attached = false;
@@ -534,15 +515,8 @@ bool psp_glyph_component_handle_frame(
             app->browser->view, TILEFINCH_GLYPH_PAYLOAD);
     }
     visual_changed |= glyph_lazy_attach(app, session, ui);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (session->attached_mask != attached_before_hint) {
-        printf("tilefinch-glyph-component: lazy-attached=0x%04x "
-               "total=0x%04x\n",
-               (unsigned) (session->attached_mask &
-                           (uint16_t) ~attached_before_hint),
-               (unsigned) session->attached_mask);
-    }
-#endif
+    TF_PROBE(psp_app_glyph_lazy_attached(
+        attached_before_hint, session->attached_mask));
     visual_changed = psp_glyph_component_session_pump_runtime(
         session, app->browser->view) || visual_changed;
 
@@ -616,13 +590,10 @@ bool psp_glyph_component_handle_frame(
             (void) glyph_restore_runtime(
                 app, session, ui,
                 tilefinch_view_glyph_scripts(app->browser->view, NULL));
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-glyph-component: remove pack=%u result=%s "
-               "selection=%u\n",
-               (unsigned) requested, removed ? "ok" : "failed",
-               (unsigned) tilefinch_settings_glyph_language(
-                   app->browser->profile));
-#endif
+        TF_PROBE(psp_app_glyph_removed(
+            (unsigned) requested, removed,
+            (unsigned) tilefinch_settings_glyph_language(
+                app->browser->profile)));
         psp_ui_show_status(
             ui, removed ? "PACK REMOVED - EMBEDDED FALLBACK ACTIVE"
                         : "FONT PACK COULD NOT BE REMOVED",

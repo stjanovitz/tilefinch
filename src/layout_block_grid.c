@@ -2349,6 +2349,21 @@ bool layout_block_grid_section(LayoutContext *context,
                     || positioned_item->anonymous_text) {
                     continue;
                 }
+                if (context->sheet->has_anchor_rules
+                    && layout_anchor_should_defer(context, positioned_item->node,
+                                                  &positioned_item->style)) {
+                    if (!layout_anchor_defer(
+                            context, positioned_item->node,
+                            &positioned_item->style,
+                            &positioned_item->parent_style,
+                            descendant_positioned_box, content_x,
+                            grid_content_top)) {
+                        budget_free(context->layout->budget, row_tables);
+                        flex_order_plan_destroy(grid_order);
+                        return false;
+                    }
+                    continue;
+                }
                 /* Grid lines constrain only descendants whose containing
                    block is this grid. Fixed children use the inherited
                    viewport or transform, just as in ordinary block flow. */

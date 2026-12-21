@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Keep private investigations and development journals out of public sources,
-keep docs/ARCHITECTURE.md a page of rules rather than mechanism, and keep it
-and the engineering pages that hold its mechanism in the present tense."""
+keep docs/ARCHITECTURE.md a page of rules rather than mechanism, keep it
+and the engineering pages that hold its mechanism in the present tense, and
+keep the source files that comments, docs and owner maps name in step with
+the tree."""
 
 from pathlib import Path
 import re
@@ -97,6 +99,66 @@ ENGINEERING_RULE_HINT = (
     "engineering pages describe the present system: name no site unless it "
     "is needed, and put history (what changed, and when) in the commit "
     "message rather than in the page.")
+
+# Source files named in comments and prose must exist, so a file that is
+# renamed, promoted to a unit or removed cannot leave pointers to its old
+# name behind. The scan covers the maintained text of these trees: sources,
+# scripts, build files, tables and Markdown, not captured data or fixtures.
+SOURCE_MENTION_ROOTS = ("src/", "internal/", "include/", "embed/", "tests/",
+                        "docs/", "cmake/", "tools/", "scripts/",
+                        "benchmarks/")
+SOURCE_MENTION_FILES = {"AGENTS.md", "README.md"}
+SOURCE_MENTION_SKIP = ("third_party/", "src/generated/")
+SOURCE_MENTION_SKIP_FILES = {"CHANGELOG.md"}
+SOURCE_MENTION_SUFFIXES = (".c", ".h", ".inc", ".js", ".mjs", ".ts", ".py",
+                           ".sh", ".S", ".ld", ".awk", ".in", ".cmake",
+                           ".tsv", ".md")
+SOURCE_MENTION_NAMES = {"CMakeLists.txt", "Makefile"}
+# A mention is the whole run of path characters that ends in .c, .h or .inc
+# (a trailing ".obj" or ".in" makes it another file). It is checked when it
+# is a path under src/, internal/, embed/ or tests/ (after any ./ or ../), or
+# a name or relative path ending in .inc. Not checked: a run preceded by "$"
+# or "}", which continues a CMake or shell variable (a build or third-party
+# tree); a path that starts in another tree, such as an upstream "src/"
+# under _deps/; a run that starts in a build tree; and #include lines, which
+# the compiler checks.
+SOURCE_MENTION_EXTENSION = re.compile(r"\.(?:c|h|inc)(?!\w|\.\w)")
+SOURCE_MENTION_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-")
+SOURCE_MENTION = re.compile(
+    r"(?:\.\.?/)*(?:(?:src|internal|embed|tests)/[\w./+-]*\.(?:c|h|inc)"
+    r"|\w[\w./+-]*\.inc)")
+SOURCE_MENTION_BUILD_TREE = re.compile(r"(?:build[\w.-]*|_deps)/")
+SOURCE_INCLUDE_LINE = re.compile(r"[ \t]*#[ \t]*include\b")
+# Names that are correct without a tracked file of that name.
+SOURCE_MENTION_ALLOWED = {
+    # Written into the build tree by tools/compact_lexbor_tables.py.
+    "tilefinch_lexbor_entities.inc",
+    "tilefinch_lexbor_interfaces.inc",
+    # Files that tests create in a temporary tree as fixtures:
+    # test_budget_callsite_report.py and test_psp_hot_symbol_sizes.py.
+    "src/example.c",
+    "src/psp_app/psp_app_validation_new.c",
+}
+SOURCE_MENTION_HINT = (
+    "name the file that holds the code now (or drop the name), so the "
+    "comment still leads somewhere.")
+
+# docs/DEVELOPMENT.md names each split owner's private header in this
+# section, and the comment at the top of that header is the owner's map. The
+# owner's units are the .c files that include the header (nothing outside
+# the owner may), and the map must name every one.
+OWNER_MAP_PAGE = "docs/DEVELOPMENT.md"
+OWNER_MAP_SECTION = re.compile(
+    r"^## Source and target boundaries$(.*?)(?=^## |\Z)",
+    re.MULTILINE | re.DOTALL)
+OWNER_MAP_HEADER = re.compile(r"`(src/[\w/.-]+\.h)`")
+OWNER_MAP_INCLUDE = re.compile(
+    r'^[ \t]*#[ \t]*include[ \t]*["<]([^">]+)[">]', re.MULTILINE)
+OWNER_MAP_HINT = (
+    "the comment above a private header's first #include is the owner's "
+    "map: give each unit that includes the header a line saying what it "
+    "holds (nothing outside the owner includes the header).")
 
 
 def architecture_page_violations(text: str) -> list[str]:
@@ -218,6 +280,103 @@ def private_references(root: Path) -> list[str]:
     return found
 
 
+def is_source_mention_file(name: str) -> bool:
+    if name.startswith(SOURCE_MENTION_SKIP) \
+            or name in SOURCE_MENTION_SKIP_FILES:
+        return False
+    if not (name.startswith(SOURCE_MENTION_ROOTS)
+            or name in SOURCE_MENTION_FILES):
+        return False
+    base = name.rsplit("/", 1)[-1]
+    return base in SOURCE_MENTION_NAMES \
+        or base.endswith(SOURCE_MENTION_SUFFIXES)
+
+
+def stale_source_mentions(root: Path) -> list[str]:
+    """Source files named in comments and prose that no tracked file is.
+
+    A mention with directories must be the tail of a tracked path; a bare
+    name must be a tracked file's name."""
+    tracked = all_tracked_files(root)
+    known = set()
+    for name in tracked:
+        parts = name.split("/")
+        for start in range(len(parts)):
+            known.add("/".join(parts[start:]))
+    found = []
+    for name in tracked:
+        if not is_source_mention_file(name):
+            continue
+        try:
+            text = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for match in SOURCE_MENTION_EXTENSION.finditer(text):
+            begin = match.start()
+            while begin > 0 and text[begin - 1] in SOURCE_MENTION_CHARS:
+                begin -= 1
+            if begin > 0 and text[begin - 1] in "$}":
+                continue
+            mention = text[begin:match.end()]
+            if not SOURCE_MENTION.fullmatch(mention):
+                continue
+            path = mention
+            while path.startswith(("./", "../")):
+                path = path.split("/", 1)[1]
+            if path in known or path in SOURCE_MENTION_ALLOWED \
+                    or SOURCE_MENTION_BUILD_TREE.match(path):
+                continue
+            line_start = text.rfind("\n", 0, begin) + 1
+            if SOURCE_INCLUDE_LINE.match(text, line_start):
+                continue
+            number = text.count("\n", 0, begin) + 1
+            found.append(f"{name}:{number}: {mention}")
+    return found
+
+
+def owner_map_violations(root: Path) -> list[str]:
+    """Owner maps that leave out a unit including the private header."""
+    page = root / OWNER_MAP_PAGE
+    if not page.is_file():
+        return []
+    text = page.read_text(encoding="utf-8")
+    section = OWNER_MAP_SECTION.search(text)
+    if not section:
+        return [f"{OWNER_MAP_PAGE}: no 'Source and target boundaries' "
+                "section"]
+    headers = sorted(set(OWNER_MAP_HEADER.findall(section[1])))
+    units = {header: [] for header in headers}
+    by_base = {}
+    for header in headers:
+        by_base.setdefault(header.rsplit("/", 1)[-1], []).append(header)
+    for name in all_tracked_files(root):
+        if not name.endswith(".c") or name.startswith("third_party/"):
+            continue
+        try:
+            source = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for match in OWNER_MAP_INCLUDE.finditer(source):
+            for header in by_base.get(match[1].rsplit("/", 1)[-1], ()):
+                units[header].append(name)
+    found = []
+    for header in headers:
+        try:
+            source = (root / header).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            found.append(f"{header}: named in {OWNER_MAP_PAGE} but missing")
+            continue
+        first_include = OWNER_MAP_INCLUDE.search(source)
+        top = source[:first_include.start() if first_include else len(source)]
+        if not units[header]:
+            found.append(f"{header}: no unit includes it")
+        for unit in sorted(units[header]):
+            base = unit.rsplit("/", 1)[-1]
+            if not re.search(rf"(?<![\w.-]){re.escape(base)}(?!\w)", top):
+                found.append(f"{header}: map does not name {unit}")
+    return found
+
+
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     ignore_lines = {
@@ -306,9 +465,25 @@ def main() -> int:
     if engineering_failed:
         print(ENGINEERING_RULE_HINT, file=sys.stderr)
         return 1
+    stale = stale_source_mentions(root)
+    if stale:
+        print("public-tree hygiene: source files named but not in the tree "
+              "(file:line: name):", file=sys.stderr)
+        for mention in stale:
+            print(f"  {mention}", file=sys.stderr)
+        print(SOURCE_MENTION_HINT, file=sys.stderr)
+        return 1
+    owner_maps = owner_map_violations(root)
+    if owner_maps:
+        print("public-tree hygiene: owner maps out of step with their units:",
+              file=sys.stderr)
+        for violation in owner_maps:
+            print(f"  {violation}", file=sys.stderr)
+        print(OWNER_MAP_HINT, file=sys.stderr)
+        return 1
     print("PASS: public tree contains no private investigation files or logs, "
-          "and ARCHITECTURE.md and its engineering pages stay within their "
-          "rules")
+          "ARCHITECTURE.md and its engineering pages stay within their "
+          "rules, and named source files and owner maps match the tree")
     return 0
 
 

@@ -18,7 +18,10 @@ provenance against the versions compiled into Tilefinch.
 PNG decoding, WOFF1, diagnostics, and HTTP share the selected zlib. The
 owned transport builds it at the SDK's Release optimization level without
 source changes. `TILEFINCH_PSP_SECTIONED_ZLIB=OFF` uses the SDK archive
-for comparison; hermetic replay keeps the SDK dependency.
+for comparison; hermetic replay keeps the SDK dependency. curl and nghttp2
+compile to fat LTO objects so the final PSP link optimizes them with the
+browser; [PSP cross-build](../DEVELOPMENT.md#psp-cross-build) covers that
+setting and its development-only alternative.
 
 The pinned Mbed TLS also carries upstream 3.6.8 client safety fixes
 (`patches/mbedtls-3.6.7-client-safety.patch`): TLS 1.2 ServerHello version
@@ -173,8 +176,15 @@ ordering.
 
 ### Attributing long worker calls on hardware
 
-Validation EBOOTs and their PSPLink developer PRXs include bounded linker
-probes; ordinary shipping builds do not. `tilefinch-transport-call` reports
+Validation EBOOTs and their PSPLink developer PRXs include bounded transport
+probes; ordinary shipping builds do not. Every `curl_multi_perform` and
+`curl_multi_poll` of the transport goes through `fetch_multi_perform` or
+`fetch_multi_poll` (`src/fetch/fetch_internal.h`), which a validation build
+brackets with a probe; the
+libc, firmware and Mbed TLS primitives under a call are timed by linker
+wrapping (`--wrap`). Curl's own functions are not wrapped: the owned curl is
+built as LTO objects, and a call to a function defined in one is bound before
+the linker can redirect it. `tilefinch-transport-call` reports
 elapsed and worker **run-clock** time for a slow `curl_multi_perform` or
 `curl_multi_poll` (`op=perform|poll`), followed
 by scheduling counts and inclusive DNS/connect/select/recv/send/semaphore/delay
@@ -184,7 +194,8 @@ as disjoint CPU categories. Records are snapshotted before the diagnostic
 logger takes its own semaphore. This logging is a validation-only exception
 to the worker's no-logger contract, not shipping telemetry.
 
-After curl successfully enables nonblocking mode, the probe reads back
+After curl successfully enables nonblocking mode (an `fcntl` that sets
+`O_NONBLOCK`, which the probe wraps), the probe reads back
 `SO_NONBLOCK` through **libc `getsockopt`**. Curl has a libc descriptor, not a
 firmware socket number. `CURLOPT_SOCKOPTFUNCTION` runs before curl enables
 nonblocking mode, so reading there would produce a misleading failure. The

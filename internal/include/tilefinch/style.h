@@ -239,8 +239,45 @@ enum {
     ALIGN_SELF_CENTER,
     ALIGN_SELF_END,
     ALIGN_SELF_STRETCH,
-    ALIGN_SELF_BASELINE
+    ALIGN_SELF_BASELINE,
+    ALIGN_SELF_ANCHOR_CENTER
 };
+
+typedef enum {
+    STYLE_ANCHOR_SIDE_TOP = 0,
+    STYLE_ANCHOR_SIDE_RIGHT,
+    STYLE_ANCHOR_SIDE_BOTTOM,
+    STYLE_ANCHOR_SIDE_LEFT,
+    STYLE_ANCHOR_SIDE_INSIDE,
+    STYLE_ANCHOR_SIDE_OUTSIDE,
+    STYLE_ANCHOR_SIDE_START,
+    STYLE_ANCHOR_SIDE_END,
+    STYLE_ANCHOR_SIDE_SELF_START,
+    STYLE_ANCHOR_SIDE_SELF_END,
+    STYLE_ANCHOR_SIDE_CENTER,
+    STYLE_ANCHOR_SIDE_PERCENT
+} StyleAnchorSide;
+
+typedef enum {
+    STYLE_ANCHOR_SIZE_AUTO = 0,
+    STYLE_ANCHOR_SIZE_WIDTH,
+    STYLE_ANCHOR_SIZE_HEIGHT,
+    STYLE_ANCHOR_SIZE_BLOCK,
+    STYLE_ANCHOR_SIZE_INLINE,
+    STYLE_ANCHOR_SIZE_SELF_BLOCK,
+    STYLE_ANCHOR_SIZE_SELF_INLINE
+} StyleAnchorSizeKind;
+
+#define STYLE_ANCHOR_NAME_LIMIT 128u
+#define STYLE_POSITION_TRY_LIMIT 32u
+
+typedef struct StylePositionTryRule {
+    const char *name;
+    const char *declarations;
+    uint32_t name_hash;
+    uint16_t declarations_length;
+    uint8_t name_length;
+} StylePositionTryRule;
 
 typedef uint8_t JustifyContent;
 enum {
@@ -972,6 +1009,8 @@ typedef struct {
     uint8_t content_visibility : 2;
     /* Declaration-only; the cascade publishes the resolved none/auto bit. */
     uint8_t pointer_events_inherit : 1;
+    uint8_t has_anchor_name : 1;
+    uint8_t has_anchor_positioned : 1;
     /* Uniform CSS scale in Q2.14, reusing alignment padding before x/y. */
     uint16_t transform_scale_q14;
     bool transform_x_percent;
@@ -1856,6 +1895,7 @@ typedef struct {
 #define STYLE_DECLARATION_VALUES_DEFERRED_CONTENT UINT16_C(1024)
 #define STYLE_DECLARATION_VALUES_DEFERRED_IMAGE UINT16_C(2048)
 #define STYLE_DECLARATION_VALUES_HAS_IMAGE_URL UINT16_C(4096)
+#define STYLE_DECLARATION_VALUES_MAY_BOX_SHADOW UINT16_C(8192)
 #define STYLE_DECLARATION_VALUES_PRESCAN_MASK \
     (STYLE_DECLARATION_VALUES_PRESCANNED \
      | STYLE_DECLARATION_VALUES_MAY_DISCOVER \
@@ -1863,7 +1903,8 @@ typedef struct {
      | STYLE_DECLARATION_VALUES_MAY_SVG_SIZE \
      | STYLE_DECLARATION_VALUES_MAY_CONTENT \
      | STYLE_DECLARATION_VALUES_MAY_ATTR \
-     | STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE)
+     | STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE \
+     | STYLE_DECLARATION_VALUES_MAY_BOX_SHADOW)
 
 typedef struct {
     const char *selector;
@@ -2222,6 +2263,9 @@ enum {
     STYLE_HEAD_MARK_INVALID    /* a <head> source followed it */
 };
 
+#define STYLE_IMAGE_VARIABLE_HASH_LIMIT 64u
+#define STYLE_IMAGE_VARIABLE_CLOSURE_LIMIT 128u
+
 /* What the sheet held when its first source outside <head> began
    (stylesheet_note_style_source): the rule order and the length of every
    append-only pool, so stylesheet_truncate_to_head can hand the next
@@ -2235,8 +2279,13 @@ typedef struct {
     bool has_multicolumn_rules;
     bool has_container_relative_units;
     bool image_declarations_use_variables;
+    bool image_variable_overflow;
     bool has_scroll_interaction_rules;
     bool has_cursor_rules;
+    bool has_anchor_rules;
+    uint8_t image_variable_count;
+    uint16_t anchor_name_count;
+    uint16_t position_try_count;
     uint32_t modern_property_mask;
     size_t custom_rule_count;
     size_t transition_rule_count;
@@ -2277,6 +2326,12 @@ typedef struct {
        resolution that moves it depends on container geometry. Outside the
        resolve scratch, which nested resolutions save and restore. */
     uint32_t container_consults;
+    /* The var() lookup in progress, or one nested in it, was cut at the
+       substitution or the nesting bound: its value depends on where in an
+       expansion the lookup stood, so it answers this lookup and is not
+       kept for another. Meaningful inside a lookup, which clears it on
+       entry. Outside the resolve scratch, as the count above. */
+    bool variable_bound_cut;
     /* The container geometry was measured by a complete (not preview)
        layout: the next complete layout of the same document normally
        measures the same, so it probes without the evaluation log. */
@@ -2346,6 +2401,7 @@ typedef struct {
        rescanning roughly 1,300 rules on every d-pad move. */
     uint32_t *focus_rule_indices;
     size_t focus_rule_count;
+    size_t focus_shadow_rule_count;
     bool focus_rule_index_ready;
     /* Rules and custom rules whose selector contains ":has(": an attribute
        change can only affect those relationally. Rebuilt when the rule set
@@ -2694,7 +2750,7 @@ typedef struct {
     /* The [class]/[id] tests other than an exact token that selectors make
        off their subject, each named by a token of its own (form and value),
        built on the first identity scan or class/id change of a build
-       generation (style_sheet.c). */
+       generation (style_sheet_invalidation.c). */
     struct StyleIdentityTests *identity_tests;
     size_t svg_raster_token_rules;
     uint64_t svg_raster_token_generation;
@@ -2714,14 +2770,19 @@ typedef struct {
     uint64_t selector_attribute_generation;
     bool selector_attribute_names_ready;
     bool selector_attribute_names_opaque;
-    /* Whether any declaration reads an attribute through attr() (generated
-       content, or a var()-dependent declaration naming attr()), found on the
-       first stylesheet_declarations_read_attribute() query for this build
-       generation and declaration count. */
+    /* The attribute names declarations read through attr() (generated
+       content, or a var()-dependent declaration naming attr()), listed on
+       the first stylesheet_declarations_read_attribute() query for this
+       build generation and declaration count as case-folded hashes.
+       Opaque: a name that is not a plain identifier (attr(var(--n)), an
+       escape) or more names than fit, so every name may be read. */
+#define STYLE_ATTRIBUTE_READER_LIMIT 8u
     uint64_t attribute_reader_generation;
     size_t attribute_reader_declarations;
+    uint32_t attribute_reader_hashes[STYLE_ATTRIBUTE_READER_LIMIT];
+    uint8_t attribute_reader_count;
     bool attribute_readers_ready;
-    bool attribute_readers_present;
+    bool attribute_readers_opaque;
     /* stylesheet_attribute_selectors_subject_only() answers for the last
        few attribute names, valid for one build generation and rule counts. */
     uint64_t subject_attribute_generation;
@@ -2741,10 +2802,49 @@ typedef struct {
     bool has_container_relative_units;
     /* Some image-bearing declaration (background, mask, list-style,
        border-image, content, cursor) takes its value through var(): a
-       custom-property change can then reveal a new image. */
+       custom-property change can then reveal a new image.  The bounded
+       hash sets record the exact custom-property hashes referenced by
+       image declarations (append-only for head_mark rollback) and their
+       lazily computed transitive closure over custom_rules. */
     bool image_declarations_use_variables;
+    bool image_variable_overflow;
+    bool image_variable_closure_overflow;
     bool has_scroll_interaction_rules;
     bool has_cursor_rules;
+    bool has_anchor_rules;
+    uint8_t image_variable_count;
+    uint8_t image_variable_closure_count;
+    uint8_t image_variable_closure_seed_count;
+    /* Lazily allocated CSS Anchor Positioning tables: zero heap bytes on
+       sheets that never declare anchor-name / anchor() / @position-try. */
+    uint32_t *anchor_name_hashes;
+    uint16_t anchor_name_count;
+    uint16_t anchor_name_capacity;
+    StylePositionTryRule *position_try_rules;
+    uint16_t position_try_count;
+    uint16_t position_try_capacity;
+    /* Cached direction-change rule indices for layout_bidi_prepare() and
+       cached Lexbor attr_id for STYLE_FOCUS_MARKER on this sheet's document. */
+    uint64_t direction_rules_generation;
+    size_t direction_rules_sheet_count;
+    uint32_t direction_rules_indices[8];
+    uint8_t direction_rules_count;
+    uint8_t direction_rules_state; /* 0=empty, 1=valid, 2=overflow */
+    uint8_t direction_rules_rtl_absent;
+    const void *focus_marker_attrs;
+    size_t focus_marker_attrs_alloc;
+    uintptr_t focus_marker_attr_id;
+    /* Lexbor attr_ids of open, data-tilefinch-modal and
+       data-tilefinch-popover-open (0: not in the table) for the :open,
+       :modal and :popover-open checks, cached like the focus marker's. */
+    const void *state_attrs;
+    size_t state_attrs_alloc;
+    uintptr_t state_attr_ids[3];
+    size_t image_variable_closure_rules;
+    /* One allocation, made when the first image var() hash is recorded:
+       STYLE_IMAGE_VARIABLE_HASH_LIMIT hashes, then the closure's
+       STYLE_IMAGE_VARIABLE_CLOSURE_LIMIT. NULL on most sheets. */
+    uint32_t *image_variable_hashes;
     /* Bitset of sparse modern mobile declarations present in this sheet's
        rules or in a style attribute resolved against it (see
        style_sparse_note_inline). Nodes on ordinary pages skip the
@@ -2758,6 +2858,18 @@ typedef struct {
     uint32_t relative_selector_cache_epoch;
     StyleRelativeSelectorCacheEntry relative_selector_cache[
         STYLE_RELATIVE_SELECTOR_CACHE_CAPACITY];
+    /* :focus-within memo for one relative-selector-cache window (the DOM
+       does not change inside one): subtree-walk visits spent so far, then
+       the root of the tree scanned and the focus-marked elements in it
+       (count UINT8_MAX: more than fit). The scanned tree's size outlives
+       the window as the next window's scan threshold. */
+#define STYLE_FOCUS_WITHIN_MEMO_LIMIT 4u
+    const lxb_dom_node_t *focus_within_root;
+    const lxb_dom_node_t *focus_within_nodes[STYLE_FOCUS_WITHIN_MEMO_LIMIT];
+    uint32_t focus_within_epoch;
+    uint32_t focus_within_visits;
+    uint32_t focus_within_tree_nodes;
+    uint8_t focus_within_count;
     /* A memo, not sheet content: filled during matching through const
        sheets and cleared when build_generation moves. */
     uint64_t functional_argument_generation;
@@ -3260,6 +3372,9 @@ bool computed_style_same(const Stylesheet *sheet, const ComputedStyle *left,
    set that lacks either bit of a name never read it. */
 uint64_t stylesheet_custom_property_name_bits(const char *name,
                                               size_t length);
+bool stylesheet_image_may_use_custom_property(const Stylesheet *sheet,
+                                              const char *name,
+                                              size_t length);
 /* The name bits of every custom property an inline style declares. */
 uint64_t stylesheet_inline_custom_property_bits(const char *text,
                                                 size_t length);
@@ -3679,6 +3794,28 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet);
    property-specific caller. */
 bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
                           int reference, int *pixels);
+/* Callback supplying CSS anchor() and anchor-size() values in Q8 pixels
+   during layout of an anchor-positioned box. Return false when the target
+   anchor is missing or invalid for the property axis. */
+typedef bool (*StyleAnchorLengthResolver)(
+    void *opaque, bool is_size, uint8_t anchor_name_id,
+    uint8_t side_or_size, int32_t percent_q16, int64_t *pixels_q8);
+bool style_length_resolve_anchor(
+    const Stylesheet *sheet, StyleLength value, int reference,
+    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels);
+bool style_length_uses_anchor(const Stylesheet *sheet, StyleLength value);
+uint32_t stylesheet_anchor_name_hash(const Stylesheet *sheet,
+                                     uint8_t anchor_name_id);
+uint32_t style_anchor_ident_hash(const char *name, size_t length);
+const StylePositionTryRule *stylesheet_position_try_find(
+    const Stylesheet *sheet, uint32_t name_hash);
+/* Apply a @position-try rule's declarations to `style`, the computed style
+   of `node`, the box the rule is tried on: var() reads that element's
+   custom properties and font-relative lengths its font size. */
+void stylesheet_position_try_apply(const Stylesheet *sheet,
+                                   const StylePositionTryRule *rule,
+                                   lxb_dom_node_t *node,
+                                   ComputedStyle *style);
 /* Translation percentages and bounded calc() lengths use the final border box. */
 void style_transform_resolve_translation(const Stylesheet *sheet,
     const ComputedStyle *style, int width, int height, int *x, int *y);

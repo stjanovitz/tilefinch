@@ -52,7 +52,14 @@ real completion detection, real admission checks.
   prefix416  admits the initial window and rejects every later range with 416.
   bad206    returns a mismatched Content-Range and must never be admitted.
   ignore-range  ignores the range query and returns the full object.
-  reset-always  closes every successor response after an admitted prefix.
+  reset-always  closes every successor response after an admitted prefix
+            too short to be published, so the reader never sees a byte of it.
+  reset-published  sends one whole publication quantum of every successor
+            response, holds the connection open until `reset-release` is
+            requested, and then closes it: the reader has consumed the
+            published prefix before the connection is lost.
+  reset-release  an ordinary 200 that lets every `reset-published` response
+            close.
   slow-progress  continuously delivers useful bytes below the historical
             throughput floor; it must complete without a reconnect.
   stall-window  permanently stalls one demanded logical window while other
@@ -77,7 +84,7 @@ real completion detection, real admission checks.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from subprocess import run
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import socket
 import struct
 import sys
@@ -86,6 +93,25 @@ from urllib.parse import urlparse, parse_qs
 
 TOTAL = 1024 * 1024
 BODY = bytes((index * 31 + 7) & 0xFF for index in range(TOTAL))
+
+# The C side opens its streamed successors with this publication quantum
+# (open_range_with_lookahead): a streamed body becomes readable one whole
+# quantum at a time, before the response ends.
+#
+# A server that writes a prefix and then closes the connection cannot choose
+# whether the client reads the prefix before it sees the close; on a busy
+# machine either order happens. With a whole quantum on the wire that order
+# decided whether a reader was served the prefix, and so how many requests,
+# retries and partial reads a test counted. The closing modes therefore fix
+# the outcome by construction. `reset-always` and `drop-each-once` send less
+# than one quantum, which is never published in either order.
+# `reset-published` sends exactly one and holds the connection open until the
+# C side, having read the prefix, asks for the close.
+STREAM_PUBLICATION_BYTES = 16 * 1024
+UNPUBLISHED_PREFIX_BYTES = STREAM_PUBLICATION_BYTES // 2
+RESET_RELEASE = Event()
+# Bounds a held connection when a failing run never asks for the close.
+RESET_HOLD_SECONDS = 25
 
 # The fragmented fixture. Box layout is the one tests/test_media_mp4.c builds
 # for its own sidx cases; what differs here is scale, and one deliberate
@@ -400,6 +426,13 @@ class RangeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _reset_connection(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.connection.close()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
@@ -411,6 +444,8 @@ class RangeHandler(BaseHTTPRequestHandler):
         if mode == "probe":
             self._probe(parts[1:])
             return
+        if mode == "reset-release":
+            RESET_RELEASE.set()
         if mode == "refused-sink":
             with CROSS_REDIRECT_LOCK:
                 REFUSED_SINK_REQUESTS[0] += 1
@@ -491,27 +526,26 @@ class RangeHandler(BaseHTTPRequestHandler):
             time.sleep(25)
             return
         if mode == "reset-always" and first != 0:
-            prefix = min(len(payload), 16 * 1024)
+            prefix = min(len(payload), UNPUBLISHED_PREFIX_BYTES)
             self.wfile.write(payload[:prefix])
             self.wfile.flush()
-            try:
-                self.connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.connection.close()
+            self._reset_connection()
+            return
+        if mode == "reset-published" and first != 0:
+            prefix = min(len(payload), STREAM_PUBLICATION_BYTES)
+            self.wfile.write(payload[:prefix])
+            self.wfile.flush()
+            RESET_RELEASE.wait(RESET_HOLD_SECONDS)
+            self._reset_connection()
             return
         if mode == "drop-each-once" and first != 0 and attempt == 1:
             # Each distinct range loses its first connection. This pins the
             # retry-scope boundary when a failed aligned prefetch is replaced
             # by a shifted request that contains one spanning MP4 sample.
-            prefix = min(len(payload), 16 * 1024)
+            prefix = min(len(payload), UNPUBLISHED_PREFIX_BYTES)
             self.wfile.write(payload[:prefix])
             self.wfile.flush()
-            try:
-                self.connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.connection.close()
+            self._reset_connection()
             return
         if mode.startswith("cadence"):
             # Coupled-asymmetric models the PSP transport worker's one

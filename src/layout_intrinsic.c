@@ -391,6 +391,7 @@ static bool intrinsic_cache_get(LayoutContext *context,
             && entry->ignore_own_width == ignore_own_width) {
             entry->stamp = ++context->intrinsic_cache_clock;
             context->intrinsic_cache_hits++;
+            context->counter_reads += entry->reads_counters;
             *width = entry->width;
             return true;
         }
@@ -411,6 +412,7 @@ static bool intrinsic_cache_get(LayoutContext *context,
                     && entry->ignore_own_width == ignore_own_width) {
                     entry->stamp = ++reuse->intrinsic_clock;
                     reuse->stats.intrinsic_hits++;
+                    context->counter_reads += entry->reads_counters;
                     intrinsic_l1_put(context, hash, entry);
                     *width = entry->width;
                     return true;
@@ -426,7 +428,7 @@ static bool intrinsic_cache_get(LayoutContext *context,
 static void intrinsic_cache_put(LayoutContext *context,
                                 lxb_dom_node_t *node, int limit,
                                 unsigned kind, bool ignore_own_width,
-                                int width)
+                                int width, bool reads_counters)
 {
     if (node == context->intrinsic_constraint_node) return;
     size_t hash = layout_intrinsic_cache_hash(
@@ -437,6 +439,7 @@ static void intrinsic_cache_put(LayoutContext *context,
         .width = width,
         .kind = (uint8_t) kind,
         .ignore_own_width = ignore_own_width,
+        .reads_counters = reads_counters,
         .stamp = 0
     };
     intrinsic_l1_put(context, hash, &fresh);
@@ -588,12 +591,14 @@ int intrinsic_text_width(LayoutContext *context, lxb_dom_node_t *node,
            collapsing into an unusably narrow flex/grid item. */
         return context != NULL && !context->cancelled && limit > 0 ? limit : 0;
     }
+    uint32_t counter_reads = context->counter_reads;
     int width = intrinsic_text_width_impl(
         context, node, parent, limit, false);
     layout_tree_leave(context);
     if (!context->cancelled && node != NULL && limit > 0) {
         intrinsic_cache_put(
-            context, node, limit, INTRINSIC_CACHE_MAXIMUM, false, width);
+            context, node, limit, INTRINSIC_CACHE_MAXIMUM, false, width,
+            context->counter_reads != counter_reads);
     }
     return width;
 }
@@ -633,13 +638,14 @@ int intrinsic_positioned_width(LayoutContext *context,
     if (!layout_tree_enter(context, node, "intrinsic-positioned-max")) {
         return context != NULL && !context->cancelled && limit > 0 ? limit : 0;
     }
+    uint32_t counter_reads = context->counter_reads;
     int width = intrinsic_text_width_impl(
         context, node, parent, limit, true);
     layout_tree_leave(context);
     if (!context->cancelled && node != NULL && limit > 0) {
         intrinsic_cache_put(
             context, node, limit, INTRINSIC_CACHE_POSITIONED_MAXIMUM,
-            false, width);
+            false, width, context->counter_reads != counter_reads);
     }
     return width;
 }
@@ -863,9 +869,10 @@ static int intrinsic_string_max_width(LayoutContext *context,
             minimum_width = maximum_width;
         }
         if (minimum_width > limit) minimum_width = limit;
+        /* A text node's own data: no generated counter. */
         intrinsic_cache_put(
             context, cache_node, limit, INTRINSIC_CACHE_MINIMUM,
-            false, minimum_width);
+            false, minimum_width, false);
         context->intrinsic_paired_text_measurements++;
     }
     return maximum_width;
@@ -1307,13 +1314,15 @@ int intrinsic_min_text_width_internal(LayoutContext *context,
     if (!layout_tree_enter(context, node, "intrinsic-min")) {
         return !context->cancelled && limit > 0 ? limit : 0;
     }
+    uint32_t counter_reads = context->counter_reads;
     int width = intrinsic_min_text_width_impl(
         context, node, parent, limit, ignore_own_width);
     layout_tree_leave(context);
     if (!context->cancelled && node != NULL && limit > 0) {
         intrinsic_cache_put(
             context, node, limit, INTRINSIC_CACHE_MINIMUM,
-            ignore_own_width, width);
+            ignore_own_width, width,
+            context->counter_reads != counter_reads);
     }
     return width;
 }

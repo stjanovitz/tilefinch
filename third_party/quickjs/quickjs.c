@@ -28056,6 +28056,16 @@ typedef struct JSFunctionDef {
     int cpool_size;
     int closure_var_count;
     int closure_var_size;
+    /* Transient compile-time atom -> closure_var index hash table. */
+    int *closure_hash_buckets;
+    int *closure_hash_next;
+    uint32_t closure_hash_mask;
+    int closure_hash_cap;
+    int closure_hash_built_count;
+    uint8_t closure_hash_has_dynamic;
+    /* The table is optional: once its allocation was refused, lookups in
+       this function stay on the linear scan. */
+    uint8_t closure_hash_refused;
 
     JSAtom filename;
     uint32_t source_pos; /* pointer in the eval() source */
@@ -28387,7 +28397,31 @@ static int get_line_col(int *pcol_num, const uint8_t *buf, size_t len)
     
     line_num = 0;
     col_num = 0;
-    for(i = 0; i < len; i++) {
+    i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, buf + i, 8);
+        if ((w & UINT64_C(0x8080808080808080)) == 0) {
+            uint64_t nl = w ^ UINT64_C(0x0a0a0a0a0a0a0a0a);
+            if (((nl - UINT64_C(0x0101010101010101)) & ~nl
+                 & UINT64_C(0x8080808080808080)) == 0) {
+                col_num += 8;
+                i += 8;
+                continue;
+            }
+        }
+        for (size_t j = 0; j < 8; j++) {
+            c = buf[i + j];
+            if (c == '\n') {
+                line_num++;
+                col_num = 0;
+            } else if (c < 0x80 || c >= 0xc0) {
+                col_num++;
+            }
+        }
+        i += 8;
+    }
+    for(; i < len; i++) {
         c = buf[i];
         if (c == '\n') {
             line_num++;
@@ -28416,11 +28450,25 @@ static int get_line_col_cached(GetLineColCache *s, int *pcol_num, const uint8_t 
         if (line_num == 0) {
             s->col_num -= col_num;
         } else {
-            const uint8_t *p;
+            const uint8_t *p = ptr;
             s->line_num -= line_num;
             /* find the absolute column position */
             col_num = 0;
-            for(p = ptr - 1; p >= s->buf_start; p--) {
+            while (p >= s->buf_start + 8) {
+                uint64_t w;
+                memcpy(&w, p - 8, 8);
+                if ((w & UINT64_C(0x8080808080808080)) == 0) {
+                    uint64_t nl = w ^ UINT64_C(0x0a0a0a0a0a0a0a0a);
+                    if (((nl - UINT64_C(0x0101010101010101)) & ~nl
+                         & UINT64_C(0x8080808080808080)) == 0) {
+                        col_num += 8;
+                        p -= 8;
+                        continue;
+                    }
+                }
+                break;
+            }
+            for(p = p - 1; p >= s->buf_start; p--) {
                 if (*p == '\n') {
                     break;
                 } else if (*p < 0x80 || *p >= 0xc0) {
@@ -39073,6 +39121,102 @@ static void free_bytecode_atoms(JSRuntime *rt,
     }
 }
 
+static void js_fd_free_closure_hash(JSContext *ctx, JSFunctionDef *fd)
+{
+    js_free_rt(ctx->rt, fd->closure_hash_buckets);
+    js_free_rt(ctx->rt, fd->closure_hash_next);
+    fd->closure_hash_buckets = NULL;
+    fd->closure_hash_next = NULL;
+    fd->closure_hash_mask = 0;
+    fd->closure_hash_cap = 0;
+    fd->closure_hash_built_count = 0;
+    fd->closure_hash_has_dynamic = 0;
+}
+
+static BOOL js_fd_ensure_closure_hash(JSContext *ctx, JSFunctionDef *fd)
+{
+    uint32_t size, mask;
+    int cap, i;
+    int *buckets, *next;
+    uint8_t has_dyn;
+
+    if (fd->closure_var_count < 32 || fd->closure_hash_refused)
+        return FALSE;
+    if (fd->closure_hash_buckets != NULL
+        && fd->closure_hash_built_count == fd->closure_var_count)
+        return TRUE;
+    if (fd->closure_hash_buckets != NULL
+        && fd->closure_var_count > fd->closure_hash_built_count
+        && fd->closure_var_count <= fd->closure_hash_cap
+        && (uint32_t)fd->closure_var_count * 2u <= fd->closure_hash_mask + 1u) {
+        mask = fd->closure_hash_mask;
+        for (i = fd->closure_hash_built_count; i < fd->closure_var_count; i++) {
+            JSAtom name = fd->closure_var[i].var_name;
+            uint32_t h;
+            if (name == JS_ATOM__var_ || name == JS_ATOM__arg_var_
+                || name == JS_ATOM__with_)
+                fd->closure_hash_has_dynamic = 1;
+            h = ((uint32_t)name * 2654435761u) & mask;
+            fd->closure_hash_next[i] = fd->closure_hash_buckets[h];
+            fd->closure_hash_buckets[h] = i;
+        }
+        fd->closure_hash_built_count = fd->closure_var_count;
+        return TRUE;
+    }
+    js_fd_free_closure_hash(ctx, fd);
+    size = 64;
+    while (size < (uint32_t)fd->closure_var_count * 2u && size < (1u << 17))
+        size <<= 1;
+    mask = size - 1u;
+    cap = fd->closure_var_count * 2;
+    if (cap < 64)
+        cap = 64;
+    if (cap > JS_MAX_LOCAL_VARS)
+        cap = JS_MAX_LOCAL_VARS;
+    /* Not js_malloc(): a refusal must leave no pending exception and no
+       out-of-memory count, or the compile that merely lost this
+       accelerator fails (js_create_function() and the parser check the
+       count). Same runtime allocator, so the Budget still charges it. */
+    buckets = js_malloc_rt(ctx->rt, size * sizeof(*buckets));
+    next = buckets != NULL
+        ? js_malloc_rt(ctx->rt, (size_t)cap * sizeof(*next)) : NULL;
+    if (buckets == NULL || next == NULL) {
+        js_free_rt(ctx->rt, buckets);
+        fd->closure_hash_refused = 1;
+        return FALSE;
+    }
+    memset(buckets, 0xff, size * sizeof(*buckets));
+    has_dyn = 0;
+    for (i = 0; i < fd->closure_var_count; i++) {
+        JSAtom name = fd->closure_var[i].var_name;
+        uint32_t h;
+        if (name == JS_ATOM__var_ || name == JS_ATOM__arg_var_
+            || name == JS_ATOM__with_)
+            has_dyn = 1;
+        h = ((uint32_t)name * 2654435761u) & mask;
+        next[i] = buckets[h];
+        buckets[h] = i;
+    }
+    fd->closure_hash_buckets = buckets;
+    fd->closure_hash_next = next;
+    fd->closure_hash_mask = mask;
+    fd->closure_hash_cap = cap;
+    fd->closure_hash_built_count = fd->closure_var_count;
+    fd->closure_hash_has_dynamic = has_dyn;
+    return TRUE;
+}
+
+static int js_fd_find_closure_var_hash(const JSFunctionDef *fd, JSAtom var_name)
+{
+    uint32_t h = ((uint32_t)var_name * 2654435761u) & fd->closure_hash_mask;
+    int best = -1;
+    for (int i = fd->closure_hash_buckets[h]; i >= 0; i = fd->closure_hash_next[i]) {
+        if (fd->closure_var[i].var_name == var_name)
+            best = i; /* chain stores descending indices; last match is smallest */
+    }
+    return best;
+}
+
 static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
 {
     int i;
@@ -39115,6 +39259,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JSClosureVar *cv = &fd->closure_var[i];
         JS_FreeAtom(ctx, cv->var_name);
     }
+    js_fd_free_closure_hash(ctx, fd);
     js_free(ctx, fd->closure_var);
 
     if (fd->scopes != fd->def_scope_array)
@@ -39614,6 +39759,8 @@ static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
                             JSAtom var_name)
 {
     int i;
+    if (s->closure_var_count >= 32 && js_fd_ensure_closure_hash(ctx, s))
+        return js_fd_find_closure_var_hash(s, var_name);
     for(i = 0; i < s->closure_var_count; i++) {
         JSClosureVar *cv = &s->closure_var[i];
         if (cv->var_name == var_name)
@@ -40095,9 +40242,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         fd = s;
     if (var_idx < 0 && fd->is_eval) {
         int idx1;
-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
-            JSClosureVar *cv = &fd->closure_var[idx1];
-            if (var_name == cv->var_name) {
+        if (fd->closure_var_count >= 32 && js_fd_ensure_closure_hash(ctx, fd)
+            && !fd->closure_hash_has_dynamic) {
+            idx1 = js_fd_find_closure_var_hash(fd, var_name);
+            if (idx1 >= 0) {
+                JSClosureVar *cv = &fd->closure_var[idx1];
                 if (fd != s) {
                     JSClosureTypeEnum closure_type;
                     if (cv->closure_type == JS_CLOSURE_GLOBAL ||
@@ -40120,22 +40269,50 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                     goto has_global_idx;
                 else
                     goto has_idx;
-            } else if ((cv->var_name == JS_ATOM__var_ ||
-                        cv->var_name == JS_ATOM__arg_var_ ||
-                        cv->var_name == JS_ATOM__with_) && !is_pseudo_var) {
-                int is_with = (cv->var_name == JS_ATOM__with_);
-                if (fd != s) {
-                    idx = get_closure_var(ctx, s, fd,
-                                          JS_CLOSURE_REF,
-                                          idx1,
-                                          cv->var_name, FALSE, FALSE,
-                                          JS_VAR_NORMAL);
-                } else {
-                    idx = idx1;
+            }
+        } else {
+            for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
+                JSClosureVar *cv = &fd->closure_var[idx1];
+                if (var_name == cv->var_name) {
+                    if (fd != s) {
+                        JSClosureTypeEnum closure_type;
+                        if (cv->closure_type == JS_CLOSURE_GLOBAL ||
+                            cv->closure_type == JS_CLOSURE_GLOBAL_DECL ||
+                            cv->closure_type == JS_CLOSURE_GLOBAL_REF)
+                            closure_type = JS_CLOSURE_GLOBAL_REF;
+                        else
+                            closure_type = JS_CLOSURE_REF;
+                        idx = get_closure_var(ctx, s, fd,
+                                              closure_type,
+                                              idx1,
+                                              cv->var_name, cv->is_const,
+                                              cv->is_lexical, cv->var_kind);
+                    } else {
+                        idx = idx1;
+                    }
+                    if (cv->closure_type == JS_CLOSURE_GLOBAL ||
+                        cv->closure_type == JS_CLOSURE_GLOBAL_DECL ||
+                        cv->closure_type == JS_CLOSURE_GLOBAL_REF)
+                        goto has_global_idx;
+                    else
+                        goto has_idx;
+                } else if ((cv->var_name == JS_ATOM__var_ ||
+                            cv->var_name == JS_ATOM__arg_var_ ||
+                            cv->var_name == JS_ATOM__with_) && !is_pseudo_var) {
+                    int is_with = (cv->var_name == JS_ATOM__with_);
+                    if (fd != s) {
+                        idx = get_closure_var(ctx, s, fd,
+                                              JS_CLOSURE_REF,
+                                              idx1,
+                                              cv->var_name, FALSE, FALSE,
+                                              JS_VAR_NORMAL);
+                    } else {
+                        idx = idx1;
+                    }
+                    dbuf_putc(bc, OP_get_var_ref);
+                    dbuf_put_u16(bc, idx);
+                    var_object_test(ctx, s, var_name, op, bc, &label_done, is_with);
                 }
-                dbuf_putc(bc, OP_get_var_ref);
-                dbuf_put_u16(bc, idx);
-                var_object_test(ctx, s, var_name, op, bc, &label_done, is_with);
             }
         }
 
@@ -43351,6 +43528,7 @@ static JSValue js_create_lazy_function(JSContext *ctx, JSFunctionDef *fd)
         memcpy(b->closure_var, fd->closure_var,
                b->closure_var_count * sizeof(*fd->closure_var));
     }
+    js_fd_free_closure_hash(ctx, fd);
     js_free(ctx, fd->closure_var);
     fd->closure_var = NULL;
     fd->closure_var_count = 0;
@@ -43663,6 +43841,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         b->closure_var = (void *)((uint8_t*)b + closure_var_offset);
         memcpy(b->closure_var, fd->closure_var, b->closure_var_count * sizeof(*b->closure_var));
     }
+    js_fd_free_closure_hash(ctx, fd);
     js_free(ctx, fd->closure_var);
     fd->closure_var = NULL;
 

@@ -408,6 +408,8 @@ uint16_t style_property_prescan_flags(const char *name, size_t name_length)
                 flags |= STYLE_PRESCAN_PROP_IMAGE;
         } else if (len == 10 && memcmp(canonical, "block-size", 10) == 0) {
             flags |= STYLE_PRESCAN_PROP_SVG_SIZE;
+        } else if (len == 10 && memcmp(canonical, "box-shadow", 10) == 0) {
+            flags |= STYLE_PRESCAN_PROP_BOX_SHADOW;
         } else if (len >= 12 && memcmp(canonical, "border-image", 12) == 0) {
             flags |= STYLE_PRESCAN_PROP_IMAGE;
         }
@@ -856,17 +858,20 @@ bool style_apply_deferred_program_basis(
            take their initial values instead of exposing an older declaration.
            Route that reset through the ordinary property handler so shorthand
            expansion stays centralized. */
-        if (!style_resolve_value(
-                sheet, value, value_length, resolved_value,
-                sizeof(resolved_value), 0)) {
-            value = initial_value;
-            value_length = sizeof(initial_value) - 1u;
-        } else {
-            /* Use the bounded expansion we just computed. Passing the
-               original var() text made property/shorthand handlers repeat
-               the same ancestor-scoped lookups, often once per component. */
-            value = resolved_value;
-            value_length = strlen(resolved_value);
+        if (memchr(value, '(', value_length) != NULL
+            || memchr(value, '/', value_length) != NULL) {
+            if (!style_resolve_value(
+                    sheet, value, value_length, resolved_value,
+                    sizeof(resolved_value), 0)) {
+                value = initial_value;
+                value_length = sizeof(initial_value) - 1u;
+            } else {
+                /* Use the bounded expansion we just computed. Passing the
+                   original var() text made property/shorthand handlers repeat
+                   the same ancestor-scoped lookups, often once per component. */
+                value = resolved_value;
+                value_length = strlen(resolved_value);
+            }
         }
         StylePropertyParse parse = {
             .sheet = sheet,

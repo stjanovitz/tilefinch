@@ -22,7 +22,7 @@ const __tilefinchObject = (() => {
   __tilefinchArrayFrom = Array.from,
   __tilefinchArrayIsArray = Array.isArray;
 (() => {
-  const Object = __tilefinchObject;
+  const Object = __tilefinchObject, isArray = __tilefinchArrayIsArray;
   /* The trusted-event marker is compat.js's (it owns event state); the
      modules evaluated before it reach it through this share, which each
      captures at its start and hardening.js deletes. Neither the share nor
@@ -141,7 +141,7 @@ const __tilefinchObject = (() => {
             "Cyclic or excessively deep node ancestry",
             "HierarchyRequestError",
           );
-        path.push(at);
+        path[path.length] = at;
       }
       return path;
     };
@@ -292,8 +292,8 @@ const __tilefinchObject = (() => {
      whole insertion, and any removal that is part of it, has happened. */
   const connectInserted = (nodes) => {
     if (__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved) return;
-    for (const node of nodes)
-      __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(node);
+    for (let at = 0; at < nodes.length; at++)
+      __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(nodes[at]);
   };
   const flattenInsertion = (nodes) =>
     nodes.flatMap((node) =>
@@ -459,10 +459,10 @@ const __tilefinchObject = (() => {
      never page-visible (only a TILEFINCH_TRACE_CONSOLE run prints it). */
   const hostConsoleLog = __tilefinchRealmGlobal.__tilefinchConsoleLog;
   /*
-   * HTML "report an exception". Script evaluation (evaluation.inc) passes
-   * the script's location, and `muted` for a cross-origin classic script
-   * fetched without CORS; its failure is already counted as a failed
-   * script, so only callbacks feed the uncaught-callback diagnostics.
+   * HTML "report an exception". Script evaluation (js_runtime_evaluation.c)
+   * passes the script's location, and `muted` for a cross-origin classic
+   * script fetched without CORS; its failure is already counted as a
+   * failed script, so only callbacks feed the uncaught-callback diagnostics.
    */
   const reportUncaught = (
     error, context = "callback", filename, lineno = 0, colno = 0,
@@ -1856,6 +1856,20 @@ const __tilefinchObject = (() => {
     removeSelectOption: null,
     liveChildNodes: null,
     detachedChildNodes: null,
+    nativeRemove: __tilefinchRemove,
+    /* platform.js makes a script-side node the wrapper of the native node
+       it materialized into (with the classList slot every wrapper has), so
+       the node keeps one object. */
+    cacheWrapper: (h, n, listeners) => {
+      cacheNode(h, installClassList(n) ?? n);
+      /* The same listener records own once/abort and property-handler order
+         before and after adoption. Do not re-register their callbacks. */
+      const handlers = n[wrapperHandlers];
+      if (listeners) n[wrapperListeners] = listeners;
+      if (listeners || handlers) rootEventState(h, { listeners, handlers });
+      if (n.__tilefinchChildNodeList)
+        __tilefinchLiveNodeList(n, h, NodeList.prototype, wrap, n.__tilefinchChildNodeList);
+    },
   };
   __tilefinchRealmGlobal.__tilefinchDomShared = domShared;
   __tilefinchRealmGlobal.__tilefinchTakeDomShared(domShared);
@@ -2444,6 +2458,17 @@ const __tilefinchObject = (() => {
       liveChildNodes(node, () => node.__detachedChildren || []);
   domShared.liveChildNodes = liveChildNodes;
   domShared.detachedChildNodes = detachedChildNodes;
+  domShared.elementChildren = (node) => {
+    if (!node.__tilefinchChildrenCollection)
+      Object.defineProperty(node, "__tilefinchChildrenCollection", {
+        configurable: true,
+        value: __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
+          node.__handle === undefined
+            ? domShared.listOfType(node.__detachedChildren, 1)
+            : __tilefinchChildren(node.__handle).map(wrap), true),
+      });
+    return node.__tilefinchChildrenCollection;
+  };
   class Window extends EventTarget {}
   const domInterfaces = {
     EventTarget,
@@ -2829,6 +2854,95 @@ const __tilefinchObject = (() => {
       return related instanceof ShadowRoot
         ? wrap(__tilefinchRelation(related.__handle, relation))
         : related;
+    },
+    detachedParentOf = (node) =>
+      node.__tilefinchDetachedParent ||
+      (node.__handle === undefined ? node.__detachedParent : null),
+    detachedSibling = (node, step, el) => {
+      const list = detachedParentOf(node)?.__detachedChildren;
+      if (!isArray(list)) return null;
+      const start = domShared.listIndex(list, node);
+      if (start < 0) return null;
+      let at = start + step;
+      if (!el) return list[at] || null;
+      for (; at >= 0 && at < list.length; at += step)
+        if (list[at].nodeType === Node.ELEMENT_NODE) return list[at];
+      return null;
+    },
+    detachedChild = (node, last, el) => {
+      const list = node.__detachedChildren;
+      if (!isArray(list)) return null;
+      if (!el) return list[last ? list.length - 1 : 0] || null;
+      for (let at = last ? list.length - 1 : 0, step = last ? -1 : 1;
+           at >= 0 && at < list.length; at += step)
+        if (list[at].nodeType === Node.ELEMENT_NODE) return list[at];
+      return null;
+    },
+    detachFromDetachedParent = (node) => {
+      const p = node.__tilefinchDetachedParent;
+      if (!p) return;
+      const list = p.__detachedChildren;
+      if (isArray(list)) domShared.listDrop(list, domShared.listIndex(list, node));
+      if (node.__detachedParent !== undefined) node.__detachedParent = null;
+      node.__tilefinchDetachedParent = null;
+    },
+    moveFragment = (parent, fragment, before) => {
+      const nodes = copyList(fragment.childNodes),
+        previousSibling = before ? before.previousSibling : parent.lastChild;
+      /* Nodes moved in the batch, whose frames the per-node path would
+         load. */
+      let batched = null, hasFrames = false;
+      __tilefinchRealmGlobal.__tilefinchMutationSuppressed =
+        (__tilefinchRealmGlobal.__tilefinchMutationSuppressed || 0) + 1;
+      dynamicPreparationSuppressed++;
+      connectionReactionsDeferred++;
+      try {
+        const moving = (!before || before.__handle > 0) &&
+            fragment.__handle > 0 && parent.__handle > 0 &&
+            !__tilefinchIsConnected(fragment.__handle),
+          owner = moving ? parent.ownerDocument || document : null;
+        for (let at = 0; at < nodes.length; at++) {
+          const item = nodes[at];
+          if (!moving || item.parentNode !== fragment ||
+              item.ownerDocument !== owner ||
+              !(before
+                ? __tilefinchInsertBefore(parent.__handle, item.__handle, before.__handle)
+                : __tilefinchAppend(parent.__handle, item.__handle))) {
+            before
+              ? nativeNodeReceiverDescriptors.insertBefore.value.call(parent, item, before)
+              : nativeNodeReceiverDescriptors.appendChild.value.call(parent, item);
+            // The individual path already handled any frames. Only the
+            // batch notification was suppressed.
+            hasFrames = undefined;
+            continue;
+          }
+          if (item instanceof HTMLDetailsElement) enforceDetailsGroup(item, false);
+          batched ||= [];
+          batched[batched.length] = item;
+          domShared.groupsInserted?.(item);
+          __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(item);
+        }
+      } finally {
+        connectionReactionsDeferred--;
+        dynamicPreparationSuppressed--;
+        __tilefinchRealmGlobal.__tilefinchMutationSuppressed--;
+      }
+      /* As for one node, frames load before scripts run. */
+      if (batched)
+        for (let at = 0; at < batched.length; at++) {
+          const handles = framesIn(batched[at]);
+          if (handles) {
+            hasFrames = true;
+            loadInsertedFrames(handles);
+          }
+        }
+      if (nodes.length) {
+        prepareDynamicSubtree?.(
+          parent.__handle, nodes[0].__handle, nodes[nodes.length - 1].__handle);
+        notifyMove(fragment, parent, nodes, null, null, previousSibling, before, hasFrames);
+      }
+      if (!connectionReactionsDeferred) connectInserted(nodes);
+      return fragment;
     },
     installShadowHostView = (host) => {
       const descriptors = sharedShadowHostDescriptors ||= {
@@ -3533,15 +3647,30 @@ const __tilefinchObject = (() => {
     },
     shadowEventPath = (target, composed) => {
       /* Without a shadow root there is no slot, boundary or origin root to
-         compare against: the plain parent chain. */
-      const originRoot = shadowRootCreated
-          ? target?.getRootNode?.() || null
-          : null,
-        documentElement = document.documentElement;
+         compare against: walk the plain parent chain without allocating a
+         callback closure per event dispatch. */
+      const documentElement = document.documentElement;
+      if (!shadowRootCreated) {
+        const path = [];
+        for (let at = target; at;) {
+          if (path.length >= ancestorLimit)
+            throw new DOMException(
+              "Cyclic or excessively deep node ancestry",
+              "HierarchyRequestError",
+            );
+          path[path.length] = at;
+          if (at === document || at instanceof Document) break;
+          at = at === documentElement
+            ? document
+            : at.__tilefinchDetachedParent || at.parentNode || at.parentElement;
+        }
+        return path;
+      }
+      const originRoot = target?.getRootNode?.() || null;
       return boundedAncestorPath(target, (node) => {
         if (node instanceof Document) return null;
         if (node === documentElement) return document;
-        const slot = shadowRootCreated && assignedSlotInternal(node, true);
+        const slot = assignedSlotInternal(node, true);
         if (slot) return slot;
         if (node instanceof ShadowRoot)
           /*
@@ -4299,7 +4428,7 @@ const __tilefinchObject = (() => {
     }
     constructor(target, keyframes, options) {
       this.#target = target ?? null;
-      this.#keyframes = __tilefinchArrayIsArray(keyframes)
+      this.#keyframes = isArray(keyframes)
         ? keyframes.slice(0, 16).map((frame) => ({ ...frame }))
         : keyframes && typeof keyframes === "object"
           ? [{ ...keyframes }]
@@ -5405,6 +5534,8 @@ const __tilefinchObject = (() => {
     get ownerDocument() {
       const known = this.__tilefinchAdoptedOwner;
       if (known) return known;
+      if (this.__handle === undefined && this.__detachedOwner !== undefined)
+        return this.__detachedOwner;
       if (
         !nodeOwnersActive ||
         !(this.__handle > 0)
@@ -5429,7 +5560,9 @@ const __tilefinchObject = (() => {
       return values.length ? values[values.length - 1] : null;
     },
     get childElementCount() {
-      return __tilefinchChildren(this.__handle).length;
+      return this.__handle === undefined
+        ? (this.children ? this.children.length : 0)
+        : __tilefinchChildren(this.__handle).length;
     },
     get src() {
       const value = this.getAttribute("src");
@@ -6289,25 +6422,18 @@ const __tilefinchObject = (() => {
           : null;
       const path = shadowEventPath(this, !!value.composed);
       /*
-       * The composed path itself is authoritative for connection.  In
-       * particular, descendants of the internal element used to represent
-       * a shadow root can observe a stale native connected bit during the
-       * same task in which their host is inserted.  Never discard the
-       * Document already reached by the bounded ancestor walk.
+       * The composed path itself is authoritative for connection: it ends
+       * at a Document exactly when the target is in one (the walk steps
+       * from the root element to its document).  In particular,
+       * descendants of the internal element used to represent a shadow
+       * root can observe a stale native connected bit during the same
+       * task in which their host is inserted.
+       *
+       * A Document's parent is its global, except for an event of type
+       * "load" (DOM "get the parent"): an element's load stops there.
        */
-      const reachesDocument =
-        path[path.length - 1] instanceof Document ||
-        path.some(
-          (node) =>
-            node === document.documentElement || node === document.body,
-        );
-      /* A Document's parent is its global, except for an event of type
-         "load" (DOM "get the parent"): an element's load stops there. */
-      if (reachesDocument) {
-        if (!(path[path.length - 1] instanceof Document))
-          path.push(document);
-        if (value.type !== "load") path.push(__tilefinchRealmGlobal);
-      }
+      if (path[path.length - 1] instanceof Document && value.type !== "load")
+        path[path.length] = __tilefinchRealmGlobal;
       const candidate = shadowRootCreated &&
         (value instanceof eventInterfaces.MouseEvent || value instanceof eventInterfaces.FocusEvent)
         ? value.relatedTarget : null;
@@ -6512,20 +6638,16 @@ const __tilefinchObject = (() => {
       );
     },
     get tagName() {
-      const nativeReceiver = this;
-      return __tilefinchTagName(nativeReceiver.__handle) || "";
+      return __tilefinchTagName(this.__handle) || "";
     },
     get nodeType() {
-      const nativeReceiver = this;
-      return __tilefinchNodeType(nativeReceiver.__handle);
+      return __tilefinchNodeType(this.__handle);
     },
     get parentElement() {
-      const nativeReceiver = this;
-      if (this.__tilefinchDetachedParent)
-        return this.__tilefinchDetachedParent.nodeType === Node.ELEMENT_NODE
-          ? this.__tilefinchDetachedParent
-          : null;
-      const parent = wrap(__tilefinchRelation(nativeReceiver.__handle, 8));
+      const dp = detachedParentOf(this);
+      if (dp) return dp.nodeType === Node.ELEMENT_NODE ? dp : null;
+      if (this.__handle === undefined) return null;
+      const parent = wrap(__tilefinchRelation(this.__handle, 8));
       /* The native shadow-root carrier is an internal element so layout can
          flatten it, but its JavaScript identity is a DocumentFragment.
          Deriving parentElement from the native "element parent" relation
@@ -6535,12 +6657,12 @@ const __tilefinchObject = (() => {
         : null;
     },
     get parentNode() {
-      const nativeReceiver = this;
       if (this.__tilefinchDetachedParent) return this.__tilefinchDetachedParent;
+      if (this.__handle === undefined) return this.__detachedParent || null;
       /* Ancestor walks read this once per step: resolve the common case
          (a parent that already has a wrapper) without the documentElement
          getter or a nodeType query. */
-      const parentHandle = __tilefinchRelation(nativeReceiver.__handle, 8);
+      const parentHandle = __tilefinchRelation(this.__handle, 8);
       if (!parentHandle)
         return this === document.documentElement
           ? document
@@ -6554,76 +6676,62 @@ const __tilefinchObject = (() => {
       return parent || this.parentElement;
     },
     get firstElementChild() {
-      const nativeReceiver = this;
-      return __tilefinchRealmGlobal.__tilefinchCanonicalElement(
-        wrap(__tilefinchRelation(nativeReceiver.__handle, 1)),
-      );
+      const h = this.__handle;
+      return h === undefined
+        ? detachedChild(this, false, true)
+        : __tilefinchRealmGlobal.__tilefinchCanonicalElement(
+            wrap(__tilefinchRelation(h, 1)));
     },
     get firstChild() {
-      const nativeReceiver = this;
-      return wrap(__tilefinchRelation(nativeReceiver.__handle, 4)) || null;
+      const h = this.__handle;
+      return h === undefined
+        ? detachedChild(this, false, false)
+        : wrap(__tilefinchRelation(h, 4)) || null;
     },
     get lastChild() {
-      const nativeReceiver = this;
-      return wrap(__tilefinchRelation(nativeReceiver.__handle, 7)) || null;
+      const h = this.__handle;
+      return h === undefined
+        ? detachedChild(this, true, false)
+        : wrap(__tilefinchRelation(h, 7)) || null;
     },
     get nextElementSibling() {
-      const nativeReceiver = this;
-      return __tilefinchRealmGlobal.__tilefinchCanonicalElement(
-        shadowAdjustedSibling(
-          this,
-          wrap(__tilefinchRelation(nativeReceiver.__handle, 2)) || null,
-          2,
-        ),
-      );
+      return this.__tilefinchDetachedParent || this.__handle === undefined
+        ? detachedSibling(this, 1, true)
+        : __tilefinchRealmGlobal.__tilefinchCanonicalElement(
+            shadowAdjustedSibling(this, wrap(__tilefinchRelation(this.__handle, 2)) || null, 2));
     },
     get nextSibling() {
-      const nativeReceiver = this;
-      return shadowAdjustedSibling(
-        this,
-        wrap(__tilefinchRelation(nativeReceiver.__handle, 5)) || null,
-        5,
-      );
+      return this.__tilefinchDetachedParent || this.__handle === undefined
+        ? detachedSibling(this, 1, false)
+        : shadowAdjustedSibling(this, wrap(__tilefinchRelation(this.__handle, 5)) || null, 5);
     },
     get previousElementSibling() {
-      const nativeReceiver = this;
-      return __tilefinchRealmGlobal.__tilefinchCanonicalElement(
-        shadowAdjustedSibling(
-          this,
-          wrap(__tilefinchRelation(nativeReceiver.__handle, 3)) || null,
-          3,
-        ),
-      );
+      return this.__tilefinchDetachedParent || this.__handle === undefined
+        ? detachedSibling(this, -1, true)
+        : __tilefinchRealmGlobal.__tilefinchCanonicalElement(
+            shadowAdjustedSibling(this, wrap(__tilefinchRelation(this.__handle, 3)) || null, 3));
     },
     get previousSibling() {
-      const nativeReceiver = this;
-      return shadowAdjustedSibling(
-        this,
-        wrap(__tilefinchRelation(nativeReceiver.__handle, 6)) || null,
-        6,
-      );
+      return this.__tilefinchDetachedParent || this.__handle === undefined
+        ? detachedSibling(this, -1, false)
+        : shadowAdjustedSibling(this, wrap(__tilefinchRelation(this.__handle, 6)) || null, 6);
     },
     get isConnected() {
-      const nativeReceiver = this;
-      if (this.__tilefinchDetachedParent)
-        for (const at of boundedAncestorPath(
-          this.__tilefinchDetachedParent,
-          (node) => node.__tilefinchDetachedParent || node.parentNode,
-        ))
-          if (at instanceof Document) return true;
-      return __tilefinchIsConnected(nativeReceiver.__handle);
+      const dp = detachedParentOf(this);
+      if (dp) {
+        const path = boundedAncestorPath(
+          dp, (n) => n.__tilefinchDetachedParent || n.parentNode);
+        for (let at = 0; at < path.length; at++)
+          if (path[at] instanceof Document) return true;
+      }
+      return this.__handle !== undefined && __tilefinchIsConnected(this.__handle);
     },
     get children() {
-      const nativeReceiver = this;
-      if (!this.__tilefinchChildrenCollection)
-        Object.defineProperty(this, "__tilefinchChildrenCollection", {
-          configurable: true,
-          value: __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
-            __tilefinchChildren(nativeReceiver.__handle).map(wrap), true),
-        });
-      return this.__tilefinchChildrenCollection;
+      return domShared.elementChildren(this);
     },
     get childNodes() {
+      if (this.__handle === undefined && isArray(this.__detachedChildren))
+        return detachedChildNodes(this);
       if (this.__tilefinchChildNodeList) return this.__tilefinchChildNodeList;
       const handle = Number(this.__handle);
       return liveChildNodes(this, handle > 0 ? handle : emptyElementQuery);
@@ -7138,120 +7246,7 @@ const __tilefinchObject = (() => {
       });
     },
     appendChild(child) {
-      const nativeReceiver = this;
-      const oldParent = child?.parentNode || null,
-        oldPrevious = oldParent && (child.previousSibling || null),
-        oldNext = oldParent && (child.nextSibling || null),
-        oldOwner = child?.ownerDocument || null,
-        wasConnected = !!child?.isConnected;
-      // Nodes from createHTMLDocument/createDocument are detached shim
-      // objects until adopted into the live document. Materializing one
-      // moves it, so that waits until validation has accepted the insertion.
-      __tilefinchRealmGlobal.__tilefinchValidatePreInsert?.(this, child, null);
-      if (
-        child &&
-        child.__handle === undefined &&
-        !(child instanceof DocumentFragment)
-      )
-        child = __tilefinchRealmGlobal.__tilefinchMaterializeDetachedNode?.(child) || child;
-      if (child instanceof DocumentFragment) {
-        const nodes = [...child.childNodes],
-          removals = nodes.map((node) => ({
-            node,
-            parent: node.parentNode,
-            previousSibling: node.previousSibling,
-            nextSibling: node.nextSibling,
-          }));
-        __tilefinchRealmGlobal.__tilefinchMutationSuppressed =
-          (__tilefinchRealmGlobal.__tilefinchMutationSuppressed || 0) + 1;
-        dynamicPreparationSuppressed++;
-        connectionReactionsDeferred++;
-        try {
-          for (const node of nodes)
-            nativeNodeReceiverDescriptors.appendChild.value.call(this, node);
-        } finally {
-          connectionReactionsDeferred--;
-          dynamicPreparationSuppressed--;
-          __tilefinchRealmGlobal.__tilefinchMutationSuppressed--;
-        }
-        if (nodes.length)
-          prepareDynamicSubtree?.(
-            nativeReceiver.__handle, nodes[0].__handle, nodes[nodes.length - 1].__handle);
-        const removalParents = new Set(
-          removals.map((removal) => removal.parent).filter(Boolean),
-        );
-        for (const parent of removalParents) {
-          const group = removals.filter(
-            (removal) => removal.parent === parent,
-          );
-          __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-            parent,
-            "childList",
-            null,
-            [],
-            group.map((removal) => removal.node),
-            null,
-            group[0].previousSibling,
-            group[group.length - 1].nextSibling,
-          );
-        }
-        if (nodes.length)
-          __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-            this,
-            "childList",
-            null,
-            nodes,
-            [],
-            null,
-            nodes[0].previousSibling,
-            null,
-          );
-        if (!connectionReactionsDeferred) connectInserted(nodes);
-        return child;
-      }
-      if (!child || !__tilefinchAppend(nativeReceiver.__handle, child.__handle))
-        throw new Error("appendChild failed");
-      if (child instanceof HTMLDetailsElement)
-        enforceDetailsGroup(child, false);
-      domShared.groupsInserted?.(child);
-      if (
-        wasConnected &&
-        !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved
-      )
-        __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(child);
-      const targetOwner = this.ownerDocument || document;
-      if (oldOwner && targetOwner && oldOwner !== targetOwner)
-        __tilefinchRealmGlobal.__tilefinchAdoptNodeOwner?.(child, targetOwner);
-      if (!connectionReactionsDeferred &&
-          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
-        __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(child);
-      __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(child);
-      if (oldParent)
-        __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-          oldParent,
-          "childList",
-          null,
-          [],
-          [child],
-          null,
-          oldPrevious,
-          oldNext,
-        );
-      __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-        this,
-        "childList",
-        null,
-        [child],
-        [],
-        null,
-        child.previousSibling,
-        null,
-      );
-      if (child instanceof HTMLIFrameElement)
-        __tilefinchRealmGlobal.__tilefinchLoadLocalFrame?.(child);
-      if (!dynamicPreparationSuppressed)
-        prepareDynamicSubtree?.(nativeReceiver.__handle, child.__handle);
-      return child;
+      return insertNode(this, child, null);
     },
     cloneNode(deep = false) {
       const nativeReceiver = this;
@@ -7335,122 +7330,9 @@ const __tilefinchObject = (() => {
       }
     },
     insertBefore(node, child) {
-      const nativeReceiver = this;
       if (arguments.length < 2)
         throw new TypeError("insertBefore requires two arguments");
-      const oldParent = node?.parentNode || null,
-        oldPrevious = oldParent && (node.previousSibling || null),
-        oldNext = oldParent && (node.nextSibling || null),
-        oldOwner = node?.ownerDocument || null,
-        wasConnected = !!node?.isConnected;
-      __tilefinchRealmGlobal.__tilefinchValidatePreInsert?.(this, node, child);
-      if (
-        node &&
-        node.__handle === undefined &&
-        !(node instanceof DocumentFragment)
-      )
-        node = __tilefinchRealmGlobal.__tilefinchMaterializeDetachedNode?.(node) || node;
-      if (node instanceof DocumentFragment) {
-        const nodes = [...node.childNodes],
-          previousSibling = child ? child.previousSibling : this.lastChild;
-        __tilefinchRealmGlobal.__tilefinchMutationSuppressed =
-          (__tilefinchRealmGlobal.__tilefinchMutationSuppressed || 0) + 1;
-        dynamicPreparationSuppressed++;
-        connectionReactionsDeferred++;
-        try {
-          /* Template instantiation lands here for every instance. Each child
-             of a disconnected fragment needs only the move (validated above,
-             nothing to notify yet); a frame loaded on the way can change the
-             tree, and then the full path raises what applies. */
-          const moving = child && node.__handle > 0 && child.__handle > 0 &&
-              !__tilefinchIsConnected(node.__handle),
-            owner = moving ? this.ownerDocument || document : null;
-          for (const item of nodes) {
-            if (!moving || item.parentNode !== node ||
-                item.ownerDocument !== owner ||
-                !__tilefinchInsertBefore(
-                  nativeReceiver.__handle, item.__handle, child.__handle)) {
-              nativeNodeReceiverDescriptors.insertBefore.value.call(this, item, child);
-              continue;
-            }
-            if (item instanceof HTMLDetailsElement)
-              enforceDetailsGroup(item, false);
-            domShared.groupsInserted?.(item);
-            __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(item);
-          }
-        } finally {
-          connectionReactionsDeferred--;
-          dynamicPreparationSuppressed--;
-          __tilefinchRealmGlobal.__tilefinchMutationSuppressed--;
-        }
-        if (nodes.length)
-          prepareDynamicSubtree?.(
-            nativeReceiver.__handle, nodes[0].__handle, nodes[nodes.length - 1].__handle);
-        if (nodes.length) {
-          __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-            node,
-            "childList",
-            null,
-            [],
-            nodes,
-          );
-          __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-            this,
-            "childList",
-            null,
-            nodes,
-            [],
-            null,
-            previousSibling,
-            child,
-          );
-        }
-        if (!connectionReactionsDeferred) connectInserted(nodes);
-        return node;
-      }
-      if (!child) return nativeNodeReceiverDescriptors.appendChild.value.call(this, node);
-      const previousSibling = child.previousSibling;
-      if (!__tilefinchInsertBefore(nativeReceiver.__handle, node.__handle, child.__handle))
-        throw new Error("insertBefore failed");
-      if (node instanceof HTMLDetailsElement)
-        enforceDetailsGroup(node, false);
-      domShared.groupsInserted?.(node);
-      if (
-        wasConnected &&
-        !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved
-      )
-        __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(node);
-      const targetOwner = this.ownerDocument || document;
-      if (oldOwner && targetOwner && oldOwner !== targetOwner)
-        __tilefinchRealmGlobal.__tilefinchAdoptNodeOwner?.(node, targetOwner);
-      if (!connectionReactionsDeferred &&
-          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
-        __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(node);
-      __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(node);
-      if (oldParent)
-        __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-          oldParent,
-          "childList",
-          null,
-          [],
-          [node],
-          null,
-          oldPrevious,
-          oldNext,
-        );
-      __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-        this,
-        "childList",
-        null,
-        [node],
-        [],
-        null,
-        previousSibling,
-        child,
-      );
-      if (!dynamicPreparationSuppressed)
-        prepareDynamicSubtree?.(nativeReceiver.__handle, node.__handle);
-      return node;
+      return insertNode(this, node, child ?? null);
     },
     remove() {
       /* HTMLSelectElement overloads remove(index) to remove an option; the
@@ -8120,19 +8002,35 @@ const __tilefinchObject = (() => {
     },
   });
   const nodeIdentity = ["", 0, null, 0, false],
-    makeWrapper = __tilefinchMakeWrapper;
+    makeWrapper = __tilefinchMakeWrapper,
+    fastWrap = __tilefinchWrapFast,
+    cacheFastProto = __tilefinchCacheFastProto;
   //#if TEST_PROBES
   /* The lab's capability trace (__tilefinchSetWrapperTrace, below). */
   let wrapperTrace = null;
   //#endif
   function wrap(handle) {
     if (!handle) return null;
-    const cached = cachedNode(handle);
+    const plainCache = weakNodeCache && !wrapperEpochs
+      //#if TEST_PROBES
+      && wrapperTrace === null
+      //#endif
+      ;
+    const cached = plainCache ? slotWrapper(handle) : cachedNode(handle);
     if (cached) return cached;
     retentionStats.wrapperCreates++;
+    const held = heldEventStates.size;
+    let fastSlot = -1;
+    if (plainCache && !held) {
+      const listeners = nativeNodeListeners.size
+        ? nativeNodeListeners.get(Number(handle)) || null
+        : null;
+      const made = fastWrap(handle, listeners);
+      if (made && typeof made === "object") return made;
+      if (typeof made === "number") fastSlot = made;
+    }
     /* [tagName || "", nodeType, namespaceURI, held-in] in one bridge call,
        refilling one array rather than allocating one per wrapper. */
-    const held = heldEventStates.size;
     __tilefinchNodeIdentity(handle, nodeIdentity, held);
     const tagName = nodeIdentity[0],
       nodeType = nodeIdentity[1],
@@ -8148,8 +8046,10 @@ const __tilefinchObject = (() => {
          but allocate a map only on registration. Retained listeners survive
          wrapper recreation; overflow maps remain owned by their live
          wrapper. */
-      listeners = nativeNodeListeners.get(Number(handle)) ||
-        heldEventState(Number(handle))?.listeners || null,
+      listeners =
+        (nativeNodeListeners.size ? nativeNodeListeners.get(Number(handle)) : null) ||
+        (held ? heldEventState(Number(handle))?.listeners : null) ||
+        null,
       /* Own only where namespaceURI's default (XHTML for an element, null
          otherwise) would be wrong. */
       ownNamespace = namespaceURI !== (nodeType === 1
@@ -8163,6 +8063,7 @@ const __tilefinchObject = (() => {
         weakNodeCache) {
       const made = makeWrapper(prototype, handle, "__handle", classListValue,
         wrapperListeners, listeners);
+      if (fastSlot >= 0 && !mayBeCustom) cacheFastProto(fastSlot, prototype);
       if (mayBeCustom)
         __tilefinchRealmGlobal.__tilefinchRestoreCustomElement?.(made);
       return made;
@@ -8386,6 +8287,20 @@ const __tilefinchObject = (() => {
       return this.#removed ??= nodeList(this.#nodes[1]);
     }
   };
+  let mutationInterestMask = 0,
+    mutationSubtreeActive = false;
+  const refreshMutationInterest = () => {
+    let mask = 0,
+      subtree = false;
+    for (let i = 0; i < mutationObservers.length; i++) {
+      const s = mutationObserverStates.get(mutationObservers[i]);
+      if (!s) continue;
+      mask |= s.interest;
+      if (s.subtree) subtree = true;
+    }
+    mutationInterestMask = mask;
+    mutationSubtreeActive = subtree;
+  };
   const mutationObserverInterest = (state) => {
     let interest = 0,
       subtree = false;
@@ -8506,6 +8421,7 @@ const __tilefinchObject = (() => {
         if (mutationObservers.length < 64) mutationObservers.push(this);
         else retentionStats.observerDrops++;
       }
+      refreshMutationInterest();
       syncParserInsertionJournal();
     }
     disconnect() {
@@ -8520,6 +8436,7 @@ const __tilefinchObject = (() => {
          checkpoint. An empty queue still cannot invoke its callback. */
       const at = mutationObservers.indexOf(this);
       if (at >= 0) mutationObservers.splice(at, 1);
+      refreshMutationInterest();
       syncParserInsertionJournal();
     }
     takeRecords() {
@@ -9823,16 +9740,79 @@ const __tilefinchObject = (() => {
       const name = String(node?.localName || "").toLowerCase();
       return name === "iframe" || name === "frame";
     },
+    framesIn = (node) => {
+      if (!(node instanceof Element) || !(node.__handle > 0)) return null;
+      if (childNavigableContainer(node)) return [node.__handle];
+      const handles = nativeFrameHandles(node.__handle);
+      return handles.length ? handles : null;
+    },
     childNavigablesMoved = (nodes) => {
-      for (let index = 0; index < nodes.length; index++) {
-        const node = nodes[index];
-        if (!(node instanceof Element)) continue;
-        if (childNavigableContainer(node)) return true;
-        /* Natively: a wrapper per descendant would keep it alive. */
-        if (node.__handle > 0 && nativeFrameHandles(node.__handle).length)
-          return true;
-      }
+      for (let index = 0; index < nodes.length; index++)
+        if (framesIn(nodes[index])) return true;
       return false;
+    },
+    loadInsertedFrames = (handles) => {
+      for (let i = 0; i < handles.length; i++)
+        __tilefinchRealmGlobal.__tilefinchLoadLocalFrame?.(wrap(handles[i]));
+    },
+    /* Both mutations describe the same completed move. Synchronize the
+       final tree once, and share discovery with local frame loading. */
+    notifyMove = (from, to, nodes, oldPrev, oldNext, prev, next, hasFrames) => {
+      if (from)
+        __tilefinchRealmGlobal.__tilefinchNotifyMutation(
+          from, "childList", null, [], nodes, null, oldPrev, oldNext,
+          null, 0, undefined, undefined, false);
+      __tilefinchRealmGlobal.__tilefinchNotifyMutation(
+        to, "childList", null, nodes, [], null, prev, next,
+        null, 0, undefined, undefined, hasFrames);
+    },
+    insertNode = (to, node, child) => {
+      const from = node?.parentNode || null,
+        oldPrevious = from && (node.previousSibling || null),
+        oldNext = from && (node.nextSibling || null),
+        oldOwner = node?.ownerDocument || null,
+        wasConnected = !!node?.isConnected;
+      // Materializing a detached shim moves it, so validate first.
+      __tilefinchRealmGlobal.__tilefinchValidatePreInsert?.(to, node, child);
+      if (
+        node &&
+        node.__handle === undefined &&
+        !(node instanceof DocumentFragment)
+      )
+        node = __tilefinchRealmGlobal.__tilefinchMaterializeDetachedNode?.(node) || node;
+      if (node instanceof DocumentFragment)
+        return moveFragment(to, node, child);
+      const prev = child ? child.previousSibling : null;
+      if (child) {
+        if (!__tilefinchInsertBefore(to.__handle, node.__handle, child.__handle))
+          throw new Error("insertBefore failed");
+      } else if (!node || !__tilefinchAppend(to.__handle, node.__handle))
+        throw new Error("appendChild failed");
+      detachFromDetachedParent(node);
+      if (node instanceof HTMLDetailsElement)
+        enforceDetailsGroup(node, false);
+      domShared.groupsInserted?.(node);
+      if (
+        wasConnected &&
+        !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved
+      )
+        __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(node);
+      const targetOwner = to.ownerDocument || document;
+      if (oldOwner && targetOwner && oldOwner !== targetOwner)
+        __tilefinchRealmGlobal.__tilefinchAdoptNodeOwner?.(node, targetOwner);
+      if (!connectionReactionsDeferred &&
+          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
+        __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(node);
+      __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(node);
+      const handles = framesIn(node);
+      if (handles && wasConnected && to.isConnected &&
+          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
+        domShared.discardMovedFrames?.(handles);
+      notifyMove(from, to, [node], oldPrevious, oldNext, child ? prev : node.previousSibling, child, !!handles);
+      if (handles) loadInsertedFrames(handles);
+      if (!dynamicPreparationSuppressed)
+        prepareDynamicSubtree?.(to.__handle, node.__handle);
+      return node;
     };
   /* A node whose children the motion hint scan can read: <head>, <body>,
      or what holds them (replacing either changes the lists read). */
@@ -9873,6 +9853,7 @@ const __tilefinchObject = (() => {
     textOffset = 0,
     textCount = undefined,
     textLength = undefined,
+    framesMoved = undefined,
   ) => {
     if (__tilefinchRealmGlobal.__tilefinchMutationSuppressed) return;
     if (type !== "attributes")
@@ -9916,22 +9897,31 @@ const __tilefinchObject = (() => {
       attributeName,
       addedNodes,
     );
-    if (mutationObservers.length && !engineMarkerName(type, attributeName))
-      queueMutationRecords(
-        target,
-        nativeTarget,
-        type,
-        attributeName,
-        addedNodes,
-        removedNodes,
-        oldValue,
-        previousSibling,
-        nextSibling,
-        attributeNamespace,
-      );
+    if (mutationObservers.length && !engineMarkerName(type, attributeName)) {
+      const typeBit =
+        type === "attributes" ? 1
+        : type === "childList" ? 2
+        : type === "characterData" ? 4 : 0;
+      if (
+        (mutationInterestMask & typeBit) !== 0 ||
+        (typeBit === 2 && removedNodes.length > 0 && mutationSubtreeActive)
+      )
+        queueMutationRecords(
+          target,
+          nativeTarget,
+          type,
+          attributeName,
+          addedNodes,
+          removedNodes,
+          oldValue,
+          previousSibling,
+          nextSibling,
+          attributeNamespace,
+        );
+    }
     __tilefinchRealmGlobal.__tilefinchResizeRecheck?.();
     if (type === "childList"
-      ? childNavigablesMoved(addedNodes) || childNavigablesMoved(removedNodes)
+      ? framesMoved ?? (childNavigablesMoved(addedNodes) || childNavigablesMoved(removedNodes))
       : type === "attributes" &&
         attributeName === "name" &&
         childNavigableContainer(target))
@@ -9996,10 +9986,10 @@ const __tilefinchObject = (() => {
      they need only the observer records, and the old value is read only
      while an observer exists. */
   __tilefinchRealmGlobal.__tilefinchMutationObserved = () =>
-    mutationObservers.length !== 0;
+    (mutationInterestMask & 1) !== 0;
   __tilefinchRealmGlobal.__tilefinchQueueStyleMutation = (target, oldValue) => {
     if (__tilefinchRealmGlobal.__tilefinchMutationSuppressed ||
-        !mutationObservers.length)
+        (mutationInterestMask & 1) === 0)
       return;
     const handle = target?.__handle;
     queueMutationRecords(

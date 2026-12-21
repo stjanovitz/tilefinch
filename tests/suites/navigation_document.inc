@@ -516,7 +516,7 @@ static bool test_bounded_finalize_preserves_history_pruning(void)
         && navigation.history_capacity == 2
         && navigation.history_count == 2
         && navigation.history_index == 1
-        /* The bounded candidate was copied before history_push evicted A.
+        /* The bounded candidate was copied before navigation_history_push evicted A.
            Promotion must preserve the incumbent-side pruning telemetry along
            with the already-preserved history pointer/count/index. */
         && navigation.history_pruned == 1
@@ -864,6 +864,8 @@ static bool test_relayout_plan_classifies_journal(void)
        and no other work owed, independent of its record kinds. */
     journal = (ScriptMutationJournal) {.count = 1};
     journal.records[0].kind = SCRIPT_MUTATION_CANVAS;
+    journal.effects = journal.records[0].effects =
+        script_mutation_record_effects(&journal.records[0]);
     plan = navigation_test_relayout_plan(&session, &journal, true);
     if (!plan.can_keep_geometry) return false;
     bool *veto[] = {

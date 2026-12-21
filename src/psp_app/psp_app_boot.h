@@ -29,6 +29,9 @@ static inline PspStartupFailure psp_startup_failure(
 typedef struct {
     bool defer_non_home;
     bool tls_session_persistence;
+    bool custom_ca_bundle;
+    bool custom_ca_bundle_checked;
+    bool custom_ca_bundle_active;
     bool javascript_enabled;
     bool site_data_allowed;
     bool live_cache_limit_set;

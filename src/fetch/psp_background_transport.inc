@@ -293,20 +293,7 @@ static uint64_t fetch_background_make_id(unsigned slot, uint32_t generation)
     return fetch_background_request_id_make(slot, generation);
 }
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-static void fetch_background_timeline(const FetchBackgroundSlot *slot,
-                                      const char *stage, int code)
-{
-    char message[192];
-    snprintf(message, sizeof(message),
-             "tilefinch-fetch-timeline: stage=%s background=%llu at-us=%llu code=%d",
-             stage, (unsigned long long) fetch_background_make_id(
-                 (unsigned) (slot - fetch_background.slots),
-                 atomic_load_explicit(&slot->generation, memory_order_relaxed)),
-             (unsigned long long) fetch_background_now_us(), code);
-    tilefinch_platform_log_message(message);
-}
-#endif
+#include TF_PROBE_SEAM("psp_background_transport_probes.inc")
 
 static bool fetch_background_slot_matches(
     const FetchBackgroundSlot *slot, uint64_t request_id)
@@ -468,11 +455,11 @@ static bool fetch_background_store_header(
         slot->result.security.snapshot_truncated;
     if (name_length == 4u
                && strncasecmp(data, "etag", 4u) == 0) {
-        copy_header_value(slot->result.etag, sizeof(slot->result.etag),
+        fetch_copy_header_value(slot->result.etag, sizeof(slot->result.etag),
                           value, value_length);
     } else if (name_length == 13u
                && strncasecmp(data, "last-modified", 13u) == 0) {
-        copy_header_value(
+        fetch_copy_header_value(
             slot->result.last_modified, sizeof(slot->result.last_modified),
             value, value_length);
     } else if (name_length == 8u
@@ -482,7 +469,7 @@ static bool fetch_background_store_header(
         size_t location_capacity = 0;
         char *location = fetch_background_slot_location_buffer(
             slot, &location_capacity);
-        copy_header_value(location, location_capacity, value, value_length);
+        fetch_copy_header_value(location, location_capacity, value, value_length);
         /* One cut to fit its buffer would be followed to another address.
            The header snapshot need not hold it: the browser thread reads a
            single hop's Location from this buffer too. */
@@ -506,7 +493,7 @@ static bool fetch_background_store_header(
         }
     } else if (name_length == 12u
                && strncasecmp(data, "content-type", 12u) == 0) {
-        copy_header_value(
+        fetch_copy_header_value(
             slot->result.content_type, sizeof(slot->result.content_type),
             value, value_length);
         snprintf(slot->content_type_response,
@@ -514,30 +501,30 @@ static bool fetch_background_store_header(
                  slot->result.content_type);
     } else if (name_length == 13u
                && strncasecmp(data, "content-range", 13u) == 0) {
-        copy_header_value(slot->content_range, sizeof(slot->content_range),
+        fetch_copy_header_value(slot->content_range, sizeof(slot->content_range),
                           value, value_length);
     } else if (name_length == 12u
                && strncasecmp(data, "cf-mitigated", 12u) == 0) {
-        copy_header_value(
+        fetch_copy_header_value(
             slot->result.cf_mitigated, sizeof(slot->result.cf_mitigated),
             value, value_length);
     } else if (name_length == 9u
                && strncasecmp(data, "accept-ch", 9u) == 0) {
-        if (!append_header_list_value(
+        if (!fetch_append_header_list_value(
                 slot->result.accept_ch, sizeof(slot->result.accept_ch),
                 value, value_length)) return false;
     } else if (name_length == 11u
                && strncasecmp(data, "critical-ch", 11u) == 0) {
-        if (!append_header_list_value(
+        if (!fetch_append_header_list_value(
                 slot->result.critical_ch, sizeof(slot->result.critical_ch),
                 value, value_length)) return false;
     } else if (name_length == 6u
                && strncasecmp(data, "server", 6u) == 0) {
-        copy_header_value(slot->result.server, sizeof(slot->result.server),
+        fetch_copy_header_value(slot->result.server, sizeof(slot->result.server),
                           value, value_length);
     } else if (name_length == 6u
                && strncasecmp(data, "cf-ray", 6u) == 0) {
-        copy_header_value(slot->result.cf_ray, sizeof(slot->result.cf_ray),
+        fetch_copy_header_value(slot->result.cf_ray, sizeof(slot->result.cf_ray),
                           value, value_length);
     }
     return true;
@@ -603,9 +590,8 @@ static size_t fetch_background_receive_header(
                      sizeof(slot->result.content_range), "%s",
                      slot->content_range);
             slot->response_headers_complete = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            fetch_background_timeline(slot, "headers", (int) slot->header_status);
-#endif
+            TF_PROBE(fetch_background_timeline(
+                slot, "headers", (int) slot->header_status));
             /* Redirects followed by this worker are not browser-visible
                responses. Keep their fields private until the next status
                line resets them; only terminal snapshots get published. */
@@ -673,10 +659,7 @@ static size_t fetch_background_receive_body(
     unsigned char *append = fetch_background_chunk_reserve(
         buffer, buffer_capacity, &slot->chunk_offset, slot->length, length);
     if (append == NULL) return 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (slot->total_length == 0 && length != 0)
-        fetch_background_timeline(slot, "first-body", 0);
-#endif
+    TF_PROBE(fetch_background_body(slot, length));
     memcpy(append, data, length);
     slot->length += length;
     slot->total_length += length;
@@ -1168,37 +1151,12 @@ fetch_background_ensure_fixed_capacity(void)
         return FETCH_BACKGROUND_ENQUEUE_SATURATED;
 
     size_t added = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    size_t allocated_before = 0;
-    for (unsigned i = 0; i < FETCH_BACKGROUND_ACTIVE_LIMIT; i++)
-        if (fetch_background.fixed_buffers[i] != NULL) allocated_before++;
-    bool needs_allocation = required > allocated_before;
-    size_t budget_before = needs_allocation
-        ? fetch_background.budget->current : 0;
-    unsigned free_before = needs_allocation
-        ? (unsigned) sceKernelTotalFreeMemSize() : 0;
-    unsigned largest_before = needs_allocation
-        ? (unsigned) sceKernelMaxFreeMemSize() : 0;
-    uint64_t started_us = needs_allocation
-        ? fetch_background_now_us() : 0;
-#endif
+    TF_PROBE_LOCAL(TfProbeFetchFixedSlab, slab);
+    TF_PROBE(fetch_fixed_slab_begin(&slab, required));
     FetchBackgroundEnqueueStatus status = fetch_background_fixed_buffers_ensure(
         fetch_background.budget, fetch_background.fixed_buffers, required,
         &added);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (needs_allocation) {
-        uint64_t elapsed_us = fetch_background_now_us() - started_us;
-        psp_log_printf(
-            "tilefinch-fixed-slab: required=%zu existing=%zu added=%zu "
-            "status=%d alloc_us=%llu budget=%zu/%zu "
-            "free=%u/%u largest=%u/%u\n",
-            required, allocated_before, added, (int) status,
-            (unsigned long long) elapsed_us, budget_before,
-            fetch_background.budget->current, free_before,
-            (unsigned) sceKernelTotalFreeMemSize(), largest_before,
-            (unsigned) sceKernelMaxFreeMemSize());
-    }
-#endif
+    TF_PROBE(fetch_fixed_slab_end(&slab, required, added, (int) status));
     return status;
 }
 
@@ -1388,52 +1346,8 @@ static void fetch_background_finish_easy(
     (void) curl_easy_getinfo(
         slot->easy, CURLINFO_EFFECTIVE_URL, &effective_url);
     slot->header_status = status;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    fetch_background_timeline(slot, "wire-done", (int) code);
-    {
-        /* Where a slow or failed hop spent its time. The PSP transport
-           resolves and connects synchronously inside curl_multi_perform,
-           so these phase times are the only view of that blind window. */
-        curl_off_t name_us = 0, connect_us = 0, tls_us = 0, pre_us = 0,
-                   first_us = 0, total_us = 0;
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_NAMELOOKUP_TIME_T, &name_us);
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_CONNECT_TIME_T, &connect_us);
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_APPCONNECT_TIME_T, &tls_us);
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_PRETRANSFER_TIME_T, &pre_us);
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_STARTTRANSFER_TIME_T, &first_us);
-        (void) curl_easy_getinfo(
-            slot->easy, CURLINFO_TOTAL_TIME_T, &total_us);
-        /* Failures, and hops slow to their first byte; a long body on a
-           healthy stream (media, a large download) is not a stall. */
-        if (code != CURLE_OK || first_us >= 5000000
-            || (first_us == 0 && total_us >= 5000000)) {
-            const char *host = effective_url == NULL
-                ? fetch_background_slot_url(slot) : effective_url;
-            const char *scheme_end = host == NULL ? NULL
-                                                  : strstr(host, "://");
-            if (scheme_end != NULL) host = scheme_end + 3;
-            size_t host_length = host == NULL ? 0 : strcspn(host, "/?");
-            char message[320];
-            snprintf(message, sizeof(message),
-                     "tilefinch-transport-hop: host=%.*s code=%d status=%ld "
-                     "redirects=%u name=%lldus connect=%lldus tls=%lldus "
-                     "pretransfer=%lldus first-byte=%lldus total=%lldus "
-                     "connect-budget=%ldms",
-                     (int) (host_length > 96 ? 96 : host_length),
-                     host == NULL ? "" : host, (int) code, status,
-                     slot->redirects, (long long) name_us,
-                     (long long) connect_us, (long long) tls_us,
-                     (long long) pre_us, (long long) first_us,
-                     (long long) total_us, slot->connect_timeout_ms);
-            tilefinch_platform_log_message(message);
-        }
-    }
-#endif
+    TF_PROBE(fetch_background_wire_done(
+        slot, code, status, effective_url));
     if (!slot->single_hop && code == CURLE_OK
         && status >= 300 && status < 400
         && fetch_background_follow_redirect(slot)) return;
@@ -1705,9 +1619,7 @@ static void fetch_background_start_queued(void)
         atomic_store_explicit(
             &slot->received_body_bytes, 0u, memory_order_release);
         fetch_background_record_start(slot->streaming);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        fetch_background_timeline(slot, "worker-start", 0);
-#endif
+        TF_PROBE(fetch_background_timeline(slot, "worker-start", 0));
         if (!fetch_background_configure_easy(slot)) {
             fetch_background_slot_release_curl(slot);
             if (slot->result.error[0] == '\0') {
@@ -2287,30 +2199,15 @@ bool fetch_background_transport_initialize(Budget *budget)
 static bool fetch_background_transport_start(Budget *budget)
 {
     if (!curl_global_acquire(budget)) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        psp_log_printf(
-                "tilefinch-background-transport: init=failed "
-                "stage=curl-global code=0 free=%u largest=%u "
-                "budget-remaining=%zu\n",
-                (unsigned) sceKernelTotalFreeMemSize(),
-                (unsigned) sceKernelMaxFreeMemSize(),
-                budget_remaining(budget));
-#endif
+        TF_PROBE(fetch_background_start_curl_global_failed(budget));
         return false;
     }
-    const char *failure_stage = "unknown";
+    /* Which step failed, for the validation report of a failed start. */
+    TF_PROBE_SNAPSHOT(const char *, failure_stage, "unknown");
     int failure_code = 0;
 #ifdef TILEFINCH_FETCH_CA_BLOB
     if (fetch_ca_bundle[0] != '\0' && !fetch_ca_blob_ensure()) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        psp_log_printf(
-                "tilefinch-background-transport: init=failed "
-                "stage=ca-blob code=0 free=%u largest=%u "
-                "budget-remaining=%zu\n",
-                (unsigned) sceKernelTotalFreeMemSize(),
-                (unsigned) sceKernelMaxFreeMemSize(),
-                budget_remaining(budget));
-#endif
+        TF_PROBE(fetch_background_start_ca_blob_failed(budget));
         (void) curl_global_release();
         return false;
     }
@@ -2370,12 +2267,12 @@ static bool fetch_background_transport_start(Budget *budget)
             &fetch_background.stack_reservation, budget,
             BUDGET_CATEGORY_RESOURCE,
             FETCH_BACKGROUND_THREAD_STACK_BYTES)) {
-        failure_stage = "stack-reserve";
+        TF_PROBE_SET(failure_stage, "stack-reserve");
         goto fail;
     }
     fetch_background.multi = curl_multi_init();
     if (fetch_background.multi == NULL) {
-        failure_stage = "curl-multi";
+        TF_PROBE_SET(failure_stage, "curl-multi");
         goto fail;
     }
 #if defined(TILEFINCH_PSP_HTTP2)
@@ -2385,7 +2282,7 @@ static bool fetch_background_transport_start(Budget *budget)
     fetch_background.event = sceKernelCreateEventFlag(
         "tilefinch_transport", PSP_EVENT_WAITSINGLE, 0, NULL);
     if (fetch_background.event < 0) {
-        failure_stage = "event";
+        TF_PROBE_SET(failure_stage, "event");
         failure_code = fetch_background.event;
         goto fail;
     }
@@ -2395,38 +2292,22 @@ static bool fetch_background_transport_start(Budget *budget)
         FETCH_BACKGROUND_THREAD_STACK_BYTES,
         PSP_THREAD_ATTR_USER, NULL);
     if (fetch_background.thread < 0) {
-        failure_stage = "thread-create";
+        TF_PROBE_SET(failure_stage, "thread-create");
         failure_code = fetch_background.thread;
         goto fail;
     }
     failure_code = sceKernelStartThread(fetch_background.thread, 0, NULL);
     if (failure_code < 0) {
-        failure_stage = "thread-start";
+        TF_PROBE_SET(failure_stage, "thread-start");
         goto fail;
     }
     fetch_background.initialized = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_log_printf(
-            "tilefinch-background-transport: init=ready "
-            "stream-buffers=lazy free=%u largest=%u "
-            "budget-remaining=%zu\n",
-            (unsigned) sceKernelTotalFreeMemSize(),
-            (unsigned) sceKernelMaxFreeMemSize(),
-            budget_remaining(budget));
-#endif
+    TF_PROBE(fetch_background_start_ready(budget));
     return true;
 
 fail:
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_log_printf(
-            "tilefinch-background-transport: init=failed "
-            "stage=%s code=0x%08x free=%u largest=%u "
-            "budget-remaining=%zu\n",
-            failure_stage, (unsigned) failure_code,
-            (unsigned) sceKernelTotalFreeMemSize(),
-            (unsigned) sceKernelMaxFreeMemSize(),
-            budget_remaining(budget));
-#endif
+    TF_PROBE(fetch_background_start_failed(
+        failure_stage, failure_code, budget));
     if (fetch_background.thread >= 0)
         (void) sceKernelDeleteThread(fetch_background.thread);
     if (fetch_background.event >= 0)
@@ -3212,7 +3093,7 @@ static void fetch_background_copy_media_headers(
             && strncasecmp(
                    line, content_length_name,
                    sizeof(content_length_name) - 1u) == 0) {
-            copy_header_value(
+            fetch_copy_header_value(
                 destination->content_length,
                 sizeof(destination->content_length), colon + 1,
                 length - (size_t) (colon + 1 - line));
@@ -3828,51 +3709,7 @@ bool fetch_background_transport_shutdown(unsigned timeout_ms)
     if (psp_thread_wait_end_bounded(
             fetch_background.thread, wait_us) < 0)
         return false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* The media session can be the final transport consumer, after the last
-       navigation report. Emit one bounded aggregate here, on the browser
-       thread and before deleting the worker; never log from the worker hot
-       path itself. */
-    FetchBackgroundTransportMetrics final_metrics = {0};
-    psp_log_printf("tilefinch-transport-fairness: yields=%u total=%lluus max=%lluus\n",
-        fetch_background.setup_yields,
-        (unsigned long long) fetch_background.setup_yield_total_us,
-        (unsigned long long) fetch_background.setup_yield_max_us);
-    if (fetch_background_transport_metrics(&final_metrics)) {
-        psp_log_printf(
-            "tilefinch-background-transport-worker-final: "
-            "perform-max=%uus over-33ms=%u over-100ms=%u "
-            "setup=%u/%uus steady-max=%uus priority-failures=%u "
-            "service-max=%uus poll-max=%uus loop-max=%uus\n",
-            final_metrics.worker_perform_max_us,
-            final_metrics.worker_perform_over_33ms,
-            final_metrics.worker_perform_over_100ms,
-            final_metrics.worker_setup_performs,
-            final_metrics.worker_setup_perform_max_us,
-            final_metrics.worker_steady_perform_max_us,
-            final_metrics.worker_priority_failures,
-            final_metrics.worker_service_max_us,
-            final_metrics.worker_poll_max_us,
-            final_metrics.worker_loop_max_us);
-    }
-    unsigned tls_connections = 0, tls_certificates = 0;
-    fetch_tls_resumption_counters(&tls_connections, &tls_certificates);
-    char tls_sessions[320] = "-";
-    if (psp_transport_probe_tls_sessions != NULL)
-        psp_transport_probe_tls_sessions(tls_sessions, sizeof(tls_sessions));
-    psp_log_printf(
-        "tilefinch-tls-resumption: connections=%u certificates=%u "
-        "resumed=%u media-certificates=%u %s\n", tls_connections,
-        tls_certificates,
-        tls_connections > tls_certificates
-            ? tls_connections - tls_certificates : 0u,
-        fetch_tls_media_certificates(), tls_sessions);
-    fetch_tls_session_census();
-    unsigned share_locks = 0, share_contended = 0;
-    fetch_curl_share_lock_counters(&share_locks, &share_contended);
-    psp_log_printf("tilefinch-curl-share: locks=%u contended=%u\n",
-                   share_locks, share_contended);
-#endif
+    TF_PROBE(fetch_background_stopped());
     (void) sceKernelDeleteThread(fetch_background.thread);
     (void) sceKernelDeleteEventFlag(fetch_background.event);
     /* Open sockets keep their connect-only handle in the multi for their

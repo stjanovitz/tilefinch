@@ -1,62 +1,4 @@
-#include <ctype.h>
-#include "tilefinch/app_provider.h"
-#include "tilefinch_test_faults.h"
-#include "image_svg_decode_internal.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <strings.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <errno.h>
-#include <limits.h>
-#include <unistd.h>
-#include <fcntl.h>
-
-#include <lexbor/dom/interface.h>
-#include <lexbor/dom/interfaces/attr.h>
-#include <lexbor/dom/interfaces/comment.h>
-#include <lexbor/dom/interfaces/element.h>
-#include <lexbor/html/interfaces/element.h>
-#include <lexbor/html/interfaces/template_element.h>
-#include <lexbor/html/serialize.h>
-
-#include "tilefinch/browser_engine.h"
-#include "tilefinch/budget.h"
-#include "tilefinch/content_blocker.h"
-#include "tilefinch/controller.h"
-#include "tilefinch/work_vector.h"
-#include "tilefinch/fetch.h"
-#include "tilefinch/font.h"
-#include "tilefinch/glyph_component.h"
-#include "tilefinch/host_media.h"
-#include "tilefinch/media_candidates.h"
-#include "tilefinch/media_failure_message.h"
-#ifdef TILEFINCH_HAVE_MEDIA_REPLAY_CHECK
-#include "tilefinch/media_replay_check.h"
-#endif
-#include "tilefinch/navigation.h"
-#include "tilefinch/platform.h"
-#include "tilefinch/psp_ui.h"
-#include "tilefinch/psp_media_present.h"
-#include "tilefinch/render.h"
-#include "tilefinch/request_context.h"
-#include "tilefinch/script_loader.h"
-#include "tilefinch/session.h"
-#include "tilefinch/url.h"
-#include "tilefinch/site_adapter.h"
-#include "tilefinch/youtube_resolver.h"
-#include "tilefinch/youtube_lite.h"
-#include "tilefinch/youtube_login.h"
-#include "diagnostic_trace.h"
-
-#define MIB (1024u * 1024u)
-#define KIB (1024u)
-#define VISUAL_EVIDENCE_MAX_FRAMES 64
-#define VISUAL_EVIDENCE_LINE_LIMIT 32768
-#define VISUAL_EVIDENCE_TEXT_LIMIT 4096
-#define TEXT_METRICS_RUN_LIMIT 4096
-#define TEXT_METRICS_TEXT_LIMIT 1024
+#include "interactive/interactive_internal.h"
 
 #ifndef TILEFINCH_SANS_FONT
 #define TILEFINCH_SANS_FONT ""
@@ -86,23 +28,6 @@
 #define TILEFINCH_METRIC_SANS_BOLD_FONT ""
 #endif
 
-typedef struct {
-    int scroll_y[VISUAL_EVIDENCE_MAX_FRAMES];
-    size_t frame_count;
-    bool overflow;
-} VisualEvidenceFrames;
-
-typedef struct {
-    TilefinchPlatformInput pending_input;
-    bool input_pending;
-    size_t input_polls;
-    size_t asset_reads;
-    size_t frames_presented;
-    uint64_t last_frame_hash;
-    const char *first_frame_output;
-    bool first_frame_written;
-} HostPlatformSimulator;
-
 /* The BrowserEngine owns the browser-wide budget, session, navigation,
    controller, fonts, framebuffer, and render shell. The interactive frontend
    keeps non-owning aliases for its diagnostic views. */
@@ -115,14 +40,104 @@ typedef struct {
     TileCache *engine_render;
 } InteractiveApplicationContext;
 
-static HostPlatformSimulator *host_platform_simulator;
+HostPlatformSimulator *interactive_host_platform_simulator;
 
-/* Private frontend implementation seams. These remain one translation unit
-   so the refactor cannot change callback visibility or PSP code generation. */
-#include "interactive/platform_support.inc"
-#include "interactive/diagnostics.inc"
-#include "interactive/media.inc"
-#include "interactive/commands.inc"
+/* The lab's other units (src/interactive/, see interactive_internal.h)
+   hold the command loop, media and diagnostics. The host platform
+   callbacks stay static here, beside main(), which takes their
+   addresses. */
+static bool host_platform_read_asset(void *opaque, Budget *budget,
+                                     const char *path, size_t maximum_bytes,
+                                     unsigned char **data, size_t *length)
+{
+    HostPlatformSimulator *simulator = opaque;
+    FILE *file = fopen(path, "rb");
+    if (file == NULL || fseek(file, 0, SEEK_END) != 0) {
+        if (file != NULL) fclose(file);
+        return false;
+    }
+    long end = ftell(file);
+    if (end < 0 || (size_t) end > maximum_bytes
+        || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return false;
+    }
+    unsigned char *contents = budget_malloc_category(
+        budget, BUDGET_CATEGORY_RESOURCE, (size_t) end + 1);
+    if (contents == NULL) { fclose(file); return false; }
+    size_t received = fread(contents, 1, (size_t) end, file);
+    bool ok = received == (size_t) end && ferror(file) == 0;
+    fclose(file);
+    if (!ok) {
+        budget_free(budget, contents);
+        return false;
+    }
+    contents[received] = '\0';
+    *data = contents;
+    *length = received;
+    simulator->asset_reads++;
+    return true;
+}
+
+static bool host_platform_poll_input(void *opaque, TilefinchPlatformInput *input)
+{
+    HostPlatformSimulator *simulator = opaque;
+    simulator->input_polls++;
+    if (!simulator->input_pending) return false;
+    *input = simulator->pending_input;
+    simulator->input_pending = false;
+    return true;
+}
+
+static bool host_platform_present(void *opaque, const uint16_t *pixels,
+                                  size_t width, size_t height, size_t stride)
+{
+    HostPlatformSimulator *simulator = opaque;
+    if (width != 480 || height != 272 || stride < width) return false;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t y = 0; y < height; y++) {
+        for (size_t x = 0; x < width; x++) {
+            uint16_t pixel = pixels[y * stride + x];
+            hash ^= pixel & 0xffu;
+            hash *= UINT64_C(1099511628211);
+            hash ^= pixel >> 8;
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    if (simulator->frames_presented == 0
+        && simulator->first_frame_output != NULL) {
+        simulator->first_frame_written = render_write_frame_ppm(
+            simulator->first_frame_output, pixels, stride * height,
+            (int) width, (int) height);
+        if (!simulator->first_frame_written) return false;
+    }
+    simulator->last_frame_hash = hash;
+    simulator->frames_presented++;
+    return true;
+}
+
+static char *instrument_probe_source(Budget *budget, char *source,
+                                     size_t *length)
+{
+    static const char original_suffix[] = "}();";
+    static const char traced_suffix[] = "}.call(__tilefinchGlobalProxy);";
+    if (source == NULL || length == NULL
+        || *length < sizeof(original_suffix) - 1
+        || memcmp(source + *length - (sizeof(original_suffix) - 1),
+                  original_suffix, sizeof(original_suffix) - 1) != 0) {
+        return source;
+    }
+    size_t prefix = *length - (sizeof(original_suffix) - 1);
+    size_t traced_length = prefix + sizeof(traced_suffix) - 1;
+    char *traced = budget_malloc_category(
+        budget, BUDGET_CATEGORY_JAVASCRIPT, traced_length + 1);
+    if (traced == NULL) return source;
+    memcpy(traced, source, prefix);
+    memcpy(traced + prefix, traced_suffix, sizeof(traced_suffix));
+    budget_free(budget, source);
+    *length = traced_length;
+    return traced;
+}
 
 /* --pending-load: load the start URL as the PSP app does, as a pending
    navigation job pumped with the app's slice quota (psp_navigation_quota)
@@ -226,7 +241,7 @@ static bool interactive_restore_base_user_css(
     if (user_css == NULL)
         return browser_engine_apply_user_css(engine, "", 0u);
     size_t length = 0u;
-    char *css = read_file(navigation->budget, user_css, &length);
+    char *css = interactive_read_file(navigation->budget, user_css, &length);
     bool restored = css != NULL && length <= 128u * KIB
         && browser_engine_apply_user_css(engine, css, length);
     budget_free(navigation->budget, css);
@@ -252,7 +267,7 @@ static bool interactive_set_user_css_before_load(
     }
     if (user_css == NULL) return true;
     size_t length = 0u;
-    char *css = read_file(navigation->budget, user_css, &length);
+    char *css = interactive_read_file(navigation->budget, user_css, &length);
     bool set = css != NULL && length <= 128u * KIB
         && navigation_set_user_css(navigation, css, length);
     budget_free(navigation->budget, css);
@@ -496,7 +511,7 @@ int main(int argc, char **argv)
     const char *text_metrics_path = NULL;
     const char *first_present_output = NULL;
     const char *media_file = NULL;
-    const char *loop_output_dir = "interactive-frames";
+    const char *loop_output_dir = NULL;
     const char *capture_http = NULL, *replay_http = NULL;
     const char *capture_http_from_top_level = NULL;
     const char *content_blocker_name = "off";
@@ -586,7 +601,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--psp-fonts") == 0) psp_fonts = true;
         else if (strcmp(argv[i], "--manual-images") == 0) manual_images = true;
         else if (strcmp(argv[i], "--glyph-pack") == 0) {
-            if (i + 2 >= argc) { usage(argv[0]); return 2; }
+            if (i + 2 >= argc) { interactive_usage(argv[0]); return 2; }
             glyph_pack_path = argv[++i];
             glyph_pack_id = argv[++i];
         }
@@ -604,7 +619,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--trace-frames") == 0) trace_frames = true;
         else if (strcmp(argv[i], "--trace-page") == 0) trace_page = true;
         else if (strcmp(argv[i], "--frame-activate-pointer") == 0) {
-            if (i + 2 >= argc) { usage(argv[0]); return 2; }
+            if (i + 2 >= argc) { interactive_usage(argv[0]); return 2; }
             frame_activate_pointer = true;
             frame_activate_pointer_x = (int) strtol(argv[++i], NULL, 10);
             frame_activate_pointer_y = (int) strtol(argv[++i], NULL, 10);
@@ -688,14 +703,14 @@ int main(int argc, char **argv)
             post_click_from_top = true;
         }
         else if (strcmp(argv[i], "--capture-http-from-top-level") == 0) {
-            if (i + 2 >= argc) { usage(argv[0]); return 2; }
+            if (i + 2 >= argc) { interactive_usage(argv[0]); return 2; }
             char *end = NULL;
             errno = 0;
             const char *ordinal = argv[++i];
             unsigned long long parsed = strtoull(ordinal, &end, 10);
             if (ordinal[0] == '-' || end == ordinal || *end != '\0'
                 || errno == ERANGE || parsed == 0 || parsed > SIZE_MAX) {
-                usage(argv[0]); return 2;
+                interactive_usage(argv[0]); return 2;
             }
             capture_http_top_level_ordinal = (size_t) parsed;
             capture_http_from_top_level = argv[++i];
@@ -705,7 +720,7 @@ int main(int argc, char **argv)
                  || strcmp(argv[i], "--script-cache-write") == 0) {
             module_cache_write = true;
         }
-        else if (i + 1 >= argc) { usage(argv[0]); return 2; }
+        else if (i + 1 >= argc) { interactive_usage(argv[0]); return 2; }
         else if (strcmp(argv[i], "--fixture") == 0) fixture = argv[++i];
         else if (strcmp(argv[i], "--url") == 0) url = argv[++i];
         else if (strcmp(argv[i], "--media-file") == 0
@@ -831,19 +846,19 @@ int main(int argc, char **argv)
                parser-stage circuit down reproduces where it trips there. */
             unsigned long limit_ms = strtoul(argv[++i], NULL, 10);
             if (limit_ms == 0 || limit_ms > 600000ul) {
-                usage(argv[0]);
+                interactive_usage(argv[0]);
                 return 2;
             }
             navigation_test_set_parser_script_stage_time_limit_us(
                 (uint64_t) limit_ms * 1000u);
         }
         else if (strcmp(argv[i], "--stylesheet-count") == 0) {
-            if (i + 1 >= argc) { usage(argv[0]); return 2; }
+            if (i + 1 >= argc) { interactive_usage(argv[0]); return 2; }
             char *end = NULL;
             unsigned long value = strtoul(argv[++i], &end, 10);
             if (argv[i][0] < '0' || argv[i][0] > '9' || end == argv[i]
                 || *end != '\0' || value == 0u || value > 32u) {
-                usage(argv[0]);
+                interactive_usage(argv[0]);
                 return 2;
             }
             stylesheet_count_override = (size_t) value;
@@ -886,7 +901,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--module-cache-dir") == 0
                  || strcmp(argv[i], "--script-cache-dir") == 0) {
-            if (i + 1 >= argc) { usage(argv[0]); return 2; }
+            if (i + 1 >= argc) { interactive_usage(argv[0]); return 2; }
             module_cache_dir = argv[++i];
         }
         else if (strcmp(argv[i], "--script-heap-mb") == 0) {
@@ -912,7 +927,7 @@ int main(int argc, char **argv)
             script_count = strtoul(argv[++i], NULL, 10);
             script_count_explicit = true;
         }
-        else { usage(argv[0]); return 2; }
+        else { interactive_usage(argv[0]); return 2; }
     }
     /* The selected profile's own configuration
        (browser_config_apply_psp_memory_profile): strict, or realistic, which
@@ -921,7 +936,7 @@ int main(int argc, char **argv)
     if (psp_profile != NULL) {
         bool strict = strcmp(psp_profile, "strict") == 0;
         bool realistic = strcmp(psp_profile, "realistic") == 0;
-        if (!strict && !realistic) { usage(argv[0]); return 2; }
+        if (!strict && !realistic) { interactive_usage(argv[0]); return 2; }
         if (!adaptive_resources_explicit) adaptive_resources = true;
         if (!browser_config_init_psp(
                 &psp_profile_config, strict ? BROWSER_PSP_MEMORY_STRICT
@@ -985,6 +1000,12 @@ int main(int argc, char **argv)
         close(sink);
         if (!redirected) return 1;
     }
+    /* Scripted measurements retain explicit render checkpoints. Visual
+       evidence and interactive sessions still need their full sequence. */
+    if (loop_output_dir == NULL) {
+        loop_output_dir = "interactive-frames";
+        if (commands_path != NULL && !visual_evidence) loop_capture_frames = false;
+    }
     if ((fixture == NULL) == (url == NULL) || limit_mb < 4 || limit_mb > 512
         || ticks > 20000 || interaction_ticks > 20000
         || frame_activate_delay_ticks > 20000
@@ -1028,7 +1049,7 @@ int main(int argc, char **argv)
         || (hide_page_ads
             && (user_css != NULL || content_blocker_name == NULL
                 || strcmp(content_blocker_name, "off") == 0))) {
-        usage(argv[0]); return 2;
+        interactive_usage(argv[0]); return 2;
     }
 
     bool strict_pressure = adaptive_resources && limit_mb <= 16;
@@ -1124,7 +1145,7 @@ int main(int argc, char **argv)
             .poll_input = host_platform_poll_input,
             .present_rgb565 = host_platform_present
         };
-        host_platform_simulator = &platform_simulator;
+        interactive_host_platform_simulator = &platform_simulator;
         tilefinch_platform_set_services(&services);
     }
 
@@ -1133,7 +1154,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "browser configuration reservation failed\n");
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1199,7 +1220,7 @@ int main(int argc, char **argv)
         free(engine_config);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1277,7 +1298,7 @@ int main(int argc, char **argv)
         free(engine_config);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1291,7 +1312,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "browser engine setup failed: %s\n", engine_error);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1305,7 +1326,7 @@ int main(int argc, char **argv)
         browser_engine_destroy(engine);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1320,7 +1341,7 @@ int main(int argc, char **argv)
         browser_engine_destroy(engine);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 2;
     }
@@ -1330,7 +1351,7 @@ int main(int argc, char **argv)
         browser_engine_destroy(engine);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1339,7 +1360,7 @@ int main(int argc, char **argv)
         browser_engine_destroy(engine);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1370,7 +1391,7 @@ int main(int argc, char **argv)
         browser_engine_destroy(engine);
         if (platform_sim) {
             tilefinch_platform_set_services(NULL);
-            host_platform_simulator = NULL;
+            interactive_host_platform_simulator = NULL;
         }
         return 1;
     }
@@ -1475,7 +1496,7 @@ int main(int argc, char **argv)
         if (!browser_engine_load_url(engine, url, true)) goto cleanup;
     } else {
         size_t input_length = 0;
-        input = read_file(budget, fixture, &input_length);
+        input = interactive_read_file(budget, fixture, &input_length);
         if (input == NULL
             || !browser_engine_commit_html(
                    engine, "https://fixture.test/", input, input_length,
@@ -1544,10 +1565,10 @@ int main(int argc, char **argv)
     size_t engine_shell_relayouts = navigation.incremental_relayouts;
     if (probe_script != NULL) {
         size_t probe_length = 0;
-        char *probe_source = read_file(budget, probe_script, &probe_length);
+        char *probe_source = interactive_read_file(budget, probe_script, &probe_length);
         probe_source = instrument_probe_source(budget, probe_source,
                                                &probe_length);
-        lxb_dom_node_t *probe_node = find_external_script(
+        lxb_dom_node_t *probe_node = interactive_find_external_script(
             lxb_dom_interface_node(navigation.page.document.html));
         static const char trace_setup[] =
             "(()=>{const seen=new Map(),missing=new Set();"
@@ -1610,7 +1631,7 @@ int main(int argc, char **argv)
        ticks, including pages with a permanent interval or recurring rAF. */
     bool blank_reader_recovery_seeded = false;
     if (frame_probe_script != NULL) {
-        frame_probe_source = read_file(
+        frame_probe_source = interactive_read_file(
             budget, frame_probe_script, &frame_probe_length);
         if (frame_probe_source == NULL) {
             fprintf(stderr, "frame-probe read failed path=%s\n",
@@ -1801,8 +1822,8 @@ int main(int argc, char **argv)
     const char *probe_eval_path = getenv("TILEFINCH_PROBE_EVAL_FILE");
     if (probe_eval_path != NULL) {
         size_t eval_length = 0;
-        char *eval_source = read_file(budget, probe_eval_path, &eval_length);
-        lxb_dom_node_t *eval_node = find_external_script(
+        char *eval_source = interactive_read_file(budget, probe_eval_path, &eval_length);
+        lxb_dom_node_t *eval_node = interactive_find_external_script(
             lxb_dom_interface_node(navigation.page.document.html));
         bool eval_ok = eval_source != NULL && eval_node != NULL
             && navigation_evaluate_external_script(
@@ -1818,8 +1839,8 @@ int main(int argc, char **argv)
             &navigation, frame_probe_source);
     if (getenv("TILEFINCH_TRACE_DOM") != NULL) {
         size_t remaining = 1024;
-        dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
-                       0, &remaining);
+        interactive_dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
+                                   0, &remaining);
     }
     /* Child documents keep their own DOM (shadow trees included, as the
        display:contents hosts dom.js inserts), which page script in the
@@ -1831,8 +1852,8 @@ int main(int argc, char **argv)
             printf("probe-frame-dom index=%zu url=\"%.256s\"\n",
                    i, frame->url);
             size_t remaining = 1024;
-            dump_probe_dom(lxb_dom_interface_node(frame->document.html),
-                           0, &remaining);
+            interactive_dump_probe_dom(lxb_dom_interface_node(frame->document.html),
+                                       0, &remaining);
         }
     }
     if (trace_frames
@@ -1843,7 +1864,7 @@ int main(int argc, char **argv)
         (void) navigation_collect_page_capability_trace(&navigation);
     }
     if (probe_script != NULL) {
-        lxb_dom_node_t *probe_node = find_external_script(
+        lxb_dom_node_t *probe_node = interactive_find_external_script(
             lxb_dom_interface_node(navigation.page.document.html));
         static const char trace_report[] =
             "{const frame=document.querySelector('iframe');globalThis.pocSummary='missing='+[...__tilefinchCapabilityTrace.missing].filter(name=>!/^global[.][A-Za-z]+[0-9]=?$/.test(name)&&name!=='global.runProgram=').sort().join(',')+'|navigator='+[...__tilefinchCapabilityTrace.seen.keys()].filter(name=>/^navigator[.]/.test(name)).sort().join(',')+'|iframe='+(frame?String(frame.src):'none');}";
@@ -1863,8 +1884,8 @@ int main(int argc, char **argv)
         printf("script-probe body-text-bytes=%zu text=\"%.*s\"\n",
                probe_text_length, (int) shown, probe_text);
         size_t remaining = 160;
-        dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
-                       0, &remaining);
+        interactive_dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
+                                   0, &remaining);
     }
     if (reader_mode) {
         ReaderDocumentAnalysis reader = {0};
@@ -1921,7 +1942,7 @@ int main(int argc, char **argv)
     }
     if (application->engine_controller == NULL) goto cleanup;
     if (focus_id != NULL) {
-        lxb_dom_node_t *focused = find_element_id(
+        lxb_dom_node_t *focused = interactive_find_element_id(
             lxb_dom_interface_node(navigation.page.document.html), focus_id);
         if (!browser_engine_focus_node(engine, focused)) goto cleanup;
     }
@@ -1937,7 +1958,7 @@ int main(int argc, char **argv)
             if (!browser_engine_advance_runtime(
                     engine, (unsigned) tick_ms, 8, NULL)) goto cleanup;
         }
-        trace_interaction_state(&navigation, "after-input");
+        interactive_trace_interaction_state(&navigation, "after-input");
     }
     if (click_selector != NULL) {
         if (!navigation_dispatch_event(&navigation, click_selector, "click")) {
@@ -1947,7 +1968,7 @@ int main(int argc, char **argv)
             if (!browser_engine_advance_runtime(
                     engine, (unsigned) tick_ms, 8, NULL)) goto cleanup;
         }
-        trace_interaction_state(&navigation, "after-click");
+        interactive_trace_interaction_state(&navigation, "after-click");
     }
     if (post_click_selector != NULL) {
         if (post_click_from_top
@@ -1960,7 +1981,7 @@ int main(int argc, char **argv)
             if (!browser_engine_advance_runtime(
                     engine, (unsigned) tick_ms, 8, NULL)) goto cleanup;
         }
-        trace_interaction_state(&navigation, "after-post-click");
+        interactive_trace_interaction_state(&navigation, "after-post-click");
     }
     ControllerAction action = {0};
     if (activate && !browser_engine_activate(engine, &action)) goto cleanup;
@@ -1990,7 +2011,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "interactive presentation CSS failed\n");
             goto cleanup;
         }
-    } else if (!apply_user_css(&navigation, user_css)) {
+    } else if (!interactive_apply_user_css(&navigation, user_css)) {
         fprintf(stderr, "interactive user stylesheet failed: %s\n",
                 user_css == NULL ? "" : user_css);
         goto cleanup;
@@ -2128,34 +2149,34 @@ int main(int argc, char **argv)
     if (interactive_loop || commands_path != NULL) {
         command_stream = interactive_loop ? stdin : fopen(commands_path, "r");
         if (command_stream == NULL
-            || !run_command_loop(command_stream, interactive_loop,
-                                 loop_output_dir, engine, budget, &navigation,
-                                 &controller, &cache, frame, frame_pixels,
-                                 &media,
-                                 user_css, loop_capture_frames,
-                                 pace_real_time,
-                                 visual_evidence ? &visual_frames : NULL,
-                                 private_console_fd)) {
+            || !interactive_run_command_loop(command_stream, interactive_loop,
+                                             loop_output_dir, engine, budget, &navigation,
+                                             &controller, &cache, frame, frame_pixels,
+                                             &media,
+                                             user_css, loop_capture_frames,
+                                             pace_real_time,
+                                             visual_evidence ? &visual_frames : NULL,
+                                             private_console_fd)) {
                 goto cleanup;
             }
     }
     if (getenv("TILEFINCH_TRACE_FINAL_DOM") != NULL) {
         size_t remaining = 240;
-        dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
-                       0, &remaining);
+        interactive_dump_probe_dom(lxb_dom_interface_node(navigation.page.document.html),
+                                   0, &remaining);
         lxb_dom_node_t *extracted = navigation.page.reader_root;
         if (extracted != NULL) {
             /* The authored tree may exhaust the ordinary diagnostic bound
                before the separately appended simplified view is reached. */
             remaining = 240;
-            dump_probe_dom(extracted, 0, &remaining);
+            interactive_dump_probe_dom(extracted, 0, &remaining);
         }
     }
     /* A paint queues the pack blocks it missed; read them and paint again, as
        the app's frame loop does, until a paint misses nothing. */
     for (unsigned pass = 0; glyph_provider != NULL && pass < 256u; pass++) {
-        if (!loop_render(engine, &cache, &navigation, &controller, &media,
-                         NULL, NULL)) goto cleanup;
+        if (!interactive_loop_render(engine, &cache, &navigation, &controller, &media,
+                                     NULL, NULL)) goto cleanup;
         bool read_any = false;
         bool changed = false;
         while (tilefinch_glyph_provider_pump(
@@ -2167,11 +2188,11 @@ int main(int argc, char **argv)
     }
     bool loop_mode = interactive_loop || commands_path != NULL;
     if ((loop_mode
-         && !loop_render(
+         && !interactive_loop_render(
                 engine, &cache, &navigation, &controller, &media,
                 output, NULL))
         || (!loop_mode
-            && !loop_render(
+            && !interactive_loop_render(
                 engine, &cache, &navigation, &controller, &media,
                 platform_sim ? NULL : output, NULL))) goto cleanup;
     {
@@ -2195,7 +2216,7 @@ int main(int argc, char **argv)
                    box->command_start, box->command_end);
         }
     }
-    if (!dump_text_metrics(text_metrics_path, &navigation.page.layout)) {
+    if (!interactive_dump_text_metrics(text_metrics_path, &navigation.page.layout)) {
         fprintf(stderr, "could not write text metrics: %s\n",
                 text_metrics_path == NULL ? "" : text_metrics_path);
         goto cleanup;
@@ -3936,7 +3957,7 @@ int main(int argc, char **argv)
     }
     if (visual_evidence
         && (!replay_diagnostics_available
-            || !print_visual_evidence_record(
+            || !interactive_print_visual_evidence_record(
                 &navigation, visual_state_marker,
                 strstr(body_text, visual_state_marker) != NULL,
                 body_text, body_text_shown, &script_metrics,
@@ -4088,7 +4109,7 @@ cleanup:
                     child->url, child->cf_ray);
         }
     }
-    print_http_replay_ledger();
+    interactive_print_http_replay_ledger();
     budget_free(budget, frame_probe_source);
     budget_free(budget, input);
     budget_free(budget, application);
@@ -4115,7 +4136,7 @@ cleanup:
     browser_engine_destroy(engine);
     if (platform_sim) {
         tilefinch_platform_set_services(NULL);
-        host_platform_simulator = NULL;
+        interactive_host_platform_simulator = NULL;
     }
     return teardown_pass ? 0 : 1;
 }

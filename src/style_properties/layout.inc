@@ -991,8 +991,9 @@ static bool style_property_height(const StylePropertyParse *parse)
         } else {
             StyleLength parsed = 0;
             bool percent = false;
-            if (parse_dimension_length(sheet, resolved, strlen(resolved),
-                                       &parsed, &percent)) {
+            if (parse_dimension_length_flags(sheet, resolved, strlen(resolved),
+                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
+                                             &parsed, &percent)) {
                 style->has_height = true;
                 style->height = parsed;
                 style->height_percent = percent;
@@ -1234,8 +1235,9 @@ static bool parse_sizing_dimension_length(
         }
     }
     *em_thousandths = 0;
-    return parse_dimension_length(
-        sheet, resolved, strlen(resolved), value, percent);
+    return parse_dimension_length_flags(
+        sheet, resolved, strlen(resolved), STYLE_MATH_ALLOW_ANCHOR_SIZE,
+        value, percent);
 }
 
 /* min-/max-width and -height are not inherited, so the CSS-wide keywords
@@ -1303,8 +1305,9 @@ static bool style_property_min_height(const StylePropertyParse *parse)
         } else {
             StyleLength parsed = 0;
             bool percent = false;
-            if (parse_dimension_length(sheet, value, value_length,
-                                       &parsed, &percent)) {
+            if (parse_dimension_length_flags(sheet, value, value_length,
+                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
+                                             &parsed, &percent)) {
                 style->min_height = parsed;
                 style->min_height_auto = false;
                 style->min_height_percent = percent;
@@ -1389,8 +1392,9 @@ static bool style_property_max_height(const StylePropertyParse *parse)
         } else {
             StyleLength parsed = 0;
             bool percent = false;
-            if (parse_dimension_length(sheet, value, value_length,
-                                       &parsed, &percent)) {
+            if (parse_dimension_length_flags(sheet, value, value_length,
+                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
+                                             &parsed, &percent)) {
                 style->max_height = parsed;
                 style->max_height_percent = percent;
                 *mask |= S_MAX_HEIGHT;
@@ -1722,6 +1726,7 @@ typedef enum {
 /* Grouped by first byte so a value only probes its own short group.
    Each column keeps its existing grammar and geometry result. */
 enum {
+    ALIGN_KW_ANCHOR_CENTER,
     ALIGN_KW_AUTO,
     ALIGN_KW_BASELINE,
     ALIGN_KW_CENTER,
@@ -1750,6 +1755,8 @@ static const struct {
     const char *keyword;
     uint8_t value[STYLE_PARSE_ALIGNMENT_COUNT];
 } style_alignment_keywords[] = {
+    [ALIGN_KW_ANCHOR_CENTER] = {"anchor-center", {UINT8_MAX, UINT8_MAX,
+        ALIGN_SELF_ANCHOR_CENTER, ALIGN_SELF_ANCHOR_CENTER, UINT8_MAX, UINT8_MAX}},
     [ALIGN_KW_AUTO] = {"auto", {UINT8_MAX, UINT8_MAX,
         ALIGN_SELF_AUTO, ALIGN_SELF_AUTO, UINT8_MAX, UINT8_MAX}},
     [ALIGN_KW_BASELINE] = {"baseline", {ALIGN_BASELINE, ALIGN_BASELINE,
@@ -1798,7 +1805,7 @@ static const struct {
         ALIGN_SELF_STRETCH, ALIGN_SELF_STRETCH, JUSTIFY_STRETCH, JUSTIFY_STRETCH}},
 };
 static const uint8_t style_alignment_first[26] = {
-    ['a' - 'a'] = ALIGN_KW_AUTO + 1,
+    ['a' - 'a'] = ALIGN_KW_ANCHOR_CENTER + 1,
     ['b' - 'a'] = ALIGN_KW_BASELINE + 1,
     ['c' - 'a'] = ALIGN_KW_CENTER + 1,
     ['e' - 'a'] = ALIGN_KW_END + 1,

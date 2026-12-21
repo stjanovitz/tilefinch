@@ -1,14 +1,14 @@
 /* Shared native signing and secure release for RAM-only provider requests. */
-static void lite_secure_wipe(void *data, size_t length)
+void youtube_lite_secure_wipe(void *data, size_t length)
 {
     volatile unsigned char *at = data;
     while (length-- != 0) *at++ = 0;
 }
 
-static void lite_secure_release(FetchResult *response)
+void youtube_lite_secure_release(FetchResult *response)
 {
     if (response->data != NULL && response->shared_body == NULL)
-        lite_secure_wipe(response->data, response->length);
+        youtube_lite_secure_wipe(response->data, response->length);
     fetch_result_destroy(response);
 }
 
@@ -49,13 +49,13 @@ static void lite_sha1_hex(const unsigned char *bytes, size_t length,
             e = d; d = c; c = lite_sha1_rotate(b, 30); b = a; a = next;
         }
         state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
-        lite_secure_wipe(words, sizeof(words));
+        youtube_lite_secure_wipe(words, sizeof(words));
     }
     static const char digits[] = "0123456789abcdef";
     for (unsigned i = 0; i < 40u; ++i)
         hex[i] = digits[(state[i / 8u] >> ((7u - i % 8u) * 4u)) & 15u];
     hex[40] = '\0';
-    lite_secure_wipe(state, sizeof(state));
+    youtube_lite_secure_wipe(state, sizeof(state));
 }
 
 /* The account cookie this request would send: SAPISID, else
@@ -74,7 +74,7 @@ static bool lite_session_sapisid(const BrowserSession *session,
     return *value != NULL && *length != 0u;
 }
 
-static bool lite_feed_authorization(BrowserSession *session,
+bool youtube_lite_feed_authorization(BrowserSession *session,
     const TilefinchRequestContext *context, uint64_t seconds,
     char *output, size_t capacity)
 {
@@ -99,7 +99,7 @@ static bool lite_feed_authorization(BrowserSession *session,
         okay = count > 0 && (size_t) count < sizeof(signature) && (size_t) count < capacity;
         if (okay) memcpy(output, signature, (size_t) count + 1u);
     }
-    lite_secure_wipe(message, sizeof(message));
-    lite_secure_wipe(digest, sizeof(digest)); lite_secure_wipe(signature, sizeof(signature));
+    youtube_lite_secure_wipe(message, sizeof(message));
+    youtube_lite_secure_wipe(digest, sizeof(digest)); youtube_lite_secure_wipe(signature, sizeof(signature));
     return okay;
 }

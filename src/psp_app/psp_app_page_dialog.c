@@ -23,6 +23,7 @@
  * watchdog by the engine.
  */
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 
 #include <pspctrl.h>
 #include <pspdisplay.h>
@@ -255,11 +256,8 @@ static bool psp_show_modal(const TilefinchPageDialogRequest *request,
         !browser_draft && response->outcome == PAGE_DIALOG_OUTCOME_LEAVE);
     (void) open_us;
     psp_log_set_phase(phase);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-page-dialog: close kind=%u outcome=%u open-ms=%llu\n",
-           (unsigned) request->kind, (unsigned) response->outcome,
-           (unsigned long long) (open_us / 1000u));
-#endif
+    TF_PROBE(psp_app_page_dialog_closed(
+        (unsigned) request->kind, (unsigned) response->outcome, open_us));
     return shown;
 }
 

@@ -229,7 +229,10 @@ client/offset dimensions, scroll extents, and nested `scrollTop`/`scrollLeft`
 state come from bounded native layout boxes. `overflow`, `overflow-x`, and
 `overflow-y` values of `auto`, `scroll`, and `hidden` establish clipped scroll
 boxes, while `clip` establishes the same paint/hit boundary without exposing a
-scroll offset; nested offsets affect descendant geometry and hit testing. The tile
+scroll offset; nested offsets affect descendant geometry and hit testing. On an
+axis that is `hidden`, scripts may scroll the box and the reader may not; block
+flow records that on the box from the style it lays the box out with, and the
+scroll metadata built after layout reads it there. The tile
 renderer omits overflow-subtree commands from immutable document tiles and
 recomposes them through a clipped overlay pass. Nested element scrolling
 therefore moves pixels as well as DOM geometry without invalidating the base
@@ -292,9 +295,13 @@ display lists, and invalidate only intersecting cached tiles. Mutations that do
 not change paint commands preserve every tile; stylesheet/link/image source
 changes deliberately take the full rebuild path.
 Focused links and controls receive a compositor-level white/blue outline in
-loop frames; page display lists and cached tiles remain untouched. Use
-`--no-loop-capture` to keep rendering and cache telemetry active without
-retaining every intermediate PPM.
+loop frames; page display lists and cached tiles remain untouched.
+With `--commands`, request individual checkpoints with `render PATH` and the
+final image with `--output PATH`. Pass `--loop-output-dir DIR` to retain all
+intermediate PPMs for debugging. Interactive sessions and visual evidence
+retain their full sequence by default. `--no-loop-capture` disables automatic
+frame capture even with an explicit directory and cannot be combined with
+visual evidence.
 
 Commands that mirror a PSP feature or print a report:
 

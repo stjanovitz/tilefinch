@@ -2,7 +2,7 @@
    reference-build decode and command bridges (__tilefinchGameAudioDecode,
    __tilefinchGameAudioCommand) with their validation-build measurement.
    Split from js_dom_bindings.c; the native slots that shipping builds use
-   live in js_runtime/game_audio_slots.inc. */
+   live in js_runtime/js_runtime_audio_slots.c. */
 #include "js_runtime_internal.h"
 #include "tilefinch/platform.h"
 

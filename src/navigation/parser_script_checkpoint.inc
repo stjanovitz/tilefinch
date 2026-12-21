@@ -1,8 +1,3 @@
-static uint64_t navigation_elapsed_us(uint64_t started, uint64_t finished)
-{
-    return finished >= started ? finished - started : 0;
-}
-
 static void navigation_stream_capture_server_body(
     NavigationDocumentStream *stream, PocDocument *document)
 {
@@ -125,7 +120,7 @@ static bool navigation_test_consume_parser_checkpoint_fault(
 
 /* An armed fault belongs to the checkpoint it names: stylesheet
    preparation leaves such a checkpoint to do its own work. */
-static bool navigation_test_parser_checkpoint_fault_armed(void)
+bool navigation_test_parser_checkpoint_fault_armed(void)
 {
     return tilefinch_test_faults()->parser_checkpoint_fault
         != (unsigned) NAVIGATION_TEST_PARSER_CHECKPOINT_NONE;
@@ -137,7 +132,7 @@ static bool navigation_test_consume_parser_checkpoint_fault(unsigned fault)
     return false;
 }
 
-static bool navigation_test_parser_checkpoint_fault_armed(void)
+bool navigation_test_parser_checkpoint_fault_armed(void)
 {
     return false;
 }
@@ -199,7 +194,7 @@ static void navigation_record_parser_refusal(
 /* Record a refusal from inside an author callback without destroying the
    active QuickJS realm underneath that callback. The outer parser-script
    boundary consumes the pending reason after evaluation unwinds. */
-static void navigation_stream_mark_parser_refusal(
+void navigation_stream_mark_parser_refusal(
     NavigationDocumentStream *stream, NavigationParserRefusalReason reason)
 {
     if (stream == NULL) return;
@@ -857,7 +852,7 @@ static bool navigation_stream_parser_timer_checkpoint(
         stream, started, allowance.deadline_us, failed);
 }
 
-static NavigationParserCheckpointOutcome
+NavigationParserCheckpointOutcome
 navigation_stream_metadata_checkpoint(NavigationDocumentStream *stream)
 {
     if (stream == NULL) return NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE;

@@ -227,7 +227,7 @@ bool navigation_advance_runtime(NavigationSession *session,
     if (navigation_retire_failed_document_refresh(
             session, session->page.runtime)) return false;
     if (!advanced) {
-        capture_cached_script_error(session,
+        navigation_capture_cached_script_error(session,
                                     session->page.script_result.error);
         /* A page the refusal tore down gets its server body back. */
         if (navigation_rescue_exhausted_page(
@@ -269,7 +269,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         unsigned long generated_line = 0, generated_column = 0;
         bool captured_generated_source = false;
         if (tilefinch_trace_eval_source()
-            && stack_generated_location(session->page.script_result.error,
+            && navigation_stack_generated_location(session->page.script_result.error,
                                         &generated_line,
                                         &generated_column)) {
             char original_error[sizeof(session->page.script_result.error)];
@@ -308,7 +308,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         }
         char function_name[64] = {0};
         if (!captured_generated_source
-            && stack_generated_function_name(session->page.script_result.error,
+            && navigation_stack_generated_function_name(session->page.script_result.error,
                                           function_name,
                                           sizeof(function_name))) {
             char original_error[sizeof(session->page.script_result.error)];
@@ -335,7 +335,7 @@ bool navigation_advance_runtime(NavigationSession *session,
             session->page.script_result.success = false;
         }
 #endif
-        page_capability_trace_report(session);
+        navigation_page_capability_trace_report(session);
         snprintf(session->last_error, sizeof(session->last_error), "%s",
                  session->page.script_result.error[0] == '\0'
                    ? "JavaScript scheduler tick failed"
@@ -346,7 +346,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         && session->last_script_error_context[0] == '\0'
         && session->page.script_result.last_uncaught_callback_error[0]
             != '\0') {
-        collect_document_stack_source_context_into(
+        navigation_collect_document_stack_source_context_into(
             &session->page.document,
             session->page.script_result.last_uncaught_callback_error,
             session->last_script_error_context,
@@ -421,11 +421,11 @@ bool navigation_advance_runtime(NavigationSession *session,
         if (!frame_advanced) {
 #if NAVIGATION_CAPABILITY_TRACES_COMPILED
             /* reject_source_context is read only by the host lab. */
-            collect_stack_source_context(frame, frame->script_result.error);
+            navigation_collect_stack_source_context(frame, frame->script_result.error);
 #endif
             if (NAVIGATION_TRACES_FRAME_CAPABILITIES(session)) {
                 char name[64] = {0};
-                if (stack_function_name(frame->script_result.error, name,
+                if (navigation_stack_function_name(frame->script_result.error, name,
                                         sizeof(name))) {
                     char diagnostic[1024];
                     snprintf(diagnostic, sizeof(diagnostic),
@@ -454,7 +454,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         if (tilefinch_trace_callback_source()
             && frame->callback_error_source_context[0] == '\0'
             && frame->script_result.last_uncaught_callback_error[0] != '\0') {
-            collect_stack_source_context_into(
+            navigation_collect_stack_source_context_into(
                 frame, frame->script_result.last_uncaught_callback_error,
                 frame->callback_error_source_context,
                 sizeof(frame->callback_error_source_context));
@@ -518,7 +518,7 @@ consume_script_navigation:
             (void) navigation_collect_frame_capability_trace(session);
         }
         if (NAVIGATION_TRACES_PAGE_CAPABILITIES(session)) {
-            page_capability_trace_report(session);
+            navigation_page_capability_trace_report(session);
             snprintf(session->previous_page_trace,
                      sizeof(session->previous_page_trace), "%s",
                      session->last_page_trace);

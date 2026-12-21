@@ -294,9 +294,9 @@ while [ "$elapsed" -lt "$seconds" ]; do
 done
 stop_emulator
 
-cp "$emulator_log" "$out_dir/ppsspp.log" 2>/dev/null || true
 cat "$run_dir/stdout.log" "$run_dir/stderr.log" \
-    >"$out_dir/console.log" 2>/dev/null || true
+    >"$run_dir/console.log" 2>/dev/null || true
+sh "$root/scripts/retain-emulator-logs.sh" "$out_dir" "$emulator_log" "$run_dir/console.log"
 # First boot may rewrite the config; keep both copies if it does.
 cp "$config_path" "$out_dir/"
 [ ! -f "$config_path.bak" ] || cp "$config_path.bak" "$out_dir/"
@@ -316,12 +316,12 @@ if [ -n "$video" ]; then
     fi
 fi
 network=0
-python3 "$root/tools/check_ppsspp_network.py" "$out_dir/ppsspp.log" \
+python3 "$root/tools/check_ppsspp_network.py" "$emulator_log" \
     >"$out_dir/network-check.txt" 2>&1 || network=$?
 # Whether anything asked the entropy pool for output: its first fill reads
 # the seed file. Informational; local content should not need it.
 entropy=no
-! grep -q 'entropy-seed.bin' "$out_dir/ppsspp.log" 2>/dev/null || entropy=yes
+! grep -q 'entropy-seed.bin' "$emulator_log" 2>/dev/null || entropy=yes
 {
     printf 'url=%s\nseconds=%s elapsed=%s early_exit=%s\n' \
         "$url" "$seconds" "$elapsed" "$early_exit"

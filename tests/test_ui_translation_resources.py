@@ -385,6 +385,21 @@ class ResourceTests(unittest.TestCase):
                                         .read_bytes()).hexdigest(),
                          "74350ca6ef29e670dce5e90a7613975a7bfe255fd2566e0aadfcc69c0395a30f")
 
+    def test_v25_custom_roots_leave_v24_intact(self):
+        versions = dict(generator.CATALOGS)
+        self.assertEqual(versions[25], versions[24])
+        old = {row[0]: row for row in generator.read_rows(24, versions[24])}
+        current = {row[0]: row for row in generator.read_rows(25, versions[25])}
+        self.assertEqual({key: current[key] for key in old}, old)
+        self.assertEqual(set(current) - set(old), {
+            "Custom root CAs", "Use data/custom-roots.pem", "Restart",
+            "CUSTOM ROOTS MISSING OR INVALID", "CUSTOM ROOTS SETTING NOT SAVED",
+            "CUSTOM ROOTS ACTIVE", "CUSTOM ROOTS SAVED - RESTART TO APPLY",
+            "BUNDLED ROOTS RESTORED", "BUNDLED ROOTS SAVED - RESTART TO APPLY"})
+        self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v24/source.tsv")
+                                        .read_bytes()).hexdigest(),
+                         "0542fced79e9dea1a49f2fad52f9cee3222bfc3dcd897aabdc9af84d87404aa5")
+
     def test_active_clusters_are_in_the_required_glyph_revision(self):
         # A pack revision is built from the sequences of the catalog that
         # introduced it (MINIMUM_GLYPH_SEQUENCES). A later catalog that keeps
@@ -406,7 +421,7 @@ class ResourceTests(unittest.TestCase):
             # The provider formats raw counts locally. Those few unit
             # labels also have to work with the already shipped packs.
             script = "hi" if glyphs == "DEVANAGARI" else "bn"
-            source = (ROOT / "src/youtube_lite.c").read_text()
+            source = (ROOT / "src/youtube_lite_document.c").read_text()
             clusters = {" ".join(f"{ord(c):04X}" for c in cluster)
                         for line in source.splitlines() if not line.isascii()
                         for cluster in indic_sequences.clusters(line, script)
@@ -491,7 +506,8 @@ class ResourceTests(unittest.TestCase):
         languages = generator.CATALOGS[-1][1]
         keys = {row[0] for row in generator.read_rows(generator.ACTIVE_VERSION, languages)}
         source = "".join((ROOT / name).read_text() for name in (
-            "src/youtube_lite.c", "src/youtube_library.inc", "src/youtube_related.inc",
+            "src/youtube_lite.c", "src/youtube_lite_json.c",
+            "src/youtube_lite_document.c", "src/youtube_library.inc", "src/youtube_related.inc",
             "src/youtube_channel.inc", "src/youtube_channel_picker.inc", "src/youtube_navigation.inc"))
         # Only inspect C literals, not the explanatory template comment.
         tokens = re.findall(r'''"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|/\*[\s\S]*?\*/|//[^\n]*''', source)

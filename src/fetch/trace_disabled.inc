@@ -68,7 +68,7 @@ bool fetch_trace_clock_origin_ms(uint64_t *origin_ms)
 }
 bool fetch_trace_fixed_wall_clock(void) { return false; }
 
-static bool trace_activate_for_request(const FetchRequest *request,
+bool fetch_trace_activate_for_request(const FetchRequest *request,
                                        const char *url)
 {
     (void) request;
@@ -76,7 +76,7 @@ static bool trace_activate_for_request(const FetchRequest *request,
     return true;
 }
 
-static void trace_capture_invalidate(const char *reason, size_t sequence)
+void fetch_trace_capture_invalidate(const char *reason, size_t sequence)
 {
     (void) reason;
     (void) sequence;

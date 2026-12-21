@@ -58,6 +58,13 @@ typedef struct {
 typedef uint32_t BudgetAllocationOwner;
 
 #define BUDGET_ALLOCATION_OWNER_NONE UINT32_C(0)
+#define BUDGET_OWNER_TRACK_SLOTS 32u
+
+typedef struct {
+    BudgetAllocationOwner owner;
+    uint32_t active_allocations;
+    uint64_t min_sequence;
+} BudgetOwnerTrack;
 
 typedef struct {
     size_t limit;
@@ -76,6 +83,10 @@ typedef struct {
     uint64_t next_sequence;
     BudgetAllocationOwner active_allocation_owner;
     BudgetAllocationOwner next_allocation_owner;
+    BudgetOwnerTrack owner_tracks[BUDGET_OWNER_TRACK_SLOTS];
+    size_t untracked_owner_allocations;
+    BudgetAllocationOwner untracked_high_water_owner;
+    uint8_t last_owner_slot;
     BudgetCategoryStats categories[BUDGET_CATEGORY_COUNT];
     size_t global_peak_categories[BUDGET_CATEGORY_COUNT];
     BudgetPressureStats pressure[BUDGET_PRESSURE_COUNT];

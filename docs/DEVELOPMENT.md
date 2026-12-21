@@ -128,7 +128,7 @@ explicit gates rather than part of every edit.
 | `psp` | `build-preset-psp` | MinSizeRel | the shipping PSP cross-build |
 | `psp-http1` | `build-preset-psp-http1` | as `psp` | current stack with HTTP/1.1 only, for comparison |
 | `psp-hardened` | `build-preset-psp-hardening` | as `psp` | compiler-hardening candidate |
-| `psp-replay` | `build-preset-psp-replay` | as `psp` | hermetic replay: a curl stub replaces the network stack |
+| `psp-replay` | `build-preset-psp-replay` | as `psp` | hermetic replay: a curl stub replaces the network stack. Does not compile at present: `src/fetch.c` reads a libcurl version field that the toolchain headers the stub builds against lack |
 
 | Other tree | Made by | Purpose |
 |---|---|---|
@@ -146,6 +146,15 @@ build configured with `TILEFINCH_PSP_VALIDATION_LOG=ON`, normally the
 `validation_*` keys in `boot.cfg`, and raises the `.text` ratchet to its
 validation limit; never ship it. The legacy `psp-validation/` directory is an
 unrelated standalone diagnostic EBOOT that nothing builds.
+
+`scripts/check-presets.py` is the compile-only gate for all of them: it
+configures and builds every configure preset and the validation tree, runs
+no tests, and reports each one that fails (`psp-replay` is a known failure,
+and `psp-hardened` compiles but stops at the shipping size check). The host
+suite builds only `release` and the PSP gate only `psp`, so run it after a
+change to CMake files, to a build switch, or to code under one. PSP presets
+need `PSPDEV`; `--host-only` leaves them out, and `--preset NAME` checks
+one.
 
 Configuring into a directory inside the source tree that `CMakePresets.json`
 does not name fails on a fresh configure. `CMakeLists.txt` allowlists the few
@@ -177,6 +186,56 @@ leave the vendored QuickJS sources' contents and mtimes unchanged
 (`--reconfigure` asserts this); otherwise every consumer of `quickjs.h`
 rebuilds. A compiler cache speeds repeated identical compiles and branch
 switches, not a genuinely new edit.
+
+## Local experiments
+
+Run `python3 scripts/storage.py` for a read-only checkout report. Use
+`python3 scripts/storage.py report --work-dir PATH` to include a separate
+work folder. The report counts allocated blocks once per hard-linked file,
+does not follow symlinks inside either tree, and can include private names.
+Keep it local. The resting target is below 10 GiB; 15 GiB is a warning and
+20 GiB calls for review, not automatic deletion.
+
+Give each agent a fresh output directory, even for the same experiment label:
+
+```sh
+python3 scripts/storage.py run scroll -- python3 benchmarks/run-perf-journeys.py --journey article-page-down-fast
+python3 scripts/storage.py run probe -- sh -c 'cmake --preset release -B "$TILEFINCH_EXPERIMENT_DIR/build" -DTILEFINCH_ALLOW_BUILD_DIR=ON'
+```
+
+The wrapper prints a unique ID, exports `TILEFINCH_EXPERIMENT_DIR`, runs the
+command from the caller's directory and returns its exit status. Only tools
+that use the variable write there. Pass it explicitly for other tools. Run
+the whole experiment in the foreground; do not start detached jobs or lend
+these paths to other builds. Standalone emulator scripts can replace a build's
+latest results, so use a separate build per concurrent runner.
+
+After integration, record the outcome and keep any required fixtures, ledgers
+and durable evidence separately. For ordinary local files on macOS or Linux:
+
+```sh
+python3 scripts/storage.py archive RUN_ID
+python3 scripts/storage.py clean RUN_ID
+python3 scripts/storage.py clean RUN_ID --apply
+```
+
+1. Archive only a finished experiment, including a failed run if useful.
+   The archive is local, not a remote backup. It needs temporary free space.
+   Under `.private-investigations/experiments/RUN_ID/`, `output.tar.gz` holds
+   the full output and `archive.sha256` records its digest. To recover it,
+   extract the archive into a fresh empty directory.
+2. Review the dry run. Verify with the owner that nothing depends on this
+   output, including silent jobs that may reopen it later. Never select a
+   shared cache, sole copy of critical data or a tree requiring special
+   filesystem metadata. The tool refuses unfinished, tracked, linked or
+   changed output and nested Git checkouts.
+3. Only then use `--apply`. It requires an open-file check with `lsof`,
+   rechecks the archive against the files, and retires only verified entries
+   in that ID's `output`. It leaves the archive, receipt and completion record.
+   Interrupted runs without a completion record require manual review. If
+   cleanup itself is interrupted, inspect `retiring/output` alongside the
+   verified archive; the tool does not discard interrupted staging trees.
+   There is no age-based removal of archives, worktrees or releases.
 
 ## Test suite
 
@@ -357,6 +416,23 @@ block/grid layouts, and the image decoder retain their ordinary compiler
 settings. Set `-DPSP_BROWSER_COMPACT_LINK=OFF` for an ordinary PSP control;
 host compiler settings do not depend on this option. Check the relocatable
 browser and staged installer as well as the standalone EBOOT.
+
+The owned curl and nghttp2 archives take part in that link-time
+optimization by default (`TILEFINCH_PSP_TRANSPORT_LTO=ON`): they compile to
+fat LTO objects, which the final link optimizes together with the browser;
+Mbed TLS and zlib keep ordinary objects. Shipping, release and baseline
+builds use this setting, because the image fits the `.text` limit only
+with it. It costs build time in the final link, which every relink of
+`psp-browser-script` pays; the two libraries' own configure and build
+times do not change measurably.
+
+`-DTILEFINCH_PSP_TRANSPORT_LTO=OFF` builds both libraries as ordinary
+objects for a faster local edit-and-relink loop. Such a tree has a larger
+`.text` and does not fit the limit: configure warns, and the
+size check fails and names the option. To link one anyway, also set the
+experiment override `PSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE`; never ship or
+baseline that tree. Switching the option in either direction on an existing
+tree reconfigures and rebuilds both libraries without deleting any cache.
 
 ### Build the PSP frontend against a local SDK
 
@@ -803,21 +879,86 @@ add the source tree to a consumer's include path. See [PSP frontend ownership](A
 for the device-specific contract.
 
 `tilefinch_core` contains engine and subsystem implementations only. The
-entry points `main.c`, `interactive_main.c`, and `failure_recovery_main.c` are
-separate frontend or diagnostic targets.
+entry points `main.c`, `interactive_main.c` (with its units under
+`src/interactive/`), and `failure_recovery_main.c` are separate frontend or
+diagnostic targets.
 `TILEFINCH_CORE_SOURCES` in `cmake/TilefinchCore.cmake` is the canonical core
 inventory. The root
 `CMakeLists.txt` sets project-wide policy and includes focused modules for
 dependencies, core sources, product targets, and tests. Only the cross-build
 compiles PSP SDK-only entry points.
 
-Large, tightly coupled owners may be split into private `.inc` seams under
-`src/<owner>/`. Each is included exactly once by its same-named `.c` owner, in
-dependency order. They are not translation units and must not be added to
-`TILEFINCH_CORE_SOURCES`. This keeps private state and PSP code generation
-unchanged while making responsibilities reviewable in isolation. The owner
-file's include list is the map: start there and open only the relevant unit.
-Aggregate test executables use the same pattern under `tests/suites/`.
+A large owner is several translation units: its `.c` file plus `<owner>_*.c`
+units beside it or under `src/<owner>/`, all in the owner's CMake source list.
+The browser engine, the fetch layer, the JavaScript runtime, the DOM bridge,
+navigation, the renderer, the stylesheet, the PSP chrome, the interactive
+lab and the YouTube provider are built this way. What the units share is
+declared in one header private to the owner
+(`src/browser_engine/browser_engine_internal.h`,
+`src/fetch/fetch_internal.h`, `src/js_runtime/js_runtime_private.h`,
+`src/js_dom/js_dom_private.h`, `src/navigation/navigation_internal.h`,
+`src/render/render_internal.h`, `src/style_sheet/style_sheet_private.h`,
+`src/psp_ui_internal.h`, `src/interactive/interactive_internal.h`,
+`src/youtube_lite_private.h`); nothing
+outside the owner includes it, and the comment at its top is the owner's map.
+Three rules keep such a split safe:
+
+- A function or object that crosses units carries the owner's prefix.
+  libtilefinch links into other programs, so a generic name can collide.
+- A helper called in a tight loop stays in its caller's unit or is
+  `static inline` in the private header. Host builds do not inline across
+  units; the PSP build links these libraries as one whole program.
+- A new unit goes in the same CMake target as its owner and takes every
+  per-file build property the owner has, including its entries in
+  `cmake/PspHotOrder.ld`. Tests that read a source file as text follow the
+  code to the unit that holds it.
+
+An owner may also keep private `.inc` seams under `src/<owner>/`. Each is
+included exactly once, by one unit, in dependency order; it is not a
+translation unit and must not be added to a source list.
+`src/style_properties.c` is a single unit made of such seams, and its include
+list is its map. Aggregate
+test executables use the same pattern under `tests/suites/`.
+
+## Validation probes
+
+A validation build reports what the engine did. The report's formatting and
+its before-and-after arithmetic stay out of the function being reported on:
+the function carries one probe line,
+`TF_PROBE(layout_slice_finished(context, elapsed_us));`, and the body,
+`tf_probe_layout_slice_finished`, is in a file only validation builds compile.
+Every other build drops the line before compilation, arguments included, so
+a probe costs a shipping build nothing. `src/tf_probe.h` defines the macros
+and states the rules:
+
+- A probe observes: it writes only validation state and the log. A switch
+  that changes what the engine does is a knob, not a probe.
+- Arguments are values already in scope, with no side effects. A value
+  needed from before a step is a `TF_PROBE_SNAPSHOT`, one read of a clock
+  or a counter that exists only in validation builds; several values go in
+  a `TF_PROBE_LOCAL`, which a probe fills. The arithmetic is in the body.
+- A count needs no body: `TF_PROBE_ADD` and `TF_PROBE_SET` write a counter
+  or mark that only validation builds declare.
+- Bodies live in a probes unit, a `.c` file named for its owner with
+  `_probes` appended, listed in CMake for validation builds only and
+  declared in a header of the same name. When they need a type or a static
+  private to one unit, they live in a probes seam, an `.inc` file named the
+  same way for that unit, which it includes once through `TF_PROBE_SEAM`.
+
+`cmake/CheckValidationConditionals.cmake` counts the
+`TILEFINCH_PSP_VALIDATION_LOG` conditionals in engine sources and the files
+that hold one. Both counts only go down: lower the limits in the commit
+that moves a report behind a probe, and write a new report as a probe.
+`tilefinch-validation-conditional-tests` runs the check.
+
+Some tests read a function's source text or compile it on its own
+(`tests/test_psp_sdk_contracts.py` does both). A validation block inside
+such a function stays as it is: the probe macros are not part of that
+test's fixture. Run the test before moving a block in a file it names.
+
+A change that only moves reports behind probes leaves the shipping EBOOT
+byte for byte the same; compare the unstripped ELF of the `psp` preset
+before and after. Shifting line numbers alone does not change it.
 
 ## Test fault injection and diagnostic switches
 

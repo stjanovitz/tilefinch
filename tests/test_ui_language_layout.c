@@ -19,6 +19,10 @@ static void observe_text(const char *, int, int, int, int,
                          int, int, int, int, bool, bool);
 #define TILEFINCH_UI_TEXT_OBSERVER observe_text
 #include "../src/psp_ui.c"
+#include "../src/psp_ui_draw.c"
+#include "../src/psp_ui_media.c"
+#include "../src/psp_ui_surfaces.c"
+#include "../src/psp_ui_panels.c"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return false; } } while (0)
 enum { WIDTH = 480, HEIGHT = 272, STRIDE = 496, RUN_LIMIT = 96 };
@@ -1023,8 +1027,8 @@ static bool test_settings_descriptions_language(PspUiState *ui, TilefinchGlyphPr
 {
     ui->screen = PSP_UI_SCREEN_OPTION_ITEMS;
     for (unsigned option = 0; option < UI_OPTIONS_ITEM_COUNT; option++) {
-        UiOptionId id = ui_option_id(option);
-        if (ui_option_group_index(id) >= UI_SETTINGS_GROUP_COUNT) continue;
+        UiOptionId id = psp_ui_option_id(option);
+        if (psp_ui_option_group_index(id) >= UI_SETTINGS_GROUP_COUNT) continue;
         ui->options_selection = option;
         CHECK(paint(ui, provider));
         const char *description = ui_option_description(id);
@@ -1075,6 +1079,26 @@ static bool test_settings_descriptions_language(PspUiState *ui, TilefinchGlyphPr
                       && shown_whole(tilefinch_ui_text(
                           enabled ? "Follow system" : "Interface language")));
             }
+        } else if (id == UI_OPTION_CUSTOM_CA_BUNDLE) {
+            CHECK(translated("Custom root CAs")
+                  && shown_whole(tilefinch_ui_text("Custom root CAs")));
+            /* Off, On (in use), Error (on but missing or invalid, so the
+               bundled roots are in use), Restart (saved, not yet applied). */
+            static const char *const values[] = {"Off", "On", "Error", "Restart"};
+            for (unsigned state = 0; state < 4u; state++) {
+                ui->custom_ca_bundle = state > 0u ? 1u : 0u;
+                ui->custom_ca_bundle_active = state == 1u ? 1u : 0u;
+                ui->custom_ca_bundle_restart = state == 3u ? 1u : 0u;
+                /* The lock colour is part of the cached top bar: the first
+                   paint after it changes redraws that bar under the panel. */
+                (void) paint(ui, provider);
+                CHECK(paint(ui, provider)
+                      && shown_whole(tilefinch_ui_text(values[state])));
+            }
+            ui->custom_ca_bundle = 0u;
+            ui->custom_ca_bundle_active = 0u;
+            ui->custom_ca_bundle_restart = 0u;
+            (void) paint(ui, provider);
         } else if (id == UI_OPTION_LINK_HINT) {
             CHECK(translated("Link hint") && shown_whole(tilefinch_ui_text("Link hint")));
             for (unsigned enabled = 0; enabled < 2u; enabled++) {
@@ -1236,7 +1260,7 @@ static bool test_more_chrome_language(PspUiState *ui, TilefinchGlyphProvider *pr
     unsigned blocker_mode = ui->content_blocker_mode;
     ui->content_blocker_mode = CONTENT_BLOCKER_BASIC;
     for (unsigned option = 0; option < UI_OPTIONS_ITEM_COUNT; option++) {
-        UiOptionId id = ui_option_id(option);
+        UiOptionId id = psp_ui_option_id(option);
         if (id != UI_OPTION_NETWORK_PROFILE && id != UI_OPTION_CONTENT_BLOCKER) continue;
         ui->options_selection = option;
         CHECK(paint(ui, provider));
@@ -2013,7 +2037,7 @@ static bool test_site_information(PspUiState *ui, TilefinchGlyphProvider *provid
     unsigned session_both = 0;
     snprintf(ui->url, sizeof(ui->url), "https://www.example.org/news/today");
     char domain[64], detail[128];
-    ui_url_presentation(ui, domain, sizeof(domain), detail, sizeof(detail));
+    psp_ui_url_presentation(ui, domain, sizeof(domain), detail, sizeof(detail));
     CHECK(domain[0] != 0);
     ui->screen = PSP_UI_SCREEN_PAGE_INFORMATION;
     ui->site_cookie_count = 120;
@@ -2566,7 +2590,7 @@ static bool test_page_legend_row(void)
             CHECK(check_legend_runs(what, scale));
             CHECK(!has_run("TRI") && has_run("△") == (variant < 3));
             if (variant == 0) {
-                int top = HEIGHT - browser_bottom_height(&ui) + 1;
+                int top = HEIGHT - psp_ui_browser_bottom_height(&ui) + 1;
                 for (size_t r = 0; r + 1u < run_count; r++) {
                     if (!legend_button(runs[r].text)) continue;
                     int ink_height;
@@ -2718,7 +2742,7 @@ static bool test_page_text_display_order(void)
     run_count = 0; run_overflow = false;
     psp_ui_composite(&ui, storage + 16, WIDTH, HEIGHT, STRIDE);
     size_t shown = 0;
-    UiRect tile = ui_home_row_rect(&ui, 0), row = ui_home_row_rect(&ui, 1);
+    UiRect tile = psp_ui_home_row_rect(&ui, 0), row = psp_ui_home_row_rect(&ui, 1);
     for (size_t i = 0; i < run_count; i++) {
         CHECK(strcmp(runs[i].text, logical) != 0);
         if (strcmp(runs[i].text, visual) != 0) continue;
@@ -2738,9 +2762,9 @@ static bool test_page_text_display_order(void)
     draw_top_bar(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
     CHECK(page_text_run(visual) && !page_text_run(logical));
     /* The address field's text rail ends 5 px inside it. */
-    int field_right = device_status.valid
-        ? WIDTH - 33 - chrome_text_width_bytes(device_status.clock,
-              strlen(device_status.clock), 1, false) - PSP_THEME_SPACE_S
+    int field_right = psp_ui_device_status.valid
+        ? WIDTH - 33 - psp_ui_chrome_text_width_bytes(psp_ui_device_status.clock,
+              strlen(psp_ui_device_status.clock), 1, false) - PSP_THEME_SPACE_S
         : WIDTH - 8;
     CHECK(run_with_text(visual)->end == field_right - 5);
 
@@ -2748,7 +2772,7 @@ static bool test_page_text_display_order(void)
     for (int word = 0; word < 8; word++) strcat(longer, "\xd7\x90\xd7\x91\xd7\x92 ");
     strcat(longer, "\xd7\x93\xd7\x94");
     run_count = 0; run_overflow = false;
-    draw_page_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10, longer, 64, 70,
+    psp_ui_draw_page_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10, longer, 64, 70,
                    0xffff, 1, NULL, false);
     CHECK(run_count == 1 && !runs[0].truncated);
     CHECK(!strncmp(runs[0].text, "...", 3));
@@ -2997,12 +3021,12 @@ static bool test_long_host_keeps_its_end(void)
             .suggestion_count = 1, .suggestion_selection = 0};
         psp_ui_set_text_entry(&ui, &entry);
         run_count = 0; run_overflow = false;
-        draw_text_entry(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
+        psp_ui_draw_text_entry(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
         CHECK(host_end_shown(titled ? "titled suggestion"
                                     : "untitled suggestion"));
         suggestion.url = short_host_url;
         run_count = 0; run_overflow = false;
-        draw_text_entry(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
+        psp_ui_draw_text_entry(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
         bool path_cut = false;
         for (size_t at = 0; at < run_count; at++)
             path_cut |= !strncmp(runs[at].text, "https://evil.example/aaa",
@@ -3022,8 +3046,8 @@ static bool test_long_host_keeps_its_end(void)
         ui.overlay_animation_frames = 0;
         psp_ui_set_collections(&ui, &view);
         run_count = 0; run_overflow = false;
-        draw_collections(&ui, storage, WIDTH, HEIGHT, STRIDE,
-                         ui_surface_accent(BROWSER_CHROME_THEME_FINCH));
+        psp_ui_draw_collections(&ui, storage, WIDTH, HEIGHT, STRIDE,
+                         psp_ui_surface_accent(BROWSER_CHROME_THEME_FINCH));
         CHECK(host_end_shown(titled ? "titled history row"
                                     : "untitled history row"));
         path_cut = false;
@@ -3039,7 +3063,7 @@ static bool test_long_host_keeps_its_end(void)
 static bool test_charging_mark_centered(void)
 {
     static uint16_t unplugged[STRIDE * UI_TOP_HEIGHT];
-    UiDeviceStatus saved_status = device_status;
+    UiDeviceStatus saved_status = psp_ui_device_status;
     for (unsigned mode = 0; mode < 3u; mode++) {
         PspUiState ui;
         psp_ui_init(&ui);
@@ -3059,8 +3083,8 @@ static bool test_charging_mark_centered(void)
             if (charging == 0u) {
                 /* Measure the visible digits, not their font box. */
                 int right = WIDTH - (native ? 34 + PSP_THEME_SPACE_S : 33);
-                int left = right - chrome_text_width_bytes(device_status.clock,
-                    strlen(device_status.clock), 1, false);
+                int left = right - psp_ui_chrome_text_width_bytes(psp_ui_device_status.clock,
+                    strlen(psp_ui_device_status.clock), 1, false);
                 int first_row = bar_height, last_row = -1;
                 for (int y = 0; y < bar_height - 1; y++)
                     for (int x = left; x < right; x++)
@@ -3083,7 +3107,7 @@ static bool test_charging_mark_centered(void)
                 }
         }
     }
-    device_status = saved_status;
+    psp_ui_device_status = saved_status;
     return true;
 }
 
@@ -3094,10 +3118,10 @@ static bool test_triangle_button_symbol(void)
         run_count = 0;
         run_overflow = false;
         int side = scale == 1 ? 9 : 13;
-        int end = draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
+        int end = psp_ui_draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
                             "△", 1, 0xffff, scale);
         CHECK(end == 10 + side + 2);
-        CHECK(chrome_text_width_bytes("△", strlen("△"), scale, false) == end - 10);
+        CHECK(psp_ui_chrome_text_width_bytes("△", strlen("△"), scale, false) == end - 10);
         CHECK(run_count == 1 && !runs[0].missing_glyph && !runs[0].truncated);
         /* A softened centered tip, a hollow interior, and a full-width base. */
         uint16_t tip = storage[11 * STRIDE + 10 + side / 2];
@@ -3123,10 +3147,10 @@ static bool test_square_button_symbol(void)
         run_overflow = false;
         int side = scale == 1 ? 8 : 12;
         int advance = side + 2;
-        int end = draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
+        int end = psp_ui_draw_text(storage, WIDTH, HEIGHT, STRIDE, 10, 10,
                             "□", 1, 0xffff, scale);
         CHECK(end == 10 + advance);
-        CHECK(chrome_text_width_bytes("□", strlen("□"), scale, false) == advance);
+        CHECK(psp_ui_chrome_text_width_bytes("□", strlen("□"), scale, false) == advance);
         CHECK(run_count == 1 && !runs[0].missing_glyph && !runs[0].truncated);
         for (int y = 0; y < 30; y++) {
             for (int x = 0; x < 30; x++) {
@@ -3843,7 +3867,7 @@ static const FontGlyph *settled_chrome_glyph(TilefinchGlyphProvider *provider,
     const FontGlyph *glyph = NULL;
     for (unsigned pass = 0; pass < 64; pass++) {
         bool missing = false;
-        glyph = chrome_font_glyph(key, 1, false, &missing);
+        glyph = psp_ui_chrome_font_glyph(key, 1, false, &missing);
         if (glyph != NULL || provider == NULL) return glyph;
         bool changed = false;
         size_t read = 0;
@@ -3888,7 +3912,7 @@ static bool test_chrome_cache_follows_packs(void)
     CHECK(chrome_font_epoch != epoch);
     unsigned cluster = 0;
     size_t characters = 0;
-    CHECK(ui_text_next_glyph("कि", strlen("कि"), &cluster, &characters)
+    CHECK(psp_ui_text_next_glyph("कि", strlen("कि"), &cluster, &characters)
               == strlen("कि") && cluster > 0x10ffffu);
     CHECK(settled_chrome_glyph(first, cluster) != NULL);
     CHECK(font_optional_glyph_provider_uninstall(first));
@@ -4021,7 +4045,7 @@ static bool draw_settled_run(TilefinchGlyphProvider *provider, int y, const char
     for (unsigned pass = 0; pass < 64; pass++) {
         memset(storage, 0, sizeof(storage));
         run_count = 0; run_overflow = false;
-        draw_text(storage, WIDTH, HEIGHT, STRIDE, 24, y, text, 64, 0xffff, scale);
+        psp_ui_draw_text(storage, WIDTH, HEIGHT, STRIDE, 24, y, text, 64, 0xffff, scale);
         bool changed = false;
         size_t read = 0;
         CHECK(tilefinch_glyph_provider_pump(provider, 65536, &changed, &read));
@@ -4118,10 +4142,10 @@ static bool test_all_languages(void)
         && font_optional_glyph_provider_install(provider));
     unsigned cluster_key = 0;
     size_t cluster_characters = 0;
-    CHECK(ui_text_next_glyph("कि", strlen("कि"), &cluster_key, &cluster_characters)
+    CHECK(psp_ui_text_next_glyph("कि", strlen("कि"), &cluster_key, &cluster_characters)
               == strlen("कि")
           && cluster_characters == 2 && cluster_key > 0x10ffffu);
-    CHECK(ui_text_next_glyph("কি", strlen("কি"), &cluster_key, &cluster_characters)
+    CHECK(psp_ui_text_next_glyph("কি", strlen("কি"), &cluster_key, &cluster_characters)
               == strlen("কি")
           && cluster_characters == 2 && cluster_key > 0x10ffffu);
     FontSet fonts;
@@ -4609,6 +4633,7 @@ static bool test_menu_metadata_equivalence(void)
         [UI_OPTION_CONTENT_BLOCKER] = 3, [UI_OPTION_COSMETIC_HIDING] = 3,
         [UI_OPTION_LOAD_ALLOWLIST] = 3, [UI_OPTION_SITE_DATA_ALLOWED] = 3,
         [UI_OPTION_TLS_SESSION_PERSISTENCE] = 3,
+        [UI_OPTION_CUSTOM_CA_BUNDLE] = 3,
         [UI_OPTION_NETWORK_PROFILE] = 4, [UI_OPTION_WIFI_DIAGNOSTICS] = 4,
         [UI_OPTION_SITE_DATA] = 4, [UI_OPTION_SAVE_DIAGNOSTIC_REPORTS] = 4,
 #ifdef TILEFINCH_PSP_POWER_TEST_MENU
@@ -4624,10 +4649,10 @@ static bool test_menu_metadata_equivalence(void)
         [UI_OPTION_DIAGNOSTIC_QR] = UI_SETTINGS_GROUP_COUNT
     };
     for (size_t option = 0; option < sizeof(groups); option++)
-        CHECK(ui_option_group_index((UiOptionId)option) == groups[option]);
-    CHECK(ui_option_group_index((UiOptionId)-1) == 0);
+        CHECK(psp_ui_option_group_index((UiOptionId)option) == groups[option]);
+    CHECK(psp_ui_option_group_index((UiOptionId)-1) == 0);
     for (size_t position = 0; position < UI_OPTIONS_ITEM_COUNT; position++) {
-        size_t selection = ui_option_at_display(position);
+        size_t selection = psp_ui_option_at_display(position);
         CHECK(selection < UI_OPTIONS_ITEM_COUNT
               && ui_option_display_position(selection) == position);
     }
@@ -4724,7 +4749,7 @@ static bool test_opaque_panel_row_copy(void)
                     : blend565(color, expected[at], opacity * 2);
             }
         }
-        fill_rect(actual + offset, width, height, stride, rect, color, opacity);
+        psp_ui_fill_rect(actual + offset, width, height, stride, rect, color, opacity);
         CHECK(memcmp(actual, expected, sizeof(actual)) == 0);
     }
     return true;

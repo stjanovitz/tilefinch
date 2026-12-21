@@ -192,12 +192,165 @@ style_element_attribute(lxb_dom_node_t *node, const char *name,
     return document_attribute(node, name, length);
 }
 
+static inline bool style_is_ascii_space(unsigned char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static inline bool style_tag_is_id(lxb_dom_node_t *node, lxb_tag_id_t tag_id,
+                                   const char *name)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    if (node->ns == LXB_NS_HTML) return node->local_name == tag_id;
+    return style_tag_is(node, name);
+}
+
+static inline bool style_element_has_builtin_attr(lxb_dom_node_t *node,
+                                                  lxb_dom_attr_id_t attr_id,
+                                                  const char *name,
+                                                  size_t length)
+{
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (element->first_attr == NULL) return false;
+    if (node->ns == LXB_NS_HTML && node->owner_document != NULL
+        && node->owner_document->type == LXB_DOM_DOCUMENT_DTYPE_HTML) {
+        return lxb_dom_element_attr_by_id(element, attr_id) != NULL;
+    }
+    return lxb_dom_element_has_attribute(element, (const lxb_char_t *) name,
+                                         length);
+}
+
+static bool style_element_has_custom_attr(lxb_dom_node_t *node,
+                                          const char *name, size_t length)
+{
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (element->first_attr == NULL) return false;
+    const lxb_dom_document_t *document = node->owner_document;
+    if (node->ns == LXB_NS_HTML && document != NULL
+        && document->type == LXB_DOM_DOCUMENT_DTYPE_HTML) {
+        for (lxb_dom_attr_t *attr = element->first_attr; attr != NULL;
+             attr = attr->next) {
+            lxb_dom_attr_id_t id = attr->node.local_name;
+            if (id < LXB_DOM_ATTR__LAST_ENTRY) continue;
+            const lxb_dom_attr_data_t *data =
+                lxb_dom_attr_data_by_id(document->attrs, id);
+            if (data != NULL && data->entry.length == length
+                && memcmp(lexbor_hash_entry_str(&data->entry), name, length)
+                    == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return lxb_dom_element_has_attribute(element, (const lxb_char_t *) name,
+                                         length);
+}
+
+static lxb_dom_attr_id_t style_focus_marker_id_for_doc(
+    const Stylesheet *sheet, lxb_dom_document_t *document)
+{
+    if (document == NULL || document->type != LXB_DOM_DOCUMENT_DTYPE_HTML
+        || document->attrs == NULL || document->attrs->entries == NULL) {
+        return 0;
+    }
+    size_t alloc = lexbor_dobject_allocated(document->attrs->entries);
+    if (sheet != NULL && sheet->focus_marker_attrs == document->attrs
+        && (sheet->focus_marker_attr_id != 0
+            || sheet->focus_marker_attrs_alloc == alloc)) {
+        return (lxb_dom_attr_id_t) sheet->focus_marker_attr_id;
+    }
+    const lxb_dom_attr_data_t *data = lxb_dom_attr_data_by_local_name(
+        document->attrs, (const lxb_char_t *) STYLE_FOCUS_MARKER,
+        sizeof(STYLE_FOCUS_MARKER) - 1);
+    lxb_dom_attr_id_t id = data != NULL ? data->attr_id : 0;
+    if (sheet != NULL) {
+        Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+        mutable_sheet->focus_marker_attrs = document->attrs;
+        mutable_sheet->focus_marker_attrs_alloc = alloc;
+        mutable_sheet->focus_marker_attr_id = (uintptr_t) id;
+    }
+    return id;
+}
+
+enum {
+    STYLE_STATE_ATTR_OPEN,
+    STYLE_STATE_ATTR_MODAL,
+    STYLE_STATE_ATTR_POPOVER_OPEN
+};
+
+/* Whether an element carries one of the :open/:modal/:popover-open state
+   attributes. An HTML element compares attribute ids, looked up once per
+   document attribute table (an absent name is looked up again only after
+   the table grows); anything else compares names. */
+static bool style_element_has_state_attr(const Stylesheet *sheet,
+                                         lxb_dom_node_t *node, unsigned which)
+{
+    static const char *const names[] = {
+        "open", "data-tilefinch-modal", "data-tilefinch-popover-open"
+    };
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (element->first_attr == NULL) return false;
+    lxb_dom_document_t *document = node->owner_document;
+    if (sheet == NULL || node->ns != LXB_NS_HTML || document == NULL
+        || document->type != LXB_DOM_DOCUMENT_DTYPE_HTML
+        || document->attrs == NULL || document->attrs->entries == NULL)
+        return style_element_has_custom_attr(node, names[which],
+                                             strlen(names[which]));
+    Stylesheet *cache = (Stylesheet *) sheet;
+    size_t alloc = lexbor_dobject_allocated(document->attrs->entries);
+    if (cache->state_attrs != document->attrs
+        || (cache->state_attr_ids[which] == 0
+            && cache->state_attrs_alloc != alloc)) {
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            const lxb_dom_attr_data_t *data = lxb_dom_attr_data_by_local_name(
+                document->attrs, (const lxb_char_t *) names[i],
+                strlen(names[i]));
+            cache->state_attr_ids[i] =
+                data != NULL ? (uintptr_t) data->attr_id : 0;
+        }
+        cache->state_attrs = document->attrs;
+        cache->state_attrs_alloc = alloc;
+    }
+    lxb_dom_attr_id_t id = (lxb_dom_attr_id_t) cache->state_attr_ids[which];
+    if (id == 0) return false;
+    for (lxb_dom_attr_t *attr = element->first_attr; attr != NULL;
+         attr = attr->next) {
+        if (attr->node.local_name == id) return true;
+    }
+    return false;
+}
+
+static bool style_node_has_focus_marker_cached(const Stylesheet *sheet,
+                                               lxb_dom_node_t *node)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    if (__builtin_expect(style_focus_override.node != NULL, 0)) {
+        int decided = style_focus_override_attribute(
+            node, STYLE_FOCUS_MARKER, sizeof(STYLE_FOCUS_MARKER) - 1);
+        if (decided >= 0) return decided != 0;
+    }
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (element->first_attr == NULL) return false;
+    lxb_dom_document_t *document = node->owner_document;
+    if (node->ns == LXB_NS_HTML && document != NULL
+        && document->type == LXB_DOM_DOCUMENT_DTYPE_HTML
+        && document->attrs != NULL && document->attrs->entries != NULL) {
+        lxb_dom_attr_id_t focus_id =
+            style_focus_marker_id_for_doc(sheet, document);
+        if (focus_id == 0) return false;
+        for (lxb_dom_attr_t *attr = element->first_attr; attr != NULL;
+             attr = attr->next) {
+            if (attr->node.local_name == focus_id) return true;
+        }
+        return false;
+    }
+    return style_element_has_custom_attr(
+        node, STYLE_FOCUS_MARKER, sizeof(STYLE_FOCUS_MARKER) - 1);
+}
+
 bool style_node_has_focus_marker(lxb_dom_node_t *node)
 {
-    return node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
-        && style_element_has_attribute(
-               node, (const lxb_char_t *) STYLE_FOCUS_MARKER,
-               sizeof(STYLE_FOCUS_MARKER) - 1);
+    return style_node_has_focus_marker_cached(NULL, node);
 }
 
 #define style_node_descends_from document_node_within
@@ -205,27 +358,28 @@ bool style_node_has_focus_marker(lxb_dom_node_t *node)
 static bool style_node_effectively_disabled(lxb_dom_node_t *node)
 {
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
-    if (lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "disabled", 8)) return true;
-    if (style_tag_is(node, "option")) {
+    if (style_element_has_builtin_attr(node, LXB_DOM_ATTR_DISABLED,
+                                       "disabled", 8)) return true;
+    if (style_tag_is_id(node, LXB_TAG_OPTION, "option")) {
         for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
-            if ((style_tag_is(at, "optgroup") || style_tag_is(at, "select"))
-                && lxb_dom_element_has_attribute(
-                    lxb_dom_interface_element(at),
-                    (const lxb_char_t *) "disabled", 8)) return true;
-            if (style_tag_is(at, "select")) break;
+            if ((style_tag_is_id(at, LXB_TAG_OPTGROUP, "optgroup")
+                 || style_tag_is_id(at, LXB_TAG_SELECT, "select"))
+                && style_element_has_builtin_attr(at, LXB_DOM_ATTR_DISABLED,
+                                                  "disabled", 8)) return true;
+            if (style_tag_is_id(at, LXB_TAG_SELECT, "select")) break;
         }
     }
     for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
-        if (!style_tag_is(at, "fieldset")
-            || !lxb_dom_element_has_attribute(
-                lxb_dom_interface_element(at),
-                (const lxb_char_t *) "disabled", 8)) continue;
+        if (!style_tag_is_id(at, LXB_TAG_FIELDSET, "fieldset")
+            || !style_element_has_builtin_attr(at, LXB_DOM_ATTR_DISABLED,
+                                               "disabled", 8)) continue;
         lxb_dom_node_t *legend = NULL;
         for (lxb_dom_node_t *child = at->first_child; child != NULL;
              child = child->next) {
-            if (style_tag_is(child, "legend")) { legend = child; break; }
+            if (style_tag_is_id(child, LXB_TAG_LEGEND, "legend")) {
+                legend = child;
+                break;
+            }
         }
         if (legend != NULL && style_node_descends_from(node, legend)) continue;
         return true;
@@ -301,14 +455,33 @@ static size_t style_class_token_end(const char *classes, size_t length, size_t a
 }
 
 bool class_contains_length(const char *classes, size_t length,
-                                  const char *wanted,
-                                  size_t wanted_length)
+                           const char *wanted, size_t wanted_length)
 {
-    for (size_t at = 0; at < length;) {
-        while (at < length && isspace((unsigned char) classes[at])) at++;
-        size_t end = style_class_token_end(classes, length, at);
-        if (end - at == wanted_length && memcmp(classes + at, wanted, wanted_length) == 0) return true;
-        at = end;
+    if (wanted_length == 0 || length < wanted_length) return false;
+    unsigned char first = (unsigned char) wanted[0];
+    unsigned char last = (unsigned char) wanted[wanted_length - 1u];
+    const char *cursor = classes;
+    const char *limit = classes + (length - wanted_length);
+    while (cursor <= limit) {
+        const char *hit = memchr(cursor, first, (size_t) (limit - cursor) + 1u);
+        if (hit == NULL) return false;
+        if ((hit == classes
+             || style_is_ascii_space((unsigned char) hit[-1]))
+            && (hit + wanted_length == classes + length
+                || style_is_ascii_space((unsigned char) hit[wanted_length]))
+            && (unsigned char) hit[wanted_length - 1u] == last
+            && (wanted_length <= 2u
+                || memcmp(hit + 1, wanted + 1, wanted_length - 2u) == 0)) {
+            bool clean = true;
+            for (size_t i = 0; i < wanted_length; i++) {
+                if (style_is_ascii_space((unsigned char) wanted[i])) {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) return true;
+        }
+        cursor = hit + 1;
     }
     return false;
 }
@@ -341,7 +514,7 @@ static void style_class_tokens_build(StyleClassTokens *tokens,
     tokens->usable = length <= UINT16_MAX;
     memset(tokens->slots, 0, sizeof(tokens->slots));
     for (size_t at = 0; tokens->usable && at < length;) {
-        while (at < length && isspace((unsigned char) classes[at])) at++;
+        while (at < length && style_is_ascii_space(classes[at])) at++;
         size_t end = style_class_token_end(classes, length, at);
         if (end > at) {
             if (tokens->count == STYLE_CLASS_TOKEN_LIMIT
@@ -387,9 +560,10 @@ void style_class_tokens_scope_end(const Stylesheet *sheet)
         scratch->class_tokens_depth--;
 }
 
-bool style_subject_has_class(const Stylesheet *sheet,
-                             const StyleMatchSubject *subject,
-                             const char *key, size_t key_length)
+bool style_subject_has_class_mode(const Stylesheet *sheet,
+                                  const StyleMatchSubject *subject,
+                                  const char *key, size_t key_length,
+                                  bool probe_only)
 {
     if (subject == NULL || subject->classes == NULL) return false;
     const char *classes = subject->classes;
@@ -401,6 +575,10 @@ bool style_subject_has_class(const Stylesheet *sheet,
         return class_contains_length(classes, length, key, key_length);
     }
     if (sheet->class_tokens == NULL) {
+        if (probe_only) {
+            STYLE_SELECTOR_COUNT(sheet, selector_class_linear_scans, 1);
+            return class_contains_length(classes, length, key, key_length);
+        }
         /* Built lazily like the rule index; the cast covers only that. */
         Stylesheet *mutable_sheet = (Stylesheet *) sheet;
         if (sheet->class_tokens_refused || sheet->budget == NULL)
@@ -432,12 +610,19 @@ bool style_subject_has_class(const Stylesheet *sheet,
         if (length <= STYLE_CLASS_TOKEN_COPY
             && memcmp(tokens->copy, classes, length) == 0) {
             tokens->scope = cache->scope;
+        } else if (probe_only) {
+            STYLE_SELECTOR_COUNT(sheet, selector_class_linear_scans, 1);
+            return class_contains_length(classes, length, key, key_length);
         } else {
             STYLE_SELECTOR_COUNT(sheet, selector_class_token_builds, 1);
             style_class_tokens_build(tokens, classes, length, cache->scope);
         }
     }
     if (tokens == NULL) {
+        if (probe_only) {
+            STYLE_SELECTOR_COUNT(sheet, selector_class_linear_scans, 1);
+            return class_contains_length(classes, length, key, key_length);
+        }
         cache->last = cache->next;
         tokens = &cache->sets[cache->next];
         cache->next = (uint8_t) ((cache->next + 1u) % STYLE_CLASS_TOKEN_SETS);
@@ -460,6 +645,13 @@ bool style_subject_has_class(const Stylesheet *sheet,
             return true;
     }
     return false;
+}
+
+bool style_subject_has_class(const Stylesheet *sheet,
+                             const StyleMatchSubject *subject,
+                             const char *key, size_t key_length)
+{
+    return style_subject_has_class_mode(sheet, subject, key, key_length, false);
 }
 
 static bool decode_css_identifier(const char *text, size_t length,
@@ -970,14 +1162,133 @@ bool style_selector_has_direct_never_match_pseudo(const char *selector,
 static bool compound_matches_depth(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *text, size_t length, unsigned functional_depth,
-    const lxb_dom_node_t *scope, const StyleMatchSubject *subject);
+    const lxb_dom_node_t *scope, const StyleMatchSubject *subject,
+    bool probe_only);
 
-static bool node_or_descendant_has_focus(lxb_dom_node_t *node)
+static bool style_node_carries_focus(const Stylesheet *sheet,
+                                     lxb_dom_node_t *node,
+                                     lxb_dom_attr_id_t focus_id)
+{
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    if (node->ns != LXB_NS_HTML)
+        return style_node_has_focus_marker_cached(sheet, node);
+    for (lxb_dom_attr_t *attr = lxb_dom_interface_element(node)->first_attr;
+         attr != NULL; attr = attr->next) {
+        if (attr->node.local_name == focus_id) return true;
+    }
+    return false;
+}
+
+/* The pre-order successor of `at` within `root`'s subtree, or NULL. */
+static lxb_dom_node_t *style_focus_walk_next(lxb_dom_node_t *root,
+                                             lxb_dom_node_t *at)
+{
+    if (at->first_child != NULL) return at->first_child;
+    while (at != root && at->next == NULL) at = at->parent;
+    return at == root ? NULL : at->next;
+}
+
+/* :focus-within from the window's memo: 1 or 0, or -1 to walk the subtree
+   as before. Inside one relative-selector-cache window (the DOM does not
+   change), candidates walk their subtrees until those walks have visited
+   about as many nodes as the whole tree held last time; then one scan of
+   the tree lists its focus-marked elements and every later candidate is an
+   ancestry test. The scan never costs more than the walks already spent,
+   and a window that resolves one node never reaches it. */
+static int style_focus_within_memo(const Stylesheet *sheet,
+                                   lxb_dom_node_t *node,
+                                   lxb_dom_attr_id_t focus_id)
+{
+    if (sheet == NULL || sheet->relative_selector_cache_depth == 0
+        || sheet->relative_selector_cache_epoch == 0) return -1;
+    Stylesheet *memo = (Stylesheet *) sheet;
+    if (memo->focus_within_epoch != sheet->relative_selector_cache_epoch) {
+        memo->focus_within_epoch = sheet->relative_selector_cache_epoch;
+        memo->focus_within_root = NULL;
+        memo->focus_within_visits = 0;
+    }
+    if (memo->focus_within_root == NULL) {
+        uint32_t threshold = memo->focus_within_tree_nodes > 1024u
+            ? memo->focus_within_tree_nodes : 1024u;
+        if (memo->focus_within_visits < threshold) {
+            uint32_t visits = 0;
+            int found = 0;
+            for (lxb_dom_node_t *at = node; at != NULL;
+                 at = style_focus_walk_next(node, at)) {
+                visits++;
+                if (style_node_carries_focus(sheet, at, focus_id)) {
+                    found = 1;
+                    break;
+                }
+            }
+            memo->focus_within_visits = visits < UINT32_MAX
+                    - memo->focus_within_visits
+                ? memo->focus_within_visits + visits : UINT32_MAX;
+            return found;
+        }
+        lxb_dom_node_t *root = node;
+        while (root->parent != NULL) root = root->parent;
+        uint32_t nodes = 0;
+        memo->focus_within_root = root;
+        memo->focus_within_count = 0;
+        for (lxb_dom_node_t *at = root; at != NULL;
+             at = style_focus_walk_next(root, at)) {
+            if (nodes < UINT32_MAX) nodes++;
+            if (!style_node_carries_focus(sheet, at, focus_id)
+                || memo->focus_within_count == UINT8_MAX) continue;
+            if (memo->focus_within_count == STYLE_FOCUS_WITHIN_MEMO_LIMIT)
+                memo->focus_within_count = UINT8_MAX;
+            else
+                memo->focus_within_nodes[memo->focus_within_count++] = at;
+        }
+        memo->focus_within_tree_nodes = nodes;
+    }
+    if (memo->focus_within_count == UINT8_MAX) return -1;
+    /* Template content and detached subtrees have another root. */
+    const lxb_dom_node_t *root = node;
+    while (root->parent != NULL) root = root->parent;
+    if (root != memo->focus_within_root) return -1;
+    for (size_t i = 0; i < memo->focus_within_count; i++) {
+        for (const lxb_dom_node_t *at = memo->focus_within_nodes[i];
+             at != NULL; at = at->parent) {
+            if (at == node) return 1;
+        }
+    }
+    return 0;
+}
+
+static bool node_or_descendant_has_focus(const Stylesheet *sheet,
+                                         lxb_dom_node_t *node)
 {
     if (node == NULL) return false;
+    lxb_dom_document_t *document = node->owner_document;
+    lxb_dom_attr_id_t focus_id = 0;
+    bool html_fast = style_focus_override.node == NULL
+        && document != NULL
+        && document->type == LXB_DOM_DOCUMENT_DTYPE_HTML
+        && document->attrs != NULL && document->attrs->entries != NULL;
+    if (html_fast) {
+        focus_id = style_focus_marker_id_for_doc(sheet, document);
+        if (focus_id == 0) return false;
+        int memo = style_focus_within_memo(sheet, node, focus_id);
+        if (memo >= 0) return memo != 0;
+    }
     lxb_dom_node_t *current = node;
     while (current != NULL) {
-        if (style_node_has_focus_marker(current)) return true;
+        if (html_fast) {
+            if (current->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && current->ns == LXB_NS_HTML) {
+                lxb_dom_element_t *el = lxb_dom_interface_element(current);
+                for (lxb_dom_attr_t *attr = el->first_attr; attr != NULL;
+                     attr = attr->next) {
+                    if (attr->node.local_name == focus_id) return true;
+                }
+            } else if (style_node_has_focus_marker_cached(sheet, current)) {
+                return true;
+            }
+        } else if (style_node_has_focus_marker_cached(sheet, current)) {
+            return true;
+        }
         if (current->first_child != NULL) {
             current = current->first_child;
             continue;
@@ -1279,6 +1590,7 @@ void style_relative_selector_cache_begin(Stylesheet *sheet)
     if (sheet->relative_selector_cache_epoch == 0) {
         memset(sheet->relative_selector_cache, 0,
                sizeof(sheet->relative_selector_cache));
+        sheet->focus_within_epoch = 0;
         sheet->relative_selector_cache_epoch = 1;
     }
 }
@@ -1337,7 +1649,7 @@ static bool relative_candidate_matches(
     if (candidate->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !compound_matches_depth(
             sheet, candidate, compound, compound_length,
-            functional_depth, scope, NULL)) return false;
+            functional_depth, scope, NULL, true)) return false;
     if (remainder_length == 0) return true;
     return relative_selector_matches_from(
         sheet, candidate, remainder, remainder_length,
@@ -1593,144 +1905,131 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
                                   lxb_dom_node_t *node, StylePseudoKind kind,
                                   const lxb_dom_node_t *scope)
 {
-    bool focus_pseudo = kind == STYLE_PSEUDO_FOCUS;
-    bool focus_within_pseudo = kind == STYLE_PSEUDO_FOCUS_WITHIN;
-    bool fullscreen_pseudo = kind == STYLE_PSEUDO_FULLSCREEN;
-    bool root_pseudo = kind == STYLE_PSEUDO_ROOT;
-    bool scope_pseudo = kind == STYLE_PSEUDO_SCOPE;
-    bool defined_pseudo = kind == STYLE_PSEUDO_DEFINED;
-    bool first_pseudo = kind == STYLE_PSEUDO_FIRST;
-    bool last_pseudo = kind == STYLE_PSEUDO_LAST;
-    bool first_type_pseudo = kind == STYLE_PSEUDO_FIRST_TYPE;
-    bool last_type_pseudo = kind == STYLE_PSEUDO_LAST_TYPE;
-    bool only_child_pseudo = kind == STYLE_PSEUDO_ONLY_CHILD;
-    bool only_type_pseudo = kind == STYLE_PSEUDO_ONLY_TYPE;
-    bool empty_pseudo = kind == STYLE_PSEUDO_EMPTY;
-    bool disabled_pseudo = kind == STYLE_PSEUDO_DISABLED;
-    bool enabled_pseudo = kind == STYLE_PSEUDO_ENABLED;
-    bool checked_pseudo = kind == STYLE_PSEUDO_CHECKED;
-    bool required_pseudo = kind == STYLE_PSEUDO_REQUIRED;
-    bool optional_pseudo = kind == STYLE_PSEUDO_OPTIONAL;
-    bool link_pseudo = kind == STYLE_PSEUDO_LINK;
-    bool open_pseudo = kind == STYLE_PSEUDO_OPEN;
-    bool modal_pseudo = kind == STYLE_PSEUDO_MODAL;
-    bool popover_open_pseudo = kind == STYLE_PSEUDO_POPOVER_OPEN;
-    if (focus_pseudo && !style_node_has_focus_marker(node)) return false;
-    if (focus_within_pseudo
-        && !node_or_descendant_has_focus(node)) return false;
-    if (fullscreen_pseudo
-        && (sheet == NULL || sheet->fullscreen_node != node)) {
-        return false;
-    }
-    if (root_pseudo) {
-        size_t node_length = 0;
-        const char *node_name = document_element_name(node, &node_length);
-        if (node_name == NULL || !span_equal(node_name, node_length, "html")) return false;
-    }
-    if (scope_pseudo) {
-        if (scope != NULL) {
-            if (node != scope) return false;
-        } else {
-            size_t node_length = 0;
-            const char *node_name =
-                document_element_name(node, &node_length);
-            if (node_name == NULL
-                || !span_equal(node_name, node_length, "html")) {
-                return false;
-            }
-        }
-    }
-    if (kind == STYLE_PSEUDO_HOST
-        && document_shadow_carrier_of_host(node) == NULL) return false;
-    if (defined_pseudo) {
+    switch (kind) {
+    case STYLE_PSEUDO_FOCUS:
+        return style_node_has_focus_marker_cached(sheet, node);
+    case STYLE_PSEUDO_FOCUS_WITHIN:
+        return node_or_descendant_has_focus(sheet, node);
+    case STYLE_PSEUDO_FULLSCREEN:
+        return sheet != NULL && sheet->fullscreen_node == node;
+    case STYLE_PSEUDO_ROOT:
+        return style_tag_is_id(node, LXB_TAG_HTML, "html");
+    case STYLE_PSEUDO_SCOPE:
+        if (scope != NULL) return node == scope;
+        return style_tag_is_id(node, LXB_TAG_HTML, "html");
+    case STYLE_PSEUDO_HOST:
+        return document_shadow_carrier_of_host(node) != NULL;
+    case STYLE_PSEUDO_DEFINED: {
         lxb_dom_element_t *element = lxb_dom_interface_element(node);
         bool built_in = node->local_name >= LXB_TAG__BEGIN
                         && node->local_name < LXB_TAG__LAST_ENTRY;
-        if (!built_in && element->custom_state
-                   != LXB_DOM_ELEMENT_CUSTOM_STATE_CUSTOM) {
-            return false;
-        }
+        return built_in
+            || element->custom_state == LXB_DOM_ELEMENT_CUSTOM_STATE_CUSTOM;
     }
-    if (first_pseudo) {
+    case STYLE_PSEUDO_FIRST:
         for (lxb_dom_node_t *sibling = node->prev; sibling != NULL;
              sibling = sibling->prev) {
             if (sibling->type == LXB_DOM_NODE_TYPE_ELEMENT) return false;
         }
-    }
-    if (last_pseudo) {
+        return true;
+    case STYLE_PSEUDO_LAST:
         for (lxb_dom_node_t *sibling = node->next; sibling != NULL;
              sibling = sibling->next) {
             if (sibling->type == LXB_DOM_NODE_TYPE_ELEMENT) return false;
         }
+        return true;
+    case STYLE_PSEUDO_FIRST_TYPE:
+        return element_sibling_index(node, true, false) == 1;
+    case STYLE_PSEUDO_LAST_TYPE:
+        return element_sibling_index(node, true, true) == 1;
+    case STYLE_PSEUDO_ONLY_TYPE:
+        return element_sibling_index(node, true, false) == 1
+            && element_sibling_index(node, true, true) == 1;
+    case STYLE_PSEUDO_ONLY_CHILD:
+        return element_sibling_index(node, false, false) == 1
+            && element_sibling_index(node, false, true) == 1;
+    case STYLE_PSEUDO_DISABLED:
+    case STYLE_PSEUDO_ENABLED: {
+        STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
+        bool form_control;
+        if (node->ns == LXB_NS_HTML) {
+            switch (node->local_name) {
+            case LXB_TAG_BUTTON:
+            case LXB_TAG_INPUT:
+            case LXB_TAG_SELECT:
+            case LXB_TAG_TEXTAREA:
+            case LXB_TAG_OPTION:
+            case LXB_TAG_OPTGROUP:
+            case LXB_TAG_FIELDSET:
+                form_control = true;
+                break;
+            default:
+                form_control = false;
+                break;
+            }
+        } else {
+            form_control = style_tag_is(node, "button")
+                || style_tag_is(node, "input")
+                || style_tag_is(node, "select")
+                || style_tag_is(node, "textarea")
+                || style_tag_is(node, "option")
+                || style_tag_is(node, "optgroup")
+                || style_tag_is(node, "fieldset");
+        }
+        if (!form_control) return false;
+        bool disabled = style_node_effectively_disabled(node);
+        return kind == STYLE_PSEUDO_DISABLED ? disabled : !disabled;
     }
-    if ((first_type_pseudo || only_type_pseudo)
-        && element_sibling_index(node, true, false) != 1) return false;
-    if ((last_type_pseudo || only_type_pseudo)
-        && element_sibling_index(node, true, true) != 1) return false;
-    if (only_child_pseudo
-        && (element_sibling_index(node, false, false) != 1
-            || element_sibling_index(node, false, true) != 1)) {
+    case STYLE_PSEUDO_REQUIRED:
+    case STYLE_PSEUDO_OPTIONAL: {
+        STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
+        bool requireable;
+        if (node->ns == LXB_NS_HTML) {
+            requireable = node->local_name == LXB_TAG_INPUT
+                || node->local_name == LXB_TAG_SELECT
+                || node->local_name == LXB_TAG_TEXTAREA;
+        } else {
+            requireable = style_tag_is(node, "input")
+                || style_tag_is(node, "select")
+                || style_tag_is(node, "textarea");
+        }
+        if (!requireable) return false;
+        bool required = style_element_has_builtin_attr(
+            node, LXB_DOM_ATTR_REQUIRED, "required", 8);
+        return kind == STYLE_PSEUDO_REQUIRED ? required : !required;
+    }
+    case STYLE_PSEUDO_CHECKED:
+        if (style_tag_is_id(node, LXB_TAG_INPUT, "input")) {
+            return document_control_checked(node);
+        }
+        if (style_tag_is_id(node, LXB_TAG_OPTION, "option")) {
+            return style_element_has_builtin_attr(
+                node, LXB_DOM_ATTR_SELECTED, "selected", 8);
+        }
         return false;
-    }
-    if (disabled_pseudo || enabled_pseudo) {
+    case STYLE_PSEUDO_LINK:
+        return (style_tag_is_id(node, LXB_TAG_A, "a")
+                || style_tag_is_id(node, LXB_TAG_AREA, "area"))
+            && style_element_has_builtin_attr(
+                   node, LXB_DOM_ATTR_HREF, "href", 4);
+    case STYLE_PSEUDO_POPOVER_OPEN:
         STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
-        bool form_control = style_tag_is(node, "button")
-            || style_tag_is(node, "input")
-            || style_tag_is(node, "select")
-            || style_tag_is(node, "textarea")
-            || style_tag_is(node, "option")
-            || style_tag_is(node, "optgroup")
-            || style_tag_is(node, "fieldset");
-        bool disableable = form_control
-                           && style_node_effectively_disabled(node);
-        if (disabled_pseudo && !disableable) return false;
-        if (enabled_pseudo && (!form_control || disableable)) return false;
-    }
-    if (required_pseudo || optional_pseudo) {
+        return style_element_has_state_attr(
+            sheet, node, STYLE_STATE_ATTR_POPOVER_OPEN);
+    case STYLE_PSEUDO_MODAL:
         STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
-        bool requireable = style_tag_is(node, "input")
-            || style_tag_is(node, "select")
-            || style_tag_is(node, "textarea");
-        bool required = requireable
-            && lxb_dom_element_has_attribute(
-                   lxb_dom_interface_element(node),
-                   (const lxb_char_t *) "required", 8);
-        if (required_pseudo && !required) return false;
-        if (optional_pseudo && (!requireable || required)) return false;
-    }
-    if (checked_pseudo
-        && !((style_tag_is(node, "input")
-              && document_control_checked(node))
-             || (style_tag_is(node, "option")
-                 && lxb_dom_element_has_attribute(
-                        lxb_dom_interface_element(node),
-                        (const lxb_char_t *) "selected", 8)))) {
-        return false;
-    }
-    if (link_pseudo
-        && (!(style_tag_is(node, "a") || style_tag_is(node, "area"))
-            || !lxb_dom_element_has_attribute(
-                   lxb_dom_interface_element(node),
-                   (const lxb_char_t *) "href", 4))) return false;
-    if (open_pseudo || modal_pseudo || popover_open_pseudo) {
+        return style_tag_is_id(node, LXB_TAG_DIALOG, "dialog")
+            && style_element_has_state_attr(sheet, node,
+                                            STYLE_STATE_ATTR_OPEN)
+            && style_element_has_state_attr(sheet, node,
+                                            STYLE_STATE_ATTR_MODAL);
+    case STYLE_PSEUDO_OPEN:
         STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
-        bool has_open = lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "open", 4);
-        bool has_modal = lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "data-tilefinch-modal",
-            sizeof("data-tilefinch-modal") - 1);
-        bool has_popover_open = lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "data-tilefinch-popover-open",
-            sizeof("data-tilefinch-popover-open") - 1);
-        if (open_pseudo && !(has_open || has_popover_open)) return false;
-        if (modal_pseudo && !(style_tag_is(node, "dialog") && has_open
-                              && has_modal)) return false;
-        if (popover_open_pseudo && !has_popover_open) return false;
-    }
-    if (empty_pseudo) {
+        return style_element_has_state_attr(sheet, node,
+                                            STYLE_STATE_ATTR_OPEN)
+            || style_element_has_state_attr(
+                   sheet, node, STYLE_STATE_ATTR_POPOVER_OPEN);
+    case STYLE_PSEUDO_EMPTY:
         for (lxb_dom_node_t *child = node->first_child;
              child != NULL; child = child->next) {
             if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) return false;
@@ -1741,14 +2040,17 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
                 if (child_text != NULL && child_length != 0) return false;
             }
         }
+        return true;
+    default:
+        return true;
     }
-    return true;
 }
 
 static bool compound_matches_depth(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *text, size_t length, unsigned functional_depth,
-    const lxb_dom_node_t *scope, const StyleMatchSubject *subject)
+    const lxb_dom_node_t *scope, const StyleMatchSubject *subject,
+    bool probe_only)
 {
     STYLE_SELECTOR_COUNT(sheet, selector_compound_calls, 1);
     trim(&text, &length);
@@ -1791,8 +2093,10 @@ static bool compound_matches_depth(
                 scratch, sizeof(scratch), &wanted_length);
             if (wanted == NULL
                 || wanted_length == 0
-                || !style_subject_has_class(
-                    sheet, subject, wanted, wanted_length)) return false;
+                || !style_subject_has_class_mode(
+                    sheet, subject, wanted, wanted_length, probe_only)) {
+                return false;
+            }
             at = end;
         } else if (text[at] == '#') {
             at++;
@@ -1985,7 +2289,7 @@ static bool style_selector_matches_internal(const Stylesheet *sheet,
     trim(&compound, &compound_length);
     if (!compound_matches_depth(
             sheet, node, compound, compound_length,
-            functional_depth, scope, NULL)) {
+            functional_depth, scope, NULL, false)) {
         return false;
     }
     if (combinator == 0) return true;
@@ -2270,7 +2574,7 @@ static bool style_selector_program_matches_uncached(
         if (style_instruction_opcode(op) == STYLE_SELECTOR_COMPOUND) {
             if (!compound_matches_depth(
                     sheet, node, wanted, style_instruction_length(op),
-                    0, NULL, subject)) {
+                    0, NULL, subject, false)) {
                 return false;
             }
             continue;

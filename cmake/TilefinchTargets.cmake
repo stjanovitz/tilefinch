@@ -10,16 +10,22 @@ target_compile_definitions(psp-browser-lab PRIVATE
     TILEFINCH_METRIC_SANS_FONT="${PSP_BROWSER_METRIC_SANS_FONT}"
     TILEFINCH_METRIC_SANS_BOLD_FONT="${PSP_BROWSER_METRIC_SANS_BOLD_FONT}")
 
-add_executable(psp-browser-interactive-lab src/interactive_main.c)
+add_executable(psp-browser-interactive-lab
+    src/interactive_main.c
+    src/interactive/interactive_commands.c
+    src/interactive/interactive_media.c
+    src/interactive/interactive_diagnostics.c)
 target_link_libraries(psp-browser-interactive-lab PRIVATE tilefinch_core)
+# The lab's private header (src/interactive/interactive_internal.h)
+# includes engine headers by their src/ path, in every build.
+target_include_directories(psp-browser-interactive-lab PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(NOT PSP)
     # record-page-media / check-page-media: page video through the PSP's own
     # HLS and range path (src/media_replay_check.c), recorded into or
     # replayed from an HTTP trace.
     target_sources(psp-browser-interactive-lab PRIVATE
         src/media_replay_check.c src/psp_media_hls.c src/psp_hls_gzip.c)
-    target_include_directories(psp-browser-interactive-lab PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(psp-browser-interactive-lab PRIVATE
         TILEFINCH_HAVE_MEDIA_REPLAY_CHECK=1)
     add_executable(psp-browser-media-probe tools/media_mp4_probe.c)
@@ -137,6 +143,10 @@ add_library(tilefinch_psp_ui STATIC
     src/psp_reader_policy.c
     src/psp_youtube_login_consent.c
     src/psp_ui.c
+    src/psp_ui_draw.c
+    src/psp_ui_media.c
+    src/psp_ui_surfaces.c
+    src/psp_ui_panels.c
     src/psp_ui_action.c
     src/psp_ui_theme.c
     src/psp_ui_menu.c
@@ -447,7 +457,10 @@ if(PSP)
                 src/psp_update_e2e.c src/psp_update_route.c)
             target_sources(psp-browser-script PRIVATE src/psp_transport_probe.c)
             set(_transport_probe_link_options)
-            foreach(_symbol curl_multi_perform curl_multi_poll curlx_nonblock gethostbyname connect select recv send
+            # Only symbols defined outside the LTO objects can be wrapped
+            # (the owned curl is LTO: PspOwnedTransport.cmake). curl's own
+            # multi calls are bracketed by probes instead (fetch_probes.h).
+            foreach(_symbol fcntl gethostbyname connect select recv send
                             close sceKernelWaitSema sceKernelDelayThread sceNetInetSelect
                             mbedtls_ssl_set_session mbedtls_ssl_get_session
                             mbedtls_ssl_read mbedtls_ssl_handshake)
@@ -652,6 +665,7 @@ if(PSP)
                 src/psp_app/psp_app_validation_present.c
                 src/psp_app/psp_app_validation_glyph.c
                 src/psp_app/psp_app_validation_entropy.c
+                src/psp_app/psp_app_probes.c
                 src/psp_entropy_capture.c
                 src/js_bench.c
                 src/psp_media_fixture.c
@@ -778,6 +792,13 @@ if(PSP)
                 "build, not a shippable image")
             set(TILEFINCH_PSP_TEXT_LIMIT ${PSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE})
         endif()
+        # Both ratchets are measured with the owned curl and nghttp2 built
+        # as LTO objects; the check names a tree that turned that off
+        # (cmake/PspOwnedTransport.cmake) instead of asking for a raise.
+        set(TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF OFF)
+        if(TILEFINCH_PSP_TRANSPORT_IS_OWNED AND NOT TILEFINCH_PSP_TRANSPORT_LTO)
+            set(TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF ON)
+        endif()
         # Public struct layouts must not depend on defines private to one
         # library (TILEFINCH_NO_TRACE is private to tilefinch_core; the PSP
         # support libraries never see TILEFINCH_PSP_VALIDATION_LOG). Compile
@@ -824,6 +845,7 @@ if(PSP)
                 -DPSP_OBJDUMP=${TILEFINCH_PSP_OBJDUMP}
                 -DPSP_ELF=$<TARGET_FILE:psp-browser-script>
                 -DPSP_TEXT_LIMIT=${TILEFINCH_PSP_TEXT_LIMIT}
+                -DPSP_TRANSPORT_LTO_OFF=${TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF}
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckPspTextSize.cmake"
             COMMENT "Checking measured PSP browser .text ratchet")
         add_custom_command(TARGET psp-browser-script POST_BUILD
@@ -1134,6 +1156,7 @@ if(PSP)
                     -DPSP_OBJDUMP=${TILEFINCH_PSP_OBJDUMP}
                     -DPSP_ELF=$<TARGET_FILE:psp-browser-script-dev-prx>
                     -DPSP_TEXT_LIMIT=${TILEFINCH_PSP_TEXT_LIMIT}
+                    -DPSP_TRANSPORT_LTO_OFF=${TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF}
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckPspTextSize.cmake"
                 COMMAND ${CMAKE_COMMAND}
                     -DPSP_NM=${CMAKE_NM}

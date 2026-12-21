@@ -534,6 +534,8 @@ static MediaHttpRange *open_range_with_lookahead(
     MediaHttpRangeOptions options = {
         .cache_bytes = cache_bytes,
         .lookahead_windows = 1,
+        /* The server's closing modes size their prefixes against this
+           quantum (STREAM_PUBLICATION_BYTES in the Python driver). */
         .stream_publication_bytes = 16u * 1024u,
         .timeout_ms = 15000,
         .connect_timeout_ms = 3000,
@@ -1443,11 +1445,16 @@ static void test_shifted_recovery_has_its_own_retry_scope(
     for (size_t i = 0; i < sizeof(spanning); i++)
         CHECK(spanning[i] == expected_byte(at + i));
     MediaHttpRangeStats stats = {0};
-    CHECK(media_http_range_stats(range, &stats)
-          && stats.requests == 4
-          && stats.retry_attempts == 1
-          && stats.window_installs == 2
-          && stats.failures == 0);
+    CHECK(media_http_range_stats(range, &stats));
+    /* One check per count, so a failure names the count that moved. The
+       dropped aligned successor is never readable (the server closes it
+       before one publication quantum), so the spanning read can only be
+       served by the shifted request. */
+    CHECK(stats.requests == 4);
+    CHECK(stats.retry_attempts == 1);
+    CHECK(stats.window_installs == 2);
+    CHECK(stats.failures == 0);
+    CHECK(stats.streaming_partial_reads == 0);
     media_http_range_destroy(range);
     CHECK(budget.current == 0);
 }
@@ -1979,6 +1986,9 @@ static void test_successor_prime_rejects_prefix_only_delivery(
     CHECK(budget.current == 0);
 }
 
+/* Every successor response is closed before one publication quantum has
+   been sent, so no byte of it is ever readable, whichever of the prefix and
+   the close the transport sees first. The published order is the next test. */
 static void test_repeated_connection_reset_is_bounded(
     int port, uint64_t length)
 {
@@ -1996,10 +2006,75 @@ static void test_repeated_connection_reset_is_bounded(
     MediaRangeReadStatus status = poll_successor_until_terminal(
         range, &reader, 64u * 1024u, sample, sizeof(sample));
     MediaHttpRangeStats stats = {0};
-    CHECK(status == MEDIA_RANGE_READ_FAILED
-          && media_http_range_stats(range, &stats)
-          && stats.retry_attempts == 1 && stats.failures == 1
-          && stats.streaming_partial_reads == 0);
+    /* One check per value, so a failure names the one that moved. */
+    CHECK(status == MEDIA_RANGE_READ_FAILED);
+    CHECK(media_http_range_stats(range, &stats));
+    CHECK(stats.requests == 3);
+    CHECK(stats.retry_attempts == 1);
+    CHECK(stats.failures == 1);
+    CHECK(stats.streaming_partial_reads == 0);
+    media_http_range_destroy(range);
+    CHECK(budget.current == 0);
+}
+
+/* Lets every held `reset-published` response close. The blocking read
+   returns only after the server has taken the request. */
+static void release_held_resets(Budget *budget, int port, uint64_t length)
+{
+    MediaHttpRange *release = open_range(
+        budget, "reset-release", port, length, 64u * 1024u);
+    CHECK(release != NULL);
+    if (release == NULL) return;
+    MediaRangeReader reader = media_http_range_reader(release);
+    unsigned char byte = 0;
+    CHECK(reader.read(reader.opaque, 0, &byte, sizeof(byte)));
+    media_http_range_destroy(release);
+}
+
+/* The same repeated loss in the order a slow link produces: the reader is
+   served a published prefix of the successor, and only then is the
+   connection lost. Bytes already read do not buy the window further
+   attempts; it is retried once and then reported, exactly as when no byte of
+   it was readable. */
+static void test_connection_reset_after_published_prefix_is_bounded(
+    int port, uint64_t length)
+{
+    Budget budget;
+    budget_init(&budget, 8u * 1024u * 1024u);
+    MediaHttpRange *range = open_range_with_lookahead(
+        &budget, "reset-published", port, length, 64u * 1024u);
+    CHECK(range != NULL);
+    if (range == NULL) return;
+    MediaRangeReader reader = media_http_range_reader(range);
+    unsigned char sample[16] = {0};
+    CHECK(reader.read(reader.opaque, 0, sample, sizeof(sample)));
+    CHECK(reader.read(
+        reader.opaque, 20u * 1024u, sample, sizeof(sample)));
+    /* The server holds the successor open after one publication quantum, so
+       this poll can only end by reading the published prefix. */
+    MediaRangeReadStatus status = poll_successor_until_terminal(
+        range, &reader, 64u * 1024u, sample, sizeof(sample));
+    CHECK(status == MEDIA_RANGE_READ_COMPLETE);
+    for (size_t at = 0; at < sizeof(sample); at++)
+        CHECK(sample[at] == expected_byte(64u * 1024u + at));
+    MediaHttpRangeStats stats = {0};
+    CHECK(media_http_range_stats(range, &stats));
+    CHECK(stats.requests == 2);
+    CHECK(stats.retry_attempts == 0);
+    CHECK(stats.failures == 0);
+    CHECK(stats.streaming_partial_reads == 1);
+
+    release_held_resets(&budget, port, length);
+    /* No response carries more than that one quantum, so a read past it can
+       only end with the bounded failure. */
+    status = poll_successor_until_terminal(
+        range, &reader, 96u * 1024u, sample, sizeof(sample));
+    CHECK(status == MEDIA_RANGE_READ_FAILED);
+    CHECK(media_http_range_stats(range, &stats));
+    CHECK(stats.requests == 3);
+    CHECK(stats.retry_attempts == 1);
+    CHECK(stats.failures == 1);
+    CHECK(stats.streaming_partial_reads == 1);
     media_http_range_destroy(range);
     CHECK(budget.current == 0);
 }
@@ -3225,6 +3300,8 @@ int main(int argc, char **argv)
     test_successor_prime_rejects_prefix_only_delivery(port, length);
     puts("test: repeated connection resets stop after one retry");
     test_repeated_connection_reset_is_bounded(port, length);
+    puts("test: a reset after a published prefix stops after one retry");
+    test_connection_reset_after_published_prefix_is_bounded(port, length);
     puts("test: corrupt range responses are never admitted");
     test_corrupt_range_responses_are_never_admitted(port, length);
     puts("test: a short body is retried once and then reported");

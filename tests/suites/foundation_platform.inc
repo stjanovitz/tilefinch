@@ -3063,6 +3063,30 @@ static int test_foundation(void)
           && budget_categories_reconcile(&budget));
     budget_free(&budget, incumbent_dom);
     CHECK(budget.current == 0 && budget_categories_reconcile(&budget));
+    puts("test: owner rollback tracks >32 concurrent owners and falls back cleanly");
+    {
+        BudgetAllocationOwner owners[40];
+        void *ptrs[40];
+        for (size_t i = 0; i < 40u; i++) {
+            CHECK(budget_allocation_owner_create(&budget, &owners[i]));
+            BudgetAllocationOwner prev = budget_allocation_owner_enter(
+                &budget, owners[i]);
+            ptrs[i] = budget_malloc_category(&budget, BUDGET_CATEGORY_DOM, 32);
+            budget_allocation_owner_leave(&budget, prev);
+            CHECK(ptrs[i] != NULL);
+        }
+        /* Roll back an untracked overflow owner (index 38) and a tracked one (index 2). */
+        budget_rollback_owner_category(&budget, owners[38], BUDGET_CATEGORY_DOM);
+        budget_rollback_owner_category(&budget, owners[2], BUDGET_CATEGORY_DOM);
+        ptrs[38] = NULL;
+        ptrs[2] = NULL;
+        CHECK(budget.categories[BUDGET_CATEGORY_DOM].active_allocations == 38u
+              && budget_categories_reconcile(&budget));
+        for (size_t i = 0; i < 40u; i++) {
+            if (ptrs[i] != NULL) budget_free(&budget, ptrs[i]);
+        }
+        CHECK(budget.current == 0 && budget_categories_reconcile(&budget));
+    }
     puts("test: owner charge census isolates allocation windows and categories");
     previous_owner = budget_allocation_owner_enter(&budget, parser_owner);
     void *older_owned = budget_malloc_category(&budget, BUDGET_CATEGORY_DOM, 32);

@@ -9,8 +9,7 @@ fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build=$1
 input=$2
-output=${3:-"$root/youtube-video-lab.mp4"}
-frames=${4:-"${TMPDIR:-/tmp}/tilefinch-youtube-video-frames"}
+output=${3:-"${TILEFINCH_EXPERIMENT_DIR:-$root}/youtube-video-lab.mp4"}
 lab="$build/psp-browser-interactive-lab"
 ffmpeg=${FFMPEG:-/opt/homebrew/bin/ffmpeg}
 
@@ -30,8 +29,12 @@ if [ -z "$ffmpeg" ] || [ ! -x "$ffmpeg" ]; then
     exit 1
 fi
 
-mkdir -p "$frames"
-find "$frames" -type f -name 'frame-*.ppm' -delete
+if [ -n "${4:-}" ]; then
+    frames=$4
+    mkdir "$frames"  # Never recycle a previous run's frames.
+else
+    frames=$(mktemp -d "${TILEFINCH_EXPERIMENT_DIR:-${TMPDIR:-/tmp}}/tilefinch-video.XXXXXXXX")
+fi
 
 "$lab" \
     --fixture "$root/benchmarks/fixtures/youtube-video-lab.html" \
@@ -41,7 +44,7 @@ find "$frames" -type f -name 'frame-*.ppm' -delete
     --limit-mb 24 \
     --output "$frames/final.ppm"
 
-"$ffmpeg" -hide_banner -loglevel error -y \
+"$ffmpeg" -hide_banner -loglevel error -n \
     -framerate 15 -start_number 0 -i "$frames/frame-%04d.ppm" \
     -i "$input" \
     -map 0:v:0 -map 1:a:0? \

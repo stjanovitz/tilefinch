@@ -9,6 +9,8 @@ option(TILEFINCH_PSP_HTTP2
     "Enable nghttp2-backed HTTP/2 with HTTP/1.1 fallback on PSP" ON)
 option(TILEFINCH_PSP_SECTIONED_ZLIB
     "Build the pinned SDK zlib version with linker-discardable sections for owned PSP transport" ON)
+option(TILEFINCH_PSP_TRANSPORT_LTO
+    "Build the owned curl and nghttp2 as LTO objects (OFF: faster relink, over the PSP .text limit, development only)" ON)
 # Allegrex maddu multiply-accumulate core for mbed TLS's bignum inner loop
 # (patches/mbedtls-3.6.6-psp-bnmul.patch). Mbed TLS 3.6.7 already ships a
 # generic MIPS32 MULADDC block and that block is already active on this
@@ -265,6 +267,25 @@ ExternalProject_Add_Step(tilefinch_psp_mbedtls patch-files
     DEPENDERS download
     INDEPENDENT TRUE)
 
+# With TILEFINCH_PSP_TRANSPORT_LTO (the default), curl and nghttp2 compile
+# to fat LTO objects. The compact PSP link (cmake/TilefinchPspCompactLink.cmake)
+# optimizes them in its single LTO partition together with the browser, which
+# keeps the image under the .text limit; a link without LTO uses the regular
+# code the same objects carry. Mbed TLS and zlib stay ordinary objects. OFF
+# builds curl and nghttp2 as ordinary objects too, for a faster relink, but
+# the image then exceeds the limit (CheckPspTextSize.cmake says so): it is
+# for local development trees only (docs/DEVELOPMENT.md, PSP cross-build).
+# The flags are always passed, so switching the option on an existing tree
+# reconfigures and rebuilds both sub-builds with no cache to delete.
+set(_transport_lto_flags "")
+if(TILEFINCH_PSP_TRANSPORT_LTO)
+    set(_transport_lto_flags " -flto -ffat-lto-objects")
+else()
+    message(WARNING "TILEFINCH_PSP_TRANSPORT_LTO is OFF: curl and nghttp2 "
+        "are built without LTO and the browser exceeds the PSP .text limit. "
+        "Local development tree only, never a shipping or baseline build.")
+endif()
+
 set(_nghttp2_dependency "")
 set(_nghttp2_library "")
 if(TILEFINCH_PSP_HTTP2)
@@ -278,7 +299,7 @@ if(TILEFINCH_PSP_HTTP2)
             "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
             "-DCMAKE_INSTALL_PREFIX=${_transport_prefix}"
             "-DCMAKE_BUILD_TYPE=MinSizeRel"
-            "-DCMAKE_C_FLAGS=-G0 -ffunction-sections -fdata-sections${_transport_prefix_map_flags}"
+            "-DCMAKE_C_FLAGS=-G0 -ffunction-sections -fdata-sections${_transport_lto_flags}${_transport_prefix_map_flags}"
             "-DBUILD_SHARED_LIBS=OFF"
             "-DBUILD_STATIC_LIBS=ON"
             "-DENABLE_LIB_ONLY=ON"
@@ -333,7 +354,7 @@ ExternalProject_Add(tilefinch_psp_curl
         "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
         "-DCMAKE_INSTALL_PREFIX=${_transport_prefix}"
         "-DCMAKE_BUILD_TYPE=MinSizeRel"
-        "-DCMAKE_C_FLAGS=-G0 -D_DEFAULT_SOURCE -ffunction-sections -fdata-sections -DTILEFINCH_CURL_KEEP_STRERROR=1 -DTILEFINCH_CURL_NO_CERTINFO=1 -DTILEFINCH_CURL_NO_CLIENT_CERT=1 -DTILEFINCH_CURL_NO_CIPHER_LIST=1${_transport_prefix_map_flags}${_transport_mbedtls_consumer_flags}"
+        "-DCMAKE_C_FLAGS=-G0 -D_DEFAULT_SOURCE -ffunction-sections -fdata-sections${_transport_lto_flags} -DTILEFINCH_CURL_KEEP_STRERROR=1 -DTILEFINCH_CURL_NO_CERTINFO=1 -DTILEFINCH_CURL_NO_CLIENT_CERT=1 -DTILEFINCH_CURL_NO_CIPHER_LIST=1${_transport_prefix_map_flags}${_transport_mbedtls_consumer_flags}"
         "-DCMAKE_PREFIX_PATH=${_transport_prefix}"
         "-DCURL_USE_CMAKECONFIG=OFF"
         "-DCURL_USE_PKGCONFIG=OFF"

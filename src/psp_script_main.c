@@ -12,6 +12,7 @@
 #include "psp_app/psp_app_boot.h"
 #include "psp_app/psp_app_loop.h"
 #include "psp_app/psp_app_validation.h"
+#include "psp_app/psp_app_probes.h"
 #include "tilefinch/psp_input_route.h"
 #include "tilefinch/embed.h"
 #include "tilefinch/psp_fpu.h"
@@ -428,13 +429,7 @@ static bool psp_media_platform_make_room(
 {
     TilefinchMediaRoom step = tilefinch_media_make_room(
         context, needed_bytes, stage);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (step != TILEFINCH_MEDIA_ROOM_NONE)
-        printf("tilefinch-media-room: step=%s needed=%u\n",
-               step == TILEFINCH_MEDIA_ROOM_SCRIPTS_STOPPED
-                   ? "scripts-stopped" : "optional",
-               (unsigned) needed_bytes);
-#endif
+    TF_PROBE(psp_app_media_room(step, needed_bytes));
     return step != TILEFINCH_MEDIA_ROOM_NONE;
 }
 
@@ -566,7 +561,8 @@ static TILEFINCH_COLD_PATH bool psp_save_site_data_on_exit(
     bool saved = true;
     bool stick_full = false;
     unsigned cache_mb = tilefinch_settings_persistent_cache_mb(profile);
-    bool cache_requested = persistent_site_data_available && cache_mb != 0;
+    bool cache_requested = persistent_site_data_available && cache_mb != 0
+        && psp_custom_roots_disk_cache_saves(ui);
     bool storage_requested =
         persistent_site_data_available
         && tilefinch_settings_site_data_allowed(profile)
@@ -1156,12 +1152,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                 app, loaded_url, true, page_dirty, &reload_analysis);
             psp_ui_show_status(
                 ui, shown ? "BASIC VIEW ON" : "BASIC VIEW UNAVAILABLE", 180);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-basic-recovery: reload=%s nodes=%u "
-                   "truncated=%d\n", shown ? "yes" : "no",
-                   (unsigned) reload_analysis.extracted_nodes,
-                   (int) reload_analysis.extraction_truncated);
-#endif
+            TF_PROBE(psp_app_basic_recovery_reload(shown, &reload_analysis));
             return;
         }
     }
@@ -1222,13 +1213,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
         }
         if (analysis.script_shell)
             psp_ui_show_status(ui, psp_basic_view_toggle_status(true, &analysis), 240);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-basic-recovery: available=yes forms=%u "
-               "anchors=%u truncated=%d\n",
-               (unsigned) analysis.retained_forms,
-               (unsigned) analysis.mapped_anchors,
-               (int) analysis.extraction_truncated);
-#endif
+        TF_PROBE(psp_app_basic_recovery_available(&analysis));
         return;
     case BROWSER_BASIC_DECISION_ASK:
         app->interactive->blank_reader_recovery_pending = false;
@@ -1245,24 +1230,11 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation_dirty(
                 psp_basic_fallback_failure_actions(
                     fallback, true, ui->basic_mode, false),
                 false);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-basic-recovery: available=yes prompt=ask\n");
-#endif
+            TF_PROBE(psp_app_basic_recovery_prompt());
         }
         return;
     case BROWSER_BASIC_DECISION_UNAVAILABLE:
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-basic-recovery: available=no prepared=%d "
-               "visited=%u nodes=%u bytes=%u forms=%u anchors=%u "
-               "truncated=%d bounded=%d\n",
-               (int) analysis.prepared, (unsigned) analysis.visited_nodes,
-               (unsigned) analysis.extracted_nodes,
-               (unsigned) analysis.extracted_bytes,
-               (unsigned) analysis.retained_forms,
-               (unsigned) analysis.mapped_anchors,
-               (int) analysis.extraction_truncated,
-               (int) analysis.bounded_out);
-#endif
+        TF_PROBE(psp_app_basic_recovery_unavailable(&analysis));
         break;
     case BROWSER_BASIC_DECISION_KEEP_PAGE:
     default:
@@ -1406,14 +1378,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_basic_default_after_commit(
     bool shown = presentable
         && (ui->basic_mode
             || psp_app_set_basic_view(app, loaded_url, true, page_dirty, NULL));
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-basic-default: shown=%s nodes=%u dropped=%u "
-           "text=%u truncated=%d\n", shown ? "yes" : "no",
-           (unsigned) analysis.extracted_nodes,
-           (unsigned) analysis.dropped_controls,
-           (unsigned) analysis.visible_text_bytes,
-           (int) analysis.extraction_truncated);
-#endif
+    TF_PROBE(psp_app_basic_default(shown, &analysis));
     if (!shown) {
         /* Basic view would not keep the page (its controls, an empty app
            shell, a redirect to another site), or is unavailable: the site
@@ -1650,9 +1615,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_dispatch_page_pointer(
     if (supervise)
         psp_runtime_cooperate_begin(&app->process->presentation.ui,
                                     app->views->frame, &app->interactive->toolbar_input);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t started = sceKernelGetSystemTimeWide();
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, started, sceKernelGetSystemTimeWide());
     bool okay = tilefinch_view_dispatch_input(app->browser->view,
         &(TilefinchPageInput){.kind = TILEFINCH_INPUT_POINTER,
             .phase = (TilefinchPointer)(intent->pointer_phase - PSP_UI_POINTER_MOVE),
@@ -1660,13 +1623,8 @@ static TILEFINCH_OUT_OF_LINE bool psp_dispatch_page_pointer(
     uint32_t observed_buttons = 0;
     if (supervise && psp_runtime_cooperate_end(&observed_buttons))
         app->interactive->previous_buttons = psp_ui_buttons(observed_buttons);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t elapsed = sceKernelGetSystemTimeWide() - started;
-    if (elapsed > UINT64_C(33000))
-        printf("tilefinch-pointer-dispatch: phase=%u elapsed=%lluus changed=%d\n",
-               (unsigned) intent->pointer_phase, (unsigned long long) elapsed,
-               *changed ? 1 : 0);
-#endif
+    TF_PROBE(psp_app_pointer_dispatch(
+        started, (unsigned) intent->pointer_phase, *changed));
     return okay;
 }
 
@@ -1753,11 +1711,7 @@ static TILEFINCH_OUT_OF_LINE void psp_begin_script_navigation(PspApp *app)
     TilefinchDeferred next;
     TilefinchDeferredKind kind = tilefinch_view_take_deferred(app->browser->view, &next);
     if (kind == TILEFINCH_DEFERRED_FORM) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        const TilefinchAction *action = &next.form;
-        printf("tilefinch-script-form-submission: method=%.8s url=\"%.200s\" "
-               "body=%zu\n", action->method, action->url, action->body_length);
-#endif
+        TF_PROBE(psp_app_script_form_submission(&next.form));
         psp_ui_set_loading(&app->process->presentation.ui, true, -1);
         psp_ui_show_loading_status(&app->process->presentation.ui,
                                    TILEFINCH_NAVIGATION_PHASE_CONNECTING, 120);
@@ -1787,10 +1741,7 @@ static TILEFINCH_OUT_OF_LINE void psp_begin_script_navigation(PspApp *app)
     if (kind != TILEFINCH_DEFERRED_URL) return;
     const char *url = next.destination.url;
     bool record_history = next.destination.record_history;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-script-navigation: history=%d url=\"%.200s\"\n",
-           record_history ? 1 : 0, url);
-#endif
+    TF_PROBE(psp_app_script_navigation(record_history, url));
     if (psp_begin_page_load(
             app->browser, &app->process->presentation.ui, app->browser->profile,
             app->views == NULL ? NULL : app->views->frame,
@@ -1811,9 +1762,7 @@ static TILEFINCH_OUT_OF_LINE void psp_present_page_memory_retirement(
     if (ui->url[0] == '\0') return;
     char url[PSP_UI_URL_CAPACITY];
     snprintf(url, sizeof(url), "%s", ui->url);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-page-memory-retirement: url=\"%.120s\"\n", url);
-#endif
+    TF_PROBE(psp_app_page_memory_retirement(url));
     psp_present_committed_recovery(
         app, url, tilefinch_ui_text("PAGE RAN OUT OF MEMORY"),
         psp_basic_fallback_failure_actions(
@@ -2554,15 +2503,8 @@ static void psp_loop_text_input_idle(void *opaque, bool keyboard)
                                                 network->status)) return;
     PspNetworkStatus before = network->status;
     psp_network_lifecycle_pump(lifecycle, network, sceKernelGetSystemTimeWide());
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (network->status != before)
-        printf("tilefinch-network-keyboard: status=%s elapsed=%lluus pump=%lluus\n",
-            psp_network_status_name(network->status),
-            (unsigned long long) network->elapsed_us,
-            (unsigned long long) network->last_pump_us);
-#else
+    TF_PROBE(psp_app_network_keyboard(network, before));
     (void) before;
-#endif
 #else
     (void) keyboard;
 #endif
@@ -2890,9 +2832,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_loop_play_details_preview(
         && tilefinch_view_video_preview_play(app->browser->view, &action);
     psp_ui_finish_details_press(&app->process->presentation.ui, intent, forwarded, played);
     if (!played) return false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-details-preview: play-before-commit\n");
-#endif
+    TF_PROBE(psp_app_details_preview_play());
     psp_loop_cancel_navigation(loop, frame);
     (void)psp_engine_views_refresh(app->views, app->browser->view);
     psp_app_route_controller_action(app, frame, app->views->frame, &action);
@@ -5231,10 +5171,7 @@ static TILEFINCH_HOT_BOUNDARY unsigned psp_loop_render_job(
                     loop->render_progress_present_us, scrolled, progressed)
             && tilefinch_view_compose_resident(
                    browser->view, &placeholders, NULL)) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-placeholder-present: placeholders=%zu "
-                   "scrolled=%d\n", placeholders, scrolled ? 1 : 0);
-#endif
+            TF_PROBE(psp_app_placeholder_present(placeholders, scrolled));
             loop->render_placeholder_active = placeholders != 0;
             render_visual_state = 1;
             (void) psp_engine_views_refresh(
@@ -5871,19 +5808,7 @@ int main(int argc, char *argv[])
     /* This marks native services, not a JavaScript realm. Native HOME never
        initializes author-script execution. */
     PSP_BOOT_TIMING_MARK("runtime-ready");
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_power_log_battery("boot", PSP_POWER_TEST_OFF, 0);
-    uint64_t validation_free_space = 0;
-    bool validation_free_space_ok =
-        tilefinch_update_query_free_space(
-            process.install_paths.program_dir, &validation_free_space);
-    printf(
-        "tilefinch-update-storage: boot-probe=%s available=%llu "
-        "directory=%s\n",
-        validation_free_space_ok ? "ok" : "failed",
-        (unsigned long long) validation_free_space,
-        process.install_paths.program_dir);
-#endif
+    TF_PROBE(psp_app_boot_storage(process.install_paths.program_dir));
     /* Report the lower bound already established by the early reservation
        admission probe. Do not probe the heap to exhaustion again here: after
        the aligned Media Engine pool has split the arena, a second failure-
@@ -6246,6 +6171,9 @@ int main(int argc, char *argv[])
     process.presentation.ui.live_cache_kib = live_cache_kib;
     process.presentation.ui.tls_session_persistence =
         tls_session_persistence;
+    psp_custom_roots_boot(&process.presentation.ui,
+        boot_profile.custom_ca_bundle, boot_profile.custom_ca_bundle_checked,
+        boot_profile.custom_ca_bundle_active);
     psp_network_diagnostics_enable(process.presentation.ui.wifi_diagnostics);
     process.presentation.ui.network_profile =
         (uint8_t) process.config.network_profile;
@@ -6470,6 +6398,12 @@ report:
                     : "READY - SELECT OPENS MENU",
                 initial_error_page ? 300 : 240);
         }
+        /* Said once, over the readiness toast: custom root CAs that are on
+           but were missing or invalid, so the bundled roots are in use. */
+        const char *roots_notice =
+            psp_custom_roots_notice(&process.presentation.ui);
+        if (roots_notice != NULL)
+            psp_ui_show_status(&process.presentation.ui, roots_notice, 300);
         /* Said once, over the readiness toast: this run's changes to an
            unread profile or tab session stay unsaved. */
         const char *unread_notice =
@@ -6490,12 +6424,8 @@ report:
                 psp_ui_show_status(&process.presentation.ui, youtube_login_notice, 360);
         }
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-psp-script: frame-hash=%016llx ui-state=%zuB\n",
-               (unsigned long long)
-                   psp_frame_hash(engine_views.frame, engine_views.frame_pixels),
-               psp_ui_state_bytes());
-#endif
+        TF_PROBE(psp_app_first_frame(
+            engine_views.frame, engine_views.frame_pixels));
         /* Presenting is not the same as being seen.  Publish the scanout
            outcome so a display the panel never accepted cannot be reported as
            a healthy run. */

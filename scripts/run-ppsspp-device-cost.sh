@@ -404,12 +404,11 @@ run_once() {
 
     run_result="$result_dir/run-$run_index"
     mkdir -p "$run_result"
-    for f in "$emulator_log" "$emulator_console" "$emulator_stdout" \
-             "$emulator_stderr" "$validation_log"; do
-        [ -f "$f" ] && cp "$f" "$run_result/" 2>/dev/null || true
-    done
+    sh "$root/scripts/retain-emulator-logs.sh" "$run_result" \
+        "$emulator_log" "$emulator_console" "$emulator_stdout" "$emulator_stderr" || return 1
+    [ ! -f "$validation_log" ] || cp "$validation_log" "$run_result/" || return 1
     "$python3" "$root/tools/check_ppsspp_network.py" \
-        "$run_result/ppsspp.log" >"$run_result/network-check.txt" 2>&1 || {
+        "$emulator_log" >"$run_result/network-check.txt" 2>&1 || {
         cat "$run_result/network-check.txt" >&2
         printf 'FAIL: run %s reached past loopback (or left no -d log).\n' \
             "$run_index" >&2

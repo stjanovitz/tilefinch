@@ -310,8 +310,8 @@ static JSClassDef live_node_list_class = {
     .exotic = &live_node_list_exotic,
 };
 
-/* __tilefinchLiveNodeList(owner, source, prototype, wrap) */
-static JSValue js_dom_live_node_list(JSContext *context,
+/* __tilefinchLiveNodeList(owner, source, prototype, wrap[, adoptedList]) */
+JSValue js_rt_dom_live_node_list(JSContext *context,
                                      JSValueConst this_value, int argc,
                                      JSValueConst *argv)
 {
@@ -330,6 +330,18 @@ static JSValue js_dom_live_node_list(JSContext *context,
     bool scripted = JS_IsFunction(context, argv[1]);
     if (!scripted && JS_ToInt64(context, &handle, argv[1]) < 0)
         return JS_EXCEPTION;
+    /* Adoption changes the backing store, not the NodeList object. A
+       scripted list has never populated the native traversal cursor. */
+    if (argc > 4 && !scripted && handle > 0) {
+        LiveNodeList *prior = JS_GetOpaque(argv[4], live_node_list_class_id);
+        if (prior && !JS_IsUndefined(prior->read)
+            && JS_StrictEq(context, prior->owner, argv[0])) {
+            prior->handle = handle;
+            JS_FreeValue(context, prior->read);
+            prior->read = JS_UNDEFINED;
+        }
+        return JS_UNDEFINED;
+    }
     LiveNodeList *list = js_mallocz(context, sizeof(*list));
     if (list == NULL) return JS_EXCEPTION;
     JSValue object = JS_NewObjectProtoClass(context, argv[2],

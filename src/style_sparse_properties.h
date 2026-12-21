@@ -101,6 +101,16 @@
     X("border-end-start-radius", NULL, STYLE_MODERN_LOGICAL_RADIUS, 0, \
       NONE, logical_radius) \
     X("border-end-end-radius", NULL, STYLE_MODERN_LOGICAL_RADIUS, 0, \
-      NONE, logical_radius)
+      NONE, logical_radius) \
+    X("anchor-name", NULL, STYLE_MODERN_ANCHOR, 0, ANCHOR, anchor_name) \
+    X("anchor-scope", NULL, 0, 0, ANCHOR, anchor_scope) \
+    X("position-anchor", NULL, STYLE_MODERN_ANCHOR, 0, ANCHOR, position_anchor) \
+    X("position-area", "inset-area", STYLE_MODERN_ANCHOR, 0, ANCHOR, \
+      position_area) \
+    X("position-try", NULL, 0, 0, ANCHOR, position_try) \
+    X("position-try-fallbacks", NULL, 0, 0, ANCHOR, position_try_fallbacks) \
+    X("position-try-order", NULL, 0, 0, ANCHOR, position_try_order) \
+    X("position-visibility", NULL, STYLE_MODERN_ANCHOR, 0, ANCHOR, \
+      position_visibility)
 
 #endif

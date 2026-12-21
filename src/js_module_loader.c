@@ -447,7 +447,7 @@ char output[BROWSER_MODULE_REFERRER_POLICY_LIMIT])
  * SCRIPT_MODULE_STRIP_SOURCE_MINIMUM_BYTES therefore compiles with
  * JS_STRIP_SOURCE, and its text goes to the realm's function-source store
  * in the page Budget instead, as a large classic script's does
- * (evaluation.inc, "Function source outside the heap"): toString() returns
+ * (js_runtime_evaluation.c, "Function source outside the heap"): toString() returns
  * exactly the text, lazily compiled functions read their bodies from the
  * store, and the line/column table and file name stay, so Error.stack and
  * uncaught-error reports carry file:line:col.
@@ -573,10 +573,12 @@ static BrowserSharedBody *script_bytecode_lookup(
     return cached;
 }
 
-/* Serialize a freshly compiled module into the cache when there is room.
-   Like classic scripts, serialization is deferred to idle ticks so module
-   graph loading never stalls on synchronous JS_WriteObject; a flush before
-   navigation teardown still persists queued modules. */
+/* Queue a freshly compiled module's store when there is room; idle turns
+   serialize it (JS_WriteObject) and a flush before navigation teardown
+   stores what is still queued. A compile that finds the queue full stores
+   the oldest queued entry on the spot to make room, so a graph of more
+   modules than the queue holds does serialize during the load
+   (pending_bytecode_enqueue_module says why). */
 static bool pending_bytecode_enqueue_module(ScriptRuntime *runtime,
                                             JSContext *context,
                                             BrowserScriptBytecodeKey *key,
@@ -869,11 +871,13 @@ static bool import_map_add_set(ScriptRuntime *runtime, JSValueConst object,
         if (key == NULL || JS_IsException(value)
             || (JS_IsString(value) && address == NULL)) okay = false;
         else if (specifier != NULL && key[0] != '\0') {
-            if (module_url_like(key)) {
-                if (!fetch_resolve_url(base, key, normalized, sizeof(normalized)))
-                    specifier = NULL;
-                else specifier = normalized;
-            }
+            /* A key the fetcher cannot resolve (an absolute URL of a scheme
+               it does not know, such as web-mobile:entry) stays its own
+               text, the form such an opaque URL already has, and maps the
+               identical specifier. */
+            if (module_url_like(key)
+                && fetch_resolve_url(base, key, normalized, sizeof(normalized)))
+                specifier = normalized;
             bool mapped = false;
             if (address != NULL && memchr(address, 0, address_length) == NULL) {
                 if (module_blob_url_valid(address, address_length)) {
@@ -1135,17 +1139,18 @@ static char *runtime_module_normalize(JSContext *context,
     bool document_map = context == runtime->context;
     if (document_map) runtime_import_map_prepare(runtime);
     bool url_like = module_url_like(module_name);
+    /* A URL-like specifier the fetcher cannot resolve (a scheme it does not
+       know) is looked up in the import map as its own text, as the map
+       keeps such a key; unmapped, it fails below and is never fetched. */
+    bool url_valid = false;
     if (url_like) {
         size_t name_length = strlen(module_name);
-        if (module_blob_url_valid(module_name, name_length)) {
-            memcpy(resolved, module_name, name_length + 1u);
-        } else if (!fetch_resolve_url(base, module_name, resolved,
-                                      sizeof(resolved))) {
-            JS_ThrowTypeError(context, "invalid module specifier URL");
-            return NULL;
-        }
+        url_valid = module_blob_url_valid(module_name, name_length);
+        if (url_valid) memcpy(resolved, module_name, name_length + 1u);
+        else url_valid = fetch_resolve_url(base, module_name, resolved,
+                                           sizeof(resolved));
     }
-    const char *specifier = url_like ? resolved : module_name;
+    const char *specifier = url_valid ? resolved : module_name;
     const ScriptImportMapEntry *mapping = document_map
         ? runtime_import_map_match(runtime, specifier, base) : NULL;
     if (mapping != NULL) {
@@ -1162,8 +1167,9 @@ static char *runtime_module_normalize(JSContext *context,
             return NULL;
         }
         snprintf(resolved, sizeof(resolved), "%s", mapped);
-    } else if (!url_like) {
-        JS_ThrowTypeError(context, "unmapped bare module specifier");
+    } else if (!url_valid) {
+        JS_ThrowTypeError(context, url_like ? "invalid module specifier URL"
+                                            : "unmapped bare module specifier");
         return NULL;
     }
     /* A request with no module parent comes from a classic script (or a
@@ -1621,6 +1627,10 @@ static bool classic_bytecode_key_init(
  * a store; the source digest was taken during the load). A cache clear
  * (the session's epoch moves), JavaScript heap pressure, and a queue that
  * would exceed the table's ceiling or entry count drop queued stores too.
+ *
+ * Module compiles share the queue. A classic compile that finds it full is
+ * skipped; a module compile stores the oldest queued entry first
+ * (pending_bytecode_enqueue_module).
  */
 typedef struct ScriptBytecodePending {
     JSValue compiled;
@@ -1934,6 +1944,13 @@ static bool pending_bytecode_enqueue_module(ScriptRuntime *runtime,
     }
     if (!pending_bytecode_key_digest(key)) return false;
     if (runtime->bytecode_pending_count >= SCRIPT_BYTECODE_PENDING_LIMIT) {
+        /* Full: store the oldest now rather than skip this compile. Both
+           fill the table oldest first, but a module serialized while its
+           graph is still loading is smaller than one serialized at idle
+           (the functions the graph calls are still uncompiled), so on a
+           graph of more modules than the queue holds this keeps more of the
+           graph's compile work within the table's bytes for a revisit. When
+           the table has no room for the oldest, it is dropped unserialized. */
         (void) pending_bytecode_store_oldest(runtime, result, "stored");
         if (runtime->bytecode_pending_count >= SCRIPT_BYTECODE_PENDING_LIMIT)
             return false;
@@ -2376,7 +2393,7 @@ static bool script_runtime_evaluate_external_typed_run(
     /* A Module is always parsed in strict mode, where a WithStatement is a
        syntax error.  The capability tracer's `with` wrapper is therefore
        valid only for classic scripts.  Module globals are still observed by
-       the proxied host objects installed by page_capability_trace_setup();
+       the proxied host objects installed by navigation_page_capability_trace_setup();
        compiling the author's module source unchanged preserves module
        grammar and strict-mode semantics. */
     char *decoded = NULL;
@@ -2462,7 +2479,7 @@ static bool script_runtime_evaluate_external_typed_run(
                 if (cache_admitted) {
                     uint64_t restore_started_ns = js_rt_monotonic_time_ns();
                     /* Its functions read their text from the script's
-                       (evaluation.inc, "Function source outside the
+                       (js_runtime_evaluation.c, "Function source outside the
                        heap"). */
                     uint32_t restore_source = js_rt_source_store_begin_restore(
                         runtime, evaluated_source, evaluated_length);

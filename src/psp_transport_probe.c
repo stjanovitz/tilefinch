@@ -1,11 +1,15 @@
-/* Validation-only linker interposition. No shipping dependency, allocation,
+/* Validation-only attribution of the transport's curl calls: the fetch
+   probes of each multi call (tf_probe_fetch_multi_begin and _end) open a
+   window, and linker interposition times the libc, firmware and mbed TLS
+   primitives called inside it. No shipping dependency, allocation,
    socket-mode change, or change to curl's scheduling/ownership model. */
-#include <curl/curl.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
 #include <pspkernel.h>
 #include <pspnet_inet.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -55,31 +59,48 @@ static bool probe_cpu(int thread, uint64_t *clocks, SceKernelThreadRunStatus *st
     return true;
 }
 
-extern CURLMcode __real_curl_multi_perform(CURLM *, int *);
-extern CURLMcode __real_curl_multi_poll(CURLM *, struct curl_waitfd *, unsigned int, int, int *);
-static CURLMcode probe_multi_call(CURLM *multi, int *running,
-    struct curl_waitfd *extra, unsigned int extra_count, int timeout_ms, bool poll)
+/* The window's start, kept for its end: only the thread that owns the
+   window reads or writes these. */
+static uint64_t probe_window_start, probe_window_cpu;
+static bool probe_window_cpu_valid;
+static SceKernelThreadRunStatus probe_window_status;
+
+/* The fetch transport's probes (src/fetch/fetch_probes.h), which bracket
+   each curl_multi_perform and curl_multi_poll. curl is built as LTO
+   objects, so the linker cannot wrap those two: a call to a function
+   defined in an LTO object is bound before --wrap applies. A nested or
+   concurrent multi call opens no window and is not instrumented. */
+void tf_probe_fetch_multi_begin(bool *window);
+void tf_probe_fetch_multi_end(bool window, bool poll);
+
+void tf_probe_fetch_multi_begin(bool *window)
 {
     int thread = sceKernelGetThreadId(), expected = -1;
-    if (!atomic_compare_exchange_strong(&probe_owner, &expected, thread))
-        return poll ? __real_curl_multi_poll(multi, extra, extra_count, timeout_ms, running)
-                    : __real_curl_multi_perform(multi, running);
+    *window = atomic_compare_exchange_strong(&probe_owner, &expected, thread);
+    if (!*window) return;
+    int saved_errno = errno;
     memset(probe_calls, 0, sizeof(probe_calls));
     probe_nonblock_checks = probe_nonblock_bad = probe_nonblock_unreadable = 0;
     probe_select_zero_max = 0;
-    uint64_t before_cpu = 0, after_cpu = 0;
-    SceKernelThreadRunStatus before, after;
-    bool cpu_valid = probe_cpu(thread, &before_cpu, &before);
-    uint64_t start = probe_now();
-    CURLMcode result = poll ? __real_curl_multi_poll(multi, extra, extra_count, timeout_ms, running)
-                           : __real_curl_multi_perform(multi, running);
+    probe_window_cpu = 0;
+    probe_window_cpu_valid = probe_cpu(thread, &probe_window_cpu,
+                                       &probe_window_status);
+    errno = saved_errno;
+    probe_window_start = probe_now();
+}
+
+void tf_probe_fetch_multi_end(bool window, bool poll)
+{
+    if (!window) return;
     int saved_errno = errno;
-    uint64_t elapsed = probe_now() - start;
-    cpu_valid = probe_cpu(thread, &after_cpu, &after) && cpu_valid && after_cpu >= before_cpu;
+    uint64_t elapsed = probe_now() - probe_window_start;
+    uint64_t before_cpu = probe_window_cpu, after_cpu = 0;
+    SceKernelThreadRunStatus before = probe_window_status, after;
+    bool cpu_valid = probe_cpu(sceKernelGetThreadId(), &after_cpu, &after)
+        && probe_window_cpu_valid && after_cpu >= before_cpu;
     ProbeCall calls[PROBE_COUNT];
     memcpy(calls, probe_calls, sizeof(calls));
-    /* Only this thread accesses records until logging ends. Nested or
-       concurrent multi calls are not instrumented and cannot overwrite them. */
+    /* Only this thread accesses records until logging ends. */
     if (elapsed >= 100000 || probe_nonblock_checks) {
         psp_log_printf("tilefinch-transport-call: wall=%lluus cpu=%lluus cpu-valid=%u "
             "nonblock=%u bad=%u unreadable=%u select-zero-max=%lluus op=%s\n",
@@ -103,14 +124,7 @@ static CURLMcode probe_multi_call(CURLM *multi, int *running,
     }
     atomic_store_explicit(&probe_owner, -1, memory_order_release);
     errno = saved_errno;
-    return result;
 }
-
-CURLMcode __wrap_curl_multi_perform(CURLM *multi, int *running)
-{ return probe_multi_call(multi, running, NULL, 0, 0, false); }
-CURLMcode __wrap_curl_multi_poll(CURLM *multi, struct curl_waitfd *extra,
-    unsigned int extra_count, int timeout_ms, int *numfds)
-{ return probe_multi_call(multi, numfds, extra, extra_count, timeout_ms, true); }
 
 /* Preserve the primitive's errno even when timing uses PSP services. Timings
    are inclusive: DNS may internally call another wrapped primitive. */
@@ -303,19 +317,30 @@ int __wrap_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *errorfds,
     return result;
 }
 
-extern int __real_curlx_nonblock(curl_socket_t, int);
-int __wrap_curlx_nonblock(curl_socket_t fd, int nonblock)
+/* curl makes a socket nonblocking with fcntl (curlx_nonblock, which is
+   inside the LTO objects and cannot be wrapped itself): read the mode back
+   from the firmware. */
+extern int __real_fcntl(int, int, ...);
+int __wrap_fcntl(int fd, int cmd, ...)
 {
-    int result = __real_curlx_nonblock(fd, nonblock), saved_errno = errno;
+    int value = 0;
+    if (cmd != F_GETFL && cmd != F_GETFD) {
+        va_list arguments;
+        va_start(arguments, cmd);
+        value = va_arg(arguments, int);
+        va_end(arguments);
+    }
+    int result = __real_fcntl(fd, cmd, value), saved_errno = errno;
+    bool nonblock = cmd == F_SETFL && (value & O_NONBLOCK) != 0;
     if (result == 0 && nonblock && probe_active()) {
-        int value = -1;
-        socklen_t length = sizeof(value);
+        int mode = -1;
+        socklen_t length = sizeof(mode);
         probe_nonblock_checks++;
         /* libc maps curl's descriptor to the firmware socket. Passing fd
            straight to sceNetInetGetsockopt would inspect a different socket. */
-        if (getsockopt(fd, SOL_SOCKET, SO_NONBLOCK, &value, &length) < 0 || length != sizeof(value))
+        if (getsockopt(fd, SOL_SOCKET, SO_NONBLOCK, &mode, &length) < 0 || length != sizeof(mode))
             probe_nonblock_unreadable++;
-        else if (!value) probe_nonblock_bad++;
+        else if (!mode) probe_nonblock_bad++;
     }
     errno = saved_errno;
     return result;

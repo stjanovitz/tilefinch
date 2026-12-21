@@ -445,6 +445,1004 @@ static int test_offset_geometry_semantics(void)
     return 0;
 }
 
+static int test_stream_dom_fast_paths(void)
+{
+    puts("test: fast wrap, localName cache, MutationObserver mask, Range delete, and text style invariance");
+    static const char *html =
+        "<!doctype html><html><head><style id=st>"
+        ".box{color:rgb(1,2,3)}.box:empty{color:rgb(9,8,7)}"
+        "</style></head><body>"
+        "<div id=box class=box>hi</div>"
+        "<div id=rhost><!--s--><p id=p1>a<b>b</b></p><span id=s1>c</span><!--e--></div>"
+        "<div id=fhost></div>"
+        "</body></html>";
+    BridgePage page;
+    CHECK(bridge_page_open(&page, html));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const out=[];"
+        /* 1. Fast wrapper prototypes + fallback (SVG, custom element, unknown). */
+        "const d=document.createElement('div'),sp=document.createElement('span'),"
+        "tx=document.createTextNode('t'),cm=document.createComment('c'),"
+        "fr=document.createDocumentFragment(),"
+        "svg=document.createElementNS('http://www.w3.org/2000/svg','linearGradient'),"
+        "up=document.createElementNS('http://www.w3.org/1999/xhtml','DIV'),"
+        "pr=document.createElementNS('http://www.w3.org/1999/xhtml','h:div'),"
+        "ce=document.createElement('x-widget');"
+        "out.push([d instanceof HTMLDivElement,sp instanceof HTMLSpanElement,"
+        "tx instanceof Text,cm instanceof Comment,fr instanceof DocumentFragment,"
+        "svg instanceof SVGElement,up instanceof HTMLUnknownElement,"
+        "pr instanceof HTMLDivElement,ce instanceof HTMLElement].join(','));"
+        /* 2. localName cache preserves HTML lowercase and XML/SVG case. */
+        "out.push([d.localName,d.localName,sp.localName,svg.localName,up.localName,pr.localName].join(','));"
+        /* 3. Non-empty->non-empty text keeps cascade style; :empty still invalidates. */
+        "const box=document.getElementById('box'),st=document.getElementById('st');"
+        "const c1=getComputedStyle(box).color;"
+        "box.firstChild.data='hello world';"
+        "const c2=getComputedStyle(box).color;"
+        "box.firstChild.data='';"
+        "const c3=getComputedStyle(box).color;"
+        "box.firstChild.data='back';"
+        "const c4=getComputedStyle(box).color;"
+        "box.textContent='still';"
+        "const c5=getComputedStyle(box).color;"
+        "st.textContent='.box{color:rgb(4,5,6)}.box:empty{color:rgb(9,8,7)}';"
+        "out.push([c1,c2,c3,c4,c5].join('|'));"
+        /* 4. MutationObserver global interest mask + dynamic observe/disconnect. */
+        "const cl=[],at=[];"
+        "const mo1=new MutationObserver(rs=>{for(const r of rs)cl.push(r.type)});"
+        "mo1.observe(box,{childList:true});"
+        "box.setAttribute('data-k','1');box.style.opacity='0.9';box.firstChild.data='still2';"
+        "const mo2=new MutationObserver(rs=>{for(const r of rs)at.push(r.attributeName+':'+r.oldValue)});"
+        "mo2.observe(box,{attributes:true,attributeOldValue:true});"
+        "box.setAttribute('data-k','2');box.style.opacity='0.8';"
+        "const r2=mo2.takeRecords();for(const r of r2)at.push(r.attributeName+':'+r.oldValue);"
+        "mo2.disconnect();"
+        "box.setAttribute('data-k','3');"
+        "out.push(mo1.takeRecords().length+'|'+at.join(','));"
+        /* 5. Direct Range.deleteContents (character data, same-parent, cross-element). */
+        "const rhost=document.getElementById('rhost');"
+        "const cr=document.createRange();cr.setStart(box.firstChild,1);cr.setEnd(box.firstChild,5);cr.deleteContents();"
+        "const xr=document.createRange();xr.setStart(rhost.querySelector('#p1').firstChild,1);"
+        "xr.setEnd(rhost.querySelector('#s1').firstChild,1);xr.deleteContents();"
+        "const sr=document.createRange();sr.setStartAfter(rhost.firstChild);sr.setEndBefore(rhost.lastChild);sr.deleteContents();"
+        "out.push(box.textContent+'|'+rhost.childNodes.length+'|'+rhost.firstChild.data+','+rhost.lastChild.data);"
+        /* 6. appendChild(DocumentFragment) fast path + childList mutation record. */
+        "const fh=document.getElementById('fhost'),flog=[];"
+        "const mof=new MutationObserver(rs=>{for(const r of rs)flog.push(r.addedNodes.length+'/'+r.removedNodes.length)});"
+        "mof.observe(fh,{childList:true});"
+        "const df=document.createDocumentFragment();"
+        "for(let i=0;i<4;i++){const x=document.createElement('span');x.textContent=String(i);df.appendChild(x);}"
+        "mof.observe(df,{childList:true});"
+        "fh.appendChild(df);"
+        "for(const r of mof.takeRecords())flog.push(r.addedNodes.length+'/'+r.removedNodes.length);"
+        "out.push(fh.textContent+'|'+df.childNodes.length+'|'+flog.join(','));"
+        "globalThis.pocSummary=out.join('\\n');})()",
+        "true,true,true,true,true,true,true,true,true\n"
+        "div,div,span,linearGradient,DIV,div\n"
+        "rgb(1, 2, 3)|rgb(1, 2, 3)|rgb(9, 8, 7)|rgb(1, 2, 3)|rgb(1, 2, 3)\n"
+        "0|data-k:1,style:opacity: 0.9;\n"
+        "s2|2|s,e\n"
+        "0123|0|0/4,4/0"));
+    /* After the turn's stylesheet rebuild, <style> textContent takes effect. */
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "globalThis.pocSummary=getComputedStyle(document.getElementById('box')).color;",
+        "rgb(4, 5, 6)"));
+    /* Range.deleteContents through partially contained levels three deep
+       on each side; the range ends collapsed between the two paragraphs. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const h=document.createElement('div');document.body.appendChild(h);"
+        "h.innerHTML='<p><b>xy<i>12</i></b>z</p><p><u>ab<s>cd</s></u>ef</p>';"
+        "const r=document.createRange();"
+        "r.setStart(h.querySelector('i').firstChild,1);"
+        "r.setEnd(h.querySelector('s').firstChild,1);r.deleteContents();"
+        "globalThis.pocSummary=[h.innerHTML,r.startContainer===h,r.startOffset,"
+        "r.collapsed].join('|')})()",
+        "<p><b>xy<i>1</i></b></p><p><u><s>d</s></u>ef</p>|true|1|true"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* A frame inserted through a DocumentFragment (appendChild, insertBefore
+   and every method built on them) or before a sibling loads its srcdoc,
+   as one appended alone does. */
+static int test_fragment_insertion_loads_frames(void)
+{
+    puts("test: frames inserted through a fragment or before a sibling load");
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><body><p id=x>x</p></body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const b=document.body,x=document.getElementById('x'),F=[],"
+        "mk=id=>{const i=document.createElement('iframe');i.srcdoc=id;"
+        "F.push(i);return i},"
+        "frag=id=>{const f=document.createDocumentFragment();"
+        "f.appendChild(mk(id));return f},"
+        "spare=()=>b.appendChild(document.createElement('div'));"
+        "b.appendChild(frag('a'));b.insertBefore(frag('b'),x);"
+        "b.insertBefore(mk('c'),x);b.append(frag('d'));b.prepend(frag('e'));"
+        "x.before(frag('f'));x.after(frag('g'));b.append(mk('h'),mk('i'));"
+        "spare().replaceWith(frag('j'));spare().replaceChildren(frag('k'));"
+        "globalThis.pocSummary=F.map(i=>{const w=i.contentWindow,"
+        "d=w&&w.document;return d&&d.body?d.body.textContent:'-'}).join()})()",
+        "a,b,c,d,e,f,g,h,i,j,k"));
+    /* So do the frames inside an inserted element, however it is inserted,
+       in tree order; and a script moved in with a frame runs after the
+       frame loaded, as one inserted after it does. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const b=document.body,x=document.getElementById('x'),F=[],"
+        "text=i=>{const w=i.contentWindow,d=w&&w.document;"
+        "return d&&d.body?d.body.textContent:'-'},"
+        "mk=id=>{const i=document.createElement('iframe');i.srcdoc=id;"
+        "F.push(i);return i},"
+        "wrap=(...ids)=>{const w=document.createElement('div');"
+        "for(const id of ids)w.appendChild(document.createElement('p'))"
+        ".appendChild(mk(id));return w},"
+        "frag=(...n)=>{const f=document.createDocumentFragment();"
+        "f.append(...n);return f},"
+        "spare=()=>b.appendChild(document.createElement('div'));"
+        "b.appendChild(wrap('a','b'));b.insertBefore(wrap('c'),x);"
+        "b.appendChild(frag(wrap('d'),wrap('e')));"
+        "b.insertBefore(frag(wrap('f')),x);b.append(wrap('g'));"
+        "x.after(wrap('h'));spare().replaceWith(wrap('i'));"
+        "spare().replaceChildren(wrap('j'));"
+        "const loose=wrap('k');const before=text(F[F.length-1]);"
+        "b.appendChild(loose);"
+        "const s=document.createElement('script');globalThis.frameSeen=F;"
+        "globalThis.frameText=text;"
+        "s.textContent='globalThis.frameOrder=frameText("
+        "frameSeen[frameSeen.length-1])';"
+        "b.appendChild(frag(s,wrap('l')));"
+        "globalThis.pocSummary=[F.map(text).join(),before,frameOrder]"
+        ".join('|')})()",
+        "a,b,c,d,e,f,g,h,i,j,k,l|-|l"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* A dir=auto element takes its direction from the first strong character
+   of the text below it, so a text write that keeps every selector match can
+   still restyle it and, through inheritance, its subtree; the text may sit
+   several levels down. Computed style and the laid-out line both follow. */
+static int test_auto_direction_follows_text(void)
+{
+    puts("test: dir=auto direction follows text writes below it");
+    static const char *html =
+        "<!doctype html><html><head><style>body{margin:0}"
+        "p,div{width:400px;margin:0}</style></head><body>"
+        "<p id=own dir=auto>hello</p>"
+        "<div id=anc dir=auto><span><b id=deep>hello</b></span></div>"
+        "<div id=grow dir=auto><span id=gs></span></div>"
+        "<p id=plain>hello</p>"
+        "</body></html>";
+    BridgePage page;
+    CHECK(bridge_page_open(&page, html));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const out=[],$=(i)=>document.getElementById(i),"
+        "dir=(i)=>getComputedStyle($(i)).direction;"
+        "const own=$('own'),deep=$('deep'),plain=$('plain');"
+        "const he='\\u05e9\\u05dc\\u05d5\\u05dd';"
+        /* Retained styles first: the writes below must drop them. */
+        "out.push([dir('own'),dir('anc'),dir('deep'),dir('grow'),dir('gs'),dir('plain')].join());"
+        "own.firstChild.data=he;deep.firstChild.data=he;plain.firstChild.data=he;"
+        "out.push([dir('own'),dir('anc'),dir('deep'),dir('plain')].join());"
+        "own.textContent='hello '+he;deep.textContent=he+' hello';"
+        "out.push([dir('own'),dir('anc'),dir('deep')].join());"
+        "own.textContent='hello';deep.firstChild.data='hello';"
+        "out.push([dir('own'),dir('anc'),dir('deep')].join());"
+        /* A text node appended (a child-list change) two levels down. */
+        "$('gs').appendChild(document.createTextNode(he));"
+        "out.push([dir('grow'),dir('gs')].join());"
+        "deep.firstChild.data=he;"
+        "globalThis.pocSummary=out.join('|');})()",
+        "ltr,ltr,ltr,ltr,ltr,ltr|rtl,rtl,rtl,ltr|ltr,rtl,rtl|ltr,ltr,ltr|"
+        "rtl,rtl"));
+    /* The line lays out in the new direction: right-aligned in its box. */
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const b=document.getElementById('deep').getBoundingClientRect();"
+        "const r=b.right>390&&b.left>200;"
+        "document.getElementById('deep').firstChild.data='hello';"
+        "const a=document.getElementById('deep').getBoundingClientRect();"
+        "globalThis.pocSummary=r+','+(a.left<10)+','"
+        "+getComputedStyle(document.getElementById('anc')).direction;})()",
+        "true,true,ltr"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* A shadow root on a detached host (a feature probe) cannot change what
+   renders, so it must not hold the page on the shadow-aware slow paths; it
+   counts from the change that connects its host, and stops counting when
+   the host leaves. Each state is checked against what lays out: shadow
+   content, a named slot, an unslotted light child, a data-* rule only the
+   shadow sheet tests, a nested root, and the same reads within one turn. */
+static int test_shadow_roots_count_when_connected(void)
+{
+    puts("test: only connected shadow roots turn on the shadow paths");
+    static const char *html =
+        "<!doctype html><html><head><style>body{margin:0}"
+        "#plain{height:20px}</style></head><body>"
+        "<div id=plain></div><p id=after style='margin:0'>after</p>"
+        "</body></html>";
+    BridgePage page;
+    CHECK(bridge_page_open(&page, html));
+    ScriptRuntime *runtime = page.session.page.runtime;
+    CHECK(!script_runtime_has_shadow_roots(runtime));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const h=document.createElement('div');"
+        "const sr=h.attachShadow({mode:'open'});"
+        "sr.innerHTML='<style>.x{height:10px}.x[data-big]{height:100px}"
+        "::slotted(span){display:block;height:7px}</style>"
+        "<div class=x id=x></div><div id=nest></div><slot name=s></slot>';"
+        "const inner=sr.getElementById('nest').attachShadow({mode:'open'});"
+        "inner.innerHTML='<div id=n style=\"height:3px\"></div>';"
+        "const a=document.createElement('span');a.slot='s';a.textContent='A';"
+        "const b=document.createElement('span');b.textContent='B';"
+        "h.append(a,b);"
+        "Object.assign(globalThis,{H:h,X:sr.getElementById('x'),A:a,B:b,"
+        "N:inner.getElementById('n')});"
+        /* A closed probe root on a detached div, dropped at once. */
+        "const probe=document.createElement('div');"
+        "probe.attachShadow({mode:'closed'}).innerHTML='<b>p</b>';"
+        "globalThis.top_=()=>document.getElementById('after')"
+        ".getBoundingClientRect().top;"
+        "globalThis.pocSummary=String(top_());})()",
+        "20"));
+    CHECK(!script_runtime_has_shadow_roots(runtime));
+    /* Connecting the host turns the paths on at once, and the same turn's
+       geometry read sees the shadow content and the slotted child only. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{document.body.insertBefore(H,document.getElementById('after'));"
+        "globalThis.pocSummary=top_()+','+B.getBoundingClientRect().height"
+        "+','+getComputedStyle(A).height;})()",
+        "40,0,7px"));
+    CHECK(script_runtime_has_shadow_roots(runtime));
+    CHECK(navigation_relayout(&page.session));
+    /* A data-* write that only the shadow sheet tests, then slotting the
+       other child: both lay out, in the same turn and after a relayout. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{X.setAttribute('data-big','');const t1=top_();"
+        "B.slot='s';const t2=top_();"
+        "globalThis.pocSummary=t1+','+t2;})()",
+        "130,137"));
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "globalThis.pocSummary=top_()+','+N.getBoundingClientRect().height;",
+        "137,3"));
+    /* Removed: the paths turn off; writes while detached; reconnected. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{H.remove();globalThis.pocSummary=String(top_());})()", "20"));
+    CHECK(!script_runtime_has_shadow_roots(runtime));
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{X.removeAttribute('data-big');N.style.height='5px';"
+        "globalThis.pocSummary=String(top_());})()", "20"));
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{document.body.appendChild(H);"
+        "const p=document.getElementById('after');"
+        "globalThis.pocSummary=H.getBoundingClientRect().height+','"
+        "+(H.getBoundingClientRect().top-p.getBoundingClientRect().bottom)"
+        "+','+getComputedStyle(B).height;})()",
+        "29,0,7px"));
+    CHECK(script_runtime_has_shadow_roots(runtime));
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "globalThis.pocSummary=H.getBoundingClientRect().height+','"
+        "+N.getBoundingClientRect().height;",
+        "29,5"));
+    CHECK(bridge_page_close(&page));
+    /* A root attached to a host already in the document counts at once.
+       (The parser keeps <template shadowrootmode> a template: there is no
+       declarative shadow root to count.) */
+    static const char *connected =
+        "<!doctype html><html><body><div id=d></div>"
+        "<p id=after style='margin:0'>a</p></body></html>";
+    CHECK(bridge_page_open(&page, connected));
+    CHECK(!script_runtime_has_shadow_roots(page.session.page.runtime));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const d=document.getElementById('d');"
+        "d.attachShadow({mode:'open'}).innerHTML="
+        "'<p style=\"margin:0;height:9px\"></p>';"
+        "globalThis.pocSummary=String(document.getElementById('after')"
+        ".getBoundingClientRect().top-d.getBoundingClientRect().top);})()",
+        "9"));
+    CHECK(script_runtime_has_shadow_roots(page.session.page.runtime));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* getComputedStyle keeps resolved var() values across reads; a write keeps
+   those of elements its change cannot reach and drops the rest. Every step
+   reads an untouched element too, so kept values are in play when the
+   changed ones are read again: custom properties set inline on an ancestor,
+   switched by class and sibling toggles, through :has(), through a chained
+   var(), in a rule changed from CSSOM, and on an element replaced by a new
+   one (whose address may be the old one's). */
+static int test_computed_style_variables_follow_changes(void)
+{
+    puts("test: computed var() values follow custom-property changes");
+    static const char *html =
+        "<!doctype html><html><head><style id=st>"
+        ":root{--c:rgb(1,1,1)}.a{--c:rgb(2,2,2)}.theme .x{--c:rgb(3,3,3)}"
+        "#s1.on+#s2{--c:rgb(4,4,4)}.p:has(.mark){--c:rgb(5,5,5)}"
+        ".t{color:var(--c)}.d{--d:var(--c)}.d .t2{color:var(--d)}"
+        ".r{--c:rgb(7,7,7)}"
+        "</style></head><body>"
+        "<div id=outer><div id=mid><p id=t1 class=t>x</p></div></div>"
+        "<div id=other><p id=t3 class=t>x</p></div>"
+        "<div><i id=s1></i><p id=s2 class=t>x</p></div>"
+        "<div class=p id=hp><span id=hs></span><p id=t4 class=t>x</p></div>"
+        "<div id=dw><div id=dd class=d><p id=t5 class=t2>x</p></div></div>"
+        "<div id=rw class=r><p id=t6 class=t>x</p></div>"
+        "</body></html>";
+    BridgePage page;
+    CHECK(bridge_page_open(&page, html));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const out=[],$=(i)=>document.getElementById(i),"
+        "c=(i)=>getComputedStyle($(i)).color.replace(/rgb\\((\\d), \\d, \\d\\)/,'$1'),"
+        "row=(...ids)=>out.push(ids.map(c).join(''));"
+        "row('t1','t3','s2','t4','t5','t6');"
+        "$('outer').style.setProperty('--c','rgb(9,9,9)');row('t1','t3');"
+        "$('mid').className='a';row('t1','t3');"
+        "$('outer').removeAttribute('style');$('mid').className='';"
+        "$('outer').className='theme';$('t1').classList.add('x');row('t1','t3');"
+        "$('outer').className='';row('t1','t3');"
+        "$('s1').className='on';row('s2','t3');"
+        "$('s1').className='';row('s2','t3');"
+        "$('hs').className='mark';row('t4','t3');"
+        "$('hs').className='';row('t4','t3');"
+        "$('dw').style.setProperty('--c','rgb(8,8,8)');row('t5','t3');"
+        "$('dw').removeAttribute('style');row('t5','t3');"
+        /* Replaced by a new element of another class, at the same place. */
+        "const old=$('t6');old.remove();"
+        "const n=document.createElement('p');n.id='t6';n.className='t';"
+        "$('rw').className='';$('rw').appendChild(n);row('t6','t3');"
+        "globalThis.pocSummary=out.join('|');})()",
+        "111117|91|21|31|11|41|11|51|11|81|11|11"));
+    /* A rule's custom property changed through CSSOM, read after the
+       owner's relayout takes the sheet change. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const r=[...document.getElementById('st').sheet.cssRules]"
+        ".find(x=>x.selectorText==='.a');"
+        "document.getElementById('mid').className='a';"
+        "const before=getComputedStyle(document.getElementById('t1')).color;"
+        "r.style.setProperty('--c','rgb(6,6,6)');"
+        "globalThis.pocSummary=before;})()",
+        "rgb(2, 2, 2)"));
+    CHECK(navigation_relayout(&page.session));
+    CHECK(bridge_page_eval(&page,
+        "globalThis.pocSummary=getComputedStyle(document.getElementById('t1'))"
+        ".color+'|'+getComputedStyle(document.getElementById('t3')).color;",
+        "rgb(6, 6, 6)|rgb(1, 1, 1)"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+static int test_detached_native_interop_and_template_display(void)
+{
+    puts("test: detached parent <-> native node interop and <template>/<input type=hidden> UA display");
+    static const char *html =
+        "<!doctype html><html><body>"
+        "<template id=tpl><span>hidden</span></template>"
+        "<input id=hid type=hidden value=a>"
+        "</body></html>";
+    BridgePage page;
+    CHECK(bridge_page_open(&page, html));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const out=[];"
+        /* 1. UA display:none on <template> and <input type=hidden>. */
+        "const tpl=document.getElementById('tpl'),hid=document.getElementById('hid');"
+        "out.push(getComputedStyle(tpl).display+','+getComputedStyle(hid).display);"
+        "hid.value='b';"
+        "out.push(hid.value);"
+        /* 2. Native <template>.content moved into detached element via ownerDocument. */
+        "const r=document.createElement('template');"
+        "r.innerHTML='<!><h4 data-a=\"1\"></h4><!><!>';"
+        "const e=r.content.ownerDocument.createElement('x-frag');"
+        "e.appendChild(r.content);"
+        "const firstChildGet=Object.getOwnPropertyDescriptor(Node.prototype,'firstChild').get;"
+        "const nextSiblingGet=Object.getOwnPropertyDescriptor(Node.prototype,'nextSibling').get;"
+        "const prevSiblingGet=Object.getOwnPropertyDescriptor(Node.prototype,'previousSibling').get;"
+        "const parentNodeGet=Object.getOwnPropertyDescriptor(Node.prototype,'parentNode').get;"
+        "const f0=firstChildGet.call(e);"
+        "const f1=nextSiblingGet.call(f0);"
+        "out.push([r.content.childNodes.length,e.childNodes.length,"
+        "f0&&f0.nodeType,f1&&f1.nodeName,prevSiblingGet.call(f1)===f0,"
+        "parentNodeGet.call(f0)===e,f0.isConnected].join(','));"
+        /* 3. Drain detached parent into native DocumentFragment using captured Node.prototype.firstChild. */
+        "const df=document.createDocumentFragment();"
+        "let guard=0,n;"
+        "while((n=firstChildGet.call(e))!==null&&++guard<16)df.appendChild(n);"
+        "const cl=df.cloneNode(true);"
+        "const names=Array.from(cl.childNodes).map(x=>x.nodeName).join(',');"
+        "out.push([guard,e.childNodes.length,df.childNodes.length,"
+        "df.firstChild.parentNode===df,df.firstChild.nextSibling.nodeName,"
+        "names,cl.childNodes[1].getAttribute('data-a')].join(','));"
+        "globalThis.pocSummary=out.join('\\n');})()",
+        "none,none\n"
+        "b\n"
+        "0,4,8,H4,true,true,false\n"
+        "4,0,4,true,H4,#comment,H4,#comment,#comment,1"));
+    /* 4. An element of a document with no native backing (the template
+       contents owner, createDocument(), an XML DOMParser document) stays
+       the one object for its node once inserted: its children's parent,
+       closest(), getElementById(), the body's children and the event path
+       all answer it, its classList works, and a listener added on it hears
+       its child's click. So does a script-side text node. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const X='http://www.w3.org/1999/xhtml',out=[],b=document.body;"
+        "const docs=[document.createElement('template').content.ownerDocument,"
+        "document.implementation.createDocument(X,'html',null),"
+        "new DOMParser().parseFromString('<r xmlns=\"'+X+'\"/>','application/xml')];"
+        "for(let i=0;i<docs.length;i++){const d=docs[i],e=d.createElementNS(X,'div'),"
+        "inner=d.createElementNS(X,'section'),a=document.createElement('span'),"
+        "t=d.createTextNode('t'+i);e.id='ident'+i;inner.appendChild(a);"
+        "e.appendChild(inner);const was=e.__handle===undefined&&"
+        "inner.__handle===undefined;"
+        "if(i===1)b.insertBefore(e,b.firstChild);else b.appendChild(e);"
+        "b.appendChild(t);let heard=0;e.addEventListener('click',()=>heard++);"
+        "a.click();e.classList.add('k'+i);"
+        "out.push([was,a.parentNode===inner,inner.parentNode===e,"
+        "a.closest('div')===e,document.getElementById(e.id)===e,"
+        "(i===1?b.firstChild:b.lastChild.previousSibling)===e,"
+        "b.lastChild===t,t.previousSibling===e||i===1,e.firstChild===inner,"
+        "heard,e.getAttribute('class')].join(','))}"
+        "globalThis.pocSummary=out.join('\\n');})()",
+        "true,true,true,true,true,true,true,true,true,1,k0\n"
+        "true,true,true,true,true,true,true,true,true,1,k1\n"
+        "true,true,true,true,true,true,true,true,true,1,k2"));
+    /* 4b. Once inserted, a script-side text or comment node's data is the
+       native node's: a write reaches the document, a native write is read
+       back, and the CharacterData methods edit what the document holds. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const d=document.createElement('template').content.ownerDocument,"
+        "h=document.createElement('div'),t=d.createTextNode('old'),"
+        "c=d.createComment('note');document.body.appendChild(h);"
+        "h.appendChild(t);h.appendChild(c);const out=[];t.data='new';"
+        "out.push(h.textContent);t.textContent='native';"
+        "out.push(t.data,t.length);t.appendData('!');out.push(h.textContent);"
+        "const tail=t.splitText(6);out.push(t.data,tail.data,h.textContent);"
+        "c.data='changed';out.push(h.innerHTML.indexOf('<!--changed-->')>=0,"
+        "c.cloneNode().data,t.cloneNode().data,"
+        "Object.prototype.hasOwnProperty.call(t,'data'));h.remove();"
+        "globalThis.pocSummary=out.join(',');})()",
+        "new,native,6,native!,native,!,native!,true,changed,native,false"));
+    /* 4c. Once inserted, a script-side element answers queries from the
+       document's tree, and a deep clone carries template contents. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const X='http://www.w3.org/1999/xhtml',"
+        "d=document.createElement('template').content.ownerDocument,"
+        "e=d.createElementNS(X,'div'),inner=d.createElementNS(X,'span');"
+        "inner.className='in';e.id='queried';e.appendChild(inner);"
+        "document.body.appendChild(e);const late=document.createElement('b');"
+        "late.className='late';e.appendChild(late);"
+        "const t=document.createElement('template');t.innerHTML='<i>x</i>';"
+        "e.appendChild(t);const copy=e.cloneNode(true),out=["
+        "e.childNodes.length,e.children.length,e.childNodes[1]===late,"
+        "e.querySelector('span')===inner,e.querySelector('.late')===late,"
+        "e.querySelectorAll('span,b').length,"
+        "e.getElementsByTagName('b').length,"
+        "document.getElementById('queried').querySelector('.in')===inner,"
+        "copy.querySelector('template').content.firstChild.localName];"
+        "e.remove();globalThis.pocSummary=out.join(',');})()",
+        "3,3,true,true,true,2,1,true,i"));
+    /* So do the methods a script-side container defines for itself:
+       after insertion append, prepend and replaceChildren are the
+       native ones and change the document's tree, for an element of a
+       script-side document and one of the template contents owner
+       alike. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const X='http://www.w3.org/1999/xhtml',out=[],"
+        "docs=[document.implementation.createHTMLDocument(''),new Document(),"
+        "document.createElement('template').content.ownerDocument];"
+        "for(const d of docs){const e=d.createElementNS(X,'div'),"
+        "n=document.createElement('div');"
+        "e.appendChild(d.createElementNS(X,'i'));"
+        "document.body.appendChild(e);"
+        "e.append(document.createElement('b'),'t');"
+        "e.prepend(document.createElement('u'));"
+        "out.push(e.innerHTML,e.childNodes.length,e.firstChild.localName,"
+        "document.body.lastChild===e&&e.querySelector('b')===e.children[2],"
+        "e.append===n.append&&e.prepend===n.prepend&&"
+        "e.replaceChildren===n.replaceChildren&&"
+        "e.appendChild===n.appendChild&&e.dispatchEvent===n.dispatchEvent);"
+        "e.replaceChildren(document.createElement('s'));"
+        "out.push(e.innerHTML,e.childNodes.length);e.remove();}"
+        "globalThis.pocSummary=out.join(',');})()",
+        "<u></u><i></i><b></b>t,4,u,true,true,<s></s>,1,"
+        "<u></u><i></i><b></b>t,4,u,true,true,<s></s>,1,"
+        "<u></u><i></i><b></b>t,4,u,true,true,<s></s>,1"));
+    /* 4d. An event on a detached tree stops at the tree's root without
+       reading the page's document.body, which a page may redefine; one on
+       an attached tree goes on to the document and the window. */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const out=[],seen=[],body=document.body;let reads=0;"
+        "Object.defineProperty(document,'body',{configurable:true,"
+        "get(){reads++;return body}});"
+        "const a=document.createElement('div'),"
+        "b=a.appendChild(document.createElement('p')),"
+        "on=e=>seen.push(e.currentTarget===window?'w':"
+        "e.currentTarget===document?'d':e.currentTarget.localName);"
+        "[window,document,a,b].forEach(t=>t.addEventListener('poke',on));"
+        "b.dispatchEvent(new Event('poke',{bubbles:true}));"
+        "out.push(seen.join(''),reads);seen.length=0;"
+        "body.appendChild(a);reads=0;"
+        "b.dispatchEvent(new Event('poke',{bubbles:true}));"
+        "out.push(seen.join(''),reads);"
+        "[window,document].forEach(t=>t.removeEventListener('poke',on));"
+        "a.remove();delete document.body;"
+        "out.push(document.body===body);"
+        "globalThis.pocSummary=out.join(',');})()",
+        "pdiv,0,pdivdw,0,true"));
+    /* 5. CSSOM rule parsing via native __tilefinchCssRuleOpen (comments,
+       quoted braces in attribute selectors, UTF-16 emoji, selectorText set). */
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const st=document.createElement('style');"
+        "st.textContent='/* { */ .a[data-x=\"{\"] /* } */ { color: red; }\\n'"
+        "+'.😀 { margin: 1px; }\\n'"
+        "+'@media screen { .b { display: block; } }';"
+        "document.head.appendChild(st);"
+        "const rs=st.sheet.cssRules;"
+        "rs[0].selectorText='.a2';"
+        "globalThis.pocSummary=[rs.length,rs[0].selectorText,rs[0].style.color,"
+        "rs[1].selectorText,rs[2].cssRules[0].selectorText,"
+        "typeof globalThis.__tilefinchCssRuleOpen,"
+        "typeof globalThis.__tilefinchCssMotionExtract].join('|');"
+        "})()",
+        "3|.a2|red|.😀|.b|undefined|undefined"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+static int test_css_anchor_positioning(void)
+{
+    puts("test: CSS Anchor Positioning Level 1 supports, CSSOM, and layout");
+    BridgePage page;
+    static const char anchor_html[] =
+        "<!doctype html><html><head><style>"
+        "html, body { margin: 0; padding: 0; }"
+        "@position-try --flip-alt { position-area: bottom; }"
+        ".probe-ok { color: rgb(1, 2, 3); }"
+        "@supports (anchor-name: --a) and (position-anchor: --a) "
+        "and (position-area: bottom) and (top: anchor(bottom)) "
+        "and (width: anchor-size(width)) and (align-self: anchor-center) {"
+        "  .probe-ok { color: rgb(10, 20, 30); }"
+        "}"
+        "#anc { position: absolute; left: 40px; top: 30px; width: 80px; height: 24px; "
+        "       anchor-name: --box; }"
+        "#t1 { position: fixed; left: anchor(--box left); top: anchor(--box bottom); "
+        "      width: anchor-size(--box width); height: calc(anchor-size(--box height) + 6px); }"
+        "#t2 { position: fixed; position-anchor: --box; position-area: bottom; "
+        "      width: 20px; height: 10px; }"
+        "#t3 { position: fixed; left: anchor(--missing right, 13px); "
+        "      top: anchor(--missing bottom, 17px); width: 10px; height: 10px; }"
+        "#t4 { position: fixed; position-anchor: --missing; position-visibility: anchors-valid; "
+        "      left: 50px; top: 50px; width: 12px; height: 12px; }"
+        "#scope { anchor-scope: --scoped; position: relative; }"
+        "#outer-s { position: absolute; left: 10px; top: 10px; width: 20px; height: 20px; "
+        "           anchor-name: --scoped; }"
+        "#inner-t { position: fixed; left: anchor(--scoped right, 99px); top: 0; "
+        "           width: 10px; height: 10px; }"
+        "#flip-anc { position: absolute; left: 10px; top: 2px; width: 30px; height: 20px; "
+        "            anchor-name: --top-edge; }"
+        "#flip-box { position: fixed; position-anchor: --top-edge; position-area: top; "
+        "            position-try-fallbacks: flip-block; width: 30px; height: 20px; }"
+        "#pop-btn { position: absolute; left: 120px; top: 50px; width: 40px; height: 18px; }"
+        "#pop-el { position: fixed; top: anchor(bottom); left: anchor(left); "
+        "          width: 20px; height: 10px; margin: 0; padding: 0; border: 0; }"
+        "</style></head><body>"
+        "<div id=ok class=probe-ok></div>"
+        "<div id=anc></div><div id=t1></div><div id=t2></div>"
+        "<div id=t3></div><div id=t4></div>"
+        "<div id=outer-s></div><div id=scope><div id=inner-t></div></div>"
+        "<div id=flip-anc></div><div id=flip-box></div>"
+        "<button id=pop-btn popovertarget=pop-el>go</button>"
+        "<div id=pop-el popover>tip</div>"
+        "</body></html>";
+    CHECK(bridge_page_open(&page, anchor_html));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const out=[];"
+        /* 1. CSS.supports positive and negative checks */
+        "const sup=["
+        "CSS.supports('anchor-name','--a'),"
+        "CSS.supports('anchor-name','foo'),"
+        "CSS.supports('anchor-scope','all'),"
+        "CSS.supports('position-anchor','--a'),"
+        "CSS.supports('position-area','bottom'),"
+        "CSS.supports('inset-area','top span-right'),"
+        "CSS.supports('position-area','top bottom'),"
+        "CSS.supports('position-try-fallbacks','flip-block, --flip-alt'),"
+        "CSS.supports('position-try-order','most-height'),"
+        "CSS.supports('position-visibility','anchors-valid'),"
+        "CSS.supports('top','anchor(bottom)'),"
+        "CSS.supports('width','anchor(left)'),"
+        "CSS.supports('width','anchor-size(width)'),"
+        "CSS.supports('align-self','anchor-center'),"
+        "CSS.supports('justify-self','anchor-center')"
+        "];"
+        "out.push(sup.map(x=>x?'1':'0').join(''));"
+        /* 2. @supports + getComputedStyle */
+        "const csOk=getComputedStyle(document.getElementById('ok'));"
+        "const csAnc=getComputedStyle(document.getElementById('anc'));"
+        "const csT2=getComputedStyle(document.getElementById('t2'));"
+        "out.push([csOk.color,csAnc.anchorName,csOk.anchorName,"
+        "csT2.positionAnchor,csT2.positionArea,csOk.positionVisibility].join('|'));"
+        /* 3. Layout geometry checks */
+        "const r=(id)=>{const b=document.getElementById(id).getBoundingClientRect();"
+        "return [Math.round(b.left),Math.round(b.top),Math.round(b.width),Math.round(b.height)].join(',');};"
+        "out.push('t1='+r('t1'));"
+        "out.push('t2='+r('t2'));"
+        "out.push('t3='+r('t3'));"
+        "out.push('t4='+r('t4'));"
+        "out.push('sc='+r('inner-t'));"
+        "out.push('fb='+r('flip-box'));"
+        "document.getElementById('pop-el').showPopover();"
+        "out.push('pop='+r('pop-el'));"
+        /* 4. Closed shadow root appended directly to documentElement with transform anchor */
+        "const host=document.createElement('div');"
+        "host.style.cssText='position:fixed;inset:0;visibility:hidden;pointer-events:none';"
+        "const sr=host.attachShadow({mode:'closed'});"
+        "sr.innerHTML='<style>"
+        ".a{position:fixed;top:0;left:0;width:10px;height:10px;transform:translate(17px,19px);anchor-name:--p;}"
+        ".b{position:fixed;width:10px;height:10px;position-anchor:--p;position-area:bottom;}"
+        "</style><div class=a></div><div class=b></div>';"
+        "document.documentElement.append(host);"
+        "const ra=sr.querySelector('.a').getBoundingClientRect();"
+        "const rb=sr.querySelector('.b').getBoundingClientRect();"
+        "host.remove();"
+        "out.push('sh='+[Math.round(ra.left),Math.round(ra.top),Math.round(rb.left),Math.round(rb.top)].join(','));"
+        "globalThis.pocSummary=out.join('\\n');})()",
+        "101111011110111\n"
+        "rgb(10, 20, 30)|--box|none|--box|bottom|always\n"
+        "t1=40,54,80,30\n"
+        "t2=70,54,20,10\n"
+        "t3=13,17,10,10\n"
+        "t4=50,50,12,12\n"
+        "sc=99,0,10,10\n"
+        "fb=10,22,30,20\n"
+        "pop=120,68,20,10\n"
+        "sh=17,19,17,29"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* Anchor-positioning declarations that fail their grammar are dropped in
+   rules and style attributes, so an earlier valid one still applies and
+   layout and getComputedStyle agree; CSS-wide keywords give the initial
+   (or, for inherit, the parent's) value; a var() value is checked once
+   substituted. */
+static int test_anchor_declaration_validation(void)
+{
+    puts("test: invalid anchor-positioning declarations are dropped");
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><head><style>body{margin:0}"
+        "#a{anchor-name:--a;width:100px;height:20px;margin-left:300px}"
+        "#x{anchor-name:--a,;width:40px;height:40px;margin-left:20px}"
+        "#b{anchor-name:--b;anchor-name:12px;width:100px;height:20px;"
+        "margin-left:150px}"
+        "#y{position:absolute;width:10px;height:10px;position-anchor:--a;"
+        "position-area:bottom}"
+        "#z{position:absolute;width:10px;height:10px;position-anchor:--b;"
+        "position-area:bottom}"
+        "#v1{--x:12px;anchor-name:var(--x)}"
+        "#v2{--y:--c;anchor-name:var(--y)}"
+        "#par{anchor-name:--p;position-anchor:--a}"
+        "#kid{anchor-name:inherit;position-anchor:inherit}"
+        ".pa{position-anchor:--a}#ini{position-anchor:initial}"
+        "#uns{position-area:bottom;position-area:unset}"
+        "#bad{position-area:top;position-area:top left right}"
+        "</style></head><body>"
+        "<div id=a>A</div><div id=x>X</div><div id=b>B</div>"
+        "<div id=y>Y</div><div id=z>Z</div>"
+        "<div id=v1></div><div id=v2></div>"
+        "<div id=par><div id=kid></div></div>"
+        "<div id=ini class=pa></div><div id=uns></div><div id=bad></div>"
+        "<div id=inl style='anchor-name:--q;anchor-name:12px;"
+        "position-area:left;position-area:nope'></div>"
+        "</body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const g=id=>getComputedStyle(document.getElementById(id));"
+        "const r=id=>{const b=document.getElementById(id)"
+        ".getBoundingClientRect();return id+'='+b.left+','+b.top;};"
+        "globalThis.pocSummary=[r('y'),r('z'),g('x').anchorName,"
+        "g('b').anchorName,g('v1').anchorName,g('v2').anchorName,"
+        "g('kid').anchorName+'/'+g('kid').positionAnchor,"
+        "g('ini').positionAnchor,g('uns').positionArea,g('bad').positionArea,"
+        "g('inl').anchorName+'/'+g('inl').positionArea].join(' ');})()",
+        "y=345,20 z=195,80 none --b none --c --p/--a auto none top --q/left"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* position-try is a shorthand for position-try-order and
+   position-try-fallbacks: declaration order, specificity and !important
+   decide between it and its longhands, in rules and in style attributes;
+   var() splits once substituted, CSS-wide keywords set both, an invalid
+   value is dropped. A longhand whose var() gives a shorthand value is
+   invalid, and so is a shorthand whose var() gives only an order; no
+   leading byte of a longhand's value makes it read as a shorthand. Each
+   .p box overflows to the right of #a unless a
+   flip-inline fallback moves it left (left 800 rather than 940). */
+static int test_position_try_shorthand(void)
+{
+    puts("test: position-try expands into its longhands");
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><head><style>body{margin:0}"
+        "#a{anchor-name:--a;width:40px;height:20px;margin-left:900px}"
+        ".p{position:absolute;width:100px;height:10px;position-anchor:--a;"
+        "position-area:right}"
+        "#s1{position-try:flip-inline}"
+        "#s2{position-try-fallbacks:flip-inline;position-try:none}"
+        "#s3{position-try:none;position-try-fallbacks:flip-inline}"
+        ".s4{position-try:flip-inline!important}"
+        "#s4{position-try-fallbacks:none}"
+        "#s5{position-try:most-height flip-inline, --t}"
+        "#s6{--f:most-width flip-inline;position-try:var(--f)}"
+        "#par{position-try:most-height flip-inline}"
+        "#s7{position-try:inherit}"
+        "#s8{position-try-fallbacks:flip-inline;position-try:bogus value}"
+        "#s9{position-try-fallbacks:flip-inline;position-try:initial}"
+        "#s10{--g:bogus;position-try-order:most-width;"
+        "position-try:var(--g)}"
+        "#s11{--h:most-width flip-inline;position-try-fallbacks:var(--h)}"
+        "#s12{--h:most-width flip-inline;position-try-order:var(--h);"
+        "position-try-fallbacks:flip-inline}"
+        "#s13{--k:most-width;position-try-fallbacks:flip-inline;"
+        "position-try:var(--k)}"
+        "#s14{--h:most-width flip-inline;position-try-fallbacks:!var(--h)}"
+        "#s15{--h:most-width flip-inline;"
+        "position-try-fallbacks:\001var(--h)}"
+        "</style></head><body><div id=a>A</div>"
+        "<div id=s1 class=p></div><div id=s2 class=p></div>"
+        "<div id=s3 class=p></div><div id=s4 class='p s4'></div>"
+        "<div id=s5 class=p></div><div id=s6 class=p></div>"
+        "<div id=par><div id=s7 class=p></div></div>"
+        "<div id=s8 class=p></div><div id=s9 class=p></div>"
+        "<div id=s10 class=p></div><div id=s11 class=p></div>"
+        "<div id=s12 class=p></div><div id=s13 class=p></div>"
+        "<div id=s14 class=p></div><div id=s15 class=p></div>"
+        "<div id=i1 class=p style='position-try-fallbacks:flip-inline;"
+        "position-try:none'></div>"
+        "<div id=i2 class=p style='position-try:none;"
+        "position-try-fallbacks:flip-inline'></div>"
+        "<div id=i3 class=p style='position-try:most-height flip-inline;"
+        "position-try-order:normal'></div>"
+        "<div id=i4 class=p style='--h:most-width flip-inline;"
+        "position-try-fallbacks:var(--h)'></div>"
+        "<div id=i5 class=p style='--k:most-width;"
+        "position-try-fallbacks:flip-inline;position-try:var(--k)'></div>"
+        "<div id=i6 class=p style='--f:most-width flip-inline;"
+        "position-try:var(--f)'></div>"
+        "</body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const e=id=>document.getElementById(id);"
+        "globalThis.pocSummary=['s1','s2','s3','s4','s5','s6','s7','s8',"
+        "'s9','s10','s11','s12','s13','s14','s15','i1','i2','i3','i4','i5',"
+        "'i6'].map(id=>{const s=getComputedStyle(e(id));"
+        "return id+'='+e(id).getBoundingClientRect().left+'['+s.positionTry"
+        "+'|'+s.positionTryOrder+'|'+s.positionTryFallbacks+']';})"
+        ".join(' ');})()",
+        "s1=800[flip-inline|normal|flip-inline] s2=940[none|normal|none] "
+        "s3=800[flip-inline|normal|flip-inline] "
+        "s4=800[flip-inline|normal|flip-inline] "
+        "s5=800[most-height flip-inline, --t|most-height|flip-inline, --t] "
+        "s6=800[most-width flip-inline|most-width|flip-inline] "
+        "s7=800[most-height flip-inline|most-height|flip-inline] "
+        "s8=800[flip-inline|normal|flip-inline] s9=940[none|normal|none] "
+        "s10=940[none|normal|none] s11=940[none|normal|none] "
+        "s12=800[flip-inline|normal|flip-inline] s13=940[none|normal|none] "
+        "s14=940[none|normal|none] s15=940[none|normal|none] "
+        "i1=940[none|normal|none] "
+        "i2=800[flip-inline|normal|flip-inline] "
+        "i3=800[flip-inline|normal|flip-inline] i4=940[none|normal|none] "
+        "i5=940[none|normal|none] "
+        "i6=800[most-width flip-inline|most-width|flip-inline]"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+/* The HTML UA sheet hides input[type=hidden] with !important, so author
+   display rules (even !important ones) leave it display:none and boxless,
+   while <template>'s display:none is an ordinary UA default that author
+   CSS overrides. Computed style and layout must agree in both cases. */
+static int test_hidden_input_and_template_author_display(void)
+{
+    puts("test: author display on <input type=hidden> and <template>");
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><head><style>body{margin:0}"
+        "input{display:inline-block;width:100px;height:30px;"
+        "border:2px solid red}"
+        "template{display:block;height:40px;background:red}"
+        ".t{display:block !important}</style></head><body>"
+        "<div id=d1><input id=h type=hidden value=x></div>"
+        "<div id=d2><input id=h2 class=t type=hidden value=y></div>"
+        "<template id=tp><p>t</p></template>"
+        "<p id=after>after</p></body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const g=id=>document.getElementById(id);"
+        "const r=id=>g(id).getBoundingClientRect().height;"
+        "globalThis.pocSummary=[getComputedStyle(g('h')).display,r('h'),"
+        "r('d1'),getComputedStyle(g('h2')).display,r('d2'),"
+        "getComputedStyle(g('tp')).display,r('tp'),"
+        "g('after').getBoundingClientRect().top].join();})()",
+        "none,0,0,none,0,block,40,56"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+static int test_anchor_probe_after_body(void)
+{
+    puts("test: anchor support probe appended after a non-empty body");
+    /* The feature probe chatgpt.com runs before choosing a polyfill: a
+       fixed host that paints nothing, appended to <html> after a body
+       with content, so its static position is not its inset position. */
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><body><p>x</p>"
+        "<div style='height:300px'></div></body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const host=document.createElement('div');"
+        "host.style.cssText='all:initial;position:fixed;inset:0;"
+        "visibility:hidden;pointer-events:none';"
+        "const root=host.attachShadow({mode:'closed'});"
+        "const make=(css)=>{const e=document.createElement('div');"
+        "e.style.cssText=css;root.append(e);return e;};"
+        "const n=make('position:absolute;left:23px;top:31px;width:10px;"
+        "height:10px;anchor-name:--absolute');"
+        "const r=make('position:fixed;left:anchor(--absolute left);"
+        "top:anchor(--absolute bottom);width:10px;height:10px');"
+        "const i=make('width:10px;height:10px;anchor-name:--probe;"
+        "transform:translate(17px,19px)');"
+        "const s=make('position:fixed;position-anchor:--probe;"
+        "position-area:bottom;width:10px;height:10px');"
+        "document.documentElement.append(host);"
+        "const f=(e)=>{const b=e.getBoundingClientRect();"
+        "return Math.round(b.left)+','+Math.round(b.top);};"
+        "globalThis.pocSummary=[f(n),f(r),f(i),f(s)].join(' ');"
+        "host.remove();})()",
+        "23,31 23,41 17,19 17,29"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+static int test_empty_fixed_box_geometry(void)
+{
+    puts("test: fixed boxes that paint nothing stay on the viewport");
+    /* A viewport-fixed box with no paint has no fixed range of its own.
+       a: alone. b, c: just before and just after a painted fixed sibling
+       (p), whose range starts or ends at their command index; e: an empty
+       static box between b and p, so also at that index. n: nested in
+       a painted fixed parent (q); qa: an empty absolute child of q, at the
+       index where the next painted fixed sibling (r) starts. h: an empty
+       fixed host with positioned and static children. z: from the
+       bottom. The painted <i> rules keep a, h and z off any fixed range's
+       edge. Each is read at scroll 0 and scrolled, and hit at its
+       centre (e lies below the viewport until scrolled). */
+    BridgePage page;
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><head><style>body{margin:0}"
+        ".sp{height:600px}"
+        "#a{position:fixed;top:100px;left:10px;width:40px;height:20px}"
+        "#b{position:fixed;top:30px;left:60px;width:40px;height:20px}"
+        "#p{position:fixed;top:200px;left:110px;width:40px;height:20px;"
+        "background:#f00}"
+        "#c{position:fixed;top:50px;left:160px;width:40px;height:20px}"
+        "#e{width:30px;height:10px}"
+        "#q{position:fixed;top:120px;left:0;width:100px;height:60px;"
+        "border:3px solid #00f;background:#0f0}"
+        "#n{position:fixed;top:10px;left:420px;width:20px;height:20px}"
+        "#qa{position:absolute;top:5px;left:5px;width:20px;height:20px}"
+        "#r{position:fixed;top:240px;left:300px;width:30px;height:10px;"
+        "background:#f0f}"
+        "#h{position:fixed;top:60px;left:220px;width:60px;height:50px}"
+        "#ha{position:absolute;top:7px;left:3px;width:10px;height:10px}"
+        "#hs{width:10px;height:10px}"
+        "#z{position:fixed;bottom:30px;left:330px;width:40px;height:20px}"
+        "i{display:block;height:1px;background:#888}"
+        "</style></head><body><div class=sp></div>"
+        "<i></i><div id=a></div><i></i>"
+        "<div id=b></div><div id=e></div><div id=p></div><div id=c></div><i></i>"
+        "<div id=q><div id=n></div><div id=qa></div></div><div id=r></div>"
+        "<i></i><div id=h><div id=hs></div><div id=ha></div></div><i></i>"
+        "<div id=z></div><i></i>"
+        "<div class=sp></div></body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "const ids=['a','b','c','e','n','qa','h','hs','ha','z'];"
+        "const read=()=>ids.map((id)=>{"
+        "const e=document.getElementById(id),b=e.getBoundingClientRect();"
+        "const x=Math.round(b.left+b.width/2),y=Math.round(b.top+b.height/2);"
+        "const hit=document.elementFromPoint(x,y);"
+        "return id+'='+Math.round(b.left)+','+Math.round(b.top)"
+        "+(hit===e?'':'!'+(hit&&hit.id));}).join(' ');"
+        "const z=()=>innerHeight-50;"
+        "const out=['vh-50='+z(),read(),'o='+document.getElementById('a')"
+        ".offsetTop+','+document.getElementById('h').offsetLeft];"
+        "scrollTo(0,300);"
+        "out.push('y='+scrollY,read(),'o='+document.getElementById('a')"
+        ".offsetTop+','+document.getElementById('h').offsetLeft);"
+        "globalThis.pocSummary=out.join('\\n');})()",
+        "vh-50=506\n"
+        "a=10,100 b=60,30 c=160,50 e=0,602!null n=420,10 qa=8,128 "
+        "h=220,60 hs=220,60 ha=223,67 z=330,506\n"
+        "o=100,220\n"
+        "y=300\n"
+        "a=10,100 b=60,30 c=160,50 e=0,302 n=420,10 qa=8,128 "
+        "h=220,60 hs=220,60 ha=223,67 z=330,506\n"
+        "o=100,220"));
+    CHECK(bridge_page_close(&page));
+    /* The chatgpt.com anchor probe (test_anchor_probe_after_body) run
+       on a scrolled page: its host and the boxes inside it are fixed. */
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><html><body><p>x</p>"
+        "<div style='height:2000px'></div></body></html>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        "scrollTo(0,300);"
+        "const host=document.createElement('div');"
+        "host.style.cssText='all:initial;position:fixed;inset:0;"
+        "visibility:hidden;pointer-events:none';"
+        "const root=host.attachShadow({mode:'closed'});"
+        "const make=(css)=>{const e=document.createElement('div');"
+        "e.style.cssText=css;root.append(e);return e;};"
+        "const n=make('position:absolute;left:23px;top:31px;width:10px;"
+        "height:10px;anchor-name:--absolute');"
+        "const r=make('position:fixed;left:anchor(--absolute left);"
+        "top:anchor(--absolute bottom);width:10px;height:10px');"
+        "const i=make('width:10px;height:10px;anchor-name:--probe;"
+        "transform:translate(17px,19px)');"
+        "const s=make('position:fixed;position-anchor:--probe;"
+        "position-area:bottom;width:10px;height:10px');"
+        "document.documentElement.append(host);"
+        "const f=(e)=>{const b=e.getBoundingClientRect();"
+        "return Math.round(b.left)+','+Math.round(b.top);};"
+        "globalThis.pocSummary=[scrollY,f(host),f(n),f(r),f(i),f(s)]"
+        ".join(' ');host.remove();})()",
+        "300 0,0 23,31 23,41 17,19 17,29"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
+static int test_quickjs_closure_hash_and_line_col(void)
+{
+    puts("test: QuickJS closure hash (>32 vars + with) and SWAR line/col");
+    BridgePage page;
+    CHECK(bridge_page_open(&page, "<!doctype html><body></body>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{"
+        /* 1. >40 captured closure vars in direct eval + inner closures */
+        "let decl='', sum='';"
+        "for(let i=0;i<48;i++){decl+='let v'+i+'='+i+';';sum+=(i?'+':'')+'v'+i;}"
+        "const fn=eval('(function(){'+decl+'return ()=>{return ('+sum+');};})()');"
+        "const r1=fn();"
+        /* 2. Dynamic scope (with) alongside >40 closure vars must still resolve */
+        "const fn2=eval('(function(){'+decl+'const obj={v5:500,dyn:7};"
+        "with(obj){return ()=>v0+v5+v47+dyn;}})()');"
+        "const r2=fn2();"
+        /* 3. Long single-line ASCII (>256 chars) + multiline + UTF-8 stack line/col */
+        "const pad=' '.repeat(260);"
+        "let line1=0, line3=0;"
+        "try{eval(pad+'throw new Error(\"e1\")');}catch(e){"
+        "const m=/:(\\d+):(\\d+)/.exec(e.stack||'');line1=m?(m[1]+':'+m[2]):'none';}"
+        "try{eval('const a=\"😀é\";\\n'+pad+'\\nthrow new Error(\"e3\")');}catch(e){"
+        "const m=/:(\\d+):(\\d+)/.exec(e.stack||'');line3=m?(m[1]+':'+m[2]):'none';}"
+        "globalThis.pocSummary=[r1,r2,line1,line3].join('|');"
+        "})()",
+        "1128|554|1:276|3:16"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_offset_geometry_semantics() == 0);
@@ -455,6 +1453,19 @@ int main(void)
     CHECK(test_new_nodes_skip_full_slot_search() == 0);
     CHECK(test_removed_head_outlives_parse() == 0);
     CHECK(test_query_all_list_semantics() == 0);
+    CHECK(test_stream_dom_fast_paths() == 0);
+    CHECK(test_auto_direction_follows_text() == 0);
+    CHECK(test_shadow_roots_count_when_connected() == 0);
+    CHECK(test_computed_style_variables_follow_changes() == 0);
+    CHECK(test_detached_native_interop_and_template_display() == 0);
+    CHECK(test_fragment_insertion_loads_frames() == 0);
+    CHECK(test_css_anchor_positioning() == 0);
+    CHECK(test_anchor_declaration_validation() == 0);
+    CHECK(test_position_try_shorthand() == 0);
+    CHECK(test_hidden_input_and_template_author_display() == 0);
+    CHECK(test_anchor_probe_after_body() == 0);
+    CHECK(test_empty_fixed_box_geometry() == 0);
+    CHECK(test_quickjs_closure_hash_and_line_col() == 0);
     puts("tilefinch-dom-bridge-call-tests: all checks passed");
     return 0;
 }

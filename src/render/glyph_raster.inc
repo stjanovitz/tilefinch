@@ -10,7 +10,7 @@ static void glyph_cache_evict(TileCache *cache, size_t index)
     memset(entry, 0, sizeof(*entry));
 }
 
-static void glyph_cache_clear(TileCache *cache, bool count_evictions)
+void render_glyph_cache_clear(TileCache *cache, bool count_evictions)
 {
     size_t evictions = cache->glyph_cache_evictions;
     for (size_t i = 0; i < cache->glyph_cache_capacity; i++) {
@@ -674,7 +674,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
             size_t row_index = 0;
             bool rounded = false;
             if (rotation == 0
-                && !raster_target_span(
+                && !render_raster_target_span(
                     target, y,
                     row_base + first_column,
                     row_base + last_column + (synthetic_bold ? 2 : 1)
@@ -924,7 +924,7 @@ static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
         int span_x0 = 0, span_x1 = 0;
         size_t index = 0;
         bool rounded = false;
-        if (!raster_target_span(target, y, x0, x1, &span_x0, &span_x1,
+        if (!render_raster_target_span(target, y, x0, x1, &span_x0, &span_x1,
                                 &index, &rounded)) continue;
         for (int x = span_x0; x < span_x1; x++, index++) {
             if (rounded

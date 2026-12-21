@@ -294,6 +294,94 @@
         fragment.appendChild(extract ? child : child.cloneNode(true));
       if (lastPartial) partial(lastPartial, false);
       return fragment;
+    },
+    /* Direct DOM "delete the contents" of a range without allocating a
+       throwaway DocumentFragment, cloning partial ancestors, or wrapping
+       siblings outside [startOffset, endOffset) for same-container ranges.
+       Takes the boundary points; `range` (the caller's, collapsed here) is
+       null for a partially contained level, which needs no live range of
+       its own: its points are read once, before anything is removed. */
+    deleteRangeContents = (start, startOffset, end, endOffset, range, depth) => {
+      if (depth > ancestorLimit)
+        throw new DOMException("Range is too deeply nested",
+                               "NotSupportedError");
+      if (start === end && startOffset === endOffset) return;
+      if (start === end && isCharacterDataNode(start)) {
+        start.deleteData(startOffset, endOffset - startOffset);
+        return;
+      }
+      if (start === end) {
+        const list = start.childNodes,
+          count = Math.min(endOffset, list.length) - startOffset;
+        if (count <= 0) return;
+        const targets = [];
+        for (let i = 0; i < count; i++) {
+          const item = list[startOffset + i];
+          if (item.nodeType === Node.DOCUMENT_TYPE_NODE)
+            throw new DOMException("Range contains a doctype",
+                                   "HierarchyRequestError");
+          targets.push(item);
+        }
+        if (range) {
+          range.setStart(start, startOffset);
+          range.setEnd(start, startOffset);
+        }
+        for (let i = 0; i < targets.length; i++)
+          if (targets[i].parentNode === start) start.removeChild(targets[i]);
+        return;
+      }
+      let common = start;
+      for (let steps = 0; !inclusiveAncestor(common, end); steps++) {
+        if (!common.parentNode || steps > ancestorLimit)
+          throw new DOMException("Range has no common ancestor",
+                                 "NotSupportedError");
+        common = common.parentNode;
+      }
+      const children = [...common.childNodes];
+      const firstPartial = inclusiveAncestor(start, end) ? null
+        : children.find((child) => inclusiveAncestor(child, start)) || null;
+      const lastPartial = inclusiveAncestor(end, start) ? null
+        : children.find((child) => inclusiveAncestor(child, end)) || null;
+      const contained = children.filter((child, index) =>
+        compareBoundaryPoints(common, index, start, startOffset) >= 0 &&
+        compareBoundaryPoints(common, index + 1, end, endOffset) <= 0 &&
+        child !== firstPartial && child !== lastPartial);
+      if (contained.some((child) => child.nodeType === Node.DOCUMENT_TYPE_NODE))
+        throw new DOMException("Range contains a doctype",
+                               "HierarchyRequestError");
+      let newNode = start, newOffset = startOffset;
+      if (!inclusiveAncestor(start, end)) {
+        let reference = start;
+        for (let steps = 0; reference.parentNode &&
+             !inclusiveAncestor(reference.parentNode, end) &&
+             steps < ancestorLimit; steps++)
+          reference = reference.parentNode;
+        newNode = reference.parentNode;
+        newOffset = indexOf(newNode.childNodes, reference) + 1;
+      }
+      if (range) {
+        range.setStart(newNode, newOffset);
+        range.setEnd(newNode, newOffset);
+      }
+      const trimPartial = (child, fromStart) => {
+        if (isCharacterDataNode(child)) {
+          if (fromStart)
+            start.deleteData(startOffset, start.data.length - startOffset);
+          else
+            end.deleteData(0, endOffset);
+          return;
+        }
+        if (fromStart)
+          deleteRangeContents(start, startOffset, child,
+                              rangeNodeLength(child), null, depth + 1);
+        else
+          deleteRangeContents(child, 0, end, endOffset, null, depth + 1);
+      };
+      if (firstPartial) trimPartial(firstPartial, true);
+      for (let i = 0; i < contained.length; i++)
+        if (contained[i].parentNode)
+          contained[i].parentNode.removeChild(contained[i]);
+      if (lastPartial) trimPartial(lastPartial, false);
     };
   class Range {
     #points;
@@ -402,7 +490,8 @@
       return rangeContents(this, true, 0);
     }
     deleteContents() {
-      rangeContents(this, true, 0);
+      deleteRangeContents(this.startContainer, this.startOffset,
+                          this.endContainer, this.endOffset, this, 0);
     }
     cloneContents() {
       return rangeContents(this, false, 0);

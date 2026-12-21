@@ -16,8 +16,13 @@ static bool focus_shadow_rule_matches(const Stylesheet *sheet, lxb_dom_node_t *n
                                      bool outset, bool exact)
 {
     if (!stylesheet_prepare_focus_rule_index((Stylesheet *) sheet)) return false;
+    if (sheet->focus_shadow_rule_count == 0) return false;
     StyleMatchSubject subject = style_match_subject(sheet, node);
-    for (size_t i = 0; i < sheet->focus_rule_count; i++) {
+    bool use_class_cache = sheet->focus_shadow_rule_count > 1u
+        && subject.classes_length >= 48u;
+    if (use_class_cache) style_class_tokens_scope_begin(sheet);
+    bool matched = false;
+    for (size_t i = 0; i < sheet->focus_shadow_rule_count; i++) {
         const StyleRule *rule = &sheet->rules[sheet->focus_rule_indices[i]];
         if (rule->pseudo != PSEUDO_NONE || !rule_fast_matches(sheet, rule, &subject)) continue;
         const StyleDeclaration *declaration = stylesheet_rule_declaration(sheet, rule);
@@ -39,9 +44,13 @@ static bool focus_shadow_rule_matches(const Stylesheet *sheet, lxb_dom_node_t *n
             candidate = shadow != NULL && (!outset || !style_box_shadow_is_inset(shadow));
         }
         if (candidate && (!exact || style_rule_selector_matches_subject(
-                sheet, sheet->focus_rule_indices[i], node, &subject))) return true;
+                sheet, sheet->focus_rule_indices[i], node, &subject))) {
+            matched = true;
+            break;
+        }
     }
-    return false;
+    if (use_class_cache) style_class_tokens_scope_end(sheet);
+    return matched;
 }
 
 bool style_node_focus_shadow_may_match(const Stylesheet *sheet, lxb_dom_node_t *node,
@@ -863,7 +872,7 @@ bool style_node_focus_outset_shadow(const Stylesheet *sheet, lxb_dom_node_t *nod
     bool matches = changed && focus_shadow_rule_matches(sheet, node, true, true);
     bool layered = false;
     StyleMatchSubject subject = style_match_subject(sheet, node);
-    for (size_t i = 0; matches && i < sheet->focus_rule_count; i++) {
+    for (size_t i = 0; matches && i < sheet->focus_shadow_rule_count; i++) {
         size_t index = sheet->focus_rule_indices[i];
         const StyleRule *rule = &sheet->rules[index];
         const StyleDeclaration *d = stylesheet_rule_declaration(sheet, &sheet->rules[index]);

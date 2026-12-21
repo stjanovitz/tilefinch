@@ -159,20 +159,25 @@ headroom beyond the copy and `64 KiB + 4 x source` of JavaScript heap, and
 entries the current document used are not evicted to admit more of the same
 load (the first scripts of a load are kept and hit on the next).
 
-A classic script is stored after the load, not during it: the load only
+A script is normally stored after the load, not during it: the load only
 hashes the source and keeps the compiled script, and the page's idle work
-serializes one queued script per quiet turn into the table. A ResourceLoader
-segment's evaluation runs the compile its preflight queued. The queue is the
-page's own JavaScript memory: a page left before its idle turns stores the
-oldest queued scripts, up to 256 KiB of their source, as it closes and drops
-the rest (the next visit compiles those again and stores them then); a cache
-clear and JavaScript heap pressure drop queued stores too. Because a classic
-script is serialized after it has run, the functions it called during the
-load are stored compiled rather than as text to compile on first call: the
-entry is larger (about 1.5 times, against 1.1 times the source when stored
-at compile time) and a revisit skips those compiles. Module bytecode is
-stored when the module compiles, because linking it rewrites the compiled
-record before any idle turn could serialize it.
+serializes one queued script per quiet turn into its table. A ResourceLoader
+segment's evaluation runs the compile its preflight queued. Classic scripts
+and modules share one queue of at most 128 entries. A classic script that
+finds it full is not queued (the next visit compiles it again); a module
+stores the oldest queued entry first, during the load. A module serialized
+while its graph is still loading is smaller than at idle, so a graph of more
+modules than the queue holds keeps more of its compile work in the table's
+bytes that way, and an entry the table has no room for is dropped without
+being serialized. The queue is the page's own JavaScript memory: a page left
+before its idle turns stores the oldest queued scripts, up to 256 KiB of
+their source, as it closes and drops the rest (the next visit compiles those
+again and stores them then); a cache clear and JavaScript heap pressure drop
+queued stores too. Because a classic script is serialized after it has run,
+the functions it called during the load are stored compiled rather than as
+text to compile on first call: the entry is larger (about 1.5 times, against
+1.1 times the source when stored at compile time) and a revisit skips those
+compiles.
 
 A lazily split webpack bundle (`js_lazy_webpack.c`; see
 [Lazy webpack bundles](engineering/SCRIPT_MEMORY.md#lazy-webpack-bundles)) has

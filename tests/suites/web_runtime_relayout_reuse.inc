@@ -1313,3 +1313,180 @@ static int test_relayout_identity_bound_survives_removal(void)
     CHECK(budget.current == 0);
     return 0;
 }
+
+/* A ::before/::after the reuse cache remembers as generating nothing (or
+   generating), asked for again from an adjusted copy of its element's
+   style (a stretched flex or grid item's assigned height, an
+   inline-block's resolved percentage margin): `css` and `body` make the
+   page, `turn` is one script turn after two relayouts of it. GEN must be
+   laid out exactly when `generated` says, and as a build from no cached
+   styles lays it out. 1 when not. */
+static int relayout_pseudo_case(const char *label, const char *css,
+                                const char *body, const char *turn,
+                                bool generated)
+{
+    Budget budget;
+    budget_init(&budget, 24 * MIB);
+    budget_install_lexbor(&budget);
+    static char page[16 * 1024];
+    size_t used = (size_t) snprintf(page, sizeof(page),
+        "<!doctype html><html><head><style>.flex{display:flex}"
+        ".grid{display:grid;grid-template-columns:1fr 1fr}"
+        ".ib{display:inline-block}%s</style></head><body>%s<div>", css, body);
+    /* Pages under 256 nodes keep no layout reuse cache. */
+    for (int i = 0; i < 300; i++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+                                  "<i>%d</i>", i % 10);
+    used += (size_t) snprintf(page + used, sizeof(page) - used,
+                              "</div></body></html>");
+    static NavigationSession session;
+    int failed = 1;
+    if (used + 1 < sizeof(page) && navigation_init(&session, &budget, 2)) {
+        navigation_enable_scripts(&session, 4 * MIB, 1000);
+        uint64_t generation = navigation_begin(&session);
+        /* Two relayouts: the second answers from the bits the first set. */
+        bool ready = navigation_commit_html(
+                         &session, generation, "https://pseudo-absent.test/",
+                         page, used, 480, NULL, NULL, true)
+            && session.page.runtime != NULL
+            && session.page.layout_reuse != NULL
+            && navigation_relayout(&session) && navigation_relayout(&session);
+        bool before = ready
+            && relayout_reuse_has_text(&session.page.layout, "GEN");
+        bool turned = ready && hidden_mutation_turn(&session, turn);
+        bool after = turned
+            && relayout_reuse_has_text(&session.page.layout, "GEN");
+        uint64_t signature = relayout_reuse_signature(&session.page.layout);
+        bool fresh = turned
+            && relayout_reuse_fresh_signature(&session) == signature;
+        failed = !(turned && before != generated && after == generated
+                   && fresh);
+        if (failed)
+            fprintf(stderr, "pseudo absent %s: ready=%d before=%d after=%d "
+                    "fresh=%d error=%s\n", label, ready, before, after, fresh,
+                    session.page.script_result.error);
+        navigation_destroy(&session);
+    }
+    if (budget.current != 0) failed = 1;
+    return failed;
+}
+
+/* The bit answers for the element whatever copy of its style a caller
+   resolves from, so a change that can make the pseudo-element generate
+   (class, attribute, :has(), custom property) still has to reach it. */
+static int test_relayout_pseudo_absent_adjusted_parents(void)
+{
+    puts("test: pseudo-elements known to generate nothing follow changes "
+         "from adjusted parent styles");
+    static const struct {
+        const char *label, *css, *body, *turn;
+        bool generated;
+    } cases[] = {
+        {"flex item class on", ".on::before{content:'GEN'}",
+         "<div class=flex><span id=t>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('t').classList.add('on')", true},
+        {"flex item class off", ".on::after{content:'GEN'}",
+         "<div class=flex><span id=t class=on>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('t').classList.remove('on')", false},
+        {"grid item class on", ".on::after{content:'GEN'}",
+         "<div class=grid><span id=t>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('t').classList.add('on')", true},
+        {"grid item class off", ".on::before{content:'GEN'}",
+         "<div class=grid><span id=t class=on>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('t').classList.remove('on')", false},
+        {"inline-block class off", ".on::after{content:'GEN'}",
+         "<p>A <span id=t class='ib on' style='margin-left:5%'>ITEM</span>"
+         " B</p>",
+         "document.getElementById('t').classList.remove('on')", false},
+        {"inline-block class on", ".on::before{content:'GEN'}",
+         "<p>A <span id=t class=ib style='margin-left:5%'>ITEM</span> B</p>",
+         "document.getElementById('t').classList.add('on')", true},
+        {"flex item attribute", "[data-g]::before{content:'GEN'}",
+         "<div class=flex><span id=t>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('t').setAttribute('data-g','')", true},
+        {"flex item :has()", ".box:has(.mark)::after{content:'GEN'}",
+         "<div class=flex><div id=t class=box>ITEM</div>"
+         "<span style='height:40px'>B</span></div>",
+         "const m=document.createElement('b');m.className='mark';"
+         "m.textContent='M';document.getElementById('t').appendChild(m)",
+         true},
+        {"flex item custom property",
+         "#t::before{content:var(--g,none)}",
+         "<div class=flex id=f><span id=t>ITEM</span>"
+         "<span style='height:40px'>B</span></div>",
+         "document.getElementById('f').style.setProperty('--g',\"'GEN'\")",
+         true},
+        {"grid container's own pseudo", ".on::before{content:'GEN'}",
+         "<div class=grid id=t><span>A</span><span>B</span></div>",
+         "document.getElementById('t').classList.add('on')", true},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        failures += relayout_pseudo_case(cases[i].label, cases[i].css,
+                                         cases[i].body, cases[i].turn,
+                                         cases[i].generated);
+    CHECK(failures == 0);
+    return 0;
+}
+
+/* A relayout that changes nothing resolves no ::before/::after again: the
+   bit set from a stretched flex or grid item's style, or from a style
+   whose percentage margins layout resolved, answers the next pass too
+   (each of those was resolved again on every pass while the bit needed
+   the exact retained style). A placeholder keeps its exact-parent rule
+   and still lays out as a build from no cached styles does. */
+static int test_relayout_pseudo_absent_steady(void)
+{
+    puts("test: an unchanged relayout resolves no generated-nothing "
+         "pseudo-element again");
+    Budget budget;
+    budget_init(&budget, 24 * MIB);
+    budget_install_lexbor(&budget);
+    static char page[16 * 1024];
+    size_t used = (size_t) snprintf(page, sizeof(page),
+        "<!doctype html><html><head><style>.flex{display:flex}"
+        ".grid{display:grid;grid-template-columns:1fr 1fr}"
+        ".ib{display:inline-block;width:60px}.on::before{content:'GEN'}"
+        "input::placeholder{color:#c00}</style></head><body>"
+        "<div class=flex><span>A</span><span style='flex:1'>B</span>"
+        "<span style='height:40px'>T</span><input placeholder=HINT></div>"
+        "<div class=grid><span>C</span><b style='height:40px'>D</b></div>"
+        "<p>E <span class=ib style='margin-left:5%%'>F</span> G</p>"
+        "<div style='margin:0 4%%'>H</div><div>");
+    /* Pages under 256 nodes keep no layout reuse cache. */
+    for (int i = 0; i < 300; i++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+                                  "<i>%d</i>", i % 10);
+    used += (size_t) snprintf(page + used, sizeof(page) - used,
+                              "</div></body></html>");
+    CHECK(used + 1 < sizeof(page));
+    static NavigationSession session;
+    CHECK(navigation_init(&session, &budget, 2));
+    navigation_enable_scripts(&session, 4 * MIB, 1000);
+    uint64_t generation = navigation_begin(&session);
+    CHECK(navigation_commit_html(&session, generation,
+                                 "https://pseudo-steady.test/", page, used,
+                                 480, NULL, NULL, true)
+          && session.page.runtime != NULL
+          && session.page.layout_reuse != NULL);
+    CHECK(navigation_relayout(&session));
+    uint64_t steady = relayout_reuse_signature(&session.page.layout);
+    LayoutReuseStats before, after;
+    layout_reuse_cache_stats(session.page.layout_reuse, &before);
+    CHECK(navigation_relayout(&session));
+    layout_reuse_cache_stats(session.page.layout_reuse, &after);
+    size_t cascades = after.pseudo_cascades - before.pseudo_cascades;
+    if (cascades != 0)
+        fprintf(stderr, "pseudo steady: %zu pseudo cascades\n", cascades);
+    CHECK(cascades == 0
+          && relayout_reuse_signature(&session.page.layout) == steady
+          && relayout_reuse_fresh_signature(&session) == steady);
+    navigation_destroy(&session);
+    CHECK(budget.current == 0);
+    return 0;
+}

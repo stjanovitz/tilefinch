@@ -866,11 +866,18 @@ int main(int argc, char **argv)
         return test_stylesheet_admission_takes_reuse_memory();
     if (argc == 2 && strcmp(argv[1], "--attribute-geometry-only") == 0)
         return test_inert_attribute_geometry_snapshot_reuse()
-            || test_generated_expression_attribute_invalidates_geometry();
+            || test_generated_expression_attribute_invalidates_geometry()
+            || test_counter_class_toggle_geometry()
+            || test_counter_has_and_appended_style_geometry();
     if (argc == 2 && strcmp(argv[1], "--hidden-geometry-only") == 0)
         return test_hidden_subtree_geometry_snapshot_reuse();
     if (argc == 2 && strcmp(argv[1], "--geometry-proof-only") == 0)
         return test_geometry_read_proofs();
+    if (argc == 2 && strcmp(argv[1], "--consulted-bits-only") == 0)
+        return test_computed_style_consulted_bits();
+    /* The cache checkers' cases, judged by run_invalidation_verify.py. */
+    if (argc == 2 && strcmp(argv[1], "--cache-verify") == 0)
+        return test_cache_verify_cases();
     if (argc == 2 && strcmp(argv[1], "--head-probe-only") == 0)
         return test_head_probe_style_read_skips_container_layout();
     if (argc == 2 && strcmp(argv[1], "--css-transitions-only") == 0) {
@@ -883,6 +890,7 @@ int main(int argc, char **argv)
         failed |= test_transition_handler_replacement();
         failed |= test_transition_negative_delay();
         failed |= test_transition_named_colors();
+        failed |= test_transition_style_read_baseline();
         failed |= test_transition_watch_scopes();
         failed |= test_transition_listener_discovery_reuse();
         failed |= test_transition_discovery_uses_changed_subtree();
@@ -990,6 +998,7 @@ int main(int argc, char **argv)
     CHECK(test_textarea_rows_geometry() == 0);
     CHECK(test_scroll_into_view_resolves_margin_math() == 0);
     CHECK(test_computed_style_geometry_records() == 0);
+    CHECK(test_computed_style_consulted_bits() == 0);
     CHECK(test_grid_fr_rows_share_after_content() == 0);
     CHECK(test_grid_auto_row_stretch_and_focus_clip() == 0);
     CHECK(test_inset_pseudo_disc() == 0);
@@ -1077,6 +1086,8 @@ int main(int argc, char **argv)
     CHECK(test_hidden_subtree_geometry_snapshot_reuse() == 0);
     CHECK(test_geometry_read_proofs() == 0);
     CHECK(test_generated_expression_attribute_invalidates_geometry() == 0);
+    CHECK(test_counter_class_toggle_geometry() == 0);
+    CHECK(test_counter_has_and_appended_style_geometry() == 0);
     CHECK(test_head_probe_style_read_skips_container_layout() == 0);
     CHECK(test_inline_style_mutations_skip_stylesheet_rebuild() == 0);
     CHECK(test_transition_clock_bounded() == 0);
@@ -1089,6 +1100,7 @@ int main(int argc, char **argv)
     CHECK(test_transition_handler_replacement() == 0);
     CHECK(test_transition_negative_delay() == 0);
     CHECK(test_transition_named_colors() == 0);
+    CHECK(test_transition_style_read_baseline() == 0);
     CHECK(test_transition_watch_scopes() == 0);
     CHECK(test_transition_listener_discovery_reuse() == 0);
     CHECK(test_transition_discovery_uses_changed_subtree() == 0);

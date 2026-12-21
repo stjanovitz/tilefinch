@@ -69,6 +69,7 @@ class ShippingSmokeTests(unittest.TestCase):
                         PPSSPP=str(self.emulator), TMPDIR=str(self.root),
                         FAKE_ROOT=str(self.root))
         self.env.pop("NO_LOG", None)
+        self.env.pop("TILEFINCH_RAW_EMULATOR_LOGS", None)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -94,6 +95,14 @@ class ShippingSmokeTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         for summary in runs:
             self.assertIn("early_exit=1", summary.read_text())
+            log = summary.with_name("ppsspp.log.gz")
+            self.assertFalse(summary.with_name("ppsspp.log").exists())
+            check = [sys.executable, SCRIPT.parents[1] / "tools/check_ppsspp_network.py", log]
+            reread = subprocess.run(check, capture_output=True)
+            self.assertEqual(reread.returncode, 0, reread.stderr)
+            self.assertEqual(reread.stdout, summary.with_name("network-check.txt").read_bytes())
+            log.write_bytes(log.read_bytes()[:-5])
+            self.assertEqual(subprocess.run(check, capture_output=True).returncode, 2)
 
     def test_missing_log_is_an_unusable_run(self):
         # The network check cannot answer without a -d log (its exit 2):

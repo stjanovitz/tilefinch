@@ -5,7 +5,7 @@
    stylesheet loader (src/resources.c) applies: those of a
    <link rel=stylesheet> and those of the root element. The loader reads
    each one by these names, and every compiled-sheet key and continuation
-   check (src/navigation/stylesheet_checkpoint.inc) hashes every entry of
+   check (src/navigation/navigation_style.c) hashes every entry of
    the lists below. An attribute the loader starts to read goes here, or a
    cached or continued sheet stays stale when only that attribute changes.
    A link's nonce is read through document_element_nonce, as its CSP grant

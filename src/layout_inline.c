@@ -246,6 +246,7 @@ static size_t generated_counter_values(
     const char *name, int *values, size_t capacity)
 {
     const Stylesheet *sheet = context->sheet;
+    context->counter_reads++;
     if (context->cancelled || sheet == NULL || node == NULL || name == NULL || name[0] == '\0'
         || values == NULL || capacity == 0) return 0;
     if (!context->counter_entries_prepared) {
@@ -4459,7 +4460,6 @@ bool flow_subtree_fallback(LayoutContext *context,
         }
         bool skip_subtree = node->type == LXB_DOM_NODE_TYPE_ELEMENT
             && (document_node_is_tag(node, LXB_TAG_SCRIPT) || document_node_is_tag(node, LXB_TAG_STYLE)
-                || document_node_is_tag(node, LXB_TAG_TEMPLATE)
                 || document_node_is_tag(node, LXB_TAG_HEAD)
                 || style_hides_subtree
                 || lxb_dom_element_has_attribute(
@@ -4757,6 +4757,14 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             : line->positioned_box.height;
         if (containing_width <= 0) {
             containing_width = line->base_right - line->base_left;
+        }
+        /* A tooltip in a link or label: wait for its anchors like one in
+           block flow. */
+        if (context->sheet->has_anchor_rules
+            && layout_anchor_should_defer(context, node, &style)) {
+            return layout_anchor_defer(context, node, &style, parent,
+                                       &line->positioned_box,
+                                       line->x, line->y);
         }
         int ignored_bottom = line->y;
         /* Absolutely positioned descendants do not advance the inline
@@ -5862,7 +5870,9 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
     size_t name_length = 0;
     bool named_anchor = node->local_name == LXB_TAG_A
         && document_attribute(node, "name", &name_length) != NULL && name_length != 0;
-    if (((id != NULL && id_length != 0) || named_anchor) && line->y == control_y) {
+    bool css_anchor = style.has_anchor_name != 0u;
+    if (((id != NULL && id_length != 0) || named_anchor || css_anchor)
+        && line->y == control_y) {
         int box_x = control_x + style.margin.left;
         int box_width = line->x - control_x
                         - style.margin.left - style.margin.right;
@@ -5882,6 +5892,9 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 inline_control_start,
                 context->layout->control_count)) {
             return false;
+        }
+        if (css_anchor) {
+            layout_anchor_register_node(context, node, false);
         }
     }
     /* An inline element's alignment applies to its complete fragment,

@@ -1069,11 +1069,10 @@ recovery rules.
 - `src/generated/`: generated bootstrap and font artifacts, never edited by
   hand.
 
-Other owners split the same way (`src/js_runtime/`, `src/fetch/`,
-`src/render/`, `src/style_properties/`, `src/style_sheet/`, and
-`tests/suites/`); each owner's include list is its map. The rules for these
-private `.inc` seams are in
-[Development](DEVELOPMENT.md#source-and-target-boundaries).
+Large owners are several translation units beside their main file or under
+`src/<owner>/`; a directory may instead hold one unit's private `.inc` seams.
+[Development](DEVELOPMENT.md#source-and-target-boundaries) lists both, with
+the rules.
 
 For implementation work, continue with [Development](DEVELOPMENT.md), the
 [security model](SECURITY_MODEL.md), and the focused subsystem contracts in

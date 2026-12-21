@@ -32,6 +32,9 @@ set(TILEFINCH_APPLICATION_SOURCES
     src/youtube_playlist.c
     src/youtube_login.c
     src/youtube_lite.c
+    src/youtube_lite_json.c
+    src/youtube_lite_document.c
+    src/youtube_lite_feed.c
     src/youtube_resolver.c
     src/youtube_adapter.c
     src/providers/application.c
@@ -47,12 +50,18 @@ set(TILEFINCH_APPLICATION_SOURCES
 set(TILEFINCH_ENGINE_SOURCES
     src/browser_config.c
     src/browser_engine.c
+    src/browser_engine/browser_engine_input.c
+    src/browser_engine/browser_engine_navigation.c
+    src/browser_engine/browser_engine_reader.c
+    src/browser_engine/browser_engine_render.c
+    src/browser_engine/browser_engine_report.c
     src/browser_turn.c
     src/browser_heavy_notice.c
     src/browser_profile.c
     src/browser_tabs.c
     src/browser_tab_flow.c
     src/budget.c
+    src/cache_verify.c
     src/frame_lite.c
     src/frame_pumps.c
     src/preview_policy.c
@@ -72,6 +81,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/document_adopted_sheets.c
     src/document_backing.c
     ${PSP_BROWSER_TRANSPORT_SOURCE}
+    ${PSP_BROWSER_TRANSPORT_UNIT_SOURCES}
     src/frame_sandbox.c
     src/page_dialog.c
     src/media_capture.c
@@ -86,6 +96,8 @@ set(TILEFINCH_ENGINE_SOURCES
     src/image_svg_decode.c
     src/generated/js_bootstrap_bytecode.c
     src/js_dom_bindings.c
+    src/js_dom/js_dom_handles.c
+    src/js_dom/js_dom_mutations.c
     src/js_game_audio.c
     src/js_media_capture.c
     src/js_canvas_bridge.c
@@ -98,12 +110,23 @@ set(TILEFINCH_ENGINE_SOURCES
     src/js_source_store.c
     src/js_module_loader.c
     src/js_runtime.c
+    src/js_runtime/js_runtime_bootstrap.c
+    src/js_runtime/js_runtime_host.c
+    src/js_runtime/js_runtime_data.c
+    src/js_runtime/js_runtime_evaluation.c
+    src/js_runtime/js_runtime_event_loop.c
+    src/js_runtime/js_runtime_loop.c
+    src/js_runtime/js_runtime_dispatch.c
+    src/js_runtime/js_runtime_heap.c
+    src/js_runtime/js_runtime_surface.c
+    src/js_runtime/js_runtime_audio_slots.c
     src/layout.c
     src/layout_bidi.c
     src/media_mp3.c
     src/layout_block.c
     src/layout_block_decoration.c
     src/layout_block_flexrow.c
+    src/layout_anchor.c
     src/layout_block_geometry.c
     src/layout_block_grid.c
     src/layout_block_margins.c
@@ -121,12 +144,24 @@ set(TILEFINCH_ENGINE_SOURCES
     src/layout_scroll.c
     src/layout_table.c
     src/navigation.c
+    src/navigation/navigation_background.c
+    src/navigation/navigation_commit.c
+    src/navigation/navigation_document_stream.c
+    src/navigation/navigation_frames.c
+    src/navigation/navigation_history.c
+    src/navigation/navigation_load.c
+    src/navigation/navigation_mutations.c
+    src/navigation/navigation_relayout.c
+    src/navigation/navigation_style.c
     src/omnibox.c
     src/file_download.c
     src/page_find.c
     src/platform.c
     src/public_suffix.c
     src/render.c
+    src/render/render_canvas.c
+    src/render/render_overlays.c
+    src/render/render_raster.c
     src/reader_mode.c
     src/feed_view.c
     src/request_context.c
@@ -160,6 +195,11 @@ set(TILEFINCH_ENGINE_SOURCES
     src/style_selector_program.c
     src/style_spans.c
     src/style_sheet.c
+    src/style_sheet/style_sheet_invalidation.c
+    src/style_sheet/style_sheet_parser.c
+    src/style_sheet/style_sheet_rule_index.c
+    src/style_sheet/style_sheet_rules.c
+    src/style_sheet/style_sheet_variables.c
     src/style_values.c
     src/text_bidi.c
     src/text_encoding.c
@@ -197,6 +237,7 @@ set(TILEFINCH_DEVICE_APP_SOURCES
     src/multiplayer.c
     src/multiplayer_protocol.c
     src/tls_session_store.c
+    src/ca_bundle_validate.c
     src/web_app_manifest.c
 )
 
@@ -476,6 +517,19 @@ if(PSP AND TILEFINCH_PSP_VALIDATION_LOG)
     # and its argument evaluation away.
     target_compile_definitions(
         tilefinch_core PRIVATE TILEFINCH_PSP_VALIDATION_LOG=1)
+    # Probe bodies (src/tf_probe.h): the formatting and arithmetic of the
+    # core's validation reports. No other build compiles these units.
+    target_sources(tilefinch_core PRIVATE
+        src/browser_engine/browser_engine_probes.c
+        src/image_probes.c
+        src/js_runtime/js_runtime_probes.c
+        src/layout_probes.c
+        src/navigation/navigation_probes.c)
+    # The fetch probes report on the libcurl transport and read its curl
+    # types: a build with another transport has neither.
+    if(PSP_BROWSER_LIBCURL_TRANSPORT)
+        target_sources(tilefinch_core PRIVATE src/fetch/fetch_probes.c)
+    endif()
 endif()
 if(PSP AND TILEFINCH_PSP_VALIDATION_LOG
        AND TILEFINCH_PSP_MEDIA_PICTURE_TRACE)
@@ -556,7 +610,8 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         COMPILE_OPTIONS -Wno-overlength-strings)
     # The YouTube sources compose error text from provider and transport
     # strings; only a literal may be a format string there.
-    set_property(SOURCE src/youtube_lite.c src/youtube_resolver.c
-        src/youtube_playlist.c APPEND PROPERTY
+    set_property(SOURCE src/youtube_lite.c src/youtube_lite_json.c
+        src/youtube_lite_document.c src/youtube_lite_feed.c
+        src/youtube_resolver.c src/youtube_playlist.c APPEND PROPERTY
         COMPILE_OPTIONS -Werror=format-security -Werror=format-nonliteral)
 endif()

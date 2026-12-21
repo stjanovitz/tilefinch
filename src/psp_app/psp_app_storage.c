@@ -1,4 +1,5 @@
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -233,16 +234,11 @@ void psp_app_script_cache_boot(PspProcessResources *process,
     if (script_cache_overridden(process)
         || !process->persistent_site_data_available
         || !tilefinch_settings_keep_compiled_scripts(browser->profile)) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        printf("tilefinch-script-cache: boot overridden=%d site-data=%d "
-               "option=%d enabled=%d\n",
-               script_cache_overridden(process) ? 1 : 0,
-               process->persistent_site_data_available ? 1 : 0,
-               tilefinch_settings_keep_compiled_scripts(browser->profile)
-                   ? 1 : 0,
-               tilefinch_view_script_cache_enabled(browser->view)
-                   ? 1 : 0);
-#endif
+        TF_PROBE(psp_app_script_cache_boot(
+            script_cache_overridden(process),
+            process->persistent_site_data_available,
+            tilefinch_settings_keep_compiled_scripts(browser->profile),
+            tilefinch_view_script_cache_enabled(browser->view)));
         return;
     }
     bool configured = tilefinch_view_script_cache(browser->view, process->storage.script_cache);

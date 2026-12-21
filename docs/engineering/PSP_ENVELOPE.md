@@ -295,6 +295,9 @@ The PSP link gate reads the final ELF with PSP binutils:
 
 - total `.text` has separate ordinary and validation limits, set in
   `cmake/TilefinchTargets.cmake` and checked by `cmake/CheckPspTextSize.cmake`;
+  both assume the owned curl and nghttp2 are built as LTO objects, and a
+  tree with `TILEFINCH_PSP_TRANSPORT_LTO=OFF` does not fit them
+  ([PSP cross-build](../DEVELOPMENT.md#psp-cross-build));
 - `.rodata` is reported rather than charged to the `.text` limit;
 - `main` is a cold-growth tripwire;
 - the interactive frame is measured as what each kind of frame runs through:
@@ -302,9 +305,9 @@ The PSP link gate reads the final ELF with PSP binutils:
   summed against one ceiling per kind, with `psp_loop_frame` itself held to a
   tighter tripwire so new work arrives as a named step; rare steps (suspend,
   update, a navigation's end) are outside those sums;
-- browser/media compositors, `layout_block_impl`, `rasterize_command`, and
-  action dispatch have individual size ceilings tied to recurring
-  instruction-cache cost;
+- browser/media compositors, `layout_block_impl`,
+  `render_rasterize_command`, and action dispatch have individual size
+  ceilings tied to recurring instruction-cache cost;
 - raw frontend engine-view access is ratcheted at zero;
 - with the hot-function order experiment on (`PSP_BROWSER_PSP_HOT_ORDER`,
   off by default; [CODE_LAYOUT.md](CODE_LAYOUT.md)), the link must place at

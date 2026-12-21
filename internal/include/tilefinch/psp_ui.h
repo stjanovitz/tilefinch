@@ -940,6 +940,7 @@ typedef struct {
     unsigned reading_enabled : 1;
     unsigned resume_percent : 7;
     unsigned outline_selection : 8;
+    unsigned custom_ca_bundle_restart : 1;
     /* Page text size and Page zoom (both at most 150%) share one word so
        the state stays within its 1 KiB bound. */
     unsigned page_font_percent : 12;
@@ -988,6 +989,8 @@ typedef struct {
     uint8_t page_arrow_keys : 1;
     uint8_t link_hint : 1;
     uint8_t focus_link_actions : 1;
+    uint8_t custom_ca_bundle : 1;
+    uint8_t custom_ca_bundle_active : 1;
     int cursor_x_milli;
     int cursor_y_milli;
     char url[PSP_UI_URL_CAPACITY];
@@ -1140,7 +1143,7 @@ typedef struct {
 
 /* PspUiMediaPresentation.track_menu_tab. The values are stored, hashed into
    the menu cache key and logged; the painted order is Chapters, Audio,
-   Subtitles, Queue (media_menu_tabs in psp_ui.c). */
+   Subtitles, Queue (media_menu_tabs in psp_ui_media.c). */
 typedef enum {
     PSP_UI_MEDIA_TAB_AUDIO = 0,
     PSP_UI_MEDIA_TAB_SUBTITLES = 1,
@@ -2026,7 +2029,7 @@ bool psp_ui_media_raster_queue_update(const PspUiMediaState *media,
  * are half-open, clipped, disjoint, and carry whether untouched pixels inside
  * the rectangle must be imported as the rounded shape's blend backdrop.
  * Opaque title/control bars can begin from cleared scratch instead, avoiding
- * any decoded-video RGB565 round trip. The bounded sweep in psp_ui.c unions
+ * any decoded-video RGB565 round trip. The bounded sweep in psp_ui_media.c unions
  * overlaps without widening them to an enclosing rectangle.
  */
 typedef struct {

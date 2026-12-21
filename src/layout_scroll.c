@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -308,6 +309,88 @@ static bool scroll_add_candidate(LayoutDocument *layout,
     return true;
 }
 
+#ifndef TILEFINCH_NO_TRACE
+/* TILEFINCH_TRACE_SCROLL_HIDDEN_VERIFY (host only): every horizontally
+   scrollable box's overflow-x:hidden flag, which flow records, is resolved
+   again the way scroll metadata once did (an uncached cascade from at most
+   64 element ancestors) and compared. A box with more element ancestors
+   than that counts apart (`deep=`): the old cascade started from the wrong
+   parent there. Prints `scroll-hidden-verify checked= mismatches= deep=
+   deep-mismatches=` at exit and up to eight `scroll-hidden-verify-diff`
+   lines. Resolves every such box again: for proving equality, never for
+   timing. */
+static int scroll_hidden_verify_state = -1;
+static unsigned long long scroll_hidden_verify_checked;
+static unsigned long long scroll_hidden_verify_mismatches;
+static unsigned long long scroll_hidden_verify_deep;
+static unsigned long long scroll_hidden_verify_deep_mismatches;
+static unsigned scroll_hidden_verify_printed;
+
+static void scroll_hidden_verify_report(void)
+{
+    fprintf(stderr, "scroll-hidden-verify checked=%llu mismatches=%llu "
+            "deep=%llu deep-mismatches=%llu\n",
+            scroll_hidden_verify_checked, scroll_hidden_verify_mismatches,
+            scroll_hidden_verify_deep, scroll_hidden_verify_deep_mismatches);
+}
+
+static bool scroll_hidden_verify_enabled(void)
+{
+    if (scroll_hidden_verify_state < 0) {
+        scroll_hidden_verify_state =
+            getenv("TILEFINCH_TRACE_SCROLL_HIDDEN_VERIFY") != NULL;
+        if (scroll_hidden_verify_state) atexit(scroll_hidden_verify_report);
+    }
+    return scroll_hidden_verify_state != 0;
+}
+
+__attribute__((noinline))
+static void scroll_hidden_verify(const Stylesheet *stylesheet,
+                                 const LayoutNodeBox *box)
+{
+    ComputedStyle parent_style = layout_initial_root_style();
+    lxb_dom_node_t *ancestors[64];
+    size_t depth = 0, elements = 0;
+    for (lxb_dom_node_t *at = box->node->parent;
+         at != NULL && elements < 65536u; at = at->parent) {
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if (depth < sizeof(ancestors) / sizeof(ancestors[0]))
+            ancestors[depth++] = at;
+        elements++;
+    }
+    while (depth != 0) {
+        parent_style = style_for_node(
+            stylesheet, ancestors[--depth], &parent_style);
+    }
+    ComputedStyle own = style_for_node(stylesheet, box->node, &parent_style);
+    bool resolved = computed_style_overflow_x_hidden(&own);
+    bool mismatch = resolved != (box->scroll_hidden_x != 0);
+    bool deep = elements > sizeof(ancestors) / sizeof(ancestors[0]);
+    if (deep) {
+        scroll_hidden_verify_deep++;
+        scroll_hidden_verify_deep_mismatches += mismatch;
+    } else {
+        scroll_hidden_verify_checked++;
+        scroll_hidden_verify_mismatches += mismatch;
+    }
+    if (!mismatch || scroll_hidden_verify_printed >= 8u) return;
+    scroll_hidden_verify_printed++;
+    size_t name_length = 0, id_length = 0, class_length = 0;
+    const char *name = document_element_name(box->node, &name_length);
+    const char *id = document_attribute(box->node, "id", &id_length);
+    const char *klass = document_attribute(box->node, "class", &class_length);
+    fprintf(stderr, "scroll-hidden-verify-diff element=%.*s id=%.*s "
+            "class=%.*s depth=%zu flow=%d resolved=%d\n",
+            (int) (name == NULL ? 0 : (name_length > 16 ? 16 : name_length)),
+            name == NULL ? "" : name,
+            (int) (id == NULL ? 0 : (id_length > 32 ? 32 : id_length)),
+            id == NULL ? "" : id,
+            (int) (klass == NULL ? 0 : (class_length > 48 ? 48 : class_length)),
+            klass == NULL ? "" : klass, elements,
+            box->scroll_hidden_x != 0, resolved);
+}
+#endif
+
 bool layout_build_scroll_metadata(LayoutDocument *layout,
                                   const Stylesheet *stylesheet)
 {
@@ -356,27 +439,13 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
         LayoutScrollContainer *container =
             &layout->scroll_containers[layout->scroll_container_count++];
         container->node_box_index = (uint32_t) i;
-        if (scrollable_x && box->node != NULL) {
-            ComputedStyle parent_style = layout_initial_root_style();
-            lxb_dom_node_t *ancestors[64];
-            size_t depth = 0;
-            for (lxb_dom_node_t *at = box->node->parent;
-                 at != NULL && depth < sizeof(ancestors) / sizeof(ancestors[0]);
-                 at = at->parent) {
-                if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-                    ancestors[depth++] = at;
-                }
-            }
-            while (depth != 0) {
-                parent_style = style_for_node(
-                    stylesheet, ancestors[--depth], &parent_style);
-            }
-            ComputedStyle own = style_for_node(
-                stylesheet, box->node, &parent_style);
-            if (computed_style_overflow_x_hidden(&own)) {
-                container->flags |= SCROLL_HIDDEN_X;
-            }
+        if (scrollable_x && box->scroll_hidden_x) {
+            container->flags |= SCROLL_HIDDEN_X;
         }
+#ifndef TILEFINCH_NO_TRACE
+        if (scrollable_x && box->node != NULL && scroll_hidden_verify_enabled())
+            scroll_hidden_verify(stylesheet, box);
+#endif
         if (stylesheet->has_scroll_interaction_rules) {
             scroll_container_style(stylesheet, box, container);
         }

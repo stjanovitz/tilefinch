@@ -19,8 +19,10 @@ Usage:
 Exit status: 0 clean, 1 outbound traffic found, 2 the log cannot answer.
 """
 import argparse
+import gzip
 import re
 import sys
+import zlib
 
 DEBUG_LINE = re.compile(r"\sD\[[A-Z0-9]+\]:")
 # The HLE result line of a socket syscall that names a peer, for example
@@ -83,9 +85,10 @@ def main():
     parser.add_argument("log")
     args = parser.parse_args()
     try:
-        with open(args.log, encoding="utf-8", errors="replace") as handle:
+        reader = gzip.open if args.log.endswith(".gz") else open
+        with reader(args.log, "rt", encoding="utf-8", errors="replace") as handle:
             summary, violations = check(handle.read())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, EOFError, zlib.error) as error:
         print("ppsspp-network-check: outcome=unknown %s" % error,
               file=sys.stderr)
         return 2

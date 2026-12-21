@@ -334,7 +334,7 @@ async function main() {
   const filtered = ranking.filter((entry) => !isLikelyPage(entry));
   const supported = readSupportedProperties([
     path.join(ROOT, "src/style_properties/dispatch.inc"),
-    path.join(ROOT, "src/style_sheet/declarations.inc"),
+    path.join(ROOT, "src/style_sheet/style_sheet_variables.c"),
   ]);
   const playwright = require("playwright");
   const sites = new Array(candidates.length);

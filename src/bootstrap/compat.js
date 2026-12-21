@@ -793,7 +793,7 @@
       return event;
     };
   /* Boot-time only: the host captures it once the bootstrap has run and
-     deletes it before any author code (runtime_creation.inc). */
+     deletes it before any author code (js_runtime.c). */
   Object.defineProperty(globalThis, "__tilefinchTrustedEvent", {
     configurable: true,
     value: trustedEvent,
@@ -2444,6 +2444,8 @@
           if (trustedIsArray(old?.__detachedChildren)) {
             const list = old.__detachedChildren;
             domShared.listDrop(list, domShared.listIndex(list, value));
+          } else if (old && value.__handle > 0) {
+            domShared.nativeRemove?.(value.__handle);
           }
           if (value.__detachedParent !== undefined)
             value.__detachedParent = null;
@@ -2759,6 +2761,25 @@
           });
         return container;
       };
+    /* A script-side node that takes its native form
+       (__tilefinchMaterializeDetachedNode) drops what it defined for
+       itself and the native prototype provides, its __detachedKeys, so
+       that nothing of the script-side form shadows the native members.
+       Here, not with the script-side documents: this realm's own document
+       makes script-side leaves without them. By index: no page patch of
+       the Array iterator. */
+    domShared.dropDetachedOwn = (node, connected) => {
+      const native = Object.getPrototypeOf(connected),
+        keys = node.__detachedKeys;
+      for (let at = 0; keys && at < keys.length; at++)
+        if (keys[at] in native &&
+            Object.getOwnPropertyDescriptor(node, keys[at])?.configurable)
+          delete node[keys[at]];
+    };
+    /* What a leaf holds as its own and the native prototype provides. */
+    const detachedLeafKeys = ["ownerDocument", "parentNode", "parentElement",
+      "nextSibling", "previousSibling", "data", "textContent", "nodeValue",
+      "remove", "cloneNode", "insertBefore"];
     const detachedLeaf = (owner, type, name, data = "") => {
       const proto =
           type === Node.DOCUMENT_TYPE_NODE
@@ -2772,19 +2793,23 @@
       Object.defineProperties(node, {
         __detachedOwner: { value: owner, writable: true, configurable: true },
         __detachedParent: { value: null, writable: true },
+        __detachedKeys: { value: detachedLeafKeys },
         nodeType: { value: type },
         nodeName: { value: name },
         ownerDocument: {
+          configurable: true,
           get() {
             return this.__detachedOwner;
           },
         },
         parentNode: {
+          configurable: true,
           get() {
             return this.__detachedParent;
           },
         },
         parentElement: {
+          configurable: true,
           get() {
             return this.__detachedParent?.nodeType === Node.ELEMENT_NODE
               ? this.__detachedParent
@@ -2792,6 +2817,7 @@
           },
         },
         nextSibling: {
+          configurable: true,
           get() {
             const p = this.__detachedParent;
             if (!p) return null;
@@ -2802,6 +2828,7 @@
           },
         },
         previousSibling: {
+          configurable: true,
           get() {
             const p = this.__detachedParent;
             if (!p) return null;
@@ -2811,8 +2838,9 @@
             );
           },
         },
-        data: { value: String(data), writable: true },
+        data: { value: String(data), writable: true, configurable: true },
         textContent: {
+          configurable: true,
           get() {
             return type === Node.DOCUMENT_TYPE_NODE ? null : this.data;
           },
@@ -2821,6 +2849,7 @@
           },
         },
         nodeValue: {
+          configurable: true,
           get() {
             return type === Node.DOCUMENT_TYPE_NODE ? null : this.data;
           },

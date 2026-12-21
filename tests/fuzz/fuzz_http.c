@@ -2,7 +2,7 @@
 
    The input is a raw response header block. Each "name: value" line is
    normalized exactly the way the libcurl header callback in
-   src/fetch/response_stream.inc (receive_header) stores it into the bounded
+   src/fetch/fetch_response_stream.c (fetch_receive_header) stores it into the bounded
    response snapshot, and is then fed to everything that parses header text:
    security metadata (CORS/CORP/nosniff/HSTS/Referrer-Policy), CSP and
    frame-ancestors/X-Frame-Options, Set-Cookie and cookie dates, HSTS,

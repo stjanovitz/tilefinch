@@ -3,6 +3,7 @@
  * chrome and never comes through this generator.
  */
 #include "psp_app_validation.h"
+#include "psp_app_probes.h"
 
 static BrowserReadingStyle psp_reading_style(
     const PspUiState *ui, const TilefinchSettings *profile, BrowserReadingMode mode,
@@ -243,9 +244,7 @@ bool psp_open_keyboard_for_late_script_focus(PspApp *app)
     if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)
         || !tilefinch_view_field(app->browser->view, TILEFINCH_FIELD_LATE, NULL)) return false;
     interactive->script_text_focus_deadline_us = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-script-text-focus: adopted=1\n");
-#endif
+    TF_PROBE(psp_app_script_text_focus_adopted());
     (void) psp_engine_views_refresh(app->views, app->browser->view);
     /* This keyboard does not submit: no activation follows it. */
     if (psp_replace_focused_text(
@@ -436,12 +435,7 @@ bool psp_run_initial_page_load(
 
 void psp_report_chrome_glyph_preload(void)
 {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    PspUiChromeGlyphPreload preload = psp_ui_chrome_glyph_preload();
-    printf("tilefinch-chrome-glyphs: preloaded=%u scale=%u elapsed=%lluus\n",
-           preload.glyphs, preload.scale,
-           (unsigned long long) preload.elapsed_us);
-#endif
+    TF_PROBE(psp_app_chrome_glyph_preload());
 }
 
 bool psp_site_data_load(

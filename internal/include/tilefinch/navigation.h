@@ -2199,7 +2199,7 @@ NavigationLayoutCompletion navigation_complete_layout(
 bool navigation_complete_layout_sync(NavigationSession *session);
 /* `node`'s box when it is the complete layout's own, and so is the screen
    from its top down: always in a complete layout, and in a provisional one
-   only when that is proven (see relayout.inc). NULL otherwise. */
+   only when that is proven (see navigation_relayout.c). NULL otherwise. */
 const LayoutNodeBox *navigation_exact_box(const NavigationSession *session,
                                           const lxb_dom_node_t *node);
 /* Lays a provisional page out only as far as the first box of `nodes` (or

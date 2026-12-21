@@ -28,21 +28,21 @@ static bool lite_channel_flag(const YoutubeLiteSpan *object, const char *name,
                               const char *literal)
 {
     YoutubeLiteSpan value;
-    return lite_json_member(object, name, &value) && lite_span_literal(value, literal);
+    return youtube_lite_json_member(object, name, &value) && lite_span_literal(value, literal);
 }
 
 static bool lite_channel_list_receipt(const YoutubeLiteSpan *item, unsigned *auth_user,
                                       char *page_id, size_t page_id_size)
 {
     YoutubeLiteSpan service, select, tokens, token, sign_in;
-    if (!lite_json_member(item, "serviceEndpoint", &service)
-        || !lite_json_member(&service, "selectActiveIdentityEndpoint", &select)
-        || !lite_json_member(&select, "supportedTokens", &tokens)) return false;
+    if (!youtube_lite_json_member(item, "serviceEndpoint", &service)
+        || !youtube_lite_json_member(&service, "selectActiveIdentityEndpoint", &select)
+        || !youtube_lite_json_member(&select, "supportedTokens", &tokens)) return false;
     const char *cursor = NULL;
-    for (unsigned index = 0; index < 8u && lite_array_next(&tokens, &cursor, &token); index++) {
-        if (!lite_json_member(&token, "accountSigninToken", &sign_in)) continue;
+    for (unsigned index = 0; index < 8u && youtube_lite_array_next(&tokens, &cursor, &token); index++) {
+        if (!youtube_lite_json_member(&token, "accountSigninToken", &sign_in)) continue;
         char link[768], url[800];
-        if (!lite_member_string(&sign_in, "signinUrl", link, sizeof(link), false)) return false;
+        if (!youtube_lite_member_string(&sign_in, "signinUrl", link, sizeof(link), false)) return false;
         int n = snprintf(url, sizeof(url), "%s%s", link[0] == '/' ? "https://www.youtube.com" : "", link);
         TilefinchUrl parsed;
         char account[4];
@@ -50,7 +50,7 @@ static bool lite_channel_list_receipt(const YoutubeLiteSpan *item, unsigned *aut
             || !(tilefinch_url_same_origin(url, "https://www.youtube.com/")
                  || tilefinch_url_same_origin(url, "https://m.youtube.com/"))
             || !lite_path_is(&parsed, "/signin")
-            || !lite_query_value(url, "authuser", account, sizeof(account))
+            || !youtube_lite_query_value(url, "authuser", account, sizeof(account))
             || !lite_decimal_id(account)) return false;
         unsigned long value = strtoul(account, NULL, 10);
         if (value > 99u) return false;
@@ -62,7 +62,7 @@ static bool lite_channel_list_receipt(const YoutubeLiteSpan *item, unsigned *aut
         page_id[0] = '\0';
         while (youtube_query_next(&at, end, &field)) {
             if (!youtube_query_field_is(&field, "pageid")) continue;
-            if (!lite_query_value(url, "pageid", page_id, page_id_size)
+            if (!youtube_lite_query_value(url, "pageid", page_id, page_id_size)
                 || (page_id[0] && !lite_decimal_id(page_id))) return false;
             break;
         }
@@ -74,7 +74,7 @@ static bool lite_channel_list_receipt(const YoutubeLiteSpan *item, unsigned *aut
 
 static TilefinchRequestContext lite_channel_cache_context(void)
 {
-    return lite_primary_context("https://m.youtube.com/", "https://m.youtube.com/");
+    return youtube_lite_primary_context("https://m.youtube.com/", "https://m.youtube.com/");
 }
 
 static bool lite_channel_pick(YoutubeLiteLoadJob *job, const char *initiator, bool user_activated)
@@ -90,7 +90,7 @@ static bool lite_channel_pick(YoutubeLiteLoadJob *job, const char *initiator, bo
         if (youtube_query_field_is(&field, "pick")) { picking = true; break; }
     if (!picking) return true;
     if (!user_activated || initiator == NULL || strcmp(initiator, YOUTUBE_LITE_CHANNELS_URL) != 0
-        || !lite_query_value(job->url, "pick", pick, sizeof(pick))) return false;
+        || !youtube_lite_query_value(job->url, "pick", pick, sizeof(pick))) return false;
     char *separator = strchr(pick, '.');
     if (separator == NULL) return false;
     *separator++ = '\0';
@@ -117,27 +117,27 @@ static YoutubeLiteLoadStatus lite_channels_document(YoutubeLiteLoadJob *job,
 {
     YoutubeLiteHtml html = {.budget = job->budget,
         .channel_switching = job->session->provider_channel_switching};
-    bool ok = lite_html_header(&html, "", "YouTube", false, job->compact_results,
+    bool ok = youtube_lite_html_header(&html, "", "YouTube", false, job->compact_results,
         youtube_lite_session_signed_in(job->session), LITE_PAGE_PLAIN, NULL)
-        && lite_html_ui_markup(&html, "<h1>{{Switch account}}</h1>");
-    if (notice != NULL) ok = ok && lite_html_ui_markup(&html, "<p class=empty>")
-        && lite_html_ui_markup(&html, notice) && lite_html_text(&html, "</p>");
+        && youtube_lite_html_ui_markup(&html, "<h1>{{Switch account}}</h1>");
+    if (notice != NULL) ok = ok && youtube_lite_html_ui_markup(&html, "<p class=empty>")
+        && youtube_lite_html_ui_markup(&html, notice) && youtube_lite_html_text(&html, "</p>");
     for (size_t i = 0; ok && list != NULL && i < list->count; i++) {
         if (list->row[i].current)
-            ok = lite_html_ui_markup(&html, "<p><strong>{{Active}}: ")
-                && lite_html_escape(&html, list->row[i].name)
-                && lite_html_text(&html, "</strong></p>");
+            ok = youtube_lite_html_ui_markup(&html, "<p><strong>{{Active}}: ")
+                && youtube_lite_html_escape(&html, list->row[i].name)
+                && youtube_lite_html_text(&html, "</strong></p>");
         else
-            ok = lite_html_format(&html, "<p><a id=yt-channel-%u class=comments-link href=\""
+            ok = youtube_lite_html_format(&html, "<p><a id=yt-channel-%u class=comments-link href=\""
                 YOUTUBE_LITE_CHANNELS_URL "&amp;pick=%llu.%u\">", (unsigned) i,
                 (unsigned long long) list->stamp, (unsigned) i)
-                && lite_html_escape(&html, list->row[i].name)
-                && lite_html_text(&html, "</a></p>");
+                && youtube_lite_html_escape(&html, list->row[i].name)
+                && youtube_lite_html_text(&html, "</a></p>");
     }
     if (list == NULL && notice != NULL && job->chooser_login != 0)
-        ok = ok && lite_html_ui_markup(&html, "<p><a id=yt-channel-retry autofocus class=comments-link href=\""
+        ok = ok && youtube_lite_html_ui_markup(&html, "<p><a id=yt-channel-retry autofocus class=comments-link href=\""
             YOUTUBE_LITE_CHANNELS_URL "\">{{Try again}}</a></p>");
-    ok = ok && lite_html_ui_markup(&html, job->chooser_login != 0
+    ok = ok && youtube_lite_html_ui_markup(&html, job->chooser_login != 0
         ? "<p><a class=comments-link href=\"" YOUTUBE_LITE_ACCOUNT_CHOOSER_URL "\">"
           "{{Switch account}} (Google)</a></p></main></body></html>"
         : "<p><a class=comments-link href=\"" YOUTUBE_LITE_SIGNIN_HTML_URL "\">"
@@ -170,22 +170,22 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
     const char *data = result->data, *end = data + result->length;
     if (result->length >= 4u && memcmp(data, ")]}'", 4u) == 0) data += 4u;
     YoutubeLiteSpan root, wrapper, context;
-    if (!lite_json_span(lite_json_space(data, end), end, &root)
-        || lite_json_space(root.end, end) != end) return lite_channels_document(job, NULL, failure);
-    if (lite_json_member(&root, "data", &wrapper)) root = wrapper;
-    if (!lite_json_member(&root, "responseContext", &context)
-        || !lite_feed_authenticated(&context))
+    if (!youtube_lite_json_span(youtube_lite_json_space(data, end), end, &root)
+        || youtube_lite_json_space(root.end, end) != end) return lite_channels_document(job, NULL, failure);
+    if (youtube_lite_json_member(&root, "data", &wrapper)) root = wrapper;
+    if (!youtube_lite_json_member(&root, "responseContext", &context)
+        || !youtube_lite_feed_authenticated(&context))
         return lite_channels_document(job, NULL, "{{Not confirmed. Select again to retry.}} (C4)");
 
     LiteChannelList list = {.stamp = tilefinch_platform_monotonic_time_ns(), .login = job->chooser_login};
     BrowserProviderChannel authority = job->chooser_target.login
-        ? job->chooser_target : lite_request_channel(job->session, &job->identity);
+        ? job->chooser_target : youtube_lite_request_channel(job->session, &job->identity);
     YoutubeLiteSpan item;
     const char *cursor = NULL;
     size_t selected = 0u;
     bool verified = false;
     for (unsigned visited = 0; visited < 128u
-         && lite_json_key(&root, "accountItem", cursor, &item); visited++) {
+         && youtube_lite_json_key(&root, "accountItem", cursor, &item); visited++) {
         cursor = item.end;
         unsigned account = 0;
         char page_id[32];
@@ -199,12 +199,12 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
         }
         size_t i = list.count;
         if (i == LITE_CHANNEL_COUNT
-            || !lite_text_runs(&item, "accountName", list.row[i].name, sizeof(list.row[i].name))
+            || !youtube_lite_text_runs(&item, "accountName", list.row[i].name, sizeof(list.row[i].name))
             || !list.row[i].name[0]) continue;
         /* Distinguish channels which have the same display name. */
         char handle[64] = {0};
         size_t used = strlen(list.row[i].name);
-        if (lite_text_runs(&item, "channelHandle", handle, sizeof(handle))
+        if (youtube_lite_text_runs(&item, "channelHandle", handle, sizeof(handle))
             && handle[0] == '@' && strlen(handle) + 3u < sizeof(list.row[i].name) - used)
             (void) snprintf(list.row[i].name + used, sizeof(list.row[i].name) - used,
                             " (%s)", handle);
@@ -215,7 +215,7 @@ static YoutubeLiteLoadStatus lite_channels_response(YoutubeLiteLoadJob *job,
     }
     if (job->chooser_target.login) {
         if (selected != 1u || !verified) return lite_channels_document(job, NULL, failure);
-        if (!lite_build_document_with_comments_decoded(job->budget, "https://www.youtube.com/",
+        if (!youtube_lite_build_document_with_comments_decoded(job->budget, "https://www.youtube.com/",
                 NULL, 0, NULL, 0, &job->document, job->error, sizeof(job->error), NULL, 0,
                 true, true)) {
             lite_load_job_fail(job, "Could not load YouTube after verifying the channel");

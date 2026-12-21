@@ -71,8 +71,9 @@ label.onclick = () => TilefinchKeyboard.open(page, label.textContent, value => {
 }, 16);
 ```
 
-`open` returns false for an invalid or already open editor. The last
-argument limits Unicode code points (default 32, maximum 128). Cancel,
+`open` returns false for an invalid or already open editor, or when the
+initial text is longer than the limit. The last argument limits Unicode
+code points (default 32, maximum 128). Cancel,
 Escape or `TilefinchKeyboard.cancel()` returns null to the callback.
 This is a visible single-line keypad, not a password editor or an IME.
 The [Linux example](../../frontends/panel/README.md) combines touch,

@@ -1541,7 +1541,7 @@
       }
     };
   if (__tilefinchRealmGlobal.TextDecoder === undefined) {
-    /* Matches js_utf8_decode_valid() and the buffered fetch/XHR response
+    /* Matches js_rt_utf8_decode_valid() and the buffered fetch/XHR response
        ceiling. Keeping one bound lets admitted complete responses use the
        native validation/string-construction path instead of an O(n) series
        of interpreted string appends. */
@@ -4406,8 +4406,8 @@
     resolveLocationURL = (value) =>
       new TilefinchURL(value, locationURL._href)._href;
   /* A sandboxed (opaque-origin) frame realm reports origin "null"; its
-     host setup flips this once (event_loop.inc), since the unforgeable
-     members cannot be redefined. */
+     host setup flips this once (js_runtime_event_loop.c), since the
+     unforgeable members cannot be redefined. */
   let locationOpaqueOrigin = false;
   Object.defineProperty(__tilefinchRealmGlobal, "__tilefinchMarkLocationOpaque", {
     configurable: false,
@@ -4889,17 +4889,7 @@
           },
           children: {
             get() {
-              if (!this.__detachedChildrenCollection)
-                Object.defineProperty(
-                  this,
-                  "__detachedChildrenCollection",
-                  {
-                    value: __tilefinchLiveHTMLCollection(() =>
-                      listOfType(this.__detachedChildren, Node.ELEMENT_NODE),
-                    ),
-                  },
-                );
-              return this.__detachedChildrenCollection;
+              return domShared.elementChildren(this);
             },
           },
           attributes: {
@@ -6250,6 +6240,7 @@
     if (node) node.__namespaceURI = qualified.namespace;
     return node;
   };
+  let listenerSlot = null;
   __tilefinchRealmGlobal.__tilefinchMaterializeDetachedNode = (node) => {
     if (!node || node.__handle !== undefined) return node;
     /* Only something insertable has a native form. The live document has no
@@ -6259,14 +6250,12 @@
     if (typeof kind !== "number" || kind === Node.DOCUMENT_NODE ||
         kind === Node.ATTRIBUTE_NODE)
       return node;
-    const owner = node.ownerDocument,
-      parent = node.parentNode,
-      logicalType = node.nodeType,
+    const parent = node.parentNode,
       logicalName = node.nodeName,
       connected =
-        node.nodeType === Node.TEXT_NODE
+        kind === Node.TEXT_NODE
           ? document.createTextNode(node.data)
-          : node.nodeType === Node.COMMENT_NODE
+          : kind === Node.COMMENT_NODE
             ? document.createComment(node.data)
             : node.prefix || !node.localName.includes(":")
               ? document.createElementNS(node.namespaceURI,
@@ -6275,15 +6264,15 @@
               : Object.assign(wrap(__tilefinchCreate(node.localName,
                 node.namespaceURI, true, true)), { __namespaceURI: node.namespaceURI });
     if (
-      logicalType !== Node.ELEMENT_NODE &&
-      logicalType !== Node.TEXT_NODE &&
-      logicalType !== Node.COMMENT_NODE
+      kind !== Node.ELEMENT_NODE &&
+      kind !== Node.TEXT_NODE &&
+      kind !== Node.COMMENT_NODE
     )
       Object.defineProperties(connected, {
         nodeType: {
           configurable: true,
           enumerable: true,
-          value: logicalType,
+          value: kind,
         },
         nodeName: {
           configurable: true,
@@ -6291,7 +6280,7 @@
           value: logicalName,
         },
       });
-    if (node.nodeType === Node.ELEMENT_NODE) {
+    if (kind === Node.ELEMENT_NODE) {
       /* Attr nodes are the authoritative detached representation; the
          legacy attribute Map is no longer populated by the setters. */
       for (const attribute of node.attributes || [])
@@ -6303,6 +6292,7 @@
     // Detached shim nodes have own accessors. Materialize the native receiver
     // descriptors before copying so those accessors cannot shadow native state.
     __tilefinchRealmGlobal.__tilefinchPrepareNativePrototype?.(connected);
+    domShared.dropDetachedOwn?.(node, connected);
     for (const [key, descriptor] of Object.entries(
       Object.getOwnPropertyDescriptors(connected),
     )) {
@@ -6311,6 +6301,10 @@
         Object.defineProperty(node, key, descriptor);
     }
     Object.setPrototypeOf(node, Object.getPrototypeOf(connected));
+    /* The page holds `node`: it becomes the handle's wrapper, so every
+       native relation (parentNode, getElementById, the event path)
+       answers it, not `connected`. */
+    domShared.cacheWrapper(node.__handle, node, listenerSlot?.get(node));
     __tilefinchRealmGlobal.__tilefinchSetNodeOwner(node, document);
     return node;
   };
@@ -6642,7 +6636,6 @@
        root that cycle in our collector, which marks weak-map values. Keep
        the list on its owner, including frozen targets, without exposing an
        author-mutable property. Small realms pay for the slot lazily. */
-    let listenerSlot = null;
     const mapFor = (target) => {
       if (target === document) return documentListeners;
       listenerSlot ||= createPrivateSlot();
@@ -8630,7 +8623,7 @@
       return s;
     },
     /* Which properties a computed style has is one native table (see
-       computed_style_properties in js_dom_bindings.c). Membership is asked of
+       computed_style_properties in js_computed_style.c). Membership is asked of
        it directly; the enumerable longhands are fetched once per realm, and
        only if a page actually enumerates a computed style. */
     computedStyleLonghands = () =>

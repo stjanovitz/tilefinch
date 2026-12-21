@@ -2408,6 +2408,88 @@ static int computed_style_geometry_records_case(int mode)
     return 0;
 }
 
+/* The ring and the memo record which retained styles depend on container
+   geometry: OWN where the element's own cascade consulted a container
+   query or unit, CHAIN there and below it. A style revalidated against an
+   unchanged parent key takes its CHAIN bit from the current parent. */
+int test_computed_style_consulted_bits(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] = "<!doctype html><style>"
+        "#box{container-type:inline-size;width:250px}"
+        "@container (min-width:100px){.q{border-top-color:rgb(1, 2, 3)}}"
+        "</style><div id=box><div id=x class=q><span id=y>y</span></div>"
+        "</div><div id=z>z</div>";
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://container-bits.test/", page, sizeof(page) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    DomBridge *bridge = &nav->page.runtime->bridge;
+    lxb_dom_node_t *root = lxb_dom_interface_node(nav->page.document.html);
+    lxb_dom_node_t *box = test_reader_find_id(root, "box"),
+                   *x = test_reader_find_id(root, "x"),
+                   *y = test_reader_find_id(root, "y"),
+                   *z = test_reader_find_id(root, "z");
+    CHECK(box != NULL && x != NULL && y != NULL && z != NULL);
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "globalThis.read=(id,p)=>getComputedStyle(document.getElementById(id))[p];"
+        "if(read('y','color')!=='rgb(0, 0, 0)')throw Error('y');",
+        "<consulted-bits-read>", &result) && result.success);
+    const int own = COMPUTED_STYLE_CONSULTED_OWN,
+              chain = COMPUTED_STYLE_CONSULTED_CHAIN;
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, box, false) == 0);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, x, false)
+          == (own | chain));
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, y, false) == chain);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, y, true) == 1);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(read('z','color')!=='rgb(0, 0, 0)')throw Error('z');",
+        "<consulted-bits-free>", &result) && result.success);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, z, false) == 0);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, z, true) == 0);
+    /* x stops matching the container rule (the opacity read lays the page
+       out and goes through the ring): x no longer consults, and y, valid
+       or resolved again under it, no longer depends on the container. */
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "document.getElementById('x').className='';"
+        "if(read('y','opacity')!=='1')throw Error('y again');",
+        "<consulted-bits-revalidate>", &result) && result.success);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, x, false) == 0);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, y, false) == 0);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, y, true) == 0);
+    /* x matches again; then a child inserted into x drops x's own entry
+       alone (its :empty), so y is kept by its parent key, not resolved:
+       its CHAIN bit is recomputed from x's as it is revalidated. */
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "document.getElementById('x').className='q';"
+        "if(read('y','opacity')!=='1')throw Error('y class');",
+        "<consulted-bits-class>", &result) && result.success);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "document.getElementById('x').appendChild("
+        "document.createElement('i'));",
+        "<consulted-bits-insert>", &result) && result.success);
+    size_t misses = bridge->computed_style_cache.misses;
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(read('y','opacity')!=='1')throw Error('y revalidated');",
+        "<consulted-bits-revalidated>", &result) && result.success);
+    int revalidated = js_rt_bridge_computed_style_consulted(bridge, y, false);
+    if (revalidated != chain)
+        fprintf(stderr, "consulted bits: revalidated y %d, misses %zu\n",
+                revalidated, bridge->computed_style_cache.misses - misses);
+    CHECK(js_rt_bridge_computed_style_consulted(bridge, x, false)
+          == (own | chain));
+    CHECK(revalidated == chain);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 int test_computed_style_geometry_records(void)
 {
     CHECK(computed_style_geometry_records_case(0) == 0);

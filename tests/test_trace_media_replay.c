@@ -1,6 +1,6 @@
 /*
  * Recorded page video, replayed with no network (src/fetch/trace_media_lane.inc
- * and the media rules in src/fetch/trace_replay.inc).
+ * and the media rules in src/fetch/fetch_trace_replay.c).
  *
  * A small HLS stream (master, variant, three TS segments, all generated here)
  * and an MP4 are written as a response-keyed HTTP trace. The stream is then

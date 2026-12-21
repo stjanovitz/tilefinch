@@ -223,7 +223,10 @@ static bool style_parse_inset_component(
     *value = 0;
     if (*automatic) return true;
     StyleLength parsed = 0;
-    if (!parse_dimension_length(sheet, text, length, &parsed, percent)) {
+    if (!parse_dimension_length_flags(
+            sheet, text, length,
+            STYLE_MATH_ALLOW_ANCHOR | STYLE_MATH_ALLOW_ANCHOR_SIZE,
+            &parsed, percent)) {
         return false;
     }
     *value = parsed;

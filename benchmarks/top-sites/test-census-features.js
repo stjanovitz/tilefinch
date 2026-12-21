@@ -28,7 +28,7 @@ assert.strictEqual(
 
 const supported = readSupportedProperties([
   path.join(__dirname, "../../src/style_properties/dispatch.inc"),
-  path.join(__dirname, "../../src/style_sheet/declarations.inc"),
+  path.join(__dirname, "../../src/style_sheet/style_sheet_variables.c"),
 ]);
 assert(supported.has("display"));
 assert(supported.has("grid-template-columns"));

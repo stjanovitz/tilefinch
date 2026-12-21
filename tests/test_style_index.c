@@ -1138,9 +1138,9 @@ static int test_deferred_expansion_reuse(void)
     CHECK(result.margin.left == 17 && result.margin.right == 0);
     printf("logical declaration: variable lookups=%llu\n",
         (unsigned long long) (sheet.variable_lookup_calls - lookups));
-    /* One expansion in each of the existing logical correction passes,
-       not three identical ancestor lookups per pass. */
-    CHECK(sheet.variable_lookup_calls - lookups == 2u);
+    /* Unchanged writing-mode/direction axes skip the second logical pass,
+       so only a single expansion runs. */
+    CHECK(sheet.variable_lookup_calls - lookups == 1u);
     /* Axes-changing blocks still correct earlier logical mappings. */
     result = style_for_node(&sheet, axes, &parent);
     CHECK(computed_style_direction_rtl(&result)
@@ -2381,6 +2381,93 @@ static int test_unrelated_container_custom_rules(void)
     ComputedStyle result = style_for_node(&sheet, node, NULL);
     CHECK(result.color == 0xff0000u);
     CHECK(style_container_consults(&sheet) == before);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* A value the variable cache holds that took a container query or unit to
+   resolve depends on container geometry, so reading it from the cache
+   moves the consult counter as resolving it did. Covers the hash table
+   (an ancestor's inherited value), the leaf micro-cache, and the font
+   chain (ancestor styles behind a registered em length). */
+static int test_variable_cache_counts_container_consults(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    static const char page[] =
+        "<style>.box{container-type:inline-size}"
+        "@container (width > 100px){.wrap{--tone:blue}}"
+        ".t{color:var(--tone,red)}.plain{color:var(--plain,red)}</style>"
+        "<div class=box><div class=wrap><p id=a class=t>A</p>"
+        "<p id=b class=t>B</p><p id=c class=plain>C</p></div></div>";
+    CHECK(document_parse(&document, &budget, page, sizeof(page) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *a = find_id(root, "a"), *b = find_id(root, "b"),
+                   *c = find_id(root, "c");
+    CHECK(a != NULL && b != NULL && c != NULL);
+    char value[64];
+    CHECK(style_variable_cache_begin(&sheet, &budget));
+    uint32_t before = style_container_consults(&sheet);
+    (void) style_for_node(&sheet, a, NULL);
+    CHECK(style_container_consults(&sheet) != before);
+    /* b inherits --tone from .wrap, which a's lookup cached. */
+    uint64_t hits = sheet.variable_cache_hits;
+    before = style_container_consults(&sheet);
+    (void) style_for_node(&sheet, b, NULL);
+    CHECK(sheet.variable_cache_hits > hits
+          && style_container_consults(&sheet) != before);
+    /* The leaf micro-cache holds b's own value: a repeat read hits it. */
+    hits = sheet.variable_cache_hits;
+    before = style_container_consults(&sheet);
+    CHECK(custom_property_text(&sheet, b, "--tone", value, sizeof(value))
+          == 0);
+    CHECK(sheet.variable_cache_hits > hits
+          && style_container_consults(&sheet) != before);
+    /* No container rule declares --plain: its cached walk consulted
+       nothing, and neither does a hit. */
+    (void) style_for_node(&sheet, c, NULL);
+    hits = sheet.variable_cache_hits;
+    before = style_container_consults(&sheet);
+    CHECK(custom_property_text(&sheet, c, "--plain", value, sizeof(value))
+          == 0);
+    CHECK(sheet.variable_cache_hits > hits
+          && style_container_consults(&sheet) == before);
+    style_variable_cache_end(&sheet);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+
+    /* Font chain: the sheet itself has no container query or unit (only a
+       style attribute uses cqw), so siblings share their ancestors'
+       computed fonts. The second sibling's em length reuses the font the
+       first computed through the container unit. */
+    static const char fonts[] =
+        "<style>@property --gap{syntax:'<length>';inherits:true;"
+        "initial-value:0px}.d{--gap:2em}</style>"
+        "<div style='container-type:inline-size'>"
+        "<div id=sized style='font-size:calc(5cqw)'>"
+        "<p id=d1 class=d>1</p><p id=d2 class=d>2</p></div></div>";
+    CHECK(document_parse(&document, &budget, fonts, sizeof(fonts) - 1u, 18)
+          && stylesheet_build(&sheet, &budget, &document, 480)
+          && !stylesheet_has_container_queries(&sheet));
+    root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *d1 = find_id(root, "d1"), *d2 = find_id(root, "d2");
+    CHECK(d1 != NULL && d2 != NULL);
+    CHECK(style_variable_cache_begin(&sheet, &budget));
+    before = style_container_consults(&sheet);
+    CHECK(custom_property_text(&sheet, d1, "--gap", value, sizeof(value))
+          != 0);
+    CHECK(style_container_consults(&sheet) != before);
+    before = style_container_consults(&sheet);
+    CHECK(custom_property_text(&sheet, d2, "--gap", value, sizeof(value))
+          != 0);
+    CHECK(style_container_consults(&sheet) != before);
+    style_variable_cache_end(&sheet);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
@@ -9662,8 +9749,474 @@ static int test_paired_focus_respects_relative_search_limit(void)
     return 0;
 }
 
+/* The sheet caches the focus marker's attribute id under the address of
+   its document's attribute table. A sheet handed to the next document
+   (stylesheet_prepare_for_document_reuse) must forget it: the next table
+   can be allocated at the retired one's address, and a stale id would make
+   :focus and :focus-within never match there. The coincidence is set up
+   by hand: the cache is pointed at the next document's table with an id
+   that table does not use, as if the retired table had lived there. */
+static int test_focus_marker_reuse_forgets_document(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><style>"
+        "input:focus{color:#654321}.w:focus-within{background:#00ff00}"
+        "</style><div class=w id=w><input id=i data-tilefinch-focus></div>";
+    PocDocument retired = {0}, next = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&retired, &budget, html, sizeof(html) - 1u, 17)
+          && document_parse(&next, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &retired, 480));
+    lxb_dom_node_t *input = find_id(lxb_dom_interface_node(retired.html), "i");
+    CHECK(input != NULL);
+    ComputedStyle style = style_for_node(&sheet, input, NULL);
+    CHECK(style.color == 0x654321 && sheet.focus_marker_attr_id != 0);
+    lxb_dom_document_t *next_document =
+        lxb_dom_interface_document(next.html);
+    sheet.focus_marker_attrs = next_document->attrs;
+    sheet.focus_marker_attr_id = LXB_DOM_ATTR__LAST_ENTRY + 4000u;
+    stylesheet_prepare_for_document_reuse(&sheet);
+    lxb_dom_node_t *root = lxb_dom_interface_node(next.html);
+    lxb_dom_node_t *next_input = find_id(root, "i");
+    lxb_dom_node_t *wrap = find_id(root, "w");
+    CHECK(next_input != NULL && wrap != NULL);
+    style = style_for_node(&sheet, next_input, NULL);
+    CHECK(style.color == 0x654321);
+    style = style_for_node(&sheet, wrap, NULL);
+    CHECK(style.has_background && style.background == 0x00ff00);
+    stylesheet_destroy(&sheet);
+    document_destroy(&next);
+    document_destroy(&retired);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* A body @position-try that redefines a <head> one must not overwrite the
+   head entry with text reserved after the head mark: the cut keeps the
+   entry and frees or rewinds that text. After the cut the head definition
+   is the one found, and text added later cannot change it. A body
+   @property redefinition rewrites its entry in place, so the cut is
+   refused. */
+static int test_head_truncation_keeps_head_at_rules(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><html><head><style>"
+        "@position-try --t{top:1px}"
+        "@property --p{syntax:'<length>';inherits:false;initial-value:1px}"
+        "p{color:#010203}</style></head><body>"
+        "<style>@position-try --t{top:2px;left:3px}"
+        "@position-try --t{top:4px}@position-try --u{top:5px}</style>"
+        "<p id=p>x</p></body></html>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    uint32_t t = style_anchor_ident_hash("--t", 3u);
+    uint32_t u = style_anchor_ident_hash("--u", 3u);
+    const StylePositionTryRule *rule = stylesheet_position_try_find(&sheet, t);
+    CHECK(rule != NULL && strcmp(rule->declarations, "top:4px") == 0
+          && stylesheet_position_try_find(&sheet, u) != NULL);
+    stylesheet_prepare_for_document_reuse(&sheet);
+    CHECK(stylesheet_truncate_to_head(&sheet, true));
+    stylesheet_set_head_mark(&sheet);
+    static const char later[] = "@position-try --v{top:9999px;left:9999px}"
+        "p{border:1px solid #445566}.later{margin:7px 7px 7px 7px}";
+    CHECK(stylesheet_add_css(&sheet, later, sizeof(later) - 1u));
+    rule = stylesheet_position_try_find(&sheet, t);
+    CHECK(rule != NULL && strcmp(rule->name, "--t") == 0
+          && strcmp(rule->declarations, "top:1px") == 0
+          && stylesheet_position_try_find(&sheet, u) == NULL);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char property_html[] = "<!doctype html><html><head><style>"
+        "@property --p{syntax:'<length>';inherits:false;initial-value:1px}"
+        "</style></head><body><style>"
+        "@property --p{syntax:'<length>';inherits:false;initial-value:2px}"
+        "</style><p>x</p></body></html>";
+    CHECK(document_parse(&document, &budget, property_html,
+                         sizeof(property_html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    stylesheet_prepare_for_document_reuse(&sheet);
+    CHECK(!stylesheet_truncate_to_head(&sheet, true));
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static bool focus_within_expected(lxb_dom_node_t *node,
+                                  lxb_dom_node_t *const *marked,
+                                  size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        for (lxb_dom_node_t *at = marked[i]; at != NULL; at = at->parent)
+            if (at == node) return true;
+    return false;
+}
+
+/* :focus-within answers from a per-window list of the marked elements and
+   an ancestry test once a candidate's subtree is large, instead of walking
+   every candidate's subtree. Every element of a page larger than the
+   direct-walk budget, with the focus inside a shadow tree, must match
+   exactly the ancestors of the marked elements: alone (one window per
+   resolution) and inside one shared window, with one marked element and
+   with more than the memo holds. */
+static int test_focus_within_memo_matches_walk(void)
+{
+    for (int many = 0; many < 2; many++) {
+        Budget budget;
+        budget_init(&budget, 8u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        static const char head[] = "<!doctype html><style>"
+            ":focus-within{background:#0000ff}</style><body>"
+            "<div id=far>";
+        static const char middle[] = "</div><div id=path><div id=mid>"
+            "<x-host id=host><div id=car><input id=in></div></x-host>"
+            "</div></div><div id=tail>";
+        static const char tail[] = "</div></body>";
+        char html[8192];
+        size_t length = 0;
+        memcpy(html, head, sizeof(head) - 1u);
+        length += sizeof(head) - 1u;
+        for (int i = 0; i < 300; i++) {
+            memcpy(html + length, "<i>x</i>", 8);
+            length += 8;
+        }
+        memcpy(html + length, middle, sizeof(middle) - 1u);
+        length += sizeof(middle) - 1u;
+        for (int i = 0; i < 300; i++) {
+            memcpy(html + length, "<b>y</b>", 8);
+            length += 8;
+        }
+        memcpy(html + length, tail, sizeof(tail));
+        length += sizeof(tail) - 1u;
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        CHECK(document_parse(&document, &budget, html, length, 64)
+              && stylesheet_build(&sheet, &budget, &document, 480));
+        lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+        lxb_dom_node_t *carrier = find_id(root, "car");
+        lxb_dom_node_t *input = find_id(root, "in");
+        lxb_dom_node_t *far = find_id(root, "far");
+        CHECK(carrier != NULL && input != NULL && far != NULL
+              && document_mark_shadow_carrier(carrier));
+        lxb_dom_node_t *marked[8];
+        size_t marked_count = 0;
+        set_focus_marker(&document, input);
+        marked[marked_count++] = input;
+        if (many) {
+            /* More marked elements than the memo holds. */
+            lxb_dom_node_t *child = far->first_child;
+            for (int i = 0; i < 5 && child != NULL; i++) {
+                set_focus_marker(&document, child);
+                marked[marked_count++] = child;
+                child = child->next->next;
+            }
+        }
+        for (int shared = 0; shared < 2; shared++) {
+            if (shared) style_relative_selector_cache_begin(&sheet);
+            size_t matched = 0;
+            for (lxb_dom_node_t *at = root; at != NULL;) {
+                if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                    ComputedStyle style = style_for_node(&sheet, at, NULL);
+                    bool hit = style.has_background
+                        && style.background == 0x0000ff;
+                    if (hit != focus_within_expected(at, marked,
+                                                     marked_count)) {
+                        fprintf(stderr, "focus-within mismatch many=%d "
+                                "shared=%d\n", many, shared);
+                        return 1;
+                    }
+                    matched += hit;
+                }
+                if (at->first_child != NULL) {
+                    at = at->first_child;
+                    continue;
+                }
+                while (at != NULL && at->next == NULL) at = at->parent;
+                if (at != NULL) at = at->next;
+            }
+            CHECK(matched >= 6u);
+            if (shared) style_relative_selector_cache_end(&sheet);
+        }
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+        CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    }
+    return 0;
+}
+
+static bool sheet_reads_attr(const Stylesheet *sheet, const char *name)
+{
+    return stylesheet_declarations_read_attribute(sheet, name, strlen(name));
+}
+
+/* The attr() names are listed once per build generation and queries
+   answer from the list, case-insensitively. A var()-dependent declaration
+   reads the names written in it; attr(var(--n)) or more names than the
+   list holds answers yes for every name. A later stylesheet_add_css
+   refreshes the list. */
+static int test_attribute_reader_names(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><style>"
+        "a::after{content:attr(data-x)}"
+        "b::before{content:'(' attr( title ) ')'}"
+        "i{color:red}</style><body>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(sheet_reads_attr(&sheet, "data-x"));
+    CHECK(sheet_reads_attr(&sheet, "DATA-X"));
+    CHECK(sheet_reads_attr(&sheet, "title"));
+    CHECK(!sheet_reads_attr(&sheet, "data-y"));
+    CHECK(!sheet_reads_attr(&sheet, "class"));
+    CHECK(stylesheet_add_css(&sheet, "u::after{content:attr(data-late)}",
+                             strlen("u::after{content:attr(data-late)}")));
+    CHECK(sheet_reads_attr(&sheet, "data-late"));
+    CHECK(sheet_reads_attr(&sheet, "data-x"));
+    CHECK(!sheet_reads_attr(&sheet, "data-y"));
+    static const char many[] =
+        "p.a1::after{content:attr(n1)}p.a2::after{content:attr(n2)}"
+        "p.a3::after{content:attr(n3)}p.a4::after{content:attr(n4)}"
+        "p.a5::after{content:attr(n5)}p.a6::after{content:attr(n6)}"
+        "p.a7::after{content:attr(n7)}";
+    CHECK(stylesheet_add_css(&sheet, many, sizeof(many) - 1u));
+    CHECK(sheet_reads_attr(&sheet, "n7") && sheet_reads_attr(&sheet, "n1")
+          && sheet_reads_attr(&sheet, "data-y"));
+    stylesheet_destroy(&sheet);
+    static const char dependent[] = "<!doctype html><style>"
+        "s::after{--c:'x';content:var(--c) attr(data-q)}</style><body>";
+    PocDocument second = {0};
+    Stylesheet other = {0};
+    CHECK(document_parse(&second, &budget, dependent,
+                         sizeof(dependent) - 1u, 17)
+          && stylesheet_build(&other, &budget, &second, 480));
+    CHECK(sheet_reads_attr(&other, "data-q")
+          && !sheet_reads_attr(&other, "anything"));
+    static const char computed[] =
+        "t::after{--n:data-z;content:attr(var(--n))}";
+    CHECK(stylesheet_add_css(&other, computed, sizeof(computed) - 1u));
+    CHECK(sheet_reads_attr(&other, "data-z")
+          && sheet_reads_attr(&other, "anything"));
+    stylesheet_destroy(&other);
+    document_destroy(&second);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* An inherited var() walk caches the nearest seven ancestors it passed (and
+   the last), so a later lookup from a sibling branch six levels up stops at
+   the first cached ancestor instead of walking to :root again. */
+static int test_variable_cache_keeps_near_ancestors(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><style>:root{--x:abc}"
+        "</style><body><div><div><div><div><div><div><div id=d7>"
+        "<i id=side></i><div><div><div><div><div><b id=leaf></b>"
+        "</div></div></div></div></div></div></div></div></div></div></div>"
+        "</div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *leaf = find_id(root, "leaf");
+    lxb_dom_node_t *side = find_id(root, "side");
+    CHECK(leaf != NULL && side != NULL);
+    CHECK(style_variable_cache_begin(&sheet, &budget));
+    char value[32];
+    CHECK(custom_property_text(&sheet, leaf, "--x", value, sizeof(value))
+          == 3u && strcmp(value, "abc") == 0);
+    uint64_t hits = sheet.variable_cache_hits;
+    uint64_t misses = sheet.variable_cache_misses;
+    CHECK(custom_property_text(&sheet, side, "--x", value, sizeof(value))
+          == 3u && strcmp(value, "abc") == 0);
+    CHECK(sheet.variable_cache_hits == hits + 1u
+          && sheet.variable_cache_misses == misses);
+    style_variable_cache_end(&sheet);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static void set_attr(PocDocument *document, lxb_dom_node_t *node,
+                     const char *name, const char *value)
+{
+    BudgetAllocationOwner owner = document_allocation_owner_enter(document);
+    (void) lxb_dom_element_set_attribute(lxb_dom_interface_element(node),
+        (const lxb_char_t *) name, strlen(name),
+        (const lxb_char_t *) value, strlen(value));
+    document_allocation_owner_leave(document, owner);
+}
+
+/* :open, :modal and :popover-open compare cached attribute ids: an
+   attribute name first used after a lookup (the table grew) is found, and
+   a sheet reused for another document, whose table may sit at the same
+   address with other ids, looks them up again. */
+static int test_state_pseudo_attribute_ids(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char css[] = "<!doctype html><style>"
+        "details:open{color:#010101}dialog:modal{color:#020202}"
+        "div:popover-open{color:#030303}</style>";
+    static const char first_html[] =
+        "<details id=d open></details><dialog id=g></dialog>"
+        "<div id=p></div>";
+    static const char next_html[] =
+        "<div id=p data-tilefinch-popover-open></div>"
+        "<dialog id=g open data-tilefinch-modal></dialog>"
+        "<details id=d></details>";
+    char html[512];
+    PocDocument first = {0}, next = {0};
+    Stylesheet sheet = {0};
+    int length = snprintf(html, sizeof(html), "%s%s", css, first_html);
+    CHECK(document_parse(&first, &budget, html, (size_t) length, 17)
+          && stylesheet_build(&sheet, &budget, &first, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(first.html);
+    lxb_dom_node_t *details = find_id(root, "d");
+    lxb_dom_node_t *dialog = find_id(root, "g");
+    lxb_dom_node_t *pop = find_id(root, "p");
+    CHECK(details != NULL && dialog != NULL && pop != NULL);
+    CHECK(style_for_node(&sheet, details, NULL).color == 0x010101);
+    CHECK(style_for_node(&sheet, dialog, NULL).color != 0x020202);
+    CHECK(style_for_node(&sheet, pop, NULL).color != 0x030303);
+    /* Names first used now: the table grows past the cached lookup. */
+    set_attr(&first, dialog, "open", "");
+    set_attr(&first, dialog, "data-tilefinch-modal", "");
+    set_attr(&first, pop, "data-tilefinch-popover-open", "");
+    CHECK(style_for_node(&sheet, dialog, NULL).color == 0x020202);
+    CHECK(style_for_node(&sheet, pop, NULL).color == 0x030303);
+    length = snprintf(html, sizeof(html), "%s%s", css, next_html);
+    CHECK(document_parse(&next, &budget, html, (size_t) length, 17));
+    lxb_dom_document_t *next_document =
+        lxb_dom_interface_document(next.html);
+    /* Stale ids for a table at the next document's address. */
+    sheet.state_attrs = next_document->attrs;
+    for (size_t i = 0; i < 3u; i++)
+        sheet.state_attr_ids[i] = LXB_DOM_ATTR__LAST_ENTRY + 4000u;
+    stylesheet_prepare_for_document_reuse(&sheet);
+    root = lxb_dom_interface_node(next.html);
+    CHECK(style_for_node(&sheet, find_id(root, "d"), NULL).color
+          != 0x010101);
+    CHECK(style_for_node(&sheet, find_id(root, "g"), NULL).color
+          == 0x020202);
+    CHECK(style_for_node(&sheet, find_id(root, "p"), NULL).color
+          == 0x030303);
+    stylesheet_destroy(&sheet);
+    document_destroy(&next);
+    document_destroy(&first);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* The image var() hash sets cost no sheet bytes until an image-bearing
+   declaration takes a var(): a sheet with plain backgrounds has none, and
+   one with background-image:var(--img) still answers exactly, the closure
+   through another custom property included. */
+static int test_image_variable_sets_on_first_use(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char plain[] = "<!doctype html><style>"
+        ".a{background:red;--img:url(x.png)}.b{content:'x'}</style>";
+    static const char varied[] = "<!doctype html><style>"
+        ".a{background-image:var(--img)}.b{--img:var(--inner)}"
+        ".c{--other:url(y.png)}</style>";
+    PocDocument document = {0}, second = {0};
+    Stylesheet sheet = {0}, other = {0};
+    CHECK(document_parse(&document, &budget, plain, sizeof(plain) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(sheet.image_variable_hashes == NULL
+          && !stylesheet_image_may_use_custom_property(&sheet, "--img", 5));
+    CHECK(document_parse(&second, &budget, varied, sizeof(varied) - 1u, 17)
+          && stylesheet_build(&other, &budget, &second, 480));
+    CHECK(other.image_variable_hashes != NULL
+          && stylesheet_image_may_use_custom_property(&other, "--img", 5)
+          && stylesheet_image_may_use_custom_property(&other, "--inner", 7)
+          && !stylesheet_image_may_use_custom_property(&other, "--other",
+                                                       7));
+    stylesheet_destroy(&other);
+    stylesheet_destroy(&sheet);
+    document_destroy(&second);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* `all: inherit` copies the parent's computed style, but the anchor marks
+   describe the element's own retained anchor declarations (what layout
+   registers): a child with none is neither an anchor nor anchored. */
+static int test_all_inherit_drops_anchor_marks(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    static const char html[] = "<!doctype html><style>"
+        "#p{position:absolute;anchor-name:--a;position-anchor:--b;"
+        "position-area:bottom}#c{all:inherit}#k{all:inherit;"
+        "anchor-name:--k}</style><body><div id=b></div>"
+        "<div id=p><span id=c></span><span id=k></span></div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *p = find_id(root, "p");
+    lxb_dom_node_t *c = find_id(root, "c");
+    lxb_dom_node_t *k = find_id(root, "k");
+    CHECK(p != NULL && c != NULL && k != NULL);
+    ComputedStyle parent = style_for_node(&sheet, p, NULL);
+    CHECK(parent.has_anchor_name && parent.has_anchor_positioned);
+    ComputedStyle child = style_for_node(&sheet, c, &parent);
+    CHECK(child.out_of_flow && !child.has_anchor_name
+          && !child.has_anchor_positioned);
+    ComputedStyle own = style_for_node(&sheet, k, &parent);
+    CHECK(own.has_anchor_name && !own.has_anchor_positioned);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+static int test_fix1218_style(void)
+{
+    CHECK(test_all_inherit_drops_anchor_marks() == 0);
+    CHECK(test_image_variable_sets_on_first_use() == 0);
+    CHECK(test_state_pseudo_attribute_ids() == 0);
+    CHECK(test_variable_cache_keeps_near_ancestors() == 0);
+    CHECK(test_attribute_reader_names() == 0);
+    CHECK(test_focus_within_memo_matches_walk() == 0);
+    CHECK(test_focus_marker_reuse_forgets_document() == 0);
+    CHECK(test_head_truncation_keeps_head_at_rules() == 0);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--variable-consults-only") == 0)
+        return test_variable_cache_counts_container_consults();
+    if (argc == 2 && strcmp(argv[1], "--fix1218-only") == 0)
+        return test_fix1218_style();
+    CHECK(test_fix1218_style() == 0);
     CHECK(test_stylesheet_document_setup_modes() == 0);
     CHECK(test_flat_and_nested_declaration_spans() == 0);
     CHECK(test_paired_focus_respects_relative_search_limit() == 0);
@@ -9866,6 +10419,7 @@ int main(int argc, char **argv)
     CHECK(test_retained_cache_eligibility() == 0);
     CHECK(test_retained_container_selectors() == 0);
     CHECK(test_unrelated_container_custom_rules() == 0);
+    CHECK(test_variable_cache_counts_container_consults() == 0);
     CHECK(test_retained_dense_storage() == 0);
     CHECK(test_retained_range_cache_handoff() == 0);
     CHECK(test_modern_properties_skip_impossible_lookups() == 0);
@@ -10413,6 +10967,80 @@ int main(int argc, char **argv)
               == (1u << PSEUDO_BEFORE));
         stylesheet_destroy(&psheet);
         document_destroy(&pdoc);
+    }
+
+    /* Exact transitive custom-property closure for image discovery: direct
+       and chained var() image dependencies return true, unrelated custom
+       properties return false, and <template> gets UA display:none. */
+    {
+        static const char imgvar_html[] =
+            "<!doctype html><style>"
+            ":root { --hero: var(--img-chain); --img-chain: var(--leaf); --x-gap: 8px; }"
+            ".card { background-image: var(--hero); padding: var(--x-gap); }"
+            "</style><body><template id=t><p>inert</p></template><div class=card></div></body>";
+        PocDocument ivdoc = {0};
+        Stylesheet ivsheet = {0};
+        CHECK(document_parse(&ivdoc, &budget, imgvar_html,
+                             sizeof(imgvar_html) - 1u, 17));
+        CHECK(stylesheet_build(&ivsheet, &budget, &ivdoc, 480));
+        CHECK(stylesheet_image_may_use_custom_property(&ivsheet, "--hero", 6u));
+        CHECK(stylesheet_image_may_use_custom_property(&ivsheet, "--img-chain", 11u));
+        CHECK(stylesheet_image_may_use_custom_property(&ivsheet, "--leaf", 6u));
+        CHECK(!stylesheet_image_may_use_custom_property(&ivsheet, "--x-gap", 7u));
+        CHECK(!stylesheet_image_may_use_custom_property(&ivsheet, "--unseen", 8u));
+        /* Case sensitivity: CSS custom property names are case-sensitive. */
+        CHECK(!stylesheet_image_may_use_custom_property(&ivsheet, "--HERO", 6u));
+        /* Adding a new stylesheet rule invalidates and refreshes the closure. */
+        static const char extra_css[] = ".more { mask-image: var(--mask-var); }";
+        CHECK(stylesheet_add_css(&ivsheet, extra_css, sizeof(extra_css) - 1u));
+        CHECK(stylesheet_image_may_use_custom_property(&ivsheet, "--mask-var", 10u));
+        CHECK(!stylesheet_image_may_use_custom_property(&ivsheet, "--x-gap", 7u));
+        lxb_dom_node_t *tpl = find_id(lxb_dom_interface_node(ivdoc.html), "t");
+        CHECK(tpl != NULL);
+        ComputedStyle tpl_style = style_for_node(&ivsheet, tpl, NULL);
+        CHECK(tpl_style.display == DISPLAY_NONE);
+        stylesheet_destroy(&ivsheet);
+        document_destroy(&ivdoc);
+    }
+
+    /* Stage 1/2.5 style regressions: focus-shadow index partition, cached
+       direction-change rule invalidation on append, and find_declaration_end
+       comment/quote/paren LUT handling. */
+    {
+        static const char opt_html[] =
+            "<!doctype html><style>"
+            ".a:focus { color: red; }"
+            ".b:focus { box-shadow: 0 0 2px blue; }"
+            ".c { /* comment */ content: \"a;b\\\"c\"; border: 1px solid var(--x, rgb(1, 2, 3)); /**/*color: green; }"
+            ".rtl-box { direction: rtl; }"
+            "</style><body><div id=d1 class='a b c'></div><div id=d2 class='rtl-box'></div></body>";
+        PocDocument odoc = {0};
+        Stylesheet osheet = {0};
+        CHECK(document_parse(&odoc, &budget, opt_html,
+                             sizeof(opt_html) - 1u, 17));
+        CHECK(stylesheet_build(&osheet, &budget, &odoc, 480));
+        CHECK(stylesheet_prepare_focus_rule_index(&osheet));
+        CHECK(osheet.focus_rule_count == 2u);
+        CHECK(osheet.focus_shadow_rule_count == 1u);
+        size_t dir_rules[8] = {0};
+        size_t dir_count = 0;
+        CHECK(stylesheet_direction_change_rules(&osheet, true, dir_rules, 8u,
+                                                &dir_count));
+        CHECK(dir_count == 1u);
+        /* Second call hits the Stylesheet cache and returns the same result. */
+        size_t dir_rules2[8] = {0};
+        size_t dir_count2 = 0;
+        CHECK(stylesheet_direction_change_rules(&osheet, true, dir_rules2, 8u,
+                                                &dir_count2));
+        CHECK(dir_count2 == 1u && dir_rules2[0] == dir_rules[0]);
+        /* Appending another RTL rule invalidates and refreshes the cache. */
+        static const char extra_rtl[] = ".rtl2 { direction: rtl; }";
+        CHECK(stylesheet_add_css(&osheet, extra_rtl, sizeof(extra_rtl) - 1u));
+        CHECK(stylesheet_direction_change_rules(&osheet, true, dir_rules2, 8u,
+                                                &dir_count2));
+        CHECK(dir_count2 == 2u);
+        stylesheet_destroy(&osheet);
+        document_destroy(&odoc);
     }
 
     stylesheet_destroy(&linear);

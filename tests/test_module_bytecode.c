@@ -305,6 +305,59 @@ static int test_import_map_resolution(void)
     return 0;
 }
 
+/* An import map key may be an absolute URL of a scheme the fetcher does not
+   know (chatgpt.com starts its client with import("web-mobile:entry")). It
+   maps like any other key, from a static import and from import(); an
+   unmapped specifier of that scheme still rejects with a TypeError and never
+   reaches the module loader. */
+static int test_import_map_custom_scheme_key(void)
+{
+    static const char html[] =
+        "<script type=importmap>{\"imports\":{"
+        "\"web-mobile:entry\":\"/a.js\",\"web-mobile:lib/\":\"./lib/\"}}"
+        "</script>";
+    static const char *const roots[] = {
+        "import {value} from 'web-mobile:entry';"
+        "globalThis.pocSummary='MAP:'+value",
+        "Promise.all([import('web-mobile:entry'),import('web-mobile:lib/b.js')])"
+        ".then(([a,b])=>import('web-mobile:missing').then("
+        "()=>{globalThis.pocSummary='LEAK'},"
+        "e=>{globalThis.pocSummary='MAP:'+(a.value+b.value)+':'+e.name}),"
+        "e=>{globalThis.pocSummary='ERR:'+e.name+':'+e.message})",
+        "import 'web-mobile:missing';globalThis.pocSummary='LEAK'",
+    };
+    static const char *const expected[] = {"MAP:7", "MAP:18:TypeError", ""};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        ModuleFixture fixture;
+        CHECK(script_page_fixture_open(&fixture, html, 0));
+        ModuleMap map = {0};
+        CHECK(module_map_add(&map, "https://mod.test/a.js",
+                  "https://mod.test/a.js", copy_text("export const value=7", 20))
+              && module_map_add(&map, "https://mod.test/lib/b.js",
+                  "https://mod.test/lib/b.js", copy_text("export const value=11", 21))
+              && module_map_add(&map, "web-mobile:missing",
+                  "https://mod.test/missing.js", copy_text("export default 1", 16)));
+        ScriptResult result;
+        ScriptRuntime *runtime = NULL;
+        CHECK(run_root(&fixture, &map, roots[i], &runtime, &result));
+        CHECK(runtime != NULL);
+        if (strcmp(result.summary, expected[i]) != 0)
+            fprintf(stderr, "custom-scheme import map %zu: summary=%s "
+                    "loads=%zu/%zu/%zu error=%s\n", i, result.summary,
+                    map.loads[0], map.loads[1], map.loads[2], result.error);
+        CHECK(strcmp(result.summary, expected[i]) == 0);
+        CHECK(map.loads[0] == (i < 2 ? 1u : 0u)
+              && map.loads[1] == (i == 1 ? 1u : 0u) && map.loads[2] == 0);
+        if (i == 0)
+            CHECK(strcmp(map.referrer[0], "https://mod.test/root.js") == 0);
+        if (i == 2) CHECK(strstr(result.error, "TypeError") != NULL);
+        script_runtime_destroy(runtime);
+        module_map_free(&map);
+        CHECK(fixture_close(&fixture));
+    }
+    return 0;
+}
+
 /* Fragment-parsed import maps (innerHTML or insertAdjacentHTML) are "already
    started" in browsers and never register, so markup injection that cannot
    run script cannot redirect a later import() either (JR-29). Programmatic
@@ -864,6 +917,181 @@ static int test_no_store_modules_are_not_kept(void)
     free(padded);
     browser_session_destroy(&session);
     module_map_free(&map);
+    CHECK(fixture_close(&fixture));
+    return 0;
+}
+
+/* ---- the pending store queue ---- */
+
+/* https://mod.test/gN.js: a module of about 1 KiB whose gN(a) is a + N. */
+static bool generated_load(void *opaque,
+                           const ScriptModuleLoadRequest *request,
+                           ScriptModuleLoadResult *result)
+{
+    size_t *loads = opaque;
+    unsigned n = 0;
+    char tail[8] = {0};
+    if (sscanf(request->request_url, "https://mod.test/g%u%7s", &n, tail) != 2
+        || strcmp(tail, ".js") != 0) return false;
+    char body[96];
+    snprintf(body, sizeof(body), "export function g%u(a){return a+%u}", n, n);
+    result->source = padded_source(body, 1024u);
+    result->response_url = copy_text(request->request_url,
+                                     strlen(request->request_url));
+    if (result->source == NULL || result->response_url == NULL) {
+        free(result->source);
+        free(result->response_url);
+        memset(result, 0, sizeof(*result));
+        return false;
+    }
+    result->source_length = strlen(result->source);
+    (*loads)++;
+    return true;
+}
+
+/* What one visit to a root importing g0..g(count-1) did. */
+typedef struct {
+    bool ran;
+    size_t compiled;
+    /* Before any idle turn: what the load itself stored, skipped, queued. */
+    size_t load_stores, load_skips, load_queued;
+    /* After the idle turns. */
+    size_t stores, restored;
+} QueueVisit;
+
+static bool queue_visit(ModuleFixture *fixture, size_t count,
+                        QueueVisit *visit)
+{
+    memset(visit, 0, sizeof(*visit));
+    size_t capacity = count * 48u + 64u;
+    char *root = malloc(capacity);
+    if (root == NULL) return false;
+    size_t used = 0;
+    unsigned long long sum = 0;
+    for (size_t i = 0; i < count; i++) {
+        used += (size_t) snprintf(root + used, capacity - used,
+                                  "import {g%zu} from './g%zu.js';", i, i);
+        sum += i;
+    }
+    used += (size_t) snprintf(root + used, capacity - used,
+                              "globalThis.pocSummary=String(0");
+    for (size_t i = 0; i < count; i++)
+        used += (size_t) snprintf(root + used, capacity - used, "+g%zu(0)", i);
+    snprintf(root + used, capacity - used, ")");
+    char expected[32];
+    snprintf(expected, sizeof(expected), "%llu", sum);
+    ScriptResult result;
+    memset(&result, 0, sizeof(result));
+    size_t loads = 0;
+    ScriptRuntime *runtime = script_runtime_create_configured(
+        &fixture->document, &fixture->budget, 8u * MIB, 8000,
+        "https://mod.test/", &fixture->options, &result);
+    bool ok = runtime != NULL;
+    if (ok) {
+        script_runtime_set_module_loader(runtime, generated_load,
+                                         module_map_release, &loads);
+        (void) script_runtime_evaluate_external_module_context(
+            runtime, fixture->script, root, strlen(root),
+            "https://mod.test/root.js", "https://mod.test/root.js", "",
+            TILEFINCH_CREDENTIALS_SAME_ORIGIN, &result);
+        for (size_t turn = 0; ok && turn < 8; turn++)
+            ok = script_runtime_advance(runtime, 0, 32, &result);
+        visit->load_stores = result.module_bytecode_cache_stores;
+        visit->load_skips = result.module_bytecode_cache_admission_skips;
+        visit->load_queued = script_runtime_pending_bytecode_count(runtime);
+        for (size_t turn = 0; turn < 1000u
+             && script_runtime_store_pending_bytecode(runtime, &result);
+             turn++) {}
+        visit->ran = strcmp(result.summary, expected) == 0;
+        if (!visit->ran)
+            fprintf(stderr, "queue visit: %s error=%s\n", result.summary,
+                    result.error);
+        visit->compiled = result.module_compile_count;
+        visit->stores = result.module_bytecode_cache_stores;
+        visit->restored = result.module_bytecode_cache_hits;
+        script_runtime_destroy(runtime);
+    }
+    free(root);
+    return ok;
+}
+
+static void queue_report(const char *label, const QueueVisit *visit)
+{
+    fprintf(stderr, "%s: ran=%d compiled=%zu load-stores=%zu "
+            "load-skips=%zu load-queued=%zu stores=%zu restored=%zu\n",
+            label, (int) visit->ran, visit->compiled, visit->load_stores,
+            visit->load_skips, visit->load_queued, visit->stores,
+            visit->restored);
+}
+
+/* A graph of more modules than the store queue holds: each compile that
+   finds the queue full stores the oldest queued module on the spot (a
+   module serialized while its graph loads is smaller, so the table's bytes
+   keep more of the graph), the idle turns store the rest the table has
+   room for, and a revisit in the same session restores them. */
+static int test_full_queue_stores_oldest_during_load(void)
+{
+    ModuleFixture fixture;
+    CHECK(fixture_open(&fixture));
+    BrowserSession session;
+    CHECK(browser_session_init(&session, &fixture.budget, 512u * 1024u));
+    browser_session_module_bytecode_set_limit(&session, 4u * MIB);
+    fixture.options.session = &session;
+    /* The root and its imports: more compiles than the queue holds. The
+       imports compile inside the root's compile, so the root's store is
+       the last one offered; module_compile_count counts the imports. The
+       table's entry count (the queue's limit too) binds here, not its
+       bytes. */
+    const size_t imports = BROWSER_SCRIPT_BYTECODE_ENTRIES + 8u;
+    const size_t compiles = imports + 1u;
+    const size_t overflow = compiles - BROWSER_SCRIPT_BYTECODE_ENTRIES;
+    QueueVisit first, again;
+    CHECK(queue_visit(&fixture, imports, &first));
+    if (!first.ran || first.load_stores != overflow || first.load_skips != 0
+        || first.stores != BROWSER_SCRIPT_BYTECODE_ENTRIES)
+        queue_report("first visit", &first);
+    CHECK(first.ran && first.compiled == imports);
+    CHECK(first.load_stores == overflow && first.load_skips == 0
+          && first.load_queued == BROWSER_SCRIPT_BYTECODE_ENTRIES);
+    CHECK(first.stores == BROWSER_SCRIPT_BYTECODE_ENTRIES
+          && browser_session_module_bytecode_entries(&session)
+                 == BROWSER_SCRIPT_BYTECODE_ENTRIES);
+    CHECK(queue_visit(&fixture, imports, &again));
+    if (!again.ran || again.restored != BROWSER_SCRIPT_BYTECODE_ENTRIES
+        || again.compiled != imports - BROWSER_SCRIPT_BYTECODE_ENTRIES)
+        queue_report("revisit", &again);
+    CHECK(again.ran
+          && again.restored == BROWSER_SCRIPT_BYTECODE_ENTRIES
+          && again.compiled == imports - BROWSER_SCRIPT_BYTECODE_ENTRIES);
+    browser_session_destroy(&session);
+    CHECK(fixture_close(&fixture));
+    return 0;
+}
+
+/* A graph the queue holds whole: the load stores nothing and skips
+   nothing, the idle turns store every module and a revisit restores them
+   all. */
+static int test_graph_within_queue_restores_whole(void)
+{
+    ModuleFixture fixture;
+    CHECK(fixture_open(&fixture));
+    BrowserSession session;
+    CHECK(browser_session_init(&session, &fixture.budget, 512u * 1024u));
+    browser_session_module_bytecode_set_limit(&session, 4u * MIB);
+    fixture.options.session = &session;
+    const size_t imports = 40u;
+    QueueVisit first, again;
+    CHECK(queue_visit(&fixture, imports, &first));
+    CHECK(queue_visit(&fixture, imports, &again));
+    if (!first.ran || !again.ran || again.restored != imports + 1u) {
+        queue_report("first visit", &first);
+        queue_report("revisit", &again);
+    }
+    CHECK(first.ran && first.load_stores == 0 && first.load_skips == 0
+          && first.stores == imports + 1u);
+    CHECK(again.ran && again.restored == imports + 1u
+          && again.compiled == 0);
+    browser_session_destroy(&session);
     CHECK(fixture_close(&fixture));
     return 0;
 }
@@ -1457,6 +1685,49 @@ static int test_warm_lazy_ensure_has_no_allocation(void)
     return 0;
 }
 
+static int test_sha256_unaligned_multiblock_kat(void)
+{
+    static const uint8_t empty_expected[32] = {
+        0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
+        0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55
+    };
+    static const uint8_t abc_expected[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    static const char msg2[] =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+        "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    static const uint8_t msg2_expected[32] = {
+        0xcf,0x5b,0x16,0xa7,0x78,0xaf,0x83,0x80,0x03,0x6c,0xe5,0x9e,0x7b,0x04,0x92,0x37,
+        0x0b,0x24,0x9b,0x11,0xe8,0xf0,0x7a,0x51,0xaf,0xac,0x45,0x03,0x7a,0xfe,0xe9,0xd1
+    };
+    uint8_t digest[32] = {0};
+    CHECK(tilefinch_sha256_digest((const uint8_t *) "", 0, digest));
+    CHECK(memcmp(digest, empty_expected, 32) == 0);
+    CHECK(tilefinch_sha256_digest((const uint8_t *) "abc", 3, digest));
+    CHECK(memcmp(digest, abc_expected, 32) == 0);
+    CHECK(tilefinch_sha256_digest((const uint8_t *) msg2, sizeof(msg2) - 1u, digest));
+    CHECK(memcmp(digest, msg2_expected, 32) == 0);
+    /* Unaligned multi-block streaming across 64-byte block boundaries. */
+    uint8_t buf[300];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t) ((i * 37u + 11u) & 0xffu);
+    uint8_t oneshot[32] = {0}, streamed[32] = {0};
+    CHECK(tilefinch_sha256_digest(buf + 3, 257, oneshot));
+    TilefinchSha256 sha;
+    tilefinch_sha256_init(&sha);
+    static const size_t chunks[] = { 1, 7, 13, 64, 65, 5, 102 };
+    size_t off = 3;
+    for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++) {
+        CHECK(tilefinch_sha256_update(&sha, buf + off, chunks[i]));
+        off += chunks[i];
+    }
+    CHECK(off == 3u + 257u);
+    CHECK(tilefinch_sha256_final(&sha, streamed));
+    CHECK(memcmp(oneshot, streamed, 32) == 0);
+    return 0;
+}
+
 int main(void)
 {
     /* The persistent-tier tests use fixed directory names relative to the
@@ -1468,6 +1739,7 @@ int main(void)
     char private_root[] = "module-bytecode-tests-XXXXXX";
     CHECK(mkdtemp(private_root) != NULL && chdir(private_root) == 0);
     CHECK(test_import_map_resolution() == 0);
+    CHECK(test_import_map_custom_scheme_key() == 0);
     CHECK(test_import_map_parser_inserted_only() == 0);
     CHECK(test_module_allocation_refusal_recovery() == 0);
     CHECK(test_import_map_cache_rebinding() == 0);
@@ -1484,6 +1756,8 @@ int main(void)
     CHECK(test_no_store_modules_are_not_kept() == 0);
     CHECK(test_unrestorable_entry_falls_back_to_source() == 0);
     CHECK(test_restored_module_import_failure_matches_compile() == 0);
+    CHECK(test_full_queue_stores_oldest_during_load() == 0);
+    CHECK(test_graph_within_queue_restores_whole() == 0);
     puts("module bytecode cache: PASS");
     CHECK(test_lazy_module_leaves_page_classes_alone() == 0);
     puts("lazy modules leave page classes alone: PASS");
@@ -1496,6 +1770,8 @@ int main(void)
     puts("script source total follows memory pressure: PASS");
     CHECK(test_nested_module_compile_time_is_exclusive() == 0);
     puts("nested module compile time is exclusive: PASS");
+    CHECK(test_sha256_unaligned_multiblock_kat() == 0);
+    puts("sha256 unaligned multiblock KAT: PASS");
     /* Every test removes its own directories; rmdir() fails on leftovers. */
     CHECK(chdir("..") == 0 && rmdir(private_root) == 0);
     return 0;

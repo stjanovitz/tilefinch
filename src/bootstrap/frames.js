@@ -12,7 +12,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
   /* Bound before author code runs: what this module converts, collects
      and throws with stays the realm's own when a page replaces the
      global. */
-  const { String, Number, Map, Set, Error, TypeError, RangeError,
+  const { String, Number, Map, Set, Error, TypeError, RangeError, Element,
     HTMLIFrameElement, URL, TextDecoder, queueMicrotask } = globalThis;
   const trustedEvent =
       __tilefinchRealmGlobal.__tilefinchTrustedEventShare.trustedEvent,
@@ -74,8 +74,8 @@ globalThis.__tilefinchInstallFrames = (support) => {
        module and fills stopCryptoScope) names the scope of its pending
        derivations. They stop with its document (removed, navigated away or
        closed): rejected while its realm runs, else dropped. The scope then
-       stays stopped (subtle-crypto.js) until observable is null: the same
-       realm is live again, put back in the document. */
+       stays stopped (subtle-crypto.js) until observable is null for a
+       native-managed realm that becomes active again. */
     stopFrameCrypto = (state, observable) =>
       domShared.stopCryptoScope?.(state.crypto, observable),
     frameWindows = new Map(),
@@ -83,6 +83,15 @@ globalThis.__tilefinchInstallFrames = (support) => {
       state?.targetName ??
       String(wrap(handle)?.getAttribute?.("name") ?? ""),
     frameWindowLimit = 16,
+    retireFrameWindow = (handle, state) => {
+      state.active = false;
+      state.loadGeneration++;
+      state.scope.document = null;
+      state.scope.location = null;
+      stopFrameCrypto(state, false);
+      frameScope(state.scope);
+      frameWindows.delete(handle);
+    },
     evictFrameWindow = () => {
       let candidate = null;
       for (const entry of frameWindows) {
@@ -101,12 +110,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
         }
       }
       if (candidate === null) return;
-      candidate[1].active = false;
-      candidate[1].scope.document = null;
-      candidate[1].scope.location = null;
-      stopFrameCrypto(candidate[1], false);
-      frameScope(candidate[1].scope);
-      frameWindows.delete(candidate[0]);
+      retireFrameWindow(candidate[0], candidate[1]);
     },
     initializeFrameRealm = (
       state,
@@ -205,10 +209,23 @@ globalThis.__tilefinchInstallFrames = (support) => {
       globalThis.__tilefinchBindFrameDocument(
         documentValue, locationValue, proxy);
     };
+  /* Ordinary reparenting disconnects and reconnects in one native move.
+     The post-mutation connected bit alone cannot distinguish it from a
+     state-preserving moveBefore. */
+  domShared.discardMovedFrames = (handles) => {
+    for (let i = 0; i < handles.length; i++) {
+      const state = frameWindows.get(handles[i]);
+      if (state && !state.managed) retireFrameWindow(handles[i], state);
+    }
+  };
   globalThis.__tilefinchFrameWindow = (handle) => {
     handle = Number(handle);
     let state = frameWindows.get(handle);
     const element = wrap(handle);
+    if (state && !state.managed && !state.active && element?.isConnected) {
+      retireFrameWindow(handle, state);
+      state = null;
+    }
     if (!state) {
       if (frameWindows.size >= frameWindowLimit) evictFrameWindow();
       try {
@@ -362,11 +379,11 @@ globalThis.__tilefinchInstallFrames = (support) => {
     return state.proxy;
   };
   globalThis.__tilefinchLoadLocalFrame = (element, explicitNavigation = false) => {
-    if (
-      !(element instanceof HTMLIFrameElement) ||
-      !element.isConnected
-    )
-      return;
+    if (element instanceof HTMLIFrameElement)
+      loadLocalFrame(element, explicitNavigation);
+  };
+  const loadLocalFrame = (element, explicitNavigation) => {
+    if (!element.isConnected) return;
     const srcdoc = element.getAttribute("srcdoc"),
       fallbackSource = String(element.src || ""),
       source = srcdoc === null ? fallbackSource : "",
@@ -677,10 +694,19 @@ globalThis.__tilefinchInstallFrames = (support) => {
       const state = frameWindows.get(Number(renamed.__handle));
       if (state) state.targetName = null;
     }
-    for (const entry of frameWindows)
-      if (!wrap(entry[0])?.isConnected) stopFrameCrypto(entry[1], true);
-      else if (entry[1].active && entry[1].sameOrigin)
-        stopFrameCrypto(entry[1], null);
+    for (const entry of frameWindows) {
+      const state = entry[1];
+      if (!wrap(entry[0])?.isConnected) {
+        /* Invalidate pending load events immediately, but allow outstanding
+           promises to report cancellation. Retire this bounded inactive
+           realm on reconnection or eviction, never reuse its window. */
+        if (state.active && !state.managed) {
+          state.active = false;
+          state.loadGeneration++;
+        }
+        stopFrameCrypto(state, true);
+      } else if (state.active && state.sameOrigin) stopFrameCrypto(state, null);
+    }
     /* A child Window.name assignment changes names without changing the
        DOM version, so notifications always force name synchronization. */
     syncChildNavigables(childFrameHandles(), true);

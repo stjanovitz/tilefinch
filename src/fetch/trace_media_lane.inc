@@ -11,7 +11,7 @@
  * active this lane takes every worker request instead: the request is
  * answered at enqueue, on the caller's (browser) thread, from the same record
  * store and with the same media rules the scheduler uses
- * (trace_replay.inc: reusable stream records, Range windows from a stored
+ * (fetch_trace_replay.c: reusable stream records, Range windows from a stored
  * body, effective-URL and query aliases), and its body is read from the
  * record file through a read-ahead slice as the caller takes it. The
  * record's body hash is checked over the bytes as they are handed out, not
@@ -70,7 +70,7 @@ typedef struct {
     size_t file_read;
     /* The body's recorded hash is checked as it is read: the running hash
        covers every byte handed out, and the read that completes the body
-       fails when it differs (trace_replay.inc skips the open-time hash). */
+       fails when it differs (fetch_trace_replay.c skips the open-time hash). */
     uint64_t hash;
     uint64_t expected_hash;
     bool verify;
@@ -101,9 +101,6 @@ static struct {
 #endif
 } fetch_replay_lane;
 
-#define FETCH_REPLAY_LANE_ROUTE(condition, call) \
-    do { if (condition) return call; } while (0)
-
 static bool fetch_replay_lane_capturing(void)
 {
 #if defined(__PSP__)
@@ -113,7 +110,7 @@ static bool fetch_replay_lane_capturing(void)
 #endif
 }
 
-static bool fetch_replay_lane_active(void)
+bool fetch_replay_lane_active(void)
 {
     return (fetch_trace.mode == FETCH_TRACE_REPLAY
             && fetch_trace.replay_response_keyed)
@@ -166,7 +163,7 @@ static bool fetch_replay_lane_capture(Budget *budget, const char *url,
 #endif
 #endif
 
-static bool fetch_replay_lane_owns(uint64_t request_id)
+bool fetch_replay_lane_owns(uint64_t request_id)
 {
     return (request_id & FETCH_REPLAY_LANE_ID_TAG) != 0;
 }
@@ -193,7 +190,7 @@ static void fetch_replay_lane_release(FetchReplayLaneOperation *operation)
     *operation = (FetchReplayLaneOperation) {0};
 }
 
-static size_t fetch_replay_lane_operations(void)
+size_t fetch_replay_lane_operations(void)
 {
     size_t count = 0;
     for (size_t i = 0; i < FETCH_REPLAY_LANE_LIMIT; i++)
@@ -201,13 +198,13 @@ static size_t fetch_replay_lane_operations(void)
     return count;
 }
 
-static void fetch_replay_lane_cancel_all(void)
+void fetch_replay_lane_cancel_all(void)
 {
     for (size_t i = 0; i < FETCH_REPLAY_LANE_LIMIT; i++)
         fetch_replay_lane_release(&fetch_replay_lane.operations[i]);
 }
 
-static bool fetch_replay_lane_initialize(void)
+bool fetch_replay_lane_initialize(void)
 {
     if (!fetch_replay_lane.budget_ready) {
         budget_init(&fetch_replay_lane.budget,
@@ -226,7 +223,7 @@ static bool fetch_replay_lane_same_url(const char *left, const char *right)
         && strcmp(left_key, right_key) == 0;
 }
 
-static uint64_t fetch_replay_lane_enqueue(
+uint64_t fetch_replay_lane_enqueue(
     const char *url, const FetchRequest *request, size_t maximum_bytes,
     long timeout_ms, bool streaming, bool single_hop,
     size_t publication_bytes, FetchBackgroundLane lane,
@@ -265,7 +262,7 @@ static uint64_t fetch_replay_lane_enqueue(
     /* A captured fetch shares the transport's budget, as every live
        request must while the shared curl state is held. */
     if (fetch_replay_lane_capturing() && curl_global_users != 0)
-        budget = curl_budget;
+        budget = fetch_curl_budget;
 #endif
     FetchResult *result = fetch_result_create(budget);
     if (result == NULL) {
@@ -327,7 +324,7 @@ static uint64_t fetch_replay_lane_enqueue(
         (void) timeout_ms;
         fetch_trace.replay_media_lane_request_count++;
         fetch_trace.replay_media_lane_call = true;
-        served = trace_replay_response(
+        served = fetch_trace_replay_response(
             budget, method, url, request,
             fetch_effective_user_agent(request, false), false,
             maximum_bytes, result, &writer, NULL);
@@ -335,7 +332,7 @@ static uint64_t fetch_replay_lane_enqueue(
         fetch_result_discard_all_cookie_storage(result);
         body = writer.deferred_replay_body;
         length = served ? writer.deferred_replay_length : 0;
-        trace_replay_rekey_release(budget, &writer.replay_rekey);
+        fetch_trace_replay_rekey_release(budget, &writer.replay_rekey);
     }
     if (served && detour_url == NULL && single_hop && memory == NULL
         && !fetch_trace.replay_media_served_alias
@@ -412,7 +409,7 @@ static uint64_t fetch_replay_lane_enqueue(
     return operation->id;
 }
 
-static bool fetch_replay_lane_progress(uint64_t request_id,
+bool fetch_replay_lane_progress(uint64_t request_id,
                                        FetchBackgroundProgress *progress)
 {
     FetchReplayLaneOperation *operation = fetch_replay_lane_find(request_id);
@@ -531,7 +528,7 @@ static FetchBackgroundCookieHandoff fetch_replay_lane_hand_over_cookies(
     return FETCH_BACKGROUND_COOKIES_HANDED;
 }
 
-static bool fetch_replay_lane_take_headers_with_cookies(
+bool fetch_replay_lane_take_headers_with_cookies(
     uint64_t request_id, Budget *budget, FetchResult *metadata,
     FetchBackgroundCookieHandoff *cookies)
 {
@@ -549,7 +546,7 @@ static bool fetch_replay_lane_take_headers_with_cookies(
     return true;
 }
 
-static bool fetch_replay_lane_response_location(uint64_t request_id,
+bool fetch_replay_lane_response_location(uint64_t request_id,
                                                 const char **location)
 {
     FetchReplayLaneOperation *operation = fetch_replay_lane_find(request_id);
@@ -559,7 +556,7 @@ static bool fetch_replay_lane_response_location(uint64_t request_id,
     return true;
 }
 
-static bool fetch_replay_lane_take_media_headers(
+bool fetch_replay_lane_take_media_headers(
     uint64_t request_id, FetchBackgroundMediaResponse *metadata)
 {
     FetchReplayLaneOperation *operation = fetch_replay_lane_find(request_id);
@@ -625,7 +622,7 @@ static bool fetch_replay_lane_read(FetchReplayLaneOperation *operation,
     size_t read = operation->body == NULL
         ? 0 : fetch_replay_lane_file_read(operation, destination, length);
     if (read == length && operation->verify) {
-        operation->hash = trace_body_hash_with_offset(
+        operation->hash = fetch_trace_body_hash_with_offset(
             (const char *) destination, length, operation->hash);
         if (operation->delivered + length == operation->length
             && operation->hash != operation->expected_hash) {
@@ -643,7 +640,7 @@ static bool fetch_replay_lane_read(FetchReplayLaneOperation *operation,
     return false;
 }
 
-static bool fetch_replay_lane_take_chunk(uint64_t request_id,
+bool fetch_replay_lane_take_chunk(uint64_t request_id,
                                          unsigned char *destination,
                                          size_t capacity, size_t *length)
 {
@@ -664,7 +661,7 @@ static bool fetch_replay_lane_take_chunk(uint64_t request_id,
     return true;
 }
 
-static bool fetch_replay_lane_take_fetch_result(
+bool fetch_replay_lane_take_fetch_result(
     uint64_t request_id, Budget *budget, FetchResult *result,
     size_t consumed_body_bytes)
 {
@@ -691,7 +688,7 @@ static bool fetch_replay_lane_take_fetch_result(
     return success;
 }
 
-static bool fetch_replay_lane_take_media_result(
+bool fetch_replay_lane_take_media_result(
     uint64_t request_id, FetchBackgroundMediaResponse *result,
     size_t consumed_body_bytes)
 {
@@ -711,7 +708,7 @@ static bool fetch_replay_lane_take_media_result(
     return success;
 }
 
-static bool fetch_replay_lane_take_media(
+bool fetch_replay_lane_take_media(
     uint64_t request_id, unsigned char *destination, size_t capacity,
     FetchBackgroundMediaResponse *result)
 {
@@ -731,7 +728,7 @@ static bool fetch_replay_lane_take_media(
     return true;
 }
 
-static bool fetch_replay_lane_cancel(uint64_t request_id)
+bool fetch_replay_lane_cancel(uint64_t request_id)
 {
     FetchReplayLaneOperation *operation = fetch_replay_lane_find(request_id);
     if (operation == NULL) return false;

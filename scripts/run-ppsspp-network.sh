@@ -932,10 +932,7 @@ fi
 
 rm -rf "$result_dir"
 mkdir -p "$result_dir"
-if [ -f "$emulator_log" ]; then
-    cp "$emulator_log" "$result_dir/ppsspp.log"
-fi
-cp "$emulator_console" "$result_dir/ppsspp-console.log"
+sh "$root/scripts/retain-emulator-logs.sh" "$result_dir" "$emulator_log" "$emulator_console"
 for artifact in \
     tilefinch-validation.txt tilefinch-crash.txt \
     tilefinch-last-error.txt \
@@ -955,7 +952,7 @@ done
 
 validation="$result_dir/tilefinch-validation.txt"
 if [ "$network_offline" -eq 1 ]; then
-    python3 "$root/tools/check_ppsspp_network.py" "$result_dir/ppsspp.log" \
+    python3 "$root/tools/check_ppsspp_network.py" "$emulator_log" \
         >"$result_dir/network-check.txt" 2>&1 || {
         cat "$result_dir/network-check.txt" >&2
         printf 'FAIL: this offline run reached past loopback (or left no -d log); see %s\n' \

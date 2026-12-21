@@ -2147,6 +2147,205 @@ static int test_generated_counter_resource_reuse(Budget *budget)
     return 0;
 }
 
+/* A class on one element moves the counter that generated content
+   elsewhere prints. The retained shrink-to-fit width of an inline-block,
+   and the retained row measurement of an auto-width table, that print it
+   must follow the class both ways, though neither contains the element. */
+static int test_generated_counter_measurements_follow_class(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0;counter-reset:k}"
+        ".on{counter-increment:k 100000}b::before{content:counter(k)}"
+        "#box{display:inline-block}</style><body>"
+        "<p id=src>x</p><span id=box><b></b></span>"
+        "<table id=grid><tr><td><b></b></td></tr></table>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext viewport;
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1, 19)
+        && viewport_context_init(&viewport, 480, 272, 480, 272)
+        && stylesheet_build_context(&sheet, budget, &document, &viewport));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *src = find_id(root, "src");
+    lxb_dom_node_t *box = find_id(root, "box");
+    lxb_dom_node_t *grid = find_id(root, "grid");
+    CHECK(src != NULL && box != NULL && grid != NULL);
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    int box_width[2] = {0}, grid_width[2] = {0};
+    for (unsigned step = 0; step < 5; step++) {
+        bool on = step % 2 == 1;
+        if (step != 0) {
+            BudgetAllocationOwner owner =
+                document_allocation_owner_enter(&document);
+            CHECK(lxb_dom_element_set_attribute(
+                lxb_dom_interface_element(src), (const lxb_char_t *) "class",
+                5, (const lxb_char_t *) (on ? "on" : ""), on ? 2u : 0u)
+                != NULL);
+            document_allocation_owner_leave(&document, owner);
+            layout_reuse_cache_invalidate_node_scoped(reuse, src, false);
+        }
+        CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
+            NULL, NULL, &viewport, reuse));
+        CHECK(text_command(&layout, on ? "100000" : "0") != NULL);
+        const LayoutNodeBox *box_box = layout_box_for_node(&layout, box);
+        const LayoutNodeBox *grid_box = layout_box_for_node(&layout, grid);
+        CHECK(box_box != NULL && grid_box != NULL);
+        if (step < 2) {
+            box_width[on] = box_box->width;
+            grid_width[on] = grid_box->width;
+        } else if (box_box->width != box_width[on]
+                   || grid_box->width != grid_width[on]) {
+            fprintf(stderr, "counter measurement step %u: box %d (want %d) "
+                    "table %d (want %d)\n", step, box_box->width,
+                    box_width[on], grid_box->width, grid_width[on]);
+            CHECK(false);
+        }
+        layout_destroy(&layout);
+    }
+    CHECK(box_width[1] > box_width[0] && grid_width[1] > grid_width[0]);
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+typedef struct {
+    const char *name;
+    const char *html;
+    const char *probes[3];
+} CounterMeasurementCase;
+
+/* One class toggle on #src, five builds with a reuse cache: each probe's
+   box must match a build without one, and must depend on the class. */
+static int counter_measurement_case(Budget *budget,
+                                    const CounterMeasurementCase *test)
+{
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    ViewportContext viewport;
+    CHECK(document_parse(&document, budget, test->html, strlen(test->html),
+                         19)
+        && viewport_context_init(&viewport, 480, 272, 480, 272)
+        && stylesheet_build_context(&sheet, budget, &document, &viewport));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *src = find_id(root, "src");
+    lxb_dom_node_t *probes[3] = {0};
+    size_t probe_count = 0;
+    CHECK(src != NULL);
+    while (probe_count < 3 && test->probes[probe_count] != NULL) {
+        probes[probe_count] = find_id(root, test->probes[probe_count]);
+        CHECK(probes[probe_count] != NULL);
+        probe_count++;
+    }
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    int width[2][3] = {{0}};
+    bool stale = false;
+    for (unsigned step = 0; step < 5; step++) {
+        bool on = step % 2 == 1;
+        if (step != 0) {
+            BudgetAllocationOwner owner =
+                document_allocation_owner_enter(&document);
+            CHECK(lxb_dom_element_set_attribute(
+                lxb_dom_interface_element(src), (const lxb_char_t *) "class",
+                5, (const lxb_char_t *) (on ? "on" : ""), on ? 2u : 0u)
+                != NULL);
+            document_allocation_owner_leave(&document, owner);
+            layout_reuse_cache_invalidate_node_scoped(reuse, src, false);
+        }
+        LayoutDocument retained = {0}, fresh = {0};
+        CHECK(layout_build_context_reuse(&retained, budget, &document,
+            &sheet, NULL, NULL, &viewport, reuse));
+        CHECK(layout_build_context(&fresh, budget, &document, &sheet,
+            NULL, NULL, &viewport));
+        for (size_t p = 0; p < probe_count; p++) {
+            const LayoutNodeBox *kept = layout_box_for_node(&retained,
+                                                            probes[p]);
+            const LayoutNodeBox *want = layout_box_for_node(&fresh,
+                                                            probes[p]);
+            CHECK(kept != NULL && want != NULL);
+            if (kept->width != want->width || kept->x != want->x) {
+                fprintf(stderr, "counter case %s step %u #%s: retained "
+                        "x %d width %d, fresh x %d width %d\n", test->name,
+                        step, test->probes[p], kept->x, kept->width,
+                        want->x, want->width);
+                stale = true;
+            }
+            if (step < 2) width[on][p] = want->width;
+        }
+        layout_destroy(&retained);
+        layout_destroy(&fresh);
+    }
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    CHECK(!stale);
+    for (size_t p = 0; p < probe_count; p++) {
+        if (width[1][p] <= width[0][p])
+            fprintf(stderr, "counter case %s #%s: width %d does not follow "
+                    "the class (%d)\n", test->name, test->probes[p],
+                    width[1][p], width[0][p]);
+        CHECK(width[1][p] > width[0][p]);
+    }
+    return 0;
+}
+
+/* The same root cause in other shapes: the counter printed by ::after or
+   counters(), moved by counter-set or by an incrementing element's display
+   as well as by counter-increment, from an element in another subtree or
+   in another row of the same table, inside a float, a flex item, a grid
+   item, a table cell and nested inline-blocks. */
+static int test_generated_counter_measurements_other_shapes(Budget *budget)
+{
+#define COUNTER_CASE_STYLE \
+    "<!doctype html><style>body{margin:0;counter-reset:k}"
+    static const CounterMeasurementCase cases[] = {
+        {"float-after-other-subtree", COUNTER_CASE_STYLE
+            ".on{counter-increment:k 100000}b::after{content:counter(k)}"
+            "#f{float:left}</style><body><div><div><p id=src>x</p></div>"
+            "</div><section><div id=f><b></b></div></section>",
+            {"f", NULL, NULL}},
+        {"flex-item-counters-set", COUNTER_CASE_STYLE
+            ".on{counter-set:k 100000}"
+            "b::before{content:counters(k,'.')}#flex{display:flex}"
+            "</style><body><p id=src>x</p><div id=flex><div id=item><b></b>"
+            "</div><div>y</div></div>",
+            {"item", NULL, NULL}},
+        {"inline-block-display-toggle", COUNTER_CASE_STYLE
+            "#src{display:none;counter-increment:k 100000}"
+            "#src.on{display:block}b::before{content:counter(k)}"
+            "#box{display:inline-block}</style><body><p id=src>x</p>"
+            "<span id=box><b></b></span>",
+            {"box", NULL, NULL}},
+        {"grid-item", COUNTER_CASE_STYLE
+            ".on{counter-increment:k 100000}b::before{content:counter(k)}"
+            "#grid{display:grid;grid-template-columns:auto auto;"
+            "justify-content:start}</style><body><p id=src>x</p>"
+            "<div id=grid><div id=cell><b></b></div><div>y</div></div>",
+            {"cell", NULL, NULL}},
+        {"table-other-row", COUNTER_CASE_STYLE
+            ".on{counter-increment:k 100000}b::before{content:counter(k)}"
+            "</style><body><table id=t><tr><td><i id=src>x</i></td></tr>"
+            "<tr><td id=cell><b></b></td></tr></table>",
+            {"t", "cell", NULL}},
+        {"nested-inline-blocks", COUNTER_CASE_STYLE
+            ".on{counter-increment:k 100000}b::before{content:counter(k)}"
+            "span{display:inline-block}</style><body><p id=src>x</p>"
+            "<span id=outer>a<span id=inner><b></b></span></span>",
+            {"outer", "inner", NULL}},
+    };
+#undef COUNTER_CASE_STYLE
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        failed |= counter_measurement_case(budget, &cases[i]);
+    CHECK(failed == 0);
+    return 0;
+}
+
 static int test_generated_counter_analysis_is_shared(Budget *budget)
 {
     char page[48000];
@@ -3629,7 +3828,7 @@ typedef struct {
        resolution without it (has_cached_styles_match_fresh). */
     bool styles;
     /* Also replace an element's children at once, as innerHTML does, its
-       old and new children probed together (js_dom_bindings.c). */
+       old and new children probed together (js_dom_mutations.c). */
     bool inner_html;
 } HasFuzzConfig;
 

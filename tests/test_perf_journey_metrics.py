@@ -9,6 +9,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 RUNNER = (pathlib.Path(__file__).resolve().parents[1]
           / "benchmarks" / "run-perf-journeys.py")
@@ -282,6 +283,31 @@ class ClockAndFrameTests(unittest.TestCase):
         self.assertIsNone(journeys.clock_tz("host", now))
         with self.assertRaises(ValueError):
             journeys.clock_tz("25:00", now)
+
+    def test_managed_run_leaves_shared_artifacts_alone(self):
+        with tempfile.TemporaryDirectory() as temp:
+            build = pathlib.Path(temp)
+            shared = build / "perf-journeys-latest" / "demo"
+            shared.mkdir(parents=True)
+            (shared / "other").touch()
+            managed = build / "new"
+            managed.mkdir()
+            journey = dict(name="demo", script="test", url="-", data_dir="-", trace="-")
+            def fake_runner(args, env, **kwargs):
+                target = pathlib.Path(env["TILEFINCH_JOURNEY_RESULT"])
+                run = target / "run-1"
+                run.mkdir(parents=True)
+                (run / "tilefinch-validation.txt").write_text("")
+                (run / "frame-mark-check.ppm").write_bytes(b"pixels")
+                return journeys.subprocess.CompletedProcess(args, 0, "ok", "")
+            with mock.patch.dict(os.environ, TILEFINCH_EXPERIMENT_DIR=str(managed)), \
+                    mock.patch.object(journeys.subprocess, "run", fake_runner):
+                self.assertEqual(journeys.run_journey(journey, temp, temp, 1),
+                                 journeys.read_artifacts(journey, temp))
+                self.assertTrue((shared / "other").exists())
+                kept = managed / "perf-journeys-latest" / "demo"
+                self.assertTrue((kept / "run-1/frame-mark-check.ppm").exists())
+                self.assertFalse((build / "ppsspp-input-script-latest").exists())
 
     def test_frames_compare_with_another_journeys_capture(self):
         with tempfile.TemporaryDirectory() as build:

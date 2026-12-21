@@ -138,6 +138,8 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | `preparse-fast-skip` / `preparse-coverage` / `skip-parens-fast` / `preparse-lex-fast` | Fast short-body skipping, private-field/sloppy-block preparse coverage, linear `skip_parens` lookahead with range memoization, and 1-char atom cache / fast ASCII lexing. | `tilefinch-quickjs-lazy-function-tests` |
 | `compact-function-def` / `compact-function-bytecode` | Tighter `JSFunctionDef` and `JSFunctionBytecode` field packing to reduce compile-time and retained JS RAM. | `tilefinch-quickjs-lazy-function-tests` |
 | `esm-array-destructuring-export` | Registers module export entries for leaf bindings in `export const [a, b] = ...`. | `tilefinch-module-bytecode-tests` |
+| `closure-var-hash` | Incremental transient compile-time hash table on `JSFunctionDef::closure_var` (`closure_var_count >= 32`) for O(1) `resolve_scope_var` (direct-eval scope) and `find_closure_var` (module exports) lookups; freed on function creation/teardown. Dynamic `with`/`eval` scopes use the linear scan, and so does a function whose table allocation was refused: the table is allocated without throwing, so a refusal leaves no pending exception and no out-of-memory count, and is not retried for that function. | `tilefinch-dom-bridge-call-tests`, `quickjs-oom` |
+| `swar-line-col` | 8-byte SWAR pure-ASCII fast path in `get_line_col` and `get_line_col_cached` backward scans for minified single-line bundles. | `tilefinch-dom-bridge-call-tests` |
 
 ## Code compiled for size
 

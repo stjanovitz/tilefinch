@@ -350,6 +350,9 @@ bool tilefinch_settings_persist_local_storage(
    transport concern and is not controlled by this preference. */
 bool tilefinch_settings_tls_session_persistence(
     const TilefinchSettings *profile);
+/* Opt-in user-supplied root CA bundle (data/custom-roots.pem). Off by default;
+   falling back to the signed bundled roots if missing or invalid. */
+bool tilefinch_settings_custom_ca_bundle(const TilefinchSettings *profile);
 /* Ordinary failure details stay in the live UI unless this explicit storage
    preference is enabled. Fatal startup failures retain a one-shot fallback. */
 bool tilefinch_settings_save_diagnostic_reports(
@@ -521,6 +524,8 @@ void tilefinch_settings_set_live_cache_kib(
 void tilefinch_settings_set_persist_local_storage(
     TilefinchSettings *profile, bool enabled);
 void tilefinch_settings_set_tls_session_persistence(
+    TilefinchSettings *profile, bool enabled);
+void tilefinch_settings_set_custom_ca_bundle(
     TilefinchSettings *profile, bool enabled);
 void tilefinch_settings_set_save_diagnostic_reports(
     TilefinchSettings *profile, bool enabled);

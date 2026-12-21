@@ -23,6 +23,25 @@ document.getElementById('go').onclick = function () {
 
 
 class InteractiveUntilTest(unittest.TestCase):
+    def test_script_keeps_checkpoints_not_every_paint_unless_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'page.html').write_text(PAGE)
+            (root / 'steps').write_text('focus-next\nrender point.ppm\nquit\n')
+            def replay(*flags):
+                subprocess.run([str(LAB), '--fixture', 'page.html', '--commands', 'steps',
+                                '--output', 'final.ppm', *flags], cwd=root, check=True,
+                               capture_output=True, timeout=15)
+                return [(root / name).read_bytes() for name in ('point.ppm', 'final.ppm')]
+            expected = replay('--loop-output-dir', 'debug')
+            self.assertGreaterEqual(len(list((root / 'debug').glob('frame-*.ppm'))), 2)
+            for name in ('point.ppm', 'final.ppm'):
+                (root / name).unlink()
+            self.assertEqual(replay(), expected)
+            self.assertFalse((root / 'interactive-frames').exists())
+            self.assertEqual(replay('--no-loop-capture', '--loop-output-dir', 'unused'), expected)
+            self.assertFalse((root / 'unused').exists())
+
     def run_lab(self, commands, options=(), page=PAGE):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -32,6 +51,74 @@ class InteractiveUntilTest(unittest.TestCase):
                 '--commands', str(root / 'commands.txt'), '--no-loop-capture',
                 '--output', str(root / 'result.ppm'), *options], text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+    def check_dom(self, commands, expected, page=PAGE):
+        result = self.run_lab(commands + '\nquit\n', page=page)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f'loop-js ok=yes value="{expected}"', result.stdout)
+        self.assertIn('memory-categories phase=interactive-teardown current=0 ', result.stdout)
+
+    def test_adopted_event_state(self):
+        self.check_dom(
+            "js (()=>{const d=document.createElement('template').content.ownerDocument,"
+            "e=d.createElement('button');let log='';const a=()=>log+='a';"
+            "e.addEventListener('click',a);e.onclick=()=>log+='b';"
+            "e.addEventListener('click',()=>log+='c',{once:true});"
+            "document.body.appendChild(e);e.addEventListener('click',()=>log+='d');"
+            "e.click();e.removeEventListener('click',a);document.body.prepend(e);"
+            "e.click();e.onclick=null;e.click();return log})()", "abcdbdd")
+
+    def test_adopted_live_children(self):
+        self.check_dom(
+            "js (()=>{const d=new Document(),make=t=>d.createElementNS('http://www.w3.org/1999/xhtml',t),"
+            "e=make('div'),i=make('i');e.appendChild(i);const l=e.childNodes,c=e.children;"
+            "document.body.appendChild(e);e.append('text',document.createElement('span'));"
+            "const r=[l===e.childNodes,c===e.children,l.length,c.length,l[0]===i,c[0]===i];"
+            "i.remove();return r.concat(l.length,c.length,c[0]===l[1]).join(':')})()",
+            "true:true:3:2:true:true:2:1:true")
+
+    def test_frame_reconnection(self):
+        self.check_dom(
+            "js (()=>{window.box=document.createElement('div');window.f=document.createElement('iframe');"
+            "window.loads=0;f.addEventListener('load',()=>loads++);f.srcdoc='<p>Hello</p>';"
+            "box.append(f);document.body.append(box);return true})()\ntick 3 16\n"
+            "js (()=>{window.oldDoc=f.contentDocument;window.oldWin=f.contentWindow;"
+            "oldDoc.body.textContent='changed';box.remove();document.body.append(box);return true})()\ntick 3 16\n"
+            "js [loads,oldDoc===f.contentDocument,oldWin===f.contentWindow,f.contentDocument.body.textContent].join(':')",
+            "2:false:false:Hello")
+
+    def test_frame_shadow_connection(self):
+        self.check_dom(
+            "js (()=>{window.box=document.createElement('div');window.f=document.createElement('iframe');"
+            "window.loads=0;f.addEventListener('load',()=>loads++);f.srcdoc='<p>Hello</p>';"
+            "box.attachShadow({mode:'open'}).append(f);document.body.append(box);return true})()\ntick 3 16\n"
+            "js [loads,window.length,window[0]===undefined,document.querySelector('iframe')===null,"
+            "f.contentWindow.document.body.textContent].join(':')",
+            "1:0:true:true:Hello")
+
+    def test_frame_move_and_pending_load(self):
+        self.check_dom(
+            "js (()=>{const b=document.body,other=b.appendChild(document.createElement('div'));"
+            "window.f=document.createElement('iframe');window.loads=0;f.onload=()=>loads++;"
+            "f.srcdoc='<p>Initial</p>';b.appendChild(f);const first=f.contentWindow;"
+            "f.contentDocument.body.textContent='edited';other.moveBefore(f,null);"
+            "window.result=[first===f.contentWindow,f.contentDocument.body.textContent];"
+            "b.insertBefore(f,other);result.push(first.closed,first===f.contentWindow);return true})()\n"
+            "tick 3 16\njs result.concat(loads,f.contentDocument.body.textContent).join(':')",
+            "true:edited:true:false:1:Initial")
+
+    def test_try_order_insets(self):
+        for order, base, option, expected in (
+                ('most-width', 'left:anchor(right);top:anchor(top)', 'left:auto;right:anchor(left)', '370:100'),
+                ('most-height', 'left:anchor(left);bottom:anchor(top)', 'bottom:auto;top:anchor(bottom)', '400:120')):
+            with self.subTest(order=order):
+                self.check_dom(
+                    "js (()=>{const r=document.getElementById('t').getBoundingClientRect();return [r.x,r.y].join(':')})()",
+                    expected, '<!doctype html><meta name=viewport content="width=480"><style>body{margin:0}'
+                    '#a{anchor-name:--a;margin-top:100px;margin-left:400px;width:40px;height:20px}'
+                    '@position-try --alt{' + option + '}'
+                    '#t{position:absolute;position-anchor:--a;width:30px;height:10px;'
+                    + base + ';position-try:' + order + ' --alt}</style><div id=a></div><div id=t></div>')
 
     def test_stops_on_first_matching_turn(self):
         result = self.run_lab("click #go\nuntil 100 16 document.getElementById('reply').textContent === 'READY'\n"

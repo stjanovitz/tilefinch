@@ -894,7 +894,10 @@ static const struct {
        new Document() or createDocument() and its children, a detached
        host's shadow root, a node's first wrapper of an interface, and
        focusing a text field. Wrapping a node, the first of its interface
-       or not, calls no WeakMap, Array or array-iterator method either. */
+       or not, calls no WeakMap, Array or array-iterator method either, and
+       neither do the tree relations of such a document's nodes (parent,
+       siblings, children, isConnected), a DocumentFragment's insertion or
+       an event's path. */
     {"page-statics", "Object",
      "const OS=['create','defineProperty','defineProperties',"
      "'setPrototypeOf','getPrototypeOf','getOwnPropertyDescriptor',"
@@ -910,23 +913,36 @@ static const struct {
      "for(let i=0;i<OS.length;i++)wrapF(NB,OS[i]);"
      "wrapF(AR,'from');wrapF(AR,'isArray');"
      "const nd=new Document(),root=nd.createElementNS(X,'html'),"
-     "a=nd.createElementNS(X,'i');nd.appendChild(root);root.appendChild(a);"
+     "a=nd.createElementNS(X,'i'),nat=document.createElement('b');"
+     "nd.appendChild(root);root.appendChild(a);root.appendChild(nat);"
      "const found=nd.getElementsByTagName('i'),host=nd.createElementNS(X,"
      "'div'),sr=host.attachShadow({mode:'open'}),"
      "kids=sr.childNodes.length+sr.children.length,"
-     "xd=document.implementation.createDocument(null,'r');"
+     "xd=document.implementation.createDocument(null,'r'),"
+     "rel=nd.firstChild===root&&nd.lastChild===root&&"
+     "nd.firstElementChild===root&&root.firstChild===a&&"
+     "nat.previousSibling===a&&nat.previousElementSibling===a&&"
+     "a.nextSibling===nat&&nat.nextSibling===null&&nat.parentNode===root&&"
+     "nat.parentElement===root&&nat.isConnected&&a.isConnected;"
      "document.createElement('marquee');document.createElement('meter');"
      "const inp=document.createElement('input');"
      "document.body.appendChild(inp);inp.focus();"
-     "ok=found.length===1&&found[0]===a&&kids===0&&"
+     "ok=found.length===1&&found[0]===a&&kids===0&&rel&&"
      "xd.documentElement.localName==='r'&&document.activeElement===inp;"
-     "inp.remove();restore();const first=calls;"
+     "inp.remove();restore();const first=calls;let heard=0;"
+     "document.body.addEventListener('tf',()=>heard++);"
      "const AN=['includes','indexOf','push','filter','map','slice','some',"
      "'find','forEach'];for(let i=0;i<AN.length;i++)wrapF(AP,AN[i]);"
      "wrapF(I,'next');wrapF(WP,'get');wrapF(WP,'set');"
-     "const t=document.createElement('progress');"
+     "const t=document.createElement('progress'),fg="
+     "document.createDocumentFragment(),fb=document.createElement('b');"
      "document.body.appendChild(t);document.createElement('track');"
-     "second=t.parentNode===document.body;restore();t.remove();"
+     "fg.appendChild(fb);document.body.insertBefore(fg,t);"
+     "t.dispatchEvent(new Event('tf',{bubbles:true}));"
+     "second=t.parentNode===document.body&&fb.nextSibling===t&&heard===1&&"
+     "nd.children.length===1&&nd.childNodes[0]===root&&"
+     "nat.isConnected&&nat.previousSibling===a;"
+     "restore();t.remove();fb.remove();"
      "want(first===0,'statics ran '+first)}"
      "catch(x){threw=x}finally{restore()}"
      "want(!threw,'threw '+threw);want(ok&&second,'results');"

@@ -425,13 +425,10 @@ static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
     if (!parse_cookie_url(url, parsed)) return false;
     int64_t now = session_cookie_now();
     char partition_key[BROWSER_ORIGIN_LIMIT] = {0};
+    bool partition_key_ready = false;
     const char *top_level = request == NULL ? url
         : (request->top_level_url != NULL ? request->top_level_url
                                          : request->initiator_url);
-    if (top_level != NULL) {
-        (void) tilefinch_url_site_key(top_level, partition_key,
-                                  sizeof(partition_key));
-    }
     TilefinchRequestFacts analyzed;
     if (request != NULL && facts == NULL) {
         if (!tilefinch_request_context_analyze(request, &analyzed))
@@ -463,11 +460,21 @@ static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
                 && !cookie_same_site)
             || ((entry->same_site == BROWSER_COOKIE_SAME_SITE_LAX
                  || entry->same_site == BROWSER_COOKIE_SAME_SITE_DEFAULT)
-                && !lax_allowed)
-            || (entry->partitioned
-                && (partition_key[0] == '\0'
-                    || strcmp(entry->partition_key, partition_key) != 0))) {
+                && !lax_allowed)) {
             continue;
+        }
+        if (entry->partitioned) {
+            if (!partition_key_ready) {
+                if (top_level != NULL) {
+                    (void) tilefinch_url_site_key(top_level, partition_key,
+                                                  sizeof(partition_key));
+                }
+                partition_key_ready = true;
+            }
+            if (partition_key[0] == '\0'
+                || strcmp(entry->partition_key, partition_key) != 0) {
+                continue;
+            }
         }
         if (!entry->partitioned && !third_party_allowed) continue;
         /* RFC 6265 serialization prefers more specific paths, then older

@@ -92,7 +92,7 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
         : (request->referrer_source != NULL
               ? request->referrer_source : request->referer);
     hop->referrer_source = hop_copy(budget, referrer_source, 4095);
-    select_referrer_policy(
+    fetch_select_referrer_policy(
         request == NULL ? NULL : request->referrer_policy,
         hop->referrer_policy);
     hop->origin = hop_copy(
@@ -382,7 +382,7 @@ bool fetch_page_redirect_next(
     char secured[TILEFINCH_URL_SERIALIZED_LIMIT];
     char key[TILEFINCH_URL_SERIALIZED_LIMIT];
     BrowserSession *session = (BrowserSession *) page_request->cookie_session;
-    if (!response_header_whole_value(
+    if (!fetch_response_header_whole_value(
             response, "location", location, sizeof(location))
         || !tilefinch_url_resolve(
                current_url, location, resolved, sizeof(resolved))
@@ -411,7 +411,7 @@ bool fetch_page_request_first_hop(
         || page_request->prepared_page_version
                != FETCH_PREPARED_PAGE_REQUEST_VERSION
         || target == NULL || target_size == 0
-        || !page_request_target_matches(page_request, target)) return false;
+        || !fetch_page_request_target_matches(page_request, target)) return false;
     char secured[TILEFINCH_URL_SERIALIZED_LIMIT];
     char key[TILEFINCH_URL_SERIALIZED_LIMIT];
     BrowserSession *session = (BrowserSession *) page_request->cookie_session;
@@ -447,7 +447,7 @@ static bool fetch_hop_response_location(FetchHopState *hop,
         *location = hop->response_location;
         return true;
     }
-    if (!response_header_whole_value(
+    if (!fetch_response_header_whole_value(
             response, "location", fallback, fallback_size)) return false;
     *location = fallback;
     return true;
@@ -680,7 +680,7 @@ static uint32_t fetch_hop_elapsed_ms(const FetchHopState *hop)
 /* The hop's response has arrived (FetchChainFacts): its header bytes as
    kept, and its Set-Cookie fields from `first_cookie` on. `stamp` on the
    call that sees its headers first. */
-static void fetch_chain_note_response(FetchResult *result,
+void fetch_chain_note_response(FetchResult *result,
                                       const FetchHopState *hop,
                                       size_t first_cookie, bool stamp)
 {
@@ -836,7 +836,7 @@ static bool client_hint_token_requested(const char *serialized,
         while (*at == ' ' || *at == '\t') at++;
         const char *start = at;
         while (*at != '\0'
-               && header_name_character((unsigned char) *at)) at++;
+               && fetch_header_name_character((unsigned char) *at)) at++;
         size_t length = (size_t) (at - start);
         if (length == wanted_length
             && strncasecmp(start, wanted, length) == 0) return true;
@@ -869,7 +869,7 @@ static bool response_hint_list_contains(const char *serialized,
         while (*at == ' ' || *at == '\t') at++;
         const char *start = at;
         while (*at != '\0'
-               && header_name_character((unsigned char) *at)) at++;
+               && fetch_header_name_character((unsigned char) *at)) at++;
         if (at == start) return false;
         size_t length = (size_t) (at - start);
         while (*at == ' ' || *at == '\t') at++;
@@ -890,15 +890,15 @@ bool fetch_accepted_critical_client_hints(
     output[0] = '\0';
     if (accept_ch == NULL || critical_ch == NULL
         || accept_ch[0] == '\0' || critical_ch[0] == '\0') return true;
-    if (!client_hint_token_list_valid(accept_ch)
-        || !client_hint_token_list_valid(critical_ch)) return true;
+    if (!fetch_client_hint_token_list_valid(accept_ch)
+        || !fetch_client_hint_token_list_valid(critical_ch)) return true;
     size_t used = 0;
     const char *at = critical_ch;
     while (*at != '\0') {
         while (*at == ' ' || *at == '\t') at++;
         const char *start = at;
         while (*at != '\0'
-               && header_name_character((unsigned char) *at)) at++;
+               && fetch_header_name_character((unsigned char) *at)) at++;
         if (at == start) {
             output[0] = '\0';
             return true;
@@ -935,14 +935,14 @@ bool fetch_client_hint_tokens_cover(
 {
     if (required == NULL || required[0] == '\0') return true;
     if (available == NULL || available[0] == '\0'
-        || !client_hint_token_list_valid(available)
-        || !client_hint_token_list_valid(required)) return false;
+        || !fetch_client_hint_token_list_valid(available)
+        || !fetch_client_hint_token_list_valid(required)) return false;
     const char *at = required;
     while (*at != '\0') {
         while (*at == ' ' || *at == '\t') at++;
         const char *start = at;
         while (*at != '\0'
-               && header_name_character((unsigned char) *at)) at++;
+               && fetch_header_name_character((unsigned char) *at)) at++;
         size_t length = (size_t) (at - start);
         if (length == 0 || length >= 96u) return false;
         char token[96];
@@ -1222,14 +1222,14 @@ static bool fetch_request_internal(Budget *budget, const char *url,
                sizeof(normalized_logical_url))
         || !tilefinch_url_request_key(normalized_logical_url, canonical_url,
                                    sizeof(canonical_url))
-        || (curl_global_users != 0 && curl_budget != budget)) {
+        || (curl_global_users != 0 && fetch_curl_budget != budget)) {
         return false;
     }
     memset(result, 0, sizeof(*result));
     result->budget = budget;
     if (metrics != NULL) memset(metrics, 0, sizeof(*metrics));
     url = canonical_url;
-    if (!page_request_target_matches(request, url)) {
+    if (!fetch_page_request_target_matches(request, url)) {
         snprintf(result->error, sizeof(result->error),
                  "page request context target mismatch");
         return false;
@@ -1269,7 +1269,7 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     const char *effective_user_agent = fetch_effective_user_agent(
         request, diagnostic_mobile_safari);
     if (FETCH_TRACE_MODE == FETCH_TRACE_REPLAY) {
-        return trace_replay_response(budget, method, logical_url, request,
+        return fetch_trace_replay_response(budget, method, logical_url, request,
                                      effective_user_agent,
                                      diagnostic_mobile_safari,
                                      maximum_bytes, result,
@@ -1406,7 +1406,7 @@ static bool fetch_request_internal(Budget *budget, const char *url,
         || curl_easy_setopt(easy, CURLOPT_HEADERDATA, &context) != CURLE_OK
         || curl_easy_setopt(
                easy, CURLOPT_XFERINFOFUNCTION,
-               transfer_progress) != CURLE_OK
+               fetch_transfer_progress) != CURLE_OK
         || curl_easy_setopt(easy, CURLOPT_XFERINFODATA, &context) != CURLE_OK
         || curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L) != CURLE_OK) {
         snprintf(failure, sizeof(failure),
@@ -1446,7 +1446,7 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     }
     /* Do not consume the armed ordinal until every ordinary request resource
        is ready. Failures above remain preparatory and leave capture armed. */
-    if (!trace_activate_for_request(request, url)) {
+    if (!fetch_trace_activate_for_request(request, url)) {
         snprintf(failure, sizeof(failure),
                  "delayed HTTP trace activation failed");
         goto failed;
@@ -1454,7 +1454,7 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     if (stream != NULL && FETCH_TRACE_MODE == FETCH_TRACE_CAPTURE) {
         size_t sequence = fetch_trace.sequence;
         if (sequence >= FETCH_TRACE_RECORD_LIMIT) {
-            trace_capture_invalidate("record limit exceeded", sequence);
+            fetch_trace_capture_invalidate("record limit exceeded", sequence);
             snprintf(failure, sizeof(failure),
                      "HTTP trace record limit exceeded");
             goto failed;
@@ -1467,7 +1467,7 @@ static bool fetch_request_internal(Budget *budget, const char *url,
                      "HTTP stream capture path exceeded shared memory budget");
             goto failed;
         }
-        if (!trace_path(context.capture_body_path,
+        if (!fetch_trace_path(context.capture_body_path,
                         FETCH_TRACE_PATH_CAPACITY, sequence, "body")) {
             context.capture_failed = true;
             snprintf(failure, sizeof(failure),
@@ -1520,10 +1520,10 @@ perform_hops:
                    == CURLE_OK
             && curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "br")
                    == CURLE_OK) {
-            write_context_reset_brotli(&context);
+            fetch_write_context_reset_brotli(&context);
             fetch_result_discard_cookies_from(result,
                                               context.response_cookie_start);
-            reset_response_metadata(result);
+            fetch_reset_response_metadata(result);
             context.headers_delivered = false;
             context.response_encoding_brotli = false;
             context.response_encoding_other = false;
@@ -1536,7 +1536,7 @@ perform_hops:
             tilefinch_fetch_redirect_callback_abort_expected(
                 code, context.redirect_response,
                 context.redirect_callback_aborted,
-                redirect_callback_failed(&context));
+                fetch_redirect_callback_failed(&context));
         if (code != CURLE_OK && !redirect_callback_abort) {
             timed_out = code == CURLE_OPERATION_TIMEDOUT;
             const char *detail = hop->private_network.blocked
@@ -1579,7 +1579,7 @@ perform_hops:
                          : "brotli content decoding failed");
             goto failed;
         }
-        write_context_reset_brotli(&context);
+        fetch_write_context_reset_brotli(&context);
 #endif
         /* Every hop of an explicit redirect chain is its own libcurl transfer
            with its own connect/handshake timers, so attribute each one before
@@ -1630,7 +1630,7 @@ perform_hops:
     }
     result->transport_code = (long) code;
     fetch_result_set_transport_info(easy, result);
-    write_context_set_effective_url(&context, effective);
+    fetch_write_context_set_effective_url(&context, effective);
     if (content_type != NULL) {
         (void) snprintf(result->content_type, sizeof(result->content_type),
                         "%s", content_type);
@@ -1648,7 +1648,7 @@ perform_hops:
     headers = NULL;
     fetch_hop_destroy(hop);
     hop = NULL;
-    write_context_reset_brotli(&context);
+    fetch_write_context_reset_brotli(&context);
     if (easy) curl_easy_cleanup(easy);
     easy = NULL;
     if (global_acquired) curl_global_release();
@@ -1672,22 +1672,22 @@ perform_hops:
     }
     if (FETCH_TRACE_MODE == FETCH_TRACE_CAPTURE && stream == NULL) {
         size_t sequence = fetch_trace.sequence;
-        if (!trace_capture_response(
+        if (!fetch_trace_capture_response(
                 method, url, logical_url, request, effective_user_agent,
                 diagnostic_mobile_safari, result, true)) {
-            trace_capture_invalidate("synchronous record write failed",
+            fetch_trace_capture_invalidate("synchronous record write failed",
                                      sequence);
         }
     }
     if (FETCH_TRACE_MODE == FETCH_TRACE_CAPTURE && stream != NULL) {
         bool captured = context.has_capture_sequence
             && !context.capture_failed
-            && trace_capture_response_at(
+            && fetch_trace_capture_response_at(
                 context.capture_sequence, method, url, logical_url, request,
                 effective_user_agent, diagnostic_mobile_safari,
                 result, true, 0, false, true);
         if (!captured) {
-            trace_capture_invalidate("streaming record write failed",
+            fetch_trace_capture_invalidate("streaming record write failed",
                                      context.capture_sequence);
         }
     }
@@ -1697,7 +1697,7 @@ perform_hops:
     return true;
 
 failed:
-    write_context_reset_brotli(&context);
+    fetch_write_context_reset_brotli(&context);
     failed_response_limit_exceeded = context.limit_exceeded;
     failed_transport_code = (long) code;
     failed_tls_verify_result = 0;
@@ -1757,10 +1757,10 @@ failed:
     (void) snprintf(result->error, sizeof(result->error), "%s", failure);
     if (FETCH_TRACE_MODE == FETCH_TRACE_CAPTURE && stream == NULL) {
         size_t sequence = fetch_trace.sequence;
-        if (!trace_capture_response(
+        if (!fetch_trace_capture_response(
                 method, url, logical_url, request, effective_user_agent,
                 diagnostic_mobile_safari, result, false)) {
-            trace_capture_invalidate("synchronous failure record write failed",
+            fetch_trace_capture_invalidate("synchronous failure record write failed",
                                      sequence);
         }
     }
@@ -1768,19 +1768,19 @@ failed:
         bool captured = false;
         if (!context.capture_failed) {
             captured = context.has_capture_sequence
-                ? trace_capture_response_at(
+                ? fetch_trace_capture_response_at(
                       context.capture_sequence, method, url, logical_url,
                       request,
                       effective_user_agent, diagnostic_mobile_safari,
                       result, false, 0, context.cancelled, true)
-                : trace_capture_response(
+                : fetch_trace_capture_response(
                       method, url, logical_url, request, effective_user_agent,
                       diagnostic_mobile_safari, result, false);
         }
         if (!captured) {
             size_t sequence = context.has_capture_sequence
                 ? context.capture_sequence : fetch_trace.sequence;
-            trace_capture_invalidate("streaming failure record write failed",
+            fetch_trace_capture_invalidate("streaming failure record write failed",
                                      sequence);
         }
     }

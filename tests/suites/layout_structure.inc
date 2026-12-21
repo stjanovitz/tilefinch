@@ -949,10 +949,74 @@ static int container_relayout_rescale(Budget *budget, bool units)
     return 0;
 }
 
+/* A custom property set inside @container on a shared ancestor: the first
+   sibling's var() lookup evaluates the query and caches the ancestor's
+   value; the second sibling reads that cached value. Both styles depend on
+   the container, so when the container's measured size changes the answer
+   (the probe ran with the earlier, wider geometry) neither may be reused. */
+static int container_variable_siblings_rescale(Budget *budget)
+{
+    size_t baseline = budget->current;
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    const ViewportContext viewport = { .css_width = 480, .css_height = 272,
+        .device_width = 480, .device_height = 272,
+        .scale_numerator = 1, .scale_denominator = 1 };
+    static const char page[] =
+        "<!doctype html><style>.outer{container:card / inline-size}"
+        ".t{height:var(--h,10px)}"
+        "@container card (width >= 200px){.wrap{--h:28px}}</style>"
+        "<div id=outer class=outer style='width:240px'><div class=wrap>"
+        "<div class=t id=a></div><div class=t id=b></div>"
+        "<div class=t id=c></div></div></div>";
+    CHECK(document_parse(&doc, budget, page, sizeof(page) - 1u, 43)
+          && stylesheet_build(&sheet, budget, &doc, 480));
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    lxb_dom_node_t *root = lxb_dom_interface_node(doc.html);
+    lxb_dom_node_t *outer = find_id(root, "outer");
+    const char *ids[] = { "a", "b", "c" };
+    CHECK(outer != NULL
+          && layout_build_context_reuse(&layout, budget, &doc, &sheet, NULL,
+                                        NULL, &viewport, reuse));
+    for (size_t i = 0; i < 3; i++) {
+        const LayoutNodeBox *box =
+            layout_box_for_node(&layout, find_id(root, ids[i]));
+        if (box == NULL || box->height != 28)
+            fprintf(stderr, "container var sibling %s height %d (wide)\n",
+                    ids[i], box == NULL ? -1 : box->height);
+        CHECK(box != NULL && box->height == 28);
+    }
+    layout_destroy(&layout);
+    CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(outer),
+              (const lxb_char_t *)"style", 5,
+              (const lxb_char_t *)"width:150px", 11) != NULL);
+    doc.content_generation++;
+    layout_reuse_cache_reset(reuse);
+    CHECK(layout_build_context_reuse(&layout, budget, &doc, &sheet, NULL,
+                                     NULL, &viewport, reuse));
+    for (size_t i = 0; i < 3; i++) {
+        const LayoutNodeBox *box =
+            layout_box_for_node(&layout, find_id(root, ids[i]));
+        if (box == NULL || box->height != 10)
+            fprintf(stderr, "container var sibling %s height %d\n", ids[i],
+                    box == NULL ? -1 : box->height);
+        CHECK(box != NULL && box->height == 10);
+    }
+    layout_destroy(&layout);
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget->current == baseline);
+    return 0;
+}
+
 static int test_container_queries_one_pass(Budget *budget)
 {
     size_t baseline = budget->current;
     CHECK(test_container_signature_ignores_inert_boxes(budget) == 0);
+    CHECK(container_variable_siblings_rescale(budget) == 0);
     CHECK(container_relayout_rescale(budget, false) == 0);
     CHECK(container_relayout_rescale(budget, true) == 0);
 #define CONTAINER_ONE_PASS_STYLE \

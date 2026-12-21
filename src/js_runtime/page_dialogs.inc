@@ -236,7 +236,7 @@ static JSValue js_window_page_dialog(JSContext *context,
     return result;
 }
 
-static bool runtime_install_page_dialogs(ScriptRuntime *host,
+bool js_runtime_install_page_dialogs(ScriptRuntime *host,
                                          JSValueConst global)
 {
     JSContext *context = host->context;

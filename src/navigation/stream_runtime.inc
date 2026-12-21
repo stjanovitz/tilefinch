@@ -2,10 +2,7 @@
    shedding its optional work at the memory limit, and preparing the
    stream's script realm. */
 
-static void navigation_stream_bind_node_retirement(
-    NavigationDocumentStream *stream);
-
-static void navigation_stream_destroy_staging(
+void navigation_stream_destroy_staging(
     NavigationDocumentStream *stream)
 {
     if (stream == NULL) return;
@@ -58,7 +55,7 @@ static void navigation_stream_destroy_staging(
     stream->fetch_domain = NULL;
 }
 
-static void navigation_stream_release(NavigationDocumentStream *stream)
+void navigation_stream_release(NavigationDocumentStream *stream)
 {
     if (stream == NULL) return;
     Budget *budget = stream->session == NULL ? NULL : stream->session->budget;
@@ -66,7 +63,7 @@ static void navigation_stream_release(NavigationDocumentStream *stream)
     budget_free(budget, stream);
 }
 
-static void navigation_stream_shed_optional_work(
+void navigation_stream_shed_optional_work(
     NavigationDocumentStream *stream, const char *reason,
     bool shed_resources)
 {
@@ -108,7 +105,7 @@ static void navigation_stream_shed_optional_work(
     if (session != NULL) session->performance.optional_work_sheds++;
 }
 
-static bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
+bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
                                               bool create_runtime)
 {
     NavigationSession *session = stream->session;

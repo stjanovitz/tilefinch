@@ -3534,6 +3534,115 @@ static JSValue backtrace_guard_arm(JSContext *context, JSValueConst self,
     return JS_UNDEFINED;
 }
 
+/* Source for the closure-variable table sweep, which is used where a
+   function has 32 or more closure variables: a direct eval in a function
+   with `count` locals (resolve_scope_var's eval scope), or a module
+   exporting `count` top-level variables (find_closure_var). */
+static char *closure_hash_source(unsigned count, bool module)
+{
+    size_t size = 128u + (size_t) count * 24u;
+    char *text = malloc(size);
+    if (text == NULL) return NULL;
+    size_t at = (size_t) snprintf(text, size, module ? "export var "
+                                  : "(function(){var ");
+    for (unsigned i = 0; i < count; i++)
+        at += (size_t) snprintf(text + at, size - at, "%sv%u=%u",
+                                i ? "," : "", i, i);
+    if (module) {
+        snprintf(text + at, size - at, ";");
+        return text;
+    }
+    at += (size_t) snprintf(text + at, size - at, ";return eval(\"");
+    for (unsigned i = 0; i < count; i++)
+        at += (size_t) snprintf(text + at, size - at, "%sv%u", i ? "+" : "", i);
+    snprintf(text + at, size - at, "\");})()");
+    return text;
+}
+
+/* Refuses allocation `nth` of one evaluation (a module: its compile), in
+   a fresh runtime warmed by one evaluation so its atoms exist. Returns -1
+   on a wrong result, else 1 when the refusal happened and the evaluation
+   recovered, 0 otherwise; *reached is whether it got that far. */
+static int closure_hash_point(const char *source, unsigned count, bool module,
+                              unsigned nth, bool *reached)
+{
+    JSRuntime *runtime = JS_NewRuntime();
+    JSContext *context = runtime ? JS_NewContext(runtime) : NULL;
+    if (context == NULL) {
+        if (runtime != NULL) JS_FreeRuntime(runtime);
+        return -1;
+    }
+    JS_SetMaxStackSize(runtime, test_stack_limit());
+    int flags = module ? JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+        : JS_EVAL_TYPE_GLOBAL;
+    int32_t expected = (int32_t) (count * (count - 1u) / 2u), sum = 0;
+    int outcome = 0;
+    for (int pass = 0; pass < 2 && outcome == 0; pass++) {
+        JS_TestRefuseAllocation(pass ? nth : 0u);
+        JSValue value = JS_Eval(context, source, strlen(source),
+                                "<closure-hash>", flags);
+        bool refused = pass && !JS_TestRefusalPending();
+        JS_TestRefuseAllocation(0);
+        if (pass) *reached = refused;
+        if (JS_IsException(value)) {
+            JS_FreeValue(context, JS_GetException(context));
+            if (!refused) outcome = -1;
+        } else if (!module && (JS_ToInt32(context, &sum, value) != 0
+                               || sum != expected)) {
+            outcome = -1;
+        } else if (refused) {
+            outcome = 1;
+        }
+        JS_FreeValue(context, value);
+    }
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    return outcome;
+}
+
+/* Refuses each allocation in turn. Every refusal must end in an exception
+   or in success (for the eval, the right sum); *absorbed counts the
+   refusals the evaluation recovered from. */
+static int closure_hash_sweep(unsigned count, bool module, size_t *absorbed)
+{
+    char *source = closure_hash_source(count, module);
+    if (source == NULL) return 1;
+    bool reached = true;
+    int failed = 0;
+    *absorbed = 0;
+    for (unsigned nth = 1; nth < 4096u && reached && !failed; nth++) {
+        int outcome = closure_hash_point(source, count, module, nth, &reached);
+        if (outcome < 0) failed = 1;
+        else if (outcome > 0) (*absorbed)++;
+    }
+    free(source);
+    if (failed || reached)
+        fprintf(stderr, "closure-hash sweep count=%u module=%d failed\n",
+                count, (int) module);
+    return failed || reached;
+}
+
+/* The closure-variable table is an optional accelerator: a refused
+   allocation of it must fall back to the linear scan, not fail the
+   compile. js_malloc() used to throw there, and the out-of-memory count it
+   bumps fails the compile. With 20 variables (a direct eval also sees
+   `this`, `arguments` and the like) no table exists, so the extra
+   recovered refusals are the table's two allocations. */
+static int run_closure_hash_refusals(void)
+{
+    for (int module = 0; module <= 1; module++) {
+        size_t without = 0, with = 0;
+        if (closure_hash_sweep(20u, module != 0, &without) != 0
+            || closure_hash_sweep(40u, module != 0, &with) != 0) return 1;
+        printf("QuickJS closure-variable table refusals (%s): %zu "
+               "recovered with the table, %zu without\n",
+               module ? "module" : "eval", with, without);
+        if (with < without + 2u) return 1;
+    }
+    puts("QuickJS closure-variable table refusals: PASS");
+    return 0;
+}
+
 static int run_backtrace_refusal(void)
 {
     BacktraceGuard guard = { false, 0, 0 };
@@ -3688,6 +3797,8 @@ int main(int argc, char **argv)
         return run_function_metadata_refusals();
     if (argc == 2 && strcmp(argv[1], "--backtrace-refusal-only") == 0)
         return run_backtrace_refusal();
+    if (argc == 2 && strcmp(argv[1], "--closure-hash-only") == 0)
+        return run_closure_hash_refusals();
     if (argc == 2) {
         char *end = NULL;
         unsigned long requested = strtoul(argv[1], &end, 10);
@@ -3706,6 +3817,7 @@ int main(int argc, char **argv)
     if (run_bound_function_refusals() != 0) return 1;
     if (run_float_array_indexed_stores() != 0) return 1;
     if (run_backtrace_refusal() != 0) return 1;
+    if (run_closure_hash_refusals() != 0) return 1;
 
     /* Refused bytecode growth inside the regexp compiler must raise, not
        patch jump offsets past the end of the buffer (a saved Mastodon page

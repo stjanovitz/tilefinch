@@ -8,6 +8,7 @@
  */
 #include "psp_app_internal.h"
 #include "psp_app_validation.h"
+#include "psp_app_probes.h"
 #include "tilefinch/psp_input_route.h"
 #include <psputility_sysparam.h>
 #include "tilefinch/pixel_math.h"
@@ -37,11 +38,8 @@ void psp_display_timer_update(
     if (!psp_lifecycle_presentation_allowed(&psp_lifecycle)) return;
     /* The display-only tick does not acquire a suspend lock. */
     int rc = scePowerTick(PSP_POWER_TICK_DISPLAY);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (rc < 0) psp_log_printf("tilefinch-display-tick: rc=%d\n", rc);
-#else
+    TF_PROBE(psp_app_display_tick(rc));
     (void) rc;
-#endif
 }
 
 void psp_display_timer_wait(const PspUiState *ui)
@@ -710,9 +708,7 @@ static bool psp_media_present_prepare(
     }
     if (psp_active_media != NULL)
         psp_active_media->present_skipped_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_media_present_last_skipped = true;
-#endif
+    TF_PROBE_SET(psp_media_present_last_skipped, true);
     return true;
 }
 
@@ -864,9 +860,7 @@ static bool psp_present_media_frame_video_strips(
         return false;
 
     bool succeeded = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t stage_total_us = 0;
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, stage_total_us, 0);
     PspMediaPresentGeCost total = {0, 0, 0};
     /* The strip copies overwrite the same EDRAM buffer used by a retained
        crop. A paused picture can change modes without changing identity. */
@@ -880,19 +874,15 @@ static bool psp_present_media_frame_video_strips(
             * (size_t) strip->copy_rows * sizeof(*source);
         if (bytes > PSP_DISPLAY_VIDEO_TEXTURE_BYTES) goto finished;
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        uint64_t copy_started_us = (uint64_t) sceKernelGetSystemTimeWide();
-#endif
+        TF_PROBE_SNAPSHOT(uint64_t, copy_started_us,
+                          (uint64_t) sceKernelGetSystemTimeWide());
         if (!psp_media_present_ge_stage_dma(staging, source, bytes)) {
             psp_media_present_stage(
                 staging, source, frame->stride_pixels,
                 frame->stride_pixels, strip->copy_rows);
             psp_media_present_ge_stage_flush(staging, bytes);
         }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        stage_total_us +=
-            (uint64_t) sceKernelGetSystemTimeWide() - copy_started_us;
-#endif
+        TF_PROBE(psp_app_media_stage_copied(&stage_total_us, copy_started_us));
 
         PspMediaPresentTexture texture = {
             .pixels = staging,
@@ -917,13 +907,7 @@ finished:
         psp_active_media->playback, (unsigned) frame->slot);
     if (!succeeded) return false;
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* Read only by the validation media-job report. */
-    psp_active_media->present_stage_frames++;
-    psp_active_media->present_stage_total_us += stage_total_us;
-    if (stage_total_us > psp_active_media->present_stage_max_us)
-        psp_active_media->present_stage_max_us = stage_total_us;
-#endif
+    TF_PROBE(psp_app_media_stage_finished(psp_active_media, stage_total_us));
     psp_media_fill_bands_video(vram, full);
     PspMediaPresentTexture report_texture = {
         .pixels = staging,
@@ -1835,27 +1819,8 @@ bool psp_platform_present(
     cooperate->provisional_present_requested = 0;
     __sync_synchronize();
     cooperate->presenting = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* Only owner-thread preview publications come through here. Log after
-       releasing the presentation fence, and only when the visible position
-       or raster completeness changes. A scroll mutation alone is not proof
-       that the PSP actually showed the moved frame. */
-    TilefinchPreview viewport;
-    if (shown && cooperate->preview_receipts < 8u
-        && psp_input_script_running() && cooperate->view != NULL
-        && tilefinch_view_preview(cooperate->view, &viewport)
-        && viewport.pixels == pixels
-        && (cooperate->preview_receipts == 0u
-            || viewport.scroll_y != cooperate->preview_receipt_y
-            || viewport.complete != cooperate->preview_receipt_complete)) {
-        cooperate->preview_receipts++;
-        cooperate->preview_receipt_y = viewport.scroll_y;
-        cooperate->preview_receipt_complete = viewport.complete;
-        printf("tilefinch-preview-published: at-us=%llu y=%d complete=%u\n",
-               (unsigned long long) presented_us,
-               viewport.scroll_y, viewport.complete ? 1u : 0u);
-    }
-#endif
+    TF_PROBE(psp_app_preview_published(
+        cooperate, shown, pixels, presented_us));
     return shown;
 }
 
@@ -1953,9 +1918,7 @@ static void psp_work_cooperate_begin_internal(
        fence, and only its CAS owner may release it. */
     psp_navigation_cooperate.provisional_present_requested = 0;
     psp_navigation_cooperate.provisional_scroll_requests = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_navigation_cooperate.preview_receipts = 0u;
-#endif
+    TF_PROBE_SET(psp_navigation_cooperate.preview_receipts, 0u);
     psp_navigation_cooperate.page_frame = NULL;
     psp_navigation_cooperate.provisional_fill_us = 0;
     psp_navigation_cooperate.forwarded_head = 0;
@@ -2034,10 +1997,8 @@ void psp_runtime_cooperate_begin(PspUiState *ui, const uint16_t *frame,
     /* A short render may never activate the lazy supervisor. Its caller
        still needs a fresh cancellation token, not a prior scope's refusal. */
     tilefinch_cancellation_init(&psp_navigation_cooperate.cancellation);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    psp_runtime_cooperate.served_press_us = 0;
-    psp_runtime_cooperate.served_visible_us = 0;
-#endif
+    TF_PROBE_SET(psp_runtime_cooperate.served_press_us, 0);
+    TF_PROBE_SET(psp_runtime_cooperate.served_visible_us, 0);
     atomic_store_explicit(&psp_runtime_cooperate.owner_thread,
                           sceKernelGetThreadId(), memory_order_relaxed);
     atomic_store_explicit(&psp_runtime_cooperate.armed, 1u, memory_order_release);
@@ -2059,13 +2020,8 @@ bool psp_runtime_cooperate_end(uint32_t *observed_buttons)
                               memory_order_acquire)) return false;
     if (!psp_navigation_cooperate.active
         || !psp_navigation_cooperate.owner_thread_only) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        uint64_t elapsed = sceKernelGetSystemTimeWide()
-            - psp_runtime_cooperate.started_us;
-        if (elapsed >= UINT64_C(100000))
-            printf("tilefinch-runtime-cooperation: unserviced=%lluus\n",
-                   (unsigned long long) elapsed);
-#endif
+        TF_PROBE(psp_app_cooperation_unserviced(
+            psp_runtime_cooperate.started_us));
         atomic_store_explicit(&psp_runtime_cooperate.armed, 0u,
                               memory_order_release);
         return false;
@@ -2554,16 +2510,9 @@ void psp_navigation_cooperate_end(const char *scope)
             psp_navigation_cooperate.forwarded_tail++;
         }
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (psp_navigation_cooperate.pending_page_input_count != 0
-        || psp_navigation_cooperate.pending_page_input_dropped != 0) {
-        printf("tilefinch-ui-supervisor-input: scope=%s queued=%u "
-               "dropped=%u\n",
-               scope == NULL ? "unknown" : scope,
-               (unsigned) psp_navigation_cooperate.pending_page_input_count,
-               (unsigned) psp_navigation_cooperate.pending_page_input_dropped);
-    }
-#endif
+    TF_PROBE(psp_app_supervisor_input_queued(
+        scope, psp_navigation_cooperate.pending_page_input_count,
+        psp_navigation_cooperate.pending_page_input_dropped));
     bool cancelled = psp_navigation_cancel_requested();
     bool report =
         psp_navigation_cooperate.log_session || cancelled
@@ -2725,11 +2674,8 @@ bool psp_navigation_cooperate_take_page_input(uint32_t *pressed,
             psp_completed_supervisor_page_input_count
                 * sizeof(psp_completed_supervisor_page_input_us[0]));
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-ui-supervisor-input: replay=0x%04x remaining=%u\n",
-           (unsigned) *pressed,
-           (unsigned) psp_completed_supervisor_page_input_count);
-#endif
+    TF_PROBE(psp_app_supervisor_input_replay(
+        *pressed, psp_completed_supervisor_page_input_count));
     return true;
 }
 

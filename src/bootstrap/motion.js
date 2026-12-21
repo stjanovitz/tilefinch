@@ -13,10 +13,12 @@
      and dom.js's private share for the reserved timer slots and their
      cancel. */
   const nativeMotionSource = globalThis.__tilefinchMotionSourceBridge,
+    nativeMotionExtract = globalThis.__tilefinchCssMotionExtract,
     hostChannel = globalThis.__tilefinchHostChannel,
     { scheduleReservedTask, cancelTimer, shadowRootForHost } =
       globalThis.__tilefinchDomShared;
   delete globalThis.__tilefinchMotionSourceBridge;
+  delete globalThis.__tilefinchCssMotionExtract;
   delete globalThis.__tilefinchDomShared;
   /* Loaded on first use, after the page may have replaced Event and
      Element: extend and check against the interfaces hardening.js
@@ -807,10 +809,20 @@
             const retained = styleTextPrefix(styleNodes[styleIndex], available, availableNodes);
             retainedBytes += retained.bytes;
             retainedNodes += retained.nodes;
-            if (/(?:animation|keyframes)/i.test(retained.text))
-              yield* parseRules(retained.text, 0, retained.text.length,
-                entry.keyframes, entry.rules, 0,
-                KEYFRAME_LIMIT - totalKeyframes, RULE_LIMIT - totalRules);
+            if (/(?:animation|keyframes)/i.test(retained.text)) {
+              const filtered = nativeMotionExtract?.(retained.text);
+              if (typeof filtered === "string") {
+                if (retained.text.length >= 4096) yield;
+                if (filtered.length > 0)
+                  yield* parseRules(filtered, 0, filtered.length,
+                    entry.keyframes, entry.rules, 0,
+                    KEYFRAME_LIMIT - totalKeyframes, RULE_LIMIT - totalRules);
+              } else {
+                yield* parseRules(retained.text, 0, retained.text.length,
+                  entry.keyframes, entry.rules, 0,
+                  KEYFRAME_LIMIT - totalKeyframes, RULE_LIMIT - totalRules);
+              }
+            }
           }
           entry.bytes = retainedBytes - beforeBytes;
           entry.nodes = retainedNodes - beforeNodes;

@@ -36,6 +36,7 @@
  * dismiss it.
  */
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 #include "../psp_thread_contract.h"
 
 #include <pspaudio.h>
@@ -443,10 +444,7 @@ static MediaCaptureVerdict psp_mic_start(void *context,
                           / (double) MEDIA_CAPTURE_SAMPLE_RATE;
     }
     if (psp_mic.ui != NULL) psp_mic.ui->microphone_live = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-microphone: started synthetic=%u\n",
-           psp_mic.synthetic ? 1u : 0u);
-#endif
+    TF_PROBE(psp_app_microphone_started(psp_mic.synthetic));
     return MEDIA_CAPTURE_GRANTED;
 }
 
@@ -459,22 +457,17 @@ static void psp_mic_stop(void *context)
     if (!psp_mic_owner_thread() || (psp_mic.thread < 0
                                     && psp_mic.ring_storage == NULL))
         return;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    uint64_t now_us = (uint64_t) sceKernelGetSystemTimeWide();
-    unsigned blocks = atomic_load_explicit(&psp_mic.blocks_captured,
-                                           memory_order_relaxed);
-    unsigned peak = atomic_load_explicit(&psp_mic.peak, memory_order_relaxed);
-#endif
+    TF_PROBE_SNAPSHOT(uint64_t, now_us,
+                      (uint64_t) sceKernelGetSystemTimeWide());
+    TF_PROBE_SNAPSHOT(unsigned, blocks, atomic_load_explicit(
+        &psp_mic.blocks_captured, memory_order_relaxed));
+    TF_PROBE_SNAPSHOT(unsigned, peak, atomic_load_explicit(
+        &psp_mic.peak, memory_order_relaxed));
     psp_mic_join();
     psp_mic_release_buffers();
     if (psp_mic.ui != NULL) psp_mic.ui->microphone_live = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* Validation builds only, and levels only: how long, how many blocks,
-       the loudest sample. */
-    printf("tilefinch-microphone: stopped ms=%llu blocks=%u peak=%u\n",
-           (unsigned long long) ((now_us - psp_mic.started_us) / 1000u),
-           blocks, peak);
-#endif
+    TF_PROBE(psp_app_microphone_stopped(
+        now_us - psp_mic.started_us, blocks, peak));
 }
 
 /* Whether the worker is delivering: started, not told to stop, and not
@@ -611,10 +604,7 @@ static bool psp_mic_prompt(void *context,
         false);
     (void) open_us;
     psp_log_set_phase(phase);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    printf("tilefinch-microphone: prompt answer=%d open-ms=%llu\n", step,
-           (unsigned long long) (open_us / 1000u));
-#endif
+    TF_PROBE(psp_app_microphone_prompt_answer(step, open_us));
     return shown;
 }
 

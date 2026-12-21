@@ -7,7 +7,7 @@ browser runtime bootstrap. Edit them directly; do not hand-edit `../generated/js
 `sources.def` is the shared manifest for source filenames, exported C symbols,
 QuickJS diagnostic names, and bytecode symbols. Runtime evaluation order and
 conditional deterministic-mode behavior remain explicit in
-`../js_runtime/runtime_creation.inc`.
+`../js_runtime/js_runtime_bootstrap.c`.
 
 The generated C files are checked in because a PSP cross-build cannot execute
 the host QuickJS generator. They keep the runtime filesystem-free. Host lab

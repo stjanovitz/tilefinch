@@ -8,26 +8,7 @@ static void scheduled_mark_complete(FetchScheduler *scheduler,
                                     const char *error,
                                     bool external_cancel);
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-static void scheduled_timeline(const FetchScheduler *scheduler,
-                                const ScheduledFetch *item, const char *stage)
-{
-    char message[384];
-    snprintf(message, sizeof(message),
-             "tilefinch-fetch-timeline: stage=%s scheduler=%p item=%p writer=%p "
-             "id=%llu background=%llu trace=%lld at-us=%llu bytes=%zu "
-             "measured=%d first-header-us=%lu transport-us=%lu",
-             stage, (const void *) scheduler, (const void *) item,
-             (const void *) &item->writer, (unsigned long long) item->id,
-             (unsigned long long) item->background_request_id,
-             item->has_trace_sequence ? (long long) item->trace_sequence : -1LL,
-             (unsigned long long) tilefinch_platform_monotonic_time_us(),
-             item->result.length, item->result.transport_timing.measured ? 1 : 0,
-             (unsigned long) item->result.transport_timing.first_byte_us,
-             (unsigned long) item->result.transport_timing.total_us);
-    tilefinch_platform_log_message(message);
-}
-#endif
+#include TF_PROBE_SEAM("scheduler_probes.inc")
 
 static char *scheduler_copy(Budget *budget, const char *value, size_t limit)
 {
@@ -152,9 +133,9 @@ static void scheduled_fetch_clear(FetchScheduler *scheduler,
         item->replay_file = NULL;
     }
 #ifndef TILEFINCH_NO_FETCH_TRACE
-    trace_replay_rekey_release(scheduler->budget, &item->writer.replay_rekey);
+    fetch_trace_replay_rekey_release(scheduler->budget, &item->writer.replay_rekey);
 #endif
-    write_context_reset_brotli(&item->writer);
+    fetch_write_context_reset_brotli(&item->writer);
     budget_free(scheduler->budget, item->writer.pending);
     budget_free(scheduler->budget, item->replay_buffer);
     fetch_result_destroy(&item->result);
@@ -477,7 +458,7 @@ static FetchRequest scheduled_background_hop_shape(
        once a redirect has left it, no later hop sends them, even one that
        comes back to it (A -> B -> A) or goes to an origin with its own
        stored Accept-CH. That only sends less; a GET document whose
-       Critical-CH names a missing hint is retried with it (load_state.inc). */
+       Critical-CH names a missing hint is retried with it (navigation_load.c). */
     bool hints = base != NULL && base->send_client_hints
         && hop != NULL && !hop->client_hints_tainted;
     return (FetchRequest) {
@@ -654,10 +635,7 @@ static bool scheduled_background_start_hop_with(ScheduledFetch *item,
         : fetch_background_transport_enqueue_hop_stream(
               item->hop->url, &shape, item->reserved_bytes, remaining_ms,
               &admission);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (item->background_request_id != 0)
-        scheduled_timeline(NULL, item, "submit");
-#endif
+    TF_PROBE(fetch_timeline_submitted(item));
     if (item->background_request_id != 0) return true;
     /* Only a full queue, a paused admission or memory still in use waits
        for a later pump. A hop the worker can never carry, or a worker that
@@ -908,7 +886,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
     item->writer.hop = item->hop;
     item->writer.credentials_tainted = item->hop->credentials_tainted;
 #ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
-    write_context_reset_brotli(&item->writer);
+    fetch_write_context_reset_brotli(&item->writer);
     item->writer.response_encoding_brotli = false;
     item->writer.response_encoding_other = false;
     item->writer.decode_brotli = false;
@@ -1192,7 +1170,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
         fetch_scheduler_set_error(scheduler, "request URL is invalid");
         return 0;
     }
-    if (!page_request_target_matches(request, canonical_url)) {
+    if (!fetch_page_request_target_matches(request, canonical_url)) {
         fetch_scheduler_set_error(
             scheduler, "page request context target mismatch");
         return 0;
@@ -1351,7 +1329,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
                 ? NULL : request->page_context->top_level_url, 4095);
         item->request.content_security_policy = request == NULL
             ? NULL : request->content_security_policy;
-        item->replay_source_success = trace_replay_response(
+        item->replay_source_success = fetch_trace_replay_response(
             scheduler->budget,
             request == NULL || request->method == NULL
                 ? "GET" : request->method,
@@ -1417,24 +1395,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
             item->replay_pumps_remaining = 1;
         }
         scheduler->pending++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        /* Replay holds a response for the pumps its capture took (the
-           recorded server and transport time, counted in scheduler pumps,
-           one per runtime advance). A load timeline charges that wait to
-           the recording, not to the browser. */
-        {
-            char message[160];
-            snprintf(message, sizeof(message),
-                     "tilefinch-fetch-timeline: stage=replay-admit "
-                     "scheduler=%p id=%llu at-us=%llu delay-pumps=%u "
-                     "release-us=%llu",
-                     (const void *) scheduler, (unsigned long long) item->id,
-                     (unsigned long long) tilefinch_platform_monotonic_time_us(),
-                     (unsigned) item->result.trace_delay_pumps,
-                     (unsigned long long) item->replay_release_us);
-            tilefinch_platform_log_message(message);
-        }
-#endif
+        TF_PROBE(fetch_timeline_replay_admit(scheduler, item));
         return item->id;
     }
     if (!scheduled_fetch_prepare(
@@ -1451,7 +1412,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
     /* Preparation can fail under the bounded allocator. Count the request
        only after it owns a fully configured easy handle, before any pump can
        put it on the wire. */
-    if (!trace_activate_for_request(request, url)) {
+    if (!fetch_trace_activate_for_request(request, url)) {
         scheduled_fetch_clear(scheduler, item_slot);
         return 0;
     }
@@ -1466,7 +1427,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
                 scheduler->budget, item->hop->cookie_header,
                 sizeof(item->hop->cookie_header) - 1);
             if (item->trace_cookie == NULL) {
-                trace_capture_invalidate(
+                fetch_trace_capture_invalidate(
                     "scheduled Cookie snapshot allocation failed",
                     fetch_trace.sequence);
                 scheduled_fetch_clear(scheduler, item_slot);
@@ -1475,7 +1436,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
         }
         size_t sequence = fetch_trace.sequence;
         if (sequence >= FETCH_TRACE_RECORD_LIMIT) {
-            trace_capture_invalidate("record limit exceeded", sequence);
+            fetch_trace_capture_invalidate("record limit exceeded", sequence);
             scheduled_fetch_clear(scheduler, item_slot);
             return 0;
         }
@@ -1483,16 +1444,16 @@ static uint64_t fetch_scheduler_enqueue_internal(
             item->writer.capture_body_path = budget_malloc(
                 scheduler->budget, FETCH_TRACE_PATH_CAPACITY);
             if (item->writer.capture_body_path == NULL) {
-                trace_capture_invalidate(
+                fetch_trace_capture_invalidate(
                     "scheduled stream capture path allocation failed",
                     sequence);
                 scheduled_fetch_clear(scheduler, item_slot);
                 return 0;
             }
-            if (!trace_path(item->writer.capture_body_path,
+            if (!fetch_trace_path(item->writer.capture_body_path,
                             FETCH_TRACE_PATH_CAPACITY,
                             sequence, "body")) {
-                trace_capture_invalidate(
+                fetch_trace_capture_invalidate(
                     "scheduled stream capture path is too long", sequence);
                 scheduled_fetch_clear(scheduler, item_slot);
                 return 0;
@@ -1500,7 +1461,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
             item->writer.capture_body = fopen(
                 item->writer.capture_body_path, "wb");
             if (item->writer.capture_body == NULL) {
-                trace_capture_invalidate(
+                fetch_trace_capture_invalidate(
                     "scheduled stream capture body could not be opened",
                     sequence);
                 scheduled_fetch_clear(scheduler, item_slot);
@@ -1516,9 +1477,7 @@ static uint64_t fetch_scheduler_enqueue_internal(
     }
     item->active = true;
     scheduler->pending++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    scheduled_timeline(scheduler, item, "enqueue");
-#endif
+    TF_PROBE(fetch_timeline(scheduler, item, "enqueue"));
     return item->id;
 }
 
@@ -1616,7 +1575,7 @@ static void scheduled_capture_finish(FetchScheduler *scheduler,
     trace_request.cookie = item->trace_cookie;
     bool captured = item->has_trace_sequence
         && !item->writer.capture_failed
-        && trace_capture_response_at(
+        && fetch_trace_capture_response_at(
             item->trace_sequence, item->method, item->url,
             item->logical_url, &trace_request,
             fetch_effective_user_agent(
@@ -1626,7 +1585,7 @@ static void scheduled_capture_finish(FetchScheduler *scheduler,
             scheduler->pump_generation - item->enqueue_pump_generation,
             external_cancel, item->streaming);
     if (!captured) {
-        trace_capture_invalidate(
+        fetch_trace_capture_invalidate(
             "scheduled record write failed",
             item->has_trace_sequence ? item->trace_sequence : 0);
     }
@@ -1676,9 +1635,7 @@ static void scheduled_mark_complete(FetchScheduler *scheduler,
     if (!success) fetch_result_discard_all_cookie_storage(&item->result);
     item->active = false;
     item->complete = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    scheduled_timeline(scheduler, item, "ready");
-#endif
+    TF_PROBE(fetch_timeline(scheduler, item, "ready"));
     if (scheduler->pending != 0) scheduler->pending--;
     scheduled_release_unused_reservation(scheduler, item);
 }
@@ -1757,7 +1714,7 @@ static bool scheduled_replay_body(FetchScheduler *scheduler,
         size_t wanted = item->replay_chunk_remaining;
         if (wanted > *bytes_remaining) wanted = *bytes_remaining;
         /* A full consumer leaves the rest in the file for a later pump. */
-        size_t room = stream_consumer_capacity(&item->writer);
+        size_t room = fetch_stream_consumer_capacity(&item->writer);
         if (room == 0) break;
         if (wanted > room) wanted = room;
         if (item->replay_offset >= item->reserved_bytes) {
@@ -1790,13 +1747,13 @@ static bool scheduled_replay_body(FetchScheduler *scheduler,
                      "HTTP replay body is corrupt");
             return false;
         }
-        item->writer.replay_body_hash = trace_body_hash_with_offset(
+        item->writer.replay_body_hash = fetch_trace_body_hash_with_offset(
             (const char *) item->replay_buffer, wanted,
             item->writer.replay_body_hash);
-        trace_replay_rekey_apply(item->writer.replay_rekey,
+        fetch_trace_replay_rekey_apply(item->writer.replay_rekey,
                                  item->replay_offset, item->replay_buffer,
                                  wanted);
-        if (!write_deliver_chunk(
+        if (!fetch_write_deliver_chunk(
                 &item->writer, item->replay_buffer, wanted)) {
             if (item->result.error[0] == '\0') {
                 snprintf(item->result.error, sizeof(item->result.error),
@@ -1834,19 +1791,19 @@ static bool scheduled_drain_pending(FetchScheduler *scheduler,
     if (*bytes_remaining == 0 || *callbacks_remaining == 0) return true;
     size_t wanted = writer->pending_length - writer->pending_offset;
     if (wanted > *bytes_remaining) wanted = *bytes_remaining;
-    size_t room = stream_consumer_capacity(writer);
+    size_t room = fetch_stream_consumer_capacity(writer);
     if (room == 0) return true;
     if (wanted > room) wanted = room;
     bool injected = false;
-    wanted = stream_injected_boundary(writer, wanted, &injected);
+    wanted = fetch_stream_injected_boundary(writer, wanted, &injected);
     if (wanted != 0
-        && !write_deliver_chunk(
+        && !fetch_write_deliver_chunk(
             writer, writer->pending + writer->pending_offset, wanted)) {
         return false;
     }
     writer->pending_offset += wanted;
     if (injected) {
-        stream_mark_injected_fault(writer);
+        fetch_stream_mark_injected_fault(writer);
         return false;
     }
     if (writer->pending_offset != writer->pending_length) return true;
@@ -1905,10 +1862,10 @@ static bool scheduled_retry_brotli_fallback(
                != CURLE_OK) {
         return false;
     }
-    write_context_reset_brotli(&item->writer);
+    fetch_write_context_reset_brotli(&item->writer);
     fetch_result_discard_cookies_from(&item->result,
                                       item->writer.response_cookie_start);
-    reset_response_metadata(&item->result);
+    fetch_reset_response_metadata(&item->result);
     item->writer.headers_delivered = false;
     item->writer.response_encoding_brotli = false;
     item->writer.response_encoding_other = false;
@@ -1940,7 +1897,7 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
         tilefinch_fetch_redirect_callback_abort_expected(
             transport_result, item->writer.redirect_response,
             item->writer.redirect_callback_aborted,
-            redirect_callback_failed(&item->writer));
+            fetch_redirect_callback_failed(&item->writer));
     item->success = transport_result == CURLE_OK
         || redirect_callback_abort;
 #ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
@@ -1956,7 +1913,7 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
                      ? "unsupported content encoding on brotli retry"
                      : "brotli content decoding failed");
     }
-    write_context_reset_brotli(&item->writer);
+    fetch_write_context_reset_brotli(&item->writer);
 #endif
     item->result.timed_out = transport_result == CURLE_OPERATION_TIMEDOUT;
     if (item->success) {
@@ -1976,7 +1933,7 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
                 item->security_session,
                 item->hop->url, &item->result.security);
         }
-        write_context_set_effective_url(&item->writer, effective);
+        fetch_write_context_set_effective_url(&item->writer, effective);
         if (type != NULL) {
             snprintf(item->result.content_type,
                      sizeof(item->result.content_type), "%s", type);
@@ -2175,7 +2132,7 @@ static bool scheduled_background_deliver_headers(
         return false;
     }
     /* A chain may pass through an address longer than a document's may
-       be, not end on one (receive_header's rule on the browser-thread
+       be, not end on one (fetch_receive_header's rule on the browser-thread
        path). */
     if (!item->writer.redirect_response
         && fetch_hop_url_is_long(item->hop)) {
@@ -2211,8 +2168,8 @@ static bool scheduled_background_deliver_headers(
         scheduled_background_abort(scheduler, item, message);
         return false;
     }
-    if (!enforce_response_cors_policy(&item->writer)
-        || !enforce_response_credential_policy(&item->writer)) {
+    if (!fetch_enforce_response_cors_policy(&item->writer)
+        || !fetch_enforce_response_credential_policy(&item->writer)) {
         scheduled_background_abort(
             scheduler, item,
             item->result.error[0] == '\0'
@@ -2268,14 +2225,14 @@ static bool scheduled_background_deliver_chunk(
         if (bytes != NULL && *bytes < capacity) capacity = *bytes;
     }
     /* A full consumer leaves the rest published in the worker slot. */
-    size_t room = stream_consumer_capacity(&item->writer);
+    size_t room = fetch_stream_consumer_capacity(&item->writer);
     if (room == 0) return true;
     if (room < capacity) capacity = room;
     size_t length = 0;
     if (!fetch_background_transport_take_chunk(
             item->background_request_id, scheduler->background_chunk,
             capacity, &length)) return true;
-    if (!write_deliver_chunk(
+    if (!fetch_write_deliver_chunk(
             &item->writer, scheduler->background_chunk, length)) {
         if (item->result.error[0] == '\0') {
             snprintf(item->result.error, sizeof(item->result.error), "%s",
@@ -2296,23 +2253,6 @@ static bool scheduled_any_background_item(const FetchScheduler *scheduler)
     return false;
 }
 
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-/* One line per finished hop of an updater request, so a report shows where a
-   download ended and how long each redirect took. */
-static void scheduled_update_hop_log(const ScheduledFetch *item, bool success)
-{
-    if (item->request.redirect_policy != FETCH_REDIRECT_GITHUB_RELEASE) return;
-    char message[256];
-    snprintf(message, sizeof(message),
-             "tilefinch-update-hop: hop=%u status=%ld ok=%d bytes=%zu "
-             "at-us=%llu error=\"%.48s\" url=%.96s",
-             (unsigned) item->hop->redirects, item->result.status_code,
-             success ? 1 : 0, item->result.received_body_bytes,
-             (unsigned long long) tilefinch_platform_monotonic_time_us(),
-             item->result.error, item->hop->url);
-    tilefinch_platform_log_message(message);
-}
-#endif
 
 static bool scheduled_background_finish_hop(
     FetchScheduler *scheduler, ScheduledFetch *item)
@@ -2334,9 +2274,7 @@ static bool scheduled_background_finish_hop(
     bool success = fetch_background_transport_take_fetch_result_consumed(
         completed_id, scheduler->budget, &item->result, consumed);
     item->background_request_id = 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    scheduled_update_hop_log(item, success);
-#endif
+    TF_PROBE(fetch_update_hop(item, success));
     FetchHandshakeSample handshake = {
         .classified = item->result.tls_connection_reuse_known,
         .measured = item->result.tls_handshake_measured,
@@ -2346,7 +2284,7 @@ static bool scheduled_background_finish_hop(
     fetch_tls_counters_add(&scheduler->tls_counters, &handshake);
     fetch_chain_note_response(&item->result, item->hop,
                               item->writer.response_cookie_start, false);
-    if (success && !enforce_response_credential_policy(&item->writer)) {
+    if (success && !fetch_enforce_response_credential_policy(&item->writer)) {
         success = false;
     }
     if (!success) {
@@ -2416,7 +2354,7 @@ static bool scheduled_background_finish_hop(
             item->writer.redirect_response = false;
             item->writer.has_response_location = false;
             item->writer.headers_delivered = false;
-            reset_response_metadata(&item->result);
+            fetch_reset_response_metadata(&item->result);
             if (scheduled_background_start_hop(item)) return false;
             if (item->result.timed_out || item->result.error[0] != '\0') {
                 scheduled_mark_complete(
@@ -2802,9 +2740,7 @@ bool fetch_scheduler_take(FetchScheduler *scheduler, uint64_t request_id,
         ScheduledFetch *item = scheduler->items[i];
         if (item == NULL) continue;
         if (!item->complete || item->id != request_id) continue;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        scheduled_timeline(scheduler, item, "take");
-#endif
+        TF_PROBE(fetch_timeline(scheduler, item, "take"));
         if (item->result.received_body_bytes < item->result.length) {
             item->result.received_body_bytes = item->result.length;
         }

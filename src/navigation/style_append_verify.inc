@@ -1,5 +1,5 @@
 /* Host-only validation, compiled out of the PSP and trace-free builds
-   (included by relayout.inc under !TILEFINCH_NO_TRACE && !__PSP__).
+   (included by navigation_relayout.c under !TILEFINCH_NO_TRACE && !__PSP__).
 
    TILEFINCH_TRACE_STYLE_APPEND_VERIFY=1: after each relayout that changed
    the sheet in place (navigation_try_append_style_sources: inserted,
@@ -52,15 +52,70 @@ static uint64_t navigation_verify_layout_digest(const LayoutDocument *layout)
     return hash;
 }
 
-/* Folds a math-program length (STYLE_LENGTH_PROGRAM_TAG + index into the
-   sheet's interned programs) by its instructions, and clears it in `bare`. */
+/* The ComputedStyle fields that hold a StyleLength, the only words where
+   a math-program tag (STYLE_LENGTH_PROGRAM_TAG + index into the sheet's
+   interned programs) can sit; each must be 32 bits. Every other word is
+   compared as bytes: a packed word can fall in the tag range by
+   coincidence (grid_columns with its column-gap bit and a column count
+   reads as "program <count>"), and the program at that index is an
+   unrelated one whose position the in-place path legitimately changed. */
+#define NAVIGATION_VERIFY_LENGTH(field)                                     \
+    (offsetof(ComputedStyle, field)                                       \
+     + 0 * sizeof(char[sizeof(((ComputedStyle *) 0)->field)               \
+                       == sizeof(int32_t) ? 1 : -1]))
+static const size_t navigation_verify_length_fields[] = {
+    NAVIGATION_VERIFY_LENGTH(font_size),
+    NAVIGATION_VERIFY_LENGTH(word_spacing),
+    NAVIGATION_VERIFY_LENGTH(line_height),
+    NAVIGATION_VERIFY_LENGTH(text_indent),
+    NAVIGATION_VERIFY_LENGTH(margin.top),
+    NAVIGATION_VERIFY_LENGTH(margin.right),
+    NAVIGATION_VERIFY_LENGTH(margin.bottom),
+    NAVIGATION_VERIFY_LENGTH(margin.left),
+    NAVIGATION_VERIFY_LENGTH(padding.top),
+    NAVIGATION_VERIFY_LENGTH(padding.right),
+    NAVIGATION_VERIFY_LENGTH(padding.bottom),
+    NAVIGATION_VERIFY_LENGTH(padding.left),
+    NAVIGATION_VERIFY_LENGTH(border.top),
+    NAVIGATION_VERIFY_LENGTH(border.right),
+    NAVIGATION_VERIFY_LENGTH(border.bottom),
+    NAVIGATION_VERIFY_LENGTH(border.left),
+    NAVIGATION_VERIFY_LENGTH(border_radius),
+    NAVIGATION_VERIFY_LENGTH(gap),
+    NAVIGATION_VERIFY_LENGTH(row_gap),
+    NAVIGATION_VERIFY_LENGTH(grid_min_column_width),
+    NAVIGATION_VERIFY_LENGTH(flex_basis),
+    NAVIGATION_VERIFY_LENGTH(flex_basis_offset),
+    NAVIGATION_VERIFY_LENGTH(width),
+    NAVIGATION_VERIFY_LENGTH(width_offset),
+    NAVIGATION_VERIFY_LENGTH(height),
+    NAVIGATION_VERIFY_LENGTH(min_width),
+    NAVIGATION_VERIFY_LENGTH(min_width_offset),
+    NAVIGATION_VERIFY_LENGTH(min_height),
+    NAVIGATION_VERIFY_LENGTH(max_width),
+    NAVIGATION_VERIFY_LENGTH(max_width_offset),
+    NAVIGATION_VERIFY_LENGTH(max_height),
+    NAVIGATION_VERIFY_LENGTH(top),
+    NAVIGATION_VERIFY_LENGTH(right),
+    NAVIGATION_VERIFY_LENGTH(bottom),
+    NAVIGATION_VERIFY_LENGTH(left),
+    NAVIGATION_VERIFY_LENGTH(transform_x),
+    NAVIGATION_VERIFY_LENGTH(transform_y),
+};
+#undef NAVIGATION_VERIFY_LENGTH
+
+/* Folds each math-program length by its instructions, and clears it in
+   `bare`. An anchor instruction's one-based anchor-name ID numbers in
+   interning order, like the program index: it folds the name's hash. */
 static uint64_t navigation_verify_math_lengths(uint64_t hash,
                                                const Stylesheet *sheet,
                                                ComputedStyle *bare)
 {
     unsigned char *bytes = (unsigned char *) bare;
-    for (size_t at = 0; at + sizeof(int32_t) <= sizeof(*bare);
-         at += sizeof(int32_t)) {
+    size_t fields = sizeof(navigation_verify_length_fields)
+                    / sizeof(navigation_verify_length_fields[0]);
+    for (size_t f = 0; f < fields; f++) {
+        size_t at = navigation_verify_length_fields[f];
         int32_t value;
         memcpy(&value, bytes + at, sizeof(value));
         if (value < STYLE_LENGTH_PROGRAM_TAG
@@ -69,9 +124,21 @@ static uint64_t navigation_verify_math_lengths(uint64_t hash,
         if (index >= sheet->math_program_count) continue;
         const StyleMathProgram *program = &sheet->math_programs[index];
         hash = navigation_verify_fold(hash, &at, sizeof(at));
-        hash = navigation_verify_fold(
-            hash, sheet->math_instructions + program->first,
-            program->count * sizeof(*sheet->math_instructions));
+        for (size_t k = 0; k < program->count; k++) {
+            StyleMathInstruction instruction =
+                sheet->math_instructions[program->first + k];
+            uint32_t name = 0;
+            if ((instruction.op == STYLE_MATH_PUSH_ANCHOR
+                 || instruction.op == STYLE_MATH_PUSH_ANCHOR_SIZE)
+                && instruction.reserved[1] != 0) {
+                name = stylesheet_anchor_name_hash(sheet,
+                                                   instruction.reserved[1]);
+                instruction.reserved[1] = 0;
+            }
+            hash = navigation_verify_fold(hash, &instruction,
+                                          sizeof(instruction));
+            hash = navigation_verify_fold(hash, &name, sizeof(name));
+        }
         value = 0;
         memcpy(bytes + at, &value, sizeof(value));
     }

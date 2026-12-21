@@ -31,7 +31,8 @@ enum {
     STYLE_MODERN_BACKFACE_VISIBILITY = 1u << 13,
     STYLE_MODERN_TRANSFORM_STYLE = 1u << 14,
     STYLE_MODERN_COLOR_SCHEME = 1u << 15,
-    STYLE_MODERN_BORDER_IMAGE = 1u << 16
+    STYLE_MODERN_BORDER_IMAGE = 1u << 16,
+    STYLE_MODERN_ANCHOR = 1u << 17
 };
 
 enum {
@@ -325,6 +326,7 @@ static inline bool style_declaration_may_supply_pseudo_image(
 #define STYLE_PRESCAN_PROP_BIDI UINT16_C(32)
 #define STYLE_PRESCAN_PROP_ALL UINT16_C(64)
 #define STYLE_PRESCAN_PROP_IMAGE UINT16_C(128)
+#define STYLE_PRESCAN_PROP_BOX_SHADOW UINT16_C(256)
 
 uint16_t style_property_prescan_flags(const char *name, size_t name_length);
 bool stylesheet_materialize_declaration(Stylesheet *sheet,

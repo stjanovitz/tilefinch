@@ -305,6 +305,11 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_perf_journey_metrics.py)
         set_tests_properties(tilefinch-perf-journey-metrics-tests PROPERTIES
             LABELS "tilefinch;unit;performance;tooling" TIMEOUT 10)
+        add_test(NAME tilefinch-storage-tests
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_storage.py)
+        set_tests_properties(tilefinch-storage-tests PROPERTIES
+            LABELS "tilefinch;unit;tooling" TIMEOUT 30)
         add_test(NAME tilefinch-library-benchmark-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_libtilefinch_benchmark.py)
@@ -468,6 +473,14 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR})
         set_tests_properties(tilefinch-diagnostic-switch-registry-tests
             PROPERTIES LABELS "tilefinch;unit;architecture" TIMEOUT 20)
+        # Validation-log conditionals in engine sources only decrease
+        # (cmake/CheckValidationConditionals.cmake); a new report is a
+        # probe (src/tf_probe.h).
+        add_test(NAME tilefinch-validation-conditional-tests
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_validation_conditionals.py)
+        set_tests_properties(tilefinch-validation-conditional-tests
+            PROPERTIES LABELS "tilefinch;unit;architecture" TIMEOUT 60)
         add_test(NAME tilefinch-budget-callsite-report-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_budget_callsite_report.py)
@@ -518,6 +531,15 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;security;tls"
             TIMEOUT 10)
     endif()
+    tilefinch_add_test_binary(tilefinch-ca-bundle-validate-tests
+        tests/test_ca_bundle_validate.c)
+    target_link_libraries(tilefinch-ca-bundle-validate-tests PRIVATE tilefinch_core)
+    target_compile_definitions(tilefinch-ca-bundle-validate-tests PRIVATE
+        TILEFINCH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME tilefinch-ca-bundle-validate-tests
+        COMMAND tilefinch-ca-bundle-validate-tests)
+    set_tests_properties(tilefinch-ca-bundle-validate-tests PROPERTIES
+        LABELS "tilefinch;unit;security;tls" TIMEOUT 15)
     tilefinch_add_test_binary(tilefinch-tests tests/test_tilefinch.c)
     target_link_libraries(tilefinch-tests PRIVATE tilefinch_core)
     target_compile_definitions(tilefinch-tests PRIVATE
@@ -886,14 +908,30 @@ if(PSP_BROWSER_BUILD_TESTS)
         TIMEOUT 120)
     # Every retained style a reused build serves equals a resolution straight
     # from the sheet on the invalidation fixtures, and a planted miss is
-    # reported (TILEFINCH_TRACE_INVALIDATION_VERIFY=1, host trace code
-    # compiled out with PSP_BROWSER_DISABLE_TRACE).
+    # reported; so is every value the other style caches serve, each with
+    # its own planted miss (TILEFINCH_TRACE_INVALIDATION_VERIFY=1, host
+    # trace code compiled out with PSP_BROWSER_DISABLE_TRACE).
     if(NOT PSP_BROWSER_DISABLE_TRACE)
         add_test(NAME tilefinch-invalidation-verify-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_invalidation_verify.py
-                $<TARGET_FILE:tilefinch-layout-tests>)
+                $<TARGET_FILE:tilefinch-layout-tests>
+                $<TARGET_FILE:tilefinch-browser-engine-tests>)
         set_tests_properties(tilefinch-invalidation-verify-tests PROPERTIES
+            LABELS "tilefinch;unit;style"
+            TIMEOUT 120)
+    endif()
+    # The facts the bridge records on each mutation record agree with the
+    # table that defines them, and every reader that decides by them finds
+    # what walking the records finds, across the web runtime suite
+    # (TILEFINCH_TRACE_MUTATION_FACTS=abort, host trace code compiled out
+    # with PSP_BROWSER_DISABLE_TRACE).
+    if(NOT PSP_BROWSER_DISABLE_TRACE)
+        add_test(NAME tilefinch-mutation-facts-tests
+            COMMAND ${CMAKE_COMMAND} -E env
+                TILEFINCH_TRACE_MUTATION_FACTS=abort
+                $<TARGET_FILE:tilefinch-tests> --filter web-runtime)
+        set_tests_properties(tilefinch-mutation-facts-tests PROPERTIES
             LABELS "tilefinch;unit;style"
             TIMEOUT 120)
     endif()
@@ -1200,9 +1238,12 @@ if(PSP_BROWSER_BUILD_TESTS)
         set_tests_properties(tilefinch-fetch-peer-tests PROPERTIES LABELS "tilefinch;unit;network")
 
         tilefinch_add_test_binary(tilefinch-fetch-trace-disabled-tests
-            tests/test_fetch_trace_disabled.c src/fetch.c)
+            tests/test_fetch_trace_disabled.c src/fetch.c
+            ${PSP_BROWSER_TRANSPORT_UNIT_SOURCES})
         target_compile_definitions(tilefinch-fetch-trace-disabled-tests PRIVATE
             TILEFINCH_NO_FETCH_TRACE=1)
+        target_include_directories(tilefinch-fetch-trace-disabled-tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(tilefinch-fetch-trace-disabled-tests PRIVATE
             tilefinch_core)
         add_test(NAME tilefinch-fetch-trace-disabled-tests
@@ -1217,6 +1258,16 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-style-index-tests PROPERTIES
         LABELS "tilefinch;unit;style;performance"
         TIMEOUT 30)
+    # The same bounds on the stylesheet's work counts with the cache
+    # checkers on: a check's recomputation is not counted as the page's.
+    if(NOT PSP_BROWSER_DISABLE_TRACE)
+        add_test(NAME tilefinch-style-index-verify-tests
+            COMMAND tilefinch-style-index-tests)
+        set_tests_properties(tilefinch-style-index-verify-tests PROPERTIES
+            ENVIRONMENT "TILEFINCH_TRACE_INVALIDATION_VERIFY=1"
+            LABELS "tilefinch;unit;style;performance"
+            TIMEOUT 60)
+    endif()
 
     tilefinch_add_test_binary(tilefinch-navigation-load-tests
         tests/test_navigation_load.c)
@@ -1897,6 +1948,10 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     add_library(tilefinch_psp_power_test_ui STATIC
         src/psp_ui.c
+        src/psp_ui_draw.c
+        src/psp_ui_media.c
+        src/psp_ui_surfaces.c
+        src/psp_ui_panels.c
         src/psp_image_view.c
         src/psp_ui_theme.c
         src/psp_ui_menu.c
@@ -2849,6 +2904,16 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-frame-pumps-tests PROPERTIES
         LABELS "tilefinch;unit;psp;state"
         TIMEOUT 60)
+
+    # The probe macros (src/tf_probe.h): gone with their arguments unless
+    # validation logging is on, one call when it is.
+    tilefinch_add_test_binary(tilefinch-probe-tests
+        tests/test_tf_probe.c tests/test_tf_probe_on.c)
+    target_include_directories(tilefinch-probe-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME tilefinch-probe-tests COMMAND tilefinch-probe-tests)
+    set_tests_properties(tilefinch-probe-tests PROPERTIES
+        LABELS "tilefinch;unit;architecture" TIMEOUT 10)
 
     # The work ledger behind tilefinch-loop-work: exclusive nested kinds,
     # the counted thread only, nothing while disabled.
@@ -3870,6 +3935,7 @@ if(PSP_BROWSER_BUILD_TESTS)
         tilefinch-swdec-bench-script-tests 130
         tilefinch-canvas-webgl-conformance-tests 120
         tilefinch-invalidation-verify-tests 100
+        tilefinch-mutation-facts-tests 63
         tilefinch-embed-sdk-tests 100
         tilefinch-sdl-desktop-sdk-tests 60
         tilefinch-bootstrap-generator-refusal-tests 60)

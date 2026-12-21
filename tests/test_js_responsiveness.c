@@ -5150,6 +5150,352 @@ static int test_detached_move_is_a_removal(void)
     return 0;
 }
 
+/* The facts of one consumed journal: each record's are what its own fields
+   give, the journal's are their OR (more only past an overflow), and
+   `wanted` is on the journal. Returns the record of `kind` (and `name`,
+   when given), or NULL. */
+static const ScriptMutationRecord *mutation_facts_record(
+    const ScriptMutationJournal *journal, ScriptMutationKind kind,
+    const char *name, unsigned wanted, bool *consistent)
+{
+    const ScriptMutationRecord *found = NULL;
+    unsigned all = 0;
+    for (size_t i = 0; i < journal->count; i++) {
+        const ScriptMutationRecord *record = &journal->records[i];
+        if (record->effects != script_mutation_record_effects(record))
+            *consistent = false;
+        all |= record->effects;
+        if (record->kind == kind
+            && (name == NULL || strcmp(record->attribute, name) == 0))
+            found = record;
+    }
+    if ((journal->effects & all) != all
+        || (!journal->overflowed && journal->effects != all)
+        || (journal->effects & wanted) != wanted) *consistent = false;
+    return found;
+}
+
+/* Every record kind, and every class of attribute name, carries its fact:
+   on the record, and ORed into the journal. One synthetic write per row. */
+static int test_mutation_record_facts(void)
+{
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document;
+    static const char html[] =
+        "<!doctype html><head><title>Facts</title></head><body>"
+        "<p id=p>Text</p><div id=d><span id=s>Moved</span></div>"
+        "<canvas id=c></canvas>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = script_runtime_create_with_session(
+        &document, &budget, 5u * MIB, 4000, "https://mutation.test/", NULL,
+        &result);
+    CHECK(runtime != NULL);
+    static ScriptMutationJournal journal;
+    (void) script_runtime_consume_mutations(runtime, &journal);
+    static const struct {
+        const char *script;
+        ScriptMutationKind kind;
+        const char *name;
+        unsigned effects;
+    } rows[] = {
+        {"document.getElementById('p').firstChild.data='New'",
+         SCRIPT_MUTATION_TEXT, NULL, SCRIPT_MUTATION_EFFECT_TEXT},
+        {"document.getElementById('p').innerHTML='<b>Bold</b>'",
+         SCRIPT_MUTATION_INNER_HTML, NULL, SCRIPT_MUTATION_EFFECT_MARKUP},
+        /* A connected node moved: a child-list change that inserted nothing
+           from a detached tree. */
+        {"document.body.appendChild(document.getElementById('s'))",
+         SCRIPT_MUTATION_CHILD_LIST, NULL,
+         SCRIPT_MUTATION_EFFECT_CHILD_LIST},
+        {"document.body.appendChild(document.createElement('div'))",
+         SCRIPT_MUTATION_CHILD_LIST, NULL,
+         SCRIPT_MUTATION_EFFECT_CHILD_LIST | SCRIPT_MUTATION_EFFECT_INSERTED},
+        /* A script joining a head that holds another element. */
+        {"document.head.appendChild(document.createElement('script'))",
+         SCRIPT_MUTATION_HEAD_SCRIPT, NULL,
+         SCRIPT_MUTATION_EFFECT_HEAD_SCRIPT | SCRIPT_MUTATION_EFFECT_INSERTED},
+        {"document.getElementById('p').style.width='10px'",
+         SCRIPT_MUTATION_INLINE_STYLE, NULL,
+         SCRIPT_MUTATION_EFFECT_INLINE_STYLE},
+        {"document.getElementById('p').className='a'",
+         SCRIPT_MUTATION_ATTRIBUTE, "class", SCRIPT_MUTATION_EFFECT_CLASS},
+        {"document.getElementById('p').setAttribute('CLASS','b')",
+         SCRIPT_MUTATION_ATTRIBUTE, "class", SCRIPT_MUTATION_EFFECT_CLASS},
+        {"document.getElementById('p').setAttribute('style','color:red')",
+         SCRIPT_MUTATION_ATTRIBUTE, "style",
+         SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE},
+        {"document.getElementById('p').setAttribute("
+         "'data-tilefinch-focus','')",
+         SCRIPT_MUTATION_ATTRIBUTE, "data-tilefinch-focus",
+         SCRIPT_MUTATION_EFFECT_FOCUS_MARKER},
+        {"document.getElementById('p').setAttribute('data-state','open')",
+         SCRIPT_MUTATION_ATTRIBUTE, "data-state",
+         SCRIPT_MUTATION_EFFECT_AUTHOR_DATA},
+        /* Engine state is not author bookkeeping, and a longer name that
+           starts like the focus marker is not the focus marker. */
+        {"document.getElementById('p').setAttribute("
+         "'data-tilefinch-focusable','1')",
+         SCRIPT_MUTATION_ATTRIBUTE, "data-tilefinch-focusable",
+         SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"document.getElementById('p').title='t'",
+         SCRIPT_MUTATION_ATTRIBUTE, "title", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"document.getElementById('p').id='q'",
+         SCRIPT_MUTATION_ATTRIBUTE, "id", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+    };
+    for (size_t row = 0; row < sizeof(rows) / sizeof(rows[0]); row++) {
+        CHECK(script_runtime_evaluate_diagnostic(
+            runtime, rows[row].script, "<mutation-fact>", &result));
+        CHECK(script_runtime_consume_mutations(runtime, &journal));
+        bool consistent = true;
+        const ScriptMutationRecord *record = mutation_facts_record(
+            &journal, rows[row].kind, rows[row].name, rows[row].effects,
+            &consistent);
+        if (record == NULL || record->effects != rows[row].effects
+            || !consistent)
+            fprintf(stderr, "mutation fact row %zu (%s): record=0x%x "
+                    "journal=0x%x wanted=0x%x\n", row, rows[row].script,
+                    record == NULL ? 0u : (unsigned) record->effects,
+                    (unsigned) journal.effects, rows[row].effects);
+        CHECK(record != NULL && record->effects == rows[row].effects
+              && consistent);
+    }
+    /* A canvas publication, which no DOM write makes. */
+    lxb_dom_node_t *canvas = find_element_id(
+        lxb_dom_interface_node(document.html), "c");
+    CHECK(canvas != NULL);
+    js_rt_bridge_note_canvas_mutation(&runtime->bridge, canvas, true);
+    bool consistent = true;
+    CHECK(script_runtime_consume_mutations(runtime, &journal));
+    const ScriptMutationRecord *record = mutation_facts_record(
+        &journal, SCRIPT_MUTATION_CANVAS, "paint",
+        SCRIPT_MUTATION_EFFECT_CANVAS, &consistent);
+    CHECK(record != NULL && record->effects == SCRIPT_MUTATION_EFFECT_CANVAS
+          && consistent && journal.effects == SCRIPT_MUTATION_EFFECT_CANVAS);
+    /* A change the bridge cannot classify, and a name it does not know. */
+    CHECK(script_mutation_effects(SCRIPT_MUTATION_UNKNOWN, NULL, 0)
+              == SCRIPT_MUTATION_EFFECT_UNCLASSIFIED
+          && script_mutation_effects(SCRIPT_MUTATION_ATTRIBUTE, NULL, 0)
+              == SCRIPT_MUTATION_EFFECT_ATTRIBUTE);
+    /* The name classes as the table reads them: letters without case,
+       whole names only, and nothing past the name's own length. */
+    static const struct {
+        const char *name;
+        unsigned effects;
+    } names[] = {
+        {"class", SCRIPT_MUTATION_EFFECT_CLASS},
+        {"ClAsS", SCRIPT_MUTATION_EFFECT_CLASS},
+        {"clasp", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"classes", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"clas", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"style", SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE},
+        {"STYLE", SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE},
+        {"styled", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"start", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data-", SCRIPT_MUTATION_EFFECT_AUTHOR_DATA},
+        {"DATA-Key", SCRIPT_MUTATION_EFFECT_AUTHOR_DATA},
+        {"dates", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data_x", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data-tilefinc", SCRIPT_MUTATION_EFFECT_AUTHOR_DATA},
+        {"data-tilefinch", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data-TileFinch-x", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data-tilefinch-focus", SCRIPT_MUTATION_EFFECT_FOCUS_MARKER},
+        {"Data-Tilefinch-Focus", SCRIPT_MUTATION_EFFECT_FOCUS_MARKER},
+        {"data-tilefinch-focuz", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"data-tilefinch-focus2", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"\303\247lass", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"@lass", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+        {"aria-label", SCRIPT_MUTATION_EFFECT_ATTRIBUTE},
+    };
+    for (size_t at = 0; at < sizeof(names) / sizeof(names[0]); at++) {
+        unsigned got = script_mutation_effects(
+            SCRIPT_MUTATION_ATTRIBUTE, names[at].name,
+            strlen(names[at].name));
+        if (got != names[at].effects)
+            fprintf(stderr, "mutation fact name \"%s\": 0x%x wanted 0x%x\n",
+                    names[at].name, got, names[at].effects);
+        CHECK(got == names[at].effects);
+    }
+    /* Only `length` bytes are the name. */
+    CHECK(script_mutation_effects(SCRIPT_MUTATION_ATTRIBUTE, "classes", 5)
+              == SCRIPT_MUTATION_EFFECT_CLASS
+          && script_mutation_effects(SCRIPT_MUTATION_ATTRIBUTE,
+                                     "data-tilefinch-focusable", 20)
+              == SCRIPT_MUTATION_EFFECT_FOCUS_MARKER);
+
+    /* Writes coalesced into one record keep its one fact; a second kind
+       on the same node is a second record with its own. */
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "var q=document.getElementById('q');q.className='x';q.className='y';"
+        "q.style.height='4px'", "<mutation-fact-coalesced>", &result));
+    CHECK(script_runtime_consume_mutations(runtime, &journal));
+    consistent = true;
+    record = mutation_facts_record(&journal, SCRIPT_MUTATION_ATTRIBUTE,
+                                   "class", 0, &consistent);
+    CHECK(record != NULL && consistent && journal.count == 2
+          && record->effects == SCRIPT_MUTATION_EFFECT_CLASS
+          && journal.effects == (SCRIPT_MUTATION_EFFECT_CLASS
+                                 | SCRIPT_MUTATION_EFFECT_INLINE_STYLE));
+    /* The two questions a reader asks of a whole journal. */
+    CHECK(script_mutations_any(&journal, SCRIPT_MUTATION_EFFECT_CLASS)
+          && !script_mutations_any(&journal, SCRIPT_MUTATION_EFFECT_INSERTED
+                                       | SCRIPT_MUTATION_EFFECT_TEXT)
+          && script_mutations_only(&journal, SCRIPT_MUTATION_EFFECT_CLASS
+                                       | SCRIPT_MUTATION_EFFECT_INLINE_STYLE)
+          && !script_mutations_only(&journal, SCRIPT_MUTATION_EFFECT_CLASS)
+          && !script_mutations_only(&journal,
+                                    SCRIPT_MUTATION_EFFECT_INLINE_STYLE));
+
+    /* Past the record limit a write leaves no record, and its fact is on
+       the journal all the same: a reader may skip by an absent bit there
+       too. */
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "var host=document.getElementById('d');"
+        "for(var i=0;i<700;i++)host.appendChild("
+        "document.createElement('i'));", "<mutation-fact-fill>", &result));
+    (void) script_runtime_consume_mutations(runtime, &journal);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "var all=host.children;"
+        "for(var i=0;i<700;i++)all[i].title='t'+i;"
+        "document.getElementById('q').firstChild.firstChild.data='late'",
+        "<mutation-fact-overflow>", &result));
+    CHECK(script_runtime_consume_mutations(runtime, &journal));
+    consistent = true;
+    record = mutation_facts_record(&journal, SCRIPT_MUTATION_TEXT, NULL,
+                                   SCRIPT_MUTATION_EFFECT_TEXT, &consistent);
+    CHECK(journal.overflowed && record == NULL && consistent
+          && journal.effects == (SCRIPT_MUTATION_EFFECT_ATTRIBUTE
+                                 | SCRIPT_MUTATION_EFFECT_TEXT));
+    /* Every record is a plain attribute write, yet the journal does not
+       say "only those": the text write counts, record or not. */
+    for (size_t i = 0; i < journal.count; i++)
+        CHECK(journal.records[i].effects == SCRIPT_MUTATION_EFFECT_ATTRIBUTE);
+    CHECK(journal.count == SCRIPT_MUTATION_JOURNAL_LIMIT
+          && !script_mutations_only(&journal, SCRIPT_MUTATION_EFFECT_ATTRIBUTE)
+          && script_mutations_any(&journal, SCRIPT_MUTATION_EFFECT_TEXT)
+          && !script_mutations_any(&journal, SCRIPT_MUTATION_EFFECT_INSERTED));
+
+    /* A journal the Budget refused recorded nothing: every fact is set. */
+    runtime->bridge.mutations_unrecorded = true;
+    CHECK(script_runtime_consume_mutations(runtime, &journal)
+          && journal.count == 0 && journal.overflowed
+          && journal.effects == SCRIPT_MUTATION_EFFECTS_ALL);
+    CHECK(script_mutations_any(&journal, SCRIPT_MUTATION_EFFECT_CANVAS)
+          && !script_mutations_only(&journal, SCRIPT_MUTATION_EFFECTS_ATTRIBUTES));
+    runtime->bridge.mutations_unrecorded = false;
+    /* And a turn that wrote nothing has nothing to skip to. */
+    CHECK(!script_runtime_consume_mutations(runtime, &journal)
+          && !script_mutations_any(&journal, SCRIPT_MUTATION_EFFECTS_ALL)
+          && script_mutations_only(&journal, 0));
+    script_runtime_destroy(runtime);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* The one trust question and the owed-work question, flag by flag: what
+   each level means, which flag each owed work is, and what a realm without
+   a journal answers. */
+static int test_mutation_trust_levels(void)
+{
+    static ScriptMutationJournal journal;
+    memset(&journal, 0, sizeof(journal));
+    const unsigned every = SCRIPT_MUTATIONS_OWE_SOURCES
+        | SCRIPT_MUTATIONS_OWE_SHEET | SCRIPT_MUTATIONS_OWE_IMAGE_TABLE
+        | SCRIPT_MUTATIONS_OWE_IMAGE_SCAN | SCRIPT_MUTATIONS_OWE_IMAGE_REFRESH
+        | SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT;
+    CHECK(script_mutations_trust(NULL) == SCRIPT_MUTATIONS_UNKNOWN
+          && !script_mutations_exact(NULL, 0));
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_COMPLETE
+          && !script_mutations_owe(&journal, every)
+          && script_mutations_exact(&journal, every));
+
+    /* An overflow is as good as its roots. */
+    journal.overflowed = true;
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_UNKNOWN);
+    journal.overflow_root_count = 1;
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_ROOTS
+          && !script_mutations_exact(&journal, 0));
+    journal.overflow_roots_lost = true;
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_UNKNOWN);
+    journal.overflow_roots_lost = false;
+    /* A freed node nobody reported leaves nothing to trust, roots or not. */
+    journal.retirement_unobserved = true;
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_UNKNOWN);
+    journal.overflowed = false;
+    journal.overflow_root_count = 0;
+    CHECK(script_mutations_trust(&journal) == SCRIPT_MUTATIONS_UNKNOWN
+          && !script_mutations_exact(&journal, 0));
+    journal.retirement_unobserved = false;
+
+    /* Each owed work is one flag, and only that flag. */
+    bool *const flags[] = {
+        &journal.resource_rebuild_required,
+        &journal.stylesheet_rebuild_required,
+        &journal.image_rebuild_required,
+        &journal.image_resource_scan_required,
+        &journal.image_resource_refresh_required,
+        &journal.conservative_resource_scan,
+    };
+    static const unsigned work[] = {
+        SCRIPT_MUTATIONS_OWE_SOURCES, SCRIPT_MUTATIONS_OWE_SHEET,
+        SCRIPT_MUTATIONS_OWE_IMAGE_TABLE, SCRIPT_MUTATIONS_OWE_IMAGE_SCAN,
+        SCRIPT_MUTATIONS_OWE_IMAGE_REFRESH,
+        SCRIPT_MUTATIONS_OWE_RESOURCE_AUDIT,
+    };
+    for (size_t i = 0; i < sizeof(work) / sizeof(work[0]); i++) {
+        *flags[i] = true;
+        for (size_t j = 0; j < sizeof(work) / sizeof(work[0]); j++)
+            CHECK(script_mutations_owe(&journal, work[j]) == (i == j)
+                  && script_mutations_exact(&journal, work[j]) == (i != j));
+        CHECK(script_mutations_owe(&journal, every)
+              && !script_mutations_owe(&journal, every & ~work[i])
+              && !script_mutations_owe(&journal, 0));
+        *flags[i] = false;
+    }
+    /* The named needs: a style read stands image work, a kept layout does
+       not; discovery is not a refresh of a known image. */
+    journal.image_resource_refresh_required = true;
+    CHECK(script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_FOR_STYLE)
+          && script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_DISCOVERY)
+          && !script_mutations_exact(&journal,
+                                     SCRIPT_MUTATIONS_OWE_FOR_LAYOUT));
+    journal.image_resource_refresh_required = false;
+    journal.image_resource_scan_required = true;
+    CHECK(script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_FOR_STYLE)
+          && !script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_DISCOVERY)
+          && !script_mutations_exact(&journal,
+                                     SCRIPT_MUTATIONS_OWE_FOR_LAYOUT));
+    journal.image_resource_scan_required = false;
+    journal.stylesheet_rebuild_required = true;
+    CHECK(!script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_FOR_STYLE)
+          && script_mutations_exact(&journal, SCRIPT_MUTATIONS_OWE_FOR_LAYOUT));
+    journal.stylesheet_rebuild_required = false;
+
+    /* The live journal of a realm: none yet is exact (nothing was
+       written), one the Budget refused is not, whatever it holds. */
+    static DomBridge bridge;
+    memset(&bridge, 0, sizeof(bridge));
+    CHECK(js_rt_bridge_mutations_exact(&bridge,
+                                       SCRIPT_MUTATIONS_OWE_FOR_STYLE));
+    bridge.mutations = &journal;
+    CHECK(js_rt_bridge_mutations_exact(&bridge,
+                                       SCRIPT_MUTATIONS_OWE_FOR_STYLE));
+    journal.conservative_resource_scan = true;
+    CHECK(!js_rt_bridge_mutations_exact(&bridge,
+                                        SCRIPT_MUTATIONS_OWE_FOR_STYLE)
+          && js_rt_bridge_mutations_exact(&bridge,
+                                          SCRIPT_MUTATIONS_OWE_SOURCES));
+    journal.conservative_resource_scan = false;
+    bridge.mutations = NULL;
+    bridge.mutations_unrecorded = true;
+    CHECK(!js_rt_bridge_mutations_exact(&bridge, 0));
+    return 0;
+}
+
 static int test_identical_cssom_write_is_not_a_mutation(void)
 {
     Budget budget;
@@ -6837,7 +7183,7 @@ static int test_insertion_joins_held_tree(void)
    rooted again), or once C's wrapper goes the holder (C's listener with
    it) is collected while C stays reachable through M. The insertion names
    P by handle, so after() wraps it first, and that new wrapper marks P as
-   in a held tree (bridge_wrapper_event_holder): review 1026 J5 asked
+   in a held tree (js_dom_bridge_wrapper_event_holder): review 1026 J5 asked
    whether a parent without a handle slips past the join; this pins that
    it cannot through after(). */
 static int test_insertion_under_unwrapped_parent_joins_held_tree(void)
@@ -11235,6 +11581,12 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--detached-move-only") == 0)
         return test_detached_move_is_a_removal();
     CHECK(test_detached_move_is_a_removal() == 0);
+    if (argc == 2 && strcmp(argv[1], "--mutation-facts-only") == 0)
+        return test_mutation_record_facts();
+    if (argc == 2 && strcmp(argv[1], "--mutation-trust-only") == 0)
+        return test_mutation_trust_levels();
+    CHECK(test_mutation_record_facts() == 0);
+    CHECK(test_mutation_trust_levels() == 0);
     if (argc == 2 && strcmp(argv[1], "--external-compile-pressure-only") == 0)
         return test_external_compile_reclaims_cycles()
             || test_gc_pacing_requires_heap_growth()

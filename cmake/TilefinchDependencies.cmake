@@ -270,9 +270,17 @@ tilefinch_configure_psp_voice()
 
 option(TILEFINCH_LIBRARY_CURL "Include the built-in curl network backend in libtilefinch" ON)
 set(PSP_BROWSER_LIBCURL_TRANSPORT OFF)
+set(PSP_BROWSER_TRANSPORT_UNIT_SOURCES)
 if(PSP_BROWSER_TRANSPORT_SOURCE STREQUAL
    "${CMAKE_CURRENT_SOURCE_DIR}/src/fetch.c")
     set(PSP_BROWSER_LIBCURL_TRANSPORT ON)
+    # The libcurl transport's other translation units, beside src/fetch.c.
+    set(PSP_BROWSER_TRANSPORT_UNIT_SOURCES
+        src/fetch/fetch_policy.c
+        src/fetch/fetch_response_stream.c
+        src/fetch/fetch_trace_capture.c
+        src/fetch/fetch_trace_replay.c
+        src/fetch/fetch_transfer.c)
     if(TILEFINCH_LIBRARY_ONLY AND NOT TILEFINCH_LIBRARY_CURL)
         find_path(TILEFINCH_CURL_HEADERS curl/curl.h REQUIRED)
     elseif(NOT PSP)
@@ -411,7 +419,7 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "a7f480087d8d1a2cb95caf9594b9ccbf5022627c036e3f269abc8392090fed1f")
+        "738a9e78e25c281a003a783aed2a0f5a0859f7ead258f434329437dbba297c1a")
 set(tilefinch_quickjs_vendor_h_sha256
         "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)

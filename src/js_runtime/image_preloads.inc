@@ -88,7 +88,7 @@ static bool image_preload_active(const ScriptImagePreloads *loads, size_t at)
     return at == loads->active;
 }
 
-static void image_preload_cancel_job(ScriptRuntime *runtime)
+void js_rt_image_preload_cancel_job(ScriptRuntime *runtime)
 {
     ScriptImagePreloads *loads = runtime->image_preloads;
     if (loads == NULL || loads->job == NULL) return;
@@ -104,7 +104,7 @@ static void image_preload_cancel_job(ScriptRuntime *runtime)
 
 void script_runtime_pause_image_preloads(ScriptRuntime *runtime)
 {
-    if (runtime != NULL) image_preload_cancel_job(runtime);
+    if (runtime != NULL) js_rt_image_preload_cancel_job(runtime);
 }
 
 /* Compacts the entries of slots cleared while a job was open. */
@@ -140,7 +140,7 @@ static void image_preload_clear(ScriptRuntime *runtime, size_t at)
        open this slot's older entries are only detached from their node (no
        lookup finds them) and compacted after that job ends. */
     if (image_preload_active(loads, at))
-        image_preload_cancel_job(runtime);
+        js_rt_image_preload_cancel_job(runtime);
     lxb_dom_node_t *node = slot->node;
     if (node != NULL && loads->job == NULL) {
         images_discard_nodes(&loads->images, &node, 1u,
@@ -153,13 +153,13 @@ static void image_preload_clear(ScriptRuntime *runtime, size_t at)
     JS_FreeValue(runtime->context, owner);
 }
 
-static void image_preloads_destroy(ScriptRuntime *runtime)
+void js_rt_image_preloads_destroy(ScriptRuntime *runtime)
 {
     budget_free(runtime->budget, runtime->image_decode_tickets);
     runtime->image_decode_tickets = NULL;
     ScriptImagePreloads *loads = runtime->image_preloads;
     if (loads == NULL) return;
-    image_preload_cancel_job(runtime);
+    js_rt_image_preload_cancel_job(runtime);
     for (size_t i = 0; i < loads->slot_capacity; i++)
         image_preload_clear(runtime, i);
     for (size_t i = 0; i < loads->error_count; i++)
@@ -206,14 +206,14 @@ bool js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index, size_t ful
 #ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
         if (used - old > limit - full_bytes && loads->images.preload_limit) {
             /* Finish rollback before changing stats covered by its snapshot. */
-            image_preload_cancel_job(bridge->host);
+            js_rt_image_preload_cancel_job(bridge->host);
             images_preload_trim(&loads->images, limit - full_bytes + old,
                                 index, bridge->session);
             used = loads->images.stats.decoded_bytes;
         }
 #endif
         if (used - old > limit - full_bytes) return false;
-        if (loads->job != NULL) image_preload_cancel_job(bridge->host);
+        if (loads->job != NULL) js_rt_image_preload_cancel_job(bridge->host);
     }
     return true;
 }
@@ -422,7 +422,7 @@ static bool image_preload_empty_source_errs(lxb_dom_node_t *node)
 /* Queues the error events of the page image table's failed <img>
    elements whose source is still the one that failed, once per request:
    an image already broken or queued for it is not queued again. */
-static void image_queue_page_failures(ScriptRuntime *runtime,
+void js_rt_image_queue_page_failures(ScriptRuntime *runtime,
                                       const ImageResources *images)
 {
     DomBridge *bridge = &runtime->bridge;
@@ -485,8 +485,6 @@ static size_t image_preload_slot_take(ScriptRuntime *runtime)
     return at;
 }
 
-static size_t runtime_image_load_find(const ScriptRuntime *, long, size_t *);
-
 bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
 {
     if (bridge == NULL || bridge->host == NULL || node == NULL
@@ -505,7 +503,7 @@ bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
     if (old && old->source_hash)
         bridge->images->items[old - bridge->images->items].request_replaced = true;
     if (h > 0 && runtime->image_load_state_count) {
-        size_t hint = 0, i = runtime_image_load_find(runtime, h, &hint);
+        size_t hint = 0, i = js_runtime_image_load_find(runtime, h, &hint);
         if (i < runtime->image_load_state_count) {
             ScriptImageLoadState *s = &runtime->image_load_states[i];
             if (s->pending) runtime->image_load_pending--;
@@ -595,13 +593,13 @@ void js_rt_image_preload_forget_released(DomBridge *bridge)
             || js_rt_bridge_node_slot_for_handle(bridge, slot->handle, NULL))
             continue;
         if (image_preload_active(loads, i))
-            image_preload_cancel_job(runtime);
+            js_rt_image_preload_cancel_job(runtime);
         image_preload_detach_entries(loads, slot->node);
         slot->node = NULL;
     }
 }
 
-static size_t image_preloads_pending(const ScriptRuntime *runtime)
+size_t js_rt_image_preloads_pending(const ScriptRuntime *runtime)
 {
     const ScriptImagePreloads *loads = runtime->image_preloads;
     size_t pending = loads != NULL && loads->job != NULL;
@@ -787,7 +785,7 @@ static void image_preloads_pump(ScriptRuntime *runtime)
 #ifdef TILEFINCH_LARGE_IMAGE_PRELOADS
     if (images_priority_load_target_count(loads->job) < 2) loads->companion = 0;
     if (status == IMAGE_PRIORITY_LOAD_FAILED && loads->companion) {
-        image_preload_cancel_job(runtime);
+        js_rt_image_preload_cancel_job(runtime);
         return;
     }
 #endif
@@ -814,7 +812,7 @@ static bool image_preload_fire(ScriptRuntime *runtime, long handle,
     JSValue args[2] = {JS_NewInt64(runtime->context, handle),
         JS_NewString(runtime->context, failed ? "error" : "load")};
     bool ok = !JS_IsException(args[1]);
-    if (ok) ok = runtime_call_captured(
+    if (ok) ok = js_runtime_call_captured(
         runtime, runtime->host_callbacks[SCRIPT_HOST_DISPATCH_HANDLE],
         "image preload", 2, args, NULL);
     else js_rt_record_exception(runtime->context, &runtime->result);

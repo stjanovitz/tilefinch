@@ -55,7 +55,11 @@ DANGER_SOURCE = re.compile(
 
 LITERAL_COLOR = re.compile(r"\brgb565\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
 
-# Literal colors src/psp_ui.c keeps on purpose, with the reason.
+# The painter: the src/psp_ui*.c units that draw the chrome.
+PAINTER_SOURCES = ("src/psp_ui.c", "src/psp_ui_draw.c", "src/psp_ui_media.c",
+                   "src/psp_ui_surfaces.c", "src/psp_ui_panels.c")
+
+# Literal colors the painter keeps on purpose, with the reason.
 PAINTER_FIXED_COLORS = {
     # Drop shadows under panels and toasts, and the caption shadow and the
     # video badge's outer fringe: darkening, not a hue.
@@ -104,7 +108,8 @@ class ThemeColorTests(unittest.TestCase):
                 continue
             text = without_comments(path.read_text(errors="replace"))
             for number, line in enumerate(text.splitlines(), 1):
-                # src/psp_ui.c undefines them so any use fails to compile.
+                # src/psp_ui_internal.h undefines them so any use fails to
+                # compile.
                 if line.lstrip().startswith("#undef"):
                     continue
                 if BUILTIN_ACCENT.search(line):
@@ -135,22 +140,23 @@ class ThemeColorTests(unittest.TestCase):
                 if DANGER_SOURCE.search(line):
                     misses.append(f"{relative}:{number}: {line.strip()}")
         self.assertEqual(misses, [], "destructive rows use the palette's "
-                         "danger color (PSP_THEME_DANGER in src/psp_ui.c)")
+                         "danger color (PSP_THEME_DANGER in src/psp_ui_internal.h)")
 
     def test_painter_literal_colors_are_the_listed_ones(self):
-        path = ROOT / "src" / "psp_ui.c"
-        text = without_comments(path.read_text())
         misses = []
-        for number, line in enumerate(text.splitlines(), 1):
-            for match in LITERAL_COLOR.finditer(line):
-                color = tuple(int(part) for part in match.groups())
-                if color not in PAINTER_FIXED_COLORS:
-                    misses.append(f"src/psp_ui.c:{number}: rgb565{color}")
+        for relative in PAINTER_SOURCES:
+            text = without_comments((ROOT / relative).read_text())
+            for number, line in enumerate(text.splitlines(), 1):
+                for match in LITERAL_COLOR.finditer(line):
+                    color = tuple(int(part) for part in match.groups())
+                    if color not in PAINTER_FIXED_COLORS:
+                        misses.append(f"{relative}:{number}: rgb565{color}")
         self.assertEqual(misses, [], "route the color through the theme "
                          "palette, or list it here with its reason")
 
     def test_the_allow_list_has_no_stale_entries(self):
-        text = without_comments((ROOT / "src" / "psp_ui.c").read_text())
+        text = "\n".join(without_comments((ROOT / relative).read_text())
+                         for relative in PAINTER_SOURCES)
         used = {tuple(int(part) for part in match.groups())
                 for match in LITERAL_COLOR.finditer(text)}
         self.assertEqual(sorted(set(PAINTER_FIXED_COLORS) - used), [])

@@ -638,9 +638,7 @@ static void webgl_ge_geometry_release_slot(DomBridge *bridge, size_t slot,
         *direct_slots &= ~(UINT32_C(1) << slot);
         bridge->webgl_geometry_retired[
             bridge->webgl_geometry_retired_count++] = block;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        webgl_direct_retired++;
-#endif
+        TF_PROBE_ADD(webgl_direct_retired, 1);
         return;
     }
     budget_free(bridge->budget, block);
@@ -1126,9 +1124,7 @@ static bool webgl_ge_material_lit(
                 *direct_slots |= bit;
                 (*direct_draws)++;
             }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            webgl_direct_draws++;
-#endif
+            TF_PROBE_ADD(webgl_direct_draws, 1);
         } else {
             if (predicted > capacity) return false;
             memcpy(storage, retained, predicted);
@@ -1145,9 +1141,7 @@ static bool webgl_ge_material_lit(
             .vertex_count = vertex_count, .index_count = index_count,
             .bytes = predicted, .drawable = true
         };
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-        webgl_native_metrics.geometry_cache_hit_vertices += (size_t) count;
-#endif
+        TF_PROBE_ADD(webgl_native_metrics.geometry_cache_hit_vertices, (size_t) count);
     } else {
         if (cacheable) {
             bool reuse_equal_block = !hit && retained != NULL
@@ -1349,9 +1343,7 @@ static bool webgl_render_ge(DomBridge *bridge,
     }
     if (cache_owner_reset) {
         memset(&webgl_ge_texture_cache, 0, sizeof(webgl_ge_texture_cache));
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-        webgl_native_metrics.texture_cache_owner_resets++;
-#endif
+        TF_PROBE_ADD(webgl_native_metrics.texture_cache_owner_resets, 1);
     }
     void *texture_addresses[WEBGL_TEXTURE_LIMIT] = {0};
     unsigned texture_strides[WEBGL_TEXTURE_LIMIT] = {0};
@@ -1422,9 +1414,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                        (size_t) stride * 4u);
             }
             sceKernelDcacheWritebackRange(destination, bytes);
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            webgl_native_metrics.texture_upload_bytes += bytes;
-#endif
+            TF_PROBE_ADD(webgl_native_metrics.texture_upload_bytes, bytes);
         }
         texture_addresses[i] = destination;
         texture_strides[i] = stride;
@@ -1657,9 +1647,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                     draw_vertices = bridge->webgl_geometry_vertices[cache_slot];
                     direct_slots |= UINT32_C(1) << cache_slot;
                     direct_draws++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                    webgl_direct_draws++;
-#endif
+                    TF_PROBE_ADD(webgl_direct_draws, 1);
                 } else {
                     memcpy(draw_vertices,
                            bridge->webgl_geometry_vertices[cache_slot],
@@ -1775,25 +1763,17 @@ static bool webgl_render_ge(DomBridge *bridge,
             memcpy(loaded_projection, projection_source,
                    sizeof(loaded_projection));
             projection_valid = true;
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_matrix_loads++;
-#endif
+            TF_PROBE_ADD(frame_matrix_loads, 1);
         } else {
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_matrix_loads_avoided++;
-#endif
+            TF_PROBE_ADD(frame_matrix_loads_avoided, 1);
         }
         if (!view_identity_loaded) {
             sceGumMatrixMode(GU_VIEW);
             sceGumLoadMatrix(&webgl_ge_identity);
             view_identity_loaded = true;
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_matrix_loads++;
-#endif
+            TF_PROBE_ADD(frame_matrix_loads, 1);
         } else {
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_matrix_loads_avoided++;
-#endif
+            TF_PROBE_ADD(frame_matrix_loads_avoided, 1);
         }
         if (!viewport_valid
             || loaded_viewport_x != (int) viewport_center_x
@@ -1807,13 +1787,9 @@ static bool webgl_render_ge(DomBridge *bridge,
             loaded_viewport_width = draw.viewport_width;
             loaded_viewport_height = draw.viewport_height;
             viewport_valid = true;
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_state_changes++;
-#endif
+            TF_PROBE_ADD(frame_state_changes, 1);
         } else {
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_state_changes_avoided++;
-#endif
+            TF_PROBE_ADD(frame_state_changes_avoided, 1);
         }
         if (texture_index >= 0) {
             const WebglTexture *texture = &textures[texture_index];
@@ -1948,9 +1924,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                 return false;
             }
             vertex_cursor += used;
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_draw_calls++;
-#endif
+            TF_PROBE_ADD(frame_draw_calls, 1);
             continue;
         }
 #if defined(TILEFINCH_PSP_VALIDATION_LOG)
@@ -2037,10 +2011,8 @@ static bool webgl_render_ge(DomBridge *bridge,
                 webgl_ge_tint_colors(slice_vertices, ge_count, tint);
             }
             colored_slices = distinct;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            webgl_tint_instances += draw.instance_count;
-            webgl_tint_slices += distinct;
-#endif
+            TF_PROBE_ADD(webgl_tint_instances, draw.instance_count);
+            TF_PROBE_ADD(webgl_tint_slices, distinct);
         }
 #if defined(TILEFINCH_PSP_VALIDATION_LOG)
         frame_instance_color_us +=
@@ -2094,10 +2066,8 @@ static bool webgl_render_ge(DomBridge *bridge,
                 GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF
                     | GU_TRANSFORM_3D,
                 (int) ge_count, NULL, instance_vertices);
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-            frame_matrix_loads++;
-            frame_draw_calls++;
-#endif
+            TF_PROBE_ADD(frame_matrix_loads, 1);
+            TF_PROBE_ADD(frame_draw_calls, 1);
         }
 #if defined(TILEFINCH_PSP_VALIDATION_LOG)
         frame_emit_us += (uint64_t) sceKernelGetSystemTimeWide()

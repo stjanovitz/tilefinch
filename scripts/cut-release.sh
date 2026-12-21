@@ -429,5 +429,10 @@ cat <<EOF
 4. After publishing, confirm the stable latest-release metadata URL serves
    the new envelope before announcing.
 
+5. Review local storage: python3 scripts/storage.py report
+   Keep the latest three distributions, compatibility fixtures, unique
+   evidence and active builds. Verify published copies before retiring
+   older packages (docs/RELEASE_PROCESS.md).
+
 Nothing has been signed, tagged, or published by this script.
 EOF

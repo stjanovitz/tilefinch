@@ -8,6 +8,12 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.67 — 2026-12-21
+
+- Faster page loading and improved responsiveness.
+- Improved website compatibility, layout accuracy, and reliability.
+- Added optional support for custom root certificates.
+
 ## 0.1.66 — 2026-12-18
 
 - Reduced the browser’s memory footprint.

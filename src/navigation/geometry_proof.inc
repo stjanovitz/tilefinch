@@ -54,6 +54,7 @@ static bool navigation_geometry_proof_disabled(void)
 
 typedef struct {
     bool open;
+    bool has_containers;
     LayoutReuseStats before;
     /* Records the reading layout has not seen (reuse_applied clear when
        the read began). */
@@ -107,19 +108,25 @@ static void navigation_geometry_proof_begin(
        need (an image refresh or scan, the conservative scan after
        innerHTML) is the next relayout's: a build now would read the same
        sheet and image table. */
-    proof->refusal = mutations->overflowed
+    /* The flags below only name the reason. */
+    proof->refusal =
+        script_mutations_exact(mutations, SCRIPT_MUTATIONS_OWE_SOURCES) ? 0
+        : mutations->overflowed
         ? NAVIGATION_HIDDEN_REFUSED("overflowed")
         : mutations->retirement_unobserved
         ? NAVIGATION_HIDDEN_REFUSED("retirement-unobserved")
-        : mutations->resource_rebuild_required
-        ? NAVIGATION_HIDDEN_REFUSED("resource-rebuild") : 0;
+        : NAVIGATION_HIDDEN_REFUSED("resource-rebuild");
     if (proof->refusal) return;
-    if (script_runtime_has_shadow_roots(session->page.runtime)
-        || stylesheet_has_container_queries(sheet)
-        || style_container_layout_state_present(sheet)) {
+    if (script_runtime_has_shadow_roots(session->page.runtime)) {
         proof->refusal = NAVIGATION_HIDDEN_REFUSED("page-features");
         return;
     }
+    /* When @container rules or container states are present, visible
+       attribute/style mutations could alter container-type/container-name
+       outside ComputedStyle; still allow the proof when every unapplied
+       record is transient, hidden, or an unobserved data-* write. */
+    proof->has_containers = stylesheet_has_container_queries(sheet)
+        || style_container_layout_state_present(sheet);
     size_t unapplied = 0;
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
@@ -181,6 +188,10 @@ static bool navigation_geometry_proof_finish(
         NavigationHiddenRefusal hidden = navigation_hidden_record_refusal(
             session, mutations, record, &head_checked);
         if (!hidden) continue;
+        if (proof->has_containers) {
+            proof->refusal = NAVIGATION_HIDDEN_REFUSED("page-features");
+            continue;
+        }
         if (record->kind != SCRIPT_MUTATION_ATTRIBUTE
             && record->kind != SCRIPT_MUTATION_INLINE_STYLE) {
             proof->refusal = hidden;
@@ -234,7 +245,7 @@ static bool navigation_geometry_proof_finish(
 
 /* The geometry read's journal application (navigation_prepare_geometry_
    reuse), with a proof around it when the caller can use one. */
-static void navigation_prepare_geometry_proof(
+void navigation_prepare_geometry_proof(
     NavigationSession *session, ScriptMutationJournal *mutations,
     bool *geometry_unchanged)
 {

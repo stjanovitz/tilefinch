@@ -17,16 +17,23 @@ void style_trim(const char **text, size_t *length)
     }
 }
 
+static inline unsigned char style_ascii_lower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (unsigned char) (c | 0x20u) : c;
+}
+
 bool style_span_case_equal(const char *text, size_t length,
                            const char *wanted)
 {
-    size_t wanted_length = strlen(wanted);
-    if (wanted_length != length) return false;
-    for (size_t i = 0; i < length; i++) {
-        if (tolower((unsigned char) text[i])
-            != tolower((unsigned char) wanted[i])) return false;
+    size_t i = 0;
+    for (; i < length; i++) {
+        unsigned char w = (unsigned char) wanted[i];
+        if (w == '\0') return false;
+        unsigned char t = (unsigned char) text[i];
+        if (t != w && style_ascii_lower(t) != style_ascii_lower(w))
+            return false;
     }
-    return true;
+    return wanted[i] == '\0';
 }
 
 bool style_span_contains_text(const char *text, size_t length,

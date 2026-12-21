@@ -17,6 +17,55 @@ and their cost). When it fills, the engine keeps up to 16 subtree roots
 (`SCRIPT_MUTATION_OVERFLOW_ROOT_LIMIT`) that hold the unrecorded changes and
 restyles those, falling back to a full reset only when a root cannot be named.
 
+Each record carries its facts (`ScriptMutationRecord.effects`): one bit for
+its kind, for an attribute write the class of its name (`class`, `style`, the
+focus marker, author `data-*`, anything else), and one for a record whose
+first write inserted content from a detached tree. The bridge sets them where
+it records the write, from the kind and name it already holds
+(`script_mutation_effects` is the table), and ORs them into the journal's
+`effects`, which also counts a write an overflow left without a record. A
+fact describes the change. It is not a reader's decision, and it says nothing
+about the stylesheet, which can change between the write and the read: what a
+selector names is asked of the sheet the reader holds.
+Readers decide by the facts. A reader that looks for one kind of record
+skips a journal without that bit (`script_mutations_any`): canvas records,
+text records, the child-list and markup records that can bring new style
+tokens or drop what the reuse cache holds, and inserted content, without which
+no record is transient (`navigation_mutation_is_transient`) and no write is
+inside an insertion (the bridge asks that for every new record). A reader that
+asks whether a whole journal is one sort of write tests the journal's bits
+(`script_mutations_only`) where it used to walk the records comparing kinds
+and names: only focus markers, only attribute and inline style writes, only
+writes that keep the committed layout servable, only the tree and style
+writes the hidden-content and unchanged-tree proofs handle. Those callers hold
+a complete journal, for which the bits are exactly the records'; past an
+overflow the bits also count the writes without a record. A reader acting on
+one record tests the record's bit instead of its name.
+`TILEFINCH_TRACE_MUTATION_FACTS` holds the facts against the table in host
+builds, at every consume, wherever a reader walks a journal, and wherever one
+skips it. `tilefinch-mutation-facts-tests` runs the web runtime tests under
+it, so a reader or writer that breaks a fact fails the suite.
+
+A reader that depends on the records being everything that changed asks one
+question, `script_mutations_trust`, instead of choosing among the journal's
+doubt flags itself. `SCRIPT_MUTATIONS_COMPLETE`: every change has a record
+and every node the turn freed was reported. `SCRIPT_MUTATIONS_ROOTS`: the
+journal overflowed, and the changes without a record are inside the subtrees
+of `overflow_roots`. `SCRIPT_MUTATIONS_UNKNOWN`: anything may have changed (no
+journal, an overflow whose roots could not all be kept, or a freed node nobody
+reported). Work the journal says the turn still owes is the second question,
+`script_mutations_owe`, with one bit per kind of work (`SCRIPT_MUTATIONS_OWE_*`)
+and three named needs: `..._FOR_STYLE` (the installed sheet is the one the
+DOM's style sources give), `..._DISCOVERY` (no resource the page does not know
+yet) and `..._FOR_LAYOUT` (discovery, and no known image about to change its
+box). `script_mutations_exact(journal, work)` is both at once: complete, and
+none of that work owed. The bridge's own readers ask it of the live journal
+through `js_rt_bridge_mutations_exact`, where a journal no write has allocated
+yet is exact and one the Budget refused is not. The relayout plan and the code
+that performs owed work read the single flags, since they schedule each piece;
+so do the few readers whose need is one flag (a retirement nobody observed
+means a freed node may still be named).
+
 The relayout plan decides whether the current geometry can stand **before**
 resource work changes any flags. Pending style or image work, incomplete
 journals and unobserved retirements rule out a paint-only shortcut and a
@@ -197,12 +246,24 @@ size. It grows as far as the budget allows while keeping 2 MiB to spare
 a document-order walk through a smaller LRU table evicts each entry before the
 next build reaches it (`layout_reuse_fit_styles` in `src/layout_reuse.c`).
 
+Each entry also remembers which of its element's `::before` and `::after`
+generate nothing (`pseudo_absent`), and layout does not resolve those again.
+Whether one generates depends on the rules that match the element and their
+`content` values, not on the style it inherits, so the answer holds for any
+copy of the element's style that layout resolves it from, such as a stretched
+flex or grid item's with its assigned height or one with its percentage
+margins resolved (`layout_reuse_pseudo_absent`). A pseudo-element whose
+resolution reads a custom property is resolved every time, and the bits go
+with their entry, so any change that could restyle the element resolves its
+pseudo-elements again. `TILEFINCH_TRACE_INVALIDATION_VERIFY` resolves every
+remembered answer again and counts it as `pseudo=`.
+
 ## Hidden-only changes
 
 A journal whose every change stays inside content that renders nothing (a
 consent stub's `display:none` locator `<iframe>`, a script appended to
 `<body>`, writes inside a closed menu) skips the relayout altogether
-(`navigation_mutations_are_hidden_only` in `src/navigation/relayout.inc`).
+(`navigation_mutations_are_hidden_only` in `src/navigation/navigation_relayout.c`).
 Each record must lie inside an element that computes `display:none` at that
 point and rendered nothing before, and must not be able to restyle anything
 outside it through `:empty`, sibling position, or `:has()`. Paths through
@@ -305,3 +366,18 @@ buffered bytes are cut back to the last complete top-level rule
 allocation-free scan that skips strings, comments, escapes, and `url()`
 bodies), so no half rule is applied, and the truncation stays visible in the
 resource counters.
+
+A script turn that inserts `<style>` or stylesheet `<link>` elements, or
+changes which constructed sheets are adopted, changes the built sheet in
+place (`navigation_try_append_style_sources`): adopted sources the turn
+dropped or reordered leave the sheet, and each new source's rules go in at
+its document position. A change it cannot apply exactly (a source the sheet
+already parsed changed or left, a `<base>`, sources out of order) rebuilds
+the whole sheet. A turn whose journal cannot say which image elements left
+(an `innerHTML` replacement, a removal or move it records only as such) and
+whose image elements changed is still appended in place; the relayout then
+re-derives the image table alone, as the rebuild's image pass would. That is
+decided before the sheet changes. A script read in the turn installs the
+change the same way (`navigation_settle_read_sheets`) but cannot rebuild the
+image table, so it leaves such a turn to the relayout, and an append that
+fails after it has already changed the sheet leaves it to a rebuild.

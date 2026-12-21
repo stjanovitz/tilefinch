@@ -6,6 +6,9 @@
    through a rule rebuilds that rule's text and its ancestors' and replaces
    the top-level rule in the sheet, keeping every rule object; a refused
    write leaves every rule object as it was. */
+(() => {
+const nativeCssRuleOpen = globalThis.__tilefinchCssRuleOpen;
+delete globalThis.__tilefinchCssRuleOpen;
 globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     "__tilefinchCreateRuleModel", {
   __proto__: null,
@@ -92,7 +95,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           value: types[at + 1],
         });
     class CSSStyleRule extends CSSRule {
-      get selectorText() { return this.__selector; }
+      get selectorText() { return this.__prelude; }
       set selectorText(value) {
         value = String(value).trim();
         try {
@@ -100,13 +103,13 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         } catch (_) {
           return;
         }
-        const old = this.__selector;
-        this.__selector = value;
-        this.__changed(() => { this.__selector = old; });
+        const old = this.__prelude;
+        this.__prelude = value;
+        this.__changed(() => { this.__prelude = old; });
       }
       get style() { return this.__declaration(); }
       __serialize() {
-        return this.__selector + " {" + this.__blockText() + "}";
+        return this.__prelude + " {" + this.__blockText() + "}";
       }
     }
     class CSSGroupingRule extends CSSRule {
@@ -183,6 +186,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       CSSKeyframeRule,
     };
     const findRuleBlockOpen = (source) => {
+      if (typeof nativeCssRuleOpen === "function")
+        return nativeCssRuleOpen(source);
       let quote = "", bracket = 0, paren = 0;
       for (let i = 0; i < source.length; i++) {
         const ch = source[i];
@@ -233,11 +238,11 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       rule.__sheet = sheet;
       rule.__parent = parent || null;
       rule.__type = type;
-      rule.__name = name;
+      if (at) rule.__name = name;
       rule.__prelude = head;
       rule.__block = block;
-      if (type === 1 || type === 8)
-        rule.__selector = keyframe ? head.toLowerCase() : head;
+      if (type === 8)
+        rule.__selector = head.toLowerCase();
       else if (type === 4 || type === 7 || type === 12 ||
                Rule === model.CSSGroupingRule)
         rule.__rules = ruleList(splitRules(block,
@@ -248,3 +253,4 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     return { model, parseRule };
   },
 });
+})();

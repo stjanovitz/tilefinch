@@ -4,8 +4,9 @@ void js_rt_bridge_settle_pending_sheets(DomBridge *bridge)
         || bridge->mutations_unrecorded || bridge->mutations == NULL)
         return;
     ScriptMutationJournal *journal = bridge->mutations;
-    if (!journal->stylesheet_rebuild_required || journal->overflowed
-        || journal->retirement_unobserved) return;
+    if (!script_mutations_owe(journal, SCRIPT_MUTATIONS_OWE_SHEET)
+        || script_mutations_trust(journal) != SCRIPT_MUTATIONS_COMPLETE)
+        return;
     /* A refused change is not retried read by read: the walk that refused
        it would only refuse again until the DOM changes. */
     if (bridge->sheet_settle_refused
@@ -56,8 +57,7 @@ bool js_rt_bridge_ensure_stylesheet(DomBridge *bridge)
     bridge->sheet_settle_refused_version = bridge->dom_version;
     if (!settled || bridge->stylesheet == NULL) return false;
     ScriptMutationJournal *journal = bridge->mutations;
-    if (journal != NULL && !journal->overflowed
-        && !journal->retirement_unobserved) {
+    if (script_mutations_trust(journal) == SCRIPT_MUTATIONS_COMPLETE) {
         journal->stylesheet_rebuild_required = false;
         for (size_t i = 0; i < journal->count; i++)
             journal->records[i].sheet_settled = true;
@@ -148,6 +148,20 @@ const LayoutNodeBox *js_rt_bridge_proven_box(const DomBridge *bridge,
     return box;
 }
 
+bool js_rt_style_flushed_pending(JSContext *context)
+{
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
+    if (runtime == NULL
+        || !JS_IsFunction(context, runtime->motion_style_flushed)) return false;
+    return !runtime->motion_style_flushed_notified
+        || runtime->motion_last_dom_gen != (bridge->document == NULL
+               ? 0 : bridge->document->content_generation)
+        || runtime->motion_last_style_gen != document_style_generation()
+        || runtime->motion_last_sheet_gen != (bridge->stylesheet == NULL
+               ? 0 : bridge->stylesheet->build_generation);
+}
+
 bool js_rt_notify_style_flushed(JSContext *context)
 {
     DomBridge *bridge = JS_GetContextOpaque(context);
@@ -210,7 +224,7 @@ uintptr_t js_rt_node_owner_identity(const lxb_dom_node_t *node)
     return node == NULL ? 0 : (uintptr_t) node->owner_document;
 }
 
-static ElementScrollIntent *bridge_scroll_intent_find(
+ElementScrollIntent *js_rt_bridge_scroll_intent_find(
     DomBridge *bridge, const lxb_dom_node_t *node)
 {
     if (bridge == NULL || node == NULL) return NULL;
@@ -222,11 +236,11 @@ static ElementScrollIntent *bridge_scroll_intent_find(
     return NULL;
 }
 
-static ElementScrollIntent *bridge_scroll_intent_set(
+ElementScrollIntent *js_rt_bridge_scroll_intent_set(
     DomBridge *bridge, lxb_dom_node_t *node, int scroll_x, int scroll_y)
 {
     if (bridge == NULL || node == NULL) return NULL;
-    ElementScrollIntent *intent = bridge_scroll_intent_find(bridge, node);
+    ElementScrollIntent *intent = js_rt_bridge_scroll_intent_find(bridge, node);
     if (intent == NULL
         && bridge->scroll_intent_count < DOM_SCROLL_INTENT_LIMIT) {
         intent = &bridge->scroll_intents[bridge->scroll_intent_count++];
@@ -498,21 +512,6 @@ DomBridge *bridge, ScriptQuotaReservation *reservation)
     memset(reservation, 0, sizeof(*reservation));
 }
 
-static BudgetAllocationOwner bridge_document_owner_enter(
-    const DomBridge *bridge)
-{
-    return bridge == NULL
-        ? BUDGET_ALLOCATION_OWNER_NONE
-        : document_allocation_owner_enter(bridge->document);
-}
-
-static void bridge_document_owner_leave(
-    const DomBridge *bridge, BudgetAllocationOwner previous_owner)
-{
-    if (bridge == NULL) return;
-    document_allocation_owner_leave(bridge->document, previous_owner);
-}
-
 typedef struct {
     bool enabled;
     uint64_t seed;
@@ -641,11 +640,26 @@ uint64_t script_runtime_deterministic_entropy_state_v1(
     return state == 0 ? UINT64_C(1) : state;
 }
 
-static uint64_t replay_random_next(uint64_t *state)
+uint64_t js_rt_replay_random_next(uint64_t *state)
 {
     *state += UINT64_C(0x9e3779b97f4a7c15);
     return replay_random_mix(*state);
 }
 
-static uint64_t wall_time_ms(void);
-static uint64_t monotonic_time_ms(void);
+FetchScheduler *script_runtime_fetch_scheduler(ScriptRuntime *runtime)
+{
+    if (runtime == NULL) return NULL;
+    DomBridge *bridge = &runtime->bridge;
+    if (bridge->fetch_scheduler == NULL) {
+        /* Room for SCRIPT_DYNAMIC_INFLIGHT_REQUESTS responses at the
+           realm's full source bound (see the constant). */
+        size_t pool = bridge->maximum_script_bytes;
+        pool = pool > SCRIPT_REALM_MAXIMUM_TOTAL_BYTES
+                          / SCRIPT_DYNAMIC_INFLIGHT_REQUESTS
+            ? SCRIPT_REALM_MAXIMUM_TOTAL_BYTES
+            : pool * SCRIPT_DYNAMIC_INFLIGHT_REQUESTS;
+        bridge->fetch_scheduler = bridge_fetch_scheduler_create(
+            bridge, pool);
+    }
+    return bridge->fetch_scheduler;
+}

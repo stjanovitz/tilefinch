@@ -11,7 +11,7 @@ static bool referrer_policy_known(const char *value, size_t length)
     return code != 0 && code != TILEFINCH_REFERRER_POLICY_UNKNOWN;
 }
 
-static bool referrer_policy_normalized(const char *value)
+bool fetch_referrer_policy_normalized(const char *value)
 {
     if (value == NULL) return false;
     size_t length = strlen(value);
@@ -23,7 +23,7 @@ static bool referrer_policy_normalized(const char *value)
     return true;
 }
 
-static bool update_referrer_policy_tokens(
+bool fetch_update_referrer_policy_tokens(
     const char *header, size_t length,
     char output[FETCH_REFERRER_POLICY_LIMIT])
 {
@@ -291,7 +291,7 @@ bool fetch_response_security_metadata_collect(
     }
     if (security_name_is(name, name_length, "referrer-policy")) {
         metadata->referrer_policy_state = FETCH_SECURITY_FIELD_VALID;
-        (void) update_referrer_policy_tokens(
+        (void) fetch_update_referrer_policy_tokens(
             value, value_length, metadata->referrer_policy);
         return true;
     }

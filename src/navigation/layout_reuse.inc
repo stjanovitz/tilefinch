@@ -1,9 +1,6 @@
 /* Layout reuse cache: preparation around a relayout and eviction under
    memory pressure. */
 
-static bool navigation_journal_inserted(void *context,
-                                        const lxb_dom_node_t *node);
-
 /* The structural change a removal or move left at `record`'s scope (the
    connected parent the child left): its remaining children's structural
    answers changed. */
@@ -73,22 +70,20 @@ static bool navigation_reuse_detached_only(
     return navigation_mutation_is_transient(mutations, insert - 1u);
 }
 
-static void navigation_prepare_layout_reuse(
+void navigation_prepare_layout_reuse(
     NavigationSession *session, ScriptMutationJournal *mutations,
     bool full_rebuild, const bool *local_focus)
 {
     if (session == NULL || session->page.layout_reuse == NULL) return;
+    SCRIPT_MUTATION_FACTS_CHECK(mutations, "layout-reuse");
     navigation_bind_node_retirement(session);
     bool retire = layout_reuse_cache_node_retirement(session->page.layout_reuse);
     LayoutReuseStats before = {0}, after = {0};
     layout_reuse_cache_stats(session->page.layout_reuse, &before);
     /* An overflowed journal still names where its unrecorded changes are,
        unless a root was lost or freed nodes went unobserved. */
-    bool destructive = full_rebuild || mutations == NULL
-        || (mutations->overflowed
-            && (mutations->overflow_root_count == 0
-                || mutations->overflow_roots_lost
-                || mutations->retirement_unobserved));
+    bool destructive = full_rebuild
+        || script_mutations_trust(mutations) == SCRIPT_MUTATIONS_UNKNOWN;
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_TRACE_MUTATION_JOURNAL") != NULL) {
         fprintf(stderr, "mutation-journal full-rebuild=%d records=%zu "
@@ -142,32 +137,14 @@ static void navigation_prepare_layout_reuse(
         }
     }
 #endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (mutations != NULL && mutations->count != 0) {
-        char message[240];
-        size_t used = (size_t) snprintf(message, sizeof(message),
-            "tilefinch-mutation-journal: full=%d records=%zu overflow=%d",
-            (int) full_rebuild, mutations->count, (int) mutations->overflowed);
-        for (size_t i = 0; i < mutations->count && used < sizeof(message) - 40u; i++) {
-            const ScriptMutationRecord *record = &mutations->records[i];
-            size_t name_length = 0;
-            const char *name = record->node == NULL ? NULL
-                : document_element_name(record->node, &name_length);
-            used += (size_t) snprintf(message + used, sizeof(message) - used,
-                " %d:%.*s:%s:%d/%u", (int) record->kind, (int) (name_length > 8 ? 8 : name_length),
-                name == NULL ? "" : name, record->attribute,
-                (int) record->changed_tokens_exact, (unsigned) record->changed_token_count);
-        }
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_mutation_journal(mutations, full_rebuild));
     LayoutReuseCache *cache = session->page.layout_reuse;
     /* A geometry build earlier in the turn applied the records it marked to
        this very cache, and nothing has dropped its entries wholesale since
        (the epoch): those stand. A record a later write coalesced into or
        rewrote is unmarked again. Past an overflow the unrecorded changes
        sit under the overflow roots, which are applied every time. */
-    bool resume = mutations != NULL && !mutations->overflowed
+    bool resume = script_mutations_trust(mutations) == SCRIPT_MUTATIONS_COMPLETE
         && mutations->reuse_cache == cache
         && mutations->reuse_epoch == layout_reuse_cache_epoch(cache);
     for (size_t i = 0; !resume && mutations != NULL && i < mutations->count;
@@ -186,7 +163,10 @@ static void navigation_prepare_layout_reuse(
                 applied, mutations->count);
     }
 #endif
-    if (!destructive) {
+    if (!destructive
+        && script_mutations_any(mutations, SCRIPT_MUTATION_EFFECT_MARKUP
+                                    | SCRIPT_MUTATION_EFFECT_CHILD_LIST
+                                    | SCRIPT_MUTATION_EFFECT_UNCLASSIFIED)) {
         for (size_t i = 0; i < mutations->count; i++) {
             const ScriptMutationRecord *record = &mutations->records[i];
             ScriptMutationKind kind = record->kind;
@@ -203,6 +183,11 @@ static void navigation_prepare_layout_reuse(
             if (kind == SCRIPT_MUTATION_INNER_HTML
                 || kind == SCRIPT_MUTATION_CHILD_LIST
                 || kind == SCRIPT_MUTATION_UNKNOWN) {
+                SCRIPT_MUTATION_FACT_ACTED(
+                    mutations, record, SCRIPT_MUTATION_EFFECT_MARKUP
+                        | SCRIPT_MUTATION_EFFECT_CHILD_LIST
+                        | SCRIPT_MUTATION_EFFECT_UNCLASSIFIED,
+                    "reuse-destructive");
                 /* With node retirement every freed subtree already left the
                    cache, so these reduce to structural changes under their
                    recorded scope. */
@@ -274,9 +259,7 @@ static void navigation_prepare_layout_reuse(
                attr(data-*), but retain the already resolved cascade. Prefix
                dependency checks remain conservative for truncated journals;
                native data-tilefinch state keeps its ordinary semantics. */
-            if (record->kind == SCRIPT_MUTATION_ATTRIBUTE
-                && strncmp(record->attribute, "data-", 5u) == 0
-                && strncmp(record->attribute, "data-tilefinch", 14u) != 0
+            if ((record->effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA) != 0
                 && !stylesheet_selectors_reference_attribute_prefix(
                     &session->page.stylesheet, record->attribute,
                     strlen(record->attribute))) {
@@ -299,15 +282,20 @@ static void navigation_prepare_layout_reuse(
                         session->page.layout_reuse, record->node, NULL,
                         record->relational);
                 } else if (retire && record->inserted_from_detached
-                           && navigation_node_connected(record->node)
-                           && !layout_insertion_reaches_siblings(
-                                  session->page.layout_reuse,
-                                  &session->page.stylesheet, record->node,
-                                  navigation_journal_inserted,
-                                  (void *) mutations)) {
-                    layout_reuse_cache_invalidate_appended(
-                        session->page.layout_reuse, record->node,
-                        record->relational);
+                           && navigation_node_connected(record->node)) {
+                    if (!layout_insertion_reaches_siblings(
+                            session->page.layout_reuse,
+                            &session->page.stylesheet, record->node,
+                            navigation_journal_inserted, (void *) mutations)) {
+                        layout_reuse_cache_invalidate_appended(
+                            session->page.layout_reuse, record->node,
+                            record->relational);
+                    } else {
+                        layout_reuse_cache_invalidate_inserted(
+                            session->page.layout_reuse,
+                            &session->page.stylesheet, record->node,
+                            record->relational);
+                    }
                 } else if (retire) {
                     layout_reuse_cache_invalidate_tree(
                         session->page.layout_reuse, record->node,
@@ -321,9 +309,8 @@ static void navigation_prepare_layout_reuse(
                 }
                 continue;
             }
-            if (record->kind == SCRIPT_MUTATION_ATTRIBUTE
-                && strcmp(
-                    record->attribute, "data-tilefinch-focus") == 0) {
+            if ((record->effects & SCRIPT_MUTATION_EFFECT_FOCUS_MARKER)
+                    != 0) {
                 /* Receipts are stack-local to this relayout and indexed by
                    the unchanged journal. Never reuse them across turns. */
                 if (local_focus != NULL
@@ -341,9 +328,9 @@ static void navigation_prepare_layout_reuse(
                     session->page.layout_reuse, record->node,
                     script_mutation_record_tokens(mutations, record),
                     record->changed_token_count, false, record->relational);
-            } else if (record->kind == SCRIPT_MUTATION_INLINE_STYLE
-                       || (record->kind == SCRIPT_MUTATION_ATTRIBUTE
-                           && strcmp(record->attribute, "style") == 0)) {
+            } else if ((record->effects
+                        & (SCRIPT_MUTATION_EFFECT_INLINE_STYLE
+                           | SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE)) != 0) {
                 layout_reuse_cache_invalidate_inline_style(
                     session->page.layout_reuse, record->node,
                     record->kind == SCRIPT_MUTATION_INLINE_STYLE
@@ -372,8 +359,11 @@ static void navigation_prepare_layout_reuse(
         }
         layout_reuse_cache_set_structure_filter(session->page.layout_reuse,
                                                 UINT64_MAX, 0);
+        /* Not destructive: past an overflow the roots hold the rest. */
+        const bool overflow_roots =
+            script_mutations_trust(mutations) == SCRIPT_MUTATIONS_ROOTS;
         for (size_t i = 0;
-             mutations->overflowed && i < mutations->overflow_root_count; i++)
+             overflow_roots && i < mutations->overflow_root_count; i++)
         {
             layout_reuse_cache_invalidate_overflow_root(
                 session->page.layout_reuse, mutations->overflow_roots[i]);
@@ -383,7 +373,7 @@ static void navigation_prepare_layout_reuse(
         }
         layout_reuse_cache_flush_invalidations(session->page.layout_reuse);
     }
-    if (mutations != NULL && !mutations->overflowed
+    if (script_mutations_trust(mutations) == SCRIPT_MUTATIONS_COMPLETE
         && !mutations->has_serial_mixed) {
         mutations->reuse_cache = cache;
         mutations->reuse_epoch = layout_reuse_cache_epoch(cache);
@@ -433,32 +423,18 @@ static void navigation_prepare_layout_reuse(
                 after.has_dropped - before.has_dropped,
                 after.has_scans - before.has_scans);
 #endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (after.matched_token_invalidations != before.matched_token_invalidations
-        || after.matched_token_fallbacks != before.matched_token_fallbacks) {
-        char message[160];
-        snprintf(message, sizeof(message),
-                 "tilefinch-layout-invalidate: token=%zu/%zu dropped=%zu "
-                 "affected=%zu",
-                 after.matched_token_invalidations
-                     - before.matched_token_invalidations,
-                 after.matched_token_fallbacks - before.matched_token_fallbacks,
-                 after.matched_token_dropped - before.matched_token_dropped,
-                 after.matched_token_affected_rules
-                     - before.matched_token_affected_rules);
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_layout_invalidate(&before, &after));
 }
 
 /* A relayout the journal let the page skip: the transient records' owed
    removals (navigation_reuse_settle_transient), which no prepare applies
    for it. */
-static void navigation_settle_transient_reuse(
+void navigation_settle_transient_reuse(
     NavigationSession *session, ScriptMutationJournal *mutations)
 {
     if (session == NULL || session->page.layout_reuse == NULL
-        || mutations == NULL || mutations->overflowed) return;
+        || script_mutations_trust(mutations) != SCRIPT_MUTATIONS_COMPLETE)
+        return;
     bool retire = layout_reuse_cache_node_retirement(session->page.layout_reuse);
     bool shadow_roots = script_runtime_has_shadow_roots(session->page.runtime);
     bool settled = false;
@@ -528,7 +504,7 @@ size_t navigation_yield_layout_reuse(NavigationSession *session,
                        ? before - session->budget->current : 0);
 }
 
-static void navigation_evict_layout_reuse_under_pressure(
+void navigation_evict_layout_reuse_under_pressure(
     NavigationSession *session)
 {
     if (session == NULL || session->page.layout_reuse == NULL) return;

@@ -1,4 +1,4 @@
-/* Function source outside the heap (evaluation.inc, "Function source
+/* Function source outside the heap (js_runtime_evaluation.c, "Function source
    outside the heap"; js_source_store.h): a page script of at least 8 KiB,
    classic or module, keeps its text in the realm's function-source store,
    not the QuickJS heap. Through the real external classic-script and
@@ -478,7 +478,7 @@ static int test_worker_realm(void)
 
 /* A function too large to compile at the realm's wall, called by eight
    queued callbacks: the first refusal ends the microtask checkpoint
-   (event_loop.inc) instead of every queued callback retrying the same
+   (js_runtime_event_loop.c) instead of every queued callback retrying the same
    refused compile in the same turn; the rest run on later turns and
    succeed once the page has released memory. The callbacks are promise
    reactions that let the uncatchable error out, reactions whose Promise

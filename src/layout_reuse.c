@@ -39,6 +39,24 @@ void layout_reuse_clear_counters(LayoutReuseCache *cache)
     cache->counter_bounded_out = false;
 }
 
+/* A change that can move CSS counter values: the retained counter index
+   goes, and so does every retained measurement that printed a counter
+   (reads_counters), wherever it is. The changed element need not contain
+   the generated content that prints it. Intrinsic entries go at the next
+   flush, with the scoped ones. */
+static void layout_reuse_counters_moved(LayoutReuseCache *cache)
+{
+    layout_reuse_clear_counters(cache);
+    if (cache->intrinsic != NULL && cache->intrinsic_count != 0)
+        cache->pending_intrinsic_counters = true;
+    for (size_t i = 0; cache->table_rows != NULL
+                       && i < LAYOUT_REUSE_TABLE_ROW_CAPACITY; i++) {
+        LayoutReuseTableRowEntry *entry = &cache->table_rows[i];
+        if (entry->row != NULL && entry->reads_counters)
+            memset(entry, 0, sizeof(*entry));
+    }
+}
+
 static uint64_t layout_style_parent_hash(const ComputedStyle *style)
 {
     const unsigned char *bytes = (const unsigned char *) style;
@@ -217,6 +235,7 @@ static void layout_reuse_clear_entries(LayoutReuseCache *cache)
     cache->intrinsic_build_clock = 0;
     cache->pending_intrinsic_count = 0;
     cache->pending_intrinsic_clear = false;
+    cache->pending_intrinsic_counters = false;
     if (cache->table_rows != NULL) {
         memset(cache->table_rows, 0,
                sizeof(*cache->table_rows)
@@ -237,6 +256,7 @@ static void layout_reuse_clear_intrinsic_entries(LayoutReuseCache *cache)
     cache->intrinsic_shortfall = 0;
     cache->pending_intrinsic_count = 0;
     cache->pending_intrinsic_clear = false;
+    cache->pending_intrinsic_counters = false;
 }
 
 static void layout_reuse_flush_intrinsic_invalidations(LayoutReuseCache *cache);
@@ -283,6 +303,7 @@ static size_t layout_reuse_intrinsic_release(LayoutReuseCache *cache)
     cache->intrinsic_build_clock = 0;
     cache->pending_intrinsic_count = 0;
     cache->pending_intrinsic_clear = false;
+    cache->pending_intrinsic_counters = false;
     cache->stats.retained_bytes -= bytes;
     return bytes;
 }
@@ -551,7 +572,7 @@ static void layout_reuse_note_stylesheet_appended(
        lists still cover), so only the exact selector answers are kept,
        unless the caller names where the rules can reach (it then drops the
        styles there, layout_reuse_cache_drop_styles_within). */
-    layout_reuse_clear_counters(cache);
+    layout_reuse_counters_moved(cache);
     if (!keep_styles) {
         layout_reuse_clear_styles(cache);
         layout_reuse_clear_sizing_entries(cache);
@@ -1250,11 +1271,18 @@ static void layout_reuse_flush_intrinsic_invalidations(LayoutReuseCache *cache)
         layout_reuse_clear_intrinsic_entries(cache);
         return;
     }
-    if (cache->pending_intrinsic_count == 0) return;
+    if (cache->pending_intrinsic_count == 0
+        && !cache->pending_intrinsic_counters) return;
+    bool counters = cache->pending_intrinsic_counters;
     if (cache->intrinsic != NULL && cache->intrinsic_count != 0) {
         for (size_t i = 0; i <= cache->intrinsic_mask; i++) {
             LayoutIntrinsicCacheEntry *entry = &cache->intrinsic[i];
             if (entry->node == NULL) continue;
+            if (counters && entry->reads_counters) {
+                memset(entry, 0, sizeof(*entry));
+                cache->intrinsic_count--;
+                continue;
+            }
             for (size_t n = 0; n < cache->pending_intrinsic_count; n++) {
                 lxb_dom_node_t *node = cache->pending_intrinsic_nodes[n];
                 if (layout_node_is_within(entry->node, node)
@@ -1267,6 +1295,7 @@ static void layout_reuse_flush_intrinsic_invalidations(LayoutReuseCache *cache)
         }
     }
     cache->pending_intrinsic_count = 0;
+    cache->pending_intrinsic_counters = false;
 }
 
 static void layout_reuse_drop_measurements(LayoutReuseCache *cache,
@@ -1309,7 +1338,7 @@ void layout_reuse_cache_invalidate_measurements(
         layout_reuse_cache_reset(cache);
         return;
     }
-    layout_reuse_clear_counters(cache);
+    layout_reuse_counters_moved(cache);
     layout_reuse_drop_measurements(cache, node);
     cache->stats.scoped_invalidations++;
 }
@@ -1474,7 +1503,7 @@ static void layout_reuse_has_flush(LayoutReuseCache *cache)
             cache->matches, layout_reuse_has_selects, cache);
     }
     if (dropped != 0) {
-        layout_reuse_clear_counters(cache);
+        layout_reuse_counters_moved(cache);
         bool anywhere_set = false;
         for (size_t w = 0; w < sizeof(pending->anywhere) / sizeof(pending->anywhere[0]);
              w++) {
@@ -2429,7 +2458,7 @@ void layout_reuse_cache_invalidate_focus(
         /* Self-only focus rules cannot change another subject's answer.
            Descendant inheritance still follows the changed parent style. */
         layout_reuse_drop_subtree(cache, node, true);
-        layout_reuse_clear_counters(cache);
+        layout_reuse_counters_moved(cache);
         for (size_t i = 0; i <= cache->style_mask; i++) {
             LayoutReuseStyleEntry *entry = &cache->styles[i];
             if (entry->node != NULL
@@ -3028,6 +3057,64 @@ void layout_reuse_cache_invalidate_removed_last(LayoutReuseCache *cache,
                                        true, true);
 }
 
+void layout_reuse_cache_invalidate_inserted(LayoutReuseCache *cache,
+                                            const Stylesheet *sheet,
+                                            lxb_dom_node_t *node,
+                                            bool relational)
+{
+    if (cache == NULL || node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || node->parent == NULL
+        || node->parent->type != LXB_DOM_NODE_TYPE_ELEMENT) {
+        layout_reuse_cache_invalidate_tree(cache, node, relational);
+        return;
+    }
+    lxb_dom_node_t *parent = node->parent;
+    if (parent->parent != NULL
+        && layout_reuse_empty_reaches_siblings(cache, parent)) {
+        layout_reuse_cache_invalidate_tree(cache, node, relational);
+        return;
+    }
+    LayoutSheetFacts facts;
+    if (!layout_sheet_facts(cache, sheet, &facts)) {
+        layout_reuse_cache_invalidate_tree(cache, node, relational);
+        return;
+    }
+    if (!facts.structure) {
+        layout_reuse_cache_invalidate_appended(cache, node, relational);
+        return;
+    }
+    /* Only when structural selectors would otherwise invalidate the entire
+       parent subtree (reach.whole) does dropping later siblings beat the
+       existing shallow + subject-scoped invalidation path. */
+    LayoutStructureReach reach = {0};
+    if (!(layout_reuse_structure_reach(cache, parent, NULL, false, &reach)
+          && reach.whole)) {
+        layout_reuse_cache_invalidate_tree(cache, node, relational);
+        return;
+    }
+    size_t siblings = 0;
+    int ancestors = -1;
+    for (const lxb_dom_node_t *earlier = node->prev; earlier != NULL;
+         earlier = earlier->prev) {
+        if (earlier->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if (++siblings > LAYOUT_REUSE_SHALLOW_CHILD_LIMIT
+            || layout_trailing_reach(facts.trailing, earlier, parent,
+                                     &ancestors)) {
+            layout_reuse_cache_invalidate_tree(cache, node, relational);
+            return;
+        }
+    }
+    if (relational && !layout_reuse_has_note(cache, node, true, NULL, NULL, 0))
+        return;
+    layout_reuse_drop_element(cache, parent, true);
+    layout_reuse_drop_structural_readers(cache, parent);
+    for (lxb_dom_node_t *sib = node; sib != NULL; sib = sib->next) {
+        if (sib->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            layout_reuse_drop_subtree(cache, sib, true);
+    }
+    layout_reuse_cache_invalidate_measurements(cache, parent);
+}
+
 static void layout_has_count_drop(void *opaque, lxb_dom_node_t *node)
 {
     (void) node;
@@ -3392,6 +3479,18 @@ static LayoutReuseStyleEntry *layout_reuse_entry_for(
     return NULL;
 }
 
+/* Whether a ::before/::after generates anything does not depend on the
+   style it inherits from: `content` takes no inherited value, and the one
+   declaration that copies the element's style (`all: inherit`) copies a
+   generated_content layout never changes on the copies it passes. So the
+   bit answers for the element whatever adjusted copy of its style the
+   caller resolves from (a flex item's blockified display, a laid-out
+   width). Placeholders keep the exact-parent rule. */
+static bool layout_reuse_pseudo_parent_free(PseudoElement pseudo)
+{
+    return pseudo == PSEUDO_BEFORE || pseudo == PSEUDO_AFTER;
+}
+
 bool layout_reuse_pseudo_absent(const LayoutReuseCache *cache,
                                 const Stylesheet *sheet,
                                 const lxb_dom_node_t *node,
@@ -3404,8 +3503,9 @@ bool layout_reuse_pseudo_absent(const LayoutReuseCache *cache,
     const LayoutReuseStyleEntry *entry = layout_reuse_entry_for(cache, node);
     return entry != NULL
         && (entry->pseudo_absent & (1u << pseudo)) != 0
-        && memcmp(&layout_reuse_payload(cache, entry->payload)->style,
-                  parent, sizeof(*parent)) == 0;
+        && (layout_reuse_pseudo_parent_free(pseudo)
+            || memcmp(&layout_reuse_payload(cache, entry->payload)->style,
+                      parent, sizeof(*parent)) == 0);
 }
 
 void layout_reuse_note_pseudo(LayoutReuseCache *cache,
@@ -3421,6 +3521,9 @@ void layout_reuse_note_pseudo(LayoutReuseCache *cache,
         if (cache->proof_building) cache->proof_build_lost = true;
         return;
     }
+#ifndef TILEFINCH_NO_TRACE
+    cache->stats.pseudo_cascades++;
+#endif
     LayoutReuseStyleEntry *entry = layout_reuse_entry_for(cache, node);
     for (size_t i = 0; entry == NULL && i < cache->proof_held_count; i++)
         if (cache->proof_held[i].node == node) entry = &cache->proof_held[i];
@@ -3430,8 +3533,9 @@ void layout_reuse_note_pseudo(LayoutReuseCache *cache,
         return;
     }
     entry->pseudo_resolved |= (uint8_t) (1u << pseudo);
-    if (memcmp(&layout_reuse_payload(cache, entry->payload)->style,
-               parent, sizeof(*parent)) != 0)
+    if (!layout_reuse_pseudo_parent_free(pseudo)
+        && memcmp(&layout_reuse_payload(cache, entry->payload)->style,
+                  parent, sizeof(*parent)) != 0)
         return;
     uint8_t bit = (uint8_t) (1u << pseudo);
     /* A custom property can change what it generates without restyling

@@ -1,14 +1,6 @@
 /* Incremental style sources: collects inserted <style>, stylesheet <link>
    and adopted sheets and appends them to the live stylesheet. */
 
-static bool navigation_node_connected(const lxb_dom_node_t *node)
-{
-    for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
-        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT) return true;
-    }
-    return false;
-}
-
 static lxb_dom_node_t *navigation_style_owner(lxb_dom_node_t *node)
 {
     for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
@@ -100,7 +92,7 @@ static bool navigation_link_url_applied(NavigationSession *session,
     return false;
 }
 
-static const char *navigation_page_document_url(NavigationSession *session)
+const char *navigation_page_document_url(NavigationSession *session)
 {
     if (session->page.document_url[0] != '\0')
         return session->page.document_url;
@@ -146,7 +138,7 @@ static bool navigation_append_adopted_source(Stylesheet *sheet, void *opaque)
                                         input->revision);
 }
 
-static bool navigation_settle_style_preloads(
+bool navigation_settle_style_preloads(
     NavigationSession *session, lxb_dom_node_t *const *nodes, size_t count)
 {
     return count == 0 || stylesheets_settle_style_preloads_with_context(
@@ -162,29 +154,6 @@ static bool navigation_settle_style_preloads(
         &session->page.external_stylesheets);
 }
 
-/* A page's late initialization commonly inserts small <style> elements one
-   after another, and switches a preloaded sheet's <link> to a stylesheet.
-   Rebuilding the whole sheet for each re-parses and re-fetches every
-   source, reloads every image and costs seconds on the device. When the
-   journal proves the only stylesheet change is sources the sheet has not
-   ingested (new <style> blocks, new or newly-stylesheet <link>s, style
-   preloads), insert their rules at their document position in place and
-   keep the retained matched-rule lists for elements the new rules cannot
-   select. Every source the sheet already holds must still be connected, in
-   the same order, and unchanged; image resources the journal cannot account
-   for keep the full rebuild. */
-typedef enum {
-    NAVIGATION_PRESENTATION_AUTHOR,
-    NAVIGATION_PRESENTATION_BASIC,
-    NAVIGATION_PRESENTATION_BASIC_BAND,
-    NAVIGATION_PRESENTATION_BASIC_HISTORY_BAND
-} NavigationPresentationMode;
-
-static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
-    NavigationSession *session, const char *css, size_t length,
-    bool allow_author_fallback, const ViewportContext *viewport,
-    unsigned zoom_percent, NavigationPresentationMode mode);
-
 static bool navigation_style_append_refused(const char *reason)
 {
 #ifndef TILEFINCH_NO_TRACE
@@ -194,6 +163,19 @@ static bool navigation_style_append_refused(const char *reason)
 #endif
     (void) reason;
     return false;
+}
+
+/* A refusal after the sheet already lost the adopted sources the change
+   dropped: the append failed part way, which only a rebuild repairs. A
+   later call would no longer see those sources as removed, nor drop the
+   styles their rules gave (navigation_settle_read_sheets). */
+static bool navigation_style_append_abandoned(NavigationSession *session,
+                                              bool sheet_changed,
+                                              const char *reason)
+{
+    if (sheet_changed)
+        session->performance.mutation_style_append_fallbacks++;
+    return navigation_style_append_refused(reason);
 }
 
 /* A root that began or stopped adopting a held sheet restyles its own subtree.
@@ -270,21 +252,6 @@ static bool navigation_style_text_selector_only(lxb_dom_node_t *node)
    subjects' keys (layout_reuse_cache_drop_styles_carrying) when they leave
    the parse context as it was. A StyleX-sized append keys a few hundred. */
 #define NAVIGATION_STYLE_APPEND_KEY_LIMIT 256u
-
-/* Where the rules an in-place style change added or took out can reach:
-   the whole document, or only the subtrees of these shadow hosts. A
-   constructed sheet adopted by shadow roots alone (none of its rules
-   reaches the document tree) can match only inside those trees, the hosts
-   themselves (:host) and their light children (::slotted); the host's
-   subtree holds all three, and what those elements pass on by inheritance.
-   Computed styles outside them stay valid, and so does what image
-   discovery found there. */
-#define NAVIGATION_STYLE_IMAGE_HOST_LIMIT 64u
-typedef struct {
-    bool whole_document;
-    size_t count;
-    lxb_dom_node_t *hosts[NAVIGATION_STYLE_IMAGE_HOST_LIMIT];
-} NavigationStyleImageScope;
 
 /* Adds the hosts whose roots adopt held adopted source `node`
    (stylesheet_adopted_source_hosts); the whole document when its rules may
@@ -516,9 +483,6 @@ static bool navigation_remove_adopted_sources(
     return true;
 }
 
-static bool navigation_journal_inserted(void *context,
-                                        const lxb_dom_node_t *node);
-
 /* Whether `node` is, or is inside, a subtree the journal inserted from
    outside the document: no part of it was a source the sheet parsed. */
 static bool navigation_journal_inserted_within(
@@ -531,13 +495,16 @@ static bool navigation_journal_inserted_within(
 
 /* `images_rebuilt`: this relayout re-derives the whole image table anyway,
    so image elements the journal cannot account for are not a reason to
-   refuse. `for_read`: a script read is installing the change ahead of the
-   relayout (navigation_settle_read_sheets), which takes only sources that
-   need no fetch and dispatch no event: <style> and constructed sheets. A
-   <link> sheet still loading is not one a read sees either. */
-static bool navigation_try_append_style_sources(
+   refuse. `images_unaccounted`, when not NULL: the caller can rebuild the
+   image table; instead of refusing over such elements the append goes on
+   and sets it, and the caller must then rebuild the table. `for_read`: a
+   script read is installing the change ahead of the relayout
+   (navigation_settle_read_sheets), which takes only sources that need no
+   fetch and dispatch no event: <style> and constructed sheets. A <link>
+   sheet still loading is not one a read sees either. */
+static bool navigation_append_style_sources_in_place(
     NavigationSession *session, const ScriptMutationJournal *mutations,
-    bool images_rebuilt, bool *images_affected,
+    bool images_rebuilt, bool *images_unaccounted, bool *images_affected,
     NavigationStyleImageScope *image_scope, bool for_read)
 {
     /* Document candidates (inserted <style>/<link>) stay few; a component
@@ -547,11 +514,13 @@ static bool navigation_try_append_style_sources(
            ORDERED_LIMIT = CANDIDATE_LIMIT + DOCUMENT_ADOPTED_TIER_LIMIT,
            ORDER_WALK_LIMIT = NAVIGATION_DOM_TRAVERSAL_NODE_LIMIT };
     *images_affected = false;
+    if (images_unaccounted != NULL) *images_unaccounted = false;
     image_scope->whole_document = false;
     image_scope->count = 0;
     uint64_t walk_started = navigation_now_us();
-    if (session == NULL || mutations == NULL || mutations->overflowed
-        || mutations->retirement_unobserved || mutations->count == 0
+    if (session == NULL
+        || script_mutations_trust(mutations) != SCRIPT_MUTATIONS_COMPLETE
+        || mutations->count == 0
         || (mutations->image_rebuild_required && !images_rebuilt))
         return navigation_style_append_refused("journal");
     Stylesheet *sheet = &session->page.stylesheet;
@@ -752,6 +721,20 @@ static bool navigation_try_append_style_sources(
         session, tier, tier_revisions, tier_count, removed, &removed_count);
     if (removal_refused != NULL)
         return navigation_style_append_refused(removal_refused);
+    /* The journal describes image changes exactly, or they are ruled out
+       here: otherwise the image table must be re-derived, by the caller or
+       by a rebuild. Decided before the sheet changes, so a refusal leaves
+       it as it was. */
+    uint64_t fingerprint = 0;
+    if (!navigation_resource_fingerprint(
+            session, &session->page.document, &fingerprint))
+        return navigation_style_append_refused("fingerprint");
+    if (!precise && !images_rebuilt
+        && navigation_fingerprint_part_changed(session, 1)) {
+        if (images_unaccounted == NULL)
+            return navigation_style_append_refused("images unaccounted");
+        *images_unaccounted = true;
+    }
     bool removal_discovery = false;
     /* The scope table still numbers the held sources as before removal. A
        replaced text may have held keyframes an element outside names:
@@ -781,9 +764,11 @@ static bool navigation_try_append_style_sources(
             continue;
         }
         if (stylesheet_style_source_known(sheet, tier[i]))
-            return navigation_style_append_refused("adopted order");
+            return navigation_style_append_abandoned(
+                session, removed_count != 0, "adopted order");
         if (found == ORDERED_LIMIT)
-            return navigation_style_append_refused("candidates");
+            return navigation_style_append_abandoned(
+                session, removed_count != 0, "candidates");
         ordered[found] = tier[i];
         after[found] = seen;
         candidate_revisions[found] = tier_revisions[i];
@@ -791,25 +776,19 @@ static bool navigation_try_append_style_sources(
     }
     if (known_adopted != sheet->scopes.adopted_source_count
         || known_adopted_hash != sheet->scopes.adopted_sources_signature)
-        return navigation_style_append_refused("adopted changed");
+        return navigation_style_append_abandoned(
+            session, removed_count != 0, "adopted changed");
     if (seen != sheet->style_source_count)
-        return navigation_style_append_refused("source removed");
+        return navigation_style_append_abandoned(
+            session, removed_count != 0, "source removed");
     /* A document source past the table's bound leaves every adopted source
        without a bit, so shadow-only rules would reach the whole document.
        The rebuild orders document sources first and declines the adopted
        sources that no longer fit instead. */
     if (sheet->scopes.adopted_source_count != 0
         && first_adopted > STYLE_SOURCE_NODE_LIMIT - sheet->style_source_count)
-        return navigation_style_append_refused("source bound");
-    /* The journal describes image changes exactly, or they are ruled out
-       here: otherwise the rebuild must re-derive the image table. */
-    uint64_t fingerprint = 0;
-    if (!navigation_resource_fingerprint(
-            session, &session->page.document, &fingerprint))
-        return navigation_style_append_refused("fingerprint");
-    if (!precise && !images_rebuilt
-        && navigation_fingerprint_part_changed(session, 1))
-        return navigation_style_append_refused("images unaccounted");
+        return navigation_style_append_abandoned(
+            session, removed_count != 0, "source bound");
     session->performance.style_append_walk_us +=
         navigation_now_us() - walk_started;
     lxb_dom_node_t *preloads[CANDIDATE_LIMIT];
@@ -924,23 +903,17 @@ static bool navigation_try_append_style_sources(
         session->performance.mutation_style_append_fallbacks++;
         return false;
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    {
-        char message[160];
-        snprintf(message, sizeof(message),
-                 "tilefinch-style-append: sources=%zu preloads=%zu "
-                 "rules=%zu/%zu lists=%d context-changed=%d",
-                 appended_sources, preload_count, appended_total,
-                 sheet->count, (int) lists_valid, (int) context_changed);
-        tilefinch_platform_log_message(message);
-    }
-#endif
+    TF_PROBE(navigation_style_append(
+        appended_sources, preload_count, appended_total, sheet,
+        lists_valid, context_changed));
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_TRACE_MUTATION_JOURNAL") != NULL)
         fprintf(stderr, "style-append sources=%zu preloads=%zu rules=%zu/%zu "
-                "lists=%d context-changed=%d precise=%d\n", appended_sources,
-                preload_count, appended_total, sheet->count, (int) lists_valid,
-                (int) context_changed, (int) precise);
+                "lists=%d context-changed=%d precise=%d "
+                "images-unaccounted=%d\n", appended_sources, preload_count,
+                appended_total, sheet->count, (int) lists_valid,
+                (int) context_changed, (int) precise,
+                (int) (images_unaccounted != NULL && *images_unaccounted));
 #endif
     /* Appending parses at the tail before the tracked insertion remaps it.
        Recompute the signature in final source order rather than keeping the
@@ -1011,7 +984,43 @@ static bool navigation_try_append_style_sources(
     return true;
 }
 
-static bool navigation_commit_try_append_style_sources(
+/* An append that failed part way (the fallback counter moved) has taken
+   sources out of the adopted tier, or put some in, while the scope table
+   still numbers the tier as before: each root would be answered with its
+   neighbour's rules, and a shadow-only sheet could reach the document. The
+   relayout rebuilds the sheet, but a script read in this turn resolves
+   against it first. So the table is computed again for the sources the
+   sheet holds now, and every style resolved under the old numbering is
+   dropped. */
+static void navigation_style_append_restore_scopes(NavigationSession *session)
+{
+    Stylesheet *sheet = &session->page.stylesheet;
+    (void) stylesheet_set_adopted_scopes(sheet, &session->page.document,
+                                         NULL, 0, NULL, NULL);
+    navigation_drop_computed_styles(session, NULL, NULL, 0, true);
+    if (session->page.layout_reuse != NULL)
+        layout_reuse_cache_reset(session->page.layout_reuse);
+    if (session->page.runtime != NULL)
+        script_runtime_set_stylesheet(session->page.runtime, sheet);
+}
+
+bool navigation_try_append_style_sources(
+    NavigationSession *session, const ScriptMutationJournal *mutations,
+    bool images_rebuilt, bool *images_unaccounted, bool *images_affected,
+    NavigationStyleImageScope *image_scope, bool for_read)
+{
+    size_t fallbacks = session == NULL ? 0
+        : session->performance.mutation_style_append_fallbacks;
+    if (navigation_append_style_sources_in_place(
+            session, mutations, images_rebuilt, images_unaccounted,
+            images_affected, image_scope, for_read)) return true;
+    if (session != NULL
+        && session->performance.mutation_style_append_fallbacks != fallbacks)
+        navigation_style_append_restore_scopes(session);
+    return false;
+}
+
+bool navigation_commit_try_append_style_sources(
     NavigationSession *session, const ScriptMutationJournal *mutations)
 {
     if (session == NULL || mutations == NULL
@@ -1019,7 +1028,7 @@ static bool navigation_commit_try_append_style_sources(
     bool images_affected = false;
     NavigationStyleImageScope scope = {.whole_document = true};
     return navigation_try_append_style_sources(
-        session, mutations, true, &images_affected, &scope, false);
+        session, mutations, true, NULL, &images_affected, &scope, false);
 }
 
 _Static_assert(NAVIGATION_READ_SHEET_HOST_LIMIT
@@ -1027,7 +1036,7 @@ _Static_assert(NAVIGATION_READ_SHEET_HOST_LIMIT
                "a read-time scope holds what an append's scope holds");
 
 /* Adds `hosts` (or the whole document) to the scope an image pass walks. */
-static void navigation_style_image_scope_merge(
+void navigation_style_image_scope_merge(
     NavigationStyleImageScope *scope, bool whole_document,
     lxb_dom_node_t *const *hosts, size_t host_count)
 {
@@ -1058,7 +1067,7 @@ static void navigation_style_image_scope_merge(
    <link>), the read answers from the installed cascade as before and the
    relayout applies the change. An append that failed part way leaves the
    sheet for the relayout's rebuild. */
-static bool navigation_settle_read_sheets(void *opaque)
+bool navigation_settle_read_sheets(void *opaque)
 {
     NavigationSession *session = opaque;
     if (session == NULL || !session->page.loaded
@@ -1066,9 +1075,9 @@ static bool navigation_settle_read_sheets(void *opaque)
         return false;
     const ScriptMutationJournal *journal =
         script_runtime_pending_journal(session->page.runtime);
-    if (journal == NULL || !journal->stylesheet_rebuild_required
-        || !journal->resource_rebuild_required || journal->overflowed
-        || journal->retirement_unobserved) return false;
+    if (script_mutations_trust(journal) != SCRIPT_MUTATIONS_COMPLETE
+        || !journal->stylesheet_rebuild_required
+        || !journal->resource_rebuild_required) return false;
     size_t fallbacks = session->performance.mutation_style_append_fallbacks;
     bool images = false;
     NavigationStyleImageScope scope = {.whole_document = true};
@@ -1078,7 +1087,7 @@ static bool navigation_settle_read_sheets(void *opaque)
     for (size_t i = 0; i < session->page.frame_count; i++)
         script_runtime_pause_image_preloads(session->page.frames[i].runtime);
     if (!navigation_try_append_style_sources(session, journal,
-            journal->image_rebuild_required, &images, &scope, true)) {
+            journal->image_rebuild_required, NULL, &images, &scope, true)) {
         if (session->performance.mutation_style_append_fallbacks != fallbacks)
             session->style_rebuild_required = true;
         return false;
@@ -1109,7 +1118,7 @@ static bool navigation_settle_read_sheets(void *opaque)
     return true;
 }
 
-static bool navigation_rescope_unchanged_sources(NavigationSession *session)
+bool navigation_rescope_unchanged_sources(NavigationSession *session)
 {
     Stylesheet *sheet = &session->page.stylesheet;
     const ExternalStylesheetStats *external = &session->page.external_stylesheets;

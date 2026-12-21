@@ -1,6 +1,7 @@
 #include "tilefinch/budget.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/sha256.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -107,6 +108,108 @@ static bool test_ca_bundle_configuration(void)
     ok = ok && fetch_set_ca_bundle_path(NULL)
         && fetch_ca_bundle_path() == NULL
         && budget.current == 0;
+    return ok;
+}
+
+static bool write_text_file(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) return false;
+    bool ok = fwrite(text, 1, strlen(text), file) == strlen(text);
+    return fclose(file) == 0 && ok;
+}
+
+static bool published_digest_is(const uint8_t expected[32])
+{
+    uint8_t digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES];
+    return fetch_ca_bundle_identity(NULL, NULL, digest)
+        && memcmp(digest, expected, sizeof(digest)) == 0;
+}
+
+/* A custom root bundle is validated by reading the file, and the transport
+   reads it again later. The trusted bytes must be the validated bytes: a
+   file that changed or became unreadable in between is never trusted, and
+   the transport falls back to the bundled roots configured before it. */
+static bool test_pinned_ca_bundle(void)
+{
+    char directory[] = "/tmp/tilefinch-pinned-roots-XXXXXX";
+    if (mkdtemp(directory) == NULL) return false;
+    char bundled[96], custom[96], missing[96];
+    snprintf(bundled, sizeof(bundled), "%s/roots.pem", directory);
+    snprintf(custom, sizeof(custom), "%s/custom-roots.pem", directory);
+    snprintf(missing, sizeof(missing), "%s/missing.pem", directory);
+    static const char bundled_text[] = "bundled roots\n";
+    static const char validated_text[] = "validated custom roots\n";
+    uint8_t bundled_digest[32], validated_digest[32];
+    bool ok = write_text_file(bundled, bundled_text)
+        && write_text_file(custom, validated_text)
+        && tilefinch_sha256_digest((const uint8_t *) bundled_text,
+                                   strlen(bundled_text), bundled_digest)
+        && tilefinch_sha256_digest((const uint8_t *) validated_text,
+                                   strlen(validated_text), validated_digest);
+
+    /* Unchanged file: trusted as validated. The pin names the bytes
+       before the transport has loaded anything. */
+    uint8_t pin[32] = {0};
+    ok = ok && fetch_set_ca_bundle_path(bundled)
+        && !fetch_ca_bundle_pinned_digest(pin)
+        && fetch_set_pinned_ca_bundle_path(custom, validated_digest)
+        && fetch_ca_bundle_pinned()
+        && !fetch_ca_bundle_identity(NULL, NULL, NULL)
+        && fetch_ca_bundle_pinned_digest(pin)
+        && memcmp(pin, validated_digest, sizeof(pin)) == 0
+        && fetch_prepare_ca_bundle()
+        && published_digest_is(validated_digest)
+        && fetch_ca_bundle_pinned()
+        && strcmp(fetch_ca_bundle_path(), custom) == 0;
+
+    /* Replaced after validation: the bundled roots are trusted instead. */
+    ok = ok && fetch_set_ca_bundle_path(bundled)
+        && fetch_set_pinned_ca_bundle_path(custom, validated_digest)
+        && write_text_file(custom, "replaced after validation\n")
+        && fetch_prepare_ca_bundle()
+        && published_digest_is(bundled_digest)
+        && !fetch_ca_bundle_pinned()
+        && !fetch_ca_bundle_pinned_digest(pin)
+        && strcmp(fetch_ca_bundle_path(), bundled) == 0;
+
+    /* Unreadable after validation: likewise. */
+    ok = ok && fetch_set_pinned_ca_bundle_path(missing, validated_digest)
+        && fetch_prepare_ca_bundle()
+        && published_digest_is(bundled_digest)
+        && !fetch_ca_bundle_pinned();
+
+    /* No usable fallback: nothing is trusted (HTTPS fails closed). */
+    ok = ok && fetch_set_ca_bundle_path(missing)
+        && !fetch_set_pinned_ca_bundle_path(missing, validated_digest)
+        && fetch_set_ca_bundle_path(NULL)
+        && !fetch_set_pinned_ca_bundle_path(custom, validated_digest);
+    char gone[96];
+    snprintf(gone, sizeof(gone), "%s/gone.pem", directory);
+    ok = ok && write_text_file(gone, bundled_text)
+        && fetch_set_ca_bundle_path(gone)
+        && fetch_set_pinned_ca_bundle_path(missing, validated_digest)
+        && remove(gone) == 0
+        && !fetch_prepare_ca_bundle()
+        && !fetch_ca_bundle_identity(NULL, NULL, NULL);
+
+    /* A plain path clears the pin; a transport user blocks a new pin. */
+    ok = ok && fetch_set_ca_bundle_path(bundled)
+        && fetch_set_pinned_ca_bundle_path(custom, validated_digest)
+        && fetch_set_ca_bundle_path(bundled)
+        && !fetch_ca_bundle_pinned();
+    Budget budget;
+    budget_init(&budget, 2u * 1024u * 1024u);
+    FetchScheduler *scheduler = fetch_scheduler_create(&budget, 1, 4096);
+    ok = ok && scheduler != NULL
+        && !fetch_set_pinned_ca_bundle_path(custom, validated_digest)
+        && !fetch_ca_bundle_pinned();
+    fetch_scheduler_destroy(scheduler);
+
+    ok = fetch_set_ca_bundle_path(NULL) && ok;
+    (void) remove(bundled);
+    (void) remove(custom);
+    (void) rmdir(directory);
     return ok;
 }
 
@@ -2090,6 +2193,7 @@ int main(void)
         bool (*run)(void);
     } cases[] = {
         {"ca-bundle", test_ca_bundle_configuration},
+        {"pinned-ca-bundle", test_pinned_ca_bundle},
         {"critical-client-hints", test_accepted_critical_client_hints},
         {"request-validation", test_request_validation_before_replay},
         {"worker-large-shapes", test_worker_carries_large_request_shapes},

@@ -80,6 +80,12 @@ typedef struct StyleVariableCacheLease {
 void style_variable_cache_lease_release(StyleVariableCacheLease *lease);
 /* Empties the table; a no-op when none exists or nothing was stored. */
 void style_variable_cache_lease_clear(StyleVariableCacheLease *lease);
+/* Drops the entries of every node `keep` refuses (all of them: the table
+   is emptied), and the per-node micro-cache and ancestor font styles; the
+   rest stay. For an owner that knows which nodes a change can reach. */
+void style_variable_cache_lease_drop(
+    StyleVariableCacheLease *lease,
+    bool (*keep)(void *opaque, const lxb_dom_node_t *node), void *opaque);
 size_t style_variable_cache_lease_bytes(const StyleVariableCacheLease *lease);
 bool style_variable_cache_attach(Stylesheet *sheet,
                                  StyleVariableCacheLease *lease);
@@ -337,7 +343,7 @@ typedef void (*StyleHasDrop)(void *opaque, lxb_dom_node_t *node);
    bits, each token of a custom-property rule. False when some identity
    cannot be named. */
 typedef void (*StyleIdentityTokenVisit)(void *context, uint32_t hash);
-/* The sheet's partial [class]/[id] tests (style_sheet.c). */
+/* The sheet's partial [class]/[id] tests (style_sheet_invalidation.c). */
 typedef struct StyleIdentityTests StyleIdentityTests;
 typedef struct {
     StyleIdentityTokenVisit nonlocal;

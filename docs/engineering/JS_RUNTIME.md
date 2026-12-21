@@ -144,7 +144,7 @@ indirect eval in the frame realm under the frame's dynamic-code policy
 
 The frame's global inherits the embedding page's global names from a native
 object (`frame_realm_inherit_page_global` in
-`src/js_runtime/host_primitives.inc`), not a Proxy, so a name neither global
+`src/js_runtime/js_runtime_host.c`), not a Proxy, so a name neither global
 defines is unresolvable: reading it throws a `ReferenceError` and it is absent
 from `in`. The WindowProxy reports the page window's names, as taken when
 author code starts, as the frame's own (`Object.getOwnPropertyNames`,
@@ -263,7 +263,7 @@ not worker transfer, WebGL or transferring control of an HTML canvas.
 ## Finishing a host event
 
 For a synchronous dispatch, release the callback arguments before
-`runtime_complete_event` runs the bounded microtask checkpoint and refreshes
+`js_runtime_complete_event` runs the bounded microtask checkpoint and refreshes
 the mutated document. A nested dispatch leaves jobs to the outer JavaScript
 stack. A listener's return value alone cannot authorize a native default:
 the checkpoint and refresh must also succeed. Input, frame messages and
@@ -474,8 +474,8 @@ functions from patched ones. One check is not written per member. The engine
 holds two object flags for this: after the eager bootstrap, and before any
 page script, the host marks the prototype of every constructor on the global
 as an interface prototype and each function among its members as an interface
-member (`runtime_mark_platform_interfaces` in
-`src/js_runtime/runtime_creation.inc`, QuickJS `JS_MarkPlatformInterfaces`).
+member (`js_runtime_mark_platform_interfaces` in
+`src/js_runtime/js_runtime_bootstrap.c`, QuickJS `JS_MarkPlatformInterfaces`).
 Each interface prototype gets an interface id, and each member the id of the
 interface it belongs to. Calling a marked member with a receiver that does not
 have that interface's prototype on its prototype chain, or that is an
@@ -496,7 +496,7 @@ interface lacks from its native layer (a text node's layer holds
 worker inherits the page's `Worker` members from a prototype of its own.
 The browser marks those objects as platform layers (QuickJS
 `JS_MarkPlatformLayer`, from `nativeLayer` in `src/bootstrap/dom.js` and
-`runtime_mark_nested_worker` in `src/js_runtime/runtime_creation.inc`). A
+`runtime_mark_nested_worker` in `src/js_runtime/js_runtime_bootstrap.c`). A
 receiver that lacks the member's interface passes for that one call when a
 platform layer on its prototype chain holds the member and the member was
 on a layer when that layer was marked; the member's interface stays as it
@@ -529,7 +529,7 @@ Web IDL also makes an operation or constructor called with fewer arguments
 than it requires throw a `TypeError`, and bot checks call
 `document.createElement()` or `postMessage()` with none to see whether it
 does. One table names the operations and constructors that check
-(`runtime_required_arguments` in `src/js_runtime/runtime_creation.inc`, about
+(`runtime_required_arguments` in `src/js_runtime/js_runtime_bootstrap.c`, about
 150 of the most used, from `atob` to the 2D canvas drawing calls). The same
 pass that marks the interfaces hands each named function to QuickJS
 `JS_SetRequiredArguments`, which keeps its `length` as the count; a call with
@@ -551,7 +551,7 @@ A lazy module's interfaces and members are marked when it loads, and only
 what the module itself defined: before it runs, the host snapshots the
 global's constructors and the functions on the marked prototypes
 (`JS_SnapshotPlatformInterfaces`), and afterwards marks only what is new
-(`runtime_platform_window_open` and `_close`). A page's class on the global,
+(`js_runtime_platform_window_open` and `_close`). A page's class on the global,
 or a method or native a page put on an interface
 (`NodeList.prototype.each = Array.prototype.map`), was there before and stays
 as it is, however it was compiled: a large ES module and restored bytecode
@@ -561,8 +561,8 @@ its ensure native run that step in the same window.
 
 ### Interface snapshot
 
-When a realm's start-up script ends, `runtime_snapshot_interfaces`
-(`src/js_runtime/runtime_creation.inc`) has the engine mark the interfaces
+When a realm's start-up script ends, `js_runtime_snapshot_interfaces`
+(`src/js_runtime/js_runtime_bootstrap.c`) has the engine mark the interfaces
 as they are: every class prototype, every function the global object
 holds with its prototype and their methods, and the namespace objects
 `Math`, `JSON`, `Reflect`, `Atomics`, `Intl`, `WebAssembly`, `CSS` and
@@ -908,8 +908,44 @@ change that can alter a cascade (native DOM writes, parser input, stylesheet
 and viewport changes, the colour scheme, container geometry, the fullscreen
 element) moves the host style generation (`document_style_generation()`) or a
 keyed input, which empties the cache. Removed nodes are evicted, so a
-destroyed node's address cannot answer for a new one, and used geometry is
-never retained.
+destroyed node's address cannot answer for a new one. Used sizes are never
+retained. A used-geometry read (width, height, padding) keeps only what it
+needs of each ancestor, whether it is a containing block and its horizontal
+padding, in geometry records beside the cache; a connected mutation, a
+forced layout build or the end of the task releases them.
+
+A read flushes the layout only when its answer can depend on it. A property
+the cascade alone answers (the style-only rows of the registry, but
+`transform`) and a custom property skip the flush when the page has no
+container queries. On a page that has them, such a read first resolves on
+trial: the cascade runs through the retained styles while the stylesheet's
+count of container consultations (`style_container_consults()`) is watched,
+and every cache on the way re-counts the consultations behind what it holds
+(a retained style carries whether it, or an ancestor it inherits from,
+consulted a container; `var()` lookups and the font chain of registered
+lengths carry the same flag). An answer that consulted no container query or
+unit is the same before and after the flush and is returned without it;
+otherwise the read flushes and resolves again, and nothing resolved after
+the consultation is retained. While the transition watcher waits for the
+before-change styles a flush gives it, the read flushes and notifies it, so
+write, read, write starts a transition on such a page.
+`TILEFINCH_TRACE_CONTAINER_TRIAL` counts the outcomes, and set to `verify`
+checks every accepted read against the flushed one
+([diagnostic switches](../DIAGNOSTIC_SWITCHES.md)).
+
+A `var()` expansion is bounded in nesting and in substitutions. A value cut
+at either bound depends on where in an enclosing expansion its lookup stood,
+so it answers that lookup alone: it is kept in neither the `var()` table,
+the lease, nor the font chain.
+
+Each of these caches has a checker in host builds
+(`src/cache_verify.h`, `TILEFINCH_TRACE_INVALIDATION_VERIFY`): a retained
+style, a memo hit, a read answered from the geometry records, a `var()`
+value from the lease and a font-chain style are each computed again from
+the sheet with no cache and compared, together with whether the fresh
+computation consulted a container or read a custom property the cached
+value does not record. A new cache on this path gets a checker and a
+planted miss in `tests/suites/browser_engine_cache_verify.inc` with it.
 
 ## Engine representations
 

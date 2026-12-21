@@ -107,7 +107,7 @@ static inline bool style_subject_outside_custom_scopes(
    begin <= order < end belong to the tree under `carrier`. A component
    without adopted sheets keeps a <style> in each instance's root, so the
    bound is one per admitted root, DOM_BRIDGE_SHADOW_ROOT_LIMIT (asserted
-   in js_dom_handles.inc); the table grows with use. */
+   in js_dom_handles.c); the table grows with use. */
 #define STYLE_SHADOW_SCOPE_LIMIT 2048u
 typedef struct StyleShadowScope {
     unsigned begin;

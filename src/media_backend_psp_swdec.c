@@ -15,6 +15,7 @@
 #endif
 
 #include "media_backend_psp_policy.h"
+#include "tf_probe.h"
 #include "psp_thread_contract.h"
 #include "swdec/swdec_audio_fence.h"
 #include "swdec/swdec_audio_clock.h"
@@ -939,9 +940,7 @@ static void swdec_publish_picture(
 #endif
         } else {
             backend->api->csc_off();
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            backend->trace_prebind_mismatch++;
-#endif
+            TF_PROBE_ADD(backend->trace_prebind_mismatch, 1);
         }
     }
     if (!converted)
@@ -1016,9 +1015,7 @@ static void swdec_select_speed(PspSwdecBackend *backend)
     if (speed != backend->speed) {
         backend->api->set_speed(backend->decoder, speed);
         backend->speed = speed;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        backend->trace_speed_changes++;
-#endif
+        TF_PROBE_ADD(backend->trace_speed_changes, 1);
     }
 }
 
@@ -1174,9 +1171,7 @@ static int swdec_worker_main(SceSize arguments, void *argument)
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             backend->trace_job_last_end_us = sceKernelGetSystemTimeWide();
 #endif
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            chained = true;
-#endif
+            TF_PROBE_SET(chained, true);
             swdec_job_ring_finish(&backend->ring, index);
         }
     }
@@ -1565,17 +1560,13 @@ static MediaBackendResult swdec_collect(
            a window snapshot sees each job's counters change together. */
         if (job->dropped_late) {
             backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            backend->trace_submit_drops++;
-            backend->trace_worker_late_drops++;
-#endif
+            TF_PROBE_ADD(backend->trace_submit_drops, 1);
+            TF_PROBE_ADD(backend->trace_worker_late_drops, 1);
             continue;
         }
         if (job->csc_failed) {
             backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            backend->trace_csc_failures++;
-#endif
+            TF_PROBE_ADD(backend->trace_csc_failures, 1);
         }
         int result = job->result;
         int worker_error = job->error != 0 ? job->error
@@ -1818,9 +1809,7 @@ static bool swdec_au_make_room(PspSwdecBackend *backend)
             backend->au_write = 0;
         }
         backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        backend->trace_full_drops++;
-#endif
+        TF_PROBE_ADD(backend->trace_full_drops, 1);
         return true;
     }
     if (backend->au_count != 0 && !backend->au_queue[backend->au_head].keyframe
@@ -1836,9 +1825,7 @@ static bool swdec_au_make_room(PspSwdecBackend *backend)
 #endif
         swdec_au_pop(backend);
         backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        backend->trace_skip_drops++;
-#endif
+        TF_PROBE_ADD(backend->trace_skip_drops, 1);
         return true;
     }
     return false;
@@ -2157,9 +2144,7 @@ static MediaBackendResult swdec_submit(
                the next keyframe can be decoded. Keep showing the last
                picture while audio keeps the clock. */
             backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            backend->trace_full_drops++;
-#endif
+            TF_PROBE_ADD(backend->trace_full_drops, 1);
             return MEDIA_BACKEND_ACCEPTED;
         }
         backend->au_skip_incoming = false;
@@ -2181,9 +2166,7 @@ static MediaBackendResult swdec_submit(
             swdec_dispatch_queued(backend, error, error_size);
         if (dispatched == MEDIA_BACKEND_ERROR) return dispatched;
         if (!swdec_au_enqueue(backend, sample, payload, length)) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            backend->trace_queue_full++;
-#endif
+            TF_PROBE_ADD(backend->trace_queue_full, 1);
             /* Before playback starts nothing plays behind the queue: wait
                rather than drop pictures startup is still gathering. */
             if (!backend->have_audio || !swdec_playback_started(backend))
@@ -2201,9 +2184,7 @@ static MediaBackendResult swdec_submit(
             if (!placed && sample->keyframe) {
                 /* A keyframe restarts decoding: everything queued before it
                    is expendable. */
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                backend->trace_full_drops += backend->au_count;
-#endif
+                TF_PROBE_ADD(backend->trace_full_drops, backend->au_count);
                 backend->stats.dropped_video_frames += backend->au_count;
                 swdec_au_clear(backend);
                 placed = swdec_au_enqueue(backend, sample, payload, length);
@@ -2211,9 +2192,7 @@ static MediaBackendResult swdec_submit(
             }
             if (!placed) {
                 backend->stats.dropped_video_frames++;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                backend->trace_full_drops++;
-#endif
+                TF_PROBE_ADD(backend->trace_full_drops, 1);
                 if (!sample->keyframe
                     && !swdec_au_is_non_reference(
                            payload, length,
@@ -2303,9 +2282,7 @@ static MediaBackendResult swdec_recover_me_when_idle(
     if (action == SWDEC_ME_RECOVERY_WAIT) return MEDIA_BACKEND_WOULD_BLOCK;
     bool recovered = backend->api->recover_me() == 0
         && (!backend->have_audio || backend->api->audio_setup() == 0);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    backend->trace_me_recoveries++;
-#endif
+    TF_PROBE_ADD(backend->trace_me_recoveries, 1);
     psp_log_printf("tilefinch-swdec-me: event=recover ok=%d pending-reset=%d\n",
                    recovered ? 1 : 0, backend->reset_gate.pending ? 1 : 0);
     if (!recovered) {
@@ -3326,9 +3303,7 @@ static bool swdec_reset(void *opaque, char *error, size_t error_size)
 {
     PspSwdecBackend *backend = opaque;
     if (backend == NULL) return false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    backend->trace_resets++;
-#endif
+    TF_PROBE_ADD(backend->trace_resets, 1);
     if (backend->reset_failed) {
         swdec_error(error, error_size, "software decoder reset failed");
         return false;

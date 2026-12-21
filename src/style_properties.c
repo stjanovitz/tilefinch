@@ -124,29 +124,61 @@ size_t skip_css_space_and_comments(const char *text, size_t length,
 size_t find_declaration_end(const char *text, size_t length,
                                    size_t at)
 {
+    static const uint8_t special[256] = {
+        ['\''] = 1, ['"'] = 1, ['/'] = 2, ['('] = 3,
+        [')'] = 4, ['{'] = 5, ['}'] = 5, [';'] = 5
+    };
     int parentheses = 0;
-    char quote = 0;
-    for (size_t end = at; end < length; end++) {
-        if (quote != 0) {
-            if (text[end] == '\\' && end + 1 < length) end++;
-            else if (text[end] == quote) quote = 0;
+    size_t end = at;
+    while (end < length) {
+        uint8_t cls = 0;
+        while (end < length
+               && (cls = special[(unsigned char) text[end]]) == 0) {
+            end++;
+        }
+        if (end >= length) return length;
+        char c = text[end];
+        if (cls == 5u) {
+            if (parentheses == 0) return end;
+            end++;
             continue;
         }
-        if (text[end] == '\'' || text[end] == '"') {
-            quote = text[end];
+        if (cls == 3u) {
+            parentheses++;
+            end++;
             continue;
         }
-        if (text[end] == '/' && end + 1 < length && text[end + 1] == '*') {
+        if (cls == 4u) {
+            if (parentheses > 0) parentheses--;
+            end++;
+            continue;
+        }
+        if (cls == 1u) {
+            char quote = c;
+            end++;
+            while (end < length) {
+                char q = text[end];
+                if (q == '\\' && end + 1 < length) {
+                    end += 2;
+                    continue;
+                }
+                end++;
+                if (q == quote) break;
+            }
+            continue;
+        }
+        /* cls == 2u: '/' */
+        if (end + 1 < length && text[end + 1] == '*') {
             end += 2;
             while (end + 1 < length
-                   && !(text[end] == '*' && text[end + 1] == '/')) end++;
+                   && !(text[end] == '*' && text[end + 1] == '/')) {
+                end++;
+            }
+            if (end + 1 < length) end += 2;
+            else return length;
             continue;
         }
-        if (text[end] == '(') parentheses++;
-        else if (text[end] == ')' && parentheses > 0) parentheses--;
-        else if ((text[end] == '{' || text[end] == '}')
-                 && parentheses == 0) return end;
-        else if (text[end] == ';' && parentheses == 0) return end;
+        end++;
     }
     return length;
 }

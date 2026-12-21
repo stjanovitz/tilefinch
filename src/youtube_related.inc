@@ -9,25 +9,25 @@ static void lite_watch_owner(const YoutubeLiteSpan *renderer, YoutubeLiteWatch *
     YoutubeLiteSpan endpoint, browse, thumbnail, list, first;
     char id[YOUTUBE_CHANNEL_ID_CAPACITY] = {0};
     if (watch->owner_id[0] != '\0'
-        || !lite_json_member(renderer, "navigationEndpoint", &endpoint)
-        || !lite_json_member(&endpoint, "browseEndpoint", &browse)
-        || !lite_member_string(&browse, "browseId", id, sizeof(id), false)
-        || !lite_valid_account_id(id, true)) return;
+        || !youtube_lite_json_member(renderer, "navigationEndpoint", &endpoint)
+        || !youtube_lite_json_member(&endpoint, "browseEndpoint", &browse)
+        || !youtube_lite_member_string(&browse, "browseId", id, sizeof(id), false)
+        || !youtube_lite_valid_account_id(id, true)) return;
     memcpy(watch->owner_id, id, sizeof(id));
     char handle[YOUTUBE_LITE_HANDLE_LIMIT] = {0};
-    bool valid = lite_member_string(&browse, "canonicalBaseUrl", handle, sizeof(handle), false)
+    bool valid = youtube_lite_member_string(&browse, "canonicalBaseUrl", handle, sizeof(handle), false)
         && handle[0] == '/' && handle[1] == '@' && handle[2] != '\0';
     for (const char *at = handle + 2; valid && *at != '\0'; at++)
         valid = isalnum((unsigned char) *at) || strchr("._-%", *at) != NULL;
     if (valid) memcpy(watch->owner_handle, handle, sizeof(handle));
     if (watch->video.channel[0] == '\0')
-        (void) lite_text_runs(renderer, "title", watch->video.channel, sizeof(watch->video.channel));
+        (void) youtube_lite_text_runs(renderer, "title", watch->video.channel, sizeof(watch->video.channel));
     char avatar[YOUTUBE_LITE_AVATAR_LIMIT] = {0};
     const char *cursor = NULL;
-    if (lite_json_member(renderer, "thumbnail", &thumbnail)
-        && lite_json_member(&thumbnail, "thumbnails", &list)
-        && lite_array_next(&list, &cursor, &first)
-        && lite_member_string(&first, "url", avatar + 6, sizeof(avatar) - 6u, false)) {
+    if (youtube_lite_json_member(renderer, "thumbnail", &thumbnail)
+        && youtube_lite_json_member(&thumbnail, "thumbnails", &list)
+        && youtube_lite_array_next(&list, &cursor, &first)
+        && youtube_lite_member_string(&first, "url", avatar + 6, sizeof(avatar) - 6u, false)) {
         /* Protocol-relative URLs are common in owner cards. */
         const char *url = avatar + 6;
         if (url[0] == '/' && url[1] == '/') url = memcpy(avatar, "https:", 6);
@@ -55,7 +55,7 @@ static bool lite_related_extra(const YoutubeLiteSpan *renderer, size_t kind,
     char type[48];
     if (!watch_route || videos == NULL
         || (kind == YOUTUBE_LITE_RENDERER_LOCKUP
-            && (!lite_member_string(renderer, "contentType", type, sizeof(type), false)
+            && (!youtube_lite_member_string(renderer, "contentType", type, sizeof(type), false)
                 || strcmp(type, "LOCKUP_CONTENT_TYPE_PLAYLIST") != 0)))
         return kind == YOUTUBE_LITE_RENDERER_COMPACT_PLAYLIST;
     lite_parse_playlist_record(renderer, &record);
@@ -82,13 +82,13 @@ static const char *lite_watch_channel_link(const YoutubeLiteWatch *watch)
 static bool lite_html_watch_owner(YoutubeLiteHtml *html, const YoutubeLiteWatch *watch)
 {
     if (!watch->video.channel[0]) return true;
-    return lite_html_text(html, "<div id=yt-watch-owner>")
+    return youtube_lite_html_text(html, "<div id=yt-watch-owner>")
         && (!watch->owner_avatar[0] || !watch->owner_id[0]
             || strcmp(watch->owner_id, lite_watch_channel_link(watch)) != 0
             || lite_html_wrapped(html, "<img class=channel-avatar src=\"",
                     watch->owner_avatar, "\" width=24 height=24 loading=lazy alt=\"\">"))
-        && lite_html_escape(html, watch->video.channel)
-        && lite_html_text(html, "</div>");
+        && youtube_lite_html_escape(html, watch->video.channel)
+        && youtube_lite_html_text(html, "</div>");
 }
 
 static bool lite_html_watch_channel(YoutubeLiteHtml *html, const YoutubeLiteWatch *watch)
@@ -96,22 +96,22 @@ static bool lite_html_watch_channel(YoutubeLiteHtml *html, const YoutubeLiteWatc
     const char *id = lite_watch_channel_link(watch);
     if (id[0] == '\0') return true;
     bool owner = strcmp(watch->owner_id, id) == 0;
-    return lite_html_text(html, "<a id=yt-watch-channel class=comments-link "
+    return youtube_lite_html_text(html, "<a id=yt-watch-channel class=comments-link "
             "href=\"https://www.youtube.com")
         && (owner && watch->owner_handle[0] != '\0'
-            ? lite_html_escape(html, watch->owner_handle)
-            : lite_html_format(html, "/channel/%s", id))
-        && lite_html_text(html, "\">")
+            ? youtube_lite_html_escape(html, watch->owner_handle)
+            : youtube_lite_html_format(html, "/channel/%s", id))
+        && youtube_lite_html_text(html, "\">")
         && (tilefinch_ui_translation_bound_language() == TILEFINCH_UI_LANGUAGE_ENGLISH
-            ? lite_html_text(html, "View channel")
-            : lite_html_ui_markup(html, "{{Open}}: ") && lite_html_escape(html, watch->video.channel))
-        && lite_html_text(html, "</a> ");
+            ? youtube_lite_html_text(html, "View channel")
+            : youtube_lite_html_ui_markup(html, "{{Open}}: ") && youtube_lite_html_escape(html, watch->video.channel))
+        && youtube_lite_html_text(html, "</a> ");
 }
 
 /* Library pages link each other: Watch Later, Playlists and History. */
 static bool lite_html_library_nav(YoutubeLiteHtml *html)
 {
-    return lite_html_ui_markup(html,
+    return youtube_lite_html_ui_markup(html,
         "<nav><a class=comments-link href=\"https://www.youtube.com/playlist?list=WL\">{{Watch Later}}</a> "
         "<a class=comments-link href=\"https://www.youtube.com/feed/playlists\">{{Playlists}}</a> "
         "<a class=comments-link href=\"https://www.youtube.com/feed/history\">{{History}}</a></nav>");

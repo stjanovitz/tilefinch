@@ -180,6 +180,32 @@ void psp_scripts_off_session_answered(PspScriptsOffSession *session);
 PspSettingResult psp_basic_fallback_setting_apply(
     TilefinchSettings *profile, PspUiState *ui, BrowserBasicFallbackMode mode);
 
+/* Custom root CAs (data/custom-roots.pem). The trust set is fixed for the
+   process: boot pins the validated user bundle before the transport starts,
+   and once started the transport keeps its trust set until exit, so every
+   response verified in one session was verified under one trust set (what
+   the lock colour and Site information describe). ui->custom_ca_bundle is
+   the saved choice, ui->custom_ca_bundle_active the trust set in use, and
+   ui->custom_ca_bundle_restart that the two differ until a restart.
+
+   psp_custom_roots_boot: `checked` when this start tried the user's bundle
+   (live network, no trace) and `active` when it is in use.
+   psp_custom_roots_notice: the toast for a bundle that is on but not in
+   use (NULL otherwise); boot shows it once the chrome is up.
+   psp_custom_roots_changed: after Options saved `enabled`; `same_bundle`
+   when the file just validated is the bundle already in use.
+   psp_custom_roots_refused: the transport dropped the pinned bundle because
+   it changed or became unreadable after boot validated it.
+   psp_custom_roots_disk_cache_saves: responses verified under the user's
+   roots are not written to the disk cache, so a later start under other
+   roots never serves them. */
+void psp_custom_roots_boot(PspUiState *ui, bool requested, bool checked,
+                           bool active);
+const char *psp_custom_roots_notice(const PspUiState *ui);
+void psp_custom_roots_changed(PspUiState *ui, bool enabled, bool same_bundle);
+void psp_custom_roots_refused(PspUiState *ui);
+bool psp_custom_roots_disk_cache_saves(const PspUiState *ui);
+
 /* Copy every chrome setting the profile alone determines into `ui`. Boot
    calls it once before the first frame; settings that also depend on the
    start page, the boot configuration or a live session are set by the

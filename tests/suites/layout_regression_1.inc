@@ -224,6 +224,8 @@
     CHECK(test_generated_content_counters_and_markers(&budget) == 0);
     CHECK(test_generated_counter_analysis_is_shared(&budget) == 0);
     CHECK(test_generated_counter_resource_reuse(&budget) == 0);
+    CHECK(test_generated_counter_measurements_follow_class(&budget) == 0);
+    CHECK(test_generated_counter_measurements_other_shapes(&budget) == 0);
     CHECK(test_reuse_image_load_in_place(&budget) == 0);
     CHECK(test_generated_counter_lookup_work(&budget) == 0);
     CHECK(test_retained_matches_reuse(&budget) == 0);

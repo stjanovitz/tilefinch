@@ -108,3 +108,34 @@ only its real service hosts are reported separately. A certificate-policy,
 expiry, or missing-trust failure makes the audit exit nonzero and must be
 reviewed. A confirmed broken server may be recorded as such; the audit must
 not be made green by trusting its leaf or intermediate certificate.
+
+## Optional user-supplied root bundle (`data/custom-roots.pem`)
+
+Users can replace the trust store without waiting for a release by placing
+a PEM file at `data/custom-roots.pem` (under the persistent `data/`
+directory) and enabling **Settings → Privacy & security → Custom root CAs**
+(`CUSTOMCA` in `profile.cfg`, off by default). While the setting is on, the
+file is the whole trust store and `roots.pem` is not consulted, so the
+[user guide](../docs/USER_GUIDE.md) tells users to start the file from a
+copy of `roots.pem`. The choice applies at the next start: the transport
+keeps one trust set for the life of the process.
+
+At every start `tilefinch_ca_bundle_validate_file`
+(`src/ca_bundle_validate.c`) enforces the 64 KiB transport buffer ceiling, a
+64-certificate limit, exact `CERTIFICATE` PEM blocks only (a `-----BEGIN `
+or `-----END ` marker anywhere else, a private key or an embedded NUL byte
+refuses the file), and X.509 v3 BasicConstraints `cA=TRUE` on every entry.
+On the PSP each block is also read by Mbed TLS's own PEM reader, which must
+find the same blocks with the same bytes, and parsed alone by Mbed TLS. The
+transport then trusts the file only if the bytes it loads have the SHA-256
+the validator accepted (`fetch_set_pinned_ca_bundle_path`). When the file is
+absent, fails validation, or changes or becomes unreadable before the
+transport loads it, Tilefinch uses the bundled `roots.pem` and tells the
+user; HTTPS fails closed only if the bundled roots cannot be loaded either.
+
+The TLS session cache key includes the SHA-256 of the installed bundle
+(libcurl hashes `CURLOPT_CAINFO_BLOB` into it, and the cross-boot store keeps
+that key), so a session made under one trust set is never resumed under
+another. A start with the user's roots in use does not save the disk HTTP
+cache. Signed app updates continue to verify manifests against their own
+pinned update root key rather than the TLS trust store.

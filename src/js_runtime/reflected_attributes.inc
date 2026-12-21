@@ -630,7 +630,7 @@ static bool reflect_install_aria_element_references(ScriptRuntime *host,
     return ok;
 }
 
-static bool runtime_install_reflected_attributes(ScriptRuntime *host,
+bool js_runtime_install_reflected_attributes(ScriptRuntime *host,
                                                  JSValueConst global)
 {
     JSContext *context = host->context;

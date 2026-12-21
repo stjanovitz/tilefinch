@@ -67,6 +67,13 @@ static bool style_input_is_push_button(lxb_dom_node_t *node)
             || (length == 5 && strncasecmp(type, "reset", 5) == 0));
 }
 
+static bool style_input_is_hidden(lxb_dom_node_t *node)
+{
+    size_t length = 0;
+    const char *type = document_attribute(node, "type", &length);
+    return type != NULL && length == 6 && strncasecmp(type, "hidden", 6) == 0;
+}
+
 static bool style_input_has_special_appearance(lxb_dom_node_t *node)
 {
     size_t length = 0;
@@ -596,6 +603,23 @@ static void style_apply_modern_properties(const Stylesheet *sheet,
         }
         style->font_size_unit = active
             ? (uint8_t) (1u + (percent > 250u ? 250u : percent)) : 0u;
+    }
+    if ((mask & STYLE_MODERN_ANCHOR) != 0) {
+        if (retained_modern_value(sheet, lookup, "anchor-name", value)
+            && value[0] != '\0' && !modern_keyword(value, "none")) {
+            style->has_anchor_name = 1u;
+        }
+        if (style->out_of_flow || style->fixed_position) {
+            if ((retained_modern_value(sheet, lookup, "position-anchor", value)
+                 && value[0] != '\0' && !modern_keyword(value, "auto"))
+                || (retained_modern_value(sheet, lookup, "position-area", value)
+                    && value[0] != '\0' && !modern_keyword(value, "none"))
+                || (retained_modern_value(sheet, lookup, "position-visibility",
+                                          value)
+                    && value[0] != '\0' && !modern_keyword(value, "always"))) {
+                style->has_anchor_positioned = 1u;
+            }
+        }
     }
     if (paint_dirty) {
         (void) style_apply_paint_stack(
@@ -1137,7 +1161,8 @@ static ComputedStyle default_style(const Stylesheet *sheet,
     if (tag == LXB_TAG_SCRIPT || tag == LXB_TAG_STYLE
         || tag == LXB_TAG_HEAD || tag == LXB_TAG_META
         || tag == LXB_TAG_LINK || tag == LXB_TAG_TITLE
-        || tag == LXB_TAG_SOURCE
+        || tag == LXB_TAG_SOURCE || tag == LXB_TAG_TEMPLATE
+        || (tag == LXB_TAG_INPUT && style_input_is_hidden(node))
         || (tag == LXB_TAG_NOSCRIPT
             && (sheet == NULL || !sheet->noscript_rendered))) {
         style.display = DISPLAY_NONE;
@@ -3666,6 +3691,11 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
             (style->filter_code & ~STYLE_DIRECTION_RTL) | direction);
         style->root_font_size = root_font_size;
         style->root_font_size_fraction = root_font_size_fraction;
+        /* These mark the element's own retained anchor declarations, which
+           layout reads; `all` does not reach retained properties, so the
+           parent's marks must not come along with `all: inherit`. */
+        style->has_anchor_name = 0u;
+        style->has_anchor_positioned = 0u;
     }
     ComputedStyle declared;
     stylesheet_declaration_values(sheet, declaration, &declared);
@@ -3742,35 +3772,39 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
     if (parsed
         && (declaration->deferred_program_reserved
             & STYLE_DEFERRED_LOGICAL) != 0) {
+        unsigned initial_axes = style->filter_code
+            & (STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL);
         unsigned final_axes = resolved.filter_code
             & (STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL);
-        resolved = *style;
-        resolved.filter_code = (uint8_t) (
-            (resolved.filter_code
-             & ~(STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL))
-            | final_axes);
-        mask = 0;
-        mask_high = 0;
-        deferred_inherit = 0;
-        if (declaration->deferred_program_offset != UINT32_MAX
-            && !sheet->resolve_scratch->font_ch_basis_active) {
-            parsed = style_apply_deferred_program_basis(
-                mutable_sheet, declaration->deferred_declarations,
-                declaration->deferred_length,
-                declaration->deferred_program_offset,
-                declaration->deferred_program_count, rule->important,
-                (declaration->deferred_program_reserved
-                 & STYLE_DEFERRED_NO_FONT_SIZE) == 0,
-                &resolved, &mask, &mask_high, &deferred_inherit);
-        } else {
-            parsed = style_parse_declarations(
-                mutable_sheet, declaration->deferred_declarations,
-                declaration->deferred_length, &resolved, &mask, &mask_high,
-                &deferred_inherit, false, rule->important ? 1 : 0,
-                NULL, NULL);
+        if (final_axes != initial_axes) {
+            resolved = *style;
+            resolved.filter_code = (uint8_t) (
+                (resolved.filter_code
+                 & ~(STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL))
+                | final_axes);
+            mask = 0;
+            mask_high = 0;
+            deferred_inherit = 0;
+            if (declaration->deferred_program_offset != UINT32_MAX
+                && !sheet->resolve_scratch->font_ch_basis_active) {
+                parsed = style_apply_deferred_program_basis(
+                    mutable_sheet, declaration->deferred_declarations,
+                    declaration->deferred_length,
+                    declaration->deferred_program_offset,
+                    declaration->deferred_program_count, rule->important,
+                    (declaration->deferred_program_reserved
+                     & STYLE_DEFERRED_NO_FONT_SIZE) == 0,
+                    &resolved, &mask, &mask_high, &deferred_inherit);
+            } else {
+                parsed = style_parse_declarations(
+                    mutable_sheet, declaration->deferred_declarations,
+                    declaration->deferred_length, &resolved, &mask, &mask_high,
+                    &deferred_inherit, false, rule->important ? 1 : 0,
+                    NULL, NULL);
+            }
+            font_ch_pending =
+                font_ch_pending || sheet->resolve_scratch->font_ch_pending;
         }
-        font_ch_pending =
-            font_ch_pending || sheet->resolve_scratch->font_ch_pending;
     }
     *sheet->resolve_scratch = saved_scratch;
     sheet->resolve_scratch->font_ch_pending =
@@ -3877,6 +3911,38 @@ static void resolve_sizing_em_lengths(ComputedStyle *style)
         &style->min_width, &style->min_width_offset, font_size_fixed);
     resolve_sizing_em_length(
         &style->max_width, &style->max_width_offset, font_size_fixed);
+}
+
+void stylesheet_position_try_apply(const Stylesheet *sheet,
+                                   const StylePositionTryRule *rule,
+                                   lxb_dom_node_t *node,
+                                   ComputedStyle *style)
+{
+    if (sheet == NULL || rule == NULL || sheet->resolve_scratch == NULL)
+        return;
+    /* The declaration parser resolves against the element the scratch
+       names, as the cascade set it up for that element: here the cascade
+       is over, so name it again. Lengths take the element's final font. */
+    Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    StyleResolveScratch saved = *scratch;
+    scratch->resolution_node = node;
+    scratch->resolution_pseudo = PSEUDO_NONE;
+    scratch->font_resolution_inherited =
+        (computed_style_font_size_fixed(style) + 32) / 64;
+    scratch->font_resolution_parent = scratch->font_resolution_inherited;
+    scratch->font_resolution_root =
+        (computed_style_root_font_size_fixed(style) + 32) / 64;
+    scratch->font_resolution_active = true;
+    scratch->font_resolution_locked = true;
+    style_container_units_for_node(mutable_sheet, node);
+    uint64_t mask = 0, mask_high = 0;
+    (void) style_parse_declarations(
+        mutable_sheet, rule->declarations, rule->declarations_length, style,
+        &mask, &mask_high, NULL, false, 0, NULL, NULL);
+    *scratch = saved;
+    /* An em width is kept as a coefficient for the end of the cascade. */
+    resolve_sizing_em_lengths(style);
 }
 
 static void resolve_overflow_clip_margin(ComputedStyle *style)
@@ -4628,12 +4694,18 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
         if (node != first_summary) style.display = DISPLAY_NONE;
     }
     /* `open` is a boolean attribute: Lexbor reports no value for the
-       common valueless `<dialog open>`, so test presence, not a value. */
+       common valueless `<dialog open>`, so test presence, not a value.
+       The HTML UA sheet's input[type=hidden i] display:none is
+       !important, so no author rule gives a hidden input a box (layout
+       skips it unconditionally). <template>'s display:none is an ordinary
+       UA default (default_style) that author CSS overrides. */
     if ((style_tag_is(node, "dialog")
          && !lxb_dom_element_has_attribute(
                 lxb_dom_interface_element(node),
                 (const lxb_char_t *) "open", 4))
-        || style_tag_is(node, "template")) {
+        || (node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && node->ns == LXB_NS_HTML && node->local_name == LXB_TAG_INPUT
+            && style_input_is_hidden(node))) {
         style.display = DISPLAY_NONE;
     }
     /* SVG metadata elements never generate a rendering box.  This is a

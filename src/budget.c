@@ -250,6 +250,85 @@ static void budget_capture_global_peak(Budget *budget)
 #endif
 }
 
+static BudgetOwnerTrack *budget_owner_track_find(Budget *budget,
+                                                 BudgetAllocationOwner owner)
+{
+    uint8_t last = budget->last_owner_slot;
+    if (last < BUDGET_OWNER_TRACK_SLOTS
+        && budget->owner_tracks[last].owner == owner) {
+        return &budget->owner_tracks[last];
+    }
+    for (size_t i = 0; i < BUDGET_OWNER_TRACK_SLOTS; i++) {
+        if (budget->owner_tracks[i].owner == owner) {
+            budget->last_owner_slot = (uint8_t) i;
+            return &budget->owner_tracks[i];
+        }
+    }
+    return NULL;
+}
+
+static void budget_owner_track_add(Budget *budget,
+                                   BudgetAllocationOwner owner,
+                                   uint64_t sequence)
+{
+    if (owner == BUDGET_ALLOCATION_OWNER_NONE) return;
+    BudgetOwnerTrack *slot = budget_owner_track_find(budget, owner);
+    if (slot != NULL) {
+        if (slot->active_allocations < UINT32_MAX) {
+            slot->active_allocations++;
+            return;
+        }
+        /* Overflow guard: demote to untracked. */
+        budget->untracked_owner_allocations +=
+            (size_t) slot->active_allocations + 1u;
+        if (owner > budget->untracked_high_water_owner) {
+            budget->untracked_high_water_owner = owner;
+        }
+        slot->owner = BUDGET_ALLOCATION_OWNER_NONE;
+        slot->active_allocations = 0;
+        slot->min_sequence = 0;
+        return;
+    }
+    if (owner > budget->untracked_high_water_owner) {
+        for (size_t i = 0; i < BUDGET_OWNER_TRACK_SLOTS; i++) {
+            if (budget->owner_tracks[i].owner == BUDGET_ALLOCATION_OWNER_NONE) {
+                budget->owner_tracks[i].owner = owner;
+                budget->owner_tracks[i].active_allocations = 1u;
+                budget->owner_tracks[i].min_sequence = sequence;
+                budget->last_owner_slot = (uint8_t) i;
+                return;
+            }
+        }
+    }
+    budget->untracked_owner_allocations++;
+    if (owner > budget->untracked_high_water_owner) {
+        budget->untracked_high_water_owner = owner;
+    }
+}
+
+static void budget_owner_track_remove(Budget *budget,
+                                      BudgetAllocationOwner owner)
+{
+    if (owner == BUDGET_ALLOCATION_OWNER_NONE) return;
+    BudgetOwnerTrack *slot = budget_owner_track_find(budget, owner);
+    if (slot != NULL) {
+        if (slot->active_allocations > 1u) {
+            slot->active_allocations--;
+        } else {
+            slot->owner = BUDGET_ALLOCATION_OWNER_NONE;
+            slot->active_allocations = 0;
+            slot->min_sequence = 0;
+        }
+        return;
+    }
+    if (budget->untracked_owner_allocations != 0) {
+        budget->untracked_owner_allocations--;
+        if (budget->untracked_owner_allocations == 0) {
+            budget->untracked_high_water_owner = BUDGET_ALLOCATION_OWNER_NONE;
+        }
+    }
+}
+
 static void budget_category_grow(Budget *budget, BudgetCategory category,
                                  size_t charge, bool allocation)
 {
@@ -440,6 +519,8 @@ void *budget_malloc_category(Budget *budget, BudgetCategory category,
     header->data.sequence = ++budget->next_sequence;
     budget_debug_trap(header->data.sequence);
     header_set_allocation_owner(header, budget->active_allocation_owner);
+    budget_owner_track_add(budget, budget->active_allocation_owner,
+                           header->data.sequence);
     header->data.previous = NULL;
     header->data.next = budget->allocation_head;
     if (header->data.next != NULL) {
@@ -505,6 +586,8 @@ void *budget_malloc_cacheline_category(Budget *budget,
     header->data.sequence = ++budget->next_sequence;
     budget_debug_trap(header->data.sequence);
     header_set_allocation_owner(header, budget->active_allocation_owner);
+    budget_owner_track_add(budget, budget->active_allocation_owner,
+                           header->data.sequence);
     header->data.previous = NULL;
     header->data.next = budget->allocation_head;
     if (header->data.next != NULL)
@@ -725,6 +808,7 @@ void budget_free(Budget *budget, void *ptr)
     }
     BudgetCategory category = header_category(header);
     bool external = header_is_external(header);
+    BudgetAllocationOwner alloc_owner = header_allocation_owner(header);
     if (header->data.previous != NULL) {
         header->data.previous->data.next = header->data.next;
     } else {
@@ -734,6 +818,9 @@ void budget_free(Budget *budget, void *ptr)
         header->data.next->data.previous = header->data.previous;
     }
     header->data.magic = 0;
+    if (!external) {
+        budget_owner_track_remove(budget, alloc_owner);
+    }
     if (header_is_lexbor(header) && lexbor_active_allocations != 0) {
         lexbor_active_allocations--;
     }
@@ -761,6 +848,10 @@ void budget_free(Budget *budget, void *ptr)
         if (repaired) budget->accounting_repair_count++;
         budget->current = 0;
         budget->external_reserved = 0;
+        memset(budget->owner_tracks, 0, sizeof(budget->owner_tracks));
+        budget->untracked_owner_allocations = 0;
+        budget->untracked_high_water_owner = BUDGET_ALLOCATION_OWNER_NONE;
+        budget->last_owner_slot = 0;
         if (budget == lexbor_budget) lexbor_active_allocations = 0;
         for (size_t i = 0; i < BUDGET_CATEGORY_COUNT; i++) {
             budget->categories[i].current = 0;
@@ -1011,8 +1102,26 @@ void budget_rollback_owner_category(Budget *budget,
     if (budget == NULL || owner == BUDGET_ALLOCATION_OWNER_NONE
         || owner > BUDGET_ALLOCATION_OWNER_MAX) return;
     category = valid_category(category);
+    BudgetOwnerTrack *slot = budget_owner_track_find(budget, owner);
+    if (slot == NULL) {
+        if (owner > budget->untracked_high_water_owner) return;
+        AllocationHeader *header = budget->allocation_head;
+        while (header != NULL) {
+            AllocationHeader *next = header->data.next;
+            if (header_allocation_owner(header) == owner
+                && header_category(header) == category
+                && !header_is_external(header)) {
+                budget_free(budget, header + 1);
+            }
+            header = next;
+        }
+        return;
+    }
+    uint64_t min_seq = slot->min_sequence;
     AllocationHeader *header = budget->allocation_head;
-    while (header != NULL) {
+    while (header != NULL && slot->owner == owner
+           && slot->active_allocations != 0
+           && header->data.sequence >= min_seq) {
         AllocationHeader *next = header->data.next;
         if (header_allocation_owner(header) == owner
             && header_category(header) == category

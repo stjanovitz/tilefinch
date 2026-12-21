@@ -1,5 +1,9 @@
 # Linux touchscreen panel
 
+This page is for developers running a
+[packaged application](../../docs/libtilefinch/APPLICATION.md) on a
+dedicated Linux touchscreen.
+
 A small example of a device booting straight into a local HTML application.
 This is a standalone consumer of the **installed** libtilefinch C SDK. There
 is no browser chrome, desktop session, SDL, Qt, GPU renderer or web server.

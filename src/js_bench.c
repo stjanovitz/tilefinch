@@ -373,7 +373,7 @@ static int js_bench_runtime_open(JsBenchRuntime *bench,
     }
     if (bench->runtime == NULL) return -1;
     JS_SetMemoryLimit(bench->runtime, memory_limit);
-    /* The browser's device guard (runtime_creation.inc). */
+    /* The browser's device guard (js_runtime.c). */
     JS_SetMaxStackSize(bench->runtime, 1024u * 1024u);
     JS_SetModuleLoaderFunc(bench->runtime, NULL, js_bench_stub_module_loader,
                            NULL);

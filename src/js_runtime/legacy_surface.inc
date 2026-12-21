@@ -745,7 +745,7 @@ static bool legacy_define_missing_members(JSContext *context,
     return true;
 }
 
-static bool legacy_define_frame_window_members(JSContext *realm,
+bool js_rt_legacy_define_frame_window_members(JSContext *realm,
                                                JSValueConst global)
 {
     return legacy_define_missing_members(realm, global,
@@ -894,7 +894,7 @@ static bool legacy_define_window_members(ScriptRuntime *host,
 
 /* Installed after hardening.js, which publishes the private WeakMap
    factory document.all's first read uses. */
-static bool runtime_install_legacy_surface(ScriptRuntime *host,
+bool js_runtime_install_legacy_surface(ScriptRuntime *host,
                                            JSValueConst global)
 {
     JSContext *context = host->context;

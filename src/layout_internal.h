@@ -306,6 +306,16 @@ typedef struct {
     bool generated_pseudo;
 } LayoutStackingContext;
 
+/* The commands [start, end) of a positioned box (LayoutContext
+   .positioned_ranges, post-order). Its in-flow content paints as one unit
+   at its tree position, before the positioned boxes inside it, which are
+   units of their own (CSS 2.1 E.2 step 8); a z-index: auto box is no
+   stacking context, so only these ranges say what is its own content. */
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+} LayoutPositionedRange;
+
 /* A positioned box laid out once its auto-height containing block finished
    (LayoutContext.positioned_height_jobs). Its commands [start, end) paint
    as if emitted at `anchor`, the command index its tree position gave it,
@@ -334,6 +344,8 @@ typedef struct {
 } LayoutVisibilityRange;
 
 typedef struct LayoutBidiFlow LayoutBidiFlow;
+typedef struct LayoutAnchorTable LayoutAnchorTable;
+typedef struct LayoutAnchorActive LayoutAnchorActive;
 
 typedef struct {
     lxb_dom_node_t *node;
@@ -347,6 +359,9 @@ typedef struct {
     int width;
     uint8_t kind;
     bool ignore_own_width;
+    /* The measurement printed a CSS counter (LayoutContext.counter_reads):
+       a change anywhere before it in the document can move it. */
+    bool reads_counters;
     uint64_t stamp;
 } LayoutIntrinsicCacheEntry;
 
@@ -419,10 +434,11 @@ typedef struct {
        of the changed names. */
     uint64_t variable_reads;
     uint64_t inline_variables;
-    /* Bit 1 << pseudo: that pseudo-element was resolved from exactly
-       `style` and generates nothing (no custom property read). Dropped
-       with the entry, so any change that could restyle the element
-       re-resolves it. */
+    /* Bit 1 << pseudo: that pseudo-element generates nothing (no custom
+       property read). A ::before/::after bit holds whatever copy of
+       `style` it was resolved from (layout_reuse_pseudo_absent); a
+       placeholder's only from exactly `style`. Dropped with the entry, so
+       any change that could restyle the element re-resolves it. */
     uint8_t pseudo_absent;
     /* LAYOUT_REUSE_FONT_DEPENDENT: the style read font metrics (`ch`);
        LAYOUT_REUSE_CONTAINER_DEPENDENT: it consulted a container query and
@@ -472,6 +488,7 @@ typedef struct {
        columns once every row's single-column cells are merged
        (layout_table.c); any more split evenly. */
     uint8_t span_count;
+    bool reads_counters; /* as LayoutIntrinsicCacheEntry.reads_counters */
     TableSpanCell spans[LAYOUT_TABLE_ROW_SPAN_CELLS];
     uint64_t stamp;
 } LayoutReuseTableRowEntry;
@@ -572,11 +589,15 @@ struct LayoutReuseCache {
     lxb_dom_node_t *pending_intrinsic_nodes[16];
     uint8_t pending_intrinsic_count;
     bool pending_intrinsic_clear;
+    /* Counter values moved: drop every entry that printed a counter. */
+    bool pending_intrinsic_counters;
     LayoutReuseTableRowEntry *table_rows;
     LayoutReuseStats stats;
     /* Font/image arrivals do not change CSS counter operations. Transfer the
        existing bounded index between builds rather than keeping a second
-       copy. Any DOM/style invalidation discards the whole ordered prefix. */
+       copy. Any DOM/style invalidation discards the whole ordered prefix,
+       and with it every retained measurement that printed a counter
+       (reads_counters): the changed element need not contain it. */
     LayoutCounterEntry *counter_entries;
     const lxb_dom_node_t *counter_root;
     size_t counter_count, counter_capacity;
@@ -806,6 +827,10 @@ typedef struct {
     bool counter_entries_bounded_out;
     bool counter_entries_prepared;
     bool counter_entries_allocation_failed;
+    /* Counter values generated content has resolved so far, including
+       those inside retained measurements a lookup returned: a measurement
+       that saw this move printed a counter. */
+    uint32_t counter_reads;
     size_t trace_paint_lines;
     size_t trace_flex_translate_lines;
     size_t trace_flex_sizing_lines;
@@ -876,6 +901,12 @@ typedef struct {
     LayoutVisibilityRange *visibility_ranges;
     size_t visibility_range_count;
     size_t visibility_range_capacity;
+    LayoutPositionedRange *positioned_ranges;
+    size_t positioned_range_count;
+    size_t positioned_range_capacity;
+    /* A range could not be recorded: paint positioned commands in source
+       order rather than with an incomplete unit tree. */
+    bool positioned_ranges_lost;
     uint64_t slice_started_ns;
     size_t slice_units;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -948,11 +979,29 @@ typedef struct {
         lxb_dom_node_t *node, *containing_node, *link_container;
         int x, y, width;
         size_t paint_anchor;
+        uint32_t sequence;
     } positioned_height_jobs[LAYOUT_BOTTOM_FIXUP_LIMIT];
     size_t positioned_height_job_count;
     LayoutDeferredPaint *deferred_paint;
     size_t deferred_paint_count;
     size_t deferred_paint_capacity;
+    /* The last deferred box left in place: its anchor and command end. */
+    size_t deferred_in_place_anchor;
+    size_t deferred_in_place_end;
+    /* Deferred boxes are numbered as they are queued, which is tree order
+       (layout_deferred_sequence). Two of them can hold the same anchor
+       without being neighbours in the tree: one queued before a positioned
+       box began, the other inside it before it emitted anything. The
+       numbers of the box left in place and of the last recorded range tell
+       a box that follows one of them from a box that precedes it. */
+    uint32_t deferred_sequence;
+    uint32_t deferred_in_place_sequence;
+    uint32_t deferred_last_sequence;
+    LayoutAnchorTable *anchors;
+    const LayoutAnchorActive *anchor_active;
+    /* Queued anchor-positioned boxes waiting for a containing block's
+       layout_block to finish (layout_anchor_finish_host). */
+    size_t anchor_host_jobs;
     LineAtomicStack line_atomics;
     /* The block whose descendants layout_block is currently placing. A box
        reached through an inline or display:contents <a href> between it and
@@ -1024,8 +1073,9 @@ static inline const ImageResource *layout_replaced_image(
 void layout_reuse_clear_counters(LayoutReuseCache *cache);
 void layout_reuse_container_state_changed(LayoutReuseCache *cache);
 /* A pseudo-element of `node` known, from the reuse cache, to generate
-   nothing when resolved from `parent` (its element's style): layout skips
-   resolving it again. Callers read only generated_content of an absent
+   nothing when resolved from `parent` (its element's style, or for
+   ::before/::after any adjusted copy of it): layout skips resolving it
+   again. Callers read only generated_content of an absent
    pseudo-element. */
 bool layout_reuse_pseudo_absent(const LayoutReuseCache *cache,
                                 const Stylesheet *sheet,
@@ -1498,6 +1548,9 @@ struct LayoutBlockScratch {
     ComputedStyle style;
     LineState line;
     PositionedBox descendant_positioned_box;
+    /* Queued anchor-positioned boxes when the block began: those whose
+       containing block it is come later (layout_anchor_finish_host). */
+    size_t anchor_job_mark;
     /* Row-flex ordering and ordinary-block float propagation are disjoint
        passes. Keep child output separate from its inherited float input. */
     union {
@@ -1857,10 +1910,17 @@ bool layout_cooperate(LayoutContext *context, lxb_dom_node_t *node);
 bool layout_cooperate_timed(LayoutContext *context);
 bool layout_insert_commands(LayoutContext *context, size_t index,
                             const DrawCommand *commands, size_t count);
+/* The next number of the order deferred boxes are queued in. */
+static inline uint32_t layout_deferred_sequence(LayoutContext *context)
+{
+    return ++context->deferred_sequence;
+}
 /* Record a deferred positioned box's commands [start, end) to paint at
-   `anchor` (LayoutDeferredPaint). False only when out of memory. */
+   `anchor` (LayoutDeferredPaint); `sequence` is the number the box was
+   queued with. False only when out of memory. */
 bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
-                                  size_t start, size_t end);
+                                  size_t start, size_t end,
+                                  uint32_t sequence);
 /* What one flex or grid container's out-of-flow children, placed in tree
    order, learned about their later siblings' paint
    (layout_record_positioned_item_paint): zero before the first. */
@@ -2212,5 +2272,86 @@ bool layout_boxes_overflow_placement(LayoutBoxLookup lookup,
                                      const void *boxes,
                                      const lxb_dom_node_t *node,
                                      LayoutScrollPlacement *placement);
+
+/* Everything a subtree's layout can append to, so a discarded attempt (an
+   anchor-positioning fallback that overflowed) leaves no trace: draw,
+   link, control and node-box lists and the side tables keyed by them. */
+typedef struct {
+    size_t commands, links, controls, node_boxes, fixed, sticky;
+    size_t bidi_glyphs, bidi_commands, generated_text, gradients;
+    size_t inline_fragments, grid_columns, visual_priority;
+    size_t stacking_contexts, visibility_ranges, deferred_paint;
+    size_t positioned_ranges;
+    size_t bottom_fixups, positioned_height_jobs, counter_entries;
+    uint32_t unresolved_heights;
+    uint8_t backdrop_filters, focus_inset_slots, focus_inset_offscreen,
+        focus_pseudo_visibility, empty_fixed;
+} LayoutAttemptSnapshot;
+void layout_attempt_snapshot(const LayoutContext *context,
+                             LayoutAttemptSnapshot *snapshot);
+void layout_attempt_restore(LayoutContext *context,
+                            const LayoutAttemptSnapshot *snapshot);
+
+/* CSS Anchor Positioning (layout_anchor.c). The candidate style and
+   inset-modified containing block of the one box layout_anchor's job
+   runner is placing; never its descendants. */
+struct LayoutAnchorActive {
+    const lxb_dom_node_t *node;
+    const ComputedStyle *style;
+    bool suppress_fixed;
+    bool has_anchor_rect;
+    bool area_mode;
+    uint8_t align_x; /* 0=none, 1=start, 2=center, 3=end, 4=anchor-center */
+    uint8_t align_y;
+    int anchor_x, anchor_y, anchor_w, anchor_h;
+    int imcb_x, imcb_y, imcb_w, imcb_h;
+};
+
+/* One pointer test per box on pages without anchor positioning. */
+static inline const LayoutAnchorActive *layout_anchor_active_for(
+    const LayoutContext *context, const lxb_dom_node_t *node)
+{
+    const LayoutAnchorActive *active = context->anchor_active;
+    return active != NULL && active->node == node ? active : NULL;
+}
+
+void layout_anchor_destroy(Budget *budget, LayoutAnchorTable *anchors);
+void layout_anchor_shift_paint_anchors(LayoutContext *context,
+                                       size_t index, size_t count);
+/* A positioned box that began with `first` boxes queued has finished at
+   command `end`. The boxes queued inside it that it did not place (a fixed
+   box, whose containing block is further out) come after it in tree order,
+   and its own content paints as one unit: they paint at its end, not in
+   the middle of it or, when it had emitted nothing yet, before it. */
+void layout_anchor_hold_paint_anchors(LayoutContext *context, size_t first,
+                                      size_t end);
+void layout_anchor_register_node(LayoutContext *context, lxb_dom_node_t *node,
+                                 bool fixed_subtree);
+bool layout_anchor_should_defer(LayoutContext *context, lxb_dom_node_t *node,
+                                const ComputedStyle *style);
+/* Places an anchor-positioned box: queued until its containing block is
+   final (or the end of layout), or laid out at once if the queue is full.
+   False only when layout itself failed. */
+bool layout_anchor_defer(LayoutContext *context, lxb_dom_node_t *node,
+                         const ComputedStyle *style,
+                         const ComputedStyle *parent_style,
+                         const PositionedBox *positioned_box, int x, int y);
+/* The number of queued boxes, for layout_anchor_finish_host's `first`. */
+size_t layout_anchor_job_count(const LayoutContext *context);
+/* Runs the queued boxes whose containing block is `host`, now that its
+   padding box (`box`, `padding_height`) is final. They were queued while
+   it was laid out, at or after `first`. */
+bool layout_anchor_finish_host(LayoutContext *context,
+                               const lxb_dom_node_t *host,
+                               const PositionedBox *box, int padding_height,
+                               size_t first);
+void layout_anchor_adjust_positioned_axes(
+    const LayoutAnchorActive *active, const ComputedStyle *style,
+    int cb_x, int cb_y, int cb_w, int cb_h, int outer_w, int border_h,
+    int left, int right, int top, int bottom, int *target_x, int *target_y);
+/* Runs the remaining queued boxes; raises *bottom and *right to the
+   scrollable overflow of those that scroll with the document. */
+bool layout_finish_anchor_jobs(LayoutContext *context, int *bottom,
+                               int *right);
 
 #endif /* TILEFINCH_LAYOUT_INTERNAL_H */

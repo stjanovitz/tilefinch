@@ -145,6 +145,7 @@ static int test_save_fingerprint(void)
     tilefinch_settings_set_content_blocker_paywall_scripts(profile, true);
     tilefinch_settings_set_tab_hibernation_enabled(profile, true);
     tilefinch_settings_set_tls_session_persistence(profile, false);
+    tilefinch_settings_set_custom_ca_bundle(profile, true);
     tilefinch_settings_set_save_diagnostic_reports(profile, true);
     tilefinch_settings_set_youtube_topics(profile, false);
     tilefinch_settings_set_wifi_diagnostics(profile, true);
@@ -548,6 +549,7 @@ int main(void)
           && tilefinch_settings_live_cache_kib(profile) == 512
           && !tilefinch_settings_persist_local_storage(profile)
           && tilefinch_settings_tls_session_persistence(profile)
+          && !tilefinch_settings_custom_ca_bundle(profile)
           && !tilefinch_settings_save_diagnostic_reports(profile)
           && tilefinch_settings_screen_timeout(profile) == BROWSER_SCREEN_TIMEOUT_SMART
           && !tilefinch_settings_wifi_diagnostics(profile)
@@ -648,6 +650,7 @@ int main(void)
     tilefinch_settings_set_live_cache_kib(profile, 4096);
     tilefinch_settings_set_persist_local_storage(profile, true);
     tilefinch_settings_set_tls_session_persistence(profile, false);
+    tilefinch_settings_set_custom_ca_bundle(profile, true);
     tilefinch_settings_set_save_diagnostic_reports(profile, true);
     tilefinch_settings_set_wifi_diagnostics(profile, true);
     tilefinch_settings_set_youtube_topics(profile, false);
@@ -954,6 +957,7 @@ int main(void)
           && tilefinch_settings_live_cache_kib(loaded) == 4096
           && tilefinch_settings_persist_local_storage(loaded)
           && !tilefinch_settings_tls_session_persistence(loaded)
+          && tilefinch_settings_custom_ca_bundle(loaded)
           && tilefinch_settings_save_diagnostic_reports(loaded)
           && tilefinch_settings_wifi_diagnostics(loaded)
           && !tilefinch_settings_youtube_topics(loaded)
@@ -1120,6 +1124,7 @@ int main(void)
           && tilefinch_settings_live_cache_kib(legacy_loaded) == 512
           && !tilefinch_settings_persist_local_storage(legacy_loaded)
           && tilefinch_settings_tls_session_persistence(legacy_loaded)
+          && !tilefinch_settings_custom_ca_bundle(legacy_loaded)
           && !tilefinch_settings_save_diagnostic_reports(legacy_loaded)
           && tilefinch_settings_javascript_enabled(legacy_loaded)
           && tilefinch_settings_site_javascript_enabled(

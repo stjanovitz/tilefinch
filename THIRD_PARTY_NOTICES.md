@@ -63,7 +63,8 @@ runtime assets or immutable engine data.
   compact tables not consumed by its outline backend, and make partial
   variation initialization and retries safe after allocation refusal. The
   outline-only backend omits embedded bitmap image decoding while preserving
-  strike metadata and sizing behavior.
+  strike metadata and sizing behavior. The Unicode character-map search
+  includes a backport of the upstream reverse-iteration bounds fix.
 - **Public Suffix List** (exact snapshot and source in `public_suffix/README.md` in the notice bundle):
   MPL-2.0 data encoded as a checked-in DAFSA. The fixed-set decoder in
   `src/public_suffix.c` was adapted from libpsl/Chromium under its

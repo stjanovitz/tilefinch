@@ -12,7 +12,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         runtime->document->content_security_policy_changed = NULL;
         runtime->document->content_security_policy_changed_opaque = NULL;
     }
-    image_preloads_destroy(runtime);
+    js_rt_image_preloads_destroy(runtime);
 #ifndef TILEFINCH_NO_TRACE
     if (tilefinch_trace_gc()) {
         ScriptHeapGrowth growth;
@@ -43,7 +43,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
 #ifdef TILEFINCH_LIBRARY_BRIDGE
     tf_bridge_destroy(runtime);
 #endif
-    audio_slots_retire(runtime);
+    js_rt_audio_slots_retire(runtime);
     js_rt_media_capture_release(runtime);
     document_body_snapshot_destroy(&runtime->memory_rescue);
     if (runtime->geometry_layout != NULL) {
@@ -202,7 +202,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         runtime->opfs_storage_manager = JS_UNDEFINED;
         runtime->game_audio_host_suspend = JS_UNDEFINED;
         runtime->game_audio_host_complete = JS_UNDEFINED;
-        audio_slots_release_values(runtime);
+        js_rt_audio_slots_release_values(runtime);
         runtime->bridge.current_script = JS_NULL;
         for (size_t slot = 0; slot < SCRIPT_WORKER_REALM_LIMIT; slot++) {
             if (runtime->worker_realms[slot].context == NULL) continue;
@@ -222,7 +222,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         JS_SetGCPacingHook(runtime->runtime, NULL, NULL);
         JS_SetLazyCompileHook(runtime->runtime, NULL, NULL);
         if (runtime->profile != NULL) {
-            script_profile_release(runtime->context, runtime->profile);
+            js_rt_script_profile_release(runtime->context, runtime->profile);
             budget_free(budget, runtime->profile);
             runtime->profile = NULL;
         }

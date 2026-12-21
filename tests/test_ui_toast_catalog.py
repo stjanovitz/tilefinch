@@ -3,7 +3,7 @@
 the active interface catalog, and the catalog keeps no key nothing uses.
 
 draw_toast translates ui->status at paint time, one line at a time, keeping
-a trailing progress count (" 45%") verbatim (psp_ui.c, ui_toast_line_text).
+a trailing progress count (" 45%") verbatim (psp_ui_panels.c, ui_toast_line_text).
 A literal with no key stays English in every language, so this test lists
 each one. Run it with --list to print the gaps instead of failing.
 
@@ -78,7 +78,10 @@ STATUS_CALLS = (
 )
 
 SOURCES = ("src/psp_app/*.c", "src/psp_app/*.inc",
-           "src/psp_script_main.c", "src/psp_ui.c",
+           "src/psp_script_main.c", "src/psp_ui.c", "src/psp_ui_draw.c",
+           "src/psp_ui_media.c",
+           "src/psp_ui_surfaces.c", "src/psp_ui_panels.c",
+           "src/psp_ui_internal.h",
            "src/psp_ui_menu.c", "src/psp_ui_media_8888.c",
            "src/psp_offline_store.c", "src/psp_glyph_component_session.c",
            "src/psp_ui_theme.c", "src/psp_media_session.c", "src/psp_media_playlist.inc",
@@ -142,8 +145,8 @@ RETURN_EXPRESSION = re.compile(r'\breturn\b((?:[^;"]|"(?:[^"\\]|\\.)*")*);')
 # a site's storage choice and its explanation, the Site data & storage
 # rows, and the Site information actions. Their section headings and
 # empty-list line are UiSiteDataLine literals with a negative row.
-PAINTED_TABLES = {"psp_ui.c": ("ui_site_storage_states", "explanations",
-                               "fixed", "site_info_actions")}
+PAINTED_TABLES = {"psp_ui_panels.c": ("ui_site_storage_states", "explanations",
+                                      "fixed", "site_info_actions")}
 # A plain on/off setting's two confirmations, initialized by name in its
 # descriptor (psp_ui_settings.c) and shown by the app's generic handler.
 STATUS_FIELD = re.compile(

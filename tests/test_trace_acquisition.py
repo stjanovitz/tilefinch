@@ -1284,7 +1284,7 @@ console.log(JSON.stringify({summary:d.summary(),origins:o.summary(),
 
 class TraceFormatDriftTests(unittest.TestCase):
     def test_acquisition_expects_the_trace_version_the_engine_writes(self) -> None:
-        writer = (ROOT / "src" / "fetch" / "trace_capture.inc").read_text(encoding="utf-8")
+        writer = (ROOT / "src" / "fetch" / "fetch_trace_capture.c").read_text(encoding="utf-8")
         versions = set(re.findall(r'"psp-http-trace=([0-9]+)\\n"', writer))
         self.assertEqual(versions, {ACQUIRE.CURRENT_TRACE_VERSION})
 

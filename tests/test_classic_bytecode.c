@@ -1180,9 +1180,9 @@ int main(void)
 {
     /* These ceilings are sized for bytecode that carries its script's text.
        A script of 8 KiB or more now keeps its text outside the heap
-       (evaluation.inc, "Function source outside the heap") and its bytecode
-       is about 0.4 of the source; test_function_source_store.c covers the
-       table with that. */
+       (js_runtime_evaluation.c, "Function source outside the heap") and
+       its bytecode is about 0.4 of the source; test_function_source_store.c
+       covers the table with that. */
     setenv("TILEFINCH_JS_SOURCE_STORE", "keep", 1);
     CHECK(test_revisit_hits_after_response_eviction() == 0);
     puts("classic bytecode survives response eviction: PASS");

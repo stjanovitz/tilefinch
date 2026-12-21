@@ -3577,6 +3577,16 @@ static int test_geometry_read_proofs(void)
         {"", "", "for(let j=0;j<700;j++){n.setAttribute('aria-k'+j,'1');"
          "n.removeAttribute('aria-k'+j)}"
          "if(n.offsetWidth!==60)throw Error('item')", 6, false},
+        /* On a page with @container rules, hidden/unobserved data-* writes
+           still keep geometry-proof intact, while a visible class/style write
+           that can toggle container-type refuses and rebuilds. */
+        {"@container (min-width: 10px) { .item { width: 40px; } }", "",
+         "n.setAttribute('data-bookkeep', String(i));"
+         "if(n.offsetWidth!==60)throw Error('cq-data')", 10, true},
+        {"@container (min-width: 10px) { .item { width: 40px; } }"
+         ".box.cq { container-type: inline-size; }", "",
+         "b.className=i%2?'box cq':'box';"
+         GEOMETRY_PROOF_FLIP("n.offsetWidth"), 10, false},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         size_t builds = 0;
@@ -3632,6 +3642,137 @@ static int test_generated_expression_attribute_invalidates_geometry(void)
         "globalThis.pocSummary=a+','+b})()",
         "<generated-attr-geometry>", &result) && result.success);
     CHECK(result.geometry_snapshot_builds >= 2);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* A class that sets counter-increment moves the count another element's
+   ::before prints. Script-forced geometry builds with the page's reuse cache
+   must follow the class both ways: removing it again used to leave the
+   sibling at the incremented count's width. */
+static int test_counter_class_toggle_geometry(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    config.resources.enabled = false;
+    char page[4096], error[256] = {0};
+    /* Pages of fewer than 256 nodes keep no reuse cache. */
+    char filler[2400];
+    size_t at = 0;
+    for (unsigned i = 0; i < 300; i++) at += (size_t) snprintf(
+        filler + at, sizeof(filler) - at, "<i></i>");
+    int length = snprintf(page, sizeof(page),
+        "<!doctype html><style>body{margin:0}.fill{display:none}"
+        ".item.on{counter-increment:k 100}"
+        "#sib::before{content:counter(k)}</style>"
+        "<div id=item class=item>x</div>"
+        "<span id=sib style=\"display:inline-block\">y</span>"
+        "<div class=fill>%s</div>", filler);
+    CHECK(length > 0 && (size_t) length < sizeof(page));
+    BrowserEngine *engine = browser_engine_create(&config, error,
+                                                  sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://counter-toggle.test/", page, (size_t) length, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(navigation_relayout(nav) && nav->page.layout_reuse != NULL);
+    ScriptResult result = {0};
+    bool ran = script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "(()=>{const n=document.getElementById('item'),"
+        "t=document.getElementById('sib'),off=t.offsetWidth;let on=-1;"
+        "for(let i=0;i<6;i++){n.className=i%2?'item':'item on';"
+        "const w=t.offsetWidth;if(i%2===0){if(on<0)on=w;"
+        "if(w===off||w!==on)throw Error('on '+i+':'+w+' off '+off)}"
+        "else if(w!==off)throw Error('off '+i+':'+w+' want '+off)}"
+        "globalThis.pocSummary=off+','+on})()",
+        "<counter-toggle-geometry>", &result) && result.success;
+    if (!ran) fprintf(stderr, "counter toggle: %s\n", result.error);
+    CHECK(ran);
+    CHECK(result.geometry_snapshot_builds >= 5);
+    /* The published layout agrees with the last read (class removed). */
+    CHECK(navigation_relayout(nav));
+    char check[160];
+    const char *comma = strchr(result.summary, ',');
+    CHECK(comma != NULL);
+    int check_length = snprintf(check, sizeof(check),
+        "(()=>{if(document.getElementById('sib').offsetWidth!==%.*s)"
+        "throw Error('published')})()",
+        (int) (comma - result.summary), result.summary);
+    CHECK(check_length > 0 && (size_t) check_length < sizeof(check));
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime, check,
+        "<counter-toggle-published>", &result) && result.success);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* The same counter move through other invalidations that discard the
+   counter index: an appended style element that sets counter-increment,
+   and a :has() answer that sets it. */
+static int test_counter_has_and_appended_style_geometry(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    config.resources.enabled = false;
+    char page[4096], error[256] = {0};
+    /* Pages of fewer than 256 nodes keep no reuse cache. */
+    char filler[2400];
+    size_t at = 0;
+    for (unsigned i = 0; i < 300; i++) at += (size_t) snprintf(
+        filler + at, sizeof(filler) - at, "<i></i>");
+    int length = snprintf(page, sizeof(page),
+        "<!doctype html><style>body{margin:0}.fill{display:none}"
+        "#box:has(.on){counter-increment:k 100}"
+        "#sib::before{content:counter(k)}</style>"
+        "<div id=box><i id=item>x</i></div>"
+        "<span id=sib style=\"display:inline-block\">y</span>"
+        "<div class=fill>%s</div>", filler);
+    CHECK(length > 0 && (size_t) length < sizeof(page));
+    BrowserEngine *engine = browser_engine_create(&config, error,
+                                                  sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://counter-has.test/", page, (size_t) length, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(navigation_relayout(nav) && nav->page.layout_reuse != NULL);
+    /* A read sees an appended <style> at once (the in-place append); a
+       removed one only after the relayout, by design
+       (navigation_settle_read_sheets). Each round ends with the style gone
+       and the class off. */
+    ScriptResult result = {0};
+    for (unsigned round = 0; round < 2; round++) {
+        bool ran = script_runtime_evaluate_diagnostic(nav->page.runtime,
+            "(()=>{const t=document.getElementById('sib'),off=t.offsetWidth;"
+            "const was=globalThis.counterOff;"
+            "if(was!==undefined&&off!==was)throw Error('off '+off+' was '+was);"
+            "globalThis.counterOff=off;"
+            "const s=document.createElement('style');"
+            "s.textContent='#box{counter-increment:k 1000}';"
+            "document.head.appendChild(s);const a=t.offsetWidth;"
+            "if(a<=off)throw Error('appended '+a+' off '+off);"
+            "s.remove()})()",
+            "<counter-style-geometry>", &result) && result.success;
+        if (!ran) fprintf(stderr, "counter appended style %u: %s\n", round,
+                          result.error);
+        CHECK(ran);
+        CHECK(navigation_relayout(nav));
+    }
+    bool ran = script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "(()=>{const n=document.getElementById('item'),"
+        "t=document.getElementById('sib'),off=t.offsetWidth;let on=-1;"
+        "if(off!==globalThis.counterOff)"
+        "throw Error('off '+off+' was '+globalThis.counterOff);"
+        "for(let i=0;i<6;i++){n.className=i%2?'':'on';"
+        "const w=t.offsetWidth;if(i%2===0){if(on<0)on=w;"
+        "if(w===off||w!==on)throw Error('on '+i+':'+w+' off '+off)}"
+        "else if(w!==off)throw Error('off '+i+':'+w+' want '+off)}})()",
+        "<counter-has-geometry>", &result) && result.success;
+    if (!ran) fprintf(stderr, "counter :has(): %s\n", result.error);
+    CHECK(ran);
+    CHECK(result.geometry_snapshot_builds >= 5);
     browser_engine_destroy(engine);
     return 0;
 }
@@ -3743,6 +3884,261 @@ static int test_computed_style_local_container_dependency(void)
     return 0;
 }
 
+/* The container-free trial (computed_style_resolve): on a page with
+   container queries, a style-only read whose answer no container query or
+   unit reaches skips the layout flush; one that any such rule reaches,
+   through the element, an ancestor, a var() value, a unit or a registered
+   length, still flushes and answers the new container size. */
+static const char container_trial_page[] =
+    "<!doctype html><style>body{margin:0}"
+    "#box{container-type:inline-size;width:250px}#box.wide{width:400px}"
+    "#free.on{opacity:0.25;visibility:hidden;display:inline}"
+    "@container (min-width:300px){#own{color:rgb(1, 2, 3);"
+    "visibility:hidden;font-size:20px}#wrap{--x:rgb(4, 5, 6)}"
+    "#anc{font-size:30px}}"
+    "@container (min-width:100px){#px:has(.extra){"
+    "border-bottom-color:rgb(1, 2, 3)}}"
+    ".v{color:var(--x, rgb(0, 0, 0))}"
+    "@property --gap{syntax:'<length>';inherits:true;initial-value:0px}"
+    "#g{--gap:2em;border-left:var(--gap) solid}"
+    "#cu{--u:calc(10cqw + 1px);font-size:var(--u)}"
+    "</style><div id=box%s><div id=own><span id=kid>k</span></div>"
+    "<div id=wrap><i id=v1 class=v>a</i><i id=v2 class=v>b</i></div>"
+    "<span id=inl style='font-size:calc(10cqw + 1px)'>u</span>"
+    "<span id=cu>c</span><div id=anc><b id=g>g</b></div>"
+    "<div id=px><span id=py>y</span></div></div>"
+    "<div id=free>Independent</div>";
+
+static BrowserEngine *container_trial_open(bool wide)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    char error[256] = {0}, page[1400];
+    int length = snprintf(page, sizeof(page), container_trial_page,
+                          wide ? " class=wide" : "");
+    if (length <= 0 || (size_t) length >= sizeof(page)) return NULL;
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    if (engine == NULL) return NULL;
+    if (!browser_engine_commit_html(engine, "https://container-trial.test/",
+                                    page, (size_t) length, true)) {
+        browser_engine_destroy(engine);
+        return NULL;
+    }
+    return engine;
+}
+
+static bool container_trial_run(NavigationSession *nav, const char *label,
+                                const char *source, ScriptResult *result)
+{
+    bool ran = script_runtime_evaluate_diagnostic(nav->page.runtime, source,
+                                                  label, result)
+        && result->success;
+    if (!ran) fprintf(stderr, "%s: %s\n", label, result->error);
+    return ran;
+}
+
+static int test_computed_style_container_trial(void)
+{
+    BrowserEngine *engine = container_trial_open(false);
+    CHECK(engine != NULL);
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(stylesheet_has_container_queries(&nav->page.stylesheet));
+    ScriptResult result = {0};
+    CHECK(container_trial_run(nav, "<trial-setup>",
+        "globalThis.box=document.getElementById('box');"
+        "globalThis.read=(id,p)=>getComputedStyle(document.getElementById(id))[p];"
+        "globalThis.expect=(id,p,want)=>{const got=read(id,p);"
+        "if(got!==want)throw Error(id+' '+p+' '+got+' want '+want)};"
+        "box.offsetWidth", &result));
+    size_t builds = result.geometry_snapshot_builds;
+    /* An element no container rule reaches: no flush. Opacity is outside
+       the twelve properties the uncached proof answers. */
+    CHECK(container_trial_run(nav, "<trial-free>",
+        "const free=document.getElementById('free');"
+        "free.className='on';expect('free','opacity','0.25');"
+        "free.className='';expect('free','visibility','visible');"
+        "free.className='on';expect('free','display','inline');", &result));
+    if (result.geometry_snapshot_builds != builds)
+        fprintf(stderr, "trial free reads built %zu snapshots\n",
+                result.geometry_snapshot_builds - builds);
+    CHECK(result.geometry_snapshot_builds == builds);
+    /* Each read is the first after the container crosses the query: own
+       rules, inheritance, var() (the second through the variable cache),
+       inline and var() container units, a registered em length under a
+       container-dependent font size. Every one flushes. */
+    static const char *const reads[][4] = {
+        {"own", "color", "rgb(0, 0, 0)", "rgb(1, 2, 3)"},
+        {"kid", "color", "rgb(0, 0, 0)", "rgb(1, 2, 3)"},
+        {"kid", "visibility", "visible", "hidden"},
+        {"kid", "fontSize", "16px", "20px"},
+        {"v1", "color", "rgb(0, 0, 0)", "rgb(4, 5, 6)"},
+        {"v2", "color", "rgb(0, 0, 0)", "rgb(4, 5, 6)"},
+        {"inl", "fontSize", "26px", "41px"},
+        {"cu", "fontSize", "26px", "41px"},
+        {"g", "borderLeftWidth", "32px", "60px"},
+    };
+    for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+        for (unsigned wide = 0; wide < 2; wide++) {
+            char source[256];
+            /* Settle the other width first, then cross. */
+            int length = snprintf(source, sizeof(source),
+                "box.className='%s';box.offsetWidth;box.className='%s';"
+                "expect('%s','%s','%s')", wide ? "" : "wide",
+                wide ? "wide" : "", reads[i][0], reads[i][1],
+                reads[i][2 + wide]);
+            CHECK(length > 0 && (size_t) length < sizeof(source));
+            CHECK(container_trial_run(nav, "<trial-crossing>", source,
+                                      &result));
+        }
+    }
+    /* v2 after v1, the container unchanged and only an unrelated element
+       written: the variable cache still holds --x from v1's lookup, and
+       the read still flushes. */
+    CHECK(container_trial_run(nav, "<trial-var-hit>",
+        "box.className='wide';expect('v1','color','rgb(4, 5, 6)');"
+        "document.getElementById('free').className='';", &result));
+    builds = result.geometry_snapshot_builds;
+    CHECK(container_trial_run(nav, "<trial-var-hit-read>",
+        "expect('v2','color','rgb(4, 5, 6)')", &result));
+    CHECK(result.geometry_snapshot_builds > builds);
+    /* An entry cached while it consulted nothing, kept by its parent's key
+       after :has() makes that parent match a container rule: the read
+       flushes. */
+    CHECK(container_trial_run(nav, "<trial-revalidated>",
+        "expect('py','opacity','1');box.offsetWidth;"
+        "const extra=document.createElement('i');extra.className='extra';"
+        "document.getElementById('px').appendChild(extra);", &result));
+    builds = result.geometry_snapshot_builds;
+    CHECK(container_trial_run(nav, "<trial-revalidated-read>",
+        "expect('py','opacity','1');"
+        "expect('px','borderBottomColor','rgb(1, 2, 3)')", &result));
+    CHECK(result.geometry_snapshot_builds > builds);
+    /* A trial that found a consultation leaves nothing stale cached: after
+       the crossing, every read matches a page opened wide. */
+    static const char probe[] =
+        "box.className='%s';box.offsetWidth;box.className='%s';"
+        "pocSummary=['kid','own','v1','v2','g','cu','free','py']"
+        ".map(id=>['color','visibility','fontSize','opacity',"
+        "'borderLeftWidth','display'].map(p=>read(id,p)).join(',')).join(';')";
+    char source[512], crossed[1024];
+    int length = snprintf(source, sizeof(source), probe, "", "wide");
+    CHECK(length > 0 && (size_t) length < sizeof(source));
+    CHECK(container_trial_run(nav, "<trial-crossed>",
+        "document.getElementById('free').className='';"
+        "document.getElementById('px').textContent='';"
+        "document.getElementById('px').innerHTML='<span id=py>y</span>'",
+        &result));
+    CHECK(container_trial_run(nav, "<trial-crossed-read>", source, &result));
+    snprintf(crossed, sizeof(crossed), "%s", result.summary);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    engine = container_trial_open(true);
+    CHECK(engine != NULL);
+    nav = browser_engine_navigation(engine);
+    CHECK(container_trial_run(nav, "<trial-fresh>",
+        "globalThis.box=document.getElementById('box');"
+        "globalThis.read=(id,p)=>getComputedStyle(document.getElementById(id))[p];"
+        "globalThis.expect=(id,p,want)=>{const got=read(id,p);"
+        "if(got!==want)throw Error(id+' '+p+' '+got+' want '+want)};"
+        "pocSummary=['kid','own','v1','v2','g','cu','free','py']"
+        ".map(id=>['color','visibility','fontSize','opacity',"
+        "'borderLeftWidth','display'].map(p=>read(id,p)).join(',')).join(';')",
+        &result));
+    if (strcmp(crossed, result.summary) != 0)
+        fprintf(stderr, "trial crossed %s\nfresh %s\n", crossed,
+                result.summary);
+    CHECK(strcmp(crossed, result.summary) == 0);
+    /* A truncated layout: a container-free style-only read, written or
+       not, does not complete it (no geometry snapshot); a used size does.
+       The truncation is marked on the complete layout, which the read path
+       cannot tell apart. */
+    CHECK(nav->page.layout.content_limit_y == 0);
+    builds = result.geometry_snapshot_builds;
+    nav->page.layout.content_limit_y = nav->page.layout.height;
+    CHECK(container_trial_run(nav, "<trial-truncated>",
+        "expect('free','opacity','1');"
+        "document.getElementById('free').className='on';"
+        "expect('free','opacity','0.25');", &result));
+    if (result.geometry_snapshot_builds != builds)
+        fprintf(stderr, "trial truncated layout completed\n");
+    CHECK(result.geometry_snapshot_builds == builds);
+    CHECK(container_trial_run(nav, "<trial-truncated-used>",
+        "pocSummary=read('box','width')", &result));
+    if (strcmp(result.summary, "400px") != 0
+        || result.geometry_snapshot_builds == builds)
+        fprintf(stderr, "trial truncated used width=%s builds %zu->%zu\n",
+                result.summary, builds, result.geometry_snapshot_builds);
+    CHECK(strcmp(result.summary, "400px") == 0
+          && result.geometry_snapshot_builds > builds);
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* Custom properties take the same trial: a lookup that reaches no rule
+   inside @container answers without the flush; one set inside @container,
+   inherited, or substituted through var(), answers the new container
+   size. */
+static int test_computed_style_container_trial_custom(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    char error[256] = {0};
+    static const char page[] = "<!doctype html><style>"
+        "#box{container-type:inline-size;width:250px}#box.wide{width:400px}"
+        "#free.on{--f:on}@container (min-width:300px){#cw{--c:on}}"
+        "#ck{--e:var(--c, off)}"
+        "</style><div id=box><div id=cw><span id=ck>k</span></div></div>"
+        "<div id=free>f</div>";
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://container-trial.test/custom", page, sizeof(page) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    ScriptResult result = {0};
+    CHECK(container_trial_run(nav, "<custom-setup>",
+        "globalThis.box=document.getElementById('box');"
+        "globalThis.read=(id,n)=>getComputedStyle(document.getElementById(id))"
+        ".getPropertyValue(n).trim();"
+        "globalThis.expect=(id,n,want)=>{const got=read(id,n);"
+        "if(got!==want)throw Error(id+' '+n+' '+got+' want '+want)};"
+        "box.offsetWidth", &result));
+    size_t builds = result.geometry_snapshot_builds;
+    CHECK(container_trial_run(nav, "<custom-free>",
+        "document.getElementById('free').className='on';"
+        "expect('free','--f','on')", &result));
+    if (result.geometry_snapshot_builds != builds)
+        fprintf(stderr, "trial custom free read built %zu snapshots\n",
+                result.geometry_snapshot_builds - builds);
+    CHECK(result.geometry_snapshot_builds == builds);
+    static const char *const reads[][4] = {
+        {"cw", "--c", "", "on"},
+        {"ck", "--c", "", "on"},
+        {"ck", "--e", "off", "on"},
+    };
+    for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+        for (unsigned wide = 0; wide < 2; wide++) {
+            char source[256];
+            int length = snprintf(source, sizeof(source),
+                "box.className='%s';box.offsetWidth;box.className='%s';"
+                "expect('%s','%s','%s')", wide ? "" : "wide",
+                wide ? "wide" : "", reads[i][0], reads[i][1],
+                reads[i][2 + wide]);
+            CHECK(length > 0 && (size_t) length < sizeof(source));
+            CHECK(container_trial_run(nav, "<custom-crossing>", source,
+                                      &result));
+        }
+    }
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 /* The image takes width from a flex sibling that is a query container.
    A different width is not by itself a reason to lay the page out twice. */
 static int test_image_publication_container_queries(void)
@@ -3799,6 +4195,8 @@ static int test_image_publication_container_queries(void)
 
 static int test_computed_style_tracks_container_geometry(void)
 {
+    CHECK(test_computed_style_container_trial() == 0);
+    CHECK(test_computed_style_container_trial_custom() == 0);
     CHECK(test_computed_style_local_container_dependency() == 0);
     CHECK(computed_style_container_geometry_case(false) == 0);
     CHECK(computed_style_container_geometry_case(true) == 0);
@@ -5440,6 +5838,54 @@ static int test_transition_named_colors(void)
         "el.style.color=id==='a'?'rgba(0,0,255,0.5)':'blue'}})()",
         check, 40, "n:mid:end h:mid:end a:mid:end");
     CHECK(transition_page_close(&page) && ok);
+    return 0;
+}
+
+/* Write, read, write: a getComputedStyle read between a reveal and the
+   change that should animate is where a page expects the before-change
+   style to be taken (the watcher's styleFlushed hook, which runs after a
+   read's layout flush). On a page with a container query, a style-only
+   read (opacity) of an element no container rule reaches could skip the
+   flush (the container-free trial); while the watcher waits for that
+   baseline the read still flushes and notifies it, so the transition
+   starts as it did. */
+static unsigned transition_read_flushes;
+
+static bool transition_read_counting_flush(void *opaque)
+{
+    transition_read_flushes++;
+    return navigation_relayout(opaque);
+}
+
+static int test_transition_style_read_baseline(void)
+{
+    static const char html[] =
+        "<!doctype html><style>#box{container-type:inline-size}"
+        "#t{display:none;opacity:0;transition:opacity 40ms linear}"
+        "#t.on{opacity:1}@container (min-width:100px){#other{color:red}}"
+        "</style><body><div id=box><div id=t>t</div></div></body>";
+    TransitionPage page;
+    CHECK(transition_page_open(&page, html, sizeof(html) - 1u));
+    CHECK(stylesheet_has_container_queries(&page.navigation->page.stylesheet));
+    script_runtime_set_synchronous_layout_callback(page.runtime,
+        transition_read_counting_flush, page.navigation);
+    transition_read_flushes = 0;
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(page.runtime,
+        "(()=>{const t=document.getElementById('t'),log=[];"
+        "globalThis.pocSummary='none';"
+        "for(const type of ['transitionrun','transitionend'])"
+        "t.addEventListener(type,e=>{log.push(e.type+':'+e.propertyName);"
+        "globalThis.pocSummary=log.join(',')});"
+        "t.style.display='block';"
+        "if(getComputedStyle(t).opacity!=='0')throw Error('read');"
+        "t.classList.add('on')})()",
+        "<transition-read-baseline>", &result) && result.success);
+    unsigned flushes = transition_read_flushes;
+    bool ok = transition_expect(&page, "<transition-read-baseline-poll>",
+        NULL, 16, 24, "transitionrun:opacity,transitionend:opacity");
+    if (flushes == 0) fprintf(stderr, "transition read did not flush\n");
+    CHECK(transition_page_close(&page) && ok && flushes != 0);
     return 0;
 }
 

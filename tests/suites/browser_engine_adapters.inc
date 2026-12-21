@@ -3923,7 +3923,8 @@ static int test_handoff_chain_facts(void)
               && post_status == 200);
         /* The trail's copy is not written back: after the synchronous
            hand-over the session keeps what the adapter's load left
-           (browser_engine.c reads it to classify that load's failures). */
+           (browser_engine_navigation.c reads it to classify that load's
+           failures). */
         CHECK(lane != 0u || navigation->last_chain.redirects == 0u);
     }
     faults->replay_lane_detour_from = NULL;

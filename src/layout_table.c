@@ -621,6 +621,7 @@ static bool table_row_cache_get(LayoutContext *context, lxb_dom_node_t *row,
             *column_count = entry->count;
             entry->stamp = ++context->reuse->clock;
             context->reuse->stats.table_row_hits++;
+            context->counter_reads += entry->reads_counters;
             return true;
         }
     }
@@ -633,7 +634,7 @@ static void table_row_cache_put(LayoutContext *context, lxb_dom_node_t *row,
                                 const int preferred[16],
                                 const int minimum[16],
                                 const TableColumnFloors *floors,
-                                size_t column_count)
+                                size_t column_count, bool reads_counters)
 {
     if (context->reuse == NULL) return;
     if (context->reuse->table_rows == NULL) {
@@ -677,6 +678,7 @@ static void table_row_cache_put(LayoutContext *context, lxb_dom_node_t *row,
         .constrained = floors->constrained,
         .percent_columns = floors->percent_columns,
         .span_count = floors->span_count,
+        .reads_counters = reads_counters,
         .stamp = ++context->reuse->clock
     };
     memcpy(entry->spans, floors->spans, sizeof(entry->spans));
@@ -945,6 +947,7 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
         if (has_row_spans || !table_row_cache_get(
                 context, row.node, available_width, row_preferred,
                 row_minimum, &row_floors, &row_column_count)) {
+            uint32_t counter_reads = context->counter_reads;
             table_measure_row(
                 context, row.node, &row.parent_style, available_width,
                 collapsed_geometry, spacing_x, placements, placement_count,
@@ -953,7 +956,8 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
             if (!has_row_spans) {
                 table_row_cache_put(
                     context, row.node, available_width, row_preferred,
-                    row_minimum, &row_floors, row_column_count);
+                    row_minimum, &row_floors, row_column_count,
+                    context->counter_reads != counter_reads);
             }
         }
         if (row_column_count > limit) row_column_count = limit;

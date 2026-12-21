@@ -332,6 +332,237 @@ static bool test_read_sheet_still_finds_images(void)
     return true;
 }
 
+static uint32_t text_color(const char *text)
+{
+    size_t length = strlen(text);
+    for (size_t i = 0; i < navigation.page.layout.count; i++) {
+        const DrawCommand *command = &navigation.page.layout.commands[i];
+        if (command->type == DRAW_TEXT && command->text_length == length
+            && memcmp(command->text, text, length) == 0) return command->color;
+    }
+    return UINT32_MAX;
+}
+
+static uint64_t layout_digest(void)
+{
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < navigation.page.layout.count; i++) {
+        const DrawCommand *command = &navigation.page.layout.commands[i];
+        int64_t fields[] = {
+            command->type, command->x, command->y, command->width,
+            command->height, (int64_t) command->color,
+            command->type == DRAW_IMAGE && command->image != NULL
+        };
+        const unsigned char *bytes = (const unsigned char *) fields;
+        for (size_t b = 0; b < sizeof(fields); b++)
+            hash = (hash ^ bytes[b]) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+/* A whole-sheet rebuild of the same DOM draws what the in-place change
+   drew, with the same image table. */
+static bool matches_rebuild(void)
+{
+    uint64_t changed = layout_digest();
+    size_t images = navigation.page.images.count;
+    size_t full = navigation.performance.full_relayouts;
+    navigation.style_rebuild_required = true;
+    CHECK(navigation_relayout(&navigation)
+          && navigation_complete_layout_sync(&navigation));
+    CHECK(navigation.performance.full_relayouts == full + 1);
+    CHECK(navigation.page.images.count == images);
+    CHECK(layout_digest() == changed);
+    return true;
+}
+
+/* One turn removes image elements in ways the journal records only as
+   "replaced" (innerHTML), and inserts a <style>. The sheet change is
+   appended in place and the image table rebuilt alone (no whole-sheet
+   rebuild), as a rebuild of the same DOM would leave both. With `adopted`
+   the turn also drops a constructed sheet the page sheet holds; with
+   `read` a style read in the turn tries to install the change first. */
+static bool unaccounted_images_case(bool adopted, bool read)
+{
+    CHECK(open_page("",
+                    "<div id=box><img id=gone src='" GIF "'></div>"
+                    "<div id=list><i><img id=drop src='" GIF_AT(2) "'></i></div>"
+                    "<img id=stay src='" GIF_AT(3) "'>"
+                    "<p id=pa>Alpha</p><p id=probe>Probe</p>", 200, ""));
+    if (adopted) {
+        CHECK(step("globalThis.a=new CSSStyleSheet();"
+                   "a.replaceSync('#pa{color:#111111}');"
+                   "globalThis.b=new CSSStyleSheet();"
+                   "b.replaceSync('#probe{height:12px}');"
+                   "document.adoptedStyleSheets=[a,b]"));
+        CHECK(text_color("Alpha") == 0x111111);
+    }
+    CHECK(navigation.page.images.count == 3);
+    size_t full = navigation.performance.full_relayouts;
+    size_t appends = navigation.performance.mutation_style_appends;
+    size_t read_appends = navigation.performance.mutation_style_read_appends;
+    size_t rebuilds = navigation.performance.mutation_image_rebuilds;
+    char script[1024];
+    snprintf(script, sizeof(script),
+             "(()=>{%sdocument.getElementById('box').innerHTML="
+             "'<p id=fresh>Fresh</p>';"
+             "document.getElementById('list').innerHTML='';"
+             "const s=document.createElement('style');"
+             "s.textContent='#probe{color:#123456}';"
+             "document.head.append(s);%s})()",
+             adopted ? "document.adoptedStyleSheets=[b];" : "",
+             read ? "globalThis.pocSummary=getComputedStyle("
+                    "document.getElementById('fresh')).display;" : "");
+    CHECK(step(script));
+    if (full != navigation.performance.full_relayouts
+        || appends + 1 != navigation.performance.mutation_style_appends)
+        fprintf(stderr, "unaccounted images (adopted=%d read=%d): "
+                "full=%zu->%zu appends=%zu->%zu\n", (int) adopted, (int) read,
+                full, navigation.performance.full_relayouts, appends,
+                navigation.performance.mutation_style_appends);
+    CHECK(navigation.performance.full_relayouts == full);
+    CHECK(navigation.performance.mutation_style_appends == appends + 1);
+    /* A script read cannot rebuild the image table: it leaves the change
+       to the relayout. */
+    CHECK(navigation.performance.mutation_style_read_appends == read_appends);
+    CHECK(navigation.performance.mutation_image_rebuilds == rebuilds + 1);
+    CHECK(navigation.page.images.count == 1);
+    CHECK(images_find_node(&navigation.page.images, by_id("stay")) != NULL);
+    CHECK(text_color("Probe") == 0x123456);
+    if (adopted) CHECK(text_color("Alpha") != 0x111111);
+    CHECK(matches_rebuild());
+    return close_page();
+}
+
+static bool test_unaccounted_images_rebuild_table(void)
+{
+    return unaccounted_images_case(false, false);
+}
+
+static bool test_unaccounted_images_with_dropped_sheet(void)
+{
+    return unaccounted_images_case(true, false);
+}
+
+static bool test_unaccounted_images_after_read(void)
+{
+    return unaccounted_images_case(false, true);
+}
+
+/* The read refuses before it takes the dropped sheet out: a read that left
+   the sheet changed would leave the relayout a sheet it cannot append to. */
+static bool test_unaccounted_images_after_read_dropped_sheet(void)
+{
+    return unaccounted_images_case(true, true);
+}
+
+/* A read in the turn installs an inserted <style>. Then the turn removes a
+   subtree too large for the journal's resource walk, which holds a shadow
+   host adopting a held sheet and a <style> the sheet holds: no stylesheet
+   cause is journaled after the read. The relayout's own append takes the
+   host's adopted source out, then refuses (the held sources are out of
+   order): it failed part way, so the whole sheet is rebuilt, not kept as
+   the read installed it. */
+static bool test_read_then_part_way_append_rebuilds(void)
+{
+    CHECK(open_page("",
+                    "<p id=pa>Alpha</p><p id=probe>Probe</p><div id=big>",
+                    300,
+                    "<div id=host></div>"
+                    "<style>#pa{color:#222222}</style></div>"));
+    CHECK(step("globalThis.a=new CSSStyleSheet();"
+               "a.replaceSync('#probe{height:12px}');"
+               "document.adoptedStyleSheets=[a];"
+               "globalThis.x=new CSSStyleSheet();"
+               "x.replaceSync('p{color:#333333}');"
+               "const r=document.getElementById('host')"
+               ".attachShadow({mode:'open'});"
+               "r.innerHTML='<p>Shadow</p>';r.adoptedStyleSheets=[x]"));
+    CHECK(text_color("Alpha") == 0x222222);
+    CHECK(text_color("Shadow") == 0x333333);
+    size_t full = navigation.performance.full_relayouts;
+    size_t read_appends = navigation.performance.mutation_style_read_appends;
+    size_t fallbacks = navigation.performance.mutation_style_append_fallbacks;
+    CHECK(step("const s=document.createElement('style');"
+               "s.textContent='#probe{color:#123456}';"
+               "document.body.insertBefore(s,document.getElementById('big'));"
+               "globalThis.pocSummary=getComputedStyle("
+               "document.getElementById('probe')).color;"
+               "document.getElementById('big').remove()"));
+    if (navigation.performance.full_relayouts != full + 1
+        || navigation.performance.mutation_style_read_appends
+               != read_appends + 1
+        || navigation.performance.mutation_style_append_fallbacks
+               != fallbacks + 1)
+        fprintf(stderr, "read then part-way append: full=%zu->%zu "
+                "read appends=%zu->%zu fallbacks=%zu->%zu\n", full,
+                navigation.performance.full_relayouts, read_appends,
+                navigation.performance.mutation_style_read_appends, fallbacks,
+                navigation.performance.mutation_style_append_fallbacks);
+    CHECK(navigation.performance.mutation_style_read_appends
+          == read_appends + 1);
+    CHECK(navigation.performance.mutation_style_append_fallbacks
+          == fallbacks + 1);
+    CHECK(navigation.performance.full_relayouts == full + 1);
+    CHECK(!navigation.style_rebuild_required);
+    CHECK(text_color("Probe") == 0x123456);
+    CHECK(text_color("Alpha") != 0x222222);
+    CHECK(text_color("Shadow") == UINT32_MAX);
+    CHECK(matches_rebuild());
+    return close_page();
+}
+
+/* A read installs a sheet change by the in-place append. When that append
+   takes an adopted source out and then gives up (here a held <style> left
+   the document in the same turn), the sources that remain have moved down a
+   place in the adopted tier. The read still answers in that turn: each
+   root's rules must be the ones it adopts, not its neighbour's. */
+static bool test_read_after_part_way_append_keeps_scopes(void)
+{
+    CHECK(open_page("",
+                    "<div id=wrap><style>.x{color:#111111}</style></div>"
+                    "<div id=h0></div><div id=h1></div><p id=light>Light</p>",
+                    10, ""));
+    CHECK(step("globalThis.s0=new CSSStyleSheet();"
+               "s0.replaceSync('p{color:#aa0000}');"
+               "globalThis.s1=new CSSStyleSheet();"
+               "s1.replaceSync('p{color:#0000aa}');"
+               "globalThis.r0=document.getElementById('h0')"
+               ".attachShadow({mode:'open'});"
+               "r0.innerHTML='<p>Zero</p>';r0.adoptedStyleSheets=[s0];"
+               "globalThis.r1=document.getElementById('h1')"
+               ".attachShadow({mode:'open'});"
+               "r1.innerHTML='<p>One</p>';r1.adoptedStyleSheets=[s1]"));
+    CHECK(text_color("Zero") == 0xaa0000);
+    CHECK(text_color("One") == 0x0000aa);
+    size_t fallbacks = navigation.performance.mutation_style_append_fallbacks;
+    CHECK(step("document.getElementById('wrap').remove();"
+               "r0.adoptedStyleSheets=[];"
+               "const c=(n)=>getComputedStyle(n).color;"
+               "globalThis.pocSummary=[c(r0.querySelector('p')),"
+               "c(r1.querySelector('p')),"
+               "c(document.getElementById('light'))].join('|')"));
+    if (navigation.performance.mutation_style_append_fallbacks
+            != fallbacks + 1
+        || strcmp(navigation.page.script_result.summary,
+                  "rgb(0, 0, 0)|rgb(0, 0, 170)|rgb(0, 0, 0)") != 0)
+        fprintf(stderr, "read after part-way append: fallbacks=%zu->%zu "
+                "colors=%s\n", fallbacks,
+                navigation.performance.mutation_style_append_fallbacks,
+                navigation.page.script_result.summary);
+    /* The route under test: the append removed a source and then gave up. */
+    CHECK(navigation.performance.mutation_style_append_fallbacks
+          == fallbacks + 1);
+    CHECK(strcmp(navigation.page.script_result.summary,
+                 "rgb(0, 0, 0)|rgb(0, 0, 170)|rgb(0, 0, 0)") == 0);
+    CHECK(!navigation.style_rebuild_required);
+    CHECK(text_color("Zero") == 0x000000);
+    CHECK(text_color("One") == 0x0000aa);
+    CHECK(text_color("Light") == 0x000000);
+    CHECK(matches_rebuild());
+    return close_page();
+}
+
 /* A layout script already forced is adopted when the refresh had nothing to
    change: not built a second time. */
 static bool test_forced_layout_adopted_when_table_unchanged(void)
@@ -1933,6 +2164,15 @@ int main(int argc, char **argv)
         {"geometry write", test_geometry_write_keeps_table},
         {"adoption", test_adoption_keeps_other_styles},
         {"read sheet images", test_read_sheet_still_finds_images},
+        {"unaccounted images", test_unaccounted_images_rebuild_table},
+        {"unaccounted images dropped sheet",
+         test_unaccounted_images_with_dropped_sheet},
+        {"unaccounted images read", test_unaccounted_images_after_read},
+        {"unaccounted images read dropped sheet",
+         test_unaccounted_images_after_read_dropped_sheet},
+        {"read then part-way append", test_read_then_part_way_append_rebuilds},
+        {"read after part-way append keeps scopes",
+         test_read_after_part_way_append_keeps_scopes},
         {"forced layout", test_forced_layout_adopted_when_table_unchanged},
         {"sibling list", test_long_sibling_list_keeps_styles},
         {"first free", test_first_free_leaves_layout_cache},

@@ -35,6 +35,8 @@ int test_deferred_script_navigation(void);
 int test_textarea_rows_geometry(void);
 int test_scroll_into_view_resolves_margin_math(void);
 int test_computed_style_geometry_records(void);
+int test_computed_style_consulted_bits(void);
+int test_cache_verify_cases(void);
 int test_grid_fr_rows_share_after_content(void);
 int test_grid_auto_row_stretch_and_focus_clip(void);
 int test_inset_pseudo_disc(void);

@@ -2,6 +2,7 @@
  * utilities shared by the browser EBOOT.
  */
 #include "psp_app_internal.h"
+#include "psp_app_probes.h"
 #include "tilefinch/pixel_math.h"
 #include "tilefinch/work_ledger.h"
 
@@ -330,7 +331,7 @@ const char *psp_ui_action_acknowledgement(PspUiAction action)
         case PSP_UI_ACTION_MEDIA_TEST: return "VIDEO TEST STARTING...";
 #else
         /* Only the validation build's test menu raises these
-           (TILEFINCH_PSP_POWER_TEST_MENU in psp_ui.c). */
+           (TILEFINCH_PSP_POWER_TEST_MENU in psp_ui_internal.h). */
         case PSP_UI_ACTION_POWER_TEST:
         case PSP_UI_ACTION_MEDIA_TEST:
             return NULL;
@@ -369,13 +370,8 @@ bool psp_present_action_ack(const uint16_t *frame, PspUiState *ui,
     if (!shown) return false;
     printf("tilefinch-input-ack: action=%s immediate=yes\n",
            psp_ui_action_name(action));
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (ui->page_activation_busy) {
-        printf("tilefinch-activation-feedback: shown=1 elapsed=%lluus\n",
-               (unsigned long long) (sceKernelGetSystemTimeWide()
-                   - input_started_us));
-    }
-#endif
+    TF_PROBE(psp_app_activation_feedback(
+        ui->page_activation_busy, input_started_us));
     return true;
 }
 
@@ -848,6 +844,10 @@ void psp_sync_ui(PspUiState *ui, TilefinchView *page,
     TilefinchInteraction info;
     if (!ui || !tilefinch_view_page_snapshot(page, &view, &info)) return;
     psp_ui_set_page(ui, view.title, view.url, view.secure);
+    /* The transport drops a pinned custom bundle when it first loads it if
+       the file changed or became unreadable since boot validated it. */
+    if (ui->custom_ca_bundle_active && !fetch_ca_bundle_pinned())
+        psp_custom_roots_refused(ui);
     if (!view.loading) ui->basic_mode = view.basic_view;
     /* Try full page belongs to the page presented in Basic view by
        default; any other page shown since (an offline or native page, a

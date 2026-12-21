@@ -21,6 +21,7 @@ int main(int argc, char **argv)
         STYLE_APPEND_VERIFY_CASE(
             test_adopted_reinsertion_keeps_selector_programs);
         STYLE_APPEND_VERIFY_CASE(test_adopted_reorder_and_retire_in_place);
+        STYLE_APPEND_VERIFY_CASE(test_in_place_programs_beside_packed_words);
         STYLE_APPEND_VERIFY_CASE(
             test_adopted_retirement_recomputes_keyframes);
         STYLE_APPEND_VERIFY_CASE(test_large_insertions_append_in_place);
@@ -501,6 +502,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_stylesheet_sources_insert_in_document_order);
     RUN_TEST(test_adopted_sources_insert_between_existing);
     RUN_TEST(test_adopted_reinsertion_keeps_selector_programs);
+    RUN_TEST(test_in_place_programs_beside_packed_words);
     RUN_TEST(test_sheet_changes_reach_synchronous_reads);
     RUN_TEST(test_style_scope_matches_cold_cache);
     RUN_TEST(test_style_scope_overflow_and_mixed_turns);

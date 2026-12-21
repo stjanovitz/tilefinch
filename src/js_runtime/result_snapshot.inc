@@ -1,6 +1,6 @@
-static void js_rt_runtime_finish_slice_state(ScriptRuntime *runtime)
+void js_rt_runtime_finish_slice_state(ScriptRuntime *runtime)
 {
-    watchdog_finish_slice(&runtime->watchdog);
+    js_rt_watchdog_finish_slice(&runtime->watchdog);
     /* an entry stopped for refused allocations ran out of memory, not time */
     runtime->result.interrupted = runtime->watchdog.interrupted
         && !runtime->watchdog.memory_exhausted;
@@ -14,7 +14,7 @@ static void js_rt_runtime_finish_slice_state(ScriptRuntime *runtime)
 /* Host tests, labs and validation input scripts report through the
    page-writable `pocSummary` global. The shipping build never reads it, so
    ScriptResult.summary there holds only engine-authored status. */
-static void js_rt_runtime_read_lab_summary(ScriptRuntime *runtime,
+void js_rt_runtime_read_lab_summary(ScriptRuntime *runtime,
                                            JSValue global)
 {
 #ifdef JS_RT_TEST_INSTRUMENTS
@@ -76,18 +76,8 @@ static void js_rt_runtime_update_core(ScriptRuntime *runtime, JSValue global)
                 snprintf(runtime->result.error,
                          sizeof(runtime->result.error), "%s", text);
             }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            if (newly_uncaught) {
-                char diagnostic[768];
-                snprintf(diagnostic, sizeof(diagnostic),
-                    "tilefinch-script-callback-error: count=%lld "
-                    "heap-remaining=%zu heap-rejections=%zu error=\"%.600s\"",
-                    (long long) uncaught_count,
-                    script_runtime_heap_remaining(runtime),
-                    script_runtime_heap_rejections(runtime), text);
-                tilefinch_platform_log_message(diagnostic);
-            }
-#endif
+            TF_PROBE(runtime_callback_error(
+                runtime, newly_uncaught, uncaught_count, text));
             JS_FreeCString(runtime->context, text);
         } else if (runtime->result.error[0] == '\0') {
             snprintf(runtime->result.error, sizeof(runtime->result.error),

@@ -1,6 +1,11 @@
 # Dashboard compatibility check
 
-Use the installed [panel SDK](../../../docs/libtilefinch/GETTING_STARTED.md).
+This page is for developers checking that dashboards built with common
+JavaScript frameworks render the same in a libtilefinch packaged application.
+
+[Install the SDK](../../../docs/libtilefinch/GETTING_STARTED.md#1-build-and-install)
+with a preset that includes the application bridge, such as
+[`library-panel`](../../../docs/libtilefinch/MODULES.md#choose-a-preset).
 From this directory with Node and npm installed, set SDK to its absolute prefix:
 
 ```sh

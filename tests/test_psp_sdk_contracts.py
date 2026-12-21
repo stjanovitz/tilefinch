@@ -642,7 +642,7 @@ int main(void) {
             self.skipTest("host C compiler unavailable")
         source = (ROOT / "src/psp_script_main.c").read_text()
         callback = "static bool " + loop_step(source, "psp_loop_media_input") + "\n}\n"
-        ui = (ROOT / "src/psp_ui.c").read_text()
+        ui = (ROOT / "src/psp_ui_media.c").read_text()
         begin = ui.index("bool psp_ui_media_intent_has_predispatch_visual(")
         policy = ui[begin:ui.index("\n}\n", begin) + 3]
         bridge = (ROOT / "src/psp_ui_media_8888.c").read_text()
@@ -1181,6 +1181,9 @@ static size_t fetch_ca_blob_length, fetch_ca_read_size, fetch_ca_read_offset;
 static uint8_t fetch_ca_blob_digest[32];
 static bool fetch_ca_blob_digest_valid;
 static char fetch_ca_bundle[1024], fetch_ca_blob_source[1024];
+static uint8_t fetch_ca_pin_digest[32];
+static bool fetch_ca_pinned;
+static char fetch_ca_pin_fallback[1024];
 static SceUID fetch_ca_read_file=-1;
 static size_t curl_global_users, input_size, position, maximum_read, short_read;
 static unsigned opens, closes;
@@ -1198,6 +1201,9 @@ static int sceIoRead(int f,void *out,size_t n) {
 }
 '''
         for signature in ("static void fetch_ca_blob_reset(void)",
+                          "static void fetch_ca_pin_clear(void)",
+                          "static bool fetch_ca_pin_refuse(void)",
+                          "static bool fetch_ca_pin_matches(void)",
                           "bool fetch_set_ca_bundle_path(const char *path)",
                           "void fetch_cancel_ca_bundle_preparation(void)",
                           "bool fetch_prepare_ca_bundle_step(bool *complete)"):
@@ -1781,7 +1787,7 @@ int main(void) {
         self.assertIn("src/psp_transport_probe.c", targets[start:end])
         self.assertIn("LINKER:--wrap=${_symbol}", targets[start:end])
         self.assertIn("sceKernelReferThreadRunStatus", source)
-        self.assertIn("__real_curl_multi_perform(multi, running)", source)
+        self.assertIn("void tf_probe_fetch_multi_begin(bool *window)", source)
         self.assertIn("getsockopt(fd, SOL_SOCKET, SO_NONBLOCK", source)
         self.assertNotIn("sceNetInetGetsockopt(", source)
         self.assertNotIn("setsockopt(", source)
@@ -1809,7 +1815,7 @@ int main(void) {
             self.assertIn("tilefinch_view_stop_navigation(", source)
             self.assertIn("tilefinch_view_navigation_slice(" if path.endswith("main.c")
                           else "tilefinch_view_pump_navigation(", source)
-        load = (ROOT / "src/navigation/load_state.inc").read_text()
+        load = (ROOT / "src/navigation/navigation_load.c").read_text()
         self.assertIn("metrics->progress_units", load)
         self.assertIn("script_runtime_telemetry(", load)
 
@@ -2132,7 +2138,7 @@ int main(void) {
                          ["BiquadFilterNode", "AudioBuffer",
                           "MediaStreamAudioSourceNode", "AnalyserNode"])
         # Both chain walks (program and analyser taps) stop at eight nodes.
-        slots = (ROOT / "src/js_runtime/game_audio_slots.inc").read_text(
+        slots = (ROOT / "src/js_runtime/js_runtime_audio_slots.c").read_text(
             encoding="utf-8")
         self.assertEqual(slots.count(
             "!JS_IsUndefined(target) && visits < 8; visits++"), 2)
@@ -3639,7 +3645,7 @@ int main(void) {
         # ever persisted, and every launch paid full handshakes to the
         # YouTube page and API hosts (489 ms -> 190 ms once resumed).
         stream = without_comments(
-            (ROOT / "src/fetch/response_stream.inc").read_text(
+            (ROOT / "src/fetch/fetch_transfer.c").read_text(
                 encoding="utf-8"))
         release = stream[
             stream.index("static bool curl_global_release(void)"):]
@@ -3682,7 +3688,7 @@ int main(void) {
         # installed before any category is shared, and a share that cannot
         # be locked is dropped rather than shared unsafely.
         stream = without_comments(
-            (ROOT / "src/fetch/response_stream.inc").read_text(
+            (ROOT / "src/fetch/fetch_transfer.c").read_text(
                 encoding="utf-8"))
         for token in ("CURLSHOPT_LOCKFUNC", "CURLSHOPT_UNLOCKFUNC",
                       "sceKernelCreateSema", "sceKernelGetThreadId"):
@@ -3703,7 +3709,7 @@ int main(void) {
         # exports the live share first, and an unchanged cache neither
         # duplicates entries nor rewrites the Memory Stick file.
         stream = without_comments(
-            (ROOT / "src/fetch/response_stream.inc").read_text(
+            (ROOT / "src/fetch/fetch_transfer.c").read_text(
                 encoding="utf-8"))
         flush = stream[
             stream.index("bool fetch_tls_session_store_flush(void)\n{"):]
@@ -5539,7 +5545,7 @@ int main(void) {
         self.assertNotIn("CURLWS_NOAUTOPONG", websocket_config)
         self.assertIn("curl_easy_attach_shared_state(slot->easy)", source)
         self.assertIn("CURLOPT_TIMEOUT_MS, 0L", source)
-        shared_state = (ROOT / "src/fetch/response_stream.inc").read_text(
+        shared_state = (ROOT / "src/fetch/fetch_transfer.c").read_text(
             encoding="utf-8")
         attach = shared_state[
             shared_state.index("static bool curl_easy_attach_shared_state("):
@@ -5548,7 +5554,7 @@ int main(void) {
         self.assertIn("CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4", attach)
         self.assertNotIn("CURL_IPRESOLVE_V4", shared_state[:
             shared_state.index("static bool curl_easy_attach_shared_state(")])
-        policy = (ROOT / "src/fetch/policy.inc").read_text(encoding="utf-8")
+        policy = (ROOT / "src/fetch/fetch_transfer.c").read_text(encoding="utf-8")
         transport = (ROOT / "src/fetch_peer.h").read_text(
             encoding="utf-8")
         self.assertIn(
@@ -7873,7 +7879,8 @@ int main(void) {
         # video test rows: a shipping EBOOT offers no A/B and must not offer
         # settings hardware has already rejected.
         ui = without_comments(
-            (ROOT / "src/psp_ui.c").read_text(encoding="utf-8"))
+            (ROOT / "src/psp_ui_internal.h").read_text(encoding="utf-8")
+            + (ROOT / "src/psp_ui.c").read_text(encoding="utf-8"))
         row = ui.index("UI_EXPERIMENTAL_ROW_VIDEO_DECODER")
         self.assertIn(
             "TILEFINCH_PSP_POWER_TEST_MENU",
@@ -8007,7 +8014,7 @@ int main(void) {
         self.assertIn("psp_log_begin_timing_window()", main)
         self.assertIn("psp_log_end_timing_window();", main)
         self.assertIn("|| psp_validation_canvas_live_trace)", main)
-        checkpoint = (ROOT / "src/js_runtime/event_loop.inc").read_text(encoding="utf-8")
+        checkpoint = (ROOT / "src/js_runtime/js_runtime_event_loop.c").read_text(encoding="utf-8")
         self.assertIn("!runtime->checkpoint_trace_suppressed;", checkpoint)
 
     def test_cleanup_closes_an_unclosed_timing_window(self):
@@ -8042,7 +8049,7 @@ int main(void) {
         self.assertIn("base_cpu_after >= base_cpu_before", present)
         self.assertIn("psp_present_cpu_measurement\n", present)
         self.assertIn("copy_end > opaque_top ? copy_end - opaque_top : 0u", present)
-        render = (ROOT / "src/render/canvas_frame.inc").read_text(encoding="utf-8")
+        render = (ROOT / "src/render/render_canvas.c").read_text(encoding="utf-8")
         raster = render[render.index("static void rasterize_opaque_canvas_fast("):
                         render.index("RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(")]
         for path in ("kernel_rows++", "general_rows++", "repeat_rows++", "skipped_rows++"):
@@ -8134,7 +8141,7 @@ int main(void) {
         self.assertIn("tilefinch-canvas-audio: n=%lu command=%u", main)
 
     def test_validation_vfpu_conversion_is_guarded_and_preserves_state(self):
-        render = (ROOT / "src/render/canvas_frame.inc").read_text(encoding="utf-8")
+        render = (ROOT / "src/render/render_canvas.c").read_text(encoding="utf-8")
         block = render[render.index("#if defined(_MIPS_ARCH_ALLEGREX)\n/* vt5650.q"):
                        render.index("static bool canvas_fast_frame_candidate_impl(")]
         self.assertIn("enabled && canvas_validation_vfpu_usable", block)
@@ -8398,7 +8405,7 @@ int main(void) {
             failed.index("psp_media_raise_error(media, error, NULL)"),
             failed.index("media->ui.retry_unavailable ="))
         ui = without_comments(
-            (ROOT / "src/psp_ui.c").read_text(encoding="utf-8"))
+            (ROOT / "src/psp_ui_media.c").read_text(encoding="utf-8"))
         self.assertIn("media->retry_unavailable = false;", ui)
         self.assertIn("!media->retry_unavailable", ui)
         self.assertIn("Restart Tilefinch to use video", ui)
@@ -8815,7 +8822,7 @@ int main(void) {
         self.assertEqual(
             2, transport.count("fetch_connect_timeout_ms("))
         fetch = without_comments(
-            (ROOT / "src/fetch.c").read_text(encoding="utf-8"))
+            (ROOT / "src/fetch/fetch_transfer.c").read_text(encoding="utf-8"))
         helper = fetch[
             fetch.index("static long fetch_connect_timeout_ms("):
             fetch.index("static bool fetch_configure_stall_watchdog(")]
@@ -8824,7 +8831,7 @@ int main(void) {
 
     def test_blocking_transfers_carry_a_stall_watchdog(self):
         fetch = without_comments(
-            (ROOT / "src/fetch.c").read_text(encoding="utf-8"))
+            (ROOT / "src/fetch/fetch_transfer.c").read_text(encoding="utf-8"))
         self.assertIn(
             "#define FETCH_STALL_LOW_SPEED_BYTES_PER_SECOND 1L", fetch)
         self.assertIn("#define FETCH_STALL_LOW_SPEED_SECONDS 6L", fetch)
@@ -9928,7 +9935,7 @@ int main(void) {
 
     def test_media_overlay_has_no_unreachable_close_control(self):
         ui = without_comments(
-            (ROOT / "src/psp_ui.c").read_text(encoding="utf-8"))
+            (ROOT / "src/psp_ui_media.c").read_text(encoding="utf-8"))
         activate = ui[
             ui.index("PspUiMediaIntent psp_ui_media_activate_at("):
             ui.index("void psp_ui_media_composite_with_preview(")]
@@ -10628,7 +10635,7 @@ int main(void) {
         self.assertIn(
             "result->tls_verify_result_available = curl_easy_getinfo(", fetch)
         navigation = without_comments(
-            (ROOT / "src/navigation/load_state.inc").read_text(
+            (ROOT / "src/navigation/navigation_load.c").read_text(
                 encoding="utf-8"))
         self.assertIn("last_tls_verify_result_available", navigation)
         runtime = without_comments(
@@ -10963,7 +10970,7 @@ int main(void) {
         # that the three fit this sum.
         # Whitespace is normalized so a reflow does not fail the check.
         page = " ".join(without_comments(
-            (ROOT / "src/browser_engine/reader_recovery.inc").read_text(
+            (ROOT / "src/browser_engine/browser_engine_reader.c").read_text(
                 encoding="utf-8")).split())
         self.assertIn(
             "char css[SITE_ADAPTER_READER_CSS_LIMIT"

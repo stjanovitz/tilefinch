@@ -584,7 +584,8 @@ TARGETS = {
 # libFuzzer dictionaries: string literals the parsers compare against,
 # harvested from the sources so they stay current.
 DICTIONARY_SOURCES = {
-    "css": (["src/style*.c", "src/style_sheet/*.inc", "src/layout*.c"],
+    "css": (["src/style*.c", "src/style_sheet/*.c", "src/style_sheet/*.inc",
+             "src/layout*.c"],
             rb'"([@:!a-z-][@:a-z0-9-]{1,39}\(?)"',
             [b"{", b"}", b";", b":", b"(", b")", b",", b"/*", b"*/", b"!important",
              b"calc(", b"var(--", b"px", b"em", b"rem", b"%", b"vw", b"vh",

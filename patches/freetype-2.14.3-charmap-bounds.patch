@@ -1,0 +1,17 @@
+--- a/src/base/ftobjs.c
++++ b/src/base/ftobjs.c
+@@ -1416,4 +1416,5 @@
+-    for ( ; --cur >= first; )
++    while ( cur > first )
+     {
++      --cur;
+       if ( cur[0]->encoding == FT_ENCODING_UNICODE )
+       {
+@@ -1440,5 +1441,6 @@
+-    for ( ; --cur >= first; )
++    while ( cur > first )
+     {
++      --cur;
+       if ( cur[0]->encoding == FT_ENCODING_UNICODE )
+       {
+         face->charmap = cur[0];

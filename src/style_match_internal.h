@@ -169,7 +169,7 @@ void stylesheet_note_style_source(Stylesheet *sheet,
    :not() argument in the subject), leaving out :has() arguments, which
    the :has() plan scopes. A [class~=name] or [id=name] test reads that
    token; another [class]/[id] test reads its own token when `tests` (the
-   sheet's table, style_sheet.c) lists it, else its kind's empty-name
+   sheet's table, style_sheet_invalidation.c) lists it, else its kind's empty-name
    token.
    False when some identity cannot be named by a token (a [class]/[id]
    test inside :has(), an escape that does not decode). With
@@ -571,8 +571,10 @@ bool style_rule_selector_matches_subject(
    that built it without ever answering for different text. */
 #define STYLE_CLASS_TOKEN_LIMIT 96u
 /* chatgpt.com send -> answer, tokenizations: 8 sets 48,919, 12 sets
-   21,366, 16 sets 16,284 (about 1.3 KB per set on the PSP). */
-#define STYLE_CLASS_TOKEN_SETS 12u
+   21,366, 16 sets 16,284 (about 1.3 KB per set on the PSP). chatgpt-hi
+   load + type, host: 12 sets 19,150 tokenizations and 7.37 ms of script
+   style work, 16 sets 12,890 and 6.92 ms (medians of 5). */
+#define STYLE_CLASS_TOKEN_SETS 16u
 #define STYLE_CLASS_TOKEN_COPY 512u
 typedef struct {
     const char *source;
@@ -613,19 +615,32 @@ typedef struct StyleClassTokenCache {
 bool style_subject_has_class(const Stylesheet *sheet,
                              const StyleMatchSubject *subject,
                              const char *key, size_t key_length);
+bool style_subject_has_class_mode(const Stylesheet *sheet,
+                                  const StyleMatchSubject *subject,
+                                  const char *key, size_t key_length,
+                                  bool probe_only);
 /* A rule's fast-reject key against a prepared subject: an ID, a class, or
    (any other type) a tag name. Style, custom and transition rules store
    the key differently but all test it here. */
-static inline bool style_subject_key_matches(const Stylesheet *sheet,
+static inline bool style_subject_key_matches_mode(const Stylesheet *sheet,
     const StyleMatchSubject *subject, SelectorType type,
-    const char *key, size_t length)
+    const char *key, size_t length, bool probe_only)
 {
     if (type == SELECTOR_ID)
         return subject->id != NULL && subject->id_length == length
             && memcmp(subject->id, key, length) == 0;
     if (type == SELECTOR_CLASS)
-        return style_subject_has_class(sheet, subject, key, length);
+        return style_subject_has_class_mode(sheet, subject, key, length,
+                                            probe_only);
     return style_subject_tag_matches(subject, key, length);
+}
+
+static inline bool style_subject_key_matches(const Stylesheet *sheet,
+    const StyleMatchSubject *subject, SelectorType type,
+    const char *key, size_t length)
+{
+    return style_subject_key_matches_mode(sheet, subject, type, key, length,
+                                          false);
 }
 /* Bracket a stretch in which the DOM does not change. The outermost begin
    forgets every cached class list: attribute storage can be reused once
@@ -839,7 +854,7 @@ const char *style_selector_identifier_span(const char *text, size_t length,
                                            char *scratch, size_t capacity,
                                            size_t *decoded_length);
 
-/* style_sheet.c: rule-index access shared with the resolver */
+/* style_sheet_rule_index.c: rule-index access shared with the resolver */
 const char *style_rule_fast_key(const StyleRule *rule);
 StyleRuleIndexBucket *style_rule_find_bucket(const Stylesheet *sheet,
                                              SelectorType type,

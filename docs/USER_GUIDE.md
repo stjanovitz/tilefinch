@@ -945,6 +945,35 @@ that cannot change on the current page says why when you press Cross.
   Tilefinch ([Page audio and internet radio](#page-audio-and-internet-radio)).
 - **Microphone.** **Ask** (the default), **Allow** or **Block** for the
   site's microphone requests; see [Microphone](#microphone).
+- **Custom root CAs.** Tilefinch verifies HTTPS sites against the bundled
+  `roots.pem` next to the EBOOT. To trust a private CA, or a root newer
+  than your copy of Tilefinch, put a PEM file of CA certificates at
+  `data/custom-roots.pem` on the Memory Stick, turn on **Menu → Settings →
+  Privacy & security → Custom root CAs**, and restart Tilefinch.
+
+  While the setting is on, that file is the complete list of trusted roots:
+  it replaces `roots.pem` rather than adding to it. A file that holds only
+  your private CA makes every public HTTPS site fail with a certificate
+  error. To keep public sites working, start the file with a copy of the
+  contents of `roots.pem` and add your own certificates after it; the
+  bundled roots leave room for yours within the limits below.
+
+  The file holds at most 64 KiB and 64 certificates. Each certificate is a
+  CA certificate in its own `-----BEGIN CERTIFICATE-----` …
+  `-----END CERTIFICATE-----` block; comment lines between blocks are fine.
+  Tilefinch checks the file when you turn the setting on and again at every
+  start, and refuses one that holds a private key, a certificate that is
+  not a CA, or any other `-----BEGIN` block. When the file is missing,
+  invalid, or changes after a start checked it, Tilefinch uses the bundled
+  roots, shows **CUSTOM ROOTS MISSING OR INVALID**, and the setting reads
+  **Error**.
+
+  A change to the setting applies when Tilefinch restarts; until then the
+  setting reads **Restart**. While your roots are in use, the address-bar
+  lock and **Site information** show a warning color, and Tilefinch does
+  not save the disk cache, so pages fetched under your roots are never
+  shown from the cache after you return to the bundled roots. Turn the
+  setting **Off** and restart to return to the bundled roots.
 
 ### Faster revisits: Keep compiled scripts
 

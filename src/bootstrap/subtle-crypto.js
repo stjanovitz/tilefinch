@@ -53,7 +53,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       FORMATS = ["raw", "spki", "pkcs8", "jwk"],
       TAG_LENGTHS = [32, 64, 96, 104, 112, 120, 128],
       EMPTY = new Uint8Array(0);
-    /* The per-job bounds and state size mirror include/tilefinch/web_crypto.h.
+    /* The per-job bounds and state size mirror tilefinch/web_crypto.h.
        The derivations of the page and all its frames and workers, running
        and waiting, share one ceiling smaller than the heap they share: each
        is charged its retained key, salt, output and progress, and the

@@ -20,6 +20,7 @@
 /* Table entries summarized by one LayoutRunBounds value. */
 #define LAYOUT_BOUND_RUN 64u
 #define LAYOUT_FIXED_RANGE_LIMIT 64u
+#define LAYOUT_EMPTY_FIXED_LIMIT 16u
 #define LAYOUT_COMMAND_FIXED UINT8_C(1)
 #define LAYOUT_COMMAND_OVERFLOW UINT8_C(2)
 #define LAYOUT_COMMAND_DYNAMIC_OVERFLOW UINT8_C(4)
@@ -924,6 +925,12 @@ typedef struct {
     int z_index;
 } ControlRegion;
 
+/* LayoutNodeBox.pointer_order_high's width: the pointer order is that many
+   bits above an 8-bit low byte. Contexts past the limit share it. */
+#define LAYOUT_POINTER_ORDER_HIGH_BITS 3
+#define LAYOUT_POINTER_ORDER_LIMIT \
+    ((1u << (LAYOUT_POINTER_ORDER_HIGH_BITS + 8)) - 1u)
+
 typedef struct {
     lxb_dom_node_t *node;
     int x;
@@ -966,10 +973,14 @@ typedef struct {
     uint8_t scroll_rtl : 1;
     /* overflow-y:hidden: scripts may scroll the box, the reader may not. */
     uint8_t scroll_hidden_y : 1;
+    /* The same for overflow-x:hidden, set by flow from the style it laid
+       the box out with (only on a box that clips x). */
+    uint8_t scroll_hidden_x : 1;
     uint8_t pointer_events_none : 1;
-    /* Paint-tree context order for transparent-layer hit testing. Zero
-       means this box did not establish a retained stacking context. */
-    uint8_t pointer_order_high : 4;
+    /* Paint-tree context order for transparent-layer hit testing, counting
+       to LAYOUT_POINTER_ORDER_LIMIT. Zero means this box did not establish
+       a retained stacking context. */
+    uint8_t pointer_order_high : LAYOUT_POINTER_ORDER_HIGH_BITS;
     uint8_t pointer_order_low;
 } LayoutNodeBox;
 
@@ -1177,6 +1188,10 @@ typedef struct {
     /* Builds of a cache following a streaming parse that found content
        the parser added since the previous one (layout_reuse_cache_follow_parser). */
     size_t parser_growths;
+    /* ::before/::after cascades layout ran on this cache's sheet (one the
+       cache knows generates nothing runs none). Test attribution only;
+       zero in TILEFINCH_NO_TRACE builds. */
+    size_t pseudo_cascades;
 } LayoutReuseStats;
 
 /* Exclusive flow attribution; native placement includes unclassified flow
@@ -1398,6 +1413,15 @@ typedef struct LayoutDocument {
     FixedRange *fixed_ranges;
     size_t fixed_count;
     size_t fixed_capacity;
+    /* Viewport-fixed boxes that paint nothing (a portal or overlay root,
+       a feature-probe host). They own no FixedRange, which would wake the
+       fixed-layer cache and every other range consumer for no paint.
+       Layout places each at its viewport position in document space, and
+       script geometry keeps it and its subtree there at every scroll
+       (fixed_box_offset). Bounded and inline; a box past the limit reads
+       as one that scrolls with the page. */
+    const lxb_dom_node_t *empty_fixed_nodes[LAYOUT_EMPTY_FIXED_LIMIT];
+    uint8_t empty_fixed_count;
     LayoutNodeBox *node_boxes;
     LayoutUntransformedBox *untransformed_boxes;
     size_t untransformed_capacity;
@@ -1803,6 +1827,15 @@ void layout_reuse_cache_invalidate_removed_last(LayoutReuseCache *cache,
    existed before it, when layout_insertion_reaches_siblings proved no
    sibling test can see it from one of those: they keep their styles. */
 void layout_reuse_cache_invalidate_appended(LayoutReuseCache *cache,
+                                            lxb_dom_node_t *node,
+                                            bool relational);
+/* invalidate_tree for `node` inserted from a detached tree under `parent`
+   when later siblings exist: when no earlier sibling is reached by trailing
+   structural tests (:last-child, :nth-last-child, :only-child), earlier
+   siblings keep their styles and only `parent`, `node` and later siblings
+   are invalidated. Falls back to invalidate_tree otherwise. */
+void layout_reuse_cache_invalidate_inserted(LayoutReuseCache *cache,
+                                            const Stylesheet *sheet,
                                             lxb_dom_node_t *node,
                                             bool relational);
 void layout_reuse_cache_invalidate_tree(LayoutReuseCache *cache,

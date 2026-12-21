@@ -31,7 +31,7 @@ static void navigation_retained_preview_clear(
     memset(preview, 0, sizeof(*preview));
 }
 
-static void navigation_stream_drop_previews(
+void navigation_stream_drop_previews(
     NavigationDocumentStream *stream)
 {
     if (stream == NULL) return;
@@ -44,7 +44,7 @@ static void navigation_stream_drop_previews(
 
 /* The image table a preview is laid out and resolved against: the load's
    own, else the stream's first-screen SVG rasters. */
-static const ImageResources *navigation_stream_preview_images(
+const ImageResources *navigation_stream_preview_images(
     const NavigationDocumentStream *stream)
 {
     if (stream == NULL) return NULL;
@@ -65,7 +65,7 @@ static lxb_dom_node_t *navigation_preview_fixed_slot_node(
     return (lxb_dom_node_t *) command->text;
 }
 
-static NavigationRetainedPreview *navigation_stream_live_preview(
+NavigationRetainedPreview *navigation_stream_live_preview(
     NavigationDocumentStream *stream)
 {
     if (stream == NULL) return NULL;
@@ -177,7 +177,7 @@ static bool navigation_retained_preview_detach(
 
 /* Point each image command at its node's current table entry: the table
    is reallocated as images are discovered, and a script can reorder it. */
-static bool navigation_retained_preview_resolve_images(
+bool navigation_retained_preview_resolve_images(
     NavigationRetainedPreview *preview, const ImageResources *images)
 {
     if (preview == NULL || preview->image_count == 0) return false;
@@ -449,34 +449,10 @@ static bool navigation_stream_preview_may_have_visible_pixels(
    and all preceding DOM are stable while the immutable preview is built. A
    stylesheet encountered later in the body may cause the ordinary
    authoritative repaint but can never mutate or promote this preview. */
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-/* Why a reader scrolled toward the end of the preview is not getting a
-   deeper one: logged when the reason changes. */
-static void navigation_preview_trace_skip(
-    NavigationDocumentStream *stream, const char *reason)
-{
-    static const char *last_reason;
-    if (stream->session->provisional_reader_y <= 0
-        || navigation_stream_live_preview(stream) == NULL
-        || reason == last_reason) return;
-    last_reason = reason;
-    char line[160];
-    snprintf(line, sizeof(line),
-             "tilefinch-preview-skip: at=%llums reason=%s reader=%d "
-             "bytes=%zu",
-             (unsigned long long) (stream->session->navigation_started_us != 0
-                 ? (navigation_now_us()
-                    - stream->session->navigation_started_us) / 1000u : 0u),
-             reason, stream->session->provisional_reader_y,
-             stream->parsed_body_bytes);
-    tilefinch_platform_log_message(line);
-}
+#include TF_PROBE_SEAM("progressive_preview_probes.inc")
 #define NAVIGATION_PREVIEW_SKIP(stream, reason) \
-    do { navigation_preview_trace_skip((stream), (reason)); return; } \
+    do { TF_PROBE(navigation_preview_skip((stream), (reason))); return; } \
     while (0)
-#else
-#define NAVIGATION_PREVIEW_SKIP(stream, reason) return
-#endif
 /* A costly gate refused the policy's decision. */
 #define NAVIGATION_PREVIEW_REFUSE(stream, decision, reason) \
     do { \
@@ -604,34 +580,12 @@ static void navigation_stream_paint_preview_svgs(
             if (painted) session->performance.partial_paints++;
         }
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    {
-        char line[320];
-        const ExternalImageStats *svg_stats = &stream->preview_svgs.stats;
-        snprintf(line, sizeof(line),
-                 "tilefinch-preview-svg: at=%llums slots=%zu added=%zu "
-                 "rasterized=%d painted=%d raster=%lluus "
-                 "serialize-total=%lluus rasterize-total=%lluus "
-                 "parse-total=%lluus nsvg-raster-total=%lluus "
-                 "cooperate-total=%lluus",
-                 (unsigned long long) (session->navigation_started_us != 0
-                     ? (navigation_now_us() - session->navigation_started_us)
-                           / 1000u : 0u),
-                 count, added, rasterized ? 1 : 0, painted ? 1 : 0,
-                 (unsigned long long) raster_elapsed,
-                 (unsigned long long) svg_stats->inline_svg_serialize_us,
-                 (unsigned long long) svg_stats->inline_svg_rasterize_us,
-                 (unsigned long long) svg_stats->inline_svg_parse_us,
-                 (unsigned long long) svg_stats->inline_svg_raster_us,
-                 (unsigned long long) svg_stats->inline_svg_cooperate_us);
-        tilefinch_platform_log_message(line);
-    }
-#else
+    TF_PROBE(navigation_preview_svgs(
+        stream, session, count, added, rasterized, painted, raster_elapsed));
     (void) painted;
-#endif
 }
 
-static void navigation_stream_try_pre_eof_preview(
+void navigation_stream_try_pre_eof_preview(
     NavigationDocumentStream *stream)
 {
     if (stream == NULL || stream->session == NULL || stream->parser == NULL)
@@ -1094,29 +1048,9 @@ static void navigation_stream_try_pre_eof_preview(
            bounds the retries. */
         preview_policy_failed(&stream->preview_policy, navigation_now_us());
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    {
-        char line[256];
-        snprintf(line, sizeof(line),
-                 "tilefinch-preview-paint: at=%llums action=%s phase=%d "
-                 "retains=%d painted=%d limit=%d end=%d truncated=%d "
-                 "reader=%d bytes=%zu layout=%lluus paint=%lluus",
-                 (unsigned long long) (session->navigation_started_us != 0
-                     ? (navigation_now_us() - session->navigation_started_us)
-                           / 1000u : 0u),
-                 decision.action == PREVIEW_ACTION_EXTEND ? "extend"
-                     : decision.action == PREVIEW_ACTION_REFRESH ? "refresh"
-                     : "first",
-                 (int) stream->preview_policy.phase,
-                 retains ? 1 : 0,
-                 painted ? 1 : 0, preview_limit, slot->content_end_y,
-                 truncated ? 1 : 0, session->provisional_reader_y,
-                 stream->parsed_body_bytes,
-                 (unsigned long long) layout_elapsed,
-                 (unsigned long long) paint_elapsed);
-        tilefinch_platform_log_message(line);
-    }
-#endif
+    TF_PROBE(navigation_preview_paint(
+        stream, session, &decision, slot, retains, painted, preview_limit,
+        truncated, layout_elapsed, paint_elapsed));
     if (painted && retains) {
         if (live != NULL) navigation_retained_preview_clear(session, live);
         slot->live = true;

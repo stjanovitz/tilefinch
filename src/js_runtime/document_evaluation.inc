@@ -510,7 +510,7 @@ bool script_runtime_finish_loading(ScriptRuntime *runtime,
     bridge->loading_layout_first = 0;
     bridge->loading_count_valid = false;
     bridge->synchronous_layout_loading = bridge->synchronous_layout_images_only;
-    bool evaluated = runtime_call_captured(
+    bool evaluated = js_runtime_call_captured(
         runtime,
         runtime->host_callbacks[SCRIPT_HOST_DISPATCH_DOM_CONTENT_LOADED],
         "__tilefinchDispatchDOMContentLoaded", 0, NULL, NULL);

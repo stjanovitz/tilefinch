@@ -24,6 +24,7 @@
 #endif
 #include "tilefinch/url.h"
 #include "image_decode_internal.h"
+#include "image_probes.h"
 #include "image_svg_decode_internal.h"
 #include "style_paint_internal.h"
 #include "style_cache_internal.h"
@@ -1007,16 +1008,11 @@ static void image_note_memory_refusal(ImageLoadContext *context,
         image_memory_refusal_add(context->images, pending->targets[i].node,
                                  retry);
     const char *url = pending->url == NULL ? "" : pending->url;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    char message[256];
-    snprintf(message, sizeof(message),
-             "tilefinch-image-memory-refused: free=%zu required=%zu "
-             "targets=%zu url=%.160s", free_at_refusal, refused_charge,
-             pending->target_count, url);
-    tilefinch_platform_log_message(message);
-#else
+    /* The PSP presets compile tracing out, so a validation build reports
+       through the probe alone and every other build through the trace. */
+    TF_PROBE(image_memory_refused(free_at_refusal, refused_charge,
+                                  pending->target_count, url));
     image_trace("decode-memory-refused", url, strlen(url));
-#endif
 }
 
 /* Records a failed fetch's targets. */
@@ -4242,29 +4238,15 @@ static bool finish_one_pending(ImageLoadContext *context, bool wait)
             uint64_t finish_started = image_profile_enabled()
                 ? image_profile_now_us() : 0;
             bool probe_busy = false;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            bool finish_svg = svg_response(candidate);
-            size_t finish_bytes = candidate->length;
-#endif
+            TF_PROBE_SNAPSHOT(bool, finish_svg, svg_response(candidate));
+            TF_PROBE_SNAPSHOT(size_t, finish_bytes, candidate->length);
             bool finished = finish_image_fetch(
                 context, pending, candidate, success, &probe_busy);
             if (finish_started != 0) {
                 uint64_t finish_us = image_profile_now_us() - finish_started;
                 context->images->stats.finish_us += finish_us;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-                /* One completion runs between two cooperate checkpoints;
-                   name the resource when it alone is a visible stall. */
-                if (finish_us >= 50000u) {
-                    char message[256];
-                    snprintf(message, sizeof(message),
-                           "tilefinch-image-slow-finish: us=%llu svg=%d "
-                           "bytes=%zu url=%.160s",
-                           (unsigned long long) finish_us,
-                           finish_svg ? 1 : 0, finish_bytes,
-                           pending->url != NULL ? pending->url : "");
-                    tilefinch_platform_log_message(message);
-                }
-#endif
+                TF_PROBE(image_fetch_finished(
+                    finish_us, finish_svg, finish_bytes, pending->url));
             }
             if (probe_busy) {
                 if (newly_taken) {

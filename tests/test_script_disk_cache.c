@@ -1318,6 +1318,87 @@ static int test_modules_past_ram_ceiling_restore_after_restart(void)
     return 0;
 }
 
+/* https://mod.test/gN.js: a small module whose gN(a) is a + N. */
+static bool generated_module_load(void *opaque,
+                                  const ScriptModuleLoadRequest *request,
+                                  ScriptModuleLoadResult *result)
+{
+    (void) opaque;
+    unsigned n = 0;
+    char tail[8] = {0};
+    if (sscanf(request->request_url, "https://mod.test/g%u%7s", &n, tail) != 2
+        || strcmp(tail, ".js") != 0) return false;
+    char body[160];
+    snprintf(body, sizeof(body),
+             "export function g%u(a){return a+%u}/* padding so the record "
+             "clears the admission floor */", n, n);
+    result->source = copy_text(body);
+    result->response_url = copy_text(request->request_url);
+    if (result->source == NULL || result->response_url == NULL) {
+        free(result->source);
+        free(result->response_url);
+        memset(result, 0, sizeof(*result));
+        return false;
+    }
+    result->source_length = strlen(result->source);
+    return true;
+}
+
+/* With the persistent tier writing, a module graph with more compiles than
+   the realm's store queue holds stores the oldest queued record on the spot
+   for each further compile, as without the tier, and skips none. */
+static int test_full_queue_with_tier_writing_stores_oldest(void)
+{
+    PageFixture fixture;
+    CHECK(page_open(&fixture));
+    char directory[600];
+    fresh_directory(directory, sizeof(directory));
+    BrowserSession session;
+    CHECK(session_start(&fixture, &session, directory, true));
+    browser_session_module_bytecode_set_limit(&session, 4u * MIB);
+    const size_t imports = BROWSER_SCRIPT_BYTECODE_ENTRIES + 8u;
+    size_t capacity = imports * 96u + 64u;
+    char *root = malloc(capacity);
+    CHECK(root != NULL);
+    size_t used = 0;
+    for (size_t i = 0; i < imports; i++)
+        used += (size_t) snprintf(root + used, capacity - used,
+                                  "import {g%zu} from './g%zu.js';", i, i);
+    snprintf(root + used, capacity - used,
+             "globalThis.pocSummary='MODS:'+g%zu(1);", imports - 1u);
+    ScriptResult result;
+    memset(&result, 0, sizeof(result));
+    ScriptRuntime *runtime = script_runtime_create_configured(
+        &fixture.document, &fixture.budget, 8u * MIB, 8000,
+        "https://mod.test/", &fixture.options, &result);
+    CHECK(runtime != NULL);
+    script_runtime_set_module_loader(runtime, generated_module_load,
+                                     module_release, NULL);
+    (void) script_runtime_evaluate_external_module_context(
+        runtime, fixture.script, root, strlen(root),
+        "https://mod.test/root.js", "https://mod.test/root.js", "",
+        TILEFINCH_CREDENTIALS_SAME_ORIGIN, &result);
+    bool ok = true;
+    for (size_t turn = 0; ok && turn < 8; turn++)
+        ok = script_runtime_advance(runtime, 0, 32, &result);
+    /* Before any idle turn: one store per compile past the queue's room. */
+    size_t load_stores = result.module_bytecode_cache_stores
+        + result.module_bytecode_cache_disk_queued;
+    size_t queued = script_runtime_pending_bytecode_count(runtime);
+    if (!ok || load_stores != imports + 1u - BROWSER_SCRIPT_BYTECODE_ENTRIES)
+        report_modules("full queue, tier writing", &result, &session);
+    CHECK(ok && strncmp(result.summary, "MODS:", 5) == 0);
+    CHECK(queued == BROWSER_SCRIPT_BYTECODE_ENTRIES
+          && load_stores == imports + 1u - BROWSER_SCRIPT_BYTECODE_ENTRIES
+          && result.module_bytecode_cache_admission_skips == 0);
+    script_runtime_destroy(runtime);
+    browser_session_destroy(&session);
+    free(root);
+    CHECK(page_close(&fixture));
+    script_test_remove_tree(directory);
+    return 0;
+}
+
 /* A cyclic graph (root -> x -> y -> x) and a dynamic import(), with most
    records past the table's ceiling: a restart restores every module from
    the card, links the cycle and resolves the import() exactly as compiled
@@ -1685,6 +1766,8 @@ int main(void)
     puts("script disk cache: modules past the RAM ceiling, changed source");
     failed |= test_module_cycle_and_dynamic_import_restore();
     puts("script disk cache: module cycle and dynamic import()");
+    failed |= test_full_queue_with_tier_writing_stores_oldest();
+    puts("script disk cache: a full store queue with the tier writing");
     failed |= test_module_queue_pressure_and_eviction();
     puts("script disk cache: write queue pressure, eviction and ceiling");
     failed |= test_writer_takes_ram_records_first();

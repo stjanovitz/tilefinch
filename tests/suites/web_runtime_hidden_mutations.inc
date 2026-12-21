@@ -126,9 +126,18 @@ static int test_hidden_mutation_relayouts(void)
     CHECK(hidden_mutation_layout_signature(&session.page.layout)
           == committed);
 
+    /* An unobserved data-* bookkeeping attribute on a visible element also
+       skips relayout when no selector or attr() references it. */
+    CHECK(hidden_mutation_turn(&session,
+              "document.body.setAttribute('data-unobserved','1')")
+          && session.performance.hidden_relayout_skips == 7
+          && session.incremental_relayouts == relayouts);
+    CHECK(hidden_mutation_layout_signature(&session.page.layout)
+          == committed);
+
     /* A real relayout of the final tree draws exactly what was kept. */
     CHECK(hidden_mutation_turn(&session,
-              "document.body.setAttribute('data-force','1')")
+              "document.body.style.paddingTop='0px'")
           && session.incremental_relayouts == relayouts + 1
           && hidden_mutation_layout_signature(&session.page.layout)
              == committed);

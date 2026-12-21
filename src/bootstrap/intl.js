@@ -409,9 +409,9 @@
       }
     }
     /* The default time zone is the one Date's local-time methods use; the
-       host hands it over through a temporary global (runtime_creation.inc).
-       Local fields come from Date itself, so formatting agrees with Date for
-       every instant, DST included. */
+       host hands it over through a temporary global
+       (js_runtime_bootstrap.c). Local fields come from Date itself, so
+       formatting agrees with Date for every instant, DST included. */
     const hostZone =
         typeof globalThis.__tilefinchDefaultTimeZone === "string"
           ? globalThis.__tilefinchDefaultTimeZone

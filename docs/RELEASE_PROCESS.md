@@ -327,6 +327,13 @@ credentials, which the build environment must never hold:
 4. **Verify after publishing** that the latest-release metadata URL serves
    the new envelope and that an installed previous release sees and
    installs the update.
+5. **Review local storage** with `python3 scripts/storage.py report`.
+   Retain the latest three distribution sets and all compatibility fixtures.
+   Older packages are review candidates only: verify the published copies
+   against their checksums and confirm they are not needed for tests or
+   active work. Keep unique evidence, shared dependencies and active builds.
+   Retire [managed experiments](DEVELOPMENT.md#local-experiments) only after
+   confirming integration and verifying their archives.
 
 Production enablement of the update channel additionally requires the
 validation gates listed in SECURE_UPDATES.md ("Validation gates"): the key

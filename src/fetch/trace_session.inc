@@ -45,7 +45,7 @@ static bool trace_info_partial_path(char output[FETCH_TRACE_PATH_CAPACITY])
 /* A corpus with a missing sequence can accidentally replay stale files from
    an older capture. Remove its authority file and stop capture immediately;
    record bodies may remain, but cannot be opened as a valid replay. */
-static void trace_capture_invalidate(const char *reason, size_t sequence)
+void fetch_trace_capture_invalidate(const char *reason, size_t sequence)
 {
     if (fetch_trace.mode != FETCH_TRACE_CAPTURE) return;
     char info_path[FETCH_TRACE_PATH_CAPACITY];
@@ -194,7 +194,7 @@ static bool trace_replay_info_read(char *error, size_t error_size)
             }
         } else if (strncmp(line, "record-count=", 13) == 0) {
             if (count_seen
-                || !trace_parse_size_value(line + 13, &record_count)
+                || !fetch_trace_parse_size_value(line + 13, &record_count)
                 || record_count > FETCH_TRACE_RECORD_LIMIT) {
                 valid = false;
             } else {
@@ -236,7 +236,7 @@ static bool trace_record_file_state(size_t sequence, const char *suffix,
                                     bool *exists)
 {
     char path[FETCH_TRACE_PATH_CAPACITY];
-    return trace_path(path, sizeof(path), sequence, suffix)
+    return fetch_trace_path(path, sizeof(path), sequence, suffix)
         && trace_regular_file_state(path, exists);
 }
 
@@ -343,7 +343,7 @@ static bool fetch_trace_begin(FetchTraceMode mode, const char *directory,
                error, error_size)) return false;
     TRACE_REPLAY_ROUTE_INDEX_FREE(fetch_trace.replay_route_index);
     memset(&fetch_trace, 0, sizeof(fetch_trace));
-    memset(&trace_replay_io, 0, sizeof(trace_replay_io));
+    memset(&fetch_trace_replay_io_cost, 0, sizeof(fetch_trace_replay_io_cost));
     fetch_trace.mode = mode;
     snprintf(fetch_trace.directory, sizeof(fetch_trace.directory), "%s",
              directory);
@@ -357,8 +357,8 @@ static bool fetch_trace_begin(FetchTraceMode mode, const char *directory,
     }
     /* Read before the route index hashes record keys, so every key of one
        replay session is computed under the same rule. */
-    fetch_trace.replay_volatile_uuids = trace_replay_volatile_uuids();
-    fetch_trace.replay_pump_us = trace_replay_pump_us();
+    fetch_trace.replay_volatile_uuids = fetch_trace_replay_volatile_uuids();
+    fetch_trace.replay_pump_us = fetch_trace_replay_pump_us();
     return true;
 }
 
@@ -409,7 +409,7 @@ bool fetch_trace_replay_begin(const char *directory, char *error,
 {
     bool began = fetch_trace_begin(
         FETCH_TRACE_REPLAY, directory, error, error_size);
-    if (began) trace_response_key_index_build();
+    if (began) fetch_trace_response_key_index_build();
     return began;
 }
 
@@ -420,7 +420,7 @@ bool fetch_trace_replay_begin_response_keyed(
         FETCH_TRACE_REPLAY, directory, error, error_size);
     if (began) {
         fetch_trace.replay_response_keyed = true;
-        trace_response_key_index_build();
+        fetch_trace_response_key_index_build();
     }
     return began;
 }
@@ -575,7 +575,7 @@ bool fetch_trace_replay_seed_session(
             if (version_seen || strcmp(equals, "1") != 0) valid = false;
             version_seen = true;
         } else if (strcmp(line, "cookie-seed-count") == 0) {
-            if (count_seen || !trace_parse_size_value(equals, &seed_count)
+            if (count_seen || !fetch_trace_parse_size_value(equals, &seed_count)
                 || seed_count > BROWSER_COOKIE_ENTRIES) valid = false;
             count_seen = true;
         }
@@ -630,47 +630,47 @@ bool fetch_trace_replay_seed_session(
         int parsed_bool = 0;
         switch (field) {
         case TRACE_SEED_DOMAIN:
-            valid = trace_copy_value(
+            valid = fetch_trace_copy_value(
                 entry->domain, sizeof(entry->domain), equals);
             break;
         case TRACE_SEED_PATH:
-            valid = trace_copy_value(entry->path, sizeof(entry->path), equals);
+            valid = fetch_trace_copy_value(entry->path, sizeof(entry->path), equals);
             break;
         case TRACE_SEED_NAME:
-            valid = trace_copy_value(entry->name, sizeof(entry->name), equals);
+            valid = fetch_trace_copy_value(entry->name, sizeof(entry->name), equals);
             break;
         case TRACE_SEED_VALUE_LENGTH:
-            valid = trace_parse_size_value(equals, &parsed)
+            valid = fetch_trace_parse_size_value(equals, &parsed)
                 && parsed <= session->maximum_cookie_bytes;
             if (valid) entry->value_length = parsed;
             break;
         case TRACE_SEED_HOST_ONLY:
-            valid = trace_parse_bool_value(equals, &parsed_bool);
+            valid = fetch_trace_parse_bool_value(equals, &parsed_bool);
             if (valid) entry->host_only = parsed_bool != 0;
             break;
         case TRACE_SEED_SECURE:
-            valid = trace_parse_bool_value(equals, &parsed_bool);
+            valid = fetch_trace_parse_bool_value(equals, &parsed_bool);
             if (valid) entry->secure = parsed_bool != 0;
             break;
         case TRACE_SEED_HTTP_ONLY:
-            valid = trace_parse_bool_value(equals, &parsed_bool);
+            valid = fetch_trace_parse_bool_value(equals, &parsed_bool);
             if (valid) entry->http_only = parsed_bool != 0;
             break;
         case TRACE_SEED_SAME_SITE:
-            valid = trace_parse_size_value(equals, &parsed)
+            valid = fetch_trace_parse_size_value(equals, &parsed)
                 && parsed <= BROWSER_COOKIE_SAME_SITE_NONE;
             if (valid) entry->same_site = (BrowserCookieSameSite) parsed;
             break;
         case TRACE_SEED_PARTITIONED:
-            valid = trace_parse_bool_value(equals, &parsed_bool);
+            valid = fetch_trace_parse_bool_value(equals, &parsed_bool);
             if (valid) entry->partitioned = parsed_bool != 0;
             break;
         case TRACE_SEED_PARTITION_KEY:
-            valid = trace_copy_value(
+            valid = fetch_trace_copy_value(
                 entry->partition_key, sizeof(entry->partition_key), equals);
             break;
         case TRACE_SEED_CREATION_SEQUENCE:
-            valid = trace_parse_size_value(equals, &parsed)
+            valid = fetch_trace_parse_size_value(equals, &parsed)
                 && parsed != 0 && parsed != SIZE_MAX;
             if (valid) entry->creation_sequence = parsed;
             break;
@@ -713,10 +713,10 @@ bool fetch_trace_active(void)
 void fetch_trace_replay_io(uint64_t *opens, uint64_t *reads,
                            uint64_t *bytes, uint64_t *us)
 {
-    if (opens != NULL) *opens = trace_replay_io.opens;
-    if (reads != NULL) *reads = trace_replay_io.reads;
-    if (bytes != NULL) *bytes = trace_replay_io.bytes;
-    if (us != NULL) *us = trace_replay_io.us;
+    if (opens != NULL) *opens = fetch_trace_replay_io_cost.opens;
+    if (reads != NULL) *reads = fetch_trace_replay_io_cost.reads;
+    if (bytes != NULL) *bytes = fetch_trace_replay_io_cost.bytes;
+    if (us != NULL) *us = fetch_trace_replay_io_cost.us;
 }
 
 size_t fetch_trace_replay_served_count(void)
@@ -731,7 +731,7 @@ bool fetch_trace_replay_stats(FetchTraceReplayStats *stats)
     size_t claimed = 0;
     for (size_t sequence = 0;
          sequence < fetch_trace.replay_record_count; sequence++) {
-        if (trace_replay_record_claimed(sequence)) claimed++;
+        if (fetch_trace_replay_record_claimed(sequence)) claimed++;
     }
     *stats = (FetchTraceReplayStats) {
         .response_keyed = fetch_trace.replay_response_keyed,
@@ -767,7 +767,7 @@ bool fetch_trace_replay_record_was_claimed(size_t sequence)
 {
     return fetch_trace.mode == FETCH_TRACE_REPLAY
         && sequence < fetch_trace.replay_record_count
-        && trace_replay_record_claimed(sequence);
+        && fetch_trace_replay_record_claimed(sequence);
 }
 
 void fetch_trace_end(void)
@@ -834,7 +834,7 @@ static bool trace_request_is_top_level_document(const FetchRequest *request,
         && strcasecmp(request->sec_fetch_mode, "navigate") == 0;
 }
 
-static bool trace_activate_for_request(const FetchRequest *request,
+bool fetch_trace_activate_for_request(const FetchRequest *request,
                                        const char *canonical_url)
 {
     if (fetch_trace.mode != FETCH_TRACE_CAPTURE_ARMED

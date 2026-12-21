@@ -231,7 +231,7 @@ static void damage_ink_as(const TileCache *cache, DamageMark mark, int64_t left,
     tf_damage_mark(damage, (int) left, (int) top, (int) right, (int) bottom);
 }
 
-static void damage_ink(const TileCache *cache, int64_t left, int64_t top,
+void render_damage_ink(const TileCache *cache, int64_t left, int64_t top,
                        int64_t right, int64_t bottom)
 {
     damage_ink_as(cache, DAMAGE_MARK_INK, left, top, right, bottom);
@@ -248,7 +248,7 @@ static bool damage_part_painted(const DrawCommand *command, int64_t left,
    exclusive); origin_y converts target rows to screen rows. The box comes
    from the rasterizer's own visibility test: a box grown around the
    command is used when no part of the clip outside it could be painted. */
-static void damage_ink_command(const TileCache *cache, const DrawCommand *command,
+void render_damage_ink_command(const TileCache *cache, const DrawCommand *command,
                                int left, int top, int right, int bottom,
                                int origin_y)
 {
@@ -274,11 +274,11 @@ static void damage_ink_command(const TileCache *cache, const DrawCommand *comman
             || damage_part_painted(command, left, box_top, box_left, box_bottom)
             || damage_part_painted(command, box_right, box_top, right, box_bottom))
             continue;
-        damage_ink(cache, box_left, box_top - origin_y, box_right,
+        render_damage_ink(cache, box_left, box_top - origin_y, box_right,
                    box_bottom - origin_y);
         return;
     }
-    damage_ink(cache, left, (int64_t) top - origin_y, right,
+    render_damage_ink(cache, left, (int64_t) top - origin_y, right,
                (int64_t) bottom - origin_y);
 }
 
@@ -410,13 +410,7 @@ unsigned tf_damage_take(TfFrameDamage *damage, int width, int height,
     return count;
 }
 
-/* Consecutive frame rows written over the same columns, marked as one
-   rectangle. */
-typedef struct {
-    int left, right, top, bottom;
-} DamageSpanRun;
-
-static void damage_span_flush(const TileCache *cache, DamageSpanRun *run)
+void render_damage_span_flush(const TileCache *cache, DamageSpanRun *run)
 {
     if (run->bottom > run->top)
         damage_ink_as(cache, DAMAGE_MARK_FIXED, run->left, run->top, run->right,
@@ -424,7 +418,7 @@ static void damage_span_flush(const TileCache *cache, DamageSpanRun *run)
     run->top = run->bottom = 0;
 }
 
-static void damage_span(const TileCache *cache, DamageSpanRun *run, int left,
+void render_damage_span(const TileCache *cache, DamageSpanRun *run, int left,
                         int right, int y)
 {
     if (cache->damage == NULL) return;
@@ -433,12 +427,12 @@ static void damage_span(const TileCache *cache, DamageSpanRun *run, int left,
         run->bottom = y + 1;
         return;
     }
-    damage_span_flush(cache, run);
+    render_damage_span_flush(cache, run);
     *run = (DamageSpanRun) {left, right, y, y + 1};
 }
 
 /* The cached fixed layer is blitted from now on in this compose. */
-static void damage_fixed_blit(const TileCache *cache)
+void render_damage_fixed_blit(const TileCache *cache)
 {
     TfFrameDamage *damage = cache->damage;
     if (damage != NULL && damage->composing
@@ -447,7 +441,7 @@ static void damage_fixed_blit(const TileCache *cache)
 }
 
 /* The blit leaves a parked cell as it is. */
-static bool damage_parked_at(const TileCache *cache, int screen_x, int screen_y)
+bool render_damage_parked_at(const TileCache *cache, int screen_x, int screen_y)
 {
     const TfFrameDamage *damage = cache->damage;
     if (damage == NULL || !damage->any_parked) return false;
@@ -458,13 +452,13 @@ static bool damage_parked_at(const TileCache *cache, int screen_x, int screen_y)
 }
 
 /* The cached fixed layer's pixels, alpha or position may have changed. */
-static void damage_fixed_changed(TileCache *cache)
+void render_damage_fixed_changed(TileCache *cache)
 {
     cache->damage_fixed_epoch++;
 }
 
 /* The tile was rasterized: a tracked compose compares its cell again. */
-static void damage_rastered(const TileCache *cache, const RenderTile *tile)
+void render_damage_rastered(const TileCache *cache, const RenderTile *tile)
 {
     TfFrameDamage *damage = cache->damage;
     if (damage == NULL || damage->owner == 0
@@ -478,7 +472,7 @@ static void damage_rastered(const TileCache *cache, const RenderTile *tile)
 
 /* Before the first write of a compose into the cache's own frame.
    fixed_blit: the compose will blit the cached fixed layer. */
-static void damage_compose_begin(TileCache *cache, const uint16_t *frame,
+void render_damage_compose_begin(TileCache *cache, const uint16_t *frame,
                                  int scroll_y, int viewport_width,
                                  int viewport_height, TfComposeKind kind,
                                  bool fixed_blit)
@@ -533,7 +527,7 @@ static void damage_compose_begin(TileCache *cache, const uint16_t *frame,
 }
 
 /* After the last write of a compose; ok is false when it stopped midway. */
-static void damage_compose_end(TileCache *cache, const uint16_t *frame,
+void render_damage_compose_end(TileCache *cache, const uint16_t *frame,
                                bool ok, TfComposeKind kind)
 {
     TfFrameDamage *damage = cache->damage;
@@ -583,7 +577,7 @@ static void damage_compose_end(TileCache *cache, const uint16_t *frame,
 }
 
 /* A writer the tracker does not model. */
-static void damage_untracked_write(TileCache *cache)
+void render_damage_untracked_write(TileCache *cache)
 {
     if (cache->damage != NULL) tf_damage_reset(cache->damage);
 }

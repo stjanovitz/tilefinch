@@ -1,231 +1,761 @@
-#include "tilefinch/render.h"
-#include "sdk_turn.h"
-#include "tilefinch/integer_math.h"
-#include "tilefinch/pixel_math.h"
-#include "tilefinch/platform.h"
-#include "tilefinch/view_limits.h"
-#include "tilefinch/work_vector.h"
-#include "tilefinch_test_faults.h"
-#include "diagnostic_trace.h"
-#include "image_decode_internal.h"
+/* The tile cache (tilefinch/render.h): the decoded, held and scaled image
+   caches painting reads, tile slots, frame composition, frame and idle
+   work, layout sync and the cache's lifetime. The rasterizer, the overlay
+   layers and canvas fast frames are units under src/render/
+   (render_internal.h lists them). */
 
-#include <limits.h>
-#include <math.h>
-#include <stdio.h>
-#include <string.h>
-#if defined(__PSP__)
-#include "tilefinch/psp_display.h"
-#endif
-#if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
-#include <pspkernel.h>
-#endif
+#include "render/render_internal.h"
 
-#define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_RENDER, (s))
-#define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_RENDER, (n), (s))
-#define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RENDER, (p), (s))
-
-enum { RENDER_GRADIENT_CACHE_ENTRIES = 2 };
-
-static void canvas_overlay_cache_clear(TileCache *cache);
-static void canvas_overlay_blend_unplan(TileCache *cache);
-
-static int render_saturating_add_int(int left, int right)
+static void decoded_image_evict(TileCache *cache, size_t index)
 {
-    int64_t sum = (int64_t) left + right;
-    return sum > INT_MAX ? INT_MAX : (sum < INT_MIN ? INT_MIN : (int) sum);
+    DecodedImageCacheEntry *entry = &cache->decoded_images[index];
+    if (!entry->valid) return;
+    if (entry->pixels != NULL) {
+        image_resource_free_decoded(cache->budget, entry->pixels);
+        cache->decoded_image_cache_bytes =
+            cache->decoded_image_cache_bytes >= entry->bytes
+            ? cache->decoded_image_cache_bytes - entry->bytes : 0;
+        cache->decoded_image_evictions++;
+    }
+    memset(entry, 0, sizeof(*entry));
 }
 
-static int render_saturating_subtract_int(int left, int right)
+static void decoded_image_clear(TileCache *cache)
 {
-    int64_t difference = (int64_t) left - right;
-    return difference > INT_MAX ? INT_MAX
-        : (difference < INT_MIN ? INT_MIN : (int) difference);
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        decoded_image_evict(cache, i);
+    }
 }
 
-typedef struct {
-    int x, y, width, height;
-} RenderGradientBox;
+static size_t decoded_image_lru(const TileCache *cache)
+{
+    size_t victim = TILEFINCH_IMAGE_CACHE_ENTRIES;
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        if (!cache->decoded_images[i].valid) return i;
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES
+            || cache->decoded_images[i].last_used
+               < cache->decoded_images[victim].last_used) victim = i;
+    }
+    return victim;
+}
 
-typedef struct {
-    size_t slot;
-    RenderGradientBox box;
-    uint64_t last_used;
-    bool valid;
-    bool long_color_runs;
-    int32_t step_x;
-    int32_t step_y;
-    int64_t origin;
-    uint32_t lut[256];
-} RenderGradientCacheEntry;
+static size_t decoded_image_oldest_valid(const TileCache *cache)
+{
+    size_t victim = TILEFINCH_IMAGE_CACHE_ENTRIES;
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        if (!cache->decoded_images[i].valid) continue;
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES
+            || cache->decoded_images[i].last_used
+               < cache->decoded_images[victim].last_used) victim = i;
+    }
+    return victim;
+}
 
-struct RenderGradientCache {
-    uint64_t clock;
-    RenderGradientCacheEntry entries[RENDER_GRADIENT_CACHE_ENTRIES];
-};
+static DecodedImageCacheEntry *decoded_image_insert(
+    TileCache *cache, const void *identity, uint64_t serial, int width, int height,
+    unsigned char *pixels, bool failed)
+{
+    size_t bytes = pixels != NULL ? budget_usable_size(pixels) : 0;
+    if (bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES) return NULL;
+    while (bytes != 0
+           && (cache->decoded_image_cache_bytes
+                   > TILEFINCH_DECODED_IMAGE_CACHE_BYTES
+               || bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES
+                          - cache->decoded_image_cache_bytes)) {
+        size_t victim = decoded_image_oldest_valid(cache);
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES) break;
+        decoded_image_evict(cache, victim);
+    }
+    if (cache->decoded_image_cache_bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES
+        || bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES
+                   - cache->decoded_image_cache_bytes) return NULL;
+    size_t slot = decoded_image_lru(cache);
+    if (slot == TILEFINCH_IMAGE_CACHE_ENTRIES) return NULL;
+    if (cache->decoded_images[slot].valid) decoded_image_evict(cache, slot);
+    DecodedImageCacheEntry *entry = &cache->decoded_images[slot];
+    *entry = (DecodedImageCacheEntry) {
+        .identity = identity,
+        .serial = serial,
+        .pixels = pixels,
+        .width = width,
+        .height = height,
+        .bytes = bytes,
+        .last_used = ++cache->clock,
+        .valid = true,
+        .failed = failed
+    };
+    cache->decoded_image_cache_bytes += bytes;
+    return entry;
+}
 
-static void overlay_index_release(TileCache *cache);
-#include "render/raster_primitives.inc"
-#include "render/glyph_raster.inc"
-#include "render/visual_raster.inc"
+/* The held decode for this key, borrowed until image_command_done. */
+static const unsigned char *held_image_find(TileCache *cache,
+                                            const HeldImageDecode *key,
+                                            bool allow_grayscale)
+{
+    HeldImageDecode *held = &cache->held_image;
+    if (!held->valid || held->borrowed || held->full != key->full
+        || held->identity != key->identity || held->serial != key->serial
+        || held->source_width != key->source_width
+        || held->source_height != key->source_height
+        || held->width != key->width || held->height != key->height
+        || (held->grayscale && !allow_grayscale)) return NULL;
+    held->borrowed = true;
+    cache->held_image_hits++;
+    return held->pixels;
+}
+
+/* Keeps a decode no cache can hold for the rest of the pass; false (the
+   caller frees it after its command) while another command paints from
+   the held one. */
+static bool held_image_take(TileCache *cache, HeldImageDecode key,
+                            unsigned char *pixels)
+{
+    if (!cache->hold_decodes || cache->held_image.borrowed) return false;
+    (void) held_image_release(cache);
+    key.pixels = pixels;
+    key.valid = key.borrowed = true;
+    cache->held_image = key;
+    return true;
+}
+
+size_t tile_cache_reclaim_held_image(TileCache *cache)
+{
+    if (cache == NULL || cache->budget == NULL) return 0;
+    size_t released = held_image_release(cache);
+    if (released != 0) cache->held_image_reclaims++;
+    return released;
+}
+
+static size_t render_image_retry_free(const TileCache *cache,
+                                      const ImageResource *target);
+static bool render_image_refused(const TileCache *cache,
+                                 size_t failures_before,
+                                 size_t injected_before);
+
+static const unsigned char *decoded_image_pixels(
+    TileCache *cache, const ImageResource *image,
+    unsigned char **temporary)
+{
+    *temporary = NULL;
+    /* A WebGL frame still being drawn is never shown: its last complete
+       frame is, or nothing before the first (images_canvas_frame_hold). */
+    if (image->is_canvas) {
+        if (image->canvas_frame_open) return image->canvas_held_frame;
+        if (image->canvas_native.authoritative)
+            (void) image_resource_materialize_native_canvas((ImageResource *) image);
+        if (image->pixels != NULL) image_canvas_sampled_for_paint(image);
+    }
+    if (image->pixels != NULL) return image->pixels;
+    const void *identity = image_resource_backing_identity(image);
+    if (identity == NULL) identity = image;
+    uint64_t serial = image_cache_serial(cache, image);
+    HeldImageDecode key = {
+        .identity = identity, .serial = serial, .full = true,
+        .source_width = image->width, .source_height = image->height,
+        .width = image->width, .height = image->height,
+        .pixel_width = image->width, .pixel_height = image->height
+    };
+    const unsigned char *held = held_image_find(cache, &key, false);
+    if (held != NULL) return held;
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        DecodedImageCacheEntry *entry = &cache->decoded_images[i];
+        if (!entry->valid || entry->identity != identity
+            || entry->serial != serial
+            || entry->width != image->width || entry->height != image->height) {
+            continue;
+        }
+        entry->last_used = ++cache->clock;
+        if (entry->failed) {
+            /* Refused for memory: retried once more Budget is free. */
+            if (entry->retry_free_bytes == 0) return NULL;
+            (void) held_image_release(cache);
+            if (budget_remaining(cache->budget) < entry->retry_free_bytes)
+                return NULL;
+            decoded_image_evict(cache, i);
+            break;
+        }
+        cache->decoded_image_hits++;
+        return entry->pixels;
+    }
+    (void) held_image_release(cache);
+    unsigned char *pixels = NULL;
+    size_t injected_before = cache->budget->injected_failure_count;
+    size_t failures_before = cache->budget->failure_count;
+    uint64_t decode_started = render_now_us();
+    ImageDecodeStatus decode_status = image_resource_decode_checked(
+        image, cache->budget, &pixels);
+    uint64_t decode_elapsed = render_now_us() - decode_started;
+    cache->decoded_image_us += decode_elapsed;
+    if (decode_elapsed > cache->max_decoded_image_us) {
+        cache->max_decoded_image_us = decode_elapsed;
+    }
+    if (decode_status != IMAGE_DECODE_SUCCEEDED) {
+        cache->decoded_image_failures++;
+        if (decode_status == IMAGE_DECODE_DETERMINISTIC_FAILURE) {
+            (void) decoded_image_insert(cache, identity, serial, image->width,
+                                        image->height, NULL, true);
+        } else if (render_image_refused(cache, failures_before,
+                                        injected_before)) {
+            DecodedImageCacheEntry *entry = decoded_image_insert(
+                cache, identity, serial, image->width, image->height, NULL,
+                true);
+            if (entry != NULL)
+                entry->retry_free_bytes = render_image_retry_free(cache,
+                                                                  image);
+        }
+        return NULL;
+    }
+    cache->decoded_image_builds++;
+    DecodedImageCacheEntry *entry = decoded_image_insert(
+        cache, identity, serial, image->width, image->height, pixels, false);
+    if (entry == NULL) {
+        /*
+         * Keep the cache at a real hard cap.  An oversized decode (or a
+         * metadata insertion failure) is still rendered exactly; it is held
+         * for the rest of the paint pass, or else returned to the caller
+         * for command-scoped cleanup.
+         */
+        if (!held_image_take(cache, key, pixels)) *temporary = pixels;
+        return pixels;
+    }
+    return entry->pixels;
+}
+
+static void scaled_image_evict(TileCache *cache, size_t index)
+{
+    ScaledImageCacheEntry *entry = &cache->scaled_images[index];
+    if (!entry->valid) return;
+    if (entry->pixels != NULL) {
+        budget_free(cache->budget, entry->pixels);
+        cache->scaled_image_cache_bytes =
+            cache->scaled_image_cache_bytes >= entry->bytes
+            ? cache->scaled_image_cache_bytes - entry->bytes : 0;
+        cache->scaled_image_evictions++;
+    }
+    memset(entry, 0, sizeof(*entry));
+}
+
+static void scaled_image_clear(TileCache *cache)
+{
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        scaled_image_evict(cache, i);
+    }
+}
+
+static size_t scaled_image_lru(const TileCache *cache)
+{
+    size_t victim = TILEFINCH_IMAGE_CACHE_ENTRIES;
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        if (!cache->scaled_images[i].valid) return i;
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES
+            || cache->scaled_images[i].last_used
+               < cache->scaled_images[victim].last_used) victim = i;
+    }
+    return victim;
+}
+
+static size_t scaled_image_oldest_valid(const TileCache *cache)
+{
+    size_t victim = TILEFINCH_IMAGE_CACHE_ENTRIES;
+    for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+        if (!cache->scaled_images[i].valid) continue;
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES
+            || cache->scaled_images[i].last_used
+               < cache->scaled_images[victim].last_used) victim = i;
+    }
+    return victim;
+}
+
+static ScaledImageCacheEntry *scaled_image_insert(
+    TileCache *cache, const void *identity, uint64_t serial, int source_width,
+    int source_height, int width, int height, unsigned char *pixels,
+    bool failed, bool allow_rgb565)
+{
+    bool rgb565 = false;
+    unsigned char *stored = pixels;
+    size_t bytes = pixels != NULL ? budget_usable_size(pixels) : 0;
+    if (allow_rgb565 && pixels != NULL && !failed && width > 0 && height > 0
+        && (size_t) width <= SIZE_MAX / (size_t) height) {
+        size_t pixel_count = (size_t) width * (size_t) height;
+        if (pixel_count > 16384u
+            && pixel_count <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES / 4u) {
+            bool opaque = true;
+            for (size_t p = 0; p < pixel_count; p++) {
+                if (pixels[p * 4u + 3u] != 255u) {
+                    opaque = false;
+                    break;
+                }
+            }
+            if (opaque) {
+                uint16_t *packed = budget_malloc(
+                    cache->budget, pixel_count * sizeof(uint16_t));
+                if (packed != NULL) {
+                    size_t packed_bytes = budget_usable_size(packed);
+                    if (packed_bytes <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES) {
+                        for (size_t p = 0; p < pixel_count; p++) {
+                            const unsigned char *src = pixels + p * 4u;
+                            packed[p] = tilefinch_rgb565_pack_u8(
+                                src[0], src[1], src[2]);
+                        }
+                        stored = (unsigned char *) packed;
+                        bytes = packed_bytes;
+                        rgb565 = true;
+                    } else {
+                        budget_free(cache->budget, packed);
+                    }
+                }
+            }
+        }
+    }
+    if (bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
+    while (cache->scaled_image_cache_bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
+           || bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
+                      - cache->scaled_image_cache_bytes) {
+        size_t victim = scaled_image_oldest_valid(cache);
+        if (victim == TILEFINCH_IMAGE_CACHE_ENTRIES) break;
+        scaled_image_evict(cache, victim);
+    }
+    if (cache->scaled_image_cache_bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
+        || bytes > TILEFINCH_SCALED_IMAGE_CACHE_BYTES
+                   - cache->scaled_image_cache_bytes) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
+    size_t slot = scaled_image_lru(cache);
+    if (slot == TILEFINCH_IMAGE_CACHE_ENTRIES) {
+        if (rgb565) budget_free(cache->budget, stored);
+        return NULL;
+    }
+    if (cache->scaled_images[slot].valid) scaled_image_evict(cache, slot);
+    if (rgb565) budget_free(cache->budget, pixels);
+    ScaledImageCacheEntry *entry = &cache->scaled_images[slot];
+    *entry = (ScaledImageCacheEntry) {
+        .identity = identity,
+        .serial = serial,
+        .pixels = stored,
+        .source_width = source_width,
+        .source_height = source_height,
+        .width = width,
+        .height = height,
+        .pixel_width = width,
+        .pixel_height = height,
+        .bytes = bytes,
+        .last_used = ++cache->clock,
+        .valid = true,
+        .failed = failed,
+        .rgb565 = rgb565
+    };
+    cache->scaled_image_cache_bytes += bytes;
+    return entry;
+}
+
+/* A decode refused for memory is tried again only once more Budget is free
+   than when it was refused, and about what it needs by its frame header when
+   that is readable (image_decode_reduced_fallback), so paints at unchanged
+   pressure do not repeat it. */
+#define RENDER_IMAGE_RETRY_STEP (64u * 1024u)
+
+static size_t render_image_retry_free(const TileCache *cache,
+                                      const ImageResource *target)
+{
+    size_t free_bytes = budget_remaining(cache->budget);
+    size_t retry = free_bytes <= SIZE_MAX - RENDER_IMAGE_RETRY_STEP
+        ? free_bytes + RENDER_IMAGE_RETRY_STEP : SIZE_MAX;
+    int width = target->width, height = target->height;
+    size_t needed = 0;
+    (void) image_decode_reduced_fallback(target, cache->budget, false,
+                                         SIZE_MAX, &width, &height, &needed);
+    return needed > retry ? needed : retry;
+}
+
+/* Whether a failed decode was refused by the Budget (an injected test
+   failure is not a refusal), rather than busy, interrupted or undecodable. */
+static bool render_image_refused(const TileCache *cache,
+                                 size_t failures_before,
+                                 size_t injected_before)
+{
+    return cache->budget->failure_count != failures_before
+        && cache->budget->injected_failure_count == injected_before;
+}
+
+/* The pixels painted for `target` while its painted-size decode waits
+   (`record`): a reduced decode, half or a quarter of its source, kept in the
+   record, or nothing. Only a size the cache can keep is used: one it cannot
+   keep would be decoded again for every tile it touches. A reduced decode
+   refused for memory waits as the painted-size one does; one busy or
+   interrupted is tried again at the next paint. */
+static const unsigned char *scaled_image_reduced(
+    TileCache *cache, ScaledImageCacheEntry *record,
+    const ImageResource *target, int *pixel_width, int *pixel_height,
+    unsigned char **temporary_decoded)
+{
+    if (record->pixels != NULL) {
+        cache->scaled_image_hits++;
+        *pixel_width = record->pixel_width;
+        *pixel_height = record->pixel_height;
+        return record->pixels;
+    }
+    if (budget_remaining(cache->budget) < record->reduced_retry_free_bytes)
+        return NULL;
+    ImageResource reduced = *target;
+    size_t needed = 0;
+    unsigned char *pixels = NULL;
+    if (!image_decode_reduced_fallback(target, cache->budget, false,
+                                       TILEFINCH_SCALED_IMAGE_CACHE_BYTES,
+                                       &reduced.width, &reduced.height,
+                                       &needed))
+        return NULL;
+    size_t injected_before = cache->budget->injected_failure_count;
+    size_t failures_before = cache->budget->failure_count;
+    uint64_t started = render_now_us();
+    ImageDecodeStatus status = image_resource_decode_checked(
+        &reduced, cache->budget, &pixels);
+    uint64_t elapsed = render_now_us() - started;
+    cache->decoded_image_us += elapsed;
+    if (elapsed > cache->max_decoded_image_us)
+        cache->max_decoded_image_us = elapsed;
+    if (status != IMAGE_DECODE_SUCCEEDED) {
+        cache->decoded_image_failures++;
+        if (status == IMAGE_DECODE_DETERMINISTIC_FAILURE)
+            record->reduced_retry_free_bytes = SIZE_MAX;
+        else if (render_image_refused(cache, failures_before,
+                                      injected_before))
+            record->reduced_retry_free_bytes =
+                render_image_retry_free(cache, &reduced);
+        return NULL;
+    }
+    cache->decoded_image_builds++;
+    *pixel_width = reduced.width;
+    *pixel_height = reduced.height;
+    ScaledImageCacheEntry kept = *record;
+    scaled_image_evict(cache, (size_t) (record - cache->scaled_images));
+    record = scaled_image_insert(cache, kept.identity, kept.serial,
+        kept.source_width, kept.source_height, kept.width, kept.height,
+        pixels, false, false);
+    if (record != NULL) {
+        record->pixel_width = reduced.width;
+        record->pixel_height = reduced.height;
+        cache->scaled_image_builds++;
+    } else {
+        *temporary_decoded = pixels;
+        record = scaled_image_insert(cache, kept.identity, kept.serial,
+            kept.source_width, kept.source_height, kept.width, kept.height,
+            NULL, false, false);
+        if (record == NULL) return pixels;
+    }
+    record->retry_free_bytes = kept.retry_free_bytes;
+    record->upgrade_tried = kept.upgrade_tried;
+    return pixels;
+}
+
+const unsigned char *render_image_pixels_for_command(
+    TileCache *cache, const ImageResource *image, const DrawCommand *command,
+    int *pixel_width, int *pixel_height,
+    unsigned char **temporary_decoded, bool *grayscale, bool *rgb565)
+{
+    *grayscale = false;
+    *rgb565 = false;
+    const void *identity = image_resource_backing_identity(image);
+    if (identity == NULL) identity = image;
+    /* Masks/sprites keep their original sampling semantics and cannot borrow
+       a smooth photo enlargement with the same immutable pixel backing. */
+    if (image->is_mask || image->is_background) identity = image;
+    uint64_t serial = image_cache_serial(cache, image);
+    int scaled_width = command->width;
+    int scaled_height = command->height;
+    /* Mutable canvas pixels are replaced every animation frame. Building a
+       second, destination-sized RGBA copy makes a viewport canvas pay for a
+       full scale allocation and copy immediately before the tile rasterizer
+       samples it once and invalidates it. The normal span stepper already
+       scales directly from the source surface, so keep immutable network
+       images on the reusable cache path and make canvases single-pass. */
+    bool wants_scaled = !image->is_canvas
+        && command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
+        && (scaled_width != image->width || scaled_height != image->height);
+    /* A raster still held encoded is decoded straight at the size it is
+       painted when that is smaller (any format: the decoders reduce while
+       decoding), instead of at its resource size and then point-sampled.
+       Each painted size is its own scaled-cache entry, so a later, larger
+       paint decodes again at that size rather than enlarging this one. */
+    bool encoded_raster = !image->is_canvas && image->pixels == NULL
+        && image->encoded != NULL && image->encoded_length != 0
+        && image->width > 0 && image->height > 0;
+    bool direct_scaled = encoded_raster && wants_scaled
+        && scaled_width > 0 && scaled_height > 0
+        && scaled_width <= image->width && scaled_height <= image->height;
+    bool compact_command = !image->is_mask && !image->is_background
+        && command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
+        && draw_command_rotation_quadrants(command) == 0
+        && draw_command_image_clip_radius(command) == 0;
+    if (command->image_fit == LAYOUT_IMAGE_FIT_COVER && encoded_raster
+        && command->width > 0 && command->height > 0
+        && (size_t) command->width
+               <= SIZE_MAX / (size_t) image->height
+        && (size_t) command->height
+               <= SIZE_MAX / (size_t) image->width) {
+        size_t width_scale = (size_t) command->width
+                             * (size_t) image->height;
+        size_t height_scale = (size_t) command->height
+                              * (size_t) image->width;
+        if (width_scale >= height_scale) {
+            size_t product = (size_t) image->height
+                             * (size_t) command->width;
+            scaled_width = command->width;
+            scaled_height = (int) (product / (size_t) image->width
+                + (product % (size_t) image->width != 0));
+        } else {
+            size_t product = (size_t) image->width
+                             * (size_t) command->height;
+            scaled_width = (int) (product / (size_t) image->height
+                + (product % (size_t) image->height != 0));
+            scaled_height = command->height;
+        }
+        direct_scaled = scaled_width > 0 && scaled_height > 0
+            && scaled_width <= image->width
+            && scaled_height <= image->height
+            && (scaled_width < image->width
+                || scaled_height < image->height);
+        wants_scaled = direct_scaled;
+    }
+    bool scaled_failed = false;
+    ScaledImageCacheEntry *refusal = NULL;
+    HeldImageDecode key = {
+        .identity = identity, .serial = serial,
+        .source_width = image->width, .source_height = image->height,
+        .width = scaled_width, .height = scaled_height,
+        .pixel_width = scaled_width, .pixel_height = scaled_height
+    };
+    bool allow_rgb565 = !image->is_mask && !image->canvas_premultiplied
+        && draw_command_rotation_quadrants(command) == 0
+        && (command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
+            || command->image_fit == LAYOUT_IMAGE_FIT_COVER);
+    if (wants_scaled) {
+        const unsigned char *held = held_image_find(cache, &key,
+                                                    compact_command);
+        if (held != NULL) {
+            *pixel_width = cache->held_image.pixel_width;
+            *pixel_height = cache->held_image.pixel_height;
+            *grayscale = cache->held_image.grayscale;
+            return held;
+        }
+        for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+            ScaledImageCacheEntry *entry = &cache->scaled_images[i];
+            if (!entry->valid || (entry->grayscale && !compact_command)
+                || (entry->rgb565 && !allow_rgb565)
+                || entry->identity != identity
+                || entry->serial != serial
+                || entry->source_width != image->width
+                || entry->source_height != image->height
+                || entry->width != scaled_width
+                || entry->height != scaled_height) continue;
+            entry->last_used = ++cache->clock;
+            if (entry->failed) {
+                scaled_failed = true;
+                break;
+            }
+            if (entry->retry_free_bytes != 0) {
+                refusal = entry;
+                break;
+            }
+            cache->scaled_image_hits++;
+            *pixel_width = entry->pixel_width;
+            *pixel_height = entry->pixel_height;
+            *grayscale = entry->grayscale;
+            *rgb565 = entry->rgb565;
+            return entry->pixels;
+        }
+    }
+
+    if (direct_scaled && !scaled_failed) {
+        (void) held_image_release(cache);
+        ImageResource decode_target = *image;
+        decode_target.width = scaled_width;
+        decode_target.height = scaled_height;
+        /* Refused for memory before: the painted-size decode waits until
+           about the Budget it needs is free (a reduced one it replaces is
+           tried once); meanwhile a reduced decode is painted if one fits. */
+        bool waiting = refusal != NULL
+            && (budget_remaining(cache->budget) < refusal->retry_free_bytes
+                || (refusal->pixels != NULL && refusal->upgrade_tried));
+        /* A full-scale JPEG decode its frame header says cannot fit, when a
+           reduced one can, is refused without running into the limit. */
+        int fit_width = scaled_width, fit_height = scaled_height;
+        size_t needed = 0;
+        bool attempt = !waiting && (refusal != NULL
+            || !image_decode_reduced_fallback(&decode_target, cache->budget,
+                   false, TILEFINCH_SCALED_IMAGE_CACHE_BYTES, &fit_width,
+                   &fit_height, &needed)
+            || !budget_pressure_required(cache->budget, needed, 0));
+        unsigned char *pixels = NULL;
+        size_t injected_before = cache->budget->injected_failure_count;
+        size_t failures_before = cache->budget->failure_count;
+        ImageDecodeStatus decode_status = IMAGE_DECODE_TRANSIENT_FAILURE;
+        if (attempt) {
+            uint64_t decode_started = render_now_us();
+            decode_status = image_resource_decode_checked(
+                &decode_target, cache->budget, &pixels);
+            uint64_t decode_elapsed = render_now_us() - decode_started;
+            cache->decoded_image_us += decode_elapsed;
+            if (decode_elapsed > cache->max_decoded_image_us)
+                cache->max_decoded_image_us = decode_elapsed;
+        }
+        if (decode_status == IMAGE_DECODE_SUCCEEDED) {
+            cache->decoded_image_builds++;
+            if (refusal != NULL)
+                scaled_image_evict(cache,
+                                   (size_t) (refusal - cache->scaled_images));
+            ScaledImageCacheEntry *entry = scaled_image_insert(
+                cache, identity, serial, image->width, image->height,
+                scaled_width, scaled_height, pixels, false, allow_rgb565);
+            if (entry != NULL) {
+                cache->scaled_image_builds++;
+                *pixel_width = entry->width;
+                *pixel_height = entry->height;
+                *rgb565 = entry->rgb565;
+                return entry->pixels;
+            }
+            if (!held_image_take(cache, key, pixels))
+                *temporary_decoded = pixels;
+            *pixel_width = scaled_width;
+            *pixel_height = scaled_height;
+            return pixels;
+        }
+        if (attempt) cache->decoded_image_failures++;
+        bool memory = !waiting && (!attempt
+            || (decode_status == IMAGE_DECODE_TRANSIENT_FAILURE
+                && render_image_refused(cache, failures_before,
+                                        injected_before)));
+        /* A grayscale photograph has three identical color channels. Under
+           pressure retain those samples once, not a lower-quality image.
+           Restrict this fallback to the exact-size, unrotated stretch path. */
+        bool compact_allowed = memory && compact_command && refusal == NULL;
+        uint64_t compact_started = compact_allowed ? render_now_us() : 0;
+        ImageDecodeStatus compact_status = compact_allowed
+            ? image_resource_decode_gray_checked(&decode_target, cache->budget,
+                                                 &pixels)
+            : IMAGE_DECODE_DETERMINISTIC_FAILURE;
+        if (compact_started != 0) {
+            uint64_t elapsed = render_now_us() - compact_started;
+            cache->decoded_image_us += elapsed;
+            if (elapsed > cache->max_decoded_image_us)
+                cache->max_decoded_image_us = elapsed;
+        }
+        if (compact_status == IMAGE_DECODE_SUCCEEDED) {
+            ScaledImageCacheEntry *entry = scaled_image_insert(cache, identity,
+                serial,image->width,image->height,scaled_width,scaled_height,
+                pixels,false,false);
+            key.grayscale = true;
+            if (entry != NULL) entry->grayscale = true;
+            else if (!held_image_take(cache, key, pixels))
+                *temporary_decoded = pixels;
+            *pixel_width = scaled_width;
+            *pixel_height = scaled_height;
+            *grayscale = true;
+            cache->decoded_image_builds++;
+            if (entry != NULL) cache->scaled_image_builds++;
+            return pixels;
+        }
+        if (memory) {
+            /* A kept reduced decode is replaced at most once. */
+            if (refusal != NULL && refusal->pixels != NULL)
+                refusal->upgrade_tried = true;
+            if (refusal == NULL)
+                refusal = scaled_image_insert(
+                    cache, identity, serial, image->width, image->height,
+                    scaled_width, scaled_height, NULL, false, false);
+            if (refusal != NULL)
+                refusal->retry_free_bytes = render_image_retry_free(
+                    cache, &decode_target);
+        } else if (decode_status == IMAGE_DECODE_DETERMINISTIC_FAILURE) {
+            if (refusal != NULL)
+                scaled_image_evict(cache,
+                                   (size_t) (refusal - cache->scaled_images));
+            refusal = NULL;
+            (void) scaled_image_insert(
+                cache, identity, serial, image->width, image->height,
+                scaled_width, scaled_height, NULL, true, false);
+        }
+        /* A reduced decode when one applies; otherwise, as for any other
+           failure, the full-size decode below (often already cached). */
+        if (refusal != NULL) {
+            const unsigned char *reduced = scaled_image_reduced(
+                cache, refusal, &decode_target, pixel_width, pixel_height,
+                temporary_decoded);
+            if (reduced != NULL) return reduced;
+        }
+    }
+    const unsigned char *source = decoded_image_pixels(
+        cache, image, temporary_decoded);
+    if (source == NULL) return NULL;
+    if (wants_scaled && !direct_scaled && !scaled_failed
+        && command->width > 0 && command->height > 0) {
+        size_t width = (size_t) scaled_width;
+        size_t height = (size_t) scaled_height;
+        if (height <= SIZE_MAX / width
+            && width * height <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES / 4u) {
+            size_t bytes = width * height * 4u;
+            unsigned char *scaled = budget_malloc(cache->budget, bytes);
+            if (scaled != NULL) {
+                uint64_t scale_started = render_now_us();
+                bool linear = !image->is_mask && !image->is_background
+                    && (scaled_width > image->width || scaled_height > image->height)
+                    && image->width <= INT_MAX/256 && image->height <= INT_MAX/256
+                    && scaled_width <= INT_MAX/2 && scaled_height <= INT_MAX/2;
+                ScaleStepper source_y = linear
+                    ? image_linear_stepper(0,image->height,scaled_height)
+                    : scale_stepper(0, image->height, scaled_height);
+                for (int y = 0; y < scaled_height; y++) {
+                    ScaleStepper source_x = linear
+                        ? image_linear_stepper(0,image->width,scaled_width)
+                        : scale_stepper(0,image->width,scaled_width);
+                    for (int x = 0; x < scaled_width; x++) {
+                        unsigned char *out=scaled + ((size_t) y * scaled_width + x) * 4u;
+                        if (linear) render_image_linear_pixel(source,image->width,image->height,
+                            source_x.value,source_y.value,out);
+                        else memcpy(out,
+                               source + ((size_t) source_y.value * image->width
+                                         + source_x.value) * 4u, 4u);
+                        scale_stepper_advance(&source_x);
+                    }
+                    scale_stepper_advance(&source_y);
+                }
+                uint64_t scale_elapsed = render_now_us() - scale_started;
+                cache->scaled_image_us += scale_elapsed;
+                if (scale_elapsed > cache->max_scaled_image_us) {
+                    cache->max_scaled_image_us = scale_elapsed;
+                }
+                ScaledImageCacheEntry *entry = scaled_image_insert(
+                    cache, identity, serial, image->width, image->height,
+                    scaled_width, scaled_height, scaled, false, allow_rgb565);
+                if (entry != NULL) {
+                    cache->scaled_image_builds++;
+                    /* The source is not needed again this pass. */
+                    bool held = cache->held_image.valid
+                        && source == cache->held_image.pixels;
+                    image_command_done(cache, source, *temporary_decoded);
+                    *temporary_decoded = NULL;
+                    if (held) (void) held_image_release(cache);
+                    *pixel_width = entry->width;
+                    *pixel_height = entry->height;
+                    *rgb565 = entry->rgb565;
+                    return entry->pixels;
+                }
+                budget_free(cache->budget, scaled);
+            }
+        }
+    }
+    *pixel_width = image->width;
+    *pixel_height = image->height;
+    return source;
+}
+
 #ifdef TILEFINCH_LIBRARY_DISPLAY
-#include "frame_damage.h"
 #include "render/frame_damage.inc"
 #endif
-
-/* Rasterizes a moved copy of layout->commands[source]. */
-static void rasterize_command_copy(TileCache *cache, RasterTarget *target,
-                                   const DrawCommand *copy, size_t source)
-{
-    cache->raster_copy_source = source + 1u;
-    rasterize_command(cache, target, copy);
-    cache->raster_copy_source = 0;
-}
-
-static void rasterize_tile(TileCache *cache, RenderTile *tile)
-{
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_rastered(cache, tile);
-#endif
-    /* A decoder or font checkpoint reached while painting this tile must
-       not reenter the shell, whatever it is called. */
-    tilefinch_platform_render_shell_borrow_begin();
-    uint64_t started = render_now_us();
-#ifdef TILEFINCH_WORK_COUNTS
-    uint64_t candidates_before = cache->command_candidates;
-#endif
-    int left = tile->tile_x * TILEFINCH_TILE_SIZE;
-    int top = tile->tile_y * TILEFINCH_TILE_SIZE;
-    int right = left + TILEFINCH_TILE_SIZE;
-    int bottom = top + TILEFINCH_TILE_SIZE;
-    RasterTarget target = tile_raster_target(tile, left, top, right, bottom);
-    if (cache->layout->command_flags != NULL) {
-        (void) overflow_cache_prepare(cache);
-    }
-    tile->overflow_generation = cache->overflow_tile_generation;
-    uint32_t page_background = cache->layout->page_background;
-    if (cache->forced_dark) {
-        page_background = forced_dark_color(
-            page_background, FORCED_DARK_SURFACE);
-    }
-    uint16_t background = rgb565_surface(page_background);
-    for (size_t i = 0; i < TILEFINCH_TILE_SIZE * TILEFINCH_TILE_SIZE; i++) {
-        tile->pixels[i] = background;
-    }
-    /* Below a provisional layout's content the page is still being laid
-       out: show the same checkerboard as an unrasterized tile. */
-    int limit = cache->layout->content_limit_y;
-    if (limit > 0 && limit < bottom) {
-        uint16_t light = cache->forced_dark ? 0x3186u : 0xef7du;
-        uint16_t dark = cache->forced_dark ? 0x2104u : 0xd69au;
-        for (int y = limit > top ? limit : top; y < bottom; y++) {
-            uint16_t *row = tile->pixels
-                + (size_t) (y - top) * TILEFINCH_TILE_SIZE;
-            for (int x = left; x < right; x++)
-                row[x - left] = (((x >> 4) ^ (y >> 4)) & 1) ? dark : light;
-        }
-    }
-
-    if (tile->tile_y >= 0
-        && (size_t) tile->tile_y < cache->layout->spatial_band_count
-        && cache->layout->spatial_band_offsets != NULL) {
-        size_t band = (size_t) tile->tile_y;
-        /* Pass 0 paints the tile's ordinary content. While no overflow box
-           is scrolled, pass 1 bakes the per-frame stream (overflow-clipped
-           and late-positioned commands) on top in paint order, exactly as
-           the frame compositor painted it after the tiles, so the result is
-           identical and the frame no longer re-rasterizes it. */
-        int passes = overflow_stream_static(cache) ? 2 : 1;
-        for (int pass = 0; pass < passes; pass++) {
-        size_t local = cache->layout->spatial_band_offsets[band];
-        size_t local_end = cache->layout->spatial_band_offsets[band + 1];
-        size_t global = 0;
-        while (local < local_end
-               || global < cache->layout->spatial_global_count) {
-            render_prepare_checkpoint(cache);
-            uint32_t local_order = local < local_end
-                ? cache->layout->spatial_band_orders[local] : UINT32_MAX;
-            uint32_t global_order = global < cache->layout->spatial_global_count
-                ? cache->layout->spatial_global_orders[global] : UINT32_MAX;
-            uint32_t order = local_order < global_order
-                             ? local_order : global_order;
-            if (local_order < global_order) local++;
-            else global++;
-            size_t index = cache->layout->paint_order[order];
-            uint8_t flags = cache->layout->command_flags[index];
-            bool stream = (flags & (LAYOUT_COMMAND_OVERFLOW
-                                    | LAYOUT_COMMAND_LATE_POSITIONED)) != 0;
-            if (stream != (pass == 1)) continue;
-            if (stream) {
-                cache->command_candidates++;
-                cache->overflow_tile_commands++;
-                if ((flags & LAYOUT_COMMAND_OVERFLOW) == 0) {
-                    rasterize_command(cache, &target,
-                                      &cache->layout->commands[index]);
-                    continue;
-                }
-                const OverflowGeometry *geometry =
-                    overflow_cached_geometry(cache, index);
-                if (geometry == NULL || !geometry->found
-                    || geometry->clip_right <= geometry->clip_left
-                    || geometry->clip_bottom <= geometry->clip_top) continue;
-                RasterTarget clipped = target;
-                if (geometry->clip_left > clipped.left)
-                    clipped.left = geometry->clip_left;
-                if (geometry->clip_top > clipped.top)
-                    clipped.top = geometry->clip_top;
-                if (geometry->clip_right < clipped.right)
-                    clipped.right = geometry->clip_right;
-                if (geometry->clip_bottom < clipped.bottom)
-                    clipped.bottom = geometry->clip_bottom;
-                if (clipped.right <= clipped.left
-                    || clipped.bottom <= clipped.top) continue;
-                RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-                clipped.rounded_clips = rounded_clips;
-                clipped.rounded_clip_count = overflow_cached_rounded_clips(
-                    cache, index, rounded_clips, MAXIMUM_ROUNDED_CLIPS);
-                rasterize_command(cache, &clipped,
-                                  &cache->layout->commands[index]);
-                continue;
-            }
-            cache->command_candidates++;
-            rasterize_command(cache, &target,
-                              &cache->layout->commands[index]);
-        }
-        }
-    } else {
-        for (size_t order = 0; order < cache->layout->count; order++) {
-            render_prepare_checkpoint(cache);
-            size_t i = cache->layout->paint_order_count == cache->layout->count
-                       ? cache->layout->paint_order[order] : order;
-            if (cache->layout->command_flags != NULL
-                && cache->layout->command_flags[i] != 0) continue;
-            if (cache->layout->command_flags == NULL
-                && (command_in_overflow(cache->layout, i))) continue;
-            cache->command_candidates++;
-            rasterize_command(cache, &target, &cache->layout->commands[i]);
-        }
-    }
-    cache->rasterized++;
-    TILEFINCH_WORK_ADD(raster_tiles, 1);
-    TILEFINCH_WORK_ADD(raster_commands,
-                       cache->command_candidates - candidates_before);
-    uint64_t finished = render_now_us();
-    uint64_t elapsed = finished - started;
-    cache->raster_us += elapsed;
-    if (elapsed > cache->max_raster_us) cache->max_raster_us = elapsed;
-    if (!cache->frame_composing) {
-        if (cache->raster_slice_started_us == 0
-            || finished < cache->raster_slice_started_us) {
-            cache->raster_slice_started_us = started;
-        }
-        if (finished - cache->raster_slice_started_us >= UINT64_C(8000)) {
-            (void) render_platform_cooperate(
-                cache, RENDER_COOPERATE_PHASE, cache->rasterized, 0u);
-            cache->raster_slice_started_us = render_now_us();
-        }
-    }
-    tilefinch_platform_render_shell_borrow_end();
-}
 
 /* Slots beyond the base hold speculative paint-ahead; admit one only while
    the page keeps this much budget headroom. */
@@ -338,7 +868,7 @@ static RenderTile *render_tile_miss(TileCache *cache, int tile_x, int tile_y,
     victim->tile_x = tile_x;
     victim->tile_y = tile_y;
     victim->last_used = ++cache->clock;
-    rasterize_tile(cache, victim);
+    render_rasterize_tile(cache, victim);
     return victim;
 }
 
@@ -463,27 +993,8 @@ void tile_cache_set_forced_dark(TileCache *cache, bool enabled)
 void tile_cache_invalidate_glyphs(TileCache *cache)
 {
     if (cache == NULL) return;
-    glyph_cache_clear(cache, true);
+    render_glyph_cache_clear(cache, true);
     tile_cache_repaint_glyphs(cache);
-}
-
-static void sticky_cache_clear(TileCache *cache)
-{
-    if (cache == NULL) return;
-    if (cache->budget != NULL) {
-        budget_free(cache->budget, cache->sticky_row_last);
-        budget_free(cache->budget, cache->sticky_row_first);
-        budget_free(cache->budget, cache->sticky_alpha);
-        budget_free(cache->budget, cache->sticky_pixels);
-    }
-    cache->sticky_row_last = NULL;
-    cache->sticky_row_first = NULL;
-    cache->sticky_alpha = NULL;
-    cache->sticky_pixels = NULL;
-    cache->sticky_ready = false;
-    cache->sticky_cached_hash = 0;
-    cache->sticky_last_hash = 0;
-    cache->sticky_cache_bytes = 0;
 }
 
 void tile_cache_repaint_glyphs(TileCache *cache)
@@ -498,75 +1009,10 @@ void tile_cache_repaint_glyphs(TileCache *cache)
     cache->fixed_ready = false;
     cache->fixed_backdrop = false;
     cache->fixed_backdrop_masked = false;
-    sticky_cache_clear(cache);
-    canvas_overlay_cache_clear(cache);
+    render_sticky_cache_clear(cache);
+    render_canvas_overlay_cache_clear(cache);
     cache->last_frame_scroll_valid = false;
     cache->invalidations++;
-}
-
-static void paint_overflow_command(TileCache *cache, uint16_t *frame,
-                                   size_t index, int scroll_y,
-                                   int viewport_width, int viewport_height,
-                                   OverflowFallback *fallback)
-{
-    int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
-    int clip_right = 0, clip_bottom = 0;
-    const OverflowGeometry *geometry = overflow_cached_geometry(cache, index);
-    if (geometry != NULL) {
-        if (!geometry->found
-            || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) return;
-        dx = geometry->dx;
-        dy = geometry->dy;
-        clip_left = geometry->clip_left;
-        clip_top = geometry->clip_top;
-        clip_right = geometry->clip_right;
-        clip_bottom = geometry->clip_bottom;
-    } else if (!overflow_command_geometry(
-                   cache->layout, index, &dx, &dy, &clip_left, &clip_top,
-                   &clip_right, &clip_bottom, fallback)) {
-        return;
-    }
-    DrawCommand command = cache->layout->commands[index];
-    command.x += dx;
-    command.y += dy;
-    int visible_left = clip_left > 0 ? clip_left : 0;
-    int visible_right = clip_right < viewport_width
-                        ? clip_right : viewport_width;
-    int visible_top = clip_top > scroll_y ? clip_top : scroll_y;
-    int visible_bottom = clip_bottom < scroll_y + viewport_height
-                         ? clip_bottom : scroll_y + viewport_height;
-    if (visible_right <= visible_left || visible_bottom <= visible_top
-        || !intersects(&command, visible_left, visible_top,
-                       visible_right, visible_bottom)) return;
-    /* Rounded ancestry is irrelevant when the rectangular clip already
-       rejects the command, especially when the bounded cache was refused. */
-    RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    size_t rounded_clip_count = geometry != NULL
-        ? overflow_cached_rounded_clips(cache, index, rounded_clips,
-                                        MAXIMUM_ROUNDED_CLIPS)
-        : overflow_rounded_clips(cache->layout, index, rounded_clips,
-                                 MAXIMUM_ROUNDED_CLIPS, fallback);
-    RasterTarget target = {
-        .pixels = frame,
-        .stride = (size_t) viewport_width,
-        .origin_x = 0,
-        .origin_y = scroll_y,
-        .width = viewport_width,
-        .height = viewport_height,
-        .left = visible_left,
-        .top = visible_top,
-        .right = visible_right,
-        .bottom = visible_bottom,
-        .rounded_clips = rounded_clips,
-        .rounded_clip_count = rounded_clip_count
-    };
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_ink_command(cache, &command, visible_left, visible_top,
-                       visible_right, visible_bottom, scroll_y);
-#endif
-    rasterize_command_copy(cache, &target, &command, index);
-    cache->overflow_direct_commands++;
 }
 
 typedef struct {
@@ -594,17 +1040,12 @@ static bool has_active_vertical_overflow_scroll(TileCache *cache)
     return active;
 }
 
-static void paint_overlay_command(TileCache *cache, uint16_t *frame,
-                                  const DrawCommand *command,
-                                  int scroll_y, int viewport_width,
-                                  int viewport_height);
-
 static void paint_overflow_commands(TileCache *cache, uint16_t *frame,
                                     int scroll_y, int viewport_width,
                                     int viewport_height)
 {
     if (cache->layout->command_flags != NULL) {
-        (void) overflow_cache_prepare(cache);
+        (void) render_overflow_cache_prepare(cache);
     }
     /* Baked into the tiles this frame copied. */
     if (overflow_stream_static(cache)) return;
@@ -617,7 +1058,7 @@ static void paint_overflow_commands(TileCache *cache, uint16_t *frame,
                            == cache->layout->count
                 ? cache->layout->paint_order[order] : order;
             if (command_in_overflow(cache->layout, index)) {
-                paint_overflow_command(cache, frame, index, scroll_y,
+                render_paint_overflow_command(cache, frame, index, scroll_y,
                                        viewport_width, viewport_height, &fallback);
             }
         }
@@ -641,11 +1082,11 @@ static void paint_overflow_commands(TileCache *cache, uint16_t *frame,
                 & LAYOUT_COMMAND_UNTILED) continue;
             if (cache->layout->command_flags[index]
                 & LAYOUT_COMMAND_OVERFLOW) {
-                paint_overflow_command(cache, frame, index, scroll_y,
+                render_paint_overflow_command(cache, frame, index, scroll_y,
                                        viewport_width, viewport_height, &fallback);
             } else if (cache->layout->command_flags[index]
                        & LAYOUT_COMMAND_LATE_POSITIONED) {
-                paint_overlay_command(
+                render_paint_overlay_command(
                     cache, frame, &cache->layout->commands[index],
                     scroll_y, viewport_width, viewport_height);
             }
@@ -693,47 +1134,15 @@ static void paint_overflow_commands(TileCache *cache, uint16_t *frame,
         cache->command_candidates++;
         if (cache->layout->command_flags[index]
             & LAYOUT_COMMAND_OVERFLOW) {
-            paint_overflow_command(cache, frame, index, scroll_y,
+            render_paint_overflow_command(cache, frame, index, scroll_y,
                                    viewport_width, viewport_height, &fallback);
         } else if (cache->layout->command_flags[index]
                    & LAYOUT_COMMAND_LATE_POSITIONED) {
-            paint_overlay_command(
+            render_paint_overlay_command(
                 cache, frame, &cache->layout->commands[index],
                 scroll_y, viewport_width, viewport_height);
         }
     }
-}
-static void paint_overlay_command(TileCache *cache, uint16_t *frame,
-                                  const DrawCommand *command,
-                                  int scroll_y, int viewport_width,
-                                  int viewport_height)
-{
-    if (!intersects(command, 0, scroll_y, viewport_width,
-                    scroll_y + viewport_height)) return;
-    RasterTarget target = {
-        .pixels = frame,
-        .stride = (size_t) viewport_width,
-        .origin_x = 0,
-        .origin_y = scroll_y,
-        .width = viewport_width,
-        .height = viewport_height,
-        .left = 0,
-        .top = scroll_y,
-        .right = viewport_width,
-        .bottom = scroll_y + viewport_height
-    };
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_ink_command(cache, command, 0, scroll_y, viewport_width,
-                       scroll_y + viewport_height, scroll_y);
-#endif
-    rasterize_command(cache, &target, command);
-}
-
-void tile_cache_paint_box(TileCache *cache, const DrawCommand *box)
-{
-    paint_overlay_command(cache, cache->frame, box, 0,
-                          cache->last_frame_viewport_width,
-                          cache->last_frame_viewport_height);
 }
 
 bool tile_cache_set_frame(TileCache *cache, uint16_t *frame,
@@ -750,16 +1159,16 @@ void tile_cache_destroy(TileCache *cache)
 {
     if (cache == NULL) return;
     if (cache->budget != NULL) {
-        overflow_cache_destroy(cache);
-        overlay_index_release(cache);
+        render_overflow_cache_destroy(cache);
+        render_overlay_index_release(cache);
         budget_free(cache->budget, cache->gradient_cache);
-        glyph_cache_clear(cache, false);
+        render_glyph_cache_clear(cache, false);
         cache->held_image.borrowed = false;
         (void) held_image_release(cache);
         scaled_image_clear(cache);
         decoded_image_clear(cache);
-        canvas_overlay_cache_clear(cache);
-        sticky_cache_clear(cache);
+        render_canvas_overlay_cache_clear(cache);
+        render_sticky_cache_clear(cache);
         budget_free(cache->budget, cache->fixed_row_last);
         budget_free(cache->budget, cache->fixed_row_first);
         budget_free(cache->budget, cache->fixed_alpha);
@@ -776,265 +1185,7 @@ void tile_cache_destroy(TileCache *cache)
     memset(cache, 0, sizeof(*cache));
 }
 
-static bool fixed_screen_command(const TileCache *cache,
-                                 const FixedRange *range, size_t index,
-                                 int viewport_height, DrawCommand *command)
-{
-    if (index < range->command_start || index >= range->command_end
-        || index >= cache->layout->count) return false;
-    *command = cache->layout->commands[index];
-    int target_y = range->from_bottom
-        ? render_saturating_subtract_int(
-              render_saturating_subtract_int(
-                  viewport_height, range->inset), range->height)
-        : range->inset;
-    command->y = render_saturating_add_int(
-        command->y,
-        render_saturating_subtract_int(target_y, range->origin_y));
-    return true;
-}
-
-/* The innermost fixed range containing a command (SIZE_MAX for none); of
-   equal spans the earlier range owns it. */
-static size_t fixed_command_owner(const LayoutDocument *layout,
-                                  size_t command_index)
-{
-    size_t owner = SIZE_MAX, owner_span = SIZE_MAX;
-    for (size_t i = 0; layout != NULL && i < layout->fixed_count; i++) {
-        const FixedRange *range = &layout->fixed_ranges[i];
-        if (command_index < range->command_start
-            || command_index >= range->command_end) continue;
-        size_t span = range->command_end - range->command_start;
-        if (span < owner_span) {
-            owner = i;
-            owner_span = span;
-        }
-    }
-    return owner;
-}
-
-/* Paint-order positions of the commands the fixed and sticky passes can
-   paint: those a fixed range owns, and those flagged sticky (or, without
-   command flags, inside a sticky range). Built from one walk of the paint
-   order the first time a frame needs it, and released with the layout. */
-typedef struct {
-    uint32_t order;
-    uint32_t command;
-} OverlayPaintEntry;
-
-/* Entries per list; past it (fixed or sticky content is most of the page)
-   the pass walks the display list, which painting dominates anyway. */
-#define RENDER_OVERLAY_INDEX_LIMIT 4096u
-
-struct RenderOverlayIndex {
-    const LayoutDocument *layout;
-    size_t count;
-    size_t fixed_count;
-    size_t sticky_count;
-    const uint32_t *paint_order;
-    OverlayPaintEntry *fixed;
-    size_t fixed_entries;
-    OverlayPaintEntry *sticky;
-    size_t sticky_entries;
-    bool fixed_indexed;
-    bool sticky_indexed;
-};
-
-static void overlay_index_release(TileCache *cache)
-{
-    if (cache == NULL || cache->overlay_index == NULL) return;
-    budget_free(cache->budget, cache->overlay_index->fixed);
-    budget_free(cache->budget, cache->overlay_index->sticky);
-    budget_free(cache->budget, cache->overlay_index);
-    cache->overlay_index = NULL;
-}
-
-static bool overlay_command_sticky(const LayoutDocument *layout,
-                                   size_t command_index, size_t range_count)
-{
-    if (layout->command_flags != NULL)
-        return (layout->command_flags[command_index]
-                & LAYOUT_COMMAND_STICKY) != 0;
-    for (size_t r = 0; r < range_count; r++) {
-        const StickyRange *range = &layout->sticky_ranges[r];
-        if (command_index >= range->command_start
-            && command_index < range->command_end) return true;
-    }
-    return false;
-}
-
-/* The index for the current layout, or NULL when it cannot be held (the
-   passes then walk the display list as before). */
-static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
-{
-    const LayoutDocument *layout = cache->layout;
-    struct RenderOverlayIndex *index = cache->overlay_index;
-    if (index != NULL && index->layout == layout
-        && index->count == layout->count
-        && index->fixed_count == layout->fixed_count
-        && index->sticky_count == layout->sticky_count
-        && index->paint_order == layout->paint_order) return index;
-    overlay_index_release(cache);
-    if (layout->count > UINT32_MAX) return NULL;
-    size_t sticky_ranges = layout->sticky_count;
-    if (sticky_ranges > LAYOUT_STICKY_RANGE_LIMIT)
-        sticky_ranges = LAYOUT_STICKY_RANGE_LIMIT;
-    /* The commands any fixed or sticky range can hold. */
-    size_t low = SIZE_MAX, high = 0;
-    for (size_t r = 0; r < layout->fixed_count; r++) {
-        const FixedRange *range = &layout->fixed_ranges[r];
-        if (range->command_start < low) low = range->command_start;
-        if (range->command_end > high) high = range->command_end;
-    }
-    size_t sticky_low = SIZE_MAX, sticky_high = 0;
-    for (size_t r = 0; r < sticky_ranges; r++) {
-        const StickyRange *range = &layout->sticky_ranges[r];
-        if (range->command_start < sticky_low)
-            sticky_low = range->command_start;
-        if (range->command_end > sticky_high)
-            sticky_high = range->command_end;
-    }
-    bool flagged = layout->command_flags != NULL;
-    bool ordered = layout->paint_order_count == layout->count;
-    size_t fixed_entries = 0, sticky_entries = 0;
-    for (size_t pass = 0; pass < 2; pass++) {
-        if (pass == 1) {
-            index = budget_calloc(cache->budget, 1, sizeof(*index));
-            if (index == NULL) return NULL;
-            index->fixed_indexed = fixed_entries <= RENDER_OVERLAY_INDEX_LIMIT;
-            index->sticky_indexed =
-                sticky_entries <= RENDER_OVERLAY_INDEX_LIMIT;
-            if (!index->fixed_indexed) fixed_entries = 0;
-            if (!index->sticky_indexed) sticky_entries = 0;
-            index->fixed = fixed_entries == 0 ? NULL : budget_malloc(
-                cache->budget, fixed_entries * sizeof(*index->fixed));
-            index->sticky = sticky_entries == 0 ? NULL : budget_malloc(
-                cache->budget, sticky_entries * sizeof(*index->sticky));
-            cache->overlay_index = index;
-            if ((fixed_entries != 0 && index->fixed == NULL)
-                || (sticky_entries != 0 && index->sticky == NULL)) {
-                overlay_index_release(cache);
-                return NULL;
-            }
-        }
-        size_t fixed_at = 0, sticky_at = 0;
-        for (size_t order = 0; order < layout->count; order++) {
-            render_prepare_checkpoint(cache);
-            size_t i = ordered ? layout->paint_order[order] : order;
-            if ((pass == 0 || index->fixed_indexed)
-                && i >= low && i < high
-                && fixed_command_owner(layout, i) != SIZE_MAX) {
-                if (pass == 1) index->fixed[fixed_at] = (OverlayPaintEntry) {
-                    (uint32_t) order, (uint32_t) i };
-                fixed_at++;
-            }
-            if ((pass == 0 || index->sticky_indexed)
-                && sticky_ranges != 0
-                && (flagged || (i >= sticky_low && i < sticky_high))
-                && overlay_command_sticky(layout, i, sticky_ranges)) {
-                if (pass == 1) index->sticky[sticky_at] = (OverlayPaintEntry) {
-                    (uint32_t) order, (uint32_t) i };
-                sticky_at++;
-            }
-        }
-        fixed_entries = fixed_at;
-        sticky_entries = sticky_at;
-    }
-    index->layout = layout;
-    index->count = layout->count;
-    index->fixed_count = layout->fixed_count;
-    index->sticky_count = layout->sticky_count;
-    index->paint_order = layout->paint_order;
-    index->fixed_entries = fixed_entries;
-    index->sticky_entries = sticky_entries;
-    cache->overlay_index_builds++;
-    return index;
-}
-
-typedef struct {
-    DrawCommand command;
-    int clip_left;
-    int clip_top;
-    int clip_right;
-    int clip_bottom;
-    RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    size_t rounded_clip_count;
-} FixedScreenCommand;
-
-static bool fixed_screen_command_geometry(
-    TileCache *cache, const FixedRange *range, size_t index,
-    int viewport_width, int viewport_height, FixedScreenCommand *fixed)
-{
-    if (fixed == NULL || !fixed_screen_command(
-            cache, range, index, viewport_height, &fixed->command)) {
-        return false;
-    }
-    fixed->clip_left = 0;
-    fixed->clip_top = 0;
-    fixed->clip_right = viewport_width;
-    fixed->clip_bottom = viewport_height;
-    fixed->rounded_clip_count = 0;
-    if (cache->layout->command_flags == NULL
-        || !(cache->layout->command_flags[index]
-             & LAYOUT_COMMAND_OVERFLOW)) {
-        return intersects(&fixed->command, 0, 0,
-                          viewport_width, viewport_height);
-    }
-
-    int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
-    int clip_right = 0, clip_bottom = 0;
-    const OverflowGeometry *geometry = overflow_cached_geometry(cache, index);
-    if (geometry != NULL) {
-        if (!geometry->found
-            || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) return false;
-        dx = geometry->dx;
-        dy = geometry->dy;
-        clip_left = geometry->clip_left;
-        clip_top = geometry->clip_top;
-        clip_right = geometry->clip_right;
-        clip_bottom = geometry->clip_bottom;
-        fixed->rounded_clip_count = overflow_cached_rounded_clips(
-            cache, index, fixed->rounded_clips, MAXIMUM_ROUNDED_CLIPS);
-    } else {
-        if (!overflow_command_geometry(
-                cache->layout, index, &dx, &dy, &clip_left, &clip_top,
-                &clip_right, &clip_bottom, NULL)) return false;
-        fixed->rounded_clip_count = overflow_rounded_clips(
-            cache->layout, index, fixed->rounded_clips,
-            MAXIMUM_ROUNDED_CLIPS, NULL);
-    }
-
-    int fixed_target_y = range->from_bottom
-        ? render_saturating_subtract_int(
-              render_saturating_subtract_int(
-                  viewport_height, range->inset), range->height)
-        : range->inset;
-    int fixed_dy = render_saturating_subtract_int(
-        fixed_target_y, range->origin_y);
-    fixed->command.x = render_saturating_add_int(fixed->command.x, dx);
-    fixed->command.y = render_saturating_add_int(fixed->command.y, dy);
-    if (clip_left > fixed->clip_left) fixed->clip_left = clip_left;
-    if (clip_right < fixed->clip_right) fixed->clip_right = clip_right;
-    clip_top = render_saturating_add_int(clip_top, fixed_dy);
-    clip_bottom = render_saturating_add_int(clip_bottom, fixed_dy);
-    if (clip_top > fixed->clip_top) fixed->clip_top = clip_top;
-    if (clip_bottom < fixed->clip_bottom) fixed->clip_bottom = clip_bottom;
-    for (size_t i = 0; i < fixed->rounded_clip_count; i++) {
-        fixed->rounded_clips[i].y = render_saturating_add_int(
-            fixed->rounded_clips[i].y, fixed_dy);
-    }
-    return fixed->clip_right > fixed->clip_left
-        && fixed->clip_bottom > fixed->clip_top
-        && intersects(&fixed->command, fixed->clip_left, fixed->clip_top,
-                      fixed->clip_right, fixed->clip_bottom);
-}
-
-static bool layout_has_fixed_backdrop(const LayoutDocument *layout,
-                                      int viewport_width,
-                                      int viewport_height);
-
-static bool layout_has_css_backdrop_filter(const LayoutDocument *layout)
+bool render_layout_has_css_backdrop_filter(const LayoutDocument *layout)
 {
     if (layout == NULL) return false;
     for (size_t range_index = 0; range_index < layout->fixed_count;
@@ -1048,1292 +1199,6 @@ static bool layout_has_css_backdrop_filter(const LayoutDocument *layout)
         }
     }
     return false;
-}
-
-static bool layout_has_unbounded_css_backdrop_filter(
-    const LayoutDocument *layout, int viewport_width, int viewport_height)
-{
-    if (layout == NULL) return false;
-    for (size_t range_index = 0; range_index < layout->fixed_count;
-         range_index++) {
-        const FixedRange *range = &layout->fixed_ranges[range_index];
-        if (range->scroll_end != INT_MAX) continue;
-        size_t end = range->command_end < layout->count
-            ? range->command_end : layout->count;
-        int target_y = range->from_bottom
-            ? render_saturating_subtract_int(
-                  render_saturating_subtract_int(
-                      viewport_height, range->inset), range->height)
-            : range->inset;
-        int delta_y = render_saturating_subtract_int(target_y, range->origin_y);
-        for (size_t i = range->command_start; i < end; i++) {
-            const DrawCommand *cmd = &layout->commands[i];
-            if (draw_command_backdrop_blur(cmd) == 0u) continue;
-            if (cmd->opacity_scale == 0 || cmd->width <= 0 || cmd->height <= 0)
-                continue;
-            int screen_y = render_saturating_add_int(cmd->y, delta_y);
-            if (cmd->x >= viewport_width || cmd->x + cmd->width <= 0
-                || screen_y >= viewport_height || screen_y + cmd->height <= 0)
-                continue;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* A single retained bitmap can preserve fixed-range stacking only when the
-   bounded and unbounded ranges form at most two contiguous groups. More
-   complex interleaving remains on the direct path rather than flattening a
-   bounded scene above an unbounded overlay which originally followed it. */
-static bool fixed_cache_composition_order(const LayoutDocument *layout,
-                                          bool *bounded_first)
-{
-    if (bounded_first != NULL) *bounded_first = false;
-    if (layout == NULL || layout->fixed_count == 0u) return true;
-    bool first_bounded = layout->fixed_ranges[0].scroll_end != INT_MAX;
-    bool previous_bounded = first_bounded;
-    size_t transitions = 0u;
-    for (size_t i = 1u; i < layout->fixed_count; i++) {
-        bool bounded = layout->fixed_ranges[i].scroll_end != INT_MAX;
-        if (bounded == previous_bounded) continue;
-        transitions++;
-        previous_bounded = bounded;
-        if (transitions > 1u) return false;
-    }
-    if (bounded_first != NULL) *bounded_first = first_bounded;
-    return true;
-}
-
-static bool fixed_cache_image_witness(TileCache *cache,
-                                      const LayoutDocument *layout, bool store)
-{
-    if (!store && !cache->fixed_images_valid) return false;
-    size_t count = 0;
-    if (store) cache->fixed_images_valid = false;
-    for (size_t r = 0; r < layout->fixed_count; r++) {
-        const FixedRange *range = &layout->fixed_ranges[r];
-        if (range->scroll_end != INT_MAX) continue;
-        if (range->command_end > layout->count) return false;
-        for (size_t i = range->command_start; i < range->command_end; i++) {
-            const DrawCommand *command = &layout->commands[i];
-            if (command->type != DRAW_IMAGE) continue;
-            const ImageResource *image = command->image;
-            if (image == NULL || count == sizeof(cache->fixed_images)
-                / sizeof(cache->fixed_images[0])) return false;
-            uint64_t serial = image_cache_serial(cache, image);
-            if (serial == 0) return false;
-            const void *identity = image_resource_backing_identity(image);
-            if (store) {
-                cache->fixed_images[count].identity = identity;
-                cache->fixed_images[count].serial = serial;
-                cache->fixed_images[count].width = image->width;
-                cache->fixed_images[count].height = image->height;
-                cache->fixed_images[count].source_width = image->source_width;
-                cache->fixed_images[count].source_height = image->source_height;
-                cache->fixed_images[count].mask = image->is_mask;
-                cache->fixed_images[count].retarget_flags = image->retarget_flags;
-            } else if (count >= cache->fixed_image_count
-                || cache->fixed_images[count].identity != identity
-                || cache->fixed_images[count].serial != serial
-                || cache->fixed_images[count].width != image->width
-                || cache->fixed_images[count].height != image->height
-                || cache->fixed_images[count].source_width != image->source_width
-                || cache->fixed_images[count].source_height != image->source_height
-                || cache->fixed_images[count].mask != image->is_mask
-                || cache->fixed_images[count].retarget_flags != image->retarget_flags)
-                return false;
-            count++;
-        }
-    }
-    if (store) {
-        cache->fixed_image_count = (uint8_t) count;
-        cache->fixed_images_valid = true;
-    }
-    return store || count == cache->fixed_image_count;
-}
-
-static bool fixed_cache_disabled_by_env(void)
-{
-#ifndef TILEFINCH_NO_TRACE
-    return getenv("TILEFINCH_DISABLE_FIXED_CACHE") != NULL;
-#else
-    return false;
-#endif
-}
-
-static bool build_fixed_cache(TileCache *cache, int viewport_width,
-                              int viewport_height)
-{
-    if (fixed_cache_disabled_by_env()) return false;
-    if (cache->layout->fixed_count == 0) return true;
-    /* A backdrop filter samples the already-composited page.  The ordinary
-       fixed cache is deliberately page-independent, so route only these rare
-       bounded commands through the direct framebuffer path. */
-    if (layout_has_unbounded_css_backdrop_filter(
-            cache->layout, viewport_width, viewport_height)) return false;
-    if (!fixed_cache_composition_order(cache->layout, NULL)) return false;
-    if (cache->layout->command_flags != NULL) {
-        (void) overflow_cache_prepare(cache);
-    }
-    if (cache->fixed_ready
-        && cache->fixed_viewport_width == viewport_width
-        && cache->fixed_viewport_height == viewport_height
-        && cache->fixed_font_generation == font_generation()) return true;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_fixed_changed(cache);
-#endif
-
-    budget_free(cache->budget, cache->fixed_alpha);
-    budget_free(cache->budget, cache->fixed_pixels);
-    budget_free(cache->budget, cache->fixed_row_last);
-    budget_free(cache->budget, cache->fixed_row_first);
-    cache->fixed_alpha = NULL;
-    cache->fixed_pixels = NULL;
-    cache->fixed_row_first = NULL;
-    cache->fixed_row_last = NULL;
-    cache->fixed_ready = false;
-    cache->fixed_backdrop = false;
-    cache->fixed_backdrop_masked = false;
-    cache->fixed_cache_bytes = 0;
-    int left = viewport_width, top = viewport_height, right = 0, bottom = 0;
-    /* Global paint order, not range order: stacking between separate
-       fixed elements follows z-index (a z-index:2 drawer above the
-       z-index:1 scrim that follows it in the document). */
-    for (size_t order = 0; order < cache->layout->count; order++) {
-        size_t i = cache->layout->paint_order_count == cache->layout->count
-                   ? cache->layout->paint_order[order] : order;
-        render_prepare_checkpoint(cache);
-        size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
-        const FixedRange *range = &cache->layout->fixed_ranges[range_index];
-        if (range->scroll_end != INT_MAX) continue;
-        {
-            FixedScreenCommand fixed;
-            if (!fixed_screen_command_geometry(
-                    cache, range, i, viewport_width, viewport_height,
-                    &fixed)) continue;
-            int command_left = fixed.command.x > fixed.clip_left
-                               ? fixed.command.x : fixed.clip_left;
-            int command_top = fixed.command.y > fixed.clip_top
-                              ? fixed.command.y : fixed.clip_top;
-            int command_right = fixed.command.x + fixed.command.width;
-            int command_bottom = fixed.command.y + fixed.command.height;
-            if (command_right > fixed.clip_right) {
-                command_right = fixed.clip_right;
-            }
-            if (command_bottom > fixed.clip_bottom) {
-                command_bottom = fixed.clip_bottom;
-            }
-            if (command_left < left) left = command_left;
-            if (command_top < top) top = command_top;
-            if (command_right > right) right = command_right;
-            if (command_bottom > bottom) bottom = command_bottom;
-        }
-    }
-    if (left < 0) left = 0;
-    if (top < 0) top = 0;
-    if (right > viewport_width) right = viewport_width;
-    if (bottom > viewport_height) bottom = viewport_height;
-    if (right <= left || bottom <= top) {
-        cache->fixed_ready = true;
-        cache->fixed_viewport_width = viewport_width;
-        cache->fixed_viewport_height = viewport_height;
-        cache->fixed_font_generation = font_generation();
-        (void) fixed_cache_image_witness(cache, cache->layout, true);
-        return true;
-    }
-    size_t width = (size_t) (right - left);
-    size_t height = (size_t) (bottom - top);
-    if (width > UINT16_MAX || height > SIZE_MAX / width) return false;
-    size_t pixels = width * height;
-    if (pixels > 512u * 1024u / 3u) return false;
-    cache->fixed_pixels = budget_calloc(cache->budget, pixels,
-                                        sizeof(*cache->fixed_pixels));
-    cache->fixed_alpha = budget_calloc(cache->budget, pixels,
-                                       sizeof(*cache->fixed_alpha));
-    cache->fixed_row_first = budget_malloc(
-        cache->budget, height * sizeof(*cache->fixed_row_first));
-    cache->fixed_row_last = budget_malloc(
-        cache->budget, height * sizeof(*cache->fixed_row_last));
-    if (cache->fixed_pixels == NULL || cache->fixed_alpha == NULL
-        || cache->fixed_row_first == NULL || cache->fixed_row_last == NULL) {
-        budget_free(cache->budget, cache->fixed_row_last);
-        budget_free(cache->budget, cache->fixed_row_first);
-        budget_free(cache->budget, cache->fixed_alpha);
-        budget_free(cache->budget, cache->fixed_pixels);
-        cache->fixed_alpha = NULL;
-        cache->fixed_pixels = NULL;
-        cache->fixed_row_first = NULL;
-        cache->fixed_row_last = NULL;
-        return false;
-    }
-    cache->fixed_left = left;
-    cache->fixed_top = top;
-    cache->fixed_width = (int) width;
-    cache->fixed_height = (int) height;
-    RasterTarget target = {
-        .pixels = cache->fixed_pixels,
-        .alpha = cache->fixed_alpha,
-        .stride = width,
-        .origin_x = left,
-        .origin_y = top,
-        .width = (int) width,
-        .height = (int) height,
-        .left = left,
-        .top = top,
-        .right = right,
-        .bottom = bottom
-    };
-
-    /* Global paint order, not range order: stacking between separate
-       fixed elements follows z-index (a z-index:2 drawer above the
-       z-index:1 scrim that follows it in the document). */
-    for (size_t order = 0; order < cache->layout->count; order++) {
-        size_t i = cache->layout->paint_order_count == cache->layout->count
-                   ? cache->layout->paint_order[order] : order;
-        render_prepare_checkpoint(cache);
-        size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
-        const FixedRange *range = &cache->layout->fixed_ranges[range_index];
-        if (range->scroll_end != INT_MAX) continue;
-        {
-            FixedScreenCommand fixed;
-            if (!fixed_screen_command_geometry(
-                    cache, range, i, viewport_width, viewport_height,
-                    &fixed)) continue;
-            RasterTarget clipped = target;
-            if (fixed.clip_left > clipped.left) {
-                clipped.left = fixed.clip_left;
-            }
-            if (fixed.clip_top > clipped.top) clipped.top = fixed.clip_top;
-            if (fixed.clip_right < clipped.right) {
-                clipped.right = fixed.clip_right;
-            }
-            if (fixed.clip_bottom < clipped.bottom) {
-                clipped.bottom = fixed.clip_bottom;
-            }
-            clipped.rounded_clips = fixed.rounded_clips;
-            clipped.rounded_clip_count = fixed.rounded_clip_count;
-            rasterize_command_copy(cache, &clipped, &fixed.command, i);
-        }
-    }
-    for (size_t y = 0; y < height; y++) {
-        render_prepare_checkpoint(cache);
-        uint16_t first = UINT16_MAX;
-        uint16_t last = 0;
-        for (size_t x = 0; x < width; x++) {
-            if (cache->fixed_alpha[y * width + x] == 0) continue;
-            if (first == UINT16_MAX) first = (uint16_t) x;
-            last = (uint16_t) x;
-        }
-        cache->fixed_row_first[y] = first;
-        cache->fixed_row_last[y] = last;
-    }
-    cache->fixed_ready = true;
-    cache->fixed_font_generation = font_generation();
-    (void) fixed_cache_image_witness(cache, cache->layout, true);
-    size_t cacheable_ranges = 0;
-    for (size_t i = 0; i < cache->layout->fixed_count; i++) {
-        if (cache->layout->fixed_ranges[i].scroll_end == INT_MAX)
-            cacheable_ranges++;
-    }
-    cache->fixed_backdrop = cacheable_ranges == 1
-        && layout_has_fixed_backdrop(
-               cache->layout, viewport_width, viewport_height);
-    cache->fixed_viewport_width = viewport_width;
-    cache->fixed_viewport_height = viewport_height;
-    cache->fixed_cache_builds++;
-    cache->fixed_cache_bytes = pixels * (sizeof(*cache->fixed_pixels)
-                                         + sizeof(*cache->fixed_alpha))
-                               + height * (sizeof(*cache->fixed_row_first)
-                                           + sizeof(*cache->fixed_row_last));
-    return true;
-}
-
-/* Repaint a paint-only change (focus colours, a focus ring) inside the
-   retained fixed layer instead of rebuilding it: a dialog's whole panel
-   and glow took ~0.13 s on a PSP for each such focus move. The damage is
-   in layout coordinates; each fixed command that meets it maps it by its
-   own screen offset (range anchoring plus overflow scroll), and the
-   union of those is cleared and repainted in paint order. */
-static bool fixed_cache_patch(TileCache *cache, int left, int top,
-                              int right, int bottom)
-{
-    if (!cache->fixed_ready || cache->fixed_backdrop
-        || cache->fixed_pixels == NULL || cache->fixed_alpha == NULL)
-        return false;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_fixed_changed(cache);
-#endif
-    enum { FIXED_DAMAGE_MARGIN = 2 };
-    left = render_saturating_subtract_int(left, FIXED_DAMAGE_MARGIN);
-    top = render_saturating_subtract_int(top, FIXED_DAMAGE_MARGIN);
-    right = render_saturating_add_int(right, FIXED_DAMAGE_MARGIN);
-    bottom = render_saturating_add_int(bottom, FIXED_DAMAGE_MARGIN);
-    int viewport_width = cache->fixed_viewport_width;
-    int viewport_height = cache->fixed_viewport_height;
-    int screen_left = INT_MAX, screen_top = INT_MAX;
-    int screen_right = INT_MIN, screen_bottom = INT_MIN;
-    FixedScreenCommand fixed;
-    for (size_t i = 0; i < cache->layout->count; i++) {
-        size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
-        const FixedRange *range = &cache->layout->fixed_ranges[range_index];
-        const DrawCommand *raw = &cache->layout->commands[i];
-        if (range->scroll_end != INT_MAX
-            || !intersects(raw, left, top, right, bottom)
-            || !fixed_screen_command_geometry(
-                   cache, range, i, viewport_width, viewport_height,
-                   &fixed)) continue;
-        int dx = render_saturating_subtract_int(fixed.command.x, raw->x);
-        int dy = render_saturating_subtract_int(fixed.command.y, raw->y);
-        int l = render_saturating_add_int(left, dx);
-        int t = render_saturating_add_int(top, dy);
-        int r = render_saturating_add_int(right, dx);
-        int b = render_saturating_add_int(bottom, dy);
-        if (l < screen_left) screen_left = l;
-        if (t < screen_top) screen_top = t;
-        if (r > screen_right) screen_right = r;
-        if (b > screen_bottom) screen_bottom = b;
-    }
-    if (screen_left < cache->fixed_left) screen_left = cache->fixed_left;
-    if (screen_top < cache->fixed_top) screen_top = cache->fixed_top;
-    int fixed_right = cache->fixed_left + cache->fixed_width;
-    int fixed_bottom = cache->fixed_top + cache->fixed_height;
-    if (screen_right > fixed_right) screen_right = fixed_right;
-    if (screen_bottom > fixed_bottom) screen_bottom = fixed_bottom;
-    if (screen_right <= screen_left || screen_bottom <= screen_top)
-        return true;
-    size_t width = (size_t) cache->fixed_width;
-    size_t span = (size_t) (screen_right - screen_left);
-    for (int y = screen_top; y < screen_bottom; y++) {
-        size_t at = (size_t) (y - cache->fixed_top) * width
-            + (size_t) (screen_left - cache->fixed_left);
-        memset(cache->fixed_pixels + at, 0,
-               span * sizeof(*cache->fixed_pixels));
-        memset(cache->fixed_alpha + at, 0, span * sizeof(*cache->fixed_alpha));
-    }
-    RasterTarget target = {
-        .pixels = cache->fixed_pixels, .alpha = cache->fixed_alpha,
-        .stride = width, .origin_x = cache->fixed_left,
-        .origin_y = cache->fixed_top, .width = cache->fixed_width,
-        .height = cache->fixed_height, .left = screen_left,
-        .top = screen_top, .right = screen_right, .bottom = screen_bottom
-    };
-    /* The same global paint order and clips as build_fixed_cache. */
-    const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
-    bool indexed = index != NULL && index->fixed_indexed;
-    size_t end = indexed ? index->fixed_entries : cache->layout->count;
-    for (size_t at = 0; at < end; at++) {
-        cache->overlay_commands_visited++;
-        size_t i = indexed ? index->fixed[at].command
-            : cache->layout->paint_order_count == cache->layout->count
-                ? cache->layout->paint_order[at] : at;
-        size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
-        const FixedRange *range = &cache->layout->fixed_ranges[range_index];
-        if (range->scroll_end != INT_MAX
-            || !fixed_screen_command_geometry(
-                   cache, range, i, viewport_width, viewport_height,
-                   &fixed)) continue;
-        RasterTarget clipped = target;
-        if (fixed.clip_left > clipped.left) clipped.left = fixed.clip_left;
-        if (fixed.clip_top > clipped.top) clipped.top = fixed.clip_top;
-        if (fixed.clip_right < clipped.right)
-            clipped.right = fixed.clip_right;
-        if (fixed.clip_bottom < clipped.bottom)
-            clipped.bottom = fixed.clip_bottom;
-        if (clipped.right <= clipped.left || clipped.bottom <= clipped.top)
-            continue;
-        clipped.rounded_clips = fixed.rounded_clips;
-        clipped.rounded_clip_count = fixed.rounded_clip_count;
-        rasterize_command_copy(cache, &clipped, &fixed.command, i);
-    }
-    for (int y = screen_top; y < screen_bottom; y++) {
-        size_t row = (size_t) (y - cache->fixed_top);
-        uint16_t first = UINT16_MAX, last = 0;
-        for (size_t x = 0; x < width; x++) {
-            if (cache->fixed_alpha[row * width + x] == 0) continue;
-            if (first == UINT16_MAX) first = (uint16_t) x;
-            last = (uint16_t) x;
-        }
-        cache->fixed_row_first[row] = first;
-        cache->fixed_row_last[row] = last;
-    }
-    cache->fixed_cache_patches++;
-    return true;
-}
-
-static void paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
-                                        int viewport_width,
-                                        int viewport_height)
-{
-    if (!cache->fixed_ready || cache->fixed_pixels == NULL
-        || cache->fixed_alpha == NULL) return;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_fixed_blit(cache);
-#endif
-    /* The root canvas can be covered by an opaque body background (a dark
-       hero shell is one example), so LayoutDocument::page_background
-       is not necessarily the color visible beneath the staged backdrop.
-       The top-left pixel is already the fully rendered immutable page and is
-       the most reliable allocation-free canvas sample for this narrow path. */
-    uint16_t canvas = frame[0];
-    bool mask_backdrop = cache->fixed_backdrop
-        && !cache->fixed_backdrop_masked;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    DamageSpanRun fixed_run = {0};
-#endif
-    for (int y = 0; y < cache->fixed_height; y++) {
-        int screen_y = cache->fixed_top + y;
-        if (screen_y < 0 || screen_y >= viewport_height) continue;
-        uint16_t first = cache->fixed_row_first[y];
-        if (first == UINT16_MAX) continue;
-        uint16_t last = cache->fixed_row_last[y];
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-        damage_span(cache, &fixed_run, cache->fixed_left + first,
-                    cache->fixed_left + last + 1, screen_y);
-#endif
-        int content_first = cache->fixed_width;
-        int content_last = -1;
-        if (mask_backdrop) {
-            /* The immutable overlay has no pixels outside [first,last], so
-               inspecting the rest of the viewport cannot affect output.
-               Discover the content span before touching the alpha plane,
-               then fold masking into the normal blit pass below. */
-            for (int x = first; x <= last; x++) {
-                int screen_x = cache->fixed_left + x;
-                if (screen_x < 0 || screen_x >= viewport_width) continue;
-                size_t destination =
-                    (size_t) screen_y * viewport_width + screen_x;
-                if (frame[destination] == canvas) continue;
-                if (x < content_first) content_first = x;
-                if (x > content_last) content_last = x;
-            }
-            if (content_last >= content_first) {
-                if (content_first > first) content_first--;
-                if (content_last < last) content_last++;
-            }
-        }
-        for (int x = first; x <= last; x++) {
-            int screen_x = cache->fixed_left + x;
-            if (screen_x < 0 || screen_x >= viewport_width) continue;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-            if (damage_parked_at(cache, screen_x, screen_y)) continue;
-#endif
-            size_t source = (size_t) y * cache->fixed_width + x;
-            if (x >= content_first && x <= content_last) {
-                cache->fixed_alpha[source] = 0;
-                continue;
-            }
-            unsigned alpha = cache->fixed_alpha[source];
-            if (alpha == 0) continue;
-            size_t destination = (size_t) screen_y * viewport_width + screen_x;
-            if (alpha == 255) {
-                frame[destination] = cache->fixed_pixels[source];
-            } else {
-                uint16_t color = cache->fixed_pixels[source];
-                uint32_t rgb =
-                    (tilefinch_rgb5_to_u8(
-                         tilefinch_rgb565_red_code(color)) << 16)
-                    | (tilefinch_rgb6_to_u8(
-                           tilefinch_rgb565_green_code(color)) << 8)
-                    | tilefinch_rgb5_to_u8(
-                        tilefinch_rgb565_blue_code(color));
-                frame[destination] = blend_rgb565(frame[destination], rgb,
-                                                   alpha);
-            }
-            cache->fixed_cache_pixels++;
-        }
-    }
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_span_flush(cache, &fixed_run);
-    if (mask_backdrop) damage_fixed_changed(cache);
-#endif
-    if (mask_backdrop) cache->fixed_backdrop_masked = true;
-    cache->fixed_cache_blits++;
-}
-
-/* Clip geometry for stuck sticky commands, built from the overflow cache.
-   A stuck range moves only the clip boxes inside its subtree, so the cached
-   geometry of a run (which folds every box that applies to it) cannot be
-   used as is. Walking every node box per command instead cost a frame
-   ~1.3 ms on a host page of 8,000 boxes. `clips` lists the cached clip
-   boxes whose scroll range meets the range's commands, with bit 31 set for
-   those that move with it; the last run's moved geometry is kept, since
-   every command of a run has the same clip boxes. */
-enum { STICKY_CLIP_LIST = 24 };
-typedef struct {
-    const StickyRange *range;
-    size_t count;
-    bool complete;
-    uint32_t clips[STICKY_CLIP_LIST];
-    const OverflowGeometry *run;
-    const StickyRange *run_range;
-    int run_dy;
-    OverflowGeometry geometry;
-    RoundedClip rounded[MAXIMUM_ROUNDED_CLIPS];
-    size_t rounded_count;
-} StickyClipScratch;
-
-#define STICKY_CLIP_MOVES UINT32_C(0x80000000)
-
-static bool sticky_clip_meets_range(const LayoutNodeBox *box,
-                                    const StickyRange *range)
-{
-    return (box->clips_x || box->clips_y)
-        && box->scroll_command_start < range->command_end
-        && box->scroll_command_end > range->command_start;
-}
-
-static void sticky_clip_list_prepare(TileCache *cache,
-                                     StickyClipScratch *scratch,
-                                     const StickyRange *range)
-{
-    if (scratch->range == range) return;
-    const struct RenderOverflowCache *overflow = cache->overflow_cache;
-    const LayoutDocument *layout = cache->layout;
-    scratch->range = range;
-    scratch->count = 0;
-    scratch->complete = true;
-    scratch->run = NULL;
-    for (size_t c = 0; c < overflow->clip_count; c++) {
-        cache->sticky_overflow_box_visits++;
-        const LayoutNodeBox *box =
-            &layout->node_boxes[overflow->clip_boxes[c].box_index];
-        if (!sticky_clip_meets_range(box, range)) continue;
-        if (scratch->count == STICKY_CLIP_LIST || c >= STICKY_CLIP_MOVES) {
-            scratch->complete = false;
-            return;
-        }
-        uint32_t entry = (uint32_t) c;
-        if (sticky_clip_offset(box, range, 1) != 0) entry |= STICKY_CLIP_MOVES;
-        scratch->clips[scratch->count++] = entry;
-    }
-}
-
-/* The cached geometry of `run` with the clip boxes inside `range` moved by
-   `sticky_dy`: the same boxes, origins and rounded clips the uncached walk
-   (overflow_command_geometry_moved) finds for the run's commands. */
-static const OverflowGeometry *sticky_run_geometry(
-    TileCache *cache, StickyClipScratch *scratch,
-    const OverflowGeometry *run, const StickyRange *range, int sticky_dy)
-{
-    if (scratch->run == run && scratch->run_range == range
-        && scratch->run_dy == sticky_dy) return &scratch->geometry;
-    struct RenderOverflowCache *overflow = cache->overflow_cache;
-    const LayoutDocument *layout = cache->layout;
-    sticky_clip_list_prepare(cache, scratch, range);
-    size_t command = run->command_index;
-    OverflowGeometry *geometry = &scratch->geometry;
-    *geometry = (OverflowGeometry) {
-        .command_index = run->command_index,
-        .command_end = run->command_end,
-        .clip_left = INT_MIN / 2,
-        .clip_top = INT_MIN / 2,
-        .clip_right = INT_MAX / 2,
-        .clip_bottom = INT_MAX / 2
-    };
-    scratch->rounded_count = 0;
-    size_t total = scratch->complete ? scratch->count : overflow->clip_count;
-    for (size_t at = 0; at < total; at++) {
-        size_t c;
-        bool moves;
-        if (scratch->complete) {
-            c = scratch->clips[at] & ~STICKY_CLIP_MOVES;
-            moves = (scratch->clips[at] & STICKY_CLIP_MOVES) != 0;
-        } else {
-            cache->sticky_overflow_box_visits++;
-            c = at;
-            if (!sticky_clip_meets_range(
-                    &layout->node_boxes[overflow->clip_boxes[c].box_index],
-                    range)) continue;
-            moves = sticky_clip_offset(
-                &layout->node_boxes[overflow->clip_boxes[c].box_index],
-                range, 1) != 0;
-        }
-        const OverflowClipBox *clip = &overflow->clip_boxes[c];
-        const LayoutNodeBox *box = &layout->node_boxes[clip->box_index];
-        if (command < box->scroll_command_start
-            || command >= box->scroll_command_end
-            || layout_positioned_command_escapes_clip_indexed(
-                   layout, command, box, &overflow->positioned)) continue;
-        geometry->found = true;
-        geometry->dx -= box->scroll_x;
-        geometry->dy -= box->scroll_y;
-        int y = render_saturating_add_int(clip->visual_y,
-                                          moves ? sticky_dy : 0);
-        int left, top, right, bottom;
-        layout_node_box_clip_rect(box, clip->visual_x, y,
-                                  &left, &top, &right, &bottom);
-        if (box->clips_x) {
-            if (left > geometry->clip_left) geometry->clip_left = left;
-            if (right < geometry->clip_right) geometry->clip_right = right;
-        }
-        if (box->clips_y) {
-            if (top > geometry->clip_top) geometry->clip_top = top;
-            if (bottom < geometry->clip_bottom) geometry->clip_bottom = bottom;
-        }
-        if (box->clips_x && box->clips_y
-            && layout_node_box_clip_radius(box) != 0
-            && scratch->rounded_count < MAXIMUM_ROUNDED_CLIPS) {
-            int radius = overflow_clip_radius(layout, box);
-            if (style_border_radius_maximum(radius) > 0) {
-                scratch->rounded[scratch->rounded_count++] = (RoundedClip) {
-                    left, top, right - left, bottom - top, radius
-                };
-            }
-        }
-    }
-    scratch->run = run;
-    scratch->run_range = range;
-    scratch->run_dy = sticky_dy;
-    return geometry;
-}
-
-/* Paints sticky command `i` moved down by `sticky_dy`, clipped like the
-   tile pass would clip it when it sits in an overflow box. */
-static void paint_sticky_command(TileCache *cache, uint16_t *frame, size_t i,
-                                 const StickyRange *sticky, int sticky_dy, int scroll_y,
-                                 int viewport_width, int viewport_height,
-                                 StickyClipScratch *scratch)
-{
-    const DrawCommand *source = &cache->layout->commands[i];
-    DrawCommand command = *source;
-    command.y = render_saturating_add_int(command.y, sticky_dy);
-    if (cache->layout->command_flags == NULL
-        || !(cache->layout->command_flags[i]
-             & LAYOUT_COMMAND_OVERFLOW)) {
-        cache->raster_copy_source = i + 1u;
-        paint_overlay_command(cache, frame, &command, scroll_y,
-                              viewport_width, viewport_height);
-        cache->raster_copy_source = 0;
-        return;
-    }
-
-    int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
-    int clip_right = 0, clip_bottom = 0;
-    const OverflowGeometry *geometry = overflow_cached_geometry(cache, i);
-    const RoundedClip *moved_rounded = NULL;
-    size_t moved_rounded_count = 0;
-    if (geometry != NULL && sticky_dy != 0) {
-        geometry = sticky_run_geometry(cache, scratch, geometry, sticky,
-                                       sticky_dy);
-        moved_rounded = scratch->rounded;
-        moved_rounded_count = scratch->rounded_count;
-    }
-    if (geometry != NULL) {
-        if (!geometry->found
-            || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) {
-            return;
-        }
-        dx = geometry->dx;
-        dy = geometry->dy;
-        clip_left = geometry->clip_left;
-        clip_top = geometry->clip_top;
-        clip_right = geometry->clip_right;
-        clip_bottom = geometry->clip_bottom;
-    } else {
-        cache->sticky_overflow_box_visits += cache->layout->node_box_count;
-        if (!overflow_command_geometry_moved(
-                cache->layout, i, &dx, &dy, &clip_left, &clip_top,
-                &clip_right, &clip_bottom, NULL, sticky, sticky_dy)) return;
-    }
-    command.x = render_saturating_add_int(command.x, dx);
-    command.y = render_saturating_add_int(command.y, dy);
-    RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    const RoundedClip *clips = rounded_clips;
-    size_t rounded_clip_count;
-    if (moved_rounded != NULL) {
-        clips = moved_rounded;
-        rounded_clip_count = moved_rounded_count;
-    } else if (geometry != NULL) {
-        rounded_clip_count = overflow_cached_rounded_clips(
-            cache, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS);
-    } else {
-        rounded_clip_count = overflow_rounded_clips_moved(
-            cache->layout, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS, NULL,
-            sticky, sticky_dy);
-    }
-    int visible_left = clip_left > 0 ? clip_left : 0;
-    int visible_right = clip_right < viewport_width
-        ? clip_right : viewport_width;
-    int visible_top = clip_top > scroll_y ? clip_top : scroll_y;
-    int viewport_bottom = render_saturating_add_int(
-        scroll_y, viewport_height);
-    int visible_bottom = clip_bottom < viewport_bottom
-        ? clip_bottom : viewport_bottom;
-    if (visible_right <= visible_left
-        || visible_bottom <= visible_top
-        || !intersects(&command, visible_left, visible_top,
-                       visible_right, visible_bottom)) {
-        return;
-    }
-    RasterTarget target = {
-        .pixels = frame,
-        .stride = (size_t) viewport_width,
-        .origin_x = 0,
-        .origin_y = scroll_y,
-        .width = viewport_width,
-        .height = viewport_height,
-        .left = visible_left,
-        .top = visible_top,
-        .right = visible_right,
-        .bottom = visible_bottom,
-        .rounded_clips = clips,
-        .rounded_clip_count = rounded_clip_count
-    };
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_ink_command(cache, &command, visible_left, visible_top,
-                       visible_right, visible_bottom, scroll_y);
-#endif
-    rasterize_command_copy(cache, &target, &command, i);
-}
-
-static void paint_cached_sticky_overlays(TileCache *cache, uint16_t *frame,
-                                         int viewport_width,
-                                         int viewport_height)
-{
-    if (!cache->sticky_ready || cache->sticky_pixels == NULL
-        || cache->sticky_alpha == NULL) return;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    DamageSpanRun sticky_run = {0};
-#endif
-    for (int y = 0; y < cache->sticky_height; y++) {
-        int screen_y = cache->sticky_top + y;
-        if (screen_y < 0 || screen_y >= viewport_height) continue;
-        uint16_t first = cache->sticky_row_first[y];
-        if (first == UINT16_MAX) continue;
-        uint16_t last = cache->sticky_row_last[y];
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-        damage_span(cache, &sticky_run, cache->sticky_left + first,
-                    cache->sticky_left + last + 1, screen_y);
-#endif
-        for (int x = first; x <= last; x++) {
-            int screen_x = cache->sticky_left + x;
-            if (screen_x < 0 || screen_x >= viewport_width) continue;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-            if (damage_parked_at(cache, screen_x, screen_y)) continue;
-#endif
-            size_t source = (size_t) y * (size_t) cache->sticky_width
-                + (size_t) x;
-            unsigned alpha = cache->sticky_alpha[source];
-            if (alpha == 0) continue;
-            size_t destination = (size_t) screen_y * (size_t) viewport_width
-                + (size_t) screen_x;
-            if (alpha == 255) {
-                frame[destination] = cache->sticky_pixels[source];
-            } else {
-                uint16_t color = cache->sticky_pixels[source];
-                uint32_t rgb =
-                    (tilefinch_rgb5_to_u8(
-                         tilefinch_rgb565_red_code(color)) << 16)
-                    | (tilefinch_rgb6_to_u8(
-                           tilefinch_rgb565_green_code(color)) << 8)
-                    | tilefinch_rgb5_to_u8(
-                        tilefinch_rgb565_blue_code(color));
-                frame[destination] = blend_rgb565(frame[destination], rgb,
-                                                  alpha);
-            }
-        }
-    }
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_span_flush(cache, &sticky_run);
-#endif
-    cache->sticky_cache_blits++;
-}
-
-static void paint_sticky_command_into_target(
-    TileCache *cache, RasterTarget *base_target, size_t i,
-    const StickyRange *sticky, int sticky_dy, int scroll_y,
-    int viewport_width, int viewport_height, StickyClipScratch *scratch)
-{
-    const DrawCommand *source = &cache->layout->commands[i];
-    DrawCommand command = *source;
-    command.y = render_saturating_add_int(command.y, sticky_dy);
-    if (cache->layout->command_flags == NULL
-        || !(cache->layout->command_flags[i] & LAYOUT_COMMAND_OVERFLOW)) {
-        if (!intersects(&command, base_target->left, base_target->top,
-                        base_target->right, base_target->bottom)) return;
-        rasterize_command_copy(cache, base_target, &command, i);
-        return;
-    }
-    int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
-    int clip_right = 0, clip_bottom = 0;
-    const OverflowGeometry *geometry = overflow_cached_geometry(cache, i);
-    const RoundedClip *moved_rounded = NULL;
-    size_t moved_rounded_count = 0;
-    if (geometry != NULL && sticky_dy != 0) {
-        geometry = sticky_run_geometry(cache, scratch, geometry, sticky,
-                                       sticky_dy);
-        moved_rounded = scratch->rounded;
-        moved_rounded_count = scratch->rounded_count;
-    }
-    if (geometry != NULL) {
-        if (!geometry->found
-            || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) return;
-        dx = geometry->dx; dy = geometry->dy;
-        clip_left = geometry->clip_left; clip_top = geometry->clip_top;
-        clip_right = geometry->clip_right; clip_bottom = geometry->clip_bottom;
-    } else {
-        cache->sticky_overflow_box_visits += cache->layout->node_box_count;
-        if (!overflow_command_geometry_moved(
-                cache->layout, i, &dx, &dy, &clip_left, &clip_top,
-                &clip_right, &clip_bottom, NULL, sticky, sticky_dy)) return;
-    }
-    command.x = render_saturating_add_int(command.x, dx);
-    command.y = render_saturating_add_int(command.y, dy);
-    RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    const RoundedClip *clips = rounded_clips;
-    size_t rounded_clip_count;
-    if (moved_rounded != NULL) {
-        clips = moved_rounded;
-        rounded_clip_count = moved_rounded_count;
-    } else if (geometry != NULL) {
-        rounded_clip_count = overflow_cached_rounded_clips(
-            cache, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS);
-    } else {
-        rounded_clip_count = overflow_rounded_clips_moved(
-            cache->layout, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS, NULL,
-            sticky, sticky_dy);
-    }
-    int visible_left = clip_left > base_target->left
-        ? clip_left : base_target->left;
-    int visible_right = clip_right < base_target->right
-        ? clip_right : base_target->right;
-    int visible_top = clip_top > base_target->top
-        ? clip_top : base_target->top;
-    int visible_bottom = clip_bottom < base_target->bottom
-        ? clip_bottom : base_target->bottom;
-    (void) scroll_y; (void) viewport_width; (void) viewport_height;
-    if (visible_right <= visible_left || visible_bottom <= visible_top
-        || !intersects(&command, visible_left, visible_top,
-                       visible_right, visible_bottom)) return;
-    RasterTarget target = *base_target;
-    target.left = visible_left;
-    target.top = visible_top;
-    target.right = visible_right;
-    target.bottom = visible_bottom;
-    target.rounded_clips = clips;
-    target.rounded_clip_count = rounded_clip_count;
-    rasterize_command_copy(cache, &target, &command, i);
-}
-
-static bool build_sticky_cache(TileCache *cache, const int *offsets,
-                               size_t range_count, int scroll_y,
-                               int viewport_width, int viewport_height,
-                               uint64_t state_hash, bool indexed,
-                               const OverlayPaintEntry *entries,
-                               size_t entry_count, bool ordered)
-{
-    const LayoutDocument *layout = cache->layout;
-    int viewport_bottom = render_saturating_add_int(scroll_y, viewport_height);
-    int left = viewport_width, top = viewport_height, right = 0, bottom = 0;
-    size_t end = indexed ? entry_count : layout->count;
-    for (size_t at = 0; at < end; at++) {
-        size_t i = indexed ? entries[at].command
-            : ordered ? layout->paint_order[at] : at;
-        if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
-        int sticky_dy = 0;
-        const StickyRange *owner = NULL;
-        for (size_t r = 0; r < range_count; r++) {
-            const StickyRange *range = &layout->sticky_ranges[r];
-            int dy = offsets[r];
-            if (i >= range->command_start && i < range->command_end
-                && (owner == NULL || (dy > sticky_dy && dy > 0)
-                    || (dy < sticky_dy && sticky_dy <= 0))) {
-                owner = range;
-                sticky_dy = dy;
-            }
-        }
-        if (owner == NULL) continue;
-        const DrawCommand *cmd = &layout->commands[i];
-        if (draw_command_backdrop_blur(cmd) != 0u
-            || draw_command_blend_mode(cmd) != LAYOUT_MIX_BLEND_NORMAL
-            || (cmd->type == DRAW_IMAGE && cmd->image != NULL
-                && cmd->image->is_canvas)) {
-            return false;
-        }
-        int doc_y = render_saturating_add_int(cmd->y, sticky_dy);
-        int doc_b = render_saturating_add_int(doc_y, cmd->height);
-        if (doc_b <= scroll_y || doc_y >= viewport_bottom) continue;
-        int screen_l = cmd->x;
-        int screen_r = render_saturating_add_int(cmd->x, cmd->width);
-        int screen_t = render_saturating_subtract_int(doc_y, scroll_y);
-        int screen_b = render_saturating_subtract_int(doc_b, scroll_y);
-        if (cmd->type == DRAW_TEXT) {
-            screen_l -= 2; screen_t -= 2; screen_r += 2; screen_b += 2;
-        }
-        if (screen_l < left) left = screen_l;
-        if (screen_t < top) top = screen_t;
-        if (screen_r > right) right = screen_r;
-        if (screen_b > bottom) bottom = screen_b;
-    }
-    if (left < 0) left = 0;
-    if (top < 0) top = 0;
-    if (right > viewport_width) right = viewport_width;
-    if (bottom > viewport_height) bottom = viewport_height;
-    sticky_cache_clear(cache);
-    if (right <= left || bottom <= top) {
-        cache->sticky_ready = true;
-        cache->sticky_cached_hash = state_hash;
-        cache->sticky_last_hash = state_hash;
-        cache->sticky_viewport_width = viewport_width;
-        cache->sticky_viewport_height = viewport_height;
-        cache->sticky_font_generation = font_generation();
-        cache->sticky_overflow_signature = cache->overflow_scroll_signature;
-        return true;
-    }
-    size_t width = (size_t) (right - left);
-    size_t height = (size_t) (bottom - top);
-    if (width > UINT16_MAX || height > SIZE_MAX / width) return false;
-    size_t pixels = width * height;
-    if (pixels > 256u * 1024u / 3u) return false;
-    cache->sticky_pixels = budget_calloc(cache->budget, pixels,
-                                         sizeof(*cache->sticky_pixels));
-    cache->sticky_alpha = budget_calloc(cache->budget, pixels,
-                                        sizeof(*cache->sticky_alpha));
-    cache->sticky_row_first = budget_malloc(
-        cache->budget, height * sizeof(*cache->sticky_row_first));
-    cache->sticky_row_last = budget_malloc(
-        cache->budget, height * sizeof(*cache->sticky_row_last));
-    if (cache->sticky_pixels == NULL || cache->sticky_alpha == NULL
-        || cache->sticky_row_first == NULL || cache->sticky_row_last == NULL) {
-        sticky_cache_clear(cache);
-        return false;
-    }
-    cache->sticky_left = left;
-    cache->sticky_top = top;
-    cache->sticky_width = (int) width;
-    cache->sticky_height = (int) height;
-    int origin_y = render_saturating_add_int(scroll_y, top);
-    RasterTarget target = {
-        .pixels = cache->sticky_pixels,
-        .alpha = cache->sticky_alpha,
-        .stride = width,
-        .origin_x = left,
-        .origin_y = origin_y,
-        .width = (int) width,
-        .height = (int) height,
-        .left = left,
-        .top = origin_y,
-        .right = right,
-        .bottom = render_saturating_add_int(scroll_y, bottom)
-    };
-    StickyClipScratch clip_scratch = { .range = NULL };
-    for (size_t at = 0; at < end; at++) {
-        cache->overlay_commands_visited++;
-        size_t i = indexed ? entries[at].command
-            : ordered ? layout->paint_order[at] : at;
-        if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
-        int sticky_dy = 0;
-        const StickyRange *owner = NULL;
-        for (size_t r = 0; r < range_count; r++) {
-            const StickyRange *range = &layout->sticky_ranges[r];
-            int dy = offsets[r];
-            if (i >= range->command_start && i < range->command_end
-                && (owner == NULL || (dy > sticky_dy && dy > 0)
-                    || (dy < sticky_dy && sticky_dy <= 0))) {
-                owner = range;
-                sticky_dy = dy;
-            }
-        }
-        if (owner != NULL) {
-            paint_sticky_command_into_target(
-                cache, &target, i, owner, sticky_dy, scroll_y,
-                viewport_width, viewport_height, &clip_scratch);
-        }
-    }
-    for (size_t y = 0; y < height; y++) {
-        uint16_t first = UINT16_MAX, last = 0;
-        for (size_t x = 0; x < width; x++) {
-            if (cache->sticky_alpha[y * width + x] == 0) continue;
-            if (first == UINT16_MAX) first = (uint16_t) x;
-            last = (uint16_t) x;
-        }
-        cache->sticky_row_first[y] = first;
-        cache->sticky_row_last[y] = last;
-    }
-    cache->sticky_ready = true;
-    cache->sticky_cached_hash = state_hash;
-    cache->sticky_last_hash = state_hash;
-    cache->sticky_viewport_width = viewport_width;
-    cache->sticky_viewport_height = viewport_height;
-    cache->sticky_font_generation = font_generation();
-    cache->sticky_overflow_signature = cache->overflow_scroll_signature;
-    cache->sticky_cache_builds++;
-    cache->sticky_cache_bytes = pixels * (sizeof(*cache->sticky_pixels)
-                                          + sizeof(*cache->sticky_alpha))
-                                + height * (sizeof(*cache->sticky_row_first)
-                                            + sizeof(*cache->sticky_row_last));
-    return true;
-}
-
-/* Sticky ranges paint after the tiles and the overflow stream, in paint
-   order from `first_order`. With command flags, sticky commands are kept
-   out of the tiles (LAYOUT_COMMAND_STICKY), so each range paints in every
-   frame: at its static position until it sticks, offset after. Painting it
-   only once stuck, over a tile copy at the static position, showed that
-   copy through a stuck bar without its own background (xe.com's header). A
-   layout without flags bakes sticky content into the tiles; then only
-   stuck ranges paint here. */
-static void paint_sticky_overlays(TileCache *cache, uint16_t *frame,
-                                  int scroll_y, int viewport_width,
-                                  int viewport_height, size_t first_order)
-{
-    const LayoutDocument *layout = cache->layout;
-    bool untiled = layout->command_flags != NULL;
-    size_t range_count = layout->sticky_count;
-    if (range_count > LAYOUT_STICKY_RANGE_LIMIT) {
-        range_count = LAYOUT_STICKY_RANGE_LIMIT;
-    }
-    int offsets[LAYOUT_STICKY_RANGE_LIMIT];
-    StickyClipScratch clip_scratch = { .range = NULL };
-    bool painting = false;
-    uint64_t state_hash = UINT64_C(14695981039346656037);
-    bool any_pinned = false;
-    for (size_t range_index = 0; range_index < range_count; range_index++) {
-        const StickyRange *range = &layout->sticky_ranges[range_index];
-        int dy = layout_sticky_offset(layout, range, scroll_y, viewport_height);
-        offsets[range_index] = untiled || dy != 0 ? dy : INT_MIN;
-        painting |= untiled || dy != 0;
-        int screen_top = render_saturating_subtract_int(
-            render_saturating_add_int(range->origin_y, dy), scroll_y);
-        int screen_bottom = render_saturating_subtract_int(
-            render_saturating_add_int(range->bottom_y, dy), scroll_y);
-        if (screen_bottom > -64 && screen_top < viewport_height + 64) {
-            if (dy != 0) any_pinned = true;
-            uint64_t key = ((uint64_t) (range_index + 1u) << 32)
-                | (uint32_t) render_saturating_subtract_int(dy, scroll_y);
-            state_hash ^= key;
-            state_hash *= UINT64_C(1099511628211);
-        }
-    }
-    if (!painting) return;
-    bool ordered = layout->paint_order_count == layout->count;
-    const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
-    const OverlayPaintEntry *entries = index != NULL && index->sticky_indexed
-        ? index->sticky : NULL;
-    size_t entry_count = entries == NULL ? 0 : index->sticky_entries;
-    /* The first entry at or after first_order. */
-    size_t entry_start = 0;
-    while (entries != NULL && entry_start < entry_count
-           && entries[entry_start].order < first_order) entry_start++;
-    bool indexed = index != NULL && index->sticky_indexed;
-    if (untiled) {
-        bool allow_sticky_cache = first_order == 0 && any_pinned
-            && viewport_width > 0 && viewport_height > 0
-            && !fixed_cache_disabled_by_env();
-        if (allow_sticky_cache) {
-            if (cache->sticky_ready
-                && cache->sticky_cached_hash == state_hash
-                && cache->sticky_viewport_width == viewport_width
-                && cache->sticky_viewport_height == viewport_height
-                && cache->sticky_font_generation == font_generation()
-                && cache->sticky_overflow_signature
-                       == cache->overflow_scroll_signature) {
-                paint_cached_sticky_overlays(cache, frame, viewport_width,
-                                             viewport_height);
-                return;
-            }
-            if (state_hash == cache->sticky_last_hash
-                && build_sticky_cache(cache, offsets, range_count, scroll_y,
-                                      viewport_width, viewport_height,
-                                      state_hash, indexed, entries,
-                                      entry_count, ordered)) {
-                paint_cached_sticky_overlays(cache, frame, viewport_width,
-                                             viewport_height);
-                return;
-            }
-            cache->sticky_last_hash = state_hash;
-        } else if (first_order == 0) {
-            cache->sticky_last_hash = 0;
-        }
-        /* One pass in paint order, each command once. A sticky box nested
-           in another moves with it and sticks on its own once that takes
-           it further: the largest offset of the ranges holding it. */
-        size_t end = indexed ? entry_count : layout->count;
-        for (size_t at = indexed ? entry_start : first_order; at < end;
-             at++) {
-            cache->overlay_commands_visited++;
-            size_t i = indexed ? entries[at].command
-                : ordered ? layout->paint_order[at] : at;
-            if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0)
-                continue;
-            int sticky_dy = 0;
-            const StickyRange *owner = NULL;
-            for (size_t range_index = 0; range_index < range_count;
-                 range_index++) {
-                const StickyRange *range =
-                    &layout->sticky_ranges[range_index];
-                int dy = offsets[range_index];
-                if (i >= range->command_start && i < range->command_end
-                    && (owner == NULL || (dy > sticky_dy && dy > 0)
-                        || (dy < sticky_dy && sticky_dy <= 0))) {
-                    owner = range;
-                    sticky_dy = dy;
-                }
-            }
-            if (owner != NULL) {
-                paint_sticky_command(cache, frame, i, owner, sticky_dy, scroll_y,
-                                     viewport_width, viewport_height,
-                                     &clip_scratch);
-            }
-        }
-        return;
-    }
-    for (size_t range_index = 0; range_index < range_count; range_index++) {
-        const StickyRange *range = &layout->sticky_ranges[range_index];
-        if (offsets[range_index] == INT_MIN) continue;
-        size_t end = indexed ? entry_count : layout->count;
-        for (size_t at = indexed ? entry_start : first_order; at < end;
-             at++) {
-            cache->overlay_commands_visited++;
-            size_t i = indexed ? entries[at].command
-                : ordered ? layout->paint_order[at] : at;
-            if (i < range->command_start || i >= range->command_end) continue;
-            paint_sticky_command(cache, frame, i, range, offsets[range_index],
-                                 scroll_y, viewport_width, viewport_height,
-                                 &clip_scratch);
-        }
-    }
-}
-
-static void paint_fixed_overlays(TileCache *cache, uint16_t *frame,
-                                 int scroll_y, int viewport_width,
-                                 int viewport_height, bool bounded_only)
-{
-    RasterTarget target = {
-        .pixels = frame,
-        .stride = (size_t) viewport_width,
-        .origin_x = 0,
-        .origin_y = 0,
-        .width = viewport_width,
-        .height = viewport_height,
-        .left = 0,
-        .top = 0,
-        .right = viewport_width,
-        .bottom = viewport_height
-    };
-    const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
-    bool indexed = index != NULL && index->fixed_indexed;
-    if (indexed && bounded_only) {
-        /* The cached layer holds every unbounded range. */
-        bool bounded = false;
-        for (size_t r = 0; !bounded && r < cache->layout->fixed_count; r++)
-            bounded = cache->layout->fixed_ranges[r].scroll_end != INT_MAX;
-        if (!bounded) return;
-    }
-    size_t end = indexed ? index->fixed_entries : cache->layout->count;
-    for (size_t at = 0; at < end; at++) {
-        cache->overlay_commands_visited++;
-        size_t i = indexed ? index->fixed[at].command
-            : cache->layout->paint_order_count == cache->layout->count
-                ? cache->layout->paint_order[at] : at;
-        size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
-        const FixedRange *range = &cache->layout->fixed_ranges[range_index];
-        if (bounded_only && range->scroll_end == INT_MAX) continue;
-        if (range->scroll_end != INT_MAX
-            && scroll_y >= range->scroll_end) continue;
-        {
-            FixedScreenCommand fixed;
-            if (!fixed_screen_command_geometry(
-                    cache, range, i, viewport_width, viewport_height,
-                    &fixed)) continue;
-            if (range->clip_node != NULL) {
-                /* The clip-path ancestor scrolls with the document. */
-                const LayoutNodeBox *owner = layout_box_for_node(
-                    cache->layout, range->clip_node);
-                if (owner == NULL) continue;
-                int inset_x = owner->clip_inset_left;
-                int inset_y = owner->clip_inset_top;
-                int left = render_saturating_add_int(owner->x, inset_x);
-                int right = render_saturating_add_int(
-                    owner->x, owner->width - inset_x);
-                int top = render_saturating_subtract_int(
-                    render_saturating_add_int(owner->y, inset_y), scroll_y);
-                int bottom = render_saturating_subtract_int(
-                    render_saturating_add_int(
-                        owner->y, owner->height - inset_y), scroll_y);
-                if (left > fixed.clip_left) fixed.clip_left = left;
-                if (right < fixed.clip_right) fixed.clip_right = right;
-                if (top > fixed.clip_top) fixed.clip_top = top;
-                if (bottom < fixed.clip_bottom) fixed.clip_bottom = bottom;
-                if (fixed.clip_right <= fixed.clip_left
-                    || fixed.clip_bottom <= fixed.clip_top) continue;
-            }
-            RasterTarget clipped = target;
-            clipped.left = fixed.clip_left;
-            clipped.top = fixed.clip_top;
-            clipped.right = fixed.clip_right;
-            clipped.bottom = fixed.clip_bottom;
-            clipped.rounded_clips = fixed.rounded_clips;
-            clipped.rounded_clip_count = fixed.rounded_clip_count;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-            damage_ink_command(cache, &fixed.command, clipped.left,
-                               clipped.top, clipped.right, clipped.bottom, 0);
-#endif
-            rasterize_command_copy(cache, &clipped, &fixed.command, i);
-        }
-    }
-}
-
-static bool layout_has_fixed_backdrop(const LayoutDocument *layout,
-                                      int viewport_width,
-                                      int viewport_height)
-{
-    if (layout == NULL) return false;
-    for (size_t range_index = 0; range_index < layout->fixed_count;
-         range_index++) {
-        const FixedRange *range = &layout->fixed_ranges[range_index];
-        if (range->scroll_end != INT_MAX) continue;
-        size_t end = range->command_end < layout->count
-            ? range->command_end : layout->count;
-        for (size_t i = range->command_start; i < end; i++) {
-            const DrawCommand *command = &layout->commands[i];
-            if (command->type == DRAW_IMAGE && command->z_index < 0
-                && command->width >= viewport_width
-                && command->height >= viewport_height) return true;
-        }
-    }
-    return false;
-}
-
-static void paint_scroll_indicator(const TileCache *cache, uint16_t *frame,
-                                   int scroll_y, int viewport_width,
-                                   int viewport_height)
-{
-    if (scroll_y <= 0 || cache->layout->height <= viewport_height
-        || viewport_width < 8 || viewport_height < 20) return;
-    int thumb_height = viewport_height * viewport_height
-                       / cache->layout->height;
-    if (thumb_height < 20) thumb_height = 20;
-    if (thumb_height > viewport_height) thumb_height = viewport_height;
-    int maximum_scroll = cache->layout->height - viewport_height;
-    int max_thumb_y = viewport_height - thumb_height;
-    int64_t thumb_y64 = (int64_t) scroll_y * (int64_t) max_thumb_y
-                        / (int64_t) maximum_scroll;
-    if (thumb_y64 < 0) thumb_y64 = 0;
-    if (thumb_y64 > max_thumb_y) thumb_y64 = max_thumb_y;
-    int thumb_y = (int) thumb_y64;
-    int thumb_x = viewport_width - 8;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_ink(cache, thumb_x, thumb_y, thumb_x + 7,
-               (int64_t) thumb_y + thumb_height);
-#endif
-    uint16_t color = rgb565(0x888888);
-    for (int y = 0; y < thumb_height; y++) {
-        for (int x = 0; x < 7; x++) {
-            if ((y == 0 || y == thumb_height - 1) && (x < 2 || x > 4)) {
-                continue;
-            }
-            frame[(size_t) (thumb_y + y) * viewport_width
-                  + thumb_x + x] = color;
-        }
-    }
 }
 
 bool render_write_frame_ppm(const char *path, const uint16_t *frame,
@@ -2370,149 +1235,6 @@ bool render_write_frame_ppm(const char *path, const uint16_t *frame,
     bool ok = ferror(file) == 0;
     return fclose(file) == 0 && ok;
 }
-
-static void focus_pixel(uint16_t *frame, int viewport_width,
-                        int viewport_height, int x, int y, uint16_t color)
-{
-    if (x >= 0 && y >= 0 && x < viewport_width && y < viewport_height) {
-        frame[(size_t) y * viewport_width + x] = color;
-    }
-}
-
-void render_paint_focus_outline(uint16_t *frame, size_t frame_pixels,
-                                int viewport_width, int viewport_height,
-                                int x, int y, int width, int height)
-{
-    if (frame == NULL || viewport_width <= 0 || viewport_height <= 0
-        || frame_pixels < (size_t) viewport_width * viewport_height
-        || width <= 0 || height <= 0) return;
-    int left = x - 2, top = y - 2;
-    int right = x + width + 1, bottom = y + height + 1;
-    uint16_t white = rgb565(0xffffff);
-    uint16_t blue = rgb565(0x0a84ff);
-    for (int px = left; px <= right; px++) {
-        focus_pixel(frame, viewport_width, viewport_height, px, top, white);
-        focus_pixel(frame, viewport_width, viewport_height, px, bottom, white);
-        focus_pixel(frame, viewport_width, viewport_height, px, top + 1, blue);
-        focus_pixel(frame, viewport_width, viewport_height, px, bottom - 1,
-                    blue);
-    }
-    for (int py = top; py <= bottom; py++) {
-        focus_pixel(frame, viewport_width, viewport_height, left, py, white);
-        focus_pixel(frame, viewport_width, viewport_height, right, py, white);
-        focus_pixel(frame, viewport_width, viewport_height, left + 1, py, blue);
-        focus_pixel(frame, viewport_width, viewport_height, right - 1, py,
-                    blue);
-    }
-}
-
-static bool focus_outline_pattern(
-    unsigned style, int position, int thickness)
-{
-    if (style == STYLE_OUTLINE_SOLID) return true;
-    int unit = thickness > 0 ? thickness : 1;
-    if (style == STYLE_OUTLINE_DASHED) unit *= 3;
-    return ((position / unit) & 1) == 0;
-}
-
-static void paint_authored_focus_pixel(
-    uint16_t *frame, int viewport_width, int viewport_height,
-    int x, int y, uint32_t color, unsigned alpha)
-{
-    if (x < 0 || y < 0 || x >= viewport_width || y >= viewport_height
-        || alpha == 0) return;
-    size_t index = (size_t) y * (size_t) viewport_width + (size_t) x;
-    frame[index] = alpha == 255u
-        ? rgb565(color) : blend_rgb565(frame[index], color, alpha);
-}
-
-void render_paint_authored_focus_outline(
-    uint16_t *frame, size_t frame_pixels,
-    int viewport_width, int viewport_height,
-    int x, int y, int width, int height,
-    int outline_width, int outline_offset, unsigned outline_style,
-    uint32_t color, uint8_t alpha)
-{
-    if (frame == NULL || viewport_width <= 0 || viewport_height <= 0
-        || frame_pixels < (size_t) viewport_width * viewport_height
-        || width <= 0 || height <= 0 || outline_width <= 0
-        || outline_style == STYLE_OUTLINE_NONE || alpha == 0) return;
-    if (outline_width > 16) outline_width = 16;
-    int outset = outline_offset + outline_width;
-    int left = x - outset, top = y - outset;
-    int right = x + width + outset - 1;
-    int bottom = y + height + outset - 1;
-    for (int line = 0; line < outline_width; line++) {
-        int line_left = left + line, line_top = top + line;
-        int line_right = right - line, line_bottom = bottom - line;
-        if (line_left > line_right || line_top > line_bottom) break;
-        for (int px = line_left; px <= line_right; px++) {
-            int position = px - line_left;
-            if (!focus_outline_pattern(
-                    outline_style, position, outline_width)) continue;
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                px, line_top, color, alpha);
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                px, line_bottom, color, alpha);
-        }
-        for (int py = line_top + 1; py < line_bottom; py++) {
-            int position = py - line_top;
-            if (!focus_outline_pattern(
-                    outline_style, position, outline_width)) continue;
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                line_left, py, color, alpha);
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                line_right, py, color, alpha);
-        }
-    }
-}
-
-void render_paint_find_highlight(
-    uint16_t *frame, size_t frame_pixels,
-    int viewport_width, int viewport_height,
-    int x, int y, int width, int height, bool current)
-{
-    if (frame == NULL || viewport_width <= 0 || viewport_height <= 0
-        || frame_pixels < (size_t) viewport_width * viewport_height
-        || width <= 0 || height <= 0) return;
-    int left = x < 0 ? 0 : x;
-    int top = y < 0 ? 0 : y;
-    int64_t right_wide = (int64_t) x + (int64_t) width;
-    int64_t bottom_wide = (int64_t) y + (int64_t) height;
-    int right = right_wide > viewport_width
-        ? viewport_width : (int) right_wide;
-    int bottom = bottom_wide > viewport_height
-        ? viewport_height : (int) bottom_wide;
-    if (left >= right || top >= bottom) return;
-    uint32_t fill = current ? UINT32_C(0xff9f0a) : UINT32_C(0xffd60a);
-    unsigned alpha = current ? 112u : 72u;
-    uint16_t border = rgb565(current ? UINT32_C(0xff7a00)
-                                     : UINT32_C(0xd6a900));
-    for (int py = top; py < bottom; py++) {
-        size_t row = (size_t) py * (size_t) viewport_width;
-        for (int px = left; px < right; px++) {
-            size_t index = row + (size_t) px;
-            frame[index] = blend_rgb565(frame[index], fill, alpha);
-        }
-    }
-    if (!current) return;
-    for (int px = left; px < right; px++) {
-        frame[(size_t) top * (size_t) viewport_width + (size_t) px] = border;
-        frame[(size_t) (bottom - 1) * (size_t) viewport_width
-              + (size_t) px] = border;
-    }
-    for (int py = top; py < bottom; py++) {
-        frame[(size_t) py * (size_t) viewport_width + (size_t) left] = border;
-        frame[(size_t) py * (size_t) viewport_width
-              + (size_t) (right - 1)] = border;
-    }
-}
-
-#include "render/canvas_frame.inc"
 
 static void copy_tile_to_frame(const RenderTile *tile, uint16_t *frame,
                                int scroll_y, int viewport_width,
@@ -2817,7 +1539,7 @@ bool tile_cache_compose_resident(TileCache *cache, int scroll_y,
     int first_ty = scroll_y / TILEFINCH_TILE_SIZE;
     int last_ty = (scroll_y + viewport_height - 1) / TILEFINCH_TILE_SIZE;
 #ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_untracked_write(cache);
+    render_damage_untracked_write(cache);
 #endif
     for (int ty = first_ty; ty <= last_ty; ty++) {
         for (int tx = 0; tx <= last_tx; tx++) {
@@ -2874,10 +1596,10 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
      * independent tile admission path remains free to allocate its scratch.
      */
     if (cache->layout->command_flags != NULL) {
-        (void) overflow_cache_prepare(cache);
+        (void) render_overflow_cache_prepare(cache);
     }
     bool fixed_cached = cache->layout->fixed_count != 0
-        && build_fixed_cache(cache, viewport_width, viewport_height);
+        && render_build_fixed_cache(cache, viewport_width, viewport_height);
     /* All expensive reusable preparation precedes the first framebuffer
        write. No cooperative presentation may sample a half-composed frame. */
     (void) render_platform_cooperate(cache, "render-compose", 1u,
@@ -2899,7 +1621,7 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
     size_t rows = (size_t) (last_ty - first_ty + 1);
     size_t required_tiles = columns * rows;
 #ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_compose_begin(cache, frame, scroll_y, viewport_width,
+    render_damage_compose_begin(cache, frame, scroll_y, viewport_width,
                          viewport_height, TF_COMPOSE_TILES,
                          cache->layout->fixed_count != 0 && fixed_cached);
 #endif
@@ -2976,7 +1698,7 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
                         scratch->tile_x = tx;
                         scratch->tile_y = ty;
                         scratch->last_used = ++cache->clock;
-                        rasterize_tile(cache, scratch);
+                        render_rasterize_tile(cache, scratch);
                         copy_tile_to_frame(scratch, frame, scroll_y,
                                            viewport_width, viewport_height);
                     }
@@ -3058,7 +1780,7 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
         cache->max_frame_overflow_us = phase_elapsed;
     }
     phase_started = phase_finished;
-    if (ok) paint_sticky_overlays(cache, frame, scroll_y, viewport_width,
+    if (ok) render_paint_sticky_overlays(cache, frame, scroll_y, viewport_width,
                                   viewport_height, 0);
     phase_finished = render_now_us();
     phase_elapsed = phase_finished - phase_started;
@@ -3070,20 +1792,20 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
     if (ok && cache->layout->fixed_count != 0) {
         if (fixed_cached) {
             bool bounded_first = false;
-            (void) fixed_cache_composition_order(
+            (void) render_fixed_cache_composition_order(
                 cache->layout, &bounded_first);
             if (bounded_first) {
-                paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
+                render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
                                      viewport_height, true);
             }
-            paint_cached_fixed_overlays(cache, frame, viewport_width,
+            render_paint_cached_fixed_overlays(cache, frame, viewport_width,
                                         viewport_height);
             if (!bounded_first) {
-                paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
+                render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
                                      viewport_height, true);
             }
         } else {
-            paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
+            render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
                                  viewport_height, false);
         }
     }
@@ -3099,7 +1821,7 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
     phase_finished = render_now_us();
     cache->frame_indicator_us += phase_finished - phase_started;
 #ifdef TILEFINCH_LIBRARY_DISPLAY
-    damage_compose_end(cache, frame, ok, TF_COMPOSE_TILES);
+    render_damage_compose_end(cache, frame, ok, TF_COMPOSE_TILES);
 #endif
     if (ok) {
         cache->last_frame_scroll_y = scroll_y;
@@ -3183,7 +1905,7 @@ static bool prefetch_command_image(TileCache *cache,
     unsigned char *temporary = NULL;
     bool grayscale = false;
     bool rgb565 = false;
-    const unsigned char *pixels = image_pixels_for_command(
+    const unsigned char *pixels = render_image_pixels_for_command(
         cache, command->image, command, &pixel_width, &pixel_height,
         &temporary, &grayscale, &rgb565);
     image_command_done(cache, pixels, temporary);
@@ -3676,90 +2398,6 @@ void tile_cache_invalidate_rect(TileCache *cache, int left, int top,
     cache->invalidations++;
 }
 
-static bool fixed_commands_intersect(const LayoutDocument *layout,
-                                     int left, int top, int right, int bottom)
-{
-    for (size_t range = 0; range < layout->fixed_count; range++) {
-        const FixedRange *fixed = &layout->fixed_ranges[range];
-        size_t end = fixed->command_end < layout->count
-            ? fixed->command_end : layout->count;
-        for (size_t i = fixed->command_start; i < end; i++) {
-            if (intersects(&layout->commands[i], left, top, right, bottom))
-                return true;
-        }
-    }
-    return false;
-}
-
-bool tile_cache_sync_layout_paint(TileCache *cache, int left, int top,
-                                  int right, int bottom)
-{
-    if (cache == NULL || cache->source_layout == NULL || cache->layout == NULL
-        || cache->source_layout->count != cache->layout->count) return false;
-    if (cache->owns_visual_layout) {
-        for (size_t i = 0; i < cache->source_layout->count; i++) {
-            cache->visual_layout.commands[i].color =
-                cache->source_layout->commands[i].color;
-            cache->visual_layout.commands[i].opacity_scale =
-                cache->source_layout->commands[i].opacity_scale;
-            const DrawCommand *source = &cache->source_layout->commands[i];
-            if (source->type == DRAW_FILL_RECT && source->text != NULL
-                && (source->text_length == PSEUDO_BEFORE || source->text_length == PSEUDO_AFTER)) {
-                DrawCommand *target = &cache->visual_layout.commands[i];
-                target->x = source->x; target->width = source->width;
-                target->y = source->y; target->height = source->height;
-                viewport_css_box_to_device(&cache->source_layout->viewport, &target->x, &target->width);
-                viewport_css_box_to_device(&cache->source_layout->viewport, &target->y, &target->height);
-            }
-            if (source->type == DRAW_STROKE_RECT
-                && source->image_fit == LAYOUT_STROKE_FOCUS_INSET) {
-                cache->visual_layout.commands[i].scale = viewport_scale_ceil(
-                    source->scale, cache->source_layout->viewport.scale_numerator,
-                    cache->source_layout->viewport.scale_denominator);
-            }
-        }
-    }
-    int visual_left = viewport_css_to_device(
-        &cache->source_layout->viewport, left);
-    int visual_top = viewport_css_to_device(
-        &cache->source_layout->viewport, top);
-    int visual_right = viewport_css_to_device(
-        &cache->source_layout->viewport, right) + 1;
-    int visual_bottom = viewport_css_to_device(
-        &cache->source_layout->viewport, bottom) + 1;
-    /* Paint only: colors, opacity, a focus stroke's width and proven
-       within-band pseudo translations change, never boxes or indices, so
-       the overflow geometry stands. The
-       fixed layer is rebuilt only when a repainted command is one of its
-       own; the damage is the union of the repainted boxes, so any such
-       command intersects it (a drawer's box-shadows take ~0.6 s to redraw). */
-    if (fixed_commands_intersect(cache->layout, visual_left, visual_top,
-                                 visual_right, visual_bottom)
-        && !fixed_cache_patch(cache, visual_left, visual_top,
-                              visual_right, visual_bottom)) {
-        cache->fixed_ready = false;
-        cache->fixed_backdrop = false;
-        cache->fixed_backdrop_masked = false;
-    }
-    sticky_cache_clear(cache);
-    tile_cache_invalidate_rect(
-        cache, visual_left, visual_top, visual_right, visual_bottom);
-    cache->canvas_paint_pending = true;
-    if (cache->canvas_overlay_ready) {
-        CanvasFastFrameCandidate candidate;
-        if (!canvas_fast_frame_candidate_impl(
-                cache, cache->canvas_overlay_scroll_y,
-                cache->canvas_overlay_viewport_width,
-                cache->canvas_overlay_viewport_height, false, &candidate)
-            || !canvas_overlay_patch(
-                cache, &candidate, visual_left, visual_top,
-                visual_right, visual_bottom)) {
-            canvas_overlay_cache_clear(cache);
-        }
-    }
-    return true;
-}
-
 static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
                                          int right, int bottom,
                                          bool document_images, bool arm_canvas)
@@ -3794,7 +2432,7 @@ static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
        mutable canvas pixels. A backdrop-filter is the exception because its
        retained pixels sample the page underneath. */
     bool retained_overlay_samples_canvas =
-        layout_has_css_backdrop_filter(cache->layout);
+        render_layout_has_css_backdrop_filter(cache->layout);
     for (size_t range = 0;
          !retained_overlay_samples_canvas
              && range < cache->layout->fixed_count;
@@ -3821,12 +2459,12 @@ static bool tile_cache_sync_image_pixels(TileCache *cache, int left, int top,
         cache->fixed_backdrop = false;
         cache->fixed_backdrop_masked = false;
     }
-    sticky_cache_clear(cache);
+    render_sticky_cache_clear(cache);
     tile_cache_invalidate_rect(
         cache, visual_left, visual_top, visual_right, visual_bottom);
     if (arm_canvas) cache->canvas_paint_pending = true;
     if (document_images && cache->canvas_overlay_ready)
-        canvas_overlay_cache_clear(cache);
+        render_canvas_overlay_cache_clear(cache);
     return true;
 }
 
@@ -3878,7 +2516,7 @@ static void tile_cache_clear_layout_transients(TileCache *cache, bool retain_ima
     }
     budget_free(cache->budget, cache->gradient_cache);
     cache->gradient_cache = NULL;
-    sticky_cache_clear(cache);
+    render_sticky_cache_clear(cache);
     if (retain_fixed) return;
     budget_free(cache->budget, cache->fixed_alpha);
     budget_free(cache->budget, cache->fixed_pixels);
@@ -3906,8 +2544,8 @@ size_t tile_cache_reclaim_optional(TileCache *cache)
      */
     tile_cache_cancel_idle_work(cache);
     tile_cache_clear_layout_transients(cache, false, false);
-    canvas_overlay_cache_clear(cache);
-    glyph_cache_clear(cache, true);
+    render_canvas_overlay_cache_clear(cache);
+    render_glyph_cache_clear(cache, true);
     cache->prefetch_done = false;
     /* Paint-ahead slots are the first tiles to go; the base screen stays. */
     for (size_t i = RENDER_TILE_BASE_CAPACITY;
@@ -3917,14 +2555,14 @@ size_t tile_cache_reclaim_optional(TileCache *cache)
         cache->tiles[i] = NULL;
         cache->tiles_allocated--;
     }
-    overflow_cache_destroy(cache);
-    overlay_index_release(cache);
+    render_overflow_cache_destroy(cache);
+    render_overlay_index_release(cache);
     cache->overflow_cache_disabled = false;
     size_t after = budget_remaining(cache->budget);
     return after > before ? after - before : 0;
 }
 
-static bool tile_cache_stage_layout(TileCache *cache,
+bool tile_cache_stage_layout(TileCache *cache,
                                     const LayoutDocument *layout,
                                     LayoutDocument *visual)
 {
@@ -3936,18 +2574,18 @@ static bool tile_cache_stage_layout(TileCache *cache,
     return true;
 }
 
-static void tile_cache_commit_layout(TileCache *cache,
+void tile_cache_commit_layout(TileCache *cache,
                                      const LayoutDocument *layout,
                                      LayoutDocument *visual, bool retain_fixed)
 {
     retain_fixed = retain_fixed
         && cache->fixed_font_generation == font_generation()
-        && fixed_cache_image_witness(cache, layout, false);
+        && render_fixed_cache_image_witness(cache, layout, false);
     tile_cache_cancel_idle_work(cache);
     const FontSet *old_fonts = cache->source_layout != NULL
                                ? cache->source_layout->fonts : NULL;
-    overflow_cache_destroy(cache);
-    overlay_index_release(cache);
+    render_overflow_cache_destroy(cache);
+    render_overlay_index_release(cache);
     cache->overflow_cache_disabled = false;
     tile_cache_cancel_frame_work(cache);
     cache->last_frame_scroll_valid = false;
@@ -3971,13 +2609,13 @@ static void tile_cache_commit_layout(TileCache *cache,
            supplied an exact fixed-context proof. Accelerator refusal uses
            the same exact clip scan and must not retire these valid pixels. */
         tile_cache_sync_visual_scroll(cache);
-        (void) overflow_cache_prepare(cache);
+        (void) render_overflow_cache_prepare(cache);
         cache->fixed_ready = true;
     }
     /* Face lifetime serials reject address reuse without discarding unchanged
        glyphs. Entries own their raster, not the retired font or image body. */
     if (old_fonts != layout->fonts) {
-        glyph_cache_clear(cache, true);
+        render_glyph_cache_clear(cache, true);
     }
 }
 
@@ -3990,7 +2628,7 @@ bool tile_cache_replace_layout(TileCache *cache,
         return false;
     }
     tile_cache_commit_layout(cache, layout, &visual, false);
-    canvas_overlay_cache_clear(cache);
+    render_canvas_overlay_cache_clear(cache);
     for (size_t i = 0; i < cache->tile_capacity; i++) {
         if (cache->tiles[i] != NULL) cache->tiles[i]->valid = false;
     }
@@ -3999,122 +2637,3 @@ bool tile_cache_replace_layout(TileCache *cache,
     return true;
 }
 
-static bool canvas_fast_same_surface(
-    const CanvasFastFrameCandidate *left,
-    const CanvasFastFrameCandidate *right)
-{
-    return left->image == right->image
-        && left->command.x == right->command.x
-        && left->command.y == right->command.y
-        && left->command.width == right->command.width
-        && left->command.height == right->command.height
-        && left->command.image_fit == right->command.image_fit
-        && left->command.opacity_scale == right->command.opacity_scale
-        && left->clip_left == right->clip_left
-        && left->clip_top == right->clip_top
-        && left->clip_right == right->clip_right
-        && left->clip_bottom == right->clip_bottom;
-}
-
-static bool tile_cache_replace_layout_damage_internal(TileCache *cache,
-                                      const LayoutDocument *layout,
-                                      int left, int top,
-                                      int right, int bottom, bool retain_fixed)
-{
-    if (cache == NULL || layout == NULL) return false;
-    bool preserve_canvas_overlay = cache->canvas_overlay_ready
-        && cache->last_frame_scroll_valid
-        && cache->canvas_overlay_scroll_y == cache->last_frame_scroll_y;
-    CanvasFastFrameCandidate old_canvas;
-    if (preserve_canvas_overlay
-        && !canvas_fast_frame_candidate_impl(
-            cache, cache->canvas_overlay_scroll_y,
-            cache->canvas_overlay_viewport_width,
-            cache->canvas_overlay_viewport_height, false, &old_canvas)) {
-        preserve_canvas_overlay = false;
-    }
-    LayoutDocument visual = {0};
-    if (!tile_cache_stage_layout(cache, layout, &visual)) {
-        return false;
-    }
-    int visual_left = 0, visual_top = 0, visual_right = 0, visual_bottom = 0;
-    if (right > left && bottom > top) {
-        visual_left = viewport_css_to_device(&layout->viewport, left);
-        visual_top = viewport_css_to_device(&layout->viewport, top);
-        visual_right = viewport_css_to_device(&layout->viewport, right) + 1;
-        visual_bottom = viewport_css_to_device(&layout->viewport, bottom) + 1;
-    }
-    /* A canvas frame repaints only the canvas and what is drawn over it.
-       Visible damage beside the canvas (text next to an animation) needs
-       the tile path, so the previous frame must not be reused. The damage
-       edge's extra rounding pixel may pass the canvas's own edge. Damage
-       is in unscrolled layout coordinates: a canvas a scrolled box has
-       moved is never taken to contain it. */
-    if (preserve_canvas_overlay) {
-        const DrawCommand *canvas = &old_canvas.command;
-        const DrawCommand *placed = &cache->layout->commands[old_canvas.command_index];
-        int view_top = cache->canvas_overlay_scroll_y;
-        int view_right = cache->canvas_overlay_viewport_width;
-        int view_bottom = view_top + cache->canvas_overlay_viewport_height;
-        int l = visual_left > 0 ? visual_left : 0;
-        int t = visual_top > view_top ? visual_top : view_top;
-        int r = visual_right < view_right ? visual_right : view_right;
-        int b = visual_bottom < view_bottom ? visual_bottom : view_bottom;
-        if (r > l && b > t
-            && (placed->x != canvas->x || placed->y != canvas->y
-                || l < canvas->x || l < old_canvas.clip_left
-                || t < canvas->y || t < old_canvas.clip_top
-                || r > (int64_t) canvas->x + canvas->width + 1
-                || r > old_canvas.clip_right
-                || b > (int64_t) canvas->y + canvas->height + 1
-                || b > old_canvas.clip_bottom))
-            preserve_canvas_overlay = false;
-    }
-    tile_cache_commit_layout(cache, layout, &visual, retain_fixed);
-    if (preserve_canvas_overlay) {
-        cache->last_frame_scroll_y = cache->canvas_overlay_scroll_y;
-        cache->last_frame_viewport_width = cache->canvas_overlay_viewport_width;
-        cache->last_frame_viewport_height = cache->canvas_overlay_viewport_height;
-        cache->last_frame_scroll_valid = true;
-        CanvasFastFrameCandidate new_canvas;
-        bool same_surface = canvas_fast_frame_candidate_impl(
-                cache, cache->canvas_overlay_scroll_y,
-                cache->canvas_overlay_viewport_width,
-                cache->canvas_overlay_viewport_height, false, &new_canvas)
-            && canvas_fast_same_surface(&old_canvas, &new_canvas);
-        if (!same_surface
-            || !canvas_overlay_patch(
-                cache, &new_canvas, visual_left, visual_top,
-                visual_right, visual_bottom)) {
-            canvas_overlay_cache_clear(cache);
-            /* The overlay's regions changed (a menu screen of another
-               height). The canvas itself did not: the next canvas frame
-               builds the overlay in one piece. The tile path would
-               rasterize the whole page in slices behind a frozen canvas. */
-            if (!same_surface) cache->last_frame_scroll_valid = false;
-        }
-    } else {
-        canvas_overlay_cache_clear(cache);
-    }
-    if (right > left && bottom > top) {
-        tile_cache_invalidate_rect(cache, visual_left, visual_top,
-                                   visual_right, visual_bottom);
-    }
-    if (preserve_canvas_overlay && cache->last_frame_scroll_valid)
-        cache->canvas_paint_pending = true;
-    return true;
-}
-
-bool tile_cache_replace_layout_damage(TileCache *cache,
-    const LayoutDocument *layout, int left, int top, int right, int bottom)
-{
-    return tile_cache_replace_layout_damage_internal(
-        cache, layout, left, top, right, bottom, false);
-}
-
-bool tile_cache_replace_layout_damage_preserving_fixed(TileCache *cache,
-    const LayoutDocument *layout, int left, int top, int right, int bottom)
-{
-    return tile_cache_replace_layout_damage_internal(
-        cache, layout, left, top, right, bottom, true);
-}

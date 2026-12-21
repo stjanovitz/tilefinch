@@ -6,6 +6,7 @@
  * cooperate and text-entry machinery.
  */
 #include "psp_app_validation.h"
+#include "psp_app_probes.h"
 #include "tilefinch/media_failure_message.h"
 
 /* Resolves the press. Returns false when it was consumed without an
@@ -82,9 +83,8 @@ bool psp_app_activate_page(
         }
         TilefinchActivationStamp stamp = tilefinch_view_activation_stamp(app->browser->view);
         activations_before = stamp.attempts;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        uint64_t activation_started_us = sceKernelGetSystemTimeWide();
-#endif
+        TF_PROBE_SNAPSHOT(uint64_t, activation_started_us,
+                          sceKernelGetSystemTimeWide());
         /* Author activation can synchronously relayout. Keep only the
            last completed framebuffer visible at owner-thread safe
            points, and retain presses for replay after this transaction. */
@@ -110,10 +110,9 @@ bool psp_app_activate_page(
             && !frame->runtime_deferred
             && tilefinch_view_activation_stamp(app->browser->view).relayouts != stamp.relayouts)
             frame->defer_runtime = true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        psp_vprobe_activation(app->browser->view, activation_started_us,
-                              stamp.relayouts, activated, action);
-#endif
+        TF_PROBE(psp_app_activation(
+            app->browser->view, activation_started_us, stamp.relayouts,
+            activated, action));
         /* The press can land on something that focuses a text field
            rather than on the field itself: a <label> laid over it
            (ChatGPT's composer), or a control whose handler calls
@@ -311,13 +310,8 @@ void psp_app_route_controller_action(
                independently conditional below. */
             app->interactive->provider_handoff_present_pending =
                 true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            printf("tilefinch-provider-handoff: phase=armed "
-                   "pressure=%d free=%zu target=%zu\n",
-                   tilefinch_view_reclaim_pending(app->browser->view) ? 1 : 0,
-                   budget_remaining(app->browser->budget),
-                   target);
-#endif
+            TF_PROBE(psp_app_provider_handoff_armed(
+                app->browser->view, app->browser->budget, target));
             psp_ui_set_loading(
                 &app->process->presentation.ui, false, 0);
             frame->page_dirty = true;
@@ -490,15 +484,10 @@ void psp_app_route_controller_action(
                 title, sizeof(title), channel, sizeof(channel))) {
             psp_ui_show_video_details(ui, title, channel);
             bool shown = psp_present_internal(engine_frame, ui, false);
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-            uint64_t press = frame->replayed_press_us ? frame->replayed_press_us : frame->ui_sample_us;
-            if (shown && press)
-                printf("tilefinch-details-preview: press-to-present-us=%llu input-us=%llu\n",
-                       (unsigned long long)(sceKernelGetSystemTimeWide() - press),
-                       (unsigned long long)press);
-#else
+            TF_PROBE(psp_app_details_preview_presented(
+                shown, frame->replayed_press_us ? frame->replayed_press_us
+                                                : frame->ui_sample_us));
             (void)shown;
-#endif
         } else if (reader_navigation)
             psp_ui_show_status(&app->process->presentation.ui,
                                "LOADING READER PAGE", 300);

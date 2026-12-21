@@ -559,7 +559,7 @@ static bool transition_computed(
         for (size_t i = 0; i < sheet->transition_rule_count; i++) {
             const StyleTransitionRule *rule = &sheet->transition_rules[i];
             if (rule->pseudo != (uint8_t) pseudo
-                || !selector_fast_key_matches(
+                || !style_selector_fast_key_matches(
                        sheet, rule->selector, rule->selector_length,
                        rule->fast_key_suffix_bytes, rule->fast_key_length,
                        &subject)

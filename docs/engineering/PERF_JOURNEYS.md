@@ -54,6 +54,13 @@ python3 benchmarks/run-perf-journeys.py --ratchet     # lower beaten baselines
 It needs the validation build (`build-preset-psp-validation`) and PPSSPP,
 exactly as `scripts/run-ppsspp-input-script.sh` does. Each run's artifacts
 are kept in `build-preset-psp-validation/perf-journeys-latest/<journey>/`.
+In a [managed experiment](../DEVELOPMENT.md#local-experiments), the runner
+writes directly to `$TILEFINCH_EXPERIMENT_DIR/perf-journeys-latest/<journey>/`
+without replacing the build's latest results. Use the same environment
+variable for `--from-artifacts`. Marked frames and text reports remain
+directly readable. Emulator debug and console logs use lossless gzip
+(`gzip -dc ppsspp.log.gz`); use `TILEFINCH_RAW_EMULATOR_LOGS=1` to retain
+plain logs instead. Offline checks read the original log.
 
 For physical article-loading probes using PSPLink, pair the scripted press
 timestamp with `tilefinch-preview-published`. This bounded validation record

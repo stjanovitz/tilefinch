@@ -106,22 +106,9 @@ FetchPreconnectDwellAction fetch_preconnect_dwell_step(
 
 static void fetch_preconnect_log(const char *event)
 {
-#if defined(TILEFINCH_PSP_VALIDATION_LOG)
-    /* The origin (scheme+host+port) is a user bookmark/built-in card, not a
-       full navigation URL, so it carries no query token or credentials. */
-    psp_log_printf(
-        "tilefinch-preconnect: event=%s host=%s started=%zu completed=%zu "
-        "reused=%zu cancelled=%zu\n",
-        event,
-        fetch_preconnect_state.origin[0] == '\0'
-            ? "-" : fetch_preconnect_state.origin,
-        fetch_preconnect_counters_state.started,
-        fetch_preconnect_counters_state.completed,
-        fetch_preconnect_counters_state.reused,
-        fetch_preconnect_counters_state.cancelled);
-#else
+    TF_PROBE(fetch_preconnect(event, fetch_preconnect_state.origin,
+                              &fetch_preconnect_counters_state));
     (void) event;
-#endif
 }
 
 /* Releases the speculative handle, its multi, and this unit's transport

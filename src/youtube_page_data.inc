@@ -1,7 +1,7 @@
 /*
  * Where a YouTube page carries its embedded JSON: ytInitialData (the page's
  * renderers) and ytInitialPlayerResponse (the watch page's player facts).
- * Included by youtube_lite.c; the one locator every provider route uses.
+ * Included by youtube_lite_json.c; the one locator every provider route uses.
  *
  * YouTube has served each value in several carriers, and rolls new ones out
  * by A/B experiment, so the locator accepts all of them:
@@ -27,41 +27,6 @@
  * produces the JSON text into a caller buffer sized from the bytes after the
  * carrier's start, in bounded steps.
  */
-
-typedef enum {
-    YOUTUBE_PAGE_DATA_INITIAL,
-    YOUTUBE_PAGE_DATA_PLAYER
-} YoutubePageDataKind;
-
-typedef enum {
-    YOUTUBE_PAGE_DATA_NONE,
-    /* A JavaScript string literal; `value` is the byte after its quote. */
-    YOUTUBE_PAGE_DATA_STRING,
-    /* A raw JSON object; `value` is its opening brace. */
-    YOUTUBE_PAGE_DATA_OBJECT,
-    /* A raw JSON object as a script element's text; `value` is its brace. */
-    YOUTUBE_PAGE_DATA_ELEMENT
-} YoutubePageDataForm;
-
-typedef struct {
-    YoutubePageDataForm form;
-    char quote;
-    size_t value;
-} YoutubePageDataSite;
-
-typedef struct {
-    YoutubePageDataSite site;
-    size_t input;
-    size_t depth;
-    bool in_string;
-    bool escaped;
-} YoutubePageDataDecoder;
-
-typedef enum {
-    YOUTUBE_PAGE_DATA_MORE,
-    YOUTUBE_PAGE_DATA_DONE,
-    YOUTUBE_PAGE_DATA_FAILED
-} YoutubePageDataStatus;
 
 /* A start tag longer than this is not one YouTube writes. */
 enum { YOUTUBE_PAGE_DATA_TAG_LIMIT = 512u };
@@ -169,7 +134,7 @@ static bool youtube_page_data_element(const char *source, size_t length,
  * *from is left at the name; otherwise at `stop`, where a later call
  * continues with no overlap.
  */
-static bool youtube_page_data_find(const char *source, size_t length,
+bool youtube_lite_page_data_find(const char *source, size_t length,
     size_t *from, size_t stop, YoutubePageDataKind kind,
     YoutubePageDataSite *site)
 {
@@ -201,14 +166,14 @@ static bool youtube_page_data_find(const char *source, size_t length,
     return false;
 }
 
-static void youtube_page_data_decoder_init(YoutubePageDataDecoder *decoder,
+void youtube_lite_page_data_decoder_init(YoutubePageDataDecoder *decoder,
                                            const YoutubePageDataSite *site)
 {
     *decoder = (YoutubePageDataDecoder) {.site = *site, .input = site->value};
 }
 
 /* Room the decoded value can need: no carrier's text grows in decoding. */
-static size_t youtube_page_data_capacity(const YoutubePageDataSite *site,
+size_t youtube_lite_page_data_capacity(const YoutubePageDataSite *site,
                                          size_t length)
 {
     return length - site->value + 1u;
@@ -304,10 +269,10 @@ static YoutubePageDataStatus youtube_page_data_decode_object(
 /*
  * Decodes the carrier's JSON text into `output` from where the last call
  * stopped, reading input up to `stop` (clamped to the page). `output` holds
- * `capacity` bytes, at least youtube_page_data_capacity(); on DONE it is
+ * `capacity` bytes, at least youtube_lite_page_data_capacity(); on DONE it is
  * NUL-terminated at *used.
  */
-static YoutubePageDataStatus youtube_page_data_decode(
+YoutubePageDataStatus youtube_lite_page_data_decode(
     YoutubePageDataDecoder *decoder, const char *source, size_t length,
     size_t stop, char *output, size_t capacity, size_t *used)
 {

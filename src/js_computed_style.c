@@ -7,6 +7,7 @@
    js_runtime_internal.h. */
 #include "style_internal.h"
 #include "style_cache_internal.h"
+#include "cache_verify.h"
 #include "js_runtime_internal.h"
 #include "tilefinch/platform.h"
 #include "tilefinch_compiler.h"
@@ -128,7 +129,7 @@ static int computed_style_positioning_width(
 }
 
 /* A ring of resolved ancestor styles, retained for the page's lifetime:
-   128 x 348 bytes = 44 KiB on the PSP (384 bytes, 48 KiB on 64-bit hosts).
+   128 x 376 bytes = 47 KiB on the PSP (408 bytes, 51 KiB on 64-bit hosts).
    The Internet Archive results scroller's ResizeObserver measures about 61
    cell wrappers twice per check, each read resolving the wrapper and its
    cell: at 64 slots every chain was evicted before its next read. 128
@@ -161,6 +162,9 @@ struct ComputedStyleCacheEntry {
     uint64_t parent_key;
     uint64_t key;
     uint32_t stamp;
+    /* COMPUTED_STYLE_CONSULTED_* bits (js_runtime_internal.h), in the
+       tail padding: no growth. */
+    uint8_t consulted;
 };
 
 /* The geometry table (see the cache's declaration): 512 x 20 bytes =
@@ -273,6 +277,10 @@ static void computed_style_geometry_store(DomBridge *bridge,
     record->node = node;
     record->padding_left = style->padding.left;
     record->padding_right = style->padding.right;
+#ifdef TILEFINCH_TEST_FAULTS
+    if (tilefinch_test_faults()->geometry_record_mirrors_padding)
+        record->padding_left = style->padding.right;
+#endif
     record->container = style->display != DISPLAY_INLINE
         && style->display != DISPLAY_CONTENTS;
     record->stamp = bridge->computed_style_cache.epoch;
@@ -759,6 +767,31 @@ static bool bridge_computed_style_siblings(DomBridge *bridge,
     return true;
 }
 
+/* The outermost element at or above `node` whose `dir=auto` presentation
+   hint resolves from the text below it (presentational_auto_direction in
+   style_resolve.c), or NULL. A text or child change anywhere under it can
+   flip its direction, which its whole subtree inherits. Integer attribute
+   ids only: this runs for text writes. */
+static lxb_dom_node_t *computed_style_auto_direction_root(lxb_dom_node_t *node)
+{
+    lxb_dom_node_t *found = NULL;
+    for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        for (lxb_dom_attr_t *attribute =
+                 lxb_dom_interface_element(at)->first_attr;
+             attribute != NULL; attribute = attribute->next) {
+            if (attribute->node.local_name != LXB_DOM_ATTR_DIR) continue;
+            size_t length = 0;
+            const lxb_char_t *value = lxb_dom_attr_value(attribute, &length);
+            if (value != NULL && length == 4u
+                && strncasecmp((const char *) value, "auto", 4u) == 0)
+                found = at;
+            break;
+        }
+    }
+    return found;
+}
+
 /* A connected mutation: remember what cached styles it can change, instead
    of emptying the cache (pages mutate between reads). */
 void js_rt_bridge_computed_style_note_mutation(
@@ -774,6 +807,21 @@ void js_rt_bridge_computed_style_note_mutation(
        build is where a page's memory peaks). The next walk allocates it. */
     computed_style_geometry_release(bridge);
     if (cache->entries == NULL || cache->dirty_all) return;
+    bool tree = kind == SCRIPT_MUTATION_TEXT
+        || kind == SCRIPT_MUTATION_CHILD_LIST
+        || kind == SCRIPT_MUTATION_INNER_HTML;
+    /* Text below a dir=auto element decides its direction: the change
+       reaches that element's subtree, however far above it sits. */
+    lxb_dom_node_t *direction_root =
+        tree && node != NULL && node->type != LXB_DOM_NODE_TYPE_COMMENT
+        ? computed_style_auto_direction_root(node) : NULL;
+    /* A Comment edit, or a non-empty -> non-empty Text replacement outside
+       <style>, cannot change :empty, :has(), or any CSS selector match;
+       layout geometry was already released above, while cascade styles stay
+       valid, except a direction resolved from that text. */
+    bool invariant_text = kind == SCRIPT_MUTATION_TEXT
+        && (bridge->mutation_hints & BRIDGE_MUTATION_TEXT_STYLE_INVARIANT) != 0;
+    if (invariant_text && direction_root == NULL) return;
     if (bridge->stylesheet == NULL || node == NULL) {
         cache->dirty_all = true;
         return;
@@ -795,7 +843,7 @@ void js_rt_bridge_computed_style_note_mutation(
        only, and a slot search does not enter nested carriers, so the
        nearest host bounds it. The scopes below still apply on top, for
        what the change does as an ordinary DOM change. */
-    if (bridge->shadow_root_count != 0) {
+    if (js_rt_bridge_shadow_roots_render(bridge)) {
         lxb_dom_node_t *carrier = document_shadow_carrier_containing(node);
         lxb_dom_node_t *host = carrier == NULL ? NULL : carrier->parent;
         if (carrier != NULL
@@ -829,9 +877,6 @@ void js_rt_bridge_computed_style_note_mutation(
         cache->dirty_all = true;
         return;
     }
-    bool tree = kind == SCRIPT_MUTATION_TEXT
-        || kind == SCRIPT_MUTATION_CHILD_LIST
-        || kind == SCRIPT_MUTATION_INNER_HTML;
     /* Nothing retained, nothing to drop. Checked before the sheet's
        selector dependencies are consulted: building them scans every rule
        of a new sheet generation, which no decision here then reads. */
@@ -839,6 +884,13 @@ void js_rt_bridge_computed_style_note_mutation(
     for (size_t i = 0; !retained && i < COMPUTED_STYLE_CACHE_SLOTS; i++)
         retained = cache->entries[i].node != NULL;
     if (!retained) return;
+    if (direction_root != NULL
+        && bridge_computed_style_cached_within(bridge, direction_root)
+        && !bridge_computed_style_scope(bridge, direction_root)) {
+        cache->dirty_all = true;
+        return;
+    }
+    if (invariant_text) return;
     bridge_computed_style_flags(bridge);
     if (engine_state && cache->flags_focus) {
         cache->dirty_all = true;
@@ -939,6 +991,21 @@ static uint64_t bridge_container_signature(DomBridge *bridge)
         bridge->computed_style_container_signature =
             style_container_layout_state_signature(sheet);
     }
+#ifndef TILEFINCH_NO_TRACE
+    else if (cache_verify_idle()) {
+        /* The checker: the signature kept for this generation against the
+           states as they are. */
+        cache_verify_checked(CACHE_VERIFY_CONTAINER_SIGNATURE);
+        uint64_t fresh = style_container_layout_state_signature(sheet);
+        if (fresh != bridge->computed_style_container_signature)
+            cache_verify_mismatch(
+                CACHE_VERIFY_CONTAINER_SIGNATURE, NULL, "value",
+                "kept=%016llx fresh=%016llx",
+                (unsigned long long)
+                    bridge->computed_style_container_signature,
+                (unsigned long long) fresh);
+    }
+#endif
     return bridge->computed_style_container_signature;
 }
 
@@ -1001,6 +1068,8 @@ static void bridge_computed_style_node_removed(void *opaque,
         cache->shallow[i] = cache->shallow[--cache->shallow_count];
         break;
     }
+    if (node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+        cache->variables_stale = true;
     uint8_t link = cache->buckets[computed_style_cache_bucket(node)];
     for (size_t visited = 0; link != 0 && visited < COMPUTED_STYLE_CACHE_SLOTS;
          visited++) {
@@ -1011,6 +1080,27 @@ static void bridge_computed_style_node_removed(void *opaque,
         }
         link = cache->links[at];
     }
+}
+
+/* Whether `node`'s cached var() results outlive a scoped clear: it still
+   has a retained style (the ring's drops are exactly where a change can
+   reach, custom properties included, and its removal listener evicts a
+   node that leaves a tree), it is in the document, and no element queued
+   alone sits above it (its own style is re-checked, its custom properties
+   are not). Called after the ring's drops, before the queues reset. */
+static bool computed_style_variables_keep(void *opaque,
+                                          const lxb_dom_node_t *node)
+{
+    DomBridge *bridge = opaque;
+    __typeof__(bridge->computed_style_cache) *cache =
+        &bridge->computed_style_cache;
+    if (computed_style_cache_find(bridge, node) == NULL) return false;
+    for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT) return true;
+        for (size_t i = 0; i < cache->shallow_count; i++)
+            if (cache->shallow[i] == at) return false;
+    }
+    return false;
 }
 
 static struct ComputedStyleCacheEntry *bridge_computed_style_cache(
@@ -1074,6 +1164,16 @@ static struct ComputedStyleCacheEntry *bridge_computed_style_cache(
                 break;
             }
         }
+        /* Pending :has() answers are tested on retained styles only; the
+           elements whose custom properties they may move need not be. */
+        if (cache->has_active) {
+            style_variable_cache_lease_clear(&cache->variables);
+        } else {
+            style_variable_cache_lease_drop(
+                &cache->variables, computed_style_variables_keep, bridge);
+            cache->variable_drops++;
+        }
+        cache->variables_stale = false;
         cache->dirty_count = 0;
         cache->shallow_count = 0;
         cache->has_active = false;
@@ -1082,7 +1182,6 @@ static struct ComputedStyleCacheEntry *bridge_computed_style_cache(
         cache->drops_pending = false;
         cache->scoped_clears++;
         cache->epoch++;
-        style_variable_cache_lease_clear(&cache->variables);
     }
     if (!same_inputs || cache->content_generation != content_generation
         || cache->drops_pending) {
@@ -1098,6 +1197,7 @@ static struct ComputedStyleCacheEntry *bridge_computed_style_cache(
         cache->dirty_all = false;
         cache->drops_pending = false;
         style_variable_cache_lease_clear(&cache->variables);
+        cache->variables_stale = false;
         for (size_t i = 0; i < COMPUTED_STYLE_CACHE_SLOTS; i++)
             cache->entries[i].node = NULL;
         memset(cache->buckets, 0, sizeof(cache->buckets));
@@ -1107,6 +1207,13 @@ static struct ComputedStyleCacheEntry *bridge_computed_style_cache(
         computed_style_inputs_capture(bridge, &cache->inputs);
         cache->content_generation = content_generation;
         cache->next = 0;
+    }
+    /* A tree change no mutation note saw (native code) still evicted the
+       element's retained style. */
+    if (cache->variables_stale) {
+        style_variable_cache_lease_drop(
+            &cache->variables, computed_style_variables_keep, bridge);
+        cache->variables_stale = false;
     }
     return cache->entries;
 }
@@ -1193,6 +1300,23 @@ bool js_rt_bridge_computed_style_cache_holds(const DomBridge *bridge,
     return false;
 }
 
+#ifndef TILEFINCH_NO_TRACE
+int js_rt_bridge_computed_style_consulted(const DomBridge *bridge,
+                                          const lxb_dom_node_t *node,
+                                          bool memo)
+{
+    if (bridge == NULL || node == NULL) return -1;
+    if (memo)
+        return bridge->computed_style_memo.node == node
+            ? (bridge->computed_style_memo.consulted ? 1 : 0) : -1;
+    for (size_t i = 0; bridge->computed_style_cache.entries != NULL
+         && i < COMPUTED_STYLE_CACHE_SLOTS; i++)
+        if (bridge->computed_style_cache.entries[i].node == node)
+            return bridge->computed_style_cache.entries[i].consulted;
+    return -1;
+}
+#endif
+
 size_t js_rt_bridge_computed_style_cache_bytes(const DomBridge *bridge)
 {
     if (bridge == NULL) return 0;
@@ -1276,24 +1400,192 @@ static bool bridge_computed_style_record_geometry(
     return true;
 }
 
+#ifndef TILEFINCH_NO_TRACE
+/* The checkers of the ring, the memo and the geometry records
+   (cache_verify.h). `node`'s style straight from the sheet: the walk of
+   bridge_computed_style with no retained style, record or var() lease
+   (the caller's cache_verify_enter detached the lease), with the widths a
+   used-geometry read takes when `geometry`. False, judging nothing, when
+   the chain is longer than a walk takes: the walk then resolves its top
+   without a parent style unless the ring holds an ancestor resolved from
+   the whole chain, so what it serves need not be what this one finds. */
+static bool computed_style_verify_fresh(DomBridge *bridge,
+                                        lxb_dom_node_t *node,
+                                        ComputedStyle *result, bool geometry,
+                                        int *containing_width,
+                                        int *content_width)
+{
+    lxb_dom_node_t *ancestors[64];
+    size_t count = 0;
+    lxb_dom_node_t *above = node;
+    for (; above != NULL && count < 64; above = above->parent) {
+        if (above->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            ancestors[count++] = above;
+    }
+    while (above != NULL && above->type != LXB_DOM_NODE_TYPE_ELEMENT)
+        above = above->parent;
+    if (above != NULL) return false;
+    ComputedStyle computed = {0};
+    bool have_parent = false;
+    const LayoutDocument *settled = js_rt_bridge_layout(bridge);
+    int flow_width = settled == NULL ? 0 : settled->width;
+    while (count != 0) {
+        lxb_dom_node_t *at = ancestors[--count];
+        computed = style_for_node(bridge->stylesheet, at,
+                                  have_parent ? &computed : NULL);
+        have_parent = true;
+        if (!geometry || settled == NULL) continue;
+        const LayoutNodeBox *box = layout_box_for_node(settled, at);
+        bool container = computed.display != DISPLAY_INLINE
+            && computed.display != DISPLAY_CONTENTS;
+        int basis = computed_style_positioning_width(bridge, at, box,
+                                                     flow_width);
+        *containing_width = basis;
+        if (box != NULL && (container || at == node)) {
+            int left = 0, right = 0;
+            (void) style_length_resolve(bridge->stylesheet,
+                                        computed.padding.left, basis, &left);
+            (void) style_length_resolve(bridge->stylesheet,
+                                        computed.padding.right, basis,
+                                        &right);
+            int64_t width = (int64_t) box->client_width
+                - (left > 0 ? left : 0) - (right > 0 ? right : 0);
+            flow_width = width > 0 ? (int) width : 0;
+        }
+        *content_width = flow_width;
+    }
+    *result = computed;
+    return true;
+}
+
+/* `served`, a style `cache` answered for `node` (with the widths of a
+   used-geometry read when `containing_width` is given), against the fresh
+   walk; `consulted` is what the cache says of its dependence on container
+   geometry. */
+static void computed_style_verify_served(DomBridge *bridge,
+                                         CacheVerifyCache cache,
+                                         lxb_dom_node_t *node,
+                                         const ComputedStyle *served,
+                                         bool consulted,
+                                         const int *containing_width,
+                                         const int *content_width)
+{
+    CacheVerifyFrame frame;
+    if (bridge->stylesheet == NULL
+        || !cache_verify_enter(bridge->stylesheet, &frame)) return;
+    /* The walk leaves the unit basis as it found it. */
+    StyleResolveScratch *scratch = bridge->stylesheet->resolve_scratch;
+    int inline_basis = scratch->container_inline_basis;
+    int block_basis = scratch->container_block_basis;
+    bool basis_active = scratch->container_basis_active;
+    ComputedStyle fresh;
+    int fresh_containing = 0, fresh_content = 0;
+    bool judged = computed_style_verify_fresh(
+        bridge, node, &fresh, containing_width != NULL, &fresh_containing,
+        &fresh_content);
+    scratch->container_inline_basis = inline_basis;
+    scratch->container_block_basis = block_basis;
+    scratch->container_basis_active = basis_active;
+    cache_verify_leave(bridge->stylesheet, &frame);
+    if (!judged || frame.unusable) {
+        cache_verify_skipped(cache);
+        return;
+    }
+    cache_verify_checked(cache);
+    if (!cache_verify_styles_equal(served, &fresh)) {
+        char fields[384];
+        cache_verify_style_fields(served, &fresh, fields, sizeof(fields));
+        cache_verify_mismatch(cache == CACHE_VERIFY_GEOMETRY
+                                  ? CACHE_VERIFY_RING : cache,
+                              node, "style", "%s", fields);
+    }
+    if (frame.consulted && !consulted)
+        cache_verify_mismatch(cache == CACHE_VERIFY_GEOMETRY
+                                  ? CACHE_VERIFY_RING : cache,
+                              node, "deps", "container");
+    if (containing_width != NULL
+        && (*containing_width != fresh_containing
+            || *content_width != fresh_content))
+        cache_verify_mismatch(cache, node, "widths",
+                              "served=%d/%d fresh=%d/%d", *containing_width,
+                              *content_width, fresh_containing,
+                              fresh_content);
+}
+
+/* Whether no element from `parent` up resolves display:none, straight from
+   the sheet; false with *judged clear when the chain is longer than a walk
+   takes. */
+static bool computed_style_verify_rendered(DomBridge *bridge,
+                                           lxb_dom_node_t *parent,
+                                           bool *judged)
+{
+    lxb_dom_node_t *ancestors[64];
+    size_t count = 0;
+    lxb_dom_node_t *above = parent;
+    for (; above != NULL && count < 64; above = above->parent) {
+        if (above->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            ancestors[count++] = above;
+    }
+    *judged = above == NULL;
+    if (!*judged) return false;
+    ComputedStyle computed = {0};
+    bool have_parent = false, rendered = true;
+    while (count != 0 && rendered) {
+        computed = style_for_node(bridge->stylesheet, ancestors[--count],
+                                  have_parent ? &computed : NULL);
+        have_parent = true;
+        rendered = computed.display != DISPLAY_NONE;
+    }
+    return rendered;
+}
+#endif
+
+/* Whether a trial read has seen container geometry consulted. */
+static bool computed_style_trial_spent(const DomBridge *bridge)
+{
+    return bridge->computed_style_trial
+        && bridge->stylesheet->container_consults
+               != bridge->computed_style_trial_consults;
+}
+
+/* `node`'s computed style through the ring. *consulted (when given) says
+   whether it depends on container geometry (the CHAIN bit). Taking a
+   retained style that does counts as a consultation, as resolving it would
+   (so a caller can watch the sheet's container_consults around a read
+   whatever the ring held). During a trial read (computed_style_trial) the
+   walk stops at the first consultation, writing nothing resolved after
+   it: *result is then incomplete and the caller sees the count move. */
 static bool bridge_computed_style(DomBridge *bridge,
                                   lxb_dom_node_t *node, ComputedStyle *result,
-                                  int *containing_width, int *content_width)
+                                  int *containing_width, int *content_width,
+                                  bool *consulted)
 {
     struct ComputedStyleCacheEntry *cache =
         bridge_computed_style_cache(bridge);
     const uint32_t epoch = bridge->computed_style_cache.epoch;
+    Stylesheet *sheet = (Stylesheet *) bridge->stylesheet;
     if (cache != NULL && containing_width == NULL) {
         const struct ComputedStyleCacheEntry *hit =
             computed_style_cache_find(bridge, node);
         if (hit != NULL && hit->stamp == epoch) {
             computed_style_cache_touch(bridge, hit);
             *result = hit->style;
+            if ((hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0)
+                sheet->container_consults++;
+            if (consulted != NULL)
+                *consulted = (hit->consulted
+                              & COMPUTED_STYLE_CONSULTED_CHAIN) != 0;
             /* A hit skips style_for_node's per-node unit basis setup.
                Inline units may exist without the authored-sheet flag. */
             style_container_units_for_node(
                 (Stylesheet *) bridge->stylesheet, node);
             bridge->computed_style_cache.hits++;
+#ifndef TILEFINCH_NO_TRACE
+            computed_style_verify_served(
+                bridge, CACHE_VERIFY_RING, node, result,
+                (hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0,
+                NULL, NULL);
+#endif
             return true;
         }
     }
@@ -1326,15 +1618,32 @@ static bool bridge_computed_style(DomBridge *bridge,
                    containing_width, content_width)) {
             computed_style_cache_touch(bridge, hit);
             *result = hit->style;
+            if ((hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0)
+                sheet->container_consults++;
+            if (consulted != NULL)
+                *consulted = (hit->consulted
+                              & COMPUTED_STYLE_CONSULTED_CHAIN) != 0;
             state->hits++;
             state->geometry_hits++;
+#ifndef TILEFINCH_NO_TRACE
+            computed_style_verify_served(
+                bridge, CACHE_VERIFY_GEOMETRY, node, result,
+                (hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0,
+                containing_width, content_width);
+#endif
             return true;
         }
     }
+#ifndef TILEFINCH_NO_TRACE
+    /* A retained style went into this walk's result. */
+    bool verify_ring = false;
+#endif
     ComputedStyle computed = {0};
     /* computed_style_parent_key(&computed), while have_parent. */
     uint64_t computed_key = 0;
     bool have_parent = false;
+    /* `computed` depends on container geometry (the CHAIN bit). */
+    bool chain = false;
     const LayoutDocument *settled = js_rt_bridge_layout(bridge);
     int flow_width = settled == NULL ? 0 : settled->width;
     /* var() lookups resolve by matching custom-property rules up the
@@ -1354,12 +1663,18 @@ static bool bridge_computed_style(DomBridge *bridge,
             computed_style_cache_touch(bridge, hit);
             computed = hit->style;
             computed_key = hit->key;
+            chain = (hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0;
+            if (chain) sheet->container_consults++;
             have_parent = true;
             bridge->computed_style_cache.hits++;
+#ifndef TILEFINCH_NO_TRACE
+            verify_ring = true;
+#endif
             count = at;
             break;
         }
     }
+    if (computed_style_trial_spent(bridge)) count = 0;
     while (count != 0) {
         lxb_dom_node_t *at = ancestors[--count];
         struct ComputedStyleCacheEntry *hit = cache == NULL ? NULL
@@ -1371,13 +1686,30 @@ static bool bridge_computed_style(DomBridge *bridge,
             : computed_style_parent_key(NULL);
         if (hit != NULL
             && (hit->stamp == epoch || hit->parent_key == parent_key)) {
+            /* Valid in this epoch: its CHAIN bit was set against the parent
+               it was validated with; or revalidated by its parent's key
+               now: recomputed from its own bit and the current parent. */
+            bool held = (hit->consulted
+                         & (hit->stamp == epoch
+                            ? COMPUTED_STYLE_CONSULTED_OWN
+                              | COMPUTED_STYLE_CONSULTED_CHAIN
+                            : COMPUTED_STYLE_CONSULTED_OWN)) != 0;
+            if (held) sheet->container_consults++;
+            if (computed_style_trial_spent(bridge)) break;
             computed_style_cache_touch(bridge, hit);
             computed = hit->style;
             computed_key = hit->key;
+            chain = chain || held;
+            hit->consulted = (uint8_t) ((hit->consulted
+                                         & COMPUTED_STYLE_CONSULTED_OWN)
+                | (chain ? COMPUTED_STYLE_CONSULTED_CHAIN : 0u));
             hit->stamp = epoch;
             style_container_units_for_node(
                 (Stylesheet *) bridge->stylesheet, at);
             bridge->computed_style_cache.hits++;
+#ifndef TILEFINCH_NO_TRACE
+            verify_ring = true;
+#endif
         } else {
             /* Each inherited style can run a substantial selector scan.
                Native calls do not hit VM opcode polls, so service the
@@ -1391,8 +1723,14 @@ static bool bridge_computed_style(DomBridge *bridge,
                         (Stylesheet *) bridge->stylesheet, &state->variables);
                 return false;
             }
+            const uint32_t consults = sheet->container_consults;
             computed = style_for_node(bridge->stylesheet, at,
                                       have_parent ? &computed : NULL);
+            bool own = sheet->container_consults != consults;
+            if (computed_style_trial_spent(bridge)) break;
+            chain = chain || own;
+            uint8_t bits = (uint8_t) ((own ? COMPUTED_STYLE_CONSULTED_OWN : 0u)
+                | (chain ? COMPUTED_STYLE_CONSULTED_CHAIN : 0u));
             bridge->computed_style_cache.misses++;
             if (cache != NULL) computed_key = computed_style_parent_key(&computed);
             if (hit != NULL) {
@@ -1402,6 +1740,7 @@ static bool bridge_computed_style(DomBridge *bridge,
                 hit->parent_key = parent_key;
                 hit->key = computed_key;
                 hit->stamp = epoch;
+                hit->consulted = bits;
             } else if (cache != NULL) {
                 size_t slot = computed_style_cache_victim(bridge);
                 computed_style_cache_remove(bridge, slot);
@@ -1410,6 +1749,7 @@ static bool bridge_computed_style(DomBridge *bridge,
                 cache[slot].parent_key = parent_key;
                 cache[slot].key = computed_key;
                 cache[slot].stamp = epoch;
+                cache[slot].consulted = bits;
                 size_t bucket = computed_style_cache_bucket(at);
                 state->links[slot] = state->buckets[bucket];
                 state->buckets[bucket] = (uint8_t) (slot + 1u);
@@ -1449,6 +1789,13 @@ static bool bridge_computed_style(DomBridge *bridge,
         style_variable_cache_detach((Stylesheet *) bridge->stylesheet,
                                     &state->variables);
     *result = computed;
+    if (consulted != NULL) *consulted = chain;
+#ifndef TILEFINCH_NO_TRACE
+    /* A walk a trial stopped holds no answer. */
+    if (verify_ring && !computed_style_trial_spent(bridge))
+        computed_style_verify_served(bridge, CACHE_VERIFY_RING, node, result,
+                                     chain, containing_width, content_width);
+#endif
     return true;
 }
 
@@ -1641,6 +1988,8 @@ enum {
     X(ALIGN_CONTENT, "align-content", true, CSP_STYLE_ONLY) \
     X(ALIGN_ITEMS, "align-items", true, CSP_STYLE_ONLY) \
     X(ALIGN_SELF, "align-self", true, CSP_STYLE_ONLY) \
+    X(ANCHOR_NAME, "anchor-name", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(ANCHOR_SCOPE, "anchor-scope", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(APPEARANCE, "appearance", true, CSP_STYLE_ONLY) \
     X(ASPECT_RATIO, "aspect-ratio", true, CSP_STYLE_ONLY) \
     X(BACKDROP_FILTER, "backdrop-filter", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
@@ -1714,6 +2063,7 @@ enum {
     X(GRID_TEMPLATE_ROWS, "grid-template-rows", true, CSP_STYLE_ONLY) \
     X(HEIGHT, "height", true, CSP_USED_GEOMETRY) \
     X(HYPHENS, "hyphens", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(INSET_AREA, "inset-area", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(ISOLATION, "isolation", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(JUSTIFY_CONTENT, "justify-content", true, CSP_STYLE_ONLY) \
     X(JUSTIFY_ITEMS, "justify-items", true, CSP_STYLE_ONLY) \
@@ -1760,6 +2110,12 @@ enum {
     X(PLACE_SELF, "place-self", false, CSP_STYLE_ONLY) \
     X(POINTER_EVENTS, "pointer-events", true, CSP_STYLE_ONLY) \
     X(POSITION, "position", true, CSP_STYLE_ONLY) \
+    X(POSITION_ANCHOR, "position-anchor", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(POSITION_AREA, "position-area", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(POSITION_TRY, "position-try", false, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(POSITION_TRY_FALLBACKS, "position-try-fallbacks", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(POSITION_TRY_ORDER, "position-try-order", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
+    X(POSITION_VISIBILITY, "position-visibility", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(RESIZE, "resize", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
     X(RIGHT, "right", true, CSP_STYLE_ONLY) \
     X(ROTATE, "rotate", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY) \
@@ -1958,10 +2314,17 @@ static bool bridge_transition_display_none(DomBridge *bridge, bool style_cache,
         ? computed_style_cache_find(bridge, at) : NULL;
     if (hit != NULL && hit->stamp == bridge->computed_style_cache.epoch) {
         *hidden = hit->style.display == DISPLAY_NONE;
+#ifndef TILEFINCH_NO_TRACE
+        computed_style_verify_served(
+            bridge, CACHE_VERIFY_RING, at, &hit->style,
+            (hit->consulted & COMPUTED_STYLE_CONSULTED_CHAIN) != 0, NULL,
+            NULL);
+#endif
         return true;
     }
     ComputedStyle style;
-    if (!bridge_computed_style(bridge, at, &style, NULL, NULL)) return false;
+    if (!bridge_computed_style(bridge, at, &style, NULL, NULL, NULL))
+        return false;
     *hidden = style.display == DISPLAY_NONE;
     return true;
 }
@@ -2114,6 +2477,24 @@ JS_RT_GUARDED_NATIVE(, js_transition_snapshot)(JSContext *context,
             && memo->content_generation == content_generation
             && computed_style_inputs_hold(bridge, &memo->inputs)) {
             rendered = memo->rendered;
+#ifndef TILEFINCH_NO_TRACE
+            CacheVerifyFrame frame;
+            if (cache_verify_enter(bridge->stylesheet, &frame)) {
+                bool judged = false;
+                bool fresh = computed_style_verify_rendered(
+                    bridge, node->parent, &judged);
+                cache_verify_leave(bridge->stylesheet, &frame);
+                if (!judged || frame.unusable) {
+                    cache_verify_skipped(CACHE_VERIFY_ANCESTORS);
+                } else {
+                    cache_verify_checked(CACHE_VERIFY_ANCESTORS);
+                    if (fresh != rendered)
+                        cache_verify_mismatch(
+                            CACHE_VERIFY_ANCESTORS, node->parent, "value",
+                            "kept=%d fresh=%d", (int) rendered, (int) fresh);
+                }
+            }
+#endif
         } else {
             unsigned ancestors = 1;
             lxb_dom_node_t *at = node->parent;
@@ -2424,8 +2805,13 @@ static TILEFINCH_OUT_OF_LINE const char *computed_style_sparse_modern_initial(
     if (id == CSP_TEXT_RENDERING)
         return "auto";
     if (id == CSP_MIX_BLEND_MODE
-        || id == CSP_COLOR_SCHEME)
+        || id == CSP_COLOR_SCHEME
+        || id == CSP_POSITION_TRY_ORDER)
         return "normal";
+    if (id == CSP_POSITION_ANCHOR)
+        return "auto";
+    if (id == CSP_POSITION_VISIBILITY)
+        return "always";
     if (id == CSP_BACKFACE_VISIBILITY)
         return "visible";
     if (id == CSP_TRANSFORM_STYLE)
@@ -2627,6 +3013,11 @@ typedef struct {
     size_t name_length;
     unsigned property_flags;
     int containing_width;
+    /* Resolved without the layout flush its page would need (a trial):
+       the answer holds only while the sheet's container_consults is still
+       trial_consults after the value is serialized. */
+    bool trial;
+    uint32_t trial_consults;
 } ComputedStyleRead;
 
 /* Hands `value` back as the read's whole answer and ends resolution. */
@@ -2651,11 +3042,11 @@ static bool computed_style_root_container_only(
     const ScriptMutationJournal *journal)
 {
     const Stylesheet *sheet = bridge->stylesheet;
-    if (journal == NULL || journal->overflowed
+    if (journal == NULL
+        || !script_mutations_exact(journal, SCRIPT_MUTATIONS_OWE_FOR_STYLE)
         || journal->relational_selector_sensitive
-        || journal->resource_rebuild_required
-        || journal->conservative_resource_scan
-        || bridge->mutations_unrecorded || bridge->shadow_root_count != 0
+        || bridge->mutations_unrecorded
+        || js_rt_bridge_shadow_roots_render((DomBridge *) bridge)
         || !style_container_layout_state_present(sheet)
         || !sheet->container_state_complete) return false;
     lxb_dom_node_t *head = NULL, *root = NULL;
@@ -2672,8 +3063,13 @@ static bool computed_style_root_container_only(
     if (root == NULL || root->local_name != LXB_TAG_HTML
         || root->ns != LXB_NS_HTML || head == NULL || head->parent != root)
         return false;
+    SCRIPT_MUTATION_FACTS_CHECK(journal, "style-read");
     for (size_t i = 0; i < journal->count; i++) {
         const ScriptMutationRecord *record = &journal->records[i];
+        if (record->kind == SCRIPT_MUTATION_UNKNOWN)
+            SCRIPT_MUTATION_FACT_ACTED(journal, record,
+                                       SCRIPT_MUTATION_EFFECT_UNCLASSIFIED,
+                                       "root-container");
         if (record->kind == SCRIPT_MUTATION_UNKNOWN || record->node == root)
             return false;
     }
@@ -2702,10 +3098,10 @@ static int computed_style_without_container_flush(
     }
     const Stylesheet *sheet = bridge->stylesheet;
     const ScriptMutationJournal *journal = bridge->mutations;
-    if (!bridge->synchronous_layout_geometry_only || bridge->shadow_root_count
-        || bridge->mutations_unrecorded || journal == NULL || journal->overflowed
-        || journal->retirement_unobserved || journal->stylesheet_rebuild_required
-        || journal->resource_rebuild_required || journal->conservative_resource_scan
+    if (!bridge->synchronous_layout_geometry_only
+        || js_rt_bridge_shadow_roots_render(bridge)
+        || bridge->mutations_unrecorded || journal == NULL
+        || !script_mutations_exact(journal, SCRIPT_MUTATIONS_OWE_FOR_STYLE)
         || sheet->resolve_scratch == NULL || sheet->resolve_scratch->variable_cache
         || sheet->resolve_scratch->variable_cache_lease || js_rt_bridge_layout(bridge) == NULL
         || bridge->document == NULL || bridge->document->html == NULL)
@@ -2745,17 +3141,156 @@ static int computed_style_without_container_flush(
     return 1;
 }
 
+/* Why a trial read was refused or accepted (the trace's counts). */
+enum {
+    COMPUTED_STYLE_TRIAL_ACCEPTED,
+    COMPUTED_STYLE_TRIAL_GUARD,
+    COMPUTED_STYLE_TRIAL_JOURNAL,
+    COMPUTED_STYLE_TRIAL_PSEUDO,
+    COMPUTED_STYLE_TRIAL_WATCHER,
+    COMPUTED_STYLE_TRIAL_CONSULTED,
+    COMPUTED_STYLE_TRIAL_SERIALIZER,
+    COMPUTED_STYLE_TRIAL_OUTCOMES
+};
+
+#ifndef TILEFINCH_NO_TRACE
+/* TILEFINCH_TRACE_CONTAINER_TRIAL (host only): count the reads the
+   container-free trial accepted and refused, by reason, and print
+   `container-trial accepted= ...` at exit. With the value `verify`, every
+   accepted read is followed by the layout flush and a normal read, the two
+   strings are compared (`container-trial-verify checked= mismatches=`, and
+   up to eight `container-trial-verify-diff` lines), and the flushed value
+   is answered: the browser then behaves as without the trial. */
+static int computed_style_trial_trace_state = -1;
+static unsigned long long
+    computed_style_trial_counts[COMPUTED_STYLE_TRIAL_OUTCOMES];
+static unsigned long long computed_style_trial_checked;
+static unsigned long long computed_style_trial_mismatches;
+
+static void computed_style_trial_report(void)
+{
+    const unsigned long long *n = computed_style_trial_counts;
+    fprintf(stderr, "container-trial accepted=%llu refused-guard=%llu "
+            "refused-journal=%llu refused-pseudo=%llu refused-watcher=%llu "
+            "refused-consulted=%llu refused-serializer=%llu\n",
+            n[COMPUTED_STYLE_TRIAL_ACCEPTED], n[COMPUTED_STYLE_TRIAL_GUARD],
+            n[COMPUTED_STYLE_TRIAL_JOURNAL], n[COMPUTED_STYLE_TRIAL_PSEUDO],
+            n[COMPUTED_STYLE_TRIAL_WATCHER], n[COMPUTED_STYLE_TRIAL_CONSULTED],
+            n[COMPUTED_STYLE_TRIAL_SERIALIZER]);
+    if (computed_style_trial_trace_state == 2)
+        fprintf(stderr, "container-trial-verify checked=%llu mismatches=%llu\n",
+                computed_style_trial_checked,
+                computed_style_trial_mismatches);
+}
+
+/* 0 off, 1 counting, 2 verifying. */
+static int computed_style_trial_trace(void)
+{
+    if (computed_style_trial_trace_state < 0) {
+        const char *value = getenv("TILEFINCH_TRACE_CONTAINER_TRIAL");
+        computed_style_trial_trace_state = value == NULL ? 0
+            : strcmp(value, "verify") == 0 ? 2 : 1;
+        if (computed_style_trial_trace_state != 0)
+            atexit(computed_style_trial_report);
+    }
+    return computed_style_trial_trace_state;
+}
+
+static void computed_style_trial_note(unsigned outcome)
+{
+    static const char *const names[COMPUTED_STYLE_TRIAL_OUTCOMES] = {
+        "accepted", "guard", "journal", "pseudo", "watcher", "consulted",
+        "serializer"
+    };
+    if (computed_style_trial_trace() != 0)
+        computed_style_trial_counts[outcome]++;
+    if (tilefinch_trace_runtime_steps())
+        fprintf(stderr, "computed-style-container-trial outcome=%s\n",
+                names[outcome]);
+}
+#else
+#define computed_style_trial_note(outcome) ((void) 0)
+#endif
+
+/* Whether a style-only read on a page whose styles can depend on container
+   geometry may resolve without the layout flush, on trial (see
+   computed_style_resolve). The flush also installs pending sheets, applies
+   changes the journal does not name and composes shadow trees; the trial is
+   tried only where none of that can be pending and a layout exists. The
+   transition watcher takes its before-change styles when a read flushes
+   (js_rt_notify_style_flushed): while it waits for one, the read flushes
+   and notifies it as before. Pseudo-elements keep the flush. A layout
+   that is only truncated (`dirty` false) has nothing pending for the
+   journal to describe. 1 admits, 0 refuses, -1 on an exception. */
+static int computed_style_trial_admits(JSContext *context, DomBridge *bridge,
+                                       bool dirty, int argc,
+                                       JSValueConst *argv)
+{
+    const ScriptMutationJournal *journal = bridge->mutations;
+    if (bridge->synchronous_layout == NULL
+        || bridge->synchronous_layout_images_only
+        || bridge->layout == NULL || bridge->mutations_unrecorded
+        || js_rt_bridge_shadow_roots_render(bridge)
+        || bridge->document == NULL || bridge->document->html == NULL) {
+        computed_style_trial_note(COMPUTED_STYLE_TRIAL_GUARD);
+        return 0;
+    }
+    if (dirty
+        && (journal == NULL
+            || !script_mutations_exact(journal,
+                                       SCRIPT_MUTATIONS_OWE_FOR_STYLE))) {
+        computed_style_trial_note(COMPUTED_STYLE_TRIAL_JOURNAL);
+        return 0;
+    }
+    if (argc > 2) {
+        if (!JS_IsString(argv[2])) {
+            computed_style_trial_note(COMPUTED_STYLE_TRIAL_PSEUDO);
+            return 0;
+        }
+        size_t length = 0;
+        const char *pseudo = JS_ToCStringLen(context, &length, argv[2]);
+        if (pseudo == NULL) return -1;
+        JS_FreeCString(context, pseudo);
+        if (length != 0) {
+            computed_style_trial_note(COMPUTED_STYLE_TRIAL_PSEUDO);
+            return 0;
+        }
+    }
+    if (js_rt_style_flushed_pending(context)) {
+        computed_style_trial_note(COMPUTED_STYLE_TRIAL_WATCHER);
+        return 0;
+    }
+    return 1;
+}
+
+static JSValue computed_style_trial_settle(
+    JSContext *context, DomBridge *bridge, lxb_dom_node_t *node,
+    const char *name, size_t name_length, int argc, JSValueConst *argv,
+    uint32_t consults, JSValue value, bool *empty);
+
 /* Resolves `name` (dashed, lower-case) on `node` for one read: the layout
    flush the property needs, then the cascade (memo, ancestor ring) and the
    pseudo-element argv[2] names. Returns true with `read` filled, or false
    with the read's whole answer in `answer` (custom properties, transition
-   longhands, names nothing resolves, and exceptions). */
+   longhands, names nothing resolves, and exceptions).
+
+   A style-only or custom-property read on a page with container queries or
+   container state may skip the flush on trial (`trial_allowed`): the
+   cascade (for a custom property, its lookup) resolves
+   through the ordinary caches while the sheet's container_consults is
+   watched. If nothing the read resolves consults a container query or unit
+   (the caches re-count what they hold), the answer cannot depend on
+   container geometry, the one thing the flush would change for it, and
+   read->trial is set: the caller serializes and checks the count again
+   (computed_style_trial_settle). Otherwise this flushes and resolves again
+   without the trial; nothing resolved after the consultation is cached. */
 static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
                                    lxb_dom_node_t *node, const char *name,
                                    size_t name_length, int argc,
                                    JSValueConst *argv,
                                    ComputedStyleRead *read,
-                                   JSValue *answer, bool *empty)
+                                   JSValue *answer, bool *empty,
+                                   bool trial_allowed)
 {
     /* The single lookup every later decision dispatches on. Names arrive
        dashed and lower-case (__tilefinchCssName). */
@@ -2788,12 +3323,11 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     const ScriptMutationJournal *journal = bridge->mutations;
     bool geometry_independent = !stylesheet_has_container_queries(bridge->stylesheet)
         && !style_container_layout_state_present(bridge->stylesheet);
-    bool style_only = independent_style_property
-        && (bridge->synchronous_layout_geometry_only
-            || (journal != NULL && journal->count != 0
-                && !journal->overflowed
-                && !journal->resource_rebuild_required
-                && !journal->conservative_resource_scan))
+    bool journal_complete = bridge->synchronous_layout_geometry_only
+        || (journal != NULL && journal->count != 0
+            && script_mutations_exact(journal,
+                                      SCRIPT_MUTATIONS_OWE_FOR_STYLE));
+    bool style_only = independent_style_property && journal_complete
         && (geometry_independent
             /* Only a read that would flush pays for the check. */
             || (bridge->relayout_dirty != NULL && *bridge->relayout_dirty
@@ -2806,11 +3340,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         || bridge->transition_read;
     bool sheet_stale = bridge->relayout_dirty != NULL
         && *bridge->relayout_dirty
-        && (bridge->mutations_unrecorded
-            || (journal != NULL
-                && (journal->overflowed
-                    || journal->resource_rebuild_required
-                    || journal->conservative_resource_scan)));
+        && !js_rt_bridge_mutations_exact(bridge,
+                                         SCRIPT_MUTATIONS_OWE_FOR_STYLE);
     /* Overflow can request a later whole-page resource audit, but a
        geometry-only callback cannot install those sources. Rebuilding the
        same scratch flow for every transition property cannot freshen the
@@ -2833,14 +3364,29 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
     int containing_width = 0, content_width = 0;
     PseudoElement pseudo = PSEUDO_NONE;
     ComputedStyle *style = &read->style;
-    if (cascade_only ? cascade_refresh
+    bool flush = cascade_only ? cascade_refresh
         : ((bridge->relayout_dirty != NULL && *bridge->relayout_dirty
             && !style_only)
            || (bridge->layout == NULL && used_geometry_property)
            /* Script never reads a truncated layout: a read that consumes
-              layout completes it first (js_rt_bridge_layout). */
-           || (js_rt_bridge_layout_truncated(bridge) && !layout_free))) {
-        if (!geometry_independent && !cascade_only) {
+              layout completes it first (js_rt_bridge_layout). A
+              container-free style-only read consumes none. */
+           || (js_rt_bridge_layout_truncated(bridge) && !layout_free));
+    read->trial = false;
+    /* The trial stands in for geometry_independent: in style_only when the
+       layout is dirty, in layout_free when it is only truncated. */
+    bool dirty = bridge->relayout_dirty != NULL && *bridge->relayout_dirty;
+    if (flush && trial_allowed && !geometry_independent && !cascade_only
+        && independent_style_property && id != CSP_TRANSFORM
+        && (journal_complete || !dirty)) {
+        int admits = computed_style_trial_admits(context, bridge, dirty,
+                                                 argc, argv);
+        if (admits < 0) return computed_style_answer(answer, JS_EXCEPTION);
+        read->trial = admits > 0;
+        flush = !read->trial;
+    }
+    if (flush) {
+        if (trial_allowed && !geometry_independent && !cascade_only) {
             int proof = computed_style_without_container_flush(
                 context, bridge, node, id, argc, argv, &read->style);
             if (proof < 0)
@@ -2890,13 +3436,30 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
                 custom_pseudo = PSEUDO_AFTER;
             JS_FreeCString(context, pseudo_name);
         }
+        /* A trial watches the count over the lookup (the variable cache
+           re-counts what it holds): a lookup that consulted a container
+           flushes and is made again. */
+        const uint32_t consults = bridge->stylesheet->container_consults;
         style_container_units_for_node((Stylesheet *) bridge->stylesheet,
                                        node);
         char custom_value[640] = "";
         (void) style_custom_property_value(
             bridge->stylesheet, node, custom_pseudo, name, name_length,
             custom_value, sizeof(custom_value));
-        return computed_style_answer(answer, computed_style_string(context, custom_value, empty));
+        JSValue value = computed_style_string(context, custom_value, empty);
+        if (read->trial && !JS_IsException(value)) {
+            if (bridge->stylesheet->container_consults != consults) {
+                JS_FreeValue(context, value);
+                computed_style_trial_note(COMPUTED_STYLE_TRIAL_CONSULTED);
+                return computed_style_resolve(context, bridge, node, name,
+                                              name_length, argc, argv, read,
+                                              answer, empty, false);
+            }
+            value = computed_style_trial_settle(context, bridge, node, name,
+                                                name_length, argc, argv,
+                                                consults, value, empty);
+        }
+        return computed_style_answer(answer, value);
     }
     if (computed_style_transition_id(id)) {
         PseudoElement transition_pseudo = PSEUDO_NONE;
@@ -2943,43 +3506,70 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         &bridge->computed_style_memo;
     uint64_t content_generation = bridge->document == NULL
         ? 0 : bridge->document->content_generation;
+    /* The trial's window: from here to the end of the cascade, and the
+       caller's serialization after it. */
+    if (read->trial) {
+        read->trial_consults = bridge->stylesheet->container_consults;
+        bridge->computed_style_trial = true;
+        bridge->computed_style_trial_consults = read->trial_consults;
+    }
     if (memoizable && memo->node == node
         && memo->content_generation == content_generation
         && computed_style_inputs_hold(bridge, &memo->inputs)) {
         *style = memo->style;
+        if (memo->consulted)
+            ((Stylesheet *) bridge->stylesheet)->container_consults++;
         style_container_units_for_node(
             (Stylesheet *) bridge->stylesheet, node);
+#ifndef TILEFINCH_NO_TRACE
+        computed_style_verify_served(bridge, CACHE_VERIFY_MEMO, node, style,
+                                     memo->consulted, NULL, NULL);
+#endif
     } else {
+        bool consulted = false;
         if (!bridge_computed_style(bridge, node, style,
                                    padding_geometry ? &containing_width
                                                     : NULL,
-                                   &content_width)) {
+                                   &content_width, &consulted)) {
             memo->node = NULL;
+            bridge->computed_style_trial = false;
             return computed_style_answer(
                 answer, js_rt_throw_task_interruption(
                             context, "computed style interrupted"));
         }
-        memo->node = memoizable ? node : NULL;
-        if (memoizable) {
+        memo->node = memoizable && !computed_style_trial_spent(bridge)
+            ? node : NULL;
+        if (memo->node != NULL) {
             computed_style_inputs_capture(bridge, &memo->inputs);
             memo->content_generation = content_generation;
             memo->style = *style;
+            memo->consulted = consulted;
         }
     }
     /* A light child the flat tree leaves out has no box (style_for_node
        resolves it display:none for layout), but getComputedStyle reports
        its cascaded display, as browsers do for an unslotted element. */
-    if (style->display == DISPLAY_NONE && node->parent != NULL
+    if (!computed_style_trial_spent(bridge)
+        && style->display == DISPLAY_NONE && node->parent != NULL
         && document_shadow_carrier_of_host(node->parent) != NULL
         && !document_shadow_light_child_rendered(
                document_shadow_carrier_of_host(node->parent), node)) {
         ComputedStyle parent_style;
         if (bridge_computed_style(bridge, node->parent, &parent_style,
-                                  NULL, NULL)) {
+                                  NULL, NULL, NULL)) {
             parent_style.shadow_host = 0;
             ComputedStyle cascaded = style_for_node(
                 bridge->stylesheet, node, &parent_style);
             style->display = cascaded.display;
+        }
+    }
+    if (read->trial) {
+        bridge->computed_style_trial = false;
+        if (bridge->stylesheet->container_consults != read->trial_consults) {
+            computed_style_trial_note(COMPUTED_STYLE_TRIAL_CONSULTED);
+            return computed_style_resolve(context, bridge, node, name,
+                                          name_length, argc, argv, read,
+                                          answer, empty, false);
         }
     }
     if (argc > 2) {
@@ -3095,11 +3685,35 @@ static void computed_style_serialize(const ComputedStyleRead *read,
                 value, value_size);
         }
     }
+    if (id == CSP_POSITION_TRY) {
+        /* A shorthand, serialized from its longhands: the order only when
+           it is not normal. */
+        char order[24] = "";
+        if (pseudo == PSEUDO_NONE
+            && style_retained_property_value(bridge->stylesheet, node,
+                   "position-try-order", 18, value, value_size)
+            && strcasecmp(value, "normal") != 0
+            && strlen(value) < sizeof(order))
+            snprintf(order, sizeof(order), "%s", value);
+        if (pseudo != PSEUDO_NONE
+            || !style_retained_property_value(bridge->stylesheet, node,
+                   "position-try-fallbacks", 22, value, value_size))
+            snprintf(value, value_size, "none");
+        size_t length = strlen(value);
+        size_t order_length = strlen(order);
+        if (order_length != 0 && order_length + 1u + length < value_size) {
+            memmove(value + order_length + 1u, value, length + 1u);
+            memcpy(value, order, order_length);
+            value[order_length] = ' ';
+        }
+        return;
+    }
     /* Vendor aliases are retained under their standard names. */
     const char *retained_modern_name =
         id == CSP_WEBKIT_USER_SELECT ? "user-select"
         : id == CSP_WEBKIT_TEXT_SIZE_ADJUST ? "text-size-adjust"
-        : id == CSP_WEBKIT_BACKDROP_FILTER ? "backdrop-filter" : name;
+        : id == CSP_WEBKIT_BACKDROP_FILTER ? "backdrop-filter"
+        : id == CSP_INSET_AREA ? "position-area" : name;
     bool retained_modern = sparse_modern && pseudo == PSEUDO_NONE
         && style_retained_property_value(
             bridge->stylesheet, node, retained_modern_name,
@@ -3523,7 +4137,8 @@ static void computed_style_serialize(const ComputedStyleRead *read,
     }
     case CSP_JUSTIFY_SELF: {
         static const char *const justify_self_names[] = {
-            "auto", "start", "center", "end", "stretch", "baseline"
+            "auto", "start", "center", "end", "stretch", "baseline",
+            "anchor-center"
         };
         size_t justify_self = computed_style_justify_self(style);
         if (justify_self >= sizeof(justify_self_names)
@@ -3909,7 +4524,7 @@ static void computed_style_serialize(const ComputedStyleRead *read,
     case CSP_ALIGN_SELF: {
         static const char *align_self_names[] = {
             "auto", "flex-start", "center", "flex-end", "stretch",
-            "baseline"
+            "baseline", "anchor-center"
         };
         snprintf(value, value_size, "%s",
                  align_self_names[style->align_self]);
@@ -4450,6 +5065,79 @@ static JSValue computed_read_result(JSContext *context, const ComputedStyleRead 
     return computed_style_string(context, value, empty);
 }
 
+#ifndef TILEFINCH_NO_TRACE
+/* The checker (TILEFINCH_TRACE_CONTAINER_TRIAL=verify): `value`, a read the
+   trial accepted, against the same read after the flush, which answers. */
+static JSValue computed_style_trial_verify(
+    JSContext *context, DomBridge *bridge, lxb_dom_node_t *node,
+    const char *name, size_t name_length, int argc, JSValueConst *argv,
+    JSValue value, bool *empty)
+{
+    ComputedStyleRead read;
+    JSValue flushed;
+    bool flushed_empty = false;
+    if (computed_style_resolve(context, bridge, node, name, name_length, argc,
+                               argv, &read, &flushed, &flushed_empty, false))
+        flushed = computed_read_result(context, &read, &flushed_empty);
+    if (JS_IsException(flushed)) {
+        JS_FreeValue(context, value);
+        return flushed;
+    }
+    const char *trial_text = JS_ToCString(context, value);
+    const char *flushed_text = JS_ToCString(context, flushed);
+    computed_style_trial_checked++;
+    if (trial_text == NULL || flushed_text == NULL
+        || strcmp(trial_text, flushed_text) != 0
+        || *empty != flushed_empty) {
+        if (computed_style_trial_mismatches++ < 8) {
+            size_t element_length = 0;
+            const char *element = document_element_name(node,
+                                                        &element_length);
+            fprintf(stderr, "container-trial-verify-diff property=%.*s "
+                    "element=%.*s trial=\"%s\" flushed=\"%s\"\n",
+                    (int) name_length, name, (int) element_length,
+                    element == NULL ? "" : element,
+                    trial_text == NULL ? "" : trial_text,
+                    flushed_text == NULL ? "" : flushed_text);
+        }
+    }
+    JS_FreeCString(context, trial_text);
+    JS_FreeCString(context, flushed_text);
+    JS_FreeValue(context, value);
+    *empty = flushed_empty;
+    return flushed;
+}
+#endif
+
+/* A trial read's answer once `value` is serialized: it holds when the
+   serializer consulted no container either; otherwise the read is made
+   again, with the flush. */
+static JSValue computed_style_trial_settle(
+    JSContext *context, DomBridge *bridge, lxb_dom_node_t *node,
+    const char *name, size_t name_length, int argc, JSValueConst *argv,
+    uint32_t consults, JSValue value, bool *empty)
+{
+    if (bridge->stylesheet->container_consults == consults) {
+        computed_style_trial_note(COMPUTED_STYLE_TRIAL_ACCEPTED);
+#ifndef TILEFINCH_NO_TRACE
+        if (computed_style_trial_trace() == 2)
+            return computed_style_trial_verify(context, bridge, node, name,
+                                               name_length, argc, argv,
+                                               value, empty);
+#endif
+        return value;
+    }
+    computed_style_trial_note(COMPUTED_STYLE_TRIAL_SERIALIZER);
+    JS_FreeValue(context, value);
+    *empty = false;
+    ComputedStyleRead read;
+    JSValue answer;
+    if (!computed_style_resolve(context, bridge, node, name, name_length,
+                                argc, argv, &read, &answer, empty, false))
+        return answer;
+    return computed_read_result(context, &read, empty);
+}
+
 /* The value of `name` (dashed, lower-case) on the element `node` for
    __tilefinchComputedStyleGet and __tilefinchComputedStyleRead; argv[2],
    when argc > 2, names the pseudo-element. The caller owns `name`. */
@@ -4462,9 +5150,13 @@ static JSValue computed_style_value(JSContext *context, DomBridge *bridge,
     ComputedStyleRead read;
     JSValue answer;
     if (!computed_style_resolve(context, bridge, node, name, name_length,
-                                argc, argv, &read, &answer, empty))
+                                argc, argv, &read, &answer, empty, true))
         return answer;
-    return computed_read_result(context, &read, empty);
+    JSValue value = computed_read_result(context, &read, empty);
+    if (!read.trial || JS_IsException(value)) return value;
+    return computed_style_trial_settle(context, bridge, node, name,
+                                       name_length, argc, argv,
+                                       read.trial_consults, value, empty);
 }
 
 /* HTML innerText for a connected, rendered element: the text as laid
@@ -4677,7 +5369,7 @@ static lxb_dom_node_t *rendered_text_next_element(lxb_dom_node_t *node)
 static bool rendered_text_style(DomBridge *bridge, lxb_dom_node_t *node,
                                 ComputedStyle *style)
 {
-    return bridge_computed_style(bridge, node, style, NULL, NULL);
+    return bridge_computed_style(bridge, node, style, NULL, NULL, NULL);
 }
 
 JSValue js_dom_rendered_text(JSContext *context, JSValueConst this_value,
@@ -4906,6 +5598,10 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
     ComputedStyleRead base;
     bool base_tried = false, have_base = false;
     uint64_t base_generation = 0;
+    /* A base the trial resolved holds until a flush or a sheet change. */
+    size_t base_layouts = 0;
+    const Stylesheet *base_sheet = NULL;
+    uint64_t base_sheet_generation = 0;
     for (uint32_t i = 0; i < count; i++) {
         JSValue name = JS_GetPropertyUint32(context, argv[1], i);
         if (JS_IsException(name)) {
@@ -4936,7 +5632,8 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
             JSValueConst call[2] = { argv[0], name };
             have_base = computed_style_resolve(context, bridge, at,
                                                "border-left-width", 17, 2,
-                                               call, &base, &answer, &empty);
+                                               call, &base, &answer, &empty,
+                                               true);
             if (!have_base && JS_IsException(answer)) {
                 JS_FreeValue(context, name);
                 JS_FreeValue(context, values);
@@ -4945,6 +5642,10 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
             if (!have_base) JS_FreeValue(context, answer);
             base_generation = bridge->document == NULL
                 ? 0 : bridge->document->content_generation;
+            base_layouts = bridge->synchronous_layout_calls;
+            base_sheet = bridge->stylesheet;
+            base_sheet_generation = bridge->stylesheet == NULL
+                ? 0 : bridge->stylesheet->build_generation;
             /* The flush can move the handle's node. */
             at = js_rt_bridge_node_arg(context, bridge, argv[0]);
         }
@@ -4962,7 +5663,15 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
                         && (computed_style_properties[id].flags
                             & CSP_USED_GEOMETRY) != 0)
                    && !(computed_style_padding_geometry_id(id)
-                        && !computed_style_padding_fixed(&base.style))) {
+                        && !computed_style_padding_fixed(&base.style))
+                   && (!base.trial
+                       || (bridge->synchronous_layout_calls == base_layouts
+                           && bridge->stylesheet == base_sheet
+                           && base_sheet->build_generation
+                                  == base_sheet_generation
+                           && (computed_style_properties[id].flags
+                               & CSP_STYLE_ONLY) != 0
+                           && id != CSP_TRANSFORM))) {
             ComputedStyleRead read = base;
             ComputedStylePropertyId physical =
                 computed_style_scroll_physical_id(id, &read.style);
@@ -4974,7 +5683,14 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
             /* Fixed paddings: the containing width is never consulted. */
             read.containing_width = 0;
             bool empty = false;
+            uint32_t consults = bridge->stylesheet->container_consults;
             value = computed_read_result(context, &read, &empty);
+            if (base.trial && !JS_IsException(value)) {
+                JSValueConst call[2] = { argv[0], name };
+                value = computed_style_trial_settle(
+                    context, bridge, at, canonical, used, 2, call, consults,
+                    value, &empty);
+            }
             if (empty && !JS_IsException(value)) {
                 JS_FreeValue(context, value);
                 value = JS_UNDEFINED;

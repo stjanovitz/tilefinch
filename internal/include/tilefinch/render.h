@@ -525,7 +525,7 @@ typedef struct {
     bool placeholder_missing;
     size_t placeholder_tiles;
     /* Start of the current run of tile raster since the last yield to the
-       frontend (see rasterize_tile). */
+       frontend (see render_rasterize_tile). */
     uint64_t raster_slice_started_us;
     /* Cache/tiles may yield while the incumbent frame remains immutable.
        Composition cannot: it overwrites that same authoritative buffer. */

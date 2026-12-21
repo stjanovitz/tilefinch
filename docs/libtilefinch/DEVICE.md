@@ -22,7 +22,7 @@ tilefinch_embed_app(controller "${ui}/app.files")
 The installed tool also runs directly: `python3 tilefinch-bind.py services.json out`.
 List `device.js` in app.files and load it as a classic script before your code.
 Use the generated `device.d.ts` for editor and compiler checks. There is one contract
-per app. Each of up to 32 services is either `request` plus `reply`, ordered
+per app, at most 64 KiB of JSON. Each of up to 32 services is either `request` plus `reply`, ordered
 `event` or latest-value `state`. Each payload is a flat record of up to 16
 boolean (`bool`), signed/unsigned 32-bit integer (`i32`, `u32`) or finite
 double (`f64`) fields. Use lower camelCase names (1–32 ASCII letters or
@@ -59,6 +59,23 @@ subscription, touch, request/reply, title and RGB565 pixel assertions, a
 memory ceiling and teardown. The installed `<tilefinch/testing.h>` helpers
 are header-only. A wait advances a bounded number of simulated ticks;
 it checks a **new** complete frame, not the last retained frame.
+
+Fill a `TilefinchTest` with the managed runner, a tick size and a step
+limit. The optional `service` callback runs before each step whenever the
+runner has a view, including before readiness; use it to answer bridge
+requests. `tilefinch_test_wait(&t, title, x, y, pixel)` returns true when
+one complete frame has both the title and the RGB565 pixel. Send a tap
+with `tilefinch_test_tap(&t, x, y)`, then wait for the frame it produces.
+A wait returns false on invalid fields, a failed paint, a service callback
+that returns false, a context peak above `peak_limit`, or when `max_steps`
+pass without a matching frame.
+
+| Field or argument | Rule |
+| --- | --- |
+| `tick_ms` | 1–`TILEFINCH_MAX_STEP_MS` simulated milliseconds per step |
+| `max_steps` | 1–100,000 steps per wait |
+| `peak_limit` | Context peak in bytes; zero disables the check |
+| `title`, `x` | `NULL` skips the title check; `-1` for `x` skips the pixel check |
 
 ## Observing a running app
 

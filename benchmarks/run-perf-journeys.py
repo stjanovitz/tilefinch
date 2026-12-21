@@ -422,6 +422,11 @@ def clock_tz(clock, now=None):
                                      offset // 60 % 60, offset % 60)
 
 
+def artifacts(build_dir):
+    return os.path.abspath(os.path.join(os.environ.get("TILEFINCH_EXPERIMENT_DIR") or build_dir,
+                                        "perf-journeys-latest"))
+
+
 def run_journey(journey, corpus, build_dir, runs):
     args = [RUNNER, "--script", journey["script"], "--measure",
             "--runs", str(runs), "--timeout", "1500",
@@ -444,14 +449,21 @@ def run_journey(journey, corpus, build_dir, runs):
     tz = clock_tz(journey.get("clock", "-"))
     if tz is not None:
         env["TILEFINCH_PPSSPP_TZ"] = tz
+    keep = os.path.join(artifacts(build_dir), journey["name"])
+    os.makedirs(os.path.dirname(keep), exist_ok=True)
+    if env.get("TILEFINCH_EXPERIMENT_DIR"):
+        # A fresh destination per journey. Never rotate another run's latest.
+        env["TILEFINCH_JOURNEY_RESULT"] = keep
+    else:
+        env.pop("TILEFINCH_JOURNEY_RESULT", None)
     completed = subprocess.run(args, cwd=ROOT, env=env,
                                stdin=subprocess.DEVNULL,
                                capture_output=True, text=True)
-    result_dir = os.path.join(build_dir, "ppsspp-input-script-latest")
-    keep = os.path.join(build_dir, "perf-journeys-latest", journey["name"])
-    shutil.rmtree(keep, ignore_errors=True)
-    if os.path.isdir(result_dir):
-        shutil.copytree(result_dir, keep)
+    if not env.get("TILEFINCH_EXPERIMENT_DIR"):
+        result_dir = os.path.join(build_dir, "ppsspp-input-script-latest")
+        shutil.rmtree(keep, ignore_errors=True)
+        if os.path.isdir(result_dir):
+            shutil.copytree(result_dir, keep)
     with open(os.path.join(os.path.dirname(keep),
                            journey["name"] + ".out"), "w") as handle:
         handle.write(completed.stdout + completed.stderr)
@@ -477,7 +489,7 @@ def compare_frames(journey, build_dir):
     spec = journey.get("frames", "-")
     if not spec or spec == "-":
         return metrics, None
-    kept = os.path.join(build_dir, "perf-journeys-latest")
+    kept = artifacts(build_dir)
     for item in spec.split(","):
         match = re.fullmatch(r"([\w-]+)=([\w-]+):([\w-]+)", item.strip())
         if match is None:
@@ -497,7 +509,7 @@ def compare_frames(journey, build_dir):
 
 
 def read_artifacts(journey, build_dir):
-    log = os.path.join(build_dir, "perf-journeys-latest", journey["name"],
+    log = os.path.join(artifacts(build_dir), journey["name"],
                        "run-1", "tilefinch-validation.txt")
     if not os.path.isfile(log):
         return None, "no kept log " + log

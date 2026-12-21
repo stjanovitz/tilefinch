@@ -106,6 +106,10 @@ typedef struct {
     bool refuse_next_image_load_setup;
     /* Report the image decoder busy (a worker decode in flight) while set. */
     bool image_decode_busy;
+    /* Keep an element's right padding as its left one too in each
+       computed-style geometry record stored while set: a kept value no
+       fresh walk agrees with, for the record checker's planted case. */
+    bool geometry_record_mirrors_padding;
     /* Withhold each finished worker decode from this many collects, as a
        decode spanning several owner pumps on the PSP is; counts them. */
     unsigned image_decode_collect_delay;

@@ -567,7 +567,7 @@ bool document_nonce_clone_subtree(lxb_dom_node_t *source,
    more as its infinite scroll adds them). How many roots a page attaches
    is decided by memory (js_dom_register_shadow_root); this bound equals
    the bridge's hard bound, DOM_BRIDGE_SHADOW_ROOT_LIMIT (asserted in
-   js_dom_handles.inc), the document's own list included. The list block
+   js_dom_handles.c), the document's own list included. The list block
    grows with use; the sorted index is uint16_t; the registry exists only
    on pages that adopt sheets. */
 #define DOCUMENT_ADOPTION_ROOT_LIMIT 2048u

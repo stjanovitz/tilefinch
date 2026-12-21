@@ -13,7 +13,10 @@ For one view with default services, leave `config.context` unset. Otherwise:
 1. Call `tilefinch_context_create` per independent owner with a content memory ceiling and
    optional `TilefinchHostServices`. This table is copied; keep callback data
    alive until context destruction. Clock and log callbacks must be safe on
-   workers. Script dialogs must return synchronously.
+   workers. Script dialogs must return synchronously. To place the
+   context's allocations in your own arena, call
+   `tilefinch_context_set_allocator` now, before any view exists; see
+   [custom storage and memory](APPLICATION.md#custom-storage-and-memory).
 2. Set `config.context` before creating each view. Up to two views can be
    live per context. Alternate steps on the same thread. Each has its own page, JavaScript
    state and history. Sessions are isolated by default. They share one budget **instead of** receiving

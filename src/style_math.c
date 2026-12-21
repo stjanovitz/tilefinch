@@ -3,12 +3,248 @@
 
 #include "style_budget_category.h"
 #include "style_internal.h"
+#include "tilefinch_compiler.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 
 
+
+uint32_t style_anchor_ident_hash(const char *name, size_t length)
+{
+    if (name == NULL || length == 0) return 0;
+    uint32_t hash = style_fnv1a(STYLE_FNV1A_SEED, name, length, false);
+    return hash == 0 ? 1u : hash;
+}
+
+uint32_t stylesheet_anchor_name_hash(const Stylesheet *sheet,
+                                     uint8_t anchor_name_id)
+{
+    if (sheet == NULL || anchor_name_id == 0
+        || anchor_name_id > sheet->anchor_name_count
+        || sheet->anchor_name_hashes == NULL) return 0;
+    return sheet->anchor_name_hashes[anchor_name_id - 1u];
+}
+
+static bool style_math_intern_anchor_name(Stylesheet *sheet,
+                                          const char *name, size_t length,
+                                          uint8_t *id_out)
+{
+    if (sheet == NULL || sheet->budget == NULL || id_out == NULL
+        || length < 3u || name[0] != '-' || name[1] != '-') return false;
+    uint32_t hash = style_anchor_ident_hash(name, length);
+    for (uint16_t i = 0; i < sheet->anchor_name_count; i++) {
+        if (sheet->anchor_name_hashes[i] == hash) {
+            *id_out = (uint8_t) (i + 1u);
+            return true;
+        }
+    }
+    if (sheet->anchor_name_count >= STYLE_ANCHOR_NAME_LIMIT) return false;
+    if (sheet->anchor_name_count == sheet->anchor_name_capacity) {
+        size_t capacity = sheet->anchor_name_capacity == 0
+            ? 16u : (size_t) sheet->anchor_name_capacity * 2u;
+        if (capacity > STYLE_ANCHOR_NAME_LIMIT)
+            capacity = STYLE_ANCHOR_NAME_LIMIT;
+        uint32_t *grown = budget_realloc(
+            sheet->budget, sheet->anchor_name_hashes,
+            capacity * sizeof(*grown));
+        if (grown == NULL) return false;
+        sheet->anchor_name_hashes = grown;
+        sheet->anchor_name_capacity = (uint16_t) capacity;
+    }
+    sheet->anchor_name_hashes[sheet->anchor_name_count++] = hash;
+    *id_out = (uint8_t) sheet->anchor_name_count;
+    return true;
+}
+
+static bool style_math_parse_anchor_side(const char *t, size_t n,
+                                         uint8_t *side_out)
+{
+    if (span_case_equal(t, n, "top")) *side_out = STYLE_ANCHOR_SIDE_TOP;
+    else if (span_case_equal(t, n, "right")) *side_out = STYLE_ANCHOR_SIDE_RIGHT;
+    else if (span_case_equal(t, n, "bottom")) *side_out = STYLE_ANCHOR_SIDE_BOTTOM;
+    else if (span_case_equal(t, n, "left")) *side_out = STYLE_ANCHOR_SIDE_LEFT;
+    else if (span_case_equal(t, n, "inside")) *side_out = STYLE_ANCHOR_SIDE_INSIDE;
+    else if (span_case_equal(t, n, "outside")) *side_out = STYLE_ANCHOR_SIDE_OUTSIDE;
+    else if (span_case_equal(t, n, "start")) *side_out = STYLE_ANCHOR_SIDE_START;
+    else if (span_case_equal(t, n, "end")) *side_out = STYLE_ANCHOR_SIDE_END;
+    else if (span_case_equal(t, n, "self-start")) *side_out = STYLE_ANCHOR_SIDE_SELF_START;
+    else if (span_case_equal(t, n, "self-end")) *side_out = STYLE_ANCHOR_SIDE_SELF_END;
+    else if (span_case_equal(t, n, "center")) *side_out = STYLE_ANCHOR_SIDE_CENTER;
+    else return false;
+    return true;
+}
+
+static bool style_math_parse_anchor_size_kw(const char *t, size_t n,
+                                            uint8_t *size_out)
+{
+    if (span_case_equal(t, n, "width")) *size_out = STYLE_ANCHOR_SIZE_WIDTH;
+    else if (span_case_equal(t, n, "height")) *size_out = STYLE_ANCHOR_SIZE_HEIGHT;
+    else if (span_case_equal(t, n, "block")) *size_out = STYLE_ANCHOR_SIZE_BLOCK;
+    else if (span_case_equal(t, n, "inline")) *size_out = STYLE_ANCHOR_SIZE_INLINE;
+    else if (span_case_equal(t, n, "self-block")) *size_out = STYLE_ANCHOR_SIZE_SELF_BLOCK;
+    else if (span_case_equal(t, n, "self-inline")) *size_out = STYLE_ANCHOR_SIZE_SELF_INLINE;
+    else return false;
+    return true;
+}
+
+static void style_math_skip_space(StyleMathParser *parser);
+static bool style_math_q16(double value, int64_t *result);
+static int style_math_add_node(StyleMathParser *parser, StyleMathNode node);
+static int style_math_length_node(StyleMathParser *parser, int64_t pixels_q8,
+                                  int64_t percent_q16);
+static int style_math_parse_sum(StyleMathParser *parser);
+
+static int style_math_parse_anchor_fn(StyleMathParser *parser, bool is_size)
+{
+    uint8_t required_flag = is_size ? STYLE_MATH_ALLOW_ANCHOR_SIZE
+                                    : STYLE_MATH_ALLOW_ANCHOR;
+    if ((parser->allow_anchor & required_flag) == 0 || parser->sheet == NULL) {
+        parser->failed = true;
+        parser->nesting--;
+        return -1;
+    }
+    bool has_name = false;
+    uint8_t name_id = 0;
+    bool has_side_or_size = false;
+    uint8_t side_or_size = is_size ? STYLE_ANCHOR_SIZE_AUTO : 0;
+    int64_t percent_q16 = 0;
+    size_t arg_tokens = 0;
+    for (;;) {
+        style_math_skip_space(parser);
+        if (parser->at >= parser->length) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        char c = parser->text[parser->at];
+        if (c == ')' || c == ',') break;
+        if (arg_tokens >= 2u) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        if (c == '-' && parser->at + 1u < parser->length
+            && parser->text[parser->at + 1u] == '-') {
+            if (has_name) {
+                parser->failed = true;
+                parser->nesting--;
+                return -1;
+            }
+            size_t start = parser->at;
+            while (parser->at < parser->length
+                   && !isspace((unsigned char) parser->text[parser->at])
+                   && parser->text[parser->at] != ','
+                   && parser->text[parser->at] != ')') {
+                parser->at++;
+            }
+            if (!style_math_intern_anchor_name(
+                    (Stylesheet *) parser->sheet,
+                    parser->text + start, parser->at - start, &name_id)) {
+                parser->failed = true;
+                parser->nesting--;
+                return -1;
+            }
+            has_name = true;
+            arg_tokens++;
+            continue;
+        }
+        if (has_side_or_size) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        if (!is_size && (isdigit((unsigned char) c) || c == '+' || c == '-'
+                         || c == '.')) {
+            char *end = NULL;
+            double pct = strtod(parser->text + parser->at, &end);
+            if (end == parser->text + parser->at || !isfinite(pct)
+                || (size_t) (end - parser->text) >= parser->length
+                || *end != '%'
+                || !style_math_q16(pct, &percent_q16)) {
+                parser->failed = true;
+                parser->nesting--;
+                return -1;
+            }
+            parser->at = (size_t) (end - parser->text) + 1u;
+            side_or_size = STYLE_ANCHOR_SIDE_PERCENT;
+            has_side_or_size = true;
+            arg_tokens++;
+            continue;
+        }
+        size_t start = parser->at;
+        while (parser->at < parser->length
+               && (isalnum((unsigned char) parser->text[parser->at])
+                   || parser->text[parser->at] == '-')) {
+            parser->at++;
+        }
+        size_t tok_len = parser->at - start;
+        bool ok = is_size
+            ? style_math_parse_anchor_size_kw(parser->text + start, tok_len,
+                                              &side_or_size)
+            : style_math_parse_anchor_side(parser->text + start, tok_len,
+                                           &side_or_size);
+        if (!ok) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        has_side_or_size = true;
+        arg_tokens++;
+    }
+    if (!is_size && !has_side_or_size) {
+        parser->failed = true;
+        parser->nesting--;
+        return -1;
+    }
+    int fallback = -1;
+    if (parser->text[parser->at] == ',') {
+        if (is_size && arg_tokens == 0) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        parser->at++;
+        fallback = style_math_parse_sum(parser);
+        style_math_skip_space(parser);
+        if (fallback < 0 || parser->failed) {
+            parser->failed = true;
+            parser->nesting--;
+            return -1;
+        }
+        StyleMathNode *fb = &parser->nodes[fallback];
+        if (fb->type == STYLE_MATH_TYPE_NUMBER) {
+            if (!fb->folded || fb->a != 0) {
+                parser->failed = true;
+                parser->nesting--;
+                return -1;
+            }
+            fallback = style_math_length_node(parser, 0, 0);
+            if (fallback < 0) {
+                parser->nesting--;
+                return -1;
+            }
+        }
+    }
+    if (parser->at >= parser->length || parser->text[parser->at] != ')') {
+        parser->failed = true;
+        parser->nesting--;
+        return -1;
+    }
+    parser->at++;
+    parser->nesting--;
+    return style_math_add_node(parser, (StyleMathNode) {
+        .a = percent_q16,
+        .op = is_size ? STYLE_MATH_NODE_ANCHOR_SIZE : STYLE_MATH_NODE_ANCHOR,
+        .type = STYLE_MATH_TYPE_LENGTH,
+        .left = fallback >= 0 ? (uint8_t) fallback : 0,
+        .anchor_side = side_or_size,
+        .anchor_name_id = name_id,
+        .anchor_has_fallback = fallback >= 0,
+        .folded = false
+    });
+}
 
 static void style_math_skip_space(StyleMathParser *parser)
 {
@@ -335,6 +571,12 @@ static int style_math_parse_function(StyleMathParser *parser,
            fallback behavior for unknown environment variables, while the
            four safe-area insets resolve exactly to zero. */
         return safe_area ? style_math_length_node(parser, 0, 0) : fallback;
+    }
+    if (span_case_equal(name, name_length, "anchor")) {
+        return style_math_parse_anchor_fn(parser, false);
+    }
+    if (span_case_equal(name, name_length, "anchor-size")) {
+        return style_math_parse_anchor_fn(parser, true);
     }
     if (span_case_equal(name, name_length, "calc")) {
         int value = style_math_parse_sum(parser);
@@ -686,6 +928,27 @@ static bool style_math_emit_node(const StyleMathParser *parser, int index,
         if (node->b != 0) candidate->has_percent = true;
         return true;
     }
+    if (node->op == STYLE_MATH_NODE_ANCHOR
+        || node->op == STYLE_MATH_NODE_ANCHOR_SIZE) {
+        if (node->anchor_has_fallback
+            && !style_math_emit_node(parser, node->left, candidate)) {
+            return false;
+        }
+        if (candidate->count >= STYLE_MATH_NODE_LIMIT) return false;
+        candidate->instructions[candidate->count++] = (StyleMathInstruction) {
+            .a = (int32_t) node->a,
+            .b = 0,
+            .op = node->op == STYLE_MATH_NODE_ANCHOR_SIZE
+                ? STYLE_MATH_PUSH_ANCHOR_SIZE : STYLE_MATH_PUSH_ANCHOR,
+            .reserved = {
+                node->anchor_side,
+                node->anchor_name_id,
+                node->anchor_has_fallback ? 1u : 0u
+            }
+        };
+        candidate->has_anchor = true;
+        return true;
+    }
     if (!style_math_emit_node(parser, node->left, candidate)) return false;
     if (node->op != STYLE_MATH_NODE_SCALE
         && node->op != STYLE_MATH_NODE_DIVIDE
@@ -716,12 +979,12 @@ static bool style_math_emit_node(const StyleMathParser *parser, int index,
     return true;
 }
 
-static bool style_math_candidate_context(const Stylesheet *sheet, const char *text,
-                                 size_t length, StyleMathParser *parser,
-                                 StyleMathCandidate *candidate,
-                                 int *root_output, int em_basis,
-                                 int rem_basis, int ch_basis,
-                                 int viewport_width, int viewport_height)
+static bool style_math_candidate_context_flags(
+    const Stylesheet *sheet, const char *text, size_t length,
+    uint8_t allow_anchor, StyleMathParser *parser,
+    StyleMathCandidate *candidate, int *root_output,
+    int em_basis, int rem_basis, int ch_basis,
+    int viewport_width, int viewport_height)
 {
     if (parser == NULL || candidate == NULL || root_output == NULL
         || text == NULL || length == 0
@@ -732,7 +995,8 @@ static bool style_math_candidate_context(const Stylesheet *sheet, const char *te
         .em_basis = em_basis > 0 ? em_basis : 16,
         .rem_basis = rem_basis > 0 ? rem_basis : 16,
         .ch_basis = ch_basis > 0 ? ch_basis
-                  : (em_basis > 0 ? (em_basis + 1) / 2 : 8)
+                  : (em_basis > 0 ? (em_basis + 1) / 2 : 8),
+        .allow_anchor = allow_anchor
     };
     *candidate = (StyleMathCandidate) {0};
     int root = style_math_parse_root(parser);
@@ -748,10 +1012,19 @@ static bool style_math_candidate_context(const Stylesheet *sheet, const char *te
         || candidate->count == 0) return false;
     size_t depth = 0, maximum_depth = 0;
     for (size_t i = 0; i < candidate->count; i++) {
-        uint8_t operation = candidate->instructions[i].op;
+        const StyleMathInstruction *inst = &candidate->instructions[i];
+        uint8_t operation = inst->op;
         if (operation == STYLE_MATH_PUSH_AFFINE) {
             if (++depth > STYLE_MATH_STACK_LIMIT) return false;
             if (depth > maximum_depth) maximum_depth = depth;
+        } else if (operation == STYLE_MATH_PUSH_ANCHOR
+                   || operation == STYLE_MATH_PUSH_ANCHOR_SIZE) {
+            if (inst->reserved[2] != 0) {
+                if (depth < 1) return false;
+            } else {
+                if (++depth > STYLE_MATH_STACK_LIMIT) return false;
+                if (depth > maximum_depth) maximum_depth = depth;
+            }
         } else if (operation == STYLE_MATH_SCALE
                    || operation == STYLE_MATH_DIVIDE) {
             if (depth < 1) return false;
@@ -767,6 +1040,18 @@ static bool style_math_candidate_context(const Stylesheet *sheet, const char *te
     candidate->stack_depth = (uint8_t) maximum_depth;
     *root_output = root;
     return true;
+}
+
+static bool style_math_candidate_context(const Stylesheet *sheet, const char *text,
+                                 size_t length, StyleMathParser *parser,
+                                 StyleMathCandidate *candidate,
+                                 int *root_output, int em_basis,
+                                 int rem_basis, int ch_basis,
+                                 int viewport_width, int viewport_height)
+{
+    return style_math_candidate_context_flags(
+        sheet, text, length, 0, parser, candidate, root_output,
+        em_basis, rem_basis, ch_basis, viewport_width, viewport_height);
 }
 
 bool style_math_candidate(const Stylesheet *sheet, const char *text,
@@ -921,9 +1206,9 @@ static bool style_math_intern(Stylesheet *sheet,
     return true;
 }
 
-bool parse_style_length(Stylesheet *sheet, const char *text,
-                               size_t length, StyleLength *value,
-                               bool *has_percent)
+bool parse_style_length_flags(Stylesheet *sheet, const char *text,
+                              size_t length, uint8_t allow_anchor,
+                              StyleLength *value, bool *has_percent)
 {
     if (value == NULL) return false;
     char resolved[STYLE_MATH_SOURCE_CAPACITY];
@@ -944,9 +1229,11 @@ bool parse_style_length(Stylesheet *sheet, const char *text,
         ? scratch->font_resolution_root : STYLE_DEFAULT_FONT_PX;
     int ch_basis = scratch != NULL && scratch->font_ch_basis_active
         ? scratch->font_ch_basis : (em_basis + 1) / 2;
-    if (!style_math_candidate(sheet, start, resolved_length, &parser,
-                              &candidate, &root, em_basis, rem_basis,
-                              ch_basis)) {
+    if (!style_math_candidate_context_flags(
+            sheet, start, resolved_length, allow_anchor, &parser, &candidate,
+            &root, em_basis, rem_basis, ch_basis,
+            sheet != NULL ? sheet->viewport_width : 0,
+            sheet != NULL ? sheet->viewport_height : 0)) {
         return false;
     }
     const StyleMathNode *node = &parser.nodes[root];
@@ -968,20 +1255,30 @@ bool parse_style_length(Stylesheet *sheet, const char *text,
             return true;
         }
     }
-    return style_math_intern(sheet, &candidate, value);
+    if (!style_math_intern(sheet, &candidate, value)) return false;
+    if (candidate.has_anchor && sheet != NULL) sheet->has_anchor_rules = true;
+    return true;
+}
+
+bool parse_style_length(Stylesheet *sheet, const char *text,
+                        size_t length, StyleLength *value,
+                        bool *has_percent)
+{
+    return parse_style_length_flags(sheet, text, length, 0, value, has_percent);
 }
 
 /* Existing ComputedStyle percentage flags are useful both for percentage
    definiteness and for retaining the compact integer representation used by
    older callers.  Preserve that representation for an exact integral
    percentage; mixed expressions remain tagged program references. */
-bool parse_dimension_length(Stylesheet *sheet, const char *text,
-                                   size_t length, StyleLength *value,
-                                   bool *has_percent)
+bool parse_dimension_length_flags(Stylesheet *sheet, const char *text,
+                                  size_t length, uint8_t allow_anchor,
+                                  StyleLength *value, bool *has_percent)
 {
     bool percent = false;
     StyleLength parsed = 0;
-    if (!parse_style_length(sheet, text, length, &parsed, &percent)) {
+    if (!parse_style_length_flags(sheet, text, length, allow_anchor,
+                                  &parsed, &percent)) {
         return false;
     }
     if (percent && parsed >= STYLE_LENGTH_PERCENT_TAG
@@ -995,6 +1292,14 @@ bool parse_dimension_length(Stylesheet *sheet, const char *text,
     *value = parsed;
     if (has_percent != NULL) *has_percent = percent;
     return true;
+}
+
+bool parse_dimension_length(Stylesheet *sheet, const char *text,
+                            size_t length, StyleLength *value,
+                            bool *has_percent)
+{
+    return parse_dimension_length_flags(sheet, text, length, 0, value,
+                                        has_percent);
 }
 
 void style_math_restore(Stylesheet *sheet, size_t program_count,
@@ -1028,9 +1333,10 @@ static int style_math_round_used(int64_t value)
                             : (value + 128) / 256);
 }
 
-bool style_math_resolve_instructions(
+static TILEFINCH_OUT_OF_LINE bool style_math_resolve_instructions_anchor(
     const StyleMathInstruction *instructions, size_t count,
-    uint8_t stack_depth, int reference, int *pixels)
+    uint8_t stack_depth, int reference,
+    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels)
 {
     if (instructions == NULL || pixels == NULL || count == 0
         || stack_depth == 0 || stack_depth > STYLE_MATH_STACK_LIMIT) {
@@ -1051,6 +1357,25 @@ bool style_math_resolve_instructions(
                 (int64_t) instruction->a
                 + basis * instruction->b * 256
                   / (100 * STYLE_MATH_Q16));
+            continue;
+        }
+        if (instruction->op == STYLE_MATH_PUSH_ANCHOR
+            || instruction->op == STYLE_MATH_PUSH_ANCHOR_SIZE) {
+            bool has_fallback = instruction->reserved[2] != 0;
+            bool is_size = instruction->op == STYLE_MATH_PUSH_ANCHOR_SIZE;
+            int64_t anchor_q8 = 0;
+            bool resolved = resolver != NULL
+                && resolver(resolver_opaque, is_size,
+                            instruction->reserved[1],
+                            instruction->reserved[0],
+                            instruction->a, &anchor_q8);
+            if (has_fallback) {
+                if (depth < 1) return false;
+                if (resolved) stack[depth - 1] = style_math_clamp_used(anchor_q8);
+            } else {
+                if (!resolved || depth >= STYLE_MATH_STACK_LIMIT) return false;
+                stack[depth++] = style_math_clamp_used(anchor_q8);
+            }
             continue;
         }
         if (instruction->op == STYLE_MATH_SCALE) {
@@ -1098,8 +1423,34 @@ bool style_math_resolve_instructions(
     return true;
 }
 
-bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
-                          int reference, int *pixels)
+bool style_math_resolve_instructions(
+    const StyleMathInstruction *instructions, size_t count,
+    uint8_t stack_depth, int reference, int *pixels)
+{
+    return style_math_resolve_instructions_anchor(
+        instructions, count, stack_depth, reference, NULL, NULL, pixels);
+}
+
+bool style_length_uses_anchor(const Stylesheet *sheet, StyleLength value)
+{
+    if (sheet == NULL || value < STYLE_LENGTH_PROGRAM_TAG
+        || value > STYLE_LENGTH_PROGRAM_END) return false;
+    size_t index = (size_t) (value - STYLE_LENGTH_PROGRAM_TAG);
+    if (index >= sheet->math_program_count) return false;
+    const StyleMathProgram *program = &sheet->math_programs[index];
+    if ((size_t) program->first + program->count
+        > sheet->math_instruction_count) return false;
+    for (size_t i = 0; i < program->count; i++) {
+        uint8_t op = sheet->math_instructions[program->first + i].op;
+        if (op == STYLE_MATH_PUSH_ANCHOR || op == STYLE_MATH_PUSH_ANCHOR_SIZE)
+            return true;
+    }
+    return false;
+}
+
+bool style_length_resolve_anchor(
+    const Stylesheet *sheet, StyleLength value, int reference,
+    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels)
 {
     if (pixels == NULL || value == STYLE_LENGTH_NONE) return false;
     int64_t basis = reference;
@@ -1128,9 +1479,16 @@ bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
     if ((size_t) program->first + program->count
         > sheet->math_instruction_count || program->stack_depth == 0
         || program->stack_depth > STYLE_MATH_STACK_LIMIT) return false;
-    return style_math_resolve_instructions(
+    return style_math_resolve_instructions_anchor(
         sheet->math_instructions + program->first, program->count,
-        program->stack_depth, reference, pixels);
+        program->stack_depth, reference, resolver, resolver_opaque, pixels);
+}
+
+bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
+                          int reference, int *pixels)
+{
+    return style_length_resolve_anchor(sheet, value, reference,
+                                       NULL, NULL, pixels);
 }
 
 static int parse_length_depth(const Stylesheet *sheet, const char *text,

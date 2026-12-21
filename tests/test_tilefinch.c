@@ -7940,7 +7940,7 @@ static bool test_shadow_root_memory_admission(Budget *budget)
     ok = ok && late_init_text_color(layout, "R0") == 0x0000ff
         && late_init_text_color(layout, "R599") == 0x0000ff;
     /* Inside the reserve: refused cleanly, then admitted again. The
-       refusal collects garbage first (bridge_reclaim_node_slots), so the
+       refusal collects garbage first (js_dom_bridge_reclaim_node_slots), so the
        limit leaves 1 MiB less than the reserve, more than the loop above
        left behind. */
     size_t page_limit = budget->limit;

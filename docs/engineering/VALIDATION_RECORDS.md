@@ -253,7 +253,7 @@ These records say what the page's memory is made of. A PSP validation log
 prints them at `pre-interaction` and `controlled-exit`, and the host lab
 prints them with the `memory-report [PHASE]` command
 ([Lab usage](LAB_USAGE.md)). The code is in
-`src/browser_engine/memory_report.inc` and `src/psp_heap_reserve.c`, under
+`src/browser_engine/browser_engine_report.c` and `src/psp_heap_reserve.c`, under
 `TILEFINCH_MEMORY_DIAGNOSTICS` (`internal/include/tilefinch/budget.h`), which a
 shipping PSP build does not define.
 
@@ -540,7 +540,7 @@ the same two voices without analysers. Then it logs
 computation (the mean of 32) at `fftSize` 256, 1024 and 2048, and the loudest
 bin, which must be 6, 23 and 46. A frequency read recomputes the spectrum
 only when the audio output has advanced since the last analysis (the read's
-stamp, `src/js_runtime/game_audio_slots.inc`), so at most one analysis runs
+stamp, `src/js_runtime/js_runtime_audio_slots.c`), so at most one analysis runs
 per analyser per 512-frame block however often the page polls. Read the
 per-size analysis time as the cost a page pays once per block for each
 analyser it polls.

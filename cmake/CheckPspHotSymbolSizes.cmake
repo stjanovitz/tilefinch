@@ -44,9 +44,9 @@ if(PSP_NO_SCRIPT_SAMPLER)
     check_absent_symbol(js_rt_dump_interpreter_stack)
 endif()
 if(PSP_NO_FETCH_TRACE)
-    check_absent_symbol(trace_capture_response)
-    check_absent_symbol(trace_capture_response_at)
-    check_absent_symbol(trace_replay_response)
+    check_absent_symbol(fetch_trace_capture_response)
+    check_absent_symbol(fetch_trace_capture_response_at)
+    check_absent_symbol(fetch_trace_replay_response)
     check_absent_symbol(trace_replay_response_with_scratch)
 endif()
 
@@ -177,14 +177,14 @@ check_hot_set("page frame" ${PSP_FRAME_SET_LIMIT} ${page_frame_steps})
 check_hot_set("media frame" ${PSP_FRAME_SET_LIMIT} ${media_frame_steps})
 # Every block runs layout_block_impl and its child-flow phase. Rare arms
 # (controls, replaced content, list markers, <hr>, motion scenes, masks,
-# positioned finalization) live in noinline helpers behind their guards;
-# keep them there rather than growing the recursive hot path. Measured
-# 2026-10-26: 11,768 + 7,240 bytes.
+# clip paths, positioned finalization) live in noinline helpers behind their
+# guards; keep them there rather than growing the recursive hot path.
+# Measured 2026-10-26: 11,768 + 7,240 bytes.
 check_hot_symbol(layout_block_impl 12800)
 check_hot_set("block layout" 20480 layout_block_impl layout_block_flow_children)
 check_hot_symbol(psp_ui_composite_browser 4096)
 check_hot_symbol(psp_ui_media_composite_layers 4096)
-check_hot_symbol(rasterize_command 8192)
+check_hot_symbol(render_rasterize_command 8192)
 # Spatial navigation and page scrolling enter this receiver on every d-pad
 # repeat.  Keep its rare text/media/update arms behind the cold dispatcher;
 # otherwise Allegrex pays that multi-kilobyte frame and I-cache footprint for

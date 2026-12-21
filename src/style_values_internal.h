@@ -461,9 +461,15 @@ bool style_resolve_value(const Stylesheet *sheet, const char *text,
 /* style_math.c */
 bool parse_style_length(Stylesheet *sheet, const char *text, size_t length,
                         StyleLength *value, bool *has_percent);
+bool parse_style_length_flags(Stylesheet *sheet, const char *text,
+                              size_t length, uint8_t allow_anchor,
+                              StyleLength *value, bool *has_percent);
 bool parse_dimension_length(Stylesheet *sheet, const char *text,
                             size_t length, StyleLength *value,
                             bool *has_percent);
+bool parse_dimension_length_flags(Stylesheet *sheet, const char *text,
+                                  size_t length, uint8_t allow_anchor,
+                                  StyleLength *value, bool *has_percent);
 void style_math_restore(Stylesheet *sheet, size_t program_count,
                         size_t instruction_count);
 bool style_keyword(const Stylesheet *sheet, const char *text, size_t length,

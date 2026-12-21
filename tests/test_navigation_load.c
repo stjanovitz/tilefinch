@@ -42,7 +42,7 @@
 static lxb_dom_node_t *test_find_id(lxb_dom_node_t *node, const char *id);
 static bool test_resumable_initial_layout_pressure(void);
 static bool test_runtime_navigation_releases_large_incumbent(void);
-/* Private deterministic seam implemented by navigation.c for this test
+/* Private deterministic seam implemented by navigation_load.c for this test
    executable; zero restores the production realm source-policy bound. */
 void navigation_test_set_parser_script_stage_work_limit(size_t limit);
 void navigation_test_set_parser_script_stage_elapsed_us(uint64_t elapsed_us);
@@ -6935,7 +6935,7 @@ static bool test_commit_startup_memory_is_bounded(void)
 
 /* After a promoted candidate session is moved, the realm's node-retirement
    observer must point at the new session: relocation updates an observer
-   that is bound and leaves an unbound one unbound (load_state.inc; a stale
+   that is bound and leaves an unbound one unbound (navigation_load.c; a stale
    observer read the freed candidate when the layout reuse cache it was
    bound beside had been dropped under memory pressure). */
 static void count_retirement(void *opaque, const lxb_dom_node_t *root)

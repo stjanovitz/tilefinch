@@ -1272,6 +1272,25 @@ bool fetch_request_stream_cancelable(
  * while a scheduler or synchronous transfer owns the transport.
  */
 bool fetch_set_ca_bundle_path(const char *path);
+/*
+ * Selects a user-supplied bundle that the caller validated, by the SHA-256
+ * of the exact bytes it validated. The transport trusts the file only if the
+ * bytes it loads have that digest; if the file cannot be read or differs, it
+ * loads the bundle configured before this call (the bundled roots) instead,
+ * and fetch_ca_bundle_pinned() turns false. Nothing unvalidated is trusted:
+ * when the earlier bundle cannot be loaded either, HTTPS fails closed. Same
+ * lifetime rule as fetch_set_ca_bundle_path, which clears the pin.
+ */
+bool fetch_set_pinned_ca_bundle_path(
+    const char *path, const uint8_t digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES]);
+/* True while a pinned bundle is configured and has not been refused. */
+bool fetch_ca_bundle_pinned(void);
+/* While a bundle is pinned, the digest it was pinned by: the only bytes
+   the transport will accept from the pinned file, whether or not it has
+   loaded them yet (the load is lazy; fetch_ca_bundle_identity answers only
+   after it). False when no pin is configured or it was refused. */
+bool fetch_ca_bundle_pinned_digest(
+    uint8_t digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES]);
 const char *fetch_ca_bundle_path(void);
 /* Eagerly loads the configured bundle into its bounded immutable cache.
    Ordinary browsing remains lazy; validation may call this before creating

@@ -3,6 +3,7 @@
 #include "tilefinch/work_vector.h"
 
 #include "layout_internal.h"
+#include "layout_probes.h"
 #include "style_cache_internal.h"
 #include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
@@ -207,7 +208,9 @@ static void layout_release_context(LayoutContext *context, Budget *budget)
     }
     budget_free(budget, context->stacking_contexts);
     budget_free(budget, context->visibility_ranges);
+    budget_free(budget, context->positioned_ranges);
     budget_free(budget, context->deferred_paint);
+    layout_anchor_destroy(budget, context->anchors);
     LayoutReuseCache *reuse = context->reuse;
     if (reuse != NULL && context->counter_entries != NULL
         && !context->cancelled && !context->counter_entries_allocation_failed
@@ -362,23 +365,7 @@ void layout_finish_work_slice(LayoutContext *context)
     uint64_t elapsed_us = finished_ns >= context->slice_started_ns
         ? (finished_ns - context->slice_started_ns) / UINT64_C(1000) : 0;
     if (elapsed_us > context->layout->max_work_slice_us) {
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        if (elapsed_us > UINT64_C(33000)) {
-            size_t name_length = 0, id_length = 0;
-            const char *name = document_element_name(context->slice_last_node,
-                                                      &name_length);
-            const char *id = document_attribute(context->slice_last_node,
-                                                "id", &id_length);
-            char message[192];
-            snprintf(message, sizeof(message),
-                "tilefinch-layout-slow-slice: elapsed=%lluus units=%zu total=%zu node=%.*s id=%.*s",
-                (unsigned long long) elapsed_us, context->slice_units,
-                context->layout->layout_work_units,
-                (int) (name_length > 24u ? 24u : name_length), name == NULL ? "" : name,
-                (int) (id_length > 40u ? 40u : id_length), id == NULL ? "" : id);
-            tilefinch_platform_log_message(message);
-        }
-#endif
+        TF_PROBE(layout_longest_slice(context, elapsed_us));
         context->layout->max_work_slice_us = elapsed_us;
         context->layout->max_work_slice_units = context->slice_units;
         context->layout->max_work_slice_node = context->slice_last_node;
@@ -401,31 +388,7 @@ void layout_finish_work_slice(LayoutContext *context)
                 (int) id_length, id == NULL ? "" : id,
                 (int) class_length, class_name == NULL ? "" : class_name);
     }
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    /* Stall attribution: the nodes a long slice spans. */
-    if (elapsed_us >= UINT64_C(60000)) {
-        size_t first_length = 0, last_length = 0, first_class_length = 0;
-        const char *first = document_element_name(
-            context->slice_first_node, &first_length);
-        const char *last = document_element_name(
-            context->slice_last_node, &last_length);
-        const char *first_class = document_attribute(
-            context->slice_first_node, "class", &first_class_length);
-        char message[192];
-        snprintf(message, sizeof(message),
-            "tilefinch-layout-stall: elapsed=%lluus units=%zu "
-            "from=%.*s.%.*s to=%.*s",
-            (unsigned long long) elapsed_us, context->slice_units,
-            (int) (first_length > 16u ? 16u : first_length),
-            first == NULL ? "" : first,
-            (int) (first_class_length > 32u ? 32u : first_class_length),
-            first_class == NULL ? "" : first_class,
-            (int) (last_length > 16u ? 16u : last_length),
-            last == NULL ? "" : last);
-        tilefinch_platform_log_message(message);
-    }
-    context->slice_first_node = context->slice_last_node;
-#endif
+    TF_PROBE(layout_slice_finished(context, elapsed_us));
     context->slice_units = 0;
     context->slice_started_ns = finished_ns;
 }
@@ -456,14 +419,10 @@ bool layout_cooperate(LayoutContext *context, lxb_dom_node_t *node)
            for cheap work, but service input at the next safe boundary after
            eight milliseconds, just like the script watchdog. */
         uint64_t now = tilefinch_platform_monotonic_time_ns();
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        context->safe_point_clock_checks++;
-#endif
+        TF_PROBE(layout_safe_point_clock_check(context));
         if (now < context->slice_started_ns
             || now - context->slice_started_ns < UINT64_C(8000000)) return true;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-        context->safe_point_time_yields++;
-#endif
+        TF_PROBE(layout_safe_point_time_yield(context));
     }
     size_t completed = context->layout->layout_work_units;
     layout_finish_work_slice(context);
@@ -1211,6 +1170,141 @@ void layout_record_box_transform(LayoutDocument *layout, LayoutNodeBox *box,
     }
     slot->dx += box->x - x;
     slot->dy += box->y - y;
+}
+
+void layout_attempt_snapshot(const LayoutContext *context,
+                             LayoutAttemptSnapshot *snapshot)
+{
+    const LayoutDocument *layout = context->layout;
+    *snapshot = (LayoutAttemptSnapshot) {
+        .commands = layout->count,
+        .links = layout->link_count,
+        .controls = layout->control_count,
+        .node_boxes = layout->node_box_count,
+        .fixed = layout->fixed_count,
+        .sticky = layout->sticky_count,
+        .empty_fixed = layout->empty_fixed_count,
+        .bidi_glyphs = layout->bidi_glyph_count,
+        .bidi_commands = layout->bidi_command_count,
+        .generated_text = layout->generated_text_used,
+        .gradients = layout->gradient_count,
+        .inline_fragments = layout_inline_fragment_count(layout),
+        .grid_columns = layout->grid_column_count,
+        .visual_priority = layout->visual_priority_count,
+        .stacking_contexts = context->stacking_context_count,
+        .visibility_ranges = context->visibility_range_count,
+        .deferred_paint = context->deferred_paint_count,
+        .positioned_ranges = context->positioned_range_count,
+        .bottom_fixups = context->bottom_fixup_count,
+        .positioned_height_jobs = context->positioned_height_job_count,
+        .counter_entries = context->counter_entry_count,
+        .unresolved_heights = context->unresolved_height_count,
+        .backdrop_filters = context->backdrop_filter_count,
+        .focus_inset_slots = context->focus_inset_slot_count,
+        .focus_inset_offscreen = context->focus_inset_offscreen_slots,
+        .focus_pseudo_visibility = context->focus_pseudo_visibility_slots
+    };
+}
+
+/* Backward-shift deletion keeps every remaining probe chain intact. */
+static void layout_node_index_remove(LayoutDocument *layout,
+                                     const lxb_dom_node_t *node,
+                                     size_t first_removed)
+{
+    if (layout->node_index == NULL || layout->node_index_capacity == 0)
+        return;
+    size_t mask = layout->node_index_capacity - 1u;
+    size_t hole = layout_pointer_hash(node) & mask;
+    size_t probes = 0;
+    while (layout->node_index[hole].node != node) {
+        if (layout->node_index[hole].node == NULL
+            || ++probes == layout->node_index_capacity) return;
+        hole = (hole + 1u) & mask;
+    }
+    if (layout->node_index[hole].index < first_removed) return;
+    for (size_t at = (hole + 1u) & mask; layout->node_index[at].node != NULL;
+         at = (at + 1u) & mask) {
+        size_t home = layout_pointer_hash(layout->node_index[at].node) & mask;
+        bool stays = hole <= at ? (hole < home && home <= at)
+                                : (hole < home || home <= at);
+        if (stays) continue;
+        layout->node_index[hole] = layout->node_index[at];
+        hole = at;
+    }
+    layout->node_index[hole] = (LayoutNodeIndexEntry) {0};
+    layout->node_index_count--;
+}
+
+void layout_attempt_restore(LayoutContext *context,
+                            const LayoutAttemptSnapshot *snapshot)
+{
+    LayoutDocument *layout = context->layout;
+    for (size_t i = layout->node_box_count; i > snapshot->node_boxes; i--) {
+        layout_node_index_remove(layout, layout->node_boxes[i - 1u].node,
+                                 snapshot->node_boxes);
+    }
+    if (layout->untransformed_count != 0) {
+        /* Keyed by box index: the next boxes reuse the rolled-back keys. */
+        size_t mask = layout->untransformed_capacity - 1u;
+        LayoutUntransformedBox *boxes = layout->untransformed_boxes;
+        for (size_t i = 0; i <= mask;) {
+            if (boxes[i].key <= snapshot->node_boxes) {
+                i++;
+                continue;
+            }
+            /* Backward-shift deletion; slot i is examined again. */
+            size_t hole = i;
+            for (size_t at = (hole + 1u) & mask; boxes[at].key != 0;
+                 at = (at + 1u) & mask) {
+                size_t home = (size_t) (boxes[at].key * UINT32_C(2654435761))
+                              & mask;
+                bool stays = hole <= at ? (hole < home && home <= at)
+                                        : (hole < home || home <= at);
+                if (stays) continue;
+                boxes[hole] = boxes[at];
+                hole = at;
+            }
+            boxes[hole].key = 0;
+            layout->untransformed_count--;
+        }
+    }
+    LayoutInlineFragments *fragments = layout->inline_fragments;
+    while (fragments != NULL && fragments->count > snapshot->inline_fragments) {
+        const LayoutInlineFragment *last =
+            &fragments->entries[fragments->count - 1u];
+        uint16_t *head = &fragments->heads[inline_fragment_bucket(last->node)];
+        /* Entries are prepended, so the newest of a chain is its head
+           unless the table was cut short and unlinked it. */
+        if (*head == fragments->count) *head = last->next;
+        fragments->count--;
+    }
+    layout->count = snapshot->commands;
+    layout->link_count = snapshot->links;
+    layout->control_count = snapshot->controls;
+    layout->node_box_count = snapshot->node_boxes;
+    layout->fixed_count = snapshot->fixed;
+    layout->sticky_count = snapshot->sticky;
+    layout->empty_fixed_count = snapshot->empty_fixed;
+    layout->bidi_glyph_count = snapshot->bidi_glyphs;
+    layout->bidi_command_count = snapshot->bidi_commands;
+    layout->generated_text_used = snapshot->generated_text;
+    layout->gradient_count = snapshot->gradients;
+    layout->grid_column_count = snapshot->grid_columns;
+    layout->visual_priority_count = snapshot->visual_priority;
+    context->stacking_context_count = snapshot->stacking_contexts;
+    context->visibility_range_count = snapshot->visibility_ranges;
+    context->deferred_paint_count = snapshot->deferred_paint;
+    context->positioned_range_count = snapshot->positioned_ranges;
+    if (context->deferred_in_place_end > snapshot->commands)
+        context->deferred_in_place_end = 0;
+    context->bottom_fixup_count = snapshot->bottom_fixups;
+    context->positioned_height_job_count = snapshot->positioned_height_jobs;
+    context->counter_entry_count = snapshot->counter_entries;
+    context->unresolved_height_count = snapshot->unresolved_heights;
+    context->backdrop_filter_count = snapshot->backdrop_filters;
+    context->focus_inset_slot_count = snapshot->focus_inset_slots;
+    context->focus_inset_offscreen_slots = snapshot->focus_inset_offscreen;
+    context->focus_pseudo_visibility_slots = snapshot->focus_pseudo_visibility;
 }
 
 bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
@@ -1970,10 +2064,47 @@ static bool layout_job_flow(LayoutBuildJob *job)
         .fixed_width = job->viewport_width,
         .fixed_height = job->html_height > 0 ? job->html_height : job->viewport_height
     };
-    if (!layout_block(context, job->body, &job->html_style,
-                      0, 0, job->viewport_width, job->html_height, false,
-                      &initial_positioned_box, &job->bottom)
-        || context->cancelled) return false;
+    /* Element siblings of <body> under <html> (portals, overlays and probes
+       appended to document.documentElement) are ordinary block flow of the
+       root: those before <body> precede it, those after it follow it and
+       extend the document. Out-of-flow ones are positioned children of the
+       initial containing block; layout_block leaves their flow bottom. */
+    lxb_dom_node_t *root = job->body->parent;
+    if (root != NULL && !document_node_is_tag(root, LXB_TAG_HTML)) root = NULL;
+    int flow_y = 0;
+    bool after_body = false;
+    for (lxb_dom_node_t *child = root == NULL ? job->body : root->first_child;
+         child != NULL; child = child->next) {
+        if (child == job->body) {
+            after_body = true;
+            job->bottom = flow_y;
+            if (!layout_block(context, job->body, &job->html_style,
+                              0, flow_y, job->viewport_width,
+                              job->html_height, false,
+                              &initial_positioned_box, &job->bottom)
+                || context->cancelled) return false;
+            flow_y = job->bottom;
+            if (root == NULL) break;
+            continue;
+        }
+        if (child->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || document_node_is_tag(child, LXB_TAG_HEAD)) continue;
+        int child_bottom = flow_y;
+        if (!layout_block(context, child, &job->html_style,
+                          0, flow_y, job->viewport_width, job->html_height,
+                          false, &initial_positioned_box, &child_bottom)
+            || context->cancelled) return false;
+        if (child_bottom > flow_y) flow_y = child_bottom;
+        if (after_body) job->bottom = flow_y;
+    }
+    /* Anchor-positioned boxes of the initial containing block are placed
+       last, once every anchor is; they extend the scrollable area like any
+       absolutely positioned box. */
+    int anchored_bottom = INT_MIN, anchored_right = INT_MIN;
+    if (context->anchors != NULL
+        && (!layout_finish_anchor_jobs(context, &anchored_bottom,
+                                       &anchored_right)
+            || context->cancelled)) return false;
 
     int document_bottom = job->bottom;
     const LayoutNodeBox *body_box = layout_box_for_node(layout, job->body);
@@ -1987,6 +2118,9 @@ static bool layout_job_flow(LayoutBuildJob *job)
             document_bottom = overflow_bottom;
         }
     }
+    if (body_box == NULL || !body_box->clips_y) {
+        if (anchored_bottom > document_bottom) document_bottom = anchored_bottom;
+    }
     if (body_box != NULL && !body_box->clips_x) {
         int overflow_right = layout_add_coordinate(
             layout_add_coordinate(body_box->x, body_box->content_width),
@@ -1994,6 +2128,10 @@ static bool layout_job_flow(LayoutBuildJob *job)
         if (overflow_right > layout->scroll_width) {
             layout->scroll_width = overflow_right;
         }
+    }
+    if ((body_box == NULL || !body_box->clips_x)
+        && anchored_right > layout->scroll_width) {
+        layout->scroll_width = anchored_right;
     }
     layout->height = document_bottom < job->viewport_height
         ? job->viewport_height : layout_clamp_coordinate(document_bottom);
@@ -2090,36 +2228,7 @@ static void layout_job_capture_performance(LayoutBuildJob *job)
     LayoutDocument *layout = &job->layout;
     LayoutContext *context = job->context;
     const Stylesheet *stylesheet = job->stylesheet;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    char checkpoint_message[256];
-    static bool clock_calibrated;
-    if (!clock_calibrated) {
-        clock_calibrated = true;
-        uint64_t start = layout_performance_now_us();
-        for (unsigned i = 0; i < 1024; i++)
-            (void) tilefinch_platform_monotonic_time_ns();
-        snprintf(checkpoint_message, sizeof(checkpoint_message),
-            "tilefinch-layout-clock: calls=1024 elapsed=%lluus",
-            (unsigned long long) (layout_performance_now_us() - start));
-        tilefinch_platform_log_message(checkpoint_message);
-    }
-    snprintf(checkpoint_message, sizeof(checkpoint_message),
-        "tilefinch-layout-checkpoints: work=%zu yields=%zu clock-checks=%zu "
-        "time-yields=%zu profiled=%u cooperate=%lluus max-slice=%lluus",
-        layout->layout_work_units, layout->cooperative_yields,
-        context->safe_point_clock_checks, context->safe_point_time_yields,
-        layout->performance.flow_phase_transitions != 0 ? 1u : 0u,
-        (unsigned long long) layout->performance.flow_phase_us[LAYOUT_FLOW_COOPERATE],
-        (unsigned long long) layout->max_work_slice_us);
-    tilefinch_platform_log_message(checkpoint_message);
-    printf("tilefinch-layout-cost: total=%lluus flow=%lluus "
-        "styles=%llu/%llu counters=%zu commands=%zu\n",
-        (unsigned long long) job->build_active_us,
-        (unsigned long long) layout->performance.flow_us,
-        (unsigned long long) context->style_cache_hits,
-        (unsigned long long) context->style_cache_misses,
-        context->counter_entry_count, layout->count);
-#endif
+    TF_PROBE(layout_build_finished(layout, context, job->build_active_us));
     TILEFINCH_WORK_ADD(layout_passes, 1);
     TILEFINCH_WORK_ADD(layout_commands, layout->count);
     layout->performance.style_resolutions = context->style_resolutions;
@@ -2194,35 +2303,8 @@ static void layout_job_record_phase(LayoutBuildJob *job,
     uint64_t finished_us = layout_performance_now_us();
     uint64_t elapsed_us = finished_us >= started_us
         ? finished_us - started_us : 0;
-#ifdef TILEFINCH_PSP_VALIDATION_LOG
-    if (elapsed_us >= UINT64_C(100000)) {
-        char message[256];
-        snprintf(message, sizeof(message),
-            "tilefinch-layout-phase: next=%d elapsed=%lluus "
-            "commands=%zu counters=%zu work=%zu yields=%zu styles=%llu bidi=%lluus",
-            (int) job->phase,
-            (unsigned long long) elapsed_us, job->layout.count,
-            job->context == NULL ? 0 : job->context->counter_entry_count,
-            job->layout.layout_work_units, job->layout.cooperative_yields,
-            (unsigned long long) (job->context == NULL ? 0 : job->context->style_cache_misses),
-            (unsigned long long) job->layout.performance.bidi_us);
-        tilefinch_platform_log_message(message);
-        if (job->layout.performance.flow_phase_transitions != 0) {
-            const uint64_t *flow = job->layout.performance.flow_phase_us;
-            snprintf(message, sizeof(message),
-                "tilefinch-layout-phase-flow: other=%lluus style=%lluus pseudo=%lluus "
-                "intrinsic=%lluus margin=%lluus inline=%lluus cooperate=%lluus",
-                (unsigned long long) flow[LAYOUT_FLOW_OTHER],
-                (unsigned long long) flow[LAYOUT_FLOW_STYLE],
-                (unsigned long long) flow[LAYOUT_FLOW_PSEUDO],
-                (unsigned long long) flow[LAYOUT_FLOW_INTRINSIC],
-                (unsigned long long) flow[LAYOUT_FLOW_MARGIN],
-                (unsigned long long) flow[LAYOUT_FLOW_INLINE],
-                (unsigned long long) flow[LAYOUT_FLOW_COOPERATE]);
-            tilefinch_platform_log_message(message);
-        }
-    }
-#endif
+    TF_PROBE(layout_job_phase((int) job->phase, elapsed_us, &job->layout,
+                              job->context));
     job->build_active_us += elapsed_us;
     job->resumable_phases++;
     if (elapsed_us > job->maximum_resumable_phase_us) {

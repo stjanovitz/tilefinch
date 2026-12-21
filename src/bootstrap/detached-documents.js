@@ -91,6 +91,14 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       queryDescriptor = (value) => ({ value, configurable: true, writable: true });
     delete dataDescriptors.nodeType;
     delete dataDescriptors.nodeName;
+    /* What a script-side node holds as its own and the native prototype it
+       takes on insertion provides: __tilefinchMaterializeDetachedNode drops
+       these so they cannot shadow the native members
+       (domShared.dropDetachedOwn in compat.js). What compat.js's
+       installContainer defines on a container needs no entry: the native
+       form has each of those as its own and replaces them. */
+    const textKeys = ["data"],
+      dataKeys = [...Object.keys(dataDescriptors), "data", "cloneNode"];
     const detachedDocument = (
       title,
       xml = false,
@@ -145,6 +153,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             detachedDescriptors.getElementsByTagName = queryDescriptor(function getElementsByTagName(tag) {
               return byTagCollection(this, tag);
             });
+            detachedDescriptors.__detachedKeys = {
+              value: Object.keys(detachedDescriptors),
+            };
             elementDescriptors.set(base, detachedDescriptors);
           }
           Object.defineProperties(node, detachedDescriptors);
@@ -170,7 +181,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           Object.defineProperties(node, {
             __detachedOwner: { value: doc, writable: true },
             __detachedParent: { value: null, writable: true },
-            data: { value: String(value), writable: true },
+            __detachedKeys: { value: dataKeys },
+            data: { value: String(value), writable: true, configurable: true },
             nodeType: { value: type },
             nodeName: { value: name },
           });
@@ -350,7 +362,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         Object.defineProperties(node, {
           __detachedOwner: { value: doc, writable: true },
           __detachedParent: { value: null, writable: true },
-          data: { value: String(value), writable: true },
+          __detachedKeys: { value: textKeys },
+          data: { value: String(value), writable: true, configurable: true },
         });
         return node;
       };

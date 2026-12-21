@@ -638,7 +638,7 @@ bool stylesheet_compiled_fragment_build(
         const StyleRule *rule = &sheet->rules[i];
         size_t count = style_selector_compile(
             rule, NULL, 0, complex_compounds);
-        if (rule->selector == NULL || rule->selector_length == 0
+        if (rule->selector == NULL
             || count > UINT16_MAX
             || selector_bytes > UINT32_MAX - rule->selector_length
             || instruction_count > UINT32_MAX - count) {
@@ -727,8 +727,10 @@ bool stylesheet_compiled_fragment_build(
             .instruction_count = (uint16_t) count,
             .important = rule->important ? 1u : 0u
         };
-        memcpy(selectors + selector_at, rule->selector,
-               rule->selector_length);
+        if (rule->selector_length != 0) {
+            memcpy(selectors + selector_at, rule->selector,
+                   rule->selector_length);
+        }
         if (count != 0) {
             size_t emitted = style_selector_compile(
                 rule, instructions + instruction_at,
@@ -799,8 +801,9 @@ size_t stylesheet_compiled_fragment_apply(
                    > header.instruction_count - entry.instruction_offset
             || entry.selector_length != rule->selector_length
             || entry.important != (rule->important ? 1u : 0u)
-            || memcmp(selectors + entry.selector_offset, rule->selector,
-                      rule->selector_length) != 0) return 0;
+            || (rule->selector_length != 0
+                && memcmp(selectors + entry.selector_offset, rule->selector,
+                          rule->selector_length) != 0)) return 0;
         if (entry.instruction_count != 0) seeded++;
     }
     size_t offset_count = (size_t) sheet->next_order;

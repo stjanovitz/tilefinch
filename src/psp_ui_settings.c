@@ -492,6 +492,55 @@ PspSettingResult psp_basic_fallback_setting_apply(
     return result;
 }
 
+void psp_custom_roots_boot(PspUiState *ui, bool requested, bool checked,
+                           bool active)
+{
+    if (ui == NULL) return;
+    ui->custom_ca_bundle = requested ? 1u : 0u;
+    ui->custom_ca_bundle_active = active ? 1u : 0u;
+    /* A start that does not check the bundle (a trace run) applies the
+       saved choice at the next ordinary start. */
+    ui->custom_ca_bundle_restart = requested && !checked ? 1u : 0u;
+}
+
+const char *psp_custom_roots_notice(const PspUiState *ui)
+{
+    return ui != NULL && ui->custom_ca_bundle && !ui->custom_ca_bundle_active
+            && !ui->custom_ca_bundle_restart
+        ? "CUSTOM ROOTS MISSING OR INVALID" : NULL;
+}
+
+void psp_custom_roots_changed(PspUiState *ui, bool enabled, bool same_bundle)
+{
+    if (ui == NULL) return;
+    bool active = ui->custom_ca_bundle_active != 0u;
+    bool restart = enabled ? !(active && same_bundle) : active;
+    ui->custom_ca_bundle = enabled ? 1u : 0u;
+    ui->custom_ca_bundle_restart = restart ? 1u : 0u;
+    psp_ui_show_status(
+        ui,
+        enabled ? (restart ? "CUSTOM ROOTS SAVED - RESTART TO APPLY"
+                           : "CUSTOM ROOTS ACTIVE")
+                : (restart ? "BUNDLED ROOTS SAVED - RESTART TO APPLY"
+                           : "BUNDLED ROOTS RESTORED"),
+        240);
+}
+
+void psp_custom_roots_refused(PspUiState *ui)
+{
+    if (ui == NULL || !ui->custom_ca_bundle_active) return;
+    ui->custom_ca_bundle_active = 0u;
+    /* The bundled roots are in use now, which is what Off asks for. */
+    ui->custom_ca_bundle_restart = 0u;
+    const char *notice = psp_custom_roots_notice(ui);
+    if (notice != NULL) psp_ui_show_status(ui, notice, 240);
+}
+
+bool psp_custom_roots_disk_cache_saves(const PspUiState *ui)
+{
+    return ui != NULL && !ui->custom_ca_bundle_active;
+}
+
 void psp_app_ui_sync_from_profile(
     PspUiState *ui, const TilefinchSettings *profile)
 {
@@ -529,6 +578,8 @@ void psp_app_ui_sync_from_profile(
             == TILEFINCH_GAMEPAD_FACE_O_PRIMARY;
     ui->persist_local_storage =
         tilefinch_settings_persist_local_storage(profile);
+    ui->custom_ca_bundle =
+        tilefinch_settings_custom_ca_bundle(profile) ? 1u : 0u;
     ui->keep_compiled_scripts =
         tilefinch_settings_keep_compiled_scripts(profile);
     ui->save_diagnostic_reports =

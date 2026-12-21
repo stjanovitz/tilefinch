@@ -345,7 +345,7 @@ void navigation_cancel(NavigationSession *session, uint64_t generation)
     session->loads_cancelled++;
 }
 
-static void history_pack(NavigationPosition *slot, NavigationEntry *entry,
+void navigation_history_pack(NavigationPosition *slot, NavigationEntry *entry,
                          NavigationPosition *next)
 {
     *slot = (NavigationPosition) {
@@ -361,11 +361,11 @@ static bool history_push_entry(NavigationSession *session, const char *url,
 {
     NavigationEntry entry = {0};
     entry.history_document_id = document_id;
-    entry.url = bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
-    entry.title = bounded_copy(session->budget, title,
+    entry.url = navigation_bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
+    entry.title = navigation_bounded_copy(session->budget, title,
                                NAVIGATION_TITLE_LIMIT);
     if (entry.url == NULL || entry.title == NULL) {
-        entry_destroy(session->budget, &entry);
+        navigation_entry_destroy(session->budget, &entry);
         return false;
     }
     NavigationPage *page = &session->page;
@@ -377,7 +377,7 @@ static bool history_push_entry(NavigationSession *session, const char *url,
         for (size_t i = 0; i < session->history_count; i++) {
             if (!navigation_entry_is_same_document(session, &session->history[i])
                 || session->history[i].view_detached) {
-                entry_destroy(session->budget, &entry);
+                navigation_entry_destroy(session->budget, &entry);
                 return false;
             }
         }
@@ -394,14 +394,14 @@ static bool history_push_entry(NavigationSession *session, const char *url,
             slot = budget_malloc_category(session->budget, BUDGET_CATEGORY_NAVIGATION,
                                           sizeof(*slot));
             if (!slot) {
-                entry_destroy(session->budget, &entry);
+                navigation_entry_destroy(session->budget, &entry);
                 return false;
             }
         }
-        history_pack(slot, session->history, page->earlier);
+        navigation_history_pack(slot, session->history, page->earlier);
         page->earlier = slot;
     }
-    if (live) positions_clear(session->budget, &page->later);
+    if (live) navigation_positions_clear(session->budget, &page->later);
     /* Allocate the complete candidate before pruning forward history or
        evicting the oldest entry.  Allocation failure must leave the visible
        history cursor and every existing entry untouched. */
@@ -409,13 +409,13 @@ static bool history_push_entry(NavigationSession *session, const char *url,
         && session->history_index + 1 < session->history_count) {
         for (size_t i = session->history_index + 1;
              i < session->history_count; i++) {
-            entry_destroy(session->budget, &session->history[i]);
+            navigation_entry_destroy(session->budget, &session->history[i]);
             session->history_pruned++;
         }
         session->history_count = session->history_index + 1;
     }
     if (session->history_count == session->history_capacity) {
-        entry_destroy(session->budget, &session->history[0]);
+        navigation_entry_destroy(session->budget, &session->history[0]);
         memmove(session->history, session->history + 1,
                 (session->history_capacity - 1) * sizeof(*session->history));
         memset(&session->history[session->history_capacity - 1], 0,
@@ -430,13 +430,13 @@ static bool history_push_entry(NavigationSession *session, const char *url,
     return true;
 }
 
-static bool history_push(NavigationSession *session, const char *url,
+bool navigation_history_push(NavigationSession *session, const char *url,
                          const char *title, uint64_t document_id)
 {
     return history_push_entry(session, url, title, document_id, false);
 }
 
-static bool history_push_live(NavigationSession *session, const char *url)
+bool navigation_history_push_live(NavigationSession *session, const char *url)
 {
     return history_push_entry(session, url, session->page.document.title,
                               session->page.history_document_id,
@@ -446,28 +446,28 @@ static bool history_push_live(NavigationSession *session, const char *url)
 /* historyHandling "replace": the current entry becomes url/title (a fresh
    entry: no scroll, focus or form state). Allocates first, so a refusal
    leaves history untouched. */
-static bool history_replace_current(NavigationSession *session,
+bool navigation_history_replace_current(NavigationSession *session,
                                     const char *url, const char *title,
                                     uint64_t document_id)
 {
     if (session->history_count == 0
         || session->history_index >= session->history_count)
-        return history_push(session, url, title, document_id);
+        return navigation_history_push(session, url, title, document_id);
     NavigationEntry entry = {0};
     entry.history_document_id = document_id;
-    entry.url = bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
-    entry.title = bounded_copy(session->budget, title,
+    entry.url = navigation_bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT);
+    entry.title = navigation_bounded_copy(session->budget, title,
                                NAVIGATION_TITLE_LIMIT);
     if (entry.url == NULL || entry.title == NULL) {
-        entry_destroy(session->budget, &entry);
+        navigation_entry_destroy(session->budget, &entry);
         return false;
     }
-    entry_destroy(session->budget, &session->history[session->history_index]);
+    navigation_entry_destroy(session->budget, &session->history[session->history_index]);
     session->history[session->history_index] = entry;
     return true;
 }
 
-static bool page_capability_trace_setup(NavigationSession *session)
+bool navigation_page_capability_trace_setup(NavigationSession *session)
 {
     if (!NAVIGATION_TRACES_PAGE_CAPABILITIES(session)) return true;
     static const char setup[] =
@@ -565,7 +565,7 @@ static bool page_capability_trace_setup(NavigationSession *session)
         &session->page.script_result);
 }
 
-static void page_capability_trace_report(NavigationSession *session)
+void navigation_page_capability_trace_report(NavigationSession *session)
 {
     if (!NAVIGATION_TRACES_PAGE_CAPABILITIES(session) || session->page.runtime == NULL)
         return;
@@ -589,282 +589,9 @@ bool navigation_collect_page_capability_trace(NavigationSession *session)
 {
     if (session == NULL || !NAVIGATION_TRACES_PAGE_CAPABILITIES(session)
         || session->page.runtime == NULL) return false;
-    page_capability_trace_report(session);
+    navigation_page_capability_trace_report(session);
     return session->last_page_trace[0] != '\0';
 }
 
-typedef struct {
-    lxb_dom_node_t *node;
-    char *url;
-    uint64_t request_id;
-    size_t maximum_bytes;
-    bool script;
-    bool module;
-    bool cors;
-    bool render_blocking_style;
-    TilefinchCredentialsMode credentials;
-    /* The CSP grant the parser's element will carry (nonce, integrity). */
-    uint8_t csp_grant;
-    /* The document's CSP policy count when the request was made: a policy
-       a later <meta> adds saw neither its URL nor its redirects. */
-    uint8_t csp_policies;
-    bool launched;
-    bool complete;
-    /* A script request in the document's map of preloaded resources: a
-       <link rel=preload as=script>, or the scanner's CORS <script src>
-       (which the HTTP cache cannot serve). Its completed response goes to
-       the map (script_runtime_offer_preloaded_script) with the element's
-       integrity metadata (NULL: none). A module's (<link rel=modulepreload>,
-       a scanned <script type=module src>) completed response goes to the
-       module HTTP cache instead; one still in flight at the end of parsing
-       goes to the realm either way. */
-    bool map_entry;
-    char *integrity;
-    /* Its authorized response when it completed before the realm existed,
-       offered to the map once the realm is created
-       (navigation_stream_offer_held_preloads). */
-    BrowserSharedBody *held_body;
-    size_t held_length;
-    char *held_response_url;
-    char held_content_type[64];
-    /* In flight at the end of parsing with no realm yet: request_id waits
-       for the page's realm (navigation_stream_hand_preloads_to_realm). */
-    bool awaiting_realm;
-} NavigationPreload;
-
-#define NAVIGATION_PRELOAD_LIMIT 24
-#define NAVIGATION_IGNORED_PRELOAD_LIMIT 64
 _Static_assert(NAVIGATION_PRELOAD_LIMIT <= SCRIPT_PRELOADED_SCRIPT_LIMIT,
                "the map of preloaded scripts has room for every preload");
-#define NAVIGATION_PRELOAD_CONCURRENCY 2
-#define NAVIGATION_PRELOAD_SCAN_TAG_LIMIT 4096
-/* Stylesheet sources (<style>, <link rel=stylesheet>) the blocking sheet's
-   recorded inputs track, in a Budget array grown on demand. A document with
-   more is past what a continuation can prove unchanged: every changed
-   checkpoint then rebuilds the sheet. */
-#define NAVIGATION_STYLESHEET_INPUT_LIMIT 512
-/* Sources one append takes, an array of node pointers on the stack. A
-   checkpoint suffix longer than this rebuilds the sheet; a prepared append
-   (style_prepare.inc) takes its suffix in runs of this many. */
-#define NAVIGATION_STYLESHEET_SUFFIX_LIMIT 64
-
-typedef struct {
-    lxb_dom_node_t *node;
-    uint64_t hash;
-    bool style;
-} NavigationStylesheetInput;
-
-typedef enum {
-    NAVIGATION_PARSER_CHECKPOINT_OK = 0,
-    NAVIGATION_PARSER_CHECKPOINT_SOFT_REFUSAL,
-    NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE
-} NavigationParserCheckpointOutcome;
-
-typedef enum {
-    NAVIGATION_PARSER_REFUSAL_NONE = 0,
-    NAVIGATION_PARSER_REFUSAL_METADATA,
-    NAVIGATION_PARSER_REFUSAL_FINGERPRINT,
-    NAVIGATION_PARSER_REFUSAL_STYLESHEET,
-    NAVIGATION_PARSER_REFUSAL_MUTATION,
-    NAVIGATION_PARSER_REFUSAL_CSSOM,
-    NAVIGATION_PARSER_REFUSAL_SCRIPT
-} NavigationParserRefusalReason;
-
-/* The speculative preload scanner's position in the document head. TAG and
-   COMMENT carry their progress in preload_scan_tag/_length; DONE and
-   DISABLED are terminal for the navigation. */
-typedef enum {
-    NAVIGATION_PRELOAD_SCAN_TEXT = 0,
-    NAVIGATION_PRELOAD_SCAN_TAG,
-    /* A tag outgrew preload_scan_tag. Its end is still tracked, quotes
-       included, and then the scanner disables itself: a tag it could not
-       read may have been one that changes how later URLs resolve. */
-    NAVIGATION_PRELOAD_SCAN_TAG_OVERFLOW,
-    NAVIGATION_PRELOAD_SCAN_COMMENT,
-    NAVIGATION_PRELOAD_SCAN_DONE,       /* </head>: nothing left to find */
-    NAVIGATION_PRELOAD_SCAN_DISABLED    /* <base> or an unreadable tag */
-} NavigationPreloadScanState;
-
-/* Stylesheet preparation for a parser-blocking script, done across parser
-   pumps before the script's end tag is fed (style_prepare.inc). */
-typedef enum {
-    NAVIGATION_STYLE_PREPARE_IDLE = 0,
-    NAVIGATION_STYLE_PREPARE_RUNTIME,
-    NAVIGATION_STYLE_PREPARE_SETTLE,
-    NAVIGATION_STYLE_PREPARE_BUILD,
-    NAVIGATION_STYLE_PREPARE_PARSE,
-    NAVIGATION_STYLE_PREPARE_APPEND,
-    NAVIGATION_STYLE_PREPARE_FINISH
-} NavigationStylePreparePhase;
-
-typedef struct {
-    NavigationStylePreparePhase phase;
-    StylesheetParseDeferral deferral;
-    uint64_t fingerprint;
-    /* The document's stylesheet inputs; those from next_input on are not
-       yet in the sheet. */
-    NavigationStylesheetInput *inputs;
-    size_t input_count;
-    size_t next_input;
-    size_t rules_before;
-    /* The script being prepared for, and the last one whose preparation
-       was abandoned (its checkpoint then builds as before). */
-    lxb_dom_node_t *script;
-    lxb_dom_node_t *declined;
-    /* The parser pump runs preparations (navigation_load_process_staged_body
-       calls the gate); a preview may then start one instead of building. */
-    bool gated;
-    bool preview_declined;
-    bool continuation;
-    bool from_cache;
-    /* A sheet prepared for the next checkpoint, which counts it as that
-       checkpoint's build rather than a reuse. */
-    bool fresh;
-} NavigationStylePrepare;
-
-/* A painted streaming preview kept so the reader can scroll it while the
-   document streams. Its text is copied out of the DOM (the parser
-   reallocates a text node at the parse frontier as characters arrive), and
-   each image command remembers its node and table index so it can be
-   re-resolved when the image table moves or is reordered. */
-typedef struct {
-    LayoutDocument layout;
-    char *text;
-    uint32_t *image_commands;
-    uint32_t *image_indices;
-    lxb_dom_node_t **image_nodes;
-    size_t image_count;
-    const ImageResource *image_base;
-    size_t image_table_count;
-    /* Its empty fixed image slots are tracked too (a load without an image
-       table of its own, whose inline SVGs may be rasterized for it). */
-    bool tracks_empty_slots;
-    /* Where laid-out content ends; rows below it are placeholder. */
-    int content_end_y;
-    /* Stopped at its layout limit: more of the parsed DOM remains. */
-    bool truncated;
-    /* Rendering elements the parser had closed when it was built. */
-    size_t closed_elements;
-    bool live;
-} NavigationRetainedPreview;
-
-typedef struct {
-    NavigationSession *session;
-    PocDocument *document;
-    DocumentParser *parser;
-    uint64_t started_us;
-    uint64_t response_headers_elapsed_us;
-    /* The response hop's transport timing when its headers arrived. */
-    FetchTransportTiming response_header_timing;
-    uint16_t response_status;
-    char next_hop_protocol[16];
-    char response_content_type[256];
-    uint64_t parse_us;
-    char document_url[NAVIGATION_URL_LIMIT];
-    char resource_base_url[NAVIGATION_URL_LIMIT];
-    /* The request referrer uses the incumbent document's policy. The response
-       policy below governs requests emitted by the new document, so retain
-       both until its realm is created. */
-    char referrer_source_url[NAVIGATION_URL_LIMIT];
-    char initiator_referrer_policy[128];
-    char document_referrer[NAVIGATION_URL_LIMIT];
-    char referrer_policy[128];
-    ScriptRuntime *runtime;
-    /* Complete, visibly useful body prefix observed before an author parser
-       callback. Bounded refresh attempts may preserve later server-rendered
-       actions without serializing the body before every script. It is a
-       rollback source only; the live document remains authoritative unless
-       hydration collapses its content. */
-    DocumentBodySnapshot server_body_snapshot;
-    size_t server_body_snapshot_node_count;
-    size_t server_body_snapshot_text_bytes;
-    uint8_t server_body_snapshot_refresh_attempts;
-    FetchSchedulerDomain *fetch_domain;
-    FetchScheduler *scheduler;
-    StreamingScriptState scripts;
-    ScriptResult script_result;
-    Stylesheet blocking_stylesheet;
-    /* Parser-time canvas drawing must survive retirement of a short-lived
-       script realm and move atomically with the candidate document. */
-    ImageResources canvas_images;
-    StylesheetDocumentResources stylesheet_resources;
-    ExternalStylesheetStats blocking_stylesheets;
-    LayoutReuseCache *preview_layout_reuse;
-    LayoutDocument cssom_layout;
-    const FontSet *fonts;
-    const ImageResources *images;
-    ViewportContext viewport;
-    int viewport_width;
-    NavigationPreload preloads[NAVIGATION_PRELOAD_LIMIT];
-    size_t preload_count;
-    lxb_dom_node_t *ignored_preloads[NAVIGATION_IGNORED_PRELOAD_LIMIT];
-    size_t ignored_preload_count;
-    /* Bytes of the preloads' held_body responses, within
-       SCRIPT_PRELOADED_SCRIPT_BYTE_LIMIT. */
-    size_t held_preload_bytes;
-    char preload_scan_tag[NAVIGATION_PRELOAD_SCAN_TAG_LIMIT];
-    size_t preload_scan_tag_length;
-    char preload_scan_quote;
-    unsigned preload_scan_raw_text;
-    NavigationPreloadScanState preload_scan;
-    NavigationStylesheetEventRecord stylesheet_events[
-        NAVIGATION_STYLESHEET_EVENT_LIMIT];
-    size_t stylesheet_event_count;
-    uint64_t preload_deadline_us;
-    uint64_t blocking_stylesheet_fingerprint;
-    NavigationStylesheetInput *stylesheet_inputs;
-    size_t stylesheet_input_count;
-    size_t parsed_body_bytes;
-    size_t closed_element_count;
-    /* Closed elements that can draw (not style, script, link, meta or
-       template). */
-    size_t closed_content_count;
-    /* Parser-blocking JavaScript is useful only while its bounded cumulative
-       stage remains healthy. These counters are staging-only: EOF either
-       adopts the live realm or commits the still-authoritative server DOM. */
-    uint64_t parser_script_stage_us;
-    /* When the author turn now running began; zero between turns. Lets the
-       frontend show the stage clock while a long script is still running. */
-    uint64_t parser_script_turn_started_us;
-    size_t parser_script_stage_work;
-    /* Execution time and source work the scripts that ran inside a
-       write() added (navigation_stream_take_written_share). */
-    uint64_t parser_script_written_us;
-    size_t parser_script_written_work;
-    size_t parser_script_consecutive_failures;
-    bool head_closed;
-    bool body_closed;
-    bool blocking_stylesheet_ready;
-    /* The user stylesheet the blocking sheet carries
-       (navigation_stylesheet_user_css_hash when it was built or taken). */
-    uint64_t blocking_stylesheet_user_css;
-    bool cssom_layout_ready;
-    bool blocking_stylesheet_fingerprint_valid;
-    bool stylesheet_input_overflow;
-    bool stylesheet_event_baseline_adopted;
-    bool runtime_transferred;
-    bool scheduler_transferred;
-    bool script_disabled_after_failure;
-    bool optional_work_shed;
-    bool parser_script_circuit_open;
-    NavigationParserCheckpointOutcome parser_checkpoint_outcome;
-    NavigationParserRefusalReason pending_parser_refusal;
-    /* When the load preview is (re)built and how deep (preview_policy.h). */
-    PreviewPolicy preview_policy;
-    bool suppress_streaming_preview;
-    bool basic_history_target;
-    /* The last decision held an extension back for its rest: a pump that
-       feeds nothing asks again, since the rest can end while no bytes
-       arrive (a slow server, a parser waiting for a script). */
-    bool preview_resting;
-    bool pre_eof_preview_style_refresh_attempted;
-    /* Two slots: a new preview is built and painted at its final address
-       while the live one stays scrollable. At most one is live. */
-    NavigationRetainedPreview previews[2];
-    /* Rasters of the inline SVGs in the preview's first screen (icons and
-       logos in fixed slots), made without the network once a preview is on
-       screen; used only when the load has no image table of its own, and
-       dropped with the previews. */
-    ImageResources preview_svgs;
-    NavigationStylePrepare style_prepare;
-} NavigationDocumentStream;

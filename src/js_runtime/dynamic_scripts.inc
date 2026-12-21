@@ -254,7 +254,7 @@ static bool dynamic_evaluate_inline_classic_now(
         runtime->context, node, false, &previous, &runtime->result);
     /* Its exception is its own, not the outer script's. */
     bool outer_author_error = runtime->script_author_error;
-    bool evaluated = scoped && evaluate_source_type(
+    bool evaluated = scoped && js_rt_evaluate_source_type(
         runtime->context, source, source_length, "<dynamic-inline-script>",
         JS_EVAL_TYPE_GLOBAL, SCRIPT_COMPILE_SOURCE_INLINE,
         &runtime->result);
@@ -600,15 +600,15 @@ int js_rt_dynamic_prepare_insertion(JSContext *context,
 bool js_rt_runtime_script_checkpoint(ScriptRuntime *runtime,
                                      size_t work_units)
 {
-    watchdog_add_work(&runtime->watchdog, work_units);
-    if (watchdog_cooperate(&runtime->watchdog)) return true;
+    js_rt_watchdog_add_work(&runtime->watchdog, work_units);
+    if (js_rt_watchdog_cooperate(&runtime->watchdog)) return true;
     snprintf(runtime->result.error, sizeof(runtime->result.error),
              "script execution cancelled at a cooperative boundary");
     runtime->result.interrupted = true;
     return false;
 }
 
-static bool runtime_evaluate_checkpointed(ScriptRuntime *runtime,
+bool js_runtime_evaluate_checkpointed(ScriptRuntime *runtime,
                                           const char *source,
                                           size_t length,
                                           const char *source_url)
@@ -618,7 +618,3 @@ static bool runtime_evaluate_checkpointed(ScriptRuntime *runtime,
            && js_rt_runtime_script_checkpoint(runtime, 1);
 }
 
-static bool runtime_call_host(ScriptRuntime *runtime,
-                              ScriptHostCallback callback,
-                              int argc, JSValueConst *argv,
-                              JSValue *returned);

@@ -257,10 +257,8 @@ core=$(sed -n 's/.*tilefinch-crypto: boot core=\([a-z0-9-]*\).*/\1/p' \
 result_dir="$build_dir/ppsspp-crypto-selftest-latest/$label"
 rm -rf "$result_dir"
 mkdir -p "$result_dir"
-for f in "$emulator_log" "$emulator_console" "$emulator_stdout" \
-         "$emulator_stderr"; do
-    [ -f "$f" ] && cp "$f" "$result_dir/" 2>/dev/null || true
-done
+sh "$root/scripts/retain-emulator-logs.sh" "$result_dir" \
+    "$emulator_log" "$emulator_console" "$emulator_stdout" "$emulator_stderr"
 # The EBOOT's own lines, in order, with PPSSPP's log prefix stripped.
 sed -n 's/.*\(tilefinch-crypto: .*\)/\1/p' "$emulator_log" 2>/dev/null \
     >"$result_dir/selftest.txt" || true

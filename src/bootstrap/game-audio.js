@@ -22,7 +22,7 @@
     stateFor = (context) => contextStates.get(context),
     sourcesByVoice = new Map();
   /* Command opcodes: TilefinchGameAudioCommand in
-     include/tilefinch/game_audio.h, without its prefix. */
+     tilefinch/game_audio.h, without its prefix. */
   const RESUME = 0, SUSPEND = 1, CLOSE = 2, START_BUFFER = 3, STOP = 4,
     START_OSCILLATOR = 5, SET_GAIN = 6, SET_FREQUENCY = 7, GAIN_TARGET = 8,
     CANCEL_GAIN = 9, CANCEL_PITCH = 10, CURVE = 11;

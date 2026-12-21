@@ -698,7 +698,8 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
         }
         layout->performance.command_insert_visits +=
             context->stacking_context_count
-            + context->visibility_range_count;
+            + context->visibility_range_count
+            + context->positioned_range_count;
         for (size_t i = 0; i < context->stacking_context_count; i++) {
             LayoutStackingContext *range = &context->stacking_contexts[i];
             if (index <= range->command_start) range->command_start += count;
@@ -710,6 +711,11 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
             if (index <= range->command_start) range->command_start += count;
             if (index < range->command_end) range->command_end += count;
         }
+        for (size_t i = 0; i < context->positioned_range_count; i++) {
+            LayoutPositionedRange *range = &context->positioned_ranges[i];
+            if (index <= range->start) range->start += (uint32_t) count;
+            if (index < range->end) range->end += (uint32_t) count;
+        }
         /* An anchor moves with an insertion at it: that is the containing
            block's own border strokes or ::before content, which precede
            the deferred box in tree order. */
@@ -717,6 +723,12 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
             size_t *anchor = &context->positioned_height_jobs[i].paint_anchor;
             if (index <= *anchor) *anchor += count;
         }
+        if (context->anchors != NULL)
+            layout_anchor_shift_paint_anchors(context, index, count);
+        if (index <= context->deferred_in_place_anchor)
+            context->deferred_in_place_anchor += count;
+        if (index < context->deferred_in_place_end)
+            context->deferred_in_place_end += count;
         for (size_t i = context->deferred_paint_count; i != 0; i--) {
             LayoutDeferredPaint *range = &context->deferred_paint[i - 1u];
             if (index > range->end) break;
@@ -729,15 +741,32 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
 }
 
 bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
-                                  size_t start, size_t end)
+                                  size_t start, size_t end,
+                                  uint32_t sequence)
 {
-    if (end <= start || anchor >= start || end > UINT32_MAX) return true;
-    /* Right after the last range, at its anchor (out-of-flow siblings
-       before the same item): moving both at once paints the same. */
+    if (end <= start || end > UINT32_MAX) return true;
+    /* A box that stayed where its tree position put it is the next item
+       at its anchor: boxes queued after it at that anchor follow it. A
+       box queued before it holds the same anchor only because nothing was
+       emitted in between, and precedes it. */
+    if (anchor >= start
+        || (anchor == context->deferred_in_place_anchor
+            && start == context->deferred_in_place_end
+            && sequence > context->deferred_in_place_sequence)) {
+        context->deferred_in_place_anchor = anchor;
+        context->deferred_in_place_end = end;
+        context->deferred_in_place_sequence = sequence;
+        return true;
+    }
+    /* Right after the last range, at its anchor and queued after it
+       (out-of-flow siblings before the same item): moving both at once
+       paints the same. */
     LayoutDeferredPaint *last = context->deferred_paint_count == 0 ? NULL
         : &context->deferred_paint[context->deferred_paint_count - 1u];
-    if (last != NULL && last->anchor == anchor && last->end == start) {
+    if (last != NULL && last->anchor == anchor && last->end == start
+        && sequence > context->deferred_last_sequence) {
         last->end = (uint32_t) end;
+        context->deferred_last_sequence = sequence;
         return true;
     }
     if (context->deferred_paint_count == context->deferred_paint_capacity) {
@@ -756,6 +785,7 @@ bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
             .start = (uint32_t) start,
             .end = (uint32_t) end
         };
+    context->deferred_last_sequence = sequence;
     return true;
 }
 
@@ -1226,6 +1256,11 @@ typedef struct {
     const uint32_t *rank;
     uint32_t rank_base;
     uint32_t rank_limit;
+    /* Innermost LayoutContext.positioned_ranges record of each command, or
+       NULL to keep positioned commands in source order. */
+    const uint32_t *unit;
+    /* The record enclosing each record, or PAINT_TREE_NONE. */
+    const uint32_t *unit_parent;
 } PaintTreeSortContext;
 
 typedef struct {
@@ -1248,15 +1283,82 @@ static int paint_tree_z_index(const PaintTreeSortContext *sort,
         node - sort->layout->count].z_index;
 }
 
-static uint32_t paint_tree_source_order(
-    const PaintTreeSortContext *sort, uint32_t node)
+static uint32_t paint_command_rank(const PaintTreeSortContext *sort,
+                                   uint32_t command)
 {
-    uint32_t command = node < sort->layout->count ? node
-        : sort->context->stacking_contexts[
-              node - sort->layout->count].command_start;
     if (sort->rank == NULL || command < sort->rank_base
         || command >= sort->rank_limit) return command;
     return sort->rank_base + sort->rank[command - sort->rank_base];
+}
+
+static uint32_t paint_tree_source_order(
+    const PaintTreeSortContext *sort, uint32_t node)
+{
+    return paint_command_rank(sort, node < sort->layout->count ? node
+        : sort->context->stacking_contexts[
+              node - sort->layout->count].command_start);
+}
+
+/* The paint unit of a positioned-phase node: a stacking context is its own;
+   a command belongs to its innermost positioned box. */
+static void paint_unit_range(const PaintTreeSortContext *sort, uint32_t node,
+                             uint32_t *start, uint32_t *end)
+{
+    if (node >= sort->layout->count) {
+        const LayoutStackingContext *range =
+            &sort->context->stacking_contexts[node - sort->layout->count];
+        *start = range->command_start;
+        *end = range->command_end;
+        return;
+    }
+    uint32_t unit = sort->unit[node];
+    if (unit == PAINT_TREE_NONE) {
+        *start = node;
+        *end = node + 1u;
+        return;
+    }
+    *start = sort->context->positioned_ranges[unit].start;
+    *end = sort->context->positioned_ranges[unit].end;
+}
+
+/* The first command of the outermost positioned box that holds
+   [start, end) and not [other_start, other_end): of two disjoint units,
+   the one inside such a box paints with it, where that box paints. */
+static uint32_t paint_unit_place(const PaintTreeSortContext *sort,
+                                 uint32_t start, uint32_t end,
+                                 uint32_t other_start, uint32_t other_end)
+{
+    uint32_t place = start;
+    for (uint32_t unit = sort->unit[start]; unit != PAINT_TREE_NONE;
+         unit = sort->unit_parent[unit]) {
+        const LayoutPositionedRange *range =
+            &sort->context->positioned_ranges[unit];
+        if (range->start <= other_start && other_end <= range->end) break;
+        if (range->start <= start && end <= range->end) place = range->start;
+    }
+    return place;
+}
+
+/* Positioned units paint in tree order, each box's own content before the
+   units inside it. Ranges nest or are disjoint. Two disjoint units paint
+   in the order of the boxes that hold each without the other; such a
+   box's place is its first command's, which a deferred box takes from its
+   anchor. Comparing the units' own first commands instead would order a
+   box's child against an outside unit differently from the box itself. */
+static int paint_unit_compare(const PaintTreeSortContext *sort,
+                              uint32_t left, uint32_t right)
+{
+    uint32_t left_start, left_end, right_start, right_end;
+    paint_unit_range(sort, left, &left_start, &left_end);
+    paint_unit_range(sort, right, &right_start, &right_end);
+    if (left_start == right_start && left_end == right_end) return 0;
+    if (left_start <= right_start && right_end <= left_end) return -1;
+    if (right_start <= left_start && left_end <= right_end) return 1;
+    uint32_t left_rank = paint_command_rank(sort, paint_unit_place(
+        sort, left_start, left_end, right_start, right_end));
+    uint32_t right_rank = paint_command_rank(sort, paint_unit_place(
+        sort, right_start, right_end, left_start, left_end));
+    return left_rank < right_rank ? -1 : left_rank > right_rank;
 }
 
 static void paint_reverse_ranks(uint32_t *sequence, size_t from, size_t to)
@@ -1358,6 +1460,10 @@ static bool paint_tree_before(const PaintTreeSortContext *sort,
         int left_z = paint_tree_z_index(sort, left);
         int right_z = paint_tree_z_index(sort, right);
         if (left_z != right_z) return left_z < right_z;
+    }
+    if (left_group == 3 && sort->unit != NULL) {
+        int unit = paint_unit_compare(sort, left, right);
+        if (unit != 0) return unit < 0;
     }
     return paint_tree_source_order(sort, left)
         <= paint_tree_source_order(sort, right);
@@ -1515,6 +1621,8 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
 
     size_t work = 0;
     uint32_t *rank = NULL;
+    uint32_t *unit = NULL;
+    uint32_t *unit_parent = NULL;
     /* Context records are appended post-order. Assign parents before
        children, then let the deepest range win command ownership. */
     for (size_t reverse = context_count; reverse != 0; reverse--) {
@@ -1617,6 +1725,37 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
     rank = paint_deferred_ranks(layout, context, &sort.rank_base,
                                 &sort.rank_limit);
     sort.rank = rank;
+    if (context != NULL && context->positioned_range_count != 0
+        && !context->positioned_ranges_lost) {
+        unit = budget_malloc(layout->budget, layout->count * sizeof(*unit));
+        unit_parent = budget_malloc(layout->budget,
+            context->positioned_range_count * sizeof(*unit_parent));
+        if (unit_parent == NULL) {
+            budget_free(layout->budget, unit);
+            unit = NULL;
+        }
+    }
+    if (unit != NULL) {
+        memset(unit, 0xff, layout->count * sizeof(*unit));
+        /* Records are post-order: backwards, an enclosing box comes before
+           the boxes in it, and the innermost one claims each command. What
+           held a box's first command before it is the box enclosing it. */
+        for (size_t reverse = context->positioned_range_count; reverse != 0;
+             reverse--) {
+            const LayoutPositionedRange *range =
+                &context->positioned_ranges[reverse - 1u];
+            size_t end = range->end < layout->count
+                ? range->end : layout->count;
+            unit_parent[reverse - 1u] = range->start < end
+                ? unit[range->start] : PAINT_TREE_NONE;
+            for (size_t command = range->start; command < end; command++) {
+                unit[command] = (uint32_t) (reverse - 1u);
+                if (!paint_order_work(context, &work)) goto cancelled;
+            }
+        }
+        sort.unit = unit;
+        sort.unit_parent = unit_parent;
+    }
     for (size_t i = 0; i <= context_count; i++) {
         uint32_t node_index = i == context_count
             ? root : (uint32_t) (layout->count + i);
@@ -1648,7 +1787,8 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
                 /* Once exhausted, preserve the old first-hit ordering for
                    later contexts that cannot be distinguished. */
                 if (box != NULL) {
-                    if (pointer_order < 4095u) pointer_order++;
+                    if (pointer_order < LAYOUT_POINTER_ORDER_LIMIT)
+                        pointer_order++;
                     box->pointer_order_high = (uint8_t) (pointer_order >> 8);
                     box->pointer_order_low = (uint8_t) pointer_order;
                 }
@@ -1671,6 +1811,8 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
     if (context != NULL && (work & (LAYOUT_BATCH_STRIDE - 1u)) != 0
         && !layout_batch_cooperate(
                context, work & (LAYOUT_BATCH_STRIDE - 1u))) goto cancelled;
+    budget_free(layout->budget, unit);
+    budget_free(layout->budget, unit_parent);
     budget_free(layout->budget, rank);
     budget_free(layout->budget, stack);
     budget_free(layout->budget, nodes);
@@ -1679,6 +1821,8 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
     return true;
 
 cancelled:
+    budget_free(layout->budget, unit);
+    budget_free(layout->budget, unit_parent);
     budget_free(layout->budget, rank);
     budget_free(layout->budget, context_map);
     budget_free(layout->budget, stack);
@@ -1761,7 +1905,7 @@ bool build_spatial_index(LayoutDocument *layout,
         }
     }
     /* Sticky content stays out of the tile index; the frame compositor
-       paints it in every frame (render.c, paint_sticky_overlays). A fixed
+       paints it in every frame (render_paint_sticky_overlays). A fixed
        descendant keeps its fixed-layer paint. */
     for (size_t range = 0; range < layout->sticky_count; range++) {
         if (!spatial_range_work(context, &range_work)) return false;
@@ -2570,6 +2714,39 @@ void layout_transform_command_span(
                            "pseudo-transform", NULL);
 }
 
+/* Without memory the positioned boxes keep source order among themselves
+   (positioned_ranges_lost), which is what painting did before units. */
+static void layout_record_positioned_range(LayoutContext *context,
+                                           size_t start, size_t end)
+{
+    if (start >= end || context->positioned_ranges_lost) return;
+    if (end > UINT32_MAX) {
+        context->positioned_ranges_lost = true;
+        return;
+    }
+    if (context->positioned_range_count
+        == context->positioned_range_capacity) {
+        size_t capacity = context->positioned_range_capacity == 0
+            ? 16u : context->positioned_range_capacity * 2u;
+        LayoutPositionedRange *ranges = capacity
+                > SIZE_MAX / sizeof(*ranges) ? NULL
+            : budget_realloc(context->layout->budget,
+                             context->positioned_ranges,
+                             capacity * sizeof(*ranges));
+        if (ranges == NULL) {
+            context->positioned_ranges_lost = true;
+            return;
+        }
+        context->positioned_ranges = ranges;
+        context->positioned_range_capacity = capacity;
+    }
+    context->positioned_ranges[context->positioned_range_count++] =
+        (LayoutPositionedRange) {
+            .start = (uint32_t) start,
+            .end = (uint32_t) end
+        };
+}
+
 static bool apply_visual_span(LayoutContext *context, lxb_dom_node_t *node,
                         size_t command_start, size_t command_end, size_t link_start,
                         size_t control_start, const ComputedStyle *style,
@@ -2628,6 +2805,7 @@ static bool apply_visual_span(LayoutContext *context, lxb_dom_node_t *node,
             layout->commands[i].font_weight |=
                 LAYOUT_COMMAND_POSITIONED_PHASE;
         }
+        layout_record_positioned_range(context, command_start, command_end);
     }
     bool root_context = !generated_pseudo && document_node_is_tag(node, LXB_TAG_BODY)
         && node->parent != NULL && document_node_is_tag(node->parent, LXB_TAG_HTML);

@@ -16,6 +16,9 @@ uses only the installed SDK, and the test programs the SDK check runs.
 - [test-device.c](test-device.c) uses a [device contract](device/services.json)
   to generate typed bindings, simulate a device and verify input and
   [canvas frames](../../docs/libtilefinch/BRIDGE.md#native-canvas-frames).
+- [test-lifecycle.c](test-lifecycle.c) exercises the
+  [managed runner](../../docs/libtilefinch/APPLICATION.md#managed-lifecycle)
+  from creation to destruction.
 - [test-watch.py](test-watch.py) and [test-store.c](test-store.c) show
   [developer hot reload](../../docs/libtilefinch/APPLICATION.md#developer-hot-reload),
   trial updates and rollback with a directory or host-provided storage.
